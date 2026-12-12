@@ -155,6 +155,7 @@ test('touch screen joystick, navigation and editor', async ({ browser, baseURL }
   await expect(button(page, 'Save world')).toBeInViewport()
   await button(page, 'Close').tap()
   await button(page, 'Land').tap()
+  await expect(button(page, 'Mute audio')).toBeInViewport()
   const b = (await button(page, 'Move').boundingBox())!
   const cdp = await page.context().newCDPSession(page)
   await cdp.send('Input.dispatchTouchEvent', {
@@ -210,6 +211,21 @@ test('click to look, release to use menus, and stay on the planet after Escape',
   await page.mouse.click(590, 370)
   await expect.poll(locked).toBe(true)
   await expect(page.locator('.keys')).toContainText('Release')
+  await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
+  // The surface origin is directly under the player. Looking up lowers
+  // the chase camera, bringing the rendered eye closer to that origin.
+  const eyeDistance = () =>
+    page.locator('canvas').evaluate((canvas: HTMLCanvasElement) => {
+      const gl = canvas.getContext('webgl2')!
+      const shader = gl.getParameter(gl.CURRENT_PROGRAM)
+      return Math.hypot(...gl.getUniform(shader, gl.getUniformLocation(shader, 'eye')!))
+    })
+  const start = await eyeDistance()
+  await page.mouse.move(590, 330, { steps: 2 })
+  await expect.poll(eyeDistance, { timeout: 2500 }).toBeLessThan(start - 0.1)
+  await page.mouse.move(590, 410, { steps: 2 })
+  await expect.poll(eyeDistance).toBeGreaterThan(start + 0.1)
+  await page.mouse.move(590, 370)
   // Turn away from the first star without holding any mouse button.
   await page.mouse.move(890, 370, { steps: 3 })
   await expect(page.locator('.aim')).toBeVisible()
@@ -226,7 +242,42 @@ test('click to look, release to use menus, and stay on the planet after Escape',
   await expect(button(page, 'Land')).toBeVisible()
 })
 
-test('a shared instrument runs its formula in the audio worklet only after opt-in', async ({ page }) => {
+test('sound starts on landing, remembers mute and stays muted when playing objects', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.AudioContext = class extends AudioContext {
+      constructor(options?: AudioContextOptions) {
+        super(options)
+        const report = () => (document.body.dataset.audio = this.state)
+        this.addEventListener('statechange', report)
+        report()
+      }
+    }
+  })
+  const audio = () => page.locator('body').getAttribute('data-audio')
+  await ready(page)
+  expect(await audio()).toBeNull()
+  await button(page, 'Land').click()
+  await expect.poll(audio, { timeout: 2500 }).toBe('running')
+  await button(page, 'Mute audio').click()
+  await expect.poll(audio).toBe('suspended')
+  await button(page, 'Build here').click()
+  await page.getByRole('button', { name: /^Piano/ }).click()
+  await button(page, 'Play C 1').click()
+  await expect(button(page, 'Enable audio')).toBeVisible()
+  expect(await audio()).toBe('suspended')
+  await page.reload()
+  await button(page, 'Land').click()
+  await expect(button(page, 'Enable audio')).toBeVisible()
+  expect(await audio()).toBeNull()
+  await button(page, 'Enable audio').click()
+  await expect.poll(audio).toBe('running')
+  await page.reload()
+  expect(await audio()).toBeNull()
+  await button(page, 'Land').click()
+  await expect.poll(audio).toBe('running')
+})
+
+test('a shared gramophone runs its formula in the audio worklet only after play', async ({ page }) => {
   // Observe the actual worklet output independently of the background layers.
   await page.addInitScript(() => {
     window.AudioWorkletNode = class extends AudioWorkletNode {
@@ -287,7 +338,6 @@ test('place and use a piano, a dog, and an animated hammer', async ({ page }) =>
   page.on('pageerror', (e) => errors.push(e.message))
   await ready(page)
   await button(page, 'Land').click()
-  await button(page, 'Enable audio').click()
   await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
   for (const [kind, action] of [
     ['Piano', 'Play C 1'],

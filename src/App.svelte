@@ -16,6 +16,7 @@
     sound = new Sound()
   const colors = ['#ffc63e', '#ff8073', '#88ffdf', '#ae91ff', '#aceeff', '#fdffd8']
   const storage = 'iris-worlds.saves.v1'
+  const mutedKey = 'iris-worlds.muted.v1'
   let canvas: HTMLCanvasElement,
     game: Game,
     ready = false,
@@ -28,7 +29,7 @@
     saved: World[] = [],
     count = 0,
     score = 0,
-    volume = false,
+    volume = true,
     link = '',
     hash = '',
     copied = false
@@ -189,9 +190,27 @@
     playing = !!nearby && game.playing === nearby.id
     room?.update({ position: pos, direction: dir, color, name: guest.trim() || 'Explorer' })
   }
+  function applyAudio() {
+    try {
+      sound.setEnabled(volume)
+    } catch {
+      volume = false
+      notice('Audio is unavailable in this browser.')
+    }
+  }
+  function toggleAudio() {
+    volume = !volume
+    applyAudio()
+    if (volume) sound.chime(392, 494, 587)
+    try {
+      localStorage.setItem(mutedKey, String(!volume))
+    } catch {
+      notice('Sound setting applies to this visit only.')
+    }
+  }
   function interact(note = 0) {
     if (!nearby) return
-    if (!volume) volume = sound.toggle()
+    if (!volume) notice('Sound is muted. Use the speaker to turn it on.')
     game.interact(note)
     canvas.focus({ preventScroll: true })
   }
@@ -204,7 +223,8 @@
     if (previewing) return stopPreview()
     try {
       const synth = parseSynth({ formula })
-      if (!volume) volume = sound.toggle()
+      if (!volume) toggleAudio()
+      if (!volume) return
       sound.scene({ synth: { ...synth, id: -1, distance: 2, speed: 0, gain: 0.85, pan: 0 } })
       previewing = true
       previewTimer = setTimeout(stopPreview, 5000)
@@ -265,6 +285,7 @@
   }
   function land() {
     if (!ready || landed) return
+    applyAudio()
     closePanel()
     if (!game.landed) game.land()
     landed = true
@@ -399,6 +420,7 @@
   }
   onMount(() => {
     try {
+      volume = localStorage.getItem(mutedKey) !== 'true'
       if (localStorage.getItem('iris:shared-login:selection')) {
         void import('./accounts')
           .then(({ restore }) => restore(startup.signal))
@@ -501,7 +523,7 @@
         <button
           class="glass square volume"
           aria-label={volume ? 'Mute audio' : 'Enable audio'}
-          onclick={() => (volume = sound.toggle())}><Icon name={volume ? 'sound' : 'muted'} /></button
+          onclick={toggleAudio}><Icon name={volume ? 'sound' : 'muted'} /></button
         >
         <button class="glass square" onclick={() => open('help')} aria-label="Controls"
           ><Icon name="help" size={22} /></button
@@ -572,7 +594,7 @@
         <button
           class="glass compact-audio"
           aria-label={volume ? 'Mute audio' : 'Enable audio'}
-          onclick={() => (volume = sound.toggle())}
+          onclick={toggleAudio}
         >
           <Icon name={volume ? 'sound' : 'muted'} size={16} />
         </button>
@@ -683,7 +705,11 @@
         the nearest synth plays.
       </p>
       <button class="secondary wide" onclick={previewSound}
-        ><Icon name="sound" />{previewing ? 'Stop preview' : 'Preview sound'}</button
+        ><Icon name="sound" />{previewing
+          ? 'Stop preview'
+          : volume
+            ? 'Preview sound'
+            : 'Unmute and preview'}</button
       >
     {/if}
     <div class="palette">
@@ -725,10 +751,11 @@
       to orbit. Use Remix to change a planet and save your own version.
     </p>
     <p>
-      Get close and press E to use an object, or play the piano with 1–8. Turn sound on to hear the landscape.
+      Get close and press E to use an object, or play the piano with 1–8. Sound starts when you land. The
+      speaker remembers your choice.
     </p>
     <button class="secondary wide" onclick={() => open('profile')}>Your explorer</button>
-    <button class="secondary wide" onclick={() => (volume = sound.toggle())}
+    <button class="secondary wide" onclick={toggleAudio}
       ><Icon name={volume ? 'sound' : 'muted'} /> Sound {volume ? 'on' : 'off'}</button
     >
   {:else if panel === 'share'}

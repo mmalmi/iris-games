@@ -6,7 +6,7 @@
 - **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit.
 - **Remix** a starter planet from orbit. Try “A snowy forest with a lighthouse, three moons, low gravity, 6 km across.” Adjust the sliders and save in this browser.
 - **Build** with B to plant a pine, light a path or put down a spring mushroom. Each edit saves a new local snapshot. Share the updated link to invite someone to the new version.
-- **Listen** with the speaker button. Walk towards trees, the shore or a landmark. A dog barks as you approach. Use E or the onscreen button to pet the dog, strike the hammer or play and stop a gramophone. Play the piano with 1–8 or tap its keys.
+- **Listen** when you land. The speaker button remembers your mute setting in this browser. Walk towards trees, the shore or a landmark. A dog barks as you approach. Use E or the onscreen button to pet the dog, strike the hammer or play and stop a gramophone. Play the piano with 1–8 or tap its keys.
 - **Meet** by opening the same snapshot in two tabs and landing. For different devices, both players must also choose the same Nostr relay in Planet chat. Enter opens chat.
 
 ## Data and trust

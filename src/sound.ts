@@ -44,15 +44,14 @@ export class Sound {
   private fading = new Map<Layer, number>()
   enabled = false
 
-  toggle(): boolean {
+  setEnabled(enabled: boolean) {
+    if (this.enabled === enabled) return
     if (!this.audio) {
       this.audio = new AudioContext()
       this.synth = new SynthPlayer(this.audio)
     }
-    this.enabled = !this.enabled
+    this.enabled = enabled
     this.sync()
-    if (this.enabled) this.chime(392, 494, 587)
-    return this.enabled
   }
 
   setHidden(hidden: boolean) {

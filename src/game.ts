@@ -304,7 +304,8 @@ export class Game {
     if (this.mouseLocked) document.exitPointerLock()
   }
   private turn(dx: number, dy: number) {
-    this.pitch = clamp(this.pitch + (this.landed ? -1 : 1) * dy * 0.005, this.landed ? -0.18 : -1.35, 1.35)
+    // Higher pitch raises the chase camera and looks down at the player.
+    this.pitch = clamp(this.pitch + dy * 0.005, this.landed ? -0.18 : -1.35, 1.35)
     if (this.landed) this.heading = rotate(this.heading, norm(this.location()), -dx * 0.006)
     else this.yaw -= dx * 0.006
   }
@@ -571,7 +572,7 @@ export class Game {
       n = norm(p)
     this.surface.update(n)
     const key = (...keys: string[]) => (keys.some((k) => this.held.has(k)) ? 1 : 0)
-    this.turn((key('ArrowRight') - key('ArrowLeft')) * 5, (key('ArrowUp') - key('ArrowDown')) * 4)
+    this.turn((key('ArrowRight') - key('ArrowLeft')) * 5, (key('ArrowDown') - key('ArrowUp')) * 4)
     const x = key('KeyD') - key('KeyA') + this.joystick[0],
       z = key('KeyW') - key('KeyS') + this.joystick[1]
     this.heading = project(this.heading, n)
