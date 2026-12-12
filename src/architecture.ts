@@ -1,185 +1,238 @@
-import { mix, mul, random, rgb, tau, type V } from './math'
+import { mix, mul, norm, random, rgb, type V } from './math'
 import { Frame } from './mesh'
 import type { World } from './world'
 
-const beam = rgb('#613538'),
-  pine = rgb('#975039'),
-  iron = rgb('#30344b'),
-  cream = rgb('#fff1cd'),
-  snow = rgb('#f6fcff'),
-  honey = rgb('#ffbb38'),
-  leaf = rgb('#348554')
-const signs = [-1, 1]
+const plaster = 4,
+  timber = 5,
+  tile = 6,
+  masonry = 7,
+  glass = 8
+const beam = rgb('#563f32'),
+  pine = rgb('#86624a'),
+  iron = rgb('#323736'),
+  lime = rgb('#ebe3cd'),
+  snow = rgb('#e7eff3'),
+  stone = rgb('#948d84'),
+  brass = rgb('#c9944d'),
+  zinc = rgb('#5a6668')
+const sides = [-1, 1]
 
 // Flat painted details need only the two visible triangles on the wall.
-function paint(f: Frame, x: number, y: number, z: number, width: number, height: number, color: V, glow = 0) {
+function paint(
+  f: Frame,
+  x: number,
+  y: number,
+  z: number,
+  width: number,
+  height: number,
+  color: V,
+  effect = 0,
+) {
   const a = f.point(x - width / 2, y - height / 2, z),
     b = f.point(x + width / 2, y - height / 2, z)
   const c = f.point(x + width / 2, y + height / 2, z),
     d = f.point(x - width / 2, y + height / 2, z)
-  f.mesh.tri(a, b, c, color, f.z, glow)
-  f.mesh.tri(a, c, d, color, f.z, glow)
+  f.mesh.tri(a, b, c, color, f.z, effect)
+  f.mesh.tri(a, c, d, color, f.z, effect)
 }
 
-function windowFrame(f: Frame, color: V, lit: boolean, front: boolean) {
-  if (front) f.box([0, 0, 0.038], [1.22, 1.32, 0.116], beam)
-  else paint(f, 0, 0, 0.028, 1.22, 1.32, beam)
-  const z = front ? 0.101 : 0.034
-  paint(f, 0, 0, z, 1.114, 1.23, cream)
-  paint(f, 0, 0, z + 0.006, 0.96, 1.065, lit ? rgb('#ffb635') : rgb('#386581'), lit ? 0.92 : 0)
-  paint(f, 0, 0.165, z + 0.012, 0.96, 0.674, lit ? rgb('#ffe48c') : rgb('#75cfde'), lit ? 1 : 0)
-  paint(f, 0, 0, z + 0.018, 0.074, 1.11, cream)
-  paint(f, 0, 0.085, z + 0.023, 1.05, 0.072, cream)
-  f.box([0, -0.68, 0.091], [1.39, 0.114, 0.229], cream)
+function pane(f: Frame, x: number, y: number, z: number, width: number, height: number, lit: boolean) {
+  paint(f, x, y, z, width, height, lit ? rgb('#eaa05e') : rgb('#445565'), lit ? 0.68 : glass)
+  if (lit) {
+    paint(f, x, y + height * 0.19, z + 0.006, width, height * 0.62, rgb('#ffd696'), 0.78)
+    for (const s of sides)
+      paint(f, x + s * width * 0.423, y, z + 0.011, width * 0.15, height, rgb('#ad7149'), 0.38)
+  }
+}
+
+function windowFrame(f: Frame, accent: V, lit: boolean, front: boolean) {
+  // Dark reveal, a painted liner, six lights, weatherboard and drip sill.
+  const z = front ? 0.073 : 0.034
+  paint(f, 0, 0, 0.023, 1.119, 1.439, iron)
+  paint(f, 0, 0, z, 1.032, 1.355, lime)
+  pane(f, 0, 0, z + 0.006, 0.928, 1.241, lit)
+  for (const s of sides) paint(f, 0, s * 0.211, z + 0.021, 0.98, 0.034, lime)
+  paint(f, 0, 0, z + 0.025, 0.059, 1.298, lime)
+  f.mesh.material(masonry, () => f.box([0, -0.73, 0.062], [1.274, 0.088, 0.197], stone))
   if (!front) return
-  for (const s of signs) {
-    const x = s * 0.794
-    f.box([x, 0, 0.046], [0.304, 1.23, 0.084], color)
-    paint(f, x, 0, 0.093, 0.024, 1.23, mul(color, 0.69))
-    for (const y of [-0.39, 0.39]) {
-      paint(f, x, y, 0.099, 0.304, 0.097, mul(color, 1.24))
-      paint(f, x - s * 0.09, y, 0.105, 0.171, 0.049, iron)
+  f.mesh.material(timber, () => {
+    f.box([0, 0.736, 0.056], [1.234, 0.123, 0.178], beam)
+    for (const s of sides) f.box([s * 0.539, 0, 0.061], [0.064, 1.417, 0.117], pine)
+  })
+  for (const s of sides) {
+    const x = s * 0.78
+    f.mesh.material(timber, () => f.box([x, 0, 0.039], [0.368, 1.367, 0.082], accent))
+    paint(f, x, 0, 0.084, 0.329, 1.266, mul(accent, 0.79))
+    for (let i = -5; i <= 5; i++) paint(f, x, i * 0.108, 0.089, 0.294, 0.093, accent, timber)
+    for (const y of [-0.48, 0.48]) {
+      paint(f, x, y, 0.096, 0.36, 0.084, accent)
+      paint(f, x - s * 0.102, y, 0.101, 0.227, 0.03, iron)
     }
   }
 }
 
-function planter(f: Frame, petal: V, frost: boolean) {
-  f.box([0, 0, 0.206], [1.195, 0.241, 0.334], pine)
-  f.box([0, 0.091, 0.22], [1.26, 0.074, 0.38], beam)
-  for (const s of signs) paint(f, s * 0.39, -0.021, 0.387, 0.063, 0.19, honey)
-  if (frost) f.box([0, 0.17, 0.219], [1.23, 0.134, 0.343], snow)
+function planter(f: Frame, petal: V, frost: boolean, rng: () => number) {
+  f.mesh.material(timber, () => {
+    f.box([0, 0, 0.186], [1.113, 0.197, 0.293], pine)
+    f.box([0, 0.096, 0.183], [1.166, 0.055, 0.344], beam)
+  })
+  for (const s of sides) paint(f, s * 0.39, -0.018, 0.34, 0.037, 0.155, iron)
+  if (frost) f.box([0, 0.154, 0.188], [1.14, 0.095, 0.322], snow)
   else
-    for (let j = 0; j < 5; j++) {
-      const x = (j - 2) * 0.231
+    for (let j = 0; j < 7; j++) {
+      const x = (j - 3) * 0.154
       if (j % 2 === 0)
-        f.oval([x * 0.816, 0.15, 0.264], [0.279, 0.152, 0.148], j === 2 ? leaf : rgb('#81b538'))
-      f.oval([x, 0.248 + 0.042 * (j % 2), 0.314], [0.116, 0.11, 0.094], j % 2 ? honey : petal)
-    }
-}
-
-function door(f: Frame, accent: V, striped: boolean, lit: boolean) {
-  f.box([0, 0, 0.47], [1.93, 0.224, 0.946], rgb('#95878c'))
-  f.box([0, 0.173, 0.264], [1.674, 0.137, 0.546], rgb('#d5b39a'))
-  f.box([0, 1.19, 0.089], [1.445, 2.095, 0.204], beam)
-  paint(f, 0, 1.152, 0.202, 1.136, 1.832, accent)
-  for (let i = -2; i <= 2; i++) paint(f, i * 0.222, 1.163, 0.21, 0.018, 1.794, mul(accent, 0.65))
-  for (const y of [0.431, 1.17]) paint(f, 0, y, 0.223, 1.108, 0.118, mul(accent, 1.14))
-  const diamond = f.offset([0, 1.637, 0.225]).spin(tau / 8)
-  paint(diamond, 0, 0, 0, 0.463, 0.463, cream)
-  paint(diamond, 0, 0, 0.008, 0.339, 0.339, lit ? honey : rgb('#68bfcb'), lit ? 1 : 0)
-  f.oval([0.38, 1.097, 0.26], [0.083, 0.083, 0.067], honey)
-  for (const s of signs) {
-    f.offset([s * 0.63, 2.043, 0.19])
-      .spin(s * 0.11)
-      .box([0, 0, 0.116], [0.116, 0.333, 0.367], pine)
-  }
-  const awning = new Frame(
-    f.mesh,
-    f.point(0, 2.326, 0.4),
-    f.x,
-    mix(f.y, f.z, 0.25),
-    mix(f.z, mul(f.y, -1), 0.25),
-  )
-  awning.box([0, 0, 0], [1.882, 0.181, 1.102], beam)
-  awning.box([0, 0.092, 0.02], [1.876, 0.077, 1.131], accent)
-  for (let i = -3; i <= 3; i++) {
-    const color = striped && i % 2 ? cream : accent
-    if (color === cream) awning.box([i * 0.268, 0.13, 0.02], [0.268, 0.019, 1.138], color)
-    paint(f, i * 0.268, 2.111, 0.871, 0.268, 0.157, color)
-  }
-}
-
-function rooftop(f: Frame, h: number, roof: V, frost: boolean, rng: () => number) {
-  for (const s of signs) {
-    const slope = f.offset([1.62 * s, h + 0.962, 0]).spin(-s * 0.59)
-    slope.box([0, 0, 0], [4.07, 0.282, 6.12], beam)
-    slope.box([0, 0.143, 0], [4.121, 0.111, 6.16], frost ? rgb('#b5d7ed') : mul(roof, 0.65))
-    // Shingle courses sit slightly proud at their downhill edge.
-    for (let i = 0; i < 8; i++) {
-      const left = (i - 4) * 0.51,
-        right = left + 0.51
-      for (let j = 0; j <= 9; j++) {
-        const a = -3.074 + (j - (i % 2) * 0.5) * 0.683,
-          z0 = Math.max(-3.074, a),
-          z1 = Math.min(3.074, a + 0.669)
-        if (z0 >= z1) continue
-        const c = frost ? mix(snow, rgb('#d5ebff'), rng() * 0.54) : mul(roof, 0.88 + rng() * 0.32)
-        slope.mesh.quad(
-          slope.point(left, 0.234 - s * 0.017, z0),
-          slope.point(left, 0.234 - s * 0.017, z1),
-          slope.point(right, 0.234 + s * 0.017, z1),
-          slope.point(right, 0.234 + s * 0.017, z0),
-          c,
-        )
-      }
-    }
-    for (const z of [-3.08, 3.08]) slope.box([0, 0.037, z], [4.133, 0.23, 0.094], cream)
-    slope.box([s * 2.034, 0.101, 0], [0.104, 0.244, 6.31], frost ? snow : mul(roof, 1.18))
-  }
-  f.box([0, h + 2.291, 0], [0.335, 0.208, 6.344], frost ? snow : mul(roof, 1.22))
-  const stack = f.offset([rng() > 0.5 ? 1.79 : -1.79, h + 0.595, -1.157])
-  stack.box([0, 0.98, 0], [0.773, 1.96, 0.74], rgb('#aa5439'))
-  for (let row = 0; row < 5; row++) {
-    for (let i = -1; i <= 1; i++) {
-      const x = i * 0.377 + (row % 2) * 0.181
-      if (x < -0.35 || x > 0.35) continue
-      paint(
-        stack,
-        x,
-        0.951 + row * 0.214,
-        0.376,
-        Math.min(0.346, 0.72 - 2 * Math.abs(x)),
-        0.181,
-        mul(pine, 1.09 + rng() * 0.37),
+        f.oval([x * 0.94, 0.132, 0.238], [0.196, 0.118, 0.156], mix(rgb('#355633'), rgb('#789340'), rng()))
+      f.oval(
+        [x, 0.167 + rng() * 0.122, 0.221 + rng() * 0.132],
+        [0.069, 0.085, 0.073],
+        mul(petal, 0.7 + rng() * 0.42),
       )
     }
+}
+
+function door(f: Frame, accent: V, clay: V, lit: boolean) {
+  f.mesh.material(masonry, () => {
+    f.box([0, 0, 0.474], [1.805, 0.242, 0.969], stone)
+    f.box([0, 0.19, 0.261], [1.564, 0.141, 0.564], stone)
+  })
+  f.mesh.material(timber, () => {
+    f.box([0, 1.213, 0.037], [1.229, 2.046, 0.131], beam)
+    f.box([0, 1.205, 0.103], [1.053, 1.894, 0.039], accent)
+    for (const s of sides) {
+      f.box([s * 0.574, 1.227, 0.131], [0.107, 1.971, 0.151], pine)
+      f.box([s * 0.641, 2.32, 0.342], [0.096, 0.101, 0.707], beam)
+      const bracket = new Frame(
+        f.mesh,
+        f.point(s * 0.641, 2.086, 0.282),
+        f.x,
+        norm(mix(f.y, f.z, 0.56)),
+        norm(mix(f.z, mul(f.y, -1), 0.56)),
+      )
+      bracket.box([0, 0, 0], [0.084, 0.669, 0.08], pine)
+    }
+  })
+  for (const x of [-0.229, 0.229]) {
+    paint(f, x, 0.788, 0.128, 0.381, 0.83, mul(accent, 0.63))
+    paint(f, x, 0.788, 0.137, 0.326, 0.766, accent, timber)
+    pane(f, x, 1.721, 0.129, 0.389, 0.649, lit)
+    paint(f, x, 1.721, 0.153, 0.404, 0.038, accent)
   }
-  stack.box([0, 1.909, 0], [0.91, 0.193, 0.863], beam)
-  stack.box([0, 2.056, 0], [1.016, 0.132, 0.969], frost ? snow : cream)
-  stack.box([0, 2.128, 0], [0.631, 0.027, 0.54], iron)
+  paint(f, 0.419, 1.263, 0.143, 0.054, 0.212, iron)
+  f.box([0.368, 1.312, 0.187], [0.152, 0.028, 0.053], brass)
+  const canopy = new Frame(
+    f.mesh,
+    f.point(0, 2.363, 0.421),
+    f.x,
+    norm(mix(f.y, f.z, 0.27)),
+    norm(mix(f.z, mul(f.y, -1), 0.27)),
+  )
+  f.mesh.material(timber, () => canopy.box([0, 0, 0], [1.577, 0.091, 0.921], beam))
+  f.mesh.material(tile, () => canopy.box([0, 0.077, 0], [1.648, 0.094, 1.019], clay))
+  canopy.box([0, 0.014, 0.503], [1.679, 0.075, 0.038], zinc)
+  // Bracket and small porch light under the canopy.
+  f.box([0, 2.193, 0.337], [0.144, 0.039, 0.14], iron)
+  f.oval([0, 2.126, 0.337], [0.061, 0.082, 0.061], lit ? rgb('#ffe7b0') : lime, 0, lit ? 1 : 0)
+}
+
+function rooftop(f: Frame, h: number, clay: V, frost: boolean) {
+  for (const s of sides) {
+    const slope = f.offset([1.62 * s, h + 0.962, 0]).spin(-s * 0.59)
+    f.mesh.material(timber, () => {
+      slope.box([0, 0.021, 0], [4.071, 0.186, 5.861], beam)
+      for (const z of [-2.939, 2.939]) slope.box([0, 0.031, z], [4.121, 0.16, 0.116], pine)
+      for (let j = -2; j <= 2; j++) slope.box([1.813 * s, -0.117, 1.172 * j], [0.374, 0.16, 0.113], pine)
+    })
+    f.mesh.material(tile, () => {
+      slope.box([0, 0.144, 0], [4.099, 0.087, 6.042], clay)
+      // Clay courses overlap downhill. The material provides the tile joints.
+      if (!frost)
+        for (let i = 0; i < 13; i++) {
+          const a = (i - 6.5) * 0.314,
+            b = a + 0.314
+          const l = 0.212 - 0.017 * s,
+            r = 0.212 + 0.017 * s
+          slope.mesh.quad(
+            slope.point(a, l, -3.021),
+            slope.point(a, l, 3.021),
+            slope.point(b, r, 3.021),
+            slope.point(b, r, -3.021),
+            clay,
+          )
+          const x = s > 0 ? b : a
+          slope.mesh.quad(
+            slope.point(x, 0.187, -3.021 * s),
+            slope.point(x, 0.229, -3.021 * s),
+            slope.point(x, 0.229, 3.021 * s),
+            slope.point(x, 0.187, 3.021 * s),
+            mul(clay, 0.82),
+          )
+        }
+    })
+    if (frost) slope.box([0, 0.238, 0], [4.063, 0.137, 6.064], snow)
+    f.box([3.417 * s, h - 0.123, 0], [0.134, 0.122, 6.104], zinc)
+    const drain = f.offset([3.122 * s, 0, 2.377])
+    drain.cone(0.126, h - 0.602, 0.057, 0.057, zinc, 6)
+    drain
+      .offset([0, h - 0.476, 0])
+      .spin(-s * 0.7)
+      .cone(-0.031, 0.526, 0.057, 0.057, zinc, 6)
+  }
+  const ridge = new Frame(f.mesh, f.point(0, h + 2.251, -3.041), f.x, f.z, mul(f.y, -1))
+  f.mesh.material(frost ? 0 : tile, () => ridge.cone(0, 6.082, 0.121, 0.121, frost ? snow : clay, 10))
+
+  const stack = f.offset([-1.83, h + 0.567, -1.03])
+  f.mesh.material(masonry, () => {
+    stack.box([0, 0.899, 0], [0.733, 1.799, 0.619], rgb('#95684f'))
+    stack.box([0, 1.736, 0], [0.848, 0.115, 0.733], stone)
+    stack.box([0, 1.843, 0], [0.953, 0.103, 0.786], stone)
+  })
+  for (const s of sides) {
+    const pot = stack.offset([s * 0.179, 1.894, 0])
+    f.mesh.material(tile, () => pot.cone(0, 0.292, 0.137, 0.113, clay, 8))
+    pot.cone(0.269, 0.052, 0.135, 0.135, mul(clay, 0.83), 8)
+    pot.cone(0.321, 0.008, 0.092, 0.092, iron, 6)
+  }
 }
 
 export function house(f: Frame, h: number, walls: V, roof: V, variant: number, w: World): void {
   const rng = random(w.seed ^ Math.imul(variant + 1, 0x45d9f3b)),
-    frost = w.biome === 'frost',
-    lit = w.sky !== 'day' || frost
-  const accent = rgb(['#138777', '#bd3a48', '#3c6389', '#a84534', '#72468b'][Math.floor(rng() * 5)])
-  const petals = rgb(variant % 2 ? '#ff477a' : '#fff6b8')
-  f.box([0, h * 0.5 - 0.084, 0], [6, h + 0.271, 5.2], walls)
-  f.box([0, 0.108, 0], [6.22, 0.456, 5.41], rgb('#867780'))
-  f.box([0, h - 0.04, 0], [6.17, 0.201, 5.36], beam)
-  if (h > 4) f.box([0, 2.528, 0], [6.166, 0.16, 5.368], pine)
-  for (const s of signs) {
-    for (const t of signs) f.box([s * 2.929, h / 2, t * 2.518], [0.293, h, 0.298], beam)
+    frost = w.biome === 'frost'
+  const accent = rgb(['#405d53', '#75392f', '#4b5c66', '#7f5042', '#384749'][Math.floor(rng() * 5)])
+  const petals = rgb(variant % 2 ? '#bb3447' : '#f1e4ce')
+  const render = mix(walls, rgb('#dbd5c7'), 0.49),
+    clay = mix(roof, rgb('#9d5036'), 0.746)
+  const lights = () => (w.sky === 'night' ? rng() > 0.21 : w.sky === 'sunset' && rng() > 0.47)
+
+  f.mesh.material(plaster, () => f.box([0, h * 0.5 - 0.084, 0], [6, h + 0.271, 5.2], render))
+  f.mesh.material(masonry, () => f.box([0, 0.108, 0], [6.156, 0.456, 5.341], stone))
+  f.mesh.material(timber, () => {
+    f.box([0, h - 0.04, 0], [6.17, 0.157, 5.36], beam)
+    if (h > 4) f.box([0, 2.558, 0], [6.1, 0.133, 5.306], pine)
+    for (const s of sides)
+      for (const t of sides) f.box([s * 2.941, h / 2, t * 2.545], [0.207, h, 0.211], beam)
+  })
+  for (const s of sides) {
     const side = new Frame(f.mesh, f.point(s * 3, 0, 0), mul(f.z, -s), f.y, mul(f.x, s))
     const end = new Frame(f.mesh, f.point(0, 0, s * 2.6), mul(f.x, s), f.y, mul(f.z, s))
-    end.mesh.tri(end.point(-3, h, 0), end.point(3, h, 0), end.point(0, h + 2.036, 0), walls)
-    for (const d of signs) {
-      paint(end, 1.421 * d, h + 0.49, 0.041, 0.154, 0.942, beam)
-      paint(end.offset([d * 0.996, h + 0.64, 0]).spin(-d * 0.611), 0, 0, 0.046, 0.14, 1.37, pine)
+    end.mesh.tri(end.point(-3, h, 0), end.point(3, h, 0), end.point(0, h + 2.036, 0), render, end.z, plaster)
+    for (const d of sides) {
+      paint(end, 1.421 * d, h + 0.49, 0.041, 0.154, 0.942, beam, timber)
+      paint(end.offset([d * 0.996, h + 0.64, 0]).spin(-d * 0.611), 0, 0, 0.046, 0.14, 1.37, pine, timber)
       for (let level = 1.493; level < h; level += 2.111) {
-        windowFrame(side.offset([d * 1.221, level, 0]), accent, lit, false)
-        windowFrame(end.offset([d * 1.824, level, 0]), accent, lit, s === 1)
+        windowFrame(side.offset([d * 1.221, level, 0]), accent, lights(), false)
+        windowFrame(end.offset([d * 1.824, level, 0]), accent, lights(), s === 1)
       }
-      if (s === 1) planter(end.offset([d * 1.824, 0.738, 0]), petals, frost)
+      if (s === 1) planter(end.offset([d * 1.824, 0.683, 0]), petals, frost, rng)
     }
-    paint(end, 0, h + 0.94, 0.031, 0.164, 1.93, beam)
-    const attic = end.offset([0, h + 0.856, 0.082]).spin(tau / 8)
-    attic.box([0, 0, 0], [0.846, 0.846, 0.097], beam)
-    paint(attic, 0, 0, 0.053, 0.694, 0.694, cream)
-    paint(attic, 0, 0, 0.062, 0.535, 0.535, lit ? honey : rgb('#4a8ba5'), lit ? 1 : 0)
+    const attic = end.offset([0, h + 0.806, 0.03])
+    f.mesh.material(timber, () => attic.box([0, 0, 0], [0.764, 1.082, 0.113], beam))
+    paint(attic, 0, 0, 0.064, 0.654, 0.985, lime)
+    pane(attic, 0, 0, 0.073, 0.571, 0.904, lights())
+    paint(attic, 0, 0, 0.098, 0.031, 0.929, lime)
+    paint(attic, 0, 0, 0.099, 0.597, 0.033, lime)
+    f.mesh.material(masonry, () => attic.box([0, -0.574, 0.027], [0.885, 0.082, 0.192], stone))
   }
-  if (h > 4) {
-    // A little painted compass rose above the shop awning.
-    const rose = f.offset([0, 3.682, 2.638])
-    const rays = variant % 2 ? 6 : 8
-    for (let i = 0; i < rays; i++) {
-      const ray = rose.spin((i * tau) / rays)
-      const tip = ray.point(0, i % 2 ? 0.379 : 0.471, 0)
-      rose.mesh.tri(rose.p, ray.point(0.096, 0.154, 0), tip, accent)
-      rose.mesh.tri(rose.p, tip, ray.point(-0.096, 0.154, 0), honey)
-    }
-  }
-  rooftop(f, h, roof, frost, rng)
-  door(f.offset([0, 0, 2.6]), accent, variant % 3 !== 0, lit)
+  rooftop(f, h, clay, frost)
+  door(f.offset([0, 0, 2.6]), accent, clay, w.sky !== 'day')
 }

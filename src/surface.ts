@@ -37,6 +37,7 @@ type Chunk = {
   shadows?: Shape
   obstacles: Obstacle[]
   rotor?: Frame
+  lights?: V[]
 }
 
 export function villages(w: World): Town[] {
@@ -63,6 +64,7 @@ function town(w: World, spot: Town, index: number, detail: boolean) {
     shade = new Mesh(),
     obstacles: Obstacle[] = []
   const rand = random(w.seed + index * 137)
+  const lights: V[] = []
   const origin = mul(n, R)
   const at = (x: number, y: number, mesh = chunk, turn = 0) => Frame.at(mesh, nearby(n, R, x, y), R, turn)
   const hub = at(0, 0)
@@ -135,36 +137,60 @@ function town(w: World, spot: Town, index: number, detail: boolean) {
     for (let i = 0; i < 4; i++) {
       const f = at(side * 5.5, -11 + i * 14)
       obstacles.push(post(f, 2.63, 0.095), { center: f.point(0, 2.78, 0), radius: 0.34 })
-      f.cone(-0.04, 2.6, 0.096, 0.06, wood, 6)
-      f.oval([0, 2.78, 0], [0.32, 0.36, 0.32], rgb('#ffdd77'), 1, 0.85)
+      const iron = rgb('#303431'),
+        bronze = rgb('#865e34')
+      f.cone(-0.04, 2.6, 0.096, 0.06, iron, 8)
+      const lit = w.sky !== 'day'
+      if (lit) lights.push(f.point(0, 2.78, 0))
+      f.mesh.material(lit ? 0.96 : 8, () =>
+        f.cone(2.49, 0.54, 0.193, 0.279, lit ? rgb('#ffcf7e') : rgb('#bac6cc'), 6),
+      )
       if (detail) {
-        f.cone(-0.04, 0.47, 0.21, 0.122, pane)
-        f.cone(2.36, 0.13, 0.115, 0.34, pane, 7)
-        f.cone(3.24, 0.17, 0.071, 0.02, trim, 6)
-        for (const d of [-1, 1]) f.box([d * 0.268, 2.781, 0.052], [0.036, 0.63, 0.055], pane)
+        f.cone(-0.04, 0.47, 0.184, 0.122, iron)
+        f.cone(0.415, 0.045, 0.135, 0.135, bronze)
+        f.cone(2.36, 0.13, 0.085, 0.232, iron, 6)
+        f.cone(2.48, 0.036, 0.217, 0.217, bronze, 6)
+        f.cone(3.2, 0.13, 0.052, 0.02, bronze, 8)
+        f.cone(2.99, 0.047, 0.31, 0.31, iron, 6)
+        for (let j = 0; j < 6; j++) {
+          const a = (j * tau) / 6
+          const x = Math.sin(a),
+            z = Math.cos(a)
+          const left = f.point(x * 0.201 - z * 0.017, 2.49, z * 0.201 + x * 0.017)
+          const right = f.point(x * 0.201 + z * 0.017, 2.49, z * 0.201 - x * 0.017)
+          f.mesh.quad(
+            left,
+            right,
+            f.point(x * 0.286 + z * 0.017, 3.03, z * 0.286 - x * 0.017),
+            f.point(x * 0.286 - z * 0.017, 3.03, z * 0.286 + x * 0.017),
+            iron,
+          )
+        }
         verge(f, w.seed + i * 33 + side, w, p)
       }
-      f.cone(3.03, 0.22, 0.46, 0.015, pane, 7)
+      f.cone(3.03, 0.19, 0.36, 0.025, iron, 6)
     }
   }
   // Paving follows the planet's curvature even on the smallest worlds.
   for (let i = -21; i <= 21; i++) {
     const f = at(0, i * 1.93)
+    path(f, p.rock, mix(p.sand, trim, 0.2))
     if (detail) {
-      path(f, w.seed + i * 313, p.rock, mix(p.sand, trim, 0.2))
       for (const sign of [-1, 1]) {
         const seed = w.seed + i * 221 + sign
         const randomize = random(seed)
         verge(at(sign * (3.46 + randomize() * 0.89), i * 1.93 + randomize()), seed, w, p)
       }
-    } else f.box([0, 0.004, 0], [5.3, 0.028, 1.94], mix(p.sand, p.rock, 0.24))
-    for (const sign of [-1, 1]) f.box([sign * 2.82, 0.017, 0], [0.28, 0.05, 1.78], mix(p.rock, trim, 0.54))
+    }
+    for (const sign of [-1, 1])
+      f.mesh.material(7, () => f.box([sign * 2.8, 0.017, 0], [0.28, 0.07, 1.914], mix(p.rock, trim, 0.23)))
   }
   return {
     origin,
     extent: 47,
     detail,
     mesh: chunk,
+    lights,
     shade,
     obstacles,
     rotor,
@@ -256,10 +282,10 @@ export class Surface {
   ) {
     this.towns = villages(world)
   }
-  private upload(data: ReturnType<typeof patch> & { rotor?: Frame }): Chunk {
+  private upload(data: ReturnType<typeof patch> & { rotor?: Frame; lights?: V[] }): Chunk {
     const bake = (m: Mesh) => {
       for (let i = 0; i < m.data.length; i += 10) for (let k = 0; k < 3; k++) m.data[i + k] -= data.origin[k]
-      return this.renderer.upload(m)
+      return this.renderer.upload(m, norm(data.origin))
     }
     const chunk = {
       detail: data.detail,
@@ -269,6 +295,7 @@ export class Surface {
       model: bake(data.mesh),
       shadows: data.shade.data.length ? bake(data.shade) : undefined,
       rotor: data.rotor,
+      lights: data.lights,
     }
     if (data.rotor) data.rotor.mesh.data = []
     return chunk
@@ -345,6 +372,17 @@ export class Surface {
     }
   }
   draw(origin: V, rotor: Shape, eye: V, aim: V, aspect: number) {
+    // At village scale the closest street is the only one inside light range.
+    let street: Chunk | undefined
+    if (this.world.sky !== 'day') {
+      for (const chunk of this.chunks.values())
+        if (
+          chunk.lights?.length &&
+          (!street || len(sub(chunk.origin, origin)) < len(sub(street.origin, origin)))
+        )
+          street = chunk
+    }
+    this.renderer.lamps(origin, street?.lights)
     const forward = norm(sub(aim, eye))
     const halfAngle = Math.atan(Math.tan(0.555) * Math.hypot(aspect, 1))
     const cos = Math.cos(halfAngle),

@@ -1,9 +1,19 @@
 import { add, cross, east, front, matrix, mul, norm, right, rotate, sub, tau, up, zero, type V } from './math'
 
-// A mesh is packed once, then kept on the GPU. Triangles intentionally share
-// face normals, not vertex normals, to give the worlds their cut-paper look.
+// Packed vertices store position, normal, sRGB colour and a surface selector.
+// Negative values are contact shadows, 0..1 emission, higher integers materials.
+// 2 terrain, 3 water, 4 plaster, 5 timber, 6 tiles, 7 stone, 8 glass,
+// 9 paving, 10 player dye, 11 metal, 12 visor, 13 leaves (13.25 grass tips),
+// 15 undyed suit. These values are local to the renderer and never serialized.
 export class Mesh {
   data: number[] = []
+  // Apply a surface only to unassigned vertices. Nested details, e.g. glass
+  // panes within a timber frame, retain their own finish or emission.
+  material(id: number, draw: () => void) {
+    const start = this.data.length
+    draw()
+    for (let i = start + 9; i < this.data.length; i += 10) if (this.data[i] === 0) this.data[i] = id
+  }
   tri(a: V, b: V, c: V, color: V, normal = norm(cross(sub(b, a), sub(c, a))), glow = 0) {
     for (const p of [a, b, c]) this.data.push(...p, ...normal, ...color, glow)
   }

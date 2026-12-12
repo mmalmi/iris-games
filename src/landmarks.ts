@@ -50,8 +50,8 @@ function windowFrame(f: Frame, lit: boolean) {
     f.mesh.tri(a, b, e, c, f.z, glow)
     f.mesh.tri(a, e, d, c, f.z, glow)
   }
-  panel(0, 0, 0.142, 0.66, 0.96, lit ? gold : rgb('#386581'), lit ? 0.93 : 0.18)
-  panel(0, 0.28, 0.146, 0.66, 0.39, lit ? flame : rgb('#75cfde'), lit ? 1 : 0.32)
+  panel(0, 0, 0.142, 0.66, 0.96, lit ? gold : rgb('#386581'), lit ? 0.93 : 8)
+  panel(0, 0.28, 0.146, 0.66, 0.39, lit ? flame : rgb('#75cfde'), lit ? 1 : 8)
   panel(0, 0, 0.15, 0.067, 1, ivory)
   panel(0, 0.09, 0.151, 0.7, 0.066, ivory)
   f.box([0, -0.6, 0.035], [1.04, 0.105, 0.43], oak)
@@ -118,7 +118,7 @@ function roof(f: Frame, base: number) {
   for (let i = 0; i < 5; i++) {
     const y = base + 0.45 * i
     f.cone(y, 0.48, profile[i], profile[i + 1] - 0.12, wine, 20)
-    course(f, y + 0.04, 0.44, profile[i] + 0.014, profile[i + 1] - 0.07, red, i)
+    f.mesh.material(6, () => course(f, y + 0.04, 0.44, profile[i] + 0.014, profile[i + 1] - 0.07, red, i))
   }
   const cap = base + 2.25
   f.cone(cap - 0.15, 0.29, 0.29, 0.1, gold)
@@ -147,9 +147,11 @@ function tower(f: Frame, w: World) {
   const lighthouse = w.landmark === 'lighthouse'
   f.cone(-0.23, 1.11, 2.68, 2.51, slate, 20)
   for (let j = 0; j < 4; j++)
-    course(f, -0.09 + 0.24 * j, 0.215, 2.69 - 0.04 * j, 2.65 - 0.04 * j, stone, j, 0.012)
+    f.mesh.material(7, () =>
+      course(f, -0.09 + 0.24 * j, 0.215, 2.69 - 0.04 * j, 2.65 - 0.04 * j, stone, j, 0.012),
+    )
   f.cone(0.84, 0.13, 2.61, 2.54, walnut, 16)
-  f.cone(0.96, 6.17, 2.46, 1.56, lighthouse ? ivory : plaster, 16)
+  f.mesh.material(4, () => f.cone(0.96, 6.17, 2.46, 1.56, lighthouse ? ivory : plaster, 16))
   for (const y of [2.75, 4.91]) {
     const r = 2.46 - (y - 0.96) * 0.146
     if (lighthouse) f.cone(y - 0.06, 1.13, r + 0.043, r - 0.12, red, 16)
@@ -165,15 +167,15 @@ function tower(f: Frame, w: World) {
         rotate(a.y, a.x, -0.145),
         rotate(a.z, a.x, -0.145),
       )
-      lean.box([0, 3.12, 0], [0.157, 6.26, 0.142], oak)
+      f.mesh.material(5, () => lean.box([0, 3.12, 0], [0.157, 6.26, 0.142], oak))
     }
-    gallery(f, 4.58)
+    f.mesh.material(5, () => gallery(f, 4.58))
     f.cone(6.65, 0.21, 1.68, 1.96, walnut, 16)
     f.cone(6.84, 0.32, 1.91, 2.13, cedar, 16)
     f.box([0, 5.84, 1.67], [1.13, 1.08, 0.39], walnut)
     f.box([0, 5.84, 1.91], [0.78, 0.78, 0.13], gold)
   } else {
-    gallery(f, 7.03)
+    f.mesh.material(5, () => gallery(f, 7.03))
     f.cone(7.14, 1.84, 1.41, 1.41, ink, 12)
     for (let i = 0; i < 12; i++) {
       const a = turn(f, (i * tau) / 12)
@@ -199,14 +201,16 @@ function tower(f: Frame, w: World) {
     if (i % 2 === 1) windowFrame(a.offset([0, 5.92, 1.74]), true)
   }
   roof(f, lighthouse ? 9.17 : 7.18)
-  entrance(f.offset([0, 0, 2.54]))
+  f.mesh.material(5, () => entrance(f.offset([0, 0, 2.54])))
 }
 
 function cabin(f: Frame, w: World) {
   const snow = w.biome === 'frost'
-  f.box([0, 0.17, 0], [5.75, 0.65, 4.52], slate)
+  f.mesh.material(7, () => f.box([0, 0.17, 0], [5.75, 0.65, 4.52], slate))
   for (let i = 0; i < 9; i++)
-    f.box([0, 0.55 + 0.313 * i, 0], [5.6, 0.312, 4.4], i % 2 ? oak : mix(oak, cedar, 0.35))
+    f.mesh.material(5, () =>
+      f.box([0, 0.55 + 0.313 * i, 0], [5.6, 0.312, 4.4], i % 2 ? oak : mix(oak, cedar, 0.35)),
+    )
   for (const s of sides) {
     const g = turn(f, s === 1 ? 0 : Math.PI)
     g.mesh.tri(g.point(-2.8, 3.2, 2.2), g.point(2.8, 3.2, 2.2), g.point(0, 5.1, 2.2), cedar)
@@ -225,19 +229,21 @@ function cabin(f: Frame, w: World) {
     const eave = f.offset([s * 1.57, 4.01, 0]).spin(-s * 0.62)
     eave.box([0, 0, 0], [4.12, 0.34, 5.4], walnut)
     for (let i = 0; i < 5; i++) {
-      eave.box(
-        [s * (i - 2) * 0.79, 0.215, 0],
-        [0.83, 0.21, 5.49],
-        snow ? mul(ivory, 1.12) : mul(red, 0.8 + 0.05 * i),
+      f.mesh.material(snow ? 4 : 6, () =>
+        eave.box(
+          [s * (i - 2) * 0.79, 0.215, 0],
+          [0.83, 0.21, 5.49],
+          snow ? mul(ivory, 1.12) : mul(red, 0.8 + 0.05 * i),
+        ),
       )
       eave.box([s * (i - 2) * 0.79, 0.085, 2.76], [0.81, 0.28, 0.16], cedar)
     }
     for (const z of [-1.25, 1.25]) windowFrame(turn(f, (s * Math.PI) / 2).offset([z, 1.7, 2.815]), true)
   }
   f.box([0, 5.32, 0], [0.35, 0.27, 5.65], snow ? ivory : wine)
-  f.box([1.7, 4.72, -1], [0.78, 2.99, 0.8], stone)
+  f.mesh.material(7, () => f.box([1.7, 4.72, -1], [0.78, 2.99, 0.8], stone))
   for (const y of [6.02, 6.27]) f.box([1.7, y, -1], [0.94, 0.13, 0.98], walnut)
-  entrance(f.offset([0, 0, 2.27]))
+  f.mesh.material(5, () => entrance(f.offset([0, 0, 2.27])))
   f.box([0, 2.72, 2.51], [2.12, 0.18, 0.91], teal)
 }
 
@@ -275,7 +281,7 @@ export function building(f: Frame, w: World, p: ReturnType<typeof palette>) {
   if (w.landmark === 'crystals') return crystals(f, p.bloom)
   if (w.landmark === 'cabin') cabin(f, w)
   else tower(f, w)
-  fence(f)
+  f.mesh.material(5, () => fence(f))
 }
 
 export function blades() {
@@ -284,8 +290,8 @@ export function blades() {
   for (let i = 0; i < 4; i++) {
     const sail = f.spin((i * tau) / 4)
     // Keep the spar and canvas dimensions in sync with Globe::rotor.
-    sail.box([0, 2.28, 0], [0.19, 4.65, 0.2], walnut)
-    sail.box([0, 2.43, 0.107], [0.104, 4.31, 0.026], cedar)
+    f.mesh.material(5, () => sail.box([0, 2.28, 0], [0.19, 4.65, 0.2], walnut))
+    f.mesh.material(5, () => sail.box([0, 2.43, 0.107], [0.104, 4.31, 0.026], cedar))
     sail.box([0.55, 2.95, 0], [0.98, 3.35, 0.105], ivory)
     sail.box([1.025, 2.95, 0], [0.053, 3.39, 0.14], oak)
     sail.box([0.55, 4.35, 0], [0.98, 0.33, 0.114], red)

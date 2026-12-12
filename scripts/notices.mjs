@@ -58,5 +58,10 @@ for (const crate of crates) {
   include(name, crate.license.includes('Apache-2.0') ? apache : read(root, /^license(-mit|\.txt)?$/i))
   if (crate.license.includes('Unicode-3.0')) include(name, read(root, /^LICENSE-UNICODE$/))
 }
+const art = JSON.parse(readFileSync('src/materials/sources.json', 'utf8'))
+include(
+  art.provider + ' · ' + art.license,
+  [art.terms, ...new Set(art.files.map((file) => file.asset))].join('\n'),
+)
 const sections = [...groups].map(([text, names]) => names.sort().join(', ') + '\n\n' + text)
 writeFileSync('dist/THIRD_PARTY.txt', sections.sort().join('\n\n' + '-'.repeat(60) + '\n\n') + '\n')

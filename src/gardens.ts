@@ -35,15 +35,31 @@ export function bloom(f: Frame, h: number, petals: V, green: V, detail: boolean)
   f.mesh.tri(point(0, 0.43, 0.2), point(4.19, 0.43, 0.2), point(2.09, 0.43, 0.2), butter, f.y, 0.35)
 }
 function tuft(f: Frame, rand: () => number, leaf: V) {
-  for (let j = 0; j < 4; j++) {
-    const x = (rand() - 0.5) * 0.24,
-      z = (rand() - 0.5) * 0.16
-    f.mesh.tri(
-      f.point(x - 0.031, -0.018, z),
-      f.point(x + 0.031, -0.018, z),
-      f.point(x * 1.7 + 0.022, 0.06 + rand() * 0.16, z * 1.5),
-      mul(leaf, 0.84 + rand() * 0.36),
-      f.y,
+  const shade = mul(leaf, 0.43)
+  for (let j = 0; j < 8; j++) {
+    const a = rand() * tau,
+      x = Math.cos(a),
+      z = Math.sin(a)
+    const width = 0.009 + rand() * 0.009,
+      radius = rand() * 0.116
+    const left = f.point(x * radius - z * width, -0.011, z * radius + x * width)
+    const right = f.point(x * radius + z * width, -0.011, z * radius - x * width)
+    const reach = radius + 0.013 + rand() * 0.075
+    const tip = f.point(x * reach + 0.02, 0.05 + rand() * 0.15, z * reach)
+    const sunlit = mul(leaf, 1.02 + rand() * 0.47)
+    f.mesh.data.push(
+      ...left,
+      ...f.y,
+      ...shade,
+      13,
+      ...right,
+      ...f.y,
+      ...shade,
+      13,
+      ...tip,
+      ...f.y,
+      ...sunlit,
+      13.25,
     )
   }
 }
@@ -60,38 +76,24 @@ export function verge(f: Frame, seed: number, w: World, p: Paint) {
     }
     return
   }
-  for (let i = 0; i < 4; i++)
-    tuft(f.offset([(rand() - 0.5) * 1.1, 0, (rand() - 0.5) * 1.6]), rand, mix(p.leaf, p.grass, 0.55))
+  for (let i = 0; i < 22; i++)
+    tuft(f.offset([(rand() - 0.5) * 1.7, 0, (rand() - 0.5) * 2]), rand, mix(p.leaf, p.grass, 0.63))
   if (w.flowers > 0 && rand() < Math.min(1, w.flowers / 90)) {
     const c = rand() < 0.44 ? cream : rand() < 0.67 ? p.bloom : butter
     for (let i = 0; i < 4; i++)
       bloom(f.offset([(rand() - 0.5) * 0.68, 0, (rand() - 0.5) * 0.7]), 0.17 + rand() * 0.25, c, p.leaf, true)
   }
 }
-export function path(f: Frame, seed: number, stone: V, sand: V) {
-  const rand = random(seed)
-  const bed = mix(sand, stone, 0.42)
-  f.mesh.quad(
-    f.point(-2.66, 0.018, 1),
-    f.point(2.66, 0.018, 1),
-    f.point(2.66, 0.018, -1),
-    f.point(-2.66, 0.018, -1),
-    bed,
+// Each segment meets the next on a shared edge. The stone pattern is
+// projected from the town origin, independently of segment orientation.
+export function path(f: Frame, stone: V, sand: V) {
+  f.mesh.material(9, () =>
+    f.mesh.quad(
+      f.point(-2.66, 0.022, 0.965),
+      f.point(2.66, 0.022, 0.965),
+      f.point(2.66, 0.022, -0.965),
+      f.point(-2.66, 0.022, -0.965),
+      mix(sand, stone, 0.42),
+    ),
   )
-  for (let j = 0; j < 4; j++) {
-    let left = -2.65
-    for (let k = 0; k < 8; k++) {
-      const right = k === 7 ? 2.65 : Math.min(2.65, left + 0.49 + rand() * 0.42)
-      const z = j * 0.4825 - 0.965
-      const c = mix(sand, stone, 0.15 + rand() * 0.19)
-      const y = 0.023 + rand() * 0.005
-      const a = f.point(left + 0.024, y, z + 0.016),
-        b = f.point(left + 0.01, y, z + 0.466),
-        d = f.point(right - 0.014, y, z + 0.016)
-      f.mesh.quad(a, b, f.point(right - 0.012, y, z + 0.47), d, c)
-      if (rand() < 0.4) f.mesh.tri(a, b, f.point(left + 0.05, y + 0.001, z + 0.18), mix(c, cream, 0.28), f.y)
-      left = right
-      if (left >= 2.62) break
-    }
-  }
 }

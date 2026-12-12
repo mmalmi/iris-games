@@ -20,7 +20,8 @@ import {
   type V,
 } from './math'
 import { Mesh, Frame } from './mesh'
-import { blades, planet, pilot, prefab } from './planet'
+import { blades, planet, prefab } from './planet'
+import { distantSuit, suit } from './suit'
 import { Renderer, type Shape } from './render'
 import { palette, mapRadius, mill } from './catalog'
 import { nearby, advance } from './sphere'
@@ -127,6 +128,7 @@ export class Game {
   playing?: number
   private onSpring = false
   private avatar: Shape
+  private distantAvatar: Shape
   private moon: Shape
   private ball: Shape
   private jewel: Shape
@@ -166,7 +168,8 @@ export class Game {
     private hooks: Hooks,
   ) {
     const r = (this.renderer = new Renderer(canvas))
-    this.avatar = r.upload(pilot('#ffffff'))
+    this.avatar = r.upload(suit())
+    this.distantAvatar = r.upload(distantSuit())
     this.moon = r.upload(moon())
     this.prefabs = {
       pine: r.upload(prefab('pine')),
@@ -813,6 +816,8 @@ export class Game {
     )
     const aim = add(p, mul(n, 1.07))
     const body = avatarFrame(p, this.facing, this.moving, this.time, n)
+    const visitor = (delta: V) =>
+      len(sub(delta, eye)) < 10 + r.budget.tier * 6 ? this.avatar : this.distantAvatar
     r.begin(
       eye,
       aim,
@@ -831,7 +836,7 @@ export class Game {
           const delta = sub(pose.position, origin)
           if (len(delta) < 39)
             r.cast(
-              this.avatar,
+              visitor(delta),
               avatarFrame(
                 delta,
                 pose.direction ?? east(norm(pose.position)),
@@ -860,15 +865,16 @@ export class Game {
     const labels: { x: number; y: number; name: string }[] = []
     const update = this.time - this.lastLabel > 0.1 && this.peers.size > 0
     for (const pose of this.peers.values()) {
-      if (len(sub(pose.position, origin)) > 90) continue
+      const delta = sub(pose.position, origin)
+      if (len(delta) > 90) continue
       const dir = pose.direction ?? east(norm(pose.position))
       if (update) {
         const marker = r.screen(sub(add(pose.position, mul(norm(pose.position), 1.85)), origin))
         if (marker.visible) labels.push({ x: marker.x, y: marker.y, name: pose.name })
       }
       r.draw(
-        this.avatar,
-        avatarFrame(sub(pose.position, origin), dir, 0, this.time, norm(pose.position)),
+        visitor(delta),
+        avatarFrame(delta, dir, 0, this.time, norm(pose.position)),
         rgb(pose.color),
       )
     }

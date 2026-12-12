@@ -1,11 +1,11 @@
 import { type palette } from './catalog'
-import { add, mix, mul, random, rgb, tau, type V } from './math'
-import { Frame } from './mesh'
+import { add, mix, mul, norm, random, rgb, spherical, tau, type V } from './math'
+import { Frame, sphere } from './mesh'
 import type { World } from './world'
 
 type Paint = ReturnType<typeof palette>
 type Roll = () => number
-const bark = rgb('#8f5138'),
+const bark = rgb('#735341'),
   warm = rgb('#ffdd77'),
   snow = rgb('#f9fdff')
 const polar = (a: number, r: number, y: number): V => [Math.sin(a) * r, y, Math.cos(a) * r]
@@ -23,50 +23,144 @@ function spur(f: Frame, a: number, y: number, r: number, end: number, width: num
   f.mesh.tri(right, tip, low, color)
 }
 
-// Each skirt has alternating low boughs and higher notches, with a second
-// scalloped edge where the snow (or lighter new growth) starts.
+// Keep shading continuous over a spray even where its edge splits into tips.
+// Position, normal, tint and foliage material form one packed Mesh vertex.
+function leafVertex(f: Frame, at: V, direction: V, tint: V) {
+  const [x, y, z] = direction
+  const n = norm(add(add(mul(f.x, x), mul(f.y, y)), mul(f.z, z)))
+  return [...f.point(...at), ...n, ...tint, 13]
+}
+
+const spruce = rgb('#37623d'),
+  spring = rgb('#8dac4a')
+const goldenAngle = Math.PI * (3 - Math.sqrt(5))
+
 function fir(f: Frame, leaf: V, frosted: boolean, detail: boolean, roll: Roll) {
   const breadth = 0.88 + roll() * 0.25
-  const frost = mix(leaf, snow, 0.85)
-  for (let layer = 0; layer < 4; layer++) {
-    const y = 0.23 + layer * 0.157,
-      radius = (0.34 - 0.045 * layer) * breadth,
-      height = 0.385
-    const base = mul(leaf, 0.78 + 0.1 * layer),
-      top = frosted ? snow : mix(base, warm, 0.075 + 0.045 * layer)
-    if (!detail) {
-      f.cone(y, height, radius * 0.96, 0, frosted ? frost : mix(base, top, 0.4), 5)
-      continue
+  const color = mix(leaf, spruce, frosted ? 0.24 : 0.74)
+  if (!detail) {
+    for (let i = 0; i < 5; i++) {
+      const radius = (0.34 - 0.053 * i) * breadth
+      // Preserve broken, irregular silhouettes even beyond the near tiles.
+      const y = 0.22 + i * 0.147
+      const shade = mul(color, 0.64 + i * 0.083)
+      const lit = frosted ? mix(shade, snow, 0.84) : mix(shade, spring, 0.29)
+      const peak = leafVertex(f, [0, y + 0.406 - i * 0.031, 0], [0, 1, 0], lit)
+      const ring = Array.from({ length: 10 }, (_, j) => {
+        const a = (tau * j) / 10 + i * 0.51
+        const reach = radius * (j % 2 ? 0.61 + roll() * 0.16 : 0.83 + roll() * 0.27)
+        return leafVertex(f, polar(a, reach, y + roll() * 0.074), polar(a, 1, 0.4), j % 2 ? shade : lit)
+      })
+      for (let j = 0; j < ring.length; j++)
+        f.mesh.data.push(...ring[j], ...ring[(j + 1) % ring.length], ...peak)
     }
-    const apex = f.point(0, y + height, 0),
-      bottom = f.point(0, y + 0.045, 0)
-    const ring = Array.from({ length: 16 }, (_, i) => {
-      const a = (i * tau) / 16 + layer * 0.41
-      const r = radius * (i % 2 ? 0.74 : 0.96 + roll() * 0.1)
-      const h = y + (i % 2 ? 0.064 : -roll() * 0.048)
-      return [
-        f.point(...polar(a, r, h)),
-        f.point(...polar(a, r * 0.88, h + 0.053)),
-        f.point(...polar(a, r * 0.51, y + height * 0.55)),
-      ]
-    })
-    for (let i = 0; i < ring.length; i++) {
-      const [a, b, c] = ring[i],
-        [d, e, g] = ring[(i + 1) % ring.length]
-      const tint = i % 2 ? 0.94 : 1.04
-      f.mesh.tri(d, a, bottom, mul(base, 0.75))
-      f.mesh.quad(a, d, e, b, mul(base, tint))
-      f.mesh.quad(b, e, g, c, mul(frosted ? frost : mix(base, top, 0.48), tint))
-      f.mesh.tri(c, g, apex, mul(top, tint))
+    return
+  }
+  f.mesh.material(5, () => f.cone(0.643, 0.414, 0.048, 0.009, bark, 5))
+  // Lower boughs droop under their own weight. New growth reaches upward.
+  // Scatter them in a spiral to break up regular rings and leave light gaps.
+  for (let i = 0; i < 48; i++) {
+    const t = i / 48,
+      a = i * goldenAngle + roll() * 0.5
+    const h = 0.326 + 0.706 * t + roll() * 0.036
+    const length = breadth * (0.326 * (1 - t) ** 0.74 + 0.027) * (0.8 + roll() * 0.29)
+    const droop = length * (0.36 - t * 0.72 + roll() * 0.17)
+    const spread = length * (0.31 + roll() * 0.16)
+    const base = mul(color, 0.69 + t * 0.34 + roll() * 0.27)
+    const light = frosted ? mix(snow, base, 0.06 + roll() * 0.13) : mix(base, spring, 0.15 + t * 0.25)
+    const root = leafVertex(f, [0, h, 0], polar(a, 1, 0.4), mul(base, 0.67))
+    const tip = leafVertex(f, polar(a, length, h - droop + 0.025), polar(a, 1, 0.84), light)
+    const ridge = leafVertex(
+      f,
+      polar(a, length * 0.44, h - droop * 0.33 + spread * 0.64),
+      polar(a, 0.5, 1),
+      light,
+    )
+    const belly = leafVertex(
+      f,
+      polar(a, length * 0.41, h - droop * 0.74 - spread * 0.48),
+      polar(a, 0.6, -1),
+      mul(base, 0.69),
+    )
+    for (const side of [-1, 1]) {
+      const flank = polar(a + (side * tau) / 4, spread, 0)
+      let previous = root
+      for (let j = 1; j <= 5; j++) {
+        const s = j / 5
+        const reach = length * (s + (j % 2 ? 0.087 : -0.055))
+        const rim = add(
+          polar(a, reach, h - droop * s - spread * (0.13 + roll() * 0.36)),
+          mul(flank, 1.15 - s * 0.65),
+        )
+        const next =
+          j === 5
+            ? tip
+            : leafVertex(
+                f,
+                rim,
+                polar(a + side, 1, 0.3 + roll() * 0.5),
+                frosted ? mix(base, light, 0.38) : base,
+              )
+        f.mesh.data.push(...ridge, ...previous, ...next, ...belly, ...next, ...previous)
+        previous = next
+      }
     }
   }
 }
 
-function broadleaf(f: Frame, w: World, p: Paint, leaf: V, detail: boolean, roll: Roll) {
+// Reuse the topology, but vary every cluster's proportions, contour and shade.
+const hull: V[] = []
+const faces: number[] = []
+sphere(0, (a, b, c) => {
+  for (const v of [a, b, c]) {
+    if (!hull.includes(v)) hull.push(v)
+    faces.push(hull.indexOf(v))
+  }
+})
+
+function canopy(f: Frame, r: number, tint: V, highlight: V, noise: Roll) {
+  const turn = noise() * tau
+  for (let k = 0; k < 9; k++) {
+    const dir: V = k ? spherical((k - 0.5) / 4 - 1, k * goldenAngle + turn) : [0, 0, 0]
+    const center = mul(dir, r * (0.57 + noise() * 0.23))
+    const size = k ? r * (0.39 + noise() * 0.19) : r * 0.88
+    const base = mul(tint, (k ? 0.85 + dir[1] * 0.135 : 0.67) + noise() * 0.18)
+    const vertices = hull.map((v) => {
+      const at = add(center, mul(v, size * (0.85 + noise() * 0.35)))
+      at[1] *= 0.89
+      const facing = norm(add(mul(dir, 0.48), v))
+      const shade = mix(mul(base, 0.86 + noise() * 0.24), highlight, Math.max(0, facing[1]) * 0.21)
+      return leafVertex(f, at, facing, shade)
+    })
+    for (const idx of faces) f.mesh.data.push(...vertices[idx])
+    if (!k) continue
+    // A few independent leaves stand out against the sky beyond each clump.
+    const a = k * goldenAngle + turn
+    const stem = add(center, polar(a, size * 0.52, 0))
+    stem[1] *= 0.89
+    for (const sign of [-1, 1]) {
+      const p = add(stem, polar(a + sign * 0.45, size * 0.91, size * (noise() - 0.42)))
+      const mid = mix(stem, p, 0.54),
+        side = polar(a + (sign * tau) / 4, size * 0.17, -size * 0.1)
+      const normal = polar(a + sign * 0.55, 1, 0.77)
+      const start = leafVertex(f, stem, normal, base)
+      const end = leafVertex(f, p, normal, mix(base, highlight, 0.34))
+      const edge = leafVertex(f, add(mid, side), normal, tint)
+      const fold = leafVertex(f, add(mid, mul(side, -1)), normal, base)
+      f.mesh.data.push(...start, ...end, ...edge, ...end, ...start, ...fold)
+    }
+  }
+}
+
+function broadleaf(f: Frame, w: World, p: Paint, leaf: V, detail: boolean, roll: Roll, noise: Roll) {
   const pink = w.biome === 'meadow' && roll() < 0.3,
     night = w.biome === 'twilight'
-  const color = pink ? rgb('#ff928f') : mix(leaf, p.bud, 0.54)
-  const highlight = night ? p.air : pink ? rgb('#ffe1ce') : warm
+  const color = pink
+    ? rgb('#e7a8a4')
+    : w.biome === 'meadow'
+      ? mix(rgb('#49712b'), rgb('#84a241'), noise())
+      : mix(leaf, p.bud, 0.54)
+  const highlight = night ? p.air : pink ? rgb('#ffe1ce') : w.biome === 'meadow' ? rgb('#b5c868') : warm
   // The main crown sits on three unequal forks, with berries or glowing drops
   // tucked just below the outside edge of each lower lobe.
   for (let i = 0; i < 4; i++) {
@@ -86,11 +180,11 @@ function broadleaf(f: Frame, w: World, p: Paint, leaf: V, detail: boolean, roll:
       }
       continue
     }
-    lobe.oval([0, 0, 0], [r, r * 0.94, r], tint, 1)
+    canopy(lobe, r, tint, highlight, noise)
     if (i) {
-      spur(f, a, 0.305, 0.235, center[1], 0.12, bark)
+      f.mesh.material(5, () => spur(f, a, 0.305, 0.235, center[1], 0.11, bark))
       const fruit = lobe.offset(polar(a, r * 0.56, -r * 0.82))
-      if (night) fruit.cone(-0.095, 0.108, 0.006, 0.009, leaf, 3)
+      fruit.cone(night ? -0.095 : 0, night ? 0.23 : 0.14, 0.004, 0.009, leaf, 3)
       fruit.oval(
         [0, night ? -0.102 : 0, 0],
         [0.041, night ? 0.075 : 0.042, 0.041],
@@ -99,8 +193,6 @@ function broadleaf(f: Frame, w: World, p: Paint, leaf: V, detail: boolean, roll:
         night ? 0.9 : 0.12,
       )
     }
-    if (!night || i)
-      lobe.oval(polar(a + 0.8, r * 0.51, r * 0.64), [0.112, 0.083, 0.1], mix(tint, highlight, 0.33))
   }
 }
 
@@ -208,10 +300,34 @@ export function woodland(frame: Frame, size: number, w: World, p: Paint, seed: n
   const roll = random(seed ^ 0x5ab19e83)
   const leaf = mix(p.leaf, p.bud, 0.17 + roll() * 0.61)
   if (w.biome === 'dune') return cactus(f, p, leaf, detail)
-  f.cone(-0.045, 0.705, 0.082, 0.046, bark, detail ? 8 : 4)
-  if (detail) for (let j = 0; j < 5; j++) spur(f, (j * tau) / 5, 0.068, 0.186, -0.017, 0.082, bark)
-  if (w.biome === 'lagoon') palm(f, p, detail, roll)
+  f.mesh.material(5, () => {
+    if (!detail) return f.cone(-0.045, 0.705, 0.082, 0.046, bark, 4)
+    const noise = random(seed ^ 0xbace1eaf)
+    const rings = [
+      [-0.045, 0.113],
+      [0.09, 0.076],
+      [0.345, 0.063],
+      [0.66, 0.044],
+    ]
+    const sides = 9
+    const points = rings.map(([h, r]) =>
+      Array.from({ length: sides }, (_, i) =>
+        f.point(...polar((i * tau) / sides + h * 0.28, r * (0.89 + noise() * 0.21), h)),
+      ),
+    )
+    for (let side = 0; side < sides; side++) {
+      const next = (side + 1) % sides
+      const tone = mul(bark, 0.85 + noise() * 0.31)
+      for (let j = 1; j < points.length; j++) {
+        const lo = points[j - 1],
+          hi = points[j]
+        f.mesh.quad(lo[side], lo[next], hi[next], hi[side], j === 1 ? mul(tone, 0.76) : tone)
+      }
+    }
+    for (let j = 0; j < 5; j++) spur(f, (j * tau) / 5, 0.068, 0.14 + noise() * 0.085, -0.017, 0.082, bark)
+  })
+  if (w.biome === 'lagoon') f.mesh.material(13, () => palm(f, p, detail, roll))
   else if (w.biome === 'frost' || (w.biome === 'meadow' && roll() < 0.58))
     fir(f, leaf, w.biome === 'frost', detail, roll)
-  else broadleaf(f, w, p, leaf, detail, roll)
+  else broadleaf(f, w, p, leaf, detail, roll, random(seed ^ 0x72a85bdf))
 }
