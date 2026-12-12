@@ -7,7 +7,7 @@
   "scripts": {
     "physics": "cargo build --manifest-path engine/Cargo.toml --release --target wasm32-unknown-unknown --locked -j 3 && mkdir -p public && cp engine/target/wasm32-unknown-unknown/release/physics.wasm public/physics.wasm",
     "dev": "pnpm physics && vite --host 127.0.0.1",
-    "build": "pnpm physics && vite build && node scripts/notices.mjs",
+    "build": "pnpm physics && vite build && node scripts/notices.mjs && node scripts/headers.mjs",
     "preview": "vite preview --host 127.0.0.1",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "node --experimental-strip-types --test tests/*.test.ts && cargo test --locked --manifest-path engine/Cargo.toml -j 3",

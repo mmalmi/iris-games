@@ -1151,6 +1151,12 @@ form input {
     padding: 0 12px;
   }
 }
+@media (pointer: coarse) {
+  .object-actions button,
+  .slot button {
+    height: 44px;
+  }
+}
 @media (pointer: coarse) and (max-height: 540px) {
   .interact {
     bottom: 4%;

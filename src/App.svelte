@@ -762,7 +762,7 @@
     {:else}
       <p>
         {#if flying}Touch down to drop an item.{:else}Drop an item in front of you.<span class="shortcut">
-            Press Q while walking to drop the last item.</span
+            Press Q to drop the last item.</span
           >{/if}
       </p>
       <div class="inventory">
