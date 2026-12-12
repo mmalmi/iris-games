@@ -66,7 +66,7 @@ export function sphere(depth: number, emit: (a: V, b: V, c: V) => void) {
   ])
     face(points[a], points[b], points[c], depth)
 }
-const solids = [0, 1, 2].map((n) => {
+const solids = [0, 1, 2, 3].map((n) => {
   const faces: V[][] = []
   sphere(n, (a, b, c) => faces.push([a, b, c]))
   return faces

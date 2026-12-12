@@ -637,6 +637,8 @@ export class Game {
             ? 0
             : 40
     if (ms - this.last < interval) return
+    if (this.last && this.view === 1 && this.landed && !this.paused)
+      this.renderer.budget.sample(ms - this.last)
     const d = Math.min(0.09, (ms - (this.last || ms - 16)) * 0.001)
     this.last = ms
     if (!this.paused) this.time += d
@@ -710,16 +712,57 @@ export class Game {
       origin = mul(n, R),
       p = sub(worldPos, origin)
     const height = 72 * Math.pow(1 - t, 1.35),
-      zoom = this.zoom * (this.flying ? 1.54 : 1)
+      zoom = this.zoom * (this.flying ? 1.54 : aspect < 0.8 ? 1.21 : 1.07)
     const eye = add(
       add(p, mul(n, 1.1 + Math.sin(this.pitch) * 5.5 * zoom + height)),
       mul(this.heading, -Math.cos(this.pitch) * 5.5 * zoom),
     )
-    const aim = add(p, mul(n, 0.85))
-    r.begin(eye, aim, n, 1.11, air, this.w.sky, 1, this.yaw * 0.037)
+    const aim = add(p, mul(n, 1.07))
+    const body = avatarFrame(p, this.facing, this.moving, this.time, n)
+    r.begin(
+      eye,
+      aim,
+      n,
+      1.11,
+      air,
+      this.w.sky,
+      1,
+      this.yaw * 0.037,
+      origin,
+      this.reduced ? 0 : this.time,
+      () => {
+        this.surface.cast(origin, this.rotor)
+        r.cast(this.avatar, body)
+        for (const pose of this.peers.values()) {
+          const delta = sub(pose.position, origin)
+          if (len(delta) < 39)
+            r.cast(
+              this.avatar,
+              avatarFrame(
+                delta,
+                pose.direction ?? east(norm(pose.position)),
+                0,
+                this.time,
+                norm(pose.position),
+              ),
+            )
+        }
+        if (!this.flight)
+          for (const id of this.drops) {
+            r.cast(
+              this.ball,
+              matrix(sub(this.physics.ball(id), origin), mul(right, 0.38), mul(up, 0.38), mul(front, 0.38)),
+            )
+          }
+        for (const { prop, frame } of this.placed) {
+          const offset = sub(frame.p, origin)
+          if (len(offset) < 39) r.cast(this.prefabs[prop.kind], matrix(offset, frame.x, frame.y, frame.z))
+        }
+      },
+    )
     this.surface.draw(origin, this.rotor, eye, aim, aspect)
     if (!this.flight) r.draw(this.shadow, matrix(mul(n, 0.003), east(n), n, cross(east(n), n)), white, true)
-    r.draw(this.avatar, avatarFrame(p, this.facing, this.moving, this.time, n), rgb(this.color))
+    r.draw(this.avatar, body, rgb(this.color))
     const labels: { x: number; y: number; name: string }[] = []
     const update = this.time - this.lastLabel > 0.1 && this.peers.size > 0
     for (const pose of this.peers.values()) {

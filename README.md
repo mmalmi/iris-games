@@ -34,6 +34,8 @@ The orbital view exaggerates landmarks and vegetation. On the surface, metres ar
 
 On foot, the player's body and helmet collide with simple solid shapes for trunks, cactus arms, fences, lamps, buildings and placed objects. Foliage and flowers let you through. Stars and spring mushrooms trigger on approach. Flight bypasses obstacles until touch down.
 
+The renderer builds original scenery from the planet seed. Nearby tiles use detailed branches, flowers and rocks. Distant tiles and settlements use simpler geometry. Detail changes leave collisions, object positions and the shared world recipe alone. An automatic quality setting watches sustained frame times on the surface and adjusts the drawing resolution, shadow map and range of detailed vegetation. It waits for several fast intervals before raising quality again. Clouds, terrain patterns and the star field are generated in the browser.
+
 Global positions use double precision. Meshes are converted to tile-local coordinates before GPU upload and the renderer draws relative to a nearby origin. The Rust engine links Rapier into one WASM module. It moves the simulation origin with the player, applies radial gravity and advances in fixed steps. The engine has no host imports. There are Earth-radius math and physics tests, but content and rendering are only targeted at the playable range.
 
 ## Build and verification
