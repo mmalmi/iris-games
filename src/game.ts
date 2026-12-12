@@ -113,7 +113,7 @@ export class Game {
   private w!: World
   private shapes: Shape[] = []
   private prefabs: Record<Prop['kind'], Shape>
-  private placed: { prop: Prop; frame: Frame }[] = []
+  private placed: { prop: Prop; frame: Frame; unlit?: boolean; used?: number }[] = []
   private mallet: Shape
   private hit?: { prop: Prop; start: number; struck: boolean; pan: number }
   private trigger?: Trigger
@@ -327,6 +327,7 @@ export class Game {
     this.shapes.forEach((s) => this.renderer.discard(s))
     this.surface?.dispose()
     this.surface = new Surface(w, this.renderer, this.physics)
+    this.placed = []
     this.setProps(w.props ?? [])
     this.home = nearby(mill, w.radius, -3.6, -21)
     this.scene = planet(w)
@@ -343,8 +344,14 @@ export class Game {
     this.physics.reset(w.radius, this.home, w.gravity)
   }
   setProps(props: Prop[]) {
-    this.placed = props.map((prop) => ({ prop, frame: Frame.at(new Mesh(), norm(prop.at), this.R) }))
+    this.placed = props.map((prop) => ({
+      prop,
+      frame: Frame.at(new Mesh(), norm(prop.at), this.R),
+      unlit: this.placed.find((o) => o.prop.id === prop.id)?.unlit,
+    }))
     this.surface.setObjects(this.placed.flatMap(placedSolids))
+    // Another pickup or drop can arrive before the next physics step.
+    if (this.landed) this.surface.update(norm(this.location()))
     this.resetSounds()
     this.onSpring = false
   }
@@ -360,6 +367,7 @@ export class Game {
     return clamp(dot(cross(this.heading, norm(p)), norm(sub(point, p))), -1, 1)
   }
   private cue(prop: Prop, pan: number, key = 0) {
+    if (prop.sound === 'silent') return
     const sound = this.hooks.sound
     if (typeof prop.sound === 'object') {
       const semitones = prop.kind === 'piano' ? [0, 2, 4, 5, 7, 9, 11, 12][key] : 0
@@ -381,7 +389,6 @@ export class Game {
     let nearest = 3.8
     this.nearby = undefined
     for (const { prop, frame } of this.placed) {
-      if (prop.sound === 'silent' || !['piano', 'gramophone', 'dog', 'hammer'].includes(prop.kind)) continue
       const distance = len(sub(frame.p, p))
       if (distance < nearest) {
         nearest = distance
@@ -418,13 +425,33 @@ export class Game {
       ),
     )
   }
-  interact(key = 0) {
+  private inReach() {
     if (!this.landed || this.flying || this.paused) return
-    const target = this.placed.find((o) => o.prop === this.nearby)
-    if (!target || len(sub(target.frame.p, this.location())) > 4) return
+    return this.placed.find((o) => o.prop === this.nearby && len(sub(o.frame.p, this.location())) <= 4)
+  }
+  get reachable() {
+    return this.inReach()?.prop
+  }
+  get unlit() {
+    return this.placed.some((o) => o.prop === this.nearby && o.unlit)
+  }
+  interact(key = 0) {
+    const target = this.inReach()
+    if (!target) return
+    target.used = this.time
     const { prop, frame } = target,
       pan = this.pan(frame.p)
     switch (prop.kind) {
+      case 'lantern':
+        target.unlit = !target.unlit
+        this.listenAt = 0
+        break
+      case 'spring':
+        this.jump()
+        break
+      case 'pine':
+        if (prop.sound !== 'silent') this.hooks.sound.chime(880, 660)
+        break
       case 'gramophone':
         this.playing = this.playing === prop.id ? undefined : prop.id
         this.listenAt = 0
@@ -712,18 +739,24 @@ export class Game {
       this.hooks.names(labels)
       this.lastLabel = this.time
     }
-    for (const { prop, frame } of this.placed) {
+    for (const { prop, frame, unlit, used } of this.placed) {
       const offset = sub(frame.p, origin)
       if (len(offset) > 95) continue
-      const glow = prop.kind === 'lantern' ? 1 + 0.1 * Math.sin(this.time * 5 + prop.id) : 1
+      const glow = prop.kind === 'lantern' ? (unlit ? 0.26 : 1 + 0.1 * Math.sin(this.time * 5 + prop.id)) : 1
       const scale = prop.kind === 'piano' || prop.kind === 'gramophone' ? 1.4 : 1
       r.draw(this.shadow, matrix(offset, mul(frame.x, scale), frame.y, mul(frame.z, scale)), white, true)
-      const bounce = prop.kind === 'dog' ? 1 + 0.025 * Math.sin(this.time * 4 + prop.id) : 1
-      r.draw(this.prefabs[prop.kind], matrix(offset, frame.x, mul(frame.y, bounce), frame.z), [
-        glow,
-        glow,
-        glow,
-      ])
+      const t = used === undefined ? 1 : Math.min(1, (this.time - used) / 0.65)
+      const hop = t < 1 ? Math.sin(Math.PI * t) : 0
+      const pose =
+        prop.kind === 'pine' && t < 1 ? frame.spin(0.13 * Math.sin(6 * Math.PI * t) * (1 - t)) : frame
+      const bounce =
+        prop.kind === 'dog'
+          ? 1 + 0.025 * Math.sin(this.time * 4 + prop.id)
+          : prop.kind === 'spring'
+            ? 1 - 0.42 * hop
+            : 1
+      const base = prop.kind === 'dog' && t < 1 ? add(offset, mul(frame.y, 0.26 * hop)) : offset
+      r.draw(this.prefabs[prop.kind], matrix(base, pose.x, mul(pose.y, bounce), pose.z), [glow, glow, glow])
       if (prop.kind === 'hammer') {
         const dt = this.hit?.prop === prop ? this.time - this.hit.start : 1
         const angle =

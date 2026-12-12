@@ -316,19 +316,19 @@ test('a shared gramophone runs its formula in the audio worklet only after play'
   await audible()
   await button(page, 'Stop preview').click()
   await page.getByRole('button', { name: /^Gramophone/ }).click()
-  await expect(button(page, 'Play record')).toBeVisible()
+  await expect(button(page, 'Use Gramophone')).toBeVisible()
   const url = await link(page)
   // Open the link in a fresh document. A fragment-only visit keeps the preview context alive.
   await page.goto('about:blank')
   await ready(page, url)
   await button(page, 'Land').click()
-  await expect(button(page, 'Play record')).toBeVisible()
+  await expect(button(page, 'Use Gramophone')).toBeVisible()
   expect(await page.locator('body').getAttribute('data-voices')).toBeNull()
   await page.keyboard.press('e')
   await expect(button(page, 'Stop record')).toBeVisible()
   await audible()
   await button(page, 'Stop record').click()
-  await expect(button(page, 'Play record')).toBeVisible()
+  await expect(button(page, 'Use Gramophone')).toBeVisible()
   await button(page, 'Mute audio').click()
   expect(errors).toEqual([])
 })
@@ -341,8 +341,8 @@ test('place and use a piano, a dog, and an animated hammer', async ({ page }) =>
   await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
   for (const [kind, action] of [
     ['Piano', 'Play C 1'],
-    ['Dog', 'Pet dog'],
-    ['Hammer', 'Strike hammer'],
+    ['Dog', 'Use Dog'],
+    ['Hammer', 'Use Hammer'],
   ]) {
     await button(page, 'Build here').click()
     await page.getByRole('button', { name: new RegExp('^' + kind) }).click()
@@ -380,4 +380,93 @@ test('the Beacon Hill windmill sweeps a stationary visitor aside', async ({ page
   await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
   await page.screenshot({ path: 'test-results/mill.png' })
   await expect(page.locator('body')).toHaveAttribute('data-moved', 'yes', { timeout: 14000 })
+})
+
+test('use, pick up and drop a custom instrument on another planet without sharing the inventory', async ({
+  page,
+}) => {
+  const errors: string[] = []
+  page.on('pageerror', (err) => errors.push(err.message))
+  await ready(page)
+  await button(page, 'Land').click()
+  await page.keyboard.press('b')
+  await page.getByLabel('Object sound').selectOption('synth')
+  await page.getByLabel('Sound formula').fill('sin(1357*t)')
+  await page.getByRole('button', { name: /^Piano/ }).click()
+  await button(page, 'Use Piano').click()
+  await page.keyboard.press('r')
+  await expect(button(page, 'Pick up')).not.toBeVisible()
+  await expect(button(page, 'Inventory')).toContainText('3')
+  const empty = await link(page)
+  await page.reload()
+  await button(page, 'Saffron').click()
+  await button(page, 'Land').click()
+  await page.keyboard.press('i')
+  await expect(page.getByRole('dialog')).toContainText('Custom synth')
+  await button(page, 'Drop Piano').click()
+  await button(page, 'Play C 1').click()
+  await expect(button(page, 'Inventory')).toContainText('2')
+  await button(page, 'Inventory').click()
+  await button(page, 'Drop Hammer').click()
+  await expect(page.getByRole('status')).toContainText('Too close')
+  await expect(button(page, 'Drop Hammer')).toBeVisible()
+  await button(page, 'Close').click()
+  const full = await link(page)
+  // Both key presses can arrive before the game advances one simulation step.
+  await page.evaluate(() => {
+    for (const code of ['KeyR', 'KeyQ']) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { code }))
+      window.dispatchEvent(new KeyboardEvent('keyup', { code }))
+    }
+  })
+  await expect(button(page, 'Use Piano')).toBeVisible()
+  await expect(button(page, 'Inventory')).toContainText('2')
+  const fresh = await page.context().browser()!.newPage()
+  try {
+    await ready(fresh, empty)
+    await button(fresh, 'Land').click()
+    await expect(fresh.locator('canvas')).toHaveAttribute('data-view', 'surface')
+    await expect(button(fresh, 'Pick up')).not.toBeVisible()
+    await expect(button(fresh, 'Inventory')).toContainText('2')
+    await ready(fresh, full)
+    await button(fresh, 'Land').click()
+    await button(fresh, 'Pick up').click()
+    await button(fresh, 'Inventory').click()
+    await expect(fresh.getByRole('dialog')).toContainText('Custom synth')
+  } finally {
+    await fresh.close()
+  }
+  expect(errors).toEqual([])
+})
+
+test('touch inventory and item actions work on a small phone', async ({ browser, baseURL }) => {
+  const page = await browser.newPage({
+    baseURL,
+    hasTouch: true,
+    isMobile: true,
+    viewport: { width: 360, height: 740 },
+  })
+  try {
+    await ready(page)
+    await button(page, 'Land').tap()
+    await button(page, 'Inventory').tap()
+    await page.screenshot({ path: 'test-results/backpack.png' })
+    await button(page, 'Drop Glow lantern').tap()
+    await button(page, 'Use Glow lantern').tap()
+    await expect(button(page, 'Light lantern')).toBeInViewport()
+    await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
+    await page.screenshot({ path: 'test-results/unlit.png' })
+    await button(page, 'Light lantern').tap()
+    await button(page, 'Pick up').tap()
+    await expect(button(page, 'Inventory')).toContainText('2')
+    await button(page, 'Build here').tap()
+    await page.getByRole('button', { name: /^Piano/ }).tap()
+    await button(page, 'Play D 2').tap()
+    await expect(button(page, 'Pick up')).toBeInViewport()
+    await page.screenshot({ path: 'test-results/piano-phone.png' })
+    await button(page, 'Pick up').tap()
+    await expect(button(page, 'Inventory')).toContainText('3')
+  } finally {
+    await page.close()
+  }
 })

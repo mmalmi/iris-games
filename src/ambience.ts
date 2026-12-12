@@ -12,7 +12,7 @@ export type SynthSource = Source & {
   trigger?: Trigger
 }
 export type SoundMix = Partial<Record<Exclude<SoundId, 'silent'>, Source>> & { synth?: SynthSource }
-type Placed = { prop: Prop; frame: { p: V } }
+type Placed = { prop: Prop; frame: { p: V }; unlit?: boolean }
 type Town = { n: V; landmark: World['landmark'] }
 
 // Four notes in a repeating arpeggio. The envelope goes to zero at note changes.
@@ -61,7 +61,8 @@ export function ambience(
             : undefined
     if (source) layer(source, falloff(len(delta), 65), dot(right, norm(delta)))
   }
-  for (const { prop, frame } of objects) {
+  for (const { prop, frame, unlit } of objects) {
+    if (unlit) continue
     const delta = sub(frame.p, pos),
       distance = len(delta)
     if (distance > 24 || (prop.kind === 'gramophone' && playing !== prop.id)) continue

@@ -432,6 +432,10 @@ kbd:not(:first-child) {
 }
 .interact {
   position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-direction: column;
   left: 50%;
   bottom: calc(4% + 63px);
   transform: translateX(-50%);
@@ -897,6 +901,7 @@ form input {
   .interact {
     bottom: calc(8% + 112px);
   }
+  .shortcut,
   .interact kbd {
     display: none;
   }
@@ -1075,5 +1080,96 @@ form input {
     display: inline-flex;
     width: 32px;
     padding: 0;
+  }
+}
+.item-art {
+  flex: none;
+  filter: drop-shadow(0 2px 3px #0104164d);
+}
+.object-actions.glass {
+  height: auto;
+  padding: 6px 6px 6px 14px;
+  background: #101831e8;
+  gap: 7px;
+}
+.object-actions .item-art {
+  width: 29px;
+  height: 29px;
+}
+.object-actions span {
+  margin-right: 8px;
+}
+.object-actions button,
+.slot button {
+  padding: 0 15px;
+  height: 38px;
+  gap: 7px;
+  font-size: 14px;
+}
+.object-actions .secondary kbd {
+  background: #ffffff20;
+}
+.inventory {
+  display: grid;
+  gap: 8px;
+}
+.slot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid #ffffff0f;
+  border-radius: 17px;
+  background: #ffffff09;
+  font-weight: 580;
+}
+.slot small {
+  display: block;
+  font-size: 13px;
+  font-weight: 410;
+}
+.slot button,
+.palette .saveItem svg:last-child {
+  margin-left: auto;
+}
+@media (max-width: 700px), (max-height: 540px) {
+  .travel .pack {
+    gap: 5px;
+  }
+  .pack span {
+    display: none;
+  }
+  .object-actions.glass {
+    gap: 5px;
+    font-size: 14px;
+    padding-left: 9px;
+  }
+  .object-actions span {
+    margin-right: 2px;
+  }
+  .object-actions button {
+    padding: 0 12px;
+  }
+}
+@media (pointer: coarse) and (max-height: 540px) {
+  .interact {
+    bottom: 4%;
+    gap: 3px;
+  }
+}
+@media (max-width: 360px) {
+  .travel {
+    gap: 4px;
+  }
+  .travel button {
+    padding: 0 7px;
+    gap: 4px;
+  }
+  .object-actions .item-art {
+    display: none;
+  }
+  .slot {
+    gap: 7px;
+    padding: 8px;
   }
 }

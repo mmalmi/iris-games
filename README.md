@@ -6,6 +6,7 @@
 - **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit.
 - **Remix** a starter planet from orbit. Try “A snowy forest with a lighthouse, three moons, low gravity, 6 km across.” Adjust the sliders and save in this browser.
 - **Build** with B to plant a pine, light a path or put down a spring mushroom. Each edit saves a new local snapshot. Share the updated link to invite someone to the new version.
+- **Carry** objects between planets. Open Inventory with I and drop your starter hammer or lantern. Walk up to a placed object and use E to interact or R to pick it up. Q drops the last item. On touchscreens use the backpack and the buttons beside a nearby object's name.
 - **Listen** when you land. The speaker button remembers your mute setting in this browser. Walk towards trees, the shore or a landmark. A dog barks as you approach. Use E or the onscreen button to pet the dog, strike the hammer or play and stop a gramophone. Play the piano with 1–8 or tap its keys.
 - **Meet** by opening the same snapshot in two tabs and landing. For different devices, both players must also choose the same Nostr relay in Planet chat. Enter opens chat.
 
@@ -18,6 +19,8 @@ Shares carry a small Hashtree block and its nhash in the URL fragment. The recei
 Play as a guest or choose **Sign in** on worlds.iris.to. The Iris Kit account switcher loads shared profiles through login.iris.to. Worlds remembers the selected profile, suit and in-game alias in this browser. Sign out affects Worlds only. A guest with no previous selection makes no login request. Local development and preview domains have guest access.
 
 Each visit uses a temporary key for signed ephemeral Nostr presence and chat, even with an Iris account. A display name does not prove account ownership. By default messages stay in local tabs. Connecting a relay makes the display name, avatar position, room digest and messages visible to the relay and other subscribers. Changing profiles disconnects the relay. The app does not load relay addresses or executable scripts from shared worlds. Scores, sounds, balls and builds are local. Sharing a snapshot includes the objects and their sound settings.
+
+Inventory stays in this browser, with separate bags for the guest and each Iris profile. Picking up or dropping an object saves the updated planet in My worlds. Older snapshots remain playable. Shared links include only placed objects. A carried instrument keeps its sound formula. Generated terrain, buildings and wild trees stay in place.
 
 ## Programmable sound
 

@@ -25,11 +25,20 @@ export function parseSynth(value: unknown): Synth {
   return { formula }
 }
 
-export type Prop = {
-  id: number
+export type Item = {
   kind: (typeof kinds)[number]
-  at: [number, number, number]
   sound?: SoundId | Synth
+}
+export type Prop = Item & { id: number; at: [number, number, number] }
+
+export function parseItem(value: unknown): Item {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid item.')
+  const { kind, sound } = value as Record<string, unknown>
+  const item: Item = { kind: choice('object', kind, kinds) }
+  if (sound !== undefined)
+    item.sound = typeof sound === 'string' ? choice('sound', sound, sounds) : parseSynth(sound)
+  if (Object.keys(value).length !== Object.keys(item).length) throw new Error('Unknown object field.')
+  return item
 }
 
 function props(value: unknown): Prop[] {
@@ -43,13 +52,11 @@ function props(value: unknown): Prop[] {
     ids.add(id)
     const at = item.at.map((x: unknown) => bounded('position', x, 10000000, -10000000)) as Prop['at']
     if (Math.abs(Math.hypot(...at) - 10000000) > 1) throw new Error('Place the object on the surface.')
-    const prop: Prop = { id, kind: choice('object', item.kind, kinds), at }
+    const { id: _id, at: _at, ...fields } = item
+    const { kind, sound } = parseItem(fields)
+    const prop: Prop = { id, kind, at }
     // Omission means automatic sound and preserves the exact bytes of older links.
-    if (item.sound !== undefined) {
-      prop.sound =
-        typeof item.sound === 'string' ? choice('sound', item.sound, sounds) : parseSynth(item.sound)
-    }
-    if (Object.keys(item).length !== Object.keys(prop).length) throw new Error('Unknown object field.')
+    if (sound !== undefined) prop.sound = sound
     return prop
   })
 }

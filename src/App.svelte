@@ -4,7 +4,17 @@
   import { arrival, landingPoint } from './places'
   import { worlds, mini } from './catalog'
   import { loadPhysics } from './physics'
-  import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World } from './world'
+  import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World, type Item } from './world'
+  import {
+    libraryKey,
+    readLibrary,
+    storeSnapshot,
+    packFor,
+    place as placeItem,
+    take,
+    type Library,
+  } from './inventory'
+  import ItemArt from './ItemArt.svelte'
   import { record } from './ambience'
   import { Sound } from './sound'
   import Icon from './Icon.svelte'
@@ -15,7 +25,8 @@
   const icons = worlds.map(mini),
     sound = new Sound()
   const colors = ['#ffc63e', '#ff8073', '#88ffdf', '#ae91ff', '#aceeff', '#fdffd8']
-  const storage = 'iris-worlds.saves.v1'
+  let library: Library | undefined
+  let inventory: Item[] = []
   const mutedKey = 'iris-worlds.muted.v1'
   let canvas: HTMLCanvasElement,
     game: Game,
@@ -26,8 +37,6 @@
     current = worlds[0]
   let panel = '',
     banner = '',
-    saved: World[] = [],
-    count = 0,
     score = 0,
     volume = true,
     link = '',
@@ -54,6 +63,7 @@
   let aim: HTMLDivElement, modal: HTMLDialogElement
   let locked = false
   let nearby: Prop | undefined,
+    unlit = false,
     playing = false
   let track: SoundId | 'auto' | 'synth' = 'auto',
     formula = record,
@@ -79,6 +89,7 @@
   const titles: Record<string, string> = {
     places: 'Travel',
     build: 'Build here',
+    inventory: 'Inventory',
     edit: 'Shape your world',
     library: 'My worlds',
     help: 'Flight manual',
@@ -153,6 +164,7 @@
   function setExplorer(next?: Account) {
     if (landed) void join()
     account = next
+    inventory = library ? packFor(library, account?.pubkey ?? 'guest') : []
     color = colors[0]
     guest = next ? next.name?.slice(0, 32) || 'Pilot ' + next.pubkey.slice(0, 5) : guestName
     if (!next) return
@@ -188,6 +200,7 @@
     flying = game.flying
     if (nearby !== game.nearby) nearby = game.nearby
     playing = !!nearby && game.playing === nearby.id
+    unlit = nearby?.kind === 'lantern' && game.unlit
     room?.update({ position: pos, direction: dir, color, name: guest.trim() || 'Explorer' })
   }
   function applyAudio() {
@@ -210,7 +223,10 @@
   }
   function interact(note = 0) {
     if (!nearby) return
-    if (!volume) notice('Sound is muted. Use the speaker to turn it on.')
+    if (nearby.kind === 'piano' || nearby.kind === 'gramophone') {
+      if (nearby.sound === 'silent') notice('This object was built without sound.')
+      else if (!volume) notice('Sound is muted. Use the speaker to turn it on.')
+    }
     game.interact(note)
     canvas.focus({ preventScroll: true })
   }
@@ -351,49 +367,95 @@
     { kind: 'lantern', label: 'Glow lantern', detail: 'Mark a path at night' },
     { kind: 'pine', label: 'Pine tree', detail: 'Grow your own grove' },
   ]
+  function label(item: Item) {
+    return tools.find((tool) => tool.kind === item.kind)!.label
+  }
+  function reloadLibrary() {
+    try {
+      library = readLibrary(localStorage)
+      inventory = packFor(library, account?.pubkey ?? 'guest')
+    } catch {
+      library = undefined
+      inventory = []
+      notice('Local saves are unavailable.')
+    }
+  }
+  function persist(w: World, items: Item[]) {
+    if (!library) throw new Error('Local saves are unavailable.')
+    library = storeSnapshot(localStorage, library, w, account?.pubkey ?? 'guest', items)
+    // Keep quick drop in sync even if two actions arrive before the next render.
+    inventory = items
+  }
+  function changeObjects(w: World, items: Item[], message: string) {
+    persist(w, items)
+    current = w
+    index = -1
+    game.setProps(w.props ?? [])
+    nearby = undefined
+    link = hash = ''
+    copied = false
+    history.replaceState(null, '', location.pathname)
+    void join()
+    if (panel) closePanel()
+    canvas.focus({ preventScroll: true })
+    sound.chime(392, 523)
+    notice(message)
+  }
   function build(kind?: Prop['kind']) {
     try {
-      const props = current.props ?? []
       const audio =
         !kind || track === 'auto' ? undefined : track === 'synth' ? parseSynth({ formula }) : track
-      const list = kind
-        ? [...props, { id: (props.at(-1)?.id ?? 0) + 1, kind, at: game.placement(kind), sound: audio }]
-        : props.slice(0, -1)
-      const w = parseWorld(JSON.stringify({ ...current, props: list }))
-      const saves = [w, ...saved.filter((old) => JSON.stringify(old) !== JSON.stringify(w))]
-      localStorage.setItem(storage, JSON.stringify(saves))
-      current = w
-      saved = saves
-      index = -1
-      game.setProps(list)
+      const w = kind
+        ? placeItem(current, { kind, sound: audio }, game.placement(kind))
+        : parseWorld(JSON.stringify({ ...current, props: current.props?.slice(0, -1) }))
+      changeObjects(w, inventory, 'Saved a new snapshot in My worlds')
       track = 'auto'
-      link = hash = ''
-      copied = false
-      history.replaceState(null, '', location.pathname)
-      void join()
-      closePanel()
-      sound.chime(392, 523)
-      notice('Saved a new snapshot in My worlds')
+    } catch (e) {
+      notice((e as Error).message)
+    }
+  }
+  function pickUp() {
+    if (!nearby || nearby !== game.reachable) return
+    try {
+      const { world, item } = take(current, nearby)
+      changeObjects(world, [...inventory, item], label(item) + ' picked up')
+    } catch (e) {
+      notice((e as Error).message)
+    }
+  }
+  function drop(slot: number) {
+    const item = inventory[slot]
+    if (!item) return notice('Your inventory is empty.')
+    try {
+      const world = placeItem(current, item, game.placement(item.kind))
+      changeObjects(
+        world,
+        inventory.filter((_, i) => i !== slot),
+        label(item) + ' dropped',
+      )
     } catch (e) {
       notice((e as Error).message)
     }
   }
   function save(w: World) {
-    const list = [w, ...saved.filter((old) => JSON.stringify(old) !== JSON.stringify(w))]
-    localStorage.setItem(storage, JSON.stringify(list))
-    saved = list
+    persist(w, inventory)
     panel = ''
     choose(w)
     notice('Saved to My worlds on this device')
   }
   function keyboard(e: KeyboardEvent) {
+    if (panel === 'inventory' && e.code === 'KeyI' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey)
+      return closePanel()
     if (!ready || panel || e.ctrlKey || e.altKey || e.metaKey) return
     if (e.key === 'Escape' && landed && !e.repeat) {
       if (locked || game.mouseLocked) game.releaseMouse()
       else leave()
     }
     if (landed && !e.repeat && e.code === 'KeyG') fly()
+    if (landed && !e.repeat && e.code === 'KeyI') open('inventory')
+    if (landed && !e.repeat && e.code === 'KeyQ') drop(inventory.length - 1)
     if (landed && !e.repeat && nearby) {
+      if (e.code === 'KeyR') return pickUp()
       if (e.code === 'KeyE') interact()
       if (nearby.kind === 'piano' && /^[1-8]$/.test(e.key)) interact(Number(e.key) - 1)
     }
@@ -419,6 +481,7 @@
     game.joystick = [sx / 32, -sy / 32]
   }
   onMount(() => {
+    reloadLibrary()
     try {
       volume = localStorage.getItem(mutedKey) !== 'true'
       if (localStorage.getItem('iris:shared-login:selection')) {
@@ -429,9 +492,6 @@
           })
           .catch(() => notice('Could not restore your profile. Playing as a guest.'))
       }
-      saved = (JSON.parse(localStorage.getItem(storage) || '[]') as World[]).map((w) =>
-        parseWorld(JSON.stringify(w)),
-      )
     } catch {
       notice('Local saves are unavailable.')
     }
@@ -481,11 +541,14 @@
     }
   })
   $: if (game) game.color = color
-  $: count = saved.length
+  $: saved = library?.worlds ?? []
 </script>
 
 <svelte:window
   onkeydown={keyboard}
+  onstorage={(e) => {
+    if (e.key === libraryKey || e.key === null) reloadLibrary()
+  }}
   onhashchange={() => {
     if (ready) void loadLink()
   }}
@@ -592,6 +655,14 @@
           ><Icon name="rocket" size={17} />{flying ? 'Touch down' : 'Fly'}</button
         >
         <button
+          class="glass pack"
+          onclick={() => open('inventory')}
+          aria-label="Inventory"
+          title="Inventory (I)"
+        >
+          <Icon name="pack" size={18} /><span>Inventory</span>{inventory.length}
+        </button>
+        <button
           class="glass compact-audio"
           aria-label={volume ? 'Mute audio' : 'Enable audio'}
           onclick={toggleAudio}
@@ -609,18 +680,19 @@
                 >
               {/each}
             </div>
-          {:else}
-            <button class="accent" onclick={() => interact()}>
-              <kbd aria-hidden="true">E</kbd>
-              {nearby.kind === 'dog'
-                ? 'Pet dog'
-                : nearby.kind === 'hammer'
-                  ? 'Strike hammer'
-                  : playing
-                    ? 'Stop record'
-                    : 'Play record'}
-            </button>
           {/if}
+          <div class="object-actions glass">
+            <ItemArt kind={nearby.kind} />
+            <span>{label(nearby)}</span>
+            <button
+              class="accent"
+              aria-label={playing ? 'Stop record' : unlit ? 'Light lantern' : 'Use ' + label(nearby)}
+              onclick={() => interact()}
+            >
+              <kbd aria-hidden="true">E</kbd>{playing ? 'Stop' : unlit ? 'Light' : 'Use'}
+            </button>
+            <button class="secondary" onclick={pickUp}><kbd aria-hidden="true">R</kbd>Pick up</button>
+          </div>
         </div>
       {/if}
       <div class="keys glass">
@@ -681,6 +753,42 @@
         ><Icon name="discover" /><span>{town.name}</span><Icon name="right" /></button
       >
     {/each}
+  {:else if panel === 'inventory'}
+    {#if !inventory.length}
+      <p>Walk up to a placed object and choose Pick up. You can carry it to another planet.</p>
+      {#if !flying}<button class="accent wide" onclick={() => open('build')}
+          ><Icon name="plus" />Build here</button
+        >{/if}
+    {:else}
+      <p>
+        {#if flying}Touch down to drop an item.{:else}Drop an item in front of you.<span class="shortcut">
+            Press Q while walking to drop the last item.</span
+          >{/if}
+      </p>
+      <div class="inventory">
+        {#each inventory as item, i}
+          <div class="slot">
+            <ItemArt kind={item.kind} />
+            <div>
+              {label(item)}
+              <small
+                >{typeof item.sound === 'object'
+                  ? 'Custom synth'
+                  : item.sound
+                    ? soundLabels[item.sound]
+                    : tools.find((t) => t.kind === item.kind)?.detail}</small
+              >
+            </div>
+            <button
+              class="accent"
+              disabled={flying}
+              aria-label={'Drop ' + label(item)}
+              onclick={() => drop(i)}>Drop</button
+            >
+          </div>
+        {/each}
+      </div>
+    {/if}
   {:else if panel === 'build'}
     <p>Pick an object to place it two steps ahead and save a new copy in My worlds.</p>
     <label
@@ -715,7 +823,9 @@
     <div class="palette">
       {#each tools as tool}
         <button class="saveItem" disabled={current.props?.length === 16} onclick={() => build(tool.kind)}
-          ><Icon name="plus" /><span>{tool.label}<small>{tool.detail}</small></span></button
+          ><ItemArt kind={tool.kind} /><span>{tool.label}<small>{tool.detail}</small></span><Icon
+            name="plus"
+          /></button
         >
       {/each}
     </div>
@@ -723,7 +833,7 @@
         >Undo last object ({current.props.length}/16)</button
       >{/if}
   {:else if panel === 'library'}
-    {#if !count}<p>Remix a planet and save it here. Your worlds stay in this browser.</p>{/if}
+    {#if !saved.length}<p>Remix a planet and save it here. Your worlds stay in this browser.</p>{/if}
     {#each saved as w}
       <button class="saveItem" onclick={() => choose(w)}
         ><img alt="" width="47" src={mini(w)} /><span>{w.name}<small>{w.biome} · {w.landmark}</small></span
@@ -751,8 +861,8 @@
       to orbit. Use Remix to change a planet and save your own version.
     </p>
     <p>
-      Get close and press E to use an object, or play the piano with 1–8. Sound starts when you land. The
-      speaker remembers your choice.
+      Press E to use a nearby object or R to pick it up. Open inventory with I and choose Drop, or use Q to
+      drop the last item. Play piano with 1–8. Sound starts when you land unless muted.
     </p>
     <button class="secondary wide" onclick={() => open('profile')}>Your explorer</button>
     <button class="secondary wide" onclick={toggleAudio}
