@@ -23,8 +23,9 @@ import type { World } from './world'
 import type { Physics } from './physics'
 import type { Renderer, Shape } from './render'
 
-type Obstacle = { center: V; radius: number }
-type Town = { name: string; n: V }
+import { post, trunk, box, overlaps, type Solid as Obstacle } from './obstacles'
+type Town = { name: string; n: V; landmark: World['landmark'] }
+const bladeRate = 0.47
 type Chunk = {
   extent: number
   origin: V
@@ -35,13 +36,17 @@ type Chunk = {
 }
 
 export function villages(w: World): Town[] {
-  const out = [{ name: 'Beacon Hill', n: mill }]
+  const out: Town[] = [{ name: 'Beacon Hill', n: mill, landmark: w.landmark }]
   const rand = random(w.seed + 361)
   const names = ['Pinecross', 'Bell Bay', 'Far Haven', 'Rosewood', 'Northlight', 'Brighton', 'Summit']
   for (let i = 0; i < 500 && out.length <= names.length; i++) {
     const n = spherical(rand() * 1.9 - 0.95, rand() * tau)
     if (elevation(n, w) > 0.31 && out.every((t) => dot(t.n, n) < 0.88))
-      out.push({ n, name: names[out.length - 1] })
+      out.push({
+        n,
+        name: names[out.length - 1],
+        landmark: (['lighthouse', 'windmill', 'crystals', 'cabin'] as const)[out.length % 4],
+      })
   }
   return out
 }
@@ -57,13 +62,29 @@ function town(w: World, spot: Town, index: number) {
   const origin = mul(n, R)
   const at = (x: number, y: number, mesh = chunk, turn = 0) => Frame.at(mesh, nearby(n, R, x, y), R, turn)
   const hub = at(0, 0)
-  const type =
-    index === 0 ? w.landmark : (['lighthouse', 'windmill', 'crystals', 'cabin'] as const)[index % 4]
+  const type = spot.landmark
   building(hub, { ...w, landmark: type }, p)
+  // Extend the axle past the doorway so there is room to walk under the sails.
+  const rotor = type === 'windmill' ? hub.offset([0, 5.84, 3.38]) : undefined
+  if (rotor) hub.box([0, 5.84, 2.4], [0.46, 0.46, 2], rgb('#773f39'))
   if (type !== 'none') {
     at(0, 0, shade).shadow(3.9, 0.038)
-    for (let h = 1.3; h < 8; h += 2)
-      obstacles.push({ center: hub.point(0, h, 0), radius: h < 4 ? 2.75 : 1.75 })
+    if (type === 'cabin') obstacles.push(box(hub, [0, 1.9, 0], [5.6, 3.8, 4.4]))
+    else if (type === 'crystals') {
+      for (let j = 0; j < 5; j++) {
+        const height = 7 - Math.abs(j - 2) * 1.9
+        obstacles.push(
+          post(hub.offset([(j - 2) * 1.35, -0.3, Math.sin(j) * 0.5]).spin((2 - j) * 0.24), height, 0.92),
+        )
+      }
+    } else
+      obstacles.push(
+        post(hub, 2.1, 2.63),
+        post(hub.offset([0, 2.1, 0]), 5.25, 2.1),
+        post(hub.offset([0, 7.35, 0]), 1.85, 1.52),
+      )
+    if (type !== 'crystals')
+      for (const sign of [-1, 1]) obstacles.push(box(hub, [sign * 4, 0.57, 2.6], [2.65, 1.14, 0.22]))
   }
   const roofColors = ['#cf4d29', '#2e7998', '#463178', '#dc6628', '#c43e49'].map(rgb)
   const paint = ['#f5ba66', '#ffefd7', '#ffd395', '#e88152', '#f4e3ba'].map(rgb)
@@ -103,15 +124,17 @@ function town(w: World, spot: Town, index: number) {
       f.box([-1.9, h + 2.75, -1], [1, 0.23, 1], pane)
       f.box([0, 0.12, 0], [6.24, 0.46, 5.42], pane)
       at(x, y, shade).shadow(4.8, 0.04)
-      for (const k of [-1, 1]) obstacles.push({ center: f.point(k * 1.45, 1.55, 0), radius: 2.55 })
+      obstacles.push(box(f, [0, h / 2, 0], [6, h + 0.22, 5.2]))
       if (w.trees > 0) {
         const g = at(x + side * 2, y + 5.25)
-        tree(g, 4 + rand() * 3, w, p, rand)
-        obstacles.push({ center: g.p, radius: 0.73 })
+        const size = 4 + rand() * 3
+        tree(g, size, w, p, rand)
+        obstacles.push(...trunk(g, size, w.biome))
       }
     }
     for (let i = 0; i < 4; i++) {
       const f = at(side * 5.5, -11 + i * 14)
+      obstacles.push(post(f, 2.63, 0.095), { center: f.point(0, 2.78, 0), radius: 0.34 })
       f.cone(-0.04, 2.6, 0.096, 0.06, wood, 6)
       f.oval([0, 2.78, 0], [0.32, 0.36, 0.32], rgb('#ffdd77'), 1, 0.85)
       f.cone(3.03, 0.22, 0.46, 0.015, pane, 7)
@@ -129,7 +152,7 @@ function town(w: World, spot: Town, index: number) {
     mesh: chunk,
     shade,
     obstacles,
-    rotor: type === 'windmill' ? hub.offset([0, 6.42, 2.65]) : undefined,
+    rotor,
   }
 }
 
@@ -179,7 +202,7 @@ function patch(w: World, t: Tile, towns: Town[]) {
       if (kind === 'tree') {
         const height = 3.1 + roll() * 5.4
         tree(frame, height, w, p, roll)
-        obstacles.push({ center: frame.point(0, 0.55, 0), radius: 0.46 })
+        obstacles.push(...trunk(frame, height, w.biome))
         Frame.at(shade, dir, w.radius).shadow(height * 0.36, 0.026)
       } else if (kind === 'rock') {
         const r = 0.45 + 1.43 * roll()
@@ -198,10 +221,19 @@ function patch(w: World, t: Tile, towns: Town[]) {
 }
 
 export class Surface {
+  angle = 0.6
+  rotate(dt: number) {
+    this.angle = (this.angle + dt * bladeRate) % tau
+  }
   private chunks = new Map<number, Chunk>()
   readonly towns: Town[]
   private last?: V
   private obstacles: Obstacle[] = []
+  private placed: Obstacle[] = []
+  setObjects(objects: Obstacle[]) {
+    this.placed = objects
+    this.last = undefined
+  }
   constructor(
     private world: World,
     private renderer: Renderer,
@@ -249,15 +281,32 @@ export class Surface {
         this.drop(chunk)
         this.chunks.delete(id)
       }
-    this.obstacles = []
+    const here = mul(n, r)
+    this.obstacles = this.placed.filter((o) => len(sub(o.center, here)) < 49)
     for (const c of this.chunks.values())
-      for (const o of c.obstacles) if (len(sub(o.center, mul(n, r))) < 49) this.obstacles.push(o)
-    this.physics.replaceObstacles(this.obstacles)
+      for (const o of c.obstacles) if (len(sub(o.center, here)) < 49) this.obstacles.push(o)
+    this.physics.replaceObstacles([])
+    for (const o of this.obstacles) {
+      if ('half' in o) this.physics.box(o.center, o.axis, o.up, o.half)
+      else if ('up' in o) this.physics.trunk(o.center, o.up, o.halfHeight, o.radius)
+      else this.physics.obstacle(o.center, o.radius)
+    }
+    for (const { rotor } of this.chunks.values()) {
+      if (rotor && len(sub(rotor.p, here)) < 65)
+        this.physics.rotor(rotor.p, rotor.z, rotor.y, this.angle, bladeRate)
+    }
   }
   blocked(position: V, size: number) {
-    return this.obstacles.some((o) => len(sub(o.center, position)) < o.radius + size)
+    return this.obstacles.some((o) => overlaps(o, position, size))
   }
-  draw(origin: V, rotor: Shape, time: number, eye: V, aim: V, aspect: number) {
+  grove(position: V) {
+    let density = 0
+    for (const o of this.obstacles) {
+      if ('tree' in o && o.tree) density += Math.max(0, 1 - len(sub(o.center, position)) / 22)
+    }
+    return Math.min(1, density / 3)
+  }
+  draw(origin: V, rotor: Shape, eye: V, aim: V, aspect: number) {
     const forward = norm(sub(aim, eye))
     const halfAngle = Math.atan(Math.tan(0.555) * Math.hypot(aspect, 1))
     const cos = Math.cos(halfAngle),
@@ -272,7 +321,7 @@ export class Surface {
       this.renderer.draw(chunk.model, m)
       if (chunk.shadows) this.renderer.draw(chunk.shadows, m, undefined, true)
       if (chunk.rotor) {
-        const f = chunk.rotor.spin(0.6 + time * 0.47)
+        const f = chunk.rotor.spin(this.angle)
         f.p = sub(f.p, origin)
         this.renderer.draw(rotor, f.matrix())
       }

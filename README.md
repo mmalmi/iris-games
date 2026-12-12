@@ -2,10 +2,11 @@
 
 [Play Iris Worlds](https://worlds.iris.to) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
 
-- **Explore** with WASD, drag to look around, jump with Space and toss a ball with F. Mobile players have a joystick and touch buttons.
+- **Explore** with WASD. Click the game after landing to look around with the mouse. Esc releases the cursor. Dragging still works. Jump with Space and toss a ball with F. Mobile players have a joystick and touch buttons.
 - **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit.
 - **Remix** a starter planet from orbit. Try “A snowy forest with a lighthouse, three moons, low gravity, 6 km across.” Adjust the sliders and save in this browser.
 - **Build** with B to plant a pine, light a path or put down a spring mushroom. Each edit saves a new local snapshot. Share the updated link to invite someone to the new version.
+- **Listen** with the speaker button. Walk towards trees, the shore or a landmark. A dog barks as you approach. Use E or the onscreen button to pet the dog, strike the hammer or play and stop a gramophone. Play the piano with 1–8 or tap its keys.
 - **Meet** by opening the same snapshot in two tabs and landing. For different devices, both players must also choose the same Nostr relay in Planet chat. Enter opens chat.
 
 ## Data and trust
@@ -14,11 +15,21 @@ The offline editor recognizes a limited set of phrases. Optional model editing s
 
 Shares carry a small Hashtree block and its nhash in the URL fragment. The receiver verifies the block before reading it. No storage service, geolocation permission or publishing account is required. A landing point is optional and separate from the content hash. Anyone with the link can read and remix the snapshot. Saves are local to the browser. Keep links to worlds you want to take elsewhere.
 
-Each visit uses a temporary Nostr guest identity. Presence and chat are signed ephemeral events. By default they stay in local tabs. Connecting a relay makes the display name, avatar position, room digest and messages visible to the relay and other subscribers. The app does not load relay addresses or executable scripts from shared worlds. This prototype shares avatars and text. Scores, thrown balls and builds are local. It has no shared editing authority, persistent accounts, voice or combat.
+Play as a guest or choose **Sign in** on worlds.iris.to. The Iris Kit account switcher loads shared profiles through login.iris.to. Worlds remembers the selected profile, suit and in-game alias in this browser. Sign out affects Worlds only. A guest with no previous selection makes no login request. Local development and preview domains have guest access.
+
+Each visit uses a temporary key for signed ephemeral Nostr presence and chat, even with an Iris account. A display name does not prove account ownership. By default messages stay in local tabs. Connecting a relay makes the display name, avatar position, room digest and messages visible to the relay and other subscribers. Changing profiles disconnects the relay. The app does not load relay addresses or executable scripts from shared worlds. Scores, sounds, balls and builds are local. Sharing a snapshot includes the objects and their sound settings.
+
+## Programmable sound
+
+Land, open **Build**, select **Custom synth**, edit the formula, preview it and choose an object. For example, try `sin(2*pi*220*t + 2*sin(2*pi*3*t)) / (1 + d/8)`. The oscillator can read elapsed seconds `t`, listener distance in metres `d` and listener speed in metres per second `v`. A gramophone plays on demand. A pine, lantern or mushroom loops nearby. Dogs, hammers and piano keys trigger short notes. Built-in ambient presets need no formula.
+
+Snapshots carry a bounded expression, compiled locally to a WebAssembly function `sample(t,d,v)` with three f64 parameters and an f64 result. The grammar accepts decimal numbers, pi, parentheses, arithmetic, sin, cos, abs, sqrt, floor, min and max. Each expression is limited to 220 ASCII characters, 64 operations including operands and six trigonometric calls. There are no loops or memory operations. The two fixed imports are Math.sin and Math.cos. One custom voice runs in an AudioWorklet. Triggered notes take priority over the nearest loop. Non-finite samples become silence and finite samples are clamped before filtering and attenuation. The whole recipe still has a 2 KiB limit.
 
 ## Engine
 
-The orbital view exaggerates landmarks and vegetation. On the surface, metres are the unit of simulation. Planets range from 1 to 8 km in diameter. A seeded generator constructs nearby terrain on six subdivided cube faces, including trees, flowers, rocks and settlements. Vegetation controls adjust density. Water is a walkable surface. The stars are a short local hunt at each destination.
+The orbital view exaggerates landmarks and vegetation. On the surface, metres are the unit of simulation. Planets range from 1 to 8 km in diameter. A seeded generator constructs nearby terrain on six subdivided cube faces, including trees, flowers, rocks and settlements. Vegetation controls adjust density. Water is a walkable surface. The stars are a short local hunt at each destination. Windmill sails rotate on the simulation clock and collide with explorers and balls.
+
+On foot, the player's body and helmet collide with simple solid shapes for trunks, cactus arms, fences, lamps, buildings and placed objects. Foliage and flowers let you through. Stars and spring mushrooms trigger on approach. Flight bypasses obstacles until touch down.
 
 Global positions use double precision. Meshes are converted to tile-local coordinates before GPU upload and the renderer draws relative to a nearby origin. The Rust engine links Rapier into one WASM module. It moves the simulation origin with the player, applies radial gravity and advances in fixed steps. The engine has no host imports. There are Earth-radius math and physics tests, but content and rendering are only targeted at the playable range.
 
@@ -41,6 +52,6 @@ pnpm exec playwright install chromium
 pnpm e2e
 ```
 
-The test server binds to loopback. Browser tests use an isolated loopback relay, a mocked model response and disposable browser contexts. The benchmark checks the shipped WASM module and reports idle, walking and active physics step timings. Run it on a quiet machine for comparisons.
+The test server binds to loopback. Browser tests use full Chromium for pointer lock, an isolated loopback relay, a mocked model response and disposable browser contexts. The sign-in test serves both origins locally with a temporary Iris Kit vault. Release archives for Iris Kit, the social graph and Hashtree are pinned by URL and SHA-512 in pnpm-lock.yaml. The benchmark checks the shipped WASM module and reports idle, walking and active physics step timings. Run it on a quiet machine for comparisons.
 
 The static site is built in `dist/`. Deploy tested output to the `iris-worlds` Pages project from a clean, published master commit. Keep the WASM and web client from the same build. Third-party notices ship in `THIRD_PARTY.txt`.

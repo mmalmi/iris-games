@@ -29,6 +29,82 @@ pub extern "C" fn clear_obstacles() {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn box_obstacle(
+    x: f64,
+    y: f64,
+    z: f64,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    ux: f64,
+    uy: f64,
+    uz: f64,
+    hx: f64,
+    hy: f64,
+    hz: f64,
+) {
+    scene(|s| {
+        s.box_obstacle(
+            Vector::new(x, y, z),
+            Vector::new(ax, ay, az),
+            Vector::new(ux, uy, uz),
+            Vector::new(hx, hy, hz),
+        )
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn trunk(
+    x: f64,
+    y: f64,
+    z: f64,
+    ux: f64,
+    uy: f64,
+    uz: f64,
+    half_height: f64,
+    radius: f64,
+) {
+    scene(|s| {
+        s.trunk(
+            Vector::new(x, y, z),
+            Vector::new(ux, uy, uz),
+            half_height,
+            radius,
+        )
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rotor(
+    x: f64,
+    y: f64,
+    z: f64,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    ux: f64,
+    uy: f64,
+    uz: f64,
+    angle: f64,
+    rate: f64,
+) {
+    scene(|s| {
+        s.rotor(
+            Vector::new(x, y, z),
+            Vector::new(ax, ay, az),
+            Vector::new(ux, uy, uz),
+            angle,
+            rate,
+        )
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn struck() -> bool {
+    scene(|s| s.struck)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn toss(x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, radius: f64) -> usize {
     scene(|s| s.toss(Vector::new(x, y, z), Vector::new(vx, vy, vz), radius))
 }

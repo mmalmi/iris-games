@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
-import { editWorld, generateWorld, parseWorld, type World } from '../src/world.ts'
+import { editWorld, generateWorld, parseSynth, parseWorld, type World } from '../src/world.ts'
 
 const home: World = {
   version: 1,
@@ -134,6 +134,75 @@ test('placed objects are stable on remix and have bounded, unique, inert data', 
   ]) {
     assert.throws(() => place(props))
   }
+})
+
+test('object sounds are optional, local-only presets with a stable serialized order', () => {
+  const prop = { id: 1, kind: 'pine', at: [10000000, 0, 0] }
+  const bytes = (item: unknown) => JSON.stringify({ ...home, props: [item] })
+  const legacy = bytes(prop)
+  assert.equal(JSON.stringify(parseWorld(legacy)), legacy)
+  for (const sound of ['wind', 'surf', 'forest', 'mill', 'crystal', 'fire', 'night', 'silent']) {
+    const world = parseWorld(bytes({ sound, ...prop }))
+    const canonical = bytes({ ...prop, sound })
+    assert.equal(JSON.stringify(world), canonical)
+    assert.equal(JSON.stringify(parseWorld(canonical)), canonical)
+    assert.deepEqual(editWorld(world, 'snowy').props, world.props)
+  }
+  for (const sound of [null, 1, ['wind'], 'automatic', 'https://example.invalid/surf.mp3', 'script']) {
+    assert.throws(() => parseWorld(bytes({ ...prop, sound })))
+  }
+  assert.throws(() => parseWorld(bytes({ ...prop, sound: 'fire', url: 'bad' })))
+})
+
+test('programmable sounds are canonical formulas and cannot carry executable content', () => {
+  const sound = { formula: 'sin(t*440*2*pi)' }
+  const bytes = (kind: string, value: unknown) =>
+    JSON.stringify({ ...home, props: [{ id: 2, kind, at: [10000000, 0, 0], sound: value }] })
+  for (const kind of ['piano', 'gramophone', 'dog', 'hammer']) {
+    const canonical = bytes(kind, sound)
+    const world = parseWorld(canonical)
+    assert.equal(JSON.stringify(world), canonical)
+    assert.deepEqual(editWorld(world, 'snowy').props, world.props)
+  }
+  assert.deepEqual(parseSynth(sound), sound)
+  for (const value of [
+    null,
+    [],
+    {},
+    { formula: 1 },
+    { formula: '' },
+    { formula: 't'.repeat(221) },
+    { formula: 'v + δ' },
+    { formula: 't;run()' },
+    { ...sound, url: 'https://example.invalid/sound.mp3' },
+    { ...sound, code: 'play()' },
+    { ...sound, wasm: [0, 97, 115, 109] },
+  ]) {
+    assert.throws(() => parseSynth(value))
+    assert.throws(() => parseWorld(bytes('piano', value)))
+  }
+})
+
+test('model edits preserve placed objects and cannot assign sounds', async (t) => {
+  const world: World = {
+    ...home,
+    props: [
+      { id: 3, kind: 'lantern', at: [0, 0, 10000000], sound: 'fire' },
+      { id: 4, kind: 'spring', at: [0, 10000000, 0], sound: { formula: 'sin(t)' } },
+    ],
+  }
+  const fetcher = t.mock.method(globalThis, 'fetch', async (_url: URL, init: RequestInit) => {
+    const body = JSON.parse(String(init.body))
+    assert.deepEqual(JSON.parse(body.messages[1].content).world, home)
+    return completion('{"sky":"night"}')
+  })
+  const update = () => generateWorld(world, 'night', config, controller.signal)
+  assert.deepEqual(await update(), { ...world, sky: 'night' })
+  fetcher.mock.mockImplementation(async () => completion('{"props":[]}'))
+  await assert.rejects(update(), /objects/)
+  const overwrite = { props: [{ ...world.props![0], sound: 'surf' }] }
+  fetcher.mock.mockImplementation(async () => completion(JSON.stringify(overwrite)))
+  await assert.rejects(update(), /objects/)
 })
 
 test('planet size uses metres for simulation and kilometres in prompts', () => {

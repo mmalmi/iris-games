@@ -121,7 +121,7 @@ test('two separate browsers join the same Nostr relay and planet', async ({ brow
     for (const p of [page, other]) {
       await button(p, 'Land').click()
       await button(p, 'Planet chat').click()
-      await p.getByText('Connect a Nostr relay').click()
+      await p.getByText('Connect a relay').click()
       await p.getByLabel('Relay URL').fill(address)
       await button(p, 'Connect').click()
       await expect(p.getByText('Public relay')).toBeVisible()
@@ -199,4 +199,135 @@ test('fly out into the forest, share a spot, visit a town and resize a planet', 
   await button(page, 'Land').click()
   await expect(button(page, 'Travel')).toHaveText('Beacon Hill')
   expect(errors).toEqual([])
+})
+
+test('click to look, release to use menus, and stay on the planet after Escape', async ({ page }) => {
+  await ready(page)
+  const locked = () => page.evaluate(() => document.pointerLockElement === document.querySelector('canvas'))
+  await page.mouse.click(590, 370)
+  expect(await locked()).toBe(false)
+  await button(page, 'Land').click()
+  await page.mouse.click(590, 370)
+  await expect.poll(locked).toBe(true)
+  await expect(page.locator('.keys')).toContainText('Release')
+  // Turn away from the first star without holding any mouse button.
+  await page.mouse.move(890, 370, { steps: 3 })
+  await expect(page.locator('.aim')).toBeVisible()
+  await page.keyboard.press('Enter')
+  await expect.poll(locked).toBe(false)
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await button(page, 'Close').click()
+  await page.mouse.click(590, 370)
+  await expect.poll(locked).toBe(true)
+  await page.keyboard.press('Escape')
+  await expect.poll(locked).toBe(false)
+  await expect(button(page, 'Orbit')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(button(page, 'Land')).toBeVisible()
+})
+
+test('a shared instrument runs its formula in the audio worklet only after opt-in', async ({ page }) => {
+  // Observe the actual worklet output independently of the background layers.
+  await page.addInitScript(() => {
+    window.AudioWorkletNode = class extends AudioWorkletNode {
+      constructor(...args: ConstructorParameters<typeof AudioWorkletNode>) {
+        super(...args)
+        const analyser = this.context.createAnalyser()
+        this.connect(analyser)
+        const data = new Float32Array(analyser.fftSize)
+        const body = document.body
+        body.dataset.voices = String(Number(body.dataset.voices || 0) + 1)
+        body.dataset.peak = '0'
+        const poll = () => {
+          analyser.getFloatTimeDomainData(data)
+          const peak = Math.max(...data)
+          // Wait through the click-prevention fade before checking the limiter.
+          if (peak >= 1) body.dataset.peak = String(peak)
+          else requestAnimationFrame(poll)
+        }
+        requestAnimationFrame(poll)
+      }
+    }
+  })
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  await ready(page)
+  await button(page, 'Land').click()
+  await button(page, 'Build here').click()
+  await page.getByLabel('Object sound').selectOption('synth')
+  await page.getByLabel('Sound formula').fill('sin(')
+  await button(page, 'Preview sound').click()
+  await expect(page.getByRole('status')).toContainText('Expected')
+  await page.getByLabel('Sound formula').fill('sin(t*2*pi*330)*1.5')
+  const audible = async () =>
+    expect.poll(() => page.evaluate(() => Number(document.body.dataset.peak))).toBe(1)
+  await button(page, 'Preview sound').click()
+  await audible()
+  await button(page, 'Stop preview').click()
+  await page.getByRole('button', { name: /^Gramophone/ }).click()
+  await expect(button(page, 'Play record')).toBeVisible()
+  const url = await link(page)
+  // Open the link in a fresh document. A fragment-only visit keeps the preview context alive.
+  await page.goto('about:blank')
+  await ready(page, url)
+  await button(page, 'Land').click()
+  await expect(button(page, 'Play record')).toBeVisible()
+  expect(await page.locator('body').getAttribute('data-voices')).toBeNull()
+  await page.keyboard.press('e')
+  await expect(button(page, 'Stop record')).toBeVisible()
+  await audible()
+  await button(page, 'Stop record').click()
+  await expect(button(page, 'Play record')).toBeVisible()
+  await button(page, 'Mute audio').click()
+  expect(errors).toEqual([])
+})
+
+test('place and use a piano, a dog, and an animated hammer', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  await ready(page)
+  await button(page, 'Land').click()
+  await button(page, 'Enable audio').click()
+  await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
+  for (const [kind, action] of [
+    ['Piano', 'Play C 1'],
+    ['Dog', 'Pet dog'],
+    ['Hammer', 'Strike hammer'],
+  ]) {
+    await button(page, 'Build here').click()
+    await page.getByRole('button', { name: new RegExp('^' + kind) }).click()
+    await button(page, action).click()
+    await page.screenshot({ path: 'test-results/' + kind + '.png' })
+    await button(page, 'Build here').click()
+    await page.getByRole('button', { name: /Undo last object/ }).click()
+    await expect(button(page, action)).not.toBeVisible()
+  }
+  expect(errors).toEqual([])
+})
+
+test('the Beacon Hill windmill sweeps a stationary visitor aside', async ({ page }) => {
+  await ready(page)
+  const mossfall = await link(page)
+  // Just in front of the mill door, under the lowest part of the sails.
+  await page.goto(mossfall + '?at=27.5640,7.4069')
+  await expect(page.getByRole('status')).toContainText('Landing point set')
+  await page.evaluate(() => {
+    const send = BroadcastChannel.prototype.postMessage
+    let spawn: number[] | undefined
+    BroadcastChannel.prototype.postMessage = function (message) {
+      if (this.name.startsWith('iris-worlds-v1:')) {
+        const packet = JSON.parse(JSON.parse(message)[2].content)
+        const pos: number[] | undefined = packet.pose?.position
+        if (pos) {
+          spawn ??= pos
+          if (Math.hypot(...pos.map((x, i) => x - spawn![i])) > 0.6) document.body.dataset.moved = 'yes'
+        }
+      }
+      send.call(this, message)
+    }
+  })
+  await button(page, 'Land').click()
+  await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
+  await page.screenshot({ path: 'test-results/mill.png' })
+  await expect(page.locator('body')).toHaveAttribute('data-moved', 'yes', { timeout: 14000 })
 })

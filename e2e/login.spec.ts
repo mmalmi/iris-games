@@ -1,0 +1,159 @@
+import { expect, test, type BrowserContext } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { build } from 'vite'
+
+const home = 'https://worlds.iris.to'
+const login = 'https://login.iris.to'
+
+// Run the actual Kit host in a separate origin, with a disposable vault that
+// survives reloads only in this test tab. No accounts or browser extensions
+// from outside the fixture are involved.
+const bridge = `<!doctype html><script type="module">
+  import { createSharedLoginBridgeHost, createSharedLoginVault } from '/identity.js'
+  const vault = createSharedLoginVault({
+    readState: async () => JSON.parse(sessionStorage.getItem('test-vault')) || { identities: [] },
+    writeState: async value => sessionStorage.setItem('test-vault', JSON.stringify(value)),
+  })
+  createSharedLoginBridgeHost({ vault, allowedOrigins: ['${home}'] }).start()
+</script>`
+
+async function kitBundle() {
+  const result = await build({
+    configFile: false,
+    publicDir: false,
+    logLevel: 'error',
+    build: {
+      write: false,
+      lib: { entry: fileURLToPath(import.meta.resolve('@iris/identity/sharedLogin')), formats: ['es'] },
+    },
+  })
+  if (!Array.isArray(result)) throw new Error('Expected an in-memory Kit bundle')
+  return result[0].output[0].code
+}
+
+async function offlineOrigins(context: BrowserContext, baseURL: string) {
+  expect(new URL(baseURL).hostname).toBe('127.0.0.1')
+  const headers = await readFile('dist/_headers', 'utf8')
+  const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
+  if (!csp) throw new Error('Missing production content security policy')
+  const kit = await kitBundle()
+  const activity = { visits: 0, unexpected: [] as string[] }
+  await context.routeWebSocket('**/*', (socket) => {
+    activity.unexpected.push(socket.url())
+    socket.close()
+  })
+  await context.route('**/*', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.origin === home) {
+      const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
+      return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
+    }
+    if (url.href === login + '/bridge') {
+      activity.visits++
+      return route.fulfill({ contentType: 'text/html', body: bridge })
+    }
+    if (url.href === login + '/identity.js') {
+      return route.fulfill({ contentType: 'text/javascript', body: kit })
+    }
+    activity.unexpected.push(url.origin)
+    await route.abort()
+  })
+  return activity
+}
+
+test.use({ serviceWorkers: 'block' })
+
+test('guest visits stay local and shared profiles survive reload, switch and sign out', async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  const activity = await offlineOrigins(context, baseURL!)
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const display = page.getByLabel('Display name')
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  async function create(name: string) {
+    await button('Create profile').click()
+    await page.getByLabel('What’s your name?').fill(name)
+    await button('Create profile').click()
+    await expect(display).toHaveValue(name)
+  }
+
+  await page.goto(home)
+  await expect(page.locator('main[data-ready=true]')).toBeVisible()
+  expect(activity.visits).toBe(0)
+  await button('Sign in').click()
+  await expect(button('Create profile')).toBeVisible()
+  await expect(page.getByRole('dialog')).not.toContainText(/nostr/i)
+  await create('Vega')
+  expect(activity.visits).toBe(1)
+  await button('Suit 4').click()
+  await button('Done').click()
+  await page.reload()
+  await button('Explorer profile').click()
+  await expect(display).toHaveValue('Vega')
+  await expect(button('Suit 4')).toHaveClass(/selected/)
+  await button('Switch profile').click()
+  await create('Altair')
+  await button('Switch profile').click()
+  await page.getByRole('button', { name: /Vega/ }).click()
+  await expect(display).toHaveValue('Vega')
+  await button('Sign out').click()
+  await expect(button('Sign in')).toBeVisible()
+
+  const before = activity.visits
+  await page.reload()
+  await expect(page.locator('main[data-ready=true]')).toBeVisible()
+  expect(activity.visits).toBe(before)
+  await button('Sign in').click()
+  await page.getByRole('button', { name: /Altair/ }).click()
+  await expect(display).toHaveValue('Altair')
+  await expect(page.getByRole('dialog')).not.toContainText(/nostr/i)
+  const leaked = await page.evaluate(() =>
+    [localStorage, sessionStorage].some((storage) => /nsec1[a-z0-9]{58}/.test(JSON.stringify(storage))),
+  )
+  expect(leaked).toBe(false)
+  expect(activity.unexpected).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test('extension sign-in, canceling pairing and key import stay scoped to the login screen', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  const activity = await offlineOrigins(context, baseURL!)
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const { generateSecretKey, getPublicKey } = await import('nostr-tools/pure')
+  const { nsecEncode } = await import('nostr-tools/nip19')
+  const extension = getPublicKey(generateSecretKey())
+  await page.addInitScript((key) => {
+    if (location.hostname === 'worlds.iris.to')
+      Object.assign(window, {
+        nostr: {
+          getPublicKey: async () => key,
+          signEvent: async () => {
+            throw Error('No signature needed for play')
+          },
+        },
+      })
+  }, extension)
+  await page.goto(home)
+  await button('Sign in').click()
+  await button('Sign in with remote signer').click()
+  await expect(page.getByLabel('Signer connection link')).toBeVisible()
+  await button('Cancel').click()
+  await button('Sign in with extension').click()
+  await expect(page.getByLabel('Display name')).toHaveValue('Pilot ' + extension.slice(0, 5))
+  await button('Switch profile').click()
+  await button('Sign in with a key').click()
+  const key = generateSecretKey()
+  await page.getByLabel('Secret key', { exact: true }).fill(nsecEncode(key))
+  await page.getByRole('dialog').getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(page.getByLabel('Display name')).toHaveValue('Pilot ' + getPublicKey(key).slice(0, 5))
+  await expect(page.getByRole('link', { name: 'Back up key' })).toBeVisible()
+  await expect(page.getByRole('dialog')).not.toContainText(/nostr/i)
+  expect(activity.unexpected).toEqual([])
+})

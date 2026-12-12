@@ -19,14 +19,23 @@ const run = (bin, ...args) => JSON.parse(execFileSync(bin, args, { encoding: 'ut
 const packages = Object.values(run('pnpm', 'licenses', 'list', '--prod', '--json')).flat()
 for (const p of packages) {
   if (
-    !/^(@noble\/|@scure\/|@hashtree\/|@msgpack\/|@fontsource-variable\/|nostr-tools$|svelte$|clsx$|esm-env$)/.test(
+    !/^(@noble\/|@scure\/|@hashtree\/|@iris\/|@msgpack\/|@fontsource-variable\/|nostr-social-graph$|minidenticons$|nostr-tools$|svelte$|clsx$|esm-env$)/.test(
       p.name,
     )
   )
     continue
   for (const path of p.paths) {
     const pkg = JSON.parse(readFileSync(join(path, 'package.json'), 'utf8'))
-    include(pkg.name + ' ' + pkg.version, read(path, /^license(\.md|\.txt)?$/i))
+    // Iris Kit archives declare MIT in their manifests and omit a LICENSE file.
+    const license =
+      pkg.name.startsWith('@iris/') && pkg.license === 'MIT'
+        ? 'Iris Kit (https://github.com/mmalmi/iris-kit) · MIT License\n\n' +
+          read('node_modules/nostr-social-graph', /^LICENSE$/).replace(
+            /^[\s\S]*?(?=Permission is hereby granted)/,
+            '',
+          )
+        : read(path, /^license(\.md|\.txt)?$/i)
+    include(pkg.name + ' ' + pkg.version, license)
   }
 }
 const crates = run(

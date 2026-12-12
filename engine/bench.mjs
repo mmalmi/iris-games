@@ -50,6 +50,22 @@ for (const size of [1200, 4000, 6_371_000]) {
   assert(Math.abs(Math.hypot(...physics.ball(id)) - size - 0.35) < 0.005)
 }
 
+// Check the production ABI on a tilted globe with the avatar under a moving sail.
+for (const size of [1200, 6_371_000]) {
+  const normal = [0, 0.6, 0.8]
+  const hub = normal.map((a) => a * (size + 5.84))
+  physics.reset(size, normal)
+  physics.rotor(hub, [0, -0.8, 0.6], normal, -0.55, 0.47)
+  let hits = 0,
+    displacement = 0
+  for (let i = 0; i < 180; i++) {
+    physics.step(dt, still, false)
+    if (physics.struck()) hits++
+    displacement = Math.max(displacement, Math.abs(physics.position()[0]))
+  }
+  assert(hits >= 1 && hits < 5 && displacement > 0.6, 'The rotating sail must knock the player aside')
+}
+
 // Keep the original small globe for comparable timings with 24 balls.
 function measure(mode) {
   physics.reset(radius, [0, 1, 0])

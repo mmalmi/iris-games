@@ -7,6 +7,13 @@ export interface Physics {
   obstacle(center: Vec3, radius: number): void
   /** Swap in the current neighbourhood without resetting the avatar or balls. */
   replaceObstacles(obs: Array<{ center: Vec3; radius: number }>): void
+  /** Oriented static geometry, cleared alongside ball obstacles. */
+  box(center: Vec3, axis: Vec3, up: Vec3, half: Vec3): void
+  trunk(center: Vec3, up: Vec3, halfHeight: number, radius: number): void
+  /** Hub in world metres, local +Z axis, local +Y up, radians and radians per second. */
+  rotor(center: Vec3, axis: Vec3, up: Vec3, angle: number, rate: number): void
+  /** True only on a step where a rotating blade hit the player. */
+  struck(): boolean
   /** Returns a reusable slot in [0, BALL_LIMIT). */
   toss(center: Vec3, velocity: Vec3, radius: number): number
   /** Advance the simulation by a fixed step. Wish is in metres per second. */
@@ -19,6 +26,10 @@ export interface Physics {
 interface Engine extends WebAssembly.Exports {
   memory: WebAssembly.Memory
   clear_obstacles(): void
+  box_obstacle(...args: [...Vec3, ...Vec3, ...Vec3, ...Vec3]): void
+  trunk(...args: [...Vec3, ...Vec3, number, number]): void
+  rotor(...args: [...Vec3, ...Vec3, ...Vec3, number, number]): void
+  struck(): number
   reset(radius: number, x: number, y: number, z: number, gravity: number): void
   obstacle(x: number, y: number, z: number, radius: number): void
   toss(x: number, y: number, z: number, vx: number, vy: number, vz: number, radius: number): number
@@ -62,6 +73,16 @@ export async function loadPhysics(): Promise<Physics> {
       engine.clear_obstacles()
       for (const { center, radius } of obs) engine.obstacle(...center, radius)
     },
+    box(center, axis, up, half) {
+      engine.box_obstacle(...center, ...axis, ...up, ...half)
+    },
+    trunk(center, up, halfHeight, radius) {
+      engine.trunk(...center, ...up, halfHeight, radius)
+    },
+    rotor(center, axis, up, angle, rate) {
+      engine.rotor(...center, ...axis, ...up, angle, rate)
+    },
+    struck: () => !!engine.struck(),
     toss(center, velocity, radius) {
       const id = engine.toss(...center, ...velocity, radius)
       slots = Math.max(slots, id + 1)

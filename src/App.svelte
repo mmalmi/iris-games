@@ -4,12 +4,14 @@
   import { arrival, landingPoint } from './places'
   import { worlds, mini } from './catalog'
   import { loadPhysics } from './physics'
-  import { parseWorld, type Prop, type World } from './world'
+  import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World } from './world'
+  import { record } from './ambience'
   import { Sound } from './sound'
   import Icon from './Icon.svelte'
   import Editor from './Editor.svelte'
   import type { Room, RoomStatus } from './social'
   import type { V } from './math'
+  import type { Account } from './accounts'
   const icons = worlds.map(mini),
     sound = new Sound()
   const colors = ['#ffc63e', '#ff8073', '#88ffdf', '#ae91ff', '#aceeff', '#fdffd8']
@@ -40,10 +42,32 @@
     mode: RoomStatus = 'local',
     chat = '',
     log: { name: string; text: string }[] = []
-  let guest = 'Pilot ' + Math.floor(1000 + Math.random() * 9000),
+  const guestName = 'Pilot ' + Math.floor(1000 + Math.random() * 9000)
+  let guest = guestName,
     color = colors[0],
+    draftName = '',
+    draftColor = '',
     peerCount = 0
+  let account: Account | undefined
+  const startup = new AbortController()
   let aim: HTMLDivElement, modal: HTMLDialogElement
+  let locked = false
+  let nearby: Prop | undefined,
+    playing = false
+  let track: SoundId | 'auto' | 'synth' = 'auto',
+    formula = record,
+    previewing = false
+  let previewTimer: ReturnType<typeof setTimeout>
+  const soundLabels = {
+    wind: 'Wind',
+    surf: 'Waves',
+    forest: 'Birds and leaves',
+    mill: 'Windmill',
+    crystal: 'Wind chimes',
+    fire: 'Crackling fire',
+    night: 'Night insects',
+    silent: 'Silent',
+  }
   let hintTimer: ReturnType<typeof setTimeout>,
     loadId = 0
   let dragId = -1,
@@ -58,6 +82,7 @@
     library: 'My worlds',
     help: 'Flight manual',
     profile: 'Your explorer',
+    login: 'Sign in',
     share: 'Share planet',
     chat: 'Planet chat',
   }
@@ -124,12 +149,71 @@
       notice('Select the link and copy it manually.')
     }
   }
+  function setExplorer(next?: Account) {
+    if (landed) void join()
+    account = next
+    color = colors[0]
+    guest = next ? next.name?.slice(0, 32) || 'Pilot ' + next.pubkey.slice(0, 5) : guestName
+    if (!next) return
+    try {
+      const saved = JSON.parse(localStorage.getItem('iris-worlds.explorer.' + next.pubkey) || 'null')
+      if (colors.includes(saved?.color)) color = saved.color
+      if (typeof saved?.name === 'string') guest = saved.name.slice(0, 32)
+    } catch {
+      /* Preferences are optional. */
+    }
+  }
+  function saveExplorer() {
+    guest = draftName.trim() || 'Explorer'
+    color = draftColor
+    if (account) {
+      try {
+        localStorage.setItem('iris-worlds.explorer.' + account.pubkey, JSON.stringify({ name: guest, color }))
+      } catch {
+        notice('Your explorer will reset on reload.')
+      }
+    }
+    closePanel()
+  }
+  async function signOut() {
+    const { iris } = await import('./accounts')
+    await iris.signOut({ localOnly: true })
+    iris.destroy()
+    setExplorer()
+    closePanel()
+  }
   function avatar(pos: V, dir: V) {
     place = game.place
     flying = game.flying
+    if (nearby !== game.nearby) nearby = game.nearby
+    playing = !!nearby && game.playing === nearby.id
     room?.update({ position: pos, direction: dir, color, name: guest.trim() || 'Explorer' })
   }
+  function interact(note = 0) {
+    if (!nearby) return
+    if (!volume) volume = sound.toggle()
+    game.interact(note)
+    canvas.focus({ preventScroll: true })
+  }
+  function stopPreview() {
+    clearTimeout(previewTimer)
+    if (previewing) sound.scene(null)
+    previewing = false
+  }
+  function previewSound() {
+    if (previewing) return stopPreview()
+    try {
+      const synth = parseSynth({ formula })
+      if (!volume) volume = sound.toggle()
+      sound.scene({ synth: { ...synth, id: -1, distance: 2, speed: 0, gain: 0.85, pan: 0 } })
+      previewing = true
+      previewTimer = setTimeout(stopPreview, 5000)
+    } catch (e) {
+      notice((e as Error).message)
+    }
+  }
   async function join(address = '') {
+    if (address) startup.abort()
     const id = ++loadId
     room?.close()
     room = undefined
@@ -191,6 +275,7 @@
   }
   function leave() {
     if (!landed) return
+    nearby = undefined
     room?.close()
     room = undefined
     game.peers.clear()
@@ -204,6 +289,7 @@
     sound.chime(330, 392, 494)
   }
   function closePanel() {
+    stopPreview()
     if (panel === 'edit') game.setWorld(current)
     panel = ''
     modal?.close()
@@ -212,6 +298,12 @@
   }
   function open(name: string) {
     if (!ready) return
+    if (name === 'login' || name === 'profile') startup.abort()
+    if (name === 'profile') {
+      draftName = guest
+      draftColor = color
+    }
+    game.releaseMouse()
     game.paused = true
     panel = name
     copied = false
@@ -223,10 +315,17 @@
     modal.showModal()
     void tick().then(() => {
       modal.scrollTop = 0
-      if (name === 'chat') chatEnd?.scrollIntoView({ block: 'end' })
+      if (name === 'chat') {
+        modal.querySelector('input')?.focus({ preventScroll: true })
+        chatEnd?.scrollIntoView({ block: 'end' })
+      }
     })
   }
   const tools: { kind: Prop['kind']; label: string; detail: string }[] = [
+    { kind: 'piano', label: 'Piano', detail: 'Play eight notes' },
+    { kind: 'gramophone', label: 'Gramophone', detail: 'Play a looping record' },
+    { kind: 'dog', label: 'Dog', detail: 'Barks when you approach' },
+    { kind: 'hammer', label: 'Hammer', detail: 'Tap out a beat' },
     { kind: 'spring', label: 'Spring mushroom', detail: 'Step on it to bounce' },
     { kind: 'lantern', label: 'Glow lantern', detail: 'Mark a path at night' },
     { kind: 'pine', label: 'Pine tree', detail: 'Grow your own grove' },
@@ -234,8 +333,10 @@
   function build(kind?: Prop['kind']) {
     try {
       const props = current.props ?? []
+      const audio =
+        !kind || track === 'auto' ? undefined : track === 'synth' ? parseSynth({ formula }) : track
       const list = kind
-        ? [...props, { id: (props.at(-1)?.id ?? 0) + 1, kind, at: game.placement() }]
+        ? [...props, { id: (props.at(-1)?.id ?? 0) + 1, kind, at: game.placement(kind), sound: audio }]
         : props.slice(0, -1)
       const w = parseWorld(JSON.stringify({ ...current, props: list }))
       const saves = [w, ...saved.filter((old) => JSON.stringify(old) !== JSON.stringify(w))]
@@ -244,6 +345,7 @@
       saved = saves
       index = -1
       game.setProps(list)
+      track = 'auto'
       link = hash = ''
       copied = false
       history.replaceState(null, '', location.pathname)
@@ -265,14 +367,24 @@
   }
   function keyboard(e: KeyboardEvent) {
     if (!ready || panel || e.ctrlKey || e.altKey || e.metaKey) return
-    if (e.key === 'Escape' && landed) leave()
+    if (e.key === 'Escape' && landed && !e.repeat) {
+      if (locked || game.mouseLocked) game.releaseMouse()
+      else leave()
+    }
     if (landed && !e.repeat && e.code === 'KeyG') fly()
+    if (landed && !e.repeat && nearby) {
+      if (e.code === 'KeyE') interact()
+      if (nearby.kind === 'piano' && /^[1-8]$/.test(e.key)) interact(Number(e.key) - 1)
+    }
     if (landed && e.code === 'KeyB' && !flying) open('build')
     if (landed && e.code === 'KeyM') open('places')
     if (e.key === 'ArrowRight' && !landed) next(1)
     if (e.key === 'ArrowLeft' && !landed) next(-1)
-    if (e.key === 'Enter' && e.target === canvas && !landed) land()
-    if (e.key === 'Enter' && e.target === canvas && landed) open('chat')
+    if (e.key === 'Enter' && e.target === canvas && !e.repeat) {
+      e.preventDefault()
+      if (landed) open('chat')
+      else land()
+    }
     if (e.key === '?') open('help')
   }
   function move(e: PointerEvent) {
@@ -287,6 +399,14 @@
   }
   onMount(() => {
     try {
+      if (localStorage.getItem('iris:shared-login:selection')) {
+        void import('./accounts')
+          .then(({ restore }) => restore(startup.signal))
+          .then((profile) => {
+            if (profile && !startup.signal.aborted) setExplorer(profile)
+          })
+          .catch(() => notice('Could not restore your profile. Playing as a guest.'))
+      }
       saved = (JSON.parse(localStorage.getItem(storage) || '[]') as World[]).map((w) =>
         parseWorld(JSON.stringify(w)),
       )
@@ -298,6 +418,9 @@
       .then(async (physics) => {
         if (!active) return
         game = new Game(canvas, physics, {
+          sound,
+          mouse: (value) => (locked = value),
+          lockError: () => notice('Mouse capture unavailable. Drag to look around.'),
           score: (n) => {
             score = n
             if (n) {
@@ -325,6 +448,8 @@
         console.error(e)
       })
     return () => {
+      stopPreview()
+      startup.abort()
       active = false
       loadId++
       clearTimeout(hintTimer)
@@ -381,12 +506,17 @@
         <button class="glass square" onclick={() => open('help')} aria-label="Controls"
           ><Icon name="help" size={22} /></button
         >
-        <button
-          class="portrait"
-          style:--suit={color}
-          onclick={() => open('profile')}
-          aria-label="Explorer profile"><span></span></button
-        >
+        {#if !account && !landed}
+          <button class="glass login" onclick={() => open('login')}>Sign in</button>
+        {:else}
+          <button
+            class="portrait"
+            title={guest}
+            style:--suit={color}
+            onclick={() => open('profile')}
+            aria-label="Explorer profile"><span></span></button
+          >
+        {/if}
       </nav>
     </header>
     {#if !landed}
@@ -439,9 +569,44 @@
         <button class="glass" onclick={fly}
           ><Icon name="rocket" size={17} />{flying ? 'Touch down' : 'Fly'}</button
         >
+        <button
+          class="glass compact-audio"
+          aria-label={volume ? 'Mute audio' : 'Enable audio'}
+          onclick={() => (volume = sound.toggle())}
+        >
+          <Icon name={volume ? 'sound' : 'muted'} size={16} />
+        </button>
       </div>
+      {#if nearby && !flying}
+        <div class="interact">
+          {#if nearby.kind === 'piano'}
+            <div class="keyboard glass">
+              {#each ['C', 'D', 'E', 'F', 'G', 'A', 'B', 'C'] as label, i}
+                <button aria-label={'Play ' + label + ' ' + (i + 1)} onclick={() => interact(i)}
+                  >{label}<small>{i + 1}</small></button
+                >
+              {/each}
+            </div>
+          {:else}
+            <button class="accent" onclick={() => interact()}>
+              <kbd aria-hidden="true">E</kbd>
+              {nearby.kind === 'dog'
+                ? 'Pet dog'
+                : nearby.kind === 'hammer'
+                  ? 'Strike hammer'
+                  : playing
+                    ? 'Stop record'
+                    : 'Play record'}
+            </button>
+          {/if}
+        </div>
+      {/if}
       <div class="keys glass">
-        <kbd>WASD</kbd> Move <kbd>Drag</kbd> Look {#if !flying}<kbd>Space</kbd> Jump <kbd>F</kbd> Toss
+        <kbd>WASD</kbd> Move
+        {#if locked}<kbd>Esc</kbd> Release mouse{:else}<kbd
+            >{typeof canvas.requestPointerLock === 'function' ? 'Click' : 'Drag'}</kbd
+          > Look{/if}
+        {#if !flying}<kbd>Space</kbd> Jump <kbd>F</kbd> Toss
           <kbd>B</kbd> Build{/if} <kbd>G</kbd>
         {flying ? 'Touch down' : 'Fly'} <kbd>↵</kbd> Chat
       </div>
@@ -495,12 +660,39 @@
       >
     {/each}
   {:else if panel === 'build'}
-    <p>Place an object two steps ahead. This saves a separate copy and moves you to its local room.</p>
-    {#each tools as tool}
-      <button class="saveItem" disabled={current.props?.length === 16} onclick={() => build(tool.kind)}
-        ><Icon name="plus" /><span>{tool.label}<small>{tool.detail}</small></span></button
+    <p>Pick an object to place it two steps ahead and save a new copy in My worlds.</p>
+    <label
+      >Object sound<select bind:value={track} onchange={stopPreview}>
+        <option value="auto">Automatic</option>
+        <option value="synth">Custom synth</option>
+        {#each sounds as s}<option value={s}>{soundLabels[s]}</option>{/each}
+      </select></label
+    >
+    {#if track === 'synth'}
+      <label
+        >Sound formula<textarea
+          rows="3"
+          maxlength="220"
+          spellcheck="false"
+          oninput={stopPreview}
+          bind:value={formula}
+        ></textarea></label
       >
-    {/each}
+      <p class="math">
+        Use t for seconds, d for distance and v for speed. Try sin, cos, abs, sqrt, floor, min and max. Only
+        the nearest synth plays.
+      </p>
+      <button class="secondary wide" onclick={previewSound}
+        ><Icon name="sound" />{previewing ? 'Stop preview' : 'Preview sound'}</button
+      >
+    {/if}
+    <div class="palette">
+      {#each tools as tool}
+        <button class="saveItem" disabled={current.props?.length === 16} onclick={() => build(tool.kind)}
+          ><Icon name="plus" /><span>{tool.label}<small>{tool.detail}</small></span></button
+        >
+      {/each}
+    </div>
     {#if current.props?.length}<button class="wide secondary" onclick={() => build()}
         >Undo last object ({current.props.length}/16)</button
       >{/if}
@@ -525,13 +717,17 @@
       on foot.
     </p>
     <p>
-      Move with WASD, drag to look, press Space to jump and F to toss a ball. On touchscreens use the joystick
-      and action buttons.
+      Move with WASD. Click the planet to look around with your mouse. Esc releases it. You can also drag to
+      look. Press Space to jump and F to toss a ball. On touchscreens use the joystick and action buttons.
     </p>
     <p>
       G toggles flight. Press M to visit a town or B to place an object. Press Enter to chat and Esc to return
       to orbit. Use Remix to change a planet and save your own version.
     </p>
+    <p>
+      Get close and press E to use an object, or play the piano with 1–8. Turn sound on to hear the landscape.
+    </p>
+    <button class="secondary wide" onclick={() => open('profile')}>Your explorer</button>
     <button class="secondary wide" onclick={() => (volume = sound.toggle())}
       ><Icon name={volume ? 'sound' : 'muted'} /> Sound {volume ? 'on' : 'off'}</button
     >
@@ -554,19 +750,50 @@
     <button class="accent wide" disabled={!link} onclick={copy}
       ><Icon name={copied ? 'check' : 'copy'} />{copied ? 'Copied' : 'Copy link'}</button
     >
-    <p>To play together across devices, both land and choose the same Nostr relay in Planet chat.</p>
+    <p>To play together across devices, land and choose the same relay in Planet chat.</p>
+  {:else if panel === 'login'}
+    {#await import('./SignIn.svelte')}
+      <p role="status">Opening Iris Login…</p>
+    {:then module}
+      <svelte:component
+        this={module.default}
+        current={account}
+        select={(profile: Account) => {
+          setExplorer(profile)
+          open('profile')
+        }}
+        back={() => open('profile')}
+      />
+    {:catch}
+      <p role="alert">Sign-in unavailable. You can still play as a guest.</p>
+    {/await}
   {:else if panel === 'profile'}
-    <p>Choose your suit and guest name. A temporary Nostr key signs your presence each time you land.</p>
-    <label>Display name<input bind:value={guest} maxlength="32" /></label>
+    {#if account}
+      <div class="row">
+        <b>{account.npub.slice(0, 11)}…{account.npub.slice(-5)}</b>
+        {#if account.method === 'nsec'}<a
+            class="tiny"
+            target="_blank"
+            rel="noopener noreferrer"
+            href={'https://login.iris.to/#backup=' + account.npub}>Back up key</a
+          >{/if}
+      </div>
+    {/if}
+    <p>Choose your suit and the name other explorers see.</p>
+    <label>Display name<input bind:value={draftName} maxlength="32" /></label>
     <div class="choices suits">
       {#each colors as c, i}<button
           aria-label={'Suit ' + (i + 1)}
-          class:selected={color === c}
+          class:selected={draftColor === c}
           style:background={c}
-          onclick={() => (color = c)}
+          onclick={() => (draftColor = c)}
         ></button>{/each}
     </div>
-    <button class="accent wide" onclick={closePanel}>Done</button>
+    <button class="accent wide" onclick={saveExplorer}>Done</button>
+    <div class="row">
+      <button onclick={() => open('login')}>{account ? 'Switch profile' : 'Sign in'}</button>
+      {#if account}<button onclick={signOut}>Sign out</button>{/if}
+    </div>
   {:else if panel === 'chat'}
     <div class="row">
       <b>{mode === 'local' ? 'Local tabs' : mode === 'connected' ? 'Public relay' : mode}</b><span
@@ -596,7 +823,7 @@
       /><button class="accent square" aria-label="Send"><Icon name="send" /></button>
     </form>
     <details>
-      <summary>Connect a Nostr relay</summary>
+      <summary>Connect a relay</summary>
       <p>
         The selected relay and other subscribers can read your name, location on this planet and chat. Only
         use a relay you choose.

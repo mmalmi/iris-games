@@ -4,6 +4,7 @@ import {
   mul,
   norm,
   cross,
+  dot,
   len,
   up,
   front,
@@ -27,8 +28,15 @@ import { Surface } from './surface'
 import { PLAYER_RADIUS, type Physics } from './physics'
 import type { Prop, World } from './world'
 import type { Pose } from './social'
+import type { Sound } from './sound'
+import { ambience, type Trigger } from './ambience'
+import { instrument, mallet } from './instruments'
+import { placedSolids } from './obstacles'
 
 interface Hooks {
+  sound: Sound
+  mouse: (locked: boolean) => void
+  lockError: () => void
   score: (stars: number) => void
   names: (labels: { x: number; y: number; name: string }[]) => void
   pose: (pos: V, dir: V) => void
@@ -106,6 +114,15 @@ export class Game {
   private shapes: Shape[] = []
   private prefabs: Record<Prop['kind'], Shape>
   private placed: { prop: Prop; frame: Frame }[] = []
+  private mallet: Shape
+  private hit?: { prop: Prop; start: number; struck: boolean; pan: number }
+  private trigger?: Trigger
+  private dogs = new Set<number>()
+  private lastBark = -Infinity
+  private listenAt = 0
+  private listener?: { pos: V; time: number }
+  nearby?: Prop
+  playing?: number
   private onSpring = false
   private avatar: Shape
   private moon: Shape
@@ -117,7 +134,7 @@ export class Game {
   private collected = 0
   private lastLabel = 0
   private moving = 0
-  private pointer?: { id: number; x: number; y: number }
+  private pointer?: { id: number; x: number; y: number; travel: number }
   private raf = 0
   private last = 0
   private dt = 0
@@ -152,7 +169,12 @@ export class Game {
       pine: r.upload(prefab('pine')),
       lantern: r.upload(prefab('lantern')),
       spring: r.upload(prefab('spring')),
+      dog: r.upload(instrument('dog')),
+      hammer: r.upload(instrument('hammer')),
+      gramophone: r.upload(instrument('gramophone')),
+      piano: r.upload(instrument('piano')),
     }
+    this.mallet = r.upload(mallet())
     this.ball = r.upload(orb())
     this.rotor = r.upload(blades())
     const spot = new Mesh()
@@ -163,10 +185,10 @@ export class Game {
     canvas.addEventListener(
       'pointerdown',
       (e) => {
-        if (this.pointer || this.paused) return
+        if (this.pointer || this.paused || this.mouseLocked) return
         this.spin = false
         canvas.setPointerCapture(e.pointerId)
-        this.pointer = { id: e.pointerId, x: e.clientX, y: e.clientY }
+        this.pointer = { id: e.pointerId, x: e.clientX, y: e.clientY, travel: 0 }
       },
       options,
     )
@@ -174,16 +196,54 @@ export class Game {
       'pointermove',
       (e) => {
         const p = this.pointer
-        if (p?.id !== e.pointerId || this.paused) return
+        if (p?.id !== e.pointerId || this.paused || this.mouseLocked) return
         const x = e.clientX - p.x,
           y = e.clientY - p.y
         this.turn(x, y)
+        p.travel += Math.hypot(x, y)
         p.x = e.clientX
         p.y = e.clientY
       },
       options,
     )
     canvas.addEventListener('lostpointercapture', () => (this.pointer = undefined), options)
+    canvas.addEventListener(
+      'pointerup',
+      (e) => {
+        const p = this.pointer
+        if (
+          !this.landed ||
+          this.paused ||
+          e.pointerType !== 'mouse' ||
+          e.button !== 0 ||
+          p?.id !== e.pointerId ||
+          p.travel > 5 ||
+          !canvas.requestPointerLock
+        )
+          return
+        canvas.focus({ preventScroll: true })
+        // Older browsers only report errors via pointerlockerror.
+        canvas.requestPointerLock()?.catch(() => {})
+      },
+      options,
+    )
+    document.addEventListener('pointerlockerror', hooks.lockError, options)
+    document.addEventListener(
+      'pointerlockchange',
+      () => {
+        this.pointer = undefined
+        if (this.paused || !this.landed || document.hidden) this.releaseMouse()
+        hooks.mouse(this.mouseLocked)
+      },
+      options,
+    )
+    canvas.addEventListener(
+      'mousemove',
+      (e) => {
+        if (this.mouseLocked && this.landed && !this.paused) this.turn(e.movementX, e.movementY)
+      },
+      options,
+    )
     canvas.addEventListener(
       'wheel',
       (e) => {
@@ -214,19 +274,34 @@ export class Game {
       options,
     )
     window.addEventListener('keyup', (e) => this.held.delete(e.code), options)
-    window.addEventListener('blur', () => this.stopMoving(), options)
+    window.addEventListener(
+      'blur',
+      () => {
+        this.releaseMouse()
+        this.stopMoving()
+      },
+      options,
+    )
     document.addEventListener(
       'visibilitychange',
       () => {
         this.stopMoving()
         if (document.hidden) {
+          this.releaseMouse()
           cancelAnimationFrame(this.raf)
           this.last = 0
         } else this.raf = requestAnimationFrame(this.frame)
+        this.hooks.sound.setHidden(document.hidden)
       },
       options,
     )
     this.raf = requestAnimationFrame(this.frame)
+  }
+  get mouseLocked() {
+    return document.pointerLockElement === this.canvas
+  }
+  releaseMouse() {
+    if (this.mouseLocked) document.exitPointerLock()
   }
   private turn(dx: number, dy: number) {
     this.pitch = clamp(this.pitch + (this.landed ? -1 : 1) * dy * 0.005, this.landed ? -0.18 : -1.35, 1.35)
@@ -240,7 +315,6 @@ export class Game {
   }
   setWorld(w: World) {
     this.w = w
-    this.setProps(w.props ?? [])
     this.yaw = 0
     this.pitch = -0.144
     this.zoom = 1
@@ -252,6 +326,7 @@ export class Game {
     this.shapes.forEach((s) => this.renderer.discard(s))
     this.surface?.dispose()
     this.surface = new Surface(w, this.renderer, this.physics)
+    this.setProps(w.props ?? [])
     this.home = nearby(mill, w.radius, -3.6, -21)
     this.scene = planet(w)
     const { mesh, shade, sky } = this.scene
@@ -268,11 +343,113 @@ export class Game {
   }
   setProps(props: Prop[]) {
     this.placed = props.map((prop) => ({ prop, frame: Frame.at(new Mesh(), norm(prop.at), this.R) }))
+    this.surface.setObjects(this.placed.flatMap(placedSolids))
+    this.resetSounds()
     this.onSpring = false
   }
-  placement(): V {
+  private resetSounds() {
+    this.trigger = undefined
+    this.nearby = this.playing = this.listener = this.hit = undefined
+    this.listenAt = 0
+    this.dogs.clear()
+    this.hooks.sound.scene(null)
+  }
+  private pan(point: V) {
+    const p = this.location()
+    return clamp(dot(cross(this.heading, norm(p)), norm(sub(point, p))), -1, 1)
+  }
+  private cue(prop: Prop, pan: number, key = 0) {
+    const sound = this.hooks.sound
+    if (typeof prop.sound === 'object') {
+      const semitones = prop.kind === 'piano' ? [0, 2, 4, 5, 7, 9, 11, 12][key] : 0
+      this.trigger = { id: prop.id, start: this.time, rate: 2 ** (semitones / 12) }
+      this.listenAt = 0
+    } else if (prop.kind === 'hammer') sound.knock(pan)
+    else if (prop.kind === 'dog') sound.bark(pan)
+    else sound.piano(key)
+  }
+  private listen() {
+    const p = this.location(),
+      sound = this.hooks.sound
+    if (this.hit && !this.hit.struck && this.time - this.hit.start >= 0.17) {
+      this.hit.struck = true
+      this.cue(this.hit.prop, this.hit.pan)
+    }
+    if (this.time < this.listenAt) return
+    this.listenAt = this.time + 0.125
+    let nearest = 3.8
+    this.nearby = undefined
+    for (const { prop, frame } of this.placed) {
+      if (prop.sound === 'silent' || !['piano', 'gramophone', 'dog', 'hammer'].includes(prop.kind)) continue
+      const distance = len(sub(frame.p, p))
+      if (distance < nearest) {
+        nearest = distance
+        this.nearby = prop
+      }
+      if (prop.kind === 'dog') {
+        if (distance > 8) this.dogs.delete(prop.id)
+        if (sound.enabled && distance < 5 && !this.dogs.has(prop.id)) {
+          this.dogs.add(prop.id)
+          if (this.time - this.lastBark > 2) {
+            this.cue(prop, this.pan(frame.p))
+            this.lastBark = this.time
+          }
+        }
+      }
+    }
+    if (!sound.enabled) return
+    const speed = this.listener
+      ? len(sub(p, this.listener.pos)) / Math.max(0.001, this.time - this.listener.time)
+      : 0
+    this.listener = { pos: p, time: this.time }
+    if (this.trigger && this.time - this.trigger.start > 1) this.trigger = undefined
+    sound.scene(
+      ambience(
+        this.w,
+        p,
+        this.heading,
+        Math.min(speed, 70),
+        this.surface.grove(p),
+        this.towns,
+        this.placed,
+        this.playing,
+        this.trigger,
+      ),
+    )
+  }
+  interact(key = 0) {
+    if (!this.landed || this.flying || this.paused) return
+    const target = this.placed.find((o) => o.prop === this.nearby)
+    if (!target || len(sub(target.frame.p, this.location())) > 4) return
+    const { prop, frame } = target,
+      pan = this.pan(frame.p)
+    switch (prop.kind) {
+      case 'gramophone':
+        this.playing = this.playing === prop.id ? undefined : prop.id
+        this.listenAt = 0
+        break
+      case 'piano':
+        this.cue(prop, pan, key)
+        break
+      case 'hammer':
+        if (!this.hit || this.time - this.hit.start > 0.34)
+          this.hit = { prop, start: this.time, pan, struck: false }
+        break
+      case 'dog':
+        if (this.time - this.lastBark > 0.5) {
+          this.lastBark = this.time
+          this.cue(prop, pan)
+        }
+        break
+    }
+  }
+  placement(kind: Prop['kind']): V {
     if (this.flying) throw Error('Touch down first to build.')
-    const pos = mul(norm(add(this.physics.position(), mul(this.heading, 2.1))), this.R)
+    // Keep instruments visible beside the avatar in the third-person camera.
+    const p = this.physics.position()
+    const ahead = add(p, mul(this.heading, 2.1))
+    const beside = ['piano', 'gramophone', 'dog', 'hammer'].includes(kind) ? 1.55 : 0
+    const pos = mul(norm(add(ahead, mul(cross(this.heading, norm(p)), beside))), this.R)
     if (
       this.surface.blocked(pos, 1) ||
       this.placed.some((o) => len(sub(o.frame.p, pos)) < 1.6) ||
@@ -285,10 +462,16 @@ export class Game {
     return this.flight ? mul(this.flight, this.R + 21) : this.physics.position()
   }
   reset(requested: V = this.home, keepScore = false) {
+    this.listener = undefined
+    this.nearby = undefined
+    this.listenAt = 0
     this.flight = undefined
     const R = this.R
     this.surface.update(requested, true)
-    const safe = !this.surface.blocked(mul(requested, R + PLAYER_RADIUS), PLAYER_RADIUS - 0.005)
+    const clear = (n: V, margin: number) =>
+      !this.surface.blocked(mul(n, R + PLAYER_RADIUS), PLAYER_RADIUS + margin) &&
+      !this.surface.blocked(mul(n, R + PLAYER_RADIUS + 0.82), 0.37 + margin)
+    const safe = clear(requested, -0.005)
     let spawn = requested
     if (!safe) {
       spawn = this.home
@@ -299,7 +482,7 @@ export class Game {
           (2 + i * 0.34) * Math.cos(i * 2.4),
           (2 + i * 0.34) * Math.sin(i * 2.4),
         )
-        if (!this.surface.blocked(mul(next, R + PLAYER_RADIUS), 0.53)) {
+        if (clear(next, 0.08)) {
           spawn = next
           break
         }
@@ -359,6 +542,8 @@ export class Game {
     this.canvas.focus({ preventScroll: true })
   }
   orbit() {
+    this.releaseMouse()
+    this.resetSounds()
     this.stopMoving()
     this.moving = 0
     this.landed = false
@@ -399,11 +584,11 @@ export class Game {
       return
     }
     const touching = this.placed.some((o) => o.prop.kind === 'spring' && len(sub(o.frame.p, p)) < 0.96)
-    this.physics.step(
-      1 / 60,
-      mul(norm(wish), 6 * this.moving),
-      this.jumpQueued || (touching && !this.onSpring),
-    )
+    const jump = this.jumpQueued || (touching && !this.onSpring)
+    const launching = jump && this.physics.grounded()
+    this.physics.step(1 / 60, mul(norm(wish), 6 * this.moving), jump)
+    if (this.physics.struck()) this.hooks.sound.knock(0)
+    if (launching && !this.physics.grounded()) this.hooks.sound.jump()
     if (this.physics.grounded() || touching) this.onSpring = touching
     this.jumpQueued = false
     const site = this.sites[this.collected]
@@ -426,20 +611,24 @@ export class Game {
     if (ms - this.last < interval) return
     const d = Math.min(0.09, (ms - (this.last || ms - 16)) * 0.001)
     this.last = ms
-    this.time += d
+    if (!this.paused) this.time += d
     if (this.paused) this.stopMoving()
     if (this.landed) {
       if (!this.paused) this.dt += d
       while (this.dt >= 1 / 60) {
         this.tick()
+        this.surface.rotate(1 / 60)
         this.dt -= 1 / 60
       }
+      if (!this.paused) this.listen()
       this.hooks.pose(this.location(), this.facing)
-    }
+    } else if (!this.paused) this.surface.rotate(d)
     if (this.spin && !this.reduced && !this.paused) this.yaw = 0.2 * Math.sin(this.time * 0.075)
     this.view = clamp(this.view + (this.landed ? 1 : -1) * (this.reduced ? 1 : d * 1.03))
     const t = this.view * this.view * (3 - 2 * this.view)
     this.render(t)
+    const view = t === 1 ? 'surface' : t === 0 ? 'orbit' : 'travel'
+    if (this.canvas.dataset.view !== view) this.canvas.dataset.view = view
     if (this.canvas.dataset.biome !== this.w.biome) this.canvas.dataset.biome = this.w.biome
   }
   private render(t: number) {
@@ -484,8 +673,7 @@ export class Game {
       }
       r.draw(this.shapes[0])
       r.draw(this.shapes[1], undefined, white, true)
-      if (this.w.landmark === 'windmill')
-        r.draw(this.rotor, this.scene.hub.spin(0.62 + this.time * 0.47).matrix())
+      if (this.w.landmark === 'windmill') r.draw(this.rotor, this.scene.hub.spin(this.surface.angle).matrix())
       const u = rotate(right, up, this.time * 0.012)
       r.draw(this.shapes[2], matrix(zero, u, up, cross(u, up)))
       return
@@ -501,7 +689,7 @@ export class Game {
     )
     const aim = add(p, mul(n, 0.85))
     r.begin(eye, aim, n, 1.11, air, this.w.sky, 1, this.yaw * 0.037)
-    this.surface.draw(origin, this.rotor, this.time, eye, aim, aspect)
+    this.surface.draw(origin, this.rotor, eye, aim, aspect)
     if (!this.flight) r.draw(this.shadow, matrix(mul(n, 0.003), east(n), n, cross(east(n), n)), white, true)
     r.draw(this.avatar, avatarFrame(p, this.facing, this.moving, this.time, n), rgb(this.color))
     const labels: { x: number; y: number; name: string }[] = []
@@ -527,7 +715,26 @@ export class Game {
       const offset = sub(frame.p, origin)
       if (len(offset) > 95) continue
       const glow = prop.kind === 'lantern' ? 1 + 0.1 * Math.sin(this.time * 5 + prop.id) : 1
-      r.draw(this.prefabs[prop.kind], matrix(offset, frame.x, frame.y, frame.z), [glow, glow, glow])
+      const scale = prop.kind === 'piano' || prop.kind === 'gramophone' ? 1.4 : 1
+      r.draw(this.shadow, matrix(offset, mul(frame.x, scale), frame.y, mul(frame.z, scale)), white, true)
+      const bounce = prop.kind === 'dog' ? 1 + 0.025 * Math.sin(this.time * 4 + prop.id) : 1
+      r.draw(this.prefabs[prop.kind], matrix(offset, frame.x, mul(frame.y, bounce), frame.z), [
+        glow,
+        glow,
+        glow,
+      ])
+      if (prop.kind === 'hammer') {
+        const dt = this.hit?.prop === prop ? this.time - this.hit.start : 1
+        const angle =
+          dt < 0.17
+            ? 1.18 * (1 - (dt / 0.17) ** 2)
+            : 1.18 * Math.sin((Math.min(1, (dt - 0.17) / 0.28) * Math.PI) / 2)
+        const pivot = sub(frame.point(-0.7, 0.81, 0), origin)
+        r.draw(
+          this.mallet,
+          matrix(pivot, rotate(frame.x, frame.z, angle), rotate(frame.y, frame.z, angle), frame.z),
+        )
+      }
     }
     if (!this.flight)
       for (const id of this.drops) {
@@ -548,6 +755,7 @@ export class Game {
     }
   }
   dispose() {
+    this.releaseMouse()
     cancelAnimationFrame(this.raf)
     this.abort.abort()
     this.surface?.dispose()

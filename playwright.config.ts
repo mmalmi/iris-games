@@ -7,6 +7,8 @@ export default defineConfig({
   timeout: 40000,
   expect: { timeout: 8000 },
   use: {
+    // The headless shell rejects pointer lock. Use the full browser.
+    channel: 'chromium',
     baseURL,
     viewport: { width: 1170, height: 760 },
     launchOptions: { args: ['--enable-unsafe-swiftshader'] },

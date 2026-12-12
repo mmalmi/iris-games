@@ -1,24 +1,56 @@
+import { compileSynth } from './synth.ts'
+
 const biomes = ['meadow', 'dune', 'frost', 'twilight', 'ember', 'lagoon'] as const
 const skies = ['day', 'sunset', 'night'] as const
 const landmarks = ['lighthouse', 'windmill', 'cabin', 'crystals', 'none'] as const
 const limits = { trees: 95, rocks: 75, flowers: 170, moons: 3 }
 
-const kinds = ['spring', 'pine', 'lantern'] as const
-export type Prop = { id: number; kind: (typeof kinds)[number]; at: [number, number, number] }
+const kinds = ['spring', 'pine', 'lantern', 'piano', 'gramophone', 'dog', 'hammer'] as const
+export const sounds = ['wind', 'surf', 'forest', 'mill', 'crystal', 'fire', 'night', 'silent'] as const
+export type SoundId = (typeof sounds)[number]
+export type Synth = { formula: string }
+
+export function parseSynth(value: unknown): Synth {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== 1 ||
+    !Object.hasOwn(value, 'formula')
+  )
+    throw new Error('A programmable sound needs a single formula.')
+  const { formula } = value as Record<string, unknown>
+  if (typeof formula !== 'string') throw new Error('Expected a sound formula.')
+  compileSynth(formula)
+  return { formula }
+}
+
+export type Prop = {
+  id: number
+  kind: (typeof kinds)[number]
+  at: [number, number, number]
+  sound?: SoundId | Synth
+}
 
 function props(value: unknown): Prop[] {
   if (!Array.isArray(value) || value.length > 16)
     throw new Error('You can place up to 16 objects per planet.')
   const ids = new Set<number>()
   return value.map((item) => {
-    if (!item || Object.keys(item).length !== 3 || !Array.isArray(item.at) || item.at.length !== 3)
-      throw new Error('Invalid object.')
+    if (!item || !Array.isArray(item.at) || item.at.length !== 3) throw new Error('Invalid object.')
     const id = bounded('object ID', item.id, 65535, 1)
     if (ids.has(id)) throw new Error('Duplicate object.')
     ids.add(id)
     const at = item.at.map((x: unknown) => bounded('position', x, 10000000, -10000000)) as Prop['at']
     if (Math.abs(Math.hypot(...at) - 10000000) > 1) throw new Error('Place the object on the surface.')
-    return { id, kind: choice('object', item.kind, kinds), at }
+    const prop: Prop = { id, kind: choice('object', item.kind, kinds), at }
+    // Omission means automatic sound and preserves the exact bytes of older links.
+    if (item.sound !== undefined) {
+      prop.sound =
+        typeof item.sound === 'string' ? choice('sound', item.sound, sounds) : parseSynth(item.sound)
+    }
+    if (Object.keys(item).length !== Object.keys(prop).length) throw new Error('Unknown object field.')
+    return prop
   })
 }
 
@@ -268,6 +300,7 @@ export async function generateWorld(
 ): Promise<World> {
   if (!config.model.trim()) throw new Error('Enter a model name.')
   const world = parseWorld(JSON.stringify(base))
+  const { props: _placements, ...editable } = world
   const response = await fetch(chatEndpoint(config.endpoint), {
     method: 'POST',
     signal,
@@ -283,11 +316,12 @@ export async function generateWorld(
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: editor },
-        { role: 'user', content: JSON.stringify({ world, prompt: instruction(prompt) }) },
+        { role: 'user', content: JSON.stringify({ world: editable, prompt: instruction(prompt) }) },
       ],
     }),
   })
   const patch = decode(await modelReply(response))
   if (!Object.keys(patch).length) throw new Error('The model returned no changes.')
+  if (Object.hasOwn(patch, 'props')) throw new Error('Model edits cannot replace placed objects.')
   return parseWorld(JSON.stringify({ ...world, ...patch }))
 }
