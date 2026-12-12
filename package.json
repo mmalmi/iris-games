@@ -5,7 +5,7 @@
   "type": "module",
   "packageManager": "pnpm@10.28.2",
   "scripts": {
-    "physics": "cargo build --manifest-path engine/Cargo.toml --release --target wasm32-unknown-unknown --locked -j 3 && mkdir -p public && cp engine/target/wasm32-unknown-unknown/release/physics.wasm public/physics.wasm",
+    "physics": "cargo rustc --manifest-path engine/Cargo.toml --release --target wasm32-unknown-unknown --locked -j 3 -- -C link-arg=--max-memory=33554432 && mkdir -p public && cp engine/target/wasm32-unknown-unknown/release/physics.wasm public/physics.wasm",
     "dev": "pnpm physics && vite --host 127.0.0.1",
     "build": "pnpm physics && vite build && node scripts/notices.mjs && node scripts/headers.mjs",
     "preview": "vite preview --host 127.0.0.1",
@@ -13,7 +13,8 @@
     "test": "node --experimental-strip-types --test tests/*.test.ts && cargo test --locked --manifest-path engine/Cargo.toml -j 3",
     "e2e": "playwright test",
     "bench": "node --experimental-strip-types engine/bench.mjs",
-    "release:site": "sh scripts/release-site.sh"
+    "release:site": "sh scripts/release-site.sh",
+    "worlds": "node --experimental-strip-types scripts/worlds.ts"
   },
   "dependencies": {
     "@fontsource-variable/outfit": "5.3.1",

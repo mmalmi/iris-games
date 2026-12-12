@@ -9,16 +9,15 @@ import {
   type Hash,
 } from '@hashtree/core'
 
-// The renderer supports a flat directory of small, public, single-block
-// textures. Verify the pinned directory before reading any child identifiers.
-async function block(hash: Hash, limit: number, signal: AbortSignal) {
+// Both art and game packages use bounded, hash-verified same-origin blocks.
+export async function block(hash: Hash, limit: number, signal: AbortSignal) {
   const response = await fetch('./blocks/' + toHex(hash), {
     signal,
     mode: 'same-origin',
     redirect: 'error',
     credentials: 'omit',
   })
-  if (!response.ok || !response.body) throw Error('Missing art block')
+  if (!response.ok || !response.body) throw Error('Missing block')
   const reader = response.body.getReader()
   const buffer = new Uint8Array(limit)
   let length = 0
@@ -26,7 +25,7 @@ async function block(hash: Hash, limit: number, signal: AbortSignal) {
     for (;;) {
       const { value, done } = await reader.read()
       if (done) break
-      if (value.length > limit - length) throw Error('Oversized art block')
+      if (value.length > limit - length) throw Error('Oversized block')
       buffer.set(value, length)
       length += value.length
     }
@@ -34,10 +33,11 @@ async function block(hash: Hash, limit: number, signal: AbortSignal) {
     await reader.cancel()
   }
   const data = buffer.subarray(0, length)
-  if (!hashEquals(await sha256(data), hash)) throw Error('Art block failed verification')
+  if (!hashEquals(await sha256(data), hash)) throw Error('Block failed verification')
   return data
 }
 
+// Verify the pinned directory before reading any child identifiers.
 export async function openMaterials(nhash: string, signal: AbortSignal) {
   const cid = nhashDecode(nhash)
   const store = new MemoryStore()

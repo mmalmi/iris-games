@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "name": "Star Run",
+  "radius": 1200,
+  "seed": 42,
+  "biome": "meadow",
+  "gravity": 8,
+  "trees": 75,
+  "rocks": 20,
+  "flowers": 120,
+  "moons": 3,
+  "landmark": "none",
+  "sky": "sunset"
+}

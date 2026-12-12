@@ -17,13 +17,16 @@ export interface Physics {
   /** Returns a reusable slot in [0, BALL_LIMIT). */
   toss(center: Vec3, velocity: Vec3, radius: number): number
   /** Advance the simulation by a fixed step. Wish is in metres per second. */
-  step(dt: number, wish: Vec3, jump: boolean): void
+  step(dt: number, wish: Vec3, jump: boolean, events?: number, stars?: number): void
+  /** Worker-backed packages exchange at most one batch per rendered frame. */
+  readonly busy?: boolean
+  flush?(): void
   position(): Vec3
   grounded(): boolean
   ball(id: number): Vec3
 }
 
-interface Engine extends WebAssembly.Exports {
+export interface Engine extends WebAssembly.Exports {
   memory: WebAssembly.Memory
   clear_obstacles(): void
   box_obstacle(...args: [...Vec3, ...Vec3, ...Vec3, ...Vec3]): void

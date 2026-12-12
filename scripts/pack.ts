@@ -2,6 +2,7 @@ import { HashTree, LinkType, MemoryStore, nhashEncode, toHex, type DirEntry } fr
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
+import { buildGame } from './game-pack.ts'
 
 // Every block is public and stored just once. A Hashtree reader can use the
 // static /blocks/<sha256> files as a read-only store, including in dev.
@@ -32,11 +33,24 @@ export async function materialPack() {
   return { nhash, outputs }
 }
 
-export async function materialsPlugin(): Promise<Plugin> {
+export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin> {
   const { nhash, outputs } = await materialPack()
+  const game = await buildGame(project)
+  for (const [path, data] of game.outputs) outputs.set(path, data)
+  outputs.set(
+    'game.json',
+    new TextEncoder().encode(JSON.stringify({ nhash: game.nhash, blocks: './blocks/' }) + '\n'),
+  )
   return {
-    name: 'worlds-materials',
-    config: () => ({ define: { __MATERIALS_NHASH__: JSON.stringify(nhash) } }),
+    name: 'worlds-packs',
+    config: () => ({
+      define: {
+        __MATERIALS_NHASH__: JSON.stringify(nhash),
+        __GAME_NHASH__: JSON.stringify(game.nhash),
+        __GAME_TITLE__: JSON.stringify(game.title),
+        __GAME_OBJECTIVE__: JSON.stringify(game.objective),
+      },
+    }),
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const file = req.url?.slice(1) ?? ''
@@ -44,7 +58,7 @@ export async function materialsPlugin(): Promise<Plugin> {
         if (!bytes) return next()
         res.setHeader(
           'Content-Type',
-          file === 'materials.json' ? 'application/json' : 'application/octet-stream',
+          file.endsWith('.json') ? 'application/json' : 'application/octet-stream',
         )
         res.end(bytes)
       })

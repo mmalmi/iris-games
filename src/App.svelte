@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import { Game } from './game'
+  import type { GamePackage } from './game-package'
+  import type { Effects } from './worker-physics'
+  import { featured, featuredName, featuredObjective } from './games'
   import { arrival, landingPoint } from './places'
   import { worlds, mini } from './catalog'
   import { loadPhysics } from './physics'
@@ -29,6 +32,82 @@
   import type { Room, RoomStatus } from './social'
   import type { V } from './math'
   import type { Account } from './accounts'
+  const gameLink = location.hash.startsWith('#game=') ? location.hash : ''
+  let gamePackage: GamePackage | undefined
+  let launching = false,
+    opening = false,
+    localGame = false,
+    won = false,
+    points = 0
+  let launch: AbortController | undefined
+  let picker: HTMLInputElement
+  let lastCue = -Infinity
+  function goHome() {
+    if (localGame) location.reload()
+    else location.assign(location.pathname)
+  }
+  const effects: Effects = {
+    update(frame) {
+      if (!landed || !gamePackage) return
+      const goal = gamePackage.spec.goal
+      if (!won && frame.score >= goal) {
+        won = true
+        notice('Goal reached!')
+      }
+      points = frame.score
+      if (game.paused) return
+      const now = performance.now()
+      if (now - lastCue >= 150 && (frame.cue || frame.struck || frame.jumped)) {
+        lastCue = now
+        if (frame.cue) sound.chime([0, 440, 660, 880][frame.cue], 988)
+        else if (frame.struck) sound.knock(0)
+        else sound.jump()
+      }
+    },
+    stopped() {
+      closePanel()
+      leave()
+      notice('Game stopped. Its simulation exceeded a limit or returned an invalid result.')
+    },
+  }
+  async function readGame(files?: File[]) {
+    const { openGame, openFolder } = await import('./game-package')
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 10000)
+    try {
+      return files
+        ? await openFolder(files, controller.signal, effects)
+        : await openGame(gameLink, controller.signal, effects)
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+  async function boot() {
+    if (!gameLink) return loadPhysics()
+    gamePackage = await readGame()
+    return gamePackage.physics
+  }
+  async function openLocal() {
+    if (!picker.files?.length || opening) return
+    const id = loadId
+    opening = true
+    try {
+      if (picker.files.length > 16) throw Error()
+      const loaded = await readGame(Array.from(picker.files))
+      if (id !== loadId || panel !== 'library') return
+      gamePackage = loaded
+      localGame = true
+      if (location.hash) history.replaceState(null, '', location.pathname)
+      await loadLink()
+    } catch {
+      if (id !== loadId || panel !== 'library') return
+      closePanel()
+      notice('Select the output folder from a Worlds build.')
+    } finally {
+      if (picker) picker.value = ''
+      opening = false
+    }
+  }
   const icons = worlds.map(mini),
     sound = new Sound()
   const colors = ['#ffc63e', '#ff8073', '#88ffdf', '#ae91ff', '#aceeff', '#fdffd8']
@@ -122,7 +201,7 @@
     }
   }
   function saveLocation(force = false) {
-    if (!ready || !game || panel === 'edit') return
+    if (gamePackage || !ready || !game || panel === 'edit') return
     const now = performance.now()
     if (!force && now - lastSavedAt < 400) return
     const pose = game.state()
@@ -159,7 +238,7 @@
     if (clear && location.hash) history.replaceState(null, '', location.pathname)
     current = w
     index = i
-    game.setWorld(w)
+    game.setWorld(w, gamePackage?.physics, gamePackage?.spec.targets)
     link = hash = ''
     copied = false
     sound.chime(262, 392)
@@ -167,12 +246,19 @@
     if (persistLocation) saveLocation(true)
   }
   function next(delta: number) {
+    if (gamePackage) return
     const i = (Math.max(0, index) + delta + worlds.length) % worlds.length
     choose(worlds[i], i)
   }
   async function loadLink(restore = false) {
     const id = ++loadId,
       fragment = location.hash
+    if (gamePackage) {
+      choose(gamePackage.world, -1, false, false)
+      hash = gamePackage.nhash
+      link = localGame ? '' : location.origin + location.pathname + gameLink
+      return
+    }
     if (!fragment) {
       if (restore) {
         const saved = readLocation(store('sessionStorage'), store('localStorage'), '')
@@ -368,6 +454,7 @@
     else notice('Message not sent. Check the room connection.')
   }
   function fly() {
+    if (gamePackage) return
     game.fly()
     flying = game.flying
     canvas.focus({ preventScroll: true })
@@ -382,11 +469,28 @@
     sound.chime(330, 440, 523)
     saveLocation(true)
   }
-  function land() {
-    if (!ready || landed) return
+  async function land() {
+    if (!ready || landed || launching) return
     applyAudio()
+    if (gamePackage) {
+      launching = true
+      won = false
+      points = score = 0
+      const request = (launch = new AbortController())
+      const timer = setTimeout(() => request.abort(), 15000)
+      try {
+        await gamePackage.start(request.signal)
+      } catch {
+        gamePackage.physics.stop()
+        notice('Could not start this game. Check its files or try again.')
+        return
+      } finally {
+        clearTimeout(timer)
+        launching = false
+      }
+    }
     closePanel()
-    if (!game.landed) game.land()
+    if (!game.landed) game.land(!!gamePackage)
     landed = true
     place = game.place
     flying = game.flying
@@ -403,6 +507,7 @@
     landed = false
     loadId++
     game.orbit()
+    gamePackage?.physics.stop()
     peerCount = 0
     mode = 'local'
     log = []
@@ -419,7 +524,8 @@
     if (landed) canvas.focus({ preventScroll: true })
   }
   function open(name: string) {
-    if (!ready) return
+    if (!ready || launching) return
+    if (gamePackage && ['inventory', 'edit', 'build', 'places', 'library'].includes(name)) return
     if (name === 'login') startup.abort()
     if (name === 'profile') {
       draftName = guest
@@ -430,7 +536,7 @@
     panel = name
     copied = false
     if (name === 'share') {
-      pin = landed ? landingPoint(game.location()) : ''
+      pin = landed && !gamePackage ? landingPoint(game.location()) : ''
       pinEnabled = true
       void share()
     }
@@ -501,7 +607,7 @@
     }
   }
   function pickUp() {
-    if (!nearby || nearby !== game.reachable) return
+    if (gamePackage || !nearby || nearby !== game.reachable) return
     try {
       const { world, item } = take(current, nearby)
       changeObjects(world, [...inventory, item], label(item) + ' picked up')
@@ -510,6 +616,7 @@
     }
   }
   function drop(slot: number) {
+    if (gamePackage) return
     const item = inventory[slot]
     if (!item) return notice('Your inventory is empty.')
     try {
@@ -586,7 +693,7 @@
       notice('Local saves are unavailable.')
     }
     let active = true
-    void loadPhysics()
+    void boot()
       .then(async (physics) => {
         if (!active) return
         game = new Game(canvas, physics, {
@@ -595,6 +702,7 @@
           lockError: () => notice('Mouse capture unavailable. Drag to look around.'),
           score: (n) => {
             score = n
+            if (gamePackage) return
             if (n) {
               sound.chime(523 + n * 64, 784 + n * 64)
               if (n === 5) notice('All five stars found! Explore another planet or go again.')
@@ -618,8 +726,8 @@
         if (landed) void tick().then(() => canvas.focus({ preventScroll: true }))
       })
       .catch((e) => {
-        failure = (e as Error).message
-        console.error(e)
+        failure = gameLink ? 'This game is unavailable or could not be verified.' : (e as Error).message
+        if (!gameLink) console.error(e)
       })
     return () => {
       saveLocation(true)
@@ -629,6 +737,8 @@
       loadId++
       clearTimeout(hintTimer)
       room?.close()
+      launch?.abort()
+      gamePackage?.physics.stop()
       game?.dispose()
       sound.dispose()
     }
@@ -652,6 +762,10 @@
     if (e.key === libraryKey || e.key === null) reloadLibrary()
   }}
   onhashchange={() => {
+    if (gamePackage || gameLink || location.hash.startsWith('#game=')) {
+      location.reload()
+      return
+    }
     if (ready) void loadLink(false).then(() => saveLocation(true))
   }}
 />
@@ -668,26 +782,39 @@
   {#if !ready}
     <section class="loading" role="status">
       <img alt="" src="./orbit.svg" width="56" />{failure || 'Finding your planet…'}
+      {#if failure && gameLink}<button class="accent" onclick={goHome}>Back to Worlds</button>{/if}
     </section>
   {:else}
     <header>
       {#if landed}
         <button class="glass home" onclick={() => leave()}><Icon name="back" /> Orbit</button>
-        <div class="stars glass" aria-label="Stars collected"><Icon name="star" size={18} />{score} / 5</div>
+        {#if gamePackage}
+          <div class="stars glass" aria-label="Game score">
+            <Icon name="star" size={18} />{points} / {gamePackage.spec.goal}
+          </div>
+        {:else}
+          <div class="stars glass" aria-label="Stars collected">
+            <Icon name="star" size={18} />{score} / 5
+          </div>
+        {/if}
       {:else}
         <div class="brand"><img alt="" src="./orbit.svg" width="40" />Iris Worlds</div>
       {/if}
       <nav>
         {#if landed}
-          {#if !flying}<button class="glass build" aria-label="Build here" onclick={() => open('build')}
-              ><Icon name="plus" size={18} /><span>Build</span></button
+          {#if !flying && !gamePackage}<button
+              class="glass build"
+              aria-label="Build here"
+              onclick={() => open('build')}><Icon name="plus" size={18} /><span>Build</span></button
             >{/if}
           <button class="glass" onclick={() => open('chat')} aria-label="Planet chat"
             ><Icon name="chat" />{peerCount + 1}</button
           >
-          <button class="glass square" onclick={() => open('share')} aria-label="Share planet"
-            ><Icon name="share" /></button
-          >
+          {#if !localGame}<button class="glass square" onclick={() => open('share')} aria-label="Share planet"
+              ><Icon name="share" /></button
+            >{/if}
+        {:else if gamePackage}
+          <button class="glass library" onclick={goHome}><Icon name="back" size={18} />Worlds</button>
         {:else}
           <button class="glass library" onclick={() => open('library')}
             ><Icon name="library" size={18} /> My worlds</button
@@ -716,62 +843,88 @@
     </header>
     {#if !landed}
       <section class="hero">
-        <div class="kicker"><i></i>{index < 0 ? 'Custom world' : 'Planet 0' + (index + 1)}<span></span></div>
-        <h1 class:long={current.name.length > 11}>{current.name}</h1>
-        <div class="stats">
-          <span><Icon name="leaf" size={17} />{current.biome}</span><em></em>
-          <span><Icon name="gravity" size={17} />{Number((current.gravity / 9.81).toFixed(2))} g</span><em
-          ></em>
-          <span><Icon name="orbit" size={16} />{current.radius / 500} km across</span>
+        <div class="kicker">
+          <i></i>{gamePackage ? 'Game' : index < 0 ? 'Custom world' : 'Planet 0' + (index + 1)}<span></span>
         </div>
+        <h1 class:long={current.name.length > 11}>{current.name}</h1>
+        {#if gamePackage}
+          <div class="objective">{gamePackage.spec.objective}</div>
+        {:else}
+          <div class="stats">
+            <span><Icon name="leaf" size={17} />{current.biome}</span><em></em>
+            <span><Icon name="gravity" size={17} />{Number((current.gravity / 9.81).toFixed(2))} g</span><em
+            ></em>
+            <span><Icon name="orbit" size={16} />{current.radius / 500} km across</span>
+          </div>
+        {/if}
         <div class="actions">
-          <button class="accent" onclick={land}><Icon name="rocket" size={21} />Land</button>
-          <button class="glass" onclick={() => open('edit')}><Icon name="spark" />Remix</button>
-          <button class="glass square" aria-label="Share planet" onclick={() => open('share')}
-            ><Icon name="share" size={20} /></button
+          <button class="accent" disabled={launching} onclick={land}
+            ><Icon name="rocket" size={21} />{launching ? 'Starting…' : gamePackage ? 'Play' : 'Land'}</button
           >
+          {#if !gamePackage}
+            <button class="glass" onclick={() => open('edit')}><Icon name="spark" />Remix</button>{/if}
+          {#if !localGame}<button class="glass square" aria-label="Share planet" onclick={() => open('share')}
+              ><Icon name="share" size={20} /></button
+            >{/if}
         </div>
       </section>
-      <div class="carousel">
-        <button class="bare" aria-label="Previous planet" onclick={() => next(-1)}
-          ><Icon name="left" /></button
-        >
-        {#each worlds as w, i}
-          <button
-            class:selected={i === index}
-            class="thumb"
-            aria-label={w.name}
-            title={w.name}
-            aria-pressed={i === index}
-            onclick={() => choose(w, i)}><img alt="" src={icons[i]} /></button
+      {#if !gamePackage}<div class="carousel">
+          <button class="bare" aria-label="Previous planet" onclick={() => next(-1)}
+            ><Icon name="left" /></button
           >
-        {/each}
-        <button class="bare" aria-label="Next planet" onclick={() => next(1)}><Icon name="right" /></button>
-      </div>
+          {#each worlds as w, i}
+            <button
+              class:selected={i === index}
+              class="thumb"
+              aria-label={w.name}
+              title={w.name}
+              aria-pressed={i === index}
+              onclick={() => choose(w, i)}><img alt="" src={icons[i]} /></button
+            >
+          {/each}
+          <button class="bare" aria-label="Next planet" onclick={() => next(1)}><Icon name="right" /></button>
+        </div>
+      {/if}
       <div class="hint"><Icon name="drag" size={15} />Drag to rotate</div>
     {:else}
       {#if peerCount}{#each labels as item}
           <span class="tag" style:left={item.x + 'px'} style:top={item.y + 'px'}>{item.name}</span>
         {/each}{/if}
-      {#if score < 5}<div class="aim" bind:this={aim} hidden><Icon name="right" size={26} /></div>{/if}
-      {#if score === 5}<button class="glass again" onclick={() => travel(0)}
+      {#if score < (gamePackage?.spec.targets?.length ?? 5)}<div class="aim" bind:this={aim} hidden>
+          <Icon name="right" size={26} />
+        </div>{/if}
+      {#if gamePackage}
+        {#if won}
+          <button
+            class="glass again"
+            onclick={() => {
+              won = false
+              points = 0
+              game.reset()
+              canvas.focus()
+            }}><Icon name="reset" />Play again</button
+          >
+        {/if}
+      {:else if score === 5}<button class="glass again" onclick={() => travel(0)}
           ><Icon name="reset" />Hunt again</button
         >{/if}
       <div class="travel">
-        <button class="glass" aria-label="Travel" onclick={() => open('places')}
-          ><Icon name="discover" size={18} />{place}</button
-        >
-        <button class="glass" onclick={fly}
-          ><Icon name="rocket" size={17} />{flying ? 'Touch down' : 'Fly'}</button
-        >
-        <button
-          class="glass pack"
-          onclick={() => open('inventory')}
-          aria-label="Inventory"
-          title="Inventory (I)"
-        >
-          <Icon name="pack" size={18} /><span>Inventory</span>{inventory.length}
-        </button>
+        {#if !gamePackage}
+          <button class="glass" aria-label="Travel" onclick={() => open('places')}
+            ><Icon name="discover" size={18} />{place}</button
+          >
+          <button class="glass" onclick={fly}
+            ><Icon name="rocket" size={17} />{flying ? 'Touch down' : 'Fly'}</button
+          >
+          <button
+            class="glass pack"
+            onclick={() => open('inventory')}
+            aria-label="Inventory"
+            title="Inventory (I)"
+          >
+            <Icon name="pack" size={18} /><span>Inventory</span>{inventory.length}
+          </button>
+        {/if}
         <button
           class="glass compact-audio"
           aria-label={volume ? 'Mute audio' : 'Enable audio'}
@@ -801,7 +954,9 @@
             >
               <kbd aria-hidden="true">E</kbd>{playing ? 'Stop' : unlit ? 'Light' : 'Use'}
             </button>
-            <button class="secondary" onclick={pickUp}><kbd aria-hidden="true">R</kbd>Pick up</button>
+            {#if !gamePackage}<button class="secondary" onclick={pickUp}
+                ><kbd aria-hidden="true">R</kbd>Pick up</button
+              >{/if}
           </div>
         </div>
       {/if}
@@ -811,8 +966,9 @@
             >{typeof canvas.requestPointerLock === 'function' ? 'Click' : 'Drag'}</kbd
           > Look{/if}
         {#if !flying}<kbd>Space</kbd> Jump <kbd>F</kbd> Toss
-          <kbd>B</kbd> Build{/if} <kbd>G</kbd>
-        {flying ? 'Touch down' : 'Fly'} <kbd>↵</kbd> Chat
+          {#if !gamePackage}<kbd>B</kbd> Build{/if}{/if}
+        {#if !gamePackage}<kbd>G</kbd>
+          {flying ? 'Touch down' : 'Fly'}{/if} <kbd>↵</kbd> Chat
       </div>
       <div class="touch">
         <button
@@ -943,6 +1099,19 @@
         >Undo last object ({current.props.length}/16)</button
       >{/if}
   {:else if panel === 'library'}
+    <button
+      class="saveItem gameEntry"
+      onclick={() => {
+        location.hash = featured
+      }}
+      ><Icon name="star" size={28} /><span>{featuredName}<small>{featuredObjective}</small></span><Icon
+        name="right"
+      /></button
+    >
+    <input type="file" hidden webkitdirectory bind:this={picker} onchange={openLocal} />
+    <button class="secondary wide" disabled={opening} onclick={() => picker.click()}
+      >{opening ? 'Opening…' : 'Open game folder'}</button
+    >
     {#if !saved.length}<p>Remix a planet and save it here. Your worlds stay in this browser.</p>{/if}
     {#each saved as w}
       <button class="saveItem" onclick={() => choose(w)}
@@ -958,30 +1127,34 @@
       }}><Icon name="plus" /> Create from {current.name}</button
     >
   {:else if panel === 'help'}
-    <p>
-      Pick a planet, drag to turn it, and scroll to zoom. Land and follow the golden stars. Collect all five
-      on foot.
-    </p>
+    {#if gamePackage}<p>{gamePackage.spec.objective}</p>{:else}
+      <p>
+        Pick a planet, drag to turn it, and scroll to zoom. Land and follow the golden stars. Collect all five
+        on foot.
+      </p>{/if}
     <p>
       Move with WASD. Click the planet to look around with your mouse. Esc releases it. You can also drag to
       look. Press Space to jump and F to toss a ball. On touchscreens use the joystick and action buttons.
     </p>
-    <p>
-      G toggles flight. Press M to visit a town or B to place an object. Press Enter to chat and Esc to return
-      to orbit. Use Remix to change a planet and save your own version.
-    </p>
-    <p>
-      Press E to use a nearby object or R to pick it up. Open inventory with I and choose Drop, or use Q to
-      drop the last item. Play piano with 1–8. Sound starts when you land unless muted.
-    </p>
+    {#if gamePackage}<p>Press E to use a nearby object, Enter to chat and Esc to exit the game.</p>{:else}
+      <p>
+        G toggles flight. Press M to visit a town or B to place an object. Press Enter to chat and Esc to
+        return to orbit. Use Remix to change a planet and save your own version.
+      </p>
+      <p>
+        Press E to use a nearby object or R to pick it up. Open inventory with I and choose Drop, or use Q to
+        drop the last item. Play piano with 1–8. Sound starts when you land unless muted.
+      </p>
+    {/if}
     <button class="secondary wide" onclick={() => open('profile')}>Your explorer</button>
     <button class="secondary wide" onclick={toggleAudio}
       ><Icon name={volume ? 'sound' : 'muted'} /> Sound {volume ? 'on' : 'off'}</button
     >
   {:else if panel === 'share'}
     <p>
-      Anyone with this link can visit and remix this snapshot of {current.name}. The link carries the verified
-      Hashtree block.
+      {#if gamePackage}This link opens the same version of {current.name}. Each player has their own score.{:else}
+        Anyone with this link can visit and remix this snapshot of {current.name}. The link carries the
+        verified Hashtree block.{/if}
     </p>
     {#if pin}<label class="pin"
         ><input type="checkbox" bind:checked={pinEnabled} onchange={() => (copied = false)} /> Land at my current

@@ -2,6 +2,7 @@
 
 [Play Iris Worlds](https://worlds.iris.to) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
 
+- **Play a game** from **My worlds → Star Run**. Run down the road to pick up speed with each star. [Build your own game locally](docs/games.md) with a world recipe, WebAssembly rules and an optional replacement physics engine.
 - **Explore** with WASD. Click the game after landing to look around with the mouse. Esc releases the cursor. Dragging still works. Jump with Space and toss a ball with F. Mobile players have a joystick and touch buttons.
 - **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit. Your current planet, view and spot stay saved across reloads in this browser.
 - **Remix** a starter planet from orbit. Try “A snowy forest with a lighthouse, three moons, low gravity, 6 km across.” Adjust the sliders and save in this browser.
@@ -14,7 +15,9 @@
 
 The offline editor recognizes a limited set of phrases. Optional model editing sends the prompt and world JSON directly to an OpenAI-compatible endpoint selected by the player. The endpoint must allow browser requests from the game origin. Only use credentials appropriate for browser use. The key stays in the editor until it closes. Model output is constrained to the same validated data as manual edits.
 
-Shares carry a small Hashtree block and its nhash in the URL fragment. The receiver verifies the block before reading it. No storage service, geolocation permission or publishing account is required. A landing point is optional and separate from the content hash. Anyone with the link can read and remix the snapshot. Saves are local to the browser. Keep links to worlds you want to take elsewhere.
+Planet shares carry a small Hashtree block and its nhash in the URL fragment. The receiver verifies the block before reading it. No storage service, geolocation permission or publishing account is required. A landing point is optional and separate from the content hash. Anyone with the link can read and remix the snapshot. Saves are local to the browser. Keep links to worlds you want to take elsewhere.
+
+Game links use a separate `#game=nhash1…` route. The static player verifies a public Hashtree directory from its own origin or a folder you choose. Pressing **Play** loads the two checked WASM modules into a disposable worker. Neither module gets imports. Games cannot choose a gateway, relay or model endpoint. A content hash identifies the exact bytes and says nothing about who made them.
 
 Play as a guest or choose **Sign in** on worlds.iris.to. The Iris Kit account switcher loads shared profiles through login.iris.to. Worlds remembers the selected profile, suit and in-game alias in this browser. Sign out affects Worlds only. A guest with no previous selection makes no login request. Local development and preview domains have guest access.
 

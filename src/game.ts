@@ -94,6 +94,7 @@ export class Game {
   private renderer: Renderer
   private surface!: Surface
   private sites: V[] = []
+  private targets?: [number, number][]
   private flight?: V
   private home: V = mill
   private get R() {
@@ -136,6 +137,7 @@ export class Game {
   private shadow: Shape
   private drops: number[] = []
   private collected = 0
+  private events = 0
   private lastLabel = 0
   private moving = 0
   private pointer?: { id: number; x: number; y: number; travel: number }
@@ -343,7 +345,9 @@ export class Game {
     this.jumpQueued = false
     this.orbitRoll.stop()
   }
-  setWorld(w: World) {
+  setWorld(w: World, physics = this.physics, targets?: [number, number][]) {
+    this.physics = physics
+    this.targets = targets
     this.w = w
     this.yaw = 0
     this.pitch = -0.144
@@ -467,6 +471,7 @@ export class Game {
   interact(key = 0) {
     const target = this.inReach()
     if (!target) return
+    this.events |= 8
     target.used = this.time
     const { prop, frame } = target,
       pan = this.pan(frame.p)
@@ -606,6 +611,8 @@ export class Game {
       }
     }
     this.physics.reset(R, spawn, this.w.gravity)
+    this.events = 0
+    this.dt = 0
     this.surface.update(spawn, true)
     this.heading = this.facing = cross(spawn, east(spawn))
     this.drops = []
@@ -614,13 +621,15 @@ export class Game {
     if (!keepScore) {
       this.collected = 0
       this.hooks.score(0)
-      this.sites = [
-        [0, 6],
-        [1.5, 12],
-        [-0.6, 18],
-        [0.2, 25],
-        [3.6, 32],
-      ].map(([x, y]) => {
+      this.sites = (
+        this.targets ?? [
+          [0, 6],
+          [1.5, 12],
+          [-0.6, 18],
+          [0.2, 25],
+          [3.6, 32],
+        ]
+      ).map(([x, y]) => {
         let site = nearby(spawn, R, x, y)
         for (let j = 0; j < 20 && this.surface.blocked(mul(site, R + 0.6), 1); j++)
           site = nearby(spawn, R, x + Math.sin(j) * j * 0.32, y + Math.cos(j) * j * 0.32)
@@ -648,8 +657,8 @@ export class Game {
       this.stopMoving()
     }
   }
-  land() {
-    if (!this.sites.length) this.reset()
+  land(restart = false) {
+    if (restart || !this.sites.length) this.reset()
     else this.surface.update(norm(this.location()), true)
     this.orbitRoll.stop()
     this.orbitPitch = this.pitch
@@ -683,6 +692,7 @@ export class Game {
       0.38,
     )
     this.drops[id] = id
+    this.events |= 16
   }
   private tick() {
     const p = this.location(),
@@ -703,17 +713,19 @@ export class Game {
     }
     const touching = this.placed.some((o) => o.prop.kind === 'spring' && len(sub(o.frame.p, p)) < 0.96)
     const jump = this.jumpQueued || (touching && !this.onSpring)
+    const site = this.sites[this.collected]
+    if (site && len(sub(p, mul(site, this.R + 0.9))) < 1.6) {
+      this.collected++
+      this.events |= 32
+      this.hooks.score(this.collected)
+    }
     const launching = jump && this.physics.grounded()
-    this.physics.step(1 / 60, mul(norm(wish), 6 * this.moving), jump)
+    this.physics.step(1 / 60, mul(norm(wish), 6 * this.moving), jump, this.events, this.collected)
+    this.events = 0
     if (this.physics.struck()) this.hooks.sound.knock(0)
     if (launching && !this.physics.grounded()) this.hooks.sound.jump()
     if (this.physics.grounded() || touching) this.onSpring = touching
     this.jumpQueued = false
-    const site = this.sites[this.collected]
-    if (site && len(sub(p, mul(site, this.R + 0.9))) < 1.6) {
-      this.collected++
-      this.hooks.score(this.collected)
-    }
   }
   private frame = (ms: number) => {
     this.raf = requestAnimationFrame(this.frame)
@@ -734,13 +746,16 @@ export class Game {
     if (!this.paused) this.time += d
     if (this.paused) this.stopMoving()
     if (this.landed) {
-      if (!this.paused) this.dt += d
-      while (this.dt >= 1 / 60) {
+      if (!this.paused) this.dt = Math.min(this.dt + d, 0.1)
+      while (!this.paused && !this.physics.busy && this.dt >= 1 / 60) {
         this.tick()
         this.surface.rotate(1 / 60)
         this.dt -= 1 / 60
       }
-      if (!this.paused) this.listen()
+      if (!this.paused) {
+        this.physics.flush?.()
+        this.listen()
+      }
       this.hooks.pose(this.location(), this.facing)
     } else if (!this.paused) {
       this.surface.rotate(d)
