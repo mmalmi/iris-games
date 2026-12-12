@@ -33,6 +33,7 @@ import { ambience, type Trigger } from './ambience'
 import { instrument, mallet } from './instruments'
 import { placedSolids } from './obstacles'
 import { OrbitRoll, ORBIT_PITCH_LIMIT, ORBIT_PITCH_SCALE, ORBIT_YAW_SCALE } from './orbit'
+import type { PoseState } from './location'
 
 interface Hooks {
   sound: Sound
@@ -513,6 +514,66 @@ export class Game {
   }
   location() {
     return this.flight ? mul(this.flight, this.R + 21) : this.physics.position()
+  }
+  state(): PoseState {
+    if (this.landed) {
+      const n = norm(this.location())
+      const tangentOf = (v: V): V => {
+        const t = sub(v, mul(n, dot(n, v)))
+        return len(t) > 1e-6 ? norm(t) : cross(n, east(n))
+      }
+      return {
+        landed: true,
+        ...(this.flight ? { flying: true } : {}),
+        spot: n,
+        heading: tangentOf(this.heading),
+        facing: tangentOf(this.facing),
+        pitch: this.pitch,
+        zoom: this.zoom,
+      }
+    }
+    return {
+      landed: false,
+      ...(this.sites.length ? { spot: norm(this.location()) } : {}),
+      ...(!this.spin ? { yaw: this.yaw, pitch: this.pitch } : {}),
+      zoom: this.zoom,
+    }
+  }
+  restore(saved: PoseState) {
+    this.orbitRoll.stop()
+    if (!saved.landed) {
+      if (saved.spot) this.reset(saved.spot)
+      if (saved.yaw !== undefined && saved.pitch !== undefined) {
+        this.yaw = saved.yaw
+        this.pitch = clamp(saved.pitch, -ORBIT_PITCH_LIMIT, ORBIT_PITCH_LIMIT)
+        this.spin = false
+      }
+      if (saved.zoom !== undefined) this.zoom = clamp(saved.zoom, 0.77, 1.52)
+      return
+    }
+    const requested = saved.spot ?? this.home
+    this.reset(requested)
+    if (saved.flying) {
+      this.flight = requested
+      this.surface.update(requested, true)
+    }
+    const n = norm(this.location())
+    if (saved.heading) {
+      const h = sub(saved.heading, mul(n, dot(n, saved.heading)))
+      if (len(h) > 1e-6) this.heading = norm(h)
+    }
+    if (saved.facing) {
+      const f = sub(saved.facing, mul(n, dot(n, saved.facing)))
+      if (len(f) > 1e-6) this.facing = norm(f)
+    } else {
+      this.facing = this.heading
+    }
+    this.orbitPitch = this.pitch
+    this.landed = true
+    this.view = 1
+    this.spin = false
+    this.pitch = clamp(saved.pitch ?? (this.flight ? 0.69 : 0.2), -0.18, ORBIT_PITCH_LIMIT)
+    this.zoom = clamp(saved.zoom ?? 1, 0.77, 1.52)
   }
   reset(requested: V = this.home, keepScore = false) {
     this.listener = undefined

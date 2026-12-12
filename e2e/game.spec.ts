@@ -73,8 +73,9 @@ test('prompt edits preview, survive reload and create a tamper-evident snapshot'
   await button(page, 'Save world').click()
   await expect(page.locator('h1')).toHaveText('North')
   await page.reload()
+  await expect(page.locator('h1')).toHaveText('North')
   await button(page, 'My worlds').click()
-  await page.getByRole('button', { name: /North/ }).click()
+  await page.getByRole('button', { name: /^North/ }).click()
   const url = await link(page)
   await ready(page, url)
   await expect(page.locator('h1')).toHaveText('North')
@@ -237,6 +238,7 @@ test('click to look, release to use menus, and stay on the planet after Escape',
   await expect.poll(locked).toBe(true)
   await page.keyboard.press('Escape')
   await expect.poll(locked).toBe(false)
+  await expect(page.locator('.keys')).toContainText('Click')
   await expect(button(page, 'Orbit')).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(button(page, 'Land')).toBeVisible()
@@ -266,11 +268,19 @@ test('sound starts on landing, remembers mute and stays muted when playing objec
   await expect(button(page, 'Enable audio')).toBeVisible()
   expect(await audio()).toBe('suspended')
   await page.reload()
-  await button(page, 'Land').click()
   await expect(button(page, 'Enable audio')).toBeVisible()
+  await expect(button(page, 'Play C 1')).toBeVisible()
+  expect(await audio()).toBeNull()
+  await button(page, 'Play C 1').click()
   expect(await audio()).toBeNull()
   await button(page, 'Enable audio').click()
   await expect.poll(audio).toBe('running')
+  await page.reload()
+  await expect(button(page, 'Mute audio')).toBeVisible()
+  expect(await audio()).toBeNull()
+  await button(page, 'Play C 1').click()
+  await expect.poll(audio).toBe('running')
+  await button(page, 'Orbit').click()
   await page.reload()
   expect(await audio()).toBeNull()
   await button(page, 'Land').click()
@@ -399,6 +409,8 @@ test('use, pick up and drop a custom instrument on another planet without sharin
   await expect(button(page, 'Inventory')).toContainText('3')
   const empty = await link(page)
   await page.reload()
+  await expect(button(page, 'Inventory')).toContainText('3')
+  await button(page, 'Orbit').click()
   await button(page, 'Saffron').click()
   await button(page, 'Land').click()
   await page.keyboard.press('i')
@@ -541,4 +553,153 @@ test('rolling the planet in orbit coasts with inertia on desktop and touch', asy
   } finally {
     await mobile.close()
   }
+})
+
+test('location, flight, objects and orbit view persist across reloads on desktop and touch', async ({
+  browser,
+  baseURL,
+  page,
+}) => {
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  const orbitAngles = (target: Page) =>
+    target.locator('canvas').evaluate((canvas: HTMLCanvasElement) => {
+      const gl = canvas.getContext('webgl2')!
+      const shader = gl.getParameter(gl.CURRENT_PROGRAM)
+      const eye = Array.from(gl.getUniform(shader, gl.getUniformLocation(shader, 'eye')!) as Float32Array)
+      const r = Math.hypot(...eye)
+      return { yaw: Math.atan2(eye[0], eye[2]), pitch: Math.asin(Math.max(-1, Math.min(1, eye[1] / r))) }
+    })
+
+  // Orbit planet selection and manual rotation survive reload.
+  await ready(page)
+  await button(page, 'Saffron').click()
+  await expect(page.locator('h1')).toHaveText('Saffron')
+  await page.mouse.move(620, 340)
+  await page.mouse.down()
+  await page.mouse.move(740, 400, { steps: 5 })
+  await page.mouse.up()
+  await page.mouse.click(640, 360)
+  await page.evaluate(() => new Promise<void>((ok) => requestAnimationFrame(() => ok())))
+  const rolled = await orbitAngles(page)
+  await page.reload()
+  await expect(page.locator('main[data-ready=true]')).toBeVisible()
+  await expect(page.locator('h1')).toHaveText('Saffron')
+  await expect(page.locator('canvas')).toHaveAttribute('data-view', 'orbit')
+  await page.evaluate(() => new Promise<void>((ok) => requestAnimationFrame(() => ok())))
+  const afterOrbitReload = await orbitAngles(page)
+  expect(Math.abs(afterOrbitReload.yaw - rolled.yaw)).toBeLessThan(0.02)
+  expect(Math.abs(afterOrbitReload.pitch - rolled.pitch)).toBeLessThan(0.02)
+
+  // Surface town, moved position, dropped object and look direction survive reload.
+  await button(page, 'Land').click()
+  await button(page, 'Travel').click()
+  await button(page, 'Bell Bay').click()
+  await expect(button(page, 'Travel')).toHaveText('Bell Bay')
+  await page.keyboard.down('w')
+  await page.waitForTimeout(350)
+  await page.keyboard.up('w')
+  await button(page, 'Inventory').click()
+  await button(page, 'Drop Glow lantern').click()
+  await expect(button(page, 'Use Glow lantern')).toBeVisible()
+  const surfaceLink = await link(page)
+  await page.reload()
+  await expect(page.locator('main[data-ready=true]')).toBeVisible()
+  await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
+  await expect(button(page, 'Travel')).toHaveText('Bell Bay')
+  await expect(button(page, 'Use Glow lantern')).toBeVisible()
+  await page.screenshot({ path: 'test-results/reload-surface.png' })
+  expect(await link(page)).toBe(surfaceLink)
+  // Standing still on the surface must not keep writing location storage.
+  const idleWrites = await page.evaluate(
+    () =>
+      new Promise<number>((resolve) => {
+        let count = 0
+        const orig = Storage.prototype.setItem
+        Storage.prototype.setItem = function (key, value) {
+          if (key === 'iris-worlds.location.v1') count++
+          return orig.call(this, key, value)
+        }
+        setTimeout(() => {
+          Storage.prototype.setItem = orig
+          resolve(count)
+        }, 650)
+      }),
+  )
+  expect(idleWrites).toBe(0)
+
+  // Flight state and wilderness position survive reload.
+  await button(page, 'Fly').click()
+  await expect(button(page, 'Touch down')).toBeVisible()
+  await page.keyboard.down('w')
+  try {
+    await expect(button(page, 'Travel')).toHaveText('Wilderness')
+  } finally {
+    await page.keyboard.up('w')
+  }
+  const flightLink = await link(page)
+  await page.reload()
+  await expect(page.locator('main[data-ready=true]')).toBeVisible()
+  await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
+  await expect(button(page, 'Touch down')).toBeVisible()
+  await expect(button(page, 'Travel')).toHaveText('Wilderness')
+  expect(await link(page)).toBe(flightLink)
+
+  // A shared link opens fresh in a new tab, then preserves where that tab moves across reload.
+  const visitor = await browser.newPage({ baseURL, viewport: { width: 1280, height: 720 } })
+  try {
+    await ready(visitor, surfaceLink)
+    await expect(visitor.getByRole('status')).toContainText('Landing point set')
+    await expect(button(visitor, 'Land')).toBeVisible()
+    await button(visitor, 'Land').click()
+    await button(visitor, 'Fly').click()
+    await visitor.keyboard.down('w')
+    try {
+      await expect(button(visitor, 'Travel')).toHaveText('Wilderness')
+    } finally {
+      await visitor.keyboard.up('w')
+    }
+    const movedLink = await link(visitor)
+    expect(movedLink).not.toBe(surfaceLink)
+    await visitor.reload()
+    await expect(visitor.locator('main[data-ready=true]')).toBeVisible()
+    await expect(visitor.locator('canvas')).toHaveAttribute('data-view', 'surface')
+    await expect(button(visitor, 'Touch down')).toBeVisible()
+    await expect(button(visitor, 'Travel')).toHaveText('Wilderness')
+    expect(await link(visitor)).toBe(movedLink)
+  } finally {
+    await visitor.close()
+  }
+
+  // Touch navigation and landed spot persist across reload on mobile.
+  const mobile = await browser.newPage({
+    baseURL,
+    hasTouch: true,
+    isMobile: true,
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 1,
+  })
+  try {
+    await ready(mobile)
+    await button(mobile, 'Next planet').tap()
+    await expect(mobile.locator('h1')).toHaveText('Saffron')
+    await button(mobile, 'Land').tap()
+    const b = (await button(mobile, 'Move').boundingBox())!
+    const cdp = await mobile.context().newCDPSession(mobile)
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: b.x + b.width / 2, y: b.y + 10 }],
+    })
+    await expect(mobile.getByLabel('Stars collected')).toHaveText('1 / 5')
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    const mobileLink = await link(mobile)
+    await mobile.reload()
+    await expect(mobile.locator('main[data-ready=true]')).toBeVisible()
+    await expect(mobile.locator('canvas')).toHaveAttribute('data-view', 'surface')
+    expect(await link(mobile)).toBe(mobileLink)
+  } finally {
+    await mobile.close()
+  }
+
+  expect(errors).toEqual([])
 })

@@ -6,6 +6,13 @@
   import { loadPhysics } from './physics'
   import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World, type Item } from './world'
   import {
+    readLocation,
+    writeLocation,
+    samePose,
+    type PoseState,
+    type SavedLocation,
+  } from './location'
+  import {
     libraryKey,
     readLibrary,
     storeSnapshot,
@@ -81,6 +88,10 @@
   }
   let hintTimer: ReturnType<typeof setTimeout>,
     loadId = 0
+  let lastSavedWorld = '',
+    lastSavedFragment = '',
+    lastSavedPose: PoseState | undefined,
+    lastSavedAt = 0
   let dragId = -1,
     stick: HTMLButtonElement,
     sx = 0,
@@ -103,8 +114,47 @@
     banner = s
     hintTimer = setTimeout(() => (banner = ''), 3700)
   }
-  function choose(w: World, i = -1, clear = true) {
-    leave()
+  function store(kind: 'sessionStorage' | 'localStorage') {
+    try {
+      return window[kind]
+    } catch {
+      return null
+    }
+  }
+  function saveLocation(force = false) {
+    if (!ready || !game || panel === 'edit') return
+    const now = performance.now()
+    if (!force && now - lastSavedAt < 400) return
+    const pose = game.state()
+    const worldJson = JSON.stringify(current)
+    const fragment = location.hash
+    if (worldJson === lastSavedWorld && fragment === lastSavedFragment && samePose(lastSavedPose, pose))
+      return
+    writeLocation(store('sessionStorage'), store('localStorage'), {
+      version: 1,
+      world: current,
+      ...pose,
+      fragment,
+    })
+    lastSavedWorld = worldJson
+    lastSavedFragment = fragment
+    lastSavedPose = pose
+    lastSavedAt = now
+  }
+  function starterIndex(w: World) {
+    const json = JSON.stringify(w)
+    return worlds.findIndex((starter) => JSON.stringify(starter) === json)
+  }
+  function applyRestored(saved: SavedLocation) {
+    game.restore(saved)
+    if (!saved.landed) return
+    landed = true
+    place = game.place
+    flying = game.flying
+    void join()
+  }
+  function choose(w: World, i = -1, clear = true, persistLocation = true) {
+    leave(false)
     closePanel()
     if (clear && location.hash) history.replaceState(null, '', location.pathname)
     current = w
@@ -114,20 +164,39 @@
     copied = false
     sound.chime(262, 392)
     loadId++
+    if (persistLocation) saveLocation(true)
   }
   function next(delta: number) {
     const i = (Math.max(0, index) + delta + worlds.length) % worlds.length
     choose(worlds[i], i)
   }
-  async function loadLink() {
+  async function loadLink(restore = false) {
     const id = ++loadId,
       fragment = location.hash
-    if (!fragment) return choose(worlds[0], 0, false)
+    if (!fragment) {
+      if (restore) {
+        const saved = readLocation(store('sessionStorage'), store('localStorage'), '')
+        if (saved) {
+          choose(saved.world, starterIndex(saved.world), false, false)
+          applyRestored(saved)
+          return
+        }
+      }
+      return choose(worlds[0], 0, false, false)
+    }
     try {
       const visit = arrival(fragment)
       const s = await (await import('./share')).readSnapshot(visit.fragment)
       if (id !== loadId) return
-      choose(parseWorld(s.json), -1, false)
+      const parsed = parseWorld(s.json)
+      choose(parsed, -1, false, false)
+      if (restore) {
+        const saved = readLocation(store('sessionStorage'), null, fragment)
+        if (saved && JSON.stringify(saved.world) === JSON.stringify(parsed)) {
+          applyRestored(saved)
+          return
+        }
+      }
       if (visit.spot) {
         if (game.reset(visit.spot)) notice('Landing point set. Land to visit this spot.')
         else notice('That landing point is blocked. Using the starting point.')
@@ -162,21 +231,29 @@
     }
   }
   function setExplorer(next?: Account) {
+    const prevGuest = guest,
+      prevColor = color
     if (landed) void join()
     account = next
     inventory = library ? packFor(library, account?.pubkey ?? 'guest') : []
     color = colors[0]
     guest = next ? next.name?.slice(0, 32) || 'Pilot ' + next.pubkey.slice(0, 5) : guestName
-    if (!next) return
-    try {
-      const saved = JSON.parse(localStorage.getItem('iris-worlds.explorer.' + next.pubkey) || 'null')
-      if (colors.includes(saved?.color)) color = saved.color
-      if (typeof saved?.name === 'string') guest = saved.name.slice(0, 32)
-    } catch {
-      /* Preferences are optional. */
+    if (next) {
+      try {
+        const saved = JSON.parse(localStorage.getItem('iris-worlds.explorer.' + next.pubkey) || 'null')
+        if (colors.includes(saved?.color)) color = saved.color
+        if (typeof saved?.name === 'string') guest = saved.name.slice(0, 32)
+      } catch {
+        /* Preferences are optional. */
+      }
+    }
+    if (panel === 'profile' && draftName === prevGuest && draftColor === prevColor) {
+      draftName = guest
+      draftColor = color
     }
   }
   function saveExplorer() {
+    startup.abort()
     guest = draftName.trim() || 'Explorer'
     color = draftColor
     if (account) {
@@ -202,6 +279,7 @@
     playing = !!nearby && game.playing === nearby.id
     unlit = nearby?.kind === 'lantern' && game.unlit
     room?.update({ position: pos, direction: dir, color, name: guest.trim() || 'Explorer' })
+    saveLocation(false)
   }
   function applyAudio() {
     try {
@@ -210,6 +288,9 @@
       volume = false
       notice('Audio is unavailable in this browser.')
     }
+  }
+  function unlockAudio() {
+    if (landed && volume && !sound.enabled) applyAudio()
   }
   function toggleAudio() {
     volume = !volume
@@ -291,6 +372,7 @@
     flying = game.flying
     canvas.focus({ preventScroll: true })
     sound.chime(...(flying ? [330, 494] : [494, 330]))
+    saveLocation(true)
   }
   function travel(i: number) {
     game.travel(i)
@@ -298,6 +380,7 @@
     flying = false
     place = game.place
     sound.chime(330, 440, 523)
+    saveLocation(true)
   }
   function land() {
     if (!ready || landed) return
@@ -309,8 +392,9 @@
     flying = game.flying
     sound.chime(522, 392, 330, 262)
     void join()
+    saveLocation(true)
   }
-  function leave() {
+  function leave(persistLocation = true) {
     if (!landed) return
     nearby = undefined
     room?.close()
@@ -324,6 +408,7 @@
     log = []
     chat = ''
     sound.chime(330, 392, 494)
+    if (persistLocation) saveLocation(true)
   }
   function closePanel() {
     stopPreview()
@@ -335,7 +420,7 @@
   }
   function open(name: string) {
     if (!ready) return
-    if (name === 'login' || name === 'profile') startup.abort()
+    if (name === 'login') startup.abort()
     if (name === 'profile') {
       draftName = guest
       draftColor = color
@@ -399,6 +484,7 @@
     if (panel) closePanel()
     canvas.focus({ preventScroll: true })
     sound.chime(392, 523)
+    saveLocation(true)
     notice(message)
   }
   function build(kind?: Prop['kind']) {
@@ -448,9 +534,13 @@
       return closePanel()
     if (!ready || panel || e.ctrlKey || e.altKey || e.metaKey) return
     if (e.key === 'Escape' && landed && !e.repeat) {
-      if (locked || game.mouseLocked) game.releaseMouse()
-      else leave()
+      if (locked || game.mouseLocked) {
+        game.releaseMouse()
+        locked = false
+      } else leave()
+      return
     }
+    if (landed && !e.repeat && !['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) unlockAudio()
     if (landed && !e.repeat && e.code === 'KeyG') fly()
     if (landed && !e.repeat && e.code === 'KeyI') open('inventory')
     if (landed && !e.repeat && e.code === 'KeyQ') drop(inventory.length - 1)
@@ -522,14 +612,17 @@
             }
           },
         })
-        await loadLink()
+        await loadLink(true)
         ready = true
+        saveLocation(true)
+        if (landed) void tick().then(() => canvas.focus({ preventScroll: true }))
       })
       .catch((e) => {
         failure = (e as Error).message
         console.error(e)
       })
     return () => {
+      saveLocation(true)
       stopPreview()
       startup.abort()
       active = false
@@ -544,17 +637,34 @@
   $: saved = library?.worlds ?? []
 </script>
 
+<svelte:document
+  onvisibilitychange={() => {
+    if (document.hidden) saveLocation(true)
+  }}
+/>
 <svelte:window
   onkeydown={keyboard}
+  onpointerdown={(e) => {
+    if (!(e.target instanceof Element && e.target.closest('.volume, .compact-audio, .home'))) unlockAudio()
+  }}
+  onpagehide={() => saveLocation(true)}
   onstorage={(e) => {
     if (e.key === libraryKey || e.key === null) reloadLibrary()
   }}
   onhashchange={() => {
-    if (ready) void loadLink()
+    if (ready) void loadLink(false).then(() => saveLocation(true))
   }}
 />
 <main class:landed class:editing={panel === 'edit'} data-ready={ready}>
-  <canvas bind:this={canvas} aria-label="Planet view" tabindex="-1"></canvas>
+  <canvas
+    bind:this={canvas}
+    aria-label="Planet view"
+    tabindex="-1"
+    onpointerup={() => {
+      if (!landed) saveLocation(false)
+    }}
+    onwheel={() => saveLocation(false)}
+  ></canvas>
   {#if !ready}
     <section class="loading" role="status">
       <img alt="" src="./orbit.svg" width="56" />{failure || 'Finding your planet…'}
@@ -562,7 +672,7 @@
   {:else}
     <header>
       {#if landed}
-        <button class="glass home" onclick={leave}><Icon name="back" /> Orbit</button>
+        <button class="glass home" onclick={() => leave()}><Icon name="back" /> Orbit</button>
         <div class="stars glass" aria-label="Stars collected"><Icon name="star" size={18} />{score} / 5</div>
       {:else}
         <div class="brand"><img alt="" src="./orbit.svg" width="40" />Iris Worlds</div>

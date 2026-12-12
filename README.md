@@ -3,7 +3,7 @@
 [Play Iris Worlds](https://worlds.iris.to) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
 
 - **Explore** with WASD. Click the game after landing to look around with the mouse. Esc releases the cursor. Dragging still works. Jump with Space and toss a ball with F. Mobile players have a joystick and touch buttons.
-- **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit.
+- **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit. Your current planet, view and spot stay saved across reloads in this browser.
 - **Remix** a starter planet from orbit. Try “A snowy forest with a lighthouse, three moons, low gravity, 6 km across.” Adjust the sliders and save in this browser.
 - **Build** with B to plant a pine, light a path or put down a spring mushroom. Each edit saves a new local snapshot. Share the updated link to invite someone to the new version.
 - **Carry** objects between planets. Open Inventory with I and drop your starter hammer or lantern. Walk up to a placed object and use E to interact or R to pick it up. Q drops the last item. On touchscreens use the backpack and the buttons beside a nearby object's name.
