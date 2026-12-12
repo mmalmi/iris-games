@@ -1,0 +1,202 @@
+import { test, expect, type Page } from '@playwright/test'
+import { WebSocketServer } from 'ws'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
+
+function button(page: Page, name: string) {
+  return page.getByRole('button', { name, exact: true })
+}
+async function ready(page: Page, url = '/') {
+  const now = Date.now()
+  await page.goto(url)
+  await expect(page.locator('main[data-ready=true]')).toBeVisible()
+  await page.evaluate(
+    () => new Promise<void>((ok) => requestAnimationFrame(() => requestAnimationFrame(() => ok()))),
+  )
+  console.log('first planet (ms)', Date.now() - now)
+}
+async function link(page: Page) {
+  await button(page, 'Share planet').click()
+  const field = page.getByLabel('Planet link')
+  await expect(field).toHaveValue(/#nhash1/)
+  const url = await field.inputValue()
+  await button(page, 'Close').click()
+  return url
+}
+test('walk on the globe, collect a star, jump, toss, save an object and travel back', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (err) => errors.push(err.message))
+  await ready(page)
+  await expect(page.getByRole('heading')).toHaveText('Mossfall')
+  await page.screenshot({ path: 'test-results/orbit.png' })
+  await button(page, 'Land').click()
+  await expect(page.getByLabel('Stars collected')).toHaveText('0 / 5')
+  await page.keyboard.down('w')
+  try {
+    await expect(page.getByLabel('Stars collected')).toHaveText('1 / 5')
+  } finally {
+    await page.keyboard.up('w')
+  }
+  await page.keyboard.press('Space')
+  await page.keyboard.press('f')
+  await page.screenshot({ path: 'test-results/play.png' })
+  const pinned = await link(page)
+  expect(pinned).toContain('?at=')
+  await page.keyboard.press('Escape')
+  await ready(page, pinned)
+  await expect(page.getByRole('status')).toContainText('Landing point set')
+  await button(page, 'Saffron').click()
+  await button(page, 'Land').click()
+  await button(page, 'Build here').click()
+  await page.getByRole('button', { name: /Spring mushroom/ }).click()
+  await expect(page.getByRole('status')).toContainText('Saved a new snapshot')
+  await page.keyboard.press('Escape')
+  const url = await link(page)
+  await ready(page, url)
+  await button(page, 'Land').click()
+  await page.keyboard.press('b')
+  await expect(page.getByRole('button', { name: /Undo last object/ })).toBeVisible()
+  await page.getByRole('button', { name: /Undo last object/ }).click()
+  await expect(page.getByRole('dialog')).not.toBeVisible()
+  expect(errors).toEqual([])
+})
+test('prompt edits preview, survive reload and create a tamper-evident snapshot', async ({ page }) => {
+  await ready(page)
+  await button(page, 'Remix').click()
+  await page
+    .getByLabel('Describe a change')
+    .fill('A snowy planet with 3 moons, a lighthouse and low gravity. Name it North.')
+  await button(page, 'Apply offline').click()
+  await expect(page.getByLabel('World name')).toHaveValue('North')
+  await expect(page.locator('canvas')).toHaveAttribute('data-biome', 'frost')
+  await page.screenshot({ path: 'test-results/editor.png' })
+  await button(page, 'Save world').click()
+  await expect(page.locator('h1')).toHaveText('North')
+  await page.reload()
+  await button(page, 'My worlds').click()
+  await page.getByRole('button', { name: /North/ }).click()
+  const url = await link(page)
+  await ready(page, url)
+  await expect(page.locator('h1')).toHaveText('North')
+  await button(page, 'Remix').click()
+  await expect(page.getByRole('slider', { name: /moons/i })).toHaveValue('3')
+  await button(page, 'Close').click()
+  await page.goto(url.slice(0, -5))
+  await expect(page.getByRole('status')).toContainText('Could not verify')
+  await expect(page.locator('h1')).toHaveText('Mossfall')
+})
+test('opt-in model input changes only allowed properties', async ({ page }) => {
+  await page.route('https://models.invalid/v1/chat/completions', async (route) => {
+    expect(route.request().postDataJSON().model).toBe('model')
+    await route.fulfill({
+      json: { choices: [{ message: { content: JSON.stringify({ name: 'Comet', gravity: 3 }) } }] },
+    })
+  })
+  await ready(page)
+  await button(page, 'Remix').click()
+  await button(page, 'Use a model').click()
+  await page.getByLabel('API base').fill('https://models.invalid')
+  await page.getByLabel('Model', { exact: true }).fill('model')
+  await page.getByLabel('Describe a change').fill('Name it Comet at 3 gravity')
+  await button(page, 'Apply with model').click()
+  await expect(page.getByLabel('World name')).toHaveValue('Comet')
+  await button(page, 'Save world').click()
+  await expect(page.locator('h1')).toHaveText('Comet')
+})
+test('two separate browsers join the same Nostr relay and planet', async ({ browser, page }) => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(server, 'listening')
+  const address = 'ws://127.0.0.1:' + (server.address() as AddressInfo).port
+  server.on('connection', (client) =>
+    client.on('message', (message) => {
+      const [type, event] = JSON.parse(message.toString())
+      if (type === 'EVENT')
+        for (const ws of server.clients) ws.send(JSON.stringify(['EVENT', 'iris-worlds-v1', event]))
+    }),
+  )
+  const other = await browser.newPage({ viewport: { width: 810, height: 640 } })
+  try {
+    await ready(page)
+    await ready(other, await link(page))
+    for (const p of [page, other]) {
+      await button(p, 'Land').click()
+      await button(p, 'Planet chat').click()
+      await p.getByText('Connect a Nostr relay').click()
+      await p.getByLabel('Relay URL').fill(address)
+      await button(p, 'Connect').click()
+      await expect(p.getByText('Public relay')).toBeVisible()
+    }
+    await expect(page.getByText('2 here')).toBeVisible()
+    await page.getByLabel('Chat message').fill('Hello from the other side')
+    await button(page, 'Send').click()
+    await expect(other.locator('.log')).toContainText('Hello from the other side')
+    await button(page, 'Close').click()
+    await button(page, 'Orbit').click()
+    await expect(other.getByText('1 here')).toBeVisible()
+  } finally {
+    await other.close()
+    server.close()
+    for (const c of server.clients) c.terminate()
+  }
+})
+test('touch screen joystick, navigation and editor', async ({ browser, baseURL }) => {
+  const page = await browser.newPage({
+    baseURL,
+    hasTouch: true,
+    isMobile: true,
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 1,
+  })
+  await ready(page)
+  await page.screenshot({ path: 'test-results/mobile.png' })
+  await button(page, 'Next planet').tap()
+  await expect(page.locator('h1')).toHaveText('Saffron')
+  await button(page, 'Remix').tap()
+  await expect(button(page, 'Save world')).toBeInViewport()
+  await button(page, 'Close').tap()
+  await button(page, 'Land').tap()
+  const b = (await button(page, 'Move').boundingBox())!
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [{ x: b.x + b.width / 2, y: b.y + 10 }],
+  })
+  await expect(page.getByLabel('Stars collected')).toHaveText('1 / 5')
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await button(page, 'Toss').tap()
+  await button(page, 'Jump').tap()
+  await button(page, 'Orbit').tap()
+  await expect(button(page, 'Land')).toBeVisible()
+  await page.close()
+})
+
+test('fly out into the forest, share a spot, visit a town and resize a planet', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  await ready(page)
+  await button(page, 'Land').click()
+  const departure = await link(page)
+  await button(page, 'Fly').click()
+  await page.keyboard.down('w')
+  try {
+    await expect(button(page, 'Travel')).toHaveText('Wilderness')
+  } finally {
+    await page.keyboard.up('w')
+  }
+  await button(page, 'Touch down').click()
+  const arrival = await link(page)
+  expect(arrival.split('?at=')[0]).toBe(departure.split('?at=')[0])
+  expect(arrival).not.toBe(departure)
+  await button(page, 'Travel').click()
+  await button(page, 'Bell Bay').click()
+  await expect(button(page, 'Travel')).toHaveText('Bell Bay')
+  await button(page, 'Orbit').click()
+  await button(page, 'Remix').click()
+  await page.getByLabel('Describe a change').fill('Make it 8 km across')
+  await button(page, 'Apply offline').click()
+  await button(page, 'Save world').click()
+  await expect(page.locator('.stats')).toContainText('8 km across')
+  await button(page, 'Land').click()
+  await expect(button(page, 'Travel')).toHaveText('Beacon Hill')
+  expect(errors).toEqual([])
+})

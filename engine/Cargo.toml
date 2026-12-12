@@ -1,0 +1,18 @@
+[package]
+name = "physics"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rapier3d = { package = "rapier3d-f64", version = "=0.36.1" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

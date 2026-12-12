@@ -1,0 +1,39 @@
+{
+  "name": "iris-worlds",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.2",
+  "scripts": {
+    "physics": "cargo build --manifest-path engine/Cargo.toml --release --target wasm32-unknown-unknown --locked -j 3 && mkdir -p public && cp engine/target/wasm32-unknown-unknown/release/physics.wasm public/physics.wasm",
+    "dev": "pnpm physics && vite --host 127.0.0.1",
+    "build": "pnpm physics && vite build && node scripts/notices.mjs",
+    "preview": "vite preview --host 127.0.0.1",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "node --experimental-strip-types --test tests/*.test.ts && cargo test --locked --manifest-path engine/Cargo.toml -j 3",
+    "e2e": "playwright test",
+    "bench": "node --experimental-strip-types engine/bench.mjs",
+    "release:site": "sh scripts/release-site.sh"
+  },
+  "dependencies": {
+    "@fontsource-variable/outfit": "5.3.1",
+    "@hashtree/core": "https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz",
+    "nostr-tools": "2.26.1",
+    "svelte": "5.60.2"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@sveltejs/vite-plugin-svelte": "6.2.4",
+    "@types/node": "22.20.7",
+    "@types/ws": "8.18.2",
+    "svelte-check": "4.7.9",
+    "typescript": "5.9.3",
+    "vite": "6.4.6",
+    "ws": "8.23.1"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

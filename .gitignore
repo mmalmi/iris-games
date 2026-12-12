@@ -1,0 +1,11 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+.engine/
+engine/target/
+public/physics.wasm
+.work/
+.DS_Store
+.env*
+.wrangler/
