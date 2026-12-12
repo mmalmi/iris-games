@@ -8,6 +8,16 @@ import type { Mesh } from './mesh'
 // Sway only flexible blade tips. Both passes use the same local coordinates.
 const wind = `
 uniform float time;
+layout(location=4) in vec3 skin;
+uniform mat4 joints[15];
+// Attribute 4 defaults to zero on static scenery. Avatars use 1-based
+// joint indices and an 8-bit blend weight in both rendering passes.
+mat4 bones(){
+  mat4 a=joints[int(skin.x)-1];
+  if(skin.z==0.)return a;
+  mat4 b=joints[int(skin.y)-1];
+  return a+(b-a)*(skin.z/255.);
+}
 vec3 breeze(vec3 p,float finish){
  if(finish>13.1&&finish<13.4 && time>0.){
    float a=dot(p,vec3(.71,.34,1.61));
@@ -29,10 +39,17 @@ layout(location=3) in float kind;
 out vec3 pos,N,color;
 out float effect;
 void main(){
-  vec4 p=model*vec4(breeze(position,kind),1.);
+  vec4 p=vec4(breeze(position,kind),1.);
+  vec3 n=normal;
+  if(skin.x>0.){
+    mat4 b=bones();
+    p=b*p;
+    n=mat3(b)*n;
+  }
+  p=model*p;
   gl_Position=view*p;
   pos=p.xyz;
-  N=normalize(mat3(model)*normal);
+  N=normalize(mat3(model)*n);
   color=albedo;
   effect=kind;
   altitude=dot(position,meshUp);
@@ -54,7 +71,11 @@ ${wind}
 layout(location=3) in float kind;
 uniform mat4 sunlight,model;
 layout(location=0) in vec3 position;
-void main(){ gl_Position=sunlight*model*vec4(breeze(position,kind),1.); }`
+void main(){
+  vec4 p=vec4(breeze(position,kind),1.);
+  if(skin.x>0.)p=bones()*p;
+  gl_Position=sunlight*model*p;
+}`
 const depthFragment = `#version 300 es
 precision highp float;
 void main(){}`
@@ -409,13 +430,20 @@ export class Renderer {
     gl.generateMipmap(gl.TEXTURE_2D)
     return texture
   }
-  upload(mesh: Mesh, up: V = [0, 1, 0]): Shape {
+  upload(mesh: Mesh, up: V = [0, 1, 0], skin?: Uint8Array): Shape {
     const gl = this.gl,
       vao = gl.createVertexArray()!,
       buffer = gl.createBuffer()!
     gl.bindVertexArray(vao)
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mesh.data), gl.STATIC_DRAW)
+    const data = new Float32Array(mesh.data)
+    if (skin) {
+      gl.bufferData(gl.ARRAY_BUFFER, data.byteLength + skin.byteLength, gl.STATIC_DRAW)
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data)
+      gl.bufferSubData(gl.ARRAY_BUFFER, data.byteLength, skin)
+      gl.enableVertexAttribArray(4)
+      gl.vertexAttribPointer(4, 3, gl.UNSIGNED_BYTE, false, 3, data.byteLength)
+    } else gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW)
     for (let i = 0; i < 4; i++) {
       gl.enableVertexAttribArray(i)
       gl.vertexAttribPointer(i, i === 3 ? 1 : 3, gl.FLOAT, false, 40, i * 12)
@@ -583,13 +611,17 @@ export class Renderer {
         lights.flatMap((point) => sub(point, origin)),
       )
   }
+  pose(joints: Float32Array, cast: boolean) {
+    const program = cast ? this.depth : this.solid
+    this.gl.uniformMatrix4fv(program.loc('joints[0]'), false, joints)
+  }
   cast(s: Shape, transform: Float32Array) {
     const gl = this.gl
     gl.bindVertexArray(s.vao)
     gl.uniformMatrix4fv(this.depth.loc('model'), false, transform)
     gl.drawArrays(gl.TRIANGLES, 0, s.count)
   }
-  draw(s: Shape, transform = id, tint = white, blend = false) {
+  draw(s: Shape, transform: Float32Array = id, tint = white, blend = false) {
     const gl = this.gl
     if (blend) {
       gl.enable(gl.BLEND)

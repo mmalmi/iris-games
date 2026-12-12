@@ -2,6 +2,10 @@
   export let name: string
   export let size = 20
   const icons: Record<string, string> = {
+    drop:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
+    sort:'M3 5h11m-11 6h8m-8 6h5M18 5v15l-4-4m4 4 4-4',
+    run:'M13 3a1.8 1.8 0 1 1 3.6 0 1.8 1.8 0 0 1-3.6 0ZM5 11l2-4 5.5-.5 4 5H21M13 7l-4 6 6 3-.8 5m-5-7-2 4H2',
+    feather:'M4 20 16 8m-9 9 1-7 6-6q7-3 7 3l-2 5-5 1 2 1-3 3-6 1',
     left: 'M15 5l-7 7 7 7',
     right: 'M9 5l7 7-7 7',
     close: 'M6 6l12 12M6 18 18 6',
@@ -30,6 +34,7 @@
     check: 'M4 12l5 5L20 6',
   }
   const fills: Record<string, string> = {
+    bolt:'M13 1 4 14h7l-1 9L21 9h-8z',
     pack: 'M8 5a4 4 0 0 1 8 0c3.3.8 5 3.2 5 6.7V19a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-7.3C3 8.2 4.7 5.8 8 5Zm2-.3h4a2 2 0 0 0-4 0ZM6 14a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v5H6Zm2 0v3h8v-3Zm3-6h2v2h-2Z',
     star: 'M12 1l3.3 7 7.7.9-5.7 5.4 1.5 7.7L12 18l-6.8 4 1.5-7.7L1 8.9 8.7 8Z',
     spark:

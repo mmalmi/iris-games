@@ -1,3 +1,4 @@
+import { ease, joint } from './rig'
 import { Frame, Mesh, sphere } from './mesh'
 import { add, cross, mul, norm, rgb, rotate, sub, tau, type V } from './math'
 
@@ -15,12 +16,12 @@ const alloy = rgb('#a7b3bd'),
   light = rgb('#89eeff')
 const sides = [-1, 1]
 
-function panel(f: Frame, at: V, size: V, color: V, material = 0) {
+export function panel(f: Frame, at: V, size: V, color: V, material = 0) {
   f.mesh.material(material, () => f.box(at, size, color))
 }
 
 // Smooth curved pieces without duplicating this mesh for each player's colour.
-function surface(
+export function surface(
   f: Frame,
   color: V,
   effect: number,
@@ -50,7 +51,7 @@ function surface(
   }
 }
 
-function shell(f: Frame, at: V, r: V, c: V, material = 0, detail = 1) {
+export function shell(f: Frame, at: V, r: V, c: V, material = 0, detail = 1) {
   sphere(detail, (a, b, d) => {
     for (const v of [a, b, d]) {
       const p = f.point(at[0] + v[0] * r[0], at[1] + v[1] * r[1], at[2] + v[2] * r[2])
@@ -63,7 +64,7 @@ function shell(f: Frame, at: V, r: V, c: V, material = 0, detail = 1) {
 // Tailored rings. The profile includes expansion pleats, seam shadow, and
 // a forward offset for bent elbows, knees and the instep.
 type Ring = [height: number, width: number, depth: number, shade?: number, forward?: number]
-function garment(f: Frame, profile: Ring[], color: V, material = 0, fold = 0, count = 12) {
+export function garment(f: Frame, profile: Ring[], color: V, material = 0, fold = 0, count = 12) {
   const rows = profile.map(([y, x, z, shade = 1, forward = 0], j) =>
     Array.from({ length: count }, (_, i) => {
       const a = (i * tau) / count
@@ -101,7 +102,7 @@ function garment(f: Frame, profile: Ring[], color: V, material = 0, fold = 0, co
     }
 }
 
-function ring(f: Frame, y: number, height: number, r: number, depth: number, c: V, effect = 0) {
+export function ring(f: Frame, y: number, height: number, r: number, depth: number, c: V, effect = 0) {
   garment(
     f,
     [
@@ -172,7 +173,7 @@ function helmet(f: Frame) {
   ring(f, 1310, 14, 164, 154, orange)
 }
 
-function leg(body: Frame, s: number) {
+function leg(body: Frame, s: number, rustic: boolean, shoes: boolean) {
   const f = body.offset([s * 112, 0, 0])
   garment(
     f,
@@ -199,18 +200,27 @@ function leg(body: Frame, s: number) {
       [786, 107, 111],
       [846, 100, 98, 0.59],
     ],
-    fabric,
+    rustic ? trousers : fabric,
     0,
     6,
   )
-  ring(f, 290, 51, 100, 105, white, dye)
-  ring(f.offset([0, 0, 8]), 402, 26, 98, 103, rubber)
-  ring(f.offset([0, 0, 7]), 469, 22, 98, 104, rubber)
-  shell(f, [0, 447, 95], [78, 97, 41], alloy)
-  shell(f, [0, 447, 112], [64, 78, 33], seal)
-  panel(f, [s * 87, 647, 3], [39, 147, 118], slate)
-  panel(f, [s * 100, 651, 3], [37, 127, 110], fabric)
-  panel(f, [s * 109, 694, 3], [30, 42, 115], white, dye)
+  if (rustic) {
+    for (const y of [273, 295, 317]) ring(f, y, 20, 94, 100, y === 295 ? leather : hide)
+    ring(f.offset([0, 0, 9]), 454, 33, 96, 108, hide)
+    shell(f, [0, 449, 91], [76, 90, 35], leather)
+    panel(f, [s * 88, 608, 3], [29, 82, 112], hide)
+    panel(f, [s * 92, 627, 3], [30, 42, 119], leather)
+    if (shoes) return
+  } else {
+    ring(f, 290, 51, 100, 105, white, dye)
+    ring(f.offset([0, 0, 8]), 402, 26, 98, 103, rubber)
+    ring(f.offset([0, 0, 7]), 469, 22, 98, 104, rubber)
+    shell(f, [0, 447, 95], [78, 97, 41], alloy)
+    shell(f, [0, 447, 112], [64, 78, 33], seal)
+    panel(f, [s * 87, 647, 3], [39, 147, 118], slate)
+    panel(f, [s * 100, 651, 3], [37, 127, 110], fabric)
+    panel(f, [s * 109, 694, 3], [30, 42, 115], white, dye)
+  }
   // Moulded sole, rolled toe, heel guard, and individually raised tread blocks.
   const boot = f.offset([0, 0, 48])
   garment(
@@ -227,14 +237,14 @@ function leg(body: Frame, s: number) {
     rubber,
   )
   for (let i = -2; i <= 2; i++) panel(boot, [0, 8, i * 47], [i === 0 ? 178 : 149, 16, 31], seal)
-  shell(boot, [0, 86, 63], [85, 54, 93], slate)
+  shell(boot, [0, 86, 63], [85, 54, 93], rustic ? leather : slate)
   panel(f, [0, 82, -86], [113, 59, 25], seal)
   panel(f, [0, 83, -100], [72, 11, 6], alloy, metal)
   ring(f, 121, 45, 91, 102, seal)
   ring(f, 162, 22, 88, 97, alloy, metal)
 }
 
-function arm(body: Frame, s: number) {
+function arm(body: Frame, s: number, rustic: boolean) {
   const f = body.offset([s * 308, 0, 0]).spin(s * 0.065)
   garment(
     f,
@@ -251,7 +261,7 @@ function arm(body: Frame, s: number) {
       [1079, 72, 74, 0.86, -9],
       [1120, 74, 75, 1, -5],
     ],
-    fabric,
+    rustic ? linen : fabric,
     0,
     5,
   )
@@ -266,14 +276,25 @@ function arm(body: Frame, s: number) {
       [1274, 46, 49],
       [1282, 3, 4],
     ],
-    white,
-    dye,
+    rustic ? linen : white,
+    rustic ? 0 : dye,
     0,
     14,
   )
+  const hand = f.offset([0, 0, 47])
+  if (rustic) {
+    ring(f, 1090, 33, 92, 98, leather)
+    ring(f, 1099, 17, 95, 101, white, dye)
+    ring(hand, 788, 72, 72, 75, hide)
+    for (const y of [800, 837]) ring(hand, y, 16, 75, 79, leather)
+    shell(hand, [0, 746, 0], [59, 72, 62], leather)
+    for (let i = 0; i < 4; i++)
+      shell(hand, [-7 * s, 694 + (i - 1) ** 2 * 3, (i - 1.5) * 24], [31, 39, 16], hide, 0, 0)
+    shell(hand, [-s * 27, 737, 49], [26, 47, 24], leather)
+    return
+  }
   ring(f, 1086, 34, 93, 99, rubber)
   ring(f, 1097, 15, 96, 101, alloy, metal)
-  const hand = f.offset([0, 0, 47])
   ring(hand, 801, 43, 69, 68, seal)
   ring(hand, 818, 16, 73, 72, alloy, metal)
   ring(hand, 783, 21, 66, 65, white, dye)
@@ -285,7 +306,7 @@ function arm(body: Frame, s: number) {
 }
 
 // A chamfered rigid case; negative Z faces the follow camera.
-function casework(f: Frame, at: V, dimensions: V, color: V, effect = 0) {
+export function casework(f: Frame, at: V, dimensions: V, color: V, effect = 0) {
   const [w, h, d] = mul(dimensions, 0.5),
     a = f.offset(at)
   const k = Math.min(19, w * 0.31, h * 0.29)
@@ -374,33 +395,145 @@ function pack(f: Frame) {
 }
 
 const inkHose = rgb('#4a535c')
-// Preserve the shell, silhouette and player colour when the buckles and
-// pressure seams are subpixel. One buffer serves the whole distant crowd.
-export function distantSuit(): Mesh {
-  const mesh = new Mesh(),
-    f = new Frame(mesh)
-  mesh.material(15, () => {
-    f.oval([0, 1.46, 0], [0.197, 0.192, 0.189], white, 1)
-    f.oval([0, 1.463, 0.083], [0.179, 0.139, 0.151], seal, 1, visor)
-    f.oval([0, 1, 0.0], [0.234, 0.373, 0.164], fabric, 1)
-    f.box([0, 1.046, -0.2], [0.348, 0.539, 0.186], slate)
-    panel(f, [0, 1.042, -0.303], [0.291, 0.474, 0.043], white, dye)
-    f.box([0, 1.11, -0.331], [0.207, 0.168, 0.026], seal)
-    for (const sign of sides) {
-      const leg = f.offset([sign * 0.103, 0, 0])
-      leg.cone(0.125, 0.657, 0.079, 0.098, fabric, 7)
-      leg.box([0, 0.081, 0.036], [0.163, 0.146, 0.271], rubber)
-      const arm = f.offset([sign * 0.262, 0, 0])
-      arm.cone(0.694, 0.486, 0.069, 0.083, fabric, 7)
-      arm.oval([0, 1.193, 0], [0.098, 0.113, 0.124], white, 0, dye)
-      arm.oval([0, 0.677, 0], [0.081, 0.115, 0.091], seal)
-    }
-  })
-  return mesh
+
+const trousers = rgb('#584132'),
+  hide = rgb('#422923'),
+  leather = rgb('#884827'),
+  linen = rgb('#e3c696')
+const skinTone = rgb('#d79265'),
+  hair = rgb('#512d20'),
+  beard = rgb('#683a22')
+function face(f: Frame, far: boolean) {
+  const h = f.offset([0, 1450, 4])
+  shell(h, [0, 0, 0], [141, 169, 143], skinTone, 0, far ? 1 : 2)
+  shell(h, [0, 39, -25], [152, 144, 136], hair, 0, far ? 0 : 2)
+  shell(h, [0, -101, 72], [121, 101, 93], beard, 0, far ? 0 : 2)
+  if (far) return
+  // Spun locks, a split moustache and a small braided beard clasp.
+  for (const s of sides) {
+    shell(h, [s * 135, -19, 7], [24, 45, 26], skinTone)
+    shell(h, [s * 110, -33, 64], [22, 76, 45], beard)
+    shell(h, [s * 47, 1, 132], [24, 14, 9], hide)
+    shell(h, [s * 47, 0, 138], [11, 12, 7], seal)
+    shell(h, [s * 47 - 2, 4, 144], [4, 4, 3], white, 0, 0)
+    shell(h.offset([s * 50, 27, 128]).spin(s * 0.15), [0, 0, 0], [39, 11, 11], hair)
+    shell(h.offset([s * 38, -68, 158]).spin(-s * 0.32), [0, 0, 0], [49, 23, 19], hair)
+    for (let i = 0; i < 3; i++) shell(h, [s * (36 + i * 29), 100 - i * 13, 89 - i * 19], [38, 48, 34], beard)
+  }
+  shell(h, [0, -23, 140], [23, 28, 21], skinTone)
+  for (let i = -2; i <= 2; i++)
+    shell(h, [i * 34, -141, 111 - Math.abs(i) * 8], [37, 74 - Math.abs(i) * 14, 39], beard)
+  ring(h.offset([0, 0, 110]), -202, 16, 34, 32, rgb('#d69842'), metal)
+  garment(
+    f,
+    [
+      [1200, 110, 110],
+      [1343, 94, 102],
+    ],
+    linen,
+  )
 }
 
-export function suit(): Mesh {
-  const mesh = new Mesh(),
+// Collect skin weights once at mesh creation. A soft band at every joint
+// lets continuous cloth follow both bones without opening cracks.
+export class Skin extends Mesh {
+  weights: number[] = []
+  bind(a: number, b = a, lo = 0, hi = 1) {
+    for (let i = (this.weights.length / 3) * 10; i < this.data.length; i += 10) {
+      const blend = a === b ? 0 : ease((this.data[i + 1] - lo) / (hi - lo))
+      this.weights.push(a + 1, b + 1, Math.round(blend * 255))
+    }
+  }
+  leg(s: number) {
+    const j = s < 0 ? joint.rightThigh : joint.leftThigh
+    for (let i = (this.weights.length / 3) * 10; i < this.data.length; i += 10) {
+      const y = this.data[i + 1]
+      if (y < 300) this.weights.push(j + 3, j + 2, Math.round(255 * ease((y - 137) / 75)))
+      else if (y > 700) this.weights.push(j + 1, joint.hips + 1, Math.round(255 * ease((y - 733) / 115)))
+      else this.weights.push(j + 2, j + 1, Math.round(255 * ease((y - 378) / 144)))
+    }
+  }
+  arm(s: number) {
+    const j = s < 0 ? joint.rightArm : joint.leftArm
+    this.bind(j + 1, j, 916, 1034)
+  }
+  coat() {
+    // The hem follows whichever leg passes beneath it. Fade to pelvis
+    // motion across the middle so the fabric remains continuous.
+    for (let i = 0; i < this.data.length; i += 10) {
+      const x = this.data[i],
+        y = this.data[i + 1]
+      const leg = x < 0 ? joint.rightThigh : joint.leftThigh
+      const lift = ease((0.847 - y) / 0.205) * ease(Math.abs(x) / 0.107) * 0.74
+      const upper = ease((y - 0.85) / 0.16)
+      this.weights.push(joint.hips + 1, (y < 0.85 ? leg : joint.chest) + 1, Math.round((lift + upper) * 255))
+    }
+  }
+  finish() {
+    for (let i = 0; i < this.data.length; i += 10) {
+      this.data[i] *= 0.001
+      this.data[i + 1] *= 0.001
+      this.data[i + 2] *= 0.001
+      if (this.data[i + 9] === 0) this.data[i + 9] = 15
+    }
+    return this
+  }
+}
+
+export function distantSuit(rustic = false, shoes = false) {
+  const mesh = new Skin(),
+    f = new Frame(mesh)
+  if (rustic) face(f, true)
+  else {
+    f.oval([0, 1460, 0], [197, 192, 189], white, 1)
+    f.oval([0, 1463, 83], [179, 139, 151], seal, 1, visor)
+  }
+  mesh.bind(joint.head)
+  f.oval([0, 1000, 0], [234, 373, 164], rustic ? linen : fabric, 1)
+  if (!rustic) {
+    f.box([0, 1046, -200], [348, 539, 186], slate)
+    panel(f, [0, 1042, -303], [291, 474, 43], white, dye)
+    f.box([0, 1110, -331], [207, 168, 26], seal)
+  }
+  mesh.bind(joint.hips, joint.chest, 800, 1020)
+  for (const s of sides) {
+    const leg = f.offset([s * 112, 0, 0])
+    garment(
+      leg,
+      [
+        [132, 79, 79],
+        [450, 91, 92],
+        [795, 105, 109],
+      ],
+      rustic ? trousers : fabric,
+      0,
+      0,
+      7,
+    )
+    if (!shoes) leg.box([0, 81, 36], [163, 146, 271], rubber)
+    mesh.leg(s)
+    const arm = f.offset([s * 247, 0, 0])
+    garment(
+      arm,
+      [
+        [694, 69, 69],
+        [975, 74, 74],
+        [1180, 83, 83],
+      ],
+      rustic ? linen : fabric,
+      0,
+      0,
+      6,
+    )
+    arm.oval([0, 1193, 0], [98, 113, 124], rustic ? linen : white, 0, rustic ? 0 : dye)
+    arm.oval([0, 704, 26], [75, 82, 73], rustic ? hide : seal)
+    mesh.arm(s)
+  }
+  return mesh.finish()
+}
+
+export function suit(rustic = false, shoes = false) {
+  const mesh = new Skin(),
     f = new Frame(mesh)
   garment(
     f,
@@ -420,16 +553,29 @@ export function suit(): Mesh {
       [1250, 197, 124],
       [1292, 131, 101, 0.66],
     ],
-    fabric,
-    0,
+    rustic ? linen : fabric,
+    rustic ? dye : 0,
     5,
     16,
   )
-  ring(f, 822, 65, 191, 134, seal)
+  if (rustic) {
+    // Continue the trousers underneath the belt, below the dyed tunic.
+    for (let i = 0; i < mesh.data.length; i += 10) {
+      if (mesh.data[i + 1] > 815) continue
+      for (let j = 0; j < 3; j++) mesh.data[i + 6 + j] *= trousers[j] / linen[j]
+      mesh.data[i + 9] = 15
+    }
+  }
+  mesh.bind(joint.hips, joint.chest, 847, 1000)
+  ring(f, 822, 65, 191, 134, rustic ? hide : seal)
   casework(f, [0, 852, 136], [89, 54, 24], alloy, metal)
   for (const s of sides) {
-    leg(f, s)
-    arm(f, s)
+    mesh.bind(joint.hips, joint.chest, 887, 995)
+    leg(f, s, rustic, shoes)
+    mesh.leg(s)
+    arm(f, s, rustic)
+    mesh.arm(s)
+    if (rustic) continue
     panel(f, [s * 122, 859, 110], [88, 73, 55], slate)
     panel(f, [s * 119, 865, 141], [54, 41, 17], orange)
     const strap = f.offset([s * 138, 1113, 108]).spin(-s * 0.13)
@@ -437,18 +583,17 @@ export function suit(): Mesh {
     panel(strap, [0, 31, 26], [28, 203, 13], white, dye)
     panel(strap, [0, -66, 32], [56, 39, 19], alloy, metal)
   }
-  casework(f, [0, 1117, 141], [223, 147, 73], slate)
-  casework(f, [0, 1117, 173], [205, 132, 34], white)
-  panel(f, [0, 1136, 194], [153, 39, 9], seal)
-  panel(f, [-22, 1136, 201], [81, 12, 6], light, 0.73)
-  for (let i = 0; i < 4; i++) panel(f, [i * 40 - 59, 1080, 195], [26, 21, 19], i === 0 ? orange : rubber)
-  pack(f)
-  helmet(f)
-  for (let i = 0; i < mesh.data.length; i += 10) {
-    mesh.data[i] *= 0.001
-    mesh.data[i + 1] *= 0.001
-    mesh.data[i + 2] *= 0.001
-    if (mesh.data[i + 9] === 0) mesh.data[i + 9] = 15 // Fixed suit colours ignore player dye.
-  }
-  return mesh
+  if (!rustic) {
+    casework(f, [0, 1117, 141], [223, 147, 73], slate)
+    casework(f, [0, 1117, 173], [205, 132, 34], white)
+    panel(f, [0, 1136, 194], [153, 39, 9], seal)
+    panel(f, [-22, 1136, 201], [81, 12, 6], light, 0.73)
+    for (let i = 0; i < 4; i++) panel(f, [i * 40 - 59, 1080, 195], [26, 21, 19], i === 0 ? orange : rubber)
+    mesh.bind(joint.hips, joint.chest, 887, 995)
+    pack(f)
+    mesh.bind(joint.chest)
+    helmet(f)
+  } else face(f, false)
+  mesh.bind(joint.head)
+  return mesh.finish()
 }

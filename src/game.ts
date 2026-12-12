@@ -21,7 +21,10 @@ import {
 } from './math'
 import { Mesh, Frame } from './mesh'
 import { blades, planet, prefab } from './planet'
-import { distantSuit, suit } from './suit'
+import { AvatarRig } from './avatar'
+import { joint, point } from './rig'
+import { face, Gait, Runner, standing, Visitor } from './movement'
+import { outfitFor, type Equipment, type Stats, type WearableId } from './equipment'
 import { Renderer, type Shape } from './render'
 import { palette, mapRadius, mill } from './catalog'
 import { nearby, advance } from './sphere'
@@ -43,6 +46,7 @@ interface Hooks {
   score: (stars: number) => void
   names: (labels: { x: number; y: number; name: string }[]) => void
   pose: (pos: V, dir: V) => void
+  useHand: () => void
   aim: (x: number, y: number, behind: boolean) => void
 }
 
@@ -50,21 +54,27 @@ const white: V = [1, 1, 1]
 
 function jewel() {
   const m = new Mesh()
-  for (let i = 0; i < 10; i++) {
-    const point = (k: number): V => {
-      const a = (tau * k) / 10,
-        r = k % 2 ? 0.28 : 0.59
-      return [r * Math.sin(a), r * Math.cos(a), 0]
-    }
-    for (const z of [-1, 1])
-      m.tri(
-        point(i),
-        point(i + 1),
-        [0, 0, z * 0.19],
-        i % 2 ? rgb('#ffab19') : rgb('#fff586'),
-        undefined,
-        0.94,
+  // Faceted compass rose with an enamel centre and a thin brass circlet.
+  const at = (a: number, r: number, z = 0): V => [Math.sin(a) * r, Math.cos(a) * r, z]
+  for (let i = 0; i < 48; i++) {
+    const a = (tau * i) / 48,
+      b = (tau * (i + 1)) / 48
+    m.material(0.64, () => m.quad(at(a, 0.36), at(a, 0.39), at(b, 0.39), at(b, 0.36), rgb('#f6b753')))
+  }
+  for (let i = 0; i < 16; i++) {
+    const point = (k: number) => at((tau * k) / 16, k % 2 ? 0.164 : k % 4 ? 0.44 : 0.58)
+    for (const z of [-1, 1]) {
+      const mid: V = [0, 0, z * 0.17]
+      m.tri(point(i), point(i + 1), mid, rgb(i % 2 ? '#ef9e30' : '#fff2a1'), undefined, 0.88)
+      const a = (i * tau) / 16,
+        b = ((i + 1) * tau) / 16
+      const left = at(a, 0.118, z * 0.153),
+        right = at(b, 0.118, z * 0.153)
+      m.tri(left, right, [0, 0, z * 0.203], rgb(i % 2 ? '#55f2da' : '#13b4ac'), undefined, 0.86)
+      m.material(11, () =>
+        m.quad(at(a, 0.14, z * 0.136), at(b, 0.14, z * 0.136), right, left, rgb('#9d510d')),
       )
+    }
   }
   return m
 }
@@ -84,10 +94,10 @@ function orb() {
   new Frame(m).oval(zero, white, white, 1)
   return m
 }
-function avatarFrame(p: V, dir: V, walk: number, t: number, n = norm(p)) {
+function avatarFrame(p: V, dir: V, n: V) {
   const z = project(dir, n),
     x = cross(n, z)
-  return matrix(add(p, mul(n, -PLAYER_RADIUS + 0.03 + Math.abs(Math.sin(t * 11)) * walk * 0.12)), x, n, z)
+  return matrix(add(p, mul(n, -PLAYER_RADIUS + 0.007)), x, n, z)
 }
 
 export class Game {
@@ -105,6 +115,11 @@ export class Game {
   }
   get flying() {
     return !!this.flight
+  }
+  get bearing() {
+    const n = norm(this.location()),
+      e = east(n)
+    return Math.round((Math.atan2(dot(this.heading, e), dot(this.heading, cross(n, e))) * 180) / Math.PI)
   }
   get radius() {
     return this.R
@@ -128,8 +143,40 @@ export class Game {
   nearby?: Prop
   playing?: number
   private onSpring = false
-  private avatar: Shape
-  private distantAvatar: Shape
+  private avatar: AvatarRig
+  private gait = new Gait()
+  readonly runner = new Runner()
+  private kit?: Stats
+  gear: WearableId[] = []
+  walking = false
+  sprintToggle = false
+  lamp = true
+  get activity(): Pose['state'] {
+    return this.flight ? 'flight' : this.physics.grounded() ? undefined : 'air'
+  }
+  get gesture() {
+    return this.gait.motion.action > 0 || undefined
+  }
+  dress(e: Equipment, stats: Stats, packaged: boolean) {
+    const outfit = outfitFor(e)
+    if (packaged) delete outfit.hand
+    if (!this.gear.includes('lantern')) this.lamp = true
+    this.gear = Object.values(outfit)
+    this.kit = packaged ? undefined : stats
+    this.runner.fit(stats)
+  }
+  use() {
+    this.gait.use(this.time)
+  }
+  peer(id: string, pose: Pose | null) {
+    if (!pose) {
+      this.peers.delete(id)
+      return
+    }
+    const visitor = this.peers.get(id)
+    if (visitor) visitor.update(pose, this.time)
+    else this.peers.set(id, new Visitor(pose, this.time))
+  }
   private moon: Shape
   private ball: Shape
   private jewel: Shape
@@ -159,7 +206,7 @@ export class Game {
   private reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
   private abort = new AbortController()
   color = '#ffbe39'
-  peers = new Map<string, Pose>()
+  peers = new Map<string, Visitor>()
   landed = false
   paused = false
   joystick = [0, 0]
@@ -170,8 +217,7 @@ export class Game {
     private hooks: Hooks,
   ) {
     const r = (this.renderer = new Renderer(canvas))
-    this.avatar = r.upload(suit())
-    this.distantAvatar = r.upload(distantSuit())
+    this.avatar = new AvatarRig(r)
     this.moon = r.upload(moon())
     this.prefabs = {
       pine: r.upload(prefab('pine')),
@@ -193,6 +239,8 @@ export class Game {
     canvas.addEventListener(
       'pointerdown',
       (e) => {
+        if (this.mouseLocked && !this.paused && e.button === 0 && this.landed && this.kit)
+          this.hooks.useHand()
         if (this.pointer || this.paused || this.mouseLocked) return
         this.spin = false
         if (!this.landed) this.orbitRoll.start(e.timeStamp || performance.now())
@@ -216,7 +264,12 @@ export class Game {
         p.x = e.clientX
         p.y = e.clientY
         if (!this.landed)
-          this.orbitRoll.drag(this.yaw - prevYaw, this.pitch - prevPitch, step, e.timeStamp || performance.now())
+          this.orbitRoll.drag(
+            this.yaw - prevYaw,
+            this.pitch - prevPitch,
+            step,
+            e.timeStamp || performance.now(),
+          )
       },
       options,
     )
@@ -341,6 +394,8 @@ export class Game {
   }
   private stopMoving() {
     this.held.clear()
+    this.sprintToggle = false
+    this.runner.sprinting = false
     this.joystick = [0, 0]
     this.jumpQueued = false
     this.orbitRoll.stop()
@@ -471,6 +526,7 @@ export class Game {
   interact(key = 0) {
     const target = this.inReach()
     if (!target) return
+    this.use()
     this.events |= 8
     target.used = this.time
     const { prop, frame } = target,
@@ -611,6 +667,7 @@ export class Game {
       }
     }
     this.physics.reset(R, spawn, this.w.gravity)
+    this.gait = new Gait()
     this.events = 0
     this.dt = 0
     this.surface.update(spawn, true)
@@ -692,6 +749,7 @@ export class Game {
       0.38,
     )
     this.drops[id] = id
+    this.use()
     this.events |= 16
   }
   private tick() {
@@ -705,7 +763,7 @@ export class Game {
     this.heading = project(this.heading, n)
     const wish = add(mul(this.heading, z), mul(cross(this.heading, n), x))
     this.moving = clamp(len(wish))
-    if (this.moving) this.facing = norm(wish)
+    if (this.moving) this.facing = face(this.facing, wish, n, 1 / 60)
     if (this.flight) {
       this.flight = advance(n, norm(wish), this.moving * 1.12, this.R)
       this.heading = project(this.heading, this.flight)
@@ -720,7 +778,16 @@ export class Game {
       this.hooks.score(this.collected)
     }
     const launching = jump && this.physics.grounded()
-    this.physics.step(1 / 60, mul(norm(wish), 6 * this.moving), jump, this.events, this.collected)
+    const speed = this.kit
+      ? this.runner.step(
+          this.kit,
+          this.moving > 0.01,
+          this.sprintToggle || this.held.has('ShiftLeft') || this.held.has('ShiftRight'),
+          this.walking,
+          this.physics.grounded(),
+        )
+      : 6
+    this.physics.step(1 / 60, mul(norm(wish), speed * this.moving), jump, this.events, this.collected)
     this.events = 0
     if (this.physics.struck()) this.hooks.sound.knock(0)
     if (launching && !this.physics.grounded()) this.hooks.sound.jump()
@@ -754,6 +821,8 @@ export class Game {
       }
       if (!this.paused) {
         this.physics.flush?.()
+        if (this.gait.update(this.location(), this.physics.grounded(), this.flying, this.time))
+          this.hooks.sound.footstep(this.gait.motion.speed, this.gait.motion.land > 0)
         this.listen()
       }
       this.hooks.pose(this.location(), this.facing)
@@ -772,6 +841,47 @@ export class Game {
     const view = t === 1 ? 'surface' : t === 0 ? 'orbit' : 'travel'
     if (this.canvas.dataset.view !== view) this.canvas.dataset.view = view
     if (this.canvas.dataset.biome !== this.w.biome) this.canvas.dataset.biome = this.w.biome
+  }
+  // Render the actual equipped rig into a small portrait on demand. Reuse
+  // the existing WebGL context, buffers and lighting, then restore the view
+  // before the browser composites the paused world.
+  portrait(target: HTMLCanvasElement, angle: number) {
+    if (!this.paused || !this.landed) return
+    const c = this.canvas
+    const gl = c.getContext('webgl2')!
+    const ctx = target.getContext('2d')
+    if (!ctx) return
+    const z = rotate(front, up, angle)
+    const h = Math.min(c.height, c.width * 1.25)
+    this.renderer.begin(
+      [0, 1.12, 3.8],
+      [0, 0.88, 0],
+      up,
+      2 * Math.atan(((1.05 / 3.8) * c.height) / h),
+      [0.16, 0.19, 0.19],
+      'day',
+      1,
+      0,
+    )
+    gl.clearColor(0.095, 0.12, 0.13, 1)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    this.renderer.lamps(zero, [[-1.6, 2.1, 1.9]])
+    this.avatar.draw(
+      this.avatar.pose(matrix(zero, cross(up, z), up, z), standing(), this.gear, false, !this.lamp),
+      rgb(this.color),
+    )
+    ctx.drawImage(
+      c,
+      (c.width - h * 0.8) / 2,
+      (c.height - h) / 2,
+      h * 0.8,
+      h,
+      0,
+      0,
+      target.width,
+      target.height,
+    )
+    this.render(1)
   }
   private render(t: number) {
     const r = this.renderer,
@@ -830,9 +940,28 @@ export class Game {
       mul(this.heading, -Math.cos(this.pitch) * 5.5 * zoom),
     )
     const aim = add(p, mul(n, 1.07))
-    const body = avatarFrame(p, this.facing, this.moving, this.time, n)
-    const visitor = (delta: V) =>
-      len(sub(delta, eye)) < 10 + r.budget.tier * 6 ? this.avatar : this.distantAvatar
+    const body = this.avatar.pose(
+      avatarFrame(p, this.facing, n),
+      this.gait.motion,
+      this.gear,
+      false,
+      !this.lamp,
+    )
+    const visitors: { frame: ReturnType<AvatarRig['pose']>; delta: V; up: V; pose: Pose }[] = []
+    for (const peer of this.peers.values()) {
+      peer.advance(this.time)
+      const delta = sub(peer.position, origin)
+      if (len(delta) > 90) continue
+      const up = norm(peer.position)
+      const frame = this.avatar.pose(
+        avatarFrame(delta, peer.facing ?? east(up), up),
+        peer.gait.motion,
+        peer.pose.gear ?? [],
+        len(sub(delta, eye)) >= 10 + r.budget.tier * 6,
+        peer.pose.unlit,
+      )
+      visitors.push({ frame, delta, up, pose: peer.pose })
+    }
     r.begin(
       eye,
       aim,
@@ -846,21 +975,8 @@ export class Game {
       this.reduced ? 0 : this.time,
       () => {
         this.surface.cast(origin, this.rotor)
-        r.cast(this.avatar, body)
-        for (const pose of this.peers.values()) {
-          const delta = sub(pose.position, origin)
-          if (len(delta) < 39)
-            r.cast(
-              visitor(delta),
-              avatarFrame(
-                delta,
-                pose.direction ?? east(norm(pose.position)),
-                0,
-                this.time,
-                norm(pose.position),
-              ),
-            )
-        }
+        this.avatar.cast(body)
+        for (const v of visitors) if (len(v.delta) < 39) this.avatar.cast(v.frame)
         if (!this.flight)
           for (const id of this.drops) {
             r.cast(
@@ -874,24 +990,24 @@ export class Game {
         }
       },
     )
-    this.surface.draw(origin, this.rotor, eye, aim, aspect)
+    const lanterns: V[] = []
+    const light = (frame: typeof body) =>
+      add(origin, point(frame.model, 0, ...point(frame.bones, joint.lantern, -0.319, 0.484, 0.047)))
+    if (this.lamp && this.gear.includes('lantern')) lanterns.push(light(body))
+    for (const v of visitors)
+      if (lanterns.length < 3 && len(v.delta) < 9 && v.pose.gear?.includes('lantern') && !v.pose.unlit)
+        lanterns.push(light(v.frame))
+    this.surface.draw(origin, this.rotor, eye, aim, aspect, lanterns)
     if (!this.flight) r.draw(this.shadow, matrix(mul(n, 0.003), east(n), n, cross(east(n), n)), white, true)
-    r.draw(this.avatar, body, rgb(this.color))
+    this.avatar.draw(body, rgb(this.color))
     const labels: { x: number; y: number; name: string }[] = []
-    const update = this.time - this.lastLabel > 0.1 && this.peers.size > 0
-    for (const pose of this.peers.values()) {
-      const delta = sub(pose.position, origin)
-      if (len(delta) > 90) continue
-      const dir = pose.direction ?? east(norm(pose.position))
+    const update = this.peers.size > 0 && this.time - this.lastLabel > 0.1
+    for (const { pose, frame, delta, up } of visitors) {
       if (update) {
-        const marker = r.screen(sub(add(pose.position, mul(norm(pose.position), 1.85)), origin))
+        const marker = r.screen(add(delta, mul(up, 1.9)))
         if (marker.visible) labels.push({ x: marker.x, y: marker.y, name: pose.name })
       }
-      r.draw(
-        visitor(delta),
-        avatarFrame(delta, dir, 0, this.time, norm(pose.position)),
-        rgb(pose.color),
-      )
+      this.avatar.draw(frame, rgb(pose.color))
     }
     if (update) {
       this.hooks.names(labels)

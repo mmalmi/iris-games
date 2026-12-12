@@ -1,8 +1,18 @@
 import { nhashDecode, toHex } from '@hashtree/core'
+import { clothing, isWearable, type WearableId } from './equipment.ts'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from 'nostr-tools/pure'
 
 type Vector = [number, number, number]
-export type Pose = { position: Vector; direction?: Vector; color: string; name: string }
+export type Pose = {
+  position: Vector
+  direction?: Vector
+  color: string
+  name: string
+  gear?: WearableId[]
+  state?: 'air' | 'flight'
+  gesture?: boolean
+  unlit?: boolean
+}
 export type RoomStatus = 'local' | 'connecting' | 'connected' | 'offline'
 export type RoomEvents = {
   peer(id: string, pose: Pose | null): void
@@ -17,11 +27,23 @@ const unsafeText = /[\p{Cc}\p{Bidi_Control}]/u
 const vector = (x: unknown) =>
   Array.isArray(x) && x.length === 3 && x.every((n) => Number.isFinite(n) && Math.abs(n) < 1e5)
 
+function validGear(gear: unknown) {
+  if (gear === undefined) return true
+  if (!Array.isArray(gear) || gear.length > 5 || !gear.every(isWearable)) return false
+  return (
+    new Set(gear.map((id) => clothing.find((piece) => piece.id === id)?.slot ?? 'hand')).size === gear.length
+  )
+}
+
 function validPose(p: Pose): boolean {
   return (
     !!p &&
     vector(p.position) &&
     (p.direction === undefined || vector(p.direction)) &&
+    validGear(p.gear) &&
+    (p.state === undefined || p.state === 'flight' || p.state === 'air') &&
+    (p.gesture === undefined || typeof p.gesture === 'boolean') &&
+    (p.unlit === undefined || typeof p.unlit === 'boolean') &&
     typeof p.color === 'string' &&
     /^#[\da-f]{6}$/i.test(p.color) &&
     typeof p.name === 'string' &&
@@ -87,8 +109,9 @@ export class Room {
   }
 
   update(pose: Pose) {
-    const { name, color, position, direction } = pose
-    this.pose = { name, color, position, direction }
+    // Whitelist visible appearance. Pack contents and item programs stay local.
+    const { name, color, position, direction, gear, state, gesture, unlit } = pose
+    this.pose = { name, color, position, direction, gear, state, gesture, unlit }
   }
 
   say(text: string): boolean {

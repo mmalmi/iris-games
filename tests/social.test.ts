@@ -56,11 +56,16 @@ test(
     })
     outsider.update(pose)
     outsider.say('outside')
-    guest.update(pose)
+    for (const gear of [['unknown'], ['hammer', 'lantern'], ['hood', 'beanie']]) {
+      guest.update({ ...pose, gear } as Pose)
+      assert.equal(guest.say('invalid outfit'), false)
+    }
+    const dressed: Pose = { ...pose, gear: ['hood', 'coat', 'pack', 'boots', 'lantern'], state: 'air' }
+    guest.update({ ...dressed, pack: [{ kind: 'dog' }] } as Pose)
     assert.equal(guest.say('\u202ehello'), false)
     assert.equal(guest.say('  hello  '), true)
     assert.deepEqual(await chat.promise, [guest.id, 'Oak', 'hello'])
-    assert.deepEqual(seen[0], pose)
+    assert.deepEqual(seen[0], dressed)
     guest.close()
     await gone.promise
     assert.equal(seen.at(-1), null)

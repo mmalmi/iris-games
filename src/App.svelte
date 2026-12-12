@@ -8,23 +8,21 @@
   import { worlds, mini } from './catalog'
   import { loadPhysics } from './physics'
   import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World, type Item } from './world'
-  import {
-    readLocation,
-    writeLocation,
-    samePose,
-    type PoseState,
-    type SavedLocation,
-  } from './location'
+  import { readLocation, writeLocation, samePose, type PoseState, type SavedLocation } from './location'
   import {
     libraryKey,
     readLibrary,
     storeSnapshot,
     packFor,
+    equipmentFor,
+    storeEquipment,
     place as placeItem,
     take,
     type Library,
   } from './inventory'
   import ItemArt from './ItemArt.svelte'
+  import Inventory from './Inventory.svelte'
+  import { defaultEquipment, hold, sameItem, stats, type Equipment } from './equipment'
   import { record } from './ambience'
   import { Sound } from './sound'
   import Icon from './Icon.svelte'
@@ -113,6 +111,64 @@
   const colors = ['#ffc63e', '#ff8073', '#88ffdf', '#ae91ff', '#aceeff', '#fdffd8']
   let library: Library | undefined
   let inventory: Item[] = []
+  let equipment = defaultEquipment([])
+  let stamina = 100,
+    sprinting = false,
+    walking = false,
+    exhausted = false,
+    fast = false,
+    lamp = true
+  let bearing = 0
+  const winds = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']
+  $: attributes = stats(inventory, equipment)
+  $: if (game) game.dress(equipment, attributes, !!gamePackage)
+  function loadPack() {
+    const id = account?.pubkey ?? 'guest'
+    inventory = library ? packFor(library, id) : []
+    equipment = library ? equipmentFor(library, id) : defaultEquipment([])
+  }
+  function changeEquipment(next: Equipment) {
+    try {
+      if (!library) throw Error('Local saves are unavailable.')
+      const id = account?.pubkey ?? 'guest'
+      library = storeEquipment(localStorage, library, id, next)
+      equipment = equipmentFor(library, id)
+      if (!panel) {
+        game.use()
+        canvas.focus({ preventScroll: true })
+      }
+    } catch (error) {
+      notice((error as Error).message)
+      reloadLibrary()
+    }
+  }
+  function shortcut(i: number) {
+    if (gamePackage || !landed || panel) return
+    const item = equipment.quick[i]
+    if (!item) {
+      open('inventory')
+      return
+    }
+    if (item.kind === 'hammer' || item.kind === 'lantern') {
+      changeEquipment(hold(equipment, sameItem(item, equipment.hand) ? undefined : item))
+    } else drop(inventory.findIndex((other) => sameItem(item, other)))
+  }
+  function useHand() {
+    if (!landed || gamePackage || flying || panel) return
+    if (equipment.hand?.kind === 'hammer') open('build')
+    else if (equipment.hand?.kind === 'lantern') {
+      game.lamp = !game.lamp
+      game.use()
+      canvas.focus({ preventScroll: true })
+    }
+  }
+  function describe(item: Item) {
+    if (typeof item.sound === 'object') return 'Custom synth'
+    if (item.sound) return soundLabels[item.sound]
+    if (item.kind === 'lantern') return 'Light the trail'
+    if (item.kind === 'hammer') return 'Build objects'
+    return tools.find((t) => t.kind === item.kind)?.detail ?? ''
+  }
   const mutedKey = 'iris-worlds.muted.v1'
   let canvas: HTMLCanvasElement,
     game: Game,
@@ -321,7 +377,7 @@
       prevColor = color
     if (landed) void join()
     account = next
-    inventory = library ? packFor(library, account?.pubkey ?? 'guest') : []
+    loadPack()
     color = colors[0]
     guest = next ? next.name?.slice(0, 32) || 'Pilot ' + next.pubkey.slice(0, 5) : guestName
     if (next) {
@@ -364,7 +420,23 @@
     if (nearby !== game.nearby) nearby = game.nearby
     playing = !!nearby && game.playing === nearby.id
     unlit = nearby?.kind === 'lantern' && game.unlit
-    room?.update({ position: pos, direction: dir, color, name: guest.trim() || 'Explorer' })
+    stamina = Math.ceil(game.runner.energy)
+    sprinting = game.runner.sprinting
+    exhausted = game.runner.exhausted
+    walking = game.walking
+    fast = game.sprintToggle
+    lamp = game.lamp
+    bearing = game.bearing
+    room?.update({
+      position: pos,
+      direction: dir,
+      color,
+      gear: game.gear,
+      state: game.activity,
+      gesture: game.gesture,
+      unlit: !game.lamp || undefined,
+      name: guest.trim() || 'Explorer',
+    })
     saveLocation(false)
   }
   function applyAudio() {
@@ -422,6 +494,7 @@
     room = undefined
     peerCount = 0
     game.peers.clear()
+    labels = []
     log = []
     if (!(await share())) return
     try {
@@ -431,9 +504,9 @@
         hash,
         {
           peer: (id, pose) => {
-            if (pose) game.peers.set(id, pose)
-            else game.peers.delete(id)
+            game.peer(id, pose)
             peerCount = game.peers.size
+            if (!peerCount) labels = []
           },
           chat: (_, name, text) => {
             log = [...log.slice(-39), { name, text }]
@@ -504,6 +577,7 @@
     room?.close()
     room = undefined
     game.peers.clear()
+    labels = []
     landed = false
     loadId++
     game.orbit()
@@ -527,6 +601,7 @@
     if (!ready || launching) return
     if (gamePackage && ['inventory', 'edit', 'build', 'places', 'library'].includes(name)) return
     if (name === 'login') startup.abort()
+    if (name === 'inventory') banner = ''
     if (name === 'profile') {
       draftName = guest
       draftColor = color
@@ -564,10 +639,10 @@
   function reloadLibrary() {
     try {
       library = readLibrary(localStorage)
-      inventory = packFor(library, account?.pubkey ?? 'guest')
+      loadPack()
     } catch {
       library = undefined
-      inventory = []
+      loadPack()
       notice('Local saves are unavailable.')
     }
   }
@@ -575,13 +650,14 @@
     if (!library) throw new Error('Local saves are unavailable.')
     library = storeSnapshot(localStorage, library, w, account?.pubkey ?? 'guest', items)
     // Keep quick drop in sync even if two actions arrive before the next render.
-    inventory = items
+    loadPack()
   }
   function changeObjects(w: World, items: Item[], message: string) {
     persist(w, items)
     current = w
     index = -1
     game.setProps(w.props ?? [])
+    game.use()
     nearby = undefined
     link = hash = ''
     copied = false
@@ -601,6 +677,7 @@
         ? placeItem(current, { kind, sound: audio }, game.placement(kind))
         : parseWorld(JSON.stringify({ ...current, props: current.props?.slice(0, -1) }))
       changeObjects(w, inventory, 'Saved a new snapshot in My worlds')
+      if (equipment.hand?.kind === 'hammer' && equipment.hand.sound !== 'silent') sound.knock(0)
       track = 'auto'
     } catch (e) {
       notice((e as Error).message)
@@ -637,6 +714,20 @@
     notice('Saved to My worlds on this device')
   }
   function keyboard(e: KeyboardEvent) {
+    if (
+      e.key === 'Tab' &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      landed &&
+      !gamePackage &&
+      !panel &&
+      e.target === canvas
+    ) {
+      e.preventDefault()
+      if (!e.repeat) open('inventory')
+      return
+    }
     if (panel === 'inventory' && e.code === 'KeyI' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey)
       return closePanel()
     if (!ready || panel || e.ctrlKey || e.altKey || e.metaKey) return
@@ -650,7 +741,18 @@
     if (landed && !e.repeat && !['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) unlockAudio()
     if (landed && !e.repeat && e.code === 'KeyG') fly()
     if (landed && !e.repeat && e.code === 'KeyI') open('inventory')
-    if (landed && !e.repeat && e.code === 'KeyQ') drop(inventory.length - 1)
+    if (landed && !e.repeat && !gamePackage) {
+      if (e.code === 'KeyQ')
+        drop(
+          equipment.hand
+            ? inventory.findIndex((item) => sameItem(item, equipment.hand))
+            : inventory.length - 1,
+        )
+      if (e.code === 'KeyX' && equipment.hand) changeEquipment(hold(equipment))
+      if (e.code === 'KeyC' && !flying) game.walking = !game.walking
+      if (e.code === 'KeyE' && !nearby) useHand()
+      if (nearby?.kind !== 'piano' && /^Digit[1-4]$/.test(e.code)) shortcut(Number(e.code.slice(-1)) - 1)
+    }
     if (landed && !e.repeat && nearby) {
       if (e.code === 'KeyR') return pickUp()
       if (e.code === 'KeyE') interact()
@@ -709,6 +811,7 @@
             }
           },
           pose: avatar,
+          useHand,
           names: (items) => (labels = items),
           aim: (x, y, behind) => {
             if (!aim) return
@@ -769,7 +872,13 @@
     if (ready) void loadLink(false).then(() => saveLocation(true))
   }}
 />
-<main class:landed class:editing={panel === 'edit'} data-ready={ready}>
+<main
+  class:atlas={!gamePackage && !landed}
+  class:realm={landed && !gamePackage}
+  class:landed
+  class:editing={panel === 'edit'}
+  data-ready={ready}
+>
   <canvas
     bind:this={canvas}
     aria-label="Planet view"
@@ -833,10 +942,14 @@
         {:else}
           <button
             class="portrait"
+            class:dressed={landed && equipment.clothes.length > 0}
             title={guest}
             style:--suit={color}
             onclick={() => open('profile')}
-            aria-label="Explorer profile"><span></span></button
+            aria-label="Explorer profile"
+            >{#if landed && equipment.clothes.length}<ItemArt
+                kind={equipment.clothes.find((c) => c === 'hood' || c === 'beanie') ?? equipment.clothes[0]}
+              />{:else}<span></span>{/if}</button
           >
         {/if}
       </nav>
@@ -859,7 +972,11 @@
         {/if}
         <div class="actions">
           <button class="accent" disabled={launching} onclick={land}
-            ><Icon name="rocket" size={21} />{launching ? 'Starting…' : gamePackage ? 'Play' : 'Land'}</button
+            ><Icon name={gamePackage ? 'rocket' : 'discover'} size={21} />{launching
+              ? 'Starting…'
+              : gamePackage
+                ? 'Play'
+                : 'Land'}</button
           >
           {#if !gamePackage}
             <button class="glass" onclick={() => open('edit')}><Icon name="spark" />Remix</button>{/if}
@@ -914,7 +1031,7 @@
             ><Icon name="discover" size={18} />{place}</button
           >
           <button class="glass" onclick={fly}
-            ><Icon name="rocket" size={17} />{flying ? 'Touch down' : 'Fly'}</button
+            ><Icon name="feather" size={17} />{flying ? 'Touch down' : 'Fly'}</button
           >
           <button
             class="glass pack"
@@ -960,17 +1077,98 @@
           </div>
         </div>
       {/if}
-      <div class="keys glass">
-        <kbd>WASD</kbd> Move
-        {#if locked}<kbd>Esc</kbd> Release mouse{:else}<kbd
-            >{typeof canvas.requestPointerLock === 'function' ? 'Click' : 'Drag'}</kbd
-          > Look{/if}
-        {#if !flying}<kbd>Space</kbd> Jump <kbd>F</kbd> Toss
-          {#if !gamePackage}<kbd>B</kbd> Build{/if}{/if}
-        {#if !gamePackage}<kbd>G</kbd>
-          {flying ? 'Touch down' : 'Fly'}{/if} <kbd>↵</kbd> Chat
-      </div>
+      {#if !gamePackage}
+        <div class="compass" aria-hidden="true">
+          <div class="ribbon">
+            {#each [-3, -2, -1, 0, 1, 2, 3] as offset}
+              {@const point = Math.round(bearing / 45) + offset}
+              <span class:major={point % 2 === 0} style:left={50 + (point * 45 - bearing) * 0.89 + '%'}
+                >{winds[(point + 16) % 8]}</span
+              >
+            {/each}
+          </div>
+          <i></i>
+        </div>
+        {#if !flying}
+          <div class="belt">
+            {#if exhausted || attributes.overloaded || walking || sprinting}
+              <div class="pace">
+                {attributes.overloaded
+                  ? 'Overburdened'
+                  : exhausted
+                    ? 'Catching breath'
+                    : sprinting
+                      ? 'Sprinting'
+                      : 'Walking'}
+              </div>
+            {/if}
+            <div
+              class="energy"
+              role="meter"
+              aria-label="Stamina"
+              aria-valuenow={stamina}
+              aria-valuemin="0"
+              aria-valuemax={attributes.stamina}
+            >
+              <i
+                class:tired={exhausted || attributes.overloaded}
+                style:width={Math.min(100, (stamina / attributes.stamina) * 100) + '%'}
+              ></i>
+            </div>
+            <div class="hotbar">
+              {#each equipment.quick as item, i}
+                <button
+                  class:chosen={!!item && sameItem(equipment.hand, item)}
+                  title={item ? label(item) : 'Assign an item'}
+                  aria-label={'Quick slot ' + (i + 1) + (item ? ', ' + label(item) : ', empty')}
+                  aria-pressed={!!item && sameItem(equipment.hand, item)}
+                  onclick={() => shortcut(i)}
+                >
+                  <span>{i + 1}</span>{#if item}<ItemArt kind={item.kind} />{:else}<Icon
+                      name="plus"
+                      size={14}
+                    />{/if}
+                </button>
+              {/each}
+            </div>
+          </div>
+          {#if equipment.hand && !nearby}
+            <button class="toolUse glass" onclick={useHand}>
+              <kbd aria-hidden="true">E</kbd>{equipment.hand.kind === 'hammer'
+                ? 'Build with hammer'
+                : lamp
+                  ? 'Douse lantern'
+                  : 'Light lantern'}
+            </button>
+          {/if}
+        {/if}
+        <div class="journeyKeys keys">
+          {#if locked}<span><kbd>Esc</kbd> Release mouse</span>{:else}<span
+              ><kbd>{typeof canvas.requestPointerLock === 'function' ? 'Click' : 'Drag'}</kbd> Look</span
+            >{/if}
+          <span><kbd>WASD</kbd> Move</span>
+          {#if !flying}<span><kbd>Shift</kbd> Sprint</span><span><kbd>Space</kbd> Jump</span>{/if}
+          <span><kbd>I</kbd> Inventory</span>
+        </div>
+      {:else}
+        <div class="keys glass">
+          <kbd>WASD</kbd> Move
+          {#if locked}<kbd>Esc</kbd> Release mouse{:else}<kbd
+              >{typeof canvas.requestPointerLock === 'function' ? 'Click' : 'Drag'}</kbd
+            > Look{/if}
+          <kbd>Space</kbd> Jump <kbd>F</kbd> Toss <kbd>↵</kbd> Chat
+        </div>
+      {/if}
       <div class="touch">
+        {#if !flying && !gamePackage}
+          <button
+            class="glass sprint"
+            aria-label="Sprint"
+            aria-pressed={fast}
+            disabled={attributes.overloaded}
+            onclick={() => (game.sprintToggle = !game.sprintToggle)}><Icon name="run" size={22} /></button
+          >
+        {/if}
         <button
           class="stick"
           aria-label="Move"
@@ -999,6 +1197,8 @@
   {#if banner && !panel}<div role="status" class="toast">{banner}</div>{/if}
 </main>
 <dialog
+  class:loadout={panel === 'inventory'}
+  class:medieval={landed && !gamePackage}
   class:editor={panel === 'edit'}
   bind:this={modal}
   oncancel={(e) => {
@@ -1007,7 +1207,9 @@
   }}
 >
   <div class="row title">
-    <h2>{titles[panel] || ''}</h2>
+    <h2>
+      {#if panel === 'inventory'}<Icon name="pack" size={23} />{/if}{titles[panel] || ''}
+    </h2>
     <button aria-label="Close" class="bare" onclick={closePanel}><Icon name="close" /></button>
   </div>
   {#if panel === 'edit'}
@@ -1020,41 +1222,17 @@
       >
     {/each}
   {:else if panel === 'inventory'}
-    {#if !inventory.length}
-      <p>Walk up to a placed object and choose Pick up. You can carry it to another planet.</p>
-      {#if !flying}<button class="accent wide" onclick={() => open('build')}
-          ><Icon name="plus" />Build here</button
-        >{/if}
-    {:else}
-      <p>
-        {#if flying}Touch down to drop an item.{:else}Drop an item in front of you.<span class="shortcut">
-            Press Q to drop the last item.</span
-          >{/if}
-      </p>
-      <div class="inventory">
-        {#each inventory as item, i}
-          <div class="slot">
-            <ItemArt kind={item.kind} />
-            <div>
-              {label(item)}
-              <small
-                >{typeof item.sound === 'object'
-                  ? 'Custom synth'
-                  : item.sound
-                    ? soundLabels[item.sound]
-                    : tools.find((t) => t.kind === item.kind)?.detail}</small
-              >
-            </div>
-            <button
-              class="accent"
-              disabled={flying}
-              aria-label={'Drop ' + label(item)}
-              onclick={() => drop(i)}>Drop</button
-            >
-          </div>
-        {/each}
-      </div>
-    {/if}
+    <Inventory
+      {game}
+      {equipment}
+      stats={attributes}
+      items={inventory}
+      {flying}
+      {label}
+      detail={describe}
+      change={changeEquipment}
+      {drop}
+    />
   {:else if panel === 'build'}
     <p>Pick an object to place it two steps ahead and save a new copy in My worlds.</p>
     <label
@@ -1138,12 +1316,16 @@
     </p>
     {#if gamePackage}<p>Press E to use a nearby object, Enter to chat and Esc to exit the game.</p>{:else}
       <p>
-        G toggles flight. Press M to visit a town or B to place an object. Press Enter to chat and Esc to
-        return to orbit. Use Remix to change a planet and save your own version.
+        Hold Shift to sprint or tap the running figure on a touchscreen. C toggles walking. Pause to recover
+        stamina. Fly with G, visit a town with M and build with B. Enter opens chat. Esc returns to orbit.
       </p>
       <p>
-        Press E to use a nearby object or R to pick it up. Open inventory with I and choose Drop, or use Q to
-        drop the last item. Play piano with 1–8. Sound starts when you land unless muted.
+        Press Tab or I for inventory. Choose clothing to wear it. Select an item and press 1–4 to assign it.
+        Outside inventory, the same keys equip tools or place objects. Near a piano, 1–8 play notes instead.
+      </p>
+      <p>
+        Press E to interact or R to pick up an object. Away from objects, use E or a captured mouse click to
+        use your tool. X stows it. Q drops the held tool or the last item in the pack.
       </p>
     {/if}
     <button class="secondary wide" onclick={() => open('profile')}>Your explorer</button>
@@ -1199,7 +1381,7 @@
           >{/if}
       </div>
     {/if}
-    <p>Choose your suit and the name other explorers see.</p>
+    <p>Choose your color and the name other explorers see.</p>
     <label>Display name<input bind:value={draftName} maxlength="32" /></label>
     <div class="choices suits">
       {#each colors as c, i}<button

@@ -1,4 +1,4 @@
-import { mix, mul, norm, random, rgb, type V } from './math'
+import { add, mix, mul, norm, random, rgb, tau, type V } from './math'
 import { Frame } from './mesh'
 import type { World } from './world'
 
@@ -130,9 +130,94 @@ function door(f: Frame, accent: V, clay: V, lit: boolean) {
   f.mesh.material(timber, () => canopy.box([0, 0, 0], [1.577, 0.091, 0.921], beam))
   f.mesh.material(tile, () => canopy.box([0, 0.077, 0], [1.648, 0.094, 1.019], clay))
   canopy.box([0, 0.014, 0.503], [1.679, 0.075, 0.038], zinc)
-  // Bracket and small porch light under the canopy.
-  f.box([0, 2.193, 0.337], [0.144, 0.039, 0.14], iron)
-  f.oval([0, 2.126, 0.337], [0.061, 0.082, 0.061], lit ? rgb('#ffe7b0') : lime, 0, lit ? 1 : 0)
+  // Forged, tapered hexagonal lantern hung from the outer porch beam.
+  const lamp = f.offset([0, 1.975, 0.736])
+  lamp.cone(0.192, 0.084, 0.013, 0.013, iron, 5)
+  lamp.cone(0.143, 0.079, 0.18, 0.046, iron, 6)
+  lamp.cone(0.127, 0.024, 0.185, 0.185, brass, 6)
+  lamp.cone(-0.147, 0.033, 0.122, 0.133, brass, 6)
+  lamp.cone(-0.205, 0.06, 0.035, 0.126, iron, 6)
+  const glow = lit ? rgb('#ffb34e') : rgb('#ca8e44')
+  f.mesh.material(lit ? 0.97 : 0.48, () => lamp.cone(-0.116, 0.245, 0.113, 0.155, glow, 6))
+  for (let k = 0; k < 6; k++) {
+    const a = (k * tau) / 6
+    const rail = new Frame(
+      f.mesh,
+      lamp.point(0.137 * Math.sin(a), 0, 0.137 * Math.cos(a)),
+      f.x,
+      norm(mix(f.y, add(mul(f.x, Math.sin(a)), mul(f.z, Math.cos(a))), 0.15)),
+      f.z,
+    )
+    rail.box([0, 0, 0], [0.019, 0.264, 0.019], iron)
+  }
+}
+
+// A folded, gold-bound house pennant. The sunburst sits on the central fold.
+function banner(f: Frame, width: number, height: number, color: V) {
+  const w = width / 2
+  f.mesh.material(timber, () => {
+    f.box([0, 0, 0.138], [width + 0.19, 0.054, 0.076], beam)
+    for (const sign of sides) f.box([sign * w, 0, 0.081], [0.062, 0.074, 0.18], pine)
+  })
+  for (const s of sides) f.oval([s * (w + 0.088), 0, 0.138], [0.055, 0.052, 0.054], brass)
+  const point = (u: number, v: number, pad = 0) =>
+    f.point(w * u, -height * v * (1 - 0.18 * Math.abs(u)), 0.205 + 0.033 * Math.cos(u * tau) + pad)
+  for (let j = 0; j < 12; j++) {
+    const a = j / 6 - 1,
+      b = (j + 1) / 6 - 1
+    const shade = mul(color, 0.88 + 0.13 * Math.cos((a + b) * Math.PI))
+    f.mesh.quad(point(a, 1), point(b, 1), point(b, 0), point(a, 0), j === 0 || j === 11 ? brass : shade)
+    f.mesh.quad(
+      point(a, 0.944, 0.009),
+      point(b, 0.944, 0.009),
+      point(b, 0.913, 0.009),
+      point(a, 0.913, 0.009),
+      brass,
+    )
+  }
+  const hub = f.offset([0, -height * 0.42, 0.25])
+  const ray = (a: number, r: number) => hub.point(Math.sin(a) * r, Math.cos(a) * r, 0.01)
+  for (let i = 0; i < 8; i++) {
+    const a = (tau * i) / 8,
+      r = width * (i % 2 ? 0.226 : 0.313)
+    const tip = ray(a, r),
+      center = hub.point(0, 0, 0.044)
+    f.mesh.tri(center, tip, ray(a - 0.4, width * 0.11), lime)
+    f.mesh.tri(center, ray(a + 0.4, width * 0.11), tip, brass)
+  }
+}
+
+function gable(f: Frame, h: number, variant: number) {
+  const color = variant % 2 ? rgb('#7e1d32') : rgb('#18533d')
+  if (h > 4) banner(f.offset([0, h - 0.1, 2.6]), 1.08, 1.89, color)
+  else for (const s of sides) banner(f.offset([s * 0.994, h + 1.029, 2.6]), 0.618, 0.93, color)
+
+  // Crossing bargeboards sweep past the ridge into paired carved bird heads.
+  const peak = f.offset([0, h + 2.09, 3.055])
+  for (const s of sides) {
+    const carving = peak.offset([0, 0, s * 0.044]).spin(s * 0.97)
+    f.mesh.material(timber, () => {
+      carving.cone(-0.86, 1.56, 0.096, 0.105, beam, 6)
+      carving
+        .offset([0, 0.67, 0])
+        .spin(-s * 0.71)
+        .cone(-0.06, 0.4, 0.103, 0.057, pine, 6)
+      carving.oval([-s * 0.07, 0.952, 0], [0.176, 0.126, 0.091], pine)
+    })
+    carving
+      .offset([-s * 0.068, 1.009, 0])
+      .spin(-s * 0.1)
+      .cone(0.021, 0.263, 0.092, 0, brass, 5)
+    carving.oval([-s * 0.06, 0.97, 0.095], [0.038, 0.037, 0.021], brass)
+  }
+  const disc = new Frame(f.mesh, peak.point(0, 0, 0.129), f.x, f.z, mul(f.y, -1))
+  f.mesh.material(11, () => disc.cone(0, 0.067, 0.267, 0.279, brass, 14))
+  disc.cone(0.067, 0.029, 0.234, 0.237, iron, 14)
+  f.mesh.material(11, () => disc.cone(0.096, 0.071, 0.172, 0.078, brass, 10))
+  for (let k = 0; k < 8; k++) {
+    const a = (k * tau) / 8
+    disc.oval([0.204 * Math.cos(a), 0.101, 0.204 * Math.sin(a)], [0.018, 0.021, 0.018], lime)
+  }
 }
 
 function rooftop(f: Frame, h: number, clay: V, frost: boolean) {
@@ -234,5 +319,6 @@ export function house(f: Frame, h: number, walls: V, roof: V, variant: number, w
     f.mesh.material(masonry, () => attic.box([0, -0.574, 0.027], [0.885, 0.082, 0.192], stone))
   }
   rooftop(f, h, clay, frost)
+  gable(f, h, variant)
   door(f.offset([0, 0, 2.6]), accent, clay, w.sky !== 'day')
 }

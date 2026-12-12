@@ -1,6 +1,6 @@
 import type { SoundMix } from './ambience'
 import { SynthPlayer } from './synth-player'
-import { accent, impact, piano, layers, makeNoise, texture, tone, type Layer } from './synthesis'
+import { accent, impact, piano, layers, makeNoise, texture, tone, footfall, type Layer } from './synthesis'
 
 function channel(ctx: AudioContext, kind: Layer, noise: AudioBuffer) {
   const level = ctx.createGain()
@@ -149,6 +149,11 @@ export class Sound {
   knock(pan: number) {
     const out = this.cue()
     if (out) impact('knock', out, pan, (this.noise ??= makeNoise(out.context)))
+  }
+
+  footstep(speed: number, landing: boolean) {
+    const out = this.cue()
+    if (out) footfall(out, (this.noise ??= makeNoise(out.context)), speed, landing)
   }
 
   private silence() {

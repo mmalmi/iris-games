@@ -3,11 +3,13 @@
 [Play Iris Worlds](https://worlds.iris.to) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
 
 - **Play a game** from **My worlds → Star Run**. Run down the road to pick up speed with each star. [Build your own game locally](docs/games.md) with a world recipe, WebAssembly rules and an optional replacement physics engine.
-- **Explore** with WASD. Click the game after landing to look around with the mouse. Esc releases the cursor. Dragging still works. Jump with Space and toss a ball with F. Mobile players have a joystick and touch buttons.
+- **Explore** with WASD. Hold Shift to sprint or press C to toggle walking. The running figure toggles sprint on touchscreens. Rest or jog to recover stamina. Click after landing to capture the mouse and press Esc to release it. Dragging still works. Jump with Space and toss a ball with F.
 - **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit. Your current planet, view and spot stay saved across reloads in this browser.
 - **Remix** a starter planet from orbit. Try “A snowy forest with a lighthouse, three moons, low gravity, 6 km across.” Adjust the sliders and save in this browser.
 - **Build** with B to plant a pine, light a path or put down a spring mushroom. Each edit saves a new local snapshot. Share the updated link to invite someone to the new version.
-- **Carry** objects between planets. Open Inventory with I and drop your starter hammer or lantern. Walk up to a placed object and use E to interact or R to pick it up. Q drops the last item. On touchscreens use the backpack and the buttons beside a nearby object's name.
+- **Dress** the explorer in Inventory with I or Tab. Choose a hat, outer layer, footwear and a pack or cloak. Each piece changes stamina, recovery, sprint speed or carrying capacity. Drag the portrait to see the back. Choose a worn item to remove it. Taking off all four returns you to the space suit.
+- **Carry** objects between planets. Walk up to an object and use E to interact or R to pick it up. Matching items stack by sound variant. Sort by weight to lighten the pack. An overloaded explorer moves slower and cannot sprint. Q drops the held tool or the last item. On touchscreens use the backpack and the buttons beside an object's name.
+- **Equip** a hammer with 1 or a lantern with 2. Away from nearby objects, E opens the hammer's build menu or toggles the lantern. A click with the mouse captured also uses the tool. X stows it. In Inventory, select an item and press 1–4, tap a slot or drag it to the quick bar. Assign it to the same slot again to clear it. A shortcut for a non-tool places a single item in the world. The piano keeps the number keys while in reach.
 - **Listen** when you land. The speaker button remembers your mute setting in this browser. Walk towards trees, the shore or a landmark. A dog barks as you approach. Use E or the onscreen button to pet the dog, strike the hammer or play and stop a gramophone. Play the piano with 1–8 or tap its keys.
 - **Meet** by opening the same snapshot in two tabs and landing. For different devices, both players must also choose the same Nostr relay in Planet chat. Enter opens chat.
 
@@ -23,7 +25,9 @@ Play as a guest or choose **Sign in** on worlds.iris.to. The Iris Kit account sw
 
 Each visit uses a temporary key for signed ephemeral Nostr presence and chat, even with an Iris account. A display name does not prove account ownership. By default messages stay in local tabs. Connecting a relay makes the display name, avatar position, room digest and messages visible to the relay and other subscribers. Changing profiles disconnects the relay. The app does not load relay addresses or executable scripts from shared worlds. Scores, sounds, balls and builds are local. Sharing a snapshot includes the objects and their sound settings.
 
-Inventory stays in this browser, with separate bags for the guest and each Iris profile. Picking up or dropping an object saves the updated planet in My worlds. Older snapshots remain playable. Shared links include only placed objects. A carried instrument keeps its sound formula. Generated terrain, buildings and wild trees stay in place.
+Inventory, clothing choices and shortcuts stay in this browser, with separate bags for the guest and each Iris profile. Presence includes visible garment and tool identifiers, gestures and airborne state. Other players cannot read the contents of your backpack or the sounds on held items. Picking up or dropping an object saves the updated planet in My worlds. Older snapshots remain playable. Shared links include only placed objects. A carried instrument keeps its sound formula. Generated terrain, buildings and wild trees stay in place.
+
+The default planet game uses these controls and gear bonuses. Packaged games such as Star Run use the chosen clothing for appearance and keep their own movement rules. They receive no inventory access.
 
 ## Programmable sound
 
@@ -36,6 +40,8 @@ Snapshots carry a bounded expression, compiled locally to a WebAssembly function
 The orbital view exaggerates landmarks and vegetation. On the surface, metres are the unit of simulation. Planets range from 1 to 8 km in diameter. A seeded generator constructs nearby terrain on six subdivided cube faces, including trees, flowers, rocks and settlements. Vegetation controls adjust density. Water is a walkable surface. The stars are a short local hunt at each destination. Windmill sails rotate on the simulation clock and collide with explorers and balls.
 
 On foot, the player's body and helmet collide with simple solid shapes for trunks, cactus arms, fences, lamps, buildings and placed objects. Foliage and flowers let you through. Stars and spring mushrooms trigger on approach. Flight bypasses obstacles until touch down.
+
+The explorer's stride follows actual distance on the surface. Two-link leg poses plant the boots, while the arms counter-swing and the body leans into a run. Flight, jumping, using an object and landing blend into that motion. The renderer reuses mesh buffers and applies the same joint matrices in its shadow and color passes. Nearby players interpolate between presence updates and animate locally.
 
 The renderer builds original scenery from the planet seed. Nearby tiles use detailed branches, flowers and rocks. Distant tiles and settlements use simpler geometry. Detail changes leave collisions, object positions and the shared world recipe alone. An automatic quality setting watches sustained frame times on the surface and adjusts the drawing resolution, shadow map and range of detailed vegetation. It waits for several fast intervals before raising quality again. Clouds, terrain patterns and the star field are generated in the browser.
 

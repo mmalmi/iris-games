@@ -348,7 +348,7 @@ h1.long {
   box-shadow: inset 0 0 0 2px var(--green);
 }
 .hint,
-.keys {
+.keys.glass {
   position: absolute;
   bottom: calc(5.1% + 28px);
   right: 4%;
@@ -387,7 +387,7 @@ h1.long {
 }
 .stars,
 .landed header button,
-.keys {
+.keys.glass {
   background: #12192dcc;
 }
 .stars svg,
@@ -407,7 +407,7 @@ h1.long {
   top: 13%;
   translate: -50% 0;
 }
-.keys {
+.keys.glass {
   left: 50%;
   right: auto;
   transform: translateX(-50%);
@@ -917,7 +917,7 @@ form input {
   .interact kbd {
     display: none;
   }
-  .keys {
+  .keys.glass {
     display: none;
   }
   .touch {
@@ -1111,8 +1111,7 @@ form input {
 .object-actions span {
   margin-right: 8px;
 }
-.object-actions button,
-.slot button {
+.object-actions button {
   padding: 0 15px;
   height: 38px;
   gap: 7px;
@@ -1121,26 +1120,6 @@ form input {
 .object-actions .secondary kbd {
   background: #ffffff20;
 }
-.inventory {
-  display: grid;
-  gap: 8px;
-}
-.slot {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  border: 1px solid #ffffff0f;
-  border-radius: 17px;
-  background: #ffffff09;
-  font-weight: 580;
-}
-.slot small {
-  display: block;
-  font-size: 13px;
-  font-weight: 410;
-}
-.slot button,
 .palette .saveItem svg:last-child {
   margin-left: auto;
 }
@@ -1164,8 +1143,7 @@ form input {
   }
 }
 @media (pointer: coarse) {
-  .object-actions button,
-  .slot button {
+  .object-actions button {
     height: 44px;
   }
 }
@@ -1186,10 +1164,6 @@ form input {
   .object-actions .item-art {
     display: none;
   }
-  .slot {
-    gap: 7px;
-    padding: 8px;
-  }
 }
 .objective {
   color: #e4e6f4;
@@ -1197,4 +1171,482 @@ form input {
   font-size: clamp(16px, 1.35vw, 22px);
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+/* The surface HUD shares the brass and waxed linen of the trail gear. */
+.realm,
+dialog.medieval {
+  --gold: #efcd8e;
+  --line: #d3b77b59;
+  --ink: #281e12;
+  --green: #eec984;
+  --muted: #c5bfaa;
+  color: #fff6e3;
+}
+.realm .glass,
+.realm .travel button,
+.realm header .glass,
+.realm .object-actions.glass {
+  background: linear-gradient(180deg, #302c22d9, #161817e8);
+  color: #fff3dc;
+  border-radius: 7px;
+  box-shadow:
+    inset 0 0 0 1px var(--line),
+    inset 0 0 0 3px #15110d4d,
+    0 3px 8px #1d100f22;
+}
+.realm .glass:hover,
+.realm .travel button:hover {
+  background-color: #7f632c;
+}
+.realm .glass svg {
+  color: var(--gold);
+}
+.realm .accent {
+  background: #efd397;
+  color: #241e13;
+  border-radius: 6px;
+}
+.realm .touch .accent {
+  border-radius: 50%;
+}
+.realm .touch .stick,
+.realm .touch .square {
+  border-radius: 50%;
+}
+.realm .glass .accent svg {
+  color: inherit;
+}
+.realm .glass .item-art {
+  color: white;
+}
+.realm .toast {
+  background: #171813ee;
+  color: #fff4d8;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  bottom: 24%;
+  pointer-events: none;
+}
+.realm .tag {
+  background: #161510cc;
+  color: #fce8b6;
+  font-family: Georgia, serif;
+}
+.realm.landed:after {
+  background:
+    linear-gradient(0deg, #18120966, transparent 24%), linear-gradient(180deg, #14131154, transparent 21%);
+  box-shadow: inset 0 0 8vw #190e0c47;
+}
+.realm .interact {
+  bottom: calc(4% + 107px);
+}
+.compass {
+  position: absolute;
+  top: calc(max(env(safe-area-inset-top), clamp(20px, 4vh, 42px)) + 3px);
+  left: 50%;
+  width: clamp(193px, 26vw, 390px);
+  translate: -50% 0;
+  pointer-events: none;
+  color: #fff1cf;
+  filter: drop-shadow(0 1px 3px #281804);
+}
+.ribbon {
+  font:
+    500 13px/1 Georgia,
+    serif;
+  letter-spacing: 1px;
+  position: relative;
+  text-shadow: 0 1px 3px #000;
+  height: 32px;
+  background: linear-gradient(transparent, #231c14a6);
+  border-bottom: 1px solid #f4dc9e;
+  mask-image: linear-gradient(to right, transparent, #000 20% 80%, transparent);
+  overflow: hidden;
+}
+.ribbon span {
+  position: absolute;
+  translate: -50% 0;
+  bottom: 6px;
+  text-align: center;
+}
+.ribbon .major {
+  font-size: 19px;
+}
+.ribbon span:after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -7px;
+  width: 1px;
+  height: 5px;
+  background: var(--gold);
+}
+.compass i {
+  position: absolute;
+  left: 50%;
+  bottom: -6px;
+  background: #372d1c;
+  width: 11px;
+  height: 11px;
+  rotate: 45deg;
+  border: 2px solid #f5dc9e;
+  translate: -50% 0;
+}
+.belt,
+.toolUse,
+.journeyKeys {
+  position: absolute;
+  left: 50%;
+  translate: -50% 0;
+}
+.belt {
+  bottom: max(4%, env(safe-area-inset-bottom));
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+  filter: drop-shadow(0 3px 5px #140b00a3);
+}
+.energy {
+  height: 9px;
+  width: calc(100% - 8px);
+  padding: 2px;
+  background: #201e14;
+  border: 1px solid #dfb86e;
+  position: relative;
+}
+.energy:before,
+.energy:after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  translate: -50% -50%;
+  width: 7px;
+  height: 7px;
+  border: 1px solid #ffdf97;
+  background: #544129;
+  transform: rotate(45deg);
+  left: 0;
+}
+.energy:after {
+  left: 100%;
+}
+.energy i {
+  display: block;
+  height: 100%;
+  background: #c2db89;
+}
+.energy i.tired {
+  background: #ff985c;
+}
+.hotbar {
+  display: flex;
+  gap: 4px;
+}
+.hotbar button {
+  height: 54px;
+  width: 54px;
+  background: linear-gradient(155deg, #362f23e8, #191a16ed);
+  border: 1px solid #dfc58b9c;
+  box-shadow: inset 0 0 0 2px #12120f9c;
+  border-radius: 6px;
+  color: #c1aa7a92;
+  position: relative;
+  padding: 0;
+}
+.hotbar button span {
+  position: absolute;
+  top: 3px;
+  left: 5px;
+  color: #e3ce9e;
+  font:
+    600 11px Georgia,
+    serif;
+}
+.hotbar .item-art {
+  width: 37px;
+  height: 37px;
+  margin: 3px 0 0 3px;
+}
+.hotbar button:hover,
+.hotbar button.chosen {
+  border-color: #ffe7a7;
+  background: #614c2a;
+  box-shadow:
+    inset 0 0 0 2px #302719,
+    0 0 12px #fbc2677d;
+}
+.pace {
+  font:
+    500 15px Georgia,
+    serif;
+  color: #fff4d0;
+  text-shadow: 0 2px 3px #000;
+}
+.toolUse {
+  bottom: calc(4% + 111px);
+  height: 36px;
+  font-size: 14px;
+}
+.journeyKeys {
+  align-items: flex-start;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  left: 3.4%;
+  translate: 0;
+  bottom: 4%;
+  font-size: 13px;
+  font-weight: 450;
+  text-shadow: 0 1px 4px #000;
+  pointer-events: none;
+}
+.journeyKeys span {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+}
+.journeyKeys kbd {
+  width: 55px;
+  text-align: center;
+  text-shadow: none;
+  background: #171711ac;
+  color: #ffedc8;
+  border-radius: 4px;
+  font-size: 12px;
+  padding: 4px;
+}
+dialog.medieval {
+  background: linear-gradient(130deg, #2c2d27, #191b19 45%, #20201c);
+  border-color: #be9e69a9;
+  color: #fff1d2;
+  border-radius: 13px;
+  box-shadow:
+    0 20px 70px #0009,
+    inset 0 0 0 4px #171610,
+    inset 0 0 0 5px #a2844d44;
+}
+dialog.medieval::backdrop {
+  background: #1013108c;
+  backdrop-filter: blur(5px);
+}
+dialog.medieval h2 {
+  font:
+    500 30px Georgia,
+    serif;
+  letter-spacing: 0.1px;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+dialog.medieval h2 svg {
+  color: var(--gold);
+}
+dialog.medieval .secondary,
+dialog.medieval .accent {
+  border-radius: 6px;
+}
+dialog.medieval p,
+dialog.medieval small {
+  color: #c6c2b5;
+}
+dialog.medieval p[role='status'] {
+  color: #f4cd8a;
+}
+dialog.loadout {
+  width: min(800px, 96%);
+  max-height: 95dvh;
+  padding: 25px 28px 27px;
+}
+dialog.loadout .title {
+  margin: -6px -9px 14px 0;
+}
+dialog.loadout .title:after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(to right, #cda7698f, #cda76933);
+  margin-left: 7px;
+}
+dialog.loadout .title .bare {
+  order: 1;
+}
+dialog.loadout p[role='status'] {
+  margin-bottom: 0;
+}
+@media (max-width: 1130px) {
+  .compass {
+    top: calc(max(env(safe-area-inset-top), clamp(20px, 4vh, 42px)) + 55px);
+    left: auto;
+    right: 3.4%;
+    translate: none;
+  }
+}
+@media (max-width: 720px), (pointer: coarse) {
+  .journeyKeys,
+  .compass {
+    display: none;
+  }
+  .realm .touch .sprint {
+    position: absolute;
+    left: 32px;
+    bottom: 116px;
+    height: 42px;
+    width: 42px;
+    padding: 0;
+    border-radius: 50%;
+    pointer-events: auto;
+  }
+  .realm .touch .sprint[aria-pressed='true'] {
+    background: #e2bf7b;
+  }
+  .realm .sprint[aria-pressed='true'] svg {
+    color: #271e10;
+  }
+  .realm .touch .sprint:disabled {
+    opacity: 0.5;
+  }
+  .belt {
+    top: calc(max(env(safe-area-inset-top), 16px) + 86px);
+    bottom: auto;
+    left: 3.4%;
+    translate: none;
+    gap: 6px;
+  }
+  .belt .pace {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    font-size: 13px;
+    margin-top: 6px;
+  }
+  .hotbar button {
+    height: 41px;
+    width: 41px;
+  }
+  .hotbar .item-art {
+    height: 29px;
+    width: 29px;
+  }
+  .toolUse {
+    bottom: calc(8% + 118px);
+    left: auto;
+    right: 6%;
+    translate: none;
+    padding: 0 12px;
+  }
+  .toolUse kbd {
+    display: none;
+  }
+  .realm .interact {
+    bottom: calc(8% + 163px);
+  }
+  .realm .toast {
+    bottom: calc(8% + 165px);
+    font-size: 14px;
+  }
+  dialog.loadout {
+    padding: 16px;
+    max-height: 97dvh;
+  }
+  dialog.loadout h2 {
+    font-size: 23px;
+  }
+  dialog.loadout .title {
+    margin: -6px -6px 6px 0;
+  }
+}
+@media (pointer: coarse) and (min-width: 671px) and (min-height: 541px) {
+  .belt {
+    top: calc(max(env(safe-area-inset-top), 4vh) + 102px);
+  }
+}
+@media (pointer: coarse) and (max-height: 540px) {
+  .belt {
+    left: auto;
+    right: 3.4%;
+    top: 68px;
+  }
+  .realm .interact {
+    bottom: 6%;
+  }
+  .realm .touch .sprint {
+    bottom: 60px;
+    left: 110px;
+  }
+}
+.portrait.dressed {
+  border-radius: 50%;
+  border: 1px solid #d5b87f;
+  background: #251f18cc;
+}
+.portrait.dressed:before,
+.portrait.dressed:after {
+  display: none;
+}
+.portrait.dressed .item-art {
+  width: 82%;
+  height: 82%;
+}
+.atlas {
+  --green: #f2d394;
+  --ink: #221c13;
+  --line: #cba9735e;
+}
+.atlas .hero h1,
+.atlas .brand {
+  font-family: Georgia, 'Times New Roman', serif;
+  color: #fff4d8;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+}
+.atlas .hero h1 {
+  font-variant: small-caps;
+  letter-spacing: 0.015em;
+  text-shadow:
+    0 2px 6px #0005,
+    0 0 32px #110c0a99;
+}
+.atlas .brand img {
+  filter: hue-rotate(-48deg) saturate(0.72);
+}
+.atlas .brand {
+  letter-spacing: 0;
+  font-size: clamp(20px, 2.1vw, 30px);
+}
+.atlas .kicker i {
+  border-radius: 0;
+  rotate: 45deg;
+  box-shadow: 0 0 12px #f4c57892;
+}
+.atlas .kicker span {
+  background: linear-gradient(to right, #dcbb7b, transparent);
+}
+.atlas .stats svg,
+.atlas .glass svg {
+  color: #e5ca96;
+}
+.atlas .glass,
+.atlas .carousel {
+  border-radius: 8px;
+  background: linear-gradient(155deg, #29251eac, #17181bb5);
+}
+.atlas button.login,
+.atlas .actions .accent {
+  border-radius: 8px;
+  background: linear-gradient(155deg, #f9e3b2, #e3b76d);
+  color: #281d10;
+  box-shadow:
+    inset 0 0 0 1px #ffedc5,
+    inset 0 0 0 3px #9366285c;
+}
+.atlas button.login:hover,
+.atlas .actions .accent:hover {
+  filter: brightness(1.09);
+}
+.atlas button.glass:hover {
+  background: #494232aa;
+}
+.atlas .carousel {
+  border-radius: 14px;
 }

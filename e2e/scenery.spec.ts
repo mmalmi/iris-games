@@ -15,13 +15,22 @@ test('all starter landscapes render with finite geometry and release old vertex 
     gl.bufferData = new Proxy(allocate, {
       apply(target, context: WebGL2RenderingContext, args) {
         const [type, data] = args
-        if (type === context.ARRAY_BUFFER && data instanceof Float32Array) {
-          if (!data.every(Number.isFinite)) throw Error('Invalid vertex buffer')
+        if (type === context.ARRAY_BUFFER && (data instanceof Float32Array || typeof data === 'number')) {
+          if (typeof data !== 'number' && !data.every(Number.isFinite)) throw Error('Invalid vertex buffer')
           const buffer = context.getParameter(context.ARRAY_BUFFER_BINDING)
-          bytes += data.byteLength - (sizes.get(buffer) ?? 0)
-          sizes.set(buffer, data.byteLength)
+          const size = typeof data === 'number' ? data : data.byteLength
+          bytes += size - (sizes.get(buffer) ?? 0)
+          sizes.set(buffer, size)
           document.body.dataset.geometry = String(bytes)
         }
+        return Reflect.apply(target, context, args)
+      },
+    })
+    gl.bufferSubData = new Proxy(gl.bufferSubData, {
+      apply(target, context: WebGL2RenderingContext, args) {
+        const [type, , data] = args
+        if (type === context.ARRAY_BUFFER && data instanceof Float32Array && !data.every(Number.isFinite))
+          throw Error('Invalid character mesh')
         return Reflect.apply(target, context, args)
       },
     })

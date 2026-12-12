@@ -154,6 +154,23 @@ export function piano(out: AudioNode, key: number) {
   tone(out, t, f * 5.027, 0.012, 0.58, f * 5.027, 0.002)
 }
 
+// A short heel impact followed by the scuff of the sole on the ground.
+export function footfall(out: AudioNode, noise: AudioBuffer, speed: number, landing: boolean) {
+  const ctx = out.context,
+    t = ctx.currentTime
+  const strength = landing ? 1.35 : Math.min(1, 0.32 + speed * 0.09)
+  const source = ctx.createBufferSource(),
+    filter = ctx.createBiquadFilter()
+  source.buffer = noise
+  source.playbackRate.value = random(0.81, 1.19)
+  filter.type = 'lowpass'
+  filter.frequency.setValueAtTime(random(640, 950), t)
+  filter.frequency.exponentialRampToValueAtTime(190, t + 0.09)
+  filter.connect(out)
+  play(source, filter, t, 0.102 * strength, 0.16, 0.009)
+  tone(out, t, random(112, 134), 0.037 * strength, 0.115, 49, 0.006)
+}
+
 export function impact(kind: 'knock' | 'bark', out: AudioNode, pan: number, noise: AudioBuffer) {
   const ctx = out.context,
     t = ctx.currentTime

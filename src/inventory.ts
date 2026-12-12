@@ -1,21 +1,24 @@
+import { defaultEquipment, parseEquipment, type Equipment } from './equipment.ts'
 import { parseItem, parseWorld, type Item, type Prop, type World } from './world.ts'
 
-// Keep snapshots and backpacks in one write so a failed drop never loses an item.
+// Store worlds, backpacks and references together so a failed drop changes none of them.
 export const libraryKey = 'iris-worlds.library.v2'
-export type Library = { worlds: World[]; packs: Record<string, Item[]>; source: string | null }
+const legacyKey = 'iris-worlds.saves.v1'
+type Contents = { worlds: World[]; packs: Record<string, Item[]>; equipment: Record<string, Equipment> }
+export type Library = Contents & { source: string | null; legacySource?: string | null }
 type Store = Pick<Storage, 'getItem' | 'setItem'>
 
 export function readLibrary(storage: Store): Library {
   const source = storage.getItem(libraryKey)
-  const data =
-    source === null
-      ? { worlds: JSON.parse(storage.getItem('iris-worlds.saves.v1') ?? '[]'), packs: {} }
-      : JSON.parse(source)
+  const legacySource = source === null ? storage.getItem(legacyKey) : undefined
+  const data = source === null ? { worlds: JSON.parse(legacySource ?? '[]'), packs: {} } : JSON.parse(source)
   if (
     !Array.isArray(data?.worlds) ||
     !data.packs ||
     typeof data.packs !== 'object' ||
-    Array.isArray(data.packs)
+    Array.isArray(data.packs) ||
+    (data.equipment !== undefined &&
+      (!data.equipment || typeof data.equipment !== 'object' || Array.isArray(data.equipment)))
   )
     throw new Error('Invalid local library.')
   const worlds = data.worlds.map((w: unknown) => parseWorld(JSON.stringify(w)))
@@ -25,11 +28,39 @@ export function readLibrary(storage: Store): Library {
       return [id, items.map(parseItem)]
     }),
   )
-  return { worlds, packs, source }
+  const equipment = Object.fromEntries(
+    Object.entries(data.equipment ?? {}).map(([id, value]) => [
+      id,
+      parseEquipment(value, packFor({ packs }, id)),
+    ]),
+  )
+  return source === null
+    ? { worlds, packs, equipment, source, legacySource }
+    : { worlds, packs, equipment, source }
 }
 
-export function packFor(library: Library, id: string): Item[] {
-  return library.packs[id] ?? [{ kind: 'lantern' }, { kind: 'hammer' }]
+export function packFor(library: Pick<Library, 'packs'>, id: string): Item[] {
+  return Object.hasOwn(library.packs, id) ? library.packs[id] : [{ kind: 'lantern' }, { kind: 'hammer' }]
+}
+
+export function equipmentFor(library: Library, id: string): Equipment {
+  return Object.hasOwn(library.equipment, id) ? library.equipment[id] : defaultEquipment(packFor(library, id))
+}
+
+function persist(storage: Store, previous: Library, next: Contents): Library {
+  const source = JSON.stringify(next)
+  if (
+    storage.getItem(libraryKey) !== previous.source ||
+    (previous.source === null && storage.getItem(legacyKey) !== previous.legacySource)
+  )
+    throw new Error('My worlds changed in another tab. Try again.')
+  storage.setItem(libraryKey, source)
+  return { ...next, source }
+}
+
+export function storeEquipment(storage: Store, previous: Library, id: string, selection: Equipment): Library {
+  const equipment = { ...previous.equipment, [id]: parseEquipment(selection, packFor(previous, id)) }
+  return persist(storage, previous, { worlds: previous.worlds, packs: previous.packs, equipment })
 }
 
 export function storeSnapshot(
@@ -39,14 +70,11 @@ export function storeSnapshot(
   id: string,
   pack: Item[],
 ): Library {
-  if (storage.getItem(libraryKey) !== previous.source)
-    throw new Error('My worlds changed in another tab. Try again.')
   const json = JSON.stringify(world)
   const worlds = [world, ...previous.worlds.filter((old) => JSON.stringify(old) !== json)]
   const packs = { ...previous.packs, [id]: pack }
-  const source = JSON.stringify({ worlds, packs })
-  storage.setItem(libraryKey, source)
-  return { worlds, packs, source }
+  const equipment = { ...previous.equipment, [id]: parseEquipment(equipmentFor(previous, id), pack) }
+  return persist(storage, previous, { worlds, packs, equipment })
 }
 
 function withObjects(world: World, props: Prop[]) {

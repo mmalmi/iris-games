@@ -371,7 +371,7 @@ export class Surface {
       }
     }
   }
-  draw(origin: V, rotor: Shape, eye: V, aim: V, aspect: number) {
+  draw(origin: V, rotor: Shape, eye: V, aim: V, aspect: number, lamps: V[] = []) {
     // At village scale the closest street is the only one inside light range.
     let street: Chunk | undefined
     if (this.world.sky !== 'day') {
@@ -382,7 +382,10 @@ export class Surface {
         )
           street = chunk
     }
-    this.renderer.lamps(origin, street?.lights)
+    this.renderer.lamps(
+      origin,
+      lamps.length ? [...lamps, ...(street?.lights ?? [])].slice(0, 8) : street?.lights,
+    )
     const forward = norm(sub(aim, eye))
     const halfAngle = Math.atan(Math.tan(0.555) * Math.hypot(aspect, 1))
     const cos = Math.cos(halfAngle),
