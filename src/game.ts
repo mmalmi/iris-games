@@ -32,6 +32,7 @@ import type { Sound } from './sound'
 import { ambience, type Trigger } from './ambience'
 import { instrument, mallet } from './instruments'
 import { placedSolids } from './obstacles'
+import { OrbitRoll, ORBIT_PITCH_LIMIT, ORBIT_PITCH_SCALE, ORBIT_YAW_SCALE } from './orbit'
 
 interface Hooks {
   sound: Sound
@@ -135,6 +136,7 @@ export class Game {
   private lastLabel = 0
   private moving = 0
   private pointer?: { id: number; x: number; y: number; travel: number }
+  private orbitRoll = new OrbitRoll()
   private raf = 0
   private last = 0
   private dt = 0
@@ -187,6 +189,7 @@ export class Game {
       (e) => {
         if (this.pointer || this.paused || this.mouseLocked) return
         this.spin = false
+        if (!this.landed) this.orbitRoll.start(e.timeStamp || performance.now())
         canvas.setPointerCapture(e.pointerId)
         this.pointer = { id: e.pointerId, x: e.clientX, y: e.clientY, travel: 0 }
       },
@@ -199,24 +202,41 @@ export class Game {
         if (p?.id !== e.pointerId || this.paused || this.mouseLocked) return
         const x = e.clientX - p.x,
           y = e.clientY - p.y
+        const prevYaw = this.yaw,
+          prevPitch = this.pitch
         this.turn(x, y)
-        p.travel += Math.hypot(x, y)
+        const step = Math.hypot(x, y)
+        p.travel += step
         p.x = e.clientX
         p.y = e.clientY
+        if (!this.landed)
+          this.orbitRoll.drag(this.yaw - prevYaw, this.pitch - prevPitch, step, e.timeStamp || performance.now())
       },
       options,
     )
-    canvas.addEventListener('lostpointercapture', () => (this.pointer = undefined), options)
+    canvas.addEventListener(
+      'lostpointercapture',
+      () => {
+        this.pointer = undefined
+        this.orbitRoll.cancel()
+      },
+      options,
+    )
     canvas.addEventListener(
       'pointerup',
       (e) => {
         const p = this.pointer
+        if (p?.id !== e.pointerId) return
+        this.pointer = undefined
+        if (!this.landed) {
+          if (!this.paused) this.orbitRoll.release(e.timeStamp || performance.now(), this.reduced)
+          else this.orbitRoll.stop()
+          return
+        }
         if (
-          !this.landed ||
           this.paused ||
           e.pointerType !== 'mouse' ||
           e.button !== 0 ||
-          p?.id !== e.pointerId ||
           p.travel > 5 ||
           !canvas.requestPointerLock
         )
@@ -305,14 +325,19 @@ export class Game {
   }
   private turn(dx: number, dy: number) {
     // Higher pitch raises the chase camera and looks down at the player.
-    this.pitch = clamp(this.pitch + dy * 0.005, this.landed ? -0.18 : -1.35, 1.35)
-    if (this.landed) this.heading = rotate(this.heading, norm(this.location()), -dx * 0.006)
-    else this.yaw -= dx * 0.006
+    this.pitch = clamp(
+      this.pitch + dy * ORBIT_PITCH_SCALE,
+      this.landed ? -0.18 : -ORBIT_PITCH_LIMIT,
+      ORBIT_PITCH_LIMIT,
+    )
+    if (this.landed) this.heading = rotate(this.heading, norm(this.location()), -dx * ORBIT_YAW_SCALE)
+    else this.yaw -= dx * ORBIT_YAW_SCALE
   }
   private stopMoving() {
     this.held.clear()
     this.joystick = [0, 0]
     this.jumpQueued = false
+    this.orbitRoll.stop()
   }
   setWorld(w: World) {
     this.w = w
@@ -562,6 +587,7 @@ export class Game {
   land() {
     if (!this.sites.length) this.reset()
     else this.surface.update(norm(this.location()), true)
+    this.orbitRoll.stop()
     this.orbitPitch = this.pitch
     this.landed = true
     this.zoom = 1
@@ -629,7 +655,7 @@ export class Game {
     this.raf = requestAnimationFrame(this.frame)
     if (!this.w) return
     const interval =
-      this.pointer || (this.view > 0 && this.view < 1)
+      this.pointer || this.orbitRoll.coasting || (this.view > 0 && this.view < 1)
         ? 0
         : this.paused || (this.reduced && !this.landed)
           ? 200
@@ -652,7 +678,14 @@ export class Game {
       }
       if (!this.paused) this.listen()
       this.hooks.pose(this.location(), this.facing)
-    } else if (!this.paused) this.surface.rotate(d)
+    } else if (!this.paused) {
+      this.surface.rotate(d)
+      if (!this.pointer && !this.reduced && this.orbitRoll.coasting) {
+        const { yaw, pitch } = this.orbitRoll.step(d, this.yaw, this.pitch)
+        this.yaw = yaw
+        this.pitch = pitch
+      }
+    }
     if (this.spin && !this.reduced && !this.paused) this.yaw = 0.2 * Math.sin(this.time * 0.075)
     this.view = clamp(this.view + (this.landed ? 1 : -1) * (this.reduced ? 1 : d * 1.03))
     const t = this.view * this.view * (3 - 2 * this.view)

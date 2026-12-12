@@ -470,3 +470,75 @@ test('touch inventory and item actions work on a small phone', async ({ browser,
     await page.close()
   }
 })
+
+test('rolling the planet in orbit coasts with inertia on desktop and touch', async ({ browser, baseURL, page }) => {
+  const angles = (target: Page) =>
+    target.locator('canvas').evaluate((canvas: HTMLCanvasElement) => {
+      const gl = canvas.getContext('webgl2')!
+      const shader = gl.getParameter(gl.CURRENT_PROGRAM)
+      const eye = Array.from(gl.getUniform(shader, gl.getUniformLocation(shader, 'eye')!) as Float32Array)
+      const r = Math.hypot(...eye)
+      return { yaw: Math.atan2(eye[0], eye[2]), pitch: Math.asin(Math.max(-1, Math.min(1, eye[1] / r))) }
+    })
+  const angleDelta = (from: number, to: number) => Math.atan2(Math.sin(to - from), Math.cos(to - from))
+
+  await ready(page)
+  await expect(page.locator('canvas')).toHaveAttribute('data-view', 'orbit')
+  await page.mouse.move(620, 340)
+  await page.mouse.down()
+  await page.mouse.move(780, 410, { steps: 6 })
+  await page.mouse.up()
+  const atRelease = await angles(page)
+  await expect
+    .poll(async () => angleDelta(atRelease.yaw, (await angles(page)).yaw), { timeout: 2500 })
+    .toBeLessThan(-0.15)
+  const afterCoast = await angles(page)
+  expect(afterCoast.pitch).toBeGreaterThan(atRelease.pitch + 0.04)
+
+  // Clicking the coasting globe catches and stops the roll immediately.
+  await page.mouse.click(640, 360)
+  await page.evaluate(() => new Promise<void>((ok) => requestAnimationFrame(() => ok())))
+  const caught = await angles(page)
+  await page.waitForTimeout(140)
+  const settled = await angles(page)
+  expect(Math.abs(angleDelta(caught.yaw, settled.yaw))).toBeLessThan(0.002)
+  expect(Math.abs(caught.pitch - settled.pitch)).toBeLessThan(0.002)
+
+  // Touch flicks coast with inertia on mobile as well.
+  const mobile = await browser.newPage({
+    baseURL,
+    hasTouch: true,
+    isMobile: true,
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 1,
+  })
+  try {
+    await ready(mobile)
+    const cdp = await mobile.context().newCDPSession(mobile)
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: 110, y: 260 }],
+    })
+    for (let i = 1; i <= 5; i++) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: 110 + i * 32, y: 260 + i * 10 }],
+      })
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    const touchRelease = await angles(mobile)
+    await expect
+      .poll(async () => angleDelta(touchRelease.yaw, (await angles(mobile)).yaw), { timeout: 2500 })
+      .toBeLessThan(-0.15)
+    // Tapping the coasting planet on touch catches and stops it too.
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 195, y: 260 }] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await mobile.evaluate(() => new Promise<void>((ok) => requestAnimationFrame(() => ok())))
+    const touchCaught = await angles(mobile)
+    await mobile.waitForTimeout(140)
+    const touchSettled = await angles(mobile)
+    expect(Math.abs(angleDelta(touchCaught.yaw, touchSettled.yaw))).toBeLessThan(0.002)
+  } finally {
+    await mobile.close()
+  }
+})
