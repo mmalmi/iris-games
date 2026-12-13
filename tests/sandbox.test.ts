@@ -26,12 +26,28 @@ import {
 } from '../src/sandbox/abi.ts'
 import { MemoryStore, HashTree } from '@hashtree/core'
 import { generateIdentity, toHex } from '@fips/core'
-import { ReliableCodec, formatJoin, parseJoin, roomTag } from '../src/sandbox/net.ts'
+import { SocialGraph } from 'nostr-social-graph'
+import {
+  AuthRejectedError,
+  AuthRequiredError,
+  ReliableCodec,
+  SandboxNet,
+  formatJoin,
+  parseJoin,
+  roomTag,
+} from '../src/sandbox/net.ts'
+import { ROLE_CLIENT, ROLE_HOST } from '../src/sandbox/abi.ts'
+import { gameQuery } from '../src/haps-address.ts'
+import {
+  buildSessionEvent,
+  rankOpenSessions,
+  selectSessions,
+} from '../src/sandbox/lobby.ts'
 import { HashtreeSaveStorage, formatSaveHash, parseSaveHash, saveRootKey } from '../src/sandbox/storage.ts'
 import { formatGameTitle, mergeStoreGames, type StoreGame } from '../src/store-catalog.ts'
 import { isListingImage, selectGames } from '../src/haps.ts'
-import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
-import { emptyRelationship } from '../src/publisher-trust.ts'
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { emptyRelationship, evaluateSessionAccess } from '../src/publisher-trust.ts'
 import { prepare } from '../src/game-import.ts'
 import { readHapsFiles, type LoadProgress } from '../src/haps-files.ts'
 import { catalog, json } from './haps-fixture.ts'
@@ -513,5 +529,249 @@ describe('store catalog Haps discovery merge, artwork and trust ranking', () => 
     assert.equal(merged[1].cover, icon)
     assert.equal(merged[1].hero, shot)
     assert.deepEqual(merged[1].images, [shot])
+  })
+})
+
+describe('open multiplayer sessions and nostr-social-graph access control', () => {
+  it('evaluates follows, friends-of-friends, muted, and overmuted access correctly', async () => {
+    const hostSk = generateSecretKey()
+    const hostPk = getPublicKey(hostSk)
+    const friendSk = generateSecretKey()
+    const friendPk = getPublicKey(friendSk)
+    const fofSk = generateSecretKey()
+    const fofPk = getPublicKey(fofSk)
+    const mutedSk = generateSecretKey()
+    const mutedPk = getPublicKey(mutedSk)
+    const strangerPk = getPublicKey(generateSecretKey())
+
+    const graph = new SocialGraph(hostPk)
+    const now = Math.floor(Date.now() / 1000)
+    const hostFollows = finalizeEvent(
+      {
+        kind: 3,
+        created_at: now,
+        tags: [
+          ['p', friendPk],
+          ['p', mutedPk],
+        ],
+        content: '',
+      },
+      hostSk,
+    )
+    const hostMutes = finalizeEvent(
+      {
+        kind: 10000,
+        created_at: now,
+        tags: [['p', mutedPk]],
+        content: '',
+      },
+      hostSk,
+    )
+    const friendFollows = finalizeEvent(
+      {
+        kind: 3,
+        created_at: now,
+        tags: [['p', fofPk]],
+        content: '',
+      },
+      friendSk,
+    )
+    graph.handleEvent([hostFollows, hostMutes, friendFollows], true)
+    await graph.recalculateFollowDistances(5000, 100000, () => {})
+
+    // Follows-only admits self & direct follow, rejects fof, stranger, muted
+    assert.equal(evaluateSessionAccess(graph, hostPk, hostPk, 'follows').allowed, true)
+    assert.equal(evaluateSessionAccess(graph, hostPk, friendPk, 'follows').allowed, true)
+    assert.equal(evaluateSessionAccess(graph, hostPk, fofPk, 'follows').allowed, false)
+    assert.equal(evaluateSessionAccess(graph, hostPk, strangerPk, 'follows').allowed, false)
+    assert.equal(evaluateSessionAccess(graph, hostPk, mutedPk, 'follows').allowed, false)
+
+    // Friends-of-friends admits self, direct follow, and 2-hop friend, rejects stranger & muted
+    assert.equal(evaluateSessionAccess(graph, hostPk, friendPk, 'fof').allowed, true)
+    assert.equal(evaluateSessionAccess(graph, hostPk, fofPk, 'fof').allowed, true)
+    assert.equal(evaluateSessionAccess(graph, hostPk, strangerPk, 'fof').allowed, false)
+    assert.equal(evaluateSessionAccess(graph, hostPk, mutedPk, 'fof').allowed, false)
+  })
+
+  it('enforces cryptographic Nostr challenge-response handshake in SandboxNet', async () => {
+    const friendSk = generateSecretKey()
+    const friendPk = getPublicKey(friendSk)
+    const strangerSk = generateSecretKey()
+    const strangerPk = getPublicKey(strangerSk)
+
+    const host = new SandboxNet(ROLE_HOST, {
+      onStatus() {},
+    })
+    try {
+      const target = await host.host(4242, 'local', {
+        access: 'follows',
+        checkPeer: (pk) =>
+          pk === friendPk
+            ? { allowed: true }
+            : { allowed: false, reason: 'This session is limited to people the host follows.' },
+      })
+
+      // 1. Unsigned guest gets AuthRequiredError
+      const anonClient = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+      await assert.rejects(
+        () => anonClient.join(target),
+        (err: unknown) => err instanceof AuthRequiredError && err.access === 'follows',
+      )
+
+      // 2. Unfollowed signed guest gets AuthRejectedError and is not admitted
+      const strangerClient = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+      await assert.rejects(
+        () =>
+          strangerClient.join(target, {
+            signer: { pubkey: strangerPk, signEvent: (d) => finalizeEvent(d, strangerSk) },
+          }),
+        (err: unknown) =>
+          err instanceof AuthRejectedError && /people the host follows/i.test(err.message),
+      )
+      assert.equal(host.peerCount, 0)
+
+      // 3. Followed signed guest proves Nostr identity and is admitted with verified pubkey
+      const friendClient = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+      try {
+        const joined = await friendClient.join(target, {
+          signer: { pubkey: friendPk, signEvent: (d) => finalizeEvent(d, friendSk) },
+        })
+        assert.equal(joined.seed, 4242)
+        assert.equal(joined.peerId, 1)
+        assert.equal(host.peerCount, 1)
+        assert.deepEqual(host.getConnectedPeers(), [{ peerId: 1, pubkey: friendPk }])
+      } finally {
+        friendClient.close()
+      }
+    } finally {
+      host.close()
+    }
+  })
+
+  it('validates, deduplicates, expires, and trust-ranks open session announcements', () => {
+    const now = 1797200000
+    const pubSk = generateSecretKey()
+    const pubPk = getPublicKey(pubSk)
+    const friendSk = generateSecretKey()
+    const friendPk = getPublicKey(friendSk)
+    const mutedSk = generateSecretKey()
+    const mutedPk = getPublicKey(mutedSk)
+    const strangerSk = generateSecretKey()
+    const strangerPk = getPublicKey(strangerSk)
+
+    const author = pubPk
+    const gameKey = `${author}/iris-classic`
+    const query = gameQuery({ author, name: 'iris-classic' })
+    const peerA = '02' + 'a'.repeat(64)
+    const peerB = '03' + 'b'.repeat(64)
+    const peerC = '02' + 'c'.repeat(64)
+    const secret = 'f'.repeat(48)
+
+    const openFriend = finalizeEvent(
+      buildSessionEvent({
+        gameKey,
+        gameQuery: query,
+        title: 'Iris Classic',
+        access: 'follows',
+        players: 2,
+        peer: peerA,
+        secret,
+        startedAt: now - 30,
+        nowSec: now - 10,
+      }),
+      friendSk,
+    )
+    const openStranger = finalizeEvent(
+      buildSessionEvent({
+        gameKey,
+        gameQuery: query,
+        title: 'Iris Classic',
+        access: 'open',
+        players: 1,
+        peer: peerB,
+        secret,
+        startedAt: now - 20,
+        nowSec: now - 5,
+      }),
+      strangerSk,
+    )
+    // Ended tombstone supersedes older open announcement
+    const endedOlder = finalizeEvent(
+      buildSessionEvent({
+        gameKey,
+        gameQuery: query,
+        title: 'Iris Classic',
+        access: 'open',
+        players: 1,
+        peer: peerC,
+        secret,
+        startedAt: now - 60,
+        nowSec: now - 40,
+      }),
+      pubSk,
+    )
+    const endedNewer = finalizeEvent(
+      buildSessionEvent({
+        gameKey,
+        gameQuery: query,
+        title: 'Iris Classic',
+        access: 'open',
+        players: 1,
+        peer: peerC,
+        secret,
+        startedAt: now - 60,
+        ended: true,
+        nowSec: now - 2,
+      }),
+      pubSk,
+    )
+    // Muted host
+    const mutedOpen = finalizeEvent(
+      buildSessionEvent({
+        gameKey,
+        gameQuery: query,
+        title: 'Iris Classic',
+        access: 'open',
+        players: 1,
+        peer: '02' + 'd'.repeat(64),
+        secret,
+        startedAt: now - 10,
+        nowSec: now - 1,
+      }),
+      mutedSk,
+    )
+    // Malicious external game URL rejected
+    const badGame = finalizeEvent(
+      {
+        kind: 30311,
+        created_at: now - 1,
+        tags: [
+          ['d', 'iris-game-session:' + '02' + 'e'.repeat(64)],
+          ['t', 'iris-game-session'],
+          ['status', 'open'],
+          ['access', 'open'],
+          ['game', 'https://evil.example/?game=bad'],
+          ['peer', '02' + 'e'.repeat(64)],
+          ['secret', secret],
+        ],
+        content: '',
+      },
+      strangerSk,
+    )
+
+    const selected = selectSessions([openFriend, openStranger, endedOlder, endedNewer, mutedOpen, badGame], now, gameKey)
+    assert.equal(selected.length, 3)
+    assert.ok(selected.every((s) => s.joinUrl.startsWith('./?game=') && s.joinUrl.includes('#join=')))
+
+    const ranked = rankOpenSessions(selected, (pk) => {
+      const base = emptyRelationship(pk, pubPk, false)
+      if (pk === friendPk) return { ...base, follows: true, distance: 1 }
+      if (pk === mutedPk) return { ...base, muted: true }
+      return base
+    })
+    assert.deepEqual(
+      ranked.map((s) => s.host),
+      [friendPk, strangerPk],
+    )
   })
 })

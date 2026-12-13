@@ -4,11 +4,23 @@
   import Community from '../Community.svelte'
   import Icon from '../Icon.svelte'
   import ProgressBar from '../ProgressBar.svelte'
+  import Publisher from '../Publisher.svelte'
   import Live from '../live/Live.svelte'
   import Profile from '../live/Profile.svelte'
   import { gameLibrary } from '../entries'
   import type { Account } from '../accounts'
   import type { PreparedSandbox } from '../game-import'
+  import type { SessionAccess } from '../publisher-trust'
+  import {
+    ensureGraph,
+    fetchPublisherContext,
+    hydrateCached,
+    prepareHostSocialGraph,
+    publisherDirectory,
+    relationshipFor,
+    setViewer,
+    watchPublishers,
+  } from '../publisher-directory'
   import {
     KEY_HI,
     KEY_LO,
@@ -22,7 +34,27 @@
   } from './abi'
   import { SandboxRuntime } from './runtime'
   import { SandboxAudio, SandboxRenderer } from './renderer'
-  import { SandboxNet, formatJoin, parseJoin, type JoinTarget, type NetSessionStatus } from './net'
+  import {
+    AuthRejectedError,
+    AuthRequiredError,
+    SandboxNet,
+    formatJoin,
+    parseJoin,
+    type AuthSigner,
+    type ConnectedPeer,
+    type JoinTarget,
+    type NetSessionStatus,
+  } from './net'
+  import {
+    SessionPublisher,
+    accessLabel,
+    canonicalGameQueryFromSearch,
+    discoverOpenSessions,
+    rankOpenSessions,
+    sessionGameKeyFromSearch,
+    type ListedAccess,
+    type OpenSession,
+  } from './lobby'
   import {
     createBlossomAdapter,
     formatSaveHash,
@@ -69,12 +101,45 @@
   let netRole = ROLE_SOLO
   let netStatus: NetSessionStatus = 'idle'
   let netPeers = 0
+  let connectedPeers: ConnectedPeer[] = []
   let netError = ''
   let inviteUrl = ''
   let inviteCopied = false
   let netModalOpen = false
+  let netTab: 'host' | 'sessions' = 'host'
+  let hostAccess: SessionAccess = 'link'
+  let activeAccess: SessionAccess = 'link'
+  let hostListed = false
+  let hostBusyNote = ''
+  let openSessionsList: OpenSession[] = []
+  let loadingSessions = false
+  let sessionsMessage = ''
+  let sessionsAbort: AbortController | undefined
+  let hostAbort: AbortController | undefined
+  let publisher: SessionPublisher | undefined
+  let pendingJoinTarget: JoinTarget | undefined
+  let joinAuthError = ''
+  let joinNeedsSignIn = false
   let currentSeed = 0
   let net: SandboxNet | undefined
+  let hadAccount = false
+
+  $: if (account) {
+    hadAccount = true
+    setViewer(account.pubkey)
+    if (pendingJoinTarget && joinNeedsSignIn) {
+      const target = pendingJoinTarget
+      joinNeedsSignIn = false
+      joinAuthError = ''
+      void joinTargetNow(target)
+    }
+  } else if (hadAccount) {
+    hadAccount = false
+    setViewer(null)
+  }
+
+  $: rankedOpenSessions = rankOpenSessions(openSessionsList, (pk) => relationshipFor($publisherDirectory, pk))
+  $: authenticatedPeers = connectedPeers.filter((p): p is { peerId: number; pubkey: string } => Boolean(p.pubkey))
 
   let runtime: SandboxRuntime | undefined
   let renderer: SandboxRenderer | undefined
@@ -119,6 +184,53 @@
   function saveSlotId() {
     const g = new URLSearchParams(location.search).get('game')
     return g ? 'pkg:' + g : 'id:' + bundle.gameId
+  }
+
+  async function resolveAuthSigner(signal?: AbortSignal): Promise<AuthSigner | undefined> {
+    if (account) {
+      const { iris } = await import('../accounts')
+      const client = iris.getClient()
+      const pubkey = account.pubkey
+      return {
+        pubkey,
+        signEvent: (draft) => client.signEvent(pubkey, draft),
+      }
+    }
+    try {
+      const { restore, iris } = await import('../accounts')
+      const restored = await restore(signal ?? AbortSignal.timeout(2500))
+      if (restored) {
+        account = restored
+        const client = iris.getClient()
+        const pubkey = restored.pubkey
+        return {
+          pubkey,
+          signEvent: (draft) => client.signEvent(pubkey, draft),
+        }
+      }
+    } catch {
+      /* Optional shared login restore. */
+    }
+    const ext = (window as Window & {
+      nostr?: {
+        getPublicKey?: () => Promise<string>
+        signEvent?: (draft: unknown) => Promise<unknown>
+      }
+    }).nostr
+    if (typeof ext?.getPublicKey === 'function' && typeof ext?.signEvent === 'function') {
+      try {
+        const pubkey = await ext.getPublicKey()
+        if (typeof pubkey === 'string' && /^[0-9a-f]{64}$/.test(pubkey)) {
+          return {
+            pubkey,
+            signEvent: (draft) => ext.signEvent!(draft) as Promise<import('nostr-tools/pure').Event>,
+          }
+        }
+      } catch {
+        /* Extension declined or unavailable. */
+      }
+    }
+    return undefined
   }
 
   async function saveSigner(): Promise<SaveSigner> {
@@ -276,54 +388,235 @@
     }
   }
 
-  function openNetModal() {
+  function openNetModal(tab: 'host' | 'sessions' = 'host') {
     netModalOpen = true
     netError = ''
     inviteCopied = false
+    netTab = netRole === ROLE_SOLO ? tab : 'host'
     pause(true)
     hostDialog?.showModal()
+    if (netTab === 'sessions') void refreshOpenSessions()
   }
 
   function closeNetModal() {
     netModalOpen = false
+    sessionsAbort?.abort()
     hostDialog?.close()
     pause(false)
   }
 
-  async function startHosting(mode: 'fips' | 'local') {
-    if (!bundle.spec.multiplayer || netStatus === 'connecting') return
-    netError = ''
+  async function refreshOpenSessions() {
+    sessionsAbort?.abort()
+    sessionsAbort = new AbortController()
+    const signal = sessionsAbort.signal
+    loadingSessions = true
+    sessionsMessage = ''
+    void hydrateCached()
+    void ensureGraph()
+    try {
+      const gameKey = sessionGameKeyFromSearch(location.search)
+      const found = await discoverOpenSessions(signal, gameKey)
+      if (signal.aborted) return
+      openSessionsList = found
+      const hosts = [...new Set(found.filter((s) => !s.anonymous).map((s) => s.host))]
+      if (hosts.length) {
+        watchPublishers(hosts)
+        void fetchPublisherContext(hosts, signal).catch(() => {})
+      }
+      sessionsMessage = found.length ? '' : 'No open sessions for this game yet.'
+    } catch {
+      if (!signal.aborted) sessionsMessage = 'Couldn’t check open sessions.'
+    } finally {
+      if (!signal.aborted) loadingSessions = false
+    }
+  }
+
+  async function joinTargetNow(target: JoinTarget) {
+    pendingJoinTarget = target
+    joinAuthError = ''
+    joinNeedsSignIn = false
+    failure = ''
+    ready = false
+    loadLabel = 'Connecting to host browser…'
+    loadPercent = undefined
     net?.close()
-    netRole = ROLE_HOST
-    net = new SandboxNet(ROLE_HOST, {
+    void publisher?.stop()
+    publisher = undefined
+    hostListed = false
+    netRole = ROLE_CLIENT
+    netStatus = 'connecting'
+    net = new SandboxNet(ROLE_CLIENT, {
       onStatus(status, detail) {
         netStatus = status
-        if (detail) netError = detail
-      },
-      onPeersChanged(count) {
-        netPeers = count
+        if (detail) flash(detail)
       },
     })
     try {
-      const target = await net.host(currentSeed, mode)
-      inviteUrl = buildInvite(target)
-      flash(mode === 'local' ? 'Local multiplayer room ready.' : 'Hosting multiplayer over FIPS.')
+      const signer = await resolveAuthSigner()
+      const { seed } = await net.join(target, { signer })
+      pendingJoinTarget = undefined
+      loadLabel = 'Generating world…'
+      loadPercent = 82
+      await bootRuntime(seed, ROLE_CLIENT)
+      flash('Connected to host browser.')
     } catch (err) {
       net?.close()
       net = undefined
       netRole = ROLE_SOLO
       netStatus = 'error'
+      if (err instanceof AuthRequiredError) {
+        joinNeedsSignIn = true
+        joinAuthError = err.message
+      } else if (err instanceof AuthRejectedError) {
+        joinNeedsSignIn = false
+        joinAuthError = err.message
+      } else {
+        joinNeedsSignIn = false
+        joinAuthError = err instanceof Error ? err.message : 'Could not connect to host browser.'
+      }
+    }
+  }
+
+  function joinOpenSession(session: OpenSession) {
+    closeNetModal()
+    const target: JoinTarget = { kind: 'fips', peer: session.peer, secret: session.secret }
+    history.replaceState(null, '', location.pathname + location.search + formatJoin(target))
+    void joinTargetNow(target)
+  }
+
+  function playSoloInstead() {
+    pendingJoinTarget = undefined
+    joinAuthError = ''
+    joinNeedsSignIn = false
+    if (location.hash.startsWith('#join=')) {
+      history.replaceState(null, '', location.pathname + location.search)
+    }
+    loadLabel = 'Generating world…'
+    loadPercent = 75
+    void bootRuntime(currentSeed || 1337, ROLE_SOLO)
+  }
+
+  async function startHosting(mode: 'fips' | 'local') {
+    if (!bundle.spec.multiplayer || netStatus === 'connecting') return
+    netError = ''
+    hostBusyNote = ''
+    hostAbort?.abort()
+    hostAbort = new AbortController()
+    const signal = hostAbort.signal
+    const chosenAccess = hostAccess
+    const needsNostr = chosenAccess === 'follows' || chosenAccess === 'fof'
+
+    let signer: AuthSigner | undefined
+    let checkPeer: ((pubkey: string) => { allowed: boolean; reason?: string }) | undefined
+    if (needsNostr) {
+      hostBusyNote = 'Checking Nostr sign-in…'
+      netStatus = 'connecting'
+      signer = await resolveAuthSigner(signal)
+      if (!signer) {
+        netStatus = 'idle'
+        hostBusyNote = ''
+        netError = 'Sign in with Nostr first to host a follows or friends-of-friends session.'
+        return
+      }
+      hostBusyNote = 'Preparing social graph…'
+      try {
+        checkPeer = await prepareHostSocialGraph(signer.pubkey, chosenAccess, signal)
+      } catch (err) {
+        netStatus = 'error'
+        hostBusyNote = ''
+        netError = err instanceof Error ? err.message : 'Could not load your social graph.'
+        return
+      }
+    } else if (chosenAccess === 'open') {
+      signer = await resolveAuthSigner(signal)
+    }
+
+    net?.close()
+    await publisher?.stop()
+    publisher = undefined
+    hostListed = false
+    connectedPeers = []
+    netPeers = 0
+    netRole = ROLE_HOST
+    activeAccess = chosenAccess
+    hostBusyNote = mode === 'fips' ? 'Connecting to FIPS…' : 'Starting local room…'
+    net = new SandboxNet(ROLE_HOST, {
+      onStatus(status, detail) {
+        netStatus = status
+        if (detail) netError = detail
+      },
+      onPeersChanged(count, peers) {
+        netPeers = count
+        connectedPeers = peers
+        publisher?.setPlayers(count + 1)
+        const pubkeys = peers.map((p) => p.pubkey).filter((pk): pk is string => Boolean(pk))
+        if (pubkeys.length) {
+          watchPublishers(pubkeys)
+          void fetchPublisherContext(pubkeys, AbortSignal.timeout(4500)).catch(() => {})
+        }
+      },
+    })
+    try {
+      const target = await net.host(currentSeed, mode, { access: chosenAccess, checkPeer })
+      inviteUrl = buildInvite(target)
+      if (mode === 'fips' && chosenAccess !== 'link' && target.kind === 'fips') {
+        const gameKey = sessionGameKeyFromSearch(location.search)
+        const canonicalQuery = canonicalGameQueryFromSearch(location.search)
+        if (gameKey && canonicalQuery) {
+          hostBusyNote = 'Listing open session…'
+          try {
+            publisher = new SessionPublisher(
+              {
+                gameKey,
+                gameQuery: canonicalQuery,
+                title: bundle.spec.title,
+                access: chosenAccess as ListedAccess,
+                peer: target.peer,
+                secret: target.secret,
+                startedAt: Math.floor(Date.now() / 1000),
+              },
+              signer,
+            )
+            await publisher.start()
+            hostListed = true
+          } catch {
+            // Keep FIPS host running with shareable invite link even if relays fail.
+            hostListed = false
+            netError = 'Hosting over FIPS, but could not list on relays. Share the invite link directly.'
+          }
+        }
+      }
+      hostBusyNote = ''
+      flash(
+        mode === 'local'
+          ? 'Local multiplayer room ready.'
+          : chosenAccess === 'link'
+            ? 'Hosting multiplayer over FIPS.'
+            : `Hosting ${accessLabel(chosenAccess).toLowerCase()} session over FIPS.`,
+      )
+    } catch (err) {
+      net?.close()
+      net = undefined
+      netRole = ROLE_SOLO
+      netStatus = 'error'
+      hostBusyNote = ''
       netError = err instanceof Error ? err.message : 'Could not start hosting.'
     }
   }
 
   function stopMultiplayer() {
+    hostAbort?.abort()
+    void publisher?.stop()
+    publisher = undefined
+    hostListed = false
     net?.close()
     net = undefined
     inviteUrl = ''
     netPeers = 0
+    connectedPeers = []
     netStatus = 'idle'
     netError = ''
+    hostBusyNote = ''
     if (netRole === ROLE_CLIENT) {
       // Restart locally in solo mode after disconnecting from a remote host.
       netRole = ROLE_SOLO
@@ -687,22 +980,8 @@
 
         const joinTarget = bundle.spec.multiplayer ? parseJoin(location.hash) : undefined
         if (joinTarget) {
-          loadLabel = 'Connecting to host browser…'
-          loadPercent = undefined
-          netRole = ROLE_CLIENT
-          netStatus = 'connecting'
-          net = new SandboxNet(ROLE_CLIENT, {
-            onStatus(status, detail) {
-              netStatus = status
-              if (detail) flash(detail)
-            },
-          })
-          const { seed } = await net.join(joinTarget)
+          await joinTargetNow(joinTarget)
           if (cancelled) return
-          loadLabel = 'Generating world…'
-          loadPercent = 82
-          await bootRuntime(seed, ROLE_CLIENT)
-          flash('Connected to host browser.')
         } else {
           let snapshotSave: Uint8Array | undefined
           const saveHash = parseSaveHash(location.hash)
@@ -777,9 +1056,13 @@
         })
       }
     }
+    const onPageHide = () => {
+      void publisher?.stop()
+    }
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
     window.addEventListener('blur', onBlur)
+    window.addEventListener('pagehide', onPageHide)
     document.addEventListener('pointerlockchange', onPointerLockChange)
     document.addEventListener('visibilitychange', onHide)
 
@@ -788,9 +1071,13 @@
       cancelAnimationFrame(raf)
       clearTimeout(saveTimer)
       clearTimeout(noticeTimer)
+      sessionsAbort?.abort()
+      hostAbort?.abort()
+      void publisher?.stop()
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
+      window.removeEventListener('pagehide', onPageHide)
       document.removeEventListener('pointerlockchange', onPointerLockChange)
       document.removeEventListener('visibilitychange', onHide)
       net?.close()
@@ -832,7 +1119,7 @@
   <div class="bar">
     <a class="glass" href={gameLibrary}><Icon name="back" size={18} />Games</a>
     {#if bundle.spec.multiplayer}
-      <button class="glass mp" class:live={netStatus === 'hosting' || netStatus === 'connected'} onclick={openNetModal}>
+      <button class="glass mp" class:live={netStatus === 'hosting' || netStatus === 'connected'} onclick={() => openNetModal()}>
         <Icon name="friends" size={17} />
         <span>
           {#if netStatus === 'hosting'}
@@ -885,6 +1172,23 @@
         <h2>Game stopped</h2>
         <p>{failure}</p>
         <a class="primary" href={gameLibrary}>Back to Games</a>
+      </div>
+    </div>
+  {:else if joinAuthError}
+    <div class="overlay" role="alert">
+      <div class="card">
+        <h2>{bundle.spec.title}</h2>
+        <p>{joinAuthError}</p>
+        <div class="row">
+          {#if joinNeedsSignIn}
+            <button class="primary" onclick={() => social.show('friends')}>Sign in to join</button>
+          {:else if pendingJoinTarget}
+            <button class="primary" onclick={() => pendingJoinTarget && void joinTargetNow(pendingJoinTarget)}
+              >Try again</button
+            >
+          {/if}
+          <button class="secondary" onclick={playSoloInstead}>Play solo</button>
+        </div>
       </div>
     </div>
   {:else if !ready}
@@ -962,15 +1266,20 @@
   bind:this={hostDialog}
   onclose={() => {
     netModalOpen = false
+    sessionsAbort?.abort()
     pause(false)
   }}
   aria-label="Multiplayer"
 >
-  <header>
+  <div class="dlg-head">
     <h2>Multiplayer</h2>
     <button aria-label="Close" onclick={closeNetModal}><Icon name="close" /></button>
-  </header>
+  </div>
   {#if netRole === ROLE_HOST && netStatus === 'hosting'}
+    <div class="status-pills">
+      <span class="badge">{accessLabel(activeAccess)}</span>
+      {#if hostListed}<span class="badge listed">Listed in Open sessions</span>{/if}
+    </div>
     <p>
       Your browser is hosting this world ({netPeers + 1}
       {netPeers === 0 ? 'player' : 'players'}). Keep this tab open while friends play.
@@ -979,6 +1288,21 @@
       Invite link
       <input readonly value={inviteUrl} onclick={(e) => (e.currentTarget as HTMLInputElement).select()} />
     </label>
+    {#if authenticatedPeers.length}
+      <div class="peers-list">
+        <span class="sublabel">Connected players</span>
+        {#each authenticatedPeers as p (p.peerId)}
+          <div class="peer-row">
+            <Publisher
+              pubkey={p.pubkey}
+              profile={$publisherDirectory.profiles.get(p.pubkey)}
+              relationship={relationshipFor($publisherDirectory, p.pubkey)}
+              size={22}
+            />
+          </div>
+        {/each}
+      </div>
+    {/if}
     <div class="row">
       <button class="primary" onclick={copyInvite}>{inviteCopied ? 'Copied' : 'Copy invite'}</button>
       <button class="secondary" onclick={stopMultiplayer}>Stop hosting</button>
@@ -987,15 +1311,129 @@
     <p>Connected to a host browser running {bundle.spec.title}.</p>
     <button class="secondary" onclick={stopMultiplayer}>Disconnect</button>
   {:else}
-    <p>Host directly from your browser—no separate game server needed.</p>
-    <div class="stack">
-      <button class="primary" disabled={netStatus === 'connecting'} onclick={() => startHosting('fips')}>
-        {netStatus === 'connecting' ? 'Connecting…' : 'Host online (FIPS P2P)'}
-      </button>
-      <button class="secondary" disabled={netStatus === 'connecting'} onclick={() => startHosting('local')}>
-        Host local tabs (same device)
-      </button>
+    <div class="mp-tabs" role="tablist">
+      <button
+        role="tab"
+        aria-selected={netTab === 'host'}
+        class:active={netTab === 'host'}
+        onclick={() => (netTab = 'host')}>Host</button
+      >
+      <button
+        role="tab"
+        aria-selected={netTab === 'sessions'}
+        class:active={netTab === 'sessions'}
+        onclick={() => {
+          netTab = 'sessions'
+          void refreshOpenSessions()
+        }}>Open sessions</button
+      >
     </div>
+    {#if netTab === 'host'}
+      <p>Host directly from your browser—no separate game server needed.</p>
+      <div class="access-grid" role="radiogroup" aria-label="Who can join">
+        <button
+          type="button"
+          role="radio"
+          aria-checked={hostAccess === 'link'}
+          class="access-opt"
+          class:selected={hostAccess === 'link'}
+          onclick={() => (hostAccess = 'link')}
+        >
+          <strong>Invite link</strong>
+          <span>Private · anyone with link</span>
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={hostAccess === 'open'}
+          class="access-opt"
+          class:selected={hostAccess === 'open'}
+          onclick={() => (hostAccess = 'open')}
+        >
+          <strong>Open</strong>
+          <span>Listed · anyone can join</span>
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={hostAccess === 'follows'}
+          class="access-opt"
+          class:selected={hostAccess === 'follows'}
+          onclick={() => (hostAccess = 'follows')}
+        >
+          <strong>Follows</strong>
+          <span>People you follow</span>
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={hostAccess === 'fof'}
+          class="access-opt"
+          class:selected={hostAccess === 'fof'}
+          onclick={() => (hostAccess = 'fof')}
+        >
+          <strong>Friends of friends</strong>
+          <span>Social graph ≤ 2 hops</span>
+        </button>
+      </div>
+      {#if (hostAccess === 'follows' || hostAccess === 'fof') && !account}
+        <div class="sign-hint">
+          <span>Sign in with Nostr to gate access with your social graph.</span>
+          <button
+            type="button"
+            class="link-btn"
+            onclick={() => {
+              closeNetModal()
+              social.show('friends')
+            }}>Sign in</button
+          >
+        </div>
+      {/if}
+      <div class="stack">
+        <button class="primary" disabled={netStatus === 'connecting'} onclick={() => startHosting('fips')}>
+          {netStatus === 'connecting' ? hostBusyNote || 'Connecting…' : 'Host online (FIPS P2P)'}
+        </button>
+        <button class="secondary" disabled={netStatus === 'connecting'} onclick={() => startHosting('local')}>
+          Host local tabs (same device)
+        </button>
+      </div>
+    {:else}
+      <div class="sessions-head">
+        <span class="sublabel">Open {bundle.spec.title} worlds</span>
+        <button class="link-btn" disabled={loadingSessions} onclick={refreshOpenSessions}>
+          {loadingSessions ? 'Checking…' : 'Refresh'}
+        </button>
+      </div>
+      {#if loadingSessions && !rankedOpenSessions.length}
+        <p class="muted" role="status">Looking for open sessions…</p>
+      {:else if rankedOpenSessions.length}
+        <div class="sessions-list">
+          {#each rankedOpenSessions as s (s.id)}
+            <button class="session-row" onclick={() => joinOpenSession(s)}>
+              <div class="session-info">
+                <div class="session-top">
+                  {#if s.anonymous}
+                    <strong>Browser host</strong>
+                  {:else}
+                    <Publisher
+                      pubkey={s.host}
+                      profile={$publisherDirectory.profiles.get(s.host)}
+                      relationship={relationshipFor($publisherDirectory, s.host)}
+                      size={20}
+                    />
+                  {/if}
+                  <span class="badge" class:social={s.access !== 'open'}>{accessLabel(s.access)}</span>
+                </div>
+                <span class="session-sub">{s.players} / {s.maxPlayers} players</span>
+              </div>
+              <span class="join-tag">Join</span>
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <p class="muted" role="status">{sessionsMessage || 'No open sessions for this game yet.'}</p>
+      {/if}
+    {/if}
   {/if}
   {#if netError}<p class="err" role="alert">{netError}</p>{/if}
 </dialog>
@@ -1009,10 +1447,10 @@
   }}
   aria-label="Controls"
 >
-  <header>
+  <div class="dlg-head">
     <h2>Controls</h2>
     <button aria-label="Close" onclick={closeControlsModal}><Icon name="close" /></button>
-  </header>
+  </div>
   <p>Click any action and press a new key to rebind it for this game.</p>
   <div class="binds">
     {#each bundle.spec.controls as binding}
@@ -1040,10 +1478,10 @@
   }}
   aria-label="Saves"
 >
-  <header>
+  <div class="dlg-head">
     <h2>Saves</h2>
     <button aria-label="Close" onclick={closeSavesModal}><Icon name="close" /></button>
-  </header>
+  </div>
   <p>
     Worlds save locally on this device{account ? ` for ${account.name || 'your profile'}` : ''}. Signed-in
     players can also sync encrypted Hashtree cloud saves.
@@ -1211,17 +1649,17 @@
     background: #03041ab8;
     backdrop-filter: blur(8px);
   }
-  dialog header {
+  dialog .dlg-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 12px;
+    margin-bottom: 14px;
   }
-  dialog header h2 {
+  dialog .dlg-head h2 {
     margin: 0;
     font-size: 22px;
   }
-  dialog header button {
+  dialog .dlg-head button {
     background: #ffffff10;
     border: 0;
     color: white;
@@ -1285,6 +1723,184 @@
   .err {
     color: #ff92a8;
     margin-top: 12px;
+  }
+  .mp-tabs {
+    display: flex;
+    gap: 6px;
+    padding: 4px;
+    border-radius: 14px;
+    background: #0a0c19;
+    margin-bottom: 14px;
+  }
+  .mp-tabs button {
+    flex: 1;
+    height: 36px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: #adb1cb;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .mp-tabs button.active {
+    background: #232746;
+    color: white;
+  }
+  .access-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin: 12px 0;
+  }
+  .access-opt {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid #ffffff1c;
+    background: #ffffff08;
+    color: white;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .access-opt strong {
+    font-size: 14px;
+  }
+  .access-opt span {
+    font-size: 12px;
+    color: #adb1cb;
+    line-height: 1.25;
+  }
+  .access-opt.selected {
+    border-color: var(--green);
+    background: #d5ff7816;
+  }
+  .sign-hint {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 12px;
+    background: #3ec1ff16;
+    border: 1px solid #3ec1ff33;
+    color: #cdefff;
+    font-size: 13px;
+    margin-bottom: 10px;
+  }
+  .link-btn {
+    background: #ffffff14;
+    border: 0;
+    border-radius: 16px;
+    padding: 5px 12px;
+    color: var(--green);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    flex: none;
+  }
+  .status-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 99px;
+    font-size: 12px;
+    font-weight: 600;
+    background: #d5ff7822;
+    color: var(--green);
+  }
+  .badge.social,
+  .badge.listed {
+    background: #3ec1ff22;
+    color: #7cd5ff;
+  }
+  .sublabel {
+    font-size: 13px;
+    color: #adb1cb;
+    font-weight: 550;
+  }
+  .peers-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 10px 0;
+  }
+  .peer-row {
+    padding: 8px 10px;
+    border-radius: 11px;
+    background: #ffffff0a;
+    --pub-ring: #1d2038;
+  }
+  .sessions-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+  .sessions-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 44dvh;
+    overflow: auto;
+  }
+  .session-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 13px;
+    border: 1px solid #ffffff16;
+    background: #ffffff08;
+    color: white;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    --pub-ring: #1d2038;
+  }
+  .session-row:hover {
+    background: #ffffff15;
+    border-color: #d5ff7866;
+  }
+  .session-info {
+    min-width: 0;
+    flex: 1;
+  }
+  .session-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .session-sub {
+    display: block;
+    font-size: 12px;
+    color: #adb1cb;
+    margin-top: 4px;
+  }
+  .join-tag {
+    color: var(--green);
+    font-size: 14px;
+    font-weight: 650;
+    flex: none;
+  }
+  .muted {
+    color: #adb1cb;
+    font-size: 14px;
   }
   .binds {
     display: flex;

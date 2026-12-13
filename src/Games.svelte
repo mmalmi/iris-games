@@ -204,6 +204,7 @@
   let message = ''
   let opening = false
   let live = false
+  let openSessions = false
   async function select() {
     const files = picker.files
     if (!files?.length || opening) return
@@ -438,6 +439,9 @@
       <button aria-label="Browse Haps" onclick={() => (haps = true)}
         ><Icon name="grid" size={15} />Browse Haps</button
       >
+      <button aria-label="Open sessions" onclick={() => (openSessions = true)}
+        ><Icon name="friends" size={16} />Open sessions</button
+      >
       <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
       <button
         aria-label={opening ? 'Opening…' : 'Open game folder'}
@@ -474,6 +478,13 @@
     <svelte:component this={Directory.default} close={() => (live = false)} />
   {:catch}
     <p role="alert">Couldn’t load live streams. Refresh to try again.</p>
+  {/await}
+{/if}
+{#if openSessions}
+  {#await import('./sandbox/OpenSessions.svelte') then OpenSessions}
+    <svelte:component this={OpenSessions.default} close={() => (openSessions = false)} />
+  {:catch}
+    <p role="alert">Couldn’t load open sessions. Refresh to try again.</p>
   {/await}
 {/if}
 

@@ -7,10 +7,13 @@ import {
   computeRelationship,
   discoveryRoot,
   emptyRelationship,
+  evaluateSessionAccess,
   isHexPubkey,
   parseProfileEvent,
   type PublisherProfile,
   type PublisherRelationship,
+  type SessionAccess,
+  type SessionAdmission,
 } from './publisher-trust.ts'
 
 declare const __SOCIAL_GRAPH_SHA256__: string
@@ -518,4 +521,100 @@ export async function fetchPublisherContext(authors: readonly string[], signal: 
       await ingestGraphEvents([...latestGraph.values()])
     }
   }
+}
+
+/**
+ * Prepare the host's personal `nostr-social-graph` before admitting peers under
+ * `follows` or `fof` access policies. Fetches the host's latest kind-3/10000
+ * lists (and missing direct follows' kind-3 lists for `fof`) from fixed relays.
+ */
+export async function prepareHostSocialGraph(
+  hostPubkey: string,
+  access: SessionAccess,
+  signal: AbortSignal,
+): Promise<(guestPubkey: string) => SessionAdmission> {
+  if (access === 'link' || access === 'open') {
+    return () => ({ allowed: true })
+  }
+  if (!isHexPubkey(hostPubkey)) {
+    throw Error('Sign in with Nostr to host a social-graph session.')
+  }
+  setViewer(hostPubkey)
+  let loaded = await ensureGraph()
+  if (!loaded) {
+    const { SocialGraph } = await import('nostr-social-graph')
+    graph = new SocialGraph(hostPubkey)
+    loaded = graph
+  }
+  await fetchPublisherContext([hostPubkey], signal).catch(() => {})
+  signal.throwIfAborted()
+
+  // For friends-of-friends, also fetch kind-3 follow lists for up to 48 direct
+  // follows whose follow lists aren't already in the bundled/local graph.
+  if (access === 'fof' && loaded) {
+    const direct = [...loaded.getFollowedByUser(hostPubkey)].filter((pk) => isHexPubkey(pk))
+    const missing = direct.filter((pk) => loaded!.getFollowedByUser(pk).size === 0).slice(0, 48)
+    if (missing.length) {
+      try {
+        const [{ SimplePool }, { verifyEvent }] = await Promise.all([
+          import('nostr-tools/pool'),
+          import('nostr-tools/pure'),
+        ])
+        const pool = new SimplePool({ enableReconnect: false })
+        const latest = new Map<string, Event>()
+        let budget = missing.length * 4
+        const missingSet = new Set(missing)
+        pool.verifyEvent = (ev) => {
+          if (--budget < 0 || ev.kind !== 3 || !missingSet.has(ev.pubkey)) return false
+          return isBoundedGraphEvent(ev) && verifyEvent(ev)
+        }
+        const abort = AbortSignal.any([signal, AbortSignal.timeout(4000)])
+        let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
+        try {
+          await new Promise<void>((resolve) => {
+            const onAbort = () => resolve()
+            abort.addEventListener('abort', onAbort, { once: true })
+            sub = pool.subscribe(
+              relays,
+              { kinds: [3], authors: missing, limit: missing.length },
+              {
+                abort,
+                maxWait: 3000,
+                onevent(ev) {
+                  const prev = latest.get(ev.pubkey)
+                  if (!prev || ev.created_at > prev.created_at || (ev.created_at === prev.created_at && ev.id < prev.id)) {
+                    latest.set(ev.pubkey, ev)
+                  }
+                },
+                oneose: () => {
+                  abort.removeEventListener('abort', onAbort)
+                  resolve()
+                },
+                onclose: () => {
+                  abort.removeEventListener('abort', onAbort)
+                  resolve()
+                },
+              },
+            )
+          })
+        } finally {
+          await sub?.close()
+          pool.destroy()
+        }
+        if (latest.size > 0 && !signal.aborted) {
+          await ingestGraphEvents([...latest.values()])
+        }
+      } catch {
+        /* Fallback to bundled + local graph if relays are slow. */
+      }
+    }
+  }
+
+  // Ensure root is hostPubkey so distance calculations reflect the host's personal graph.
+  if (loaded && loaded.getRoot() !== hostPubkey) {
+    await loaded.setRoot(hostPubkey)
+    await recomputeAll(true)
+  }
+
+  return (guestPubkey: string) => evaluateSessionAccess(graph, hostPubkey, guestPubkey, access)
 }

@@ -211,6 +211,51 @@ export function shortNpub(pubkey: string): string {
   return encoded.slice(0, 12) + '…' + encoded.slice(-6)
 }
 
+export type SessionAccess = 'link' | 'open' | 'follows' | 'fof'
+
+export interface SessionAdmission {
+  allowed: boolean
+  reason?: string
+  relationship?: PublisherRelationship
+}
+
+/**
+ * Evaluate whether a Nostr-authenticated guest is allowed to join a host's
+ * multiplayer session under the host's personal social graph.
+ */
+export function evaluateSessionAccess(
+  graph: SocialGraph | undefined,
+  hostPubkey: string,
+  guestPubkey: string,
+  access: SessionAccess,
+): SessionAdmission {
+  if (access === 'link' || access === 'open') return { allowed: true }
+  if (!isHexPubkey(hostPubkey) || !isHexPubkey(guestPubkey)) {
+    return { allowed: false, reason: 'Valid Nostr identity required.' }
+  }
+  if (guestPubkey === hostPubkey) return { allowed: true }
+  if (!graph) {
+    return { allowed: false, reason: 'Host social graph is still loading.' }
+  }
+  const rel = computeRelationship(graph, guestPubkey, hostPubkey, hostPubkey)
+  if (rel.muted) {
+    return { allowed: false, reason: 'Access denied by host.', relationship: rel }
+  }
+  if (rel.overmuted) {
+    return { allowed: false, reason: 'Account is muted in the host network.', relationship: rel }
+  }
+  if (access === 'follows') {
+    return rel.follows
+      ? { allowed: true, relationship: rel }
+      : { allowed: false, reason: 'This session is limited to people the host follows.', relationship: rel }
+  }
+  // Friends of friends (distance <= 2 from host)
+  const inFof = rel.follows || rel.friendsCount > 0 || (rel.distance !== null && rel.distance <= 2)
+  return inFof
+    ? { allowed: true, relationship: rel }
+    : { allowed: false, reason: 'This session is limited to friends of friends.', relationship: rel }
+}
+
 export function publisherLabel(
   pubkey: string,
   profile?: PublisherProfile | null,

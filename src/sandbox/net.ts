@@ -1,5 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js'
+import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
+import { isHexPubkey, type SessionAccess, type SessionAdmission } from '../publisher-trust.ts'
 import {
   NET_BROADCAST,
   NET_DATA,
@@ -17,10 +19,49 @@ export type JoinTarget =
 
 export type NetSessionStatus = 'idle' | 'connecting' | 'hosting' | 'connected' | 'closed' | 'error'
 
+export type AuthSigner = {
+  pubkey: string
+  signEvent(draft: EventTemplate): Event | Promise<Event>
+}
+
+export type HostOptions = {
+  access?: SessionAccess
+  checkPeer?: (guestPubkey: string) => SessionAdmission
+}
+
+export type JoinOptions = {
+  signer?: AuthSigner
+}
+
+export type ConnectedPeer = {
+  peerId: number
+  pubkey?: string
+}
+
+export class AuthRequiredError extends Error {
+  readonly access: 'follows' | 'fof'
+  constructor(access: 'follows' | 'fof') {
+    super(
+      access === 'follows'
+        ? 'Sign in with Nostr to join this follows-only session.'
+        : 'Sign in with Nostr to join this friends-of-friends session.',
+    )
+    this.name = 'AuthRequiredError'
+    this.access = access
+  }
+}
+
+export class AuthRejectedError extends Error {
+  constructor(reason: string) {
+    super(reason)
+    this.name = 'AuthRejectedError'
+  }
+}
+
 export type NetCallbacks = {
   onStatus(status: NetSessionStatus, detail?: string): void
   onWelcome?(peerId: number, seed: number): void
-  onPeersChanged?(count: number): void
+  onPeersChanged?(count: number, peers: ConnectedPeer[]): void
 }
 
 const PORT = 39514
@@ -30,6 +71,10 @@ const MAX_FRAG = 900
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
 const PEER_TIMEOUT_MS = 14_000
+const AUTH_NONCE_TTL_MS = 30_000
+const MAX_PENDING_AUTH = 64
+const AUTH_KIND = 22242
+const AUTH_APP = 'iris-games/p2p-auth/v1'
 
 const TYPE_HELLO = 1
 const TYPE_WELCOME = 2
@@ -39,6 +84,16 @@ const TYPE_PONG = 5
 const TYPE_UNRELIABLE = 6
 const TYPE_REL_FRAG = 7
 const TYPE_REL_ACK = 8
+const TYPE_AUTH_CHALLENGE = 9
+const TYPE_AUTH_PROOF = 10
+const TYPE_AUTH_REJECT = 11
+
+const textDecoder = new TextDecoder()
+
+function tagVal(tags: string[][], key: string): string | undefined {
+  const hits = tags.filter((t) => t[0] === key)
+  return hits.length === 1 && typeof hits[0][1] === 'string' ? hits[0][1] : undefined
+}
 
 export function parseJoin(hash: string): JoinTarget | undefined {
   const local = /^#join=local\.([0-9a-f]{16,64})$/.exec(hash)
@@ -379,7 +434,10 @@ export class SandboxNet {
   // Host state
   private seed = 0
   private nextPeerId = 1
-  private addrToPeer = new Map<string, { peerId: number; seen: number }>()
+  private access: SessionAccess = 'link'
+  private checkPeer?: (guestPubkey: string) => SessionAdmission
+  private pendingAuth = new Map<string, { nonce: string; createdAt: number }>()
+  private addrToPeer = new Map<string, { peerId: number; seen: number; pubkey?: string }>()
   private peerToAddr = new Map<number, string>()
 
   // Client state
@@ -387,6 +445,11 @@ export class SandboxNet {
   private assignedPeerId = 0
   private lastHostSeen = 0
   private connected = false
+  private joinSigner?: AuthSigner
+  private authInFlight = false
+  private authProofSent = false
+  private lastAuthProof?: Uint8Array
+  private rejectJoin?: (err: Error) => void
 
   joinTarget?: JoinTarget
 
@@ -407,8 +470,18 @@ export class SandboxNet {
     return this.role === ROLE_HOST ? !this.closed && !!this.link : this.connected
   }
 
-  async host(seed: number, mode: 'fips' | 'local'): Promise<JoinTarget> {
+  getConnectedPeers(): ConnectedPeer[] {
+    return [...this.addrToPeer.values()].map(({ peerId, pubkey }) => ({ peerId, pubkey }))
+  }
+
+  private emitPeersChanged() {
+    this.callbacks.onPeersChanged?.(this.addrToPeer.size, this.getConnectedPeers())
+  }
+
+  async host(seed: number, mode: 'fips' | 'local', options?: HostOptions): Promise<JoinTarget> {
     this.seed = seed | 0
+    this.access = options?.access ?? 'link'
+    this.checkPeer = options?.checkPeer
     this.callbacks.onStatus('connecting')
     const secret = bytesToHex(randomBytes(mode === 'local' ? 12 : 24))
     this.tag = roomTag(secret)
@@ -439,8 +512,12 @@ export class SandboxNet {
     return target
   }
 
-  async join(target: JoinTarget): Promise<{ peerId: number; seed: number }> {
+  async join(target: JoinTarget, options?: JoinOptions): Promise<{ peerId: number; seed: number }> {
     this.joinTarget = target
+    this.joinSigner = options?.signer
+    this.authInFlight = false
+    this.authProofSent = false
+    this.lastAuthProof = undefined
     this.tag = roomTag(target.secret)
     this.callbacks.onStatus('connecting')
 
@@ -465,17 +542,30 @@ export class SandboxNet {
     this.startLoop()
 
     return new Promise((resolve, reject) => {
+      let settled = false
+      const settleReject = (err: Error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(deadline)
+        this.rejectJoin = undefined
+        this.close()
+        this.callbacks.onStatus('error', err.message)
+        reject(err)
+      }
+      this.rejectJoin = settleReject
+
       const deadline = setTimeout(() => {
         if (!this.connected) {
-          this.close()
-          this.callbacks.onStatus('error', 'Host did not respond.')
-          reject(Error('Could not reach the host browser.'))
+          settleReject(Error('Could not reach the host browser.'))
         }
-      }, 14_000)
+      }, 22_000)
 
       const origWelcome = this.callbacks.onWelcome
       this.callbacks.onWelcome = (peerId, seed) => {
+        if (settled) return
+        settled = true
         clearTimeout(deadline)
+        this.rejectJoin = undefined
         this.callbacks.onWelcome = origWelcome
         origWelcome?.(peerId, seed)
         resolve({ peerId, seed })
@@ -497,6 +587,9 @@ export class SandboxNet {
     this.codec.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
 
     if (this.role === ROLE_HOST) {
+      for (const [addr, challenge] of this.pendingAuth) {
+        if (now - challenge.createdAt > AUTH_NONCE_TTL_MS) this.pendingAuth.delete(addr)
+      }
       let removed = false
       for (const [addr, peer] of this.addrToPeer) {
         if (now - peer.seen > PEER_TIMEOUT_MS) {
@@ -507,12 +600,15 @@ export class SandboxNet {
           removed = true
         }
       }
-      if (removed) this.callbacks.onPeersChanged?.(this.addrToPeer.size)
+      if (removed) this.emitPeersChanged()
     } else if (this.role === ROLE_CLIENT) {
       if (!this.connected) {
-        if (now - this.lastPing >= 500) {
+        if (!this.authInFlight && !this.authProofSent && now - this.lastPing >= 500) {
           this.lastPing = now
           this.link.send(this.hostAddr, wrapPacket(this.tag, TYPE_HELLO))
+        } else if (this.authProofSent && this.lastAuthProof && now - this.lastPing >= 1200) {
+          this.lastPing = now
+          this.link.send(this.hostAddr, this.lastAuthProof)
         }
       } else {
         if (now - this.lastHostSeen > PEER_TIMEOUT_MS) {
@@ -541,25 +637,119 @@ export class SandboxNet {
     }
   }
 
-  private onHostPacket(fromAddr: string, type: number, body: Uint8Array, now: number) {
+  private admitPeer(fromAddr: string, now: number, pubkey?: string) {
     let peer = this.addrToPeer.get(fromAddr)
-    if (type === TYPE_HELLO) {
-      if (!peer) {
-        if (this.addrToPeer.size >= MAX_PEERS) return
-        const peerId = this.nextPeerId++
-        peer = { peerId, seen: now }
-        this.addrToPeer.set(fromAddr, peer)
-        this.peerToAddr.set(peerId, fromAddr)
-        this.inbox.push({ peerId, kind: NET_JOIN })
-        this.callbacks.onPeersChanged?.(this.addrToPeer.size)
-      } else {
-        peer.seen = now
+    if (!peer) {
+      if (this.addrToPeer.size >= MAX_PEERS) {
+        this.sendAuthReject(fromAddr, 'This session is full.')
+        return
       }
-      const wb = new Uint8Array(6)
-      const view = new DataView(wb.buffer)
-      view.setUint16(0, peer.peerId, true)
-      view.setInt32(2, this.seed, true)
-      this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_WELCOME, wb))
+      const peerId = this.nextPeerId++
+      peer = { peerId, seen: now, pubkey }
+      this.addrToPeer.set(fromAddr, peer)
+      this.peerToAddr.set(peerId, fromAddr)
+      this.inbox.push({ peerId, kind: NET_JOIN })
+      this.emitPeersChanged()
+    } else {
+      peer.seen = now
+      if (pubkey && !peer.pubkey) peer.pubkey = pubkey
+    }
+    const wb = new Uint8Array(6)
+    const view = new DataView(wb.buffer)
+    view.setUint16(0, peer.peerId, true)
+    view.setInt32(2, this.seed, true)
+    this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_WELCOME, wb))
+  }
+
+  private sendAuthReject(fromAddr: string, reason: string) {
+    const clean = reason.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ').trim().slice(0, 160) || 'Access denied.'
+    this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_AUTH_REJECT, utf8ToBytes(clean)))
+  }
+
+  private onHostPacket(fromAddr: string, type: number, body: Uint8Array, now: number) {
+    const peer = this.addrToPeer.get(fromAddr)
+    if (type === TYPE_HELLO) {
+      if (peer) {
+        this.admitPeer(fromAddr, now)
+        return
+      }
+      if (this.access === 'follows' || this.access === 'fof') {
+        if (this.addrToPeer.size >= MAX_PEERS) {
+          this.sendAuthReject(fromAddr, 'This session is full.')
+          return
+        }
+        let challenge = this.pendingAuth.get(fromAddr)
+        if (!challenge || now - challenge.createdAt > AUTH_NONCE_TTL_MS - 5000) {
+          if (this.pendingAuth.size >= MAX_PENDING_AUTH) {
+            const oldest = this.pendingAuth.keys().next().value
+            if (oldest) this.pendingAuth.delete(oldest)
+          }
+          challenge = { nonce: bytesToHex(randomBytes(32)), createdAt: now }
+          this.pendingAuth.set(fromAddr, challenge)
+        }
+        const nonceBytes = utf8ToBytes(challenge.nonce)
+        const payload = new Uint8Array(1 + nonceBytes.byteLength)
+        payload[0] = this.access === 'follows' ? 1 : 2
+        payload.set(nonceBytes, 1)
+        this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_AUTH_CHALLENGE, payload))
+        return
+      }
+      this.admitPeer(fromAddr, now)
+      return
+    }
+    if (type === TYPE_AUTH_PROOF) {
+      if (peer) {
+        this.admitPeer(fromAddr, now)
+        return
+      }
+      const challenge = this.pendingAuth.get(fromAddr)
+      if (!challenge || now - challenge.createdAt > AUTH_NONCE_TTL_MS) {
+        this.pendingAuth.delete(fromAddr)
+        this.sendAuthReject(fromAddr, 'Authentication expired. Try joining again.')
+        return
+      }
+      if (body.byteLength === 0 || body.byteLength > 2048) {
+        this.pendingAuth.delete(fromAddr)
+        this.sendAuthReject(fromAddr, 'Invalid authentication proof.')
+        return
+      }
+      this.pendingAuth.delete(fromAddr)
+      let event: Event
+      try {
+        event = JSON.parse(textDecoder.decode(body)) as Event
+      } catch {
+        this.sendAuthReject(fromAddr, 'Invalid authentication proof.')
+        return
+      }
+      const nowSec = Math.floor(Date.now() / 1000)
+      const validStructure =
+        !!event &&
+        event.kind === AUTH_KIND &&
+        isHexPubkey(event.pubkey) &&
+        typeof event.sig === 'string' &&
+        event.sig.length === 128 &&
+        typeof event.content === 'string' &&
+        event.content.length === 0 &&
+        Number.isSafeInteger(event.created_at) &&
+        Math.abs(nowSec - event.created_at) <= 180 &&
+        Array.isArray(event.tags) &&
+        event.tags.length <= 8 &&
+        tagVal(event.tags, 'challenge') === challenge.nonce &&
+        tagVal(event.tags, 'host') === (this.link?.localAddr ?? '') &&
+        tagVal(event.tags, 'peer') === fromAddr &&
+        tagVal(event.tags, 'app') === AUTH_APP
+      if (!validStructure || !verifyEvent(event)) {
+        this.sendAuthReject(fromAddr, 'Could not verify Nostr signature.')
+        return
+      }
+      const decision = this.checkPeer
+        ? this.checkPeer(event.pubkey)
+        : { allowed: false, reason: 'Host social graph unavailable.' }
+      if (!decision.allowed) {
+        this.sendAuthReject(fromAddr, decision.reason ?? 'Access denied by host social graph.')
+        return
+      }
+      this.admitPeer(fromAddr, now, event.pubkey)
       return
     }
     if (!peer) return
@@ -570,7 +760,7 @@ export class SandboxNet {
       this.peerToAddr.delete(peer.peerId)
       this.codec.dropPeer(fromAddr)
       this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
-      this.callbacks.onPeersChanged?.(this.addrToPeer.size)
+      this.emitPeersChanged()
     } else if (type === TYPE_PING) {
       this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_PONG))
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
@@ -599,6 +789,56 @@ export class SandboxNet {
 
   private onClientPacket(type: number, body: Uint8Array, now: number) {
     this.lastHostSeen = now
+    if (type === TYPE_AUTH_CHALLENGE && body.byteLength === 65) {
+      if (this.connected || this.authInFlight || this.authProofSent) return
+      const access: 'follows' | 'fof' = body[0] === 1 ? 'follows' : 'fof'
+      const nonce = textDecoder.decode(body.subarray(1))
+      if (!/^[0-9a-f]{64}$/.test(nonce)) return
+      if (!this.joinSigner) {
+        this.rejectJoin?.(new AuthRequiredError(access))
+        return
+      }
+      const signer = this.joinSigner
+      const localAddr = this.link?.localAddr ?? ''
+      this.authInFlight = true
+      void Promise.resolve(
+        signer.signEvent({
+          kind: AUTH_KIND,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [
+            ['challenge', nonce],
+            ['host', this.hostAddr],
+            ['peer', localAddr],
+            ['app', AUTH_APP],
+          ],
+          content: '',
+        }),
+      )
+        .then((signed) => {
+          this.authInFlight = false
+          if (this.closed || !this.link) return
+          const encoded = utf8ToBytes(JSON.stringify(signed))
+          const pkt = wrapPacket(this.tag, TYPE_AUTH_PROOF, encoded)
+          this.authProofSent = true
+          this.lastAuthProof = pkt
+          this.lastPing = performance.now()
+          this.link.send(this.hostAddr, pkt)
+        })
+        .catch(() => {
+          this.authInFlight = false
+          this.rejectJoin?.(new AuthRejectedError('Sign-in proof canceled.'))
+        })
+      return
+    }
+    if (type === TYPE_AUTH_REJECT) {
+      const reason =
+        textDecoder
+          .decode(body.subarray(0, 160))
+          .replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')
+          .trim() || 'Access denied by host.'
+      this.rejectJoin?.(new AuthRejectedError(reason))
+      return
+    }
     if (type === TYPE_WELCOME && body.byteLength >= 6) {
       const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
       const peerId = view.getUint16(0, true)
@@ -702,5 +942,8 @@ export class SandboxNet {
     }
     this.addrToPeer.clear()
     this.peerToAddr.clear()
+    this.pendingAuth.clear()
+    this.lastAuthProof = undefined
+    this.rejectJoin = undefined
   }
 }

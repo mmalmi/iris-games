@@ -1,8 +1,12 @@
-import { expect, test, type Page } from '@playwright/test'
-import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
+import { once } from 'node:events'
+import { expect, test, type Page, type WebSocketRoute } from '@playwright/test'
+import { matchFilters, type Filter } from 'nostr-tools/filter'
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { fromHex } from '@hashtree/core'
+import { WebSocket } from 'ws'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { gameQuery, manifestHash } from '../src/haps-address'
+import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 
 // Hand-assembled zero-import wasm-v1 module:
 // - exports memory (min 2, max 4 pages), init(seed, role) -> 64, step(dt) -> 1
@@ -264,5 +268,207 @@ test('wasm-v1 player shows touch controls on mobile touch viewports', async ({ b
     await expect(page.getByRole('button', { name: 'Jump' })).toBeVisible()
   } finally {
     await page.close()
+  }
+})
+
+async function bridgeFipsSeed(socket: WebSocketRoute, seedUrl: string) {
+  const local = new WebSocket(seedUrl, { perMessageDeflate: false })
+  local.on('error', () => void socket.close())
+  local.on('close', () => void socket.close())
+  local.on('message', (data) =>
+    socket.send(Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data)),
+  )
+  socket.onMessage((data) => {
+    if (local.readyState === WebSocket.OPEN) local.send(data)
+  })
+  socket.onClose(() => local.terminate())
+  await once(local, 'open')
+}
+
+async function exposeSigner(page: Page, sk: Uint8Array) {
+  const pubkey = getPublicKey(sk)
+  await page.exposeFunction('__signNostrDraft', (draft: EventTemplate) => finalizeEvent(draft, sk))
+  await page.addInitScript((pk) => {
+    Object.assign(window, {
+      nostr: {
+        getPublicKey: async () => pk,
+        signEvent: (draft: unknown) =>
+          (window as unknown as { __signNostrDraft: (d: unknown) => Promise<unknown> }).__signNostrDraft(draft),
+      },
+    })
+  }, pubkey)
+  return pubkey
+}
+
+test('follows-only FIPS session publishes open lobby, admits followed peer and rejects stranger', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const hostSk = generateSecretKey()
+  const hostPk = getPublicKey(hostSk)
+  const friendSk = generateSecretKey()
+  const friendPk = getPublicKey(friendSk)
+  const strangerSk = generateSecretKey()
+
+  // Shared in-memory Nostr relay carrying the Haps package, host's follow list, and open session events.
+  const relayEvents = new Map<string, Event>()
+  const now = Math.floor(Date.now() / 1000)
+  const hostFollows = finalizeEvent(
+    { kind: 3, created_at: now, tags: [['p', friendPk]], content: '' },
+    hostSk,
+  )
+  relayEvents.set(hostFollows.id, hostFollows)
+
+  const wasm = buildSandboxTestWasm()
+  const gameSpec = {
+    engine: 'wasm-v1',
+    title: 'Sky Box',
+    objective: 'Host a social-graph world over FIPS.',
+    multiplayer: true,
+    pointerLock: true,
+    touchControls: 'fps',
+    assets: [],
+  }
+  const { blocks, release, put } = await catalog({ 'game.json': json(gameSpec), 'game.wasm': wasm })
+  const pkg = release.package
+  const pkgKey = generateSecretKey()
+  const relEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: now,
+      tags: [['d', `haps/release/${pkg.name}/${pkg.version}/${pkg.target}`]],
+      content: JSON.stringify(release),
+    },
+    pkgKey,
+  )
+  const cid = await put(json(relEvent))
+  const { payload, store } = await upload(blocks)
+  const headEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: now,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Sky Box'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: gameSpec.objective,
+        card: cid,
+        releases: [{ id: relEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    pkgKey,
+  )
+  relayEvents.set(headEvent.id, headEvent)
+  const pin = gameQuery({ author: relEvent.pubkey, name: pkg.name, nhash: manifestHash(release.manifest) })
+
+  const wirePage = async (page: Page) => {
+    await page.routeWebSocket('**/*', (ws) => {
+      const url = new URL(ws.url()).href
+      if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+      if (url === 'wss://fips2.iris.to/fips') return void ws.close()
+      ws.onMessage((raw) => {
+        const [op, id, ...rest] = JSON.parse(String(raw))
+        if (op === 'REQ') {
+          const filters = rest as Filter[]
+          for (const ev of relayEvents.values()) {
+            if (matchFilters(filters, ev)) ws.send(JSON.stringify(['EVENT', id, ev]))
+          }
+          ws.send(JSON.stringify(['EOSE', id]))
+        } else if (op === 'EVENT') {
+          const ev = id as Event
+          const ok = verifyEvent(ev)
+          if (ok) relayEvents.set(ev.id, ev)
+          ws.send(JSON.stringify(['OK', ev.id, ok, '']))
+        }
+      })
+    })
+    await page.route(/^https:/, async (route) => {
+      const url = route.request().url()
+      const hex = url.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+      if (!hex) return route.abort()
+      const bytes =
+        blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+        (await store.get(fromHex(hex)))
+      if (!bytes) return route.abort()
+      return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+    })
+  }
+
+  const hostCtx = await browser.newContext()
+  const friendCtx = await browser.newContext()
+  const strangerCtx = await browser.newContext()
+  try {
+    const hostPage = await hostCtx.newPage()
+    const friendPage = await friendCtx.newPage()
+    const strangerPage = await strangerCtx.newPage()
+
+    await exposeSigner(hostPage, hostSk)
+    await exposeSigner(friendPage, friendSk)
+    await exposeSigner(strangerPage, strangerSk)
+    await Promise.all([wirePage(hostPage), wirePage(friendPage), wirePage(strangerPage)])
+
+    // 1. Host boots the game and starts a Follows-only FIPS session.
+    await hostPage.goto(baseURL + '/' + pin)
+    await hostPage.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
+    const hostCanvas = hostPage.locator('canvas[data-sandbox]')
+    await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
+
+    await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
+    const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
+    await mp.getByRole('radio', { name: /Follows/ }).click()
+    await mp.getByRole('button', { name: 'Host online (FIPS P2P)' }).click()
+    const inviteInput = mp.getByLabel('Invite link')
+    await expect(inviteInput).toHaveValue(/#join=0[23][0-9a-f]{64}\.[0-9a-f]{48}$/, { timeout: 15000 })
+    await expect(mp).toContainText('Listed in Open sessions')
+    const inviteUrl = await inviteInput.inputValue()
+    await mp.getByRole('button', { name: 'Close' }).click()
+
+    // 2. Followed friend discovers the session via Store -> Open sessions and joins over FIPS.
+    await friendPage.goto(baseURL + '/?games')
+    await friendPage.getByRole('button', { name: 'Open sessions' }).click()
+    const sessionsDialog = friendPage.getByRole('dialog', { name: 'Open sessions' })
+    await expect(sessionsDialog).toContainText('Sky Box')
+    await expect(sessionsDialog).toContainText('Follows')
+    await sessionsDialog.getByRole('link', { name: /Sky Box/ }).click()
+    await friendPage.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
+    const friendCanvas = friendPage.locator('canvas[data-sandbox]')
+    await expect(friendCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(friendCanvas).toHaveAttribute('data-role', 'client')
+    await expect(friendCanvas).toHaveAttribute('data-net', 'connected')
+    await expect(hostCanvas).toHaveAttribute('data-peers', '1')
+
+    // 3. Unfollowed stranger tries the exact same invite link and is rejected cleanly.
+    await strangerPage.goto(inviteUrl)
+    await strangerPage.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
+    await expect(strangerPage.getByRole('alert')).toContainText('people the host follows', { timeout: 15000 })
+    await expect(hostCanvas).toHaveAttribute('data-peers', '1')
+    await strangerPage.getByRole('button', { name: 'Play solo' }).click()
+    await expect(strangerPage.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await expect(strangerPage.locator('canvas[data-sandbox]')).toHaveAttribute('data-role', 'solo')
+
+    // 4. Stopping hosting publishes an ended tombstone so the session disappears from Open sessions.
+    await hostPage.getByRole('button', { name: /Host/ }).click()
+    await expect(hostPage.getByRole('dialog', { name: 'Multiplayer' })).toContainText('Connected players')
+    await hostPage.getByRole('dialog', { name: 'Multiplayer' }).getByRole('button', { name: 'Stop hosting' }).click()
+    await expect
+      .poll(() =>
+        [...relayEvents.values()].some(
+          (ev) =>
+            ev.kind === 30311 &&
+            ev.pubkey === hostPk &&
+            ev.tags.some((t) => t[0] === 'status' && t[1] === 'ended'),
+        ),
+      )
+      .toBe(true)
+  } finally {
+    await Promise.all([hostCtx.close(), friendCtx.close(), strangerCtx.close()])
+    await seed.close()
   }
 })
