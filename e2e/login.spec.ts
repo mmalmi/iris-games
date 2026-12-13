@@ -231,7 +231,7 @@ test('the store can invite an Iris contact without publishing anything or puttin
   await page.routeWebSocket('**/*', (ws) =>
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
-      if (type === 'REQ' && filter.kinds?.[0] === SESSION_KIND) {
+      if (type === 'REQ' && filter.kinds?.[0] === SESSION_KIND && filter['#t']?.[0] === SESSION_TAG) {
         expect(filter.kinds).toEqual([SESSION_KIND])
         expect(filter['#t']).toEqual([SESSION_TAG])
         expect(filter.authors).toBeUndefined()

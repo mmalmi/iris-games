@@ -54,6 +54,9 @@ import {
 } from '../src/sandbox/world-room.ts'
 import { gameQuery } from '../src/haps-address.ts'
 import {
+  SESSION_ENDED_EXPIRY_SEC,
+  SESSION_EXPIRY_SEC,
+  SESSION_KIND,
   buildSessionEvent,
   rankOpenSessions,
   selectSessions,
@@ -759,7 +762,7 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
     // Malicious external game URL rejected
     const badGame = finalizeEvent(
       {
-        kind: 30311,
+        kind: SESSION_KIND,
         created_at: now - 1,
         tags: [
           ['d', 'iris-game-session:' + '02' + 'e'.repeat(64)],
@@ -769,13 +772,74 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
           ['game', 'https://evil.example/?game=bad'],
           ['peer', '02' + 'e'.repeat(64)],
           ['secret', secret],
+          ['expiration', String(now + 120)],
         ],
         content: '',
       },
       strangerSk,
     )
+    // Legacy NIP-53 kind 30311 and NIP-40 expired events rejected
+    const legacy30311 = finalizeEvent(
+      {
+        ...buildSessionEvent({
+          gameKey,
+          gameQuery: query,
+          title: 'Legacy Live',
+          access: 'open',
+          players: 1,
+          peer: '02' + '9'.repeat(64),
+          secret,
+          startedAt: now - 10,
+          nowSec: now - 1,
+        }),
+        kind: 30311,
+      },
+      strangerSk,
+    )
+    const nip40Expired = finalizeEvent(
+      {
+        ...buildSessionEvent({
+          gameKey,
+          gameQuery: query,
+          title: 'Expired Session',
+          access: 'open',
+          players: 1,
+          peer: '02' + '8'.repeat(64),
+          secret,
+          startedAt: now - 10,
+          nowSec: now - 5,
+        }),
+        tags: buildSessionEvent({
+          gameKey,
+          gameQuery: query,
+          title: 'Expired Session',
+          access: 'open',
+          players: 1,
+          peer: '02' + '8'.repeat(64),
+          secret,
+          startedAt: now - 10,
+          nowSec: now - 5,
+        }).tags.map((t) => (t[0] === 'expiration' ? ['expiration', String(now)] : t)),
+      },
+      strangerSk,
+    )
 
-    const selected = selectSessions([openFriend, openStranger, endedOlder, endedNewer, mutedOpen, badGame], now, gameKey)
+    assert.equal(SESSION_KIND, 30078)
+    assert.equal(openFriend.kind, 30078)
+    assert.deepEqual(
+      openFriend.tags.find((t) => t[0] === 'expiration'),
+      ['expiration', String(now - 10 + SESSION_EXPIRY_SEC)],
+    )
+    assert.deepEqual(
+      endedNewer.tags.find((t) => t[0] === 'expiration'),
+      ['expiration', String(now - 2 + SESSION_ENDED_EXPIRY_SEC)],
+    )
+
+    const selected = selectSessions(
+      [openFriend, openStranger, endedOlder, endedNewer, mutedOpen, badGame, legacy30311, nip40Expired],
+      now,
+      gameKey,
+    )
     assert.equal(selected.length, 3)
     assert.ok(selected.every((s) => s.joinUrl.startsWith('./?game=') && s.joinUrl.includes('#join=')))
 

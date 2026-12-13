@@ -6,6 +6,7 @@ import { fromHex } from '@hashtree/core'
 import { WebSocket } from 'ws'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { gameQuery, manifestHash } from '../src/haps-address'
+import { SESSION_KIND } from '../src/sandbox/lobby'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 
 // Hand-assembled zero-import wasm-v1 module:
@@ -537,9 +538,10 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
       .poll(() =>
         [...relayEvents.values()].some(
           (ev) =>
-            ev.kind === 30311 &&
+            ev.kind === SESSION_KIND &&
             ev.pubkey === hostPk &&
-            ev.tags.some((t) => t[0] === 'status' && t[1] === 'ended'),
+            ev.tags.some((t) => t[0] === 'status' && t[1] === 'ended') &&
+            ev.tags.some((t) => t[0] === 'expiration' && /^\d+$/.test(t[1] ?? '')),
         ),
       )
       .toBe(true)

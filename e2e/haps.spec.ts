@@ -75,7 +75,7 @@ async function fixture(
     ws.onMessage((message) => {
       const [type, id, filter] = JSON.parse(String(message))
       if (type !== 'REQ') return
-      if (filter.kinds[0] === SESSION_KIND) {
+      if (filter.kinds[0] === SESSION_KIND && filter['#t']?.[0] === SESSION_TAG) {
         expect(filter.kinds).toEqual([SESSION_KIND])
         expect(filter['#t']).toEqual([SESSION_TAG])
         expect(filter.authors).toBeUndefined()

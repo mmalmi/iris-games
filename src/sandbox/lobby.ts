@@ -9,9 +9,12 @@ import {
 } from '../publisher-trust.ts'
 import { formatJoin, type AuthSigner } from './net.ts'
 
-export const SESSION_KIND = 30311
+// NIP-78 application-specific replaceable data with NIP-40 expiration (avoids NIP-53 live-stream clients).
+export const SESSION_KIND = 30078
 export const SESSION_TAG = 'iris-game-session'
 export const SESSION_TTL_SEC = 150
+export const SESSION_EXPIRY_SEC = 180
+export const SESSION_ENDED_EXPIRY_SEC = 60
 export const SESSION_HEARTBEAT_MS = 45_000
 export const SESSION_MAX_PLAYERS = 9
 
@@ -112,7 +115,7 @@ export function buildSessionEvent(input: SessionAnnouncementInput): EventTemplat
     ['peer', input.peer],
     ['secret', input.secret],
     ['starts', String(Math.floor(input.startedAt))],
-    ['expiration', String(now + (input.ended ? 60 : 180))],
+    ['expiration', String(now + (input.ended ? SESSION_ENDED_EXPIRY_SEC : SESSION_EXPIRY_SEC))],
   ]
   if (input.anonymous) tags.push(['anon', '1'])
   return {
@@ -160,6 +163,14 @@ export function selectSessions(
   const sessions: OpenSession[] = []
   for (const event of latest.values()) {
     if (event.created_at < nowSec - SESSION_TTL_SEC) continue
+    const expTags = event.tags.filter((t) => t[0] === 'expiration')
+    if (expTags.length > 1) continue
+    if (expTags.length === 1) {
+      const expRaw = expTags[0][1]
+      if (typeof expRaw !== 'string' || !/^\d+$/.test(expRaw)) continue
+      const exp = Number(expRaw)
+      if (!Number.isSafeInteger(exp) || exp <= nowSec) continue
+    }
     if (singleTag(event.tags, 'status') !== 'open') continue
     if (!event.tags.some((t) => t[0] === 't' && t[1] === SESSION_TAG)) continue
     const access = singleTag(event.tags, 'access')
