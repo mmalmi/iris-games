@@ -1,18 +1,36 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import type { Event } from 'nostr-tools/pure'
-import { gameQuery, parseAddress, compareVersions, isVersion } from '../src/haps-address.ts'
+import {
+  gameQuery,
+  parseAddress,
+  compareVersions,
+  isVersion,
+  manifestCid,
+  manifestHash,
+} from '../src/haps-address.ts'
 import { selectGames } from '../src/haps.ts'
 
 const address = { author: 'ac'.repeat(32), name: 'pond-hop_2' }
-test('publisher paths, version links and compact links round trip without selectable hosts', () => {
+test('publisher paths, hash pins and compact links round trip without selectable hosts', () => {
   const latest = gameQuery(address)
   assert.deepEqual(parseAddress(latest), address)
   assert.deepEqual(parseAddress(latest.replace('?game=', '?=')), address)
-  const exact = { ...address, version: '1.2.3-beta.42+arm.5' }
-  assert.equal(gameQuery(exact), latest + '&version=1.2.3-beta.42%2Barm.5')
+  const cid = '12'.repeat(32) + ':01' + '34'.repeat(32)
+  const exact = { ...address, nhash: manifestHash(cid) }
+  assert.equal(manifestCid(exact.nhash), cid)
+  assert.equal(gameQuery(exact), latest + '&nhash=' + exact.nhash)
+  assert.deepEqual(parseAddress(latest + '&version=1.2.3-beta.42%2Barm.5'), {
+    ...address,
+    version: '1.2.3-beta.42+arm.5',
+  })
   assert.deepEqual(parseAddress(gameQuery(exact)), exact)
   for (const path of [
+    latest + '&nhash=',
+    latest + '&nhash=bad',
+    latest + '&nhash=' + exact.nhash.toUpperCase(),
+    gameQuery(exact) + '&nhash=' + exact.nhash,
+    gameQuery(exact) + '&version=1.0.0',
     latest + '/file',
     latest + '/../x',
     latest + '%2Fmore',

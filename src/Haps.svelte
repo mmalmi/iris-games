@@ -4,7 +4,7 @@
   import { shelf } from './shelf'
   import type { Launch } from './game-import'
   import { gameQuery, parseAddress, type GameAddress } from './haps-address'
-  import { discoverGames, downloadGame, type Listing } from './haps'
+  import { discoverGames, downloadGame, downloadPin, type Listing } from './haps'
   import Icon from './Icon.svelte'
   export let play: Launch
   export let close: () => void
@@ -56,6 +56,11 @@
     const request = new AbortController()
     try {
       const signal = AbortSignal.any([request.signal, stop.signal, AbortSignal.timeout(30000)])
+      if (address?.nhash) {
+        const files = await downloadPin(address, signal)
+        signal.throwIfAborted()
+        return await play(files, gameQuery(address))
+      }
       const game = row ?? (await discoverGames(signal, address))[0]
       if (!game) {
         message = address?.version
@@ -64,15 +69,18 @@
         return
       }
       message = 'Opening ' + game.name + '…'
-      const query = gameQuery(game)
-      if (query === shelf.pond.query || query === shelf.worlds.query) {
-        if (linked) location.replace(query)
-        else location.assign(query)
+      const latest = gameQuery(game)
+      const pinned = [shelf.pond, shelf.worlds].find(
+        (item) => item.query.startsWith(latest + '&nhash=') && item.version === game.version,
+      )
+      if (pinned) {
+        if (linked) location.replace(pinned.query)
+        else location.assign(pinned.query)
         return
       }
-      const files = await downloadGame(game, signal)
+      const { files, nhash } = await downloadGame(game, signal)
       signal.throwIfAborted()
-      await play(files, query)
+      await play(files, gameQuery({ ...game, nhash }))
     } catch {
       message = 'Couldn’t open this game. Check the link or try again.'
     } finally {
@@ -88,7 +96,12 @@
     <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
   </header>
   {#if address}
-    <small>{publisher(address)} · {address.version ? 'v' + address.version : 'Latest version'}</small>
+    {#if address.nhash}
+      <small>Content link · {address.nhash.slice(0, 12)}…{address.nhash.slice(-6)}</small>
+      <p>The hash checks the game files. This link alone doesn’t verify the publisher.</p>
+    {:else}
+      <small>{publisher(address)} · {address.version ? 'Archived release' : 'Latest release'}</small>
+    {/if}
     <p>Load this community game from Haps and play in your browser.</p>
     <button class="primary" disabled={busy} onclick={() => launch()}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"

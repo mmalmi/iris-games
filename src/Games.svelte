@@ -6,7 +6,7 @@
   import worldHero from './covers/worlds-wide.webp'
   import pondHero from './covers/pond-wide.webp'
   import type { Launch } from './game-import'
-  import { shelf } from './shelf'
+  import { shelf, previousPin } from './shelf'
   import { gameLibrary, hasPackageLink } from './entries'
   import { featured, featuredName, featuredObjective } from './games'
   import worlds from './covers/worlds.webp'
@@ -50,7 +50,12 @@
   let saved: string[] = []
   try {
     const list: unknown = JSON.parse(localStorage.getItem(savedKey) || '[]')
-    if (Array.isArray(list)) saved = games.filter((g) => list.includes(g.url)).map((g) => g.url)
+    if (Array.isArray(list)) {
+      const favorites = list
+        .filter((v) => typeof v === 'string' && v.startsWith('./?game='))
+        .map((v) => './' + previousPin(v.slice(2)))
+      saved = games.filter((g) => favorites.includes(g.url) || list.includes(g.url)).map((g) => g.url)
+    }
   } catch {
     /* Saving is optional. */
   }

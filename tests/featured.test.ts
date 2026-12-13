@@ -5,7 +5,7 @@ import { toHex } from '@hashtree/core'
 import { featuredPacks } from '../scripts/featured.ts'
 import { dataProject } from '../scripts/game-pack.ts'
 import { readHapsManifest } from '../src/haps-files.ts'
-import { parseAddress } from '../src/haps-address.ts'
+import { parseAddress, manifestCid } from '../src/haps-address.ts'
 import { parseWorlds } from '../src/worlds-spec.ts'
 
 test('both library links reproduce their locked Haps manifests, versions and complete payloads', async () => {
@@ -13,10 +13,12 @@ test('both library links reproduce their locked Haps manifests, versions and com
   const shelf = await featuredPacks(outputs)
   assert.equal(outputs.size, 4)
   for (const entry of [shelf.pond, shelf.worlds]) {
-    const { name, version } = parseAddress(entry.query)
+    const { name, version, nhash } = parseAddress(entry.query)
+    assert.equal(version, undefined)
+    assert.equal(manifestCid(nhash!), entry.manifest)
     const project = 'examples/' + name
     const toml = readFileSync(project + '/haps.toml', 'utf8')
-    assert(toml.includes('version = "' + version + '"'))
+    assert(toml.includes('version = "' + entry.version + '"'))
     assert(toml.includes('name = "' + name + '"'))
     const fetched: string[] = []
     const files = await readHapsManifest(

@@ -3,7 +3,7 @@ import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { gameQuery, gameTarget } from '../src/haps-address.ts'
+import { gameQuery, gameTarget, manifestHash } from '../src/haps-address.ts'
 
 // Haps owns TOML selection, versioning, signing and the catalog format. Only
 // the checked runtime files enter its payload, never the source directory.
@@ -45,7 +45,8 @@ export async function packHaps(project: string, files: Record<string, Uint8Array
     )
       throw Error('Use a self-contained iris-game-v1 package without native commands or dependencies.')
     return (
-      'https://games.iris.to/' + gameQuery({ author: event.pubkey, name: pkg.name, version: pkg.version })
+      'https://games.iris.to/' +
+      gameQuery({ author: event.pubkey, name: pkg.name, nhash: manifestHash(data.manifest) })
     )
   } finally {
     await rm(stage, { recursive: true, force: true })

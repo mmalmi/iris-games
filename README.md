@@ -16,9 +16,9 @@ Store chat and Pond Hop chat each have a separate room. Chat starts in local tab
 
 ## Pond Hop
 
-[Play Pond Hop](https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/pond-hop&version=1.0.0). Tap the pond, click or press Space when the next lily pad or log glows. The position at takeoff decides the landing. A perfect jump earns two points. The gaps get tighter as you go. After a splash, hop to retry. Your best score and sound setting stay in this browser.
+[Play Pond Hop](https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/pond-hop&nhash=nhash1qqs2n2qtfmv9rm9qr389pnthsn4xmwajw6y56hd8zmg5sf3zll4vt3g9yyqngfg9t0ytv5z6ttz9tznq8grp4v487tvhn3l3lkc45ehu7y398pgtaekvn). Tap the pond, click or press Space when the next lily pad or log glows. The position at takeoff decides the landing. A perfect jump earns two points. The gaps get tighter as you go. After a splash, hop to retry. Your best score and sound setting stay in this browser.
 
-[Pond Hop](examples/pond-hop) and [Iris Worlds](examples/iris-worlds) ship as Haps packages. The two library cards open versioned game URLs. Each loads its manifest and game data from Hashtree on demand. Worlds also loads the host’s physics module from Hashtree. The player supplies the renderer, engine interfaces, controls and social features. The original Star Run package stays available as a [creator example](examples/star-run) and through existing links.
+[Pond Hop](examples/pond-hop) and [Iris Worlds](examples/iris-worlds) ship as Haps packages. The two library cards pin the content hash of each game’s file manifest. Each loads its manifest and game data from Hashtree on demand. Worlds also loads the host’s physics module from Hashtree. The player supplies the renderer, engine interfaces, controls and social features. The original Star Run package stays available as a [creator example](examples/star-run) and through existing links.
 
 ## Live streams
 
@@ -33,7 +33,7 @@ Public chat uses the same address as Iris Video, with kind 30311 live activities
 
 ## Iris Worlds
 
-[Play Iris Worlds](https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds&version=1.0.0) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
+[Play Iris Worlds](https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds&nhash=nhash1qqsq9cv84436ps3xed7qeutgg0nfgzxt3hkdm9rls088rpnm7td9qkq9yyqu78j9hu0j96r0lctjpkzjndgsh3e6n83dlpdnx0vzag0mgctjzls80a7ek) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
 
 - **Explore** with WASD. Hold Shift to sprint or press C to toggle walking. The running figure toggles sprint on touchscreens. Rest or jog to recover stamina. Click after landing to capture the mouse and press Esc to release it. Dragging still works. Jump with Space and toss a ball with F.
 - **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit. Your current planet, view and spot stay saved across reloads in this browser.
@@ -51,7 +51,7 @@ The offline editor recognizes a limited set of phrases. Optional model editing s
 
 Planet shares carry a small Hashtree block and its nhash in the URL fragment. The receiver verifies the block before reading it. No storage service, geolocation permission or publishing account is required. A landing point is optional and separate from the content hash. Anyone with the link can read and remix the snapshot. Saves are local to the browser. Keep links to worlds you want to take elsewhere.
 
-[Haps game packages](docs/games.md#publish-with-haps) use `?game=<publisher-npub>/<package-name>` and an optional `&version=…`. Open **Browse Haps** to look up recent listings or press **Play** on a package link. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes and execution limits. A local Haps catalog can contain one game release.
+[Haps game packages](docs/games.md#publish-with-haps) use `?game=<publisher-npub>/<package-name>` for the latest game. Play links and invitations add `&nhash=…` for the exact files. Open **Browse Haps** to look up recent listings or press **Play** on a package link. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes and execution limits. A local Haps catalog can contain one game release.
 
 The [library lock](games.lock.json) pins the public package addresses and Haps file manifests. The static build reproduces their exact Hashtree objects and serves a checked mirror. This allows a featured release to start without a relay lookup. Local previews and the older `?pond` and `?worlds` routes use that mirror. A game cannot replace the host physics module. The browser checks that module against a hash built into the player before it can run on the main thread.
 

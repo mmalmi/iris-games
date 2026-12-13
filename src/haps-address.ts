@@ -1,7 +1,9 @@
+import { fromHex, nhashDecode, nhashEncode, objectKeyFromHex, toHex } from '@hashtree/core'
 import { decode, npubEncode } from 'nostr-tools/nip19'
 
 export const gameTarget = 'iris-game-v1'
-export type GameAddress = { author: string; name: string; version?: string }
+// version is accepted only when opening an old link. New pins are file manifests.
+export type GameAddress = { author: string; name: string; nhash?: string; version?: string }
 const namePattern = /^[a-z0-9_-]{1,100}$/
 const versionPattern =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w-]+(?:\.[\w-]+)*))?(?:\+[\w-]+(?:\.[\w-]+)*)?$/
@@ -34,16 +36,28 @@ export function compareVersions(a: string, b: string) {
   return pre.length - other.length
 }
 
-export function gameQuery({ author, name, version }: GameAddress) {
-  if (
-    !/^[0-9a-f]{64}$/.test(author) ||
-    !namePattern.test(name) ||
-    (version !== undefined && !isVersion(version))
-  )
-    throw Error('Invalid game address.')
-  return (
-    '?game=' + npubEncode(author) + '/' + name + (version ? '&version=' + encodeURIComponent(version) : '')
-  )
+export function parseCid(value: unknown) {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}(?::[0-9a-f]{64}(?:[0-9a-f]{2})?)?$/.test(value))
+    throw Error('Invalid Haps content ID.')
+  const [hex, key] = value.split(':')
+  return { hash: fromHex(hex), key: key ? objectKeyFromHex(key) : undefined }
+}
+
+export function manifestHash(cid: string) {
+  return nhashEncode(parseCid(cid))
+}
+
+export function manifestCid(nhash: string) {
+  if (!/^nhash1[a-z0-9]{1,128}$/.test(nhash)) throw Error('Invalid game hash.')
+  const cid = nhashDecode(nhash)
+  if (nhashEncode(cid) !== nhash) throw Error('Invalid game hash.')
+  return toHex(cid.hash) + (cid.key ? ':' + toHex(cid.key) : '')
+}
+
+export function gameQuery({ author, name, nhash }: Omit<GameAddress, 'version'>) {
+  if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game address.')
+  if (nhash !== undefined) manifestCid(nhash)
+  return '?game=' + npubEncode(author) + '/' + name + (nhash ? '&nhash=' + nhash : '')
 }
 
 export function parseAddress(search: string): GameAddress {
@@ -51,7 +65,9 @@ export function parseAddress(search: string): GameAddress {
   const params = new URLSearchParams(search)
   const paths = [...params.getAll('game'), ...params.getAll('')]
   const versions = params.getAll('version')
-  if (paths.length !== 1 || versions.length > 1) throw Error('Invalid game link.')
+  const pins = params.getAll('nhash')
+  if (paths.length !== 1 || versions.length + pins.length > 1) throw Error('Invalid game link.')
+  if (pins.length) manifestCid(pins[0])
   const [npub, name, ...rest] = paths[0].split('/')
   if (
     rest.length ||
@@ -63,5 +79,10 @@ export function parseAddress(search: string): GameAddress {
     throw Error('Invalid game link.')
   const key = decode(npub)
   if (key.type !== 'npub' || npubEncode(key.data) !== npub) throw Error('Invalid publisher.')
-  return { author: key.data, name, ...(versions.length ? { version: versions[0] } : {}) }
+  return {
+    author: key.data,
+    name,
+    ...(pins.length ? { nhash: pins[0] } : {}),
+    ...(versions.length ? { version: versions[0] } : {}),
+  }
 }

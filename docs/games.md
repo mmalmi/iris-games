@@ -59,9 +59,11 @@ When ready to make the package public, run the following command with the same p
 haps publish ./moon-catalog --name moon-games
 ```
 
-The package announcement links to `https://games.iris.to/?game=<publisher-npub>/moon-jump`. The release link adds `&version=1.0.0`. Use the link from the pack command with older Haps clients. Haps builds with Play link support include the URL in the event’s `r` tag and tag the listing `iris-game` for **Browse Haps**. No separate post is required. Keep historical release files available when updating. To extend an existing catalog, export to a fresh stage, bump the version in the manifest and use `haps pack ./my-game/haps.toml --target iris-game-v1 --payload ./stage --out ./moon-catalog` before publishing again.
+Use `https://games.iris.to/?game=<publisher-npub>/moon-jump` to follow the latest game. The Play URL printed by the pack command adds `&nhash=<manifest-nhash>`. It stays the same when package metadata changes but the files stay identical. New Haps game announcements and releases include this exact Play link in an `r` tag. The listing also carries the `iris-game` tag for **Browse Haps**. Keep the historical release files when updating. To extend an existing catalog, export to a fresh stage, bump the version in the manifest and use `haps pack ./my-game/haps.toml --target iris-game-v1 --payload ./stage --out ./moon-catalog` before publishing again.
 
-On **Play**, Games looks up that publisher and package, reads the release and file manifest from Hashtree and pins the chosen version in the browser address bar. An unavailable version fails closed. Browsing and playback use fixed public services, which can see those requests. Games checks content hashes, file sizes and the runtime interface. It does not require publisher trust or an audit, install software, or run any build instructions. Haps native installation rules remain unchanged.
+When you choose a game from **Browse Haps**, the player already has the signed listing and can read the release from its Hashtree catalog. A pinned link can load the exact file manifest and blocks directly from a mirror. If only a wrapped Haps catalog is available, the player can use the last catalog in this tab or look up the publisher’s current catalog to find those same blocks. A missing hash never selects a different release. A hash alone verifies file contents and cannot establish who published them.
+
+Browsing and playback use fixed public services, which can see those requests. Games checks content hashes, file sizes and the runtime interface. It does not require publisher trust or an audit, install software, or run any build instructions. Haps native installation rules remain unchanged.
 
 ## Featured releases
 

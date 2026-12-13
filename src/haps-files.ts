@@ -1,17 +1,15 @@
 import {
   decryptObject,
-  fromHex,
   hashEquals,
   HashTree,
   LinkType,
   nhashDecode,
   nhashEncode,
-  objectKeyFromHex,
   sha256,
   toHex,
 } from '@hashtree/core'
 import { gameLimits } from './game-spec.ts'
-import { gameTarget } from './haps-address.ts'
+import { gameTarget, parseCid } from './haps-address.ts'
 
 export const hapsFileLimit = 128
 const jsonLimit = 16 * 1024
@@ -33,13 +31,6 @@ function content(event: unknown) {
   const data: unknown = JSON.parse(event.content)
   if (!record(data)) throw Error('Invalid Haps metadata.')
   return data
-}
-
-function parseCid(value: unknown) {
-  if (typeof value !== 'string' || !/^[0-9a-f]{64}(?::[0-9a-f]{64}(?:[0-9a-f]{2})?)?$/.test(value))
-    throw Error('Invalid Haps content ID.')
-  const [hex, key] = value.split(':')
-  return { hash: fromHex(hex), key: key ? objectKeyFromHex(key) : undefined }
 }
 
 async function checked(hash: Uint8Array, bytes: Uint8Array, limit: number) {

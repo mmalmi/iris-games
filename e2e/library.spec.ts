@@ -145,3 +145,15 @@ test('a remote failure falls back to the same pinned objects and refuses corrupt
   await expect(page.getByRole('status')).toContainText('Couldn’t load the game')
   await expect(page.locator('canvas')).toHaveCount(0)
 })
+
+test('old featured bookmarks and saved games migrate to the same content hash', async ({ page, baseURL }) => {
+  const pin = playPath('pond-hop')
+  const old = pin.split('&nhash=')[0] + '&version=1.0.0'
+  await page.goto(old)
+  await expect(page.locator('canvas[data-pond]')).toBeVisible()
+  await expect(page).toHaveURL(baseURL + pin)
+  await page.evaluate((link) => localStorage.setItem('iris-games.saved', JSON.stringify(['.' + link])), old)
+  await page.goto('/?games')
+  await page.getByRole('button', { name: 'Saved', exact: true }).click()
+  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute('href', '.' + pin)
+})

@@ -1,10 +1,14 @@
-import { shelf } from './shelf'
+import { shelf, previousPin } from './shelf'
 export const gamesOrigin = 'https://games.iris.to'
 export const worldsOrigin = 'https://worlds.iris.to'
 export const onGames = location.origin === gamesOrigin
 const onWorlds = location.origin === worldsOrigin
 export const gameLibrary = onGames || onWorlds ? gamesOrigin + '/' : './?games'
 export const worldHome = onGames ? './' + shelf.worlds.query : './'
+if (!location.hash) {
+  const pin = previousPin(location.search)
+  if (pin !== location.search) history.replaceState(null, '', pin)
+}
 export function isFeatured(id: 'worlds' | 'pond') {
   return !location.hash && location.search === shelf[id].query
 }

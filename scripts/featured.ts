@@ -1,7 +1,7 @@
 import { HashTree, MemoryStore, toHex } from '@hashtree/core'
 import { readFileSync } from 'node:fs'
 import { dataProject } from './game-pack.ts'
-import { gameQuery } from '../src/haps-address.ts'
+import { gameQuery, manifestHash } from '../src/haps-address.ts'
 import { decode } from 'nostr-tools/nip19'
 
 // Reproduce the two native Haps objects and fail the release if a source edit
@@ -37,8 +37,14 @@ export async function featuredPacks(
       ? name === 'pond-hop'
         ? '?pond'
         : '?worlds'
-      : gameQuery({ author, name, version: pinned.version })
-    return { query, manifest, title: game.spec.title, objective: game.spec.objective }
+      : gameQuery({ author, name, nhash: manifestHash(manifest) })
+    return {
+      query,
+      manifest,
+      version: pinned.version,
+      title: game.spec.title,
+      objective: game.spec.objective,
+    }
   }
   return {
     publisher: lock.publisher,

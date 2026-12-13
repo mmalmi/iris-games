@@ -1,9 +1,17 @@
 import { directoryRelays as relays } from './relays.ts'
 import { SimplePool } from 'nostr-tools/pool'
-import type { Event } from 'nostr-tools/pure'
+import { verifyEvent, type Event } from 'nostr-tools/pure'
 import type { Filter } from 'nostr-tools/filter'
-import { gameQuery, gameTarget, isVersion, compareVersions, type GameAddress } from './haps-address.ts'
-import { hapsPayloadReader, readHapsFiles, readHapsJson } from './haps-files.ts'
+import {
+  gameQuery,
+  gameTarget,
+  isVersion,
+  compareVersions,
+  manifestHash,
+  manifestCid,
+  type GameAddress,
+} from './haps-address.ts'
+import { hapsPayloadReader, readHapsFiles, readHapsJson, readHapsManifest } from './haps-files.ts'
 import { remoteBlock } from './pack.ts'
 
 type Pointer = { version: string; id: string; cid: string; target: string }
@@ -121,6 +129,7 @@ async function lookup(signal: AbortSignal, filter: Filter) {
 }
 
 export async function discoverGames(signal: AbortSignal, address?: GameAddress) {
+  if (address?.nhash) throw Error('Resolve a hash directly.')
   const events = await lookup(signal, {
     kinds: [32267],
     ...(address
@@ -153,11 +162,51 @@ export async function downloadGame(game: Listing, signal: AbortSignal) {
   if (
     event.kind !== 30078 ||
     event.id !== game.release.id ||
+    !verifyEvent(event) ||
     event.pubkey !== game.author ||
     data.package?.name !== game.name ||
     data.package?.version !== game.version ||
     data.package?.target !== gameTarget
   )
     throw Error('Game and listing differ.')
-  return readHapsFiles(event, read, signal)
+  const files = await readHapsFiles(event, read, signal)
+  const nhash = manifestHash(data.manifest)
+  remember(nhash, game.payload)
+  return { files, nhash }
+}
+
+// A Haps catalog can contain many games. Keep the last working transport
+// in this tab, but always check every byte against the requested manifest.
+const recent = 'iris-games.catalog'
+function remember(nhash: string, payload: string) {
+  try {
+    sessionStorage.setItem(recent, JSON.stringify({ nhash, payload }))
+  } catch {
+    /* Optional cache. */
+  }
+}
+
+export async function downloadPin(address: GameAddress, signal: AbortSignal) {
+  if (!address.nhash || address.version) throw Error('Missing game hash.')
+  const manifest = manifestCid(address.nhash)
+  const fromCatalog = (payload: string, abort: AbortSignal) =>
+    readHapsManifest(manifest, hapsPayloadReader(payload, remoteBlock, abort), abort)
+  try {
+    const last = JSON.parse(sessionStorage.getItem(recent) || 'null')
+    if (last?.nhash === address.nhash) return await fromCatalog(last.payload, signal)
+  } catch {
+    signal.throwIfAborted()
+  }
+  try {
+    return await readHapsManifest(manifest, remoteBlock, AbortSignal.any([signal, AbortSignal.timeout(6000)]))
+  } catch {
+    signal.throwIfAborted()
+  }
+  // Some publishers mirror only the outer directory. Resolve its location
+  // once and read the SAME manifest, even if a newer game is now available.
+  const [listing] = await discoverGames(signal, { author: address.author, name: address.name })
+  if (!listing) throw Error('Missing game catalog.')
+  const files = await fromCatalog(listing.payload, signal)
+  remember(address.nhash, listing.payload)
+  return files
 }

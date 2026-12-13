@@ -3,11 +3,11 @@ import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { fromHex, decodeTreeNode, nhashDecode, toHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
-import { gameQuery } from '../src/haps-address'
+import { gameQuery, manifestHash } from '../src/haps-address'
 
 // A publisher, signed relay announcements and immutable double-wrapped
 // Hashtree blocks, all isolated from public relays, profiles and storage.
-async function fixture(page: Page, files?: Record<string, Uint8Array>) {
+async function fixture(page: Page, files?: Record<string, Uint8Array>, direct = false) {
   const key = generateSecretKey()
   const game = {
     ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
@@ -91,14 +91,20 @@ async function fixture(page: Page, files?: Record<string, Uint8Array>) {
     requests.push(url)
     const hex = url.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
     if (!hex) return r.abort()
-    const bytes = await store.get(fromHex(hex))
+    const bytes = direct
+      ? blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4))
+      : await store.get(fromHex(hex))
     if (!bytes) return r.abort()
     return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
   })
-  return { requests, link: gameQuery(address), pin: gameQuery({ ...address, version: pkg.version }) }
+  return {
+    requests,
+    link: gameQuery(address),
+    pin: gameQuery({ ...address, nhash: manifestHash(release.manifest) }),
+  }
 }
 
-test('Haps Play link waits for consent, resolves only its publisher and pins the played version', async ({
+test('Haps Play link waits for consent, resolves only its publisher and pins the file manifest', async ({
   page,
 }) => {
   const { requests, link, pin } = await fixture(page)
@@ -116,6 +122,11 @@ test('Haps Play link waits for consent, resolves only its publisher and pins the
   expect(await page.evaluate(() => localStorage.getItem('iris-games.pond.best'))).toBeNull()
   expect(requests.some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
   expect(requests.some((r) => r.includes('invalid.example'))).toBe(false)
+  const first = requests.length
+  await page.reload()
+  await dialog.getByRole('button', { name: 'Play' }).click()
+  await expect(pond).toHaveAttribute('data-state', 'ready')
+  expect(requests.slice(first).some((r) => r.startsWith('wss:'))).toBe(false)
   const before = requests.length
   await page.goto('/' + link + '&version=9.9.9')
   await dialog.getByRole('button', { name: 'Play' }).click()
@@ -124,7 +135,7 @@ test('Haps Play link waits for consent, resolves only its publisher and pins the
   await page.goto('/' + link + '&version=0.8.0')
   await dialog.getByRole('button', { name: 'Play' }).click()
   await expect(pond).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).search).toBe(link + '&version=0.8.0')
+  expect(new URL(page.url()).search).toBe(pin)
   await page.goto('/?game=bad')
   await expect(dialog.getByRole('status')).toContainText('invalid')
 })
@@ -157,4 +168,38 @@ test('a shared 3D Haps game keeps the release link, room and worker sandbox', as
   await page.getByRole('button', { name: 'Play', exact: true }).click()
   await expect(page.getByLabel('Game score')).toHaveText('0 / 50')
   expect(page.workers()).toHaveLength(1)
+})
+
+test('a pinned manifest reads two direct objects with no relay or version lookup', async ({ page }) => {
+  const { requests, pin } = await fixture(page, undefined, true)
+  await page.goto('/' + pin)
+  const modal = page.getByRole('dialog', { name: 'Open game' })
+  await expect(modal).toContainText('Content link')
+  expect(requests).toEqual([])
+  await modal.getByRole('button', { name: 'Play' }).click()
+  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+  expect(requests).toHaveLength(2)
+  expect(requests.every((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
+  await page.keyboard.press('j')
+  await expect(page.getByLabel('Invite link')).toHaveValue(page.url())
+  expect(new URL(page.url()).search).toBe(pin)
+})
+test('a missing pin cannot silently play the latest available game', async ({ page }) => {
+  const { link } = await fixture(page)
+  const bad = manifestHash('cc'.repeat(32))
+  await page.goto('/' + link + '&nhash=' + bad)
+  const modal = page.getByRole('dialog', { name: 'Open game' })
+  await modal.getByRole('button', { name: 'Play' }).click()
+  await expect(modal.getByRole('status')).toContainText('Couldn’t open')
+  await expect(page.locator('canvas')).toHaveCount(0)
+})
+
+test('a cold pinned link can read the exact files from a catalog-only publisher', async ({ page }) => {
+  const { requests, pin } = await fixture(page)
+  await page.goto('/' + pin)
+  const modal = page.getByRole('dialog', { name: 'Open game' })
+  await modal.getByRole('button', { name: 'Play' }).click()
+  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+  expect(requests.some((r) => r.startsWith('wss:'))).toBe(true)
+  expect(new URL(page.url()).search).toBe(pin)
 })

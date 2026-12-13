@@ -1,10 +1,11 @@
+import { manifestHash } from '../../src/haps-address'
 import { readFileSync } from 'node:fs'
 import { HashTree, MemoryStore, toHex } from '@hashtree/core'
 import type { Route } from '@playwright/test'
 
 const lock = JSON.parse(readFileSync('games.lock.json', 'utf8'))
 export const playPath = (name: 'iris-worlds' | 'pond-hop') =>
-  '/?game=' + lock.publisher + '/' + name + '&version=' + lock.releases[name].version
+  '/?game=' + lock.publisher + '/' + name + '&nhash=' + manifestHash(lock.releases[name].manifest)
 
 // Serve the published Hashtree blocks with the same cross-origin policy,
 // without networking to public mirrors during the test suite.
