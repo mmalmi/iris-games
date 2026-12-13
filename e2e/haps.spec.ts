@@ -1,3 +1,4 @@
+import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
@@ -74,6 +75,13 @@ async function fixture(
     ws.onMessage((message) => {
       const [type, id, filter] = JSON.parse(String(message))
       if (type !== 'REQ') return
+      if (filter.kinds[0] === SESSION_KIND) {
+        expect(filter.kinds).toEqual([SESSION_KIND])
+        expect(filter['#t']).toEqual([SESSION_TAG])
+        expect(filter.authors).toBeUndefined()
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
       if (filter.kinds[0] === 0) {
         expect(filter.authors).toEqual([event.pubkey])
         ws.send(JSON.stringify(['EOSE', id]))

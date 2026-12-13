@@ -1,3 +1,4 @@
+import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { playPath, featuredBlock } from './fixtures/featured'
 import { expect, test, type BrowserContext } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
@@ -230,6 +231,13 @@ test('the store can invite an Iris contact without publishing anything or puttin
   await page.routeWebSocket('**/*', (ws) =>
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
+      if (type === 'REQ' && filter.kinds?.[0] === SESSION_KIND) {
+        expect(filter.kinds).toEqual([SESSION_KIND])
+        expect(filter['#t']).toEqual([SESSION_TAG])
+        expect(filter.authors).toBeUndefined()
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
       if (type === 'REQ' && Array.isArray(filter?.kinds) && filter.kinds.every((k: number) => k === 32267)) {
         ws.send(JSON.stringify(['EOSE', id]))
         return

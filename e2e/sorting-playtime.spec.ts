@@ -191,12 +191,25 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   await expect(page.getByText(/Tuned locally/)).toHaveCount(0)
   await expect(worldsCard).toContainText('2.5h played')
 
-  // Narrow mobile viewport (360px) stays free of horizontal overflow.
-  await page.setViewportSize({ width: 360, height: 740 })
-  await recent.getByRole('button', { name: 'Next games' }).click()
+  // A phone can show one full card and part of the next. Arrows must not skip the middle game.
+  await page.setViewportSize({ width: 390, height: 900 })
+  await page.evaluate(({ storageKey, author, now }) => {
+    const data = JSON.parse(localStorage.getItem(storageKey)!)
+    const key = author + '/pond-hop'
+    data.buckets.guest.games[key] = { key, author, name: 'Pond Hop', sessions: 1, playSeconds: 30, lastPlayedAt: now - 900 }
+    localStorage.setItem(storageKey, JSON.stringify(data))
+  }, { storageKey: PLAYTIME_STORAGE_KEY, author: shelfAuthor, now })
+  await page.reload()
+  await expect(links).toHaveCount(3)
+  await expect(links.first()).toBeInViewport({ ratio: 0.99 })
+  const next = recent.getByRole('button', { name: 'Next games' })
+  await next.click()
+  await expect(links.nth(1)).toBeInViewport({ ratio: 0.99 })
+  await next.click()
   await expect(links.last()).toBeInViewport({ ratio: 0.99 })
   await recent.getByRole('button', { name: 'Previous games' }).click()
-  await expect(links.first()).toBeInViewport({ ratio: 0.99 })
+  await expect(links.nth(1)).toBeInViewport({ ratio: 0.99 })
+  await page.setViewportSize({ width: 360, height: 740 })
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)
   expect(overflow).toBe(false)
 })

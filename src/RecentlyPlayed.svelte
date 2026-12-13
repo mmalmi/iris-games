@@ -15,11 +15,26 @@
     .slice(0, 12)
 
   let strip: HTMLDivElement
+  let cards: HTMLDivElement
   let width = 0
   let content = 0
   let offset = 0
-  function move(direction: number) {
-    strip.scrollBy({ left: direction * width })
+  function move(direction: -1 | 1) {
+    const bounds = strip.getBoundingClientRect()
+    const items = Array.from(cards.children)
+    // Start the next page at the first clipped card so a partial preview is never skipped.
+    if (direction > 0) {
+      const next = items.find((item) => item.getBoundingClientRect().right > bounds.right + 1)
+      if (next) strip.scrollBy({ left: next.getBoundingClientRect().left - bounds.left })
+    } else {
+      const first = items.findIndex((item) => item.getBoundingClientRect().left >= bounds.left - 1)
+      const page = items.filter((item) => {
+        const rect = item.getBoundingClientRect()
+        return rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1
+      }).length
+      const previous = items[Math.max(0, first - Math.max(page, 1))]
+      strip.scrollBy({ left: previous.getBoundingClientRect().left - bounds.left })
+    }
   }
 </script>
 
@@ -43,7 +58,7 @@
       bind:clientWidth={width}
       onscroll={() => (offset = strip.scrollLeft)}
     >
-      <div class="cards" bind:clientWidth={content}>
+      <div class="cards" bind:this={cards} bind:clientWidth={content}>
         {#each recent as game}
           <a
             href={game.url}
