@@ -75,10 +75,13 @@
   let loadingListing = $state(false)
   let loadError = $state('')
   let busy = $state(false)
+  let launchModalOpen = $state(false)
   let launchMessage = $state('')
   let progressLabel = $state('')
   let progressValue = $state<number | undefined>(undefined)
   let progressDetail = $state('')
+  let launchDialog = $state<HTMLDialogElement | undefined>(undefined)
+  let activeLaunch: AbortController | null = null
   let failedCover = $state(false)
   let previewIndex = $state<number | null>(null)
   let copiedKind = $state<'' | 'listing' | 'play'>('')
@@ -149,7 +152,7 @@
     failedCover = false
     previewIndex = null
     galleryPreloader.clear()
-    launchMessage = ''
+    closeLaunchModal()
     loadError = ''
     fetchedListing = undefined
     if (!target) return
@@ -169,10 +172,42 @@
     return galleryPreloader.preloadAdjacent(gallery, previewIndex)
   })
 
+  $effect(() => {
+    const dialog = launchDialog
+    if (!dialog) return
+    if (launchModalOpen) {
+      if (!dialog.open) dialog.showModal()
+    } else if (dialog.open) {
+      dialog.close()
+    }
+  })
+
   onDestroy(() => {
+    activeLaunch?.abort()
+    activeLaunch = null
     clearTimeout(copyTimer)
     galleryPreloader.clear()
   })
+
+  function closeLaunchModal() {
+    activeLaunch?.abort()
+    activeLaunch = null
+    busy = false
+    launchModalOpen = false
+    launchMessage = ''
+    progressLabel = ''
+    progressValue = undefined
+    progressDetail = ''
+  }
+
+  function onLaunchDialogClick(e: MouseEvent) {
+    const dialog = launchDialog
+    if (!dialog || e.target !== dialog) return
+    const r = dialog.getBoundingClientRect()
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+      closeLaunchModal()
+    }
+  }
 
   function formatBytes(n: number) {
     if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB'
@@ -180,7 +215,8 @@
     return n + ' B'
   }
 
-  function handleProgress(p: LoadProgress) {
+  function handleProgress(request: AbortController, p: LoadProgress) {
+    if (activeLaunch !== request || request.signal.aborted) return
     if (p.phase === 'discover') {
       progressLabel = 'Finding game files…'
       progressValue = undefined
@@ -201,15 +237,18 @@
     const active = resolvedGame
     if (!active || busy) return
     busy = true
+    launchModalOpen = true
     launchMessage = ''
     progressLabel = 'Finding game…'
     progressValue = undefined
     progressDetail = ''
     const request = new AbortController()
+    activeLaunch = request
     try {
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)])
       const targetListing =
         active.listing ?? (await discoverGames(signal, { author: active.author, name: active.packageName }))[0]
+      if (activeLaunch !== request || request.signal.aborted) return
       if (!targetListing) {
         launchMessage = 'This game couldn’t be found.'
         return
@@ -224,15 +263,23 @@
         location.assign(pinned.query)
         return
       }
-      const { files, nhash } = await downloadGame(targetListing, signal, handleProgress)
+      const { files, nhash } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))
       signal.throwIfAborted()
       await play(files, gameQuery({ ...targetListing, nhash }))
+      if (activeLaunch === request) launchModalOpen = false
     } catch {
-      launchMessage = 'Couldn’t open this game. Check the link or try again.'
+      if (activeLaunch === request && !request.signal.aborted) {
+        launchMessage = 'Couldn’t open this game. Check the link or try again.'
+      }
     } finally {
       request.abort()
-      busy = false
-      progressLabel = ''
+      if (activeLaunch === request) {
+        activeLaunch = null
+        busy = false
+        progressLabel = ''
+        progressValue = undefined
+        progressDetail = ''
+      }
     }
   }
 
@@ -399,7 +446,7 @@
               onclick={launchHaps}
             >
               <Icon name="play" size={16} />
-              {busy ? 'Opening…' : 'Play'}
+              Play
             </button>
           {:else}
             <a
@@ -436,15 +483,6 @@
             Invite
           </button>
         </div>
-
-        {#if busy && progressLabel}
-          <div class="progress-wrap">
-            <ProgressBar label={progressLabel} value={progressValue} detail={progressDetail} />
-          </div>
-        {/if}
-        {#if launchMessage}
-          <p class="status" role="status">{launchMessage}</p>
-        {/if}
       </div>
     </section>
 
@@ -590,6 +628,39 @@
         </div>
       </div>
     </div>
+  {/if}
+
+  {#if launchModalOpen && resolvedGame}
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+    <dialog
+      class="launch-dialog"
+      bind:this={launchDialog}
+      onclick={onLaunchDialogClick}
+      oncancel={(e) => {
+        e.preventDefault()
+        closeLaunchModal()
+      }}
+      onclose={closeLaunchModal}
+      aria-label={'Open ' + resolvedGame.name}
+    >
+      <header class="launch-head">
+        <h2>{resolvedGame.name}</h2>
+        <button type="button" class="launch-close" aria-label="Close" onclick={closeLaunchModal}>
+          <Icon name="close" size={16} />
+        </button>
+      </header>
+      {#if busy && progressLabel}
+        <div class="launch-progress">
+          <ProgressBar label={progressLabel} value={progressValue} detail={progressDetail} />
+        </div>
+      {/if}
+      {#if launchMessage}
+        <p class="launch-status" role="status">{launchMessage}</p>
+      {/if}
+      {#if !busy && launchMessage}
+        <button type="button" class="primary launch-retry" onclick={launchHaps}>Try again</button>
+      {/if}
+    </dialog>
   {/if}
 </div>
 
@@ -811,13 +882,66 @@
     box-shadow: inset 0 0 0 1px #ff87a74d;
     background: #ff87a714;
   }
-  .progress-wrap {
-    margin-top: 4px;
+  .launch-dialog {
+    box-sizing: border-box;
+    background: #14162d;
+    border: 1px solid #ffffff24;
+    border-radius: 22px;
+    color: #fff;
+    width: min(385px, 90vw);
+    margin: clamp(16px, 10dvh, 84px) auto auto;
+    padding: 22px;
+    max-height: calc(100dvh - 2 * clamp(16px, 10dvh, 84px));
+    font:
+      450 16px/1.45 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
+    overflow-wrap: anywhere;
   }
-  .status {
+  .launch-dialog:focus {
+    outline: none;
+  }
+  .launch-dialog::backdrop {
+    background: #03041ab8;
+    backdrop-filter: blur(8px);
+  }
+  .launch-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .launch-head h2 {
     margin: 0;
+    font-size: 24px;
+    line-height: 1.15;
+    letter-spacing: -0.03em;
+  }
+  .launch-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 0;
+    background: #ffffff0b;
+    color: #fff;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .launch-close:hover {
+    background: #ffffff1a;
+  }
+  .launch-progress {
+    margin-top: 18px;
+  }
+  .launch-status {
+    margin: 18px 0;
     color: #d7d9ee;
-    font-size: 14px;
+    font-size: 15px;
+  }
+  .launch-retry {
+    width: 100%;
+    justify-content: center;
   }
 
   .playtime-card {
