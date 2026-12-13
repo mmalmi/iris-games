@@ -8,8 +8,11 @@
   import OpenSessions from './sandbox/OpenSessions.svelte'
   import RecentlyPlayed from './RecentlyPlayed.svelte'
   import Community from './Community.svelte'
+  import ProfileCard from './ProfileCard.svelte'
   import Publisher from './Publisher.svelte'
   import type { Account } from './accounts'
+  import { friendChatStore } from './friend-chat'
+  import { setRelationsViewer, userRelations } from './user-relations'
   import { publisherLabel } from './publisher-trust'
   import {
     ensureGraph,
@@ -32,7 +35,6 @@
     type StoreSort,
   } from './store-catalog'
   import { formatPlaytime } from './playtime'
-  import type { PresenceController } from './presence'
   import {
     clearPersonalTaste,
     gamePersonal,
@@ -184,13 +186,19 @@
     unread = false,
     account: Account | undefined = undefined,
     hadAccount = false
+  let profileCard: { pubkey: string; fallbackName?: string } | null = null
+  function openProfileCard(pubkey: string, fallbackName = '') {
+    profileCard = { pubkey, fallbackName }
+  }
   $: if (account) {
     hadAccount = true
     setViewer(account.pubkey)
+    setRelationsViewer(account.pubkey)
     watchPublishers([account.pubkey])
   } else if (hadAccount) {
     hadAccount = false
     setViewer(null)
+    setRelationsViewer(null)
   }
   const discoveryCacheKey = 'iris-games.discovered.v2'
   function loadCachedListings() {
@@ -243,40 +251,25 @@
     catalogAbort = new AbortController()
     void refreshCatalog(catalogAbort.signal)
   }
-  let storePresence: PresenceController | undefined
-  let presenceStarting = false
-  function syncStorePresence(enabled: boolean, currentAccount: Account | undefined) {
+  let presenceActive = false
+  function syncStorePresence(enabled: boolean, _showPlaying: boolean, currentAccount: Account | undefined) {
     if (!enabled || !currentAccount) {
-      if (storePresence) {
-        void storePresence.sync()
-        if (!currentAccount) {
-          storePresence.stop()
-          storePresence = undefined
-        }
+      if (presenceActive) {
+        presenceActive = false
+        void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})
       }
       return
     }
-    if (storePresence) {
-      void storePresence.sync()
-      return
-    }
-    if (presenceStarting) return
-    presenceStarting = true
-    void import('./presence')
-      .then(({ createPresenceController, resolveBrowserPresenceSigner }) => {
-        presenceStarting = false
+    presenceActive = true
+    void import('./friend-chat')
+      .then(({ startFriendChat, syncFriendChatPresence }) => {
         if (!$gamePersonal.settings.showPresence || !account) return
-        storePresence = createPresenceController({
-          resolveSigner: () => resolveBrowserPresenceSigner(account?.pubkey),
-          game: () => null,
-        })
-        void storePresence.sync()
+        void startFriendChat(account.pubkey, () => null)
+        syncFriendChatPresence()
       })
-      .catch(() => {
-        presenceStarting = false
-      })
+      .catch(() => {})
   }
-  $: syncStorePresence($gamePersonal.settings.showPresence, account)
+  $: syncStorePresence($gamePersonal.settings.showPresence, $gamePersonal.settings.showPlaying, account)
   onMount(() => {
     const mountAbort = new AbortController()
     loadCachedListings()
@@ -311,8 +304,10 @@
     return () => {
       mountAbort.abort()
       catalogAbort?.abort()
-      storePresence?.stop()
-      storePresence = undefined
+      if (presenceActive) {
+        presenceActive = false
+        void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})
+      }
       window.removeEventListener('focus', onReturn)
       window.removeEventListener('pageshow', onReturn)
       window.removeEventListener('popstate', syncRouteFromLocation)
@@ -540,11 +535,17 @@
           onclick={() => social.show('chat')}><Icon name="chat" /></button
         >
         <button
+          class:unread={$friendChatStore.totalUnread > 0}
           title="Friends (P)"
           aria-label="Friends"
           aria-keyshortcuts="P"
-          onclick={() => social.show('friends')}><Icon name="friends" /><span>Friends</span></button
+          onclick={() => social.show('friends')}
         >
+          <Icon name="friends" /><span>Friends</span>
+          {#if $friendChatStore.totalUnread > 0}
+            <span class="unread-badge" aria-hidden="true">{$friendChatStore.totalUnread}</span>
+          {/if}
+        </button>
         <a
           class="icon-btn"
           class:active={view === 'settings'}
@@ -616,6 +617,7 @@
           onOpenSettings={openSettings}
           onToggleSave={toggle}
           onInvite={inviteForGame}
+          onOpenProfile={openProfileCard}
         />
       {:catch}
         <p role="alert">Couldn’t load this game listing. Refresh to try again.</p>
@@ -762,6 +764,11 @@
               href={listingHref}
               aria-label={game.name}
               onclick={(e) => {
+                if (e.target instanceof Element && e.target.closest('[data-publisher]')) {
+                  e.preventDefault()
+                  openProfileCard(game.author, game.publisher)
+                  return
+                }
                 if (query.trim().length >= 2) noteGameSearch(activeViewer, query)
                 if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
                   e.preventDefault()
@@ -780,6 +787,7 @@
                     profile={$publisherDirectory.profiles.get(game.author)}
                     relationship={relationshipFor($publisherDirectory, game.author)}
                     fallback={game.publisher}
+                    favorite={$userRelations.favorites.has(game.author)}
                     size={20}
                   />
                 </span>
@@ -820,7 +828,21 @@
   link={activeSocialTarget.link}
   {choices}
   pause={(active) => (socialOpen = active)}
+  onOpenProfile={openProfileCard}
   store
+/>
+<ProfileCard
+  pubkey={profileCard?.pubkey ?? null}
+  viewer={activeViewer}
+  fallbackName={profileCard?.fallbackName ?? ''}
+  games={allGames}
+  onClose={() => (profileCard = null)}
+  onSignIn={() => social.show('login')}
+  onMessage={(pk) => {
+    profileCard = null
+    social.openDirectMessage(pk)
+  }}
+  onOpenGame={openListingByAddress}
 />
 {#if haps}
   {#await import('./Haps.svelte') then Haps}
@@ -837,7 +859,11 @@
   {/await}
 {/if}
 {#if browsing}
-  <OpenSessions bind:this={openSessions} bind:count={sessionCount} />
+  <OpenSessions
+    bind:this={openSessions}
+    bind:count={sessionCount}
+    onOpenProfile={(pk) => openProfileCard(pk)}
+  />
 {/if}
 
 <style>
@@ -990,6 +1016,25 @@
   .tools button.unread,
   .tools .icon-btn.active {
     border-color: var(--lime);
+  }
+  .tools .unread-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--lime);
+    color: #131c0a;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+  }
+  .by :global([data-publisher]:hover .pub-name) {
+    color: #fff;
+    text-decoration: underline;
+    text-underline-offset: 2px;
   }
   .tools .icon-btn.active {
     color: var(--lime);

@@ -757,25 +757,36 @@ export function startPlaySession(
   let flushTimer: ReturnType<typeof setTimeout> | undefined
   let presenceStop: (() => void) | undefined
 
-  // Opt-in online / currently-playing presence (strictly off by default; lazy loaded only if opted in).
+  // Opt-in online / currently-playing presence + live FIPS friend messaging (strictly off by default; lazy loaded only if opted in).
   if (isPresenceEnabled(storage) && typeof window !== 'undefined') {
     const slash = meta.key.indexOf('/')
     const packageName = slash > 0 ? meta.key.slice(slash + 1) : ''
     const game = packageName && isHexPubkey(meta.author)
       ? { author: meta.author, packageName, name: meta.name }
       : null
-    void import('./presence.ts')
-      .then(({ createPresenceController, resolveBrowserPresenceSigner }) => {
-        if (stopped) return
-        const ctrl = createPresenceController({
-          resolveSigner: () => resolveBrowserPresenceSigner(getViewer()),
-          game: () => game,
-          storage,
+    const viewer = getViewer()
+    if (viewer && isHexPubkey(viewer) && storage === defaultStorage()) {
+      void import('./friend-chat.ts')
+        .then(({ startFriendChat, stopFriendChat }) => {
+          if (stopped) return
+          void startFriendChat(viewer, () => game)
+          presenceStop = () => stopFriendChat()
         })
-        presenceStop = () => ctrl.stop()
-        void ctrl.sync()
-      })
-      .catch(() => {})
+        .catch(() => {})
+    } else {
+      void import('./presence.ts')
+        .then(({ createPresenceController, resolveBrowserPresenceSigner }) => {
+          if (stopped) return
+          const ctrl = createPresenceController({
+            resolveSigner: () => resolveBrowserPresenceSigner(getViewer()),
+            game: () => game,
+            storage,
+          })
+          presenceStop = () => ctrl.stop()
+          void ctrl.sync()
+        })
+        .catch(() => {})
+    }
   }
 
   function clearTimer() {

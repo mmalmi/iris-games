@@ -14,6 +14,7 @@
   export let account: Account | undefined = undefined
   export let pause: (active: boolean) => void = () => {}
   export let unread = false
+  export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   const tabs = ['chat', 'friends', 'invite'] as const
   const names = { chat: 'Chat', friends: 'Friends', invite: 'Invite', login: 'Sign in' }
   let panel: SocialTab | 'login' = 'friends',
@@ -21,6 +22,7 @@
   let active = false,
     chatStarted = false,
     standaloneLogin = false
+  let dmPubkey: string | null = null
   let request: AbortController | undefined
   function restore() {
     if (!store || account || request) return
@@ -73,8 +75,14 @@
     if (tab === 'chat') chatStarted = true
     dialog.scrollTop = 0
   }
+  export function openDirectMessage(pubkey: string) {
+    dmPubkey = pubkey
+    show('friends')
+  }
   function keyboard(e: KeyboardEvent) {
     if (active && e.key === 'Escape' && !e.defaultPrevented) {
+      const openDialogs = document.querySelectorAll('dialog[open]')
+      if (openDialogs[openDialogs.length - 1] !== dialog) return
       e.preventDefault()
       close()
       return
@@ -166,7 +174,16 @@
       {:else}
         <p>Invite someone to play <strong>{game}</strong>. Each player has their own score.</p>
       {/if}
-      <Invite link={target.link} game={target.name} {account} {login} friends={panel === 'friends'} />
+      <Invite
+        link={target.link}
+        game={target.name}
+        {account}
+        {login}
+        friends={panel === 'friends'}
+        {dmPubkey}
+        onClearDm={() => (dmPubkey = null)}
+        {onOpenProfile}
+      />
       {#if store && panel === 'friends' && account}
         <div class="head">
           <button onclick={login}>{account.name || 'Switch profile'}</button><button onclick={logout}

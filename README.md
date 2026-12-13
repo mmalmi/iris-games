@@ -12,7 +12,7 @@ Both games and their shared links open directly on games.iris.to. Existing world
 
 Use the chat and friends buttons or press **T** for chat, **P** for friends and **J** for an invite. **Shift+Tab** opens friends while the game canvas has focus. Press **Esc** to close the panel. In Worlds, **Enter** also opens chat after landing. In Pond Hop it still jumps. During a broadcast, **Shift+T** opens stream chat.
 
-Copy an invite, use your device’s share sheet, or choose **Friends** and sign in to look up people you follow. **Load friends** requests public contacts and profile names. Choose a friend to copy the invite and open their conversation in Iris Chat, then paste and send it there. No invitation is sent automatically.
+Copy an invite, use your device’s share sheet, or choose **Friends** and sign in to look up people you follow. **Load friends** requests public contacts and profile names. Opt into online presence to message online friends and send clickable same-origin game invites directly over encrypted FIPS (authenticated by your signed NIP-38 presence event, with no message storage on Nostr relays); offline friends fall back to opening Iris Chat. Click any friend or publisher to open their profile card to publicly follow on Nostr or save a private local favorite. No invitation is sent automatically.
 
 Store chat and Pond Hop chat each have a separate room. Chat starts in local tabs. Choose **Join online** on both devices for public chat. In Worlds, an invite includes the planet snapshot and optionally the current landing point. After landing, both players can choose **Join online** in planet chat to see one another. Each player keeps their own inventory and score.
 

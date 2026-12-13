@@ -10,6 +10,11 @@ export const PRESENCE_KIND = 30315
 export const PRESENCE_D_TAG = 'iris-games'
 export const PRESENCE_TTL_SEC = 180
 export const PRESENCE_HEARTBEAT_MS = 90_000
+const FIPS_PEER_RE = /^0[23][0-9a-f]{64}$/
+
+export function isFipsPeer(value: unknown): value is string {
+  return typeof value === 'string' && FIPS_PEER_RE.test(value)
+}
 
 export interface PresenceGame {
   author: string
@@ -28,7 +33,9 @@ export interface FriendPresence {
   gameName?: string
   gameKey?: string
   listingPath?: string
+  fipsPeer?: string
   updatedAt: number
+  expiresAt: number
 }
 
 function cleanLabel(value: unknown, max: number): string {
@@ -52,6 +59,7 @@ function singleTag(tags: string[][], key: string): string | undefined {
 export function buildPresenceEvent(input: {
   mode: 'clear' | 'online' | 'playing'
   game?: PresenceGame | null
+  fipsPeer?: string | null
   nowSec?: number
 }): EventTemplate {
   const now = input.nowSec ?? Math.floor(Date.now() / 1000)
@@ -66,6 +74,7 @@ export function buildPresenceEvent(input: {
       content: '',
     }
   }
+  const fipsTag = isFipsPeer(input.fipsPeer) ? (['fips', input.fipsPeer] as string[]) : null
   if (input.mode === 'playing' && input.game && isHexPubkey(input.game.author)) {
     const title = cleanLabel(input.game.name, 80)
     let listingUrl = ''
@@ -83,6 +92,7 @@ export function buildPresenceEvent(input: {
         tags.push(['r', listingUrl])
         tags.push(['g', `${input.game.author}/${input.game.packageName}`])
       }
+      if (fipsTag) tags.push(fipsTag)
       return {
         kind: PRESENCE_KIND,
         created_at: now,
@@ -91,13 +101,15 @@ export function buildPresenceEvent(input: {
       }
     }
   }
+  const tags: string[][] = [
+    ['d', PRESENCE_D_TAG],
+    ['expiration', String(now + PRESENCE_TTL_SEC)],
+  ]
+  if (fipsTag) tags.push(fipsTag)
   return {
     kind: PRESENCE_KIND,
     created_at: now,
-    tags: [
-      ['d', PRESENCE_D_TAG],
-      ['expiration', String(now + PRESENCE_TTL_SEC)],
-    ],
+    tags,
     content: 'Online',
   }
 }
@@ -143,12 +155,18 @@ export function parsePresenceEvents(
     if (!content) continue
     const expRaw = singleTag(event.tags, 'expiration')
     const exp = expRaw ? Number(expRaw) : NaN
+    let expiresAt: number
     if (Number.isFinite(exp)) {
       if (exp <= nowSec) continue
-    } else if (event.created_at < nowSec - PRESENCE_TTL_SEC * 2) {
-      continue
+      expiresAt = Math.min(exp, event.created_at + PRESENCE_TTL_SEC * 3)
+    } else {
+      if (event.created_at < nowSec - PRESENCE_TTL_SEC * 2) continue
+      expiresAt = event.created_at + PRESENCE_TTL_SEC * 2
     }
     if (event.created_at < nowSec - PRESENCE_TTL_SEC * 3) continue
+
+    const rawFips = singleTag(event.tags, 'fips')
+    const fipsPeer = isFipsPeer(rawFips) ? rawFips : undefined
 
     const ref = singleTag(event.tags, 'r')
     let listingPath: string | undefined
@@ -171,13 +189,17 @@ export function parsePresenceEvents(
         gameName: content,
         ...(gameKey ? { gameKey } : {}),
         ...(listingPath ? { listingPath } : {}),
+        ...(fipsPeer ? { fipsPeer } : {}),
         updatedAt: event.created_at,
+        expiresAt,
       })
     } else {
       out.set(pubkey, {
         pubkey,
         status: 'online',
+        ...(fipsPeer ? { fipsPeer } : {}),
         updatedAt: event.created_at,
+        expiresAt,
       })
     }
   }
@@ -186,12 +208,14 @@ export function parsePresenceEvents(
 
 export async function publishPresence(
   signer: PresenceSigner,
-  input: { mode: 'clear' | 'online' | 'playing'; game?: PresenceGame | null; nowSec?: number },
+  input: { mode: 'clear' | 'online' | 'playing'; game?: PresenceGame | null; fipsPeer?: string | null; nowSec?: number },
   relays: readonly string[] = directoryRelays,
+  onSigned?: (event: Event) => void,
 ): Promise<boolean> {
   const draft = buildPresenceEvent(input)
   const signed = await signer.signEvent(draft)
   if (!signed || signed.pubkey !== signer.pubkey || !verifyEvent(signed)) return false
+  onSigned?.(signed)
   const pool = new SimplePool({ enableReconnect: false })
   try {
     const results = await Promise.allSettled(pool.publish([...relays], signed))
@@ -227,11 +251,12 @@ export async function fetchFriendsPresence(
     return verifyEvent(e)
   }
   const abort = AbortSignal.any([signal, AbortSignal.timeout(3500)])
+  let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
   try {
     await new Promise<void>((resolve) => {
       const done = () => resolve()
       abort.addEventListener('abort', done, { once: true })
-      const sub = pool.subscribe(
+      sub = pool.subscribe(
         [...relays],
         { kinds: [PRESENCE_KIND], authors, '#d': [PRESENCE_D_TAG], limit: authors.length },
         {
@@ -240,15 +265,14 @@ export async function fetchFriendsPresence(
           onevent(event) {
             events.push(event)
           },
-          oneose() {
-            sub.close()
-            done()
-          },
+          oneose: done,
           onclose: done,
         },
       )
     })
   } finally {
+    await sub?.close()
+    await Promise.resolve()
     pool.destroy()
   }
   signal.throwIfAborted()
@@ -308,6 +332,8 @@ export async function resolveBrowserPresenceSigner(
   return undefined
 }
 
+export const resolveBrowserSigner = resolveBrowserPresenceSigner
+
 export interface PresenceController {
   sync: () => Promise<void>
   stop: () => void
@@ -316,6 +342,8 @@ export interface PresenceController {
 export function createPresenceController(options: {
   resolveSigner: () => Promise<PresenceSigner | undefined>
   game?: () => PresenceGame | null
+  fipsPeer?: () => string | null
+  onSigned?: (event: Event) => void
   storage?: HistoryStorage
   relays?: readonly string[]
 }): PresenceController {
@@ -323,8 +351,16 @@ export function createPresenceController(options: {
   let published = false
   let lastKey = ''
   let lastSentAt = 0
+  let lastCreatedAt = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   let inflight = false
+  let resyncRequested = false
+
+  function nextTimestampSec(): number {
+    const next = Math.max(Math.floor(Date.now() / 1000), lastCreatedAt + 1)
+    lastCreatedAt = next
+    return next
+  }
 
   function clearTimer() {
     if (timer !== undefined) {
@@ -350,14 +386,18 @@ export function createPresenceController(options: {
     lastKey = ''
     try {
       const signer = await options.resolveSigner()
-      if (signer) await publishPresence(signer, { mode: 'clear' }, options.relays)
+      if (signer) await publishPresence(signer, { mode: 'clear', nowSec: nextTimestampSec() }, options.relays)
     } catch {
       /* Best-effort clear. */
     }
   }
 
   async function sync() {
-    if (stopped || inflight) return
+    if (stopped) return
+    if (inflight) {
+      resyncRequested = true
+      return
+    }
     const settings = readGamesSettings(options.storage)
     if (!settings.showPresence) {
       clearTimer()
@@ -369,8 +409,13 @@ export function createPresenceController(options: {
       return
     }
     const activeGame = settings.showPlaying ? (options.game?.() ?? null) : null
+    const rawFips = options.fipsPeer?.() ?? null
+    const fipsPeer = isFipsPeer(rawFips) ? rawFips : null
     const mode: 'online' | 'playing' = activeGame ? 'playing' : 'online'
-    const key = mode === 'playing' && activeGame ? `playing:${activeGame.author}/${activeGame.packageName}:${activeGame.name}` : 'online'
+    const key =
+      (mode === 'playing' && activeGame
+        ? `playing:${activeGame.author}/${activeGame.packageName}:${activeGame.name}`
+        : 'online') + (fipsPeer ? `|${fipsPeer}` : '')
     const now = Date.now()
     if (published && key === lastKey && now - lastSentAt < PRESENCE_HEARTBEAT_MS - 5000) {
       schedule()
@@ -380,7 +425,12 @@ export function createPresenceController(options: {
     try {
       const signer = await options.resolveSigner()
       if (!signer || stopped) return
-      const ok = await publishPresence(signer, { mode, game: activeGame }, options.relays)
+      const ok = await publishPresence(
+        signer,
+        { mode, game: activeGame, fipsPeer, nowSec: nextTimestampSec() },
+        options.relays,
+        options.onSigned,
+      )
       if (ok && !stopped) {
         published = true
         lastKey = key
@@ -390,7 +440,12 @@ export function createPresenceController(options: {
       /* Presence publishing is strictly best-effort. */
     } finally {
       inflight = false
-      schedule()
+      if (resyncRequested && !stopped) {
+        resyncRequested = false
+        void sync()
+      } else {
+        schedule()
+      }
     }
   }
 

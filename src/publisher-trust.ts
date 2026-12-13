@@ -13,6 +13,7 @@ export interface PublisherProfile {
   name?: string
   display_name?: string
   picture?: string
+  about?: string
   created_at?: number
 }
 
@@ -170,6 +171,71 @@ export function cleanName(value: unknown): string {
     .join('')
 }
 
+export function cleanAbout(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  return Array.from(
+    value
+      .replace(/\r\n?/g, '\n')
+      .replace(/[^\S\n]+/g, ' ')
+      .replace(/[\p{Cc}\p{Bidi_Control}\p{Cs}]/gu, (ch) => (ch === '\n' ? '\n' : ''))
+      .replace(/\n{3,}/g, '\n\n')
+      .trim(),
+  )
+    .slice(0, 280)
+    .join('')
+}
+
+export interface FollowedBySummary {
+  pubkeys: string[]
+  total: number
+}
+
+/**
+ * Sample direct follows of `effectiveRoot` who follow `subject` (up to `limit` pubkeys plus total count),
+ * plus whether `subject` directly follows `viewer`. Read-only; never allocates new IDs in `graph`.
+ */
+export function computeSocialContext(
+  graph: SocialGraph,
+  subject: string,
+  viewer: string | null,
+  effectiveRoot = graph.getRoot(),
+  limit = 3,
+): { followedBy: FollowedBySummary; followsViewer: boolean } {
+  if (!HEX_PUBKEY.test(subject)) {
+    return { followedBy: { pubkeys: [], total: 0 }, followsViewer: false }
+  }
+  const { ids } = graph.getInternalData()
+  if (!ids.has(subject)) {
+    return { followedBy: { pubkeys: [], total: 0 }, followsViewer: false }
+  }
+  const viewerKnown = viewer !== null && ids.has(viewer)
+  const rootKnown = ids.has(effectiveRoot)
+  const muteOwner = viewer ?? effectiveRoot
+  const muteOwnerKnown = viewer !== null ? viewerKnown : rootKnown
+  const mutedSet = muteOwnerKnown ? graph.getMutedByUser(muteOwner) : new Set<string>()
+  const rootFollows = rootKnown ? graph.getFollowedByUser(effectiveRoot) : new Set<string>()
+  const pubkeys: string[] = []
+  let total = 0
+  if (rootFollows.size > 0) {
+    for (const follower of graph.getFollowersByUser(subject)) {
+      if (
+        follower === effectiveRoot ||
+        follower === viewer ||
+        follower === subject ||
+        !HEX_PUBKEY.test(follower) ||
+        mutedSet.has(follower) ||
+        !rootFollows.has(follower)
+      )
+        continue
+      if (graph.isOvermuted(follower, OVERMUTE_THRESHOLD)) continue
+      total++
+      if (pubkeys.length < limit) pubkeys.push(follower)
+    }
+  }
+  const followsViewer = Boolean(viewer && viewer !== subject && viewerKnown && graph.isFollowing(subject, viewer))
+  return { followedBy: { pubkeys, total }, followsViewer }
+}
+
 export function sanitizePictureUrl(value: unknown): string {
   if (typeof value !== 'string') return ''
   const trimmed = value.trim()
@@ -193,11 +259,13 @@ export function parseProfileEvent(event: Pick<Event, 'kind' | 'content' | 'creat
     const display_name = cleanName(data.display_name)
     const name = cleanName(data.name)
     const picture = sanitizePictureUrl(data.picture ?? data.image)
-    if (!display_name && !name && !picture) return null
+    const about = cleanAbout(data.about)
+    if (!display_name && !name && !picture && !about) return null
     return {
       ...(display_name ? { display_name } : {}),
       ...(name ? { name } : {}),
       ...(picture ? { picture } : {}),
+      ...(about ? { about } : {}),
       created_at: event.created_at,
     }
   } catch {

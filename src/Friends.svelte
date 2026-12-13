@@ -1,42 +1,249 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { onDestroy, tick } from 'svelte'
+  import { decode, npubEncode } from 'nostr-tools/nip19'
+  import Avatar from '@iris/svelte-ui/Avatar.svelte'
+  import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import type { Account } from './accounts'
   import { chatAddress, findFriends, follows, nameBatch, withNames, type Friend } from './friends'
-  import { isPresenceEnabled } from './playtime'
+  import {
+    friendChatStore,
+    ingestFriendChatPresence,
+    retryFriendMessage,
+    sendFriendMessage,
+    setActiveFriendThread,
+    startFriendChat,
+    syncFriendChatAllowed,
+  } from './friend-chat'
+  import { gamePersonal, setShowPresence } from './game-linear-store'
   import type { FriendPresence } from './presence'
-  import { ingestGraphEvents } from './publisher-directory'
+  import {
+    fetchPublisherContext,
+    ingestGraphEvents,
+    publisherDirectory,
+    watchPublishers,
+  } from './publisher-directory'
+  import { isHexPubkey, publisherLabel } from './publisher-trust'
+  import {
+    recordContactsEvent,
+    setFavoriteUser,
+    setRelationsViewer,
+    userRelations,
+  } from './user-relations'
   import Icon from './Icon.svelte'
+  import ProfileCard from './ProfileCard.svelte'
 
   export let account: Account | undefined
   export let link: string
   export let game: string
   export let login: () => void
+  export let dmPubkey: string | null = null
+  export let onClearDm: (() => void) | undefined = undefined
+  export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
+
+  const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
 
   let owner = ''
   let request = new AbortController()
   let people: Friend[] | undefined
-  let presence = new Map<string, FriendPresence>()
+  let relayPresence = new Map<string, FriendPresence>()
   let shown = 0
   let term = ''
+  let filter: 'all' | 'online' | 'favorites' = 'all'
   let busy = false
   let failed = false
   let selected: Friend | undefined
+  let chatTarget: Friend | undefined
+  let draft = ''
+  let sendError = ''
+  let logEl: HTMLDivElement | undefined
+  let dmInput: HTMLInputElement | undefined
   let copy: 'ready' | 'copying' | 'manual' | 'copied' = 'ready'
   let target = ''
+  let localProfileTarget: { pubkey: string; fallbackName?: string } | null = null
+
   $: if ((account?.pubkey ?? '') !== owner) reset(account?.pubkey ?? '')
+  $: setRelationsViewer(owner || null)
   $: if (selected && target !== link) selected = undefined
-  $: matches = findFriends(people ?? [], term).slice(0, shown)
-  onDestroy(() => request.abort())
+  $: if (dmPubkey && owner && isHexPubkey(dmPubkey) && dmPubkey !== owner) {
+    openDmByPubkey(dmPubkey)
+    onClearDm?.()
+  }
+  $: presence = mergePresence(relayPresence, $friendChatStore.presence)
+  $: presenceEnabled = $gamePersonal.settings.showPresence
+
+  // Sync loaded follows + favorites into friendChat allowlist so incoming FIPS DMs work cleanly.
+  $: if (owner && $friendChatStore.active) {
+    const allowed = new Set<string>([...$userRelations.favorites])
+    for (const p of people ?? []) allowed.add(p.pubkey)
+    if (allowed.size > 0) syncFriendChatAllowed(owner, allowed)
+  }
+
+  let lastScrollKey = ''
+  $: activeThreads = chatTarget ? ($friendChatStore.threads.get(chatTarget.pubkey) ?? []) : []
+  $: scrollIfNew(chatTarget?.pubkey ?? '', activeThreads.length)
+
+  function scrollIfNew(pubkey: string, count: number) {
+    const key = pubkey ? `${pubkey}:${count}` : ''
+    if (!key || key === lastScrollKey) return
+    lastScrollKey = key
+    void tick().then(() => {
+      if (logEl) logEl.scrollTop = logEl.scrollHeight
+    })
+  }
+
+  $: quickPeople = buildQuickPeople(owner, people, $userRelations.favorites, $friendChatStore.threads, $publisherDirectory.profiles)
+  $: allEntries = buildEntries(owner, people ?? [], shown, $userRelations.favorites, $friendChatStore.threads, $publisherDirectory.profiles)
+  $: onlineCount = allEntries.filter((p) => presence.has(p.pubkey)).length
+  $: favoritesCount = allEntries.filter((p) => $userRelations.favorites.has(p.pubkey)).length
+  $: matches = rankEntries(
+    findFriends(allEntries, term).filter((p) => {
+      if (filter === 'online') return presence.has(p.pubkey)
+      if (filter === 'favorites') return $userRelations.favorites.has(p.pubkey)
+      return true
+    }),
+    presence,
+    $userRelations.favorites,
+    $friendChatStore.unread,
+  )
+  $: directLookupPubkey = parseDirectPubkey(term, owner, matches)
+
+  onDestroy(() => {
+    request.abort()
+    setActiveFriendThread(null)
+  })
+
+  function mergePresence(
+    relaysMap: Map<string, FriendPresence>,
+    liveMap: ReadonlyMap<string, FriendPresence>,
+  ): Map<string, FriendPresence> {
+    const out = new Map<string, FriendPresence>(relaysMap)
+    for (const [pk, item] of liveMap) {
+      const prev = out.get(pk)
+      if (!prev || item.updatedAt >= prev.updatedAt || (!prev.fipsPeer && item.fipsPeer)) {
+        out.set(pk, item)
+      }
+    }
+    return out
+  }
+
+  function makeFriend(pubkey: string, fallback = ''): Friend {
+    const profile = $publisherDirectory.profiles.get(pubkey)
+    const name = fallback || profile?.display_name || profile?.name || ''
+    return { pubkey, npub: npubEncode(pubkey), name }
+  }
+
+  function buildQuickPeople(
+    viewer: string,
+    loaded: Friend[] | undefined,
+    favorites: ReadonlySet<string>,
+    threads: ReadonlyMap<string, readonly unknown[]>,
+    profiles: ReadonlyMap<string, { display_name?: string; name?: string }>,
+  ): Friend[] {
+    if (!viewer || loaded) return []
+    const keys = new Set<string>([...threads.keys(), ...favorites])
+    keys.delete(viewer)
+    return [...keys].map((pubkey) => {
+      const profile = profiles.get(pubkey)
+      return { pubkey, npub: npubEncode(pubkey), name: profile?.display_name || profile?.name || '' }
+    })
+  }
+
+  function buildEntries(
+    viewer: string,
+    loaded: Friend[],
+    limit: number,
+    favorites: ReadonlySet<string>,
+    threads: ReadonlyMap<string, readonly unknown[]>,
+    profiles: ReadonlyMap<string, { display_name?: string; name?: string }>,
+  ): Friend[] {
+    const map = new Map<string, Friend>()
+    for (const person of loaded.slice(0, limit)) {
+      const profile = profiles.get(person.pubkey)
+      map.set(person.pubkey, {
+        ...person,
+        name: person.name || profile?.display_name || profile?.name || '',
+      })
+    }
+    for (const pubkey of [...threads.keys(), ...favorites]) {
+      if (!isHexPubkey(pubkey) || pubkey === viewer || map.has(pubkey)) continue
+      const profile = profiles.get(pubkey)
+      map.set(pubkey, {
+        pubkey,
+        npub: npubEncode(pubkey),
+        name: profile?.display_name || profile?.name || '',
+      })
+    }
+    return [...map.values()]
+  }
+
+  function rankEntries(
+    entries: Friend[],
+    statusMap: Map<string, FriendPresence>,
+    favorites: ReadonlySet<string>,
+    unreadMap: ReadonlyMap<string, number>,
+  ): Friend[] {
+    return entries
+      .map((item, idx) => ({
+        item,
+        idx,
+        unread: unreadMap.get(item.pubkey) ?? 0,
+        fips: Boolean(statusMap.get(item.pubkey)?.fipsPeer),
+        online: statusMap.has(item.pubkey),
+        fav: favorites.has(item.pubkey),
+      }))
+      .sort((a, b) => {
+        if (b.unread !== a.unread) return b.unread - a.unread
+        if (a.fips !== b.fips) return a.fips ? -1 : 1
+        if (a.online !== b.online) return a.online ? -1 : 1
+        if (a.fav !== b.fav) return a.fav ? -1 : 1
+        return a.idx - b.idx
+      })
+      .map((x) => x.item)
+  }
+
+  function parseDirectPubkey(raw: string, viewer: string, existing: Friend[]): string | null {
+    const clean = raw.trim().replace(/^@/, '')
+    if (!clean) return null
+    let pubkey: string | null = null
+    if (isHexPubkey(clean.toLowerCase())) {
+      pubkey = clean.toLowerCase()
+    } else if (clean.startsWith('npub1') && clean.length >= 50) {
+      try {
+        const decoded = decode(clean)
+        if (decoded.type === 'npub' && isHexPubkey(decoded.data)) pubkey = decoded.data
+      } catch {
+        pubkey = null
+      }
+    }
+    if (!pubkey || pubkey === viewer || existing.some((p) => p.pubkey === pubkey)) return null
+    return pubkey
+  }
 
   function reset(next: string) {
     request.abort()
     request = new AbortController()
+    setActiveFriendThread(null)
     owner = next
-    people = selected = undefined
-    presence = new Map()
+    people = selected = chatTarget = undefined
+    relayPresence = new Map()
     shown = 0
-    target = term = ''
+    target = term = draft = sendError = ''
+    filter = 'all'
     busy = failed = false
+    localProfileTarget = null
+  }
+
+  async function refreshPresenceFor(pubkeys: string[], signal: AbortSignal) {
+    if (!pubkeys.length || !$gamePersonal.settings.showPresence) return
+    try {
+      const { fetchFriendsPresence } = await import('./presence')
+      const found = await fetchFriendsPresence(pubkeys, signal)
+      if (signal.aborted || !found.size) return
+      relayPresence = new Map([...relayPresence, ...found])
+      ingestFriendChatPresence(found.values())
+    } catch {
+      /* Presence lookup is best-effort. */
+    }
   }
 
   async function load() {
@@ -48,6 +255,7 @@
       const list =
         people ??
         (await follows(owner, signal, (event) => {
+          recordContactsEvent(event)
           void ingestGraphEvents([event])
         }))
       if (signal.aborted) return
@@ -57,20 +265,9 @@
       const page = await withNames(list.slice(start, shown), signal)
       if (!signal.aborted) {
         people = [...list.slice(0, start), ...page, ...list.slice(shown)]
-        if (isPresenceEnabled() && page.length) {
-          void import('./presence')
-            .then(({ fetchFriendsPresence }) =>
-              fetchFriendsPresence(
-                page.map((p) => p.pubkey),
-                signal,
-              ),
-            )
-            .then((found) => {
-              if (signal.aborted || !found.size) return
-              presence = new Map([...presence, ...found])
-            })
-            .catch(() => {})
-        }
+        const keysToCheck = [...new Set([...page.map((p) => p.pubkey), ...$userRelations.favorites])]
+        watchPublishers(keysToCheck)
+        void refreshPresenceFor(keysToCheck, signal)
       }
     } catch {
       if (!signal.aborted) failed = true
@@ -79,7 +276,88 @@
     }
   }
 
+  function goOnline() {
+    if (!owner) return
+    setShowPresence(true)
+    void startFriendChat(owner)
+    const keys = [...new Set([...allEntries.map((p) => p.pubkey), ...quickPeople.map((p) => p.pubkey)])]
+    if (keys.length) void refreshPresenceFor(keys, request.signal)
+  }
+
+  function openProfile(person: Friend) {
+    if (onOpenProfile) {
+      onOpenProfile(person.pubkey, person.name)
+    } else {
+      localProfileTarget = { pubkey: person.pubkey, fallbackName: person.name }
+    }
+  }
+
+  function openDm(person: Friend) {
+    selected = undefined
+    chatTarget = person
+    draft = ''
+    sendError = ''
+    setActiveFriendThread(person.pubkey)
+    watchPublishers([person.pubkey])
+    void fetchPublisherContext([person.pubkey], request.signal).catch(() => {})
+    void tick().then(() => {
+      if (logEl) logEl.scrollTop = logEl.scrollHeight
+      dmInput?.focus({ preventScroll: true })
+    })
+  }
+
+  function openDmByPubkey(pubkey: string) {
+    const existing = allEntries.find((p) => p.pubkey === pubkey) ?? quickPeople.find((p) => p.pubkey === pubkey)
+    openDm(existing ?? makeFriend(pubkey))
+  }
+
+  function closeDm() {
+    chatTarget = undefined
+    draft = ''
+    sendError = ''
+    setActiveFriendThread(null)
+  }
+
+  function sendDm() {
+    if (!chatTarget) return
+    const text = draft.trim()
+    if (!text) return
+    sendError = ''
+    try {
+      const fipsPeer = presence.get(chatTarget.pubkey)?.fipsPeer
+      sendFriendMessage(chatTarget.pubkey, { text }, fipsPeer)
+      draft = ''
+      dmInput?.focus({ preventScroll: true })
+    } catch (err) {
+      sendError = err instanceof Error ? err.message : 'Couldn’t send message.'
+    }
+  }
+
+  function sendLiveInvite() {
+    if (!chatTarget || !link) return
+    sendError = ''
+    try {
+      const fipsPeer = presence.get(chatTarget.pubkey)?.fipsPeer
+      sendFriendMessage(
+        chatTarget.pubkey,
+        { text: `Join me in ${game}`, invite: { game, url: link } },
+        fipsPeer,
+      )
+    } catch (err) {
+      sendError = err instanceof Error ? err.message : 'Couldn’t send invite.'
+    }
+  }
+
+  function toggleFav(person: Friend) {
+    if (!owner) return
+    const next = !$userRelations.favorites.has(person.pubkey)
+    const name = publisherLabel(person.pubkey, $publisherDirectory.profiles.get(person.pubkey), person.name)
+    setFavoriteUser(owner, person.pubkey, next, name)
+  }
+
   function choose(person: Friend) {
+    chatTarget = undefined
+    setActiveFriendThread(null)
     selected = person
     target = link
     copy = 'ready'
@@ -109,25 +387,234 @@
   </svg>
 {/snippet}
 
+{#snippet friendRow(person: Friend)}
+  {@const short = person.npub.slice(0, 12) + '…' + person.npub.slice(-6)}
+  {@const prof = $publisherDirectory.profiles.get(person.pubkey) ?? null}
+  {@const label = person.name || prof?.display_name || prof?.name || short}
+  {@const status = presence.get(person.pubkey)}
+  {@const isFav = $userRelations.favorites.has(person.pubkey)}
+  {@const unreadCount = $friendChatStore.unread.get(person.pubkey) ?? 0}
+  {@const hasThread = $friendChatStore.threads.has(person.pubkey)}
+  <div class="person" data-friend={person.pubkey}>
+    <button
+      type="button"
+      class="person-trigger"
+      aria-label={`View profile for ${label}`}
+      onclick={() => openProfile(person)}
+    >
+      <span class="avatar-slot" aria-hidden="true">
+        <Avatar
+          pubkey={person.pubkey}
+          profile={prof}
+          name={label}
+          fallbackName={label}
+          size={36}
+          saturation={62}
+          lightness={58}
+          {imgProxy}
+          loadOriginalIfProxyFails={false}
+          class="friend-face"
+        />
+        {#if status}
+          <span class="avatar-dot" class:playing={status.status === 'playing'}></span>
+        {/if}
+      </span>
+      <div class="identity">
+        <span class="name-line">
+          <strong dir="auto">{label}</strong>
+          {#if unreadCount > 0}<span class="unread-pill" aria-label={`${unreadCount} unread`}>{unreadCount}</span>{/if}
+        </span>
+        {#if !status && label !== short}
+          <small>{short}</small>
+        {/if}
+      </div>
+    </button>
+    <div class="row-actions">
+      <button
+        type="button"
+        class="star-btn"
+        class:active={isFav}
+        aria-label={isFav ? `Remove ${label} from favorites` : `Favorite ${label}`}
+        aria-pressed={isFav}
+        title="Favorite · Only you can see this"
+        onclick={() => toggleFav(person)}
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill={isFav ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+          <path d="m12 3 2.78 5.63L21 9.54l-4.5 4.39L17.56 20 12 17.08 6.44 20l1.06-6.07L3 9.54l6.22-.91Z" />
+        </svg>
+      </button>
+      {#if status?.fipsPeer || hasThread}
+        <button
+          type="button"
+          class="dm-btn"
+          aria-label={`Message ${label}`}
+          onclick={() => openDm(person)}
+        >
+          Message
+        </button>
+      {:else if link}
+        <button type="button" aria-label={'Invite ' + label} onclick={() => choose(person)}>Invite</button>
+      {:else}
+        <a
+          href={chatAddress(person.pubkey)}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={'Open Iris Chat with ' + label}>Chat {@render external()}</a
+        >
+      {/if}
+    </div>
+  </div>
+  {#if status}
+    <div class="status-sub" class:playing={status.status === 'playing'}>
+      <span class="status-dot" aria-hidden="true"></span>
+      {#if status.status === 'playing' && status.gameName}
+        {#if status.listingPath}
+          <a class="playing-link" href={status.listingPath}>Playing {status.gameName}</a>
+        {:else}
+          <span>Playing {status.gameName}</span>
+        {/if}
+      {:else}
+        <span>Online{status.fipsPeer ? ' · Direct chat ready' : ''}</span>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 <div class="friends">
   {#if !account}
     <div class="prompt">
       <p>Find people you follow on Iris.</p>
-      <button onclick={login}>Sign in</button>
+      <button type="button" onclick={login}>Sign in</button>
     </div>
-  {:else if !people}
-    <div class="prompt">
-      <p role="status">{failed ? 'Couldn’t find your public follows.' : 'People you follow on Iris'}</p>
-      <button onclick={load} disabled={busy}
-        >{busy ? 'Loading…' : failed ? 'Try again' : 'Load friends'}</button
+  {:else if chatTarget}
+    {@const friend = chatTarget}
+    {@const prof = $publisherDirectory.profiles.get(friend.pubkey) ?? null}
+    {@const friendLabel = publisherLabel(friend.pubkey, prof, friend.name)}
+    {@const friendStatus = presence.get(friend.pubkey)}
+    {@const canSendLive = Boolean(presenceEnabled && $friendChatStore.connected && friendStatus?.fipsPeer)}
+    <div class="dm-head">
+      <button type="button" class="back" aria-label="Back to friends" onclick={closeDm}
+        ><Icon name="back" size={18} /></button
       >
+      <button
+        type="button"
+        class="dm-identity"
+        aria-label={`View profile for ${friendLabel}`}
+        onclick={() => openProfile(friend)}
+      >
+        <strong dir="auto">{friendLabel}</strong>
+        <small class="dm-status" class:online={Boolean(friendStatus?.fipsPeer)}>
+          {#if friendStatus?.status === 'playing' && friendStatus.gameName}
+            Playing {friendStatus.gameName}
+          {:else if friendStatus?.fipsPeer}
+            Online · Direct FIPS
+          {:else if friendStatus}
+            Online
+          {:else}
+            Offline
+          {/if}
+        </small>
+      </button>
+      {#if link && canSendLive}
+        <button
+          type="button"
+          class="invite-pill"
+          title={`Send ${game} invite`}
+          aria-label={`Send ${game} invite to ${friendLabel}`}
+          onclick={sendLiveInvite}
+        >
+          <Icon name="share" size={15} />
+          Invite
+        </button>
+      {/if}
     </div>
-  {:else if !people.length}
-    <p role="status">When you follow people on Iris, they’ll appear here.</p>
+
+    <div class="dm-log" role="log" aria-label="Direct messages" bind:this={logEl}>
+      {#each activeThreads as msg (msg.id)}
+        <div class="dm-msg" class:mine={msg.mine}>
+          <div class="bubble">
+            {#if msg.text}<p class="dm-text">{msg.text}</p>{/if}
+            {#if msg.invite}
+              <a class="invite-card" href={msg.invite.url}>
+                <span class="invite-meta">
+                  <small>Game invite</small>
+                  <strong>{msg.invite.game}</strong>
+                </span>
+                <span class="invite-cta">Play <Icon name="right" size={14} /></span>
+              </a>
+            {/if}
+          </div>
+          {#if msg.mine && msg.status}
+            <small class="dm-meta" class:failed={msg.status === 'failed'}>
+              {#if msg.status === 'sending'}
+                Sending…
+              {:else if msg.status === 'delivered'}
+                Delivered
+              {:else}
+                Not delivered
+                <button
+                  type="button"
+                  class="retry-link"
+                  onclick={() => retryFriendMessage(friend.pubkey, msg.id)}>Retry</button
+                >
+              {/if}
+            </small>
+          {/if}
+        </div>
+      {:else}
+        <p class="dm-empty">
+          Encrypted direct chat over FIPS. Messages stay live while both of you are online.
+        </p>
+      {/each}
+    </div>
+
+    {#if sendError}<p class="dm-error" role="alert">{sendError}</p>{/if}
+
+    {#if !presenceEnabled}
+      <div class="dm-gate">
+        <p>Go online to send live direct messages.</p>
+        <button type="button" class="action" onclick={goOnline}>Go online</button>
+      </div>
+    {:else if !$friendChatStore.connected}
+      <p class="dm-note" role="status">Connecting to FIPS network…</p>
+    {:else if !friendStatus?.fipsPeer}
+      <div class="dm-gate">
+        <p>{friendLabel} isn’t reachable live right now.</p>
+        <a class="action" href={chatAddress(friend.pubkey)} target="_blank" rel="noopener noreferrer"
+          >Open Iris Chat {@render external()}</a
+        >
+      </div>
+    {:else}
+      <form
+        class="dm-form"
+        onsubmit={(e) => {
+          e.preventDefault()
+          sendDm()
+        }}
+      >
+        <input
+          type="text"
+          aria-label="Direct message"
+          placeholder={`Message ${friendLabel}`}
+          maxlength="500"
+          autocomplete="off"
+          bind:this={dmInput}
+          bind:value={draft}
+        />
+        <button
+          type="submit"
+          class="send-btn"
+          aria-label="Send direct message"
+          disabled={!draft.trim()}
+        >
+          <Icon name="send" size={18} />
+        </button>
+      </form>
+    {/if}
   {:else if selected}
     {@const friend = selected}
     <div class="prompt">
-      <button class="back" aria-label="Back to friends" onclick={() => (selected = undefined)}
+      <button type="button" class="back" aria-label="Back to friends" onclick={() => (selected = undefined)}
         ><Icon name="back" /></button
       >
       <div class="identity">
@@ -149,7 +636,7 @@
       </p>
     {/if}
     {#if copy === 'ready' || copy === 'copying'}
-      <button class="action" disabled={copy === 'copying'} onclick={() => handoff(friend)}>
+      <button type="button" class="action" disabled={copy === 'copying'} onclick={() => handoff(friend)}>
         Copy &amp; open Iris Chat {@render external()}
       </button>
     {:else}
@@ -157,64 +644,117 @@
         >Open Iris Chat {@render external()}</a
       >
     {/if}
+  {:else if !people}
+    {#if !presenceEnabled}
+      <div class="online-bar">
+        <span>Go online to message friends live</span>
+        <button type="button" class="online-cta" onclick={goOnline}>Go online</button>
+      </div>
+    {/if}
+    <div class="prompt">
+      <p role="status">{failed ? 'Couldn’t find your public follows.' : 'People you follow on Iris'}</p>
+      <button type="button" onclick={load} disabled={busy}
+        >{busy ? 'Loading…' : failed ? 'Try again' : 'Load friends'}</button
+      >
+    </div>
+    {#if quickPeople.length}
+      <div class="people">
+        {#each quickPeople as person (person.pubkey)}
+          <div class="person-group">{@render friendRow(person)}</div>
+        {/each}
+      </div>
+    {/if}
   {:else}
+    {#if !presenceEnabled}
+      <div class="online-bar">
+        <span>Go online to message friends live</span>
+        <button type="button" class="online-cta" onclick={goOnline}>Go online</button>
+      </div>
+    {/if}
     <input
       type="search"
       aria-label="Find a friend"
-      placeholder="Find a friend"
+      placeholder="Find a friend or paste npub"
       bind:value={term}
       maxlength="96"
       autocomplete="off"
     />
+    {#if onlineCount > 0 || favoritesCount > 0}
+      <div class="filter-bar" role="group" aria-label="Filter friends">
+        <button type="button" class="pill" aria-pressed={filter === 'all'} onclick={() => (filter = 'all')}
+          >All</button
+        >
+        {#if onlineCount > 0}
+          <button
+            type="button"
+            class="pill"
+            aria-pressed={filter === 'online'}
+            onclick={() => (filter = 'online')}>Online ({onlineCount})</button
+          >
+        {/if}
+        {#if favoritesCount > 0}
+          <button
+            type="button"
+            class="pill"
+            aria-pressed={filter === 'favorites'}
+            onclick={() => (filter = 'favorites')}>Favorites ({favoritesCount})</button
+          >
+        {/if}
+      </div>
+    {/if}
     <div class="people">
-      {#each matches as person (person.pubkey)}
-        {@const short = person.npub.slice(0, 12) + '…' + person.npub.slice(-6)}
-        {@const status = presence.get(person.pubkey)}
-        <div class="person">
-          <span class="avatar" aria-hidden="true" style:--hue={parseInt(person.pubkey.slice(0, 2), 16) * 1.4}>
-            {Array.from(person.name || person.npub[5])[0].toUpperCase()}
-          </span>
-          <div class="identity">
-            <strong dir="auto">{person.name || short}</strong>
-            {#if status}
-              <small class="status-line" class:playing={status.status === 'playing'}>
-                <span class="status-dot" aria-hidden="true"></span>
-                {#if status.status === 'playing' && status.gameName}
-                  {#if status.listingPath}
-                    <a class="playing-link" href={status.listingPath}>Playing {status.gameName}</a>
-                  {:else}
-                    Playing {status.gameName}
-                  {/if}
-                {:else}
-                  Online
-                {/if}
-              </small>
-            {:else if person.name}<small>{short}</small>{/if}
+      {#if directLookupPubkey}
+        {@const lookup = makeFriend(directLookupPubkey)}
+        <div class="person-group lookup-row">
+          <div class="person">
+            <div class="identity">
+              <strong>{lookup.name || lookup.npub.slice(0, 12) + '…' + lookup.npub.slice(-6)}</strong>
+              <small>Open profile card to follow or favorite</small>
+            </div>
+            <button type="button" class="dm-btn" onclick={() => openProfile(lookup)}>View profile</button>
           </div>
-          {#if link}
-            <button aria-label={'Invite ' + (person.name || short)} onclick={() => choose(person)}
-              >Invite</button
-            >
-          {:else}
-            <a
-              href={chatAddress(person.pubkey)}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label={'Open Iris Chat with ' + (person.name || short)}>Chat {@render external()}</a
-            >
-          {/if}
         </div>
+      {/if}
+      {#each matches as person (person.pubkey)}
+        <div class="person-group">{@render friendRow(person)}</div>
       {:else}
-        {#if !busy}<p>No matches in the names loaded so far.</p>{/if}
+        {#if !busy && !directLookupPubkey}
+          <p>
+            {#if !people.length && !$userRelations.favorites.size}
+              When you follow or favorite people on Iris, they’ll appear here.
+            {:else if filter === 'online'}
+              No friends online right now.
+            {:else if filter === 'favorites'}
+              No favorite users yet. Tap ★ on any profile to save privately.
+            {:else}
+              No matches in the names loaded so far.
+            {/if}
+          </p>
+        {/if}
       {/each}
       {#if busy}
         <p role="status">Loading names…</p>
       {:else if shown < people.length}
-        <button class="more" onclick={load}>Load more names · {shown} of {people.length}</button>
+        <button type="button" class="more" onclick={load}>Load more names · {shown} of {people.length}</button>
       {/if}
     </div>
   {/if}
 </div>
+
+{#if !onOpenProfile}
+  <ProfileCard
+    pubkey={localProfileTarget?.pubkey ?? null}
+    viewer={owner || null}
+    fallbackName={localProfileTarget?.fallbackName ?? ''}
+    presence={localProfileTarget ? (presence.get(localProfileTarget.pubkey) ?? null) : null}
+    onClose={() => (localProfileTarget = null)}
+    onSignIn={login}
+    onMessage={(pk) => {
+      localProfileTarget = null
+      openDmByPubkey(pk)
+    }}
+  />
+{/if}
 
 <style>
   .friends {
@@ -228,7 +768,8 @@
       sans-serif;
   }
   .prompt,
-  .person {
+  .person,
+  .dm-head {
     display: flex;
     align-items: center;
     gap: 10px;
@@ -236,29 +777,138 @@
   .prompt {
     justify-content: space-between;
   }
+  .online-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px 8px 12px;
+    border-radius: 13px;
+    background: #d5ff7812;
+    border: 1px solid #d5ff7830;
+    font-size: 13.5px;
+    color: #e4f0cf;
+  }
+  .online-cta {
+    height: 32px;
+    padding: 0 12px;
+    font-size: 13px;
+    background: #d5ff78;
+    color: #15200a;
+    font-weight: 650;
+  }
+  .online-cta:hover {
+    background: #e5ffab;
+  }
+
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .pill {
+    height: 30px;
+    padding: 0 11px;
+    font-size: 13px;
+    background: #ffffff0e;
+    color: #c5c8e2;
+  }
+  .pill[aria-pressed='true'] {
+    background: #d5ff781e;
+    color: #d5ff78;
+    box-shadow: inset 0 0 0 1px #d5ff7840;
+  }
+
   .people {
     overflow-y: auto;
+    overflow-x: hidden;
     max-height: min(335px, 42dvh);
     overscroll-behavior: contain;
     scrollbar-width: thin;
     touch-action: pan-y;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+  .person-group {
+    padding: 6px 2px;
+    border-bottom: 1px solid #ffffff0d;
+    min-width: 0;
   }
   .person {
-    padding: 7px 4px;
+    min-width: 0;
   }
-  .avatar {
-    display: grid;
-    place-items: center;
+  .person-group:last-child {
+    border-bottom: 0;
+  }
+  .person-trigger {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    height: auto;
+    padding: 2px 4px;
+    border-radius: 12px;
+    background: transparent;
+    justify-content: flex-start;
+    text-align: left;
+  }
+  .person-trigger:hover {
+    background: #ffffff0c;
+  }
+  .avatar-slot {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    flex: none;
+    border-radius: 50%;
+  }
+  .avatar-slot :global(.friend-face) {
     width: 36px;
     height: 36px;
     border-radius: 50%;
-    background: hsl(var(--hue) 52% 31%);
-    font-weight: 680;
-    overflow: hidden;
+    display: block;
   }
+  .avatar-dot {
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #7ae582;
+    box-shadow: 0 0 0 2px #181a30;
+  }
+  .avatar-dot.playing {
+    background: #d5ff78;
+  }
+
   .identity {
     min-width: 0;
     flex: 1;
+  }
+  .name-line {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+  .unread-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: #d5ff78;
+    color: #131c0a;
+    font-size: 11px;
+    font-weight: 700;
+    flex: none;
   }
   strong,
   small {
@@ -285,14 +935,50 @@
   small {
     font-size: 13px;
   }
-  .status-line {
+
+  .row-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .star-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #9da1c4;
+  }
+  .star-btn:hover {
+    background: #ffffff14;
+    color: #fff;
+  }
+  .star-btn.active {
+    color: #f3c14b;
+  }
+  .dm-btn {
+    background: #d5ff7820;
+    color: #d5ff78;
+    box-shadow: inset 0 0 0 1px #d5ff7840;
+    height: 34px;
+    padding: 0 12px;
+    font-size: 13.5px;
+  }
+  .dm-btn:hover {
+    background: #d5ff7832;
+  }
+
+  .status-sub {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
+    margin: 2px 0 2px 50px;
+    font-size: 12.5px;
     color: #9be8a4;
-    max-width: 100%;
+    max-width: calc(100% - 54px);
   }
-  .status-line.playing {
+  .status-sub.playing {
     color: #d5ff78;
   }
   .status-dot {
@@ -319,6 +1005,188 @@
     background: none;
     color: #fff;
   }
+
+  /* Direct Message Thread */
+  .dm-head {
+    gap: 8px;
+  }
+  .dm-identity {
+    flex: 1;
+    min-width: 0;
+    height: auto;
+    padding: 4px 8px;
+    border-radius: 12px;
+    background: transparent;
+    display: grid;
+    justify-items: start;
+    gap: 1px;
+    text-align: left;
+  }
+  .dm-identity:hover {
+    background: #ffffff0e;
+  }
+  .dm-status {
+    font-size: 12.5px;
+    color: #adb1cf;
+  }
+  .dm-status.online {
+    color: #9be8a4;
+  }
+  .invite-pill {
+    height: 34px;
+    padding: 0 12px;
+    font-size: 13px;
+    background: #d5ff7820;
+    color: #d5ff78;
+    box-shadow: inset 0 0 0 1px #d5ff7840;
+  }
+  .invite-pill:hover {
+    background: #d5ff7832;
+  }
+
+  .dm-log {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    height: clamp(140px, 28dvh, 250px);
+    overflow-y: auto;
+    padding: 12px;
+    border-radius: 14px;
+    background: #080a1b88;
+    border: 1px solid #ffffff16;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+  .dm-empty {
+    margin: auto 0;
+    text-align: center;
+    font-size: 13.5px;
+    color: #a6aac9;
+  }
+  .dm-msg {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    max-width: 88%;
+  }
+  .dm-msg.mine {
+    align-self: flex-end;
+    align-items: flex-end;
+  }
+  .bubble {
+    padding: 8px 12px;
+    border-radius: 14px;
+    background: #ffffff14;
+    color: #f8f8ff;
+    display: grid;
+    gap: 6px;
+  }
+  .dm-msg.mine .bubble {
+    background: #d5ff7822;
+    box-shadow: inset 0 0 0 1px #d5ff7836;
+  }
+  .dm-text {
+    color: inherit;
+    font-size: 14.5px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .invite-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    height: auto;
+    padding: 8px 10px;
+    border-radius: 11px;
+    background: #0d1024c4;
+    border: 1px solid #d5ff7848;
+    color: #f8f8ff;
+    text-decoration: none;
+    white-space: normal;
+  }
+  .invite-card:hover {
+    background: #141936;
+  }
+  .invite-meta {
+    display: grid;
+    gap: 1px;
+    min-width: 0;
+  }
+  .invite-meta small {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #d5ff78;
+  }
+  .invite-meta strong {
+    font-size: 13.5px;
+  }
+  .invite-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: #d5ff78;
+    font-size: 13px;
+    font-weight: 640;
+    flex: none;
+  }
+  .dm-meta {
+    font-size: 11.5px;
+    color: #9ba0c2;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dm-meta.failed {
+    color: #ff9eb0;
+  }
+  .retry-link {
+    height: auto;
+    padding: 0 4px;
+    background: transparent;
+    color: #d5ff78;
+    font-size: 11.5px;
+    text-decoration: underline;
+  }
+  .retry-link:hover {
+    background: transparent;
+    color: #fff;
+  }
+  .dm-error {
+    font-size: 13px;
+    color: #ff9eb0;
+  }
+  .dm-note {
+    font-size: 13.5px;
+    color: #c3c6df;
+  }
+  .dm-gate {
+    display: grid;
+    gap: 8px;
+  }
+  .dm-form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .dm-form input {
+    flex: 1;
+    min-width: 0;
+  }
+  .send-btn {
+    width: 42px;
+    height: 42px;
+    padding: 0;
+    background: #d5ff78;
+    color: #131c0a;
+    flex: none;
+  }
+  .send-btn:hover:not(:disabled) {
+    background: #e5ffab;
+  }
+
   input,
   button,
   a {
@@ -331,7 +1199,7 @@
     width: 100%;
     font-size: 16px;
     margin: 0;
-    padding: 11px 14px;
+    padding: 10px 14px;
     border-radius: 12px;
     background: #080a1b99;
     border: 1px solid #ffffff24;
@@ -347,8 +1215,8 @@
     gap: 8px;
     background: #ffffff13;
     border-radius: 24px;
-    height: 40px;
-    padding: 0 15px;
+    height: 36px;
+    padding: 0 14px;
     font-weight: 570;
     white-space: nowrap;
     text-decoration: none;
@@ -358,15 +1226,29 @@
     background: #ffffff24;
   }
   button:disabled {
-    opacity: 0.6;
+    opacity: 0.55;
     cursor: default;
   }
   :is(button, input, a):focus-visible {
     outline: 2px solid #d5ff78;
     outline-offset: 2px;
   }
+  .friends :global(.person-trigger),
+  .person-trigger {
+    flex: 1 1 0;
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .dm-identity {
+    flex: 1 1 0;
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+  }
   .back {
-    width: 40px;
+    width: 36px;
+    height: 36px;
     padding: 0;
   }
   .more {
@@ -378,7 +1260,7 @@
     background: #d5ff78;
     color: #17220c;
     font-weight: 650;
-    height: 44px;
+    height: 42px;
   }
   .action:hover {
     background: #e5ffab;

@@ -1,0 +1,439 @@
+import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { expect, test, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
+import { build } from 'vite'
+import { decode, npubEncode } from 'nostr-tools/nip19'
+import { matchFilters, type Filter } from 'nostr-tools/filter'
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
+import { WebSocket } from 'ws'
+import { PRESENCE_KIND } from '../src/presence'
+import { featuredBlock } from './fixtures/featured'
+import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
+
+const gamesOrigin = 'https://games.iris.to'
+const loginOrigin = 'https://login.iris.to'
+const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
+const shelfAuthor = decode(lock.publisher).data as string
+
+test.use({
+  serviceWorkers: 'block',
+  launchOptions: {
+    args: ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+  },
+})
+test.setTimeout(60_000)
+
+const bridge = `<!doctype html><script type="module">
+  import { createSharedLoginBridgeHost, createSharedLoginVault } from '/identity.js'
+  const vault = createSharedLoginVault({
+    readState: async () => JSON.parse(sessionStorage.getItem('test-vault')) || { identities: [] },
+    writeState: async value => sessionStorage.setItem('test-vault', JSON.stringify(value)),
+  })
+  createSharedLoginBridgeHost({ vault, allowedOrigins: ['${gamesOrigin}'] }).start()
+</script>`
+
+let cachedKitBundle: Promise<string> | undefined
+function kitBundle(): Promise<string> {
+  if (!cachedKitBundle) {
+    cachedKitBundle = build({
+      configFile: false,
+      publicDir: false,
+      logLevel: 'error',
+      build: {
+        write: false,
+        lib: { entry: fileURLToPath(import.meta.resolve('@iris/identity/sharedLogin')), formats: ['es'] },
+      },
+    }).then((result) => {
+      if (!Array.isArray(result)) throw new Error('Expected an in-memory Kit bundle')
+      return result[0].output[0].code
+    })
+  }
+  return cachedKitBundle
+}
+
+class MemoryRelay {
+  readonly events: Event[] = []
+  readonly published: Event[] = []
+  private readonly clients = new Map<WebSocketRoute, Map<string, Filter[]>>()
+
+  seed(event: Event) {
+    this.events.push(event)
+  }
+
+  accept(socket: WebSocketRoute) {
+    const subs = new Map<string, Filter[]>()
+    this.clients.set(socket, subs)
+    socket.onClose(() => this.clients.delete(socket))
+    socket.onMessage((raw) => {
+      if (typeof raw !== 'string') return
+      const [op, a, ...rest] = JSON.parse(raw)
+      if (op === 'CLOSE') subs.delete(a)
+      if (op === 'REQ') {
+        const filters = rest as Filter[]
+        subs.set(a, filters)
+        for (const ev of this.events) {
+          if (matchFilters(filters, ev)) socket.send(JSON.stringify(['EVENT', a, ev]))
+        }
+        socket.send(JSON.stringify(['EOSE', a]))
+      }
+      if (op === 'EVENT') {
+        const ev = a as Event
+        const valid = verifyEvent(ev)
+        socket.send(JSON.stringify(['OK', ev.id, valid, valid ? '' : 'bad sig']))
+        if (!valid) return
+        this.published.push(ev)
+        this.events.push(ev)
+        for (const [client, requests] of this.clients) {
+          for (const [id, filters] of requests) {
+            if (matchFilters(filters, ev)) client.send(JSON.stringify(['EVENT', id, ev]))
+          }
+        }
+      }
+    })
+  }
+}
+
+async function bridgeFips(socket: WebSocketRoute, seedUrl: string) {
+  const local = new WebSocket(seedUrl, { perMessageDeflate: false })
+  local.on('error', () => void socket.close())
+  local.on('close', () => void socket.close())
+  local.on('message', (data) =>
+    socket.send(Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data)),
+  )
+  socket.onMessage((data) => {
+    if (local.readyState === WebSocket.OPEN) local.send(data)
+  })
+  socket.onClose(() => local.terminate())
+  await once(local, 'open')
+}
+
+async function wireOrigin(
+  context: BrowserContext,
+  baseURL: string,
+  relay: MemoryRelay,
+  fipsSeedUrl: string,
+) {
+  const headers = await readFile('dist/_headers', 'utf8')
+  const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
+  if (!csp) throw new Error('Missing production CSP')
+  const kit = await kitBundle()
+  await context.route('**/*', async (route) => {
+    const url = new URL(route.request().url())
+    if (await featuredBlock(route)) return
+    if (url.origin === gamesOrigin) {
+      const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
+      return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
+    }
+    if (url.href === loginOrigin + '/bridge') {
+      return route.fulfill({ contentType: 'text/html', body: bridge })
+    }
+    if (url.href === loginOrigin + '/identity.js') {
+      return route.fulfill({ contentType: 'text/javascript', body: kit })
+    }
+    return route.abort()
+  })
+  await context.routeWebSocket('**/*', (ws) => {
+    const href = new URL(ws.url()).href
+    if (href === 'wss://fips1.iris.to/fips') return void bridgeFips(ws, fipsSeedUrl)
+    if (href === 'wss://fips2.iris.to/fips') return ws.close()
+    if (
+      href === 'wss://vault.iris.to/' ||
+      href === 'wss://relay.damus.io/' ||
+      href === 'wss://relay.primal.net/' ||
+      href === 'wss://temp.iris.to/'
+    ) {
+      relay.accept(ws)
+      return
+    }
+    ws.close()
+  })
+}
+
+async function installExtensionSigner(page: Page, sk: Uint8Array, pk: string) {
+  await page.exposeFunction('__signEvent', (draft: Parameters<typeof finalizeEvent>[0]) =>
+    finalizeEvent(draft, sk),
+  )
+  await page.addInitScript((pubkey) => {
+    if (location.hostname === 'games.iris.to') {
+      Object.assign(window, {
+        nostr: {
+          getPublicKey: async () => pubkey,
+          signEvent: async (draft: unknown) =>
+            (window as unknown as { __signEvent: (d: unknown) => Promise<unknown> }).__signEvent(draft),
+        },
+      })
+    }
+  }, pk)
+}
+
+async function signInWithExtension(page: Page) {
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await page.getByRole('button', { name: 'Sign in with extension', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
+}
+
+test('online friends exchange encrypted FIPS messages and live game invites, plus public follow and private favorite via Profile Card', async ({
+  browser,
+  page,
+  baseURL,
+}) => {
+  const aliceSk = generateSecretKey()
+  const alicePk = getPublicKey(aliceSk)
+  const bobSk = generateSecretKey()
+  const bobPk = getPublicKey(bobSk)
+  const offlineSk = generateSecretKey()
+  const offlinePk = getPublicKey(offlineSk)
+  const now = Math.floor(Date.now() / 1000)
+
+  const relay = new MemoryRelay()
+  // Profiles (kind 0) including bio (`about`) for the publisher and both users.
+  relay.seed(
+    finalizeEvent(
+      {
+        kind: 0,
+        created_at: now,
+        tags: [],
+        content: JSON.stringify({
+          display_name: 'Iris Games Studio',
+          about: 'Open browser worlds & cozy arcade games.',
+        }),
+      },
+      // Signed as Alice for testing Bob/Alice; shelfAuthor bio is tested via Bob/Alice profile cards too.
+      aliceSk,
+    ),
+  )
+  relay.seed(
+    finalizeEvent(
+      {
+        kind: 0,
+        created_at: now,
+        tags: [],
+        content: JSON.stringify({
+          display_name: 'Alice',
+          about: 'Loves spherical worlds and speedrunning Pond Hop.',
+        }),
+      },
+      aliceSk,
+    ),
+  )
+  relay.seed(
+    finalizeEvent(
+      {
+        kind: 0,
+        created_at: now,
+        tags: [],
+        content: JSON.stringify({
+          display_name: 'Bob',
+          about: 'Multiplayer host & retro arcade fan.',
+        }),
+      },
+      bobSk,
+    ),
+  )
+  relay.seed(
+    finalizeEvent(
+      {
+        kind: 0,
+        created_at: now,
+        tags: [],
+        content: JSON.stringify({ display_name: 'Offline Sam' }),
+      },
+      offlineSk,
+    ),
+  )
+
+  // Alice follows Bob & Offline Sam; Bob follows Alice.
+  relay.seed(
+    finalizeEvent(
+      {
+        kind: 3,
+        created_at: now - 10,
+        tags: [
+          ['p', bobPk, '', 'Bob'],
+          ['p', offlinePk, '', 'Offline Sam'],
+        ],
+        content: '',
+      },
+      aliceSk,
+    ),
+  )
+  relay.seed(
+    finalizeEvent(
+      {
+        kind: 3,
+        created_at: now - 10,
+        tags: [['p', alicePk, '', 'Alice']],
+        content: '',
+      },
+      bobSk,
+    ),
+  )
+
+  const seed = await startLocalFipsWebSocketSeed()
+  const bobContext = await browser.newContext({ serviceWorkers: 'block' })
+  const errors: string[] = []
+  page.on('pageerror', (err) => errors.push(`alice: ${err.message}`))
+
+  try {
+    await wireOrigin(page.context(), baseURL!, relay, seed.url)
+    await wireOrigin(bobContext, baseURL!, relay, seed.url)
+
+    const bobPage = await bobContext.newPage()
+    bobPage.on('pageerror', (err) => errors.push(`bob: ${err.message}`))
+
+    await installExtensionSigner(page, aliceSk, alicePk)
+    await installExtensionSigner(bobPage, bobSk, bobPk)
+
+    await page.goto(gamesOrigin + '/?games')
+    await bobPage.goto(gamesOrigin + '/?games')
+
+    await signInWithExtension(page)
+    await signInWithExtension(bobPage)
+
+    // 1. Alice clicks the publisher on a Store card -> opens Profile Card modal.
+    await page.locator(`article [data-publisher="${shelfAuthor}"]`).first().click()
+    const profileCard = page.getByTestId('profile-card')
+    await expect(profileCard).toBeVisible()
+    await expect(profileCard.getByTestId('profile-favorite')).toHaveAttribute('aria-pressed', 'false')
+    await expect(profileCard.getByTestId('profile-follow')).toHaveText('Follow')
+
+    // Private Favorite: local-only, publishes ZERO Nostr events!
+    const publishedBeforeFav = relay.published.length
+    await profileCard.getByTestId('profile-favorite').click()
+    await expect(profileCard.getByTestId('profile-favorite')).toHaveAttribute('aria-pressed', 'true')
+    await expect(profileCard).toContainText('private favorites')
+    expect(relay.published.length).toBe(publishedBeforeFav)
+
+    // Public Follow: safely merges onto Alice's kind-3 list (keeping Bob & Offline Sam!) and adds shelfAuthor.
+    await profileCard.getByTestId('profile-follow').click()
+    await expect(profileCard.getByTestId('profile-follow')).toHaveText('Following', { timeout: 10_000 })
+    const followEvents = relay.published.filter((e) => e.kind === 3 && e.pubkey === alicePk)
+    expect(followEvents.length).toBeGreaterThanOrEqual(1)
+    const latestFollowTags = followEvents.at(-1)!.tags
+    expect(latestFollowTags.some((t) => t[0] === 'p' && t[1] === bobPk)).toBe(true)
+    expect(latestFollowTags.some((t) => t[0] === 'p' && t[1] === offlinePk)).toBe(true)
+    expect(latestFollowTags.some((t) => t[0] === 'p' && t[1] === shelfAuthor)).toBe(true)
+
+    // Close Profile Card with Escape and confirm private favorite persists across reload.
+    await page.keyboard.press('Escape')
+    await expect(profileCard).not.toBeVisible()
+    await page.reload()
+    await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
+    await expect(page.locator(`article [data-publisher="${shelfAuthor}"] .iris-favorite-star`).first()).toBeVisible()
+
+    // 2. Bob goes online via Friends -> publishes NIP-38 with a valid ['fips', '02...'|'03...'] tag.
+    await bobPage.getByRole('button', { name: 'Friends', exact: true }).click()
+    await bobPage.getByRole('button', { name: 'Go online', exact: true }).click()
+    await expect
+      .poll(() =>
+        relay.published.some(
+          (e) =>
+            e.kind === PRESENCE_KIND &&
+            e.pubkey === bobPk &&
+            e.tags.some((t) => t[0] === 'fips' && /^0[23][0-9a-f]{64}$/.test(t[1] ?? '')),
+        ),
+      )
+      .toBe(true)
+    // Bob closes Friends so we also test unread indicator arriving in the background!
+    await bobPage.keyboard.press('Escape')
+
+    // 3. Alice opens Friends, goes online, loads friends, sees Bob online and Offline Sam offline.
+    await page.getByRole('button', { name: 'Friends', exact: true }).click()
+    await page.getByRole('button', { name: 'Go online', exact: true }).click()
+    await expect
+      .poll(() =>
+        relay.published.some(
+          (e) =>
+            e.kind === PRESENCE_KIND &&
+            e.pubkey === alicePk &&
+            e.tags.some((t) => t[0] === 'fips' && /^0[23][0-9a-f]{64}$/.test(t[1] ?? '')),
+        ),
+      )
+      .toBe(true)
+
+    await page.getByRole('button', { name: 'Load friends', exact: true }).click()
+    const bobRow = page.locator(`[data-friend="${bobPk}"]`)
+    await expect(bobRow.getByRole('button', { name: 'Message Bob' })).toBeVisible({ timeout: 10_000 })
+
+    // Offline friend still falls back cleanly to Invite / Iris Chat.
+    const offlineRow = page.locator(`[data-friend="${offlinePk}"]`)
+    await expect(offlineRow.getByRole('button', { name: 'Invite Offline Sam' })).toBeVisible()
+
+    // Clicking Bob's name opens Bob's Profile Card showing bio + "Follows you" + live Message button.
+    await bobRow.getByRole('button', { name: 'View profile for Bob' }).click()
+    const bobCard = page.getByTestId('profile-card')
+    const shotDir = process.env.CAPTURE_SHOTS
+    await expect(bobCard).toBeVisible()
+    await expect(bobCard.getByTestId('profile-about')).toContainText('Multiplayer host')
+    await expect(bobCard.getByTestId('profile-follows-you')).toBeVisible()
+    if (shotDir) await page.screenshot({ path: `${shotDir}/profile-card.png` })
+
+    // Clicking Message from Bob's Profile Card opens the live FIPS DM thread with Bob!
+    await bobCard.getByTestId('profile-message').click()
+    await expect(bobCard).not.toBeVisible()
+    const dmInput = page.getByRole('textbox', { name: 'Direct message' })
+    await expect(dmInput).toBeVisible()
+
+    // Alice sends a direct message AND a 1-click live game invite over FIPS.
+    const relayCountBeforeDm = relay.published.length
+    await dmInput.fill('Hey Bob, ready to play?')
+    await page.getByRole('button', { name: 'Send direct message' }).click()
+    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('Hey Bob, ready to play?')
+    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('Delivered', { timeout: 10_000 })
+
+    await page.getByRole('button', { name: /Send .* invite to Bob/ }).click()
+    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('Game invite')
+
+    // 4. Bob sees the live unread badge on the Store Friends button, opens Friends -> Alice's message is right there!
+    const bobFriendsBtn = bobPage.getByRole('button', { name: 'Friends', exact: true })
+    await expect(bobFriendsBtn).toHaveClass(/unread/, { timeout: 10_000 })
+    await bobFriendsBtn.click()
+    const aliceQuickRow = bobPage.locator(`[data-friend="${alicePk}"]`)
+    await expect(aliceQuickRow.getByRole('button', { name: /Message/ })).toBeVisible({ timeout: 10_000 })
+    await aliceQuickRow.getByRole('button', { name: /Message/ }).click()
+
+    const bobLog = bobPage.getByRole('log', { name: 'Direct messages' })
+    await expect(bobLog).toContainText('Hey Bob, ready to play?')
+    await expect(bobLog).toContainText('Game invite')
+    await expect(bobLog.locator('a.invite-card')).toHaveAttribute('href', /^https:\/\/games\.iris\.to\//)
+
+    // Bob replies live over FIPS -> Alice receives immediately!
+    await bobPage.getByRole('textbox', { name: 'Direct message' }).fill('On my way!')
+    await bobPage.getByRole('button', { name: 'Send direct message' }).click()
+    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('On my way!', { timeout: 10_000 })
+    await expect(bobLog).toContainText('Delivered', { timeout: 10_000 })
+    if (shotDir) await page.screenshot({ path: `${shotDir}/dm-desktop.png` })
+
+    // Verify ZERO DM content or kind-4/1059/1060 events ever touched the Nostr relay!
+    const dmRelayEvents = relay.published.slice(relayCountBeforeDm).filter((e) => e.kind !== PRESENCE_KIND)
+    expect(dmRelayEvents).toEqual([])
+    expect(
+      relay.published.some(
+        (e) => e.content.includes('Hey Bob') || e.content.includes('On my way'),
+      ),
+    ).toBe(false)
+
+    // 5. Verify narrow mobile viewport (360px) has zero horizontal overflow in Friends DM & Profile Card.
+    await page.setViewportSize({ width: 360, height: 740 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+    if (shotDir) await page.screenshot({ path: `${shotDir}/dm-mobile.png` })
+
+    // Also test npub direct lookup and verify row actions fit cleanly within the 360px dialog.
+    await page.getByRole('button', { name: 'Back to friends' }).click()
+    const mobileDialog = await page.getByRole('dialog', { name: 'Friends' }).boundingBox()
+    const mobileMsgBtn = await page.locator(`[data-friend="${bobPk}"]`).getByRole('button', { name: 'Message Bob' }).boundingBox()
+    expect(mobileDialog && mobileMsgBtn).toBeTruthy()
+    expect(mobileMsgBtn!.x + mobileMsgBtn!.width).toBeLessThanOrEqual(mobileDialog!.x + mobileDialog!.width)
+    if (shotDir) await page.screenshot({ path: `${shotDir}/friends-mobile.png` })
+    const randomPk = getPublicKey(generateSecretKey())
+    await page.getByLabel('Find a friend').fill(npubEncode(randomPk))
+    await expect(page.getByRole('button', { name: 'View profile' })).toBeVisible()
+
+    expect(errors).toEqual([])
+  } finally {
+    await bobContext.close()
+    await seed.close()
+  }
+})

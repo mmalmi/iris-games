@@ -268,8 +268,13 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   }, viewerPk)
 
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) {
+      ws.close()
+      return
+    }
     ws.onMessage((raw) => {
-      const msg = JSON.parse(String(raw))
+      if (typeof raw !== 'string') return
+      const msg = JSON.parse(raw)
       const [type, a, b] = msg
       if (type === 'EVENT') {
         publishedEvents.push({ kind: a.kind, content: a.content, tags: a.tags })

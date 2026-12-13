@@ -16,6 +16,7 @@
   import { shelf } from './shelf'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from './playtime'
   import { readSavedViewer } from './publisher-directory'
+  import { friendChatStore } from './friend-chat'
   import { loadPhysics } from './physics'
   import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World, type Item } from './world'
   import { readLocation, writeLocation, samePose, type PoseState, type SavedLocation } from './location'
@@ -1031,6 +1032,7 @@
         {/if}
         <button
           class="glass square people"
+          class:unread={$friendChatStore.totalUnread > 0}
           aria-label="Friends"
           aria-keyshortcuts="P Shift+Tab"
           title="Friends (P)"

@@ -3,6 +3,9 @@
   import type { Account } from './accounts'
   export let link: string, game: string, login: () => void, account: Account | undefined
   export let friends: boolean
+  export let dmPubkey: string | null = null
+  export let onClearDm: (() => void) | undefined = undefined
+  export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   let copied = false,
     error = '',
     field: HTMLInputElement
@@ -47,7 +50,16 @@
 {/if}
 {#if friends}
   {#await import('./Friends.svelte') then Friends}
-    <svelte:component this={Friends.default} {account} {link} {game} {login} />
+    <svelte:component
+      this={Friends.default}
+      {account}
+      {link}
+      {game}
+      {login}
+      {dmPubkey}
+      {onClearDm}
+      {onOpenProfile}
+    />
   {:catch}
     <p role="alert">Couldn’t load friends. Refresh to get the latest version.</p>
     <button type="button" onclick={() => location.reload()}>Refresh page</button>

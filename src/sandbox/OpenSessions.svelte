@@ -11,8 +11,10 @@
     watchPublishers,
   } from '../publisher-directory'
   import { accessLabel, discoverOpenSessions, rankOpenSessions, SESSION_HEARTBEAT_MS, type OpenSession } from './lobby'
+  import { userRelations } from '../user-relations'
 
   export let count = 0
+  export let onOpenProfile: ((pubkey: string) => void) | undefined = undefined
   let dialog: HTMLDialogElement
   let sessions: OpenSession[] = []
   let busy = false
@@ -123,7 +125,21 @@
   {:else if profiles && ranked.length}
     <div class="list">
       {#each ranked as session (session.id)}
-        <a class="row" href={session.joinUrl}>
+        <a
+          class="row"
+          href={session.joinUrl}
+          onclick={(e) => {
+            if (
+              onOpenProfile &&
+              !session.anonymous &&
+              e.target instanceof Element &&
+              e.target.closest('[data-publisher]')
+            ) {
+              e.preventDefault()
+              onOpenProfile(session.host)
+            }
+          }}
+        >
           <div class="info">
             <div class="top">
               <strong>{session.title}</strong>
@@ -137,6 +153,7 @@
                   pubkey={session.host}
                   profile={$publisherDirectory.profiles.get(session.host)}
                   relationship={relationshipFor($publisherDirectory, session.host)}
+                  favorite={$userRelations.favorites.has(session.host)}
                   size={20}
                 />
               {/if}

@@ -13,6 +13,7 @@
   import { parsePond, type PondSpec } from './pond/spec'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from './playtime'
   import { readSavedViewer } from './publisher-directory'
+  import { friendChatStore } from './friend-chat'
   export let pond: { spec: PondSpec; scoreId: string } | undefined = undefined
   let spec = pond?.spec
   let failed = false
@@ -97,6 +98,7 @@
       >
       <button
         class="glass square"
+        class:unread={$friendChatStore.totalUnread > 0}
         aria-label="Friends"
         aria-keyshortcuts="P Shift+Tab"
         title="Friends (P)"

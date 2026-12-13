@@ -5,11 +5,13 @@ import { directoryRelays as relays } from './relays.ts'
 import {
   PUBLIC_SOCIAL_ROOT,
   computeRelationship,
+  computeSocialContext,
   discoveryRoot,
   emptyRelationship,
   evaluateSessionAccess,
   isHexPubkey,
   parseProfileEvent,
+  type FollowedBySummary,
   type PublisherProfile,
   type PublisherRelationship,
   type SessionAccess,
@@ -50,6 +52,7 @@ const profiles = new Map<string, PublisherProfile>()
 const relationships = new Map<string, PublisherRelationship>()
 const fetchedProfiles = new Set<string>()
 const fetchedViewerLists = new Set<string>()
+const fetchedSubjectFollows = new Set<string>()
 let version = 0
 
 function makeState(): PublisherDirectoryState {
@@ -72,6 +75,34 @@ function emit() {
 
 export function relationshipFor(state: PublisherDirectoryState, pubkey: string): PublisherRelationship {
   return state.relationships.get(pubkey) ?? emptyRelationship(pubkey, state.viewer, state.publicGraph)
+}
+
+export function socialContextFor(
+  pubkey: string,
+  limit = 3,
+): { followedBy: FollowedBySummary; followsViewer: boolean } {
+  if (!graph || !isHexPubkey(pubkey)) {
+    return { followedBy: { pubkeys: [], total: 0 }, followsViewer: false }
+  }
+  return computeSocialContext(graph, pubkey, currentViewer, effectiveRoot, limit)
+}
+
+export function directFollowsFor(viewer: string | null): Set<string> {
+  if (!graph || !viewer || !isHexPubkey(viewer)) return new Set()
+  const { ids } = graph.getInternalData()
+  if (!ids.has(viewer)) return new Set()
+  const out = new Set<string>()
+  for (const pk of graph.getFollowedByUser(viewer)) {
+    if (isHexPubkey(pk) && pk !== viewer) out.add(pk)
+  }
+  return out
+}
+
+export function isDirectlyFollowing(viewer: string | null, subject: string): boolean {
+  if (!graph || !viewer || !isHexPubkey(viewer) || !isHexPubkey(subject) || viewer === subject) return false
+  const { ids } = graph.getInternalData()
+  if (!ids.has(viewer) || !ids.has(subject)) return false
+  return graph.isFollowing(viewer, subject)
 }
 
 export function readSavedViewer(): string | null {
@@ -491,7 +522,8 @@ export async function fetchPublisherContext(authors: readonly string[], signal: 
   try {
     await Promise.all(subscriptions)
   } finally {
-    await Promise.all(subs.map((sub) => sub.close()))
+    await Promise.allSettled(subs.map((sub) => sub.close()))
+    await Promise.resolve()
     pool.destroy()
   }
 
@@ -521,6 +553,68 @@ export async function fetchPublisherContext(authors: readonly string[], signal: 
       await ingestGraphEvents([...latestGraph.values()])
     }
   }
+}
+
+/**
+ * Fetch one inspected user's latest kind-3 follow list on demand (e.g. when opening
+ * their Profile Card) so "Follows you" reflects live relay data.
+ */
+export async function fetchSubjectFollowList(subject: string, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted()
+  if (!isHexPubkey(subject) || fetchedSubjectFollows.has(subject)) return
+  const [{ SimplePool }, { verifyEvent }] = await Promise.all([
+    import('nostr-tools/pool'),
+    import('nostr-tools/pure'),
+  ])
+  signal.throwIfAborted()
+  const pool = new SimplePool({ enableReconnect: false })
+  let newest: Event | null = null
+  let budget = 8
+  pool.verifyEvent = (ev) => {
+    if (--budget < 0 || ev.kind !== 3 || ev.pubkey !== subject) return false
+    return isBoundedGraphEvent(ev) && verifyEvent(ev)
+  }
+  const abort = AbortSignal.any([signal, AbortSignal.timeout(3500)])
+  let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
+  let settled = false
+  try {
+    await new Promise<void>((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        abort.removeEventListener('abort', finish)
+        resolve()
+      }
+      abort.addEventListener('abort', finish, { once: true })
+      sub = pool.subscribe(
+        relays,
+        { kinds: [3], authors: [subject], limit: 1 },
+        {
+          abort,
+          maxWait: 2500,
+          onevent(ev) {
+            settled = true
+            if (!newest || ev.created_at > newest.created_at || (ev.created_at === newest.created_at && ev.id < newest.id)) {
+              newest = ev
+            }
+          },
+          oneose() {
+            settled = true
+            finish()
+          },
+          onclose: finish,
+        },
+      )
+    })
+  } finally {
+    await sub?.close()
+    await Promise.resolve()
+    pool.destroy()
+  }
+  if (signal.aborted) return
+  if (settled || newest) fetchedSubjectFollows.add(subject)
+  if (newest) await ingestGraphEvents([newest])
 }
 
 /**

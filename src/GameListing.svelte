@@ -20,6 +20,7 @@
   import { coverStyle, formatGameTitle, mergeStoreGames, type StoreGame } from './store-catalog'
   import { formatDuration, formatLastPlayed } from './playtime'
   import { gamePersonal, noteGameAction } from './game-linear-store'
+  import { userRelations } from './user-relations'
 
   interface Props {
     address: ListingAddress | null
@@ -31,6 +32,7 @@
     onOpenSettings: () => void
     onToggleSave: (game: StoreGame) => void
     onInvite: (game: StoreGame) => void
+    onOpenProfile?: (pubkey: string, fallbackName?: string) => void
   }
 
   let {
@@ -43,6 +45,7 @@
     onOpenSettings,
     onToggleSave,
     onInvite,
+    onOpenProfile,
   }: Props = $props()
 
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
@@ -321,14 +324,33 @@
       <div class="hero-body">
         <h2>{resolvedGame.name}</h2>
         <div class="pub-row">
-          <Publisher
-            pubkey={resolvedGame.author}
-            profile={$publisherDirectory.profiles.get(resolvedGame.author)}
-            relationship={relationshipFor($publisherDirectory, resolvedGame.author)}
-            fallback={resolvedGame.publisher}
-            size={22}
-            suffix={resolvedGame.version ? 'v' + resolvedGame.version : ''}
-          />
+          {#if onOpenProfile}
+            <button
+              type="button"
+              class="pub-trigger"
+              onclick={() => onOpenProfile(resolvedGame.author, resolvedGame.publisher)}
+            >
+              <Publisher
+                pubkey={resolvedGame.author}
+                profile={$publisherDirectory.profiles.get(resolvedGame.author)}
+                relationship={relationshipFor($publisherDirectory, resolvedGame.author)}
+                fallback={resolvedGame.publisher}
+                favorite={$userRelations.favorites.has(resolvedGame.author)}
+                size={22}
+                suffix={resolvedGame.version ? 'v' + resolvedGame.version : ''}
+              />
+            </button>
+          {:else}
+            <Publisher
+              pubkey={resolvedGame.author}
+              profile={$publisherDirectory.profiles.get(resolvedGame.author)}
+              relationship={relationshipFor($publisherDirectory, resolvedGame.author)}
+              fallback={resolvedGame.publisher}
+              favorite={$userRelations.favorites.has(resolvedGame.author)}
+              size={22}
+              suffix={resolvedGame.version ? 'v' + resolvedGame.version : ''}
+            />
+          {/if}
         </div>
         <div class="tags">
           <span>{resolvedGame.genre}</span>
@@ -660,6 +682,28 @@
     color: #c2c5df;
     font-size: 15px;
     min-width: 0;
+  }
+  .pub-trigger {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px 3px 4px;
+    margin-left: -4px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    max-width: 100%;
+    transition: background 0.14s, color 0.14s;
+  }
+  .pub-trigger:hover {
+    background: #ffffff12;
+    color: #fff;
+  }
+  .pub-trigger:focus-visible {
+    outline: 2px solid var(--lime);
+    outline-offset: 2px;
   }
   .tags {
     display: flex;

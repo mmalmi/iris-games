@@ -44,10 +44,11 @@ async function lookup(kind: 0 | 3, authors: string[], signal: AbortSignal) {
     return verifyEvent(e)
   }
   const abort = AbortSignal.any([signal, AbortSignal.timeout(4500)])
+  let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
   try {
     await new Promise<void>((resolve) => {
       abort.addEventListener('abort', () => resolve(), { once: true })
-      pool.subscribe(
+      sub = pool.subscribe(
         relays,
         { kinds: [kind], authors, limit: authors.length },
         {
@@ -68,6 +69,8 @@ async function lookup(kind: 0 | 3, authors: string[], signal: AbortSignal) {
       )
     })
   } finally {
+    await sub?.close()
+    await Promise.resolve()
     pool.destroy()
   }
   signal.throwIfAborted()

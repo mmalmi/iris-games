@@ -1,5 +1,6 @@
 <script lang="ts">
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
+  import FavoriteStar from '@iris/svelte-ui/FavoriteStar.svelte'
   import SocialDistanceBadge from '@iris/svelte-ui/SocialDistanceBadge.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import {
@@ -18,6 +19,7 @@
     fallback?: string
     size?: number
     suffix?: string
+    favorite?: boolean
     class?: string
   }
 
@@ -28,6 +30,7 @@
     fallback = '',
     size = 20,
     suffix = '',
+    favorite = false,
     class: className = '',
   }: Props = $props()
 
@@ -73,6 +76,7 @@
     {/if}
   </span>
   <span class="pub-name" dir="auto">{name}</span>
+  {#if favorite}<FavoriteStar favorite />{/if}
   {#if suffix}<span class="pub-sep" aria-hidden="true">·</span><span class="pub-suffix">{suffix}</span>{/if}
 </span>
 

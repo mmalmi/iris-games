@@ -253,7 +253,7 @@
           <span class="row-copy">
             <strong>Show online presence</strong>
             <span class="sub">
-              Lets signed-in friends see when you’re online on Iris Games. Off by default.
+              Lets signed-in friends see when you’re online and message you live on Iris Games. Off by default.
             </span>
           </span>
           <span class="switch">
