@@ -2,6 +2,8 @@
   import { onDestroy } from 'svelte'
   import type { Account } from './accounts'
   import { chatAddress, findFriends, follows, nameBatch, withNames, type Friend } from './friends'
+  import { isPresenceEnabled } from './playtime'
+  import type { FriendPresence } from './presence'
   import { ingestGraphEvents } from './publisher-directory'
   import Icon from './Icon.svelte'
 
@@ -13,6 +15,7 @@
   let owner = ''
   let request = new AbortController()
   let people: Friend[] | undefined
+  let presence = new Map<string, FriendPresence>()
   let shown = 0
   let term = ''
   let busy = false
@@ -30,6 +33,7 @@
     request = new AbortController()
     owner = next
     people = selected = undefined
+    presence = new Map()
     shown = 0
     target = term = ''
     busy = failed = false
@@ -51,7 +55,23 @@
       const start = shown
       shown = Math.min(list.length, shown + nameBatch)
       const page = await withNames(list.slice(start, shown), signal)
-      if (!signal.aborted) people = [...list.slice(0, start), ...page, ...list.slice(shown)]
+      if (!signal.aborted) {
+        people = [...list.slice(0, start), ...page, ...list.slice(shown)]
+        if (isPresenceEnabled() && page.length) {
+          void import('./presence')
+            .then(({ fetchFriendsPresence }) =>
+              fetchFriendsPresence(
+                page.map((p) => p.pubkey),
+                signal,
+              ),
+            )
+            .then((found) => {
+              if (signal.aborted || !found.size) return
+              presence = new Map([...presence, ...found])
+            })
+            .catch(() => {})
+        }
+      }
     } catch {
       if (!signal.aborted) failed = true
     } finally {
@@ -149,13 +169,27 @@
     <div class="people">
       {#each matches as person (person.pubkey)}
         {@const short = person.npub.slice(0, 12) + '…' + person.npub.slice(-6)}
+        {@const status = presence.get(person.pubkey)}
         <div class="person">
           <span class="avatar" aria-hidden="true" style:--hue={parseInt(person.pubkey.slice(0, 2), 16) * 1.4}>
             {Array.from(person.name || person.npub[5])[0].toUpperCase()}
           </span>
           <div class="identity">
             <strong dir="auto">{person.name || short}</strong>
-            {#if person.name}<small>{short}</small>{/if}
+            {#if status}
+              <small class="status-line" class:playing={status.status === 'playing'}>
+                <span class="status-dot" aria-hidden="true"></span>
+                {#if status.status === 'playing' && status.gameName}
+                  {#if status.listingPath}
+                    <a class="playing-link" href={status.listingPath}>Playing {status.gameName}</a>
+                  {:else}
+                    Playing {status.gameName}
+                  {/if}
+                {:else}
+                  Online
+                {/if}
+              </small>
+            {:else if person.name}<small>{short}</small>{/if}
           </div>
           {#if link}
             <button aria-label={'Invite ' + (person.name || short)} onclick={() => choose(person)}
@@ -250,6 +284,40 @@
   }
   small {
     font-size: 13px;
+  }
+  .status-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: #9be8a4;
+    max-width: 100%;
+  }
+  .status-line.playing {
+    color: #d5ff78;
+  }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    flex: none;
+  }
+  .playing-link {
+    display: inline;
+    height: auto;
+    padding: 0;
+    background: none;
+    border-radius: 0;
+    color: inherit;
+    font-weight: 560;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .playing-link:hover {
+    background: none;
+    color: #fff;
   }
   input,
   button,

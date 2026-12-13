@@ -19,7 +19,8 @@
   let panel: SocialTab | 'login' = 'friends',
     dialog: HTMLDialogElement
   let active = false,
-    chatStarted = false
+    chatStarted = false,
+    standaloneLogin = false
   let request: AbortController | undefined
   function restore() {
     if (!store || account || request) return
@@ -40,6 +41,7 @@
   onDestroy(() => request?.abort())
   function login() {
     request?.abort()
+    standaloneLogin = false
     panel = 'login'
   }
   async function logout() {
@@ -47,19 +49,24 @@
     await iris.signOut({ localOnly: true })
     iris.destroy()
     account = undefined
+    if (standaloneLogin) close()
   }
   function close() {
     dialog.close()
     active = false
+    standaloneLogin = false
     pause(false)
   }
-  export function show(tab: SocialTab) {
+  export function show(tab: SocialTab | 'login') {
     if (!active) {
       if (document.querySelector('dialog[open]')) return
       selection = link
+      standaloneLogin = tab === 'login'
       pause(true)
       active = true
       dialog.showModal()
+    } else if (tab !== 'login') {
+      standaloneLogin = false
     }
     panel = tab
     if (tab === 'friends') restore()
@@ -84,7 +91,7 @@
 
 <svelte:window onkeydown={keyboard} />
 <dialog
-  aria-label={names[panel]}
+  aria-label={panel === 'login' && account ? 'Your profile' : names[panel]}
   bind:this={dialog}
   oncancel={(e) => {
     e.preventDefault()
@@ -92,7 +99,7 @@
   }}
 >
   <div class="head">
-    <h2>{panel === 'invite' ? 'Invite to play' : names[panel]}</h2>
+    <h2>{panel === 'invite' ? 'Invite to play' : panel === 'login' && account ? 'Your profile' : names[panel]}</h2>
     <button aria-label="Close" onclick={close}><Icon name="close" /></button>
   </div>
   {#if panel !== 'login'}
@@ -125,11 +132,15 @@
           current={account}
           select={(next: Account) => {
             account = next
-            show('friends')
+            if (standaloneLogin) close()
+            else show('friends')
           }}
-          back={() => show('friends')}
+          back={() => (standaloneLogin ? close() : show('friends'))}
           allowGuestEdit={false}
         />
+        {#if account}
+          <button class="signout" type="button" onclick={logout}>Sign out</button>
+        {/if}
       {:catch}<p role="alert">Couldn’t load sign-in.</p>{/await}
     {:else if panel !== 'chat'}
       {#if choices.length}
@@ -280,6 +291,17 @@
   .pick {
     width: 100%;
     font-weight: 550;
+  }
+  .signout {
+    width: 100%;
+    margin-top: 12px;
+    font-weight: 560;
+    color: #ffb8c5;
+    background: #ff5d781a;
+  }
+  .signout:hover {
+    background: #ff5d7830;
+    color: white;
   }
   @media (max-width: 380px) {
     kbd {

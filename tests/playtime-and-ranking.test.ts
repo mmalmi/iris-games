@@ -1,18 +1,32 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import {
   IDLE_TIMEOUT_MS,
   SESSION_GAP_SECONDS,
+  clearAllPlaytime,
+  clearGamePlaytime,
   createActiveClock,
+  formatDuration,
+  formatLastPlayed,
   formatPlaytime,
+  isPersonalizationEnabled,
+  isPlaytimeTrackingEnabled,
+  isPresenceEnabled,
+  isShowPlayingEnabled,
+  listPlayedGames,
+  readGamesSettings,
   readViewerHistory,
   recordGameAction,
   recordGamePlaytime,
   recordGameSearch,
   resetTasteHistory,
+  summarizePlaytime,
+  writeGamesSettings,
   type HistoryStorage,
 } from '../src/playtime.ts'
+import { listingQuery, parseListingAddress } from '../src/haps-address.ts'
+import { GAMES_ORIGIN, PRESENCE_KIND, buildPresenceEvent, parsePresenceEvents } from '../src/presence.ts'
 import {
   GAME_LINEAR_FEATURE_COUNT,
   scoreGameLinear,
@@ -407,4 +421,161 @@ test('sortStoreGames cleanly separates For you, Hot, Latest and Most played whil
     played.slice(0, 2).map((g) => g.packageName),
     ['taste-match', 'brand-new'],
   )
+})
+
+test('local settings toggle playtime tracking, personalization, presence and clearing played times cleanly', () => {
+  const storage = memoryStorage()
+  const author = makePubkey()
+  const viewer = makePubkey()
+  const metaA = {
+    key: `${author}/pond-hop`,
+    author,
+    name: 'Pond Hop',
+    genre: 'Arcade',
+    mode: 'Single player',
+  }
+  const metaB = {
+    key: `${author}/iris-worlds`,
+    author,
+    name: 'Iris Worlds',
+    genre: 'Sandbox',
+    mode: 'Multiplayer',
+  }
+  const now = 1_750_000_000
+
+  // Safe defaults: tracking & local personalization ON; presence & playing strictly OFF.
+  assert.deepEqual(readGamesSettings(storage), {
+    playtimeTracking: true,
+    personalizeForYou: true,
+    showPresence: false,
+    showPlaying: false,
+  })
+  assert.equal(isPlaytimeTrackingEnabled(storage), true)
+  assert.equal(isPersonalizationEnabled(storage), true)
+  assert.equal(isPresenceEnabled(storage), false)
+  assert.equal(isShowPlayingEnabled(storage), false)
+
+  // Record playtime while enabled, then turn tracking OFF and verify no new time or sessions record.
+  recordGamePlaytime(viewer, metaA, 1200, true, now - 600, storage)
+  recordGamePlaytime(viewer, metaB, 9000, true, now - 120, storage)
+  recordGameAction(viewer, metaA, 'save', now - 500, storage)
+
+  writeGamesSettings({ playtimeTracking: false }, storage)
+  assert.equal(isPlaytimeTrackingEnabled(storage), false)
+  assert.equal(recordGamePlaytime(viewer, metaA, 600, true, now, storage), null)
+  assert.equal(readViewerHistory(viewer, storage).games[metaA.key].playSeconds, 1200)
+  assert.equal(readViewerHistory(viewer, storage).games[metaA.key].sessions, 1)
+
+  // Re-enabling resumes tracking cleanly.
+  writeGamesSettings({ playtimeTracking: true }, storage)
+  recordGamePlaytime(viewer, metaA, 60, false, now + 10, storage)
+  assert.equal(readViewerHistory(viewer, storage).games[metaA.key].playSeconds, 1260)
+
+  // Listed played games sort by active time desc and summarize cleanly.
+  const listed = listPlayedGames(viewer, storage)
+  assert.deepEqual(
+    listed.map((g) => g.packageName),
+    ['iris-worlds', 'pond-hop'],
+  )
+  assert.deepEqual(summarizePlaytime(listed), {
+    totalSeconds: 10260,
+    totalSessions: 2,
+    gamesCount: 2,
+  })
+  assert.equal(formatDuration(0), '0m')
+  assert.equal(formatDuration(42), '42s')
+  assert.equal(formatDuration(1260), '21m')
+  assert.equal(formatDuration(9000), '2h 30m')
+  assert.equal(formatDuration(3600), '1h')
+  assert.equal(formatDuration(360_000), '100h')
+  assert.equal(formatLastPlayed(now - 30, now), 'Just now')
+  assert.equal(formatLastPlayed(now - 300, now), '5m ago')
+  assert.equal(formatLastPlayed(now - 7200, now), '2h ago')
+  assert.equal(formatLastPlayed(now - 86_400 * 3, now), '3d ago')
+
+  // Clearing one game removes its playtime while keeping its savedAt flag intact.
+  assert.equal(clearGamePlaytime(viewer, metaA.key, now + 20, storage), true)
+  const afterClearOne = readViewerHistory(viewer, storage)
+  assert.equal(afterClearOne.games[metaA.key].playSeconds, 0)
+  assert.equal(afterClearOne.games[metaA.key].savedAt, now - 500)
+  assert.equal(listPlayedGames(viewer, storage).length, 1)
+
+  // Clearing all removes remaining playtimes and drops unsaved entries.
+  assert.equal(clearAllPlaytime(viewer, now + 30, storage), true)
+  assert.equal(listPlayedGames(viewer, storage).length, 0)
+  assert.equal(readViewerHistory(viewer, storage).games[metaB.key], undefined)
+  assert.equal(readViewerHistory(viewer, storage).games[metaA.key]?.savedAt, now - 500)
+
+  // showPlaying is gated on showPresence being true.
+  writeGamesSettings({ showPlaying: true, showPresence: false }, storage)
+  assert.equal(isPresenceEnabled(storage), false)
+  assert.equal(isShowPlayingEnabled(storage), false)
+  writeGamesSettings({ showPresence: true }, storage)
+  assert.equal(isPresenceEnabled(storage), true)
+  assert.equal(isShowPlayingEnabled(storage), true)
+})
+
+test('listingQuery and parseListingAddress round trip strictly without host or extra parameters', () => {
+  const author = makePubkey()
+  const q = listingQuery({ author, name: 'pond-hop' })
+  assert.ok(q.startsWith('?listing=npub1'))
+  assert.deepEqual(parseListingAddress(q), { author, name: 'pond-hop' })
+  assert.throws(() => parseListingAddress(q + '&relay=wss://evil.example'))
+  assert.throws(() => parseListingAddress('?listing=not-an-npub/pond-hop'))
+  assert.throws(() => parseListingAddress('?listing='))
+  assert.throws(() => parseListingAddress('?game=npub1invalid/pond-hop'))
+})
+
+test('NIP-38 presence builds and verifies online, playing and clear events safely', () => {
+  const skA = generateSecretKey()
+  const pkA = getPublicKey(skA)
+  const skB = generateSecretKey()
+  const pkB = getPublicKey(skB)
+  const author = makePubkey()
+  const now = 1_750_000_000
+
+  const onlineEv = finalizeEvent(buildPresenceEvent({ mode: 'online', nowSec: now }), skA)
+  assert.equal(onlineEv.kind, PRESENCE_KIND)
+
+  const playingEv = finalizeEvent(
+    buildPresenceEvent({
+      mode: 'playing',
+      game: { author, packageName: 'pond-hop', name: 'Pond Hop' },
+      nowSec: now,
+    }),
+    skB,
+  )
+  const parsed = parsePresenceEvents([onlineEv, playingEv], now + 10)
+  assert.equal(parsed.get(pkA)?.status, 'online')
+  assert.equal(parsed.get(pkB)?.status, 'playing')
+  assert.equal(parsed.get(pkB)?.gameName, 'Pond Hop')
+  assert.equal(parsed.get(pkB)?.gameKey, `${author}/pond-hop`)
+  assert.equal(parsed.get(pkB)?.listingPath, './' + listingQuery({ author, name: 'pond-hop' }))
+
+  // Clearing presence removes the user from active presence map.
+  const clearEv = finalizeEvent(buildPresenceEvent({ mode: 'clear', nowSec: now + 5 }), skB)
+  const afterClear = parsePresenceEvents([playingEv, clearEv], now + 10)
+  assert.equal(afterClear.has(pkB), false)
+
+  // Expired presence is ignored.
+  assert.equal(parsePresenceEvents([onlineEv], now + 400).has(pkA), false)
+
+  // Untrusted external `r` URL is never turned into a listing link.
+  const untrustedRef = finalizeEvent(
+    {
+      kind: PRESENCE_KIND,
+      created_at: now,
+      tags: [
+        ['d', 'iris-games'],
+        ['r', 'https://evil.example/?listing=bad'],
+        ['expiration', String(now + 180)],
+      ],
+      content: 'Pond Hop',
+    },
+    skB,
+  )
+  const parsedUntrusted = parsePresenceEvents([untrustedRef], now + 10)
+  assert.equal(parsedUntrusted.get(pkB)?.status, 'playing')
+  assert.equal(parsedUntrusted.get(pkB)?.listingPath, undefined)
+  assert.ok(GAMES_ORIGIN === 'https://games.iris.to')
 })

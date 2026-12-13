@@ -1,20 +1,26 @@
 import { writable } from 'svelte/store'
 import type { GameLinearModelState, GameLinearSummary, RankableGame } from './game-linear.ts'
 import {
+  clearAllPlaytime,
+  clearGamePlaytime,
   hasStoredViewerHistory,
+  readGamesSettings,
   readViewerHistory,
   recordGameAction,
   recordGameSearch,
   resetTasteHistory,
   viewerKey,
+  writeGamesSettings,
   type GameHistoryEntry,
   type GameMeta,
+  type GamesSettings,
 } from './playtime.ts'
 import type { PublisherRelationship } from './publisher-trust.ts'
 
 export interface GamePersonalState {
   viewer: string
   history: Record<string, GameHistoryEntry>
+  settings: GamesSettings
   summary: GameLinearSummary
   scores: ReadonlyMap<string, number>
   version: number
@@ -41,14 +47,16 @@ let currentRelationFor: ((author: string) => PublisherRelationship | null) | und
 let model: GameLinearModelState | undefined
 let scores: ReadonlyMap<string, number> = EMPTY_SCORES
 let historyMap: Record<string, GameHistoryEntry> = {}
+let settingsState: GamesSettings = readGamesSettings()
 let version = 0
 
 function makeState(): GamePersonalState {
   return {
     viewer: currentViewer,
     history: historyMap,
-    summary: model?.summary ?? EMPTY_SUMMARY,
-    scores,
+    settings: settingsState,
+    summary: settingsState.personalizeForYou ? (model?.summary ?? EMPTY_SUMMARY) : EMPTY_SUMMARY,
+    scores: settingsState.personalizeForYou ? scores : EMPTY_SCORES,
     version,
   }
 }
@@ -70,9 +78,10 @@ function loadLinear(): Promise<LinearModule> {
 }
 
 function recomputeSync(): void {
+  settingsState = readGamesSettings()
   const bucket = readViewerHistory(currentViewer)
   historyMap = bucket.games
-  if (!mod) {
+  if (!settingsState.personalizeForYou || !mod) {
     model = undefined
     scores = EMPTY_SCORES
     emit()
@@ -88,9 +97,23 @@ function recomputeSync(): void {
   emit()
 }
 
+function ensureLinearIfNeeded(vk: string): void {
+  if (!settingsState.personalizeForYou || !hasStoredViewerHistory(vk)) return
+  if (mod) {
+    recomputeSync()
+    return
+  }
+  void loadLinear()
+    .then(() => {
+      if (currentViewer !== vk) return
+      recomputeSync()
+    })
+    .catch(() => {})
+}
+
 /**
  * Sync local gaming history and lazily train/score the Bayesian Ridge model
- * ONLY when stored history exists (zero cold-start cost for fresh visitors).
+ * ONLY when stored history exists and personalization is enabled (zero cold-start cost).
  */
 export function syncGamePersonal(
   viewerPubkey: string | null | undefined,
@@ -101,8 +124,16 @@ export function syncGamePersonal(
   currentViewer = vk
   currentGames = games
   currentRelationFor = relationFor
+  settingsState = readGamesSettings()
   const bucket = readViewerHistory(vk)
   historyMap = bucket.games
+
+  if (!settingsState.personalizeForYou) {
+    model = undefined
+    scores = EMPTY_SCORES
+    emit()
+    return
+  }
 
   if (mod) {
     recomputeSync()
@@ -110,13 +141,7 @@ export function syncGamePersonal(
   }
 
   emit()
-  if (!hasStoredViewerHistory(vk)) return
-  void loadLinear()
-    .then(() => {
-      if (currentViewer !== vk) return
-      recomputeSync()
-    })
-    .catch(() => {})
+  ensureLinearIfNeeded(vk)
 }
 
 export function noteGameAction(
@@ -127,40 +152,76 @@ export function noteGameAction(
   const vk = viewerKey(viewerPubkey)
   currentViewer = vk
   recordGameAction(vk, meta, kind)
-  if (mod) {
+  settingsState = readGamesSettings()
+  historyMap = readViewerHistory(vk).games
+  if (mod && settingsState.personalizeForYou) {
     recomputeSync()
     return
   }
-  historyMap = readViewerHistory(vk).games
   emit()
-  if (!hasStoredViewerHistory(vk)) return
-  void loadLinear()
-    .then(() => {
-      if (currentViewer !== vk) return
-      recomputeSync()
-    })
-    .catch(() => {})
+  ensureLinearIfNeeded(vk)
 }
 
 export function noteGameSearch(viewerPubkey: string | null | undefined, query: string): void {
   const vk = viewerKey(viewerPubkey)
   if (!recordGameSearch(vk, query)) return
   currentViewer = vk
-  if (mod) {
+  settingsState = readGamesSettings()
+  if (mod && settingsState.personalizeForYou) {
     recomputeSync()
     return
   }
-  void loadLinear()
-    .then(() => {
-      if (currentViewer !== vk) return
-      recomputeSync()
-    })
-    .catch(() => {})
+  ensureLinearIfNeeded(vk)
 }
 
 export function clearPersonalTaste(viewerPubkey: string | null | undefined): void {
   const vk = viewerKey(viewerPubkey)
   currentViewer = vk
   resetTasteHistory(vk)
+  recomputeSync()
+}
+
+export function setPlaytimeTracking(enabled: boolean): void {
+  settingsState = writeGamesSettings({ playtimeTracking: enabled })
+  emit()
+}
+
+export function setShowPresence(enabled: boolean): void {
+  settingsState = writeGamesSettings({ showPresence: enabled })
+  emit()
+}
+
+export function setShowPlaying(enabled: boolean): void {
+  settingsState = writeGamesSettings({ showPlaying: enabled })
+  emit()
+}
+
+export function setPersonalizeForYou(enabled: boolean): void {
+  settingsState = writeGamesSettings({ personalizeForYou: enabled })
+  if (!enabled) {
+    model = undefined
+    scores = EMPTY_SCORES
+    emit()
+    return
+  }
+  if (mod) {
+    recomputeSync()
+  } else {
+    emit()
+    ensureLinearIfNeeded(currentViewer)
+  }
+}
+
+export function removeGamePlaytime(viewerPubkey: string | null | undefined, gameKey: string): void {
+  const vk = viewerKey(viewerPubkey)
+  currentViewer = vk
+  if (!clearGamePlaytime(vk, gameKey)) return
+  recomputeSync()
+}
+
+export function clearAllViewerPlaytime(viewerPubkey: string | null | undefined): void {
+  const vk = viewerKey(viewerPubkey)
+  currentViewer = vk
+  if (!clearAllPlaytime(vk)) return
   recomputeSync()
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
   import '@fontsource-variable/outfit'
   import { onMount } from 'svelte'
+  import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
@@ -18,6 +19,7 @@
     watchPublishers,
   } from './publisher-directory'
   import { discoverGames, isListingImage, type Listing } from './haps'
+  import { listingQuery, parseListingAddress, type ListingAddress } from './haps-address'
   import {
     STORE_SORT_OPTIONS,
     coverStyle,
@@ -28,6 +30,7 @@
     type StoreSort,
   } from './store-catalog'
   import { formatPlaytime } from './playtime'
+  import type { PresenceController } from './presence'
   import {
     clearPersonalTaste,
     gamePersonal,
@@ -40,25 +43,101 @@
   import pondHero from './covers/pond-wide.webp'
   import type { Launch } from './game-import'
   import { shelf, previousPin } from './shelf'
-  import { gameLibrary, hasPackageLink } from './entries'
+  import { gameLibrary, hasListingLink, hasPackageLink, hasSettingsLink, settingsRoute } from './entries'
   import { featured, featuredName, featuredObjective } from './games'
   import worlds from './covers/worlds.webp'
   import pond from './covers/pond.webp'
 
   export let playLocal: Launch
+  type StoreView = 'store' | 'listing' | 'settings'
+  function tryParseListing(search: string): ListingAddress | null {
+    try {
+      return parseListingAddress(search)
+    } catch {
+      return null
+    }
+  }
   let linked = hasPackageLink()
   let haps = linked
-  let selectedListing: Listing | undefined = undefined
+  let view: StoreView = hasSettingsLink() ? 'settings' : hasListingLink() ? 'listing' : 'store'
+  let listingAddress: ListingAddress | null = view === 'listing' ? tryParseListing(location.search) : null
+  let inviteOverride: { name: string; link: string } | undefined = undefined
+
+  function syncRouteFromLocation() {
+    linked = hasPackageLink()
+    if (linked) {
+      haps = true
+      view = 'store'
+      listingAddress = null
+      return
+    }
+    if (hasSettingsLink()) {
+      view = 'settings'
+      listingAddress = null
+    } else if (hasListingLink()) {
+      view = 'listing'
+      listingAddress = tryParseListing(location.search)
+    } else {
+      view = 'store'
+      listingAddress = null
+      ensureCatalogStarted()
+    }
+  }
+
   function closeHaps() {
     haps = false
-    selectedListing = undefined
     if (linked) history.replaceState(null, '', gameLibrary)
     linked = false
   }
-  function openListing(listing: Listing, game?: StoreGame) {
-    if (game) noteGameAction(activeViewer, game, 'open')
-    selectedListing = listing
-    haps = true
+  function openStore() {
+    inviteOverride = undefined
+    view = 'store'
+    listingAddress = null
+    if (hasListingLink() || hasSettingsLink() || linked) {
+      history.pushState(null, '', gameLibrary)
+      linked = false
+    }
+    ensureCatalogStarted()
+    window.scrollTo(0, 0)
+  }
+  function openSettings() {
+    inviteOverride = undefined
+    view = 'settings'
+    listingAddress = null
+    if (!hasSettingsLink()) history.pushState(null, '', settingsRoute)
+    window.scrollTo(0, 0)
+  }
+  function openListingByAddress(author: string, packageName: string) {
+    inviteOverride = undefined
+    const target: ListingAddress = { author, name: packageName }
+    let nextQuery = ''
+    try {
+      nextQuery = listingQuery(target)
+    } catch {
+      return
+    }
+    listingAddress = target
+    view = 'listing'
+    if (location.search !== nextQuery) history.pushState(null, '', './' + nextQuery)
+    window.scrollTo(0, 0)
+  }
+  function openListingGame(game: StoreGame) {
+    noteGameAction(activeViewer, game, 'open')
+    openListingByAddress(game.author, game.packageName)
+  }
+  function handleStoreLink(e: MouseEvent) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+    e.preventDefault()
+    openStore()
+  }
+  function handleSettingsLink(e: MouseEvent) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+    e.preventDefault()
+    openSettings()
+  }
+  function inviteForGame(game: StoreGame) {
+    inviteOverride = { name: game.name, link: new URL(game.url, location.href).href }
+    queueMicrotask(() => social.show('invite'))
   }
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
   let failedCovers = new Set<string>()
@@ -106,6 +185,7 @@
   $: if (account) {
     hadAccount = true
     setViewer(account.pubkey)
+    watchPublishers([account.pubkey])
   } else if (hadAccount) {
     hadAccount = false
     setViewer(null)
@@ -154,24 +234,86 @@
     }
   }
   let catalogAbort: AbortController | undefined
+  let catalogStarted = false
+  function ensureCatalogStarted() {
+    if (catalogStarted || linked) return
+    catalogStarted = true
+    catalogAbort = new AbortController()
+    void refreshCatalog(catalogAbort.signal)
+  }
+  let storePresence: PresenceController | undefined
+  let presenceStarting = false
+  function syncStorePresence(enabled: boolean, currentAccount: Account | undefined) {
+    if (!enabled || !currentAccount) {
+      if (storePresence) {
+        void storePresence.sync()
+        if (!currentAccount) {
+          storePresence.stop()
+          storePresence = undefined
+        }
+      }
+      return
+    }
+    if (storePresence) {
+      void storePresence.sync()
+      return
+    }
+    if (presenceStarting) return
+    presenceStarting = true
+    void import('./presence')
+      .then(({ createPresenceController, resolveBrowserPresenceSigner }) => {
+        presenceStarting = false
+        if (!$gamePersonal.settings.showPresence || !account) return
+        storePresence = createPresenceController({
+          resolveSigner: () => resolveBrowserPresenceSigner(account?.pubkey),
+          game: () => null,
+        })
+        void storePresence.sync()
+      })
+      .catch(() => {
+        presenceStarting = false
+      })
+  }
+  $: syncStorePresence($gamePersonal.settings.showPresence, account)
   onMount(() => {
+    const mountAbort = new AbortController()
     loadCachedListings()
     const initialAuthors = [...new Set([...bundledGames.map((g) => g.author), ...discovered.map((g) => g.author)])]
     watchPublishers(initialAuthors)
     void hydrateCached()
-    if (!linked) {
-      catalogAbort = new AbortController()
-      void refreshCatalog(catalogAbort.signal)
+    try {
+      if (localStorage.getItem('iris:shared-login:selection')) {
+        void import('./accounts')
+          .then(({ restore }) => restore(mountAbort.signal))
+          .then((profile) => {
+            if (profile && !mountAbort.signal.aborted) {
+              account = profile
+              watchPublishers([profile.pubkey])
+              void fetchPublisherContext([profile.pubkey], mountAbort.signal).catch(() => {})
+            }
+          })
+          .catch(() => {})
+      }
+    } catch {
+      /* Guest browsing stays available. */
+    }
+    if (!linked && view === 'store') {
+      ensureCatalogStarted()
     }
     const onReturn = () => {
       syncGamePersonal(activeViewer, allGames, (author) => relationshipFor($publisherDirectory, author))
     }
     window.addEventListener('focus', onReturn)
     window.addEventListener('pageshow', onReturn)
+    window.addEventListener('popstate', syncRouteFromLocation)
     return () => {
+      mountAbort.abort()
       catalogAbort?.abort()
+      storePresence?.stop()
+      storePresence = undefined
       window.removeEventListener('focus', onReturn)
       window.removeEventListener('pageshow', onReturn)
+      window.removeEventListener('popstate', syncRouteFromLocation)
     }
   })
   let index = 0,
@@ -223,10 +365,22 @@
     relationshipFor($publisherDirectory, author),
   )
   $: syncGamePersonal(activeViewer, allGames, (author) => relationshipFor($publisherDirectory, author))
-  $: choices = allGames.map((g) => ({ name: g.name, link: new URL(g.url, location.href).href }))
+  $: activeListingGame = listingAddress
+    ? allGames.find((g) => g.author === listingAddress!.author && g.packageName === listingAddress!.name)
+    : undefined
+  $: baseChoices = allGames.map((g) => ({ name: g.name, link: new URL(g.url, location.href).href }))
+  $: choices =
+    inviteOverride && !baseChoices.some((c) => c.link === inviteOverride!.link)
+      ? [inviteOverride, ...baseChoices]
+      : baseChoices
   $: heroGames = allGames.filter((g) => Boolean(g.hero))
   $: hero = heroGames[index % heroGames.length] ?? allGames[0]
-  $: heroLink = choices.find((c) => c.name === hero.name)?.link ?? choices[0].link
+  $: heroLink = baseChoices.find((c) => c.name === hero.name)?.link ?? baseChoices[0].link
+  $: activeSocialTarget =
+    inviteOverride ??
+    (view === 'listing' && activeListingGame
+      ? { name: activeListingGame.name, link: new URL(activeListingGame.url, location.href).href }
+      : { name: hero.name, link: heroLink })
   $: sortedGames = sortStoreGames(allGames, {
     sort,
     shelfAuthor: shelf.author,
@@ -249,7 +403,7 @@
       ].some((s) => s.toLowerCase().includes(query.trim().toLowerCase())),
   )
   function shortcut(e: KeyboardEvent) {
-    if (!canShortcut(e) || e.key !== '/') return
+    if (view !== 'store' || !search || !canShortcut(e) || e.key !== '/') return
     e.preventDefault()
     search.focus()
   }
@@ -258,6 +412,7 @@
   let opening = false
   let live = false
   let openSessions = false
+  let socialOpen = false
   async function select() {
     const files = picker.files
     if (!files?.length || opening) return
@@ -284,18 +439,25 @@
 </svelte:head>
 
 <svelte:window onkeydown={shortcut} />
-<main>
+<main inert={socialOpen} aria-hidden={socialOpen ? 'true' : undefined}>
   <header>
     <div class="rail">
-      <h1><img alt="" src="./games.svg" width="38" height="38" />Iris Games</h1>
+      <h1>
+        <a class="brand-link" href={gameLibrary} onclick={handleStoreLink}
+          ><img alt="" src="./games.svg" width="38" height="38" />Iris Games</a
+        >
+      </h1>
       <nav>
-        <a aria-current="page" href={gameLibrary}>Store</a>
+        <a aria-current={view === 'store' ? 'page' : undefined} href={gameLibrary} onclick={handleStoreLink}
+          >Store</a
+        >
         <button aria-label="Live streams" onclick={() => (live = true)}
           ><Icon name="live" size={18} />Live</button
         >
       </nav>
       <div class="tools">
         <button
+          class="icon-btn"
           class:unread
           title="Chat (T)"
           aria-label="Chat"
@@ -308,10 +470,82 @@
           aria-keyshortcuts="P"
           onclick={() => social.show('friends')}><Icon name="friends" /><span>Friends</span></button
         >
+        <a
+          class="icon-btn"
+          class:active={view === 'settings'}
+          title="Settings"
+          aria-label="Settings"
+          aria-current={view === 'settings' ? 'page' : undefined}
+          href={settingsRoute}
+          onclick={handleSettingsLink}><Icon name="settings" size={19} /></a
+        >
+        {#if account}
+          {@const myProfile = $publisherDirectory.profiles.get(account.pubkey) ?? null}
+          {@const myName = publisherLabel(account.pubkey, myProfile, account.name || 'Your profile')}
+          <button
+            class="profile-btn"
+            title={`${myName} · switch profiles`}
+            aria-label="Your profile"
+            onclick={() => social.show('login')}
+          >
+            <Avatar
+              pubkey={account.pubkey}
+              profile={myProfile}
+              name={myName}
+              fallbackName={myName}
+              size={36}
+              saturation={62}
+              lightness={58}
+              {imgProxy}
+              loadOriginalIfProxyFails={false}
+              class="header-avatar"
+            />
+          </button>
+        {:else}
+          <button
+            class="sign-in-btn"
+            title="Sign in"
+            aria-label="Sign in"
+            onclick={() => social.show('login')}><Icon name="user" size={16} /><span>Sign in</span></button
+          >
+        {/if}
       </div>
     </div>
   </header>
   <div class="rail page">
+    {#if view === 'settings'}
+      {#await import('./Settings.svelte') then Settings}
+        <svelte:component
+          this={Settings.default}
+          viewer={activeViewer}
+          {sort}
+          catalogGames={allGames}
+          onSortChange={setSort}
+          onOpenStore={openStore}
+          onOpenListing={openListingByAddress}
+          onSignIn={() => social.show('login')}
+        />
+      {:catch}
+        <p role="alert">Couldn’t load Settings. Refresh to try again.</p>
+      {/await}
+    {:else if view === 'listing'}
+      {#await import('./GameListing.svelte') then GameListing}
+        <svelte:component
+          this={GameListing.default}
+          address={listingAddress}
+          game={activeListingGame}
+          viewer={activeViewer}
+          {saved}
+          play={playLocal}
+          onOpenStore={openStore}
+          onOpenSettings={openSettings}
+          onToggleSave={toggle}
+          onInvite={inviteForGame}
+        />
+      {:catch}
+        <p role="alert">Couldn’t load this game listing. Refresh to try again.</p>
+      {/await}
+    {:else}
     <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
       {#if isListingImage(hero.hero)}
         <ProxyImg
@@ -336,11 +570,11 @@
           <a
             class="primary"
             aria-label="Play featured game"
-            href={hero.url}
+            href={hero.listing ? './' + listingQuery({ author: hero.author, name: hero.packageName }) : hero.url}
             onclick={(e) => {
               if (hero.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
                 e.preventDefault()
-                openListing(hero.listing, hero)
+                openListingGame(hero)
               } else {
                 noteGameAction(activeViewer, hero, 'open')
               }
@@ -438,16 +672,17 @@
       <div class="grid">
         {#each filtered as game (game.key)}
           {@const playedLabel = formatPlaytime($gamePersonal.history[game.key]?.playSeconds ?? 0)}
+          {@const listingHref = './' + listingQuery({ author: game.author, name: game.packageName })}
           <article>
             <a
               class="tile"
-              href={game.url}
-              aria-label={'Play ' + game.name}
+              href={listingHref}
+              aria-label={game.name}
               onclick={(e) => {
                 if (query.trim().length >= 2) noteGameSearch(activeViewer, query)
-                if (game.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
                   e.preventDefault()
-                  openListing(game.listing, game)
+                  openListingGame(game)
                 } else {
                   noteGameAction(activeViewer, game, 'open')
                 }
@@ -546,20 +781,22 @@
       >
     </footer>
     {#if message}<p role="alert">{message}</p>{/if}
+    {/if}
   </div>
 </main>
 <Community
   bind:this={social}
   bind:unread
   bind:account
-  game={hero.name}
-  link={heroLink}
+  game={activeSocialTarget.name}
+  link={activeSocialTarget.link}
   {choices}
+  pause={(active) => (socialOpen = active)}
   store
 />
 {#if haps}
   {#await import('./Haps.svelte') then Haps}
-    <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} selected={selectedListing} />
+    <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} />
   {:catch}
     <p role="alert">Couldn’t load Haps. Refresh to try again.</p>
   {/await}
@@ -632,11 +869,14 @@
     margin: 0;
   }
   h1 {
-    gap: 11px;
     font-size: 25px;
     letter-spacing: -0.045em;
     font-weight: 650;
     white-space: nowrap;
+  }
+  .brand-link {
+    gap: 11px;
+    font-weight: inherit;
   }
   a,
   button {
@@ -663,21 +903,23 @@
     align-self: stretch;
     gap: 28px;
   }
+  nav a,
   nav button,
   .tabs button,
   .tools button,
+  .tools a,
   footer > * {
     color: var(--soft);
   }
   nav button :global(svg) {
     color: #ff7499;
   }
-  nav a,
+  nav a[aria-current='page'],
   .tabs button[aria-pressed='true'] {
     color: white;
     position: relative;
   }
-  nav a:after,
+  nav a[aria-current='page']:after,
   .tabs button[aria-pressed='true']:after {
     content: '';
     position: absolute;
@@ -685,6 +927,9 @@
     height: 3px;
     background: var(--lime);
     border-radius: 8px;
+  }
+  nav a:hover {
+    color: white;
   }
   nav > *,
   .tabs button {
@@ -694,7 +939,8 @@
     margin-left: auto;
     gap: 10px;
   }
-  .tools button {
+  .tools button,
+  .tools .icon-btn {
     background: #ffffff0b;
     height: 40px;
     padding: 0 16px;
@@ -703,17 +949,52 @@
     border-radius: 25px;
     font-size: 15px;
   }
-  .tools button:first-child {
+  .tools .icon-btn {
     width: 40px;
     padding: 0;
   }
-  .tools button.unread {
+  .tools button.unread,
+  .tools .icon-btn.active {
     border-color: var(--lime);
   }
+  .tools .icon-btn.active {
+    color: var(--lime);
+    background: #d5ff7816;
+  }
   .tools button:hover,
+  .tools .icon-btn:hover,
   .arrow:hover,
   .round:hover {
     background: #ffffff26;
+  }
+  .tools .sign-in-btn {
+    background: #d5ff781c;
+    border-color: #d5ff784d;
+    color: var(--lime);
+    font-weight: 600;
+  }
+  .tools .sign-in-btn:hover {
+    background: #d5ff7830;
+    color: #fff;
+  }
+  .tools .profile-btn {
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border-radius: 50%;
+    overflow: hidden;
+    background: #181a2e;
+    border: 1.5px solid #ffffff26;
+  }
+  .tools .profile-btn:hover {
+    border-color: var(--lime);
+    background: #181a2e;
+  }
+  .tools .profile-btn :global(.header-avatar) {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    display: block;
   }
   .page {
     padding: 28px 0;
@@ -1151,9 +1432,18 @@
     .tools span {
       display: none;
     }
-    .tools button {
+    .tools button,
+    .tools .icon-btn,
+    .tools .profile-btn {
       padding: 0;
       width: 40px;
+    }
+    .tools .sign-in-btn {
+      width: auto;
+      padding: 0 13px;
+    }
+    .tools .sign-in-btn span {
+      display: inline;
     }
     .search {
       width: 200px;
@@ -1169,8 +1459,16 @@
       gap: 0;
     }
     .tools {
-      margin-left: 12px;
+      margin-left: 10px;
       gap: 6px;
+    }
+    .tools .sign-in-btn {
+      width: 38px;
+      height: 38px;
+      padding: 0;
+    }
+    .tools .sign-in-btn span {
+      display: none;
     }
     nav {
       margin-left: auto;
@@ -1181,6 +1479,8 @@
     }
     h1 {
       font-size: 20px;
+    }
+    .brand-link {
       gap: 7px;
     }
     h1 img {
@@ -1325,13 +1625,36 @@
     }
   }
   @media (max-width: 390px) {
+    .rail {
+      width: min(1150px, 94%);
+    }
     footer :global(svg) {
       display: none;
     }
+    h1 {
+      font-size: 17px;
+    }
+    .brand-link {
+      gap: 5px;
+    }
+    h1 img {
+      width: 24px;
+      height: 24px;
+    }
+    nav button {
+      font-size: 13px;
+      gap: 3px;
+    }
+    .tools {
+      margin-left: 6px;
+      gap: 4px;
+    }
     .tools button,
-    .tools button:first-child {
-      height: 35px;
-      width: 35px;
+    .tools .icon-btn,
+    .tools .profile-btn,
+    .tools .sign-in-btn {
+      height: 32px;
+      width: 32px;
     }
     .tile > img,
     .cover-slot,

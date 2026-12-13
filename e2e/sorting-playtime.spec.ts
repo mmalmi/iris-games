@@ -131,13 +131,13 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   )
 
   await page.goto('/?games')
-  await expect(page.getByRole('link', { name: 'Play Voxel Orbit' })).toBeVisible()
-  await expect(page.getByRole('link', { name: 'Play Turbo Hop' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Voxel Orbit', exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Turbo Hop', exact: true })).toBeVisible()
 
   // Playtime badges render on played cards.
-  const worldsCard = page.locator('article', { has: page.getByRole('link', { name: 'Play Iris Worlds' }) })
+  const worldsCard = page.locator('article', { has: page.getByRole('link', { name: 'Iris Worlds', exact: true }) })
   await expect(worldsCard).toContainText('2.5h played')
-  const turboCard = page.locator('article', { has: page.getByRole('link', { name: 'Play Turbo Hop' }) })
+  const turboCard = page.locator('article', { has: page.getByRole('link', { name: 'Turbo Hop', exact: true }) })
   await expect(turboCard).toContainText('20m played')
 
   // Default For you uses local linear taste: unseen Sandbox/Multiplayer Voxel Orbit

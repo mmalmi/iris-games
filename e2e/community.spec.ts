@@ -24,14 +24,14 @@ test('store filters locally, remembers favorites, and invites to the featured re
   const search = page.getByRole('searchbox')
   await expect(search).toBeFocused()
   await page.keyboard.type('multiplayer')
-  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Pond Hop', exact: true })).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await page.keyboard.press('Escape')
   await button(page, 'Save Pond Hop').click()
   await page.reload()
   await button(page, 'Saved').click()
-  await expect(page.getByRole('link', { name: 'Play Iris Worlds' })).toHaveCount(0)
-  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Iris Worlds', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Pond Hop', exact: true })).toBeVisible()
   await button(page, 'Next featured game').click()
   await expect(page.getByRole('link', { name: 'Play featured game' })).toHaveAttribute(
     'href',

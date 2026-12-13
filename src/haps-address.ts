@@ -60,6 +60,27 @@ export function gameQuery({ author, name, nhash }: Omit<GameAddress, 'version'>)
   return '?game=' + npubEncode(author) + '/' + name + (nhash ? '&nhash=' + nhash : '')
 }
 
+export type ListingAddress = { author: string; name: string }
+
+export function listingQuery({ author, name }: ListingAddress) {
+  if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game listing address.')
+  return '?listing=' + npubEncode(author) + '/' + name
+}
+
+export function parseListingAddress(search: string): ListingAddress {
+  if (search.length > 512) throw Error('Invalid game listing link.')
+  const params = new URLSearchParams(search)
+  const paths = params.getAll('listing')
+  if (paths.length !== 1 || [...params.keys()].some((k) => k !== 'listing'))
+    throw Error('Invalid game listing link.')
+  const [npub, name, ...rest] = paths[0].split('/')
+  if (rest.length || !/^npub1[a-z0-9]{58}$/.test(npub) || !name || !namePattern.test(name))
+    throw Error('Invalid game listing link.')
+  const key = decode(npub)
+  if (key.type !== 'npub' || npubEncode(key.data) !== npub) throw Error('Invalid publisher.')
+  return { author: key.data, name }
+}
+
 export function parseAddress(search: string): GameAddress {
   if (search.length > 512) throw Error('Invalid game link.')
   const params = new URLSearchParams(search)

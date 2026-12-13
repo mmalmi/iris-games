@@ -2,9 +2,28 @@ import { parseAddress } from './haps-address.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 
 export const PLAYTIME_STORAGE_KEY = 'iris-games.history.v1'
+export const SETTINGS_STORAGE_KEY = 'iris-games.settings.v1'
 export const IDLE_TIMEOUT_MS = 60_000
 export const FLUSH_INTERVAL_MS = 15_000
 export const SESSION_GAP_SECONDS = 300
+
+export interface GamesSettings {
+  /** Record strictly active, non-idle gameplay time locally in this browser. */
+  playtimeTracking: boolean
+  /** Use the on-device linear taste model to personalize the For you sort. */
+  personalizeForYou: boolean
+  /** Opt-in: share online presence when signed in on Iris Games. */
+  showPresence: boolean
+  /** Opt-in: include which game you are currently playing in your presence status. */
+  showPlaying: boolean
+}
+
+export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
+  playtimeTracking: true,
+  personalizeForYou: true,
+  showPresence: false,
+  showPlaying: false,
+})
 
 const MAX_VIEWERS = 3
 const MAX_GAMES_PER_VIEWER = 128
@@ -111,6 +130,77 @@ function defaultStorage(): HistoryStorage | undefined {
   } catch {
     return undefined
   }
+}
+
+export function readGamesSettings(storage = defaultStorage()): GamesSettings {
+  if (!storage) return { ...DEFAULT_GAMES_SETTINGS }
+  try {
+    const raw = storage.getItem(SETTINGS_STORAGE_KEY)
+    if (!raw || raw.length > 4096) return { ...DEFAULT_GAMES_SETTINGS }
+    const parsed = JSON.parse(raw) as Partial<GamesSettings>
+    return {
+      playtimeTracking:
+        typeof parsed?.playtimeTracking === 'boolean'
+          ? parsed.playtimeTracking
+          : DEFAULT_GAMES_SETTINGS.playtimeTracking,
+      personalizeForYou:
+        typeof parsed?.personalizeForYou === 'boolean'
+          ? parsed.personalizeForYou
+          : DEFAULT_GAMES_SETTINGS.personalizeForYou,
+      showPresence:
+        typeof parsed?.showPresence === 'boolean'
+          ? parsed.showPresence
+          : DEFAULT_GAMES_SETTINGS.showPresence,
+      showPlaying:
+        typeof parsed?.showPlaying === 'boolean'
+          ? parsed.showPlaying
+          : DEFAULT_GAMES_SETTINGS.showPlaying,
+    }
+  } catch {
+    return { ...DEFAULT_GAMES_SETTINGS }
+  }
+}
+
+export function writeGamesSettings(
+  patch: Partial<GamesSettings>,
+  storage = defaultStorage(),
+): GamesSettings {
+  const prev = readGamesSettings(storage)
+  const next: GamesSettings = {
+    playtimeTracking:
+      typeof patch.playtimeTracking === 'boolean' ? patch.playtimeTracking : prev.playtimeTracking,
+    personalizeForYou:
+      typeof patch.personalizeForYou === 'boolean' ? patch.personalizeForYou : prev.personalizeForYou,
+    showPresence:
+      typeof patch.showPresence === 'boolean' ? patch.showPresence : prev.showPresence,
+    showPlaying:
+      typeof patch.showPlaying === 'boolean' ? patch.showPlaying : prev.showPlaying,
+  }
+  if (storage) {
+    try {
+      storage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next))
+    } catch {
+      /* Local settings persistence is optional. */
+    }
+  }
+  return next
+}
+
+export function isPlaytimeTrackingEnabled(storage = defaultStorage()): boolean {
+  return readGamesSettings(storage).playtimeTracking
+}
+
+export function isPersonalizationEnabled(storage = defaultStorage()): boolean {
+  return readGamesSettings(storage).personalizeForYou
+}
+
+export function isPresenceEnabled(storage = defaultStorage()): boolean {
+  return readGamesSettings(storage).showPresence
+}
+
+export function isShowPlayingEnabled(storage = defaultStorage()): boolean {
+  const settings = readGamesSettings(storage)
+  return settings.showPresence && settings.showPlaying
 }
 
 function readEnvelope(storage = defaultStorage()): StoredHistoryEnvelope {
@@ -251,6 +341,7 @@ export function recordGamePlaytime(
   nowSec = Math.floor(Date.now() / 1000),
   storage = defaultStorage(),
 ): GameHistoryEntry | null {
+  if (!isPlaytimeTrackingEnabled(storage)) return null
   const delta = Math.max(0, Math.round(activeSeconds))
   if (delta <= 0 && !countSession) return null
   const vk = viewerKey(viewer)
@@ -343,6 +434,112 @@ export function resetTasteHistory(
 }
 
 /**
+ * Clear recorded playtime and sessions for one game while preserving any saved state.
+ */
+export function clearGamePlaytime(
+  viewer: string | null | undefined,
+  gameKey: string,
+  nowSec = Math.floor(Date.now() / 1000),
+  storage = defaultStorage(),
+): boolean {
+  const vk = viewerKey(viewer)
+  const envelope = readEnvelope(storage)
+  const bucket = envelope.buckets[vk]
+  const entry = bucket?.games[gameKey]
+  if (!bucket || !entry) return false
+  if (entry.playSeconds === 0 && entry.sessions === 0 && entry.lastPlayedAt === 0) return false
+  entry.playSeconds = 0
+  entry.sessions = 0
+  entry.lastPlayedAt = 0
+  if (!entry.savedAt && !entry.openedAt && !entry.invitedAt) {
+    delete bucket.games[gameKey]
+  }
+  bucket.updatedAt = nowSec
+  writeEnvelope(envelope, storage)
+  return true
+}
+
+/**
+ * Clear recorded playtime and sessions for all games in this viewer's local history.
+ */
+export function clearAllPlaytime(
+  viewer: string | null | undefined,
+  nowSec = Math.floor(Date.now() / 1000),
+  storage = defaultStorage(),
+): boolean {
+  const vk = viewerKey(viewer)
+  const envelope = readEnvelope(storage)
+  const bucket = envelope.buckets[vk]
+  if (!bucket) return false
+  let changed = false
+  for (const [key, entry] of Object.entries(bucket.games)) {
+    if (entry.playSeconds === 0 && entry.sessions === 0 && entry.lastPlayedAt === 0) continue
+    changed = true
+    entry.playSeconds = 0
+    entry.sessions = 0
+    entry.lastPlayedAt = 0
+    if (!entry.savedAt && !entry.openedAt && !entry.invitedAt) {
+      delete bucket.games[key]
+    }
+  }
+  if (!changed) return false
+  bucket.updatedAt = nowSec
+  writeEnvelope(envelope, storage)
+  return true
+}
+
+export interface PlayedGameSummary {
+  key: string
+  author: string
+  packageName: string
+  name: string
+  genre: string
+  mode: string
+  playSeconds: number
+  sessions: number
+  lastPlayedAt: number
+}
+
+export function listPlayedGames(
+  viewer: string | null | undefined,
+  storage = defaultStorage(),
+): PlayedGameSummary[] {
+  const bucket = readViewerHistory(viewer, storage)
+  return Object.values(bucket.games)
+    .filter((entry) => entry.playSeconds > 0 || entry.sessions > 0)
+    .map((entry) => ({
+      key: entry.key,
+      author: entry.author,
+      packageName: entry.key.includes('/') ? entry.key.slice(entry.key.indexOf('/') + 1) : entry.key,
+      name: entry.name,
+      genre: entry.genre,
+      mode: entry.mode,
+      playSeconds: entry.playSeconds,
+      sessions: entry.sessions,
+      lastPlayedAt: entry.lastPlayedAt,
+    }))
+    .sort(
+      (a, b) =>
+        b.playSeconds - a.playSeconds ||
+        b.sessions - a.sessions ||
+        b.lastPlayedAt - a.lastPlayedAt ||
+        a.name.localeCompare(b.name),
+    )
+}
+
+export function summarizePlaytime(
+  entries: readonly Pick<PlayedGameSummary, 'playSeconds' | 'sessions'>[],
+): { totalSeconds: number; totalSessions: number; gamesCount: number } {
+  let totalSeconds = 0
+  let totalSessions = 0
+  for (const entry of entries) {
+    totalSeconds += Math.max(0, entry.playSeconds)
+    totalSessions += Math.max(0, entry.sessions)
+  }
+  return { totalSeconds, totalSessions, gamesCount: entries.length }
+}
+
+/**
  * Concise, human-readable playtime label for game cards and previews.
  * Hides tiny accidental bounces (< 15s) while tracking every active second.
  */
@@ -354,6 +551,37 @@ export function formatPlaytime(seconds: number): string {
   if (hours >= 100) return `${Math.round(hours)}h played`
   const rounded = Math.round(hours * 10) / 10
   return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)}h played`
+}
+
+/**
+ * Detailed active playtime duration for Settings and Game Listing pages.
+ * Shows exact seconds under 1m, minutes under 1h, and hours + minutes above 1h.
+ */
+export function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0m'
+  const whole = Math.floor(seconds)
+  if (whole < 60) return `${whole}s`
+  if (whole < 3600) return `${Math.floor(whole / 60)}m`
+  const hours = Math.floor(whole / 3600)
+  const minutes = Math.floor((whole % 3600) / 60)
+  if (hours >= 100 || minutes === 0) return `${hours}h`
+  return `${hours}h ${minutes}m`
+}
+
+export function formatLastPlayed(unixSec: number, nowSec = Math.floor(Date.now() / 1000)): string {
+  if (!Number.isFinite(unixSec) || unixSec <= 0) return ''
+  const diff = Math.max(0, nowSec - unixSec)
+  if (diff < 60) return 'Just now'
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`
+  if (diff < 86_400) return `${Math.floor(diff / 3600)}h ago`
+  if (diff < 86_400 * 7) return `${Math.floor(diff / 86_400)}d ago`
+  const date = new Date(unixSec * 1000)
+  const nowDate = new Date(nowSec * 1000)
+  return date.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    ...(date.getFullYear() === nowDate.getFullYear() ? {} : { year: 'numeric' }),
+  })
 }
 
 /** Resolve canonical `<authorHex>/<packageName>` metadata from a `?game=` query string. */
@@ -527,6 +755,28 @@ export function startPlaySession(
   let remainderMs = 0
   let lastGamepad = ''
   let flushTimer: ReturnType<typeof setTimeout> | undefined
+  let presenceStop: (() => void) | undefined
+
+  // Opt-in online / currently-playing presence (strictly off by default; lazy loaded only if opted in).
+  if (isPresenceEnabled(storage) && typeof window !== 'undefined') {
+    const slash = meta.key.indexOf('/')
+    const packageName = slash > 0 ? meta.key.slice(slash + 1) : ''
+    const game = packageName && isHexPubkey(meta.author)
+      ? { author: meta.author, packageName, name: meta.name }
+      : null
+    void import('./presence.ts')
+      .then(({ createPresenceController, resolveBrowserPresenceSigner }) => {
+        if (stopped) return
+        const ctrl = createPresenceController({
+          resolveSigner: () => resolveBrowserPresenceSigner(getViewer()),
+          game: () => game,
+          storage,
+        })
+        presenceStop = () => ctrl.stop()
+        void ctrl.sync()
+      })
+      .catch(() => {})
+  }
 
   function clearTimer() {
     if (flushTimer !== undefined) {
@@ -537,9 +787,14 @@ export function startPlaySession(
 
   function scheduleFlush() {
     clearTimer()
-    if (stopped || !clock.isActive()) return
+    if (stopped || !clock.isActive() || !isPlaytimeTrackingEnabled(storage)) return
     flushTimer = setTimeout(() => {
       flushTimer = undefined
+      if (!isPlaytimeTrackingEnabled(storage)) {
+        clock.drainActiveMs()
+        remainderMs = 0
+        return
+      }
       const pad = gamepadSnapshot()
       if (pad && pad !== lastGamepad) {
         lastGamepad = pad
@@ -552,6 +807,10 @@ export function startPlaySession(
 
   function flush() {
     const ms = clock.drainActiveMs()
+    if (!isPlaytimeTrackingEnabled(storage)) {
+      remainderMs = 0
+      return
+    }
     remainderMs += ms
     const wholeSeconds = Math.floor(remainderMs / 1000)
     if (wholeSeconds > 0 || (!sessionCounted && clock.isActive())) {
@@ -561,8 +820,8 @@ export function startPlaySession(
     }
   }
 
-  // Record the launch session immediately when unpaused and visible.
-  if (!options.paused && (typeof document === 'undefined' || !document.hidden)) {
+  // Record the launch session immediately when tracking is enabled, unpaused and visible.
+  if (isPlaytimeTrackingEnabled(storage) && !options.paused && (typeof document === 'undefined' || !document.hidden)) {
     recordGamePlaytime(getViewer(), meta, 0, true, undefined, storage)
     sessionCounted = true
     scheduleFlush()
@@ -570,7 +829,7 @@ export function startPlaySession(
 
   let lastMoveMark = 0
   const onInput = (event: Event) => {
-    if (stopped) return
+    if (stopped || !isPlaytimeTrackingEnabled(storage)) return
     // Throttle high-frequency pointermove/touchmove markings to at most once per 1s.
     if (event.type === 'pointermove' || event.type === 'touchmove') {
       const now = performance.now()
@@ -640,6 +899,8 @@ export function startPlaySession(
     stop() {
       if (stopped) return
       stopped = true
+      presenceStop?.()
+      presenceStop = undefined
       clearTimer()
       flush()
       if (typeof document !== 'undefined') {

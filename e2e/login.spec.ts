@@ -77,6 +77,7 @@ test('Games offers shared Iris profiles on request and restores the chosen one',
   const activity = await offlineOrigins(context, baseURL!)
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   await page.goto(catalog)
+  await page.getByRole('link', { name: 'Iris Worlds', exact: true }).click()
   await page.getByRole('link', { name: 'Play Iris Worlds' }).click()
   await expect(button('Sign in')).toBeVisible()
   expect(activity.visits).toBe(0)

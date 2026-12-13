@@ -1,0 +1,745 @@
+<script lang="ts">
+  import SettingsGroup from '@iris/svelte-ui/SettingsGroup.svelte'
+  import SettingsGroupItem from '@iris/svelte-ui/SettingsGroupItem.svelte'
+  import Icon from './Icon.svelte'
+  import Publisher from './Publisher.svelte'
+  import { gameLibrary } from './entries'
+  import { listingQuery } from './haps-address'
+  import { publisherDirectory, relationshipFor } from './publisher-directory'
+  import { STORE_SORT_OPTIONS, type StoreGame, type StoreSort } from './store-catalog'
+  import {
+    formatDuration,
+    formatLastPlayed,
+    listPlayedGames,
+    summarizePlaytime,
+  } from './playtime'
+  import {
+    clearAllViewerPlaytime,
+    clearPersonalTaste,
+    gamePersonal,
+    removeGamePlaytime,
+    setPersonalizeForYou,
+    setPlaytimeTracking,
+    setShowPlaying,
+    setShowPresence,
+  } from './game-linear-store'
+
+  interface Props {
+    viewer: string | null
+    sort: StoreSort
+    catalogGames: readonly StoreGame[]
+    onSortChange: (next: StoreSort) => void
+    onOpenStore: () => void
+    onOpenListing: (author: string, packageName: string) => void
+    onSignIn: () => void
+  }
+
+  let { viewer, sort, catalogGames, onSortChange, onOpenStore, onOpenListing, onSignIn }: Props = $props()
+
+  let confirmClearAll = $state(false)
+  let tasteResetDone = $state(false)
+  let resetTimer: ReturnType<typeof setTimeout> | undefined
+
+  const catalogByKey = $derived(new Map(catalogGames.map((g) => [g.key, g])))
+
+  // Recompute reactively whenever $gamePersonal.version or viewer changes.
+  const playedGames = $derived.by(() => {
+    void $gamePersonal.version
+    return listPlayedGames(viewer)
+  })
+  const summary = $derived(summarizePlaytime(playedGames))
+  const trackingEnabled = $derived($gamePersonal.settings.playtimeTracking)
+  const personalizeEnabled = $derived($gamePersonal.settings.personalizeForYou)
+  const presenceEnabled = $derived($gamePersonal.settings.showPresence)
+  const playingEnabled = $derived($gamePersonal.settings.showPlaying)
+
+  function handleBackToStore(e: MouseEvent) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+    e.preventDefault()
+    onOpenStore()
+  }
+
+  function handleOpenGame(e: MouseEvent, author: string, packageName: string) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+    e.preventDefault()
+    onOpenListing(author, packageName)
+  }
+
+  function toggleTracking(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setPlaytimeTracking(target.checked)
+  }
+
+  function togglePersonalize(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setPersonalizeForYou(target.checked)
+  }
+
+  function togglePresence(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setShowPresence(target.checked)
+  }
+
+  function togglePlaying(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setShowPlaying(target.checked)
+  }
+
+  function handleResetTaste() {
+    clearPersonalTaste(viewer)
+    tasteResetDone = true
+    clearTimeout(resetTimer)
+    resetTimer = setTimeout(() => {
+      tasteResetDone = false
+    }, 2000)
+  }
+
+  function handleClearOne(key: string) {
+    removeGamePlaytime(viewer, key)
+    if (playedGames.length <= 1) confirmClearAll = false
+  }
+
+  function handleConfirmClearAll() {
+    clearAllViewerPlaytime(viewer)
+    confirmClearAll = false
+  }
+
+  function listingHref(author: string, packageName: string): string {
+    try {
+      return './' + listingQuery({ author, name: packageName })
+    } catch {
+      return gameLibrary
+    }
+  }
+</script>
+
+<svelte:head>
+  <title>Settings · Iris Games</title>
+</svelte:head>
+
+<div class="settings-page">
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <a href={gameLibrary} onclick={handleBackToStore}><Icon name="left" size={16} />Store</a>
+    <span aria-hidden="true">/</span>
+    <span aria-current="page">Settings</span>
+  </nav>
+
+  <header class="page-head">
+    <div>
+      <h2>Settings</h2>
+      <p class="lead">Stored only in this browser. Changes take effect immediately.</p>
+    </div>
+    <button
+      type="button"
+      class="viewer-pill"
+      aria-label={viewer ? 'Switch profile or sign out' : 'Sign in with Iris'}
+      onclick={onSignIn}
+    >
+      {#if viewer}
+        <Publisher
+          pubkey={viewer}
+          profile={$publisherDirectory.profiles.get(viewer)}
+          relationship={relationshipFor($publisherDirectory, viewer)}
+          size={20}
+        />
+      {:else}
+        <Icon name="user" size={15} />
+        <span>Guest · Sign in</span>
+      {/if}
+    </button>
+  </header>
+
+  <div class="groups">
+    <SettingsGroup title="Playtime">
+      <SettingsGroupItem>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Track active playtime</strong>
+            <span class="sub">
+              Counts only active gameplay on this device. Pauses when hidden, unfocused, paused, or idle for 60s.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Track active playtime"
+              checked={trackingEnabled}
+              onchange={toggleTracking}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem isLast={playedGames.length === 0}>
+        <div class="stats-row">
+          <div class="stats-grid">
+            <div class="stat">
+              <span class="stat-label">Total active</span>
+              <strong class="stat-value" class:lime={summary.totalSeconds > 0}>
+                {formatDuration(summary.totalSeconds)}
+              </strong>
+            </div>
+            <div class="stat">
+              <span class="stat-label">Games played</span>
+              <strong class="stat-value">{summary.gamesCount}</strong>
+            </div>
+            <div class="stat">
+              <span class="stat-label">Sessions</span>
+              <strong class="stat-value">{summary.totalSessions}</strong>
+            </div>
+          </div>
+          {#if playedGames.length > 0}
+            <div class="clear-wrap">
+              {#if confirmClearAll}
+                <button type="button" class="danger-btn" onclick={handleConfirmClearAll}>Confirm clear</button>
+                <button type="button" class="ghost-btn" onclick={() => (confirmClearAll = false)}>Cancel</button>
+              {:else}
+                <button type="button" class="ghost-btn" onclick={() => (confirmClearAll = true)}>Clear all</button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+        {#if playedGames.length === 0}
+          <p class="empty-note">
+            {trackingEnabled
+              ? 'No playtime recorded yet. Play a game to see your active hours here.'
+              : 'Playtime tracking is off. Turn it on above to track future sessions.'}
+          </p>
+        {/if}
+      </SettingsGroupItem>
+
+      {#each playedGames as entry, idx (entry.key)}
+        {@const matched = catalogByKey.get(entry.key)}
+        {@const displayName = matched?.name ?? entry.name}
+        {@const last = formatLastPlayed(entry.lastPlayedAt)}
+        {@const href = listingHref(entry.author, entry.packageName)}
+        <SettingsGroupItem isLast={idx === playedGames.length - 1}>
+          <div class="game-row">
+            <a
+              class="game-link"
+              {href}
+              onclick={(e) => handleOpenGame(e, entry.author, entry.packageName)}
+            >
+              <span class="game-title">{displayName}</span>
+              <span class="game-meta">
+                {entry.sessions} {entry.sessions === 1 ? 'session' : 'sessions'}{#if last} · {last}{/if}
+              </span>
+            </a>
+            <div class="game-end">
+              <span class="time-pill" aria-label={`Active playtime ${formatDuration(entry.playSeconds)}`}>
+                <Icon name="clock" size={14} />
+                {formatDuration(entry.playSeconds)}
+              </span>
+              <button
+                type="button"
+                class="icon-trash"
+                title={`Clear playtime for ${displayName}`}
+                aria-label={`Clear playtime for ${displayName}`}
+                onclick={() => handleClearOne(entry.key)}
+              >
+                <Icon name="trash" size={16} />
+              </button>
+            </div>
+          </div>
+        </SettingsGroupItem>
+      {/each}
+    </SettingsGroup>
+
+    <SettingsGroup title="Presence">
+      <SettingsGroupItem>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Show online presence</strong>
+            <span class="sub">
+              Lets signed-in friends see when you’re online on Iris Games. Off by default.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Show online presence"
+              checked={presenceEnabled}
+              onchange={togglePresence}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem isLast={true}>
+        <label class="row toggle-row" class:dim={!presenceEnabled}>
+          <span class="row-copy">
+            <strong>Show what you’re playing</strong>
+            <span class="sub">
+              Includes the current game title and listing link while you’re actively playing.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Show what you’re playing"
+              checked={playingEnabled}
+              disabled={!presenceEnabled}
+              onchange={togglePlaying}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+        <p class="presence-status">
+          {#if !presenceEnabled}
+            Hidden · Others won’t see when you’re online or what you’re playing.
+          {:else if !viewer}
+            Saved · Sign in via Friends to share your live status.
+          {:else if playingEnabled}
+            Visible to friends · Shares online status and current game.
+          {:else}
+            Visible to friends · Shares online status only (hides current game).
+          {/if}
+        </p>
+      </SettingsGroupItem>
+    </SettingsGroup>
+
+    <SettingsGroup title="Store & recommendations">
+      <SettingsGroupItem>
+        <div class="row stack-mobile">
+          <div class="row-copy">
+            <strong>Default store sort</strong>
+            <span class="sub">Initial order when browsing the Store.</span>
+          </div>
+          <div class="sort-control" role="group" aria-label="Default store sort">
+            {#each STORE_SORT_OPTIONS as option (option.id)}
+              <button
+                type="button"
+                aria-pressed={sort === option.id}
+                onclick={() => onSortChange(option.id)}>{option.label}</button
+              >
+            {/each}
+          </div>
+        </div>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Personalize For you</strong>
+            <span class="sub">
+              Uses a local model trained on your playtime, saves, and searches. Never leaves this device.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Personalize For you"
+              checked={personalizeEnabled}
+              onchange={togglePersonalize}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem isLast={true}>
+        <div class="row">
+          <div class="row-copy">
+            <strong>Reset taste model</strong>
+            <span class="sub">Clears learned For you preferences without erasing tracked playtime.</span>
+          </div>
+          <button type="button" class="ghost-btn" onclick={handleResetTaste}>
+            {tasteResetDone ? 'Taste reset' : 'Reset taste'}
+          </button>
+        </div>
+      </SettingsGroupItem>
+    </SettingsGroup>
+  </div>
+</div>
+
+<style>
+  .settings-page {
+    max-width: 760px;
+    margin: 0 auto;
+    display: grid;
+    gap: 22px;
+    --iris-settings-surface: #15172a;
+    --iris-settings-divider: #ffffff12;
+    --iris-settings-muted: #adb0c8;
+    --iris-settings-focus: #d5ff78;
+    --iris-settings-row-hover: #ffffff0a;
+    --iris-settings-shadow: inset 0 0 0 1px #ffffff12;
+  }
+
+  .crumbs {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    color: var(--soft);
+  }
+  .crumbs a {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--soft);
+    text-decoration: none;
+    padding: 4px 10px 4px 6px;
+    border-radius: 999px;
+    background: #ffffff0a;
+    border: 1px solid #ffffff12;
+  }
+  .crumbs a:hover {
+    color: #fff;
+    background: #ffffff16;
+  }
+  .crumbs [aria-current] {
+    color: #fff;
+    font-weight: 560;
+  }
+
+  .page-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  h2 {
+    margin: 0;
+    font-size: clamp(28px, 4vw, 36px);
+    letter-spacing: -0.04em;
+    font-weight: 680;
+    line-height: 1.1;
+  }
+  .lead {
+    margin: 6px 0 0;
+    color: var(--soft);
+    font-size: 15px;
+  }
+  .viewer-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: #181a2e;
+    border: 1px solid #ffffff16;
+    color: #d9dbf0;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 560;
+    cursor: pointer;
+    --pub-ring: #181a2e;
+    max-width: 100%;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  .viewer-pill:hover {
+    background: #232642;
+    border-color: #d5ff7866;
+    color: #fff;
+  }
+
+  .groups {
+    display: grid;
+    gap: 24px;
+  }
+  .settings-page :global(.iris-settings-group-surface) {
+    border-radius: 18px;
+  }
+  .settings-page :global(.iris-settings-group-item-default) {
+    padding: 15px 18px;
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .toggle-row {
+    cursor: pointer;
+  }
+  .toggle-row.dim {
+    opacity: 0.52;
+    cursor: default;
+  }
+  .presence-status {
+    margin: 10px 0 0;
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .row-copy {
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+  }
+  .row-copy strong {
+    font-size: 15px;
+    font-weight: 600;
+    color: #f8f8ff;
+  }
+  .sub {
+    font-size: 13px;
+    color: var(--soft);
+    line-height: 1.4;
+  }
+
+  /* Accessible lime pill switch */
+  .switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    width: 46px;
+    height: 26px;
+    flex: 0 0 auto;
+  }
+  .switch input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+    z-index: 1;
+  }
+  .slider {
+    width: 46px;
+    height: 26px;
+    border-radius: 999px;
+    background: #ffffff1f;
+    box-shadow: inset 0 0 0 1px #ffffff24;
+    position: relative;
+    transition: background 0.16s ease, box-shadow 0.16s ease;
+  }
+  .slider::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #e6e8f6;
+    transition: transform 0.16s ease, background 0.16s ease;
+  }
+  .switch input:checked + .slider {
+    background: #d5ff78;
+    box-shadow: inset 0 0 0 1px #d5ff78;
+  }
+  .switch input:checked + .slider::after {
+    transform: translateX(20px);
+    background: #101523;
+  }
+  .switch input:focus-visible + .slider {
+    outline: 2px solid var(--lime);
+    outline-offset: 2px;
+  }
+
+  .stats-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .stats-grid {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    flex-wrap: wrap;
+  }
+  .stat {
+    display: grid;
+    gap: 2px;
+  }
+  .stat-label {
+    font-size: 12px;
+    color: var(--soft);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .stat-value {
+    font-size: 20px;
+    font-weight: 660;
+    letter-spacing: -0.02em;
+    color: #fff;
+  }
+  .stat-value.lime {
+    color: var(--lime);
+  }
+  .clear-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .empty-note {
+    margin: 12px 0 0;
+    color: var(--soft);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+
+  .game-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .game-link {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+    text-decoration: none;
+    color: inherit;
+    justify-content: start;
+    align-items: start;
+  }
+  .game-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: #fff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .game-link:hover .game-title {
+    color: var(--lime);
+  }
+  .game-meta {
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .game-end {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+  }
+  .time-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: #d5ff7816;
+    color: var(--lime);
+    box-shadow: inset 0 0 0 1px #d5ff782b;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .ghost-btn,
+  .danger-btn,
+  .icon-trash {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 0;
+    font: inherit;
+    cursor: pointer;
+    border-radius: 999px;
+    transition: background 0.15s, color 0.15s;
+  }
+  .ghost-btn {
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 560;
+    background: #ffffff0e;
+    color: #e4e6f5;
+    box-shadow: inset 0 0 0 1px #ffffff16;
+    white-space: nowrap;
+  }
+  .ghost-btn:hover {
+    background: #ffffff1c;
+    color: #fff;
+  }
+  .danger-btn {
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    background: #ff5d7829;
+    color: #ff98aa;
+    box-shadow: inset 0 0 0 1px #ff5d7855;
+    white-space: nowrap;
+  }
+  .danger-btn:hover {
+    background: #ff5d783d;
+    color: #fff;
+  }
+  .icon-trash {
+    width: 32px;
+    height: 32px;
+    color: var(--soft);
+    background: transparent;
+  }
+  .icon-trash:hover {
+    background: #ff5d7822;
+    color: #ff98aa;
+  }
+
+  .sort-control {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 999px;
+    background: #0d0f20;
+    border: 1px solid #ffffff14;
+    flex-wrap: nowrap;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .sort-control::-webkit-scrollbar {
+    display: none;
+  }
+  .sort-control button {
+    height: 30px;
+    padding: 0 11px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--soft);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 560;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .sort-control button:hover {
+    color: #fff;
+    background: #ffffff10;
+  }
+  .sort-control button[aria-pressed='true'] {
+    color: var(--lime);
+    background: #d5ff781c;
+    box-shadow: inset 0 0 0 1px #d5ff7836;
+  }
+
+  @media (max-width: 640px) {
+    .settings-page :global(.iris-settings-group-item-default) {
+      padding: 13px 14px;
+    }
+    .stack-mobile {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .sort-control {
+      width: 100%;
+    }
+    .sort-control button {
+      flex: 1 0 auto;
+      padding: 0 8px;
+    }
+    .stats-grid {
+      gap: 16px;
+    }
+    .stat-value {
+      font-size: 18px;
+    }
+  }
+</style>

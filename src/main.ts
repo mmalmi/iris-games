@@ -7,6 +7,20 @@ const target = document.getElementById('app')!
 let active: ReturnType<typeof mount>
 let generation = 0
 
+// Recover once if a newer deployment replaced hashed dynamic chunks while this tab stayed open.
+window.addEventListener('vite:preloadError', (event) => {
+  try {
+    const key = 'iris-games.chunk-reload'
+    const last = Number(sessionStorage.getItem(key) || '0')
+    if (Date.now() - last < 15_000) return
+    sessionStorage.setItem(key, String(Date.now()))
+    event.preventDefault()
+    location.reload()
+  } catch {
+    /* Fall back to inline retry UI. */
+  }
+})
+
 function openShared() {
   if (arcade()) location.reload()
   else if (!showLibrary()) void openPlayer().catch(() => location.reload())

@@ -49,7 +49,8 @@
   {#await import('./Friends.svelte') then Friends}
     <svelte:component this={Friends.default} {account} {link} {game} {login} />
   {:catch}
-    <p role="alert">Couldn’t load friends. Reopen this panel to try again.</p>
+    <p role="alert">Couldn’t load friends. Refresh to get the latest version.</p>
+    <button type="button" onclick={() => location.reload()}>Refresh page</button>
   {/await}
 {/if}
 

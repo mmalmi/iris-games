@@ -38,15 +38,18 @@ test('library, games and shared links stay on Games and load the player on deman
     'href',
     /^https:\/\/git\.iris\.to\/#\/npub1[a-z0-9]+\/iris-games\/docs\/games\.md$/,
   )
-  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute(
+  await expect(page.getByRole('link', { name: 'Pond Hop', exact: true })).toHaveAttribute(
     'href',
-    '.' + playPath('pond-hop'),
+    /^\.\/\?listing=npub1[a-z0-9]{58}\/pond-hop$/,
   )
   await expect(page.getByText('Star Run')).toHaveCount(0)
   await page.evaluate(async () => {
     await Promise.all([...document.images].map((image) => image.decode()))
   })
   expect(requests.filter((path) => /\.wasm|\/blocks\/|\/(App|accounts)-/.test(path))).toEqual([])
+  expect(downloads).toEqual([])
+  await page.getByRole('link', { name: 'Iris Worlds', exact: true }).click()
+  await expect(page).toHaveURL(/https:\/\/games\.iris\.to\/\?listing=npub1[a-z0-9]{58}\/iris-worlds$/)
   expect(downloads).toEqual([])
   await page.getByRole('link', { name: 'Play Iris Worlds' }).click()
   await expect(page).toHaveURL(catalog + playPath('iris-worlds'))
@@ -61,6 +64,12 @@ test('library, games and shared links stay on Games and load the player on deman
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await page.getByRole('link', { name: 'Iris Worlds' }).click()
   await expect(page).toHaveURL(catalog + '/')
+  await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
+  await expect(page).toHaveURL(/https:\/\/games\.iris\.to\/\?listing=npub1[a-z0-9]{58}\/pond-hop$/)
+  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute(
+    'href',
+    '.' + playPath('pond-hop'),
+  )
   await page.getByRole('link', { name: 'Play Pond Hop' }).click()
   await expect(page).toHaveURL(catalog + playPath('pond-hop'))
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
@@ -114,7 +123,7 @@ test('open a plain game directory from the library, play it and reject oversized
     await expect(page.getByRole('status')).toContainText('Could not open')
     expect(page.workers()).toHaveLength(0)
     await page.getByRole('button', { name: 'Back to Games' }).click()
-    await expect(page.getByRole('link', { name: 'Play Iris Worlds' })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Iris Worlds', exact: true })).toBeVisible()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -155,5 +164,6 @@ test('old featured bookmarks and saved games migrate to the same content hash', 
   await page.evaluate((link) => localStorage.setItem('iris-games.saved', JSON.stringify(['.' + link])), old)
   await page.goto('/?games')
   await page.getByRole('button', { name: 'Saved', exact: true }).click()
+  await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
   await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute('href', '.' + pin)
 })
