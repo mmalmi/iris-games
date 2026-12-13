@@ -413,7 +413,7 @@
       const signer = await saveSigner()
       const enc = await hashtreeSaves.pushToBlossom(saveSlotId(), data, signer)
       snapshotLink = location.origin + location.pathname + location.search + formatSaveHash(enc.nhash)
-      saveMessage = `Synced encrypted Hashtree save (${Math.max(1, Math.round(enc.size / 1024))} KB).`
+      saveMessage = `Synced encrypted cloud save (${Math.max(1, Math.round(enc.size / 1024))} KB).`
     } catch (err) {
       saveMessage = err instanceof Error ? err.message : 'Cloud sync failed.'
     } finally {
@@ -434,7 +434,7 @@
       }
       await bootRuntime(currentSeed, netRole === ROLE_HOST ? ROLE_HOST : ROLE_SOLO, res.bytes)
       closeSavesModal()
-      flash('Restored encrypted Hashtree save.')
+      flash('Restored encrypted cloud save.')
     } catch (err) {
       saveMessage = err instanceof Error ? err.message : 'Could not restore cloud save.'
     } finally {
@@ -619,7 +619,7 @@
     failure = ''
     netError = ''
     ready = false
-    loadLabel = mode === 'mesh' ? 'Joining CRDT mesh world…' : 'Joining shared world…'
+    loadLabel = 'Joining shared world…'
     loadPercent = undefined
 
     net?.close()
@@ -665,7 +665,7 @@
         ])
         if (signal.aborted) return
 
-        loadLabel = 'Loading shared CRDT world…'
+        loadLabel = 'Loading shared world…'
         loadPercent = 82
         await bootRuntime(started.seed, ROLE_MESH, personalLocal?.bytes)
         if (signal.aborted) return
@@ -678,7 +678,7 @@
         if (checkpoints.length) {
           worldSyncNote = `Loaded ${checkpoints.length} encrypted ${checkpoints.length === 1 ? 'snapshot' : 'snapshots'}`
         }
-        flash('Connected to hostless CRDT shared world.')
+        flash('Connected to shared world.')
       } else {
         const electedNet = new SandboxElectedNet(target, {
           onStatus(status, detail) {
@@ -724,8 +724,8 @@
         }
         flash(
           started.role === ROLE_HOST
-            ? 'Shared world ready — you are hosting (auto-failover enabled).'
-            : 'Joined shared world (auto-failover enabled).',
+            ? 'Shared world ready — you are hosting.'
+            : 'Joined shared world.',
         )
       }
     } catch (err) {
@@ -769,7 +769,7 @@
     joinNeedsSignIn = false
     failure = ''
     ready = false
-    loadLabel = 'Connecting to host browser…'
+    loadLabel = 'Connecting to host…'
     loadPercent = undefined
     net?.close()
     void publisher?.stop()
@@ -791,7 +791,7 @@
       loadLabel = 'Generating world…'
       loadPercent = 82
       await bootRuntime(seed, ROLE_CLIENT)
-      flash('Connected to host browser.')
+      flash('Connected to host.')
     } catch (err) {
       net?.close()
       net = undefined
@@ -805,7 +805,7 @@
         joinAuthError = err.message
       } else {
         joinNeedsSignIn = false
-        joinAuthError = err instanceof Error ? err.message : 'Could not connect to host browser.'
+        joinAuthError = err instanceof Error ? err.message : 'Could not connect to host.'
       }
     }
   }
@@ -842,22 +842,22 @@
     let signer: AuthSigner | undefined
     let checkPeer: ((pubkey: string) => { allowed: boolean; reason?: string }) | undefined
     if (needsNostr) {
-      hostBusyNote = 'Checking Nostr sign-in…'
+      hostBusyNote = 'Checking sign-in…'
       netStatus = 'connecting'
       signer = await resolveAuthSigner(signal)
       if (!signer) {
         netStatus = 'idle'
         hostBusyNote = ''
-        netError = 'Sign in with Nostr first to host a follows or friends-of-friends session.'
+        netError = 'Sign in first to host a follows or friends-of-friends session.'
         return
       }
-      hostBusyNote = 'Preparing social graph…'
+      hostBusyNote = 'Checking follows…'
       try {
         checkPeer = await prepareHostSocialGraph(signer.pubkey, chosenAccess, signal)
       } catch (err) {
         netStatus = 'error'
         hostBusyNote = ''
-        netError = err instanceof Error ? err.message : 'Could not load your social graph.'
+        netError = err instanceof Error ? err.message : 'Could not load your follows.'
         return
       }
     } else if (chosenAccess === 'open') {
@@ -872,7 +872,7 @@
     netPeers = 0
     netRole = ROLE_HOST
     activeAccess = chosenAccess
-    hostBusyNote = 'Connecting to FIPS…'
+    hostBusyNote = 'Connecting…'
     const hostNet = new SandboxNet(ROLE_HOST, {
       onStatus(status, detail) {
         netStatus = status
@@ -916,15 +916,15 @@
           } catch {
             // Keep FIPS host running with shareable invite link even if relays fail.
             hostListed = false
-            netError = 'Hosting over FIPS, but could not list on relays. Share the invite link directly.'
+            netError = 'Hosting multiplayer, but could not list in Open sessions. Share the invite link directly.'
           }
         }
       }
       hostBusyNote = ''
       flash(
         chosenAccess === 'link'
-          ? 'Hosting multiplayer over FIPS.'
-          : `Hosting ${accessLabel(chosenAccess).toLowerCase()} session over FIPS.`,
+          ? 'Hosting multiplayer.'
+          : `Hosting ${accessLabel(chosenAccess).toLowerCase()} session.`,
       )
     } catch (err) {
       net?.close()
@@ -1503,7 +1503,7 @@
           loadPercent = 75
           const defaultSeed = 1337
           await bootRuntime(defaultSeed, ROLE_SOLO, snapshotSave)
-          if (snapshotSave) flash('Loaded encrypted Hashtree world snapshot.')
+          if (snapshotSave) flash('Loaded world snapshot.')
         }
 
         if (cancelled) return
@@ -1674,9 +1674,9 @@
         <Icon name="friends" size={17} />
         <span>
           {#if worldMode === 'mesh' && netStatus === 'connected'}
-            Mesh · {netPeers + 1}
+            Shared · {netPeers + 1}
           {:else if worldMode === 'elected' && netRole === ROLE_HOST && netStatus === 'hosting'}
-            Auto-host · {netPeers + 1}
+            Host · {netPeers + 1}
           {:else if worldMode === 'elected' && netStatus === 'connected'}
             Shared · {netPeers + 1}
           {:else if netStatus === 'hosting'}
@@ -1691,7 +1691,7 @@
         </span>
       </button>
     {/if}
-    <button class="glass square" aria-label="Saves" title="Saves & Hashtree sync" onclick={openSavesModal}>
+    <button class="glass square" aria-label="Saves" title="Saves" onclick={openSavesModal}>
       <Icon name="library" />
     </button>
     <button class="glass square" aria-label={muted ? 'Unmute' : 'Mute'} onclick={toggleMute}>
@@ -1911,18 +1911,18 @@
   {#if worldTarget}
     <div class="status-pills">
       <span class="badge">
-        {worldMode === 'mesh' ? 'CRDT Mesh · No host' : netRole === ROLE_HOST ? 'Auto-host · Hosting' : 'Auto-host · Failover ready'}
+        {worldMode === 'mesh' ? 'Shared world' : netRole === ROLE_HOST ? 'Shared world · Hosting' : 'Shared world'}
       </span>
       <span class="badge listed">{netPeers + 1} {netPeers === 0 ? 'player' : 'players'}</span>
       {#if worldSyncNote}<span class="badge listed">{worldSyncNote}</span>{/if}
     </div>
     <p>
       {#if worldMode === 'mesh'}
-        Peer-to-peer CRDT world. Anyone with this secret link can drop in anytime and edits merge with no host.
+        Anyone with this link can drop in anytime and edits stay in sync automatically.
       {:else if netRole === ROLE_HOST}
-        Your browser is the active host for this shared world. If you leave, another online player automatically takes over.
+        Your browser is hosting this shared world. If you leave, another online player automatically takes over.
       {:else}
-        Connected to the active world host. If they leave, another online player automatically takes over.
+        Connected to this shared world. If the host leaves, another online player automatically takes over.
       {/if}
     </p>
     <label class="field">
@@ -1966,7 +1966,7 @@
       <button class="secondary" onclick={stopMultiplayer}>Stop hosting</button>
     </div>
   {:else if netRole === ROLE_CLIENT}
-    <p>Connected to a host browser running {bundle.spec.title}.</p>
+    <p>Connected to host running {bundle.spec.title}.</p>
     <button class="secondary" onclick={stopMultiplayer}>Disconnect</button>
   {:else}
     <div class="mp-tabs" role="tablist">
@@ -1996,14 +1996,14 @@
       {#if netTab === 'world'}
         <p>
           {#if preferredWorldMode() === 'mesh'}
-            Create a persistent shared-secret world. Edits merge via CRDT mesh with no single host and sync encrypted to Hashtree.
+            Create a persistent shared world. Anyone with the link can drop in anytime and edits sync automatically.
           {:else}
-            Create a persistent shared-secret world. An online player hosts automatically and hands over if they leave.
+            Create a persistent shared world. An online player hosts automatically and hands over if they leave.
           {/if}
         </p>
         <div class="stack">
           <button class="primary" disabled={netStatus === 'connecting'} onclick={() => void startSharedWorld()}>
-            {netStatus === 'connecting' ? 'Connecting…' : 'Create shared world (FIPS P2P)'}
+            {netStatus === 'connecting' ? 'Connecting…' : 'Create shared world'}
           </button>
         </div>
       {:else if netTab === 'host'}
@@ -2051,12 +2051,12 @@
             onclick={() => (hostAccess = 'fof')}
           >
             <strong>Friends of friends</strong>
-            <span>Social graph ≤ 2 hops</span>
+            <span>Friends &amp; their friends</span>
           </button>
         </div>
         {#if (hostAccess === 'follows' || hostAccess === 'fof') && !account}
           <div class="sign-hint">
-            <span>Sign in with Nostr to gate access with your social graph.</span>
+            <span>Sign in to limit access to your follows or friends of friends.</span>
             <button
               type="button"
               class="link-btn"
@@ -2069,7 +2069,7 @@
         {/if}
         <div class="stack">
           <button class="primary" disabled={netStatus === 'connecting'} onclick={() => startHosting()}>
-            {netStatus === 'connecting' ? hostBusyNote || 'Connecting…' : 'Host online (FIPS P2P)'}
+            {netStatus === 'connecting' ? hostBusyNote || 'Connecting…' : 'Host online'}
           </button>
         </div>
       {:else}
@@ -2181,7 +2181,7 @@
   </div>
   <p>
     Worlds save locally on this device{account ? ` for ${account.name || 'your profile'}` : ''}. Signed-in
-    players can also sync encrypted Hashtree cloud saves.
+    players can also sync encrypted cloud saves.
   </p>
   <div class="row">
     <button class="primary" disabled={saveBusy || netRole === ROLE_CLIENT} onclick={saveNow}>Save now</button>
@@ -2197,11 +2197,11 @@
       disabled={saveBusy || !account || netRole === ROLE_CLIENT}
       onclick={syncCloud}
     >
-      {account ? 'Sync encrypted Hashtree cloud save' : 'Sign in for encrypted Hashtree cloud saves'}
+      {account ? 'Sync encrypted cloud save' : 'Sign in for encrypted cloud saves'}
     </button>
     {#if account}
       <button class="secondary" disabled={saveBusy || netRole === ROLE_CLIENT} onclick={restoreCloud}>
-        Restore from Hashtree cloud
+        Restore from cloud
       </button>
     {/if}
   </div>

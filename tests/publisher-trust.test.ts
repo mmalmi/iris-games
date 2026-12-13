@@ -10,9 +10,9 @@ import {
   computeRelationship,
   discoveryRoot,
   emptyRelationship,
+  explicitPublisherName,
   hasSocialBadge,
   parseProfileEvent,
-  publisherLabel,
   sanitizePictureUrl,
   socialBadgeTitle,
 } from '../src/publisher-trust.ts'
@@ -145,7 +145,6 @@ test('personal follow, mute and overmute relationships follow Iris distance sema
 })
 
 test('profile parsing sanitizes names and restricts picture URLs to http(s)', () => {
-  const pubkey = getPublicKey(generateSecretKey())
   const parsed = parseProfileEvent({
     kind: 0,
     created_at: now(),
@@ -161,9 +160,9 @@ test('profile parsing sanitizes names and restricts picture URLs to http(s)', ()
     picture: 'https://cdn.example.com/fox.png',
     created_at: parsed?.created_at,
   })
-  assert.equal(publisherLabel(pubkey, parsed, 'Iris Games'), 'PixelFox')
-  assert.equal(publisherLabel(pubkey, null, 'Iris Games'), 'Iris Games')
-  assert.match(publisherLabel(pubkey, null, ''), /^npub1[a-z0-9]{7}…[a-z0-9]{6}$/)
+  assert.equal(explicitPublisherName(parsed, 'Iris Games'), 'PixelFox')
+  assert.equal(explicitPublisherName(null, 'Iris Games'), 'Iris Games')
+  assert.equal(explicitPublisherName(null, ''), '')
 
   assert.equal(sanitizePictureUrl('javascript:alert(1)'), '')
   assert.equal(sanitizePictureUrl('data:image/svg+xml,<svg/>'), '')

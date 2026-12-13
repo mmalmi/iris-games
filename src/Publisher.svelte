@@ -1,12 +1,14 @@
 <script lang="ts">
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import FavoriteStar from '@iris/svelte-ui/FavoriteStar.svelte'
+  import Name from '@iris/svelte-ui/Name.svelte'
   import SocialDistanceBadge from '@iris/svelte-ui/SocialDistanceBadge.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
+  import { coolName, publisherLabel } from './profile-name'
   import {
     badgeDistance,
+    explicitPublisherName,
     hasSocialBadge,
-    publisherLabel,
     socialBadgeTitle,
     type PublisherProfile,
     type PublisherRelationship,
@@ -37,6 +39,8 @@
   // Route external profile pictures through Iris imgproxy only (matches CSP img-src).
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
 
+  const explicitName = $derived(explicitPublisherName(profile, fallback))
+  const fallbackName = $derived(coolName(pubkey))
   const name = $derived(publisherLabel(pubkey, profile, fallback))
   const distance = $derived(relationship ? badgeDistance(relationship) : null)
   const showBadge = $derived(relationship ? hasSocialBadge(relationship) : false)
@@ -75,7 +79,15 @@
       />
     {/if}
   </span>
-  <span class="pub-name" dir="auto">{name}</span>
+  <span class="pub-name" dir="auto">
+    <Name
+      {pubkey}
+      profile={null}
+      name={explicitName || undefined}
+      {fallbackName}
+      class="pub-label"
+    />
+  </span>
   {#if favorite}<FavoriteStar favorite />{/if}
   {#if suffix}<span class="pub-sep" aria-hidden="true">·</span><span class="pub-suffix">{suffix}</span>{/if}
 </span>
@@ -150,10 +162,13 @@
     color: #ffffff;
   }
   .pub-name {
+    display: inline-flex;
+    align-items: center;
     min-width: 0;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  }
+  .pub-name :global(.pub-label) {
+    max-width: 100%;
   }
   .pub-sep {
     flex: 0 0 auto;

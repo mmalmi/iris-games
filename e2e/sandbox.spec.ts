@@ -301,27 +301,25 @@ test('wasm-v1 Haps package runs in worker sandbox and connects host and guest ov
     const { pin } = await setupHapsSandbox([hostPage, guestPage], seed.url)
 
     await hostPage.goto(baseURL + '/' + pin)
-    await hostPage.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
     const hostCanvas = hostPage.locator('canvas[data-sandbox]')
     await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
     expect(hostPage.workers()).toHaveLength(1)
 
-    // Start browser-hosted FIPS P2P multiplayer and copy invite link (no local-tab mode).
+    // Start browser-hosted multiplayer and copy invite link (no FIPS/P2P jargon or local-tab mode).
     await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
+    const mpDialog = hostPage.getByRole('dialog', { name: 'Multiplayer' })
+    await expect(mpDialog).not.toContainText(/FIPS|P2P|CRDT/i)
     await expect(hostPage.getByRole('button', { name: /local tabs|local shared/i })).toHaveCount(0)
-    await hostPage.getByRole('button', { name: /Host online \(FIPS P2P\)/ }).click()
+    await hostPage.getByRole('button', { name: 'Host online', exact: true }).click()
     const inviteInput = hostPage.getByLabel('Invite link')
     await expect(inviteInput).toHaveValue(/#join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
     const inviteUrl = await inviteInput.inputValue()
-    await hostPage.getByRole('dialog', { name: 'Multiplayer' }).getByRole('button', { name: 'Close' }).click()
+    await mpDialog.getByRole('button', { name: 'Close' }).click()
 
-    // Guest opens the invite link, verifies Haps consent, and joins host's browser directly.
+    // Guest opens the invite link and connects directly without an interstitial Play wall.
     await guestPage.goto(inviteUrl)
-    const dialog = guestPage.getByRole('dialog', { name: 'Open game' })
-    await expect(dialog).toContainText('connect directly to the host browser')
-    await dialog.getByRole('button', { name: 'Play' }).click()
     const guestCanvas = guestPage.locator('canvas[data-sandbox]')
-    await expect(guestCanvas).toHaveAttribute('data-state', 'ready')
+    await expect(guestCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
     await expect(guestCanvas).toHaveAttribute('data-role', 'client')
     await expect(guestCanvas).toHaveAttribute('data-net', 'connected', { timeout: 15000 })
     await expect(hostCanvas).toHaveAttribute('data-role', 'host')
@@ -343,7 +341,6 @@ test('wasm-v1 player shows touch controls on mobile touch viewports', async ({ b
   try {
     const { pin } = await setupHapsSandbox([page])
     await page.goto(baseURL + '/' + pin)
-    await page.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
     await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
     await expect(page.getByRole('group', { name: 'Move' })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Mine' })).toBeVisible()
@@ -497,30 +494,28 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
     await exposeSigner(strangerPage, strangerSk)
     await Promise.all([wirePage(hostPage), wirePage(friendPage), wirePage(strangerPage)])
 
-    // 1. Host boots the game and starts a Follows-only FIPS session.
+    // 1. Host boots the game and starts a Follows-only session.
     await hostPage.goto(baseURL + '/' + pin)
-    await hostPage.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
     const hostCanvas = hostPage.locator('canvas[data-sandbox]')
     await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
 
     await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
     const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
     await mp.getByRole('radio', { name: /Follows/ }).click()
-    await mp.getByRole('button', { name: 'Host online (FIPS P2P)' }).click()
+    await mp.getByRole('button', { name: 'Host online', exact: true }).click()
     const inviteInput = mp.getByLabel('Invite link')
     await expect(inviteInput).toHaveValue(/#join=0[23][0-9a-f]{64}\.[0-9a-f]{48}$/, { timeout: 15000 })
     await expect(mp).toContainText('Listed in Open sessions')
     const inviteUrl = await inviteInput.inputValue()
     await mp.getByRole('button', { name: 'Close' }).click()
 
-    // 2. Followed friend discovers the session via Store -> Open sessions and joins over FIPS.
+    // 2. Followed friend discovers the session via Store -> Open sessions and connects directly.
     await friendPage.goto(baseURL + '/?games')
     await friendPage.getByRole('button', { name: 'Open sessions' }).click()
     const sessionsDialog = friendPage.getByRole('dialog', { name: 'Open sessions' })
     await expect(sessionsDialog).toContainText('Sky Box')
     await expect(sessionsDialog).toContainText('Follows')
     await sessionsDialog.getByRole('link', { name: /Sky Box/ }).click()
-    await friendPage.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
     const friendCanvas = friendPage.locator('canvas[data-sandbox]')
     await expect(friendCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
     await expect(friendCanvas).toHaveAttribute('data-role', 'client')
@@ -529,7 +524,6 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
 
     // 3. Unfollowed stranger tries the exact same invite link and is rejected cleanly.
     await strangerPage.goto(inviteUrl)
-    await strangerPage.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
     await expect(strangerPage.getByRole('alert')).toContainText('people the host follows', { timeout: 15000 })
     await expect(hostCanvas).toHaveAttribute('data-peers', '1')
     await strangerPage.getByRole('button', { name: 'Play solo' }).click()
@@ -734,14 +728,14 @@ test('Option 1: hostless CRDT mesh shared world connects 3 peers over FIPS, surv
 
     // 1. Peer A creates a hostless CRDT mesh shared world over FIPS.
     await pageA.goto(baseURL + '/' + pin)
-    await pageA.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
     const canvasA = pageA.locator('canvas[data-sandbox]')
     await expect(canvasA).toHaveAttribute('data-state', 'ready')
 
     await pageA.getByRole('button', { name: 'Multiplayer' }).click()
     const mpA = pageA.getByRole('dialog', { name: 'Multiplayer' })
     await mpA.getByRole('tab', { name: 'Shared world' }).click()
-    await mpA.getByRole('button', { name: /Create shared world \(FIPS P2P\)/ }).click()
+    await expect(mpA).not.toContainText(/FIPS|P2P|CRDT/i)
+    await mpA.getByRole('button', { name: 'Create shared world', exact: true }).click()
     const worldInput = mpA.getByLabel('Shared world link')
     await expect(worldInput).toHaveValue(/#world=[0-9a-f]{64}$/, { timeout: 15000 })
     const worldUrl = await worldInput.inputValue()
@@ -752,14 +746,9 @@ test('Option 1: hostless CRDT mesh shared world connects 3 peers over FIPS, surv
     await expect(canvasA).toHaveAttribute('data-world', 'mesh')
     await expect(canvasA).toHaveAttribute('data-net', 'connected')
 
-    // 2. Peers B and C join the #world= link in isolated browser contexts -> 3-way mesh over FIPS!
+    // 2. Peers B and C join the #world= link in isolated browser contexts -> 3-way mesh!
     await pageB.goto(worldUrl)
-    const dlgB = pageB.getByRole('dialog', { name: 'Open game' })
-    await expect(dlgB).toContainText('shared P2P world')
-    await dlgB.getByRole('button', { name: 'Play' }).click()
-
     await pageC.goto(worldUrl)
-    await pageC.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
 
     const canvasB = pageB.locator('canvas[data-sandbox]')
     const canvasC = pageC.locator('canvas[data-sandbox]')
@@ -797,11 +786,10 @@ test('Option 1: hostless CRDT mesh shared world connects 3 peers over FIPS, surv
     const pageD = await ctxD.newPage()
     await wirePage(pageD)
     await pageD.goto(worldUrl)
-    await pageD.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
     const canvasD = pageD.locator('canvas[data-sandbox]')
     await expect(canvasD).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
     await expect(canvasD).toHaveAttribute('data-role', 'mesh')
-    await pageD.getByRole('button', { name: /Mesh/ }).click()
+    await pageD.getByRole('button', { name: /Shared/ }).click()
     await expect(pageD.getByRole('dialog', { name: 'Multiplayer' })).toContainText(/Loaded \d+ encrypted snapshot/)
   } finally {
     await Promise.allSettled([ctxA.close(), ctxB.close(), ctxC.close(), ctxD.close()])
@@ -850,14 +838,13 @@ test('Option 2: dynamic host election and seamless 3-peer live host failover ove
 
     // 1. Peer A creates the auto-host shared world and is elected initial Host.
     await pageA.goto(baseURL + '/' + pin)
-    await pageA.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
     const canvasA = pageA.locator('canvas[data-sandbox]')
     await expect(canvasA).toHaveAttribute('data-state', 'ready')
 
     await pageA.getByRole('button', { name: 'Multiplayer' }).click()
     const mpA = pageA.getByRole('dialog', { name: 'Multiplayer' })
     await mpA.getByRole('tab', { name: 'Shared world' }).click()
-    await mpA.getByRole('button', { name: /Create shared world \(FIPS P2P\)/ }).click()
+    await mpA.getByRole('button', { name: 'Create shared world', exact: true }).click()
     const worldInput = mpA.getByLabel('Shared world link')
     await expect(worldInput).toHaveValue(/#world=[0-9a-f]{64}$/, { timeout: 15000 })
     const worldUrl = await worldInput.inputValue()
@@ -869,9 +856,7 @@ test('Option 2: dynamic host election and seamless 3-peer live host failover ove
 
     // 2. Peers B and C join the #world= link -> both connect to Host A as clients!
     await pageB.goto(worldUrl)
-    await pageB.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
     await pageC.goto(worldUrl)
-    await pageC.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
 
     const canvasB = pageB.locator('canvas[data-sandbox]')
     const canvasC = pageC.locator('canvas[data-sandbox]')
@@ -960,9 +945,6 @@ test('wasm-v1 supports fullscreen Escape keyboard lock, Esc alias rebinding, and
 
   const { pin } = await setupHapsSandbox([page])
   await page.goto(baseURL! + '/' + pin)
-  const openDialog = page.getByRole('dialog', { name: 'Open game' })
-  await expect(openDialog).toBeVisible({ timeout: 15000 })
-  await openDialog.getByRole('button', { name: 'Play' }).click()
 
   const canvas = page.locator('canvas[data-sandbox]')
   await expect(canvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })

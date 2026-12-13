@@ -136,15 +136,11 @@ async function fixture(
   }
 }
 
-test('Haps Play link waits for consent, resolves only its publisher and pins the file manifest', async ({
+test('Haps Play link auto-launches, resolves only its publisher and pins the file manifest', async ({
   page,
 }) => {
   const { requests, link, pin } = await fixture(page)
   await page.goto('/' + link)
-  const dialog = page.getByRole('dialog', { name: 'Open game' })
-  await expect(dialog).toBeVisible()
-  expect(requests).toEqual([])
-  await dialog.getByRole('button', { name: 'Play' }).click()
   const pond = page.locator('canvas[data-pond]')
   await expect(pond).toHaveAttribute('data-state', 'ready')
   await expect(page).toHaveTitle('Moon Pond · Iris Games')
@@ -156,20 +152,20 @@ test('Haps Play link waits for consent, resolves only its publisher and pins the
   expect(requests.some((r) => r.includes('invalid.example'))).toBe(false)
   const first = requests.length
   await page.reload()
-  await dialog.getByRole('button', { name: 'Play' }).click()
   await expect(pond).toHaveAttribute('data-state', 'ready')
   expect(requests.slice(first).some((r) => r.startsWith('wss:'))).toBe(false)
   const before = requests.length
+  const dialog = page.getByRole('dialog', { name: 'Open game' })
   await page.goto('/' + link + '&version=9.9.9')
-  await dialog.getByRole('button', { name: 'Play' }).click()
   await expect(dialog.getByRole('status')).toContainText('version')
   expect(requests.slice(before).every((r) => r.startsWith('wss:'))).toBe(true)
   await page.goto('/' + link + '&version=0.8.0')
-  await dialog.getByRole('button', { name: 'Play' }).click()
   await expect(pond).toHaveAttribute('data-state', 'ready')
   expect(new URL(page.url()).search).toBe(pin)
+  const beforeBad = requests.length
   await page.goto('/?game=bad')
   await expect(dialog.getByRole('status')).toContainText('invalid')
+  expect(requests.slice(beforeBad)).toEqual([])
 })
 
 test('store automatically discovers Haps games without downloading payloads until Play, and opens local Pond folders', async ({
@@ -308,7 +304,6 @@ test('a shared 3D Haps game keeps the release link, room and worker sandbox', as
   const files = Object.fromEntries(decodeTreeNode(block(root.hash)).links.map((f) => [f.name, block(f.hash)]))
   const { pin } = await fixture(page, files)
   await page.goto('/' + pin)
-  await page.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
   await expect(page.getByRole('heading', { name: 'Star Run' })).toBeVisible()
   expect(page.workers()).toHaveLength(0)
   await page.getByRole('button', { name: 'Share game' }).click()
@@ -322,10 +317,6 @@ test('a shared 3D Haps game keeps the release link, room and worker sandbox', as
 test('a pinned manifest reads two direct objects with no relay or version lookup', async ({ page }) => {
   const { requests, pin } = await fixture(page, undefined, true)
   await page.goto('/' + pin)
-  const modal = page.getByRole('dialog', { name: 'Open game' })
-  await expect(modal).toContainText('Content link')
-  expect(requests).toEqual([])
-  await modal.getByRole('button', { name: 'Play' }).click()
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
   expect(requests).toHaveLength(2)
   expect(requests.every((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
@@ -338,16 +329,14 @@ test('a missing pin cannot silently play the latest available game', async ({ pa
   const bad = manifestHash('cc'.repeat(32))
   await page.goto('/' + link + '&nhash=' + bad)
   const modal = page.getByRole('dialog', { name: 'Open game' })
-  await modal.getByRole('button', { name: 'Play' }).click()
   await expect(modal.getByRole('status')).toContainText('Couldn’t open')
+  await expect(modal.getByRole('button', { name: 'Try again' })).toBeVisible()
   await expect(page.locator('canvas')).toHaveCount(0)
 })
 
 test('a cold pinned link can read the exact files from a catalog-only publisher', async ({ page }) => {
   const { requests, pin } = await fixture(page)
   await page.goto('/' + pin)
-  const modal = page.getByRole('dialog', { name: 'Open game' })
-  await modal.getByRole('button', { name: 'Play' }).click()
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
   expect(requests.some((r) => r.startsWith('wss:'))).toBe(true)
   expect(new URL(page.url()).search).toBe(pin)

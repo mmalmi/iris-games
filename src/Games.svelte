@@ -12,7 +12,7 @@
   import type { Account } from './accounts'
   import { friendChatStore } from './friend-chat'
   import { setRelationsViewer, userRelations } from './user-relations'
-  import { publisherLabel } from './publisher-trust'
+  import { publisherLabel } from './profile-name'
   import {
     ensureGraph,
     fetchPublisherContext,
@@ -862,7 +862,7 @@
   {#await import('./Haps.svelte') then Haps}
     <svelte:component this={Haps.default} play={playLocal} close={closeHaps} />
   {:catch}
-    <p role="alert">Couldn’t load Haps. Refresh to try again.</p>
+    <p role="alert">Couldn’t load this game. Refresh to try again.</p>
   {/await}
 {/if}
 {#if live}

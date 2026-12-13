@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
   import AccountSwitcher from '@iris/svelte-ui/AccountSwitcher.svelte'
+  import { coolName } from '@iris/svelte-ui/profile'
   import { iris, supported, type Account } from './accounts'
   import { gamesOrigin, onGames } from './entries'
 
@@ -133,8 +134,8 @@
       <AccountSwitcher
         accounts={profiles.map((p) => ({
           id: p.pubkey,
-          name: p.name || 'Explorer',
-          description: p.npub.slice(0, 11) + '…' + p.npub.slice(-5),
+          name: p.name || coolName(p.pubkey),
+          avatarKey: p.pubkey,
           current: p.pubkey === current?.pubkey,
           removable: false,
         }))}

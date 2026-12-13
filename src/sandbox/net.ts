@@ -357,7 +357,7 @@ export async function createFipsLink(
     await node.start()
     signal.throwIfAborted()
     await new Promise<void>((resolve, reject) => {
-      const deadline = setTimeout(() => reject(Error('FIPS network unreachable.')), 12_000)
+      const deadline = setTimeout(() => reject(Error('Could not connect to multiplayer network.')), 12_000)
       const abort = () => {
         clearTimeout(deadline)
         reject(signal.reason)
@@ -717,7 +717,7 @@ export class SandboxNet implements NetSession {
         tagVal(event.tags, 'peer') === fromAddr &&
         tagVal(event.tags, 'app') === AUTH_APP
       if (!validStructure || !verifyEvent(event)) {
-        this.sendAuthReject(fromAddr, 'Could not verify Nostr signature.')
+        this.sendAuthReject(fromAddr, 'Could not verify sign-in.')
         return
       }
       const decision = this.checkPeer

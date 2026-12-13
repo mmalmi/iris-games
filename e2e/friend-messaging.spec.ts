@@ -366,15 +366,17 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     const bobCard = page.getByTestId('profile-card')
     const shotDir = process.env.CAPTURE_SHOTS
     await expect(bobCard).toBeVisible()
+    await expect(bobCard).not.toContainText(/npub1|FIPS/i)
     await expect(bobCard.getByTestId('profile-about')).toContainText('Multiplayer host')
     await expect(bobCard.getByTestId('profile-follows-you')).toBeVisible()
     if (shotDir) await page.screenshot({ path: `${shotDir}/profile-card.png` })
 
-    // Clicking Message from Bob's Profile Card opens the live FIPS DM thread with Bob!
+    // Clicking Message from Bob's Profile Card opens the live DM thread with Bob (no FIPS jargon)!
     await bobCard.getByTestId('profile-message').click()
     await expect(bobCard).not.toBeVisible()
     const dmInput = page.getByRole('textbox', { name: 'Direct message' })
     await expect(dmInput).toBeVisible()
+    await expect(page.getByRole('dialog', { name: 'Friends' })).not.toContainText(/FIPS|npub1/i)
 
     // Alice sends a direct message AND a 1-click live game invite over FIPS.
     const relayCountBeforeDm = relay.published.length
@@ -420,15 +422,19 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
     if (shotDir) await page.screenshot({ path: `${shotDir}/dm-mobile.png` })
 
-    // Also test npub direct lookup and verify row actions fit cleanly within the 360px dialog.
+    // Also test npub direct lookup (renders coolName, never raw npub) and verify row actions fit cleanly within 360px.
     await page.getByRole('button', { name: 'Back to friends' }).click()
-    const mobileDialog = await page.getByRole('dialog', { name: 'Friends' }).boundingBox()
+    const friendsDlg = page.getByRole('dialog', { name: 'Friends' })
+    await expect(friendsDlg).not.toContainText(/npub1|FIPS/i)
+    const mobileDialog = await friendsDlg.boundingBox()
     const mobileMsgBtn = await page.locator(`[data-friend="${bobPk}"]`).getByRole('button', { name: 'Message Bob' }).boundingBox()
     expect(mobileDialog && mobileMsgBtn).toBeTruthy()
     expect(mobileMsgBtn!.x + mobileMsgBtn!.width).toBeLessThanOrEqual(mobileDialog!.x + mobileDialog!.width)
     if (shotDir) await page.screenshot({ path: `${shotDir}/friends-mobile.png` })
     const randomPk = getPublicKey(generateSecretKey())
     await page.getByLabel('Find a friend').fill(npubEncode(randomPk))
+    await expect(friendsDlg.locator('.lookup-person strong')).toHaveText(/^[A-Z][a-z]+ [A-Z][a-z]+$/)
+    await expect(friendsDlg.locator('.lookup-person')).not.toContainText('npub1')
     await expect(page.getByRole('button', { name: 'View profile' })).toBeVisible()
 
     expect(errors).toEqual([])

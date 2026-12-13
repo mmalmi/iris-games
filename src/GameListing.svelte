@@ -133,7 +133,7 @@
       if (found[0]) {
         fetchedListing = found[0]
       } else {
-        loadError = 'This game couldn’t be found on Haps.'
+        loadError = 'This game couldn’t be found.'
       }
     } catch {
       if (!signal.aborted) loadError = 'Couldn’t load this game listing.'
@@ -211,7 +211,7 @@
       const targetListing =
         active.listing ?? (await discoverGames(signal, { author: active.author, name: active.packageName }))[0]
       if (!targetListing) {
-        launchMessage = 'This game couldn’t be found on Haps.'
+        launchMessage = 'This game couldn’t be found.'
         return
       }
       progressLabel = 'Opening ' + (targetListing.title || formatGameTitle(targetListing.name)) + '…'
@@ -304,7 +304,7 @@
   {:else if !resolvedGame}
     <section class="state-card">
       <h2>{formatGameTitle(address.name)}</h2>
-      <p role="status">{loadError || 'This game couldn’t be found on Haps.'}</p>
+      <p role="status">{loadError || 'This game couldn’t be found.'}</p>
       <div class="state-actions">
         <button type="button" class="secondary" onclick={() => retryTick++}>Try again</button>
         <a class="secondary" href={gameLibrary} onclick={handleBackToStore}>Back to Store</a>

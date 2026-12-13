@@ -100,7 +100,7 @@ export function buildSessionEvent(input: SessionAnnouncementInput): EventTemplat
   const canonical = canonicalGameQueryFromSearch(input.gameQuery)
   if (!canonical) throw Error('Open sessions require a valid Haps game link.')
   if (!GAME_KEY_RE.test(input.gameKey)) throw Error('Invalid game key.')
-  if (!FIPS_PEER_RE.test(input.peer)) throw Error('Invalid FIPS peer address.')
+  if (!FIPS_PEER_RE.test(input.peer)) throw Error('Invalid host address.')
   if (!SECRET_RE.test(input.secret)) throw Error('Invalid session secret.')
   const maxPlayers = Math.max(2, Math.min(SESSION_MAX_PLAYERS, Math.round(input.maxPlayers ?? SESSION_MAX_PLAYERS)))
   const players = Math.max(1, Math.min(maxPlayers, Math.round(input.players)))
@@ -460,7 +460,7 @@ export class SessionPublisher {
       this.anonymous = false
     } else {
       if (input.access !== 'open') {
-        throw Error('Sign in with Nostr to publish a social-graph session.')
+        throw Error('Sign in to host a follows or friends-of-friends session.')
       }
       const sk = generateSecretKey()
       this.signer = {

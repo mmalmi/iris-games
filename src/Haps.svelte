@@ -5,17 +5,10 @@
   import { gameQuery, parseAddress, type GameAddress } from './haps-address'
   import { discoverGames, downloadGame, downloadPin, type LoadProgress } from './haps'
   import { formatGameTitle } from './store-catalog'
-  import { formatPlaytime, readViewerHistory, recordGameAction } from './playtime'
+  import { recordGameAction } from './playtime'
   import Icon from './Icon.svelte'
   import ProgressBar from './ProgressBar.svelte'
-  import Publisher from './Publisher.svelte'
-  import {
-    ensureGraph,
-    hydrateCached,
-    publisherDirectory,
-    relationshipFor,
-    watchPublishers,
-  } from './publisher-directory'
+  import { publisherDirectory } from './publisher-directory'
   export let play: Launch
   export let close: () => void
   let dialog: HTMLDialogElement
@@ -23,17 +16,10 @@
   let message = ''
   try {
     address = parseAddress(location.search)
-    if (!address.nhash) watchPublishers([address.author])
   } catch {
     message = 'This game link is invalid.'
   }
   $: dialogTitle = address ? formatGameTitle(address.name) : 'Open game'
-  $: activePlayedLabel =
-    address && !address.nhash
-      ? formatPlaytime(
-          readViewerHistory($publisherDirectory.viewer).games[`${address.author}/${address.name}`]?.playSeconds ?? 0,
-        )
-      : ''
   let busy = false
   let progressLabel = ''
   let progressValue: number | undefined = undefined
@@ -47,7 +33,7 @@
 
   function handleProgress(p: LoadProgress) {
     if (p.phase === 'discover') {
-      progressLabel = 'Finding game files…'
+      progressLabel = 'Finding game…'
       progressValue = undefined
       progressDetail = ''
     } else if (p.phase === 'download' && p.total && p.total > 0) {
@@ -62,9 +48,6 @@
     }
   }
   const stop = new AbortController()
-  function fallbackPublisher(author: string) {
-    return author === shelf.author ? 'Iris Games' : ''
-  }
   function onKeydown(e: KeyboardEvent) {
     if (e.key !== 'Escape' || e.defaultPrevented || !dialog?.open) return
     e.preventDefault()
@@ -79,17 +62,17 @@
   }
   onMount(() => {
     dialog.showModal()
-    void hydrateCached()
-    if (address && !address.nhash) {
-      void ensureGraph()
-    }
+    if (address) void launch()
     return () => stop.abort()
   })
   async function launch() {
     if (busy || !address) return
     busy = true
     message = ''
-    progressLabel = 'Finding game…'
+    progressLabel =
+      location.hash.startsWith('#join=') || location.hash.startsWith('#world=')
+        ? 'Connecting…'
+        : 'Loading…'
     progressValue = undefined
     progressDetail = ''
     const request = new AbortController()
@@ -103,8 +86,8 @@
       const game = (await discoverGames(signal, address))[0]
       if (!game) {
         message = address.version
-          ? 'This version couldn’t be found on Haps.'
-          : 'This game couldn’t be found on Haps.'
+          ? 'This version couldn’t be found.'
+          : 'This game couldn’t be found.'
         return
       }
       progressLabel = 'Opening ' + (game.title || formatGameTitle(game.name)) + '…'
@@ -130,7 +113,9 @@
       signal.throwIfAborted()
       await play(files, gameQuery({ ...game, nhash }))
     } catch {
-      message = 'Couldn’t open this game. Check the link or try again.'
+      if (!stop.signal.aborted) {
+        message = 'Couldn’t open this game. Check the link or try again.'
+      }
     } finally {
       request.abort()
       busy = false
@@ -148,43 +133,15 @@
     </div>
     <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
   </header>
-  {#if address}
-    {#if address.nhash}
-      <small>Content link · {address.nhash.slice(0, 12)}…{address.nhash.slice(-6)}</small>
-      <p>The hash checks the game files. This link alone doesn’t verify the publisher.</p>
-    {:else}
-      <div class="meta">
-        <Publisher
-          pubkey={address.author}
-          profile={$publisherDirectory.profiles.get(address.author)}
-          relationship={relationshipFor($publisherDirectory, address.author)}
-          fallback={fallbackPublisher(address.author)}
-          size={22}
-          suffix={
-            (address.version ? 'Archived release' : 'Latest release') +
-            (activePlayedLabel ? ' · ' + activePlayedLabel : '')
-          }
-        />
-      </div>
-    {/if}
-    <p>
-      {location.hash.startsWith('#join=')
-        ? 'Load this game from Haps and connect directly to the host browser.'
-        : location.hash.startsWith('#world=')
-          ? 'Load this game from Haps and join this shared P2P world.'
-          : 'Load this game from Haps and play in your browser.'}
-    </p>
-    <button class="primary" disabled={busy} onclick={launch}>
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"
-        ><path d="M5 4c0-1.6 1.6-2.5 3-1.7L21 10.4c1.2.7 1.2 2.5 0 3.2L8 21.7c-1.4.8-3-.1-3-1.7Z" /></svg
-      >
-      Play
-    </button>
-  {/if}
   {#if busy && progressLabel}
-    <ProgressBar label={progressLabel} value={progressValue} detail={progressDetail} />
+    <div class="progress-wrap">
+      <ProgressBar label={progressLabel} value={progressValue} detail={progressDetail} />
+    </div>
   {/if}
   {#if message}<p role="status">{message}</p>{/if}
+  {#if address && !busy && message}
+    <button class="primary" onclick={launch}>Try again</button>
+  {/if}
 </dialog>
 
 <style>
@@ -228,6 +185,9 @@
     letter-spacing: -0.03em;
     margin: 0;
   }
+  .progress-wrap {
+    margin-top: 18px;
+  }
   button {
     background: #ffffff0b;
     cursor: pointer;
@@ -246,21 +206,6 @@
     font-weight: 650;
     padding: 12px;
   }
-  .meta {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    color: #b5bbd9;
-    font-size: 14px;
-    margin-top: 8px;
-    --pub-ring: #14162d;
-  }
-  small {
-    display: block;
-    color: #b5bbd9;
-    font-size: 14px;
-    margin-top: 3px;
-  }
   p {
     color: #d7d9ee;
     margin: 18px 0;
@@ -270,9 +215,5 @@
   }
   .primary:hover {
     background: white;
-  }
-  button:disabled {
-    opacity: 0.55;
-    cursor: wait;
   }
 </style>

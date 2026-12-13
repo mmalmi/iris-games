@@ -24,10 +24,9 @@
     badgeDistance,
     hasSocialBadge,
     isHexPubkey,
-    publisherLabel,
-    shortNpub,
     socialBadgeTitle,
   } from './publisher-trust'
+  import { hasExplicitPublisherName, publisherLabel } from './profile-name'
   import { setFavoriteUser, setRelationsViewer, togglePublicFollow, userRelations } from './user-relations'
 
   export interface ProfileGameSummary {
@@ -64,12 +63,10 @@
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
 
   let dialog = $state<HTMLDialogElement | undefined>(undefined)
-  let copied = $state(false)
   let actionError = $state('')
   let actionNotice = $state('')
   let livePresence = $state<FriendPresence | null>(null)
   let fetchAbort: AbortController | undefined
-  let copyTimer: ReturnType<typeof setTimeout> | undefined
 
   const validPubkey = $derived(pubkey && isHexPubkey(pubkey) ? pubkey : null)
 
@@ -85,7 +82,6 @@
       if (!el.open) el.showModal()
       actionError = ''
       actionNotice = ''
-      copied = false
       livePresence = null
       fetchAbort?.abort()
       const abort = new AbortController()
@@ -120,14 +116,13 @@
 
   onDestroy(() => {
     fetchAbort?.abort()
-    clearTimeout(copyTimer)
   })
 
   const profile = $derived(validPubkey ? ($publisherDirectory.profiles.get(validPubkey) ?? null) : null)
   const relationship = $derived(validPubkey ? relationshipFor($publisherDirectory, validPubkey) : null)
   const displayName = $derived(validPubkey ? publisherLabel(validPubkey, profile, fallbackName) : '')
+  const isFallbackName = $derived(Boolean(validPubkey && !hasExplicitPublisherName(profile, fallbackName)))
   const npub = $derived(validPubkey ? npubEncode(validPubkey) : '')
-  const shortAddress = $derived(validPubkey ? shortNpub(validPubkey) : '')
   const isSelf = $derived(Boolean(viewer && validPubkey && viewer === validPubkey))
 
   const following = $derived.by(() => {
@@ -192,18 +187,6 @@
     }
   }
 
-  async function copyNpub() {
-    if (!npub) return
-    try {
-      await navigator.clipboard.writeText(npub)
-      copied = true
-      clearTimeout(copyTimer)
-      copyTimer = setTimeout(() => (copied = false), 1800)
-    } catch {
-      actionError = 'Couldn’t copy npub.'
-    }
-  }
-
   function handleToggleFavorite() {
     if (!viewer || !validPubkey || isSelf) return
     actionError = ''
@@ -224,7 +207,7 @@
     const next = !following
     try {
       await togglePublicFollow(viewer, validPubkey, next, { displayName })
-      actionNotice = next ? 'Followed publicly on Nostr.' : 'Unfollowed.'
+      actionNotice = next ? 'Followed publicly.' : 'Unfollowed.'
     } catch (err) {
       actionError = err instanceof Error ? err.message : 'Couldn’t update follow list.'
     }
@@ -287,19 +270,9 @@
           </span>
           <div class="name-col">
             <div class="title-line">
-              <h2 dir="auto">{displayName}</h2>
+              <h2 dir="auto" class:fallback-name={isFallbackName}>{displayName}</h2>
               {#if favorite}<FavoriteStar favorite />{/if}
             </div>
-            <button
-              type="button"
-              class="npub-btn"
-              title="Copy npub"
-              aria-label={copied ? 'Copied npub' : 'Copy npub'}
-              onclick={copyNpub}
-            >
-              <span>{copied ? 'Copied npub' : shortAddress}</span>
-              <Icon name={copied ? 'check' : 'copy'} size={13} />
-            </button>
             {#if effectivePresence}
               <div class="presence-line" class:playing={effectivePresence.status === 'playing'}>
                 <span class="dot" aria-hidden="true"></span>
@@ -349,7 +322,7 @@
             data-testid="profile-follow"
             aria-busy={followPending}
             disabled={followPending}
-            title={viewer ? (following ? 'Unfollow publicly' : 'Follow publicly on Nostr') : 'Sign in to follow'}
+            title={viewer ? (following ? 'Unfollow publicly' : 'Follow publicly') : 'Sign in to follow'}
             onclick={handleToggleFollow}
           >
             {followPending ? 'Updating…' : following ? 'Following' : 'Follow'}
@@ -547,9 +520,9 @@
 
   .name-col {
     display: grid;
-    gap: 2px;
-    align-content: start;
-    min-height: 64px;
+    gap: 3px;
+    align-content: center;
+    min-height: 54px;
     min-width: 0;
     flex: 1;
   }
@@ -569,27 +542,9 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .npub-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    justify-self: start;
-    border: 0;
-    background: transparent;
-    color: #a9add0;
-    font: inherit;
-    font-size: 12.5px;
-    padding: 2px 0;
-    cursor: pointer;
-    max-width: 100%;
-  }
-  .npub-btn:hover {
-    color: #fff;
-  }
-  .npub-btn span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  h2.fallback-name {
+    font-style: italic;
+    opacity: 0.78;
   }
 
   .presence-line {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
+  import { coolName } from '@iris/svelte-ui/profile'
   import './styles.css'
   import { arcade, gameLibrary, onGames, showLibrary, usePublicBlocks, worldHome, worldsOrigin } from './entries'
   import Invite from './Invite.svelte'
@@ -1502,8 +1503,7 @@
   {:else if panel === 'share'}
     <p>
       {#if gamePackage}This link opens the same version of {current.name}. Each player has their own score.{:else}
-        Anyone with this link can visit and remix this snapshot of {current.name}. The link carries the
-        verified Hashtree block.{/if}
+        Anyone with this link can visit and remix this snapshot of {current.name}.{/if}
     </p>
     {#if pin}<label class="pin"
         ><input type="checkbox" bind:checked={pinEnabled} onchange={() => (copied = false)} /> Land at my current
@@ -1540,7 +1540,7 @@
   {:else if panel === 'profile'}
     {#if account}
       <div class="row">
-        <b>{account.npub.slice(0, 11)}…{account.npub.slice(-5)}</b>
+        <b>{account.name || coolName(account.pubkey)}</b>
         {#if account.method === 'nsec'}<a
             class="tiny"
             target="_blank"

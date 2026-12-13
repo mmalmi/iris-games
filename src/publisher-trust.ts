@@ -1,5 +1,4 @@
 import type { SocialGraph } from 'nostr-social-graph'
-import { npubEncode } from 'nostr-tools/nip19'
 import type { Event } from 'nostr-tools/pure'
 
 /** Default Iris public social graph root (matches Haps, Iris Social and Iris Git). */
@@ -273,12 +272,6 @@ export function parseProfileEvent(event: Pick<Event, 'kind' | 'content' | 'creat
   }
 }
 
-export function shortNpub(pubkey: string): string {
-  if (!HEX_PUBKEY.test(pubkey)) return pubkey
-  const encoded = npubEncode(pubkey)
-  return encoded.slice(0, 12) + '…' + encoded.slice(-6)
-}
-
 export type SessionAccess = 'link' | 'open' | 'follows' | 'fof'
 
 export interface SessionAdmission {
@@ -299,7 +292,7 @@ export function evaluateSessionAccess(
 ): SessionAdmission {
   if (access === 'link' || access === 'open') return { allowed: true }
   if (!isHexPubkey(hostPubkey) || !isHexPubkey(guestPubkey)) {
-    return { allowed: false, reason: 'Valid Nostr identity required.' }
+    return { allowed: false, reason: 'Sign in required.' }
   }
   if (guestPubkey === hostPubkey) return { allowed: true }
   if (!graph) {
@@ -324,14 +317,11 @@ export function evaluateSessionAccess(
     : { allowed: false, reason: 'This session is limited to friends of friends.', relationship: rel }
 }
 
-export function publisherLabel(
-  pubkey: string,
+export function explicitPublisherName(
   profile?: PublisherProfile | null,
   fallback = '',
 ): string {
   const explicit = cleanName(profile?.display_name) || cleanName(profile?.name)
   if (explicit) return explicit
-  const hint = cleanName(fallback)
-  if (hint) return hint
-  return shortNpub(pubkey)
+  return cleanName(fallback)
 }

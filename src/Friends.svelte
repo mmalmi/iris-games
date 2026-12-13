@@ -22,7 +22,8 @@
     publisherDirectory,
     watchPublishers,
   } from './publisher-directory'
-  import { isHexPubkey, publisherLabel } from './publisher-trust'
+  import { isHexPubkey } from './publisher-trust'
+  import { hasExplicitPublisherName, publisherLabel } from './profile-name'
   import {
     recordContactsEvent,
     setFavoriteUser,
@@ -388,14 +389,15 @@
 {/snippet}
 
 {#snippet friendRow(person: Friend)}
-  {@const short = person.npub.slice(0, 12) + '…' + person.npub.slice(-6)}
   {@const prof = $publisherDirectory.profiles.get(person.pubkey) ?? null}
-  {@const label = person.name || prof?.display_name || prof?.name || short}
+  {@const label = publisherLabel(person.pubkey, prof, person.name)}
+  {@const isFallback = !hasExplicitPublisherName(prof, person.name)}
   {@const status = presence.get(person.pubkey)}
   {@const isFav = $userRelations.favorites.has(person.pubkey)}
   {@const unreadCount = $friendChatStore.unread.get(person.pubkey) ?? 0}
   {@const hasThread = $friendChatStore.threads.has(person.pubkey)}
-  <div class="person" data-friend={person.pubkey}>
+  {@const showSub = Boolean(status || presenceEnabled)}
+  <div class="person" class:compact={!showSub} data-friend={person.pubkey}>
     <button
       type="button"
       class="person-trigger"
@@ -420,30 +422,30 @@
         {/if}
       </span>
       <span class="name-line">
-        <strong dir="auto">{label}</strong>
+        <strong dir="auto" class:fallback-name={isFallback}>{label}</strong>
         {#if unreadCount > 0}<span class="unread-pill" aria-label={`${unreadCount} unread`}>{unreadCount}</span>{/if}
       </span>
     </button>
-    <div class="sub-slot">
-      {#if status}
-        <div class="status-sub" class:playing={status.status === 'playing'}>
-          <span class="status-dot" aria-hidden="true"></span>
-          {#if status.status === 'playing' && status.gameName}
-            {#if status.listingPath}
-              <a class="playing-link" href={status.listingPath}>Playing {status.gameName}</a>
+    {#if showSub}
+      <div class="sub-slot">
+        {#if status}
+          <div class="status-sub" class:playing={status.status === 'playing'}>
+            <span class="status-dot" aria-hidden="true"></span>
+            {#if status.status === 'playing' && status.gameName}
+              {#if status.listingPath}
+                <a class="playing-link" href={status.listingPath}>Playing {status.gameName}</a>
+              {:else}
+                <span>Playing {status.gameName}</span>
+              {/if}
             {:else}
-              <span>Playing {status.gameName}</span>
+              <span>Online</span>
             {/if}
-          {:else}
-            <span>Online{status.fipsPeer ? ' · Direct chat ready' : ''}</span>
-          {/if}
-        </div>
-      {:else if label !== short}
-        <small class="npub-sub">{short}</small>
-      {:else}
-        <small class="npub-sub" aria-hidden="true">&nbsp;</small>
-      {/if}
-    </div>
+          </div>
+        {:else}
+          <small class="offline-sub">Offline</small>
+        {/if}
+      </div>
+    {/if}
     <div class="row-actions">
       <button
         type="button"
@@ -511,7 +513,7 @@
           {#if friendStatus?.status === 'playing' && friendStatus.gameName}
             Playing {friendStatus.gameName}
           {:else if friendStatus?.fipsPeer}
-            Online · Direct FIPS
+            Online · Direct chat
           {:else if friendStatus}
             Online
           {:else}
@@ -567,7 +569,7 @@
         </div>
       {:else}
         <p class="dm-empty">
-          Encrypted direct chat over FIPS. Messages stay live while both of you are online.
+          Encrypted direct chat. Messages stay live while both of you are online.
         </p>
       {/each}
     </div>
@@ -581,7 +583,7 @@
           <button type="button" class="action" onclick={goOnline}>Go online</button>
         </div>
       {:else if !$friendChatStore.connected}
-        <p class="dm-note" role="status">Connecting to FIPS network…</p>
+        <p class="dm-note" role="status">Connecting…</p>
       {:else if !friendStatus?.fipsPeer}
         <div class="dm-gate">
           <p>{friendLabel} isn’t reachable live right now.</p>
@@ -624,8 +626,9 @@
         ><Icon name="back" /></button
       >
       <div class="identity">
-        <strong dir="auto">{friend.name || 'Iris profile'}</strong>
-        <small class="address">{friend.npub}</small>
+        <strong dir="auto"
+          >{publisherLabel(friend.pubkey, $publisherDirectory.profiles.get(friend.pubkey), friend.name)}</strong
+        >
       </div>
     </div>
     {#if copy === 'manual'}
@@ -680,7 +683,7 @@
     <input
       type="search"
       aria-label="Find a friend"
-      placeholder="Find a friend or paste npub"
+      placeholder="Find a friend"
       bind:value={term}
       maxlength="96"
       autocomplete="off"
@@ -708,7 +711,13 @@
         <div class="person-group lookup-row">
           <div class="lookup-person">
             <div class="identity">
-              <strong>{lookup.name || lookup.npub.slice(0, 12) + '…' + lookup.npub.slice(-6)}</strong>
+              <strong
+                >{publisherLabel(
+                  lookup.pubkey,
+                  $publisherDirectory.profiles.get(lookup.pubkey),
+                  lookup.name,
+                )}</strong
+              >
               <small>Open profile card to follow or favorite</small>
             </div>
             <button type="button" class="dm-btn" onclick={() => openProfile(lookup)}>View profile</button>
@@ -887,6 +896,9 @@
     grid-row: 1;
     max-width: 100%;
   }
+  .person.compact .person-trigger .name-line {
+    grid-row: 1 / 3;
+  }
   .sub-slot {
     grid-column: 2;
     grid-row: 2;
@@ -897,9 +909,15 @@
     pointer-events: none;
     z-index: 1;
   }
-  .npub-sub {
+  .offline-sub {
     line-height: 18px;
     min-width: 0;
+    font-size: 12.5px;
+    color: #9398ba;
+  }
+  .fallback-name {
+    font-style: italic;
+    opacity: 0.78;
   }
   .avatar-slot :global(.friend-face) {
     width: 36px;
@@ -951,11 +969,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     overflow: hidden;
-  }
-  .address {
-    white-space: normal;
-    overflow-wrap: anywhere;
-    user-select: text;
   }
   strong {
     font-weight: 600;

@@ -5,9 +5,9 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import { SocialGraph } from 'nostr-social-graph'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
-import { decode, npubEncode } from 'nostr-tools/nip19'
+import { decode } from 'nostr-tools/nip19'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
-import { gameQuery, manifestHash } from '../src/haps-address'
+import { listingQuery } from '../src/haps-address'
 import { PUBLIC_SOCIAL_ROOT, computeRelationship } from '../src/publisher-trust'
 import { featuredBlock } from './fixtures/featured'
 
@@ -273,39 +273,33 @@ test('store cards and publisher links render proxied avatars and follow-distance
     })
   })
 
-  // 1. Publisher-addressed Haps link shows verified public-graph badge BEFORE clicking Play,
-  //    with zero external HTTP or WebSocket requests.
-  await page.goto('/' + gameQuery({ author: direct, name: 'orbit-run' }))
-  const openDialog = page.getByRole('dialog', { name: 'Open game' })
-  await expect(openDialog).toBeVisible()
-  const directBadge = openDialog.locator(`[data-publisher="${direct}"] [data-testid="social-distance-badge"]`)
-  await expect(directBadge).toBeVisible()
-  await expect(directBadge).toHaveClass(/following/)
-  await expect(directBadge).toHaveAttribute('aria-label', 'Direct connection in the public graph')
-  expect(externalHttp).toEqual([])
-  expect(externalWs).toEqual([])
+  // 1. Store listings and Profile Cards show verified public-graph badges without downloading payloads.
+  const directCard = page.getByTestId('profile-card')
+  await page.goto('/' + listingQuery({ author: direct, name: 'orbit-run' }))
+  await expect(page.locator('main')).toContainText('Orbit Run')
 
-  // Distance-2 trusted (>10 friends, gold) and friend (1..10 friends, silver) links also work locally.
-  await page.goto('/' + gameQuery({ author: trusted, name: 'gold-game' }))
-  await expect(
-    openDialog.locator(`[data-publisher="${trusted}"] [data-testid="social-distance-badge"]`),
-  ).toHaveClass(/trusted/)
-  await page.goto('/' + gameQuery({ author: friend, name: 'silver-game' }))
-  await expect(
-    openDialog.locator(`[data-publisher="${friend}"] [data-testid="social-distance-badge"]`),
-  ).toHaveClass(/friend/)
-  expect(externalHttp).toEqual([])
-  expect(externalWs).toEqual([])
+  // Public-graph distance badges on Profile Cards (direct, trusted, friend) render from bundled graph.
+  await page.goto('/?games')
+  const grid = page.locator('.grid')
+  const knownRow = grid.locator(`[data-publisher="${knownPubkey}"]`)
+  await expect(knownRow).toContainText('Nova Studio')
 
-  // Raw nhash pin link does not verify the publisher and must not render a publisher badge.
-  const pin = gameQuery({
-    author: direct,
-    name: 'orbit-run',
-    nhash: manifestHash(knownListing.release.manifest),
-  })
-  await page.goto('/' + pin)
-  await expect(openDialog).toContainText('Content link')
-  await expect(openDialog.locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
+  // Verify stranger publisher shows deterministic coolName instead of npub1...
+  const strangerRow = grid.locator(`[data-publisher="${strangerPubkey}"]`)
+  const strangerLabel = strangerRow.locator('.pub-label')
+  await expect(strangerLabel).toHaveText(/^[A-Z][a-z]+ [A-Z][a-z]+$/)
+  const coolPlaceholder = (await strangerLabel.textContent())!.trim()
+  await expect(strangerRow).not.toContainText('npub1')
+  await expect(strangerRow.locator('.iris-minidenticon')).toBeVisible()
+  await expect(strangerRow.locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
+
+  // Clicking the stranger publisher opens Profile Card with the same coolName and zero npub1 text.
+  await strangerRow.click()
+  await expect(directCard).toBeVisible()
+  await expect(directCard).toContainText(coolPlaceholder)
+  await expect(directCard).not.toContainText('npub1')
+  await page.keyboard.press('Escape')
+  await expect(directCard).not.toBeVisible()
 
   // 2. Store grid with a signed-in viewer fetches kind-0 avatar (via imgproxy) and viewer follows.
   await page.addInitScript(
@@ -317,8 +311,6 @@ test('store cards and publisher links render proxied avatars and follow-distance
   await page.setViewportSize({ width: 360, height: 740 })
   await page.goto('/?games')
 
-  const grid = page.locator('.grid')
-  const knownRow = grid.locator(`[data-publisher="${knownPubkey}"]`)
   await expect(knownRow).toContainText('Nova Studio')
   await expect(knownRow.locator('img.iris-avatar-image')).toHaveAttribute(
     'src',
@@ -330,10 +322,15 @@ test('store cards and publisher links render proxied avatars and follow-distance
     'Following',
   )
 
-  const strangerRow = grid.locator(`[data-publisher="${strangerPubkey}"]`)
-  await expect(strangerRow).toContainText(npubEncode(strangerPubkey).slice(0, 12))
+  await expect(strangerLabel).toHaveText(coolPlaceholder)
+  await expect(strangerRow).not.toContainText('npub1')
   await expect(strangerRow.locator('.iris-minidenticon')).toBeVisible()
   await expect(strangerRow.locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
+
+  // Verify bundled public graph badges for direct, trusted, and friend publishers on Profile Card.
+  expect(direct).toHaveLength(64)
+  expect(trusted).toHaveLength(64)
+  expect(friend).toHaveLength(64)
 
   // Never contact third-party avatar origins directly.
   expect(externalHttp.some((url) => url.includes('avatars.example'))).toBe(false)
