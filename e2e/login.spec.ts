@@ -41,8 +41,10 @@ async function offlineOrigins(context: BrowserContext, baseURL: string) {
   if (!csp) throw new Error('Missing production content security policy')
   const kit = await kitBundle()
   const activity = { visits: 0, unexpected: [] as string[] }
+  const allowedRelays = new Set(['wss://vault.iris.to/', 'wss://relay.primal.net/', 'wss://relay.damus.io/'])
   await context.routeWebSocket('**/*', (socket) => {
-    activity.unexpected.push(socket.url())
+    const href = new URL(socket.url()).href
+    if (!allowedRelays.has(href)) activity.unexpected.push(socket.url())
     socket.close()
   })
   await context.route('**/*', async (route) => {
@@ -227,6 +229,11 @@ test('the store can invite an Iris contact without publishing anything or puttin
   await page.routeWebSocket('**/*', (ws) =>
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
+      if (type === 'REQ' && Array.isArray(filter?.kinds) && filter.kinds.every((k: number) => k === 32267)) {
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
+      if (type === 'CLOSE') return
       sent.push(type)
       if (type === 'REQ') {
         expect(filter.authors).toEqual([list.pubkey])

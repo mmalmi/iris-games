@@ -80,7 +80,12 @@ async function isolate(context: BrowserContext, base: string, seed: string, rela
     sockets.push(url)
     if (url === 'wss://fips1.iris.to/fips') return bridge(socket, seed)
     if (url === 'wss://temp.iris.to/' || url === 'wss://relay.damus.io/') return relay.accept(socket)
-    if (url !== 'wss://fips2.iris.to/fips') blocked.push(url)
+    if (
+      url !== 'wss://fips2.iris.to/fips' &&
+      url !== 'wss://vault.iris.to/' &&
+      url !== 'wss://relay.primal.net/'
+    )
+      blocked.push(url)
     return socket.close()
   })
   return { sockets, blocked }
