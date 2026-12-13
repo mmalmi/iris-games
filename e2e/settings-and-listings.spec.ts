@@ -292,6 +292,17 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   await expect(playingSwitch).toBeDisabled()
   expect(publishedEvents).toEqual([])
 
+  // Sign in modal has no fieldset border and closes cleanly on Escape before signing in.
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  const signInDialog = page.getByRole('dialog', { name: 'Sign in' })
+  await expect(signInDialog.getByRole('button', { name: 'Sign in with extension', exact: true })).toBeVisible()
+  const fieldsetBorder = await signInDialog
+    .locator('fieldset')
+    .evaluate((el) => getComputedStyle(el).borderTopWidth)
+  expect(fieldsetBorder).toBe('0px')
+  await page.keyboard.press('Escape')
+  await expect(signInDialog).toHaveCount(0)
+
   // Sign in directly from the header Sign in button (still publishes nothing while presence is OFF).
   await page.getByRole('button', { name: 'Sign in', exact: true }).click()
   await page.getByRole('button', { name: 'Sign in with extension', exact: true }).click()

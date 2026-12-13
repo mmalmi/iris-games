@@ -13,9 +13,23 @@
       status = message
     })
   })
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || e.defaultPrevented || !dialog?.open) return
+    e.preventDefault()
+    dialog.close()
+  }
+  function onDialogClick(e: MouseEvent) {
+    if (e.target !== dialog) return
+    const r = dialog.getBoundingClientRect()
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+      dialog.close()
+    }
+  }
 </script>
 
-<dialog bind:this={dialog} onclose={close} aria-label="Live streams">
+<svelte:window onkeydown={onKeydown} />
+<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+<dialog bind:this={dialog} onclick={onDialogClick} onclose={close} aria-label="Live streams">
   <div>
     <h2>Live streams</h2>
     <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
@@ -44,6 +58,9 @@
     font:
       450 16px/1.45 'Outfit Variable',
       sans-serif;
+  }
+  dialog:focus {
+    outline: none;
   }
   dialog::backdrop {
     background: #03041aa8;

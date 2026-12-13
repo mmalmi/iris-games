@@ -74,6 +74,11 @@
     dialog.scrollTop = 0
   }
   function keyboard(e: KeyboardEvent) {
+    if (active && e.key === 'Escape' && !e.defaultPrevented) {
+      e.preventDefault()
+      close()
+      return
+    }
     if (overlayOnly) {
       if (e.shiftKey && e.code === 'Tab' && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
         e.preventDefault()
@@ -87,12 +92,21 @@
     e.preventDefault()
     show(tab)
   }
+  function onDialogClick(e: MouseEvent) {
+    if (e.target !== dialog) return
+    const r = dialog.getBoundingClientRect()
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+      close()
+    }
+  }
 </script>
 
 <svelte:window onkeydown={keyboard} />
+<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <dialog
   aria-label={panel === 'login' && account ? 'Your profile' : names[panel]}
   bind:this={dialog}
+  onclick={onDialogClick}
   oncancel={(e) => {
     e.preventDefault()
     close()
@@ -168,6 +182,9 @@
 </dialog>
 
 <style>
+  dialog :global(.account) {
+    margin-top: 16px;
+  }
   dialog :global(.account .wide) {
     display: block;
     font: inherit;
@@ -212,6 +229,9 @@
       sans-serif;
     color-scheme: dark;
     overflow-wrap: anywhere;
+  }
+  dialog:focus {
+    outline: none;
   }
   dialog::backdrop {
     background: #03041ab8;

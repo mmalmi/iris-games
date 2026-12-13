@@ -87,6 +87,19 @@
       previewIndex = null
     }
   }
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || e.defaultPrevented || !dialog?.open) return
+    e.preventDefault()
+    if (previewIndex !== null) previewIndex = null
+    else dialog.close()
+  }
+  function onDialogClick(e: MouseEvent) {
+    if (e.target !== dialog) return
+    const r = dialog.getBoundingClientRect()
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+      dialog.close()
+    }
+  }
   onMount(() => {
     dialog.showModal()
     void hydrateCached()
@@ -186,9 +199,12 @@
   }
 </script>
 
+<svelte:window onkeydown={onKeydown} />
+<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <dialog
   bind:this={dialog}
   class:wide={screenshots.length > 0}
+  onclick={onDialogClick}
   onclose={close}
   oncancel={onCancel}
   aria-label={linked || selected ? 'Open game' : 'Haps games'}
@@ -365,6 +381,9 @@
       450 16px/1.45 'Outfit Variable',
       sans-serif;
     overflow-wrap: anywhere;
+  }
+  dialog:focus {
+    outline: none;
   }
   dialog.wide {
     width: min(560px, 90vw);

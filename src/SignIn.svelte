@@ -188,6 +188,12 @@
   .account form {
     display: block;
   }
+  .account fieldset {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+  }
   .account :global(.account-action-button) {
     border-radius: 24px;
     font-weight: 580;

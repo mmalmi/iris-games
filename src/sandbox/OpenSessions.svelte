@@ -48,9 +48,23 @@
     void refresh()
     return () => stop.abort()
   })
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || e.defaultPrevented || !dialog?.open) return
+    e.preventDefault()
+    dialog.close()
+  }
+  function onDialogClick(e: MouseEvent) {
+    if (e.target !== dialog) return
+    const r = dialog.getBoundingClientRect()
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+      dialog.close()
+    }
+  }
 </script>
 
-<dialog bind:this={dialog} onclose={close} aria-label="Open sessions">
+<svelte:window onkeydown={onKeydown} />
+<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+<dialog bind:this={dialog} onclick={onDialogClick} onclose={close} aria-label="Open sessions">
   <header>
     <h2>Open sessions</h2>
     <div class="actions">
