@@ -1,7 +1,18 @@
 <script lang="ts">
   import '@fontsource-variable/outfit'
+  import { onMount } from 'svelte'
   import Icon from './Icon.svelte'
   import Community from './Community.svelte'
+  import Publisher from './Publisher.svelte'
+  import type { Account } from './accounts'
+  import { publisherLabel } from './publisher-trust'
+  import {
+    hydrateCached,
+    publisherDirectory,
+    relationshipFor,
+    setViewer,
+    watchPublishers,
+  } from './publisher-directory'
   import { canShortcut } from './shortcuts'
   import worldHero from './covers/worlds-wide.webp'
   import pondHero from './covers/pond-wide.webp'
@@ -24,6 +35,8 @@
     {
       name: shelf.worlds.title,
       url: './' + shelf.worlds.query,
+      author: shelf.author,
+      publisher: 'Iris Games',
       cover: worlds,
       hero: worldHero,
       genre: 'Sandbox',
@@ -33,6 +46,8 @@
     {
       name: featuredName,
       url: featured,
+      author: shelf.author,
+      publisher: 'Iris Games',
       cover: pond,
       hero: pondHero,
       genre: featuredName === 'Pond Hop' ? 'Arcade' : 'Challenge',
@@ -42,7 +57,20 @@
   ]
   let social: Community,
     search: HTMLInputElement,
-    unread = false
+    unread = false,
+    account: Account | undefined = undefined,
+    hadAccount = false
+  $: if (account) {
+    hadAccount = true
+    setViewer(account.pubkey)
+  } else if (hadAccount) {
+    hadAccount = false
+    setViewer(null)
+  }
+  onMount(() => {
+    watchPublishers(games.map((g) => g.author))
+    void hydrateCached()
+  })
   let index = 0,
     query = '',
     savedOnly = false
@@ -72,9 +100,14 @@
   $: filtered = games.filter(
     (g) =>
       (!savedOnly || saved.includes(g.url)) &&
-      [g.name, g.genre, g.mode, 'Iris Games', g.description].some((s) =>
-        s.toLowerCase().includes(query.trim().toLowerCase()),
-      ),
+      [
+        g.name,
+        g.genre,
+        g.mode,
+        publisherLabel(g.author, $publisherDirectory.profiles.get(g.author), g.publisher),
+        g.publisher,
+        g.description,
+      ].some((s) => s.toLowerCase().includes(query.trim().toLowerCase())),
   )
   function shortcut(e: KeyboardEvent) {
     if (!canShortcut(e) || e.key !== '/') return
@@ -213,7 +246,15 @@
               <img alt="" src={game.cover} width="120" height="140" />
               <div>
                 <h3>{game.name}</h3>
-                <span class="by">Iris Games</span>
+                <span class="by">
+                  <Publisher
+                    pubkey={game.author}
+                    profile={$publisherDirectory.profiles.get(game.author)}
+                    relationship={relationshipFor($publisherDirectory, game.author)}
+                    fallback={game.publisher}
+                    size={20}
+                  />
+                </span>
                 <div class="tags"><span>{game.genre}</span><span>{game.mode}</span></div>
               </div>
             </a>
@@ -251,7 +292,15 @@
     {#if message}<p role="alert">{message}</p>{/if}
   </div>
 </main>
-<Community bind:this={social} bind:unread game={hero.name} link={choices[index].link} {choices} store />
+<Community
+  bind:this={social}
+  bind:unread
+  bind:account
+  game={hero.name}
+  link={choices[index].link}
+  {choices}
+  store
+/>
 {#if haps}
   {#await import('./Haps.svelte') then Haps}
     <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} />
@@ -583,25 +632,32 @@
   article {
     position: relative;
     background: #181a2b;
+    --pub-ring: #181a2b;
     border-radius: 17px;
     box-shadow: inset 0 0 0 1px #ffffff0f;
     transition: background 0.18s;
   }
   article:hover {
     background: #222439;
+    --pub-ring: #222439;
   }
   .tile {
     border-radius: inherit;
     justify-content: start;
-    padding: 12px 0 12px 12px;
+    padding: 12px 14px 12px 12px;
     gap: 22px;
     height: 100%;
   }
-  .tile img {
+  .tile > div {
+    min-width: 0;
+    flex: 1;
+  }
+  .tile > img {
     object-fit: cover;
     border-radius: 10px;
     width: 116px;
     height: 134px;
+    flex: none;
   }
   h3 {
     font-size: 25px;
@@ -610,15 +666,17 @@
     margin-right: 42px;
   }
   .by {
-    display: block;
+    display: flex;
+    align-items: center;
+    min-width: 0;
     color: #b8bad2;
     font-size: 15px;
-    margin-top: 3px;
+    margin-top: 6px;
   }
   .tags {
     gap: 7px;
     flex-wrap: wrap;
-    margin-top: 18px;
+    margin-top: 14px;
   }
   .tags span {
     background: #ffffff0c;
@@ -672,12 +730,12 @@
       grid-template-columns: 1fr;
       gap: 13px;
     }
-    .tile img {
+    .tile > img {
       width: 94px;
       height: 108px;
     }
     .tags {
-      margin-top: 11px;
+      margin-top: 10px;
     }
     .copy {
       width: 47%;
@@ -836,10 +894,10 @@
       gap: 6px;
     }
     .tile {
-      padding: 9px 0 9px 9px;
+      padding: 9px 10px 9px 9px;
       gap: 14px;
     }
-    .tile img {
+    .tile > img {
       width: 81px;
       height: 101px;
     }
@@ -882,7 +940,7 @@
       height: 35px;
       width: 35px;
     }
-    .tile img {
+    .tile > img {
       width: 72px;
       height: 94px;
     }

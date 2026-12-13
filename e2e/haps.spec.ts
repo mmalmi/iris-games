@@ -62,6 +62,11 @@ async function fixture(page: Page, files?: Record<string, Uint8Array>, direct = 
     ws.onMessage((message) => {
       const [type, id, filter] = JSON.parse(String(message))
       if (type !== 'REQ') return
+      if (filter.kinds[0] === 0) {
+        expect(filter.authors).toEqual([event.pubkey])
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
       if (filter.kinds[0] === 30078) {
         expect(filter.authors).toEqual([event.pubkey])
         if (filter['#d'][0] === 'haps/release/game/0.8.0/iris-game-v1') {

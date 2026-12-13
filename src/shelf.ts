@@ -5,7 +5,7 @@ export type FeaturedGame = {
   title: string
   objective: string
 }
-declare const __SHELF__: Record<'pond' | 'worlds', FeaturedGame> & { publisher: string }
+declare const __SHELF__: Record<'pond' | 'worlds', FeaturedGame> & { publisher: string; author: string }
 export const shelf = __SHELF__
 
 // The first bookmarks identified these exact files by their original Haps

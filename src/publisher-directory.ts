@@ -1,0 +1,521 @@
+import { writable } from 'svelte/store'
+import type { SocialGraph } from 'nostr-social-graph'
+import type { Event } from 'nostr-tools/pure'
+import { directoryRelays as relays } from './relays.ts'
+import {
+  PUBLIC_SOCIAL_ROOT,
+  computeRelationship,
+  discoveryRoot,
+  emptyRelationship,
+  isHexPubkey,
+  parseProfileEvent,
+  type PublisherProfile,
+  type PublisherRelationship,
+} from './publisher-trust.ts'
+
+declare const __SOCIAL_GRAPH_SHA256__: string
+
+export interface PublisherDirectoryState {
+  viewer: string | null
+  publicGraph: boolean
+  graphReady: boolean
+  profiles: Map<string, PublisherProfile>
+  relationships: Map<string, PublisherRelationship>
+  version: number
+}
+
+const SELECTION_STORAGE_KEY = 'iris:shared-login:selection'
+const DB_NAME = 'iris-games-social-graph'
+const DB_VERSION = 1
+const STORE_NAME = 'snapshots'
+const RECORD_KEY = 'current'
+const MAX_WATCHED = 512
+const MAX_GRAPH_BYTES = 4 * 1024 * 1024
+const MAX_PROFILE_AUTHORS = 40
+
+let graph: SocialGraph | undefined
+let graphLoad: Promise<SocialGraph | undefined> | undefined
+let graphDirty = false
+let persistedBytes: Uint8Array | undefined
+let canPersist = true
+let saving = Promise.resolve()
+
+let currentViewer: string | null = null
+let effectiveRoot = PUBLIC_SOCIAL_ROOT
+const watched = new Set<string>()
+const profiles = new Map<string, PublisherProfile>()
+const relationships = new Map<string, PublisherRelationship>()
+const fetchedProfiles = new Set<string>()
+const fetchedViewerLists = new Set<string>()
+let version = 0
+
+function makeState(): PublisherDirectoryState {
+  return {
+    viewer: currentViewer,
+    publicGraph: !currentViewer || effectiveRoot !== currentViewer,
+    graphReady: Boolean(graph),
+    profiles,
+    relationships,
+    version,
+  }
+}
+
+export const publisherDirectory = writable<PublisherDirectoryState>(makeState())
+
+function emit() {
+  version++
+  publisherDirectory.set(makeState())
+}
+
+export function relationshipFor(state: PublisherDirectoryState, pubkey: string): PublisherRelationship {
+  return state.relationships.get(pubkey) ?? emptyRelationship(pubkey, state.viewer, state.publicGraph)
+}
+
+export function readSavedViewer(): string | null {
+  try {
+    const raw = localStorage.getItem(SELECTION_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { kind?: unknown; pubkey?: unknown }
+    if ((parsed.kind === 'shared' || parsed.kind === 'local') && isHexPubkey(parsed.pubkey)) {
+      return parsed.pubkey
+    }
+  } catch {
+    /* Storage is optional. */
+  }
+  return null
+}
+
+function openDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION)
+    req.onupgradeneeded = () => {
+      const db = req.result
+      if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME)
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error ?? new Error('IndexedDB unavailable'))
+  })
+}
+
+async function readSavedGraph(): Promise<Uint8Array | undefined> {
+  if (typeof indexedDB === 'undefined') return undefined
+  const db = await openDb()
+  try {
+    const raw = await new Promise<unknown>((resolve, reject) => {
+      const req = db.transaction(STORE_NAME).objectStore(STORE_NAME).get(RECORD_KEY)
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'))
+    })
+    if (raw instanceof Uint8Array) return raw
+    if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
+    return undefined
+  } finally {
+    db.close()
+  }
+}
+
+function sameBytes(current: unknown, expected: Uint8Array | undefined): boolean {
+  if (expected === undefined) return current === undefined
+  const bytes =
+    current instanceof Uint8Array
+      ? current
+      : current instanceof ArrayBuffer
+        ? new Uint8Array(current)
+        : null
+  if (!bytes || bytes.length !== expected.length) return false
+  for (let i = 0; i < expected.length; i++) {
+    if (bytes[i] !== expected[i]) return false
+  }
+  return true
+}
+
+async function saveSavedGraph(bytes: Uint8Array, expected: Uint8Array | undefined): Promise<boolean> {
+  if (typeof indexedDB === 'undefined') return false
+  const db = await openDb()
+  try {
+    const tx = db.transaction(STORE_NAME, 'readwrite')
+    const store = tx.objectStore(STORE_NAME)
+    let saved = false
+    const read = store.get(RECORD_KEY)
+    read.onsuccess = () => {
+      if (sameBytes(read.result, expected)) {
+        store.put(bytes, RECORD_KEY)
+        saved = true
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'))
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB aborted'))
+    })
+    return saved
+  } finally {
+    db.close()
+  }
+}
+
+function persistNow(): Promise<void> {
+  if (!canPersist || !graphDirty || !graph) return Promise.resolve()
+  const next = saving
+    .then(async () => {
+      if (!graph || !canPersist || !graphDirty) return
+      const bytes = await graph.toBinary()
+      if (await saveSavedGraph(bytes, persistedBytes)) {
+        persistedBytes = bytes
+        graphDirty = false
+      } else {
+        canPersist = false
+      }
+    })
+    .catch(() => {
+      canPersist = false
+    })
+  saving = next
+  return next
+}
+
+async function boundedBytes(response: Response): Promise<Uint8Array<ArrayBuffer>> {
+  if (!response.ok || !response.body) throw new Error('Social graph unavailable')
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let length = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      length += value.length
+      if (length > MAX_GRAPH_BYTES) throw new Error('Social graph exceeds size budget')
+      chunks.push(value)
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {})
+    throw error
+  } finally {
+    reader.releaseLock()
+  }
+  const result = new Uint8Array(new ArrayBuffer(length))
+  let offset = 0
+  for (const chunk of chunks) {
+    result.set(chunk, offset)
+    offset += chunk.length
+  }
+  return result
+}
+
+async function recomputeAll(recalculate = false) {
+  if (graph) {
+    const nextRoot = discoveryRoot(graph, currentViewer)
+    if (graph.getRoot() !== nextRoot) {
+      await graph.setRoot(nextRoot)
+    } else if (recalculate) {
+      await graph.recalculateFollowDistances(5000, 100000, () => {})
+    }
+    effectiveRoot = nextRoot
+    for (const pubkey of watched) {
+      relationships.set(pubkey, computeRelationship(graph, pubkey, currentViewer, effectiveRoot))
+    }
+  } else {
+    effectiveRoot = PUBLIC_SOCIAL_ROOT
+    const publicGraph = !currentViewer || effectiveRoot !== currentViewer
+    for (const pubkey of watched) {
+      relationships.set(pubkey, emptyRelationship(pubkey, currentViewer, publicGraph))
+    }
+  }
+  emit()
+}
+
+async function loadFromBytes(bytes: Uint8Array): Promise<SocialGraph> {
+  const { SocialGraph } = await import('nostr-social-graph')
+  const loaded = await SocialGraph.fromBinary(PUBLIC_SOCIAL_ROOT, bytes)
+  if (loaded.getRoot() !== PUBLIC_SOCIAL_ROOT) {
+    await loaded.setRoot(PUBLIC_SOCIAL_ROOT)
+  }
+  return loaded
+}
+
+/**
+ * Hydrate viewer selection and any previously persisted social graph from
+ * IndexedDB without making any network requests.
+ */
+export async function hydrateCached(): Promise<void> {
+  const savedViewer = readSavedViewer()
+  if (savedViewer && savedViewer !== currentViewer) {
+    currentViewer = savedViewer
+    await recomputeAll()
+  }
+  if (graph || graphLoad) return
+  try {
+    const local = await readSavedGraph()
+    if (!local || graph || graphLoad) return
+    persistedBytes = local
+    const loaded = await loadFromBytes(local)
+    if (loaded.size().users > 0 && !graph) {
+      graph = loaded
+      await recomputeAll()
+    }
+  } catch {
+    /* Cached graph is optional. */
+  }
+}
+
+/**
+ * Ensure the verified 25k-user social graph is loaded (IndexedDB first, then
+ * the same-origin bundled SHA-256-verified snapshot). Makes zero external requests.
+ */
+export function ensureGraph(): Promise<SocialGraph | undefined> {
+  if (graph) return Promise.resolve(graph)
+  if (graphLoad) return graphLoad
+  graphLoad = (async () => {
+    try {
+      const local = await readSavedGraph().catch(() => {
+        canPersist = false
+        return undefined
+      })
+      persistedBytes = local
+      if (local) {
+        try {
+          const loaded = await loadFromBytes(local)
+          if (loaded.size().users > 0) {
+            graph = loaded
+            await recomputeAll()
+            return graph
+          }
+        } catch {
+          canPersist = false
+        }
+      }
+      const { default: snapshotUrl } = await import('nostr-social-graph/data/socialGraph.bin?url')
+      const response = await fetch(snapshotUrl, { credentials: 'omit', cache: 'force-cache' })
+      const bytes = await boundedBytes(response)
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (b) =>
+        b.toString(16).padStart(2, '0'),
+      ).join('')
+      if (digest !== __SOCIAL_GRAPH_SHA256__) throw new Error('Social graph hash mismatch')
+      graph = await loadFromBytes(bytes)
+      await recomputeAll()
+      return graph
+    } catch {
+      return undefined
+    } finally {
+      if (!graph) graphLoad = undefined
+    }
+  })()
+  return graphLoad
+}
+
+export function setViewer(pubkey: string | null) {
+  const normalized = isHexPubkey(pubkey) ? pubkey : null
+  if (normalized === currentViewer) return
+  currentViewer = normalized
+  void recomputeAll()
+}
+
+export function watchPublishers(pubkeys: Iterable<string>) {
+  let changed = false
+  const publicGraph = !currentViewer || effectiveRoot !== currentViewer
+  for (const pubkey of pubkeys) {
+    if (!isHexPubkey(pubkey)) continue
+    if (!watched.has(pubkey)) {
+      if (watched.size >= MAX_WATCHED) {
+        const oldest = watched.values().next().value
+        if (oldest) {
+          watched.delete(oldest)
+          relationships.delete(oldest)
+        }
+      }
+      watched.add(pubkey)
+      relationships.set(
+        pubkey,
+        graph
+          ? computeRelationship(graph, pubkey, currentViewer, effectiveRoot)
+          : emptyRelationship(pubkey, currentViewer, publicGraph),
+      )
+      changed = true
+    }
+  }
+  if (changed) emit()
+}
+
+function isBoundedGraphEvent(event: Event): boolean {
+  if ((event.kind !== 3 && event.kind !== 10000) || !isHexPubkey(event.pubkey)) return false
+  if (!isHexPubkey(event.id) || typeof event.sig !== 'string' || event.sig.length !== 128) return false
+  if (typeof event.content !== 'string' || event.content.length > 16384) return false
+  if (!Number.isSafeInteger(event.created_at) || event.created_at < 0 || event.created_at > Date.now() / 1000 + 300)
+    return false
+  if (!Array.isArray(event.tags) || event.tags.length > 8192) return false
+  let remaining = 1024 * 1024
+  return event.tags.every(
+    (tag) =>
+      Array.isArray(tag) &&
+      tag.length <= 16 &&
+      tag.every((item) => typeof item === 'string' && item.length <= 1024 && (remaining -= item.length) >= 0),
+  )
+}
+
+/**
+ * Ingest already-signed Nostr kind-3 (follows) or kind-10000 (mutes) events
+ * into the social graph after verifying signatures and bounds.
+ */
+export async function ingestGraphEvents(events: readonly Event[]): Promise<void> {
+  if (!events.length) return
+  const { verifyEvent } = await import('nostr-tools/pure')
+  const verified = events.filter((event) => isBoundedGraphEvent(event) && verifyEvent(event))
+  if (!verified.length) return
+  const loaded = await ensureGraph()
+  if (!loaded) return
+  if (loaded.handleEvent([...verified], true)) {
+    graphDirty = true
+    await persistNow()
+    await recomputeAll(true)
+  } else {
+    await recomputeAll()
+  }
+}
+
+/**
+ * Fetch verified publisher profiles (kind 0) — and the signed-in viewer's
+ * follow/mute lists (kinds 3 & 10000) when signed in — from the fixed directory
+ * relays. Only called after an explicit user action such as Browse Haps.
+ */
+export async function fetchPublisherContext(authors: readonly string[], signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted()
+  const uniqueAuthors: string[] = []
+  for (const author of authors) {
+    if (isHexPubkey(author) && !fetchedProfiles.has(author) && !uniqueAuthors.includes(author)) {
+      uniqueAuthors.push(author)
+      if (uniqueAuthors.length >= MAX_PROFILE_AUTHORS) break
+    }
+  }
+  const viewerToFetch = currentViewer && !fetchedViewerLists.has(currentViewer) ? currentViewer : null
+  if (!uniqueAuthors.length && !viewerToFetch) return
+
+  const [{ SimplePool }, { verifyEvent }] = await Promise.all([
+    import('nostr-tools/pool'),
+    import('nostr-tools/pure'),
+  ])
+  signal.throwIfAborted()
+
+  const pool = new SimplePool({ enableReconnect: false })
+  const wantedProfiles = new Set(uniqueAuthors)
+  const latestProfiles = new Map<string, Event>()
+  const latestGraph = new Map<string, Event>()
+  let budget = uniqueAuthors.length * 6 + (viewerToFetch ? 12 : 0)
+
+  pool.verifyEvent = (event) => {
+    if (--budget < 0 || !isHexPubkey(event.id) || typeof event.sig !== 'string' || event.sig.length !== 128)
+      return false
+    if (!Number.isSafeInteger(event.created_at) || event.created_at < 0 || event.created_at > Date.now() / 1000 + 300)
+      return false
+    if (event.kind === 0) {
+      if (!wantedProfiles.has(event.pubkey)) return false
+      if (typeof event.content !== 'string' || event.content.length > 16384) return false
+      if (!Array.isArray(event.tags) || event.tags.length > 32) return false
+      let remaining = 8192
+      if (
+        !event.tags.every(
+          (tag) =>
+            Array.isArray(tag) &&
+            tag.length <= 16 &&
+            tag.every((item) => typeof item === 'string' && item.length <= 1024 && (remaining -= item.length) >= 0),
+        )
+      )
+        return false
+      return verifyEvent(event)
+    }
+    if ((event.kind === 3 || event.kind === 10000) && viewerToFetch && event.pubkey === viewerToFetch) {
+      return isBoundedGraphEvent(event) && verifyEvent(event)
+    }
+    return false
+  }
+
+  const abort = AbortSignal.any([signal, AbortSignal.timeout(4500)])
+  const subscriptions: Promise<boolean>[] = []
+  const subs: ReturnType<InstanceType<typeof SimplePool>['subscribe']>[] = []
+
+  const runSub = (filter: { kinds: number[]; authors: string[]; limit: number }) =>
+    new Promise<boolean>((resolve) => {
+      let done = false
+      const finish = (settled: boolean) => {
+        if (done) return
+        done = true
+        abort.removeEventListener('abort', onAbort)
+        resolve(settled)
+      }
+      const onAbort = () => finish(false)
+      abort.addEventListener('abort', onAbort, { once: true })
+      const sub = pool.subscribe(relays, filter, {
+        abort,
+        maxWait: 3200,
+        onevent(event) {
+          if (event.kind === 0) {
+            const old = latestProfiles.get(event.pubkey)
+            if (
+              !old ||
+              event.created_at > old.created_at ||
+              (event.created_at === old.created_at && event.id < old.id)
+            ) {
+              latestProfiles.set(event.pubkey, event)
+            }
+          } else if (event.kind === 3 || event.kind === 10000) {
+            const key = `${event.pubkey}:${event.kind}`
+            const old = latestGraph.get(key)
+            if (
+              !old ||
+              event.created_at > old.created_at ||
+              (event.created_at === old.created_at && event.id < old.id)
+            ) {
+              latestGraph.set(key, event)
+            }
+          }
+        },
+        oneose: () => finish(true),
+        onclose: () => finish(false),
+      })
+      subs.push(sub)
+    })
+
+  let profileSub: Promise<boolean> | undefined
+  let viewerSub: Promise<boolean> | undefined
+  if (uniqueAuthors.length) {
+    profileSub = runSub({ kinds: [0], authors: uniqueAuthors, limit: uniqueAuthors.length })
+    subscriptions.push(profileSub)
+  }
+  if (viewerToFetch) {
+    viewerSub = runSub({ kinds: [3, 10000], authors: [viewerToFetch], limit: 2 })
+    subscriptions.push(viewerSub)
+  }
+
+  try {
+    await Promise.all(subscriptions)
+  } finally {
+    await Promise.all(subs.map((sub) => sub.close()))
+    pool.destroy()
+  }
+
+  if (signal.aborted) return
+
+  const profilesSettled = profileSub ? await profileSub : false
+  let profilesChanged = false
+  if (profilesSettled) {
+    for (const author of uniqueAuthors) fetchedProfiles.add(author)
+  }
+  for (const [pubkey, event] of latestProfiles) {
+    fetchedProfiles.add(pubkey)
+    const parsed = parseProfileEvent(event)
+    if (!parsed) continue
+    const prev = profiles.get(pubkey)
+    if (!prev || (parsed.created_at ?? 0) >= (prev.created_at ?? 0)) {
+      profiles.set(pubkey, parsed)
+      profilesChanged = true
+    }
+  }
+  if (profilesChanged) emit()
+
+  const viewerSettled = viewerSub ? await viewerSub : false
+  if (viewerToFetch && (viewerSettled || latestGraph.size > 0)) {
+    fetchedViewerLists.add(viewerToFetch)
+    if (latestGraph.size > 0) {
+      await ingestGraphEvents([...latestGraph.values()])
+    }
+  }
+}

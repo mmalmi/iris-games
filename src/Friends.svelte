@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte'
   import type { Account } from './accounts'
   import { chatAddress, findFriends, follows, nameBatch, withNames, type Friend } from './friends'
+  import { ingestGraphEvents } from './publisher-directory'
   import Icon from './Icon.svelte'
 
   export let account: Account | undefined
@@ -40,7 +41,11 @@
     busy = true
     failed = false
     try {
-      const list = people ?? (await follows(owner, signal))
+      const list =
+        people ??
+        (await follows(owner, signal, (event) => {
+          void ingestGraphEvents([event])
+        }))
       if (signal.aborted) return
       people = list
       const start = shown

@@ -1,12 +1,21 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { npubEncode } from 'nostr-tools/nip19'
   import { shelf } from './shelf'
   import type { Launch } from './game-import'
   import { gameQuery, parseAddress, type GameAddress } from './haps-address'
   import { discoverGames, downloadGame, downloadPin, type Listing, type LoadProgress } from './haps'
   import Icon from './Icon.svelte'
   import ProgressBar from './ProgressBar.svelte'
+  import Publisher from './Publisher.svelte'
+  import { publisherLabel } from './publisher-trust'
+  import {
+    ensureGraph,
+    fetchPublisherContext,
+    hydrateCached,
+    publisherDirectory,
+    relationshipFor,
+    watchPublishers,
+  } from './publisher-directory'
   export let play: Launch
   export let close: () => void
   export let linked: boolean
@@ -15,9 +24,13 @@
   let results: Listing[] = []
   let search = ''
   $: matches = results.filter((item) =>
-    [item.name.replaceAll('-', ' '), item.name, publisher(item), item.description].some((s) =>
-      s.toLowerCase().includes(search.trim().toLowerCase()),
-    ),
+    [
+      item.name.replaceAll('-', ' '),
+      item.name,
+      publisherLabel(item.author, $publisherDirectory.profiles.get(item.author), fallbackPublisher(item.author)),
+      fallbackPublisher(item.author),
+      item.description,
+    ].some((s) => s.toLowerCase().includes(search.trim().toLowerCase())),
   )
   let message = ''
   let busy = false
@@ -48,20 +61,26 @@
     }
   }
   const stop = new AbortController()
-  function publisher(row: GameAddress) {
-    const npub = npubEncode(row.author)
-    if (npub === shelf.publisher) return 'Iris Games'
-    return npub.slice(0, 12) + '…' + npub.slice(-6)
+  function fallbackPublisher(author: string) {
+    return author === shelf.author ? 'Iris Games' : ''
   }
   onMount(() => {
     dialog.showModal()
+    void hydrateCached()
     if (linked) {
       try {
         address = parseAddress(location.search)
+        if (!address.nhash) {
+          watchPublishers([address.author])
+          void ensureGraph()
+        }
       } catch {
         message = 'This game link is invalid.'
       }
-    } else void browse()
+    } else {
+      void ensureGraph()
+      void browse()
+    }
     return () => stop.abort()
   })
   async function browse() {
@@ -72,6 +91,11 @@
     progressDetail = ''
     try {
       results = await discoverGames(stop.signal)
+      const authors = [...new Set(results.map((item) => item.author))]
+      if (authors.length) {
+        watchPublishers(authors)
+        void fetchPublisherContext(authors, stop.signal).catch(() => {})
+      }
       message = results.length ? '' : 'No games found on Haps yet.'
     } catch {
       message = 'Couldn’t load the game directory.'
@@ -135,7 +159,16 @@
       <small>Content link · {address.nhash.slice(0, 12)}…{address.nhash.slice(-6)}</small>
       <p>The hash checks the game files. This link alone doesn’t verify the publisher.</p>
     {:else}
-      <small>{publisher(address)} · {address.version ? 'Archived release' : 'Latest release'}</small>
+      <div class="meta">
+        <Publisher
+          pubkey={address.author}
+          profile={$publisherDirectory.profiles.get(address.author)}
+          relationship={relationshipFor($publisherDirectory, address.author)}
+          fallback={fallbackPublisher(address.author)}
+          size={22}
+          suffix={address.version ? 'Archived release' : 'Latest release'}
+        />
+      </div>
     {/if}
     <p>
       {location.hash.startsWith('#join=')
@@ -159,8 +192,18 @@
   {/if}
   {#each matches as game}
     <button class="result" disabled={busy} onclick={() => launch(game)}>
-      <span
-        ><strong>{game.name}</strong><small>{publisher(game)} · v{game.version}</small>
+      <span class="info"
+        ><strong>{game.name}</strong>
+        <span class="meta">
+          <Publisher
+            pubkey={game.author}
+            profile={$publisherDirectory.profiles.get(game.author)}
+            relationship={relationshipFor($publisherDirectory, game.author)}
+            fallback={fallbackPublisher(game.author)}
+            size={20}
+            suffix={'v' + game.version}
+          />
+        </span>
         {#if game.description}<bdi>{game.description}</bdi>{/if}
       </span><Icon name="right" />
     </button>
@@ -240,8 +283,29 @@
     text-align: left;
     width: 100%;
     margin-top: 12px;
+    --pub-ring: #202237;
+  }
+  .result:hover {
+    --pub-ring: #2d2f44;
+  }
+  .info {
+    min-width: 0;
+    flex: 1;
+  }
+  .meta {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    color: #b5bbd9;
+    font-size: 14px;
+    margin-top: 5px;
+  }
+  dialog > .meta {
+    --pub-ring: #14162d;
+    margin-top: 8px;
   }
   .result strong {
+    display: block;
     font-size: 18px;
   }
   .result :global(svg) {

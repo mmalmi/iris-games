@@ -1,0 +1,224 @@
+import type { SocialGraph } from 'nostr-social-graph'
+import { npubEncode } from 'nostr-tools/nip19'
+import type { Event } from 'nostr-tools/pure'
+
+/** Default Iris public social graph root (matches Haps, Iris Social and Iris Git). */
+export const PUBLIC_SOCIAL_ROOT = '4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0'
+export const OVERMUTE_THRESHOLD = 3
+export const UNKNOWN_FOLLOW_DISTANCE = 1000
+
+const HEX_PUBKEY = /^[0-9a-f]{64}$/
+
+export interface PublisherProfile {
+  name?: string
+  display_name?: string
+  picture?: string
+  created_at?: number
+}
+
+export interface PublisherRelationship {
+  /** Subject is the signed-in viewer. */
+  self: boolean
+  /** Subject is the active discovery root. */
+  isRoot: boolean
+  /** Effective root directly follows the subject. */
+  follows: boolean
+  /** Viewer (or effective root when anonymous) publicly mutes the subject. */
+  muted: boolean
+  /** Shortest follow distance from effective root (0..N), or null if unreachable. */
+  distance: number | null
+  /** Count of usable direct follows of effective root who follow this subject. */
+  friendsCount: number
+  /** Overmuted verdict at threshold 3, matching Haps and Iris feeds. */
+  overmuted: boolean
+  /** True when projecting from the public social graph rather than a personal follow graph. */
+  publicGraph: boolean
+}
+
+export function isHexPubkey(value: unknown): value is string {
+  return typeof value === 'string' && HEX_PUBKEY.test(value)
+}
+
+export function emptyRelationship(
+  subject: string,
+  viewer: string | null,
+  publicGraph: boolean,
+): PublisherRelationship {
+  return {
+    self: viewer !== null && subject === viewer,
+    isRoot: subject === (viewer ?? PUBLIC_SOCIAL_ROOT),
+    follows: false,
+    muted: false,
+    distance: null,
+    friendsCount: 0,
+    overmuted: false,
+    publicGraph,
+  }
+}
+
+/**
+ * Use the signed-in viewer as graph root once they have at least one follow
+ * (or are the public root themselves); otherwise fall back to the public root.
+ */
+export function discoveryRoot(graph: SocialGraph, viewer: string | null): string {
+  if (!viewer || !HEX_PUBKEY.test(viewer)) return PUBLIC_SOCIAL_ROOT
+  if (viewer === PUBLIC_SOCIAL_ROOT) return viewer
+  const { ids } = graph.getInternalData()
+  return ids.has(viewer) && graph.getFollowedByUser(viewer).size > 0 ? viewer : PUBLIC_SOCIAL_ROOT
+}
+
+/**
+ * Compute a read-only publisher relationship projection without allocating IDs
+ * for unknown pubkeys in the social graph.
+ */
+export function computeRelationship(
+  graph: SocialGraph,
+  subject: string,
+  viewer: string | null,
+  effectiveRoot = graph.getRoot(),
+): PublisherRelationship {
+  const publicGraph = !viewer || effectiveRoot !== viewer
+  if (!HEX_PUBKEY.test(subject)) return emptyRelationship(subject, viewer, publicGraph)
+
+  const { ids } = graph.getInternalData()
+  const known = ids.has(subject)
+  const viewerKnown = viewer !== null && ids.has(viewer)
+  const rootKnown = ids.has(effectiveRoot)
+  const muteOwner = viewer ?? effectiveRoot
+  const muteOwnerKnown = viewer !== null ? viewerKnown : rootKnown
+  const mutedSet = muteOwnerKnown ? graph.getMutedByUser(muteOwner) : new Set<string>()
+  const rootFollows = rootKnown ? graph.getFollowedByUser(effectiveRoot) : new Set<string>()
+
+  const self = viewer !== null && subject === viewer
+  const isRoot = subject === effectiveRoot
+  const muted = known && mutedSet.has(subject)
+  const follows = !isRoot && known && rootKnown && graph.isFollowing(effectiveRoot, subject)
+  const overmuted = !self && !isRoot && known && graph.isOvermuted(subject, OVERMUTE_THRESHOLD)
+  const rawDistance = isRoot ? 0 : known ? graph.getFollowDistance(subject) : UNKNOWN_FOLLOW_DISTANCE
+  const distance = rawDistance < UNKNOWN_FOLLOW_DISTANCE ? rawDistance : null
+
+  let friendsCount = 0
+  if (known && rootFollows.size > 0) {
+    for (const follower of graph.getFollowersByUser(subject)) {
+      if (
+        follower === effectiveRoot ||
+        follower === viewer ||
+        follower === subject ||
+        !HEX_PUBKEY.test(follower) ||
+        mutedSet.has(follower) ||
+        !rootFollows.has(follower)
+      )
+        continue
+      if (graph.isOvermuted(follower, OVERMUTE_THRESHOLD)) continue
+      friendsCount++
+    }
+  }
+
+  return {
+    self,
+    isRoot,
+    follows,
+    muted,
+    distance,
+    friendsCount,
+    overmuted,
+    publicGraph,
+  }
+}
+
+/** Distance passed to @iris/svelte-ui SocialDistanceBadge (never marks anonymous public root as "You"). */
+export function badgeDistance(relationship: PublisherRelationship): number | null {
+  if (relationship.self) return 0
+  if (relationship.isRoot && relationship.publicGraph) return null
+  if (relationship.follows) return 1
+  if (relationship.friendsCount > 0) return 2
+  return relationship.distance !== null && relationship.distance > 0 ? relationship.distance : null
+}
+
+/** Whether SocialDistanceBadge renders a visible badge for this relationship. */
+export function hasSocialBadge(relationship: PublisherRelationship): boolean {
+  if (relationship.muted || relationship.self || relationship.follows || relationship.overmuted) return true
+  const dist = badgeDistance(relationship)
+  return dist !== null && dist <= 2
+}
+
+/** Concise hover and screen-reader label for the follow-distance badge. */
+export function socialBadgeTitle(relationship: PublisherRelationship): string {
+  if (relationship.muted) return relationship.publicGraph ? 'Muted in the public graph' : 'Muted'
+  if (relationship.self) return 'You'
+  if (relationship.follows) {
+    return relationship.publicGraph ? 'Direct connection in the public graph' : 'Following'
+  }
+  if (relationship.overmuted) {
+    return relationship.publicGraph
+      ? 'More mutes than follows in the public graph'
+      : 'More mutes than follows in your network'
+  }
+  const n = relationship.friendsCount
+  if (n > 0) {
+    return relationship.publicGraph
+      ? `Followed by ${n} ${n === 1 ? 'account' : 'accounts'} in the public graph`
+      : `Followed by ${n} ${n === 1 ? 'person' : 'people'} you follow`
+  }
+  return ''
+}
+
+export function cleanName(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  return Array.from(value.replace(/[\p{Cc}\p{Bidi_Control}\p{Cs}]/gu, '').trim())
+    .slice(0, 40)
+    .join('')
+}
+
+export function sanitizePictureUrl(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 512) return ''
+  try {
+    const url = new URL(trimmed)
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return ''
+    if (url.username || url.password) return ''
+    return url.href
+  } catch {
+    return ''
+  }
+}
+
+export function parseProfileEvent(event: Pick<Event, 'kind' | 'content' | 'created_at'>): PublisherProfile | null {
+  if (event.kind !== 0 || typeof event.content !== 'string' || event.content.length > 16384) return null
+  try {
+    const raw = JSON.parse(event.content)
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+    const data = raw as Record<string, unknown>
+    const display_name = cleanName(data.display_name)
+    const name = cleanName(data.name)
+    const picture = sanitizePictureUrl(data.picture ?? data.image)
+    if (!display_name && !name && !picture) return null
+    return {
+      ...(display_name ? { display_name } : {}),
+      ...(name ? { name } : {}),
+      ...(picture ? { picture } : {}),
+      created_at: event.created_at,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function shortNpub(pubkey: string): string {
+  if (!HEX_PUBKEY.test(pubkey)) return pubkey
+  const encoded = npubEncode(pubkey)
+  return encoded.slice(0, 12) + '…' + encoded.slice(-6)
+}
+
+export function publisherLabel(
+  pubkey: string,
+  profile?: PublisherProfile | null,
+  fallback = '',
+): string {
+  const explicit = cleanName(profile?.display_name) || cleanName(profile?.name)
+  if (explicit) return explicit
+  const hint = cleanName(fallback)
+  if (hint) return hint
+  return shortNpub(pubkey)
+}

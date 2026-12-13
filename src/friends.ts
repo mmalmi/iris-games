@@ -81,10 +81,15 @@ function label(value: unknown) {
     .join('')
 }
 
-export async function follows(owner: string, signal: AbortSignal): Promise<Friend[]> {
+export async function follows(
+  owner: string,
+  signal: AbortSignal,
+  onList?: (event: Event) => void,
+): Promise<Friend[]> {
   if (!key(owner)) throw Error('Invalid profile.')
   const list = (await lookup(3, [owner], signal)).get(owner)
   if (!list) throw Error('Couldn’t find a public list.')
+  onList?.(list)
   const people = new Map<string, Friend>()
   for (const [type, pubkey, , alias] of list.tags) {
     if (type !== 'p' || !key(pubkey) || owner === pubkey || people.has(pubkey)) continue

@@ -48,6 +48,7 @@ export async function featuredPacks(
   }
   return {
     publisher: lock.publisher,
+    author,
     pond: await entry('pond-hop', 'pond-v1'),
     worlds: await entry('iris-worlds', 'worlds-v1'),
   }

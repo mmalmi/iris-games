@@ -46,6 +46,12 @@ export async function materialPack() {
 
 export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin> {
   const { nhash, outputs } = await materialPack()
+  const graphMeta = JSON.parse(readFileSync('node_modules/nostr-social-graph/data/socialGraph.json', 'utf8')) as {
+    sha256: string
+  }
+  const graphBytes = readFileSync('node_modules/nostr-social-graph/data/socialGraph.bin')
+  if (toHex(await sha256(graphBytes)) !== graphMeta.sha256)
+    throw Error('Check pinned nostr-social-graph snapshot integrity.')
   const engine = readFileSync('public/physics.wasm')
   const { cid } = await new HashTree({ store: new MemoryStore() }).putFile(engine)
   const hostPhysics = { hash: toHex(await sha256(engine)), root: nhashEncode(cid), size: engine.byteLength }
@@ -89,6 +95,7 @@ export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin
         __LOCAL_GAME__: JSON.stringify(localWorld),
         __HOST_PHYSICS__: JSON.stringify(hostPhysics),
         __SHELF__: JSON.stringify(shelf),
+        __SOCIAL_GRAPH_SHA256__: JSON.stringify(graphMeta.sha256),
         __DEV_GAME__: JSON.stringify(
           sandbox
             ? '?sandbox'
