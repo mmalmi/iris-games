@@ -209,6 +209,15 @@ export class Game {
   peers = new Map<string, Visitor>()
   landed = false
   paused = false
+  minimized = false
+  setMinimized(active: boolean) {
+    this.minimized = active
+    if (active) {
+      this.pointer = undefined
+      this.releaseMouse()
+      this.stopMoving()
+    }
+  }
   joystick = [0, 0]
 
   constructor(
@@ -239,6 +248,7 @@ export class Game {
     canvas.addEventListener(
       'pointerdown',
       (e) => {
+        if (this.minimized) return
         if (this.mouseLocked && !this.paused && e.button === 0 && this.landed && this.kit)
           this.hooks.useHand()
         if (this.pointer || this.paused || this.mouseLocked) return
@@ -253,7 +263,7 @@ export class Game {
       'pointermove',
       (e) => {
         const p = this.pointer
-        if (p?.id !== e.pointerId || this.paused || this.mouseLocked) return
+        if (this.minimized || p?.id !== e.pointerId || this.paused || this.mouseLocked) return
         const x = e.clientX - p.x,
           y = e.clientY - p.y
         const prevYaw = this.yaw,
@@ -319,14 +329,14 @@ export class Game {
     canvas.addEventListener(
       'mousemove',
       (e) => {
-        if (this.mouseLocked && this.landed && !this.paused) this.turn(e.movementX, e.movementY)
+        if (!this.minimized && this.mouseLocked && this.landed && !this.paused) this.turn(e.movementX, e.movementY)
       },
       options,
     )
     canvas.addEventListener(
       'wheel',
       (e) => {
-        if (!this.paused) this.zoom = clamp(this.zoom + e.deltaY * 0.0007, 0.77, 1.52)
+        if (!this.minimized && !this.paused) this.zoom = clamp(this.zoom + e.deltaY * 0.0007, 0.77, 1.52)
       },
       options,
     )
@@ -334,6 +344,7 @@ export class Game {
       'keydown',
       (e) => {
         if (
+          this.minimized ||
           !this.landed ||
           this.paused ||
           e.metaKey ||

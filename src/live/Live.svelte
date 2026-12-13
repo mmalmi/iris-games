@@ -17,6 +17,7 @@
   export let streaming = false
   export let viewers = 0
   export let unread = false
+  export let disabled = false
   export let onChat: ((msg: { pubkey: string; text: string }) => void) | undefined = undefined
   export let onOpenChange: ((open: boolean) => void) | undefined = undefined
   let screen: HTMLCanvasElement, modal: HTMLDialogElement
@@ -36,7 +37,7 @@
   $: streaming = !!session || busy
   $: session?.setAudio(audio)
   function shortcut(e: KeyboardEvent) {
-    if (!session || e.code !== 'KeyT' || (!watch && !e.shiftKey) || !canShortcut(e)) return
+    if (disabled || !session || e.code !== 'KeyT' || (!watch && !e.shiftKey) || !canShortcut(e)) return
     e.preventDefault()
     if (!watch) show()
     void tick().then(() => chat?.focus())

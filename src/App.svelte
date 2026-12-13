@@ -47,10 +47,15 @@
   import type { V } from './math'
   import type { Account } from './accounts'
   import type { GameInput, Launch } from './game-import'
+  import type { PlayerStatePatch } from './player-host'
   export let playLocal: Launch
   export let folder: GameInput | undefined = undefined
   export let collection: WorldsSpec | undefined = undefined
   export let query: string | undefined = undefined
+  export let minimized = false
+  export let onReturnToStore: (() => void) | undefined = undefined
+  export let onPlayerState: ((patch: PlayerStatePatch) => void) | undefined = undefined
+  let prevMinimized = minimized
   let worlds: World[] = []
   const sharedChallenge = !!query && !collection
   const gameLink = sharedChallenge ? query! : location.hash.startsWith('#game=') ? location.hash : ''
@@ -65,9 +70,23 @@
   let picker: HTMLInputElement
   let lastCue = -Infinity
   function goHome() {
+    if (onReturnToStore && (onGames || query || localGame)) {
+      onReturnToStore()
+      return
+    }
     if (onGames || query) location.assign(gameLibrary)
     else if (localGame) location.reload()
     else location.assign(location.pathname)
+  }
+  function handleBrandClick(e: MouseEvent) {
+    if (!onReturnToStore || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+    try {
+      if (new URL(gameLibrary, location.href).origin !== location.origin) return
+    } catch {
+      return
+    }
+    e.preventDefault()
+    onReturnToStore()
   }
   const effects: Effects = {
     update(frame) {
@@ -248,8 +267,28 @@
   $: setRelationsViewer(account?.pubkey ?? null)
   let playSession: PlaySessionController | undefined
   $: playSession?.setPaused(
-    !ready || Boolean(failure) || Boolean(panel) || broadcastPanel || Boolean(profileCardPubkey),
+    !ready || Boolean(failure) || Boolean(panel) || broadcastPanel || Boolean(profileCardPubkey) || minimized,
   )
+  $: onPlayerState?.({
+    title: gamePackage ? gamePackage.world.name : (collection?.title ?? 'Iris Worlds'),
+    dockable: Boolean(ready && !failure),
+    muted: !volume,
+    toggleMute: ready && !failure ? toggleAudio : null,
+  })
+  $: if (minimized !== prevMinimized) {
+    prevMinimized = minimized
+    if (minimized) {
+      if (panel) closePanel(false)
+      liveRef?.close()
+      profileCardPubkey = null
+      game?.setMinimized(true)
+    } else {
+      game?.setMinimized(false)
+      if (landed && !panel && !broadcastPanel && !profileCardPubkey) {
+        canvas?.focus({ preventScroll: true })
+      }
+    }
+  }
   $: streamAudio = streaming && volume && ready && landed ? sound.capture() : undefined
   $: if (!streaming) sound.stopCapture()
   function pauseForStream(active: boolean) {
@@ -350,7 +389,10 @@
   function choose(w: World, i = -1, clear = true, persistLocation = true) {
     leave(false)
     closePanel()
-    if (clear && location.hash) history.replaceState(null, '', worldHome)
+    if (clear && location.hash) {
+      history.replaceState(null, '', worldHome)
+      onPlayerState?.({ url: worldHome })
+    }
     current = w
     index = i
     game.setWorld(w, gamePackage?.physics, gamePackage?.spec.targets)
@@ -660,13 +702,13 @@
     sound.chime(330, 392, 494)
     if (persistLocation) saveLocation(true)
   }
-  function closePanel() {
+  function closePanel(refocus: boolean | Event = true) {
     stopPreview()
     if (panel === 'edit') game.setWorld(current)
     panel = ''
     modal?.close()
     game.paused = false
-    if (landed) canvas.focus({ preventScroll: true })
+    if (refocus !== false && landed && !minimized) canvas.focus({ preventScroll: true })
   }
   function open(name: string) {
     if (!ready || launching) return
@@ -736,6 +778,7 @@
     link = hash = ''
     copied = false
     history.replaceState(null, '', worldHome)
+    onPlayerState?.({ url: worldHome })
     void join()
     if (panel) closePanel()
     canvas.focus({ preventScroll: true })
@@ -797,7 +840,7 @@
     alertsRef?.pushToast({ kind: 'stream', title: name, body: text })
   }
   function keyboard(e: KeyboardEvent) {
-    if (e.defaultPrevented || e.isComposing) return
+    if (minimized || e.defaultPrevented || e.isComposing) return
     if (ready && e.shiftKey && e.code === 'Tab' && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
       e.preventDefault()
       if (profileCardPubkey) {
@@ -948,6 +991,7 @@
           },
         })
         await loadLink(!collection)
+        if (minimized) game.setMinimized(true)
         ready = true
         saveLocation(true)
         if (!playSession && (!folder || query)) {
@@ -962,11 +1006,11 @@
           if (meta) {
             playSession = startPlaySession(meta, {
               viewer: () => account?.pubkey ?? readSavedViewer(),
-              paused: Boolean(panel) || broadcastPanel,
+              paused: Boolean(panel) || broadcastPanel || minimized,
             })
           }
         }
-        if (landed) void tick().then(() => canvas.focus({ preventScroll: true }))
+        if (landed && !minimized) void tick().then(() => canvas.focus({ preventScroll: true }))
       })
       .catch((e) => {
         failure =
@@ -998,9 +1042,11 @@
 </script>
 
 <svelte:head>
-  <title
-    >{gamePackage ? gamePackage.world.name + ' · Iris Games' : (collection?.title ?? 'Iris Worlds')}</title
-  >
+  {#if !minimized}
+    <title
+      >{gamePackage ? gamePackage.world.name + ' · Iris Games' : (collection?.title ?? 'Iris Worlds')}</title
+    >
+  {/if}
 </svelte:head>
 
 <svelte:document
@@ -1011,6 +1057,7 @@
 <svelte:window
   onkeydown={keyboard}
   onpointerdown={(e) => {
+    if (minimized) return
     if (!(e.target instanceof Element && e.target.closest('.volume, .compact-audio, .home'))) unlockAudio()
   }}
   onpagehide={() => saveLocation(true)}
@@ -1018,11 +1065,14 @@
     if (e.key === libraryKey || e.key === null) reloadLibrary()
   }}
   onhashchange={() => {
+    if (minimized) return
     if (arcade() || showLibrary() || gamePackage || gameLink || location.hash.startsWith('#game=')) {
-      location.reload()
       return
     }
-    if (ready) void loadLink(false).then(() => saveLocation(true))
+    if (ready) {
+      onPlayerState?.({ url: location.pathname + location.search + location.hash })
+      void loadLink(false).then(() => saveLocation(true))
+    }
   }}
 />
 <main
@@ -1062,7 +1112,7 @@
           </div>
         {/if}
       {:else}
-        <a class="brand" href={gameLibrary} title="All games"
+        <a class="brand" href={gameLibrary} title="All games" onclick={handleBrandClick}
           ><img alt="" src={gamePackage ? './games.svg' : './orbit.svg'} width="40" height="40" />{gamePackage
             ? 'Iris Games'
             : 'Iris Worlds'}</a
@@ -1113,6 +1163,7 @@
             bind:streaming
             bind:viewers={streamViewers}
             bind:unread={streamUnread}
+            disabled={minimized}
             onChat={handleStreamChat}
           />
         {/key}
@@ -1689,7 +1740,7 @@
   {#if panel && banner}<p role="status">{banner}</p>{/if}
 </dialog>
 
-{#if ready && landed}
+{#if ready && landed && !minimized}
   <OverlayAlerts
     bind:this={alertsRef}
     overlayOpen={Boolean(panel)}

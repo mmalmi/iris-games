@@ -11,7 +11,8 @@
   export let store = false,
     channel = '',
     overlayOnly = false,
-    manageOverlayKey = true
+    manageOverlayKey = true,
+    disabled = false
   export let account: Account | undefined = undefined
   export let pause: (active: boolean) => void = () => {}
   export let unread = false
@@ -86,6 +87,7 @@
     show('friends')
   }
   function keyboard(e: KeyboardEvent) {
+    if (disabled) return
     if (active && e.key === 'Escape' && !e.defaultPrevented) {
       const openDialogs = document.querySelectorAll('dialog[open]')
       if (openDialogs[openDialogs.length - 1] !== dialog) return

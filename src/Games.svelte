@@ -60,6 +60,13 @@
   import pond from './covers/pond.webp'
 
   export let playLocal: Launch
+  export let navigate: ((href: string, options?: { replace?: boolean }) => void) | undefined = undefined
+  export let resumeGame:
+    | ((match: { author: string; packageName: string; nhash?: string; hash?: string }) => boolean)
+    | undefined = undefined
+  export let routeTick = 0
+  export let hasBackgroundGame = false
+  let lastRouteTick = routeTick
   type StoreView = 'store' | 'listing' | 'settings'
   function tryParseListing(search: string): ListingAddress | null {
     try {
@@ -74,6 +81,10 @@
   let inviteOverride: { name: string; link: string } | undefined = undefined
 
   function syncRouteFromLocation() {
+    social?.close()
+    profileCard = null
+    openSessions?.hide?.()
+    live = false
     linked = hasPackageLink()
     if (linked) {
       view = 'store'
@@ -92,11 +103,25 @@
       ensureCatalogStarted()
     }
   }
+  $: if (routeTick !== lastRouteTick) {
+    lastRouteTick = routeTick
+    syncRouteFromLocation()
+  }
 
   function closeHaps() {
     if (linked) {
       linked = false
-      history.replaceState(null, '', gameLibrary)
+      try {
+        if (new URL(gameLibrary, location.href).origin === location.origin) {
+          history.replaceState(null, '', gameLibrary)
+        } else {
+          location.assign(gameLibrary)
+          return
+        }
+      } catch {
+        location.assign(gameLibrary)
+        return
+      }
     }
     ensureCatalogStarted()
   }
@@ -274,24 +299,37 @@
     void refreshCatalog(catalogAbort.signal)
   }
   let presenceActive = false
-  function syncStorePresence(enabled: boolean, _showPlaying: boolean, currentAccount: Account | undefined) {
+  function syncStorePresence(
+    enabled: boolean,
+    _showPlaying: boolean,
+    currentAccount: Account | undefined,
+    backgroundGame: boolean,
+  ) {
     if (!enabled || !currentAccount) {
       if (presenceActive) {
         presenceActive = false
         void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})
+      } else if (!enabled && backgroundGame) {
+        void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})
       }
       return
     }
+    if (backgroundGame) return
     presenceActive = true
     void import('./friend-chat')
       .then(({ startFriendChat, syncFriendChatPresence }) => {
-        if (!$gamePersonal.settings.showPresence || !account) return
+        if (!$gamePersonal.settings.showPresence || !account || hasBackgroundGame) return
         void startFriendChat(account.pubkey, () => null)
         syncFriendChatPresence()
       })
       .catch(() => {})
   }
-  $: syncStorePresence($gamePersonal.settings.showPresence, $gamePersonal.settings.showPlaying, account)
+  $: syncStorePresence(
+    $gamePersonal.settings.showPresence,
+    $gamePersonal.settings.showPlaying,
+    account,
+    hasBackgroundGame,
+  )
   onMount(() => {
     const mountAbort = new AbortController()
     void hydrateCached()
@@ -325,17 +363,15 @@
     }
     window.addEventListener('focus', onReturn)
     window.addEventListener('pageshow', onReturn)
-    window.addEventListener('popstate', syncRouteFromLocation)
     return () => {
       mountAbort.abort()
       catalogAbort?.abort()
-      if (presenceActive) {
+      if (presenceActive && !hasBackgroundGame) {
         presenceActive = false
         void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})
       }
       window.removeEventListener('focus', onReturn)
       window.removeEventListener('pageshow', onReturn)
-      window.removeEventListener('popstate', syncRouteFromLocation)
     }
   })
   let index = 0,
@@ -499,7 +535,9 @@
 {/snippet}
 
 <svelte:head>
-  <title>Iris Games</title>
+  {#if view === 'store'}
+    <title>Iris Games</title>
+  {/if}
   <link rel="icon" href="./games.svg" />
 </svelte:head>
 
@@ -642,6 +680,8 @@
           viewer={activeViewer}
           {saved}
           play={playLocal}
+          onNavigate={navigate}
+          onResumeGame={resumeGame}
           onOpenStore={openStore}
           onOpenSettings={openSettings}
           onToggleSave={toggle}
@@ -860,7 +900,7 @@
 />
 {#if linked}
   {#await import('./Haps.svelte') then Haps}
-    <svelte:component this={Haps.default} play={playLocal} close={closeHaps} />
+    <svelte:component this={Haps.default} play={playLocal} {navigate} close={closeHaps} />
   {:catch}
     <p role="alert">Couldn’t load this game. Refresh to try again.</p>
   {/await}

@@ -17,9 +17,16 @@
   import { publisherDirectory, readSavedViewer, watchPublishers } from './publisher-directory'
   import { friendChatStore } from './friend-chat'
   import { setRelationsViewer } from './user-relations'
+  import type { PlayerStatePatch } from './player-host'
   export let pond: { spec: PondSpec; scoreId: string } | undefined = undefined
+  export let minimized = false
+  export let onReturnToStore: (() => void) | undefined = undefined
+  export let onPlayerState: ((patch: PlayerStatePatch) => void) | undefined = undefined
   let spec = pond?.spec
   let failed = false
+  let pondMuted = false
+  let pondRef: { toggleMute?: () => void } | undefined
+  let prevMinimized = minimized
   const playing = arcade() === 'pond'
   onMount(() => {
     if (spec || !playing) return
@@ -74,7 +81,18 @@
       })
     }
   }
-  $: playSession?.setPaused(paused || !spec)
+  $: playSession?.setPaused(paused || minimized || !spec)
+  $: onPlayerState?.({
+    title: spec?.title ?? (playing ? shelf.pond.title : 'Watch live'),
+    dockable: Boolean(spec && !failed),
+    muted: pondMuted,
+    toggleMute: spec ? () => pondRef?.toggleMute?.() : null,
+  })
+  $: if (minimized !== prevMinimized) {
+    prevMinimized = minimized
+    if (minimized) closeAllModals(false)
+    else if (spec && !paused) canvas()?.focus({ preventScroll: true })
+  }
   onMount(() => {
     const mq = typeof matchMedia !== 'undefined' ? matchMedia('(pointer: coarse)') : undefined
     const syncTouch = () => {
@@ -106,14 +124,24 @@
     overlayFocused = false
     if (refocus && !modalPaused && !profileCardPubkey) canvas()?.focus({ preventScroll: true })
   }
-  function closeAllModals() {
+  function closeAllModals(refocus = true) {
     social?.close()
     liveRef?.close()
     profileRef?.close()
     profileCardPubkey = null
     modalPaused = false
     overlayFocused = false
-    canvas()?.focus({ preventScroll: true })
+    if (refocus) canvas()?.focus({ preventScroll: true })
+  }
+  function handleBackToGames(e: MouseEvent) {
+    if (!onReturnToStore || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+    try {
+      if (new URL(gameLibrary, location.href).origin !== location.origin) return
+    } catch {
+      return
+    }
+    e.preventDefault()
+    onReturnToStore()
   }
   function toggleOverlayFocus() {
     if (!spec) return
@@ -142,7 +170,7 @@
     openOverlay()
   }
   function onKeydown(e: KeyboardEvent) {
-    if (!spec) return
+    if (minimized || !spec) return
     if (e.shiftKey && e.code === 'Tab' && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
       e.preventDefault()
       toggleOverlayFocus()
@@ -161,10 +189,12 @@
 </script>
 
 <svelte:head>
-  <title>{spec?.title ?? (playing ? shelf.pond.title : 'Watch live')} · Iris Games</title>
-  <link rel="icon" href="./games.svg" />
+  {#if !minimized}
+    <title>{spec?.title ?? (playing ? shelf.pond.title : 'Watch live')} · Iris Games</title>
+    <link rel="icon" href="./games.svg" />
+  {/if}
 </svelte:head>
-<svelte:window onhashchange={() => location.reload()} onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} />
 {#if spec}
   {#await import('./pond/Pond.svelte')}
     <section role="status">
@@ -174,24 +204,28 @@
   {:then Game}
     <svelte:component
       this={Game.default}
+      bind:this={pondRef}
+      bind:muted={pondMuted}
       {spec}
       scoreId={pond?.scoreId ?? ''}
       {paused}
+      {minimized}
       audioTap={(track: MediaStream | undefined) => (audio = track)}
     />
-    {#if overlayFocused}
+    {#if overlayFocused && !minimized}
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
       <div class="overlay-scrim" data-testid="iris-overlay-scrim" onclick={() => closeOverlay(true)}></div>
     {/if}
     <div
       class="bar"
-      class:open={overlayFocused}
+      class:open={overlayFocused && !minimized}
+      class:hidden={minimized}
       role="toolbar"
       aria-label="Iris overlay"
       data-testid="iris-overlay-bar"
       bind:this={barEl}
     >
-      <a class="glass" href={gameLibrary}><Icon name="back" size={18} />Games</a>
+      <a class="glass" href={gameLibrary} onclick={handleBackToGames}><Icon name="back" size={18} />Games</a>
       <button
         class="glass square"
         class:unread
@@ -224,6 +258,7 @@
         bind:streaming
         bind:viewers={streamViewers}
         bind:unread={streamUnread}
+        disabled={minimized}
         onChat={handleStreamChat}
       />
       {#if !streaming}<Profile bind:this={profileRef} bind:account {pause} />{/if}
@@ -234,27 +269,30 @@
         >
       </button>
     </div>
-    <OverlayAlerts
-      bind:this={alertsRef}
-      overlayOpen={overlayFocused}
-      modalOpen={anyModalOpen}
-      {touchMode}
-      ready={Boolean(spec)}
-      {streaming}
-      viewers={streamViewers}
-      {streamUnread}
-      chatUnread={unread}
-      onOpenOverlay={openOverlay}
-      onOpenLive={() => liveRef?.open()}
-      onOpenChat={() => social?.show('chat')}
-      onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
-    />
+    {#if !minimized}
+      <OverlayAlerts
+        bind:this={alertsRef}
+        overlayOpen={overlayFocused}
+        modalOpen={anyModalOpen}
+        {touchMode}
+        ready={Boolean(spec)}
+        {streaming}
+        viewers={streamViewers}
+        {streamUnread}
+        chatUnread={unread}
+        onOpenOverlay={openOverlay}
+        onOpenLive={() => liveRef?.open()}
+        onOpenChat={() => social?.show('chat')}
+        onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
+      />
+    {/if}
     <Community
       bind:this={social}
       bind:account
       {pause}
       bind:unread
       manageOverlayKey={false}
+      disabled={minimized}
       game={spec.title}
       {link}
       channel={pond?.scoreId ?? shelf.pond.query}
@@ -287,14 +325,14 @@
   <section role="status">
     <p>{failed ? 'Couldn’t load the game.' : 'Opening game…'}</p>
     {#if !failed}<ProgressBar label="Loading Pond Hop…" />{/if}
-    {#if failed}<a class="glass" href={gameLibrary}>Back to Games</a>{/if}
+    {#if failed}<a class="glass" href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>{/if}
   </section>
 {:else if watch}
   <Live {watch} />
 {:else}
   <section>
     <h1>Invalid stream link</h1>
-    <a class="glass" href={gameLibrary}>Back to Games</a>
+    <a class="glass" href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>
   </section>
 {/if}
 
@@ -316,6 +354,9 @@
     gap: 8px;
     pointer-events: none;
     z-index: 6;
+  }
+  .bar.hidden {
+    display: none;
   }
   .bar :global(button),
   .bar :global(dialog),

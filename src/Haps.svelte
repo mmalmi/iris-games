@@ -10,6 +10,7 @@
   import ProgressBar from './ProgressBar.svelte'
   import { publisherDirectory } from './publisher-directory'
   export let play: Launch
+  export let navigate: ((href: string, options?: { replace?: boolean }) => void) | undefined = undefined
   export let close: () => void
   let dialog: HTMLDialogElement
   let address: GameAddress | undefined
@@ -106,7 +107,8 @@
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === game.version,
       )
       if (pinned) {
-        location.replace(pinned.query)
+        if (navigate) navigate('./' + pinned.query, { replace: true })
+        else location.replace(pinned.query)
         return
       }
       const { files, nhash } = await downloadGame(game, signal, handleProgress)

@@ -13,6 +13,7 @@
   import { gameLibrary } from '../entries'
   import type { Account } from '../accounts'
   import type { PreparedSandbox } from '../game-import'
+  import type { PlayerStatePatch } from '../player-host'
   import type { SessionAccess } from '../publisher-trust'
   import { friendChatStore } from '../friend-chat'
   import { publisherLabel } from '../profile-name'
@@ -100,6 +101,10 @@
   } from './escape'
 
   export let bundle: PreparedSandbox
+  export let minimized = false
+  export let onReturnToStore: (() => void) | undefined = undefined
+  export let onPlayerState: ((patch: PlayerStatePatch) => void) | undefined = undefined
+  let prevMinimized = minimized
 
   let glCanvas: HTMLCanvasElement
   let hudCanvas: HTMLCanvasElement
@@ -145,8 +150,24 @@
   $: anyModalOpen = netModalOpen || controlsModalOpen || savesModalOpen || modalPaused || Boolean(profileCardPubkey)
   let playSession: PlaySessionController | undefined
   $: playSession?.setPaused(
-    paused || netModalOpen || controlsModalOpen || savesModalOpen || Boolean(failure) || !ready,
+    paused || minimized || netModalOpen || controlsModalOpen || savesModalOpen || Boolean(failure) || !ready,
   )
+  $: onPlayerState?.({
+    title: bundle.spec.title,
+    dockable: !failure,
+    muted,
+    toggleMute: !failure ? toggleMute : null,
+  })
+  $: if (minimized !== prevMinimized) {
+    prevMinimized = minimized
+    if (minimized) {
+      closeAllOverlayModals(false)
+      syncPauseSideEffects(true, false)
+      if (document.fullscreenElement) void document.exitFullscreen().catch(() => {})
+    } else if (!paused && !anyModalOpen) {
+      syncPauseSideEffects(false, true)
+    }
+  }
   let streaming = false
   let audioStream: MediaStream | undefined
   let muted = false
@@ -488,7 +509,7 @@
   }
 
   async function updateKeyboardLock(): Promise<boolean> {
-    const isPaused = overlayFocused || modalPaused || Boolean(profileCardPubkey)
+    const isPaused = overlayFocused || modalPaused || Boolean(profileCardPubkey) || minimized
     const wantLock = shouldLockEscape({
       fullscreen,
       paused: isPaused,
@@ -530,13 +551,13 @@
     }
   }
 
-  function syncPauseSideEffects(active: boolean) {
+  function syncPauseSideEffects(active: boolean, refocus = true) {
     if (active) {
       keysLo = keysHi = mouseHeld = 0
       heldEscapeCodes.clear()
       escapePulseFrames = 0
       if (document.pointerLockElement === glCanvas) document.exitPointerLock()
-    } else {
+    } else if (refocus && !minimized) {
       glCanvas?.focus({ preventScroll: true })
     }
     void updateKeyboardLock()
@@ -562,7 +583,7 @@
     if (refocus && !anyModalOpen) syncPauseSideEffects(false)
   }
 
-  function closeAllOverlayModals() {
+  function closeAllOverlayModals(refocus = true) {
     if (netModalOpen) {
       netModalOpen = false
       sessionsAbort?.abort()
@@ -583,7 +604,17 @@
     profileCardPubkey = null
     modalPaused = false
     overlayFocused = false
-    syncPauseSideEffects(false)
+    syncPauseSideEffects(false, refocus)
+  }
+  function handleBackToGames(e: MouseEvent) {
+    if (!onReturnToStore || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+    try {
+      if (new URL(gameLibrary, location.href).origin !== location.origin) return
+    } catch {
+      return
+    }
+    e.preventDefault()
+    onReturnToStore()
   }
 
   function toggleOverlayFocus() {
@@ -881,7 +912,9 @@
     worldRev = 0
     worldSyncNote = ''
     if (updateHash) {
-      history.replaceState(null, '', location.pathname + location.search + formatWorldHash(target))
+      const nextUrl = location.pathname + location.search + formatWorldHash(target)
+      history.replaceState(null, '', nextUrl)
+      onPlayerState?.({ url: nextUrl })
     }
 
     try {
@@ -1073,7 +1106,9 @@
   function joinOpenSession(session: OpenSession) {
     closeNetModal()
     const target: JoinTarget = { kind: 'fips', peer: session.peer, secret: session.secret }
-    history.replaceState(null, '', location.pathname + location.search + formatJoin(target))
+    const nextUrl = location.pathname + location.search + formatJoin(target)
+    history.replaceState(null, '', nextUrl)
+    onPlayerState?.({ url: nextUrl })
     void joinTargetNow(target)
   }
 
@@ -1082,7 +1117,9 @@
     joinAuthError = ''
     joinNeedsSignIn = false
     if (location.hash.startsWith('#join=') || location.hash.startsWith('#world=')) {
-      history.replaceState(null, '', location.pathname + location.search)
+      const nextUrl = location.pathname + location.search
+      history.replaceState(null, '', nextUrl)
+      onPlayerState?.({ url: nextUrl })
     }
     loadLabel = 'Generating world…'
     loadPercent = 75
@@ -1237,7 +1274,9 @@
       // Restart locally in solo mode after leaving a remote host or shared world.
       netRole = ROLE_SOLO
       if (location.hash.startsWith('#join=') || location.hash.startsWith('#world=')) {
-        history.replaceState(null, '', location.pathname + location.search)
+        const nextUrl = location.pathname + location.search
+        history.replaceState(null, '', nextUrl)
+        onPlayerState?.({ url: nextUrl })
       }
       void bootRuntime(1337, ROLE_SOLO)
     } else {
@@ -1300,7 +1339,7 @@
       frame(frame: FramePacket) {
         const w = glCanvas.clientWidth || window.innerWidth
         const h = glCanvas.clientHeight || window.innerHeight
-        const dpr = Math.min(window.devicePixelRatio || 1, 2)
+        const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
         renderer?.render(frame, w, h, dpr)
         if (!ready) ready = true
         frameCount++
@@ -1312,6 +1351,7 @@
           (frame.stepFlags & STEP_OPEN_MULTIPLAYER) &&
           bundle.spec.multiplayer &&
           !paused &&
+          !minimized &&
           !anyModalOpen &&
           document.hasFocus()
         ) openNetModal()
@@ -1451,6 +1491,7 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    if (minimized) return
     if (controlsModalOpen && rebindingAction) {
       e.preventDefault()
       if (e.code === 'Escape') {
@@ -1526,11 +1567,12 @@
   }
 
   function onKeyUp(e: KeyboardEvent) {
+    if (minimized) return
     setKey(e.code, false)
   }
 
   function onMouseDown(e: MouseEvent) {
-    if (paused || netModalOpen) return
+    if (paused || minimized || netModalOpen) return
     audio?.unlock()
     const bit = e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : 0
     if (bundle.spec.pointerLock && !pointerLocked && e.button === 0 && !touchMode) {
@@ -1548,7 +1590,7 @@
   }
 
   function onMouseMove(e: MouseEvent) {
-    if (paused || netModalOpen) return
+    if (paused || minimized || netModalOpen) return
     const rect = glCanvas.getBoundingClientRect()
     mouseX = e.clientX - rect.left
     mouseY = e.clientY - rect.top
@@ -1559,7 +1601,7 @@
   }
 
   function onWheel(e: WheelEvent) {
-    if (paused || netModalOpen) return
+    if (paused || minimized || netModalOpen) return
     wheelY += Math.sign(e.deltaY)
   }
 
@@ -1827,7 +1869,7 @@
         if (playMeta) {
           playSession = startPlaySession(playMeta, {
             viewer: () => account?.pubkey ?? readSavedViewer(),
-            paused: paused || netModalOpen || controlsModalOpen || savesModalOpen,
+            paused: paused || minimized || netModalOpen || controlsModalOpen || savesModalOpen,
           })
         }
 
@@ -1838,7 +1880,8 @@
           if (runtime && !runtime.busy && !failure) {
             const w = glCanvas.clientWidth || window.innerWidth
             const h = glCanvas.clientHeight || window.innerHeight
-            const dpr = Math.min(window.devicePixelRatio || 1, 2)
+            const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+            const blocked = paused || minimized || netModalOpen
             const input: InputPacket = {
               width: Math.round(w),
               height: Math.round(h),
@@ -1846,20 +1889,20 @@
               flags:
                 (pointerLocked ? 1 : 0) |
                 (touchMode ? 2 : 0) |
-                (!paused && !netModalOpen ? 4 : 0) |
+                (!blocked ? 4 : 0) |
                 (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0),
-              keysLo: paused || netModalOpen ? 0 : keysLo,
-              keysHi: paused || netModalOpen ? 0 : keysHi,
-              keysPressedLo: paused || netModalOpen ? 0 : pressedLo,
-              keysPressedHi: paused || netModalOpen ? 0 : pressedHi,
-              mouseDx: paused || netModalOpen ? 0 : mouseDx,
-              mouseDy: paused || netModalOpen ? 0 : mouseDy,
+              keysLo: blocked ? 0 : keysLo,
+              keysHi: blocked ? 0 : keysHi,
+              keysPressedLo: blocked ? 0 : pressedLo,
+              keysPressedHi: blocked ? 0 : pressedHi,
+              mouseDx: blocked ? 0 : mouseDx,
+              mouseDy: blocked ? 0 : mouseDy,
               mouseX,
               mouseY,
-              wheelY: paused || netModalOpen ? 0 : wheelY,
-              mouseButtons: paused || netModalOpen ? 0 : mouseHeld | mousePressed,
-              touchMoveX: paused || netModalOpen ? 0 : touchMoveX,
-              touchMoveY: paused || netModalOpen ? 0 : touchMoveY,
+              wheelY: blocked ? 0 : wheelY,
+              mouseButtons: blocked ? 0 : mouseHeld | mousePressed,
+              touchMoveX: blocked ? 0 : touchMoveX,
+              touchMoveY: blocked ? 0 : touchMoveY,
               netRole,
               netPeerId: net?.peerId ?? 0,
               netPeerCount: net?.peerCount ?? 0,
@@ -1951,8 +1994,10 @@
 </script>
 
 <svelte:head>
-  <title>{bundle.spec.title} · Iris Games</title>
-  <link rel="icon" href="./games.svg" />
+  {#if !minimized}
+    <title>{bundle.spec.title} · Iris Games</title>
+    <link rel="icon" href="./games.svg" />
+  {/if}
 </svelte:head>
 
 <div class="stage">
@@ -1982,20 +2027,21 @@
   ></canvas>
   <canvas class="hud" bind:this={hudCanvas}></canvas>
 
-  {#if overlayFocused}
+  {#if overlayFocused && !minimized}
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
     <div class="overlay-scrim" data-testid="iris-overlay-scrim" onclick={() => closeOverlay(true)}></div>
   {/if}
 
   <div
     class="bar"
-    class:open={overlayFocused}
+    class:open={overlayFocused && !minimized}
+    class:hidden={minimized}
     role="toolbar"
     aria-label="Iris overlay"
     data-testid="iris-overlay-bar"
     bind:this={barEl}
   >
-    <a class="glass" href={gameLibrary}><Icon name="back" size={18} />Games</a>
+    <a class="glass" href={gameLibrary} onclick={handleBackToGames}><Icon name="back" size={18} />Games</a>
     {#if bundle.spec.multiplayer}
       <button
         class="glass mp"
@@ -2093,6 +2139,7 @@
       bind:streaming
       bind:viewers={streamViewers}
       bind:unread={streamUnread}
+      disabled={minimized}
       onChat={handleStreamChat}
     />
     {#if !streaming}<Profile bind:this={profileRef} bind:account {pause} />{/if}
@@ -2104,7 +2151,7 @@
     </button>
   </div>
 
-  {#if overlayFocused && (authenticatedPeers.length > 0 || incomingRequestPubkeys.length > 0)}
+  {#if !minimized && overlayFocused && (authenticatedPeers.length > 0 || incomingRequestPubkeys.length > 0)}
     <aside class="overlay-players" aria-label="Players in session" data-testid="overlay-players-card">
       <div class="overlay-players-head">
         <strong>Playing together</strong>
@@ -2202,31 +2249,33 @@
     </aside>
   {/if}
 
-  <OverlayAlerts
-    bind:this={alertsRef}
-    overlayOpen={overlayFocused}
-    modalOpen={anyModalOpen || Boolean(failure) || Boolean(joinAuthError)}
-    {touchMode}
-    {ready}
-    {streaming}
-    viewers={streamViewers}
-    {streamUnread}
-    chatUnread={unread}
-    pendingFriendRequests={incomingFriendRequests.size}
-    notice={noticeText}
-    onOpenOverlay={openOverlay}
-    onOpenLive={() => liveRef?.open()}
-    onOpenChat={() => social?.show('chat')}
-    onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
-    onOpenFriendRequest={() => openOverlay()}
-  />
+  {#if !minimized}
+    <OverlayAlerts
+      bind:this={alertsRef}
+      overlayOpen={overlayFocused}
+      modalOpen={anyModalOpen || Boolean(failure) || Boolean(joinAuthError)}
+      {touchMode}
+      {ready}
+      {streaming}
+      viewers={streamViewers}
+      {streamUnread}
+      chatUnread={unread}
+      pendingFriendRequests={incomingFriendRequests.size}
+      notice={noticeText}
+      onOpenOverlay={openOverlay}
+      onOpenLive={() => liveRef?.open()}
+      onOpenChat={() => social?.show('chat')}
+      onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
+      onOpenFriendRequest={() => openOverlay()}
+    />
+  {/if}
 
   {#if failure}
     <div class="overlay" role="alert">
       <div class="card">
         <h2>Game stopped</h2>
         <p>{failure}</p>
-        <a class="primary" href={gameLibrary}>Back to Games</a>
+        <a class="primary" href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>
       </div>
     </div>
   {:else if joinAuthError}
@@ -2256,7 +2305,7 @@
     </div>
   {/if}
 
-  {#if touchMode && !failure && !paused && !netModalOpen}
+  {#if touchMode && !failure && !paused && !minimized && !netModalOpen}
     <div
       class="stick"
       role="group"
@@ -2777,6 +2826,7 @@
   bind:unread
   overlayOnly
   manageOverlayKey={false}
+  disabled={minimized}
   game={bundle.spec.title}
   link={worldLink || inviteUrl || baseLink}
   channel={bundle.gameId}
@@ -2857,6 +2907,9 @@
     gap: 8px;
     pointer-events: none;
     z-index: 6;
+  }
+  .bar.hidden {
+    display: none;
   }
   .bar :global(button),
   .bar :global(dialog),

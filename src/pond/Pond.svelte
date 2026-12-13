@@ -8,14 +8,31 @@
   export let spec: PondSpec
   export let scoreId = ''
   export let paused = false
+  export let minimized = false
+  export let muted = false
   export let audioTap: (destination: MediaStream | undefined) => void = () => {}
   let canvas: HTMLCanvasElement
   let sound: ReturnType<typeof makeSound> | undefined
-  let muted = false
   let hidden = document.hidden
   let status = 'Tap or press Space to hop.'
   $: stopped = paused || hidden
   $: sound?.mute(stopped || muted)
+
+  export function toggleMute() {
+    muted = !muted
+    try {
+      localStorage.setItem('iris-games.pond.mute', muted ? '1' : '0')
+    } catch {}
+    if (!muted && !minimized) {
+      try {
+        sound ??= makeSound(audioTap)
+        sound.wake()
+      } catch {
+        /* Web Audio may be disabled. */
+      }
+    }
+    sound?.mute(stopped || muted)
+  }
 
   onMount(() => {
     const key = 'iris-games.pond.best' + (scoreId ? '.' + scoreId : '')
@@ -90,7 +107,7 @@
       paint()
     }
     function keydown(e: KeyboardEvent) {
-      if (e.defaultPrevented || stopped || e.ctrlKey || e.altKey || e.metaKey || e.repeat) return
+      if (e.defaultPrevented || stopped || minimized || e.ctrlKey || e.altKey || e.metaKey || e.repeat) return
       if ((e.target as HTMLElement)?.closest?.('button,a,input,select,textarea,[contenteditable]')) return
       if (['Space', 'Enter', 'ArrowUp', 'KeyM'].includes(e.code)) {
         e.preventDefault()
@@ -98,7 +115,7 @@
       }
     }
     function tap(e: PointerEvent) {
-      if (e.button || !e.isPrimary || stopped) return
+      if (e.button || !e.isPrimary || stopped || minimized) return
       e.preventDefault()
       canvas.focus({ preventScroll: true })
       act(view.soundAt(e.offsetX, e.offsetY))

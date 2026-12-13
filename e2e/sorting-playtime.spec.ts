@@ -247,5 +247,7 @@ test('playing Pond Hop records active local play session without external reques
   expect(external).toEqual([])
   await page.getByRole('region', { name: 'Recently played' }).getByRole('link', { name: 'Play Pond Hop' }).click()
   await expect(page).toHaveURL('.' + playPath('pond-hop'))
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'play')
+  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-score', '1')
+  await expect(page.getByTestId('mini-player')).toHaveCount(0)
 })

@@ -34,6 +34,8 @@
     viewer: string | null
     saved: readonly string[]
     play: Launch
+    onNavigate?: (href: string, options?: { replace?: boolean }) => void
+    onResumeGame?: (match: { author: string; packageName: string; nhash?: string }) => boolean
     onOpenStore: () => void
     onOpenSettings: () => void
     onToggleSave: (game: StoreGame) => void
@@ -47,6 +49,8 @@
     viewer,
     saved,
     play,
+    onNavigate,
+    onResumeGame,
     onOpenStore,
     onOpenSettings,
     onToggleSave,
@@ -236,6 +240,7 @@
   async function launchHaps() {
     const active = resolvedGame
     if (!active || busy) return
+    if (onResumeGame?.({ author: active.author, packageName: active.packageName })) return
     busy = true
     launchModalOpen = true
     launchMessage = ''
@@ -260,7 +265,8 @@
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === targetListing.version,
       )
       if (pinned) {
-        location.assign(pinned.query)
+        if (onNavigate) onNavigate('./' + pinned.query)
+        else location.assign(pinned.query)
         return
       }
       const { files, nhash } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))

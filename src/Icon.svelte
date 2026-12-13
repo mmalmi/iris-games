@@ -38,6 +38,7 @@
     check: 'M4 12l5 5L20 6',
     clock: 'M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18ZM12 7v5l3.2 2',
     trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3',
+    expand: 'M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6',
   }
   const fills: Record<string, string> = {
     play: 'M5 4c0-1.6 1.6-2.5 3-1.7L21 10.4c1.2.7 1.2 2.5 0 3.2L8 21.7c-1.4.8-3-.1-3-1.7Z',

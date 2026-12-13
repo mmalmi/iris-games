@@ -66,6 +66,10 @@
     loadHosts()
     if ((!sub || message) && !document.hidden) start()
   }
+  export function hide() {
+    if (dialog?.open) dialog.close()
+    close()
+  }
   function close() {
     profiles?.abort()
     profiles = undefined

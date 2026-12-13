@@ -1,4 +1,13 @@
-:root {
+body:has(.iris-player-scope.is-fullscreen) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+@keyframes float {
+  to {
+    transform: translateY(-10px) rotate(5deg);
+  }
+}
+:where(.iris-player-scope) {
   color-scheme: dark;
   --green: #d5ff78;
   --line: #ffffff2e;
@@ -7,13 +16,8 @@
   font-family: var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
   font-weight: 450;
   -webkit-font-smoothing: antialiased;
-}
 * {
   box-sizing: border-box;
-}
-body {
-  overflow: hidden;
-  overscroll-behavior: none;
 }
 main,
 canvas {
@@ -367,11 +371,6 @@ h1.long {
 }
 .loading img {
   animation: float 2s infinite ease-in-out alternate;
-}
-@keyframes float {
-  to {
-    transform: translateY(-10px) rotate(5deg);
-  }
 }
 .toast {
   position: absolute;
@@ -1675,4 +1674,17 @@ dialog.loadout p[role='status'] {
 }
 .atlas .carousel {
   border-radius: 14px;
+}
+}
+.iris-player-scope.is-minimized main > :not(canvas) {
+  display: none !important;
+}
+.iris-player-scope.is-minimized main::after {
+  display: none !important;
+}
+.iris-player-scope.is-minimized main canvas {
+  width: 100% !important;
+  height: 100% !important;
+  top: 0 !important;
+  left: 0 !important;
 }

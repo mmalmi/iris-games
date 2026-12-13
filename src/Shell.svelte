@@ -1,0 +1,757 @@
+<script lang="ts">
+  import { onMount, untrack, type Component } from 'svelte'
+  import Icon from './Icon.svelte'
+  import { gameLibrary } from './entries'
+  import type { GameInput, PreparedSandbox } from './game-import'
+  import type { PlayerStatePatch } from './player-host'
+  import {
+    classifyRoute,
+    isDockableMenuRoute,
+    isSameOriginUrl,
+    packageIdentity,
+    playerMatchesGameAddress,
+    playerMatchesRoute,
+    shouldReplaceHistoryForLaunch,
+    type ClassifiedRoute,
+  } from './router'
+  import { previousPin, shelf } from './shelf'
+
+  type PlayerSpec = {
+    id: number
+    kind: 'worlds' | 'pond' | 'sandbox' | 'watch'
+    key: string
+    url: string
+    local: boolean
+    author?: string
+    packageName?: string
+    nhash?: string
+    hash: string
+    title: string
+    dockable: boolean
+    muted: boolean
+    toggleMute: (() => void) | null
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    component: Component<any>
+    props: Record<string, unknown>
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let { initialStore = null }: { initialStore?: Component<any> | null } = $props()
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let storeComponent = $state.raw<Component<any> | null>(untrack(() => initialStore))
+  let showStore = $state(untrack(() => Boolean(initialStore)))
+  let routeTick = $state(0)
+  let activePlayer = $state<PlayerSpec | null>(null)
+  let playerMinimized = $state(false)
+
+  let generation = 0
+  let nextPlayerId = 1
+  let lastPopKey = ''
+
+  function currentHistoryKey(): string {
+    const localId =
+      history.state && typeof history.state === 'object' && 'irisLocalPlayer' in history.state
+        ? String((history.state as { irisLocalPlayer?: unknown }).irisLocalPlayer ?? '')
+        : ''
+    return location.pathname + location.search + location.hash + '|' + localId
+  }
+
+  async function ensureStoreLoaded() {
+    if (!storeComponent) {
+      const { default: Games } = await import('./Games.svelte')
+      storeComponent = Games
+    }
+  }
+
+  async function loadDevSandboxBundle(): Promise<PreparedSandbox> {
+    const res = await fetch('./sandbox/game.json', { credentials: 'omit' })
+    if (!res.ok) throw Error('No local wasm-v1 sandbox project served.')
+    const manifestBytes = new Uint8Array(await res.arrayBuffer())
+    const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes))
+    const files = new Map<string, Uint8Array>([['game.json', manifestBytes]])
+    const wasmRes = await fetch('./sandbox/game.wasm', { credentials: 'omit' })
+    if (!wasmRes.ok) throw Error('Missing game.wasm.')
+    files.set('game.wasm', new Uint8Array(await wasmRes.arrayBuffer()))
+    if (Array.isArray(manifest.assets)) {
+      for (const path of manifest.assets) {
+        const aRes = await fetch('./sandbox/' + path, { credentials: 'omit' })
+        if (!aRes.ok) throw Error('Missing asset: ' + path)
+        files.set(path, new Uint8Array(await aRes.arrayBuffer()))
+      }
+    }
+    const prepared = await (await import('./game-import')).prepare(files)
+    if (!prepared.sandbox) throw Error('Invalid sandbox project.')
+    return prepared.sandbox
+  }
+
+  async function mountRoutePlayer(
+    route: Extract<ClassifiedRoute, { kind: 'pond' | 'worlds' | 'sandbox-dev' | 'watch' }>,
+    id: number,
+  ) {
+    const playerId = nextPlayerId++
+    let spec: PlayerSpec
+
+    if (route.kind === 'sandbox-dev') {
+      const [bundle, { default: Sandbox }] = await Promise.all([
+        loadDevSandboxBundle(),
+        import('./sandbox/Sandbox.svelte'),
+      ])
+      if (id !== generation) return
+      spec = {
+        id: playerId,
+        kind: 'sandbox',
+        key: route.key,
+        url: route.url,
+        local: false,
+        hash: route.hash,
+        title: bundle.spec.title,
+        dockable: true,
+        muted: false,
+        toggleMute: null,
+        component: Sandbox,
+        props: { bundle },
+      }
+    } else if (route.kind === 'pond' || route.kind === 'watch') {
+      const { default: Arcade } = await import('./Arcade.svelte')
+      if (id !== generation) return
+      spec = {
+        id: playerId,
+        kind: route.kind === 'watch' ? 'watch' : 'pond',
+        key: route.key,
+        url: route.url,
+        local: false,
+        author: route.author,
+        packageName: route.packageName,
+        nhash: route.nhash,
+        hash: route.hash,
+        title: route.kind === 'pond' ? shelf.pond.title : 'Watch live',
+        dockable: route.kind === 'pond',
+        muted: false,
+        toggleMute: null,
+        component: Arcade,
+        props: {},
+      }
+    } else {
+      const { default: App } = await import('./App.svelte')
+      if (id !== generation) return
+      spec = {
+        id: playerId,
+        kind: 'worlds',
+        key: route.key,
+        url: route.url,
+        local: false,
+        author: route.author,
+        packageName: route.packageName,
+        nhash: route.nhash,
+        hash: route.hash,
+        title: shelf.worlds.title,
+        dockable: true,
+        muted: false,
+        toggleMute: null,
+        component: App,
+        props: { playLocal: openPlayer },
+      }
+    }
+
+    activePlayer = spec
+    playerMinimized = false
+    showStore = false
+  }
+
+  async function syncLocation(fromEvent: 'init' | 'popstate' | 'hashchange' | 'navigate' = 'init') {
+    const id = ++generation
+    if (!location.hash) {
+      const pin = previousPin(location.search)
+      if (pin !== location.search) {
+        history.replaceState(history.state, '', pin)
+      }
+    }
+
+    const route = classifyRoute(location)
+    const state = history.state
+
+    if (
+      activePlayer &&
+      playerMatchesRoute(
+        {
+          kind: activePlayer.kind,
+          key: activePlayer.key,
+          url: activePlayer.url,
+          local: activePlayer.local,
+          localId: activePlayer.id,
+          author: activePlayer.author,
+          packageName: activePlayer.packageName,
+          nhash: activePlayer.nhash,
+          hash: activePlayer.hash,
+        },
+        route,
+        state,
+      )
+    ) {
+      if (!activePlayer.local) {
+        activePlayer.url = location.pathname + location.search + location.hash
+        activePlayer.hash = location.hash
+      }
+      playerMinimized = false
+      showStore = false
+      return
+    }
+
+    // In-place planet snapshot hash changes while Iris Worlds is already open fullscreen.
+    if (
+      (fromEvent === 'hashchange' || fromEvent === 'popstate') &&
+      activePlayer &&
+      !playerMinimized &&
+      activePlayer.kind === 'worlds' &&
+      route.kind === 'worlds' &&
+      !activePlayer.key.startsWith('legacy:') &&
+      !route.key.startsWith('legacy:')
+    ) {
+      activePlayer.url = route.url
+      activePlayer.key = route.key
+      activePlayer.hash = route.hash
+      return
+    }
+
+    if (route.kind === 'library') {
+      if (isDockableMenuRoute(route)) {
+        if (activePlayer) {
+          if (activePlayer.dockable && activePlayer.kind !== 'watch') {
+            playerMinimized = true
+          } else {
+            activePlayer = null
+            playerMinimized = false
+          }
+        }
+      } else {
+        activePlayer = null
+        playerMinimized = false
+      }
+      await ensureStoreLoaded()
+      if (id !== generation) return
+      showStore = true
+      routeTick++
+      return
+    }
+
+    await mountRoutePlayer(route, id)
+  }
+
+  async function openPlayer(input: GameInput, query?: string) {
+    const id = ++generation
+    const prepared = await (await import('./game-import')).prepare(input)
+    if (id !== generation) return
+
+    const keepHash =
+      location.hash.startsWith('#join=') ||
+      location.hash.startsWith('#save=') ||
+      location.hash.startsWith('#world=')
+        ? location.hash
+        : ''
+    const isLocal = !query
+    const playerId = nextPlayerId++
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let component: Component<any>
+    let kind: PlayerSpec['kind']
+    let title: string
+    let props: Record<string, unknown>
+
+    if (prepared.sandbox) {
+      const mod = await import('./sandbox/Sandbox.svelte')
+      if (id !== generation) return
+      component = mod.default
+      kind = 'sandbox'
+      title = prepared.sandbox.spec.title
+      props = { bundle: prepared.sandbox }
+    } else if (prepared.pond) {
+      const mod = await import('./Arcade.svelte')
+      if (id !== generation) return
+      component = mod.default
+      kind = 'pond'
+      title = prepared.pond.spec.title
+      props = { pond: prepared.pond }
+    } else {
+      const mod = await import('./App.svelte')
+      if (id !== generation) return
+      component = mod.default
+      kind = 'worlds'
+      title = prepared.collection?.title ?? 'Iris Worlds'
+      props = {
+        folder: prepared.folder,
+        query,
+        collection: prepared.collection,
+        playLocal: openPlayer,
+      }
+    }
+
+    let playerUrl = location.pathname + location.search + keepHash
+    if (query) {
+      const replace = shouldReplaceHistoryForLaunch(location.search, location.hash)
+      const nextHref = './' + query + keepHash
+      if (replace) history.replaceState(null, '', nextHref)
+      else history.pushState(null, '', nextHref)
+      playerUrl = location.pathname + location.search + location.hash
+    } else {
+      const cleanUrl = keepHash
+        ? location.pathname + location.search + keepHash
+        : location.pathname + location.search
+      history.pushState({ irisLocalPlayer: playerId }, '', cleanUrl)
+      playerUrl = cleanUrl
+    }
+
+    const parsed = query ? packageIdentity(query, keepHash) : { key: `local:${playerId}` }
+    lastPopKey = currentHistoryKey()
+    activePlayer = {
+      id: playerId,
+      kind,
+      key: parsed.key,
+      url: playerUrl,
+      local: isLocal,
+      author: parsed.author,
+      packageName: parsed.packageName,
+      nhash: parsed.nhash,
+      hash: keepHash,
+      title,
+      dockable: true,
+      muted: false,
+      toggleMute: null,
+      component,
+      props,
+    }
+    playerMinimized = false
+    showStore = false
+  }
+
+  function navigate(href: string, options?: { replace?: boolean }) {
+    const resolved = isSameOriginUrl(href, location.origin, location.href)
+    if (!resolved) {
+      if (options?.replace) location.replace(href)
+      else location.assign(href)
+      return
+    }
+    const nextRel = resolved.pathname + resolved.search + resolved.hash
+    const currentRel = location.pathname + location.search + location.hash
+    const hasLocalState = Boolean(
+      history.state && typeof history.state === 'object' && 'irisLocalPlayer' in history.state,
+    )
+    if (options?.replace) {
+      history.replaceState(null, '', nextRel)
+    } else if (nextRel !== currentRel || hasLocalState) {
+      history.pushState(null, '', nextRel)
+    }
+    lastPopKey = currentHistoryKey()
+    void syncLocation('navigate').catch(() => location.reload())
+  }
+
+  function expandPlayer() {
+    if (!activePlayer) return
+    if (activePlayer.local) {
+      history.pushState({ irisLocalPlayer: activePlayer.id }, '', location.pathname + location.search)
+    } else {
+      const currentRel = location.pathname + location.search + location.hash
+      if (currentRel !== activePlayer.url) {
+        history.pushState(null, '', activePlayer.url)
+      }
+    }
+    lastPopKey = currentHistoryKey()
+    playerMinimized = false
+    showStore = false
+  }
+
+  function resumeGame(match: { author: string; packageName: string; nhash?: string; hash?: string }): boolean {
+    if (!activePlayer || !playerMinimized || !activePlayer.dockable) return false
+    const matched = playerMatchesGameAddress(
+      {
+        kind: activePlayer.kind,
+        key: activePlayer.key,
+        url: activePlayer.url,
+        local: activePlayer.local,
+        localId: activePlayer.id,
+        author: activePlayer.author,
+        packageName: activePlayer.packageName,
+        nhash: activePlayer.nhash,
+        hash: activePlayer.hash,
+      },
+      match,
+    )
+    if (!matched) return false
+    expandPlayer()
+    return true
+  }
+
+  function returnToStore() {
+    const resolved = isSameOriginUrl(gameLibrary, location.origin, location.href)
+    if (!resolved) {
+      location.assign(gameLibrary)
+      return
+    }
+    if (activePlayer && !activePlayer.local && !playerMinimized) {
+      activePlayer.url = location.pathname + location.search + location.hash
+      activePlayer.hash = location.hash
+    }
+    navigate(gameLibrary)
+  }
+
+  function closePlayer() {
+    activePlayer = null
+    playerMinimized = false
+  }
+
+  function handlePlayerState(playerId: number, patch: PlayerStatePatch) {
+    if (!activePlayer || activePlayer.id !== playerId) return
+    if (patch.title !== undefined) activePlayer.title = patch.title
+    if (patch.dockable !== undefined) activePlayer.dockable = patch.dockable
+    if (patch.muted !== undefined) activePlayer.muted = patch.muted
+    if (patch.toggleMute !== undefined) activePlayer.toggleMute = patch.toggleMute
+    if (patch.url !== undefined && !activePlayer.local) {
+      const resolved = isSameOriginUrl(patch.url, location.origin, location.href)
+      if (resolved) {
+        activePlayer.url = resolved.pathname + resolved.search + resolved.hash
+        activePlayer.hash = resolved.hash
+        const classified = classifyRoute(resolved)
+        if (classified.kind === 'library' && classified.view === 'package' && classified.packageKey) {
+          activePlayer.key = classified.packageKey
+          activePlayer.author = classified.author
+          activePlayer.packageName = classified.packageName
+          activePlayer.nhash = classified.nhash
+        } else if (classified.kind === 'worlds' || classified.kind === 'pond') {
+          activePlayer.key = classified.key
+        }
+      }
+    }
+  }
+
+  function onPopstate() {
+    lastPopKey = currentHistoryKey()
+    void syncLocation('popstate').catch(() => location.reload())
+  }
+
+  function onHashchange() {
+    const key = currentHistoryKey()
+    if (key === lastPopKey) return
+    lastPopKey = key
+    void syncLocation('hashchange').catch(() => location.reload())
+  }
+
+  function onDocumentClick(e: MouseEvent) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+    const link = (e.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null
+    if (!link || link.target || link.hasAttribute('download')) return
+    const rawHref = link.getAttribute('href')
+    if (!rawHref) return
+    const resolved = isSameOriginUrl(rawHref, location.origin, location.href)
+    if (!resolved || resolved.pathname !== location.pathname) return
+    e.preventDefault()
+    navigate(resolved.pathname + resolved.search + resolved.hash)
+  }
+
+  onMount(() => {
+    lastPopKey = currentHistoryKey()
+    if (!showStore || classifyRoute(location).kind !== 'library') {
+      void syncLocation('init').catch(() => {})
+    }
+    window.addEventListener('popstate', onPopstate)
+    window.addEventListener('hashchange', onHashchange)
+    document.addEventListener('click', onDocumentClick)
+    return () => {
+      window.removeEventListener('popstate', onPopstate)
+      window.removeEventListener('hashchange', onHashchange)
+      document.removeEventListener('click', onDocumentClick)
+    }
+  })
+</script>
+
+{#if showStore && storeComponent}
+  {@const GamesView = storeComponent}
+  <div class="iris-store-host" class:has-mini={Boolean(activePlayer && playerMinimized)}>
+    <GamesView
+      playLocal={openPlayer}
+      {navigate}
+      {resumeGame}
+      {routeTick}
+      hasBackgroundGame={Boolean(activePlayer && playerMinimized)}
+    />
+  </div>
+{/if}
+
+{#if activePlayer}
+  {@const PlayerComponent = activePlayer.component}
+  {@const currentId = activePlayer.id}
+  <div
+    class="iris-player-host"
+    class:is-fullscreen={!playerMinimized}
+    class:is-minimized={playerMinimized}
+    data-testid={playerMinimized ? 'mini-player' : 'game-player'}
+    role={playerMinimized ? 'region' : undefined}
+    aria-label={playerMinimized ? `${activePlayer.title} mini player` : undefined}
+  >
+    <div
+      class="iris-player-scope"
+      class:is-fullscreen={!playerMinimized}
+      class:is-minimized={playerMinimized}
+      inert={playerMinimized ? true : undefined}
+      aria-hidden={playerMinimized ? 'true' : undefined}
+    >
+      {#key currentId}
+        <PlayerComponent
+          {...activePlayer.props}
+          minimized={playerMinimized}
+          onReturnToStore={returnToStore}
+          onPlayerState={(patch: PlayerStatePatch) => handlePlayerState(currentId, patch)}
+        />
+      {/key}
+    </div>
+
+    {#if playerMinimized}
+      <button
+        type="button"
+        class="mini-restore-hit"
+        aria-label={`Return to ${activePlayer.title}`}
+        title={`Return to ${activePlayer.title}`}
+        onclick={expandPlayer}
+      ></button>
+      <div class="mini-top-bar">
+        <div class="mini-actions">
+          {#if activePlayer.toggleMute}
+            <button
+              type="button"
+              class="mini-icon-btn"
+              aria-label={activePlayer.muted ? `Unmute ${activePlayer.title}` : `Mute ${activePlayer.title}`}
+              title={activePlayer.muted ? 'Unmute' : 'Mute'}
+              onclick={(e) => {
+                e.stopPropagation()
+                activePlayer?.toggleMute?.()
+              }}
+            >
+              <Icon name={activePlayer.muted ? 'muted' : 'sound'} size={15} />
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="mini-icon-btn"
+            aria-label={`Expand ${activePlayer.title}`}
+            title="Expand"
+            onclick={(e) => {
+              e.stopPropagation()
+              expandPlayer()
+            }}
+          >
+            <Icon name="expand" size={14} />
+          </button>
+          <button
+            type="button"
+            class="mini-icon-btn mini-close-btn"
+            aria-label={`Close ${activePlayer.title}`}
+            title="Close game"
+            onclick={(e) => {
+              e.stopPropagation()
+              closePlayer()
+            }}
+          >
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+      </div>
+      <div class="mini-bottom-bar" aria-hidden="true">
+        <span class="mini-live-dot"></span>
+        <span class="mini-title">{activePlayer.title}</span>
+      </div>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .iris-store-host {
+    min-height: 100svh;
+  }
+  .iris-store-host.has-mini :global(main.store-root) {
+    padding-bottom: 196px;
+  }
+
+  .iris-player-host.is-fullscreen {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+  }
+
+  .iris-player-host.is-minimized {
+    --mini-scale: 0.3125;
+    position: fixed;
+    right: max(16px, env(safe-area-inset-right));
+    bottom: max(16px, env(safe-area-inset-bottom));
+    width: calc(960px * var(--mini-scale));
+    height: calc(540px * var(--mini-scale));
+    border-radius: 16px;
+    overflow: hidden;
+    z-index: 45;
+    background: #0a0c18;
+    box-shadow:
+      0 18px 46px #0000009e,
+      0 0 0 1px #ffffff26;
+    transition:
+      transform 160ms ease,
+      box-shadow 160ms ease;
+    font-family: var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
+  }
+  .iris-player-host.is-minimized:hover,
+  .iris-player-host.is-minimized:focus-within {
+    transform: translateY(-2px);
+    box-shadow:
+      0 22px 54px #000000b8,
+      0 0 0 1.5px #d5ff7878;
+  }
+
+  .iris-player-scope.is-fullscreen {
+    position: relative;
+    width: 100%;
+    height: 100%;
+  }
+  .iris-player-scope.is-minimized {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 960px;
+    height: 540px;
+    transform: scale(var(--mini-scale));
+    transform-origin: top left;
+    pointer-events: none;
+  }
+
+  .mini-restore-hit {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+  .mini-restore-hit:focus-visible {
+    outline: 2px solid #d5ff78;
+    outline-offset: -3px;
+    border-radius: 16px;
+  }
+
+  .mini-top-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 3;
+    display: flex;
+    justify-content: flex-end;
+    padding: 8px 8px 18px;
+    background: linear-gradient(180deg, #060816c8, transparent);
+    pointer-events: none;
+  }
+  .mini-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    pointer-events: auto;
+  }
+  .mini-icon-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: #0d1024c9;
+    color: #f4f6ff;
+    box-shadow: inset 0 0 0 1px #ffffff26;
+    backdrop-filter: blur(10px);
+    cursor: pointer;
+    transition:
+      background 140ms ease,
+      color 140ms ease,
+      transform 120ms ease;
+  }
+  .mini-icon-btn:hover {
+    background: #1c2142eb;
+    color: #fff;
+  }
+  .mini-icon-btn:active {
+    transform: scale(0.94);
+  }
+  .mini-icon-btn:focus-visible {
+    outline: 2px solid #d5ff78;
+    outline-offset: 2px;
+  }
+  .mini-close-btn:hover {
+    background: #ff5b77d9;
+    color: #fff;
+  }
+
+  .mini-bottom-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 20px 11px 9px;
+    background: linear-gradient(0deg, #060816e0 15%, transparent);
+    pointer-events: none;
+    color: #f8f9ff;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    min-width: 0;
+  }
+  .mini-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #d5ff78;
+    box-shadow: 0 0 8px #d5ff78cc;
+    flex: none;
+  }
+  .mini-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-shadow: 0 1px 4px #000c;
+  }
+
+  @media (max-width: 900px) {
+    .iris-player-host.is-minimized {
+      --mini-scale: 0.27;
+    }
+  }
+  @media (max-width: 560px) {
+    .iris-player-host.is-minimized {
+      --mini-scale: 0.21;
+      right: max(12px, env(safe-area-inset-right));
+      bottom: max(12px, env(safe-area-inset-bottom));
+      border-radius: 14px;
+    }
+    .iris-store-host.has-mini :global(main.store-root) {
+      padding-bottom: 148px;
+    }
+    .mini-top-bar {
+      padding: 6px 6px 14px;
+    }
+    .mini-icon-btn {
+      width: 26px;
+      height: 26px;
+    }
+    .mini-bottom-bar {
+      padding: 14px 9px 7px;
+      font-size: 12px;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .iris-player-host.is-minimized,
+    .mini-icon-btn {
+      transition: none;
+    }
+  }
+</style>
