@@ -29,6 +29,10 @@ test('library is lightweight, keeps player sessions together and forwards shared
   })
   await page.goto(catalog)
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Create a game' })).toHaveAttribute(
+    'href',
+    /^https:\/\/git\.iris\.to\/#\/npub1[a-z0-9]+\/iris-games\/docs\/games\.md$/,
+  )
   await expect(page.getByRole('link', { name: 'Play Star Run' })).toHaveAttribute('href', player + '/' + link)
   await page.evaluate(async () => {
     await Promise.all([...document.images].map((image) => image.decode()))

@@ -29,7 +29,7 @@ for (const p of packages) {
     // Iris Kit archives declare MIT in their manifests and omit a LICENSE file.
     const license =
       pkg.name.startsWith('@iris/') && pkg.license === 'MIT'
-        ? 'Iris Kit (https://github.com/mmalmi/iris-kit) · MIT License\n\n' +
+        ? 'Iris Kit (https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-kit) · MIT License\n\n' +
           read('node_modules/nostr-social-graph', /^LICENSE$/).replace(
             /^[\s\S]*?(?=Permission is hereby granted)/,
             '',

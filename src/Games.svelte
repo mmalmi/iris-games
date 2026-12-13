@@ -47,7 +47,10 @@
   <div class="shelf">
     <header>
       <h1><img alt="" src="./games.svg" width="46" height="46" />Iris Games</h1>
-      <a class="build" href="https://github.com/mmalmi/iris-games/blob/master/docs/games.md">
+      <a
+        class="build"
+        href="https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md"
+      >
         Create a game
         <svg
           width="18"

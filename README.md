@@ -1,6 +1,8 @@
 # Iris Games
 
-[Iris Games](https://games.iris.to) is a static game library. Choose **Iris Worlds** or **Star Run**, or open a local game folder. The library loads the player only when you choose a game. [Create a game](docs/games.md) with a local coding assistant or your own tools.
+[Source on Iris Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games)
+
+[Iris Games](https://games.iris.to) is a static game library. Choose **Iris Worlds** or **Star Run**, or open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
 
 Both published games run on [worlds.iris.to](https://worlds.iris.to) so existing links, profiles, inventory and multiplayer rooms keep working. You can also paste a planet or game fragment after `https://games.iris.to/`. A game opened from a folder runs in the current tab as a local build. Its files stay on your device.
 
