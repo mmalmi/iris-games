@@ -1,0 +1,126 @@
+export const sandboxLimits = {
+  'game.json': 4096,
+  'game.wasm': 4 * 1024 * 1024,
+  asset: 4 * 1024 * 1024,
+  total: 32 * 1024 * 1024,
+  assets: 32,
+} as const
+
+export type TouchMode = 'fps' | 'dpad' | 'none'
+export type ControlBinding = { action: string; key: string }
+
+export type SandboxSpec = {
+  engine: 'wasm-v1'
+  title: string
+  objective: string
+  multiplayer: boolean
+  pointerLock: boolean
+  touchControls: TouchMode
+  assets: string[]
+  controls: ControlBinding[]
+}
+
+const unsafe = /[\p{Cc}\p{Cs}\p{Bidi_Control}]/u
+const assetPattern = /^assets\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.(?:png|webp)$/
+const keyCodePattern = /^[A-Za-z0-9]{1,24}$/
+const allowedKeys = new Set([
+  'engine',
+  'title',
+  'objective',
+  'multiplayer',
+  'pointerLock',
+  'touchControls',
+  'assets',
+  'controls',
+])
+
+export function isSandboxAsset(path: string): boolean {
+  return path.length <= 128 && assetPattern.test(path)
+}
+
+export function parseSandbox(json: string): SandboxSpec {
+  if (new TextEncoder().encode(json).length > sandboxLimits['game.json']) {
+    throw Error('Game manifest too large.')
+  }
+  const raw: unknown = JSON.parse(json)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('Invalid game manifest.')
+  const spec = raw as Record<string, unknown>
+  if (Object.keys(spec).some((k) => !allowedKeys.has(k))) {
+    throw Error('Unsupported field in wasm-v1 manifest.')
+  }
+  if (spec.engine !== 'wasm-v1') throw Error('Expected engine wasm-v1.')
+  if (
+    typeof spec.title !== 'string' ||
+    !spec.title.trim() ||
+    spec.title.length > 48 ||
+    unsafe.test(spec.title)
+  ) {
+    throw Error('Invalid game title.')
+  }
+  if (
+    typeof spec.objective !== 'string' ||
+    !spec.objective.trim() ||
+    spec.objective.length > 120 ||
+    unsafe.test(spec.objective)
+  ) {
+    throw Error('Invalid game objective.')
+  }
+  if (spec.multiplayer !== undefined && typeof spec.multiplayer !== 'boolean') {
+    throw Error('Invalid multiplayer flag.')
+  }
+  if (spec.pointerLock !== undefined && typeof spec.pointerLock !== 'boolean') {
+    throw Error('Invalid pointerLock flag.')
+  }
+  const touch = spec.touchControls ?? 'none'
+  if (touch !== 'fps' && touch !== 'dpad' && touch !== 'none') {
+    throw Error('Invalid touchControls mode.')
+  }
+  const assets: string[] = []
+  if (spec.assets !== undefined) {
+    if (!Array.isArray(spec.assets) || spec.assets.length > sandboxLimits.assets) {
+      throw Error('Invalid game assets list.')
+    }
+    const seen = new Set<string>()
+    for (const item of spec.assets) {
+      if (typeof item !== 'string' || !isSandboxAsset(item) || seen.has(item)) {
+        throw Error('Invalid game asset path.')
+      }
+      seen.add(item)
+      assets.push(item)
+    }
+  }
+  const controls: ControlBinding[] = []
+  if (spec.controls !== undefined) {
+    if (!Array.isArray(spec.controls) || spec.controls.length > 24) {
+      throw Error('Invalid game controls list.')
+    }
+    const seenActions = new Set<string>()
+    for (const item of spec.controls) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw Error('Invalid control entry.')
+      const row = item as Record<string, unknown>
+      if (
+        typeof row.action !== 'string' ||
+        !row.action.trim() ||
+        row.action.length > 32 ||
+        unsafe.test(row.action) ||
+        typeof row.key !== 'string' ||
+        !keyCodePattern.test(row.key) ||
+        seenActions.has(row.action.trim())
+      ) {
+        throw Error('Invalid control binding.')
+      }
+      seenActions.add(row.action.trim())
+      controls.push({ action: row.action.trim(), key: row.key })
+    }
+  }
+  return {
+    engine: 'wasm-v1',
+    title: spec.title.trim(),
+    objective: spec.objective.trim(),
+    multiplayer: spec.multiplayer ?? false,
+    pointerLock: spec.pointerLock ?? false,
+    touchControls: touch,
+    assets,
+    controls,
+  }
+}

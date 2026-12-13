@@ -34,6 +34,7 @@
   import { record } from './ambience'
   import { Sound } from './sound'
   import Icon from './Icon.svelte'
+  import ProgressBar from './ProgressBar.svelte'
   import Editor from './Editor.svelte'
   import type { Room, RoomStatus } from './social'
   import type { V } from './math'
@@ -956,6 +957,7 @@
   {#if !ready}
     <section class="loading" role="status">
       <img alt="" src="./orbit.svg" width="56" />{failure || 'Finding your planet…'}
+      {#if !failure}<ProgressBar label="Loading engine…" />{/if}
       {#if failure && (gameLink || folder)}<button class="accent" onclick={goHome}>Back to {backLabel}</button
         >{/if}
     </section>

@@ -11,7 +11,14 @@ import {
   manifestCid,
   type GameAddress,
 } from './haps-address.ts'
-import { hapsPayloadReader, readHapsFiles, readHapsJson, readHapsManifest } from './haps-files.ts'
+import {
+  hapsPayloadReader,
+  readHapsFiles,
+  readHapsJson,
+  readHapsManifest,
+  type LoadProgress,
+} from './haps-files.ts'
+export type { LoadProgress }
 import { remoteBlock } from './pack.ts'
 
 type Pointer = { version: string; id: string; cid: string; target: string }
@@ -154,7 +161,12 @@ export async function discoverGames(signal: AbortSignal, address?: GameAddress) 
   return release ? [{ ...head, version, release }] : []
 }
 
-export async function downloadGame(game: Listing, signal: AbortSignal) {
+export async function downloadGame(
+  game: Listing,
+  signal: AbortSignal,
+  onProgress?: (progress: LoadProgress) => void,
+) {
+  onProgress?.({ phase: 'discover' })
   const read = hapsPayloadReader(game.payload, remoteBlock, signal)
   const event =
     'cid' in game.release ? ((await readHapsJson(game.release.cid, read, signal)) as Event) : game.release
@@ -169,7 +181,7 @@ export async function downloadGame(game: Listing, signal: AbortSignal) {
     data.package?.target !== gameTarget
   )
     throw Error('Game and listing differ.')
-  const files = await readHapsFiles(event, read, signal)
+  const files = await readHapsFiles(event, read, signal, onProgress)
   const nhash = manifestHash(data.manifest)
   remember(nhash, game.payload)
   return { files, nhash }
@@ -186,11 +198,16 @@ function remember(nhash: string, payload: string) {
   }
 }
 
-export async function downloadPin(address: GameAddress, signal: AbortSignal) {
+export async function downloadPin(
+  address: GameAddress,
+  signal: AbortSignal,
+  onProgress?: (progress: LoadProgress) => void,
+) {
   if (!address.nhash || address.version) throw Error('Missing game hash.')
+  onProgress?.({ phase: 'discover' })
   const manifest = manifestCid(address.nhash)
   const fromCatalog = (payload: string, abort: AbortSignal) =>
-    readHapsManifest(manifest, hapsPayloadReader(payload, remoteBlock, abort), abort)
+    readHapsManifest(manifest, hapsPayloadReader(payload, remoteBlock, abort), abort, onProgress)
   try {
     const last = JSON.parse(sessionStorage.getItem(recent) || 'null')
     if (last?.nhash === address.nhash) return await fromCatalog(last.payload, signal)
@@ -198,7 +215,12 @@ export async function downloadPin(address: GameAddress, signal: AbortSignal) {
     signal.throwIfAborted()
   }
   try {
-    return await readHapsManifest(manifest, remoteBlock, AbortSignal.any([signal, AbortSignal.timeout(6000)]))
+    return await readHapsManifest(
+      manifest,
+      remoteBlock,
+      AbortSignal.any([signal, AbortSignal.timeout(6000)]),
+      onProgress,
+    )
   } catch {
     signal.throwIfAborted()
   }

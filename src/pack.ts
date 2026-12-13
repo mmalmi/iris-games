@@ -20,7 +20,12 @@ export async function block(hash: Hash, limit: number, signal: AbortSignal) {
   return checkedBlock(response, hash, limit)
 }
 
-export async function checkedBlock(response: Response, hash: Hash, limit: number) {
+export async function checkedBlock(
+  response: Response,
+  hash: Hash,
+  limit: number,
+  onChunk?: (bytes: number) => void,
+) {
   if (!response.ok || !response.body) {
     await response.body?.cancel()
     throw Error('Missing block')
@@ -35,6 +40,7 @@ export async function checkedBlock(response: Response, hash: Hash, limit: number
       if (value.length > limit - length) throw Error('Oversized block')
       buffer.set(value, length)
       length += value.length
+      onChunk?.(value.length)
     }
   } finally {
     await reader.cancel()
@@ -61,7 +67,12 @@ export async function openMaterials(nhash: string, signal: AbortSignal) {
 }
 
 const servers = ['https://cdn.iris.to', 'https://blossom.primal.net']
-export async function remoteBlock(hash: Uint8Array, limit: number, signal: AbortSignal) {
+export async function remoteBlock(
+  hash: Uint8Array,
+  limit: number,
+  signal: AbortSignal,
+  onChunk?: (bytes: number) => void,
+) {
   const hex = toHex(hash)
   for (const server of servers) {
     for (const suffix of ['.bin', '']) {
@@ -77,7 +88,7 @@ export async function remoteBlock(hash: Uint8Array, limit: number, signal: Abort
           await response.body?.cancel()
           continue
         }
-        return await checkedBlock(response, hash, limit)
+        return await checkedBlock(response, hash, limit, onChunk)
       } catch {
         break
       }

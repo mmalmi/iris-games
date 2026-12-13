@@ -9,7 +9,8 @@
   let selection = ''
   $: target = choices.find((c) => c.link === selection) ?? { name: game, link }
   export let store = false,
-    channel = ''
+    channel = '',
+    overlayOnly = false
   export let account: Account | undefined = undefined
   export let pause: (active: boolean) => void = () => {}
   export let unread = false
@@ -66,6 +67,14 @@
     dialog.scrollTop = 0
   }
   function keyboard(e: KeyboardEvent) {
+    if (overlayOnly) {
+      if (e.shiftKey && e.code === 'Tab' && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault()
+        if (active) close()
+        else show('friends')
+      }
+      return
+    }
     const tab = socialShortcut(e)
     if (!tab) return
     e.preventDefault()

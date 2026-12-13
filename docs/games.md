@@ -6,6 +6,8 @@ For a collection of editable planets, copy [Iris Worlds](../examples/iris-worlds
 
 For a 3D challenge with custom rules, start with [Star Run](../examples/star-run). Its world sets the scene, its targets form a course and its Rust rules give the player a burst of speed for every star. The browser handles drawing, controls, sound, accounts and social features.
 
+For a standalone 2D or 3D multiplayer game with custom rendering, physics and browser-hosted P2P state, use the generic zero-import [`wasm-v1` sandbox ABI](wasm-v1.md). It runs a verified `game.wasm` inside a killable worker, loads optional assets from Hashtree and routes multiplayer packets over FIPS without dedicated game servers.
+
 ## Local workflow
 
 Use the [repository toolchain](../README.md#build-and-verification). From the repository root, create a project in a fresh directory.

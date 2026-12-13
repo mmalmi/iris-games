@@ -1,0 +1,626 @@
+export const ABI_MAGIC = 0x5741534d // "WASM"
+export const ABI_VERSION = 1
+export const ABI_HEADER_BYTES = 128
+export const INPUT_BYTES = 128
+export const SCENE_BYTES = 128
+export const DRAW_BYTES = 80
+export const AUDIO_BYTES = 20
+export const VERTEX_BYTES = 36
+
+export const MAX_DRAWS = 8192
+export const MAX_MESHES = 4096
+export const MAX_VERTICES_PER_MESH = 131072
+export const MAX_INDICES_PER_MESH = 393216
+export const MAX_TEXTURES = 64
+export const MAX_TEXTURE_DIM = 2048
+export const MAX_AUDIO_CUES = 32
+export const MAX_HUD_BYTES = 256 * 1024
+export const MAX_NET_BYTES = 256 * 1024
+export const MAX_NET_PACKET = 65000
+export const MAX_SAVE_BYTES = 4 * 1024 * 1024
+
+export const STEP_RENDER = 1 << 0
+export const STEP_POINTER_LOCK = 1 << 1
+export const STEP_SAVE_DIRTY = 1 << 2
+
+export const MESH_OP_UPLOAD = 1
+export const MESH_OP_DELETE = 2
+export const TEX_OP_UPLOAD = 1
+
+export const MESH_ALPHA_CUTOUT = 1 << 0
+export const MESH_TRANSLUCENT = 1 << 1
+export const MESH_UNLIT = 1 << 2
+export const MESH_DOUBLE_SIDED = 1 << 3
+export const MESH_LINES = 1 << 4
+
+export const DRAW_TRANSLUCENT = 1 << 0
+export const DRAW_UNLIT = 1 << 1
+export const DRAW_DOUBLE_SIDED = 1 << 2
+export const DRAW_OVERLAY = 1 << 3
+export const DRAW_ALPHA_CUTOUT = 1 << 4
+export const DRAW_LINES = 1 << 5
+
+export const TEX_NEAREST = 1 << 0
+export const TEX_REPEAT = 1 << 1
+export const TEX_MIPMAP = 1 << 2
+
+export const HUD_RECT = 1
+export const HUD_SPRITE = 2
+export const HUD_TEXT = 3
+
+export const NET_DATA = 0
+export const NET_JOIN = 1
+export const NET_LEAVE = 2
+export const NET_BROADCAST = 0xffff
+
+export const ROLE_SOLO = 0
+export const ROLE_HOST = 1
+export const ROLE_CLIENT = 2
+
+export const KEY_LO: Record<string, number> = {
+  KeyW: 0,
+  KeyA: 1,
+  KeyS: 2,
+  KeyD: 3,
+  Space: 4,
+  ShiftLeft: 5,
+  ShiftRight: 5,
+  ControlLeft: 6,
+  ControlRight: 6,
+  KeyE: 7,
+  KeyQ: 8,
+  KeyF: 9,
+  KeyR: 10,
+  KeyC: 11,
+  KeyG: 12,
+  KeyB: 13,
+  KeyI: 14,
+  Tab: 15,
+  ArrowUp: 16,
+  ArrowDown: 17,
+  ArrowLeft: 18,
+  ArrowRight: 19,
+  Enter: 20,
+  Escape: 21,
+  Digit1: 22,
+  Digit2: 23,
+  Digit3: 24,
+  Digit4: 25,
+  Digit5: 26,
+  Digit6: 27,
+  Digit7: 28,
+  Digit8: 29,
+  Digit9: 30,
+  Digit0: 31,
+}
+
+export const KEY_HI: Record<string, number> = {
+  KeyX: 0,
+  KeyZ: 1,
+  KeyV: 2,
+  KeyH: 3,
+  KeyM: 4,
+  KeyN: 5,
+  KeyK: 6,
+  KeyL: 7,
+  KeyO: 8,
+  KeyU: 9,
+  KeyY: 10,
+  BracketLeft: 11,
+  BracketRight: 12,
+  Minus: 13,
+  Equal: 14,
+  Backspace: 15,
+  KeyJ: 16,
+  KeyP: 17,
+  KeyT: 18,
+  Slash: 19,
+  Period: 20,
+  Comma: 21,
+  Backquote: 22,
+}
+
+export type AbiHeader = {
+  inputPtr: number
+  scenePtr: number
+  meshOpsPtr: number
+  meshOpsLen: number
+  texOpsPtr: number
+  texOpsLen: number
+  drawsPtr: number
+  drawsCount: number
+  hudPtr: number
+  hudLen: number
+  audioPtr: number
+  audioCount: number
+  netInPtr: number
+  netInCap: number
+  netInLen: number
+  netOutPtr: number
+  netOutCap: number
+  netOutLen: number
+  savePtr: number
+  saveCap: number
+}
+
+export type InputPacket = {
+  width: number
+  height: number
+  dpr: number
+  flags: number
+  keysLo: number
+  keysHi: number
+  keysPressedLo: number
+  keysPressedHi: number
+  mouseDx: number
+  mouseDy: number
+  mouseX: number
+  mouseY: number
+  wheelY: number
+  mouseButtons: number
+  touchMoveX: number
+  touchMoveY: number
+  netRole: number
+  netPeerId: number
+  netPeerCount: number
+  netConnected: number
+  timeMs: number
+}
+
+export type NetInMessage = {
+  peerId: number
+  kind: number
+  flags?: number
+  payload?: Uint8Array
+}
+
+export type NetOutMessage = {
+  target: number
+  reliable: boolean
+  channel: number
+  payload: Uint8Array
+}
+
+export type MeshUpload = {
+  op: typeof MESH_OP_UPLOAD
+  meshId: number
+  texId: number
+  flags: number
+  vertices: ArrayBuffer
+  vertexCount: number
+  indices?: ArrayBuffer
+  indexCount: number
+}
+
+export type MeshDelete = {
+  op: typeof MESH_OP_DELETE
+  meshId: number
+}
+
+export type MeshOp = MeshUpload | MeshDelete
+
+export type TexUpload = {
+  texId: number
+  width: number
+  height: number
+  flags: number
+  rgba: ArrayBuffer
+}
+
+export type SceneData = {
+  viewProj: Float32Array
+  cameraPos: [number, number, number]
+  flags: number
+  sunDir: [number, number, number]
+  fogNear: number
+  fogFar: number
+  skyTop: number
+  skyHorizon: number
+  fogColor: number
+  sunColor: number
+  ambientColor: number
+}
+
+export type HudCommand =
+  | { op: typeof HUD_RECT; x: number; y: number; w: number; h: number; rgba: number }
+  | {
+      op: typeof HUD_SPRITE
+      texId: number
+      x: number
+      y: number
+      w: number
+      h: number
+      u0: number
+      v0: number
+      u1: number
+      v1: number
+      rgba: number
+    }
+  | {
+      op: typeof HUD_TEXT
+      align: number
+      flags: number
+      x: number
+      y: number
+      size: number
+      rgba: number
+      text: string
+    }
+
+export type AudioCueData = {
+  kind: number
+  freq: number
+  durMs: number
+  gain: number
+  pan: number
+}
+
+export type FramePacket = {
+  stepFlags: number
+  scene?: SceneData
+  draws?: ArrayBuffer
+  drawsCount: number
+  meshOps: MeshOp[]
+  texOps: TexUpload[]
+  hudOps: HudCommand[]
+  audioCues: AudioCueData[]
+  netOut: NetOutMessage[]
+}
+
+const utf8 = new TextDecoder('utf-8', { fatal: false })
+
+export function align4(n: number) {
+  return (n + 3) & ~3
+}
+
+export function checkSlice(memLen: number, ptr: number, len: number, align = 1) {
+  if (
+    !Number.isSafeInteger(ptr) ||
+    !Number.isSafeInteger(len) ||
+    ptr < 0 ||
+    len < 0 ||
+    ptr % align !== 0 ||
+    ptr + len > memLen
+  ) {
+    throw Error('ABI out-of-bounds memory access')
+  }
+}
+
+export function readHeader(view: DataView, base: number): AbiHeader {
+  checkSlice(view.byteLength, base, ABI_HEADER_BYTES, 8)
+  const magic = view.getUint32(base + 0, true)
+  const version = view.getUint32(base + 4, true)
+  if (magic !== ABI_MAGIC || version !== ABI_VERSION) {
+    throw Error('Invalid wasm-v1 ABI header')
+  }
+  const inputPtr = view.getUint32(base + 8, true)
+  const scenePtr = view.getUint32(base + 12, true)
+  const meshOpsPtr = view.getUint32(base + 16, true)
+  const meshOpsLen = view.getUint32(base + 20, true)
+  const texOpsPtr = view.getUint32(base + 24, true)
+  const texOpsLen = view.getUint32(base + 28, true)
+  const drawsPtr = view.getUint32(base + 32, true)
+  const drawsCount = view.getUint32(base + 36, true)
+  const hudPtr = view.getUint32(base + 40, true)
+  const hudLen = view.getUint32(base + 44, true)
+  const audioPtr = view.getUint32(base + 48, true)
+  const audioCount = view.getUint32(base + 52, true)
+  const netInPtr = view.getUint32(base + 56, true)
+  const netInCap = view.getUint32(base + 60, true)
+  const netInLen = view.getUint32(base + 64, true)
+  const netOutPtr = view.getUint32(base + 68, true)
+  const netOutCap = view.getUint32(base + 72, true)
+  const netOutLen = view.getUint32(base + 76, true)
+  const savePtr = view.getUint32(base + 80, true)
+  const saveCap = view.getUint32(base + 84, true)
+
+  checkSlice(view.byteLength, inputPtr, INPUT_BYTES, 4)
+  checkSlice(view.byteLength, scenePtr, SCENE_BYTES, 4)
+  if (netInCap > MAX_NET_BYTES || netOutCap > MAX_NET_BYTES || saveCap > MAX_SAVE_BYTES) {
+    throw Error('ABI buffer capacity exceeds limit')
+  }
+  if (netInCap > 0) checkSlice(view.byteLength, netInPtr, netInCap, 4)
+  if (netOutCap > 0) checkSlice(view.byteLength, netOutPtr, netOutCap, 4)
+  if (saveCap > 0) checkSlice(view.byteLength, savePtr, saveCap, 4)
+
+  return {
+    inputPtr,
+    scenePtr,
+    meshOpsPtr,
+    meshOpsLen,
+    texOpsPtr,
+    texOpsLen,
+    drawsPtr,
+    drawsCount,
+    hudPtr,
+    hudLen,
+    audioPtr,
+    audioCount,
+    netInPtr,
+    netInCap,
+    netInLen,
+    netOutPtr,
+    netOutCap,
+    netOutLen,
+    savePtr,
+    saveCap,
+  }
+}
+
+export function writeInput(view: DataView, ptr: number, input: InputPacket) {
+  view.setUint32(ptr + 0, input.width >>> 0, true)
+  view.setUint32(ptr + 4, input.height >>> 0, true)
+  view.setFloat32(ptr + 8, input.dpr, true)
+  view.setUint32(ptr + 12, input.flags >>> 0, true)
+  view.setUint32(ptr + 16, input.keysLo >>> 0, true)
+  view.setUint32(ptr + 20, input.keysHi >>> 0, true)
+  view.setUint32(ptr + 24, input.keysPressedLo >>> 0, true)
+  view.setUint32(ptr + 28, input.keysPressedHi >>> 0, true)
+  view.setFloat32(ptr + 32, input.mouseDx, true)
+  view.setFloat32(ptr + 36, input.mouseDy, true)
+  view.setFloat32(ptr + 40, input.mouseX, true)
+  view.setFloat32(ptr + 44, input.mouseY, true)
+  view.setFloat32(ptr + 48, input.wheelY, true)
+  view.setUint32(ptr + 52, input.mouseButtons >>> 0, true)
+  view.setFloat32(ptr + 56, input.touchMoveX, true)
+  view.setFloat32(ptr + 60, input.touchMoveY, true)
+  view.setUint32(ptr + 64, input.netRole >>> 0, true)
+  view.setUint32(ptr + 68, input.netPeerId >>> 0, true)
+  view.setUint32(ptr + 72, input.netPeerCount >>> 0, true)
+  view.setUint32(ptr + 76, input.netConnected >>> 0, true)
+  view.setFloat64(ptr + 80, input.timeMs, true)
+}
+
+export function writeNetIn(
+  view: DataView,
+  bytes: Uint8Array,
+  headerBase: number,
+  ptr: number,
+  cap: number,
+  messages: NetInMessage[],
+) {
+  let offset = 0
+  for (const msg of messages) {
+    const payload = msg.payload
+    const len = payload?.byteLength ?? 0
+    if (len > MAX_NET_PACKET) continue
+    const total = align4(8 + len)
+    if (offset + total > cap) break
+    view.setUint16(ptr + offset + 0, msg.peerId & 0xffff, true)
+    view.setUint8(ptr + offset + 2, msg.kind & 0xff)
+    view.setUint8(ptr + offset + 3, (msg.flags ?? 0) & 0xff)
+    view.setUint16(ptr + offset + 4, len, true)
+    view.setUint16(ptr + offset + 6, 0, true)
+    if (payload && len > 0) bytes.set(payload, ptr + offset + 8)
+    offset += total
+  }
+  view.setUint32(headerBase + 64, offset, true)
+}
+
+export function readNetOut(
+  view: DataView,
+  bytes: Uint8Array,
+  ptr: number,
+  len: number,
+  cap: number,
+): NetOutMessage[] {
+  if (len === 0) return []
+  if (len > cap || len > MAX_NET_BYTES) throw Error('Network outbox overflow')
+  checkSlice(view.byteLength, ptr, len, 4)
+  const out: NetOutMessage[] = []
+  let offset = 0
+  while (offset < len) {
+    if (offset + 8 > len) throw Error('Truncated network frame')
+    const target = view.getUint16(ptr + offset + 0, true)
+    const reliable = view.getUint8(ptr + offset + 2) !== 0
+    const channel = view.getUint8(ptr + offset + 3)
+    const size = view.getUint16(ptr + offset + 4, true)
+    if (size > MAX_NET_PACKET || offset + 8 + size > len) throw Error('Invalid network payload length')
+    const payload = bytes.slice(ptr + offset + 8, ptr + offset + 8 + size)
+    out.push({ target, reliable, channel, payload })
+    offset += align4(8 + size)
+    if (out.length > 256) throw Error('Too many outgoing network frames')
+  }
+  return out
+}
+
+export function readScene(view: DataView, ptr: number): SceneData {
+  checkSlice(view.byteLength, ptr, SCENE_BYTES, 4)
+  const viewProj = new Float32Array(16)
+  for (let i = 0; i < 16; i++) viewProj[i] = view.getFloat32(ptr + i * 4, true)
+  return {
+    viewProj,
+    cameraPos: [
+      view.getFloat32(ptr + 64, true),
+      view.getFloat32(ptr + 68, true),
+      view.getFloat32(ptr + 72, true),
+    ],
+    flags: view.getUint32(ptr + 76, true),
+    sunDir: [
+      view.getFloat32(ptr + 80, true),
+      view.getFloat32(ptr + 84, true),
+      view.getFloat32(ptr + 88, true),
+    ],
+    fogNear: view.getFloat32(ptr + 92, true),
+    fogFar: view.getFloat32(ptr + 96, true),
+    skyTop: view.getUint32(ptr + 100, true),
+    skyHorizon: view.getUint32(ptr + 104, true),
+    fogColor: view.getUint32(ptr + 108, true),
+    sunColor: view.getUint32(ptr + 112, true),
+    ambientColor: view.getUint32(ptr + 116, true),
+  }
+}
+
+export function readMeshOps(
+  view: DataView,
+  bytes: Uint8Array,
+  ptr: number,
+  len: number,
+  transfer: Transferable[],
+): MeshOp[] {
+  if (len === 0) return []
+  if (len > 256 * 1024) throw Error('Mesh command buffer too large')
+  checkSlice(view.byteLength, ptr, len, 4)
+  const ops: MeshOp[] = []
+  let offset = 0
+  while (offset < len) {
+    if (offset + 8 > len) throw Error('Truncated mesh op')
+    const op = view.getUint16(ptr + offset + 0, true)
+    const arg = view.getUint16(ptr + offset + 2, true)
+    const meshId = view.getUint32(ptr + offset + 4, true)
+    if (meshId === 0 || meshId > MAX_MESHES) throw Error('Invalid mesh ID')
+    if (op === MESH_OP_UPLOAD) {
+      if (offset + 28 > len) throw Error('Truncated mesh upload op')
+      if (arg >= MAX_TEXTURES) throw Error('Invalid texture slot')
+      const flags = view.getUint32(ptr + offset + 8, true)
+      const vertexPtr = view.getUint32(ptr + offset + 12, true)
+      const vertexCount = view.getUint32(ptr + offset + 16, true)
+      const indexPtr = view.getUint32(ptr + offset + 20, true)
+      const indexCount = view.getUint32(ptr + offset + 24, true)
+      if (vertexCount > MAX_VERTICES_PER_MESH || indexCount > MAX_INDICES_PER_MESH) {
+        throw Error('Mesh geometry exceeds limit')
+      }
+      const vBytes = vertexCount * VERTEX_BYTES
+      checkSlice(view.byteLength, vertexPtr, vBytes, 4)
+      const vertices = bytes.slice(vertexPtr, vertexPtr + vBytes).buffer
+      transfer.push(vertices)
+      let indices: ArrayBuffer | undefined
+      if (indexCount > 0) {
+        const iBytes = indexCount * 4
+        checkSlice(view.byteLength, indexPtr, iBytes, 4)
+        indices = bytes.slice(indexPtr, indexPtr + iBytes).buffer
+        transfer.push(indices)
+      }
+      ops.push({ op: MESH_OP_UPLOAD, meshId, texId: arg, flags, vertices, vertexCount, indices, indexCount })
+      offset += 28
+    } else if (op === MESH_OP_DELETE) {
+      ops.push({ op: MESH_OP_DELETE, meshId })
+      offset += 8
+    } else {
+      throw Error('Unknown mesh op')
+    }
+    if (ops.length > 512) throw Error('Too many mesh ops per step')
+  }
+  return ops
+}
+
+export function readTexOps(
+  view: DataView,
+  bytes: Uint8Array,
+  ptr: number,
+  len: number,
+  transfer: Transferable[],
+): TexUpload[] {
+  if (len === 0) return []
+  if (len > 4096) throw Error('Texture op buffer too large')
+  checkSlice(view.byteLength, ptr, len, 4)
+  const ops: TexUpload[] = []
+  let offset = 0
+  while (offset < len) {
+    if (offset + 16 > len) throw Error('Truncated texture op')
+    const op = view.getUint16(ptr + offset + 0, true)
+    const texId = view.getUint16(ptr + offset + 2, true)
+    const width = view.getUint16(ptr + offset + 4, true)
+    const height = view.getUint16(ptr + offset + 6, true)
+    const flags = view.getUint32(ptr + offset + 8, true)
+    const rgbaPtr = view.getUint32(ptr + offset + 12, true)
+    if (
+      op !== TEX_OP_UPLOAD ||
+      texId === 0 ||
+      texId >= MAX_TEXTURES ||
+      width === 0 ||
+      height === 0 ||
+      width > MAX_TEXTURE_DIM ||
+      height > MAX_TEXTURE_DIM
+    ) {
+      throw Error('Invalid texture upload')
+    }
+    const byteLen = width * height * 4
+    checkSlice(view.byteLength, rgbaPtr, byteLen, 1)
+    const rgba = bytes.slice(rgbaPtr, rgbaPtr + byteLen).buffer
+    transfer.push(rgba)
+    ops.push({ texId, width, height, flags, rgba })
+    offset += 16
+    if (ops.length > 16) throw Error('Too many texture ops per step')
+  }
+  return ops
+}
+
+export function readHudOps(view: DataView, bytes: Uint8Array, ptr: number, len: number): HudCommand[] {
+  if (len === 0) return []
+  if (len > MAX_HUD_BYTES) throw Error('HUD command buffer too large')
+  checkSlice(view.byteLength, ptr, len, 4)
+  const ops: HudCommand[] = []
+  let offset = 0
+  while (offset < len) {
+    if (offset + 4 > len) throw Error('Truncated HUD op')
+    const op = view.getUint16(ptr + offset + 0, true)
+    if (op === HUD_RECT) {
+      if (offset + 24 > len) throw Error('Truncated HUD rect')
+      ops.push({
+        op: HUD_RECT,
+        x: view.getFloat32(ptr + offset + 4, true),
+        y: view.getFloat32(ptr + offset + 8, true),
+        w: view.getFloat32(ptr + offset + 12, true),
+        h: view.getFloat32(ptr + offset + 16, true),
+        rgba: view.getUint32(ptr + offset + 20, true),
+      })
+      offset += 24
+    } else if (op === HUD_SPRITE) {
+      if (offset + 44 > len) throw Error('Truncated HUD sprite')
+      const texId = view.getUint16(ptr + offset + 2, true)
+      if (texId >= MAX_TEXTURES) throw Error('Invalid HUD texture ID')
+      ops.push({
+        op: HUD_SPRITE,
+        texId,
+        x: view.getFloat32(ptr + offset + 4, true),
+        y: view.getFloat32(ptr + offset + 8, true),
+        w: view.getFloat32(ptr + offset + 12, true),
+        h: view.getFloat32(ptr + offset + 16, true),
+        u0: view.getFloat32(ptr + offset + 20, true),
+        v0: view.getFloat32(ptr + offset + 24, true),
+        u1: view.getFloat32(ptr + offset + 28, true),
+        v1: view.getFloat32(ptr + offset + 32, true),
+        rgba: view.getUint32(ptr + offset + 36, true),
+      })
+      offset += 44
+    } else if (op === HUD_TEXT) {
+      if (offset + 28 > len) throw Error('Truncated HUD text')
+      const align = view.getUint8(ptr + offset + 2)
+      const flags = view.getUint8(ptr + offset + 3)
+      const x = view.getFloat32(ptr + offset + 4, true)
+      const y = view.getFloat32(ptr + offset + 8, true)
+      const size = view.getFloat32(ptr + offset + 12, true)
+      const rgba = view.getUint32(ptr + offset + 16, true)
+      const strPtr = view.getUint32(ptr + offset + 20, true)
+      const strLen = view.getUint32(ptr + offset + 24, true)
+      if (strLen > 256) throw Error('HUD text too long')
+      checkSlice(view.byteLength, strPtr, strLen, 1)
+      const text = utf8.decode(bytes.subarray(strPtr, strPtr + strLen))
+      ops.push({ op: HUD_TEXT, align, flags, x, y, size, rgba, text })
+      offset += 28
+    } else {
+      throw Error('Unknown HUD op')
+    }
+    if (ops.length > 2048) throw Error('Too many HUD commands')
+  }
+  return ops
+}
+
+export function readAudioCues(view: DataView, ptr: number, count: number): AudioCueData[] {
+  if (count === 0) return []
+  if (count > MAX_AUDIO_CUES) throw Error('Too many audio cues')
+  checkSlice(view.byteLength, ptr, count * AUDIO_BYTES, 4)
+  const cues: AudioCueData[] = []
+  for (let i = 0; i < count; i++) {
+    const base = ptr + i * AUDIO_BYTES
+    cues.push({
+      kind: view.getUint16(base + 0, true),
+      freq: view.getFloat32(base + 4, true),
+      durMs: view.getFloat32(base + 8, true),
+      gain: view.getFloat32(base + 12, true),
+      pan: view.getFloat32(base + 16, true),
+    })
+  }
+  return cues
+}

@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
 import { featuredPacks } from './featured.ts'
-import { buildGame, dataProject } from './game-pack.ts'
+import { buildGame, dataProject, sandboxProject } from './game-pack.ts'
 
 // Every block is public and stored just once. A Hashtree reader can use the
 // static /blocks/<sha256> files as a read-only store, including in dev.
@@ -51,10 +51,14 @@ export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin
   const hostPhysics = { hash: toHex(await sha256(engine)), root: nhashEncode(cid), size: engine.byteLength }
   outputs.set('blocks/' + hostPhysics.hash, engine)
   const custom = dataProject(project)
+  const sandbox = custom ? undefined : sandboxProject(project)
   const shelf = await featuredPacks(outputs, custom)
-  const localWorld = !custom && project !== 'examples/star-run'
-  const game = await buildGame(custom ? 'examples/star-run' : project)
+  const localWorld = !custom && !sandbox && project !== 'examples/star-run'
+  const game = await buildGame(custom || sandbox ? 'examples/star-run' : project)
   for (const [path, data] of game.outputs) outputs.set(path, data)
+  if (sandbox) {
+    for (const [name, bytes] of Object.entries(sandbox.files)) outputs.set('sandbox/' + name, bytes)
+  }
   if (!localWorld) {
     // Preserve the original share link without bundling its superseded engine.
     const store = new MemoryStore()
@@ -86,7 +90,13 @@ export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin
         __HOST_PHYSICS__: JSON.stringify(hostPhysics),
         __SHELF__: JSON.stringify(shelf),
         __DEV_GAME__: JSON.stringify(
-          custom?.spec.engine === 'worlds-v1' ? '?worlds' : custom ? '?pond' : '#game=' + game.nhash,
+          sandbox
+            ? '?sandbox'
+            : custom?.spec.engine === 'worlds-v1'
+              ? '?worlds'
+              : custom
+                ? '?pond'
+                : '#game=' + game.nhash,
         ),
         __GAME_NHASH__: JSON.stringify(game.nhash),
         __GAME_TITLE__: JSON.stringify(localWorld ? game.title : shelf.pond.title),

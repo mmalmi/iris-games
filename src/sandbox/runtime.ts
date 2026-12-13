@@ -1,0 +1,134 @@
+import { checkModule } from '../wasm-policy.ts'
+import type { FramePacket, InputPacket, NetInMessage } from './abi.ts'
+
+export type SandboxCallbacks = {
+  frame(frame: FramePacket): void
+  stopped(reason: string): void
+}
+
+export class SandboxRuntime {
+  private worker?: Worker
+  private pending = false
+  private deadline?: ReturnType<typeof setTimeout>
+  private saveWaiter?: (bytes: Uint8Array | null) => void
+  private callbacks: SandboxCallbacks
+  private disposed = false
+
+  constructor(callbacks: SandboxCallbacks) {
+    this.callbacks = callbacks
+  }
+
+  async start(wasm: Uint8Array, seed: number, role: number, save?: Uint8Array) {
+    this.stop()
+    this.disposed = false
+    checkModule(wasm, 'game')
+    const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
+    this.worker = worker
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.fail('Game failed to initialize in time.')
+        reject(Error('Game init timeout'))
+      }, 5000)
+
+      worker.onerror = () => {
+        clearTimeout(timer)
+        this.fail('Game worker crashed.')
+        reject(Error('Game worker error'))
+      }
+
+      worker.onmessage = ({ data }: MessageEvent) => {
+        if (data?.type === 'ready') {
+          clearTimeout(timer)
+          this.attachHandlers(worker)
+          resolve()
+        } else if (data?.type === 'error') {
+          clearTimeout(timer)
+          this.stop()
+          reject(Error(data.message || 'Game init failed'))
+        }
+      }
+
+      const copy = new Uint8Array(wasm)
+      const saveCopy = save ? new Uint8Array(save) : undefined
+      const transfer: Transferable[] = [copy.buffer]
+      if (saveCopy) transfer.push(saveCopy.buffer)
+      worker.postMessage({ type: 'init', wasm: copy, seed, role, save: saveCopy }, transfer)
+    })
+  }
+
+  private attachHandlers(worker: Worker) {
+    worker.onerror = () => this.fail('Game worker crashed.')
+    worker.onmessage = ({ data }: MessageEvent) => {
+      if (this.disposed || this.worker !== worker) return
+      if (data?.type === 'frame') {
+        this.clearDeadline()
+        this.pending = false
+        this.callbacks.frame(data.frame as FramePacket)
+      } else if (data?.type === 'saved') {
+        const waiter = this.saveWaiter
+        this.saveWaiter = undefined
+        waiter?.(data.data ? new Uint8Array(data.data as ArrayBuffer) : null)
+      } else if (data?.type === 'error') {
+        this.fail(data.message || 'Simulation stopped.')
+      }
+    }
+  }
+
+  get busy() {
+    return this.pending
+  }
+
+  step(dtMs: number, input: InputPacket, netIn: NetInMessage[]) {
+    if (!this.worker || this.pending || this.disposed) return false
+    this.pending = true
+    this.deadline = setTimeout(() => this.fail('Game simulation timed out.'), 1000)
+    const transfer: Transferable[] = []
+    const cloned = netIn.map((msg) => {
+      if (!msg.payload) return msg
+      const copy = new Uint8Array(msg.payload)
+      transfer.push(copy.buffer)
+      return { ...msg, payload: copy }
+    })
+    this.worker.postMessage({ type: 'step', dtMs, input, netIn: cloned }, transfer)
+    return true
+  }
+
+  async requestSave(): Promise<Uint8Array | null> {
+    if (!this.worker || this.disposed) return null
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.saveWaiter = undefined
+        resolve(null)
+      }, 1000)
+      this.saveWaiter = (bytes) => {
+        clearTimeout(timer)
+        resolve(bytes)
+      }
+      this.worker?.postMessage({ type: 'save' })
+    })
+  }
+
+  private clearDeadline() {
+    if (this.deadline !== undefined) {
+      clearTimeout(this.deadline)
+      this.deadline = undefined
+    }
+  }
+
+  private fail(reason: string) {
+    if (this.disposed) return
+    this.stop()
+    this.callbacks.stopped(reason)
+  }
+
+  stop() {
+    this.disposed = true
+    this.pending = false
+    this.clearDeadline()
+    this.saveWaiter?.(null)
+    this.saveWaiter = undefined
+    this.worker?.terminate()
+    this.worker = undefined
+  }
+}

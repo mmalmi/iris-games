@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
-import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { gameQuery, gameTarget, manifestHash } from '../src/haps-address.ts'
 
@@ -24,8 +24,11 @@ export async function packHaps(project: string, files: Record<string, Uint8Array
     throw Error('Use a self-contained iris-game-v1 package without native commands or dependencies.')
   const stage = await mkdtemp(join(tmpdir(), 'iris-games-'))
   try {
-    for (const [name, bytes] of Object.entries(files))
-      await writeFile(join(stage, name), bytes, { flag: 'wx', mode: 0o644 })
+    for (const [name, bytes] of Object.entries(files)) {
+      const dest = join(stage, name)
+      await mkdir(dirname(dest), { recursive: true })
+      await writeFile(dest, bytes, { flag: 'wx', mode: 0o644 })
+    }
     const { stdout } = await promisify(execFile)(
       'haps',
       ['pack', manifest, '--target', gameTarget, '--payload', stage, '--out', out],

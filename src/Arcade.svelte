@@ -2,6 +2,7 @@
   import './styles.css'
   import Community from './Community.svelte'
   import Icon from './Icon.svelte'
+  import ProgressBar from './ProgressBar.svelte'
   import { onMount } from 'svelte'
   import { shelf } from './shelf'
   import { arcade, gameLibrary, usePublicBlocks } from './entries'
@@ -93,6 +94,7 @@
 {:else if playing}
   <section role="status">
     <p>{failed ? 'Couldn’t load the game.' : 'Opening game…'}</p>
+    {#if !failed}<ProgressBar label="Loading Pond Hop…" />{/if}
     {#if failed}<a class="glass" href={gameLibrary}>Back to Games</a>{/if}
   </section>
 {:else if watch}

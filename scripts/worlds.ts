@@ -1,7 +1,7 @@
 import { constants, copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { packHaps } from './haps-pack.ts'
-import { buildGame, dataProject } from './game-pack.ts'
+import { buildGame, dataProject, sandboxProject } from './game-pack.ts'
 
 const usage = `pnpm games new <projectDir>
 pnpm games check <projectDir>
@@ -77,8 +77,9 @@ async function main() {
     return
   }
   const data = dataProject(dir)
+  const sandbox = data ? undefined : sandboxProject(dir)
   if (command === 'pack') {
-    const { files } = data ?? (await buildGame(dir))
+    const { files } = data ?? sandbox ?? (await buildGame(dir))
     await fresh(output)
     const link = await packHaps(dir, files, output)
     console.log('Packed locally. After publishing, play at ' + link)
@@ -90,6 +91,18 @@ async function main() {
       await writeFile(join(output, 'game.json'), data.files['game.json'], { flag: 'wx' })
     }
     console.log(data.spec.title + ' · ' + data.spec.engine)
+    return
+  }
+  if (sandbox) {
+    if (command !== 'check') {
+      await fresh(output)
+      for (const [name, bytes] of Object.entries(sandbox.files)) {
+        const fileDest = join(output, name)
+        await mkdir(dirname(fileDest), { recursive: true })
+        await writeFile(fileDest, bytes, { flag: 'wx' })
+      }
+    }
+    console.log(sandbox.spec.title + ' · ' + sandbox.spec.engine)
     return
   }
   const { nhash, outputs, files } = await buildGame(dir)

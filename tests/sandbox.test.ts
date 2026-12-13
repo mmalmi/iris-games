@@ -1,0 +1,396 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { checkModule } from '../src/wasm-policy.ts'
+import { parseSandbox, isSandboxAsset } from '../src/sandbox/spec.ts'
+import {
+  ABI_HEADER_BYTES,
+  ABI_MAGIC,
+  ABI_VERSION,
+  HUD_RECT,
+  HUD_TEXT,
+  INPUT_BYTES,
+  MESH_OP_DELETE,
+  MESH_OP_UPLOAD,
+  NET_DATA,
+  TEX_OP_UPLOAD,
+  VERTEX_BYTES,
+  readAudioCues,
+  readHeader,
+  readHudOps,
+  readMeshOps,
+  readNetOut,
+  readScene,
+  readTexOps,
+  writeInput,
+  writeNetIn,
+} from '../src/sandbox/abi.ts'
+import { MemoryStore, HashTree } from '@hashtree/core'
+import { ReliableCodec, formatJoin, parseJoin, roomTag } from '../src/sandbox/net.ts'
+import { HashtreeSaveStorage, formatSaveHash, parseSaveHash, saveRootKey } from '../src/sandbox/storage.ts'
+import { prepare } from '../src/game-import.ts'
+import { readHapsFiles, type LoadProgress } from '../src/haps-files.ts'
+import { catalog, json } from './haps-fixture.ts'
+
+// Build a minimal valid wasm32 module exporting memory, init(i32, i32)->i32, step(f32)->i32
+// with zero imports and bounded memory (1..2 pages).
+function buildMinimalGameWasm(opts?: { withImport?: boolean; maxPages?: number }): Uint8Array {
+  const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  const uleb = (n: number) => {
+    const out: number[] = []
+    do {
+      let b = n & 0x7f
+      n >>>= 7
+      if (n !== 0) b |= 0x80
+      out.push(b)
+    } while (n !== 0)
+    return out
+  }
+  const section = (id: number, body: number[]) => {
+    bytes.push(id, ...uleb(body.length), ...body)
+  }
+  const str = (s: string) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))]
+
+  // Type section: type 0 = (i32, i32) -> i32; type 1 = (f32) -> i32
+  section(1, [
+    2,
+    0x60,
+    2,
+    0x7f,
+    0x7f,
+    1,
+    0x7f,
+    0x60,
+    1,
+    0x7d,
+    1,
+    0x7f,
+  ])
+  if (opts?.withImport) {
+    // Import section (forbidden by policy)
+    section(2, [1, ...str('e'), ...str('f'), 0x00, 0])
+  }
+  // Function section: 2 functions
+  section(3, [2, 0, 1])
+  // Memory section: 1 bounded memory (min 1, max N)
+  const maxPages = opts?.maxPages ?? 2
+  section(5, [1, 1, 1, ...uleb(maxPages)])
+  // Export section: memory, init, step
+  const fnOffset = opts?.withImport ? 1 : 0
+  section(7, [
+    3,
+    ...str('memory'),
+    2,
+    0,
+    ...str('init'),
+    0,
+    fnOffset,
+    ...str('step'),
+    0,
+    fnOffset + 1,
+  ])
+  // Code section: both return i32.const 0
+  const body = [0, 0x41, 0, 0x0b]
+  section(10, [2, body.length, ...body, body.length, ...body])
+  return new Uint8Array(bytes)
+}
+
+describe('wasm-v1 policy and manifest', () => {
+  it('accepts zero-import game.wasm and rejects imports or oversized memory', () => {
+    const ok = buildMinimalGameWasm()
+    assert.doesNotThrow(() => checkModule(ok, 'game'))
+    assert.throws(() => checkModule(buildMinimalGameWasm({ withImport: true }), 'game'), /imports forbidden/)
+    assert.throws(
+      () => checkModule(buildMinimalGameWasm({ maxPages: 2048 }), 'game'),
+      /memory or table limit/,
+    )
+  })
+
+  it('validates wasm-v1 manifest and asset paths', () => {
+    const spec = parseSandbox(
+      JSON.stringify({
+        engine: 'wasm-v1',
+        title: 'Classic Blocks',
+        objective: 'Build and host friends from your browser.',
+        multiplayer: true,
+        pointerLock: true,
+        touchControls: 'fps',
+        assets: ['assets/atlas.png'],
+        controls: [
+          { action: 'Fly', key: 'KeyF' },
+          { action: 'Inventory', key: 'KeyE' },
+        ],
+      }),
+    )
+    assert.equal(spec.engine, 'wasm-v1')
+    assert.equal(spec.multiplayer, true)
+    assert.equal(spec.touchControls, 'fps')
+    assert.equal(spec.controls.length, 2)
+    assert.equal(spec.controls[0].key, 'KeyF')
+    assert.equal(isSandboxAsset('assets/blocks/atlas.webp'), true)
+    assert.equal(isSandboxAsset('../secret.png'), false)
+    assert.equal(isSandboxAsset('assets/evil.js'), false)
+    assert.throws(() => parseSandbox(JSON.stringify({ engine: 'wasm-v1', title: 'X', objective: 'Y', url: 'https://x' })))
+  })
+
+  it('prepares a wasm-v1 package Map deterministically', async () => {
+    const manifest = new TextEncoder().encode(
+      JSON.stringify({ engine: 'wasm-v1', title: 'Demo', objective: 'Test game.', multiplayer: true }),
+    )
+    const wasm = buildMinimalGameWasm()
+    const res = await prepare(
+      new Map([
+        ['game.json', manifest],
+        ['game.wasm', wasm],
+      ]),
+    )
+    assert.ok(res.sandbox)
+    assert.equal(res.sandbox.spec.title, 'Demo')
+    assert.equal(res.sandbox.gameId.length, 64)
+  })
+
+  it('reports monotonic byte progress when loading a wasm-v1 Haps package', async () => {
+    const manifest = json({ engine: 'wasm-v1', title: 'Demo', objective: 'Progress test.' })
+    const wasm = buildMinimalGameWasm()
+    const { blocks, release } = await catalog({ 'game.json': manifest, 'game.wasm': wasm })
+    const events: LoadProgress[] = []
+    const files = await readHapsFiles(
+      { kind: 30078, content: JSON.stringify(release) },
+      async (hash, _limit, _sig, onChunk) => {
+        const hex = Buffer.from(hash).toString('hex')
+        const data = blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4))!
+        onChunk?.(data.byteLength)
+        return data
+      },
+      new AbortController().signal,
+      (p) => events.push(p),
+    )
+    assert.equal(files.size, 2)
+    assert.ok(events.some((e) => e.phase === 'download' && e.total === manifest.byteLength + wasm.byteLength))
+    const last = events.at(-1)
+    assert.equal(last?.phase, 'verify')
+    assert.equal(last?.loaded, last?.total)
+  })
+})
+
+describe('wasm-v1 ABI binary codecs', () => {
+  it('round-trips header, input, scene, mesh, texture, HUD, audio, and network frames', () => {
+    const buf = new ArrayBuffer(65536)
+    const view = new DataView(buf)
+    const bytes = new Uint8Array(buf)
+
+    const headerBase = 64
+    const inputPtr = 256
+    const scenePtr = 512
+    const meshOpsPtr = 1024
+    const texOpsPtr = 2048
+    const hudPtr = 4096
+    const audioPtr = 6144
+    const netInPtr = 8192
+    const netOutPtr = 16384
+    const vertexPtr = 24576
+    const rgbaPtr = 28672
+    const textPtr = 30000
+
+    view.setUint32(headerBase + 0, ABI_MAGIC, true)
+    view.setUint32(headerBase + 4, ABI_VERSION, true)
+    view.setUint32(headerBase + 8, inputPtr, true)
+    view.setUint32(headerBase + 12, scenePtr, true)
+    view.setUint32(headerBase + 16, meshOpsPtr, true)
+    view.setUint32(headerBase + 20, 28 + 8, true)
+    view.setUint32(headerBase + 24, texOpsPtr, true)
+    view.setUint32(headerBase + 28, 16, true)
+    view.setUint32(headerBase + 40, hudPtr, true)
+    view.setUint32(headerBase + 44, 24 + 28, true)
+    view.setUint32(headerBase + 48, audioPtr, true)
+    view.setUint32(headerBase + 52, 1, true)
+    view.setUint32(headerBase + 56, netInPtr, true)
+    view.setUint32(headerBase + 60, 4096, true)
+    view.setUint32(headerBase + 68, netOutPtr, true)
+    view.setUint32(headerBase + 72, 4096, true)
+    view.setUint32(headerBase + 76, 16, true)
+
+    const header = readHeader(view, headerBase)
+    assert.equal(header.inputPtr, inputPtr)
+    assert.equal(ABI_HEADER_BYTES, 128)
+    assert.equal(INPUT_BYTES, 128)
+
+    writeInput(view, inputPtr, {
+      width: 1280,
+      height: 720,
+      dpr: 2,
+      flags: 5,
+      keysLo: 3,
+      keysHi: 1,
+      keysPressedLo: 1,
+      keysPressedHi: 0,
+      mouseDx: 4.5,
+      mouseDy: -2.25,
+      mouseX: 100,
+      mouseY: 200,
+      wheelY: 1,
+      mouseButtons: 1,
+      touchMoveX: 0.5,
+      touchMoveY: -0.5,
+      netRole: 1,
+      netPeerId: 0,
+      netPeerCount: 2,
+      netConnected: 1,
+      timeMs: 1234.5,
+    })
+    assert.equal(view.getUint32(inputPtr, true), 1280)
+    assert.equal(view.getFloat64(inputPtr + 80, true), 1234.5)
+
+    // Scene
+    view.setFloat32(scenePtr + 0, 1, true)
+    view.setFloat32(scenePtr + 64, 10, true)
+    view.setUint32(scenePtr + 100, 0xffcc8844, true)
+    const scene = readScene(view, scenePtr)
+    assert.equal(scene.cameraPos[0], 10)
+    assert.equal(scene.skyTop, 0xffcc8844)
+
+    // Mesh ops (upload + delete)
+    view.setUint16(meshOpsPtr + 0, MESH_OP_UPLOAD, true)
+    view.setUint16(meshOpsPtr + 2, 1, true)
+    view.setUint32(meshOpsPtr + 4, 42, true)
+    view.setUint32(meshOpsPtr + 8, 0, true)
+    view.setUint32(meshOpsPtr + 12, vertexPtr, true)
+    view.setUint32(meshOpsPtr + 16, 3, true)
+    view.setUint32(meshOpsPtr + 20, 0, true)
+    view.setUint32(meshOpsPtr + 24, 0, true)
+    view.setUint16(meshOpsPtr + 28, MESH_OP_DELETE, true)
+    view.setUint32(meshOpsPtr + 32, 99, true)
+    const transfer: Transferable[] = []
+    const meshOps = readMeshOps(view, bytes, meshOpsPtr, 36, transfer)
+    assert.equal(meshOps.length, 2)
+    assert.equal(meshOps[0].op, MESH_OP_UPLOAD)
+    if (meshOps[0].op === MESH_OP_UPLOAD) {
+      assert.equal(meshOps[0].vertices.byteLength, 3 * VERTEX_BYTES)
+    }
+    assert.equal(meshOps[1].op, MESH_OP_DELETE)
+
+    // Texture op
+    view.setUint16(texOpsPtr + 0, TEX_OP_UPLOAD, true)
+    view.setUint16(texOpsPtr + 2, 1, true)
+    view.setUint16(texOpsPtr + 4, 2, true)
+    view.setUint16(texOpsPtr + 6, 2, true)
+    view.setUint32(texOpsPtr + 8, 1, true)
+    view.setUint32(texOpsPtr + 12, rgbaPtr, true)
+    const texOps = readTexOps(view, bytes, texOpsPtr, 16, transfer)
+    assert.equal(texOps.length, 1)
+    assert.equal(texOps[0].rgba.byteLength, 16)
+
+    // HUD ops
+    const label = new TextEncoder().encode('Hello')
+    bytes.set(label, textPtr)
+    view.setUint16(hudPtr + 0, HUD_RECT, true)
+    view.setFloat32(hudPtr + 4, 10, true)
+    view.setFloat32(hudPtr + 8, 20, true)
+    view.setFloat32(hudPtr + 12, 30, true)
+    view.setFloat32(hudPtr + 16, 40, true)
+    view.setUint32(hudPtr + 20, 0xffffffff, true)
+    view.setUint16(hudPtr + 24, HUD_TEXT, true)
+    view.setUint8(hudPtr + 26, 1)
+    view.setUint8(hudPtr + 27, 2)
+    view.setFloat32(hudPtr + 28, 100, true)
+    view.setFloat32(hudPtr + 32, 50, true)
+    view.setFloat32(hudPtr + 36, 16, true)
+    view.setUint32(hudPtr + 40, 0xffffffff, true)
+    view.setUint32(hudPtr + 44, textPtr, true)
+    view.setUint32(hudPtr + 48, label.length, true)
+    const hudOps = readHudOps(view, bytes, hudPtr, 52)
+    assert.equal(hudOps.length, 2)
+    assert.equal(hudOps[1].op, HUD_TEXT)
+    if (hudOps[1].op === HUD_TEXT) assert.equal(hudOps[1].text, 'Hello')
+
+    // Audio
+    view.setUint16(audioPtr, 4, true)
+    view.setFloat32(audioPtr + 4, 440, true)
+    view.setFloat32(audioPtr + 8, 60, true)
+    view.setFloat32(audioPtr + 12, 0.5, true)
+    const cues = readAudioCues(view, audioPtr, 1)
+    assert.equal(cues[0].freq, 440)
+
+    // Network inbox & outbox
+    writeNetIn(view, bytes, headerBase, netInPtr, 4096, [
+      { peerId: 3, kind: NET_DATA, payload: new Uint8Array([9, 8, 7]) },
+    ])
+    assert.equal(view.getUint32(headerBase + 64, true), 12)
+    view.setUint16(netOutPtr + 0, 0xffff, true)
+    view.setUint8(netOutPtr + 2, 1)
+    view.setUint8(netOutPtr + 3, 2)
+    view.setUint16(netOutPtr + 4, 5, true)
+    bytes.set([1, 2, 3, 4, 5], netOutPtr + 8)
+    const netOut = readNetOut(view, bytes, netOutPtr, 16, 4096)
+    assert.equal(netOut.length, 1)
+    assert.equal(netOut[0].reliable, true)
+    assert.deepEqual(Array.from(netOut[0].payload), [1, 2, 3, 4, 5])
+  })
+})
+
+describe('wasm-v1 P2P join links and reliable fragmentation', () => {
+  it('parses and formats local and FIPS join hashes without endpoints', () => {
+    const localHash = formatJoin({ kind: 'local', secret: '0123456789abcdef01234567' })
+    assert.deepEqual(parseJoin(localHash), { kind: 'local', secret: '0123456789abcdef01234567' })
+    const peer = '02' + 'a'.repeat(64)
+    const secret = 'b'.repeat(48)
+    const fipsHash = formatJoin({ kind: 'fips', peer, secret })
+    assert.deepEqual(parseJoin(fipsHash), { kind: 'fips', peer, secret })
+    assert.equal(parseJoin('#join=wss://evil.example/room'), undefined)
+  })
+
+  it('fragments, reassembles, and ACKs multi-kilobyte reliable chunks', () => {
+    const sender = new ReliableCodec()
+    const receiver = new ReliableCodec()
+    const tag = roomTag('deadbeefcafebabe0123456789abcdef')
+    const big = new Uint8Array(3500)
+    for (let i = 0; i < big.length; i++) big[i] = (i * 37) & 0xff
+
+    const packets = sender.encode(tag, 'peer1', 2, big, 1000)
+    assert.ok(packets.length >= 4)
+
+    // Deliver out of order and verify exact reassembly + ACK clearing.
+    const order = [packets[2], packets[0], packets[3], packets[1]]
+    let done: Uint8Array | undefined
+    for (const pkt of order) {
+      const res = receiver.onFrag(tag, 'host', pkt.subarray(17), 1010)
+      assert.ok(res)
+      sender.onAck('peer1', res.ack.subarray(17))
+      if (res.completed) done = res.completed.payload
+    }
+    assert.ok(done)
+    assert.deepEqual(done, big)
+
+    // No retransmits should fire after all ACKs received.
+    let resent = 0
+    sender.pollRetransmits(2000, () => resent++)
+    assert.equal(resent, 0)
+  })
+})
+
+describe('wasm-v1 unified Hashtree storage (local + Blossom fallback)', () => {
+  it('stores CHK-encrypted saves in Hashtree, pushes to remote store, and restores via fallback', async () => {
+    const localStore = new MemoryStore()
+    const remoteStore = new MemoryStore()
+    const storage = new HashtreeSaveStorage(localStore)
+    const raw = new Uint8Array(12_345)
+    for (let i = 0; i < raw.length; i++) raw[i] = (i * 131 + 7) & 0xff
+
+    const saved = await storage.save('pkg:pub/classic', raw, 'pub1')
+    assert.ok(saved.nhash.startsWith('nhash1'))
+    assert.equal(parseSaveHash(formatSaveHash(saved.nhash)), saved.nhash)
+    assert.equal(parseSaveHash('#save=https://evil.example'), undefined)
+    assert.notEqual(saveRootKey('pkg:a/b', 'pub1'), saveRootKey('pkg:a/b'))
+
+    // Local Hashtree read matches exact bytes.
+    const localRead = await storage.loadLocal('pkg:pub/classic', 'pub1')
+    assert.ok(localRead)
+    assert.deepEqual(localRead.bytes, raw)
+
+    // Push encrypted blocks to remote adapter (simulating Blossom) and read from a fresh device.
+    await new HashTree({ store: localStore }).push(saved.cid, remoteStore)
+    const freshDevice = new HashtreeSaveStorage(new MemoryStore())
+    const restored = await freshDevice.readByHash(saved.nhash, remoteStore)
+    assert.ok(restored)
+    assert.deepEqual(restored, raw)
+  })
+})

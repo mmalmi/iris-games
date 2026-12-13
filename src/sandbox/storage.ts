@@ -1,0 +1,338 @@
+import {
+  BlossomStore,
+  FallbackStore,
+  HashTree,
+  MemoryStore,
+  nhashDecode,
+  nhashEncode,
+  toHex,
+  type CID,
+  type Hash,
+  type Store,
+} from '@hashtree/core'
+import { SimplePool } from 'nostr-tools/pool'
+import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
+import { directoryRelays } from '../relays.ts'
+import { MAX_SAVE_BYTES } from './abi.ts'
+
+export type SaveSigner = {
+  pubkey: string
+  signEvent(draft: EventTemplate): Promise<Event>
+  nip44Encrypt(recipient: string, plaintext: string): Promise<string>
+  nip44Decrypt(sender: string, ciphertext: string): Promise<string>
+}
+
+export type SaveRecord = {
+  nhash: string
+  cid: CID
+  size: number
+  updatedAt: number
+}
+
+const SAVE_EVENT_KIND = 30078
+const SAVE_TAG_PREFIX = 'iris-games/save/v1/'
+const DB_NAME = 'iris-games-hashtree'
+const BLOCKS_STORE = 'blocks'
+const ROOTS_STORE = 'roots'
+
+const BLOSSOM_SERVERS = [
+  { url: 'https://cdn.iris.to', read: true, write: false },
+  { url: 'https://blossom.primal.net', read: true, write: false },
+  { url: 'https://upload.iris.to', read: false, write: true },
+]
+
+export function saveRootKey(slot: string, pubkey?: string): string {
+  return `${pubkey ?? 'guest'}:${slot}`
+}
+
+export function parseSaveHash(hash: string): string | undefined {
+  const m = /^#save=(nhash1[a-z0-9]{1,180})$/.exec(hash)
+  if (!m) return undefined
+  try {
+    const cid = nhashDecode(m[1])
+    if (!cid.key || nhashEncode(cid) !== m[1]) return undefined
+    return m[1]
+  } catch {
+    return undefined
+  }
+}
+
+export function formatSaveHash(nhash: string): string {
+  const cid = nhashDecode(nhash)
+  if (!cid.key || nhashEncode(cid) !== nhash) throw Error('Invalid encrypted save hash.')
+  return '#save=' + nhash
+}
+
+function openHashtreeDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1)
+    req.onupgradeneeded = () => {
+      const db = req.result
+      if (!db.objectStoreNames.contains(BLOCKS_STORE)) db.createObjectStore(BLOCKS_STORE)
+      if (!db.objectStoreNames.contains(ROOTS_STORE)) db.createObjectStore(ROOTS_STORE)
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+// Content-addressed Hashtree Store backed by browser IndexedDB, plus local root pointers.
+export class IdbStore implements Store {
+  private dbPromise?: Promise<IDBDatabase>
+
+  private db() {
+    return (this.dbPromise ??= openHashtreeDb())
+  }
+
+  async put(hash: Hash, data: Uint8Array): Promise<boolean> {
+    const db = await this.db()
+    const key = toHex(hash)
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(BLOCKS_STORE, 'readwrite')
+      const store = tx.objectStore(BLOCKS_STORE)
+      const check = store.getKey(key)
+      let existed = false
+      check.onsuccess = () => {
+        existed = check.result !== undefined
+        if (!existed) store.put(new Uint8Array(data), key)
+      }
+      tx.oncomplete = () => resolve(!existed)
+      tx.onerror = () => reject(tx.error)
+    })
+  }
+
+  async get(hash: Hash): Promise<Uint8Array | null> {
+    const db = await this.db()
+    const key = toHex(hash)
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(BLOCKS_STORE, 'readonly')
+      const req = tx.objectStore(BLOCKS_STORE).get(key)
+      req.onsuccess = () => resolve(req.result instanceof Uint8Array ? req.result : null)
+      req.onerror = () => reject(req.error)
+    })
+  }
+
+  async has(hash: Hash): Promise<boolean> {
+    const db = await this.db()
+    const key = toHex(hash)
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(BLOCKS_STORE, 'readonly')
+      const req = tx.objectStore(BLOCKS_STORE).getKey(key)
+      req.onsuccess = () => resolve(req.result !== undefined)
+      req.onerror = () => reject(req.error)
+    })
+  }
+
+  async delete(hash: Hash): Promise<boolean> {
+    const db = await this.db()
+    const key = toHex(hash)
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(BLOCKS_STORE, 'readwrite')
+      tx.objectStore(BLOCKS_STORE).delete(key)
+      tx.oncomplete = () => resolve(true)
+      tx.onerror = () => reject(tx.error)
+    })
+  }
+
+  async getRoot(key: string): Promise<{ nhash: string; updatedAt: number } | undefined> {
+    try {
+      const db = await this.db()
+      return await new Promise((resolve) => {
+        const tx = db.transaction(ROOTS_STORE, 'readonly')
+        const req = tx.objectStore(ROOTS_STORE).get(key)
+        req.onsuccess = () => {
+          const v = req.result as { nhash?: unknown; updatedAt?: unknown } | undefined
+          if (v && typeof v.nhash === 'string' && typeof v.updatedAt === 'number') {
+            resolve({ nhash: v.nhash, updatedAt: v.updatedAt })
+          } else {
+            resolve(undefined)
+          }
+        }
+        req.onerror = () => resolve(undefined)
+      })
+    } catch {
+      return undefined
+    }
+  }
+
+  async setRoot(key: string, nhash: string, updatedAt: number): Promise<void> {
+    try {
+      const db = await this.db()
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(ROOTS_STORE, 'readwrite')
+        tx.objectStore(ROOTS_STORE).put({ nhash, updatedAt }, key)
+        tx.oncomplete = () => resolve()
+        tx.onerror = () => reject(tx.error)
+      })
+    } catch {
+      /* Storage optional. */
+    }
+  }
+}
+
+export function createBlossomAdapter(signer?: SaveSigner): BlossomStore {
+  return new BlossomStore({
+    servers: BLOSSOM_SERVERS,
+    ...(signer
+      ? {
+          signer: async (draft) => {
+            const signed = await signer.signEvent(draft)
+            return {
+              kind: signed.kind,
+              created_at: signed.created_at,
+              content: signed.content,
+              tags: signed.tags,
+              pubkey: signed.pubkey,
+              id: signed.id,
+              sig: signed.sig,
+            }
+          },
+        }
+      : {}),
+    getTimeoutMs: 12_000,
+    putTimeoutMs: 20_000,
+  })
+}
+
+export class HashtreeSaveStorage {
+  readonly local: Store
+  private roots: Map<string, { nhash: string; updatedAt: number }> | undefined
+  private idb?: IdbStore
+
+  constructor(store?: Store) {
+    if (store) {
+      this.local = store
+      this.roots = new Map()
+    } else if (typeof indexedDB !== 'undefined') {
+      this.idb = new IdbStore()
+      this.local = this.idb
+    } else {
+      this.local = new MemoryStore()
+      this.roots = new Map()
+    }
+  }
+
+  private async readRoot(slot: string, pubkey?: string) {
+    const key = saveRootKey(slot, pubkey)
+    return this.idb ? this.idb.getRoot(key) : this.roots?.get(key)
+  }
+
+  private async writeRoot(slot: string, nhash: string, updatedAt: number, pubkey?: string) {
+    const key = saveRootKey(slot, pubkey)
+    if (this.idb) await this.idb.setRoot(key, nhash, updatedAt)
+    else this.roots?.set(key, { nhash, updatedAt })
+  }
+
+  // Write encrypted CHK Hashtree blocks into local IDB store and update local root pointer.
+  async save(slot: string, bytes: Uint8Array, pubkey?: string): Promise<SaveRecord> {
+    if (!bytes.byteLength || bytes.byteLength > MAX_SAVE_BYTES) {
+      throw Error('Save size must be between 1 byte and 4 MiB.')
+    }
+    const tree = new HashTree({ store: this.local })
+    const { cid } = await tree.putFile(bytes)
+    const nhash = nhashEncode(cid)
+    const updatedAt = Math.floor(Date.now() / 1000)
+    await this.writeRoot(slot, nhash, updatedAt, pubkey)
+    return { nhash, cid, size: bytes.byteLength, updatedAt }
+  }
+
+  // Load local CHK-encrypted Hashtree save from local IDB store.
+  async loadLocal(slot: string, pubkey?: string): Promise<{ bytes: Uint8Array; nhash: string } | undefined> {
+    const root = await this.readRoot(slot, pubkey)
+    if (!root) return undefined
+    const bytes = await this.readByHash(root.nhash)
+    return bytes ? { bytes, nhash: root.nhash } : undefined
+  }
+
+  // Read an encrypted save by nhash from local store, optionally falling back to Blossom
+  // (which automatically caches verified blocks into local IDB).
+  async readByHash(nhash: string, remote?: Store): Promise<Uint8Array | undefined> {
+    const cid = nhashDecode(nhash)
+    if (!cid.key || nhashEncode(cid) !== nhash) throw Error('Invalid encrypted save hash.')
+    const store = remote ? new FallbackStore({ primary: this.local, fallbacks: [remote] }) : this.local
+    const tree = new HashTree({ store })
+    const plain = await tree.readFile(cid, { maxBytes: MAX_SAVE_BYTES })
+    return plain && plain.byteLength ? plain : undefined
+  }
+
+  // Save locally into IDB Hashtree, push encrypted blocks via Blossom adapter,
+  // and publish NIP-44 self-encrypted root pointer (kind 30078).
+  async pushToBlossom(
+    slot: string,
+    bytes: Uint8Array,
+    signer: SaveSigner,
+    remote: Store = createBlossomAdapter(signer),
+  ): Promise<SaveRecord> {
+    const record = await this.save(slot, bytes, signer.pubkey)
+    const tree = new HashTree({ store: this.local })
+    await tree.push(record.cid, remote)
+
+    const payload = JSON.stringify({
+      v: 1,
+      nhash: record.nhash,
+      size: record.size,
+      updatedAt: record.updatedAt,
+    })
+    const cipher = await signer.nip44Encrypt(signer.pubkey, payload)
+    const event = await signer.signEvent({
+      kind: SAVE_EVENT_KIND,
+      created_at: record.updatedAt,
+      tags: [['d', SAVE_TAG_PREFIX + slot]],
+      content: cipher,
+    })
+    const pool = new SimplePool()
+    try {
+      await Promise.any(pool.publish(directoryRelays, event))
+    } finally {
+      pool.destroy()
+    }
+    return record
+  }
+
+  // Fetch NIP-44 self-encrypted root pointer and read via IDB + Blossom fallback store.
+  async pullFromBlossom(
+    slot: string,
+    signer: SaveSigner,
+    signal: AbortSignal,
+    remote: Store = createBlossomAdapter(),
+  ): Promise<{ bytes: Uint8Array; nhash: string; updatedAt: number } | undefined> {
+    const pool = new SimplePool()
+    const events: Event[] = []
+    try {
+      await new Promise<void>((resolve) => {
+        const sub = pool.subscribe(
+          directoryRelays,
+          { kinds: [SAVE_EVENT_KIND], authors: [signer.pubkey], '#d': [SAVE_TAG_PREFIX + slot], limit: 5 },
+          {
+            abort: signal,
+            maxWait: 5000,
+            onevent(ev) {
+              if (ev.pubkey === signer.pubkey && verifyEvent(ev)) events.push(ev)
+            },
+            oneose() {
+              void sub.close()
+              resolve()
+            },
+            onclose() {
+              resolve()
+            },
+          },
+        )
+      })
+    } finally {
+      pool.destroy()
+    }
+    const latest = events.sort((a, b) => b.created_at - a.created_at)[0]
+    if (!latest) return undefined
+    const plain = await signer.nip44Decrypt(signer.pubkey, latest.content)
+    const parsed = JSON.parse(plain) as { v?: number; nhash?: string; updatedAt?: number }
+    if (parsed?.v !== 1 || typeof parsed.nhash !== 'string') throw Error('Invalid cloud save pointer.')
+    const bytes = await this.readByHash(parsed.nhash, remote)
+    if (!bytes) throw Error('Could not fetch encrypted save blocks from Blossom.')
+    const updatedAt = parsed.updatedAt ?? latest.created_at
+    await this.writeRoot(slot, parsed.nhash, updatedAt, signer.pubkey)
+    return { bytes, nhash: parsed.nhash, updatedAt }
+  }
+}
+
+export const hashtreeSaves = new HashtreeSaveStorage()

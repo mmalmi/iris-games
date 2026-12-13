@@ -4,8 +4,9 @@
   import { shelf } from './shelf'
   import type { Launch } from './game-import'
   import { gameQuery, parseAddress, type GameAddress } from './haps-address'
-  import { discoverGames, downloadGame, downloadPin, type Listing } from './haps'
+  import { discoverGames, downloadGame, downloadPin, type Listing, type LoadProgress } from './haps'
   import Icon from './Icon.svelte'
+  import ProgressBar from './ProgressBar.svelte'
   export let play: Launch
   export let close: () => void
   export let linked: boolean
@@ -20,6 +21,32 @@
   )
   let message = ''
   let busy = false
+  let progressLabel = ''
+  let progressValue: number | undefined = undefined
+  let progressDetail = ''
+
+  function formatBytes(n: number) {
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB'
+    if (n >= 1024) return Math.round(n / 1024) + ' KB'
+    return n + ' B'
+  }
+
+  function handleProgress(p: LoadProgress) {
+    if (p.phase === 'discover') {
+      progressLabel = 'Finding game files…'
+      progressValue = undefined
+      progressDetail = ''
+    } else if (p.phase === 'download' && p.total && p.total > 0) {
+      const loaded = p.loaded ?? 0
+      progressLabel = 'Downloading…'
+      progressValue = (loaded / p.total) * 100
+      progressDetail = `${formatBytes(loaded)} / ${formatBytes(p.total)}`
+    } else if (p.phase === 'verify') {
+      progressLabel = 'Starting game…'
+      progressValue = 100
+      progressDetail = p.total ? formatBytes(p.total) : ''
+    }
+  }
   const stop = new AbortController()
   function publisher(row: GameAddress) {
     const npub = npubEncode(row.author)
@@ -39,7 +66,10 @@
   })
   async function browse() {
     busy = true
-    message = 'Looking for games…'
+    message = ''
+    progressLabel = 'Looking for games…'
+    progressValue = undefined
+    progressDetail = ''
     try {
       results = await discoverGames(stop.signal)
       message = results.length ? '' : 'No games found on Haps yet.'
@@ -47,17 +77,21 @@
       message = 'Couldn’t load the game directory.'
     } finally {
       busy = false
+      progressLabel = ''
     }
   }
   async function launch(row?: Listing) {
     if (busy) return
     busy = true
-    message = 'Finding game…'
+    message = ''
+    progressLabel = 'Finding game…'
+    progressValue = undefined
+    progressDetail = ''
     const request = new AbortController()
     try {
       const signal = AbortSignal.any([request.signal, stop.signal, AbortSignal.timeout(30000)])
       if (address?.nhash) {
-        const files = await downloadPin(address, signal)
+        const files = await downloadPin(address, signal, handleProgress)
         signal.throwIfAborted()
         return await play(files, gameQuery(address))
       }
@@ -68,7 +102,7 @@
           : 'This game couldn’t be found on Haps.'
         return
       }
-      message = 'Opening ' + game.name + '…'
+      progressLabel = 'Opening ' + game.name + '…'
       const latest = gameQuery(game)
       const pinned = [shelf.pond, shelf.worlds].find(
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === game.version,
@@ -78,7 +112,7 @@
         else location.assign(pinned.query)
         return
       }
-      const { files, nhash } = await downloadGame(game, signal)
+      const { files, nhash } = await downloadGame(game, signal, handleProgress)
       signal.throwIfAborted()
       await play(files, gameQuery({ ...game, nhash }))
     } catch {
@@ -86,6 +120,7 @@
     } finally {
       request.abort()
       busy = false
+      progressLabel = ''
     }
   }
 </script>
@@ -102,13 +137,20 @@
     {:else}
       <small>{publisher(address)} · {address.version ? 'Archived release' : 'Latest release'}</small>
     {/if}
-    <p>Load this community game from Haps and play in your browser.</p>
+    <p>
+      {location.hash.startsWith('#join=')
+        ? 'Load this game from Haps and connect directly to the host browser.'
+        : 'Load this community game from Haps and play in your browser.'}
+    </p>
     <button class="primary" disabled={busy} onclick={() => launch()}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"
         ><path d="M5 4c0-1.6 1.6-2.5 3-1.7L21 10.4c1.2.7 1.2 2.5 0 3.2L8 21.7c-1.4.8-3-.1-3-1.7Z" /></svg
       >
       Play
     </button>
+  {/if}
+  {#if busy && progressLabel}
+    <ProgressBar label={progressLabel} value={progressValue} detail={progressDetail} />
   {/if}
   {#if message}<p role="status">{message}</p>{/if}
   {#if results.length}

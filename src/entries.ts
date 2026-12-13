@@ -19,6 +19,7 @@ export function usePublicBlocks(id: 'worlds' | 'pond') {
 export function arcade() {
   if (location.hash.startsWith('#watch=')) return 'watch'
   if (isFeatured('pond') || (!location.hash && location.search === '?pond')) return 'pond'
+  if (location.search === '?sandbox') return 'sandbox'
   return ''
 }
 
@@ -26,7 +27,10 @@ export function arcade() {
 // the host that received it, even when opened from the library in this tab.
 export function hasPackageLink() {
   const params = new URLSearchParams(location.search)
-  return !location.hash && (params.has('game') || params.has(''))
+  return (
+    (!location.hash || location.hash.startsWith('#join=') || location.hash.startsWith('#save=')) &&
+    (params.has('game') || params.has(''))
+  )
 }
 
 export function showLibrary() {

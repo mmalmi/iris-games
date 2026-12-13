@@ -1,0 +1,161 @@
+import { checkModule } from '../wasm-policy.ts'
+import {
+  DRAW_BYTES,
+  MAX_DRAWS,
+  STEP_RENDER,
+  checkSlice,
+  readAudioCues,
+  readHeader,
+  readHudOps,
+  readMeshOps,
+  readNetOut,
+  readScene,
+  readTexOps,
+  writeInput,
+  writeNetIn,
+  type FramePacket,
+  type InputPacket,
+  type NetInMessage,
+} from './abi.ts'
+
+type GameExports = {
+  memory: WebAssembly.Memory
+  init(seed: number, role: number): number
+  step(dtMs: number): number
+  load_save?: (len: number) => number
+  write_save?: () => number
+}
+
+type InitRequest = { type: 'init'; wasm: Uint8Array; seed: number; role: number; save?: Uint8Array }
+type StepRequest = { type: 'step'; dtMs: number; input: InputPacket; netIn: NetInMessage[] }
+type SaveRequest = { type: 'save' }
+type Request = InitRequest | StepRequest | SaveRequest
+
+const post = self.postMessage.bind(self) as (message: unknown, transfer?: Transferable[]) => void
+
+let exportsObj: GameExports | undefined
+let headerBase = 0
+let credit = 500 // ms burst allowance for world generation & initial meshing
+
+function memView() {
+  const buf = exportsObj!.memory.buffer
+  return { view: new DataView(buf), bytes: new Uint8Array(buf) }
+}
+
+function handleInit(req: InitRequest) {
+  checkModule(req.wasm, 'game')
+  const module = new WebAssembly.Module(req.wasm as BufferSource)
+  const instance = new WebAssembly.Instance(module, {})
+  exportsObj = instance.exports as unknown as GameExports
+  const start = performance.now()
+  headerBase = exportsObj.init(req.seed | 0, req.role | 0) >>> 0
+  if (performance.now() - start > 4500) throw Error('Game init exceeded deadline')
+  const { view, bytes } = memView()
+  const header = readHeader(view, headerBase)
+  if (req.save && req.save.byteLength > 0 && exportsObj.load_save && header.saveCap > 0) {
+    const len = Math.min(req.save.byteLength, header.saveCap)
+    bytes.set(req.save.subarray(0, len), header.savePtr)
+    exportsObj.load_save(len)
+  }
+  post({ type: 'ready' })
+}
+
+function handleStep(req: StepRequest) {
+  if (!exportsObj) throw Error('Not initialized')
+  const dt = Math.max(0, Math.min(100, Number.isFinite(req.dtMs) ? req.dtMs : 16.67))
+  credit = Math.min(500, credit + 16)
+
+  let { view, bytes } = memView()
+  let header = readHeader(view, headerBase)
+  writeInput(view, header.inputPtr, req.input)
+  if (header.netInCap > 0) {
+    writeNetIn(view, bytes, headerBase, header.netInPtr, header.netInCap, req.netIn)
+  }
+  // Reset WASM-produced lengths before step so stale outputs are never re-read.
+  view.setUint32(headerBase + 20, 0, true) // mesh_ops_len
+  view.setUint32(headerBase + 28, 0, true) // tex_ops_len
+  view.setUint32(headerBase + 36, 0, true) // draws_count
+  view.setUint32(headerBase + 44, 0, true) // hud_len
+  view.setUint32(headerBase + 52, 0, true) // audio_count
+  view.setUint32(headerBase + 76, 0, true) // net_out_len
+
+  const t0 = performance.now()
+  const stepFlags = exportsObj.step(dt) | 0
+  credit -= performance.now() - t0
+  if (credit < 0) throw Error('Game exceeded CPU time budget')
+
+  // Re-acquire memory views in case WASM grew its linear memory during step.
+  ;({ view, bytes } = memView())
+  header = readHeader(view, headerBase)
+
+  const transfer: Transferable[] = []
+  const meshOps = readMeshOps(view, bytes, header.meshOpsPtr, header.meshOpsLen, transfer)
+  const texOps = readTexOps(view, bytes, header.texOpsPtr, header.texOpsLen, transfer)
+  const netOut =
+    header.netOutCap > 0
+      ? readNetOut(view, bytes, header.netOutPtr, header.netOutLen, header.netOutCap)
+      : []
+  for (const m of netOut) transfer.push(m.payload.buffer)
+
+  let scene: FramePacket['scene']
+  let draws: ArrayBuffer | undefined
+  let drawsCount = 0
+  let hudOps: FramePacket['hudOps'] = []
+  let audioCues: FramePacket['audioCues'] = []
+
+  if (stepFlags & STEP_RENDER) {
+    scene = readScene(view, header.scenePtr)
+    drawsCount = header.drawsCount
+    if (drawsCount > MAX_DRAWS) throw Error('Draw count exceeded limit')
+    if (drawsCount > 0) {
+      const byteLen = drawsCount * DRAW_BYTES
+      checkSlice(view.byteLength, header.drawsPtr, byteLen, 4)
+      draws = bytes.slice(header.drawsPtr, header.drawsPtr + byteLen).buffer
+      transfer.push(draws)
+    }
+    hudOps = readHudOps(view, bytes, header.hudPtr, header.hudLen)
+    audioCues = readAudioCues(view, header.audioPtr, header.audioCount)
+  }
+
+  const frame: FramePacket = {
+    stepFlags,
+    scene,
+    draws,
+    drawsCount,
+    meshOps,
+    texOps,
+    hudOps,
+    audioCues,
+    netOut,
+  }
+  post({ type: 'frame', frame }, transfer)
+}
+
+function handleSave() {
+  if (!exportsObj) throw Error('Not initialized')
+  if (!exportsObj.write_save) {
+    post({ type: 'saved', data: null })
+    return
+  }
+  const len = exportsObj.write_save() >>> 0
+  const { view, bytes } = memView()
+  const header = readHeader(view, headerBase)
+  if (len === 0 || header.saveCap === 0) {
+    post({ type: 'saved', data: null })
+    return
+  }
+  if (len > header.saveCap) throw Error('Save output overflow')
+  const copy = bytes.slice(header.savePtr, header.savePtr + len).buffer
+  post({ type: 'saved', data: copy }, [copy])
+}
+
+self.onmessage = ({ data }: MessageEvent<Request>) => {
+  try {
+    if (data.type === 'init') handleInit(data)
+    else if (data.type === 'step') handleStep(data)
+    else if (data.type === 'save') handleSave()
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Simulation failed'
+    post({ type: 'error', message })
+  }
+}

@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { parseWorlds } from '../src/worlds-spec.ts'
 import { parsePond } from '../src/pond/spec.ts'
+import { parseSandbox, sandboxLimits } from '../src/sandbox/spec.ts'
 import { gameLimits, parseGame } from '../src/game-spec.ts'
 import { checkModule } from '../src/wasm-policy.ts'
 import { parseWorld } from '../src/world.ts'
@@ -96,12 +97,36 @@ export async function buildGame(dir: string, defaultPhysics = 'public/physics.wa
 
 // Single-file games select a fixed host engine and contain data only.
 export function dataProject(dir: string) {
-  const raw = input(join(dir, 'game.json'), 2048)!
+  const raw = input(join(dir, 'game.json'), sandboxLimits['game.json'])!
   const text = new TextDecoder('utf-8', { fatal: true }).decode(raw)
   const engine = validate('game.json', () => JSON.parse(text))?.engine
-  if (engine === undefined) return
+  if (engine === undefined || engine === 'wasm-v1') return
   const spec = validate('game.json', () => (engine === 'worlds-v1' ? parseWorlds(text) : parsePond(text)))
   const bytes = Buffer.from(JSON.stringify(spec))
   if (bytes.length > 2048) throw Error('Game exceeds 2048 bytes after encoding.')
   return { spec, files: { 'game.json': bytes } }
+}
+
+// Generic zero-import wasm-v1 sandbox project: game.json + game.wasm + optional assets/*.
+export function sandboxProject(dir: string) {
+  const raw = input(join(dir, 'game.json'), sandboxLimits['game.json'])!
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(raw)
+  const parsed = validate('game.json', () => JSON.parse(text))
+  if (parsed?.engine !== 'wasm-v1') return
+  const spec = validate('game.json', () => parseSandbox(text))
+  const wasm = input(join(dir, 'game.wasm'), sandboxLimits['game.wasm'])!
+  validate('game.wasm', () => checkModule(wasm, 'game'))
+  const manifestBytes = Buffer.from(JSON.stringify(spec))
+  const files: Record<string, Uint8Array> = {
+    'game.json': manifestBytes,
+    'game.wasm': wasm,
+  }
+  let total = manifestBytes.byteLength + wasm.byteLength
+  for (const rel of spec.assets) {
+    const asset = input(join(dir, rel), sandboxLimits.asset)!
+    total += asset.byteLength
+    if (total > sandboxLimits.total) throw Error('Sandbox package exceeds 32 MiB limit.')
+    files[rel] = asset
+  }
+  return { spec, files }
 }

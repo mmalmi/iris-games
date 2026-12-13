@@ -10,11 +10,24 @@ import {
 } from '@hashtree/core'
 import { gameLimits } from './game-spec.ts'
 import { gameTarget, parseCid } from './haps-address.ts'
+import { isSandboxAsset, sandboxLimits } from './sandbox/spec.ts'
 
 export const hapsFileLimit = 128
 const jsonLimit = 16 * 1024
 const decoder = new TextDecoder('utf-8', { fatal: true })
-type Read = (hash: Uint8Array, limit: number, signal: AbortSignal) => Promise<Uint8Array>
+export type LoadProgress = {
+  phase: 'discover' | 'download' | 'verify'
+  loaded?: number
+  total?: number
+  filesDone?: number
+  filesTotal?: number
+}
+type Read = (
+  hash: Uint8Array,
+  limit: number,
+  signal: AbortSignal,
+  onChunk?: (bytes: number) => void,
+) => Promise<Uint8Array>
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -42,10 +55,16 @@ async function checked(hash: Uint8Array, bytes: Uint8Array, limit: number) {
 
 // Haps stores the file manifest and each supported file in a single object
 // (at most the default 2 MiB chunk). Don't follow pointers inside game bytes.
-async function object(cid: ReturnType<typeof parseCid>, limit: number, read: Read, signal: AbortSignal) {
+async function object(
+  cid: ReturnType<typeof parseCid>,
+  limit: number,
+  read: Read,
+  signal: AbortSignal,
+  onChunk?: (bytes: number) => void,
+) {
   signal.throwIfAborted()
   const max = limit + (cid.key ? 28 : 0) // Largest supported encryption overhead, including IV
-  const raw = await checked(cid.hash, await read(cid.hash, max, signal), max)
+  const raw = await checked(cid.hash, await read(cid.hash, max, signal, onChunk), max)
   const bytes = cid.key ? await decryptObject(raw, cid.key) : raw
   signal.throwIfAborted()
   if (bytes.length > limit) throw Error('Oversized Haps object.')
@@ -56,7 +75,12 @@ export async function readHapsJson(cid: string, read: Read, signal: AbortSignal)
   return JSON.parse(decoder.decode(await object(parseCid(cid), jsonLimit, read, signal)))
 }
 
-export async function readHapsFiles(event: unknown, read: Read, signal: AbortSignal) {
+export async function readHapsFiles(
+  event: unknown,
+  read: Read,
+  signal: AbortSignal,
+  onProgress?: (progress: LoadProgress) => void,
+) {
   const release = content(event)
   const spec = release.package
   if (
@@ -71,41 +95,93 @@ export async function readHapsFiles(event: unknown, read: Read, signal: AbortSig
   )
     throw Error('Select a self-contained Iris game.')
 
-  return readHapsManifest(release.manifest, read, signal)
+  return readHapsManifest(release.manifest, read, signal, onProgress)
 }
 
-export async function readHapsManifest(cid: string, read: Read, signal: AbortSignal) {
+export async function readHapsManifest(
+  cid: string,
+  read: Read,
+  signal: AbortSignal,
+  onProgress?: (progress: LoadProgress) => void,
+) {
   const manifest = await readHapsJson(cid, read, signal)
   if (!record(manifest) || manifest.schema !== 'haps.files.v1' || !Array.isArray(manifest.files))
     throw Error('Invalid Haps file manifest.')
-  const limits: Record<string, number> = manifest.files.length === 1 ? { 'game.json': 2048 } : gameLimits
-  if (manifest.files.length !== Object.keys(limits).length) throw Error('Incomplete game manifest.')
+
+  const paths = manifest.files.map((f) => (record(f) && typeof f.path === 'string' ? f.path : ''))
+  const isSandbox = paths.includes('game.json') && paths.includes('game.wasm')
   const files = new Map<string, { cid: ReturnType<typeof parseCid>; size: number }>()
-  for (const file of manifest.files) {
-    if (
-      !record(file) ||
-      typeof file.path !== 'string' ||
-      !Object.hasOwn(limits, file.path) ||
-      files.has(file.path) ||
-      file.executable !== false ||
-      typeof file.size !== 'number' ||
-      !Number.isSafeInteger(file.size) ||
-      file.size < 1 ||
-      file.size > limits[file.path]
-    )
-      throw Error('Invalid game file in Haps package.')
-    files.set(file.path, { cid: parseCid(file.cid), size: file.size })
+
+  if (isSandbox) {
+    if (manifest.files.length > sandboxLimits.assets + 2) throw Error('Too many files in game manifest.')
+    let totalSize = 0
+    for (const file of manifest.files) {
+      if (
+        !record(file) ||
+        typeof file.path !== 'string' ||
+        files.has(file.path) ||
+        file.executable !== false ||
+        typeof file.size !== 'number' ||
+        !Number.isSafeInteger(file.size) ||
+        file.size < 1
+      )
+        throw Error('Invalid game file in Haps package.')
+      const limit =
+        file.path === 'game.json'
+          ? sandboxLimits['game.json']
+          : file.path === 'game.wasm'
+            ? sandboxLimits['game.wasm']
+            : isSandboxAsset(file.path)
+              ? sandboxLimits.asset
+              : 0
+      if (!limit || file.size > limit) throw Error('Invalid game file in Haps package.')
+      totalSize += file.size
+      if (totalSize > sandboxLimits.total) throw Error('Game package exceeds size limit.')
+      files.set(file.path, { cid: parseCid(file.cid), size: file.size })
+    }
+  } else {
+    const limits: Record<string, number> = manifest.files.length === 1 ? { 'game.json': 2048 } : gameLimits
+    if (manifest.files.length !== Object.keys(limits).length) throw Error('Incomplete game manifest.')
+    for (const file of manifest.files) {
+      if (
+        !record(file) ||
+        typeof file.path !== 'string' ||
+        !Object.hasOwn(limits, file.path) ||
+        files.has(file.path) ||
+        file.executable !== false ||
+        typeof file.size !== 'number' ||
+        !Number.isSafeInteger(file.size) ||
+        file.size < 1 ||
+        file.size > limits[file.path]
+      )
+        throw Error('Invalid game file in Haps package.')
+      files.set(file.path, { cid: parseCid(file.cid), size: file.size })
+    }
   }
   // Validate the entire, exact file set before asking for any payload blocks.
-  return new Map(
-    await Promise.all(
-      Array.from(files, async ([name, { cid, size }]) => {
-        const bytes = await object(cid, size, read, signal)
-        if (bytes.length !== size) throw Error('Incomplete game file.')
-        return [name, bytes] as const
-      }),
-    ),
+  const total = Array.from(files.values()).reduce((sum, f) => sum + f.size, 0)
+  const filesTotal = files.size
+  let loaded = 0
+  let filesDone = 0
+  onProgress?.({ phase: 'download', loaded: 0, total, filesDone: 0, filesTotal })
+  const entries = await Promise.all(
+    Array.from(files, async ([name, { cid, size }]) => {
+      let fileSeen = 0
+      const bytes = await object(cid, size, read, signal, (delta) => {
+        const next = Math.min(size, fileSeen + delta)
+        loaded += next - fileSeen
+        fileSeen = next
+        onProgress?.({ phase: 'download', loaded: Math.min(loaded, total), total, filesDone, filesTotal })
+      })
+      if (bytes.length !== size) throw Error('Incomplete game file.')
+      if (fileSeen < size) loaded += size - fileSeen
+      filesDone++
+      onProgress?.({ phase: 'download', loaded: Math.min(loaded, total), total, filesDone, filesTotal })
+      return [name, bytes] as const
+    }),
   )
+  onProgress?.({ phase: 'verify', loaded: total, total, filesDone: filesTotal, filesTotal })
+  return new Map(entries)
 }
 
 export function hapsBlockPath(hash: Uint8Array) {
@@ -143,9 +219,9 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
   const root = nhashDecode(name)
   if (nhashEncode(root) !== name) throw Error('Invalid Haps payload.')
   const cache = new Map<string, Promise<Uint8Array>>()
-  let remaining = 8 * 1024 * 1024
-  let lookups = 64
-  function tree(limit: number, abort: AbortSignal) {
+  let remaining = 32 * 1024 * 1024
+  let totalLookups = 512
+  function tree(limit: number, abort: AbortSignal, stepLookups = 64) {
     const readonly = async (): Promise<never> => {
       throw Error('Read-only catalog.')
     }
@@ -157,7 +233,7 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
         async get(hash) {
           abort.throwIfAborted()
           // Count cache hits too, so repeated fanout links cannot expand forever.
-          if (--lookups < 0) throw Error('Too many Haps blocks.')
+          if (--stepLookups < 0 || --totalLookups < 0) throw Error('Too many Haps blocks.')
           const key = toHex(hash)
           let pending = cache.get(key)
           if (!pending) {
@@ -176,7 +252,7 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
       },
     })
   }
-  return async (hash, limit, request) => {
+  return async (hash, limit, request, onChunk) => {
     const abort = signal === request ? signal : AbortSignal.any([signal, request])
     const entry = await tree(64 * 1024, abort).resolvePath(root, hapsBlockPath(hash), abort)
     if (!entry || (entry.type !== LinkType.Blob && entry.type !== LinkType.File))
@@ -184,6 +260,7 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
     const bytes = await tree(limit + 28, abort).get(entry.cid, { maxBytes: limit })
     abort.throwIfAborted()
     if (!bytes) throw Error('Missing Haps file.')
+    onChunk?.(bytes.byteLength)
     return bytes
   }
 }

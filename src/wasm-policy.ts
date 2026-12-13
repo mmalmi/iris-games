@@ -1,4 +1,5 @@
 import { gameLimits } from './game-spec.ts'
+import { sandboxLimits } from './sandbox/spec.ts'
 
 // Numeric core Wasm only, plus bounded funcref dispatch for Rust. This policy
 // constrains storage and the ABI. Execution still needs a killable worker.
@@ -16,7 +17,9 @@ const physics = {
   positions: '>i',
 }
 const rules = { reset: 'i>', tick: 'iiiddd>i' }
-const optional = { speed: '>d', cue: '>i' }
+const optionalRules = { speed: '>d', cue: '>i' }
+const game = { memory: 'memory', init: 'ii>i', step: 'f>i' }
+const optionalGame = { load_save: 'i>i', write_save: '>i' }
 
 function check(ok: boolean, what = 'malformed module'): asserts ok {
   if (!ok) throw new Error('Wasm policy: ' + what)
@@ -126,9 +129,11 @@ function body(r: Reader) {
   }
 }
 
-export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules'): void {
+export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules' | 'game'): void {
   const engine = role === 'physics'
-  check(bytes.length <= gameLimits[engine ? 'physics.wasm' : 'rules.wasm'], 'module too large')
+  const isGame = role === 'game'
+  const maxBytes = isGame ? sandboxLimits['game.wasm'] : gameLimits[engine ? 'physics.wasm' : 'rules.wasm']
+  check(bytes.length <= maxBytes, 'module too large')
   check(bytes.buffer instanceof ArrayBuffer, 'shared module bytes')
   const input = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const file = new Reader(input)
@@ -138,6 +143,11 @@ export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules'): void 
   const exports = new Map<string, string>()
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   let sections = 0
+  const maxTypes = isGame ? 2048 : 1024
+  const maxFuncs = isGame ? 8192 : 4096
+  const maxGlobals = isGame ? 512 : 256
+  const maxData = isGame ? 512 : 256
+  const maxBody = isGame ? 256 * 1024 : 128 * 1024
   while (!file.done) {
     check(++sections <= 128, 'too many sections')
     const id = file.byte()
@@ -145,24 +155,24 @@ export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules'): void 
     if (id === 0) continue
     check(id !== 8, 'start function forbidden')
     if (id === 1)
-      r.vector(1024, () => {
+      r.vector(maxTypes, () => {
         check(r.byte() === 0x60, 'unsupported type')
         const params = Array.from({ length: r.uint(32) }, () => r.numeric()).join('')
         types.push(params + '>' + (r.uint(1) ? r.numeric() : ''))
       })
     else if (id === 2) check(r.uint() === 0, 'imports forbidden')
-    else if (id === 3) r.vector(4096, () => functions.push(types[r.uint()]))
+    else if (id === 3) r.vector(maxFuncs, () => functions.push(types[r.uint()]))
     else if (id === 4 || id === 5)
       r.vector(1, () => {
         if (id === 4) check(r.byte() === 0x70, 'expected funcref table')
         check(r.byte() === 1, 'expected bounded unshared 32-bit memory or table')
         const min = r.uint(),
           max = r.uint()
-        const limit = id === 4 ? 4096 : engine ? 512 : 64 // Table entries or 64 KiB pages.
+        const limit = id === 4 ? 4096 : isGame ? 1024 : engine ? 512 : 64 // Table entries or 64 KiB pages.
         check(min <= max && max <= limit, 'memory or table limit exceeded')
       })
     else if (id === 6)
-      r.vector(256, () => {
+      r.vector(maxGlobals, () => {
         r.numeric()
         r.byte() // mutability
         r.constant()
@@ -181,19 +191,22 @@ export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules'): void 
         r.offset()
         r.vector(4096, () => r.uint())
       })
-    else if (id === 10) r.vector(4096, () => body(new Reader(r.take(r.uint(128 * 1024)))))
+    else if (id === 10) r.vector(maxFuncs, () => body(new Reader(r.take(r.uint(maxBody)))))
     else if (id === 11)
-      r.vector(256, () => {
+      r.vector(maxData, () => {
         if (r.uint(1) === 0) r.offset()
         r.take()
       })
-    else check(id === 12 && r.uint() <= 256, 'unsupported section')
+    else check(id === 12 && r.uint() <= maxData, 'unsupported section')
     check(r.done)
   }
   check(WebAssembly.validate(input), 'invalid module')
-  for (const [name, type] of Object.entries(engine ? physics : rules))
+  const required = isGame ? game : engine ? physics : rules
+  for (const [name, type] of Object.entries(required))
     check(exports.get(name) === type, 'expected ' + role + ' export ' + name)
-  if (!engine)
-    for (const [name, type] of Object.entries(optional))
+  if (!engine) {
+    const opt = isGame ? optionalGame : optionalRules
+    for (const [name, type] of Object.entries(opt))
       check(!exports.has(name) || exports.get(name) === type, 'invalid ' + name + ' export')
+  }
 }
