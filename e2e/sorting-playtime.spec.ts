@@ -1,0 +1,207 @@
+import { expect, test } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { decode } from 'nostr-tools/nip19'
+import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
+import { PLAYTIME_STORAGE_KEY } from '../src/playtime'
+
+const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
+const shelfAuthor = decode(lock.publisher).data as string
+
+async function mockListing(name: string, title: string, description: string, createdAt: number, key: Uint8Array) {
+  const game = {
+    ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
+    title,
+  }
+  const { blocks, release, put } = await buildCatalog({ 'game.json': json(game) })
+  const pkg = { ...release.package, name }
+  const releaseEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: createdAt,
+      tags: [['d', `haps/release/${name}/1.0.0/iris-game-v1`]],
+      content: JSON.stringify({ ...release, package: pkg }),
+    },
+    key,
+  )
+  const cid = await put(json(releaseEvent))
+  const { payload } = await upload(blocks)
+  return finalizeEvent(
+    {
+      kind: 32267,
+      created_at: createdAt,
+      tags: [
+        ['d', name],
+        ['name', title],
+        ['summary', description],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description,
+        card: cid,
+        releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    key,
+  )
+}
+
+test('store sort pills switch between For you, Hot, Latest and Most played with local linear taste and playtime', async ({
+  page,
+}) => {
+  const now = Math.floor(Date.now() / 1000)
+  const sandboxStudioSk = generateSecretKey()
+  const arcadeStudioSk = generateSecretKey()
+  const arcadeStudio = getPublicKey(arcadeStudioSk)
+
+  const voxelListing = await mockListing(
+    'voxel-orbit',
+    'Voxel Orbit',
+    'Build voxel islands and multiplayer worlds with friends.',
+    now - 86_400 * 12,
+    sandboxStudioSk,
+  )
+  const newestArcade = await mockListing(
+    'turbo-hop',
+    'Turbo Hop',
+    'Fast single player arcade jumps.',
+    now - 60,
+    arcadeStudioSk,
+  )
+
+  await page.routeWebSocket('**/*', (ws) => {
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter.kinds?.includes(32267)) {
+        ws.send(JSON.stringify(['EVENT', id, voxelListing]))
+        ws.send(JSON.stringify(['EVENT', id, newestArcade]))
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+
+  // Seed local guest gaming history: 2.5h played in Iris Worlds (Sandbox / Multiplayer)
+  // and 20m in Turbo Hop. Never leaves localStorage.
+  const worldsKey = `${shelfAuthor}/iris-worlds`
+  const turboKey = `${arcadeStudio}/turbo-hop`
+  const seededHistory = {
+    v: 1,
+    buckets: {
+      guest: {
+        updatedAt: now - 300,
+        searches: [],
+        games: {
+          [worldsKey]: {
+            key: worldsKey,
+            author: shelfAuthor,
+            name: 'Iris Worlds',
+            genre: 'Sandbox',
+            mode: 'Multiplayer',
+            description: 'Build your own planet and explore it with friends.',
+            playSeconds: 9000,
+            sessions: 4,
+            lastPlayedAt: now - 300,
+          },
+          [turboKey]: {
+            key: turboKey,
+            author: arcadeStudio,
+            name: 'Turbo Hop',
+            genre: 'Arcade',
+            mode: 'Single player',
+            description: 'Fast single player arcade jumps.',
+            playSeconds: 1200,
+            sessions: 1,
+            lastPlayedAt: now - 7200,
+          },
+        },
+      },
+    },
+  }
+
+  await page.addInitScript(
+    ({ key, value }) => {
+      if (!localStorage.getItem(key)) localStorage.setItem(key, value)
+    },
+    { key: PLAYTIME_STORAGE_KEY, value: JSON.stringify(seededHistory) },
+  )
+
+  await page.goto('/?games')
+  await expect(page.getByRole('link', { name: 'Play Voxel Orbit' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Play Turbo Hop' })).toBeVisible()
+
+  // Playtime badges render on played cards.
+  const worldsCard = page.locator('article', { has: page.getByRole('link', { name: 'Play Iris Worlds' }) })
+  await expect(worldsCard).toContainText('2.5h played')
+  const turboCard = page.locator('article', { has: page.getByRole('link', { name: 'Play Turbo Hop' }) })
+  await expect(turboCard).toContainText('20m played')
+
+  // Default For you uses local linear taste: unseen Sandbox/Multiplayer Voxel Orbit
+  // ranks ahead of newer Arcade Turbo Hop, and shows the local-taste strip.
+  const titles = () => page.locator('.grid article h3').allTextContents()
+  await expect(page.getByText(/Tuned locally from 2 played games/)).toBeVisible()
+  await expect.poll(async () => {
+    const order = await titles()
+    return order.indexOf('Voxel Orbit') < order.indexOf('Turbo Hop')
+  }).toBe(true)
+
+  // Latest puts the brand-new Turbo Hop at #1.
+  await page.getByRole('button', { name: 'Latest', exact: true }).click()
+  await expect.poll(async () => (await titles())[0]).toBe('Turbo Hop')
+
+  // Most played puts Iris Worlds (2.5h) #1 and Turbo Hop (20m) #2.
+  await page.getByRole('button', { name: 'Most played', exact: true }).click()
+  await expect.poll(async () => (await titles()).slice(0, 2)).toEqual(['Iris Worlds', 'Turbo Hop'])
+
+  // Selected sort persists across reload.
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Most played', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+
+  // Hot ranks without personal linear bias (fresh Turbo Hop outranks stale Voxel Orbit).
+  await page.getByRole('button', { name: 'Hot', exact: true }).click()
+  await expect.poll(async () => {
+    const order = await titles()
+    return order.indexOf('Turbo Hop') < order.indexOf('Voxel Orbit')
+  }).toBe(true)
+
+  // Resetting taste in For you clears personalized tuning while keeping tracked playtime hours.
+  await page.getByRole('button', { name: 'For you', exact: true }).click()
+  await page.getByRole('button', { name: 'Reset taste', exact: true }).click()
+  await expect(page.getByText(/Tuned locally/)).toHaveCount(0)
+  await expect(worldsCard).toContainText('2.5h played')
+
+  // Narrow mobile viewport (360px) stays free of horizontal overflow.
+  await page.setViewportSize({ width: 360, height: 740 })
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)
+  expect(overflow).toBe(false)
+})
+
+test('playing Pond Hop records active local play session without external requests', async ({
+  page,
+  baseURL,
+}) => {
+  const external: string[] = []
+  page.on('request', (r) => {
+    if (!r.url().startsWith(baseURL + '/')) external.push(r.url())
+  })
+  await page.goto('/?pond')
+  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+  await page.keyboard.press('Space')
+  await page.waitForTimeout(1200)
+  // Leave Pond Hop back to the Store; unmount flushes active session cleanly.
+  await page.getByRole('link', { name: 'Games', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+
+  const stored = await page.evaluate((key) => JSON.parse(localStorage.getItem(key) || 'null'), PLAYTIME_STORAGE_KEY)
+  const pondKey = `${shelfAuthor}/pond-hop`
+  expect(stored?.buckets?.guest?.games?.[pondKey]?.sessions).toBeGreaterThanOrEqual(1)
+  expect(stored?.buckets?.guest?.games?.[pondKey]?.playSeconds).toBeGreaterThanOrEqual(1)
+  expect(external).toEqual([])
+})

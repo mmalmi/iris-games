@@ -18,7 +18,23 @@
     watchPublishers,
   } from './publisher-directory'
   import { discoverGames, isListingImage, type Listing } from './haps'
-  import { coverStyle, mergeStoreGames, type StoreGame } from './store-catalog'
+  import {
+    STORE_SORT_OPTIONS,
+    coverStyle,
+    mergeStoreGames,
+    parseStoreSort,
+    sortStoreGames,
+    type StoreGame,
+    type StoreSort,
+  } from './store-catalog'
+  import { formatPlaytime } from './playtime'
+  import {
+    clearPersonalTaste,
+    gamePersonal,
+    noteGameAction,
+    noteGameSearch,
+    syncGamePersonal,
+  } from './game-linear-store'
   import { canShortcut } from './shortcuts'
   import worldHero from './covers/worlds-wide.webp'
   import pondHero from './covers/pond-wide.webp'
@@ -39,7 +55,8 @@
     if (linked) history.replaceState(null, '', gameLibrary)
     linked = false
   }
-  function openListing(listing: Listing) {
+  function openListing(listing: Listing, game?: StoreGame) {
+    if (game) noteGameAction(activeViewer, game, 'open')
     selectedListing = listing
     haps = true
   }
@@ -146,11 +163,35 @@
       catalogAbort = new AbortController()
       void refreshCatalog(catalogAbort.signal)
     }
-    return () => catalogAbort?.abort()
+    const onReturn = () => {
+      syncGamePersonal(activeViewer, allGames, (author) => relationshipFor($publisherDirectory, author))
+    }
+    window.addEventListener('focus', onReturn)
+    window.addEventListener('pageshow', onReturn)
+    return () => {
+      catalogAbort?.abort()
+      window.removeEventListener('focus', onReturn)
+      window.removeEventListener('pageshow', onReturn)
+    }
   })
   let index = 0,
     query = '',
     savedOnly = false
+  const sortKey = 'iris-games.sort.v1'
+  let sort: StoreSort = 'for-you'
+  try {
+    sort = parseStoreSort(localStorage.getItem(sortKey))
+  } catch {
+    /* Optional preference. */
+  }
+  function setSort(next: StoreSort) {
+    sort = next
+    try {
+      localStorage.setItem(sortKey, next)
+    } catch {
+      /* Optional preference. */
+    }
+  }
   const savedKey = 'iris-games.saved'
   let saved: string[] = []
   try {
@@ -167,22 +208,34 @@
   } catch {
     /* Saving is optional. */
   }
-  function toggle(url: string) {
-    saved = saved.includes(url) ? saved.filter((v) => v !== url) : [...saved, url]
+  function toggle(game: StoreGame) {
+    const adding = !saved.includes(game.url)
+    saved = adding ? [...saved, game.url] : saved.filter((v) => v !== game.url)
+    noteGameAction(activeViewer, game, adding ? 'save' : 'unsave')
     try {
       localStorage.setItem(savedKey, JSON.stringify(saved))
     } catch {
       message = 'Your changes will last until you leave this page.'
     }
   }
+  $: activeViewer = account?.pubkey ?? $publisherDirectory.viewer
   $: allGames = mergeStoreGames(bundledGames, discovered, shelf.author, (author) =>
     relationshipFor($publisherDirectory, author),
   )
+  $: syncGamePersonal(activeViewer, allGames, (author) => relationshipFor($publisherDirectory, author))
   $: choices = allGames.map((g) => ({ name: g.name, link: new URL(g.url, location.href).href }))
   $: heroGames = allGames.filter((g) => Boolean(g.hero))
   $: hero = heroGames[index % heroGames.length] ?? allGames[0]
   $: heroLink = choices.find((c) => c.name === hero.name)?.link ?? choices[0].link
-  $: filtered = allGames.filter(
+  $: sortedGames = sortStoreGames(allGames, {
+    sort,
+    shelfAuthor: shelf.author,
+    relationship: (author) => relationshipFor($publisherDirectory, author),
+    playtimeFor: (key) => $gamePersonal.history[key],
+    personalScoreFor: (key) => $gamePersonal.scores.get(key),
+    query,
+  })
+  $: filtered = sortedGames.filter(
     (g) =>
       (!savedOnly || saved.includes(g.url)) &&
       [
@@ -287,7 +340,9 @@
             onclick={(e) => {
               if (hero.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
                 e.preventDefault()
-                openListing(hero.listing)
+                openListing(hero.listing, hero)
+              } else {
+                noteGameAction(activeViewer, hero, 'open')
               }
             }}><Icon name="play" size={16} /> Play now</a
           >
@@ -296,7 +351,10 @@
             title="Invite to play (J)"
             aria-label="Invite to play"
             aria-keyshortcuts="J"
-            onclick={() => social.show('invite')}><Icon name="friends" /> Invite</button
+            onclick={() => {
+              noteGameAction(activeViewer, hero, 'invite')
+              social.show('invite')
+            }}><Icon name="friends" /> Invite</button
           >
         </div>
       </div>
@@ -334,6 +392,15 @@
             <span class="discovering" aria-live="polite">Discovering…</span>
           {/if}
         </div>
+        <div class="sort-pills" role="group" aria-label="Sort games">
+          {#each STORE_SORT_OPTIONS as option (option.id)}
+            <button
+              type="button"
+              aria-pressed={sort === option.id}
+              onclick={() => setSort(option.id)}>{option.label}</button
+            >
+          {/each}
+        </div>
         <label class="search"
           ><Icon name="search" size={18} /><input
             aria-label="Search games"
@@ -346,22 +413,43 @@
               if (e.key === 'Escape') {
                 query = ''
                 search.blur()
+              } else if (e.key === 'Enter' && query.trim().length >= 2) {
+                noteGameSearch(activeViewer, query)
               }
             }}
           />{#if !query}<kbd>/</kbd>{/if}</label
         >
       </div>
+      {#if sort === 'for-you' && $gamePersonal.summary.hasData && !query.trim()}
+        {@const summary = $gamePersonal.summary}
+        {@const totalLabel = formatPlaytime(summary.totalPlaySeconds).replace(/ played$/, '')}
+        <div class="taste-note">
+          <span>
+            {#if summary.playedGames > 0}
+              Tuned locally from {summary.playedGames} played {summary.playedGames === 1 ? 'game' : 'games'}{#if totalLabel}
+                {' '}({totalLabel}){/if}
+            {:else}
+              Tuned locally from your activity
+            {/if}
+          </span>
+          <button type="button" onclick={() => clearPersonalTaste(activeViewer)}>Reset taste</button>
+        </div>
+      {/if}
       <div class="grid">
         {#each filtered as game (game.key)}
+          {@const playedLabel = formatPlaytime($gamePersonal.history[game.key]?.playSeconds ?? 0)}
           <article>
             <a
               class="tile"
               href={game.url}
               aria-label={'Play ' + game.name}
               onclick={(e) => {
+                if (query.trim().length >= 2) noteGameSearch(activeViewer, query)
                 if (game.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
                   e.preventDefault()
-                  openListing(game.listing)
+                  openListing(game.listing, game)
+                } else {
+                  noteGameAction(activeViewer, game, 'open')
                 }
               }}
             >
@@ -417,14 +505,17 @@
                 {#if game.description}
                   <p class="blurb">{game.description}</p>
                 {/if}
-                <div class="tags"><span>{game.genre}</span><span>{game.mode}</span></div>
+                <div class="tags">
+                  <span>{game.genre}</span><span>{game.mode}</span>
+                  {#if playedLabel}<span class="played">{playedLabel}</span>{/if}
+                </div>
               </div>
             </a>
             <button
               class="save"
               aria-pressed={saved.includes(game.url)}
               aria-label={(saved.includes(game.url) ? 'Unsave ' : 'Save ') + game.name}
-              onclick={() => toggle(game.url)}
+              onclick={() => toggle(game)}
               ><Icon name={saved.includes(game.url) ? 'saved' : 'heart'} /></button
             >
           </article>
@@ -755,9 +846,59 @@
   .filter {
     justify-content: space-between;
     margin: 16px 0 20px;
-    height: 72px;
+    min-height: 72px;
     border-bottom: 1px solid #ffffff1a;
     gap: 16px;
+  }
+  .sort-pills {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: auto;
+    padding: 3px;
+    border-radius: 999px;
+    background: #ffffff08;
+    border: 1px solid #ffffff12;
+  }
+  .sort-pills button {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 560;
+    color: var(--soft);
+    white-space: nowrap;
+  }
+  .sort-pills button:hover {
+    color: white;
+    background: #ffffff10;
+  }
+  .sort-pills button[aria-pressed='true'] {
+    color: var(--lime);
+    background: #d5ff781c;
+    box-shadow: inset 0 0 0 1px #d5ff7836;
+  }
+  .taste-note {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: -8px 0 14px;
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .taste-note button {
+    font-size: 13px;
+    color: var(--soft);
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: #ffffff0a;
+    white-space: nowrap;
+    flex: none;
+  }
+  .taste-note button:hover {
+    color: white;
+    background: #ffffff18;
   }
   .tabs button {
     font-size: 19px;
@@ -902,6 +1043,11 @@
     border-radius: 16px;
     color: #dadaee;
   }
+  .tags span.played {
+    background: #d5ff7816;
+    color: var(--lime);
+    box-shadow: inset 0 0 0 1px #d5ff782b;
+  }
   .save {
     position: absolute;
     right: 11px;
@@ -939,6 +1085,31 @@
   .tabs button:hover {
     color: white;
   }
+  @media (max-width: 960px) {
+    .filter {
+      flex-wrap: wrap;
+      row-gap: 10px;
+      padding: 10px 0 12px;
+      min-height: 0;
+    }
+    .tabs {
+      min-height: 44px;
+    }
+    .sort-pills {
+      order: 3;
+      margin-left: 0;
+      width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .sort-pills button {
+      flex: 1 0 auto;
+      padding: 0 9px;
+    }
+    .sort-pills::-webkit-scrollbar {
+      display: none;
+    }
+  }
   @media (max-width: 860px) {
     .hero {
       height: 325px;
@@ -965,7 +1136,6 @@
     }
     .filter {
       margin: 8px 0 15px;
-      height: 65px;
     }
     header .rail {
       gap: 26px;

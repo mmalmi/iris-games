@@ -14,6 +14,8 @@
   import { mini } from './catalog'
   import { parseWorlds, type WorldsSpec } from './worlds-spec'
   import { shelf } from './shelf'
+  import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from './playtime'
+  import { readSavedViewer } from './publisher-directory'
   import { loadPhysics } from './physics'
   import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World, type Item } from './world'
   import { readLocation, writeLocation, samePose, type PoseState, type SavedLocation } from './location'
@@ -229,6 +231,8 @@
   let account: Account | undefined
   let streaming = false
   let broadcastPanel = false
+  let playSession: PlaySessionController | undefined
+  $: playSession?.setPaused(!ready || Boolean(failure) || Boolean(panel) || broadcastPanel)
   $: streamAudio = streaming && volume && ready && landed ? sound.capture() : undefined
   $: if (!streaming) sound.stopCapture()
   function pauseForStream(active: boolean) {
@@ -881,6 +885,22 @@
         await loadLink(!collection)
         ready = true
         saveLocation(true)
+        if (!playSession && (!folder || query)) {
+          const meta = resolveGameMetaFromSearch(query || location.search, {
+            key: `${shelf.author}/iris-worlds`,
+            author: shelf.author,
+            name: gamePackage?.world.name ?? collection?.title ?? shelf.worlds.title,
+            genre: 'Sandbox',
+            mode: 'Multiplayer',
+            description: shelf.worlds.objective,
+          })
+          if (meta) {
+            playSession = startPlaySession(meta, {
+              viewer: () => account?.pubkey ?? readSavedViewer(),
+              paused: Boolean(panel) || broadcastPanel,
+            })
+          }
+        }
         if (landed) void tick().then(() => canvas.focus({ preventScroll: true }))
       })
       .catch((e) => {
@@ -893,6 +913,8 @@
         if (!gameLink && !folder) console.error(e)
       })
     return () => {
+      playSession?.stop()
+      playSession = undefined
       saveLocation(true)
       stopPreview()
       startup.abort()

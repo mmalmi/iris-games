@@ -11,6 +11,8 @@
   import Live from './live/Live.svelte'
   import Profile from './live/Profile.svelte'
   import { parsePond, type PondSpec } from './pond/spec'
+  import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from './playtime'
+  import { readSavedViewer } from './publisher-directory'
   export let pond: { spec: PondSpec; scoreId: string } | undefined = undefined
   let spec = pond?.spec
   let failed = false
@@ -38,6 +40,28 @@
     streaming = false
   let audio: MediaStream | undefined
   let account: Account | undefined
+  let playSession: PlaySessionController | undefined
+  $: if (spec && !playSession) {
+    const meta = resolveGameMetaFromSearch(location.search, {
+      key: `${shelf.author}/pond-hop`,
+      author: shelf.author,
+      name: spec.title,
+      genre: 'Arcade',
+      mode: 'Single player',
+      description: spec.objective,
+    })
+    if (meta) {
+      playSession = startPlaySession(meta, {
+        viewer: () => account?.pubkey ?? readSavedViewer(),
+        paused,
+      })
+    }
+  }
+  $: playSession?.setPaused(paused || !spec)
+  onMount(() => () => {
+    playSession?.stop()
+    playSession = undefined
+  })
   function pause(active: boolean) {
     paused = active
     if (!active) canvas()?.focus({ preventScroll: true })

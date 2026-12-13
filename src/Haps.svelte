@@ -7,6 +7,7 @@
   import { gameQuery, parseAddress, type GameAddress } from './haps-address'
   import { discoverGames, downloadGame, downloadPin, type Listing, type LoadProgress } from './haps'
   import { formatGameTitle } from './store-catalog'
+  import { formatPlaytime, readViewerHistory, recordGameAction } from './playtime'
   import Icon from './Icon.svelte'
   import ProgressBar from './ProgressBar.svelte'
   import Publisher from './Publisher.svelte'
@@ -32,6 +33,12 @@
   $: dialogTitle =
     selected?.title || (address ? formatGameTitle(address.name) : linked || selected ? 'Open game' : 'Haps games')
   $: screenshots = selected?.images ?? []
+  $: activePlayedLabel =
+    address && !address.nhash
+      ? formatPlaytime(
+          readViewerHistory($publisherDirectory.viewer).games[`${address.author}/${address.name}`]?.playSeconds ?? 0,
+        )
+      : ''
   $: matches = results.filter((item) =>
     [
       item.title ?? '',
@@ -147,6 +154,16 @@
         return
       }
       progressLabel = 'Opening ' + (game.title || formatGameTitle(game.name)) + '…'
+      recordGameAction(
+        $publisherDirectory.viewer,
+        {
+          key: `${game.author}/${game.name}`,
+          author: game.author,
+          name: game.title || formatGameTitle(game.name),
+          description: game.description,
+        },
+        'open',
+      )
       const latest = gameQuery(game)
       const pinned = [shelf.pond, shelf.worlds].find(
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === game.version,
@@ -209,7 +226,10 @@
           relationship={relationshipFor($publisherDirectory, address.author)}
           fallback={fallbackPublisher(address.author)}
           size={22}
-          suffix={selected ? 'v' + selected.version : address.version ? 'Archived release' : 'Latest release'}
+          suffix={
+            (selected ? 'v' + selected.version : address.version ? 'Archived release' : 'Latest release') +
+            (activePlayedLabel ? ' · ' + activePlayedLabel : '')
+          }
         />
       </div>
     {/if}

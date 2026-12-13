@@ -1,0 +1,410 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import {
+  IDLE_TIMEOUT_MS,
+  SESSION_GAP_SECONDS,
+  createActiveClock,
+  formatPlaytime,
+  readViewerHistory,
+  recordGameAction,
+  recordGamePlaytime,
+  recordGameSearch,
+  resetTasteHistory,
+  type HistoryStorage,
+} from '../src/playtime.ts'
+import {
+  GAME_LINEAR_FEATURE_COUNT,
+  scoreGameLinear,
+  trainGameLinearModel,
+  type RankableGame,
+} from '../src/game-linear.ts'
+import { sortStoreGames, type StoreGame } from '../src/store-catalog.ts'
+import type { PublisherRelationship } from '../src/publisher-trust.ts'
+
+function memoryStorage(): HistoryStorage {
+  const data = new Map<string, string>()
+  return {
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => {
+      data.set(key, value)
+    },
+    removeItem: (key) => {
+      data.delete(key)
+    },
+  }
+}
+
+function makeRel(overrides: Partial<PublisherRelationship> = {}): PublisherRelationship {
+  return {
+    self: false,
+    isRoot: false,
+    follows: false,
+    muted: false,
+    distance: null,
+    friendsCount: 0,
+    overmuted: false,
+    publicGraph: false,
+    ...overrides,
+  }
+}
+
+function makePubkey(): string {
+  return getPublicKey(generateSecretKey())
+}
+
+test('active playtime clock ignores AFK idle time, hidden tabs, blur and paused menus', () => {
+  let clockMs = 10_000
+  const clock = createActiveClock({ nowMs: () => clockMs, idleTimeoutMs: IDLE_TIMEOUT_MS })
+
+  // Active play for 25s with periodic input.
+  clockMs += 15_000
+  clock.recordInput()
+  clockMs += 10_000
+  assert.equal(clock.drainActiveMs(), 25_000)
+
+  // Player walks away for 3 hours with tab left open: only the remaining 50s of the 60s grace tail counts.
+  clockMs += 3 * 3_600_000
+  assert.equal(clock.isActive(), false)
+  assert.equal(clock.drainActiveMs(), IDLE_TIMEOUT_MS - 10_000)
+  // Staying idle adds 0 more ms.
+  clockMs += 600_000
+  assert.equal(clock.drainActiveMs(), 0)
+
+  // Player returns and presses a key, plays 20s, then pauses for 5 minutes.
+  clock.recordInput()
+  clockMs += 20_000
+  clock.setPaused(true)
+  clockMs += 300_000
+  assert.equal(clock.drainActiveMs(), 20_000)
+
+  // Unpause, play 10s, hide tab for 10 minutes, then blur.
+  clock.setPaused(false)
+  clockMs += 10_000
+  clock.setVisible(false)
+  clockMs += 600_000
+  assert.equal(clock.drainActiveMs(), 10_000)
+
+  clock.setVisible(true)
+  clockMs += 12_000
+  clock.setFocused(false)
+  clockMs += 120_000
+  assert.equal(clock.drainActiveMs(), 12_000)
+})
+
+test('local history tracks playtime, sessions, actions, formatting and taste reset without losing hours', () => {
+  const storage = memoryStorage()
+  const author = makePubkey()
+  const viewer = makePubkey()
+  const meta = {
+    key: `${author}/voxel-craft`,
+    author,
+    name: 'Voxel Craft',
+    genre: 'Sandbox',
+    mode: 'Multiplayer',
+    description: 'Build floating islands with friends.',
+  }
+
+  const t0 = 1_750_000_000
+  recordGamePlaytime(viewer, meta, 420, true, t0, storage)
+  // Another flush 30s later is the same session.
+  recordGamePlaytime(viewer, meta, 180, true, t0 + 30, storage)
+  // Returning after SESSION_GAP_SECONDS increments sessions.
+  recordGamePlaytime(viewer, meta, 3000, true, t0 + SESSION_GAP_SECONDS + 100, storage)
+
+  const bucket = readViewerHistory(viewer, storage)
+  assert.equal(bucket.games[meta.key].playSeconds, 3600)
+  assert.equal(bucket.games[meta.key].sessions, 2)
+
+  // Guest bucket remains cleanly isolated.
+  assert.deepEqual(readViewerHistory(null, storage).games, {})
+
+  recordGameAction(viewer, meta, 'save', t0 + 500, storage)
+  assert.equal(readViewerHistory(viewer, storage).games[meta.key].savedAt, t0 + 500)
+  recordGameAction(viewer, meta, 'unsave', t0 + 510, storage)
+  assert.equal(readViewerHistory(viewer, storage).games[meta.key].savedAt, undefined)
+
+  recordGameSearch(viewer, 'voxel sandbox', t0 + 520, storage)
+  assert.equal(readViewerHistory(viewer, storage).searches.length, 1)
+
+  // Resetting taste clears searches and sets tasteResetAt while preserving tracked playtime hours.
+  resetTasteHistory(viewer, t0 + 600, storage)
+  const afterReset = readViewerHistory(viewer, storage)
+  assert.equal(afterReset.games[meta.key].playSeconds, 3600)
+  assert.equal(afterReset.searches.length, 0)
+  assert.equal(afterReset.tasteResetAt, t0 + 600)
+
+  assert.equal(formatPlaytime(0), '')
+  assert.equal(formatPlaytime(14), '')
+  assert.equal(formatPlaytime(30), '<1m played')
+  assert.equal(formatPlaytime(90), '1m played')
+  assert.equal(formatPlaytime(3600), '1h played')
+  assert.equal(formatPlaytime(5400), '1.5h played')
+  assert.equal(formatPlaytime(360_000), '100h played')
+})
+
+test('Bayesian Ridge linear model trains on gaming history, lifts unseen matching games and respects taste reset', () => {
+  const storage = memoryStorage()
+  const viewer = makePubkey()
+  const sandboxPub = makePubkey()
+  const arcadePub = makePubkey()
+  const now = 1_750_000_000
+
+  const catalog: RankableGame[] = [
+    {
+      key: `${sandboxPub}/sky-blocks`,
+      packageName: 'sky-blocks',
+      name: 'Sky Blocks',
+      author: sandboxPub,
+      genre: 'Sandbox',
+      mode: 'Multiplayer',
+      description: 'Build floating voxel islands with friends.',
+    },
+    {
+      key: `${sandboxPub}/terra-forge`,
+      packageName: 'terra-forge',
+      name: 'Terra Forge',
+      author: sandboxPub,
+      genre: 'Sandbox',
+      mode: 'Multiplayer',
+      description: 'Sculpt terrain and craft voxel worlds together.',
+    },
+    {
+      key: `${sandboxPub}/island-craft`,
+      packageName: 'island-craft',
+      name: 'Island Craft',
+      author: sandboxPub,
+      genre: 'Sandbox',
+      mode: 'Multiplayer',
+      description: 'Cooperative island builder.',
+    },
+    {
+      key: `${sandboxPub}/voxel-frontier`,
+      packageName: 'voxel-frontier',
+      name: 'Voxel Frontier',
+      author: sandboxPub,
+      genre: 'Sandbox',
+      mode: 'Multiplayer',
+      description: 'Explore and build massive voxel planets.',
+    },
+    {
+      key: `${sandboxPub}/star-colony`,
+      packageName: 'star-colony',
+      name: 'Star Colony',
+      author: sandboxPub,
+      genre: 'Sandbox',
+      mode: 'Multiplayer',
+      description: 'Build orbital voxel settlements with friends.',
+    },
+    {
+      key: `${arcadePub}/neon-pong`,
+      packageName: 'neon-pong',
+      name: 'Neon Pong',
+      author: arcadePub,
+      genre: 'Arcade',
+      mode: 'Single player',
+      description: 'Fast paddle bounces.',
+    },
+    {
+      key: `${arcadePub}/laser-dash`,
+      packageName: 'laser-dash',
+      name: 'Laser Dash',
+      author: arcadePub,
+      genre: 'Arcade',
+      mode: 'Single player',
+      description: 'Dodge laser grids.',
+    },
+    {
+      key: `${arcadePub}/retro-flap`,
+      packageName: 'retro-flap',
+      name: 'Retro Flap',
+      author: arcadePub,
+      genre: 'Arcade',
+      mode: 'Single player',
+      description: 'Tap through neon pipes.',
+    },
+    {
+      key: `${arcadePub}/pixel-kart`,
+      packageName: 'pixel-kart',
+      name: 'Pixel Kart',
+      author: arcadePub,
+      genre: 'Arcade',
+      mode: 'Single player',
+      description: 'Time-trial sprint laps.',
+    },
+  ]
+
+  // Empty history -> insufficient-data, zero scores.
+  const emptyModel = trainGameLinearModel({
+    viewer,
+    history: readViewerHistory(viewer, storage),
+    games: catalog,
+    now,
+  })
+  assert.equal(emptyModel.stage, 'insufficient-data')
+  assert.equal(scoreGameLinear(emptyModel, catalog).size, 0)
+
+  // Playing 1 Sandbox/Multiplayer game for 45 minutes activates the calibrated prior stage.
+  recordGamePlaytime(viewer, catalog[0], 2700, true, now - 3600, storage)
+  const priorModel = trainGameLinearModel({
+    viewer,
+    history: readViewerHistory(viewer, storage),
+    games: catalog,
+    now,
+  })
+  assert.equal(priorModel.stage, 'prior')
+  const priorScores = scoreGameLinear(priorModel, catalog)
+  // Unseen Sandbox/Multiplayer game gets a strong positive lift; unrelated Arcade game does not.
+  assert.ok((priorScores.get(catalog[1].key) ?? 0) > (priorScores.get(catalog[5].key) ?? 0) + 0.1)
+  // LOO anti-echo: unseen matching game ranks ahead of the already-played single game.
+  assert.ok((priorScores.get(catalog[1].key) ?? 0) > (priorScores.get(catalog[0].key) ?? 0))
+
+  // Playing 4 Sandbox games triggers full Non-Negative Bayesian Ridge personalization.
+  recordGamePlaytime(viewer, catalog[1], 5400, true, now - 1800, storage)
+  recordGamePlaytime(viewer, catalog[2], 3600, true, now - 900, storage)
+  recordGamePlaytime(viewer, catalog[3], 4200, true, now - 300, storage)
+  const fitModel = trainGameLinearModel({
+    viewer,
+    history: readViewerHistory(viewer, storage),
+    games: catalog,
+    now,
+  })
+  assert.equal(fitModel.stage, 'personalized')
+  assert.equal(fitModel.weights.length, GAME_LINEAR_FEATURE_COUNT)
+  assert.ok(fitModel.weights.every((w) => w >= 0))
+
+  const fitScores = scoreGameLinear(fitModel, catalog)
+  // Held-out 5th Sandbox game (`star-colony`) scores much higher than unrelated Arcade games.
+  assert.ok((fitScores.get(catalog[4].key) ?? 0) > (fitScores.get(catalog[5].key) ?? 0) + 0.15)
+
+  // Resetting taste deactivates personalization without losing tracked hours.
+  resetTasteHistory(viewer, now + 10, storage)
+  const resetModel = trainGameLinearModel({
+    viewer,
+    history: readViewerHistory(viewer, storage),
+    games: catalog,
+    now: now + 20,
+  })
+  assert.equal(resetModel.stage, 'insufficient-data')
+  assert.equal(scoreGameLinear(resetModel, catalog).size, 0)
+  assert.equal(readViewerHistory(viewer, storage).games[catalog[1].key].playSeconds, 5400)
+})
+
+test('sortStoreGames cleanly separates For you, Hot, Latest and Most played while demoting muted publishers', () => {
+  const shelfAuthor = makePubkey()
+  const followedPub = makePubkey()
+  const friendPub = makePubkey()
+  const strangerPub = makePubkey()
+  const mutedPub = makePubkey()
+  const now = 1_750_000_000
+
+  const games: StoreGame[] = [
+    {
+      key: `${strangerPub}/brand-new`,
+      packageName: 'brand-new',
+      name: 'Brand New',
+      url: './?game=a',
+      author: strangerPub,
+      publisher: '',
+      images: [],
+      genre: 'Sandbox',
+      mode: 'Multiplayer',
+      description: 'Just released voxel sandbox.',
+      updatedAt: now - 60,
+    },
+    {
+      key: `${followedPub}/hot-hit`,
+      packageName: 'hot-hit',
+      name: 'Hot Hit',
+      url: './?game=b',
+      author: followedPub,
+      publisher: '',
+      cover: 'https://cdn.iris.to/' + '11'.repeat(32) + '.png',
+      images: [],
+      genre: 'Arcade',
+      mode: 'Single player',
+      description: 'Followed studio hit.',
+      updatedAt: now - 3600,
+    },
+    {
+      key: `${friendPub}/taste-match`,
+      packageName: 'taste-match',
+      name: 'Taste Match',
+      url: './?game=c',
+      author: friendPub,
+      publisher: '',
+      images: [],
+      genre: 'Sandbox',
+      mode: 'Multiplayer',
+      description: 'Deep voxel builder.',
+      updatedAt: now - 86_400 * 10,
+    },
+    {
+      key: `${mutedPub}/spam-newest`,
+      packageName: 'spam-newest',
+      name: 'Spam Newest',
+      url: './?game=d',
+      author: mutedPub,
+      publisher: '',
+      images: [],
+      genre: 'Game',
+      mode: 'v1.0.0',
+      description: 'Muted spam release.',
+      updatedAt: now,
+    },
+  ]
+
+  const rel = (author: string): PublisherRelationship => {
+    if (author === followedPub) return makeRel({ follows: true, distance: 1 })
+    if (author === friendPub) return makeRel({ distance: 2, friendsCount: 15 })
+    if (author === mutedPub) return makeRel({ muted: true })
+    return makeRel()
+  }
+
+  // Latest: newest non-muted first, muted pushed to end.
+  const latest = sortStoreGames(games, { sort: 'latest', shelfAuthor, relationship: rel, now })
+  assert.deepEqual(
+    latest.map((g) => g.packageName),
+    ['brand-new', 'hot-hit', 'taste-match', 'spam-newest'],
+  )
+
+  // Hot: followed fresh publisher leads over stranger brand-new; ignores personal linear lift.
+  const hot = sortStoreGames(games, {
+    sort: 'hot',
+    shelfAuthor,
+    relationship: rel,
+    personalScoreFor: (key) => (key === games[2].key ? 0.99 : 0),
+    now,
+  })
+  assert.equal(hot[0].packageName, 'hot-hit')
+  assert.equal(hot.at(-1)?.packageName, 'spam-newest')
+
+  // For you: strong personal taste lift elevates `taste-match` to #1 while muted stays last.
+  const forYou = sortStoreGames(games, {
+    sort: 'for-you',
+    shelfAuthor,
+    relationship: rel,
+    personalScoreFor: (key) => (key === games[2].key ? 0.95 : 0),
+    now,
+  })
+  assert.equal(forYou[0].packageName, 'taste-match')
+  assert.equal(forYou.at(-1)?.packageName, 'spam-newest')
+
+  // Most played: orders strictly by tracked active playtime seconds.
+  const played = sortStoreGames(games, {
+    sort: 'played',
+    shelfAuthor,
+    relationship: rel,
+    playtimeFor: (key) =>
+      key === games[2].key
+        ? { playSeconds: 7200, sessions: 5, lastPlayedAt: now - 100 }
+        : key === games[0].key
+          ? { playSeconds: 900, sessions: 2, lastPlayedAt: now - 50 }
+          : undefined,
+    now,
+  })
+  assert.deepEqual(
+    played.slice(0, 2).map((g) => g.packageName),
+    ['taste-match', 'brand-new'],
+  )
+})

@@ -2,6 +2,8 @@
   import '../styles.css'
   import { onMount } from 'svelte'
   import Community from '../Community.svelte'
+  import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from '../playtime'
+  import { readSavedViewer } from '../publisher-directory'
   import Icon from '../Icon.svelte'
   import ProgressBar from '../ProgressBar.svelte'
   import Publisher from '../Publisher.svelte'
@@ -84,6 +86,10 @@
   let unread = false
   let account: Account | undefined
   let paused = false
+  let playSession: PlaySessionController | undefined
+  $: playSession?.setPaused(
+    paused || netModalOpen || controlsModalOpen || savesModalOpen || Boolean(failure) || !ready,
+  )
   let streaming = false
   let audioStream: MediaStream | undefined
   let muted = false
@@ -1000,6 +1006,18 @@
 
         if (cancelled) return
 
+        const playMeta = resolveGameMetaFromSearch(location.search, {
+          name: bundle.spec.title,
+          mode: bundle.spec.multiplayer ? 'Multiplayer' : undefined,
+          description: bundle.spec.objective,
+        })
+        if (playMeta) {
+          playSession = startPlaySession(playMeta, {
+            viewer: () => account?.pubkey ?? readSavedViewer(),
+            paused: paused || netModalOpen || controlsModalOpen || savesModalOpen,
+          })
+        }
+
         const loop = (now: number) => {
           if (cancelled) return
           const dt = Math.min(50, Math.max(1, now - lastTime))
@@ -1068,6 +1086,8 @@
 
     return () => {
       cancelled = true
+      playSession?.stop()
+      playSession = undefined
       cancelAnimationFrame(raf)
       clearTimeout(saveTimer)
       clearTimeout(noticeTimer)
