@@ -160,6 +160,8 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await page.getByRole('link', { name: 'Games', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
 
+  const recent = page.getByRole('region', { name: 'Recently played' })
+  await expect(recent).toHaveCount(0)
   const afterPausedPlay = await page.evaluate(
     (key) => JSON.parse(localStorage.getItem(key) || 'null'),
     PLAYTIME_STORAGE_KEY,
@@ -178,6 +180,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await page.waitForTimeout(1200)
   await page.getByRole('link', { name: 'Games', exact: true }).click()
 
+  await expect(recent.getByRole('link').first()).toContainText('Pond Hop')
   const afterResumedPlay = await page.evaluate(
     (key) => JSON.parse(localStorage.getItem(key) || 'null'),
     PLAYTIME_STORAGE_KEY,
@@ -214,6 +217,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
     await page.goto('/?games')
     await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+    await expect(recent).toHaveCount(0)
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
   }
 

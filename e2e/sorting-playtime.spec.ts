@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { decode } from 'nostr-tools/nip19'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
+import { playPath } from './fixtures/featured'
 import { PLAYTIME_STORAGE_KEY } from '../src/playtime'
 
 const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
@@ -116,7 +117,7 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
             description: 'Fast single player arcade jumps.',
             playSeconds: 1200,
             sessions: 1,
-            lastPlayedAt: now - 7200,
+            lastPlayedAt: now - 90,
           },
         },
       },
@@ -133,6 +134,19 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   await page.goto('/?games')
   await expect(page.getByRole('link', { name: 'Voxel Orbit', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Turbo Hop', exact: true })).toBeVisible()
+
+  const recent = page.getByRole('region', { name: 'Recently played' })
+  const links = recent.getByRole('link')
+  await expect(links).toHaveCount(2)
+  await expect(links.first()).toContainText('Turbo Hop')
+  await expect(links.last()).toContainText('Iris Worlds')
+  await page.getByRole('searchbox').fill('voxel')
+  await expect(recent).toHaveCount(0)
+  await page.getByRole('searchbox').clear()
+  await page.getByRole('button', { name: 'Saved', exact: true }).click()
+  await expect(recent).toHaveCount(0)
+  await page.getByRole('button', { name: 'All games' }).click()
+  await expect(recent).toBeVisible()
 
   // Playtime badges render on played cards.
   const worldsCard = page.locator('article', { has: page.getByRole('link', { name: 'Iris Worlds', exact: true }) })
@@ -179,6 +193,10 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
 
   // Narrow mobile viewport (360px) stays free of horizontal overflow.
   await page.setViewportSize({ width: 360, height: 740 })
+  await recent.getByRole('button', { name: 'Next games' }).click()
+  await expect(links.last()).toBeInViewport({ ratio: 0.99 })
+  await recent.getByRole('button', { name: 'Previous games' }).click()
+  await expect(links.first()).toBeInViewport({ ratio: 0.99 })
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)
   expect(overflow).toBe(false)
 })
@@ -204,4 +222,7 @@ test('playing Pond Hop records active local play session without external reques
   expect(stored?.buckets?.guest?.games?.[pondKey]?.sessions).toBeGreaterThanOrEqual(1)
   expect(stored?.buckets?.guest?.games?.[pondKey]?.playSeconds).toBeGreaterThanOrEqual(1)
   expect(external).toEqual([])
+  await page.getByRole('region', { name: 'Recently played' }).getByRole('link', { name: 'Play Pond Hop' }).click()
+  await expect(page).toHaveURL('.' + playPath('pond-hop'))
+  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
 })

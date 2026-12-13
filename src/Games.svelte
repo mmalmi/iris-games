@@ -5,6 +5,8 @@
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
+  import OpenSessions from './sandbox/OpenSessions.svelte'
+  import RecentlyPlayed from './RecentlyPlayed.svelte'
   import Community from './Community.svelte'
   import Publisher from './Publisher.svelte'
   import type { Account } from './accounts'
@@ -411,7 +413,9 @@
   let message = ''
   let opening = false
   let live = false
-  let openSessions = false
+  let openSessions: OpenSessions
+  let sessionCount = 0
+  $: browsing = view === 'store' && !linked
   let socialOpen = false
   async function select() {
     const files = picker.files
@@ -433,6 +437,47 @@
   }
 </script>
 
+{#snippet cover(game: StoreGame)}
+  {#if game.cover && !failedCovers.has(game.cover)}
+    {#if isListingImage(game.cover)}
+      <span class="cover-slot">
+        <ProxyImg
+          src={game.cover}
+          alt=""
+          ariaHidden={true}
+          width={120}
+          height={140}
+          square={true}
+          {imgProxy}
+          loadOriginalIfProxyFails={false}
+          class="cover-img"
+          onError={() => markCoverFailed(game.cover!)}
+        />
+      </span>
+    {:else}
+      <img alt="" src={game.cover} width="120" height="140" />
+    {/if}
+  {:else}
+    {@const art = coverStyle(game.key)}
+    <span
+      class="cover-art"
+      aria-hidden="true"
+      style="background: linear-gradient(145deg, {art.from}, {art.to})"
+    >
+      <svg viewBox="0 0 64 64" width="44" height="44" fill="none">
+        <path
+          d="M32 8 54 20v24L32 56 10 44V20L32 8Z"
+          stroke={art.accent}
+          stroke-width="2.5"
+          fill="rgba(255,255,255,0.06)"
+        />
+        <path d="M10 20 32 32l22-12M32 32v24" stroke={art.accent} stroke-width="2" opacity="0.65" />
+      </svg>
+      <span style="color: {art.accent}">{art.initials}</span>
+    </span>
+  {/if}
+{/snippet}
+
 <svelte:head>
   <title>Iris Games</title>
   <link rel="icon" href="./games.svg" />
@@ -451,10 +496,40 @@
         <a aria-current={view === 'store' ? 'page' : undefined} href={gameLibrary} onclick={handleStoreLink}
           >Store</a
         >
-        <button aria-label="Live streams" onclick={() => (live = true)}
+        {#if browsing}
+          <button
+            aria-haspopup="dialog"
+            onclick={() => openSessions.show()}
+          >
+            Open sessions
+            {#if sessionCount}<span class="session-count">{sessionCount}</span>{/if}
+          </button>
+        {/if}
+        <button class="live" aria-label="Live streams" onclick={() => (live = true)}
           ><Icon name="live" size={18} />Live</button
         >
+        {#if browsing}
+          <button class="add" popovertarget="add-game"><Icon name="plus" size={17} />Add game</button>
+        {/if}
       </nav>
+      {#if browsing}
+        <div id="add-game" popover="auto">
+          <button popovertarget="add-game" popovertargetaction="hide" onclick={() => (haps = true)}>
+            <Icon name="grid" size={16} />Browse Haps
+          </button>
+          <button
+            aria-label={opening ? 'Opening…' : 'Open game folder'}
+            popovertarget="add-game"
+            popovertargetaction="hide"
+            onclick={() => picker.click()}
+            disabled={opening}><Icon name="folder" size={17} />{opening ? 'Opening…' : 'Open folder'}</button
+          >
+          <a
+            href="https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md"
+            ><Icon name="external" size={16} />Create a game</a
+          >
+        </div>
+      {/if}
       <div class="tools">
         <button
           class="icon-btn"
@@ -654,6 +729,14 @@
           />{#if !query}<kbd>/</kbd>{/if}</label
         >
       </div>
+      {#if browsing && !query.trim() && !savedOnly && $gamePersonal.settings.playtimeTracking}
+        <RecentlyPlayed
+          games={allGames}
+          history={$gamePersonal.history}
+          {cover}
+          onPlay={(game) => noteGameAction(activeViewer, game, 'open')}
+        />
+      {/if}
       {#if sort === 'for-you' && $gamePersonal.summary.hasData && !query.trim()}
         {@const summary = $gamePersonal.summary}
         {@const totalLabel = formatPlaytime(summary.totalPlaySeconds).replace(/ played$/, '')}
@@ -688,44 +771,7 @@
                 }
               }}
             >
-              {#if game.cover && !failedCovers.has(game.cover)}
-                {#if isListingImage(game.cover)}
-                  <span class="cover-slot">
-                    <ProxyImg
-                      src={game.cover}
-                      alt=""
-                      ariaHidden={true}
-                      width={120}
-                      height={140}
-                      square={true}
-                      {imgProxy}
-                      loadOriginalIfProxyFails={false}
-                      class="cover-img"
-                      onError={() => markCoverFailed(game.cover!)}
-                    />
-                  </span>
-                {:else}
-                  <img alt="" src={game.cover} width="120" height="140" />
-                {/if}
-              {:else}
-                {@const art = coverStyle(game.key)}
-                <span
-                  class="cover-art"
-                  aria-hidden="true"
-                  style="background: linear-gradient(145deg, {art.from}, {art.to})"
-                >
-                  <svg viewBox="0 0 64 64" width="44" height="44" fill="none">
-                    <path
-                      d="M32 8 54 20v24L32 56 10 44V20L32 8Z"
-                      stroke={art.accent}
-                      stroke-width="2.5"
-                      fill="rgba(255,255,255,0.06)"
-                    />
-                    <path d="M10 20 32 32l22-12M32 32v24" stroke={art.accent} stroke-width="2" opacity="0.65" />
-                  </svg>
-                  <span style="color: {art.accent}">{art.initials}</span>
-                </span>
-              {/if}
+              {@render cover(game)}
               <div class="info">
                 <h3>{game.name}</h3>
                 <span class="by">
@@ -761,25 +807,7 @@
         {/each}
       </div>
     </section>
-    <footer>
-      <button aria-label="Browse Haps" onclick={() => (haps = true)}
-        ><Icon name="grid" size={15} />Browse Haps</button
-      >
-      <button aria-label="Open sessions" onclick={() => (openSessions = true)}
-        ><Icon name="friends" size={16} />Open sessions</button
-      >
-      <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
-      <button
-        aria-label={opening ? 'Opening…' : 'Open game folder'}
-        onclick={() => picker.click()}
-        disabled={opening}><Icon name="folder" size={17} />{opening ? 'Opening…' : 'Open folder'}</button
-      >
-      <a
-        class="build"
-        href="https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md"
-        >Create a game <Icon name="external" size={15} /></a
-      >
-    </footer>
+    <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
     {#if message}<p role="alert">{message}</p>{/if}
     {/if}
   </div>
@@ -808,12 +836,8 @@
     <p role="alert">Couldn’t load live streams. Refresh to try again.</p>
   {/await}
 {/if}
-{#if openSessions}
-  {#await import('./sandbox/OpenSessions.svelte') then OpenSessions}
-    <svelte:component this={OpenSessions.default} close={() => (openSessions = false)} />
-  {:catch}
-    <p role="alert">Couldn’t load open sessions. Refresh to try again.</p>
-  {/await}
+{#if browsing}
+  <OpenSessions bind:this={openSessions} bind:count={sessionCount} />
 {/if}
 
 <style>
@@ -851,7 +875,6 @@
   .search,
   .tile,
   .tags,
-  footer,
   .feature,
   button,
   a {
@@ -907,11 +930,22 @@
   nav button,
   .tabs button,
   .tools button,
-  .tools a,
-  footer > * {
+  .tools a {
     color: var(--soft);
   }
-  nav button :global(svg) {
+  nav {
+    white-space: nowrap;
+  }
+  .session-count {
+    min-width: 21px;
+    padding: 2px 6px;
+    border-radius: 12px;
+    font-size: 13px;
+    font-weight: 700;
+    color: #101222;
+    background: var(--lime);
+  }
+  .live :global(svg) {
     color: #ff7499;
   }
   nav a[aria-current='page'],
@@ -1350,21 +1384,62 @@
     padding: 40px 0;
     color: var(--soft);
   }
-  footer {
-    gap: 28px;
-    margin-top: 19px;
+  #add-game {
+    position: fixed;
+    inset: 64px 0 auto;
+    margin: 0 auto;
+    padding: 6px;
+    width: 184px;
+    background: #1b1e33;
+    color: #eef0ff;
+    border: 1px solid #ffffff20;
+    border-radius: 16px;
+    box-shadow: 0 12px 32px #0006;
     font-size: 15px;
   }
-  footer > * {
-    min-height: 44px;
+  @supports (position-area: bottom) {
+    #add-game {
+      inset: auto;
+      position-area: bottom span-left;
+      justify-self: end;
+      margin: 0;
+    }
   }
-  footer .build {
-    margin-left: auto;
+  #add-game > * {
+    width: 100%;
+    justify-content: start;
+    min-height: 42px;
+    padding: 0 12px;
+    gap: 12px;
+    border-radius: 10px;
   }
-  footer :is(a, button):hover,
+  #add-game > :hover {
+    background: #ffffff10;
+  }
+  #add-game :global(svg) {
+    color: var(--lime);
+  }
   nav button:hover,
   .tabs button:hover {
     color: white;
+  }
+  @media (min-width: 861px) and (max-width: 1100px) {
+    header .rail {
+      gap: 24px;
+    }
+    nav {
+      gap: 18px;
+    }
+    .tools {
+      gap: 6px;
+    }
+    .tools button:not(.sign-in-btn) span {
+      display: none;
+    }
+    .tools button:not(.sign-in-btn) {
+      width: 40px;
+      padding: 0;
+    }
   }
   @media (max-width: 960px) {
     .filter {
@@ -1447,6 +1522,24 @@
     }
     .search {
       width: 200px;
+    }
+  }
+  @media (max-width: 920px) {
+    header .rail:has(.add) {
+      flex-wrap: wrap;
+      gap: 0;
+      height: auto;
+      padding-top: 12px;
+    }
+    nav:has(.add) {
+      width: 100%;
+      height: 46px;
+      order: 1;
+      justify-content: space-between;
+      gap: 4px;
+    }
+    header .rail:has(.add) .tools {
+      margin-left: auto;
     }
   }
   @media (max-width: 640px) {
@@ -1611,25 +1704,10 @@
       top: 6px;
       right: 6px;
     }
-    footer {
-      justify-content: space-between;
-      gap: 4px;
-      flex-wrap: wrap;
-      font-size: 13px;
-    }
-    footer > * {
-      gap: 5px;
-    }
-    footer .build {
-      margin: 0;
-    }
   }
   @media (max-width: 390px) {
     .rail {
       width: min(1150px, 94%);
-    }
-    footer :global(svg) {
-      display: none;
     }
     h1 {
       font-size: 17px;

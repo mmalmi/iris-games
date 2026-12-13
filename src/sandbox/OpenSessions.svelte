@@ -10,43 +10,87 @@
     relationshipFor,
     watchPublishers,
   } from '../publisher-directory'
-  import { accessLabel, discoverOpenSessions, rankOpenSessions, type OpenSession } from './lobby'
+  import { accessLabel, discoverOpenSessions, rankOpenSessions, SESSION_HEARTBEAT_MS, type OpenSession } from './lobby'
 
-  export let close: () => void
+  export let count = 0
   let dialog: HTMLDialogElement
   let sessions: OpenSession[] = []
-  let busy = true
+  let busy = false
   let message = ''
-  const stop = new AbortController()
+  let request: AbortController | undefined
+  let profiles: AbortController | undefined
+  const requestedHosts = new Set<string>()
 
   $: ranked = rankOpenSessions(sessions, (pk) => relationshipFor($publisherDirectory, pk))
+  $: count = ranked.length
+
+  function loadHosts() {
+    if (!profiles) return
+    const hosts: string[] = []
+    for (const { host, anonymous } of sessions) {
+      if (anonymous || requestedHosts.has(host)) continue
+      hosts.push(host)
+      requestedHosts.add(host)
+    }
+    if (!hosts.length) return
+    watchPublishers(hosts)
+    void fetchPublisherContext(hosts, profiles.signal).catch(() => {})
+  }
 
   async function refresh() {
+    if (busy || document.hidden) return
+    request = new AbortController()
+    const { signal } = request
     busy = true
     message = ''
     try {
-      const found = await discoverOpenSessions(stop.signal)
-      if (stop.signal.aborted) return
-      sessions = found
-      const hosts = [...new Set(found.filter((s) => !s.anonymous).map((s) => s.host))]
-      if (hosts.length) {
-        watchPublishers(hosts)
-        void fetchPublisherContext(hosts, stop.signal).catch(() => {})
-      }
-      message = found.length ? '' : 'No open multiplayer sessions right now.'
+      const found = await discoverOpenSessions(signal)
+      if (signal.aborted) return
+      sessions = found.filter((s) => s.players < s.maxPlayers)
+      loadHosts()
     } catch {
-      if (!stop.signal.aborted) message = 'Couldn’t load open sessions.'
+      if (signal.aborted) return
+      sessions = []
+      message = 'Couldn’t load open sessions.'
     } finally {
-      if (!stop.signal.aborted) busy = false
+      if (!signal.aborted) busy = false
     }
   }
 
-  onMount(() => {
+  export function show() {
     dialog.showModal()
+    profiles = new AbortController()
     void hydrateCached()
     void ensureGraph()
+    loadHosts()
     void refresh()
-    return () => stop.abort()
+  }
+  function close() {
+    profiles?.abort()
+    profiles = undefined
+    requestedHosts.clear()
+  }
+
+  onMount(() => {
+    let timer: ReturnType<typeof setInterval>
+    function pause() {
+      clearInterval(timer)
+      request?.abort()
+      busy = false
+    }
+    function sync() {
+      pause()
+      if (document.hidden) return
+      void refresh()
+      timer = setInterval(refresh, SESSION_HEARTBEAT_MS)
+    }
+    sync()
+    document.addEventListener('visibilitychange', sync)
+    return () => {
+      document.removeEventListener('visibilitychange', sync)
+      pause()
+      close()
+    }
   })
   function onKeydown(e: KeyboardEvent) {
     if (e.key !== 'Escape' || e.defaultPrevented || !dialog?.open) return
@@ -75,8 +119,8 @@
     </div>
   </header>
   {#if busy && !ranked.length}
-    <p class="status" role="status">Looking for open worlds…</p>
-  {:else if ranked.length}
+    <p class="status" role="status">Looking for open sessions…</p>
+  {:else if profiles && ranked.length}
     <div class="list">
       {#each ranked as session (session.id)}
         <a class="row" href={session.joinUrl}>
@@ -104,7 +148,7 @@
         </a>
       {/each}
     </div>
-  {:else}
+  {:else if profiles}
     <p class="status" role="status">{message || 'No open multiplayer sessions right now.'}</p>
   {/if}
   <p class="hint">Open any multiplayer game and choose <strong>Multiplayer</strong> to host an open or friends session.</p>
@@ -116,7 +160,8 @@
     border: 1px solid #ffffff24;
     border-radius: 22px;
     color: white;
-    width: min(460px, 88vw);
+    box-sizing: border-box;
+    width: min(506px, 94vw);
     padding: 22px;
     max-height: 78dvh;
     font:
@@ -235,5 +280,16 @@
   }
   .hint {
     color: #9ba0be;
+  }
+  @media (max-width: 400px) {
+    dialog {
+      padding: 14px;
+    }
+    h2 {
+      font-size: 19px;
+    }
+    button {
+      padding: 8px 10px;
+    }
   }
 </style>

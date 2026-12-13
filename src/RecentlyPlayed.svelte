@@ -1,0 +1,183 @@
+<script lang="ts">
+  import type { Snippet } from 'svelte'
+  import Icon from './Icon.svelte'
+  import { formatLastPlayed, type GameHistoryEntry } from './playtime'
+  import type { StoreGame } from './store-catalog'
+
+  export let games: StoreGame[]
+  export let history: Record<string, GameHistoryEntry>
+  export let cover: Snippet<[StoreGame]>
+  export let onPlay: (game: StoreGame) => void
+
+  $: recent = games
+    .filter((game) => history[game.key]?.lastPlayedAt > 0)
+    .sort((a, b) => history[b.key].lastPlayedAt - history[a.key].lastPlayedAt)
+    .slice(0, 12)
+
+  let strip: HTMLDivElement
+  let width = 0
+  let content = 0
+  let offset = 0
+  function move(direction: number) {
+    strip.scrollBy({ left: direction * width })
+  }
+</script>
+
+{#if recent.length}
+  <section aria-label="Recently played">
+    <div class="heading">
+      <h2>Recently played</h2>
+      {#if content > width}
+        <button aria-label="Previous games" disabled={offset < 1} onclick={() => move(-1)}>
+          <Icon name="left" size={15} />
+        </button>
+        <button aria-label="Next games" disabled={offset + width >= content - 1} onclick={() => move(1)}>
+          <Icon name="right" size={15} />
+        </button>
+      {/if}
+    </div>
+    <div
+      class="strip"
+      class:scrollable={content > width}
+      bind:this={strip}
+      bind:clientWidth={width}
+      onscroll={() => (offset = strip.scrollLeft)}
+    >
+      <div class="cards" bind:clientWidth={content}>
+        {#each recent as game}
+          <a
+            href={game.url}
+            aria-label={'Play ' + game.name}
+            title={game.name}
+            onclick={() => onPlay(game)}
+          >
+            <span class="recent-cover">{@render cover(game)}</span>
+            <span class="info">
+              <strong>{game.name}</strong>
+              <span>{formatLastPlayed(history[game.key].lastPlayedAt)}</span>
+            </span>
+            <span class="play"><Icon name="play" size={13} /></span>
+          </a>
+        {/each}
+      </div>
+    </div>
+  </section>
+{/if}
+
+<style>
+  section {
+    margin-bottom: 22px;
+  }
+  .heading,
+  .cards,
+  a,
+  button,
+  .play {
+    display: flex;
+    align-items: center;
+  }
+  .heading {
+    gap: 6px;
+    margin-bottom: 10px;
+    min-height: 32px;
+  }
+  h2 {
+    margin: 0 auto 0 0;
+    font-size: 19px;
+    font-weight: 570;
+    letter-spacing: -0.02em;
+  }
+  button,
+  .play {
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: #ffffff10;
+    color: inherit;
+    border: 0;
+    flex: none;
+  }
+  button:disabled {
+    opacity: 0.35;
+  }
+  button:enabled {
+    cursor: pointer;
+  }
+  .strip {
+    overflow-x: auto;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+  }
+  .scrollable {
+    scroll-snap-type: x mandatory;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .strip {
+      scroll-behavior: smooth;
+    }
+  }
+  .cards {
+    gap: 12px;
+    width: max-content;
+  }
+  a {
+    box-sizing: border-box;
+    scroll-snap-align: start;
+    gap: 12px;
+    width: clamp(216px, 22vw, 256px);
+    padding: 8px 14px 8px 8px;
+    border-radius: 15px;
+    background: #181a2b;
+    box-shadow: inset 0 0 0 1px #ffffff0f;
+    text-decoration: none;
+    color: inherit;
+  }
+  .recent-cover {
+    width: 54px;
+    height: 54px;
+    flex: none;
+    overflow: hidden;
+    border-radius: 10px;
+  }
+  .recent-cover > :global(*) {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .recent-cover :global(svg) {
+    display: none;
+  }
+  .info {
+    min-width: 0;
+    flex: 1;
+    color: var(--soft);
+    font-size: 13px;
+  }
+  strong {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 16px;
+    font-weight: 580;
+    color: white;
+  }
+  .play {
+    background: #d5ff781a;
+    color: var(--lime);
+  }
+  a:focus-visible,
+  button:focus-visible {
+    outline: 2px solid var(--lime);
+    outline-offset: -2px;
+  }
+  a:hover,
+  button:enabled:hover {
+    background: #25283e;
+  }
+  a:hover .play {
+    background: var(--lime);
+    color: #141629;
+  }
+</style>

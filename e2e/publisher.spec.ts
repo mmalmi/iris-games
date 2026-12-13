@@ -316,6 +316,7 @@ test('Browse Haps and publisher links render proxied avatars and follow-distance
   )
   await page.setViewportSize({ width: 360, height: 740 })
   await page.goto('/?games')
+  await page.getByRole('button', { name: 'Add game' }).click()
   await page.getByRole('button', { name: 'Browse Haps' }).click()
   const hapsDialog = page.getByRole('dialog', { name: 'Haps games' })
   await expect(hapsDialog).toBeVisible()
