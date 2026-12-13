@@ -212,7 +212,14 @@ test('planet size uses metres for simulation and kilometres in prompts', () => {
 })
 
 test('all starter worlds and links retain exactly the same bytes across visits', async () => {
-  const { worlds } = await import('../src/catalog.ts')
+  const { createHash } = await import('node:crypto')
+  const { readFileSync } = await import('node:fs')
+  const { parseWorlds } = await import('../src/worlds-spec.ts')
+  const { worlds } = parseWorlds(readFileSync('examples/iris-worlds/game.json', 'utf8'))
+  assert.equal(
+    createHash('sha256').update(JSON.stringify(worlds)).digest('hex'),
+    '1b407b802d09dc9e5e87e1bf704a62ec34f3d854f58d857e4301daf2c70eafdb',
+  )
   for (const w of worlds) {
     const bytes = JSON.stringify(w)
     assert.equal(bytes, JSON.stringify(parseWorld(bytes)))

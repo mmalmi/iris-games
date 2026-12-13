@@ -1,8 +1,19 @@
-import { HashTree, LinkType, MemoryStore, nhashEncode, toHex, type DirEntry } from '@hashtree/core'
+import { originalGame } from '../src/legacy-game.ts'
+import {
+  HashTree,
+  LinkType,
+  MemoryStore,
+  fromHex,
+  nhashEncode,
+  sha256,
+  toHex,
+  type DirEntry,
+} from '@hashtree/core'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
-import { buildGame, pondProject } from './game-pack.ts'
+import { featuredPacks } from './featured.ts'
+import { buildGame, dataProject } from './game-pack.ts'
 
 // Every block is public and stored just once. A Hashtree reader can use the
 // static /blocks/<sha256> files as a read-only store, including in dev.
@@ -35,11 +46,33 @@ export async function materialPack() {
 
 export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin> {
   const { nhash, outputs } = await materialPack()
-  const customPond = pondProject(project)
-  const pond = customPond ?? pondProject('examples/pond-hop')!
-  const localWorld = !customPond && project !== 'examples/star-run'
-  const game = await buildGame(customPond ? 'examples/star-run' : project)
+  const engine = readFileSync('public/physics.wasm')
+  const { cid } = await new HashTree({ store: new MemoryStore() }).putFile(engine)
+  const hostPhysics = { hash: toHex(await sha256(engine)), root: nhashEncode(cid), size: engine.byteLength }
+  outputs.set('blocks/' + hostPhysics.hash, engine)
+  const custom = dataProject(project)
+  const shelf = await featuredPacks(outputs, custom)
+  const localWorld = !custom && project !== 'examples/star-run'
+  const game = await buildGame(custom ? 'examples/star-run' : project)
   for (const [path, data] of game.outputs) outputs.set(path, data)
+  if (!localWorld) {
+    // Preserve the original share link without bundling its superseded engine.
+    const store = new MemoryStore()
+    const entries = await Promise.all(
+      Object.entries(game.files).map(async ([name, bytes]) => {
+        const legacy = name === 'physics.wasm'
+        return {
+          type: LinkType.File,
+          name,
+          cid: { hash: legacy ? fromHex(originalGame.physics.hash) : await sha256(bytes) },
+          size: legacy ? originalGame.physics.size : bytes.length,
+        }
+      }),
+    )
+    const { cid } = await new HashTree({ store }).putDirectory(entries, { unencrypted: true })
+    if (nhashEncode(cid) !== originalGame.nhash) throw Error('The original Star Run link would change.')
+    outputs.set('blocks/' + toHex(cid.hash), (await store.get(cid.hash))!)
+  }
   outputs.set(
     'game.json',
     new TextEncoder().encode(JSON.stringify({ nhash: game.nhash, blocks: './blocks/' }) + '\n'),
@@ -50,10 +83,14 @@ export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin
       define: {
         __MATERIALS_NHASH__: JSON.stringify(nhash),
         __LOCAL_GAME__: JSON.stringify(localWorld),
-        __POND_GAME__: JSON.stringify(pond.files['game.json'].toString()),
+        __HOST_PHYSICS__: JSON.stringify(hostPhysics),
+        __SHELF__: JSON.stringify(shelf),
+        __DEV_GAME__: JSON.stringify(
+          custom?.spec.engine === 'worlds-v1' ? '?worlds' : custom ? '?pond' : '#game=' + game.nhash,
+        ),
         __GAME_NHASH__: JSON.stringify(game.nhash),
-        __GAME_TITLE__: JSON.stringify(localWorld ? game.title : pond.spec.title),
-        __GAME_OBJECTIVE__: JSON.stringify(localWorld ? game.objective : pond.spec.objective),
+        __GAME_TITLE__: JSON.stringify(localWorld ? game.title : shelf.pond.title),
+        __GAME_OBJECTIVE__: JSON.stringify(localWorld ? game.objective : shelf.pond.objective),
       },
     }),
     configureServer(server) {

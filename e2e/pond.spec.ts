@@ -11,13 +11,15 @@ for (const touch of [false, true]) {
       })
       try {
         const unexpected: string[] = []
+        const blocks: string[] = []
         await page.routeWebSocket('**/*', (ws) => {
           unexpected.push('socket')
           ws.close()
         })
         await page.route('**/*', (r) => {
           const url = r.request().url()
-          if (url.startsWith(baseURL! + '/') && !/\.wasm|\/blocks\/|\/(App|session|accounts)-/.test(url))
+          if (url.startsWith(baseURL! + '/blocks/')) blocks.push(url)
+          if (url.startsWith(baseURL! + '/') && !/\.wasm|\/(App|session|accounts)-/.test(url))
             return r.continue()
           unexpected.push(url)
           return r.abort()
@@ -25,6 +27,7 @@ for (const touch of [false, true]) {
         await page.goto(baseURL + '/?pond')
         const game = page.locator('canvas[data-pond]')
         await expect(game).toHaveAttribute('data-state', 'ready')
+        expect(blocks).toHaveLength(2)
         const hop = () => (touch ? game.tap() : page.keyboard.press('Space'))
         await page.getByRole('button', { name: 'Stream game' }).click()
         await expect(game).toHaveAttribute('data-paused', 'true')

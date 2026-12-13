@@ -1,5 +1,6 @@
 import { mount, unmount } from 'svelte'
 import { arcade, showLibrary } from './entries'
+import type { WorldsSpec } from './worlds-spec'
 import type { GameInput } from './game-import'
 
 const target = document.getElementById('app')!
@@ -16,7 +17,7 @@ async function openPlayer(input?: GameInput, query?: string) {
   const prepared = input ? await (await import('./game-import')).prepare(input) : undefined
   const start = prepared?.pond
     ? await arcadePlayer(prepared.pond)
-    : await worldPlayer(prepared?.folder, query)
+    : await worldPlayer(prepared?.folder, query, prepared?.collection)
   if (id !== generation || (!input && showLibrary())) return
   window.removeEventListener('hashchange', openShared)
   if (active) await unmount(active)
@@ -30,9 +31,9 @@ async function arcadePlayer(pond?: { spec: import('./pond/spec').PondSpec; score
   return () => mount(Arcade, { target, props: { pond } })
 }
 
-async function worldPlayer(folder?: GameInput, query?: string) {
+async function worldPlayer(folder?: GameInput, query?: string, collection?: WorldsSpec) {
   const { default: App } = await import('./App.svelte')
-  return () => mount(App, { target, props: { folder, query, playLocal: openPlayer } })
+  return () => mount(App, { target, props: { folder, query, collection, playLocal: openPlayer } })
 }
 
 if (arcade()) {

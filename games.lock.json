@@ -1,0 +1,13 @@
+{
+  "publisher": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
+  "releases": {
+    "pond-hop": {
+      "version": "1.0.0",
+      "manifest": "a9a80b4ed851eca01c4e50cd7784ea6dbbb276894d5da716d1482622ffeac5c5:013425055bc8b6505a5ac4558a603a061ab2a7f2d979c7f1fdb15a66fcf1225385"
+    },
+    "iris-worlds": {
+      "version": "1.0.0",
+      "manifest": "02e187ad63a0c226cb7c0cf16843e69408cb8decdd947f83ce71867bf2da5058:01cf1e45bf1f22e86ffe1720d8529b510bc73a99e2df85b333d82ea1fb4617217e"
+    }
+  }
+}

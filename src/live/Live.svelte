@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { canShortcut } from '../shortcuts'
+  import { onDestroy, tick } from 'svelte'
   import type { Account } from '../accounts'
   import Icon from '../Icon.svelte'
   import Chat from './Chat.svelte'
@@ -31,6 +32,13 @@
     viewers = 0
   $: streaming = !!session || busy
   $: session?.setAudio(audio)
+  function shortcut(e: KeyboardEvent) {
+    if (!session || e.code !== 'KeyT' || (!watch && !e.shiftKey) || !canShortcut(e)) return
+    e.preventDefault()
+    if (!watch) show()
+    void tick().then(() => chat?.focus())
+  }
+  let chat: Chat
   function show() {
     opened = true
     unread = false
@@ -116,7 +124,7 @@
   }
 </script>
 
-<svelte:window onpagehide={() => stop()} />
+<svelte:window onkeydown={shortcut} onpagehide={() => stop()} />
 {#if watch}
   <section class="theater">
     <div class="top">
@@ -158,13 +166,13 @@
         >
       {/if}
     </div>
-    {#if session}<aside><Chat {rows} {session} /></aside>{/if}
+    {#if session}<aside><Chat bind:this={chat} {rows} {session} /></aside>{/if}
   </section>
 {:else}
   <button
     class="glass square broadcast"
     class:active={streaming}
-    title={streaming ? 'Stream chat and controls' : 'Stream game'}
+    title={streaming ? 'Stream chat and controls (Shift + T)' : 'Stream game'}
     aria-label="Stream game"
     onclick={show}
   >
@@ -198,7 +206,7 @@
       </div>
       <p>{session.room.secret ? 'Link only' : 'Public'} · Close this panel to play.</p>
       {#if note}<p role="status">{note}</p>{/if}
-      <div class="thread"><Chat {session} {rows} /></div>
+      <div class="thread"><Chat bind:this={chat} {session} {rows} /></div>
       <button class="wide end" onclick={() => stop()}>End stream</button>
     {:else}
       <div class="options">

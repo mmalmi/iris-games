@@ -5,7 +5,7 @@
   "type": "module",
   "packageManager": "pnpm@10.28.2",
   "scripts": {
-    "physics": "cargo rustc --manifest-path engine/Cargo.toml --release --target wasm32-unknown-unknown --locked -j 3 -- -C link-arg=--max-memory=33554432 && mkdir -p public && cp engine/target/wasm32-unknown-unknown/release/physics.wasm public/physics.wasm",
+    "physics": "CARGO_ENCODED_RUSTFLAGS=\"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo\" cargo rustc --manifest-path engine/Cargo.toml --release --target wasm32-unknown-unknown --locked -j 3 -- -C link-arg=--max-memory=33554432 && mkdir -p public && cp engine/target/wasm32-unknown-unknown/release/physics.wasm public/physics.wasm",
     "dev": "pnpm physics && vite --host 127.0.0.1",
     "build": "pnpm physics && vite build && node scripts/notices.mjs && node scripts/headers.mjs",
     "preview": "vite preview --host 127.0.0.1",

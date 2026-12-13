@@ -1,14 +1,19 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import './styles.css'
-  import { arcade, gameLibrary, onGames, showLibrary, worldHome } from './entries'
+  import { arcade, gameLibrary, onGames, showLibrary, usePublicBlocks, worldHome } from './entries'
+  import Invite from './Invite.svelte'
+  import { socialShortcut } from './shortcuts'
+  import { onlineRoom } from './relays'
   import Live from './live/Live.svelte'
   import { Game } from './game'
   import type { GamePackage } from './game-package'
   import type { Effects } from './worker-physics'
   import { featured, featuredName, featuredObjective } from './games'
   import { arrival, landingPoint } from './places'
-  import { worlds, mini } from './catalog'
+  import { mini } from './catalog'
+  import { parseWorlds, type WorldsSpec } from './worlds-spec'
+  import { shelf } from './shelf'
   import { loadPhysics } from './physics'
   import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World, type Item } from './world'
   import { readLocation, writeLocation, samePose, type PoseState, type SavedLocation } from './location'
@@ -36,8 +41,11 @@
   import type { GameInput, Launch } from './game-import'
   export let playLocal: Launch
   export let folder: GameInput | undefined = undefined
+  export let collection: WorldsSpec | undefined = undefined
   export let query: string | undefined = undefined
-  const gameLink = query ?? (location.hash.startsWith('#game=') ? location.hash : '')
+  let worlds: World[] = []
+  const sharedChallenge = !!query && !collection
+  const gameLink = sharedChallenge ? query! : location.hash.startsWith('#game=') ? location.hash : ''
   const backLabel = onGames || folder ? 'Games' : 'Worlds'
   let gamePackage: GamePackage | undefined
   let launching = false,
@@ -89,8 +97,19 @@
       clearTimeout(timeout)
     }
   }
+  async function loadStarters() {
+    const { readFeatured } = await import('./featured')
+    return parseWorlds(await readFeatured(shelf.worlds, usePublicBlocks('worlds'), startup.signal))
+  }
   async function boot() {
-    if (!gameLink && !folder) return loadPhysics()
+    if (!gameLink && !folder) {
+      const [physics, spec] = await Promise.all([
+        loadPhysics(usePublicBlocks('worlds') ? startup.signal : undefined),
+        collection ?? loadStarters(),
+      ])
+      worlds = spec.worlds
+      return physics
+    }
     gamePackage = await readGame(folder)
     return gamePackage.physics
   }
@@ -110,8 +129,8 @@
       opening = false
     }
   }
-  const icons = worlds.map(mini),
-    sound = new Sound()
+  $: icons = worlds.map(mini)
+  const sound = new Sound()
   const colors = ['#ffc63e', '#ff8073', '#88ffdf', '#ae91ff', '#aceeff', '#fdffd8']
   let library: Library | undefined
   let inventory: Item[] = []
@@ -180,7 +199,7 @@
     failure = '',
     landed = false,
     index = 0,
-    current = worlds[0]
+    current: World
   let panel = '',
     banner = '',
     score = 0,
@@ -204,6 +223,8 @@
     draftName = '',
     draftColor = '',
     peerCount = 0
+  let peerNames: Record<string, string> = {}
+  let returnToFriends = false
   let account: Account | undefined
   let streaming = false
   let broadcastPanel = false
@@ -255,8 +276,10 @@
     help: 'Flight manual',
     profile: 'Your explorer',
     login: 'Sign in',
-    share: query ? 'Share game' : 'Share planet',
+    share: sharedChallenge ? 'Share game' : 'Share planet',
     chat: 'Planet chat',
+    friends: 'Friends',
+    invite: 'Invite to play',
   }
   function notice(s: string) {
     clearTimeout(hintTimer)
@@ -271,7 +294,7 @@
     }
   }
   function saveLocation(force = false) {
-    if (gamePackage || !ready || !game || panel === 'edit') return
+    if (collection || gamePackage || !ready || !game || panel === 'edit') return
     const now = performance.now()
     if (!force && now - lastSavedAt < 400) return
     const pose = game.state()
@@ -507,6 +530,7 @@
     room?.close()
     room = undefined
     peerCount = 0
+    peerNames = {}
     game.peers.clear()
     labels = []
     log = []
@@ -519,6 +543,10 @@
         {
           peer: (id, pose) => {
             game.peer(id, pose)
+            if (!pose) {
+              delete peerNames[id]
+              peerNames = { ...peerNames }
+            } else if (peerNames[id] !== pose.name) peerNames = { ...peerNames, [id]: pose.name }
             peerCount = game.peers.size
             if (!peerCount) labels = []
           },
@@ -597,6 +625,7 @@
     game.orbit()
     gamePackage?.physics.stop()
     peerCount = 0
+    peerNames = {}
     mode = 'local'
     log = []
     chat = ''
@@ -614,7 +643,10 @@
   function open(name: string) {
     if (!ready || launching) return
     if (gamePackage && ['inventory', 'edit', 'build', 'places', 'library'].includes(name)) return
-    if (name === 'login') startup.abort()
+    if (name === 'login') {
+      returnToFriends = panel === 'friends'
+      startup.abort()
+    }
     if (name === 'inventory') banner = ''
     if (name === 'profile') {
       draftName = guest
@@ -624,7 +656,7 @@
     game.paused = true
     panel = name
     copied = false
-    if (name === 'share') {
+    if (['share', 'invite', 'friends'].includes(name)) {
       pin = landed && !gamePackage ? landingPoint(game.location()) : ''
       pinEnabled = true
       void share()
@@ -632,7 +664,7 @@
     modal.showModal()
     void tick().then(() => {
       modal.scrollTop = 0
-      if (name === 'chat') {
+      if (name === 'chat' && landed) {
         modal.querySelector('input')?.focus({ preventScroll: true })
         chatEnd?.scrollIntoView({ block: 'end' })
       }
@@ -728,10 +760,17 @@
     notice('Saved to My worlds on this device')
   }
   function keyboard(e: KeyboardEvent) {
-    if (broadcastPanel) return
+    if (broadcastPanel || e.defaultPrevented || e.isComposing) return
+    const action = socialShortcut(e)
+    if (ready && !panel && action) {
+      e.preventDefault()
+      open(action)
+      return
+    }
     if (
       e.key === 'Tab' &&
       !e.altKey &&
+      !e.shiftKey &&
       !e.ctrlKey &&
       !e.metaKey &&
       landed &&
@@ -798,7 +837,7 @@
     reloadLibrary()
     try {
       volume = localStorage.getItem(mutedKey) !== 'true'
-      if (!folder && localStorage.getItem('iris:shared-login:selection')) {
+      if (!collection && !folder && localStorage.getItem('iris:shared-login:selection')) {
         void import('./accounts')
           .then(({ restore }) => restore(startup.signal))
           .then((profile) => {
@@ -838,7 +877,7 @@
             }
           },
         })
-        await loadLink(true)
+        await loadLink(!collection)
         ready = true
         saveLocation(true)
         if (landed) void tick().then(() => canvas.focus({ preventScroll: true }))
@@ -871,7 +910,9 @@
 </script>
 
 <svelte:head>
-  <title>{gamePackage ? gamePackage.world.name + ' · Iris Games' : 'Iris Worlds'}</title>
+  <title
+    >{gamePackage ? gamePackage.world.name + ' · Iris Games' : (collection?.title ?? 'Iris Worlds')}</title
+  >
 </svelte:head>
 
 <svelte:document
@@ -945,13 +986,17 @@
               aria-label="Build here"
               onclick={() => open('build')}><Icon name="plus" size={18} /><span>Build</span></button
             >{/if}
-          <button class="glass" onclick={() => open('chat')} aria-label="Planet chat"
-            ><Icon name="chat" />{peerCount + 1}</button
+          <button
+            class="glass"
+            onclick={() => open('chat')}
+            title="Planet chat (T or Enter)"
+            aria-label="Planet chat"
+            aria-keyshortcuts="T Enter"><Icon name="chat" />{peerCount + 1}</button
           >
           {#if !localGame}<button
               class="glass square"
               onclick={() => open('share')}
-              aria-label={query ? 'Share game' : 'Share planet'}><Icon name="share" /></button
+              aria-label={sharedChallenge ? 'Share game' : 'Share planet'}><Icon name="share" /></button
             >{/if}
         {:else if gamePackage}
           <button class="glass library" onclick={goHome}><Icon name="back" size={18} />{backLabel}</button>
@@ -960,6 +1005,13 @@
             ><Icon name="library" size={18} /> My worlds</button
           >
         {/if}
+        <button
+          class="glass square people"
+          aria-label="Friends"
+          aria-keyshortcuts="P Shift+Tab"
+          title="Friends (P)"
+          onclick={() => open('friends')}><Icon name="friends" /></button
+        >
         {#key account?.pubkey}
           <Live
             game={gamePackage ? 'Game' : 'Iris Worlds'}
@@ -1023,7 +1075,7 @@
             <button class="glass" onclick={() => open('edit')}><Icon name="spark" />Remix</button>{/if}
           {#if !localGame}<button
               class="glass square"
-              aria-label={query ? 'Share game' : 'Share planet'}
+              aria-label={sharedChallenge ? 'Share game' : 'Share planet'}
               onclick={() => open('share')}><Icon name="share" size={20} /></button
             >{/if}
         </div>
@@ -1256,7 +1308,7 @@
     <button aria-label="Close" class="bare" onclick={closePanel}><Icon name="close" /></button>
   </div>
   {#if panel === 'edit'}
-    <Editor base={current} preview={(w) => game.setWorld(w)} {save} />
+    <Editor {worlds} base={current} preview={(w) => game.setWorld(w)} {save} />
   {:else if panel === 'places'}
     <p>{current.name} · {current.radius / 500} km across. Choose a town to start a new star hunt.</p>
     {#each game.towns as town, i}
@@ -1371,10 +1423,43 @@
         use your tool. X stows it. Q drops the held tool or the last item in the pack.
       </p>
     {/if}
+    <p>T opens planet chat after landing. Press P or Shift + Tab for friends and J to invite.</p>
+    {@render socialButtons()}
     <button class="secondary wide" onclick={() => open('profile')}>Your explorer</button>
     <button class="secondary wide" onclick={toggleAudio}
       ><Icon name={volume ? 'sound' : 'muted'} /> Sound {volume ? 'on' : 'off'}</button
     >
+  {:else if panel === 'friends' || panel === 'invite'}
+    {#if landed}
+      <p>
+        {peerCount + 1} here · {guest} (you){#each Object.values(peerNames) as player}, <bdi>{player}</bdi
+          >{/each}
+      </p>
+      <button class="secondary wide" onclick={() => open('chat')}><Icon name="chat" /> Planet chat</button>
+    {/if}
+    {#if link}
+      <p>
+        {gamePackage
+          ? 'Share this game. Each player has their own score.'
+          : 'Anyone with this link can visit and remix ' + current.name + '.'} To meet across devices, both land
+        and choose Join online in Planet chat.
+      </p>
+      {#if pin}<label class="pin"
+          ><input type="checkbox" bind:checked={pinEnabled} /> Land at my current spot</label
+        >{/if}
+    {/if}
+    {#if link || localGame}
+      <Invite
+        {account}
+        game={current.name}
+        link={link + (pinEnabled ? pin : '')}
+        login={() => open('login')}
+        friends={panel === 'friends'}
+      />
+    {:else}<p role="status">Creating invite…</p>{/if}
+    {#if panel === 'invite'}<button class="secondary wide" onclick={() => open('friends')}
+        ><Icon name="friends" />Choose a friend</button
+      >{/if}
   {:else if panel === 'share'}
     <p>
       {#if gamePackage}This link opens the same version of {current.name}. Each player has their own score.{:else}
@@ -1386,7 +1471,7 @@
         spot</label
       >{/if}
     <label
-      >{query ? 'Game link' : 'Planet link'}<input
+      >{sharedChallenge ? 'Game link' : 'Planet link'}<input
         value={link + (pinEnabled ? pin : '')}
         readonly
         onclick={(e) => e.currentTarget.select()}
@@ -1395,7 +1480,8 @@
     <button class="accent wide" disabled={!link} onclick={copy}
       ><Icon name={copied ? 'check' : 'copy'} />{copied ? 'Copied' : 'Copy link'}</button
     >
-    <p>To play together across devices, land and choose the same relay in Planet chat.</p>
+    <p>To play together across devices, both land and choose Join online in Planet chat.</p>
+    {@render socialButtons()}
   {:else if panel === 'login'}
     {#await import('./SignIn.svelte')}
       <p role="status">Opening Iris Login…</p>
@@ -1405,9 +1491,9 @@
         current={account}
         select={(profile: Account) => {
           setExplorer(profile)
-          open('profile')
+          open(returnToFriends ? 'friends' : 'profile')
         }}
-        back={() => open('profile')}
+        back={() => open(returnToFriends ? 'friends' : 'profile')}
       />
     {:catch}
       <p role="alert">Sign-in unavailable. You can still play as a guest.</p>
@@ -1439,6 +1525,16 @@
       <button onclick={() => open('login')}>{account ? 'Switch profile' : 'Sign in'}</button>
       {#if account}<button onclick={signOut}>Sign out</button>{/if}
     </div>
+  {:else if panel === 'chat' && !landed}
+    <p>{gamePackage ? 'Start playing' : 'Land on ' + current.name} to join planet chat.</p>
+    <button
+      class="accent wide"
+      onclick={async () => {
+        await land()
+        if (landed) open('chat')
+      }}>{gamePackage ? 'Play and chat' : 'Land and chat'}</button
+    >
+    {@render socialButtons()}
   {:else if panel === 'chat'}
     <div class="row">
       <b>{mode === 'local' ? 'Local tabs' : mode === 'connected' ? 'Public relay' : mode}</b><span
@@ -1448,7 +1544,7 @@
     <div class="log">
       {#if !log.length}<p>
           {mode === 'local'
-            ? 'Open this planet in another tab to meet here locally, or choose a shared relay.'
+            ? 'Chat between tabs on this device or join online to meet other players.'
             : 'Say hello to other explorers on this planet.'}
         </p>{/if}
       {#each log as line}<div><b>{line.name}</b> {line.text}</div>{/each}
@@ -1467,6 +1563,13 @@
         maxlength="240"
       /><button class="accent square" aria-label="Send"><Icon name="send" /></button>
     </form>
+    {@render socialButtons()}
+    {#if mode === 'local' || mode === 'offline'}
+      <p>Joining online shares your name, location and chat publicly on this planet.</p>
+      <button class="secondary wide" onclick={() => join(onlineRoom)}>Join online</button>
+    {:else}
+      <button class="secondary wide" onclick={() => join()}>Leave online room</button>
+    {/if}
     <details>
       <summary>Connect a relay</summary>
       <p>
@@ -1485,3 +1588,28 @@
   {/if}
   {#if panel && banner}<p role="status">{banner}</p>{/if}
 </dialog>
+
+{#snippet socialButtons()}
+  <div class="row contacts">
+    <button class="secondary" onclick={() => open('friends')}><Icon name="friends" size={18} />Friends</button
+    >
+    {#if !localGame}<button class="secondary" aria-keyshortcuts="J" onclick={() => open('invite')}
+        ><Icon name="share" size={18} />Invite to play</button
+      >{/if}
+  </div>
+{/snippet}
+
+<style>
+  .contacts {
+    margin: 12px 0;
+  }
+  .contacts button {
+    flex: 1;
+    padding: 0 9px;
+  }
+  @media (max-width: 850px) {
+    .people {
+      display: none;
+    }
+  }
+</style>

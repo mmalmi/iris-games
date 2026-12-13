@@ -8,6 +8,10 @@
     busy = false,
     error = ''
   let log: HTMLDivElement
+  let input: HTMLInputElement
+  export function focus() {
+    input?.focus()
+  }
   $: if (log && rows.length) scroll(rows.at(-1)?.id)
   let last: string | undefined
   async function scroll(id?: string) {
@@ -82,6 +86,7 @@
     }}
   >
     <input
+      bind:this={input}
       aria-label="Stream message"
       placeholder="Send a message"
       maxlength={2000}

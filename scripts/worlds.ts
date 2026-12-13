@@ -1,7 +1,7 @@
 import { constants, copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { packHaps } from './haps-pack.ts'
-import { buildGame, pondProject } from './game-pack.ts'
+import { buildGame, dataProject } from './game-pack.ts'
 
 const usage = `pnpm games new <projectDir>
 pnpm games check <projectDir>
@@ -9,6 +9,7 @@ pnpm games export <projectDir> [outputDir]
 pnpm games build <projectDir> [outputDir]
 pnpm games pack <projectDir> <catalogDir>
 pnpm games dev <projectDir>
+pnpm games mirror <outputDir>
 
 Export writes only runtime files. Build also packages Worlds as Hashtree blocks.
 Pack uses the Haps CLI and your local publisher key. It never publishes.
@@ -25,7 +26,7 @@ async function main() {
   const [command, project, dest, ...rest] = process.argv.slice(2)
   if (!command || command === '--help' || command === '-h') return console.log(usage)
   if (
-    !['new', 'check', 'build', 'export', 'dev', 'pack'].includes(command) ||
+    !['new', 'check', 'build', 'export', 'dev', 'pack', 'mirror'].includes(command) ||
     !project ||
     (command === 'pack' && !dest) ||
     (dest !== undefined && (!['build', 'export', 'pack'].includes(command) || !dest)) ||
@@ -36,6 +37,15 @@ async function main() {
   const output = dest ? resolve(dest) : join(dir, 'dist')
   // Resolve user paths before selecting the trusted Vite config and assets.
   process.chdir(resolve(import.meta.dirname, '..'))
+  if (command === 'mirror') {
+    const { featuredPacks } = await import('./featured.ts')
+    const blocks = new Map<string, Uint8Array>()
+    await featuredPacks(blocks)
+    await fresh(dir)
+    for (const [file, bytes] of blocks) await writeFile(join(dir, basename(file)), bytes, { flag: 'wx' })
+    console.log('Prepared ' + blocks.size + ' pinned Hashtree blocks.')
+    return
+  }
   if (command === 'new') {
     await fresh(dir)
     for (const file of ['game.json', 'world.json', 'rules.rs']) {
@@ -62,28 +72,24 @@ async function main() {
     const port = process.env.PORT ? Number(process.env.PORT) : undefined
     const server = await createServer({ server: { host: '127.0.0.1', port } })
     // The Vite plugin compiles the project. Print the exact root it serves.
-    const nhash = JSON.parse(server.config.define!.__GAME_NHASH__)
     await server.listen()
-    console.log(
-      server.resolvedUrls!.local[0] +
-        (server.config.define!.__LOCAL_GAME__ === 'true' ? '#game=' + nhash : '?pond'),
-    )
+    console.log(server.resolvedUrls!.local[0] + JSON.parse(server.config.define!.__DEV_GAME__))
     return
   }
-  const pond = pondProject(dir)
+  const data = dataProject(dir)
   if (command === 'pack') {
-    const { files } = pond ?? (await buildGame(dir))
+    const { files } = data ?? (await buildGame(dir))
     await fresh(output)
     const link = await packHaps(dir, files, output)
     console.log('Packed locally. After publishing, play at ' + link)
     return
   }
-  if (pond) {
+  if (data) {
     if (command !== 'check') {
       await fresh(output)
-      await writeFile(join(output, 'game.json'), pond.files['game.json'], { flag: 'wx' })
+      await writeFile(join(output, 'game.json'), data.files['game.json'], { flag: 'wx' })
     }
-    console.log(pond.spec.title + ' · pond-v1')
+    console.log(data.spec.title + ' · ' + data.spec.engine)
     return
   }
   const { nhash, outputs, files } = await buildGame(dir)

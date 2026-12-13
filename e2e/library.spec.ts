@@ -1,3 +1,4 @@
+import { playPath, featuredBlock } from './fixtures/featured'
 import { expect, test } from '@playwright/test'
 import { decodeTreeNode, nhashDecode, toHex } from '@hashtree/core'
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -14,10 +15,15 @@ test('library, games and shared links stay on Games and load the player on deman
   baseURL,
 }) => {
   const unexpected: string[] = []
+  const downloads: string[] = []
   const requests: string[] = []
   const csp = readFileSync('dist/_headers', 'utf8').match(/Content-Security-Policy: (.+)/)![1]
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url())
+    if (await featuredBlock(route)) {
+      downloads.push(url.pathname)
+      return
+    }
     if (url.origin !== catalog) {
       unexpected.push(url.origin)
       return route.abort()
@@ -32,16 +38,21 @@ test('library, games and shared links stay on Games and load the player on deman
     'href',
     /^https:\/\/git\.iris\.to\/#\/npub1[a-z0-9]+\/iris-games\/docs\/games\.md$/,
   )
-  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute('href', './?pond')
+  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute(
+    'href',
+    '.' + playPath('pond-hop'),
+  )
   await expect(page.getByText('Star Run')).toHaveCount(0)
   await page.evaluate(async () => {
     await Promise.all([...document.images].map((image) => image.decode()))
   })
   expect(requests.filter((path) => /\.wasm|\/blocks\/|\/(App|accounts)-/.test(path))).toEqual([])
+  expect(downloads).toEqual([])
   await page.getByRole('link', { name: 'Play Iris Worlds' }).click()
-  await expect(page).toHaveURL(catalog + '/?worlds')
+  await expect(page).toHaveURL(catalog + playPath('iris-worlds'))
   await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
   await expect(page).toHaveTitle('Iris Worlds')
+  expect(downloads).toHaveLength(3)
   await page.getByRole('button', { name: 'Share planet', exact: true }).click()
   const input = page.getByLabel('Planet link')
   await expect(input).toHaveValue(/#nhash1/)
@@ -51,8 +62,10 @@ test('library, games and shared links stay on Games and load the player on deman
   await page.getByRole('link', { name: 'Iris Worlds' }).click()
   await expect(page).toHaveURL(catalog + '/')
   await page.getByRole('link', { name: 'Play Pond Hop' }).click()
-  await expect(page).toHaveURL(catalog + '/?pond')
+  await expect(page).toHaveURL(catalog + playPath('pond-hop'))
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
+  expect(new Set(downloads).size).toBe(5)
+  expect(requests.filter((path) => path.includes('/blocks/'))).toEqual([])
   await page.getByRole('link', { name: 'Games', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
   // Existing links still open the retired sample in the package player.
@@ -65,7 +78,7 @@ test('library, games and shared links stay on Games and load the player on deman
   await expect(page).toHaveURL(planet)
   await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Next planet' }).click()
-  await expect(page).toHaveURL(catalog + '/?worlds')
+  await expect(page).toHaveURL(catalog + playPath('iris-worlds'))
   await page.reload()
   await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
   await page.getByRole('link', { name: 'Iris Worlds' }).click()
@@ -105,4 +118,30 @@ test('open a plain game directory from the library, play it and reject oversized
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('a remote failure falls back to the same pinned objects and refuses corrupted data', async ({
+  page,
+  baseURL,
+}) => {
+  let corrupt = false
+  const blocks: string[] = []
+  await page.route('**/*', async (r) => {
+    const url = new URL(r.request().url())
+    if (url.origin !== catalog) return r.abort()
+    if (url.pathname.startsWith('/blocks/')) {
+      blocks.push(url.pathname)
+      if (corrupt) return r.fulfill({ body: 'invalid bytes' })
+    }
+    const response = await page.request.get(baseURL + url.pathname)
+    return r.fulfill({ response })
+  })
+  const link = catalog + playPath('iris-worlds')
+  await page.goto(link)
+  await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
+  expect(blocks).toHaveLength(3)
+  corrupt = true
+  await page.goto(catalog + playPath('pond-hop'))
+  await expect(page.getByRole('status')).toContainText('Couldn’t load the game')
+  await expect(page.locator('canvas')).toHaveCount(0)
 })

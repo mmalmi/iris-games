@@ -1,10 +1,14 @@
 import { test } from 'node:test'
 import { strict as assert } from 'node:assert'
 import { ambience, record } from '../src/ambience.ts'
-import { mill, worlds } from '../src/catalog.ts'
+import { mill } from '../src/catalog.ts'
+import { readFileSync } from 'node:fs'
+import { parseWorlds } from '../src/worlds-spec.ts'
 import { cross, east, mul, type V } from '../src/math.ts'
 import { compileSynth } from '../src/synth.ts'
 import type { Prop } from '../src/world.ts'
+
+const { worlds } = parseWorlds(readFileSync('examples/iris-worlds/game.json', 'utf8'))
 
 test('the listening position and camera drive local ambience', () => {
   const pos = mul(mill, worlds[0].radius)

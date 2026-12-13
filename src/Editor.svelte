@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
   import { generateWorld, editWorld, parseWorld, type World } from './world'
-  import { worlds, mini } from './catalog'
+  import { mini } from './catalog'
   import Icon from './Icon.svelte'
+  export let worlds: World[]
   export let base: World
   export let preview: (w: World) => void
   export let save: (w: World) => void

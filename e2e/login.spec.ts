@@ -1,3 +1,4 @@
+import { playPath, featuredBlock } from './fixtures/featured'
 import { expect, test, type BrowserContext } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -46,6 +47,7 @@ async function offlineOrigins(context: BrowserContext, baseURL: string) {
   })
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
+    if (await featuredBlock(route)) return
     if (url.origin === home || url.origin === catalog) {
       const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
@@ -83,7 +85,7 @@ test('Games offers shared Iris profiles on request and restores the chosen one',
   await expect(page.getByLabel('Display name')).toHaveValue('Piper')
   await button('Done').click()
   await page.reload()
-  await expect(page).toHaveURL(catalog + '/?worlds')
+  await expect(page).toHaveURL(catalog + playPath('iris-worlds'))
   await button('Explorer profile').click()
   await expect(page.getByLabel('Display name')).toHaveValue('Piper')
   expect(activity.unexpected).toEqual([])
@@ -192,5 +194,81 @@ test('extension sign-in, canceling pairing and key import stay scoped to the log
   await expect(page.getByLabel('Display name')).toHaveValue('Pilot ' + getPublicKey(key).slice(0, 5))
   await expect(page.getByRole('link', { name: 'Back up key' })).toBeVisible()
   await expect(page.getByRole('dialog')).not.toContainText(/nostr/i)
+  expect(activity.unexpected).toEqual([])
+})
+
+test('the store can invite an Iris contact without publishing anything or putting a game link in Chat’s URL', async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  const { generateSecretKey, getPublicKey, finalizeEvent } = await import('nostr-tools/pure')
+  const { npubEncode } = await import('nostr-tools/nip19')
+  const activity = await offlineOrigins(context, baseURL!)
+  const owner = generateSecretKey(),
+    friend = getPublicKey(generateSecretKey())
+  const list = finalizeEvent(
+    { kind: 3, created_at: Math.floor(Date.now() / 1000), tags: [['p', friend, '', 'River']], content: '' },
+    owner,
+  )
+  await page.addInitScript((key) => {
+    if (location.hostname === 'games.iris.to') {
+      Object.assign(window, {
+        nostr: {
+          getPublicKey: async () => key,
+          signEvent: async () => {
+            throw Error('No signatures needed.')
+          },
+        },
+      })
+    }
+  }, list.pubkey)
+  const sent: string[] = []
+  await page.routeWebSocket('**/*', (ws) =>
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      sent.push(type)
+      if (type === 'REQ') {
+        expect(filter.authors).toEqual([list.pubkey])
+        ws.send(JSON.stringify(['EVENT', id, list]))
+        ws.send(JSON.stringify(['EOSE', id]))
+      }
+    }),
+  )
+  await context.route('https://chat.iris.to/**', (r) =>
+    r.fulfill({ contentType: 'text/html', body: 'Chat fixture' }),
+  )
+  await page.addInitScript(() => {
+    let text = ''
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText: async (value: string) => {
+          text = value
+        },
+        readText: async () => text,
+      },
+    })
+  })
+  await page.goto(catalog)
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await button('Friends').click()
+  await button('Sign in').click()
+  await button('Sign in with extension').click()
+  await expect(button('Load friends')).toBeVisible()
+  expect(sent).toEqual([])
+  await button('Load friends').click()
+  const filter = page.getByRole('searchbox', { name: 'Find a friend' })
+  await filter.fill('riv')
+  await button('Invite River').click()
+  const invite = catalog + playPath('iris-worlds')
+  const popup = context.waitForEvent('page')
+  await button('Copy & open Iris Chat').click()
+  const chat = await popup
+  await expect(chat).toHaveURL('https://chat.iris.to/#/' + npubEncode(friend))
+  await chat.close()
+  await page.bringToFront()
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(invite)
+  expect(sent).toContain('REQ')
+  expect(sent.every((t) => ['REQ', 'CLOSE'].includes(t))).toBe(true)
   expect(activity.unexpected).toEqual([])
 })

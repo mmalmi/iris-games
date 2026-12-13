@@ -1,13 +1,20 @@
+import { shelf } from './shelf'
 export const gamesOrigin = 'https://games.iris.to'
 export const worldsOrigin = 'https://worlds.iris.to'
 export const onGames = location.origin === gamesOrigin
 const onWorlds = location.origin === worldsOrigin
 export const gameLibrary = onGames || onWorlds ? gamesOrigin + '/' : './?games'
-export const worldHome = onGames ? './?worlds' : './'
+export const worldHome = onGames ? './' + shelf.worlds.query : './'
+export function isFeatured(id: 'worlds' | 'pond') {
+  return !location.hash && location.search === shelf[id].query
+}
+export function usePublicBlocks(id: 'worlds' | 'pond') {
+  return (onGames || onWorlds) && isFeatured(id)
+}
 
 export function arcade() {
   if (location.hash.startsWith('#watch=')) return 'watch'
-  if (!location.hash && location.search === '?pond') return 'pond'
+  if (isFeatured('pond') || (!location.hash && location.search === '?pond')) return 'pond'
   return ''
 }
 
@@ -19,7 +26,13 @@ export function hasPackageLink() {
 }
 
 export function showLibrary() {
-  if (arcade() || location.hash.startsWith('#game=') || location.hash.startsWith('#nhash1')) return false
+  if (
+    arcade() ||
+    isFeatured('worlds') ||
+    location.hash.startsWith('#game=') ||
+    location.hash.startsWith('#nhash1')
+  )
+    return false
   if (hasPackageLink()) return true
   return onGames
     ? !new URLSearchParams(location.search).has('worlds')

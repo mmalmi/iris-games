@@ -80,7 +80,11 @@ export async function readHapsFiles(event: unknown, read: Read, signal: AbortSig
   )
     throw Error('Select a self-contained Iris game.')
 
-  const manifest = await readHapsJson(release.manifest, read, signal)
+  return readHapsManifest(release.manifest, read, signal)
+}
+
+export async function readHapsManifest(cid: string, read: Read, signal: AbortSignal) {
+  const manifest = await readHapsJson(cid, read, signal)
   if (!record(manifest) || manifest.schema !== 'haps.files.v1' || !Array.isArray(manifest.files))
     throw Error('Invalid Haps file manifest.')
   const limits: Record<string, number> = manifest.files.length === 1 ? { 'game.json': 2048 } : gameLimits

@@ -1,13 +1,11 @@
-import { toHex } from '@hashtree/core'
+import { directoryRelays as relays } from './relays.ts'
 import { SimplePool } from 'nostr-tools/pool'
 import type { Event } from 'nostr-tools/pure'
 import type { Filter } from 'nostr-tools/filter'
 import { gameQuery, gameTarget, isVersion, compareVersions, type GameAddress } from './haps-address.ts'
 import { hapsPayloadReader, readHapsFiles, readHapsJson } from './haps-files.ts'
-import { checkedBlock } from './pack.ts'
+import { remoteBlock } from './pack.ts'
 
-const relays = ['wss://vault.iris.to', 'wss://relay.primal.net', 'wss://relay.damus.io']
-const servers = ['https://cdn.iris.to', 'https://blossom.primal.net']
 type Pointer = { version: string; id: string; cid: string; target: string }
 export type Listing = GameAddress & {
   version: string
@@ -145,31 +143,6 @@ export async function discoverGames(signal: AbortSignal, address?: GameAddress) 
     )
     .sort((a, b) => b.created_at - a.created_at)[0]
   return release ? [{ ...head, version, release }] : []
-}
-
-async function remoteBlock(hash: Uint8Array, limit: number, signal: AbortSignal) {
-  const hex = toHex(hash)
-  for (const server of servers) {
-    for (const suffix of ['.bin', '']) {
-      signal.throwIfAborted()
-      try {
-        const response = await fetch(server + '/' + hex + suffix, {
-          redirect: 'error',
-          credentials: 'omit',
-          referrerPolicy: 'no-referrer',
-          signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
-        })
-        if (response.status === 404 && suffix) {
-          await response.body?.cancel()
-          continue
-        }
-        return await checkedBlock(response, hash, limit)
-      } catch {
-        break
-      }
-    }
-  }
-  throw Error('Game download failed.')
 }
 
 export async function downloadGame(game: Listing, signal: AbortSignal) {

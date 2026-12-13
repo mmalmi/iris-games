@@ -163,9 +163,10 @@ for (const [visibility, game] of [
         await page.bringToFront()
         await expectPlayback(viewer)
         expect(seed.connectedPeers()).toHaveLength(2)
-        await button(page, 'Stream game').click()
+        await page.keyboard.press('Shift+t')
         const message = 'Greetings from the lily pads'
         const input = page.getByLabel('Stream message')
+        await expect(input).toBeFocused()
         await input.fill(message)
         await input.press('Enter')
         await expect(viewer.getByText(message, { exact: true })).toBeVisible()

@@ -1,7 +1,13 @@
 <script lang="ts">
   import '@fontsource-variable/outfit'
+  import Icon from './Icon.svelte'
+  import Community from './Community.svelte'
+  import { canShortcut } from './shortcuts'
+  import worldHero from './covers/worlds-wide.webp'
+  import pondHero from './covers/pond-wide.webp'
   import type { Launch } from './game-import'
-  import { gameLibrary, hasPackageLink, worldHome } from './entries'
+  import { shelf } from './shelf'
+  import { gameLibrary, hasPackageLink } from './entries'
   import { featured, featuredName, featuredObjective } from './games'
   import worlds from './covers/worlds.webp'
   import pond from './covers/pond.webp'
@@ -16,18 +22,60 @@
   }
   const games = [
     {
-      name: 'Iris Worlds',
-      url: worldHome,
+      name: shelf.worlds.title,
+      url: './' + shelf.worlds.query,
       cover: worlds,
-      description: 'Build your own planet and explore it with friends.',
+      hero: worldHero,
+      genre: 'Sandbox',
+      mode: 'Multiplayer',
+      description: shelf.worlds.objective,
     },
     {
       name: featuredName,
       url: featured,
       cover: pond,
+      hero: pondHero,
+      genre: featuredName === 'Pond Hop' ? 'Arcade' : 'Challenge',
+      mode: 'Single player',
       description: featuredObjective,
     },
   ]
+  let social: Community,
+    search: HTMLInputElement,
+    unread = false
+  let index = 0,
+    query = '',
+    savedOnly = false
+  const savedKey = 'iris-games.saved'
+  let saved: string[] = []
+  try {
+    const list: unknown = JSON.parse(localStorage.getItem(savedKey) || '[]')
+    if (Array.isArray(list)) saved = games.filter((g) => list.includes(g.url)).map((g) => g.url)
+  } catch {
+    /* Saving is optional. */
+  }
+  function toggle(url: string) {
+    saved = saved.includes(url) ? saved.filter((v) => v !== url) : [...saved, url]
+    try {
+      localStorage.setItem(savedKey, JSON.stringify(saved))
+    } catch {
+      message = 'Your changes will last until you leave this page.'
+    }
+  }
+  const choices = games.map((g) => ({ name: g.name, link: new URL(g.url, location.href).href }))
+  $: hero = games[index]
+  $: filtered = games.filter(
+    (g) =>
+      (!savedOnly || saved.includes(g.url)) &&
+      [g.name, g.genre, g.mode, 'Iris Games', g.description].some((s) =>
+        s.toLowerCase().includes(query.trim().toLowerCase()),
+      ),
+  )
+  function shortcut(e: KeyboardEvent) {
+    if (!canShortcut(e) || e.key !== '/') return
+    e.preventDefault()
+    search.focus()
+  }
   let picker: HTMLInputElement
   let message = ''
   let opening = false
@@ -57,98 +105,148 @@
   <link rel="icon" href="./games.svg" />
 </svelte:head>
 
+<svelte:window onkeydown={shortcut} />
 <main>
-  <div class="shelf">
-    <header>
-      <h1><img alt="" src="./games.svg" width="46" height="46" />Iris Games</h1>
-      <a
-        class="build"
-        href="https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md"
-      >
-        Create a game
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2.2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
+  <header>
+    <div class="rail">
+      <h1><img alt="" src="./games.svg" width="38" height="38" />Iris Games</h1>
+      <nav>
+        <a aria-current="page" href={gameLibrary}>Store</a>
+        <button aria-label="Live streams" onclick={() => (live = true)}
+          ><Icon name="live" size={18} />Live</button
         >
-          <path d="M5 19 19 5M6 5h13v13" />
-        </svg>
-      </a>
-    </header>
+      </nav>
+      <div class="tools">
+        <button
+          class:unread
+          title="Chat (T)"
+          aria-label="Chat"
+          aria-keyshortcuts="T"
+          onclick={() => social.show('chat')}><Icon name="chat" /></button
+        >
+        <button
+          title="Friends (P)"
+          aria-label="Friends"
+          aria-keyshortcuts="P"
+          onclick={() => social.show('friends')}><Icon name="friends" /><span>Friends</span></button
+        >
+      </div>
+    </div>
+  </header>
+  <div class="rail page">
+    <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
+      <img alt="" src={hero.hero} width="1470" height="600" fetchpriority="high" />
+      <div class="copy" aria-live="polite">
+        <span class="feature"><Icon name="star" size={15} />Featured game</span>
+        <h2>{hero.name}</h2>
+        <p>{hero.description}</p>
+        <div class="cta">
+          <a class="primary" aria-label="Play featured game" href={hero.url}
+            ><Icon name="play" size={16} /> Play now</a
+          >
+          <button
+            class="round"
+            title="Invite to play (J)"
+            aria-label="Invite to play"
+            aria-keyshortcuts="J"
+            onclick={() => social.show('invite')}><Icon name="friends" /> Invite</button
+          >
+        </div>
+      </div>
+      <div class="flip">
+        {#each games as g, i}
+          <button
+            class="dot"
+            class:current={index === i}
+            aria-pressed={index === i}
+            aria-label={'Feature ' + g.name}
+            onclick={() => (index = i)}
+          ></button>
+        {/each}
+        <button
+          class="arrow"
+          aria-label="Previous featured game"
+          onclick={() => (index = (index + games.length - 1) % games.length)}
+          ><Icon name="left" size={16} /></button
+        >
+        <button
+          class="arrow"
+          aria-label="Next featured game"
+          onclick={() => (index = (index + 1) % games.length)}><Icon name="right" size={16} /></button
+        >
+      </div>
+    </section>
     <section aria-label="Game library">
-      {#each games as game, i}
-        <a href={game.url} class="cover" class:pond={i === 1} aria-label={'Play ' + game.name}>
-          <img alt="" src={game.cover} width="864" height="1080" />
-          <div class="details">
-            <h2>{game.name}</h2>
-            <p>{game.description}</p>
-            <span class="play">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M5 4c0-1.6 1.6-2.5 3-1.7L21 10.4c1.2.7 1.2 2.5 0 3.2L8 21.7c-1.4.8-3-.1-3-1.7Z" />
-              </svg>
-              Play
-            </span>
-          </div>
-        </a>
-      {/each}
+      <div class="filter">
+        <div class="tabs">
+          <button aria-pressed={!savedOnly} onclick={() => (savedOnly = false)}>All games</button>
+          <button aria-pressed={savedOnly} onclick={() => (savedOnly = true)}
+            ><Icon name="saved" size={16} />Saved</button
+          >
+        </div>
+        <label class="search"
+          ><Icon name="search" size={18} /><input
+            aria-label="Search games"
+            type="search"
+            aria-keyshortcuts="/"
+            bind:this={search}
+            bind:value={query}
+            placeholder="Search games"
+            onkeydown={(e) => {
+              if (e.key === 'Escape') {
+                query = ''
+                search.blur()
+              }
+            }}
+          />{#if !query}<kbd>/</kbd>{/if}</label
+        >
+      </div>
+      <div class="grid">
+        {#each filtered as game (game.url)}
+          <article>
+            <a class="tile" href={game.url} aria-label={'Play ' + game.name}>
+              <img alt="" src={game.cover} width="120" height="140" />
+              <div>
+                <h3>{game.name}</h3>
+                <span class="by">Iris Games</span>
+                <div class="tags"><span>{game.genre}</span><span>{game.mode}</span></div>
+              </div>
+            </a>
+            <button
+              class="save"
+              aria-pressed={saved.includes(game.url)}
+              aria-label={(saved.includes(game.url) ? 'Unsave ' : 'Save ') + game.name}
+              onclick={() => toggle(game.url)}
+              ><Icon name={saved.includes(game.url) ? 'saved' : 'heart'} /></button
+            >
+          </article>
+        {:else}
+          <p class="empty" role="status">
+            {query.trim() ? 'No matching games.' : 'Tap a heart to save a game on this device.'}
+          </p>
+        {/each}
+      </div>
     </section>
     <footer>
-      <button aria-label="Live streams" onclick={() => (live = true)}>
-        <svg
-          width="20"
-          height="20"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="#ff809a"
-          stroke-width="2"
-          stroke-linecap="round"
-          aria-hidden="true"
-        >
-          <circle cx="12" cy="12" r="3" fill="#ff809a" />
-          <path d="M7 7a7 7 0 0 0 0 10M17 7a7 7 0 0 1 0 10M4 4a11 11 0 0 0 0 16M20 4a11 11 0 0 1 0 16" />
-        </svg><span>Live<span class="wide"> streams</span></span>
-      </button>
-      <button aria-label="Browse Haps" onclick={() => (haps = true)}>
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <rect x="2" y="2" width="9" height="9" rx="2.5" /><rect
-            x="13"
-            y="2"
-            width="9"
-            height="9"
-            rx="2.5"
-          /><rect x="2" y="13" width="9" height="9" rx="2.5" /><rect
-            x="13"
-            y="13"
-            width="9"
-            height="9"
-            rx="2.5"
-          />
-        </svg><span><span class="wide">Browse </span>Haps</span>
-      </button>
+      <button aria-label="Browse Haps" onclick={() => (haps = true)}
+        ><Icon name="grid" size={15} />Browse Haps</button
+      >
       <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
       <button
         aria-label={opening ? 'Opening…' : 'Open game folder'}
         onclick={() => picker.click()}
-        disabled={opening}
+        disabled={opening}><Icon name="folder" size={17} />{opening ? 'Opening…' : 'Open folder'}</button
       >
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M2 5a2 2 0 0 1 2-2h5l3 3h7a2 2 0 0 1 2 2v1H6a2 2 0 0 0-1.9 1.3L2 17Z" />
-          <path
-            d="M5.5 11.5A1 1 0 0 1 6.4 11h15.4a1 1 0 0 1 1 1.3l-2.5 7A2.4 2.4 0 0 1 18 21H4.4a1.6 1.6 0 0 1-1.5-2.1Z"
-          />
-        </svg>
-        {#if opening}Opening…{:else}<span>Open <span class="wide">game </span>folder</span>{/if}
-      </button>
-      {#if message}<p role="alert">{message}</p>{/if}
+      <a
+        class="build"
+        href="https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md"
+        >Create a game <Icon name="external" size={15} /></a
+      >
     </footer>
+    {#if message}<p role="alert">{message}</p>{/if}
   </div>
 </main>
+<Community bind:this={social} bind:unread game={hero.name} link={choices[index].link} {choices} store />
 {#if haps}
   {#await import('./Haps.svelte') then Haps}
     <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} />
@@ -166,267 +264,637 @@
 
 <style>
   main {
-    color: #fbfbff;
-    background:
-      radial-gradient(ellipse at 29% 42%, #30336c57, transparent 53%),
-      radial-gradient(ellipse at 77% 40%, #602d5040, transparent 48%), #090a17;
-    display: flex;
+    background: radial-gradient(ellipse at 42% 14%, #181a34, transparent 65%), #0a0b15;
     min-height: 100svh;
+    color: #f8f8ff;
     font:
-      440 16px/1.4 'Outfit Variable',
+      450 16px/1.35 'Outfit Variable',
       sans-serif;
+    --lime: #d5ff78;
+    --soft: #adb0c8;
+    color-scheme: dark;
     -webkit-font-smoothing: antialiased;
   }
-  .shelf {
-    width: min(940px, max(700px, 117svh), 90vw);
-    padding-block: max(28px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-bottom));
+  main * {
+    box-sizing: border-box;
+  }
+  .rail {
+    width: min(1150px, 92%);
     margin: auto;
   }
-  header,
+  header {
+    border-bottom: 1px solid #ffffff0f;
+    background: #0d0e1bee;
+  }
+  header .rail,
   h1,
-  .build,
+  nav,
+  .tools,
+  .cta,
+  .flip,
+  .filter,
+  .tabs,
+  .search,
+  .tile,
+  .tags,
+  footer,
+  .feature,
   button,
-  .play {
+  a {
     display: flex;
     align-items: center;
+  }
+  header .rail {
+    height: 76px;
+    gap: 50px;
   }
   h1,
   h2,
+  h3,
   p {
     margin: 0;
-  }
-  header {
-    justify-content: space-between;
-    margin-bottom: clamp(20px, 4vh, 38px);
   }
   h1 {
-    font-weight: 690;
-    font-size: clamp(25px, 3.5vw, 35px);
+    gap: 11px;
+    font-size: 25px;
     letter-spacing: -0.045em;
-    gap: 0.38em;
+    font-weight: 650;
+    white-space: nowrap;
   }
-  h1 img {
-    width: 1.36em;
-    height: auto;
-  }
-  a {
-    text-decoration: none;
-    color: inherit;
-  }
-  .build,
+  a,
   button {
+    gap: 8px;
+    cursor: pointer;
     background: none;
     border: 0;
-    min-height: 44px;
-    gap: 9px;
-    color: #c8c9de;
+    text-decoration: none;
+    color: inherit;
+    padding: 0;
+    justify-content: center;
     font: inherit;
-    font-size: 15px;
-    font-weight: 510;
-    cursor: pointer;
+    font-weight: 540;
+    transition:
+      background 0.15s,
+      color 0.15s;
   }
-  .build:hover,
-  button:hover {
+  :is(button, a):focus-visible {
+    outline: 2px solid var(--lime);
+    outline-offset: -2px;
+  }
+  nav,
+  .tabs {
+    align-self: stretch;
+    gap: 28px;
+  }
+  nav button,
+  .tabs button,
+  .tools button,
+  footer > * {
+    color: var(--soft);
+  }
+  nav button :global(svg) {
+    color: #ff7499;
+  }
+  nav a,
+  .tabs button[aria-pressed='true'] {
     color: white;
-  }
-  a:focus-visible,
-  button:focus-visible {
-    outline: 3px solid #d5ff78;
-    outline-offset: 5px;
-  }
-  section {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: clamp(18px, 2.5vw, 28px);
-  }
-  .cover {
-    --base: #10152e;
-    width: 100%;
     position: relative;
-    display: flex;
-    align-items: flex-end;
+  }
+  nav a:after,
+  .tabs button[aria-pressed='true']:after {
+    content: '';
+    position: absolute;
+    inset: auto 0 0;
+    height: 3px;
+    background: var(--lime);
+    border-radius: 8px;
+  }
+  nav > *,
+  .tabs button {
+    height: 100%;
+  }
+  .tools {
+    margin-left: auto;
+    gap: 10px;
+  }
+  .tools button {
+    background: #ffffff0b;
+    height: 40px;
+    padding: 0 16px;
+    border: 1px solid #ffffff10;
+    color: #e5e6f4;
+    border-radius: 25px;
+    font-size: 15px;
+  }
+  .tools button:first-child {
+    width: 40px;
+    padding: 0;
+  }
+  .tools button.unread {
+    border-color: var(--lime);
+  }
+  .tools button:hover,
+  .arrow:hover,
+  .round:hover {
+    background: #ffffff26;
+  }
+  .page {
+    padding: 28px 0;
+  }
+  .hero {
     isolation: isolate;
-    min-height: 435px;
-    aspect-ratio: 0.85;
-    border-radius: 26px;
     overflow: hidden;
-    background: var(--base);
-    box-shadow: 0 18px 48px #02030e44;
+    border-radius: 24px;
+    position: relative;
+    height: clamp(340px, 34vw, 436px);
+    display: flex;
+    align-items: center;
+    background: #10132b;
   }
-  .pond {
-    --base: #072527;
-  }
-  .cover img,
-  .cover::after {
+  .hero > img,
+  .hero:before,
+  .hero:after {
     position: absolute;
     inset: 0;
-    height: 83%;
     width: 100%;
+    height: 100%;
     object-fit: cover;
+    object-position: 70% 40%;
     z-index: -2;
   }
-  .cover::after {
+  .hero:before,
+  .hero:after {
     content: '';
     z-index: -1;
-    height: 100%;
+    background: linear-gradient(90deg, #090b21eb, #0c102598 34%, transparent 65%);
+  }
+  .hero:after {
+    z-index: 0;
+    pointer-events: none;
     border-radius: inherit;
-    background: linear-gradient(transparent 35%, #080914ab 62%, var(--base) 83%);
-    box-shadow: inset 0 0 0 1px #ffffff24;
+    box-shadow: inset 0 0 0 1px #ffffff18;
+    background: linear-gradient(0deg, #07091b5c, transparent 25%);
   }
-  .cover.pond img {
-    object-position: 50% 9%;
+  .copy {
+    position: relative;
+    z-index: 1;
+    margin-left: 5.5%;
+    width: 40%;
   }
-  .details {
-    padding: 7%;
-    width: 100%;
-    text-shadow: 0 2px 9px #06061677;
+  .feature {
+    gap: 8px;
+    color: var(--lime);
+    text-transform: uppercase;
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    font-weight: 670;
   }
   h2 {
-    font-size: clamp(36px, 4vw, 48px);
-    line-height: 1.08;
-    font-weight: 670;
-    letter-spacing: -0.048em;
+    font-size: clamp(52px, 5.6vw, 78px);
+    font-weight: 710;
+    line-height: 1.04;
+    letter-spacing: -0.055em;
+    margin: 15px 0 13px;
+    text-wrap: balance;
   }
-  p {
-    color: #e1e2ee;
-    letter-spacing: -0.01em;
-    text-wrap: pretty;
+  .copy p {
+    color: #e0e1ef;
+    max-width: 330px;
+    font-size: clamp(17px, 1.55vw, 20px);
+    line-height: 1.4;
+    text-wrap: balance;
   }
-  .cover p {
-    margin: 0.52em 0 1.4em;
-    max-width: 20em;
-    min-height: 2.8em;
-    font-size: 17px;
+  .cta {
+    margin-top: 30px;
+    gap: 12px;
   }
-  .play {
-    background: #d5ff78;
-    color: #131522;
-    width: fit-content;
-    height: 47px;
-    padding: 0 26px;
-    gap: 10px;
-    font-weight: 660;
-    font-size: 17px;
+  .primary,
+  .round {
+    height: 49px;
     border-radius: 30px;
-    text-shadow: none;
+    padding: 0 25px;
+    font-size: 17px;
+    font-weight: 630;
+    gap: 10px;
   }
-  .pond .play {
-    background: #ffe479;
+  .primary {
+    color: #101523;
+    background: var(--lime);
   }
-  .cover:hover .play,
-  .cover:focus-visible .play {
-    background: #fff;
+  .primary:hover {
+    background: #e5ffa8;
+  }
+  .round,
+  .arrow {
+    color: white;
+    background: #ffffff13;
+    box-shadow: inset 0 0 0 1px #ffffff25;
+    backdrop-filter: blur(14px);
+  }
+  .round {
+    font-weight: 550;
+    padding: 0 19px;
+  }
+  .flip {
+    position: absolute;
+    right: 24px;
+    bottom: 22px;
+    z-index: 1;
+  }
+  .arrow {
+    border-radius: 50%;
+    width: 37px;
+    height: 37px;
+    margin-left: 9px;
+    background: #0d102977;
+  }
+
+  .dot {
+    padding: 0 4px;
+    height: 36px;
+  }
+  .dot:after {
+    content: '';
+    width: 8px;
+    height: 8px;
+    border-radius: 8px;
+    background: #ffffff8a;
+    box-shadow: 0 1px 5px #090a1b66;
+  }
+  .dot.current:after {
+    width: 24px;
+    background: white;
+  }
+  .filter {
+    justify-content: space-between;
+    margin: 16px 0 20px;
+    height: 72px;
+    border-bottom: 1px solid #ffffff1a;
+    gap: 16px;
+  }
+  .tabs button {
+    font-size: 19px;
+    font-weight: 570;
+    letter-spacing: -0.02em;
+  }
+  .search {
+    width: 260px;
+    gap: 9px;
+    background: #ffffff0a;
+    border: 1px solid #ffffff14;
+    border-radius: 25px;
+    padding: 0 13px;
+    height: 40px;
+    color: var(--soft);
+  }
+  .search:focus-within {
+    border-color: var(--lime);
+  }
+  .search input {
+    color: white;
+    background: none;
+    border: 0;
+    outline: 0;
+    font: inherit;
+    font-size: 15px;
+    min-width: 0;
+    flex: 1;
+  }
+  input::placeholder {
+    color: var(--soft);
+  }
+  kbd {
+    border: 1px solid #ffffff25;
+    border-radius: 5px;
+    width: 19px;
+    text-align: center;
+    font-size: 13px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+  }
+  article {
+    position: relative;
+    background: #181a2b;
+    border-radius: 17px;
+    box-shadow: inset 0 0 0 1px #ffffff0f;
+    transition: background 0.18s;
+  }
+  article:hover {
+    background: #222439;
+  }
+  .tile {
+    border-radius: inherit;
+    justify-content: start;
+    padding: 12px 0 12px 12px;
+    gap: 22px;
+    height: 100%;
+  }
+  .tile img {
+    object-fit: cover;
+    border-radius: 10px;
+    width: 116px;
+    height: 134px;
+  }
+  h3 {
+    font-size: 25px;
+    letter-spacing: -0.035em;
+    font-weight: 620;
+    margin-right: 42px;
+  }
+  .by {
+    display: block;
+    color: #b8bad2;
+    font-size: 15px;
+    margin-top: 3px;
+  }
+  .tags {
+    gap: 7px;
+    flex-wrap: wrap;
+    margin-top: 18px;
+  }
+  .tags span {
+    background: #ffffff0c;
+    padding: 5px 11px;
+    font-size: 13px;
+    border-radius: 16px;
+    color: #dadaee;
+  }
+  .save {
+    position: absolute;
+    right: 11px;
+    top: 11px;
+    color: #bbbfd8;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+  }
+  .save:hover {
+    background: #ffffff10;
+  }
+  .save[aria-pressed='true'] {
+    color: #ff87a7;
+  }
+  .empty {
+    grid-column: 1/-1;
+    text-align: center;
+    padding: 40px 0;
+    color: var(--soft);
   }
   footer {
-    margin-top: clamp(16px, 3vh, 32px);
-    text-align: center;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
+    gap: 28px;
+    margin-top: 19px;
+    font-size: 15px;
   }
-  button {
-    margin: 0;
-    padding: 0 18px;
-    border-radius: 22px;
-    background: #ffffff09;
+  footer > * {
+    min-height: 44px;
   }
-  button:hover {
-    background: #ffffff15;
+  footer .build {
+    margin-left: auto;
   }
-  @media (prefers-reduced-motion: no-preference) {
-    .cover img {
-      transition: transform 0.42s ease;
-    }
-    .cover:hover img,
-    .cover:focus-visible img {
-      transform: scale(1.055);
-    }
-    .play,
-    button {
-      transition: background 0.2s;
-    }
+  footer :is(a, button):hover,
+  nav button:hover,
+  .tabs button:hover {
+    color: white;
   }
-  @media (max-width: 800px) {
-    .cover {
-      aspect-ratio: auto;
-      min-height: 405px;
+  @media (max-width: 860px) {
+    .hero {
+      height: 325px;
     }
-    .cover p {
-      font-size: 16px;
-    }
-  }
-  @media (max-width: 650px) {
-    .shelf {
-      width: min(92vw, 445px);
-      padding-top: max(13px, env(safe-area-inset-top));
-    }
-    header {
-      margin: 0 3px 14px;
-    }
-    h1 {
-      font-size: clamp(21px, 6vw, 27px);
-    }
-    .build {
-      font-size: 14px;
-      gap: 4px;
-    }
-    .build svg {
-      width: 16px;
-    }
-    section {
+    .grid {
       grid-template-columns: 1fr;
-      gap: 16px;
+      gap: 13px;
     }
-    .cover {
-      min-height: 0;
-      aspect-ratio: 1.13;
-      border-radius: 21px;
+    .tile img {
+      width: 94px;
+      height: 108px;
     }
-    .cover img {
-      height: 84%;
-      object-position: 50% 27%;
+    .tags {
+      margin-top: 11px;
     }
-    .cover::after {
-      background: linear-gradient(transparent 37%, #060716b0 62%, var(--base) 84%);
+    .copy {
+      width: 47%;
+      margin-left: 4%;
     }
-    .details {
-      padding: 0 5.5% 5.5%;
-      position: relative;
+    .cta {
+      margin-top: 20px;
     }
-    h2 {
-      font-size: clamp(28px, 8.3vw, 36px);
+    .filter {
+      margin: 8px 0 15px;
+      height: 65px;
     }
-    .cover p {
-      margin: 7px 0 0;
-      max-width: 67%;
-      min-height: 0;
-      font-size: 14px;
+    header .rail {
+      gap: 26px;
+      height: 64px;
     }
-    .play {
-      position: absolute;
-      bottom: 22%;
-      right: 5.5%;
-      height: 41px;
-      padding: 0 15px;
-      font-size: 15px;
-      gap: 6px;
+    .tabs,
+    nav {
+      gap: 19px;
     }
-    .play svg {
-      width: 14px;
+    .page {
+      padding: 17px 0;
     }
-    footer {
-      margin-top: 14px;
-      gap: 6px;
-    }
-    .wide {
+    .tools span {
       display: none;
     }
-    footer button {
-      font-size: 14px;
-      padding: 0 10px;
+    .tools button {
+      padding: 0;
+      width: 40px;
+    }
+    .search {
+      width: 200px;
+    }
+  }
+  @media (max-width: 640px) {
+    nav a,
+    kbd {
+      display: none;
+    }
+    header .rail {
+      gap: 0;
+    }
+    .tools {
+      margin-left: 12px;
       gap: 6px;
+    }
+    nav {
+      margin-left: auto;
+    }
+    nav button {
+      font-size: 15px;
+      gap: 5px;
+    }
+    h1 {
+      font-size: 20px;
+      gap: 7px;
+    }
+    h1 img {
+      width: 30px;
+      height: 30px;
+    }
+    .hero {
+      align-items: flex-end;
+      height: clamp(348px, 94vw, 410px);
+      border-radius: 19px;
+    }
+    .hero > img {
+      height: 84%;
+      object-position: 72% 29%;
+    }
+    .hero:before {
+      background:
+        linear-gradient(0deg, #0b0e22 16%, #0b0e22c2 35%, transparent 75%),
+        linear-gradient(50deg, #0b0e22b0, transparent 65%);
+    }
+    .copy {
+      margin: 0 0 22px 6%;
+      width: 88%;
+      pointer-events: none;
+    }
+    .cta > * {
+      pointer-events: auto;
+    }
+    .flip {
+      top: 11px;
+      right: 11px;
+      bottom: auto;
+      background: #11142970;
+      border-radius: 24px;
+      backdrop-filter: blur(8px);
+    }
+    .arrow {
+      background: transparent;
+      box-shadow: none;
+      margin: 0;
+      width: 33px;
+      height: 35px;
+      backdrop-filter: none;
+    }
+    .arrow:nth-last-child(2) {
+      order: -1;
+    }
+    .dot {
+      padding: 0 3px;
+    }
+    .dot:after {
+      width: 6px;
+      height: 6px;
+    }
+    .dot.current:after {
+      width: 13px;
+    }
+    h2 {
+      font-size: 44px;
+      margin: 9px 0;
+    }
+    .feature {
+      font-size: 10px;
+    }
+    .copy p {
+      font-size: 16px;
+      max-width: 295px;
+    }
+    .primary,
+    .round {
+      height: 44px;
+      font-size: 16px;
+    }
+    .cta {
+      margin-top: 16px;
+    }
+    .search {
+      min-width: 0;
+      width: 42%;
+      padding: 0 9px;
+      gap: 4px;
+      height: 37px;
+    }
+    .search input {
+      font-size: 16px;
+    }
+    .tabs {
+      gap: 15px;
+    }
+    .tabs button {
+      font-size: 16px;
+      gap: 5px;
+    }
+    .tabs button :global(svg) {
+      display: none;
+    }
+    .filter {
+      gap: 6px;
+    }
+    .tile {
+      padding: 9px 0 9px 9px;
+      gap: 14px;
+    }
+    .tile img {
+      width: 81px;
+      height: 101px;
+    }
+    h3 {
+      font-size: 20px;
+    }
+    .by {
+      font-size: 14px;
+    }
+    .tags {
+      gap: 5px;
+    }
+    .tags span {
+      font-size: 12px;
+      padding: 4px 8px;
+    }
+    .save {
+      top: 6px;
+      right: 6px;
+    }
+    footer {
+      justify-content: space-between;
+      gap: 4px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    footer > * {
+      gap: 5px;
+    }
+    footer .build {
+      margin: 0;
+    }
+  }
+  @media (max-width: 390px) {
+    footer :global(svg) {
+      display: none;
+    }
+    .tools button,
+    .tools button:first-child {
+      height: 35px;
+      width: 35px;
+    }
+    .tile img {
+      width: 72px;
+      height: 94px;
+    }
+    .tags span {
+      padding: 4px 6px;
+    }
+    .tile {
+      gap: 10px;
+    }
+    .search {
+      width: 46%;
+    }
+    .tabs {
+      gap: 10px;
+    }
+    .tabs button {
+      font-size: 15px;
+    }
+    .search input {
+      font-size: 14px;
     }
   }
 </style>

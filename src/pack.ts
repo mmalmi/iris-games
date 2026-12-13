@@ -59,3 +59,29 @@ export async function openMaterials(nhash: string, signal: AbortSignal) {
     return createImageBitmap(new Blob([data], { type: 'image/webp' }), { colorSpaceConversion: 'none' })
   }
 }
+
+const servers = ['https://cdn.iris.to', 'https://blossom.primal.net']
+export async function remoteBlock(hash: Uint8Array, limit: number, signal: AbortSignal) {
+  const hex = toHex(hash)
+  for (const server of servers) {
+    for (const suffix of ['.bin', '']) {
+      signal.throwIfAborted()
+      try {
+        const response = await fetch(server + '/' + hex + suffix, {
+          redirect: 'error',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+        })
+        if (response.status === 404 && suffix) {
+          await response.body?.cancel()
+          continue
+        }
+        return await checkedBlock(response, hash, limit)
+      } catch {
+        break
+      }
+    }
+  }
+  throw Error('Game download failed.')
+}

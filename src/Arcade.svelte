@@ -1,19 +1,38 @@
-<script module lang="ts">
-  declare const __POND_GAME__: string
-</script>
-
 <script lang="ts">
   import './styles.css'
+  import Community from './Community.svelte'
   import Icon from './Icon.svelte'
-  import { arcade, gameLibrary } from './entries'
+  import { onMount } from 'svelte'
+  import { shelf } from './shelf'
+  import { arcade, gameLibrary, usePublicBlocks } from './entries'
   import { parseWatch } from './live/links'
   import type { Account } from './accounts'
   import Live from './live/Live.svelte'
   import Profile from './live/Profile.svelte'
   import { parsePond, type PondSpec } from './pond/spec'
   export let pond: { spec: PondSpec; scoreId: string } | undefined = undefined
-  const spec = pond?.spec ?? (arcade() === 'pond' ? parsePond(__POND_GAME__) : undefined)
+  let spec = pond?.spec
+  let failed = false
+  const playing = arcade() === 'pond'
+  onMount(() => {
+    if (spec || !playing) return
+    const controller = new AbortController()
+    void import('./featured')
+      .then(async ({ readFeatured }) => {
+        const text = await readFeatured(shelf.pond, usePublicBlocks('pond'), controller.signal)
+        spec = parsePond(text)
+      })
+      .catch(() => (failed = true))
+    return () => controller.abort()
+  })
   const watch = parseWatch(location.hash)
+  let social: Community,
+    unread = false
+  const link = playing
+    ? new URL(shelf.pond.query, location.href).href
+    : new URLSearchParams(location.search).has('game')
+      ? location.href
+      : ''
   let paused = false,
     streaming = false
   let audio: MediaStream | undefined
@@ -28,7 +47,7 @@
 </script>
 
 <svelte:head>
-  <title>{spec?.title ?? 'Watch live'} · Iris Games</title>
+  <title>{spec?.title ?? (playing ? shelf.pond.title : 'Watch live')} · Iris Games</title>
   <link rel="icon" href="./games.svg" />
 </svelte:head>
 <svelte:window onhashchange={() => location.reload()} />
@@ -43,10 +62,39 @@
     />
     <div class="bar">
       <a class="glass" href={gameLibrary}><Icon name="back" size={18} />Games</a>
+      <button
+        class="glass square"
+        class:unread
+        aria-label="Chat"
+        aria-keyshortcuts="T"
+        title="Chat (T)"
+        onclick={() => social.show('chat')}><Icon name="chat" /></button
+      >
+      <button
+        class="glass square"
+        aria-label="Friends"
+        aria-keyshortcuts="P Shift+Tab"
+        title="Friends (P)"
+        onclick={() => social.show('friends')}><Icon name="friends" /></button
+      >
       <Live game={spec.title} getCanvas={canvas} {account} {audio} {pause} bind:streaming />
       {#if !streaming}<Profile bind:account {pause} />{/if}
     </div>
+    <Community
+      bind:this={social}
+      bind:account
+      {pause}
+      bind:unread
+      game={spec.title}
+      {link}
+      channel={pond?.scoreId ?? shelf.pond.query}
+    />
   {/await}
+{:else if playing}
+  <section role="status">
+    <p>{failed ? 'Couldn’t load the game.' : 'Opening game…'}</p>
+    {#if failed}<a class="glass" href={gameLibrary}>Back to Games</a>{/if}
+  </section>
 {:else if watch}
   <Live {watch} />
 {:else}
@@ -87,6 +135,29 @@
     margin-right: auto;
     gap: 6px;
     padding: 0 15px;
+  }
+  .unread {
+    box-shadow: inset 0 0 0 2px var(--green);
+  }
+  @media (max-width: 458px) {
+    .bar {
+      gap: 4px;
+    }
+    .bar :global(.glass) {
+      height: 36px;
+      font-size: 14px;
+    }
+    .bar :global(.square) {
+      width: 36px;
+      padding: 0;
+    }
+    .bar :global(.profile) {
+      padding: 0 10px;
+      max-width: 80px;
+    }
+    .bar a {
+      padding: 0 9px;
+    }
   }
   section {
     text-align: center;

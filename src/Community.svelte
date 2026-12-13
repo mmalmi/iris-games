@@ -1,0 +1,283 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte'
+  import type { Account } from './accounts'
+  import { socialShortcut, type SocialTab } from './shortcuts'
+  import Icon from './Icon.svelte'
+  import Invite from './Invite.svelte'
+  export let game: string, link: string
+  export let choices: { name: string; link: string }[] = []
+  let selection = ''
+  $: target = choices.find((c) => c.link === selection) ?? { name: game, link }
+  export let store = false,
+    channel = ''
+  export let account: Account | undefined = undefined
+  export let pause: (active: boolean) => void = () => {}
+  export let unread = false
+  const tabs = ['chat', 'friends', 'invite'] as const
+  const names = { chat: 'Chat', friends: 'Friends', invite: 'Invite', login: 'Sign in' }
+  let panel: SocialTab | 'login' = 'friends',
+    dialog: HTMLDialogElement
+  let active = false,
+    chatStarted = false
+  let request: AbortController | undefined
+  function restore() {
+    if (!store || account || request) return
+    try {
+      if (!localStorage.getItem('iris:shared-login:selection')) return
+      request = new AbortController()
+      const { signal } = request
+      void import('./accounts')
+        .then((m) => m.restore(signal))
+        .then((profile) => {
+          if (!signal.aborted) account = profile
+        })
+        .catch(() => {})
+    } catch {
+      /* Guest play stays available. */
+    }
+  }
+  onDestroy(() => request?.abort())
+  function login() {
+    request?.abort()
+    panel = 'login'
+  }
+  async function logout() {
+    const { iris } = await import('./accounts')
+    await iris.signOut({ localOnly: true })
+    iris.destroy()
+    account = undefined
+  }
+  function close() {
+    dialog.close()
+    active = false
+    pause(false)
+  }
+  export function show(tab: SocialTab) {
+    if (!active) {
+      if (document.querySelector('dialog[open]')) return
+      selection = link
+      pause(true)
+      active = true
+      dialog.showModal()
+    }
+    panel = tab
+    if (tab === 'friends') restore()
+    if (tab === 'chat') chatStarted = true
+    dialog.scrollTop = 0
+  }
+  function keyboard(e: KeyboardEvent) {
+    const tab = socialShortcut(e)
+    if (!tab) return
+    e.preventDefault()
+    show(tab)
+  }
+</script>
+
+<svelte:window onkeydown={keyboard} />
+<dialog
+  aria-label={names[panel]}
+  bind:this={dialog}
+  oncancel={(e) => {
+    e.preventDefault()
+    close()
+  }}
+>
+  <div class="head">
+    <h2>{panel === 'invite' ? 'Invite to play' : names[panel]}</h2>
+    <button aria-label="Close" onclick={close}><Icon name="close" /></button>
+  </div>
+  {#if panel !== 'login'}
+    <div class="switch">
+      {#each tabs as tab, i}
+        <button aria-pressed={tab === panel} onclick={() => show(tab)}
+          >{names[tab]}<kbd>{['T', 'P', 'J'][i]}</kbd></button
+        >
+      {/each}
+    </div>
+  {/if}
+  {#if chatStarted}
+    <div hidden={panel !== 'chat'}>
+      <p>{store ? 'Store lobby' : game}</p>
+      {#await import('./Lobby.svelte') then Lobby}
+        <svelte:component
+          this={Lobby.default}
+          channel={store ? 'store' : channel}
+          active={active && panel === 'chat'}
+          bind:unread
+        />
+      {:catch}<p role="alert">Chat unavailable.</p>{/await}
+    </div>
+  {/if}
+  {#if active}
+    {#if panel === 'login'}
+      {#await import('./SignIn.svelte') then SignIn}
+        <svelte:component
+          this={SignIn.default}
+          current={account}
+          select={(next: Account) => {
+            account = next
+            show('friends')
+          }}
+          back={() => show('friends')}
+          allowGuestEdit={false}
+        />
+      {:catch}<p role="alert">Couldn’t load sign-in.</p>{/await}
+    {:else if panel !== 'chat'}
+      {#if choices.length}
+        <label
+          >Invite to play<select bind:value={selection}
+            >{#each choices as item}<option value={item.link}>{item.name}</option>{/each}</select
+          ></label
+        >
+      {:else}
+        <p>Invite someone to play <strong>{game}</strong>. Each player has their own score.</p>
+      {/if}
+      <Invite link={target.link} game={target.name} {account} {login} friends={panel === 'friends'} />
+      {#if store && panel === 'friends' && account}
+        <div class="head">
+          <button onclick={login}>{account.name || 'Switch profile'}</button><button onclick={logout}
+            >Sign out</button
+          >
+        </div>
+      {/if}
+      {#if panel === 'invite'}<button class="pick" onclick={() => show('friends')}
+          ><Icon name="friends" />Choose a friend</button
+        >{/if}
+    {/if}
+  {/if}
+</dialog>
+
+<style>
+  dialog :global(.account .wide) {
+    display: block;
+    font: inherit;
+    width: 100%;
+    cursor: pointer;
+    color: white;
+    background: #ffffff12;
+    border: 0;
+    border-radius: 25px;
+    padding: 11px;
+    margin-top: 10px;
+  }
+  dialog :global(.account .wide.accent) {
+    color: #101123;
+    background: var(--green);
+  }
+  dialog :global(.account form input) {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    padding: 10px;
+    border: 1px solid #ffffff1a;
+    border-radius: 12px;
+    color: white;
+    background: #0002;
+    font: inherit;
+  }
+  dialog {
+    --green: #d5ff78;
+    --line: #ffffff2e;
+    --muted: #b9bdd4;
+    box-sizing: border-box;
+    width: min(420px, 94%);
+    max-height: 90dvh;
+    padding: 22px;
+    border-radius: 22px;
+    color: white;
+    background: #181a30;
+    border: 1px solid #ffffff20;
+    font:
+      450 16px/1.35 'Outfit Variable',
+      sans-serif;
+    color-scheme: dark;
+    overflow-wrap: anywhere;
+  }
+  dialog::backdrop {
+    background: #03041ab8;
+    backdrop-filter: blur(8px);
+  }
+  label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 15px;
+    color: var(--muted);
+  }
+  select {
+    font: inherit;
+    background: #262942;
+    color: white;
+    border: 1px solid #ffffff17;
+    border-radius: 10px;
+    padding: 7px 12px;
+  }
+  .head,
+  .switch,
+  button {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .head {
+    justify-content: space-between;
+  }
+  h2 {
+    font-size: 25px;
+    line-height: 1.1;
+    letter-spacing: -0.03em;
+    margin: 0;
+    font-weight: 620;
+  }
+  button {
+    height: 39px;
+    border-radius: 28px;
+    padding: 0 10px;
+    border: none;
+    background: #ffffff0b;
+    cursor: pointer;
+    color: inherit;
+    font: inherit;
+    justify-content: center;
+  }
+  button:hover {
+    background: #ffffff18;
+  }
+  .switch {
+    margin: 15px 0 18px;
+    font-size: 15px;
+  }
+  .switch button {
+    flex: 1;
+    gap: 8px;
+    padding: 0 5px;
+  }
+  button[aria-pressed='true'] {
+    color: var(--green);
+    background: #d5ff7815;
+  }
+  kbd {
+    font-size: 12px;
+    opacity: 0.72;
+  }
+  p {
+    color: var(--muted);
+    font-size: 15px;
+    margin: 13px 0;
+  }
+  strong {
+    color: white;
+  }
+  .pick {
+    width: 100%;
+    font-weight: 550;
+  }
+  @media (max-width: 380px) {
+    kbd {
+      display: none;
+    }
+    dialog {
+      padding: 16px;
+    }
+  }
+</style>

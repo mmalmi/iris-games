@@ -2,15 +2,23 @@
 
 [Source on Iris Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games)
 
-[Iris Games](https://games.iris.to) is a static game library. Choose **Iris Worlds** or **Pond Hop**, browse community packages on Haps or open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
+[Iris Games](https://games.iris.to) is a static game store. Press **/** to search by title, genre or publisher and use the heart to save a game on this device. Choose **Iris Worlds** or **Pond Hop**, browse community packages on Haps or open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
 
 Both games and their shared links open directly on games.iris.to. Existing worlds.iris.to links still work there. Each site keeps its own browser saves, inventory and local multiplayer rooms. A game opened from a folder runs in the current tab. Its files stay on your device.
 
+## Play with friends
+
+Use the chat and friends buttons or press **T** for chat, **P** for friends and **J** for an invite. **Shift+Tab** opens friends while the game canvas has focus. Press **Esc** to close the panel. In Worlds, **Enter** also opens chat after landing. In Pond Hop it still jumps. During a broadcast, **Shift+T** opens stream chat.
+
+Copy an invite, use your device’s share sheet, or choose **Friends** and sign in to look up people you follow. **Load friends** requests public contacts and profile names. Choose a friend to copy the invite and open their conversation in Iris Chat, then paste and send it there. No invitation is sent automatically.
+
+Store chat and Pond Hop chat each have a separate room. Chat starts in local tabs. Choose **Join online** on both devices for public chat. In Worlds, an invite includes the planet snapshot and optionally the current landing point. After landing, both players can choose **Join online** in planet chat to see one another. Each player keeps their own inventory and score.
+
 ## Pond Hop
 
-[Play Pond Hop](https://games.iris.to/?pond). Tap the pond, click or press Space when the next lily pad or log glows. The position at takeoff decides the landing. A perfect jump earns two points. The gaps get tighter as you go. After a splash, hop to retry. Your best score and sound setting stay in this browser.
+[Play Pond Hop](https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/pond-hop&version=1.0.0). Tap the pond, click or press Space when the next lily pad or log glows. The position at takeoff decides the landing. A perfect jump earns two points. The gaps get tighter as you go. After a splash, hop to retry. Your best score and sound setting stay in this browser.
 
-The site bundles the [Pond Hop package](examples/pond-hop) for instant play. It uses the same game settings and host canvas renderer as downloaded Pond games. The original Star Run package stays available as a [creator example](examples/star-run) and through existing links.
+[Pond Hop](examples/pond-hop) and [Iris Worlds](examples/iris-worlds) ship as Haps packages. The two library cards open versioned game URLs. Each loads its manifest and game data from Hashtree on demand. Worlds also loads the host’s physics module from Hashtree. The player supplies the renderer, engine interfaces, controls and social features. The original Star Run package stays available as a [creator example](examples/star-run) and through existing links.
 
 ## Live streams
 
@@ -25,7 +33,7 @@ Public chat uses the same address as Iris Video, with kind 30311 live activities
 
 ## Iris Worlds
 
-[Play Iris Worlds](https://games.iris.to/?worlds) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
+[Play Iris Worlds](https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds&version=1.0.0) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
 
 - **Explore** with WASD. Hold Shift to sprint or press C to toggle walking. The running figure toggles sprint on touchscreens. Rest or jog to recover stamina. Click after landing to capture the mouse and press Esc to release it. Dragging still works. Jump with Space and toss a ball with F.
 - **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit. Your current planet, view and spot stay saved across reloads in this browser.
@@ -35,7 +43,7 @@ Public chat uses the same address as Iris Video, with kind 30311 live activities
 - **Carry** objects between planets. Walk up to an object and use E to interact or R to pick it up. Matching items stack by sound variant. Sort by weight to lighten the pack. An overloaded explorer moves slower and cannot sprint. Q drops the held tool or the last item. On touchscreens use the backpack and the buttons beside an object's name.
 - **Equip** a hammer with 1 or a lantern with 2. Away from nearby objects, E opens the hammer's build menu or toggles the lantern. A click with the mouse captured also uses the tool. X stows it. In Inventory, select an item and press 1–4, tap a slot or drag it to the quick bar. Assign it to the same slot again to clear it. A shortcut for a non-tool places a single item in the world. The piano keeps the number keys while in reach.
 - **Listen** when you land. The speaker button remembers your mute setting in this browser. Walk towards trees, the shore or a landmark. A dog barks as you approach. Use E or the onscreen button to pet the dog, strike the hammer or play and stop a gramophone. Play the piano with 1–8 or tap its keys.
-- **Meet** by opening the same snapshot in two tabs and landing. For different devices, both players must also choose the same Nostr relay in Planet chat. Enter opens chat.
+- **Meet** by opening the same snapshot in two tabs and landing. For different devices, choose **Join online** or enter the same custom relay in planet chat.
 
 ## Data and trust
 
@@ -44,6 +52,8 @@ The offline editor recognizes a limited set of phrases. Optional model editing s
 Planet shares carry a small Hashtree block and its nhash in the URL fragment. The receiver verifies the block before reading it. No storage service, geolocation permission or publishing account is required. A landing point is optional and separate from the content hash. Anyone with the link can read and remix the snapshot. Saves are local to the browser. Keep links to worlds you want to take elsewhere.
 
 [Haps game packages](docs/games.md#publish-with-haps) use `?game=<publisher-npub>/<package-name>` and an optional `&version=…`. Open **Browse Haps** to look up recent listings or press **Play** on a package link. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes and execution limits. A local Haps catalog can contain one game release.
+
+The [library lock](games.lock.json) pins the public package addresses and Haps file manifests. The static build reproduces their exact Hashtree objects and serves a checked mirror. This allows a featured release to start without a relay lookup. Local previews and the older `?pond` and `?worlds` routes use that mirror. A game cannot replace the host physics module. The browser checks that module against a hash built into the player before it can run on the main thread.
 
 Legacy game links use the separate `#game=nhash1…` route. The static player verifies a public Hashtree directory from its own origin or a folder you choose. Pressing **Play** loads the two checked WASM modules into a disposable worker. Neither module gets imports. Games cannot choose a gateway, relay or model endpoint. A content hash identifies the exact bytes and says nothing about who made them.
 

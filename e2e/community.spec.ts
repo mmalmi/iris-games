@@ -1,0 +1,116 @@
+import { test, expect, type Page } from '@playwright/test'
+import { playPath } from './fixtures/featured'
+
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+const field = (page: Page) => page.getByLabel('Chat message')
+
+test('store filters locally, remembers favorites, and invites to the featured release', async ({
+  page,
+  baseURL,
+}) => {
+  const requests: string[] = []
+  page.on('websocket', (s) => requests.push(s.url()))
+  page.on('request', (r) => {
+    if (!r.url().startsWith(baseURL + '/')) requests.push(r.url())
+  })
+  await page.goto('/?games')
+  await expect(button(page, 'All games')).toBeVisible()
+  await page.keyboard.press('/')
+  const search = page.getByRole('searchbox')
+  await expect(search).toBeFocused()
+  await page.keyboard.type('multiplayer')
+  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveCount(0)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await button(page, 'Save Pond Hop').click()
+  await page.reload()
+  await button(page, 'Saved').click()
+  await expect(page.getByRole('link', { name: 'Play Iris Worlds' })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toBeVisible()
+  await button(page, 'Next featured game').click()
+  await expect(page.getByRole('link', { name: 'Play featured game' })).toHaveAttribute(
+    'href',
+    '.' + playPath('pond-hop'),
+  )
+  await page.keyboard.press('j')
+  await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + playPath('pond-hop'))
+  await button(page, 'Choose a friend').click()
+  await expect(button(page, 'Sign in')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await button(page, 'Unsave Pond Hop').click()
+  await expect(page.getByRole('status')).toContainText('save a game')
+  expect(requests).toEqual([])
+})
+
+test('Pond chat is local until requested and does not intercept game controls or typing', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  const second = await context.newPage()
+  const sockets: string[] = []
+  await context.routeWebSocket('**/*', (ws) => {
+    sockets.push(ws.url())
+    ws.close()
+  })
+  for (const p of [page, second]) {
+    await p.goto('/?pond')
+    await expect(p.locator('canvas')).toHaveAttribute('data-state', 'ready')
+    if (p === page) await p.keyboard.press('t')
+    else await button(p, 'Chat').click()
+    await expect(field(p)).toBeFocused()
+    await expect(p.locator('canvas')).toHaveAttribute('data-paused', 'true')
+  }
+  await expect(page.getByText('2 here')).toBeVisible()
+  await page.keyboard.type('jump together? ptj /')
+  await page.keyboard.press('Enter')
+  await expect(second.getByRole('log')).toContainText('jump together? ptj /')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('canvas')).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  await expect(page.getByRole('dialog', { name: 'Friends' })).toBeVisible()
+  await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + playPath('pond-hop'))
+  await page.keyboard.press('Escape')
+  await expect(page.locator('canvas')).toHaveAttribute('data-paused', 'false')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('canvas')).toHaveAttribute('data-score', '1')
+  expect(sockets).toEqual([])
+  await button(second, 'Join online').click()
+  await expect.poll(() => sockets.length).toBe(1)
+  await second.close()
+})
+
+test('a Worlds invite preserves the landing point, releases mouse capture and joins the same planet', async ({
+  page,
+  context,
+}) => {
+  await page.goto('/?worlds')
+  await button(page, 'Land').click()
+  const canvas = page.locator('canvas')
+  await canvas.click()
+  await expect.poll(() => page.evaluate(() => !!document.pointerLockElement)).toBeTruthy()
+  await page.keyboard.press('j')
+  const link = page.getByLabel('Invite link')
+  await expect(link).toHaveValue(/#nhash1.+\?at=/)
+  await expect.poll(() => page.evaluate(() => !!document.pointerLockElement)).toBeFalsy()
+  const other = await context.newPage()
+  await other.goto(await link.inputValue())
+  await button(other, 'Land').click()
+  await other.keyboard.press('t')
+  await expect(field(other)).toBeFocused()
+  await page.bringToFront()
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Shift+Tab')
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByRole('heading', { name: 'Friends' })).toBeVisible()
+  await expect(dialog).toContainText('2 here')
+  await dialog.getByRole('button', { name: 'Planet chat' }).click()
+  await expect(field(page)).toBeFocused()
+  await page.keyboard.type('invite ptj')
+  await page.keyboard.press('Enter')
+  await expect(other.locator('.log')).toContainText('invite ptj')
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('heading', { name: 'Inventory' })).toBeVisible()
+  await other.close()
+})

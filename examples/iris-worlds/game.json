@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "engine": "worlds-v1",
+  "title": "Iris Worlds",
+  "objective": "Build your own planet and explore it with friends.",
+  "worlds": [
+    {"version":1,"name":"Mossfall","radius":1200,"seed":42,"biome":"meadow","gravity":9.81,"trees":82,"rocks":36,"flowers":155,"moons":2,"landmark":"windmill","sky":"day"},
+    {"version":1,"name":"Saffron","radius":1650,"seed":535,"biome":"dune","gravity":5,"trees":35,"rocks":67,"flowers":89,"moons":1,"landmark":"crystals","sky":"sunset"},
+    {"version":1,"name":"Frostveil","radius":900,"seed":72,"biome":"frost","gravity":12,"trees":85,"rocks":35,"flowers":22,"moons":3,"landmark":"cabin","sky":"day"},
+    {"version":1,"name":"Amethyst","radius":1200,"seed":784,"biome":"twilight","gravity":3,"trees":44,"rocks":38,"flowers":126,"moons":2,"landmark":"crystals","sky":"night"},
+    {"version":1,"name":"Cinder","radius":2100,"seed":255,"biome":"ember","gravity":14,"trees":16,"rocks":74,"flowers":57,"moons":1,"landmark":"cabin","sky":"sunset"},
+    {"version":1,"name":"Driftwater","radius":2500,"seed":187,"biome":"lagoon","gravity":7,"trees":67,"rocks":23,"flowers":75,"moons":3,"landmark":"lighthouse","sky":"day"}
+  ]
+}

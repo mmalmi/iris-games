@@ -1,5 +1,6 @@
 import { decodeTreeNode, LinkType, nhashDecode, nhashEncode, hashEquals, sha256, toHex } from '@hashtree/core'
 import type { GameInput } from './game-import'
+import { originalGame } from './legacy-game'
 import { block } from './pack'
 import { parseWorld } from './world'
 import { gameLimits as limits, parseGame } from './game-spec'
@@ -42,7 +43,10 @@ export async function openGame(
   }
   async function bytes(name: FileName, abort: AbortSignal) {
     const file = files.get(name)!
-    const data = await read(file.hash, file.size, abort)
+    const data =
+      read === block && nhash === originalGame.nhash && name === 'physics.wasm'
+        ? await (await import('./featured')).pinnedPhysics(originalGame.physics, abort)
+        : await read(file.hash, file.size, abort)
     if (data.length !== file.size) throw Error('Incomplete game file')
     return data
   }

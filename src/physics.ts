@@ -40,10 +40,17 @@ export interface Engine extends WebAssembly.Exports {
   positions(): number
 }
 
-export async function loadPhysics(): Promise<Physics> {
-  const response = await fetch('./physics.wasm')
-  if (!response.ok) throw new Error(`Physics unavailable (${response.status})`)
-  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer())
+export async function loadPhysics(publicSignal?: AbortSignal): Promise<Physics> {
+  let bytes: ArrayBuffer
+  if (publicSignal) {
+    const { hostPhysics } = await import('./featured')
+    bytes = (await hostPhysics(publicSignal)).slice().buffer
+  } else {
+    const response = await fetch('./physics.wasm')
+    if (!response.ok) throw new Error(`Physics unavailable (${response.status})`)
+    bytes = await response.arrayBuffer()
+  }
+  const { instance } = await WebAssembly.instantiate(bytes)
   const engine = instance.exports as Engine
   let grounded = true
   let slots = 0

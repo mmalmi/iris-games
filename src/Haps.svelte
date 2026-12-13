@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { npubEncode } from 'nostr-tools/nip19'
+  import { shelf } from './shelf'
   import type { Launch } from './game-import'
   import { gameQuery, parseAddress, type GameAddress } from './haps-address'
   import { discoverGames, downloadGame, type Listing } from './haps'
@@ -11,11 +12,18 @@
   let dialog: HTMLDialogElement
   let address: GameAddress | undefined
   let results: Listing[] = []
+  let search = ''
+  $: matches = results.filter((item) =>
+    [item.name.replaceAll('-', ' '), item.name, publisher(item), item.description].some((s) =>
+      s.toLowerCase().includes(search.trim().toLowerCase()),
+    ),
+  )
   let message = ''
   let busy = false
   const stop = new AbortController()
   function publisher(row: GameAddress) {
     const npub = npubEncode(row.author)
+    if (npub === shelf.publisher) return 'Iris Games'
     return npub.slice(0, 12) + '…' + npub.slice(-6)
   }
   onMount(() => {
@@ -56,9 +64,15 @@
         return
       }
       message = 'Opening ' + game.name + '…'
+      const query = gameQuery(game)
+      if (query === shelf.pond.query || query === shelf.worlds.query) {
+        if (linked) location.replace(query)
+        else location.assign(query)
+        return
+      }
       const files = await downloadGame(game, signal)
       signal.throwIfAborted()
-      await play(files, gameQuery(game))
+      await play(files, query)
     } catch {
       message = 'Couldn’t open this game. Check the link or try again.'
     } finally {
@@ -84,7 +98,11 @@
     </button>
   {/if}
   {#if message}<p role="status">{message}</p>{/if}
-  {#each results as game}
+  {#if results.length}
+    <input type="search" aria-label="Search Haps games" placeholder="Search Haps games" bind:value={search} />
+    {#if !matches.length}<p role="status">No matching games.</p>{/if}
+  {/if}
+  {#each matches as game}
     <button class="result" disabled={busy} onclick={() => launch(game)}>
       <span
         ><strong>{game.name}</strong><small>{publisher(game)} · v{game.version}</small>
@@ -139,10 +157,21 @@
     border-radius: 32px;
     flex-shrink: 0;
   }
+  input {
+    width: 100%;
+    margin-top: 16px;
+    background: #06081377;
+    color: white;
+    border: 1px solid #ffffff25;
+    border-radius: 20px;
+    font: inherit;
+    box-sizing: border-box;
+    padding: 9px 16px;
+  }
   .primary {
     justify-content: center;
     width: 100%;
-    background: #ffe479;
+    background: #d5ff78;
     color: #191322;
     font-weight: 650;
     padding: 12px;

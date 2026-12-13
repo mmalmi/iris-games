@@ -1,8 +1,9 @@
+import { onlineRoom } from '../relays.ts'
 import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
 import { invite } from './links.ts'
 
-export const relays = ['wss://temp.iris.to', 'wss://relay.damus.io']
+export const relays = [onlineRoom, 'wss://relay.damus.io']
 const now = () => Math.floor(Date.now() / 1000)
 const lifetime = 12 * 60
 type Listing = { link: string; host: string; title: string; time: number; live: boolean }

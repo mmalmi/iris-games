@@ -32,7 +32,9 @@ for (const damaged of [false, true]) {
       const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
       await page.goto('/')
       await expect(page.locator('main[data-ready=true]')).toBeVisible()
-      expect(blocks).toEqual([])
+      // The public Haps manifest and the starter planets precede surface art.
+      expect(blocks).toHaveLength(2)
+      blocks.length = 0
       await click('Land')
       const mask = damaged ? 0xff3 : 0xfff
       await expect(page.locator('body')).toHaveAttribute('data-uploads', String(mask))

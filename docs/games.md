@@ -2,7 +2,9 @@
 
 For a 2D timing game, copy [Pond Hop](../examples/pond-hop). Edit `game.json`, then use **Open game folder** at [Iris Games](https://games.iris.to) to play your copy. Its `pond-v1` engine draws the scene and handles input and sound. The [settings](../src/pond/spec.ts) control the jump time, difficulty, points, repeating pad and log pattern, water and scarf colors. Keep the JSON under 2 KiB. Scores are saved separately for each set of game settings. You can [publish with Haps](#publish-with-haps) directly from this folder.
 
-For a 3D game, start with [Star Run](../examples/star-run). Its world sets the scene, its targets form a course and its Rust rules give the player a burst of speed for every star. The browser handles drawing, controls, sound, accounts and social features.
+For a collection of editable planets, copy [Iris Worlds](../examples/iris-worlds). Its `worlds-v1` engine takes a title, an objective and one to six [starter planets](../src/worlds-spec.ts) in a single `game.json` of up to 2 KiB. It uses the host’s physics and editor. Both single-file engines support local preview, folder import and Haps publication.
+
+For a 3D challenge with custom rules, start with [Star Run](../examples/star-run). Its world sets the scene, its targets form a course and its Rust rules give the player a burst of speed for every star. The browser handles drawing, controls, sound, accounts and social features.
 
 ## Local workflow
 
@@ -34,7 +36,7 @@ Choose **Open game folder** at [Iris Games](https://games.iris.to) and select `m
 
 ## Publish with Haps
 
-Both game types use the standard Haps manifest. `pnpm games new` creates one. Edit the name, version and description before packing. Use lowercase letters, digits, hyphens or underscores for the package name.
+All game types use the standard Haps manifest. `pnpm games new` creates one. Edit the name, version and description before packing. Use lowercase letters, digits, hyphens or underscores for the package name.
 
 ```toml
 name = "moon-jump"
@@ -49,7 +51,7 @@ Install the [Haps CLI](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh
 pnpm games pack ./my-game ./moon-catalog
 ```
 
-This stages just the runtime files, calls `haps pack` and prints a future Play link. No upload happens. Select `moon-catalog` with **Open game folder** to try the signed package locally. The picker accepts a single release and at most 128 files. For Pond Hop the payload consists of `game.json` alone. A Worlds game uses the four runtime files below. Both must be self-contained, with no native commands, executable flags, app launchers or dependencies.
+This stages just the runtime files, calls `haps pack` and prints a future Play link. No upload happens. Select `moon-catalog` with **Open game folder** to try the signed package locally. The picker accepts a single release and at most 128 files. For Pond Hop and Iris Worlds the payload consists of `game.json` alone. A custom WASM challenge uses the four runtime files below. All games must be self-contained, with no native commands, executable flags, app launchers or dependencies.
 
 When ready to make the package public, run the following command with the same publisher identity and a publication name you control.
 
@@ -61,7 +63,11 @@ The package announcement links to `https://games.iris.to/?game=<publisher-npub>/
 
 On **Play**, Games looks up that publisher and package, reads the release and file manifest from Hashtree and pins the chosen version in the browser address bar. An unavailable version fails closed. Browsing and playback use fixed public services, which can see those requests. Games checks content hashes, file sizes and the runtime interface. It does not require publisher trust or an audit, install software, or run any build instructions. Haps native installation rules remain unchanged.
 
-## Worlds game directory
+## Featured releases
+
+The [library lock](../games.lock.json) records the public publisher, versions and exact file manifest IDs. For each new featured release, compare the packed files with the local export and update those pins. The build reproduces the Haps manifest and fails on a mismatch. `pnpm games mirror ./game-blocks` writes only the encrypted file and manifest blocks for both games to a fresh folder. These blocks can be mirrored as-is with `htree add --unencrypted ./game-blocks` to preserve their original hashes. The host engine uses a normal encrypted `htree add public/physics.wasm` after the locked build. Verify the public blocks before deploying.
+
+## WASM challenge directory
 
 The export is a public Hashtree directory with four files. The manifest describes the challenge. Version 1 uses the Iris Worlds renderer and a fixed set of filenames.
 
