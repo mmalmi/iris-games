@@ -305,7 +305,10 @@ test('wasm-v1 Haps package runs in worker sandbox and connects host and guest ov
     await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
     expect(hostPage.workers()).toHaveLength(1)
 
-    // Start browser-hosted multiplayer and copy invite link (no FIPS/P2P jargon or local-tab mode).
+    // Iris overlay bar is hidden during gameplay; Shift+Tab opens it and takes focus.
+    await expect(hostPage.getByRole('button', { name: 'Multiplayer' })).not.toBeVisible()
+    await hostPage.keyboard.press('Shift+Tab')
+    await expect(hostPage.getByRole('button', { name: 'Multiplayer' })).toBeVisible()
     await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
     const mpDialog = hostPage.getByRole('dialog', { name: 'Multiplayer' })
     await expect(mpDialog).not.toContainText(/FIPS|P2P|CRDT/i)
@@ -346,6 +349,8 @@ test('wasm-v1 player shows touch controls on mobile touch viewports', async ({ b
     await expect(page.getByRole('button', { name: 'Mine' })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Place' })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Jump' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Multiplayer' })).not.toBeVisible()
+    await expect(page.getByTestId('touch-overlay-trigger')).toBeVisible()
   } finally {
     await page.close()
   }
@@ -499,6 +504,7 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
     const hostCanvas = hostPage.locator('canvas[data-sandbox]')
     await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
 
+    await hostPage.keyboard.press('Shift+Tab')
     await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
     const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
     await mp.getByRole('radio', { name: /Follows/ }).click()
@@ -531,6 +537,7 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
     await expect(strangerPage.locator('canvas[data-sandbox]')).toHaveAttribute('data-role', 'solo')
 
     // 4. Stopping hosting publishes an ended tombstone so the session disappears from Open sessions.
+    await hostPage.keyboard.press('Shift+Tab')
     await hostPage.getByRole('button', { name: /Host/ }).click()
     await expect(hostPage.getByRole('dialog', { name: 'Multiplayer' })).toContainText('Connected players')
     await hostPage.getByRole('dialog', { name: 'Multiplayer' }).getByRole('button', { name: 'Stop hosting' }).click()
@@ -731,6 +738,7 @@ test('Option 1: hostless CRDT mesh shared world connects 3 peers over FIPS, surv
     const canvasA = pageA.locator('canvas[data-sandbox]')
     await expect(canvasA).toHaveAttribute('data-state', 'ready')
 
+    await pageA.keyboard.press('Shift+Tab')
     await pageA.getByRole('button', { name: 'Multiplayer' }).click()
     const mpA = pageA.getByRole('dialog', { name: 'Multiplayer' })
     await mpA.getByRole('tab', { name: 'Shared world' }).click()
@@ -789,6 +797,7 @@ test('Option 1: hostless CRDT mesh shared world connects 3 peers over FIPS, surv
     const canvasD = pageD.locator('canvas[data-sandbox]')
     await expect(canvasD).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
     await expect(canvasD).toHaveAttribute('data-role', 'mesh')
+    await pageD.keyboard.press('Shift+Tab')
     await pageD.getByRole('button', { name: /Shared/ }).click()
     await expect(pageD.getByRole('dialog', { name: 'Multiplayer' })).toContainText(/Loaded \d+ encrypted snapshot/)
   } finally {
@@ -841,6 +850,7 @@ test('Option 2: dynamic host election and seamless 3-peer live host failover ove
     const canvasA = pageA.locator('canvas[data-sandbox]')
     await expect(canvasA).toHaveAttribute('data-state', 'ready')
 
+    await pageA.keyboard.press('Shift+Tab')
     await pageA.getByRole('button', { name: 'Multiplayer' }).click()
     const mpA = pageA.getByRole('dialog', { name: 'Multiplayer' })
     await mpA.getByRole('tab', { name: 'Shared world' }).click()
@@ -970,6 +980,7 @@ test('wasm-v1 supports fullscreen Escape keyboard lock, Esc alias rebinding, and
   await expect.poll(readEscCount).toBe(2)
 
   // 3. Controls modal allows rebinding Esc alias (F10), cancelling rebind with Escape, and Send Esc.
+  await page.keyboard.press('Shift+Tab')
   await page.getByRole('button', { name: 'Controls' }).click()
   const controlsDialog = page.getByRole('dialog', { name: 'Controls' })
   await expect(controlsDialog).toBeVisible()
@@ -998,16 +1009,19 @@ test('wasm-v1 supports fullscreen Escape keyboard lock, Esc alias rebinding, and
   await expect.poll(readEscCount).toBe(4)
 
   // 4. Fullscreen captures Escape via Chromium Keyboard Lock, unlocks during modals, and re-locks on close.
+  await page.keyboard.press('Shift+Tab')
   await page.getByRole('button', { name: 'Fullscreen' }).click()
   await expect(canvas).toHaveAttribute('data-fullscreen', '1')
   await expect(canvas).toHaveAttribute('data-keyboard-lock', '1')
-  await expect(page.getByRole('status')).toContainText('Tap Esc for game, hold Esc to exit')
+  await expect(page.getByTestId('overlay-notice')).toContainText('Tap Esc for game, hold Esc to exit')
 
+  await page.keyboard.press('Shift+Tab')
   await page.getByRole('button', { name: 'Controls' }).click()
   await expect(canvas).toHaveAttribute('data-keyboard-lock', '0')
   await controlsDialog.getByRole('button', { name: 'Done' }).click()
   await expect(canvas).toHaveAttribute('data-keyboard-lock', '1')
 
+  await page.keyboard.press('Shift+Tab')
   await page.getByRole('button', { name: 'Exit fullscreen' }).click()
   await expect(canvas).toHaveAttribute('data-fullscreen', '0')
   await expect(canvas).toHaveAttribute('data-keyboard-lock', '0')
@@ -1015,4 +1029,176 @@ test('wasm-v1 supports fullscreen Escape keyboard lock, Esc alias rebinding, and
   const kbCalls = await page.evaluate(() => (window as unknown as { __kbCalls: string[] }).__kbCalls)
   expect(kbCalls.filter((c) => c === 'lock:Escape').length).toBeGreaterThanOrEqual(2)
   expect(kbCalls[kbCalls.length - 1]).toBe('unlock')
+})
+
+test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-favorite friend request', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const relay = createLiveMockRelay()
+  const hostSk = generateSecretKey()
+  const hostPk = getPublicKey(hostSk)
+  const guestSk = generateSecretKey()
+  const guestPk = getPublicKey(guestSk)
+  const now = Math.floor(Date.now() / 1000)
+
+  relay.addPreloaded(
+    finalizeEvent(
+      { kind: 0, created_at: now, tags: [], content: JSON.stringify({ name: 'Alice', about: 'Voxel builder' }) },
+      hostSk,
+    ),
+  )
+  relay.addPreloaded(
+    finalizeEvent(
+      { kind: 0, created_at: now, tags: [], content: JSON.stringify({ name: 'Bob', about: 'Speedrunner' }) },
+      guestSk,
+    ),
+  )
+
+  const wasm = buildSandboxTestWasm()
+  const gameSpec = {
+    engine: 'wasm-v1',
+    title: 'Coop Arena',
+    objective: 'Play together and add friends privately.',
+    multiplayer: true,
+    pointerLock: true,
+    touchControls: 'fps',
+    assets: [],
+  }
+  const { blocks, release, put } = await catalog({ 'game.json': json(gameSpec), 'game.wasm': wasm })
+  const pkg = release.package
+  const pkgKey = generateSecretKey()
+  const relEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: now,
+      tags: [['d', `haps/release/${pkg.name}/${pkg.version}/${pkg.target}`]],
+      content: JSON.stringify(release),
+    },
+    pkgKey,
+  )
+  const cid = await put(json(relEvent))
+  const { payload, store } = await upload(blocks)
+  const headEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: now,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Coop Arena'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: gameSpec.objective,
+        card: cid,
+        releases: [{ id: relEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    pkgKey,
+  )
+  relay.addPreloaded(headEvent)
+  const pin = gameQuery({ author: relEvent.pubkey, name: pkg.name, nhash: manifestHash(release.manifest) })
+
+  const wirePage = async (page: Page) => {
+    page.on('pageerror', (err) => {
+      throw err
+    })
+    await page.routeWebSocket('**/*', (ws) => {
+      const url = new URL(ws.url()).href
+      if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+      if (url === 'wss://fips2.iris.to/fips') return void ws.close()
+      relay.attach(ws)
+    })
+    await page.route(/^https:/, async (route) => {
+      const hex = route.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+      if (!hex) return route.abort()
+      const bytes =
+        blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+        (await store.get(fromHex(hex)))
+      if (!bytes) return route.abort()
+      return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+    })
+  }
+
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
+  try {
+    const hostPage = await hostCtx.newPage()
+    const guestPage = await guestCtx.newPage()
+    await exposeSigner(hostPage, hostSk)
+    await exposeSigner(guestPage, guestSk)
+    await Promise.all([wirePage(hostPage), wirePage(guestPage)])
+
+    await hostPage.goto(baseURL! + '/' + pin)
+    const hostCanvas = hostPage.locator('canvas[data-sandbox]')
+    await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
+    await expect(hostPage.getByRole('button', { name: 'Multiplayer' })).not.toBeVisible()
+
+    // Host starts link session via Shift+Tab overlay and closes overlay back into gameplay.
+    await hostPage.keyboard.press('Shift+Tab')
+    await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
+    const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
+    await mp.getByRole('button', { name: 'Host online', exact: true }).click()
+    const inviteInput = mp.getByLabel('Invite link')
+    await expect(inviteInput).toHaveValue(/#join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
+    const inviteUrl = await inviteInput.inputValue()
+    await mp.getByRole('button', { name: 'Close' }).click()
+    await expect(hostPage.getByRole('button', { name: /Host/ })).not.toBeVisible()
+
+    // Guest joins invite link and connects.
+    await guestPage.goto(inviteUrl)
+    const guestCanvas = guestPage.locator('canvas[data-sandbox]')
+    await expect(guestCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(guestCanvas).toHaveAttribute('data-net', 'connected', { timeout: 15000 })
+    await expect(hostCanvas).toHaveAttribute('data-peers', '1', { timeout: 15000 })
+
+    // Guest opens Shift+Tab overlay, sees Host's verified profile, opens ProfileCard, and sends private friend request.
+    await guestPage.keyboard.press('Shift+Tab')
+    const playersCard = guestPage.getByTestId('overlay-players-card')
+    await expect(playersCard).toBeVisible({ timeout: 10000 })
+    await expect(playersCard).toContainText('Alice')
+    await playersCard.getByRole('button', { name: /Alice/ }).click()
+    const card = guestPage.getByTestId('profile-card')
+    await expect(card).toBeVisible()
+    await expect(card).toContainText('Voxel builder')
+    await card.getByTestId('profile-add-friend').click()
+    await expect(card.getByTestId('profile-friend-sent')).toBeVisible()
+    await guestPage.keyboard.press('Shift+Tab')
+    await expect(card).not.toBeVisible()
+
+    // Host (overlay closed!) receives non-focus-stealing ambient toast, presses Shift+Tab, and accepts.
+    await expect(hostPage.getByTestId('overlay-toast-friend_req')).toContainText('Bob', { timeout: 10000 })
+    await expect(hostPage.getByRole('button', { name: /Host/ })).not.toBeVisible()
+    await hostPage.keyboard.press('Shift+Tab')
+    const hostPlayers = hostPage.getByTestId('overlay-players-card')
+    await expect(hostPlayers).toBeVisible()
+    await hostPlayers.getByTestId('overlay-accept-friend').click()
+    await expect(hostPlayers.getByTestId('overlay-friends-badge')).toBeVisible()
+
+    // Guest receives acceptance and also shows Friends badge (mutual favorite), with zero public kind-3 published!
+    await expect(guestPage.getByTestId('overlay-toast-info')).toContainText('Mutual favorite', { timeout: 10000 })
+    await guestPage.keyboard.press('Shift+Tab')
+    await expect(guestPage.getByTestId('overlay-players-card').getByTestId('overlay-friends-badge')).toBeVisible()
+    expect(relay.observed.some((ev) => ev.kind === 3)).toBe(false)
+
+    // Both saved private mutual favorites locally.
+    const hostMutual = await hostPage.evaluate(
+      (pk) => JSON.parse(localStorage.getItem(`iris-games:mutual-favorites:v1:${pk}`) || '[]'),
+      hostPk,
+    )
+    const guestMutual = await guestPage.evaluate(
+      (pk) => JSON.parse(localStorage.getItem(`iris-games:mutual-favorites:v1:${pk}`) || '[]'),
+      guestPk,
+    )
+    expect(hostMutual).toContain(guestPk)
+    expect(guestMutual).toContain(hostPk)
+  } finally {
+    await Promise.all([hostCtx.close(), guestCtx.close()])
+    await seed.close()
+  }
 })

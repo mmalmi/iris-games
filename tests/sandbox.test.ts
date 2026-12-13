@@ -683,11 +683,107 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
         assert.equal(joined.seed, 4242)
         assert.equal(joined.peerId, 1)
         assert.equal(host.peerCount, 1)
-        assert.deepEqual(host.getConnectedPeers(), [{ peerId: 1, pubkey: friendPk }])
+        assert.deepEqual(host.getConnectedPeers(), [{ peerId: 1, pubkey: friendPk, isHost: false }])
       } finally {
         friendClient.close()
       }
     } finally {
+      host.close()
+    }
+  })
+
+  it('exchanges verified host/peer Nostr profiles and private mutual-favorite friend requests over SandboxNet', async () => {
+    const hostSk = generateSecretKey()
+    const hostPk = getPublicKey(hostSk)
+    const aliceSk = generateSecretKey()
+    const alicePk = getPublicKey(aliceSk)
+    const bobSk = generateSecretKey()
+    const bobPk = getPublicKey(bobSk)
+
+    const hub = new Map<string, (from: string, data: Uint8Array) => void>()
+    const makeLink = (peerFull: string) => (onPacket: (from: string, data: Uint8Array) => void) => {
+      const localAddr = peerFull.slice(2)
+      hub.set(localAddr, onPacket)
+      return {
+        localAddr,
+        peerFull,
+        send(dstAddr: string, data: Uint8Array) {
+          const copy = data.slice()
+          queueMicrotask(() => hub.get(dstAddr)?.(localAddr, copy))
+        },
+        close() {
+          hub.delete(localAddr)
+        },
+      }
+    }
+
+    const hostReqs: string[] = []
+    const aliceAccepted: string[] = []
+    const bobReqs: string[] = []
+    const aliceAcceptedFromBob: string[] = []
+
+    const host = new SandboxNet(ROLE_HOST, {
+      onStatus() {},
+      onFriendRequest: (pk) => hostReqs.push(pk),
+    })
+    const alice = new SandboxNet(ROLE_CLIENT, {
+      onStatus() {},
+      onFriendAccepted: (pk) => {
+        if (pk === hostPk) aliceAccepted.push(pk)
+        if (pk === bobPk) aliceAcceptedFromBob.push(pk)
+      },
+    })
+    const bob = new SandboxNet(ROLE_CLIENT, {
+      onStatus() {},
+      onFriendRequest: (pk) => bobReqs.push(pk),
+    })
+
+    const waitUntil = async (fn: () => boolean) => {
+      for (let i = 0; i < 40; i++) {
+        if (fn()) return
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      assert.ok(fn(), 'Timed out waiting for condition')
+    }
+
+    const hostSigner = { pubkey: hostPk, signEvent: (d: Parameters<typeof finalizeEvent>[0]) => finalizeEvent(d, hostSk) }
+    const aliceSigner = { pubkey: alicePk, signEvent: (d: Parameters<typeof finalizeEvent>[0]) => finalizeEvent(d, aliceSk) }
+    const bobSigner = { pubkey: bobPk, signEvent: (d: Parameters<typeof finalizeEvent>[0]) => finalizeEvent(d, bobSk) }
+
+    try {
+      const target = await host.host(777, {
+        access: 'link',
+        signer: hostSigner,
+        createLink: makeLink('02' + '1'.repeat(64)),
+      })
+
+      await alice.join(target, { signer: aliceSigner, createLink: makeLink('02' + '2'.repeat(64)) })
+      await bob.join(target, { signer: bobSigner, createLink: makeLink('02' + '3'.repeat(64)) })
+
+      // Host sees both Alice and Bob; Alice sees Host and Bob; Bob sees Host and Alice.
+      await waitUntil(() => host.getConnectedPeers().filter((p) => p.pubkey).length === 2)
+      await waitUntil(() => alice.getConnectedPeers().some((p) => p.pubkey === hostPk && p.isHost))
+      await waitUntil(() => alice.getConnectedPeers().some((p) => p.pubkey === bobPk && !p.isHost))
+      await waitUntil(() => bob.getConnectedPeers().some((p) => p.pubkey === alicePk))
+
+      // Alice sends friend request to Host -> Host receives and accepts -> Alice gets acceptance.
+      assert.equal(await alice.sendFriendRequest(hostPk, aliceSigner), true)
+      await waitUntil(() => hostReqs.includes(alicePk))
+      assert.equal(await host.acceptFriendRequest(alicePk, hostSigner), true)
+      await waitUntil(() => aliceAccepted.includes(hostPk))
+
+      // Alice sends friend request to Bob (client-to-client relayed via Host) -> Bob accepts.
+      assert.equal(await alice.sendFriendRequest(bobPk, aliceSigner), true)
+      await waitUntil(() => bobReqs.includes(alicePk))
+      assert.equal(await bob.acceptFriendRequest(alicePk, bobSigner), true)
+      await waitUntil(() => aliceAcceptedFromBob.includes(bobPk))
+
+      // When Bob disconnects, Alice's session roster drops Bob cleanly.
+      bob.close()
+      await waitUntil(() => !alice.getConnectedPeers().some((p) => p.pubkey === bobPk))
+    } finally {
+      bob.close()
+      alice.close()
       host.close()
     }
   })

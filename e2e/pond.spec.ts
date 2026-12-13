@@ -29,9 +29,17 @@ for (const touch of [false, true]) {
         await expect(game).toHaveAttribute('data-state', 'ready')
         expect(blocks).toHaveLength(2)
         const hop = () => (touch ? game.tap() : page.keyboard.press('Space'))
+        await expect(page.getByRole('button', { name: 'Stream game' })).not.toBeVisible()
+        if (touch) {
+          await page.getByTestId('touch-overlay-trigger').tap()
+        } else {
+          await page.keyboard.press('Shift+Tab')
+        }
+        await expect(page.getByRole('button', { name: 'Stream game' })).toBeVisible()
         await page.getByRole('button', { name: 'Stream game' }).click()
         await expect(game).toHaveAttribute('data-paused', 'true')
         await page.getByRole('button', { name: 'Close', exact: true }).click()
+        await expect(page.getByRole('button', { name: 'Stream game' })).not.toBeVisible()
         await hop()
         await expect(game).toHaveAttribute('data-score', '1')
         // Wait for the next unsafe window to begin, so input lands well inside it.

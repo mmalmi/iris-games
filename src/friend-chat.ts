@@ -55,6 +55,7 @@ export interface FriendChatSnapshot {
   threads: ReadonlyMap<string, readonly DirectMessage[]>
   unread: ReadonlyMap<string, number>
   totalUnread: number
+  lastIncoming: DirectMessage | null
   presence: ReadonlyMap<string, FriendPresence>
   version: number
 }
@@ -241,6 +242,7 @@ export class FriendChatEngine {
   private readonly helloSentTo = new Set<string>()
   private readonly dialAfter = new Map<string, number>()
   private activeThread: string | null = null
+  private lastIncoming: DirectMessage | null = null
   private closed = false
 
   constructor(options: FriendChatEngineOptions) {
@@ -594,7 +596,7 @@ export class FriendChatEngine {
     }
     this.seenInbound.add(dedupeKey)
 
-    this.pushMessage(senderPubkey, {
+    const incomingMsg: DirectMessage = {
       id: packet.id,
       from: senderPubkey,
       to: this.ownerPubkey,
@@ -602,13 +604,19 @@ export class FriendChatEngine {
       text: packet.text ?? '',
       ...(packet.invite ? { invite: packet.invite } : {}),
       createdAt: this.nowMs(),
-    })
+    }
+    this.pushMessage(senderPubkey, incomingMsg)
+    this.lastIncoming = incomingMsg
 
     if (this.activeThread !== senderPubkey) {
       this.unread.set(senderPubkey, (this.unread.get(senderPubkey) ?? 0) + 1)
     }
     this.notify()
     return true
+  }
+
+  getLastIncoming(): DirectMessage | null {
+    return this.lastIncoming
   }
 
   close() {
@@ -630,6 +638,7 @@ function emptySnapshot(): FriendChatSnapshot {
     threads: new Map(),
     unread: new Map(),
     totalUnread: 0,
+    lastIncoming: null,
     presence: new Map(),
     version: 0,
   }
@@ -673,6 +682,7 @@ function emitStore() {
     threads: session.engine.getThreads(),
     unread: session.engine.getUnread(),
     totalUnread: session.engine.getTotalUnread(),
+    lastIncoming: session.engine.getLastIncoming(),
     presence: session.engine.getAllPresence(),
     version: storeVersion,
   })

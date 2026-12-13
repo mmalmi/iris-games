@@ -30,7 +30,7 @@ Example `game.json`:
 }
 ```
 
-Games read physical key bits directly from `InputState.keys_lo`/`keys_hi` (55+ keys including all A–Z, 0–9, arrows, Space, Shift, Ctrl, Tab, Enter, punctuation) and can optionally declare `controls` in `game.json` so Iris Games renders a per-game Controls & Rebinding dialog automatically (stored per game in `localStorage`). Host overlay bindings always take priority: `Esc` releases pointer lock or closes any open Iris Games dialog first, and `Shift+Tab` always toggles the Iris Games social overlay (never passed to `game.wasm`). Plain single-letter shortcuts (`T`, `P`, `J`) are freed for the game during `wasm-v1` play.
+Games read physical key bits directly from `InputState.keys_lo`/`keys_hi` (55+ keys including all A–Z, 0–9, arrows, Space, Shift, Ctrl, Tab, Enter, punctuation) and can optionally declare `controls` in `game.json` so Iris Games renders a per-game Controls & Rebinding dialog automatically (stored per game in `localStorage`). During gameplay the Iris Games overlay stays hidden (showing only passive corner notifications for livestreams, chat, invites, and friend requests without stealing focus). `Shift+Tab` toggles focus between the game canvas and the Iris overlay (including multiplayer player profiles and private mutual-favorite friend requests); `Esc` releases pointer lock or closes any open Iris Games dialog first. Plain single-letter shortcuts (`T`, `P`, `J`) are freed for the game during `wasm-v1` play.
 
 ## Required WASM exports
 

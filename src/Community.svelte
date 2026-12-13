@@ -10,11 +10,13 @@
   $: target = choices.find((c) => c.link === selection) ?? { name: game, link }
   export let store = false,
     channel = '',
-    overlayOnly = false
+    overlayOnly = false,
+    manageOverlayKey = true
   export let account: Account | undefined = undefined
   export let pause: (active: boolean) => void = () => {}
   export let unread = false
   export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
+  export let onChatMessage: ((msg: { name: string; text: string }) => void) | undefined = undefined
   const tabs = ['chat', 'friends', 'invite'] as const
   const names = { chat: 'Chat', friends: 'Friends', invite: 'Invite', login: 'Sign in' }
   let panel: SocialTab | 'login' = 'friends',
@@ -53,11 +55,15 @@
     account = undefined
     if (standaloneLogin) close()
   }
-  function close() {
-    dialog.close()
+  export function close() {
+    if (!active && !dialog?.open) return
+    dialog?.close()
     active = false
     standaloneLogin = false
     pause(false)
+  }
+  export function isOpen() {
+    return active
   }
   export function show(tab: SocialTab | 'login') {
     if (!active) {
@@ -87,8 +93,9 @@
       close()
       return
     }
+    if (!manageOverlayKey && e.shiftKey && e.code === 'Tab') return
     if (overlayOnly) {
-      if (e.shiftKey && e.code === 'Tab' && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (manageOverlayKey && e.shiftKey && e.code === 'Tab' && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
         e.preventDefault()
         if (active) close()
         else show('friends')
@@ -144,6 +151,7 @@
           channel={store ? 'store' : channel}
           active={active && panel === 'chat'}
           bind:unread
+          onMessage={onChatMessage}
         />
       {:catch}<p role="alert">Chat unavailable.</p>{/await}
     </div>

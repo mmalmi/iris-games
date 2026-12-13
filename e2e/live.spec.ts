@@ -132,6 +132,9 @@ for (const [visibility, game] of [
         if (game === 'Iris Worlds') {
           await button(page, 'Land').click()
           await expect(page.locator('canvas[data-view=surface]')).toBeVisible()
+        } else {
+          await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+          await page.keyboard.press('Shift+Tab')
         }
         await button(page, 'Stream game').click()
         const mode = page.getByRole('radio', { name: visibility })
@@ -147,6 +150,7 @@ for (const [visibility, game] of [
         const [host, peer, secret] = url.hash.slice('#watch='.length).split('.')
         expect(!!secret).toBe(privateStream)
         await button(page, 'Close').click()
+        await expect(page.getByTestId('overlay-live-pill')).toBeVisible()
         if (game === 'Pond Hop') {
           await page.keyboard.press('Space')
           await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-score', '1')

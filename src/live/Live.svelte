@@ -15,6 +15,10 @@
   export let account: Account | undefined = undefined
   export let audio: MediaStream | undefined = undefined
   export let streaming = false
+  export let viewers = 0
+  export let unread = false
+  export let onChat: ((msg: { pubkey: string; text: string }) => void) | undefined = undefined
+  export let onOpenChange: ((open: boolean) => void) | undefined = undefined
   let screen: HTMLCanvasElement, modal: HTMLDialogElement
   let session: Session | undefined
   let controller: AbortController | undefined
@@ -25,11 +29,10 @@
     playing = false,
     muted = true,
     copied = false,
-    opened = false,
-    unread = false
+    opened = false
   let issue = '',
     note = '',
-    viewers = 0
+    lastNotifiedRowId = ''
   $: streaming = !!session || busy
   $: session?.setAudio(audio)
   function shortcut(e: KeyboardEvent) {
@@ -43,13 +46,29 @@
     opened = true
     unread = false
     copied = false
+    onOpenChange?.(true)
     pause(true)
     modal.showModal()
   }
   function hide() {
+    if (!opened && !modal?.open) return
     opened = false
-    modal.close()
+    modal?.close()
+    onOpenChange?.(false)
     pause(false)
+  }
+  export function open() {
+    show()
+  }
+  export function openChat() {
+    show()
+    void tick().then(() => chat?.focus())
+  }
+  export function close() {
+    hide()
+  }
+  export function isOpen() {
+    return opened
   }
   function stop(message = '') {
     const active = controller
@@ -85,7 +104,12 @@
         publicStream: listed,
         profile: identify ? account?.pubkey : undefined,
         update(value) {
-          if (!opened && !watch && value.at(-1)?.pubkey !== session?.me) unread = true
+          const last = value.at(-1)
+          if (!opened && !watch && last && last.pubkey !== session?.me && last.id !== lastNotifiedRowId) {
+            lastNotifiedRowId = last.id
+            unread = true
+            onChat?.({ pubkey: last.pubkey, text: last.text })
+          }
           rows = value
         },
         viewers(n) {

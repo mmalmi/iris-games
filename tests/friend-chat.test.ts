@@ -16,6 +16,8 @@ import {
   buildUpdatedContactsEvent,
   favoritePubkeysFor,
   isFavoriteUser,
+  isMutualFavorite,
+  markMutualFavorite,
   setFavoriteUser,
   togglePublicFollow,
   type StorageLike,
@@ -198,6 +200,10 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
   assert.equal(bob.handleDatagram(alicePeer.slice(2), dup), false)
   assert.equal(bob.getThreads().get(alicePk)?.length, 2)
 
+  assert.equal(bob.getLastIncoming()?.text, 'Ready for Pond Hop?')
+  assert.equal(bob.getLastIncoming()?.invite?.game, 'Pond Hop')
+  assert.equal(alice.getLastIncoming()?.text, 'Joining now!')
+
   // Stranger not in allowedFriends is silently rejected.
   const spam = encodeWire({ v: 1, type: 'msg', id: 'abcdef0123456789', text: 'spam', proof: strangerProof })
   assert.equal(bob.handleDatagram(strangerPeer.slice(2), spam), false)
@@ -252,9 +258,16 @@ test('private favorites stay account-scoped and local without touching other acc
   setFavoriteUser(viewerA, viewerA, true, 'Me', storage)
   assert.equal(isFavoriteUser(viewerA, viewerA, storage), false)
 
-  // Unfavorite removes cleanly.
+  // Mutual favorite marks private favorite and clears cleanly when unfavorited.
+  markMutualFavorite(viewerA, target, 'River', storage)
+  assert.equal(isFavoriteUser(viewerA, target, storage), true)
+  assert.equal(isMutualFavorite(viewerA, target, storage), true)
+  assert.equal(isMutualFavorite(viewerB, target, storage), false)
+
+  // Unfavorite removes cleanly (including mutual favorite status).
   setFavoriteUser(viewerA, target, false, 'River', storage)
   assert.equal(isFavoriteUser(viewerA, target, storage), false)
+  assert.equal(isMutualFavorite(viewerA, target, storage), false)
   assert.deepEqual(favoritePubkeysFor(viewerA, storage), [])
 })
 

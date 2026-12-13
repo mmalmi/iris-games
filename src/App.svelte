@@ -4,6 +4,7 @@
   import './styles.css'
   import { arcade, gameLibrary, onGames, showLibrary, usePublicBlocks, worldHome, worldsOrigin } from './entries'
   import Invite from './Invite.svelte'
+  import OverlayAlerts from './OverlayAlerts.svelte'
   import { socialShortcut } from './shortcuts'
   import { onlineRoom } from './relays'
   import Live from './live/Live.svelte'
@@ -16,8 +17,10 @@
   import { parseWorlds, type WorldsSpec } from './worlds-spec'
   import { shelf } from './shelf'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from './playtime'
-  import { readSavedSelection, readSavedViewer } from './publisher-directory'
+  import { publisherLabel } from './profile-name'
+  import { publisherDirectory, readSavedSelection, readSavedViewer, watchPublishers } from './publisher-directory'
   import { friendChatStore } from './friend-chat'
+  import { setRelationsViewer } from './user-relations'
   import { loadPhysics } from './physics'
   import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World, type Item } from './world'
   import { readLocation, writeLocation, samePose, type PoseState, type SavedLocation } from './location'
@@ -234,9 +237,19 @@
   let pendingAccount =
     !collection && !folder && (onGames || location.origin === worldsOrigin) ? readSavedSelection() : null
   let streaming = false
+  let streamViewers = 0
+  let streamUnread = false
   let broadcastPanel = false
+  let liveRef: Live | undefined
+  let alertsRef: OverlayAlerts | undefined
+  let dmPubkey: string | null = null
+  let profileCardPubkey: string | null = null
+  let profileCardFallback = ''
+  $: setRelationsViewer(account?.pubkey ?? null)
   let playSession: PlaySessionController | undefined
-  $: playSession?.setPaused(!ready || Boolean(failure) || Boolean(panel) || broadcastPanel)
+  $: playSession?.setPaused(
+    !ready || Boolean(failure) || Boolean(panel) || broadcastPanel || Boolean(profileCardPubkey),
+  )
   $: streamAudio = streaming && volume && ready && landed ? sound.capture() : undefined
   $: if (!streaming) sound.stopCapture()
   function pauseForStream(active: boolean) {
@@ -774,8 +787,45 @@
     choose(w)
     notice('Saved to My worlds on this device')
   }
+  function openFriendDm(pubkey?: string) {
+    dmPubkey = pubkey ?? null
+    open('friends')
+  }
+  function handleStreamChat({ pubkey, text }: { pubkey: string; text: string }) {
+    watchPublishers([pubkey])
+    const name = publisherLabel(pubkey, $publisherDirectory.profiles.get(pubkey) ?? null)
+    alertsRef?.pushToast({ kind: 'stream', title: name, body: text })
+  }
   function keyboard(e: KeyboardEvent) {
-    if (broadcastPanel || e.defaultPrevented || e.isComposing) return
+    if (e.defaultPrevented || e.isComposing) return
+    if (ready && e.shiftKey && e.code === 'Tab' && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault()
+      if (profileCardPubkey) {
+        profileCardPubkey = null
+        if (panel) closePanel()
+        else if (landed) canvas.focus({ preventScroll: true })
+        return
+      }
+      if (broadcastPanel) {
+        liveRef?.close()
+        return
+      }
+      if (panel) {
+        closePanel()
+        return
+      }
+      const pending = alertsRef?.consumePendingAction()
+      if (pending) {
+        if (pending.kind === 'dm' || pending.kind === 'invite') openFriendDm(pending.pubkey)
+        else if (pending.kind === 'stream') liveRef?.openChat()
+        else if (pending.kind === 'chat') open('chat')
+        else open('friends')
+        return
+      }
+      open('friends')
+      return
+    }
+    if (broadcastPanel) return
     const action = socialShortcut(e)
     if (ready && !panel && action) {
       e.preventDefault()
@@ -1054,12 +1104,16 @@
         >
         {#key account?.pubkey}
           <Live
+            bind:this={liveRef}
             game={gamePackage ? 'Game' : 'Iris Worlds'}
             getCanvas={() => canvas}
             audio={streamAudio}
             {account}
             pause={pauseForStream}
             bind:streaming
+            bind:viewers={streamViewers}
+            bind:unread={streamUnread}
+            onChat={handleStreamChat}
           />
         {/key}
         <button
@@ -1495,6 +1549,12 @@
         link={link + (pinEnabled ? pin : '')}
         login={() => open('login')}
         friends={panel === 'friends'}
+        {dmPubkey}
+        onClearDm={() => (dmPubkey = null)}
+        onOpenProfile={(pk, fallbackName) => {
+          profileCardPubkey = pk
+          profileCardFallback = fallbackName ?? ''
+        }}
       />
     {:else}<div class="panel-wait" role="status">Creating invite…</div>{/if}
     {#if panel === 'invite'}<button class="secondary wide" onclick={() => open('friends')}
@@ -1628,6 +1688,43 @@
   {/if}
   {#if panel && banner}<p role="status">{banner}</p>{/if}
 </dialog>
+
+{#if ready && landed}
+  <OverlayAlerts
+    bind:this={alertsRef}
+    overlayOpen={Boolean(panel)}
+    modalOpen={broadcastPanel || Boolean(profileCardPubkey)}
+    touchMode={typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches}
+    showTouchTrigger={false}
+    showStartupHint={false}
+    ready={landed}
+    {streaming}
+    viewers={streamViewers}
+    {streamUnread}
+    onOpenLive={() => liveRef?.open()}
+    onOpenChat={() => open('chat')}
+    onOpenFriends={(pk) => openFriendDm(pk)}
+  />
+{/if}
+
+{#if profileCardPubkey}
+  {#await import('./ProfileCard.svelte') then { default: ProfileCard }}
+    <ProfileCard
+      pubkey={profileCardPubkey}
+      viewer={account?.pubkey ?? null}
+      fallbackName={profileCardFallback}
+      onClose={() => {
+        profileCardPubkey = null
+        if (!panel && !broadcastPanel && landed) canvas.focus({ preventScroll: true })
+      }}
+      onSignIn={() => open('login')}
+      onMessage={(pk) => {
+        profileCardPubkey = null
+        openFriendDm(pk)
+      }}
+    />
+  {/await}
+{/if}
 
 {#snippet socialButtons()}
   <div class="row contacts">

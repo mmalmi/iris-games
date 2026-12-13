@@ -91,6 +91,7 @@ test('library, games and shared links stay on Games and load the player on deman
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
   expect(new Set(downloads).size).toBe(5)
   expect(requests.filter((path) => path.includes('/blocks/'))).toEqual([])
+  await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
   // Existing links still open the retired sample in the package player.

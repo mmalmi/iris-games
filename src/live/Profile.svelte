@@ -6,6 +6,7 @@
   import Icon from '../Icon.svelte'
   export let account: Account | undefined = undefined
   export let pause: (value: boolean) => void = () => {}
+  export let onOpenChange: ((open: boolean) => void) | undefined = undefined
   const request = new AbortController()
   const allowShared = location.origin === gamesOrigin || location.origin === worldsOrigin
   let pendingSelection = allowShared ? readSavedSelection() : null
@@ -33,10 +34,22 @@
     }
     return () => request.abort()
   })
-  function close() {
-    modal.close()
-    pause(false)
+  export function openModal() {
+    request.abort()
+    open = true
+    onOpenChange?.(true)
+    pause(true)
+    modal.showModal()
+  }
+  export function close() {
+    if (!open && !modal?.open) return
+    modal?.close()
     open = false
+    onOpenChange?.(false)
+    pause(false)
+  }
+  export function isOpen() {
+    return open
   }
   async function logout() {
     const { iris } = await import('../accounts')
@@ -49,12 +62,7 @@
 
 <button
   class="glass profile"
-  onclick={() => {
-    request.abort()
-    open = true
-    pause(true)
-    modal.showModal()
-  }}>{account?.name || (account ? 'Profile' : pendingSelection ? pendingSelection.name || 'Profile' : 'Sign in')}</button
+  onclick={openModal}>{account?.name || (account ? 'Profile' : pendingSelection ? pendingSelection.name || 'Profile' : 'Sign in')}</button
 >
 <dialog
   bind:this={modal}

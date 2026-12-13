@@ -6,6 +6,7 @@
   import Icon from './Icon.svelte'
   export let channel: string, active: boolean
   export let unread = false
+  export let onMessage: ((msg: { name: string; text: string }) => void) | undefined = undefined
   let input: HTMLInputElement, log: HTMLDivElement
   let message = '',
     error = '',
@@ -38,8 +39,10 @@
           },
           chat(_, name, text) {
             lines = [...lines.slice(-39), { name, text }]
-            if (!active) unread = true
-            else void tick().then(scroll)
+            if (!active) {
+              unread = true
+              onMessage?.({ name, text })
+            } else void tick().then(scroll)
           },
           status(s) {
             mode = s

@@ -1,10 +1,11 @@
 <script lang="ts">
   import '../styles.css'
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
   import Community from '../Community.svelte'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from '../playtime'
   import { readSavedViewer } from '../publisher-directory'
   import Icon from '../Icon.svelte'
+  import OverlayAlerts from '../OverlayAlerts.svelte'
   import ProgressBar from '../ProgressBar.svelte'
   import Publisher from '../Publisher.svelte'
   import Live from '../live/Live.svelte'
@@ -13,6 +14,9 @@
   import type { Account } from '../accounts'
   import type { PreparedSandbox } from '../game-import'
   import type { SessionAccess } from '../publisher-trust'
+  import { friendChatStore } from '../friend-chat'
+  import { publisherLabel } from '../profile-name'
+  import { markMutualFavorite, setFavoriteUser, setRelationsViewer, userRelations } from '../user-relations'
   import {
     ensureGraph,
     fetchPublisherContext,
@@ -118,9 +122,25 @@
   let keyboardLockSeq = 0
   let pointerLockHintShown = false
   let social: Community
+  let liveRef: Live
+  let profileRef: Profile
+  let alertsRef: OverlayAlerts
+  let barEl: HTMLDivElement
   let unread = false
   let account: Account | undefined
-  let paused = false
+  let sessionViewerPubkey: string | null = null
+  let overlayFocused = false
+  let modalPaused = false
+  let profileCardPubkey: string | null = null
+  let profileCardFallback = ''
+  let sentFriendRequests = new Set<string>()
+  let incomingFriendRequests = new Set<string>()
+  let streamViewers = 0
+  let streamUnread = false
+  $: effectiveViewer = account?.pubkey ?? sessionViewerPubkey ?? null
+  $: setRelationsViewer(effectiveViewer)
+  $: paused = overlayFocused || modalPaused || Boolean(profileCardPubkey)
+  $: anyModalOpen = netModalOpen || controlsModalOpen || savesModalOpen || modalPaused || Boolean(profileCardPubkey)
   let playSession: PlaySessionController | undefined
   $: playSession?.setPaused(
     paused || netModalOpen || controlsModalOpen || savesModalOpen || Boolean(failure) || !ready,
@@ -179,7 +199,13 @@
 
   $: if (account) {
     hadAccount = true
+    sessionViewerPubkey = account.pubkey
     setViewer(account.pubkey)
+    if (net instanceof SandboxNet && (netStatus === 'hosting' || netStatus === 'connected')) {
+      void resolveAuthSigner().then((s) => {
+        if (s && net instanceof SandboxNet) void net.announceIdentity(s)
+      })
+    }
     if (pendingJoinTarget && joinNeedsSignIn) {
       const target = pendingJoinTarget
       joinNeedsSignIn = false
@@ -192,7 +218,10 @@
   }
 
   $: rankedOpenSessions = rankOpenSessions(openSessionsList, (pk) => relationshipFor($publisherDirectory, pk))
-  $: authenticatedPeers = connectedPeers.filter((p): p is { peerId: number; pubkey: string } => Boolean(p.pubkey))
+  $: authenticatedPeers = connectedPeers.filter(
+    (p): p is { peerId: number; pubkey: string; isHost?: boolean } => Boolean(p.pubkey),
+  )
+  $: incomingRequestPubkeys = [...incomingFriendRequests]
 
   let runtime: SandboxRuntime | undefined
   let binaryAssets: SandboxBinaryAsset[] = []
@@ -457,9 +486,10 @@
   }
 
   async function updateKeyboardLock(): Promise<boolean> {
+    const isPaused = overlayFocused || modalPaused || Boolean(profileCardPubkey)
     const wantLock = shouldLockEscape({
       fullscreen,
-      paused,
+      paused: isPaused,
       modalOpen: netModalOpen || controlsModalOpen || savesModalOpen,
     })
     const seq = ++keyboardLockSeq
@@ -477,7 +507,10 @@
     try {
       if (document.fullscreenElement) {
         await document.exitFullscreen()
+        closeOverlay(true)
       } else {
+        overlayFocused = false
+        syncPauseSideEffects(false)
         await document.documentElement.requestFullscreen()
       }
     } catch {
@@ -495,8 +528,7 @@
     }
   }
 
-  function pause(active: boolean) {
-    paused = active
+  function syncPauseSideEffects(active: boolean) {
     if (active) {
       keysLo = keysHi = mouseHeld = 0
       heldEscapeCodes.clear()
@@ -506,6 +538,217 @@
       glCanvas?.focus({ preventScroll: true })
     }
     void updateKeyboardLock()
+  }
+
+  function pause(active: boolean) {
+    if (active) overlayFocused = false
+    modalPaused = active
+    syncPauseSideEffects(active || overlayFocused || Boolean(profileCardPubkey))
+  }
+
+  function openOverlay() {
+    overlayFocused = true
+    syncPauseSideEffects(true)
+    void tick().then(() => {
+      const target = barEl?.querySelector<HTMLElement>('a, button')
+      target?.focus({ preventScroll: true })
+    })
+  }
+
+  function closeOverlay(refocus = true) {
+    overlayFocused = false
+    if (refocus && !anyModalOpen) syncPauseSideEffects(false)
+  }
+
+  function closeAllOverlayModals() {
+    if (netModalOpen) {
+      netModalOpen = false
+      sessionsAbort?.abort()
+      hostDialog?.close()
+    }
+    if (controlsModalOpen) {
+      controlsModalOpen = false
+      rebindingAction = ''
+      controlsDialog?.close()
+    }
+    if (savesModalOpen) {
+      savesModalOpen = false
+      savesDialog?.close()
+    }
+    social?.close()
+    liveRef?.close()
+    profileRef?.close()
+    profileCardPubkey = null
+    modalPaused = false
+    overlayFocused = false
+    syncPauseSideEffects(false)
+  }
+
+  function toggleOverlayFocus() {
+    if (
+      anyModalOpen ||
+      social?.isOpen() ||
+      liveRef?.isOpen() ||
+      profileRef?.isOpen()
+    ) {
+      closeAllOverlayModals()
+      return
+    }
+    if (overlayFocused) {
+      closeOverlay(true)
+      return
+    }
+    const pending = alertsRef?.consumePendingAction()
+    if (pending) {
+      if (pending.kind === 'dm' || pending.kind === 'invite') {
+        if (pending.pubkey) social?.openDirectMessage(pending.pubkey)
+        else social?.show('friends')
+      } else if (pending.kind === 'friend_req') {
+        openOverlay()
+      } else if (pending.kind === 'chat') {
+        social?.show('chat')
+      } else if (pending.kind === 'stream') {
+        liveRef?.openChat()
+      } else {
+        openOverlay()
+      }
+      return
+    }
+    openOverlay()
+  }
+
+  function openPlayerProfile(pubkey: string, fallbackName = '') {
+    overlayFocused = false
+    profileCardPubkey = pubkey
+    profileCardFallback = fallbackName
+    syncPauseSideEffects(true)
+  }
+
+  function closePlayerProfile() {
+    profileCardPubkey = null
+    if (!modalPaused && !netModalOpen && !controlsModalOpen && !savesModalOpen && !overlayFocused) {
+      syncPauseSideEffects(false)
+    }
+  }
+
+  function friendRequestStateFor(
+    pubkey: string,
+    mutualSet: ReadonlySet<string>,
+    sentSet: ReadonlySet<string>,
+    incomingSet: ReadonlySet<string>,
+  ): 'none' | 'sent' | 'incoming' | 'friends' {
+    if (effectiveViewer && mutualSet.has(pubkey)) return 'friends'
+    if (incomingSet.has(pubkey)) return 'incoming'
+    if (sentSet.has(pubkey)) return 'sent'
+    return 'none'
+  }
+
+  function canSessionFriend(pubkey: string): boolean {
+    return (
+      net instanceof SandboxNet &&
+      (authenticatedPeers.some((p) => p.pubkey === pubkey) || incomingFriendRequests.has(pubkey))
+    )
+  }
+
+  function handleIncomingFriendRequest(fromPubkey: string) {
+    watchPublishers([fromPubkey])
+    void fetchPublisherContext([fromPubkey], AbortSignal.timeout(4500)).catch(() => {})
+    const name = publisherLabel(fromPubkey, $publisherDirectory.profiles.get(fromPubkey) ?? null)
+    if (sentFriendRequests.has(fromPubkey) || (effectiveViewer && $userRelations.favorites.has(fromPubkey))) {
+      void acceptSessionFriendRequest(fromPubkey)
+      return
+    }
+    const next = new Set(incomingFriendRequests)
+    next.add(fromPubkey)
+    incomingFriendRequests = next
+    alertsRef?.pushToast({
+      kind: 'friend_req',
+      title: name,
+      body: 'Sent you a friend request (mutual favorite)',
+      pubkey: fromPubkey,
+      durationMs: 9000,
+    })
+  }
+
+  function handleFriendAccepted(fromPubkey: string) {
+    watchPublishers([fromPubkey])
+    const name = publisherLabel(fromPubkey, $publisherDirectory.profiles.get(fromPubkey) ?? null)
+    const nextSent = new Set(sentFriendRequests)
+    nextSent.delete(fromPubkey)
+    sentFriendRequests = nextSent
+    const nextIn = new Set(incomingFriendRequests)
+    nextIn.delete(fromPubkey)
+    incomingFriendRequests = nextIn
+    if (effectiveViewer) {
+      markMutualFavorite(effectiveViewer, fromPubkey, name)
+    }
+    alertsRef?.pushToast({
+      kind: 'info',
+      title: name,
+      body: 'Accepted friend request · Mutual favorite',
+      durationMs: 5000,
+    })
+  }
+
+  async function sendSessionFriendRequest(targetPubkey: string) {
+    if (incomingFriendRequests.has(targetPubkey)) {
+      await acceptSessionFriendRequest(targetPubkey)
+      return
+    }
+    if (!(net instanceof SandboxNet)) throw Error('Join a multiplayer session to send a friend request.')
+    const signer = await resolveAuthSigner()
+    if (!signer) {
+      social?.show('friends')
+      return
+    }
+    sessionViewerPubkey = signer.pubkey
+    setViewer(signer.pubkey)
+    setRelationsViewer(signer.pubkey)
+    const name = publisherLabel(targetPubkey, $publisherDirectory.profiles.get(targetPubkey) ?? null)
+    setFavoriteUser(signer.pubkey, targetPubkey, true, name)
+    await net.announceIdentity(signer)
+    const ok = await net.sendFriendRequest(targetPubkey, signer)
+    if (!ok) throw Error('Could not deliver friend request.')
+    const next = new Set(sentFriendRequests)
+    next.add(targetPubkey)
+    sentFriendRequests = next
+    flash(`Friend request sent to ${name}.`)
+  }
+
+  async function acceptSessionFriendRequest(fromPubkey: string) {
+    const signer = await resolveAuthSigner()
+    if (!signer) {
+      social?.show('friends')
+      return
+    }
+    sessionViewerPubkey = signer.pubkey
+    setViewer(signer.pubkey)
+    setRelationsViewer(signer.pubkey)
+    const name = publisherLabel(fromPubkey, $publisherDirectory.profiles.get(fromPubkey) ?? null)
+    const nextIn = new Set(incomingFriendRequests)
+    nextIn.delete(fromPubkey)
+    incomingFriendRequests = nextIn
+    const nextSent = new Set(sentFriendRequests)
+    nextSent.delete(fromPubkey)
+    sentFriendRequests = nextSent
+    markMutualFavorite(signer.pubkey, fromPubkey, name)
+    if (net instanceof SandboxNet) {
+      await net.announceIdentity(signer)
+      await net.acceptFriendRequest(fromPubkey, signer)
+    }
+    flash(`${name} added as mutual favorite.`)
+  }
+
+  function ignoreSessionFriendRequest(fromPubkey: string) {
+    const next = new Set(incomingFriendRequests)
+    next.delete(fromPubkey)
+    incomingFriendRequests = next
+  }
+
+  function handleStreamChat({ pubkey, text }: { pubkey: string; text: string }) {
+    watchPublishers([pubkey])
+    const name = publisherLabel(pubkey, $publisherDirectory.profiles.get(pubkey) ?? null)
+    alertsRef?.pushToast({ kind: 'stream', title: name, body: text })
   }
 
   function openNetModal(tab: 'host' | 'world' | 'sessions' = 'host') {
@@ -782,10 +1025,25 @@
         netStatus = status
         if (detail) flash(detail)
       },
+      onPeersChanged(count, peers) {
+        netPeers = count
+        connectedPeers = peers
+        const pubkeys = peers.map((p) => p.pubkey).filter((pk): pk is string => Boolean(pk))
+        if (pubkeys.length) {
+          watchPublishers(pubkeys)
+          void fetchPublisherContext(pubkeys, AbortSignal.timeout(4500)).catch(() => {})
+        }
+      },
+      onFriendRequest: handleIncomingFriendRequest,
+      onFriendAccepted: handleFriendAccepted,
     })
     net = clientNet
     try {
       const signer = await resolveAuthSigner()
+      if (signer) {
+        sessionViewerPubkey = signer.pubkey
+        setViewer(signer.pubkey)
+      }
       const { seed } = await clientNet.join(target, { signer })
       pendingJoinTarget = undefined
       loadLabel = 'Generating world…'
@@ -862,6 +1120,12 @@
       }
     } else if (chosenAccess === 'open') {
       signer = await resolveAuthSigner(signal)
+    } else if (account || 'nostr' in window) {
+      signer = await resolveAuthSigner(signal)
+    }
+    if (signer) {
+      sessionViewerPubkey = signer.pubkey
+      setViewer(signer.pubkey)
     }
 
     net?.close()
@@ -869,6 +1133,8 @@
     publisher = undefined
     hostListed = false
     connectedPeers = []
+    sentFriendRequests = new Set()
+    incomingFriendRequests = new Set()
     netPeers = 0
     netRole = ROLE_HOST
     activeAccess = chosenAccess
@@ -888,10 +1154,12 @@
           void fetchPublisherContext(pubkeys, AbortSignal.timeout(4500)).catch(() => {})
         }
       },
+      onFriendRequest: handleIncomingFriendRequest,
+      onFriendAccepted: handleFriendAccepted,
     })
     net = hostNet
     try {
-      const target = await hostNet.host(currentSeed, { access: chosenAccess, checkPeer })
+      const target = await hostNet.host(currentSeed, { access: chosenAccess, signer, checkPeer })
       inviteUrl = buildInvite(target)
       if (chosenAccess !== 'link') {
         const gameKey = sessionGameKeyFromSearch(location.search)
@@ -958,6 +1226,8 @@
     inviteUrl = ''
     netPeers = 0
     connectedPeers = []
+    sentFriendRequests = new Set()
+    incomingFriendRequests = new Set()
     netStatus = 'idle'
     netError = ''
     hostBusyNote = ''
@@ -1197,7 +1467,39 @@
       }
       return
     }
-    if (e.shiftKey && e.code === 'Tab') return
+    if (e.shiftKey && e.code === 'Tab' && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault()
+      toggleOverlayFocus()
+      return
+    }
+    if (overlayFocused && !anyModalOpen) {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault()
+        closeOverlay(true)
+        return
+      }
+      if (!e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        if (e.code === 'KeyT') {
+          e.preventDefault()
+          overlayFocused = false
+          social.show('chat')
+          return
+        }
+        if (e.code === 'KeyP') {
+          e.preventDefault()
+          overlayFocused = false
+          social.show('friends')
+          return
+        }
+        if (e.code === 'KeyJ') {
+          e.preventDefault()
+          overlayFocused = false
+          social.show('invite')
+          return
+        }
+      }
+      return
+    }
     if (paused || netModalOpen || controlsModalOpen || savesModalOpen) return
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
     audio?.unlock()
@@ -1667,10 +1969,27 @@
   ></canvas>
   <canvas class="hud" bind:this={hudCanvas}></canvas>
 
-  <div class="bar">
+  {#if overlayFocused}
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+    <div class="overlay-scrim" data-testid="iris-overlay-scrim" onclick={() => closeOverlay(true)}></div>
+  {/if}
+
+  <div
+    class="bar"
+    class:open={overlayFocused}
+    role="toolbar"
+    aria-label="Iris overlay"
+    data-testid="iris-overlay-bar"
+    bind:this={barEl}
+  >
     <a class="glass" href={gameLibrary}><Icon name="back" size={18} />Games</a>
     {#if bundle.spec.multiplayer}
-      <button class="glass mp" class:live={netStatus === 'hosting' || netStatus === 'connected'} onclick={() => openNetModal()}>
+      <button
+        class="glass mp"
+        class:live={netStatus === 'hosting' || netStatus === 'connected'}
+        class:unread={incomingFriendRequests.size > 0}
+        onclick={() => openNetModal()}
+      >
         <Icon name="friends" size={17} />
         <span>
           {#if worldMode === 'mesh' && netStatus === 'connected'}
@@ -1735,22 +2054,159 @@
       class="glass square"
       class:unread
       aria-label="Chat"
-      onclick={() => social.show('chat')}><Icon name="chat" /></button
+      title="Chat (T)"
+      onclick={() => {
+        overlayFocused = false
+        social.show('chat')
+      }}><Icon name="chat" /></button
+    >
+    <button
+      class="glass square"
+      class:unread={$friendChatStore.totalUnread > 0}
+      aria-label="Friends"
+      title="Friends (P)"
+      onclick={() => {
+        overlayFocused = false
+        social.show('friends')
+      }}><Icon name="friends" /></button
     >
     <Live
+      bind:this={liveRef}
       game={bundle.spec.title}
       getCanvas={() => glCanvas}
       {account}
       audio={audioStream}
       {pause}
       bind:streaming
+      bind:viewers={streamViewers}
+      bind:unread={streamUnread}
+      onChat={handleStreamChat}
     />
-    {#if !streaming}<Profile bind:account {pause} />{/if}
+    {#if !streaming}<Profile bind:this={profileRef} bind:account {pause} />{/if}
+    <button class="glass resume" aria-label="Resume game" onclick={() => closeOverlay(true)}>
+      <span class="resume-label">Resume</span>{#if !touchMode}<kbd>Shift+Tab</kbd>{/if}<span
+        class="resume-icon"
+        aria-hidden="true"><Icon name="close" size={18} /></span
+      >
+    </button>
   </div>
 
-  {#if noticeText}
-    <div class="banner" role="status">{noticeText}</div>
+  {#if overlayFocused && (authenticatedPeers.length > 0 || incomingRequestPubkeys.length > 0)}
+    <aside class="overlay-players" aria-label="Players in session" data-testid="overlay-players-card">
+      <div class="overlay-players-head">
+        <strong>Playing together</strong>
+        <span>{authenticatedPeers.length + 1} online</span>
+      </div>
+      <div class="overlay-players-list">
+        {#each authenticatedPeers as p (p.pubkey)}
+          {@const reqState = friendRequestStateFor(
+            p.pubkey,
+            $userRelations.mutualFavorites,
+            sentFriendRequests,
+            incomingFriendRequests,
+          )}
+          <div class="overlay-player-row" data-testid="overlay-player-row">
+            <button
+              type="button"
+              class="peer-profile-btn"
+              onclick={() =>
+                openPlayerProfile(
+                  p.pubkey,
+                  publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null),
+                )}
+            >
+              <Publisher
+                pubkey={p.pubkey}
+                profile={$publisherDirectory.profiles.get(p.pubkey)}
+                relationship={relationshipFor($publisherDirectory, p.pubkey)}
+                size={22}
+                suffix={p.isHost ? 'Host' : ''}
+              />
+            </button>
+            {#if reqState === 'incoming'}
+              <div class="req-inline">
+                <button
+                  type="button"
+                  class="mini-btn accent"
+                  data-testid="overlay-accept-friend"
+                  onclick={() => void acceptSessionFriendRequest(p.pubkey)}>Accept</button
+                >
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onclick={() => ignoreSessionFriendRequest(p.pubkey)}>Ignore</button
+                >
+              </div>
+            {:else if reqState === 'friends'}
+              <span class="mini-tag" data-testid="overlay-friends-badge">Friends</span>
+            {:else if reqState === 'sent'}
+              <span class="mini-tag muted" data-testid="overlay-request-sent">Sent</span>
+            {:else if net instanceof SandboxNet}
+              <button
+                type="button"
+                class="mini-btn"
+                data-testid="overlay-add-friend"
+                title="Send private friend request (mutual favorite)"
+                onclick={() => void sendSessionFriendRequest(p.pubkey)}>Add friend</button
+              >
+            {/if}
+          </div>
+        {/each}
+        {#each incomingRequestPubkeys.filter((pk) => !authenticatedPeers.some((p) => p.pubkey === pk)) as pk (pk)}
+          <div class="overlay-player-row" data-testid="overlay-player-row">
+            <button
+              type="button"
+              class="peer-profile-btn"
+              onclick={() =>
+                openPlayerProfile(
+                  pk,
+                  publisherLabel(pk, $publisherDirectory.profiles.get(pk) ?? null),
+                )}
+            >
+              <Publisher
+                pubkey={pk}
+                profile={$publisherDirectory.profiles.get(pk)}
+                relationship={relationshipFor($publisherDirectory, pk)}
+                size={22}
+              />
+            </button>
+            <div class="req-inline">
+              <button
+                type="button"
+                class="mini-btn accent"
+                data-testid="overlay-accept-friend"
+                onclick={() => void acceptSessionFriendRequest(pk)}>Accept</button
+              >
+              <button
+                type="button"
+                class="mini-btn"
+                onclick={() => ignoreSessionFriendRequest(pk)}>Ignore</button
+              >
+            </div>
+          </div>
+        {/each}
+      </div>
+    </aside>
   {/if}
+
+  <OverlayAlerts
+    bind:this={alertsRef}
+    overlayOpen={overlayFocused}
+    modalOpen={anyModalOpen || Boolean(failure) || Boolean(joinAuthError)}
+    {touchMode}
+    {ready}
+    {streaming}
+    viewers={streamViewers}
+    {streamUnread}
+    chatUnread={unread}
+    pendingFriendRequests={incomingFriendRequests.size}
+    notice={noticeText}
+    onOpenOverlay={openOverlay}
+    onOpenLive={() => liveRef?.open()}
+    onOpenChat={() => social?.show('chat')}
+    onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
+    onOpenFriendRequest={() => openOverlay()}
+  />
 
   {#if failure}
     <div class="overlay" role="alert">
@@ -1950,13 +2406,47 @@
       <div class="peers-list">
         <span class="sublabel">Connected players</span>
         {#each authenticatedPeers as p (p.peerId)}
+          {@const reqState = friendRequestStateFor(
+            p.pubkey,
+            $userRelations.mutualFavorites,
+            sentFriendRequests,
+            incomingFriendRequests,
+          )}
           <div class="peer-row">
-            <Publisher
-              pubkey={p.pubkey}
-              profile={$publisherDirectory.profiles.get(p.pubkey)}
-              relationship={relationshipFor($publisherDirectory, p.pubkey)}
-              size={22}
-            />
+            <button
+              type="button"
+              class="peer-profile-btn"
+              onclick={() =>
+                openPlayerProfile(
+                  p.pubkey,
+                  publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null),
+                )}
+            >
+              <Publisher
+                pubkey={p.pubkey}
+                profile={$publisherDirectory.profiles.get(p.pubkey)}
+                relationship={relationshipFor($publisherDirectory, p.pubkey)}
+                size={22}
+              />
+            </button>
+            {#if reqState === 'incoming'}
+              <button
+                type="button"
+                class="mini-btn accent"
+                onclick={() => void acceptSessionFriendRequest(p.pubkey)}>Accept</button
+              >
+            {:else if reqState === 'friends'}
+              <span class="mini-tag">Friends</span>
+            {:else if reqState === 'sent'}
+              <span class="mini-tag muted">Sent</span>
+            {:else if net instanceof SandboxNet}
+              <button
+                type="button"
+                class="mini-btn"
+                title="Send private friend request (mutual favorite)"
+                onclick={() => void sendSessionFriendRequest(p.pubkey)}>Add friend</button
+              >
+            {/if}
           </div>
         {/each}
       </div>
@@ -1967,6 +2457,56 @@
     </div>
   {:else if netRole === ROLE_CLIENT}
     <p>Connected to host running {bundle.spec.title}.</p>
+    {#if authenticatedPeers.length}
+      <div class="peers-list">
+        <span class="sublabel">Players in session</span>
+        {#each authenticatedPeers as p (p.pubkey)}
+          {@const reqState = friendRequestStateFor(
+            p.pubkey,
+            $userRelations.mutualFavorites,
+            sentFriendRequests,
+            incomingFriendRequests,
+          )}
+          <div class="peer-row">
+            <button
+              type="button"
+              class="peer-profile-btn"
+              onclick={() =>
+                openPlayerProfile(
+                  p.pubkey,
+                  publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null),
+                )}
+            >
+              <Publisher
+                pubkey={p.pubkey}
+                profile={$publisherDirectory.profiles.get(p.pubkey)}
+                relationship={relationshipFor($publisherDirectory, p.pubkey)}
+                size={22}
+                suffix={p.isHost ? 'Host' : ''}
+              />
+            </button>
+            {#if reqState === 'incoming'}
+              <button
+                type="button"
+                class="mini-btn accent"
+                onclick={() => void acceptSessionFriendRequest(p.pubkey)}>Accept</button
+              >
+            {:else if reqState === 'friends'}
+              <span class="mini-tag">Friends</span>
+            {:else if reqState === 'sent'}
+              <span class="mini-tag muted">Sent</span>
+            {:else if net instanceof SandboxNet}
+              <button
+                type="button"
+                class="mini-btn"
+                title="Send private friend request (mutual favorite)"
+                onclick={() => void sendSessionFriendRequest(p.pubkey)}>Add friend</button
+              >
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
     <button class="secondary" onclick={stopMultiplayer}>Disconnect</button>
   {:else}
     <div class="mp-tabs" role="tablist">
@@ -2223,10 +2763,46 @@
   {pause}
   bind:unread
   overlayOnly
+  manageOverlayKey={false}
   game={bundle.spec.title}
   link={worldLink || inviteUrl || baseLink}
   channel={bundle.gameId}
+  onOpenProfile={(pk, fallbackName) => openPlayerProfile(pk, fallbackName ?? '')}
+  onChatMessage={({ name, text }) => alertsRef?.pushToast({ kind: 'chat', title: name, body: text })}
 />
+
+{#if profileCardPubkey}
+  {#await import('../ProfileCard.svelte') then { default: ProfileCard }}
+    <ProfileCard
+      pubkey={profileCardPubkey}
+      viewer={effectiveViewer}
+      fallbackName={profileCardFallback}
+      friendRequestState={profileCardPubkey
+        ? friendRequestStateFor(
+            profileCardPubkey,
+            $userRelations.mutualFavorites,
+            sentFriendRequests,
+            incomingFriendRequests,
+          )
+        : 'none'}
+      onSendFriendRequest={profileCardPubkey && canSessionFriend(profileCardPubkey)
+        ? sendSessionFriendRequest
+        : undefined}
+      onAcceptFriendRequest={profileCardPubkey && incomingFriendRequests.has(profileCardPubkey)
+        ? acceptSessionFriendRequest
+        : undefined}
+      onIgnoreFriendRequest={profileCardPubkey && incomingFriendRequests.has(profileCardPubkey)
+        ? ignoreSessionFriendRequest
+        : undefined}
+      onClose={closePlayerProfile}
+      onSignIn={() => social?.show('friends')}
+      onMessage={(pk) => {
+        profileCardPubkey = null
+        social?.openDirectMessage(pk)
+      }}
+    />
+  {/await}
+{/if}
 
 <style>
   .stage {
@@ -2250,6 +2826,13 @@
   .hud {
     pointer-events: none;
   }
+  .overlay-scrim {
+    position: fixed;
+    inset: 0;
+    background: #06091688;
+    backdrop-filter: blur(4px);
+    z-index: 4;
+  }
   .bar {
     position: absolute;
     top: max(env(safe-area-inset-top), 12px);
@@ -2257,14 +2840,26 @@
     right: 16px;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
     pointer-events: none;
-    z-index: 5;
+    z-index: 6;
   }
   .bar :global(button),
   .bar :global(dialog),
   .bar a {
     pointer-events: auto;
+  }
+  .bar > :global(:not(dialog)) {
+    transition:
+      opacity 140ms ease,
+      transform 140ms ease;
+  }
+  .bar:not(.open) > :global(:not(dialog)) {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(-8px);
   }
   .bar a {
     margin-right: auto;
@@ -2277,6 +2872,124 @@
     background: #10152acc;
     height: 40px;
   }
+  .resume {
+    gap: 7px;
+    padding: 0 13px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .resume kbd {
+    padding: 2px 6px;
+    border-radius: 6px;
+    background: #ffffff18;
+    border: 1px solid #ffffff28;
+    font: 600 11px/1.25 inherit;
+    color: #d6dcf5;
+  }
+  .resume-icon {
+    display: none;
+    align-items: center;
+    justify-content: center;
+  }
+  @media (max-width: 480px) {
+    .resume {
+      width: 40px;
+      padding: 0;
+    }
+    .resume-label {
+      display: none;
+    }
+    .resume-icon {
+      display: inline-flex;
+    }
+  }
+  .overlay-players {
+    position: fixed;
+    top: calc(max(env(safe-area-inset-top), 12px) + 54px);
+    right: 16px;
+    width: min(330px, calc(100vw - 32px));
+    padding: 12px 14px;
+    border-radius: 18px;
+    background: #14172fe8;
+    border: 1px solid #ffffff24;
+    backdrop-filter: blur(14px);
+    box-shadow: 0 14px 36px #00000059;
+    color: white;
+    z-index: 6;
+    display: grid;
+    gap: 10px;
+  }
+  .overlay-players-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+  }
+  .overlay-players-head span {
+    color: #b9bdd4;
+  }
+  .overlay-players-list {
+    display: grid;
+    gap: 6px;
+  }
+  .overlay-player-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 12px;
+    background: #ffffff0c;
+  }
+  .peer-profile-btn {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    flex: 1;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+    text-align: left;
+    cursor: pointer;
+  }
+  .peer-profile-btn:hover {
+    opacity: 0.9;
+  }
+  .req-inline {
+    display: flex;
+    gap: 6px;
+    flex: none;
+  }
+  .mini-btn {
+    flex: none;
+    border: 1px solid #ffffff24;
+    border-radius: 999px;
+    padding: 5px 10px;
+    background: #ffffff14;
+    color: white;
+    font: 600 12px/1.2 inherit;
+    cursor: pointer;
+  }
+  .mini-btn.accent {
+    border-color: transparent;
+    background: #d5ff78;
+    color: #101222;
+  }
+  .mini-tag {
+    flex: none;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: #d5ff7822;
+    color: #d5ff78;
+    font-size: 11.5px;
+    font-weight: 650;
+  }
+  .mini-tag.muted {
+    background: #ffffff12;
+    color: #b9bdd4;
+  }
   .mp {
     padding: 0 14px;
     gap: 7px;
@@ -2287,25 +3000,6 @@
   }
   .unread {
     box-shadow: inset 0 0 0 2px var(--green);
-  }
-  .banner {
-    position: absolute;
-    top: 66px;
-    bottom: auto;
-    left: 50%;
-    transform: translateX(-50%);
-    background: #12152ad8;
-    color: white;
-    padding: 9px 16px;
-    border-radius: 20px;
-    font-size: 14px;
-    border: 1px solid #ffffff22;
-    pointer-events: none;
-    white-space: nowrap;
-    max-width: 90vw;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    z-index: 6;
   }
   .overlay {
     position: absolute;
@@ -2544,6 +3238,10 @@
     margin: 10px 0;
   }
   .peer-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     padding: 8px 10px;
     border-radius: 11px;
     background: #ffffff0a;

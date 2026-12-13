@@ -42,6 +42,10 @@
     fallbackName?: string
     games?: readonly ProfileGameSummary[]
     presence?: FriendPresence | null
+    friendRequestState?: 'none' | 'sent' | 'incoming' | 'friends'
+    onSendFriendRequest?: (pubkey: string) => void | Promise<void>
+    onAcceptFriendRequest?: (pubkey: string) => void | Promise<void>
+    onIgnoreFriendRequest?: (pubkey: string) => void
     onClose: () => void
     onSignIn?: () => void
     onMessage?: (pubkey: string) => void
@@ -54,6 +58,10 @@
     fallbackName = '',
     games = [],
     presence = null,
+    friendRequestState = 'none',
+    onSendFriendRequest,
+    onAcceptFriendRequest,
+    onIgnoreFriendRequest,
     onClose,
     onSignIn,
     onMessage,
@@ -132,6 +140,13 @@
   })
   const followPending = $derived(Boolean(validPubkey && $userRelations.followPending.has(validPubkey)))
   const favorite = $derived(Boolean(viewer && validPubkey && !isSelf && $userRelations.favorites.has(validPubkey)))
+  const mutualFavorite = $derived(
+    Boolean(viewer && validPubkey && !isSelf && $userRelations.mutualFavorites.has(validPubkey)),
+  )
+  const effectiveFriendState = $derived(
+    mutualFavorite ? 'friends' : friendRequestState,
+  )
+  let friendBusy = $state(false)
 
   const distance = $derived(relationship ? badgeDistance(relationship) : null)
   const showBadge = $derived(relationship ? hasSocialBadge(relationship) : false)
@@ -213,6 +228,42 @@
     }
   }
 
+  async function handleSendFriendReq() {
+    if (!validPubkey || isSelf || friendBusy) return
+    if (!viewer) {
+      closeCard()
+      onSignIn?.()
+      return
+    }
+    if (!onSendFriendRequest) return
+    actionError = ''
+    actionNotice = ''
+    friendBusy = true
+    try {
+      await onSendFriendRequest(validPubkey)
+      actionNotice = 'Friend request sent (private mutual favorite).'
+    } catch (err) {
+      actionError = err instanceof Error ? err.message : 'Couldn’t send friend request.'
+    } finally {
+      friendBusy = false
+    }
+  }
+
+  async function handleAcceptFriendReq() {
+    if (!validPubkey || isSelf || friendBusy || !onAcceptFriendRequest) return
+    actionError = ''
+    actionNotice = ''
+    friendBusy = true
+    try {
+      await onAcceptFriendRequest(validPubkey)
+      actionNotice = 'Added as mutual favorite.'
+    } catch (err) {
+      actionError = err instanceof Error ? err.message : 'Couldn’t accept friend request.'
+    } finally {
+      friendBusy = false
+    }
+  }
+
   function handleMessageClick() {
     if (!validPubkey || !onMessage) return
     const target = validPubkey
@@ -241,7 +292,7 @@
 >
   {#if validPubkey}
     <div class="card">
-      <header class="card-head">
+      <div class="card-head">
         <div class="identity">
           <span class="avatar-wrap">
             <Avatar
@@ -272,6 +323,7 @@
             <div class="title-line">
               <h2 dir="auto" class:fallback-name={isFallbackName}>{displayName}</h2>
               {#if favorite}<FavoriteStar favorite />{/if}
+              {#if effectiveFriendState === 'friends'}<span class="friend-pill" title="Private mutual favorite">Friends</span>{/if}
             </div>
             {#if effectivePresence}
               <div class="presence-line" class:playing={effectivePresence.status === 'playing'}>
@@ -294,9 +346,31 @@
         <button type="button" class="close-btn" aria-label="Close" onclick={closeCard}>
           <Icon name="close" size={18} />
         </button>
-      </header>
+      </div>
 
       {#if !isSelf}
+        {#if effectiveFriendState === 'incoming' && onAcceptFriendRequest}
+          <div class="friend-req-bar" data-testid="profile-friend-incoming">
+            <span>Sent you a friend request (mutual favorite)</span>
+            <div class="friend-req-actions">
+              <button
+                type="button"
+                class="req-accept"
+                disabled={friendBusy}
+                data-testid="profile-accept-friend"
+                onclick={handleAcceptFriendReq}>{friendBusy ? 'Accepting…' : 'Accept'}</button
+              >
+              {#if onIgnoreFriendRequest}
+                <button
+                  type="button"
+                  class="req-ignore"
+                  disabled={friendBusy}
+                  onclick={() => validPubkey && onIgnoreFriendRequest(validPubkey)}>Ignore</button
+                >
+              {/if}
+            </div>
+          </div>
+        {/if}
         <div class="actions">
           {#if viewer}
             <button
@@ -313,6 +387,22 @@
                 <path d="m12 3 2.78 5.63L21 9.54l-4.5 4.39L17.56 20 12 17.08 6.44 20l1.06-6.07L3 9.54l6.22-.91Z" />
               </svg>
             </button>
+          {/if}
+
+          {#if onSendFriendRequest && effectiveFriendState === 'none'}
+            <button
+              type="button"
+              class="add-friend-btn"
+              data-testid="profile-add-friend"
+              disabled={friendBusy}
+              title="Send private friend request (mutual favorite)"
+              onclick={handleSendFriendReq}
+            >
+              <Icon name="friends" size={16} />
+              {friendBusy ? 'Sending…' : 'Add friend'}
+            </button>
+          {:else if effectiveFriendState === 'sent'}
+            <span class="req-sent-chip" data-testid="profile-friend-sent">Request sent</span>
           {/if}
 
           <button
@@ -529,8 +619,78 @@
   .title-line {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
     min-width: 0;
+  }
+  .friend-pill {
+    flex: none;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 650;
+    color: #101222;
+    background: #d5ff78;
+  }
+  .friend-req-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: #d5ff7816;
+    border: 1px solid #d5ff7840;
+    font-size: 13px;
+    color: #eef3ff;
+  }
+  .friend-req-actions {
+    display: flex;
+    gap: 6px;
+  }
+  .req-accept,
+  .req-ignore,
+  .add-friend-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 0;
+    border-radius: 999px;
+    cursor: pointer;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 6px 12px;
+  }
+  .req-accept {
+    background: #d5ff78;
+    color: #101222;
+  }
+  .req-ignore {
+    background: #ffffff14;
+    color: #d6dcf5;
+  }
+  .add-friend-btn {
+    height: 36px;
+    padding: 0 13px;
+    background: #d5ff7820;
+    color: #d5ff78;
+    border: 1px solid #d5ff7844;
+  }
+  .add-friend-btn:hover:not(:disabled) {
+    background: #d5ff7832;
+  }
+  .req-sent-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 999px;
+    font-size: 13px;
+    color: #b9bdd4;
+    background: #ffffff0e;
+    border: 1px solid #ffffff1a;
   }
   h2 {
     margin: 0;

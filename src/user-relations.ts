@@ -7,6 +7,8 @@ import { resolveBrowserSigner, type PresenceSigner } from './presence.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 
 export const CONTACT_MEMORY_PREFIX = 'iris-games:contact-memory:v1:'
+export const MUTUAL_FAVORITES_PREFIX = 'iris-games:mutual-favorites:v1:'
+const MAX_MUTUAL_FAVORITES = 512
 
 export interface StorageLike {
   readonly length: number
@@ -79,6 +81,62 @@ export function isFavoriteUser(
   return Boolean(createMemoryStore(getStorage(customStorage)).get(viewer, pubkey)?.favorite)
 }
 
+export function scanMutualFavorites(viewer: string | null, customStorage?: StorageLike): Set<string> {
+  const out = new Set<string>()
+  if (!viewer || !isHexPubkey(viewer)) return out
+  const storage = getStorage(customStorage)
+  try {
+    const raw = storage.getItem(`${MUTUAL_FAVORITES_PREFIX}${viewer.toLowerCase()}`)
+    if (!raw) return out
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return out
+    for (const item of parsed) {
+      if (typeof item === 'string' && isHexPubkey(item) && item !== viewer) {
+        out.add(item)
+        if (out.size >= MAX_MUTUAL_FAVORITES) break
+      }
+    }
+  } catch {
+    /* Storage optional. */
+  }
+  return out
+}
+
+function writeMutualFavorites(viewer: string, set: ReadonlySet<string>, customStorage?: StorageLike): void {
+  const storage = getStorage(customStorage)
+  try {
+    const list = [...set].filter((pk) => isHexPubkey(pk) && pk !== viewer).slice(0, MAX_MUTUAL_FAVORITES)
+    storage.setItem(`${MUTUAL_FAVORITES_PREFIX}${viewer.toLowerCase()}`, JSON.stringify(list))
+  } catch {
+    /* Storage optional. */
+  }
+}
+
+export function isMutualFavorite(
+  viewer: string | null,
+  pubkey: string,
+  customStorage?: StorageLike,
+): boolean {
+  if (!viewer || !isHexPubkey(viewer) || !isHexPubkey(pubkey) || viewer === pubkey) return false
+  return scanMutualFavorites(viewer, customStorage).has(pubkey)
+}
+
+export function markMutualFavorite(
+  viewer: string,
+  pubkey: string,
+  displayName?: string | null,
+  customStorage?: StorageLike,
+): boolean {
+  if (!isHexPubkey(viewer) || !isHexPubkey(pubkey) || viewer === pubkey) return false
+  const nextMutual = scanMutualFavorites(viewer, customStorage)
+  nextMutual.add(pubkey)
+  writeMutualFavorites(viewer, nextMutual, customStorage)
+  if (!customStorage && activeViewer === viewer) {
+    activeMutualFavorites = nextMutual
+  }
+  return setFavoriteUser(viewer, pubkey, true, displayName, customStorage)
+}
+
 export function setFavoriteUser(
   viewer: string,
   pubkey: string,
@@ -90,6 +148,13 @@ export function setFavoriteUser(
   const storage = getStorage(customStorage)
   const store = createMemoryStore(storage)
   store.setFavorite(viewer, pubkey, favorite, displayName?.trim() || null)
+  if (!favorite) {
+    const nextMutual = scanMutualFavorites(viewer, customStorage)
+    if (nextMutual.delete(pubkey)) {
+      writeMutualFavorites(viewer, nextMutual, customStorage)
+      if (!customStorage && activeViewer === viewer) activeMutualFavorites = nextMutual
+    }
+  }
   if (!customStorage && activeViewer === viewer) {
     const next = new Set(activeFavorites)
     if (favorite) next.add(pubkey)
@@ -265,12 +330,14 @@ export async function readLatestContactsEvent(
 export interface UserRelationsState {
   viewer: string | null
   favorites: ReadonlySet<string>
+  mutualFavorites: ReadonlySet<string>
   followPending: ReadonlySet<string>
   version: number
 }
 
 let activeViewer: string | null = null
 let activeFavorites = new Set<string>()
+let activeMutualFavorites = new Set<string>()
 let followPending = new Set<string>()
 let version = 0
 
@@ -278,6 +345,7 @@ function makeState(): UserRelationsState {
   return {
     viewer: activeViewer,
     favorites: activeFavorites,
+    mutualFavorites: activeMutualFavorites,
     followPending,
     version,
   }
@@ -299,6 +367,7 @@ export function setRelationsViewer(viewer: string | null): void {
   if (normalized === activeViewer) return
   activeViewer = normalized
   activeFavorites = scanFavoritePubkeys(normalized)
+  activeMutualFavorites = scanMutualFavorites(normalized)
   followPending = new Set()
   emit()
 }
@@ -306,6 +375,7 @@ export function setRelationsViewer(viewer: string | null): void {
 export function refreshRelations(): void {
   if (!activeViewer) return
   activeFavorites = scanFavoritePubkeys(activeViewer)
+  activeMutualFavorites = scanMutualFavorites(activeViewer)
   emit()
 }
 

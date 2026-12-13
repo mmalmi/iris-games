@@ -24,6 +24,7 @@ export type AuthSigner = {
 
 export type HostOptions = {
   access?: SessionAccess
+  signer?: AuthSigner
   checkPeer?: (guestPubkey: string) => SessionAdmission
   createLink?: (onPacket: (fromAddr: string, data: Uint8Array) => void) => RawLink & { peerFull: string }
 }
@@ -36,6 +37,7 @@ export type JoinOptions = {
 export type ConnectedPeer = {
   peerId: number
   pubkey?: string
+  isHost?: boolean
 }
 
 export class AuthRequiredError extends Error {
@@ -72,6 +74,8 @@ export type NetCallbacks = {
   onStatus(status: NetSessionStatus, detail?: string): void
   onWelcome?(peerId: number, seed: number): void
   onPeersChanged?(count: number, peers: ConnectedPeer[]): void
+  onFriendRequest?(fromPubkey: string): void
+  onFriendAccepted?(fromPubkey: string): void
 }
 
 const PORT = 39514
@@ -97,6 +101,12 @@ export const TYPE_REL_ACK = 8
 const TYPE_AUTH_CHALLENGE = 9
 const TYPE_AUTH_PROOF = 10
 const TYPE_AUTH_REJECT = 11
+const TYPE_PEER_PROOF = 12
+const TYPE_FRIEND_REQ = 13
+const TYPE_FRIEND_ACCEPT = 14
+const TYPE_PEER_LEFT = 15
+
+const MAX_SEEN_FRIEND_EVENTS = 256
 
 const textDecoder = new TextDecoder()
 
@@ -428,9 +438,12 @@ export class SandboxNet implements NetSession {
   private seed = 0
   private nextPeerId = 1
   private access: SessionAccess = 'link'
+  private hostSigner?: AuthSigner
+  private hostPubkey?: string
+  private hostProof?: Event
   private checkPeer?: (guestPubkey: string) => SessionAdmission
   private pendingAuth = new Map<string, { nonce: string; createdAt: number }>()
-  private addrToPeer = new Map<string, { peerId: number; seen: number; pubkey?: string }>()
+  private addrToPeer = new Map<string, { peerId: number; seen: number; pubkey?: string; proof?: Event }>()
   private peerToAddr = new Map<number, string>()
 
   // Client state
@@ -443,6 +456,9 @@ export class SandboxNet implements NetSession {
   private authProofSent = false
   private lastAuthProof?: Uint8Array
   private rejectJoin?: (err: Error) => void
+  private clientRoster = new Map<number, { peerId: number; pubkey: string; isHost: boolean }>()
+  private seenFriendEvents = new Set<string>()
+  private tagHex = ''
 
   joinTarget?: JoinTarget
 
@@ -464,20 +480,258 @@ export class SandboxNet implements NetSession {
   }
 
   getConnectedPeers(): ConnectedPeer[] {
-    return [...this.addrToPeer.values()].map(({ peerId, pubkey }) => ({ peerId, pubkey }))
+    if (this.role === ROLE_HOST) {
+      return [...this.addrToPeer.values()].map(({ peerId, pubkey }) => ({ peerId, pubkey, isHost: false }))
+    }
+    const selfPubkey = this.joinSigner?.pubkey
+    return [...this.clientRoster.values()]
+      .filter((entry) => entry.peerId !== this.assignedPeerId && (!selfPubkey || entry.pubkey !== selfPubkey))
+      .map(({ peerId, pubkey, isHost }) => ({ peerId, pubkey, isHost }))
   }
 
   private emitPeersChanged() {
-    this.callbacks.onPeersChanged?.(this.addrToPeer.size, this.getConnectedPeers())
+    const count =
+      this.role === ROLE_HOST ? this.addrToPeer.size : this.connected ? Math.max(1, this.clientRoster.size) : 0
+    this.callbacks.onPeersChanged?.(count, this.getConnectedPeers())
+  }
+
+  private encodePeerProofPacket(peerId: number, proof: Event): Uint8Array {
+    const encoded = utf8ToBytes(JSON.stringify(proof))
+    const body = new Uint8Array(2 + encoded.byteLength)
+    new DataView(body.buffer).setUint16(0, peerId & 0xffff, true)
+    body.set(encoded, 2)
+    return wrapPacket(this.tag, TYPE_PEER_PROOF, body)
+  }
+
+  private decodePeerProofPacket(body: Uint8Array): { peerId: number; event: Event } | null {
+    if (body.byteLength < 4 || body.byteLength > 2050) return null
+    const peerId = new DataView(body.buffer, body.byteOffset, body.byteLength).getUint16(0, true)
+    try {
+      const event = JSON.parse(textDecoder.decode(body.subarray(2))) as Event
+      return { peerId, event }
+    } catch {
+      return null
+    }
+  }
+
+  private verifyIdentityEvent(
+    event: Event,
+    expectedRole: 'host' | 'peer',
+    expectedPeerAddr?: string,
+    expectedHostAddr?: string,
+  ): boolean {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const okShape =
+      !!event &&
+      event.kind === AUTH_KIND &&
+      isHexPubkey(event.pubkey) &&
+      typeof event.sig === 'string' &&
+      event.sig.length === 128 &&
+      typeof event.content === 'string' &&
+      event.content.length === 0 &&
+      Number.isSafeInteger(event.created_at) &&
+      Math.abs(nowSec - event.created_at) <= 3600 &&
+      Array.isArray(event.tags) &&
+      event.tags.length <= 8 &&
+      tagVal(event.tags, 'app') === AUTH_APP &&
+      tagVal(event.tags, 'room') === this.tagHex &&
+      tagVal(event.tags, 'role') === expectedRole &&
+      (!expectedPeerAddr || tagVal(event.tags, 'peer') === expectedPeerAddr) &&
+      (!expectedHostAddr || tagVal(event.tags, 'host') === expectedHostAddr)
+    return okShape && verifyEvent(event)
+  }
+
+  private verifyFriendEvent(
+    event: Event,
+    expectedAction: 'req' | 'accept',
+    expectedTo?: string,
+  ): { from: string; to: string; id: string } | null {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const to = Array.isArray(event?.tags) ? tagVal(event.tags, 'to') : undefined
+    const okShape =
+      !!event &&
+      event.kind === AUTH_KIND &&
+      isHexPubkey(event.pubkey) &&
+      typeof event.id === 'string' &&
+      isHexPubkey(event.id) &&
+      typeof event.sig === 'string' &&
+      event.sig.length === 128 &&
+      typeof event.content === 'string' &&
+      event.content.length === 0 &&
+      Number.isSafeInteger(event.created_at) &&
+      Math.abs(nowSec - event.created_at) <= 300 &&
+      Array.isArray(event.tags) &&
+      event.tags.length <= 8 &&
+      tagVal(event.tags, 'app') === AUTH_APP &&
+      tagVal(event.tags, 'room') === this.tagHex &&
+      tagVal(event.tags, 'friend') === expectedAction &&
+      typeof to === 'string' &&
+      isHexPubkey(to) &&
+      to !== event.pubkey &&
+      (!expectedTo || to === expectedTo)
+    if (!okShape || !verifyEvent(event)) return null
+    return { from: event.pubkey, to: to!, id: event.id }
+  }
+
+  private markFriendEventSeen(id: string): boolean {
+    if (this.seenFriendEvents.has(id)) return false
+    if (this.seenFriendEvents.size >= MAX_SEEN_FRIEND_EVENTS) {
+      const oldest = this.seenFriendEvents.values().next().value
+      if (oldest) this.seenFriendEvents.delete(oldest)
+    }
+    this.seenFriendEvents.add(id)
+    return true
+  }
+
+  private async signIdentityProof(signer: AuthSigner, role: 'host' | 'peer'): Promise<Event | null> {
+    if (!this.link || !this.tagHex) return null
+    const tags: string[][] = [
+      ['app', AUTH_APP],
+      ['room', this.tagHex],
+      ['role', role],
+      ['peer', this.link.localAddr],
+    ]
+    if (role === 'peer' && this.hostAddr) tags.push(['host', this.hostAddr])
+    try {
+      const signed = await signer.signEvent({
+        kind: AUTH_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags,
+        content: '',
+      })
+      if (
+        this.verifyIdentityEvent(
+          signed,
+          role,
+          this.link.localAddr,
+          role === 'peer' ? this.hostAddr : undefined,
+        )
+      ) {
+        return signed
+      }
+    } catch {
+      /* Identity proof is optional; guests stay playable without signing. */
+    }
+    return null
+  }
+
+  async announceIdentity(signer: AuthSigner): Promise<boolean> {
+    if (this.closed || !this.link) return false
+    if (this.role === ROLE_HOST) {
+      this.hostSigner = signer
+      this.hostPubkey = signer.pubkey
+      const proof = await this.signIdentityProof(signer, 'host')
+      if (!proof || this.closed || !this.link) return false
+      this.hostProof = proof
+      const pkt = this.encodePeerProofPacket(0, proof)
+      for (const addr of this.addrToPeer.keys()) {
+        this.link.send(addr, pkt)
+      }
+      return true
+    }
+    if (this.role === ROLE_CLIENT && this.connected) {
+      this.joinSigner = signer
+      const proof = await this.signIdentityProof(signer, 'peer')
+      if (!proof || this.closed || !this.link) return false
+      this.link.send(this.hostAddr, this.encodePeerProofPacket(this.assignedPeerId, proof))
+      return true
+    }
+    return false
+  }
+
+  async sendFriendRequest(targetPubkey: string, signer: AuthSigner): Promise<boolean> {
+    return this.sendFriendAction('req', targetPubkey, signer)
+  }
+
+  async acceptFriendRequest(fromPubkey: string, signer: AuthSigner): Promise<boolean> {
+    return this.sendFriendAction('accept', fromPubkey, signer)
+  }
+
+  private async sendFriendAction(
+    action: 'req' | 'accept',
+    targetPubkey: string,
+    signer: AuthSigner,
+  ): Promise<boolean> {
+    if (
+      this.closed ||
+      !this.link ||
+      !this.tagHex ||
+      !isHexPubkey(targetPubkey) ||
+      targetPubkey === signer.pubkey
+    ) {
+      return false
+    }
+    let signed: Event
+    try {
+      signed = await signer.signEvent({
+        kind: AUTH_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [
+          ['app', AUTH_APP],
+          ['room', this.tagHex],
+          ['friend', action],
+          ['to', targetPubkey],
+        ],
+        content: '',
+      })
+    } catch {
+      return false
+    }
+    if (!this.verifyFriendEvent(signed, action, targetPubkey)) return false
+    const pkt = wrapPacket(
+      this.tag,
+      action === 'req' ? TYPE_FRIEND_REQ : TYPE_FRIEND_ACCEPT,
+      utf8ToBytes(JSON.stringify(signed)),
+    )
+    if (this.role === ROLE_HOST) {
+      for (const [addr, peer] of this.addrToPeer) {
+        if (peer.pubkey === targetPubkey) {
+          this.link.send(addr, pkt)
+          return true
+        }
+      }
+      return false
+    }
+    if (this.role === ROLE_CLIENT && this.connected) {
+      this.link.send(this.hostAddr, pkt)
+      return true
+    }
+    return false
+  }
+
+  private sendRosterTo(dstAddr: string) {
+    if (!this.link) return
+    if (this.hostProof) {
+      this.link.send(dstAddr, this.encodePeerProofPacket(0, this.hostProof))
+    }
+    for (const [addr, peer] of this.addrToPeer) {
+      if (addr !== dstAddr && peer.proof) {
+        this.link.send(dstAddr, this.encodePeerProofPacket(peer.peerId, peer.proof))
+      }
+    }
+  }
+
+  private broadcastPeerLeft(peerId: number) {
+    if (!this.link) return
+    const body = new Uint8Array(2)
+    new DataView(body.buffer).setUint16(0, peerId & 0xffff, true)
+    const pkt = wrapPacket(this.tag, TYPE_PEER_LEFT, body)
+    for (const addr of this.addrToPeer.keys()) {
+      this.link.send(addr, pkt)
+    }
   }
 
   async host(seed: number, options?: HostOptions): Promise<JoinTarget> {
     this.seed = seed | 0
     this.access = options?.access ?? 'link'
+    this.hostSigner = options?.signer
+    this.hostPubkey = options?.signer?.pubkey
+    this.hostProof = undefined
     this.checkPeer = options?.checkPeer
     this.callbacks.onStatus('connecting')
     const secret = bytesToHex(randomBytes(24))
     this.tag = roomTag(secret)
+    this.tagHex = bytesToHex(this.tag)
 
     const fips = options?.createLink
       ? options.createLink((from, data) => this.onPacket(from, data))
@@ -489,6 +743,9 @@ export class SandboxNet implements NetSession {
           this.abort.signal,
         )
     this.link = fips
+    if (this.hostSigner) {
+      this.hostProof = (await this.signIdentityProof(this.hostSigner, 'host')) ?? undefined
+    }
     const target: JoinTarget = { kind: 'fips', peer: fips.peerFull, secret }
     this.joinTarget = target
     this.startLoop()
@@ -502,7 +759,9 @@ export class SandboxNet implements NetSession {
     this.authInFlight = false
     this.authProofSent = false
     this.lastAuthProof = undefined
+    this.clientRoster.clear()
     this.tag = roomTag(target.secret)
+    this.tagHex = bytesToHex(this.tag)
     this.callbacks.onStatus('connecting')
 
     this.hostAddr = target.peer.slice(2)
@@ -575,6 +834,7 @@ export class SandboxNet implements NetSession {
           this.peerToAddr.delete(peer.peerId)
           this.codec.dropPeer(addr)
           this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
+          this.broadcastPeerLeft(peer.peerId)
           removed = true
         }
       }
@@ -637,6 +897,7 @@ export class SandboxNet implements NetSession {
     view.setUint16(0, peer.peerId, true)
     view.setInt32(2, this.seed, true)
     this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_WELCOME, wb))
+    this.sendRosterTo(fromAddr)
   }
 
   private sendAuthReject(fromAddr: string, reason: string) {
@@ -738,7 +999,46 @@ export class SandboxNet implements NetSession {
       this.peerToAddr.delete(peer.peerId)
       this.codec.dropPeer(fromAddr)
       this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
+      this.broadcastPeerLeft(peer.peerId)
       this.emitPeersChanged()
+    } else if (type === TYPE_PEER_PROOF) {
+      const decoded = this.decodePeerProofPacket(body)
+      if (!decoded) return
+      if (!this.verifyIdentityEvent(decoded.event, 'peer', fromAddr, this.link?.localAddr)) return
+      if (peer.pubkey && peer.pubkey !== decoded.event.pubkey) return
+      const changed = !peer.pubkey || peer.proof?.id !== decoded.event.id
+      peer.pubkey = decoded.event.pubkey
+      peer.proof = decoded.event
+      if (changed) {
+        const pkt = this.encodePeerProofPacket(peer.peerId, decoded.event)
+        for (const addr of this.addrToPeer.keys()) {
+          if (addr !== fromAddr) this.link?.send(addr, pkt)
+        }
+        this.emitPeersChanged()
+      }
+    } else if (type === TYPE_FRIEND_REQ || type === TYPE_FRIEND_ACCEPT) {
+      if (body.byteLength === 0 || body.byteLength > 2048 || !peer.pubkey) return
+      let event: Event
+      try {
+        event = JSON.parse(textDecoder.decode(body)) as Event
+      } catch {
+        return
+      }
+      const action: 'req' | 'accept' = type === TYPE_FRIEND_REQ ? 'req' : 'accept'
+      const verified = this.verifyFriendEvent(event, action)
+      if (!verified || verified.from !== peer.pubkey) return
+      if (this.hostPubkey && verified.to === this.hostPubkey) {
+        if (!this.markFriendEventSeen(verified.id)) return
+        if (action === 'req') this.callbacks.onFriendRequest?.(verified.from)
+        else this.callbacks.onFriendAccepted?.(verified.from)
+        return
+      }
+      for (const [addr, dst] of this.addrToPeer) {
+        if (addr !== fromAddr && dst.pubkey === verified.to) {
+          this.link?.send(addr, wrapPacket(this.tag, type, body))
+          return
+        }
+      }
     } else if (type === TYPE_PING) {
       this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_PONG))
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
@@ -827,8 +1127,48 @@ export class SandboxNet implements NetSession {
         this.inbox.push({ peerId: 0, kind: NET_JOIN })
         this.callbacks.onStatus('connected')
         this.callbacks.onWelcome?.(peerId, seed)
+        if (this.clientRoster.size > 0) this.emitPeersChanged()
         this.link?.tryDirect?.()
+        if (this.joinSigner) {
+          void this.announceIdentity(this.joinSigner)
+        }
       }
+    } else if (type === TYPE_PEER_PROOF) {
+      const decoded = this.decodePeerProofPacket(body)
+      if (!decoded) return
+      const isHost = decoded.peerId === 0
+      const ok = isHost
+        ? this.verifyIdentityEvent(decoded.event, 'host', this.hostAddr)
+        : this.verifyIdentityEvent(decoded.event, 'peer', undefined, this.hostAddr)
+      if (!ok) return
+      const prev = this.clientRoster.get(decoded.peerId)
+      if (!prev || prev.pubkey !== decoded.event.pubkey) {
+        this.clientRoster.set(decoded.peerId, {
+          peerId: decoded.peerId,
+          pubkey: decoded.event.pubkey,
+          isHost,
+        })
+        this.emitPeersChanged()
+      }
+    } else if (type === TYPE_PEER_LEFT && body.byteLength >= 2) {
+      const peerId = new DataView(body.buffer, body.byteOffset, body.byteLength).getUint16(0, true)
+      if (this.clientRoster.delete(peerId)) {
+        this.emitPeersChanged()
+      }
+    } else if (type === TYPE_FRIEND_REQ || type === TYPE_FRIEND_ACCEPT) {
+      const myPubkey = this.joinSigner?.pubkey
+      if (!myPubkey || body.byteLength === 0 || body.byteLength > 2048) return
+      let event: Event
+      try {
+        event = JSON.parse(textDecoder.decode(body)) as Event
+      } catch {
+        return
+      }
+      const action: 'req' | 'accept' = type === TYPE_FRIEND_REQ ? 'req' : 'accept'
+      const verified = this.verifyFriendEvent(event, action, myPubkey)
+      if (!verified || !this.markFriendEventSeen(verified.id)) return
+      if (action === 'req') this.callbacks.onFriendRequest?.(verified.from)
+      else this.callbacks.onFriendAccepted?.(verified.from)
     } else if (type === TYPE_LEAVE) {
       this.close()
       this.callbacks.onStatus('closed', 'Host ended the session.')

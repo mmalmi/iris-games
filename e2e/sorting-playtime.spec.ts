@@ -235,7 +235,8 @@ test('playing Pond Hop records active local play session without external reques
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
   await page.keyboard.press('Space')
   await page.waitForTimeout(1200)
-  // Leave Pond Hop back to the Store; unmount flushes active session cleanly.
+  // Leave Pond Hop back to the Store via Shift+Tab Iris overlay; unmount flushes active session cleanly.
+  await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
 

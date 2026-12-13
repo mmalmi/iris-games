@@ -157,6 +157,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
   await page.keyboard.press('Space')
   await page.waitForTimeout(1200)
+  await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
 
@@ -178,6 +179,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
   await page.keyboard.press('Space')
   await page.waitForTimeout(1200)
+  await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
 
   await expect(recent.getByRole('link').first()).toContainText('Pond Hop')
