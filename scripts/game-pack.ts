@@ -125,7 +125,7 @@ export function sandboxProject(dir: string) {
   for (const rel of spec.assets) {
     const asset = input(join(dir, rel), sandboxLimits.asset)!
     total += asset.byteLength
-    if (total > sandboxLimits.total) throw Error('Sandbox package exceeds 32 MiB limit.')
+    if (total > sandboxLimits.total) throw Error('Sandbox package exceeds size limit.')
     files[rel] = asset
   }
   return { spec, files }

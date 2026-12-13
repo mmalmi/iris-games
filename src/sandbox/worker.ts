@@ -10,6 +10,7 @@ import {
   readHudOps,
   readMeshOps,
   readNetOut,
+  readPcm,
   readScene,
   readTexOps,
   writeInput,
@@ -25,9 +26,19 @@ type GameExports = {
   step(dtMs: number): number
   load_save?: (len: number) => number
   write_save?: () => number
+  alloc_asset?: (len: number) => number
+  load_asset?: (slot: number, ptr: number, len: number) => number
 }
 
-type InitRequest = { type: 'init'; wasm: Uint8Array; seed: number; role: number; save?: Uint8Array }
+type BinaryAsset = { slot: number; bytes: Uint8Array }
+type InitRequest = {
+  type: 'init'
+  wasm: Uint8Array
+  seed: number
+  role: number
+  save?: Uint8Array
+  assets?: BinaryAsset[]
+}
 type StepRequest = { type: 'step'; dtMs: number; input: InputPacket; netIn: NetInMessage[] }
 type SaveRequest = { type: 'save' }
 type LoadSaveRequest = { type: 'loadSave'; data: Uint8Array }
@@ -50,8 +61,20 @@ function handleInit(req: InitRequest) {
   const instance = new WebAssembly.Instance(module, {})
   exportsObj = instance.exports as unknown as GameExports
   const start = performance.now()
+  if (req.assets?.length && exportsObj.alloc_asset && exportsObj.load_asset) {
+    for (const asset of req.assets) {
+      const len = asset.bytes.byteLength
+      if (!len) continue
+      const ptr = exportsObj.alloc_asset(len) >>> 0
+      const { bytes } = memView()
+      checkSlice(bytes.byteLength, ptr, len, 1)
+      bytes.set(asset.bytes, ptr)
+      const ok = exportsObj.load_asset(asset.slot | 0, ptr, len) | 0
+      if (ok === 0) throw Error('Game rejected binary asset')
+    }
+  }
   headerBase = exportsObj.init(req.seed | 0, req.role | 0) >>> 0
-  if (performance.now() - start > 4500) throw Error('Game init exceeded deadline')
+  if (performance.now() - start > 6000) throw Error('Game init exceeded deadline')
   const { view, bytes } = memView()
   const header = readHeader(view, headerBase)
   if (req.save && req.save.byteLength > 0 && exportsObj.load_save && header.saveCap > 0) {
@@ -80,6 +103,7 @@ function handleStep(req: StepRequest) {
   view.setUint32(headerBase + 44, 0, true) // hud_len
   view.setUint32(headerBase + 52, 0, true) // audio_count
   view.setUint32(headerBase + 76, 0, true) // net_out_len
+  view.setUint32(headerBase + 92, 0, true) // pcm_frames
 
   const t0 = performance.now()
   const stepFlags = exportsObj.step(dt) | 0
@@ -98,6 +122,8 @@ function handleStep(req: StepRequest) {
       ? readNetOut(view, bytes, header.netOutPtr, header.netOutLen, header.netOutCap)
       : []
   for (const m of netOut) transfer.push(m.payload.buffer)
+
+  const { pcm, pcmRate } = readPcm(view, bytes, header.pcmPtr, header.pcmFrames, header.pcmRate, transfer)
 
   let scene: FramePacket['scene']
   let draws: ArrayBuffer | undefined
@@ -128,6 +154,8 @@ function handleStep(req: StepRequest) {
     texOps,
     hudOps,
     audioCues,
+    pcm,
+    pcmRate,
     netOut,
   }
   post({ type: 'frame', frame }, transfer)

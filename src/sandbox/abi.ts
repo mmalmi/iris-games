@@ -14,6 +14,7 @@ export const MAX_INDICES_PER_MESH = 393216
 export const MAX_TEXTURES = 64
 export const MAX_TEXTURE_DIM = 2048
 export const MAX_AUDIO_CUES = 32
+export const MAX_PCM_FRAMES = 8192
 export const MAX_HUD_BYTES = 256 * 1024
 export const MAX_NET_BYTES = 256 * 1024
 export const MAX_NET_PACKET = 65000
@@ -144,6 +145,9 @@ export type AbiHeader = {
   netOutLen: number
   savePtr: number
   saveCap: number
+  pcmPtr: number
+  pcmFrames: number
+  pcmRate: number
 }
 
 export type InputPacket = {
@@ -267,6 +271,8 @@ export type FramePacket = {
   texOps: TexUpload[]
   hudOps: HudCommand[]
   audioCues: AudioCueData[]
+  pcm?: ArrayBuffer
+  pcmRate?: number
   netOut: NetOutMessage[]
 }
 
@@ -316,6 +322,9 @@ export function readHeader(view: DataView, base: number): AbiHeader {
   const netOutLen = view.getUint32(base + 76, true)
   const savePtr = view.getUint32(base + 80, true)
   const saveCap = view.getUint32(base + 84, true)
+  const pcmPtr = view.getUint32(base + 88, true)
+  const pcmFrames = view.getUint32(base + 92, true)
+  const pcmRate = view.getUint32(base + 96, true)
 
   checkSlice(view.byteLength, inputPtr, INPUT_BYTES, 4)
   checkSlice(view.byteLength, scenePtr, SCENE_BYTES, 4)
@@ -347,6 +356,9 @@ export function readHeader(view: DataView, base: number): AbiHeader {
     netOutLen,
     savePtr,
     saveCap,
+    pcmPtr,
+    pcmFrames,
+    pcmRate,
   }
 }
 
@@ -626,4 +638,22 @@ export function readAudioCues(view: DataView, ptr: number, count: number): Audio
     })
   }
   return cues
+}
+
+export function readPcm(
+  view: DataView,
+  bytes: Uint8Array,
+  ptr: number,
+  frames: number,
+  rate: number,
+  transfer: Transferable[],
+): { pcm?: ArrayBuffer; pcmRate?: number } {
+  if (frames === 0) return {}
+  if (frames > MAX_PCM_FRAMES) throw Error('PCM frame count exceeded limit')
+  if (rate < 8000 || rate > 48000) throw Error('Invalid PCM sample rate')
+  const byteLen = frames * 4 // stereo i16 (2 channels * 2 bytes)
+  checkSlice(view.byteLength, ptr, byteLen, 2)
+  const pcm = bytes.slice(ptr, ptr + byteLen).buffer
+  transfer.push(pcm)
+  return { pcm, pcmRate: rate }
 }

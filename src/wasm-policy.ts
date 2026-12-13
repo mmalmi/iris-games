@@ -19,7 +19,7 @@ const physics = {
 const rules = { reset: 'i>', tick: 'iiiddd>i' }
 const optionalRules = { speed: '>d', cue: '>i' }
 const game = { memory: 'memory', init: 'ii>i', step: 'f>i' }
-const optionalGame = { load_save: 'i>i', write_save: '>i' }
+const optionalGame = { load_save: 'i>i', write_save: '>i', alloc_asset: 'i>i', load_asset: 'iii>i' }
 
 function check(ok: boolean, what = 'malformed module'): asserts ok {
   if (!ok) throw new Error('Wasm policy: ' + what)
@@ -168,7 +168,7 @@ export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules' | 'game
         check(r.byte() === 1, 'expected bounded unshared 32-bit memory or table')
         const min = r.uint(),
           max = r.uint()
-        const limit = id === 4 ? 4096 : isGame ? 1024 : engine ? 512 : 64 // Table entries or 64 KiB pages.
+        const limit = id === 4 ? 4096 : isGame ? 2048 : engine ? 512 : 64 // Table entries or 64 KiB pages.
         check(min <= max && max <= limit, 'memory or table limit exceeded')
       })
     else if (id === 6)

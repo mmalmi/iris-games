@@ -137,3 +137,42 @@ test('repeated directory fanout runs out of work budget even on cache hits', asy
   await assert.rejects(readHapsJson('ab'.repeat(32), read, signal), /Too many Haps blocks/)
   assert.equal(requests, 2)
 })
+
+test('streams multi-chunk (> 2 MiB) sandbox .pak assets with SHA-256 verification and progress', async () => {
+  const store = new MemoryStore()
+  const tree = new HashTree({ store })
+  const pakSize = 2 * 1024 * 1024 + 4096
+  const pak = new Uint8Array(pakSize)
+  for (let i = 0; i < pakSize; i++) pak[i] = (i * 31 + 7) & 0xff
+  const gameJson = json({ engine: 'wasm-v1', title: 'Big', objective: 'Test', assets: ['assets/pak0.pak'] })
+  const gameWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])
+
+  const put = async (bytes: Uint8Array) => {
+    const { cid } = await tree.putFile(bytes)
+    return toHex(cid.hash) + (cid.key ? ':' + toHex(cid.key) : '')
+  }
+  const files = [
+    { path: 'game.json', cid: await put(gameJson), size: gameJson.length, executable: false },
+    { path: 'game.wasm', cid: await put(gameWasm), size: gameWasm.length, executable: false },
+    { path: 'assets/pak0.pak', cid: await put(pak), size: pak.length, executable: false },
+  ]
+  const manifest = await put(json({ schema: 'haps.files.v1', files }))
+  const release = event({ schema: 'haps.release.v1', manifest, package: { target: 'iris-game-v1' } })
+
+  let progressCalls = 0
+  const result = await readHapsFiles(
+    release,
+    async (hash) => {
+      const bytes = await store.get(hash)
+      assert.ok(bytes)
+      return bytes
+    },
+    signal,
+    () => {
+      progressCalls++
+    },
+  )
+  assert.equal(result.get('assets/pak0.pak')?.length, pakSize)
+  assert.deepEqual(result.get('assets/pak0.pak'), pak)
+  assert.ok(progressCalls >= 3)
+})

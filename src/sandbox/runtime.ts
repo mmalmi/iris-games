@@ -6,6 +6,8 @@ export type SandboxCallbacks = {
   stopped(reason: string): void
 }
 
+export type SandboxBinaryAsset = { slot: number; bytes: Uint8Array }
+
 export class SandboxRuntime {
   private worker?: Worker
   private pending = false
@@ -19,7 +21,13 @@ export class SandboxRuntime {
     this.callbacks = callbacks
   }
 
-  async start(wasm: Uint8Array, seed: number, role: number, save?: Uint8Array) {
+  async start(
+    wasm: Uint8Array,
+    seed: number,
+    role: number,
+    save?: Uint8Array,
+    assets?: SandboxBinaryAsset[],
+  ) {
     this.stop()
     this.disposed = false
     checkModule(wasm, 'game')
@@ -30,7 +38,7 @@ export class SandboxRuntime {
       const timer = setTimeout(() => {
         this.fail('Game failed to initialize in time.')
         reject(Error('Game init timeout'))
-      }, 5000)
+      }, 8000)
 
       worker.onerror = () => {
         clearTimeout(timer)
@@ -54,7 +62,15 @@ export class SandboxRuntime {
       const saveCopy = save ? new Uint8Array(save) : undefined
       const transfer: Transferable[] = [copy.buffer]
       if (saveCopy) transfer.push(saveCopy.buffer)
-      worker.postMessage({ type: 'init', wasm: copy, seed, role, save: saveCopy }, transfer)
+      const assetCopies = assets?.map((a) => {
+        const bytes = new Uint8Array(a.bytes)
+        transfer.push(bytes.buffer)
+        return { slot: a.slot, bytes }
+      })
+      worker.postMessage(
+        { type: 'init', wasm: copy, seed, role, save: saveCopy, assets: assetCopies },
+        transfer,
+      )
     })
   }
 

@@ -19,6 +19,7 @@ import {
   readHudOps,
   readMeshOps,
   readNetOut,
+  readPcm,
   readScene,
   readTexOps,
   writeInput,
@@ -134,8 +135,9 @@ describe('wasm-v1 policy and manifest', () => {
     const ok = buildMinimalGameWasm()
     assert.doesNotThrow(() => checkModule(ok, 'game'))
     assert.throws(() => checkModule(buildMinimalGameWasm({ withImport: true }), 'game'), /imports forbidden/)
+    assert.doesNotThrow(() => checkModule(buildMinimalGameWasm({ maxPages: 2048 }), 'game'))
     assert.throws(
-      () => checkModule(buildMinimalGameWasm({ maxPages: 2048 }), 'game'),
+      () => checkModule(buildMinimalGameWasm({ maxPages: 2049 }), 'game'),
       /memory or table limit/,
     )
   })
@@ -991,5 +993,49 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       ]),
       peerA,
     )
+  })
+
+  it('accepts .pak sandbox assets and bounded stereo PCM audio streams', () => {
+    assert.equal(isSandboxAsset('assets/pak0.pak'), true)
+    assert.equal(isSandboxAsset('assets/id1/pak0.pak'), true)
+    assert.equal(isSandboxAsset('assets/evil.js'), false)
+    const spec = parseSandbox(
+      JSON.stringify({
+        engine: 'wasm-v1',
+        title: 'Iris Quake',
+        objective: 'Arena combat',
+        multiplayer: true,
+        pointerLock: true,
+        touchControls: 'fps',
+        assets: ['assets/pak0.pak'],
+      }),
+    )
+    assert.deepEqual(spec.assets, ['assets/pak0.pak'])
+
+    const mem = new ArrayBuffer(2048)
+    const view = new DataView(mem)
+    const bytes = new Uint8Array(mem)
+    view.setUint32(0, ABI_MAGIC, true)
+    view.setUint32(4, ABI_VERSION, true)
+    view.setUint32(8, 256, true) // inputPtr
+    view.setUint32(12, 512, true) // scenePtr
+    view.setUint32(88, 1024, true) // pcmPtr
+    view.setUint32(92, 4, true) // pcmFrames
+    view.setUint32(96, 11025, true) // pcmRate
+    for (let i = 0; i < 8; i++) view.setInt16(1024 + i * 2, (i - 4) * 1000, true)
+
+    const header = readHeader(view, 0)
+    assert.equal(header.pcmPtr, 1024)
+    assert.equal(header.pcmFrames, 4)
+    assert.equal(header.pcmRate, 11025)
+    const transfer: Transferable[] = []
+    const res = readPcm(view, bytes, header.pcmPtr, header.pcmFrames, header.pcmRate, transfer)
+    assert.equal(res.pcmRate, 11025)
+    assert.equal(res.pcm?.byteLength, 16)
+    assert.equal(transfer.length, 1)
+    assert.deepEqual(Array.from(new Int16Array(res.pcm!)), [-4000, -3000, -2000, -1000, 0, 1000, 2000, 3000])
+
+    assert.throws(() => readPcm(view, bytes, 1024, 99999, 11025, []), /PCM frame count/)
+    assert.throws(() => readPcm(view, bytes, 1024, 4, 100, []), /Invalid PCM sample rate/)
   })
 })

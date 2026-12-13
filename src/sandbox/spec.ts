@@ -1,8 +1,8 @@
 export const sandboxLimits = {
   'game.json': 4096,
   'game.wasm': 4 * 1024 * 1024,
-  asset: 4 * 1024 * 1024,
-  total: 32 * 1024 * 1024,
+  asset: 32 * 1024 * 1024,
+  total: 48 * 1024 * 1024,
   assets: 32,
 } as const
 
@@ -23,7 +23,7 @@ export type SandboxSpec = {
 }
 
 const unsafe = /[\p{Cc}\p{Cs}\p{Bidi_Control}]/u
-const assetPattern = /^assets\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.(?:png|webp)$/
+const assetPattern = /^assets\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.(?:png|webp|pak)$/
 const keyCodePattern = /^[A-Za-z0-9]{1,24}$/
 const allowedKeys = new Set([
   'engine',

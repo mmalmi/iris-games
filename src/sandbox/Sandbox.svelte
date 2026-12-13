@@ -35,7 +35,7 @@
     type InputPacket,
     type NetInMessage,
   } from './abi'
-  import { SandboxRuntime } from './runtime'
+  import { SandboxRuntime, type SandboxBinaryAsset } from './runtime'
   import { SandboxAudio, SandboxRenderer } from './renderer'
   import {
     AuthRejectedError,
@@ -173,6 +173,7 @@
   $: authenticatedPeers = connectedPeers.filter((p): p is { peerId: number; pubkey: string } => Boolean(p.pubkey))
 
   let runtime: SandboxRuntime | undefined
+  let binaryAssets: SandboxBinaryAsset[] = []
   let renderer: SandboxRenderer | undefined
   let audio: SandboxAudio | undefined
   let raf = 0
@@ -960,6 +961,7 @@
         if (!ready) ready = true
         frameCount++
         if (frame.audioCues.length) audio?.play(frame.audioCues)
+        if (frame.pcm && frame.pcmRate) audio?.playPcm(frame.pcm, frame.pcmRate)
         if (frame.netOut.length) net?.sendOutbox(frame.netOut)
         if (frame.stepFlags & STEP_SAVE_DIRTY) scheduleSave()
       },
@@ -967,7 +969,7 @@
         failure = reason
       },
     })
-    await runtime.start(bundle.wasm, currentSeed, role, save)
+    await runtime.start(bundle.wasm, currentSeed, role, save, binaryAssets)
   }
 
   function bindingsKey() {
@@ -1204,10 +1206,14 @@
     }
   }
 
-  function touchAction(action: 'jump' | 'mine' | 'place' | 'bag' | 'next', down: boolean) {
+  $: isShooterTouch = bundle.spec.controls.some((c) => /fire|shoot|weapon/i.test(c.action))
+
+  function touchAction(action: 'jump' | 'mine' | 'place' | 'bag' | 'next' | 'maps' | 'scores', down: boolean) {
     audio?.unlock()
     if (action === 'jump') setKey('Space', down)
     else if (action === 'bag') setKey('KeyE', down)
+    else if (action === 'maps') setKey('KeyM', down)
+    else if (action === 'scores') setKey('Tab', down)
     else if (action === 'next' && down) wheelY += 1
     else if (action === 'mine') {
       if (down) {
@@ -1243,14 +1249,19 @@
     void (async () => {
       try {
         const assetCount = bundle.spec.assets.length
+        binaryAssets = []
         for (let i = 0; i < assetCount; i++) {
           loadLabel = `Loading assets (${i + 1} / ${assetCount})…`
           loadPercent = 15 + ((i + 1) / Math.max(1, assetCount)) * 45
           const path = bundle.spec.assets[i]
           const bytes = bundle.assets.get(path)
           if (!bytes) continue
-          const mime = path.endsWith('.webp') ? 'image/webp' : 'image/png'
-          await renderer!.loadAssetTexture(i + 1, bytes, mime)
+          if (path.endsWith('.pak')) {
+            binaryAssets.push({ slot: i + 1, bytes })
+          } else {
+            const mime = path.endsWith('.webp') ? 'image/webp' : 'image/png'
+            await renderer!.loadAssetTexture(i + 1, bytes, mime)
+          }
         }
         if (cancelled) return
 
@@ -1524,50 +1535,97 @@
       <div class="knob" style="transform: translate({touchStickX}px, {touchStickY}px)"></div>
     </div>
     <div class="touch-actions">
-      <button
-        class="pad"
-        aria-label="Mine"
-        ontouchstart={(e) => {
-          e.preventDefault()
-          touchAction('mine', true)
-        }}
-        ontouchend={() => touchAction('mine', false)}>Mine</button
-      >
-      <button
-        class="pad"
-        aria-label="Place"
-        ontouchstart={(e) => {
-          e.preventDefault()
-          touchAction('place', true)
-        }}
-        ontouchend={() => touchAction('place', false)}>Place</button
-      >
-      <button
-        class="pad"
-        aria-label="Jump"
-        ontouchstart={(e) => {
-          e.preventDefault()
-          touchAction('jump', true)
-        }}
-        ontouchend={() => touchAction('jump', false)}>Jump</button
-      >
-      <button
-        class="pad small"
-        aria-label="Inventory"
-        ontouchstart={(e) => {
-          e.preventDefault()
-          touchAction('bag', true)
-        }}
-        ontouchend={() => touchAction('bag', false)}>Bag</button
-      >
-      <button
-        class="pad small"
-        aria-label="Next item"
-        ontouchstart={(e) => {
-          e.preventDefault()
-          touchAction('next', true)
-        }}>Slot</button
-      >
+      {#if isShooterTouch}
+        <button
+          class="pad"
+          aria-label="Fire"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('mine', true)
+          }}
+          ontouchend={() => touchAction('mine', false)}>Fire</button
+        >
+        <button
+          class="pad"
+          aria-label="Jump"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('jump', true)
+          }}
+          ontouchend={() => touchAction('jump', false)}>Jump</button
+        >
+        <button
+          class="pad small"
+          aria-label="Next weapon"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('next', true)
+          }}>Weap</button
+        >
+        <button
+          class="pad small"
+          aria-label="Maps"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('maps', true)
+          }}
+          ontouchend={() => touchAction('maps', false)}>Maps</button
+        >
+        <button
+          class="pad small"
+          aria-label="Scoreboard"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('scores', true)
+          }}
+          ontouchend={() => touchAction('scores', false)}>Score</button
+        >
+      {:else}
+        <button
+          class="pad"
+          aria-label="Mine"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('mine', true)
+          }}
+          ontouchend={() => touchAction('mine', false)}>Mine</button
+        >
+        <button
+          class="pad"
+          aria-label="Place"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('place', true)
+          }}
+          ontouchend={() => touchAction('place', false)}>Place</button
+        >
+        <button
+          class="pad"
+          aria-label="Jump"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('jump', true)
+          }}
+          ontouchend={() => touchAction('jump', false)}>Jump</button
+        >
+        <button
+          class="pad small"
+          aria-label="Inventory"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('bag', true)
+          }}
+          ontouchend={() => touchAction('bag', false)}>Bag</button
+        >
+        <button
+          class="pad small"
+          aria-label="Next item"
+          ontouchstart={(e) => {
+            e.preventDefault()
+            touchAction('next', true)
+          }}>Slot</button
+        >
+      {/if}
     </div>
   {/if}
 </div>

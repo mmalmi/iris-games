@@ -42,6 +42,8 @@ type GpuTex = {
   glTex: WebGLTexture
   width: number
   height: number
+  flags?: number
+  rawRgba?: Uint8Array
   canvas?: HTMLCanvasElement | ImageBitmap
 }
 
@@ -178,6 +180,7 @@ export class SandboxAudio {
   private tap?: MediaStreamAudioDestinationNode
   private noiseBuf?: AudioBuffer
   private lastCue = 0
+  private pcmNextTime = 0
   enabled = true
 
   private ensure() {
@@ -198,6 +201,7 @@ export class SandboxAudio {
 
   setEnabled(on: boolean) {
     this.enabled = on
+    this.pcmNextTime = 0
     if (on) {
       this.ensure()
       return
@@ -278,8 +282,41 @@ export class SandboxAudio {
     }
   }
 
+  playPcm(buf: ArrayBuffer, sampleRate: number) {
+    if (!this.enabled || !buf.byteLength) return
+    const ctx = this.ctx
+    if (!ctx || !this.master) return
+    if (ctx.state === 'suspended') {
+      void ctx.resume()
+      return
+    }
+    if (ctx.state !== 'running') return
+    const pcm = new Int16Array(buf)
+    const frames = pcm.length >> 1
+    if (frames <= 0) return
+    const rate = Math.max(8000, Math.min(48000, sampleRate | 0))
+    const audioBuf = ctx.createBuffer(2, frames, rate)
+    const left = audioBuf.getChannelData(0)
+    const right = audioBuf.getChannelData(1)
+    const scale = 1 / 32768
+    for (let i = 0; i < frames; i++) {
+      left[i] = pcm[i * 2] * scale
+      right[i] = pcm[i * 2 + 1] * scale
+    }
+    const now = ctx.currentTime
+    if (this.pcmNextTime < now + 0.004 || this.pcmNextTime > now + 0.25) {
+      this.pcmNextTime = now + 0.035
+    }
+    const src = ctx.createBufferSource()
+    src.buffer = audioBuf
+    src.connect(this.master)
+    src.start(this.pcmNextTime)
+    this.pcmNextTime += frames / rate
+  }
+
   dispose() {
     this.stopCapture()
+    this.pcmNextTime = 0
     void this.ctx?.close()
     this.ctx = this.master = this.noiseBuf = undefined
   }
@@ -357,6 +394,16 @@ export class SandboxRenderer {
   private uploadRawTexture(slot: number, width: number, height: number, flags: number, rgba: Uint8Array) {
     const gl = this.gl
     const existing = this.textures.get(slot)
+    const mipmap = (flags & TEX_MIPMAP) !== 0
+    if (existing && existing.width === width && existing.height === height && existing.flags === flags && !mipmap) {
+      gl.bindTexture(gl.TEXTURE_2D, existing.glTex)
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba)
+      existing.rawRgba = slot > 0 ? rgba : undefined
+      if (existing.canvas && 'close' in existing.canvas) existing.canvas.close()
+      existing.canvas = undefined
+      return
+    }
     if (existing) {
       gl.deleteTexture(existing.glTex)
       if (existing.canvas && 'close' in existing.canvas) existing.canvas.close()
@@ -368,7 +415,6 @@ export class SandboxRenderer {
 
     const nearest = (flags & TEX_NEAREST) !== 0
     const repeat = (flags & TEX_REPEAT) !== 0
-    const mipmap = (flags & TEX_MIPMAP) !== 0
     const wrap = repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap)
@@ -384,17 +430,7 @@ export class SandboxRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, nearest ? gl.NEAREST : gl.LINEAR)
     }
 
-    let canvas: HTMLCanvasElement | undefined
-    if (slot > 0) {
-      canvas = document.createElement('canvas')
-      canvas.width = width
-      canvas.height = height
-      const ctx = canvas.getContext('2d')
-      if (ctx) {
-        ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0)
-      }
-    }
-    this.textures.set(slot, { glTex: tex, width, height, canvas })
+    this.textures.set(slot, { glTex: tex, width, height, flags, rawRgba: slot > 0 ? rgba : undefined })
   }
 
   private applyTexOps(ops: TexUpload[]) {
@@ -621,7 +657,18 @@ export class SandboxRenderer {
         ctx.fillRect(op.x, op.y, op.w, op.h)
       } else if (op.op === HUD_SPRITE) {
         const tex = this.textures.get(op.texId)
-        if (!tex?.canvas) continue
+        if (!tex) continue
+        if (!tex.canvas && tex.rawRgba) {
+          const canvas = document.createElement('canvas')
+          canvas.width = tex.width
+          canvas.height = tex.height
+          const c2d = canvas.getContext('2d')
+          if (c2d) {
+            c2d.putImageData(new ImageData(new Uint8ClampedArray(tex.rawRgba), tex.width, tex.height), 0, 0)
+          }
+          tex.canvas = canvas
+        }
+        if (!tex.canvas) continue
         const sx = op.u0 * tex.width
         const sy = op.v0 * tex.height
         const sw = Math.max(1, (op.u1 - op.u0) * tex.width)

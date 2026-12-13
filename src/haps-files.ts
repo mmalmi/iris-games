@@ -53,8 +53,10 @@ async function checked(hash: Uint8Array, bytes: Uint8Array, limit: number) {
   return bytes.buffer.byteLength > 2 * bytes.length ? new Uint8Array(bytes) : bytes
 }
 
-// Haps stores the file manifest and each supported file in a single object
-// (at most the default 2 MiB chunk). Don't follow pointers inside game bytes.
+const SINGLE_CHUNK_LIMIT = 2 * 1024 * 1024
+
+// Haps stores small files in a single object (at most the default 2 MiB chunk)
+// and chunks larger files (> 2 MiB) into a Hashtree file tree.
 async function object(
   cid: ReturnType<typeof parseCid>,
   limit: number,
@@ -69,6 +71,50 @@ async function object(
   signal.throwIfAborted()
   if (bytes.length > limit) throw Error('Oversized Haps object.')
   return bytes
+}
+
+// Read a signed Haps file entry. Files <= 2 MiB are read as a single object
+// without following inner tree pointers; larger sandbox assets (> 2 MiB) are
+// streamed through a strictly bounded HashTree backed by verified SHA-256 reads.
+async function readHapsFileObject(
+  cid: ReturnType<typeof parseCid>,
+  size: number,
+  read: Read,
+  signal: AbortSignal,
+  onChunk?: (bytes: number) => void,
+) {
+  if (size <= SINGLE_CHUNK_LIMIT) {
+    return object(cid, size, read, signal, onChunk)
+  }
+  signal.throwIfAborted()
+  const chunkLimit = SINGLE_CHUNK_LIMIT + 64
+  let lookups = Math.ceil(size / SINGLE_CHUNK_LIMIT) * 2 + 32
+  const readonly = async (): Promise<never> => {
+    throw Error('Read-only Haps file.')
+  }
+  const tree = new HashTree({
+    store: {
+      has: readonly,
+      put: readonly,
+      delete: readonly,
+      async get(hash) {
+        signal.throwIfAborted()
+        if (--lookups < 0) throw Error('Too many Haps file blocks.')
+        return checked(hash, await read(hash, chunkLimit, signal), chunkLimit)
+      },
+    },
+  })
+  const out = new Uint8Array(size)
+  let offset = 0
+  for await (const chunk of tree.readFileStream(cid, { prefetch: 4 })) {
+    signal.throwIfAborted()
+    if (offset + chunk.byteLength > size) throw Error('Oversized Haps object.')
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+    onChunk?.(chunk.byteLength)
+  }
+  if (offset !== size) throw Error('Incomplete game file.')
+  return out
 }
 
 export async function readHapsJson(cid: string, read: Read, signal: AbortSignal): Promise<unknown> {
@@ -167,7 +213,7 @@ export async function readHapsManifest(
   const entries = await Promise.all(
     Array.from(files, async ([name, { cid, size }]) => {
       let fileSeen = 0
-      const bytes = await object(cid, size, read, signal, (delta) => {
+      const bytes = await readHapsFileObject(cid, size, read, signal, (delta) => {
         const next = Math.min(size, fileSeen + delta)
         loaded += next - fileSeen
         fileSeen = next
@@ -219,8 +265,8 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
   const root = nhashDecode(name)
   if (nhashEncode(root) !== name) throw Error('Invalid Haps payload.')
   const cache = new Map<string, Promise<Uint8Array>>()
-  let remaining = 32 * 1024 * 1024
-  let totalLookups = 512
+  let remaining = 64 * 1024 * 1024
+  let totalLookups = 1024
   function tree(limit: number, abort: AbortSignal, stepLookups = 64) {
     const readonly = async (): Promise<never> => {
       throw Error('Read-only catalog.')
