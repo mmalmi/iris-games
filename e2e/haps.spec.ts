@@ -115,7 +115,11 @@ async function fixture(
     const url = r.request().url()
     requests.push(url)
     if (url.startsWith('https://imgproxy.iris.to/')) {
-      return r.fulfill({ contentType: 'image/png', body: artworkPng })
+      return r.fulfill({
+        contentType: 'image/png',
+        headers: { 'cache-control': 'public, max-age=31536000, immutable' },
+        body: artworkPng,
+      })
     }
     const hex = url.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
     if (!hex) return r.abort()
@@ -216,6 +220,86 @@ test('discovered Haps listings render icon and screenshots through imgproxy with
   await expect(page.getByRole('button', { name: 'Close preview' })).toBeVisible()
   await page.getByRole('button', { name: 'Close preview' }).click()
   await expect(page.getByRole('button', { name: 'Close preview' })).toHaveCount(0)
+})
+
+test('gallery modal preloads only prev and next screenshots at lightbox size through imgproxy', async ({
+  page,
+}) => {
+  const shots = [
+    `https://cdn.iris.to/${'11'.repeat(32)}.png`,
+    `https://cdn.iris.to/${'22'.repeat(32)}.png`,
+    `https://cdn.iris.to/${'33'.repeat(32)}.png`,
+    `https://cdn.iris.to/${'44'.repeat(32)}.png`,
+  ]
+  const encodeShot = (url: string) => Buffer.from(url, 'utf8').toString('base64url')
+  const encodedShots = shots.map(encodeShot)
+
+  const { requests } = await fixture(
+    page,
+    undefined,
+    false,
+    shots.map((url) => ['image', url]),
+  )
+
+  const lightboxRequestsFor = (index: number) =>
+    requests.filter((u) => u.includes('/rs:fit:1280:720/') && u.endsWith('/' + encodedShots[index]))
+
+  await page.goto('/?games')
+  await page.getByRole('link', { name: 'Game', exact: true }).click()
+  await expect(page).toHaveURL(/\?listing=npub1[a-z0-9]{58}\/game$/)
+  await expect(page.getByRole('button', { name: /View Game screenshot/ })).toHaveCount(4)
+
+  // Before opening the gallery modal, no full-size lightbox images are requested.
+  for (let i = 0; i < shots.length; i++) {
+    expect(lightboxRequestsFor(i)).toHaveLength(0)
+  }
+
+  // Open screenshot 1 (index 0): current (0), next (1), and wrapped prev (3) load; non-adjacent (2) does not.
+  await page.getByRole('button', { name: 'View Game screenshot 1' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Screenshot preview' })
+  await expect(dialog).toBeVisible()
+  await expect(dialog).toContainText('1 / 4')
+  await expect(dialog.locator('img.lightbox-img')).toHaveCount(1)
+
+  await expect.poll(() => lightboxRequestsFor(0).length).toBeGreaterThanOrEqual(1)
+  await expect.poll(() => lightboxRequestsFor(1).length).toBeGreaterThanOrEqual(1)
+  await expect.poll(() => lightboxRequestsFor(3).length).toBeGreaterThanOrEqual(1)
+  expect(lightboxRequestsFor(2)).toHaveLength(0)
+  expect(requests.some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(false)
+
+  // Moving to next (index 1) reuses preloaded shot 1 without a new network fetch and preloads shot 2.
+  const shot1CountBefore = lightboxRequestsFor(1).length
+  await page.getByRole('button', { name: 'Next screenshot' }).click()
+  await expect(dialog).toContainText('2 / 4')
+  await expect(dialog.locator('img.lightbox-img')).toHaveAttribute('src', new RegExp(`${encodedShots[1]}$`))
+  await expect.poll(() => lightboxRequestsFor(2).length).toBeGreaterThanOrEqual(1)
+  expect(lightboxRequestsFor(1).length).toBe(shot1CountBefore)
+
+  // Moving back via keyboard to index 0 and wrapping to index 3 reuses preloaded shot 3.
+  const shot3CountBefore = lightboxRequestsFor(3).length
+  await page.keyboard.press('ArrowLeft')
+  await expect(dialog).toContainText('1 / 4')
+  await page.keyboard.press('ArrowLeft')
+  await expect(dialog).toContainText('4 / 4')
+  await expect(dialog.locator('img.lightbox-img')).toHaveAttribute('src', new RegExp(`${encodedShots[3]}$`))
+  expect(lightboxRequestsFor(3).length).toBe(shot3CountBefore)
+  expect(requests.some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(false)
+
+  await page.getByRole('button', { name: 'Close preview' }).click()
+  await expect(dialog).toHaveCount(0)
+
+  // Narrow mobile viewport keeps zero horizontal overflow and navigates prev/next cleanly.
+  await page.setViewportSize({ width: 375, height: 667 })
+  await page.getByRole('button', { name: 'View Game screenshot 2' }).click()
+  await expect(dialog).toBeVisible()
+  await expect(dialog).toContainText('2 / 4')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+  await page.getByRole('button', { name: 'Next screenshot' }).click()
+  await expect(dialog).toContainText('3 / 4')
+  await page.getByRole('button', { name: 'Previous screenshot' }).click()
+  await expect(dialog).toContainText('2 / 4')
+  await page.getByRole('button', { name: 'Close preview' }).click()
+  await expect(dialog).toHaveCount(0)
 })
 
 test('a shared 3D Haps game keeps the release link, room and worker sandbox', async ({ page, baseURL }) => {

@@ -1,10 +1,16 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte'
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
-  import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
+  import {
+    DEFAULT_IMGPROXY_SETTINGS,
+    getCachedImgProxyUrl,
+    resolveImgProxyUrl,
+  } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
   import ProgressBar from './ProgressBar.svelte'
   import Publisher from './Publisher.svelte'
   import { gameLibrary, settingsRoute } from './entries'
+  import { createGalleryPreloader } from './gallery-preload'
   import type { Launch } from './game-import'
   import { discoverGames, downloadGame, isListingImage, type Listing, type LoadProgress } from './haps'
   import { gameQuery, listingQuery, type ListingAddress } from './haps-address'
@@ -49,6 +55,21 @@
   }: Props = $props()
 
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
+  const LIGHTBOX_WIDTH = 1280
+  const LIGHTBOX_HEIGHT = 720
+  const LIGHTBOX_IMG_OPTIONS = { width: LIGHTBOX_WIDTH, height: LIGHTBOX_HEIGHT, square: false, dpr: 2 } as const
+
+  const galleryPreloader = createGalleryPreloader({
+    resolveUrl(src) {
+      const trimmed = src.trim()
+      if (!trimmed) return ''
+      if (!isListingImage(trimmed)) return trimmed
+      return (
+        getCachedImgProxyUrl(trimmed, LIGHTBOX_IMG_OPTIONS, imgProxy) ??
+        resolveImgProxyUrl(trimmed, LIGHTBOX_IMG_OPTIONS, imgProxy)
+      )
+    },
+  })
 
   let fetchedListing = $state<Listing | undefined>(undefined)
   let loadingListing = $state(false)
@@ -127,6 +148,7 @@
     const target = address
     failedCover = false
     previewIndex = null
+    galleryPreloader.clear()
     launchMessage = ''
     loadError = ''
     fetchedListing = undefined
@@ -140,6 +162,16 @@
     const controller = new AbortController()
     void loadColdListing(target, controller.signal)
     return () => controller.abort()
+  })
+
+  $effect(() => {
+    if (previewIndex === null || !gallery[previewIndex]) return
+    return galleryPreloader.preloadAdjacent(gallery, previewIndex)
+  })
+
+  onDestroy(() => {
+    clearTimeout(copyTimer)
+    galleryPreloader.clear()
   })
 
   function formatBytes(n: number) {
@@ -519,8 +551,8 @@
             <ProxyImg
               src={gallery[previewIndex]}
               alt={`${resolvedGame?.name ?? 'Game'} screenshot ${previewIndex + 1}`}
-              width={1280}
-              height={720}
+              width={LIGHTBOX_WIDTH}
+              height={LIGHTBOX_HEIGHT}
               {imgProxy}
               loadOriginalIfProxyFails={false}
               loading="eager"
