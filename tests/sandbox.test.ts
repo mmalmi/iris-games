@@ -374,9 +374,8 @@ describe('wasm-v1 ABI binary codecs', () => {
 })
 
 describe('wasm-v1 P2P join links and reliable fragmentation', () => {
-  it('parses and formats local and FIPS join hashes without endpoints', () => {
-    const localHash = formatJoin({ kind: 'local', secret: '0123456789abcdef01234567' })
-    assert.deepEqual(parseJoin(localHash), { kind: 'local', secret: '0123456789abcdef01234567' })
+  it('parses and formats FIPS join hashes without endpoints and rejects legacy local tabs links', () => {
+    assert.equal(parseJoin('#join=local.0123456789abcdef01234567'), undefined)
     const peer = '02' + 'a'.repeat(64)
     const secret = 'b'.repeat(48)
     const fipsHash = formatJoin({ kind: 'fips', peer, secret })
@@ -624,22 +623,40 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
     const strangerSk = generateSecretKey()
     const strangerPk = getPublicKey(strangerSk)
 
+    const hub = new Map<string, (from: string, data: Uint8Array) => void>()
+    const makeLink = (peerFull: string) => (onPacket: (from: string, data: Uint8Array) => void) => {
+      const localAddr = peerFull.slice(2)
+      hub.set(localAddr, onPacket)
+      return {
+        localAddr,
+        peerFull,
+        send(dstAddr: string, data: Uint8Array) {
+          const copy = data.slice()
+          queueMicrotask(() => hub.get(dstAddr)?.(localAddr, copy))
+        },
+        close() {
+          hub.delete(localAddr)
+        },
+      }
+    }
+
     const host = new SandboxNet(ROLE_HOST, {
       onStatus() {},
     })
     try {
-      const target = await host.host(4242, 'local', {
+      const target = await host.host(4242, {
         access: 'follows',
         checkPeer: (pk) =>
           pk === friendPk
             ? { allowed: true }
             : { allowed: false, reason: 'This session is limited to people the host follows.' },
+        createLink: makeLink('02' + '1'.repeat(64)),
       })
 
       // 1. Unsigned guest gets AuthRequiredError
       const anonClient = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
       await assert.rejects(
-        () => anonClient.join(target),
+        () => anonClient.join(target, { createLink: makeLink('02' + '2'.repeat(64)) }),
         (err: unknown) => err instanceof AuthRequiredError && err.access === 'follows',
       )
 
@@ -649,6 +666,7 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
         () =>
           strangerClient.join(target, {
             signer: { pubkey: strangerPk, signEvent: (d) => finalizeEvent(d, strangerSk) },
+            createLink: makeLink('02' + '3'.repeat(64)),
           }),
         (err: unknown) =>
           err instanceof AuthRejectedError && /people the host follows/i.test(err.message),
@@ -660,6 +678,7 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
       try {
         const joined = await friendClient.join(target, {
           signer: { pubkey: friendPk, signEvent: (d) => finalizeEvent(d, friendSk) },
+          createLink: makeLink('02' + '4'.repeat(64)),
         })
         assert.equal(joined.seed, 4242)
         assert.equal(joined.peerId, 1)
@@ -1061,11 +1080,10 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
     )
   })
 
-  it('validates #world= hashes and rejects external endpoints', () => {
-    const fips = createWorldTarget('fips')
+  it('validates #world= hashes and rejects external endpoints and legacy local links', () => {
+    const fips = createWorldTarget()
     assert.deepEqual(parseWorldHash(formatWorldHash(fips)), fips)
-    const local = createWorldTarget('local')
-    assert.deepEqual(parseWorldHash(formatWorldHash(local)), local)
+    assert.equal(parseWorldHash('#world=local.0123456789abcdef01234567'), undefined)
     assert.equal(parseWorldHash('#world=wss://evil.example/room'), undefined)
     assert.equal(parseWorldHash('#world=short'), undefined)
     assert.equal(parseWorldHash('#join=local.0123456789abcdef'), undefined)
@@ -1158,9 +1176,14 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
     assert.ok(wid > 0 && wid <= 0xffffffff)
     assert.equal(wid, writerIdFromKey('0123456789abcdef0123456789abcdef'))
 
-    // Local WorldCheckpointStore roundtrips encrypted Hashtree checkpoints in memory.
-    const localTarget = createWorldTarget('local')
-    const cpStore = new WorldCheckpointStore(localTarget, new WorldSharedChannel(localTarget.secret), 'elected')
+    // WorldCheckpointStore roundtrips encrypted Hashtree checkpoints in memory without remote sync.
+    const worldTarget = createWorldTarget()
+    const cpStore = new WorldCheckpointStore(
+      worldTarget,
+      new WorldSharedChannel(worldTarget.secret),
+      'elected',
+      false,
+    )
     const written = await cpStore.saveCheckpoint(raw, { dTag: 'world-head', rev: 1 })
     assert.equal(written.rev, 1)
     const loaded = await cpStore.loadAll(AbortSignal.timeout(2000))

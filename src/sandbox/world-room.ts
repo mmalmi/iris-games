@@ -29,7 +29,6 @@ import {
   TYPE_UNRELIABLE,
   TYPE_WELCOME,
   createFipsLink,
-  createLocalLink,
   sameTag,
   wrapPacket,
   type NetSession,
@@ -40,9 +39,7 @@ import { createBlossomAdapter, hashtreeSaves, type SaveSigner } from './storage.
 
 export type WorldMode = 'mesh' | 'elected'
 
-export type WorldTarget =
-  | { kind: 'fips'; secret: string }
-  | { kind: 'local'; secret: string }
+export type WorldTarget = { kind: 'fips'; secret: string }
 
 export const WORLD_PRESENCE_KIND = 20078
 export const WORLD_STATE_KIND = 30078
@@ -60,19 +57,17 @@ const WRITER_STORAGE_KEY = 'iris-games.world.writer.v1'
 const utf8Decoder = new TextDecoder()
 
 export function parseWorldHash(hash: string): WorldTarget | undefined {
-  const local = /^#world=local\.([0-9a-f]{16,64})$/.exec(hash)
-  if (local) return { kind: 'local', secret: local[1] }
   const fips = /^#world=([0-9a-f]{32,64})$/.exec(hash)
   if (fips) return { kind: 'fips', secret: fips[1] }
   return undefined
 }
 
 export function formatWorldHash(target: WorldTarget): string {
-  return target.kind === 'local' ? `#world=local.${target.secret}` : `#world=${target.secret}`
+  return `#world=${target.secret}`
 }
 
-export function createWorldTarget(kind: 'fips' | 'local'): WorldTarget {
-  return { kind, secret: bytesToHex(randomBytes(kind === 'local' ? 16 : 32)) }
+export function createWorldTarget(): WorldTarget {
+  return { kind: 'fips', secret: bytesToHex(randomBytes(32)) }
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -438,12 +433,14 @@ export class WorldCheckpointStore {
   readonly channel: WorldSharedChannel
   readonly target: WorldTarget
   readonly mode: WorldMode
+  private readonly remoteSync: boolean
   private inMemory = new Map<string, { payload: WorldCheckpointPayload; bytes: Uint8Array }>()
 
-  constructor(target: WorldTarget, channel: WorldSharedChannel, mode: WorldMode) {
+  constructor(target: WorldTarget, channel: WorldSharedChannel, mode: WorldMode, remoteSync = true) {
     this.target = target
     this.channel = channel
     this.mode = mode
+    this.remoteSync = remoteSync
   }
 
   async saveCheckpoint(
@@ -467,7 +464,7 @@ export class WorldCheckpointStore {
     this.inMemory.set(opts.dTag, { payload, bytes: new Uint8Array(bytes) })
     writeLocalCheckpointEntry(this.channel.slotId, payload)
 
-    if (this.target.kind === 'fips') {
+    if (this.remoteSync) {
       if (opts.signer || !inline) {
         try {
           const tree = new HashTree({ store: hashtreeSaves.local })
@@ -509,7 +506,7 @@ export class WorldCheckpointStore {
     const mem = this.inMemory.get(payload.dTag)
     if (mem && mem.payload.nhash === payload.nhash) return mem.bytes
     try {
-      const remote = this.target.kind === 'fips' ? createBlossomAdapter() : undefined
+      const remote = this.remoteSync ? createBlossomAdapter() : undefined
       return await hashtreeSaves.readByHash(payload.nhash, remote)
     } catch {
       return undefined
@@ -534,7 +531,7 @@ export class WorldCheckpointStore {
     for (const p of Object.values(readLocalCheckpointIndex(this.channel.slotId))) upsert(p)
     for (const { payload } of this.inMemory.values()) upsert(payload)
 
-    if (this.target.kind === 'fips') {
+    if (this.remoteSync) {
       const pool = new SimplePool({ enableReconnect: false })
       const abort = AbortSignal.any([signal, AbortSignal.timeout(4000)])
       let sub: ReturnType<SimplePool['subscribe']> | undefined
@@ -571,6 +568,7 @@ export class WorldCheckpointStore {
         /* Fall back to local checkpoints if relays are temporarily unreachable. */
       } finally {
         await sub?.close()
+        await Promise.resolve()
         pool.destroy()
       }
     }
@@ -599,14 +597,13 @@ export class WorldCheckpointStore {
 
 class WorldPresenceBus {
   private channel: WorldSharedChannel
-  private bc?: BroadcastChannel
   private pool?: SimplePool
   private sub?: ReturnType<SimplePool['subscribe']>
   private seen = new Set<string>()
   private closed = false
 
   constructor(
-    target: WorldTarget,
+    _target: WorldTarget,
     channel: WorldSharedChannel,
     onMessage: (msg: WorldPresenceMessage) => void,
   ) {
@@ -624,40 +621,27 @@ class WorldPresenceBus {
       onMessage(msg)
     }
 
-    if (target.kind === 'local') {
-      this.bc = new BroadcastChannel('iris-games/world-presence/' + target.secret)
-      this.bc.onmessage = (ev: MessageEvent) => {
-        if (ev.data && typeof ev.data === 'object') handleEvent(ev.data as Event)
-      }
-    } else {
-      const relays = [onlineRoom, ...directoryRelays]
-      this.pool = new SimplePool({ enableReconnect: true })
-      this.sub = this.pool.subscribe(
-        relays,
-        {
-          kinds: [WORLD_PRESENCE_KIND],
-          authors: [this.channel.publicKey],
-          '#p': [this.channel.publicKey],
-          since: Math.floor(Date.now() / 1000) - 10,
-        },
-        {
-          onevent: handleEvent,
-        },
-      )
-    }
+    const relays = [onlineRoom, ...directoryRelays]
+    this.pool = new SimplePool({ enableReconnect: true })
+    this.sub = this.pool.subscribe(
+      relays,
+      {
+        kinds: [WORLD_PRESENCE_KIND],
+        authors: [this.channel.publicKey],
+        '#p': [this.channel.publicKey],
+        since: Math.floor(Date.now() / 1000) - 10,
+      },
+      {
+        onevent: handleEvent,
+      },
+    )
   }
 
   send(msg: WorldPresenceMessage) {
     if (this.closed) return
     const event = this.channel.createPresenceEvent(msg)
     this.seen.add(event.id)
-    if (this.bc) {
-      try {
-        this.bc.postMessage(event)
-      } catch {
-        /* Channel closed. */
-      }
-    } else if (this.pool) {
+    if (this.pool) {
       const relays = [onlineRoom, ...directoryRelays]
       for (const p of this.pool.publish(relays, event)) {
         void p.catch(() => {})
@@ -668,13 +652,12 @@ class WorldPresenceBus {
   close() {
     if (this.closed) return
     this.closed = true
-    this.bc?.close()
-    this.bc = undefined
-    void this.sub?.close()
+    const sub = this.sub
+    const pool = this.pool
     this.sub = undefined
-    this.pool?.destroy()
     this.pool = undefined
     this.seen.clear()
+    void Promise.resolve(sub?.close()).finally(() => pool?.destroy())
   }
 }
 
@@ -737,23 +720,15 @@ export class SandboxMeshNet implements NetSession {
 
   async start(): Promise<{ seed: number }> {
     this.callbacks.onStatus('connecting')
-    if (this.target.kind === 'local') {
-      const localId = 'local-' + bytesToHex(randomBytes(8))
-      this.myPeerFull = localId
-      this.link = createLocalLink('iris-games/world-fips/' + this.target.secret, localId, (from, data) =>
-        this.onPacket(from, data),
-      )
-    } else {
-      const fips = await createFipsLink(
-        true,
-        undefined,
-        (key) => this.presencePeers.has(key) || this.addrToPeer.has(key),
-        (from, data) => this.onPacket(from, data),
-        this.abort.signal,
-      )
-      this.link = fips
-      this.myPeerFull = fips.peerFull
-    }
+    const fips = await createFipsLink(
+      true,
+      undefined,
+      (key) => this.presencePeers.has(key) || this.addrToPeer.has(key),
+      (from, data) => this.onPacket(from, data),
+      this.abort.signal,
+    )
+    this.link = fips
+    this.myPeerFull = fips.peerFull
 
     this.bus = new WorldPresenceBus(this.target, this.channel, (msg) => this.onPresence(msg))
     this.sendHere()
@@ -1122,23 +1097,15 @@ export class SandboxElectedNet implements NetSession {
 
   async start(): Promise<{ role: number; peerId: number; seed: number }> {
     this.callbacks.onStatus('connecting')
-    if (this.target.kind === 'local') {
-      const localId = 'local-' + bytesToHex(randomBytes(8))
-      this.myPeerFull = localId
-      this.link = createLocalLink('iris-games/world-fips/' + this.target.secret, localId, (from, data) =>
-        this.onPacket(from, data),
-      )
-    } else {
-      const fips = await createFipsLink(
-        true,
-        undefined,
-        () => this.phase === 'host',
-        (from, data) => this.onPacket(from, data),
-        this.abort.signal,
-      )
-      this.link = fips
-      this.myPeerFull = fips.peerFull
-    }
+    const fips = await createFipsLink(
+      true,
+      undefined,
+      () => this.phase === 'host',
+      (from, data) => this.onPacket(from, data),
+      this.abort.signal,
+    )
+    this.link = fips
+    this.myPeerFull = fips.peerFull
 
     let discoveredHost!: () => void
     const hostSeen = new Promise<void>((resolve) => {
@@ -1155,10 +1122,9 @@ export class SandboxElectedNet implements NetSession {
     // Announce ourselves so any active host immediately replies with its status.
     this.sendHere()
 
-    const discoveryMs = this.target.kind === 'local' ? 350 : 1400
     await Promise.race([
       hostSeen,
-      new Promise<void>((resolve) => setTimeout(resolve, discoveryMs)),
+      new Promise<void>((resolve) => setTimeout(resolve, 1400)),
     ])
     this.abort.signal.throwIfAborted()
 

@@ -218,7 +218,7 @@
     pinEnabled = true
   let relay = '',
     room: Room | undefined,
-    mode: RoomStatus = 'local',
+    mode: RoomStatus = 'offline',
     chat = '',
     log: { name: string; text: string }[] = []
   const guestName = 'Pilot ' + Math.floor(1000 + Math.random() * 9000)
@@ -540,6 +540,10 @@
     game.peers.clear()
     labels = []
     log = []
+    if (!address) {
+      mode = 'offline'
+      return
+    }
     if (!(await share())) return
     try {
       const { Room } = await import('./social')
@@ -571,7 +575,8 @@
     }
   }
   function send() {
-    if (room?.say(chat)) chat = ''
+    if (!room) notice('Join online to send messages.')
+    else if (room.say(chat)) chat = ''
     else notice('Message not sent. Check the room connection.')
   }
   function fly() {
@@ -632,7 +637,7 @@
     gamePackage?.physics.stop()
     peerCount = 0
     peerNames = {}
-    mode = 'local'
+    mode = 'offline'
     log = []
     chat = ''
     sound.chime(330, 392, 494)
@@ -1467,8 +1472,8 @@
       <p>
         {gamePackage
           ? 'Share this game. Each player has their own score.'
-          : 'Anyone with this link can visit and remix ' + current.name + '.'} To meet across devices, both land
-        and choose Join online in Planet chat.
+          : 'Anyone with this link can visit and remix ' + current.name + '.'} To meet, both land and choose
+        Join online in Planet chat.
       </p>
       {#if pin}<label class="pin"
           ><input type="checkbox" bind:checked={pinEnabled} /> Land at my current spot</label
@@ -1506,7 +1511,7 @@
     <button class="accent wide" disabled={!link} onclick={copy}
       ><Icon name={copied ? 'check' : 'copy'} />{copied ? 'Copied' : 'Copy link'}</button
     >
-    <p>To play together across devices, both land and choose Join online in Planet chat.</p>
+    <p>To play together, both land and choose Join online in Planet chat.</p>
     {@render socialButtons()}
   {:else if panel === 'login'}
     {#await import('./SignIn.svelte')}
@@ -1563,15 +1568,14 @@
     {@render socialButtons()}
   {:else if panel === 'chat'}
     <div class="row">
-      <b>{mode === 'local' ? 'Local tabs' : mode === 'connected' ? 'Public relay' : mode}</b><span
-        >{peerCount + 1} here</span
-      >
+      <b>{mode === 'connected' ? 'Public relay' : mode === 'connecting' ? 'Connecting…' : 'Offline'}</b
+      ><span>{mode === 'connected' ? `${peerCount + 1} here` : 'Not connected'}</span>
     </div>
     <div class="log">
       {#if !log.length}<p>
-          {mode === 'local'
-            ? 'Chat between tabs on this device or join online to meet other players.'
-            : 'Say hello to other explorers on this planet.'}
+          {mode === 'connected'
+            ? 'Say hello to other explorers on this planet.'
+            : 'Join online to chat and meet other explorers on this planet.'}
         </p>{/if}
       {#each log as line}<div><b>{line.name}</b> {line.text}</div>{/each}
       <div bind:this={chatEnd}></div>
@@ -1587,10 +1591,12 @@
         placeholder="Message this planet"
         bind:value={chat}
         maxlength="240"
-      /><button class="accent square" aria-label="Send"><Icon name="send" /></button>
+      /><button class="accent square" aria-label="Send" disabled={mode !== 'connected' || !chat.trim()}
+        ><Icon name="send" /></button
+      >
     </form>
     {@render socialButtons()}
-    {#if mode === 'local' || mode === 'offline'}
+    {#if mode === 'offline'}
       <p>Joining online shares your name, location and chat publicly on this planet.</p>
       <button class="secondary wide" onclick={() => join(onlineRoom)}>Join online</button>
     {:else}
@@ -1604,7 +1610,7 @@
       </p>
       <label>Relay URL<input placeholder="wss://…" bind:value={relay} /></label>
       <div class="row">
-        <button class="secondary" onclick={() => join()}>Local only</button><button
+        {#if mode !== 'offline'}<button class="secondary" onclick={() => join()}>Disconnect</button>{/if}<button
           class="accent"
           disabled={!relay.trim()}
           onclick={() => join(relay.trim())}>Connect</button

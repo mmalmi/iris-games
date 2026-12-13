@@ -13,7 +13,7 @@ export type Pose = {
   gesture?: boolean
   unlit?: boolean
 }
-export type RoomStatus = 'local' | 'connecting' | 'connected' | 'offline'
+export type RoomStatus = 'offline' | 'connecting' | 'connected'
 export type RoomEvents = {
   peer(id: string, pose: Pose | null): void
   chat(id: string, name: string, text: string): void
@@ -68,14 +68,13 @@ function relayURL(address: string) {
 }
 
 // One ephemeral guest key per visit. Never request extension signatures for
-// movement, send a Hashtree decryption key to a relay, or bridge local rooms.
+// movement or send a Hashtree decryption key to a relay.
 export class Room {
   private readonly key = generateSecretKey()
   readonly id = getPublicKey(this.key)
   private readonly digest: string
   private readonly events: RoomEvents
-  private readonly channel?: BroadcastChannel
-  private readonly socket?: WebSocket
+  private readonly socket: WebSocket
   private readonly timer: ReturnType<typeof setInterval>
   private readonly peers = new Map<string, { seq: number; seen: number; left: boolean }>()
   private pose?: Pose
@@ -85,25 +84,19 @@ export class Room {
   private checksLeft = 32
   private closed = false
 
-  constructor(nhash: string, events: RoomEvents, relay?: string) {
+  constructor(nhash: string, events: RoomEvents, relay: string) {
     this.events = events
     this.digest = toHex(nhashDecode(nhash).hash)
-    if (relay) {
-      const socket = (this.socket = new WebSocket(relayURL(relay)))
-      events.status?.('connecting')
-      socket.onopen = () => {
-        if (this.closed) return
-        socket.send(JSON.stringify(['REQ', sub, { kinds: [kind], '#x': [this.digest], limit: 0 }]))
-        events.status?.('connected')
-      }
-      socket.onmessage = (event) => this.receive(event.data)
-      socket.onclose = () => {
-        if (!this.closed) events.status?.('offline')
-      }
-    } else {
-      this.channel = new BroadcastChannel(sub + ':' + this.digest)
-      this.channel.onmessage = (event) => this.receive(event.data)
-      events.status?.('local')
+    const socket = (this.socket = new WebSocket(relayURL(relay)))
+    events.status?.('connecting')
+    socket.onopen = () => {
+      if (this.closed) return
+      socket.send(JSON.stringify(['REQ', sub, { kinds: [kind], '#x': [this.digest], limit: 0 }]))
+      events.status?.('connected')
+    }
+    socket.onmessage = (event) => this.receive(event.data)
+    socket.onclose = () => {
+      if (!this.closed) events.status?.('offline')
     }
     this.timer = setInterval(() => this.tick(), 160)
   }
@@ -126,8 +119,7 @@ export class Room {
     if (this.seq) this.send(null)
     this.closed = true
     clearInterval(this.timer)
-    this.channel?.close()
-    this.socket?.close()
+    this.socket.close()
     this.key.fill(0)
     this.peers.clear()
   }
@@ -155,7 +147,8 @@ export class Room {
     if (
       this.closed ||
       (pose && !validPose(pose)) ||
-      (socket && (socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 8192))
+      socket.readyState !== WebSocket.OPEN ||
+      socket.bufferedAmount > 8192
     )
       return false
     const event = finalizeEvent(
@@ -167,8 +160,7 @@ export class Room {
       },
       this.key,
     )
-    if (socket) socket.send(JSON.stringify(['EVENT', event]))
-    else this.channel?.postMessage(JSON.stringify(['EVENT', sub, event]))
+    socket.send(JSON.stringify(['EVENT', event]))
     this.lastSent = performance.now()
     return true
   }
@@ -184,7 +176,7 @@ export class Room {
     if (!Array.isArray(frame)) return
     const [type, channel, e] = frame
     if ((type === 'CLOSED' && channel === sub) || (type === 'OK' && e === false)) {
-      this.socket?.close()
+      this.socket.close()
       return
     }
     if (

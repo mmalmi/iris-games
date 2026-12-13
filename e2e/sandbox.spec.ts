@@ -207,7 +207,7 @@ function buildSandboxTestWasm(): Uint8Array {
   return new Uint8Array(bytes)
 }
 
-async function setupHapsSandbox(pages: Page[]) {
+async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string) {
   const key = generateSecretKey()
   const manifest = {
     engine: 'wasm-v1',
@@ -264,6 +264,9 @@ async function setupHapsSandbox(pages: Page[]) {
       throw err
     })
     await page.routeWebSocket('**/*', (ws) => {
+      const url = new URL(ws.url()).href
+      if (fipsSeedUrl && url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, fipsSeedUrl)
+      if (url === 'wss://fips2.iris.to/fips') return void ws.close()
       ws.onMessage((message) => {
         const [type, id] = JSON.parse(String(message))
         if (type !== 'REQ') return
@@ -287,14 +290,15 @@ async function setupHapsSandbox(pages: Page[]) {
   }
 }
 
-test('wasm-v1 Haps package runs in worker sandbox and connects host and guest tabs P2P', async ({
+test('wasm-v1 Haps package runs in worker sandbox and connects host and guest over FIPS P2P', async ({
   context,
   baseURL,
 }) => {
+  const seed = await startLocalFipsWebSocketSeed()
   const hostPage = await context.newPage()
   const guestPage = await context.newPage()
   try {
-    const { pin } = await setupHapsSandbox([hostPage, guestPage])
+    const { pin } = await setupHapsSandbox([hostPage, guestPage], seed.url)
 
     await hostPage.goto(baseURL + '/' + pin)
     await hostPage.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
@@ -302,11 +306,12 @@ test('wasm-v1 Haps package runs in worker sandbox and connects host and guest ta
     await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
     expect(hostPage.workers()).toHaveLength(1)
 
-    // Start browser-hosted local multiplayer and copy invite link.
+    // Start browser-hosted FIPS P2P multiplayer and copy invite link (no local-tab mode).
     await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
-    await hostPage.getByRole('button', { name: /Host local tabs/ }).click()
+    await expect(hostPage.getByRole('button', { name: /local tabs|local shared/i })).toHaveCount(0)
+    await hostPage.getByRole('button', { name: /Host online \(FIPS P2P\)/ }).click()
     const inviteInput = hostPage.getByLabel('Invite link')
-    await expect(inviteInput).toHaveValue(/#join=local\.[0-9a-f]+$/)
+    await expect(inviteInput).toHaveValue(/#join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
     const inviteUrl = await inviteInput.inputValue()
     await hostPage.getByRole('dialog', { name: 'Multiplayer' }).getByRole('button', { name: 'Close' }).click()
 
@@ -318,13 +323,14 @@ test('wasm-v1 Haps package runs in worker sandbox and connects host and guest ta
     const guestCanvas = guestPage.locator('canvas[data-sandbox]')
     await expect(guestCanvas).toHaveAttribute('data-state', 'ready')
     await expect(guestCanvas).toHaveAttribute('data-role', 'client')
-    await expect(guestCanvas).toHaveAttribute('data-net', 'connected')
+    await expect(guestCanvas).toHaveAttribute('data-net', 'connected', { timeout: 15000 })
     await expect(hostCanvas).toHaveAttribute('data-role', 'host')
-    await expect(hostCanvas).toHaveAttribute('data-peers', '1')
+    await expect(hostCanvas).toHaveAttribute('data-peers', '1', { timeout: 15000 })
     expect(guestPage.workers()).toHaveLength(1)
   } finally {
     await hostPage.close()
     await guestPage.close()
+    await seed.close()
   }
 })
 

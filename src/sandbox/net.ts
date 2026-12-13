@@ -13,9 +13,7 @@ import {
   type NetOutMessage,
 } from './abi.ts'
 
-export type JoinTarget =
-  | { kind: 'fips'; peer: string; secret: string }
-  | { kind: 'local'; secret: string }
+export type JoinTarget = { kind: 'fips'; peer: string; secret: string }
 
 export type NetSessionStatus = 'idle' | 'connecting' | 'hosting' | 'connected' | 'closed' | 'error'
 
@@ -27,10 +25,12 @@ export type AuthSigner = {
 export type HostOptions = {
   access?: SessionAccess
   checkPeer?: (guestPubkey: string) => SessionAdmission
+  createLink?: (onPacket: (fromAddr: string, data: Uint8Array) => void) => RawLink & { peerFull: string }
 }
 
 export type JoinOptions = {
   signer?: AuthSigner
+  createLink?: (onPacket: (fromAddr: string, data: Uint8Array) => void) => RawLink
 }
 
 export type ConnectedPeer = {
@@ -106,17 +106,13 @@ function tagVal(tags: string[][], key: string): string | undefined {
 }
 
 export function parseJoin(hash: string): JoinTarget | undefined {
-  const local = /^#join=local\.([0-9a-f]{16,64})$/.exec(hash)
-  if (local) return { kind: 'local', secret: local[1] }
   const fips = /^#join=(0[23][0-9a-f]{64})\.([0-9a-f]{32,64})$/.exec(hash)
   if (fips) return { kind: 'fips', peer: fips[1], secret: fips[2] }
   return undefined
 }
 
 export function formatJoin(target: JoinTarget): string {
-  return target.kind === 'local'
-    ? `#join=local.${target.secret}`
-    : `#join=${target.peer}.${target.secret}`
+  return `#join=${target.peer}.${target.secret}`
 }
 
 export function roomTag(secret: string): Uint8Array {
@@ -282,35 +278,6 @@ export type RawLink = {
   tryDirect?(targetPeerFull?: string): void
   send(dstAddr: string, data: Uint8Array): void
   close(): void
-}
-
-export function createLocalLink(
-  channelName: string,
-  localAddr: string,
-  onPacket: (fromAddr: string, data: Uint8Array) => void,
-): RawLink {
-  const bc = new BroadcastChannel(channelName)
-  bc.onmessage = (ev: MessageEvent) => {
-    const msg = ev.data as { from?: string; to?: string; data?: Uint8Array } | null
-    if (!msg || typeof msg.from !== 'string' || msg.from === localAddr) return
-    if (msg.to && msg.to !== localAddr && msg.to !== '*') return
-    if (!(msg.data instanceof Uint8Array)) return
-    onPacket(msg.from, msg.data)
-  }
-  return {
-    localAddr,
-    peerFull: localAddr,
-    send(dstAddr: string, data: Uint8Array) {
-      try {
-        bc.postMessage({ from: localAddr, to: dstAddr, data })
-      } catch {
-        /* Channel closed. */
-      }
-    },
-    close() {
-      bc.close()
-    },
-  }
 }
 
 export async function createFipsLink(
@@ -504,32 +471,23 @@ export class SandboxNet implements NetSession {
     this.callbacks.onPeersChanged?.(this.addrToPeer.size, this.getConnectedPeers())
   }
 
-  async host(seed: number, mode: 'fips' | 'local', options?: HostOptions): Promise<JoinTarget> {
+  async host(seed: number, options?: HostOptions): Promise<JoinTarget> {
     this.seed = seed | 0
     this.access = options?.access ?? 'link'
     this.checkPeer = options?.checkPeer
     this.callbacks.onStatus('connecting')
-    const secret = bytesToHex(randomBytes(mode === 'local' ? 12 : 24))
+    const secret = bytesToHex(randomBytes(24))
     this.tag = roomTag(secret)
 
-    if (mode === 'local') {
-      const target: JoinTarget = { kind: 'local', secret }
-      this.joinTarget = target
-      this.link = createLocalLink('iris-games/p2p/' + secret, 'host', (from, data) =>
-        this.onPacket(from, data),
-      )
-      this.startLoop()
-      this.callbacks.onStatus('hosting')
-      return target
-    }
-
-    const fips = await createFipsLink(
-      true,
-      undefined,
-      (key) => this.addrToPeer.has(key),
-      (from, data) => this.onPacket(from, data),
-      this.abort.signal,
-    )
+    const fips = options?.createLink
+      ? options.createLink((from, data) => this.onPacket(from, data))
+      : await createFipsLink(
+          true,
+          undefined,
+          (key) => this.addrToPeer.has(key),
+          (from, data) => this.onPacket(from, data),
+          this.abort.signal,
+        )
     this.link = fips
     const target: JoinTarget = { kind: 'fips', peer: fips.peerFull, secret }
     this.joinTarget = target
@@ -547,22 +505,16 @@ export class SandboxNet implements NetSession {
     this.tag = roomTag(target.secret)
     this.callbacks.onStatus('connecting')
 
-    if (target.kind === 'local') {
-      this.hostAddr = 'host'
-      const clientAddr = 'client-' + bytesToHex(randomBytes(6))
-      this.link = createLocalLink('iris-games/p2p/' + target.secret, clientAddr, (from, data) =>
-        this.onPacket(from, data),
-      )
-    } else {
-      this.hostAddr = target.peer.slice(2)
-      this.link = await createFipsLink(
-        false,
-        target.peer,
-        () => false,
-        (from, data) => this.onPacket(from, data),
-        this.abort.signal,
-      )
-    }
+    this.hostAddr = target.peer.slice(2)
+    this.link = options?.createLink
+      ? options.createLink((from, data) => this.onPacket(from, data))
+      : await createFipsLink(
+          false,
+          target.peer,
+          () => false,
+          (from, data) => this.onPacket(from, data),
+          this.abort.signal,
+        )
 
     this.lastHostSeen = performance.now()
     this.startLoop()

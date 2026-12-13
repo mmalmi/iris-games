@@ -4,7 +4,7 @@
 
 [Iris Games](https://games.iris.to) is a static game store. Press **/** to search by title, genre or publisher and use the heart to save a game on this device. Under the search bar, **Recently played** lists up to 12 games from your local play history, newest first. It hides during a search, in **Saved** and when playtime tracking is off. The store discovers community Haps packages automatically; use **Add game** to open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
 
-Both games and their shared links open directly on games.iris.to. Existing worlds.iris.to links still work there. Each site keeps its own browser saves, inventory and local multiplayer rooms. A game opened from a folder runs in the current tab. Its files stay on your device.
+Both games and their shared links open directly on games.iris.to. Existing worlds.iris.to links still work there. Each site keeps its own browser saves and inventory. A game opened from a folder runs in the current tab. Its files stay on your device.
 
 ## Play with friends
 
@@ -14,7 +14,7 @@ Use the chat and friends buttons or press **T** for chat, **P** for friends and 
 
 Copy an invite, use your device’s share sheet, or choose **Friends** and sign in to look up people you follow. **Load friends** requests public contacts and profile names. Opt into online presence to message online friends and send clickable same-origin game invites directly over encrypted FIPS (authenticated by your signed NIP-38 presence event, with no message storage on Nostr relays); offline friends fall back to opening Iris Chat. Click any friend or publisher to open their profile card to publicly follow on Nostr or save a private local favorite. No invitation is sent automatically.
 
-Store chat and Pond Hop chat each have a separate room. Chat starts in local tabs. Choose **Join online** on both devices for public chat. In Worlds, an invite includes the planet snapshot and optionally the current landing point. After landing, both players can choose **Join online** in planet chat to see one another. Each player keeps their own inventory and score.
+Store chat and Pond Hop chat each have a separate room. Chat starts offline; choose **Join online** for public chat. In Worlds, an invite includes the planet snapshot and optionally the current landing point. After landing, both players can choose **Join online** in planet chat to see one another. Each player keeps their own inventory and score.
 
 ## Pond Hop
 
@@ -45,7 +45,7 @@ Public chat uses the same address as Iris Video, with kind 30311 live activities
 - **Carry** objects between planets. Walk up to an object and use E to interact or R to pick it up. Matching items stack by sound variant. Sort by weight to lighten the pack. An overloaded explorer moves slower and cannot sprint. Q drops the held tool or the last item. On touchscreens use the backpack and the buttons beside an object's name.
 - **Equip** a hammer with 1 or a lantern with 2. Away from nearby objects, E opens the hammer's build menu or toggles the lantern. A click with the mouse captured also uses the tool. X stows it. In Inventory, select an item and press 1–4, tap a slot or drag it to the quick bar. Assign it to the same slot again to clear it. A shortcut for a non-tool places a single item in the world. The piano keeps the number keys while in reach.
 - **Listen** when you land. The speaker button remembers your mute setting in this browser. Walk towards trees, the shore or a landmark. A dog barks as you approach. Use E or the onscreen button to pet the dog, strike the hammer or play and stop a gramophone. Play the piano with 1–8 or tap its keys.
-- **Meet** by opening the same snapshot in two tabs and landing. For different devices, choose **Join online** or enter the same custom relay in planet chat.
+- **Meet** by opening the same snapshot, landing, and choosing **Join online** or entering the same custom relay in planet chat.
 
 ## Data and trust
 
@@ -61,7 +61,7 @@ Legacy game links use the separate `#game=nhash1…` route. The static player ve
 
 Play as a guest or choose **Sign in** on games.iris.to or worlds.iris.to. The Iris Kit account switcher loads shared profiles through login.iris.to. Each site remembers the selected profile, suit and in-game alias in this browser. Signing out affects only the current site. A guest with no previous selection makes no login request. Local development and preview domains have guest access.
 
-Each visit uses a temporary key for signed ephemeral Nostr presence and chat, even with an Iris account. A display name does not prove account ownership. By default messages stay in local tabs. Connecting a relay makes the display name, avatar position, room digest and messages visible to the relay and other subscribers. Changing profiles disconnects the relay. The app does not load relay addresses or executable scripts from shared worlds. Scores, sounds, balls and builds are local. Sharing a snapshot includes the objects and their sound settings.
+Each visit uses a temporary key for signed ephemeral Nostr presence and chat, even with an Iris account. A display name does not prove account ownership. Chat and planet presence stay offline until you choose **Join online** or connect a relay. Connecting a relay makes the display name, avatar position, room digest and messages visible to the relay and other subscribers. Changing profiles disconnects the relay. The app does not load relay addresses or executable scripts from shared worlds. Scores, sounds, balls and builds are local. Sharing a snapshot includes the objects and their sound settings.
 
 Inventory, clothing choices and shortcuts stay in this browser, with separate bags for the guest and each Iris profile. Presence includes visible garment and tool identifiers, gestures and airborne state. Other players cannot read the contents of your backpack or the sounds on held items. Picking up or dropping an object saves the updated planet in My worlds. Older snapshots remain playable. Shared links include only placed objects. A carried instrument keeps its sound formula. Generated terrain, buildings and wild trees stay in place.
 

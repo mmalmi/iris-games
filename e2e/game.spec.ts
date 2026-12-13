@@ -374,25 +374,35 @@ test('the Beacon Hill windmill sweeps a stationary visitor aside', async ({ page
   // Just in front of the mill door, under the lowest part of the sails.
   await page.goto(mossfall + '?at=27.5640,7.4069')
   await expect(page.getByRole('status')).toContainText('Landing point set')
-  await page.evaluate(() => {
-    const send = BroadcastChannel.prototype.postMessage
-    let spawn: number[] | undefined
-    BroadcastChannel.prototype.postMessage = function (message) {
-      if (this.name.startsWith('iris-worlds-v1:')) {
-        const packet = JSON.parse(JSON.parse(message)[2].content)
-        const pos: number[] | undefined = packet.pose?.position
-        if (pos) {
-          spawn ??= pos
-          if (Math.hypot(...pos.map((x, i) => x - spawn![i])) > 0.6) document.body.dataset.moved = 'yes'
-        }
-      }
-      send.call(this, message)
-    }
-  })
   await button(page, 'Land').click()
   await expect(page.locator('canvas')).toHaveAttribute('data-view', 'surface')
+  const readSpot = () =>
+    page.evaluate(() => {
+      const raw = sessionStorage.getItem('iris-worlds.location.v1')
+      if (!raw) return null
+      const saved = JSON.parse(raw) as { landed?: boolean; spot?: number[]; world?: { radius?: number } }
+      return saved.landed && saved.spot && saved.world?.radius
+        ? { spot: saved.spot, radius: saved.world.radius }
+        : null
+    })
+  let spawn: { spot: number[]; radius: number } | null = null
+  await expect
+    .poll(async () => {
+      spawn = await readSpot()
+      return !!spawn
+    })
+    .toBe(true)
   await page.screenshot({ path: 'test-results/mill.png' })
-  await expect(page.locator('body')).toHaveAttribute('data-moved', 'yes', { timeout: 14000 })
+  await expect
+    .poll(
+      async () => {
+        const cur = await readSpot()
+        if (!cur || !spawn) return 0
+        return cur.radius * Math.hypot(...cur.spot.map((x, i) => x - spawn!.spot[i]))
+      },
+      { timeout: 14000 },
+    )
+    .toBeGreaterThan(0.6)
 })
 
 test('use, pick up and drop a custom instrument on another planet without sharing the inventory', async ({

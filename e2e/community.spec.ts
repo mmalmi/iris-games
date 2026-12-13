@@ -1,8 +1,37 @@
-import { test, expect, type Page } from '@playwright/test'
+import { test, expect, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
 import { playPath } from './fixtures/featured'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const field = (page: Page) => page.getByLabel('Chat message')
+
+async function routeRelay(context: BrowserContext) {
+  const sockets: string[] = []
+  const subs = new Map<WebSocketRoute, { id: string; tag: string }>()
+  await context.routeWebSocket('**/*', (ws) => {
+    sockets.push(ws.url())
+    ws.onMessage((raw) => {
+      const frame = JSON.parse(String(raw))
+      if (frame[0] === 'REQ') {
+        const [, id, filter] = frame
+        subs.set(ws, { id, tag: filter?.['#x']?.[0] ?? '' })
+      } else if (frame[0] === 'EVENT') {
+        const ev = frame[1]
+        const tag = ev?.tags?.find((x: string[]) => x[0] === 'x')?.[1] ?? ''
+        for (const [peer, sub] of subs) {
+          if (sub.tag === tag) {
+            try {
+              peer.send(JSON.stringify(['EVENT', sub.id, ev]))
+            } catch {
+              subs.delete(peer)
+            }
+          }
+        }
+      }
+    })
+    ws.onClose(() => subs.delete(ws))
+  })
+  return sockets
+}
 
 test('store filters locally, remembers favorites, and invites to the featured release', async ({
   page,
@@ -47,17 +76,13 @@ test('store filters locally, remembers favorites, and invites to the featured re
   expect(httpRequests).toEqual([])
 })
 
-test('Pond chat is local until requested and does not intercept game controls or typing', async ({
+test('Pond chat starts offline until requested, connects online, and does not intercept game controls or typing', async ({
   page,
   context,
   baseURL,
 }) => {
   const second = await context.newPage()
-  const sockets: string[] = []
-  await context.routeWebSocket('**/*', (ws) => {
-    sockets.push(ws.url())
-    ws.close()
-  })
+  const sockets = await routeRelay(context)
   for (const p of [page, second]) {
     await p.goto('/?pond')
     await expect(p.locator('canvas')).toHaveAttribute('data-state', 'ready')
@@ -65,11 +90,10 @@ test('Pond chat is local until requested and does not intercept game controls or
     else await button(p, 'Chat').click()
     await expect(field(p)).toBeFocused()
     await expect(p.locator('canvas')).toHaveAttribute('data-paused', 'true')
+    await expect(p.getByText('Offline')).toBeVisible()
+    await expect(button(p, 'Send')).toBeDisabled()
   }
-  await expect(page.getByText('2 here')).toBeVisible()
-  await page.keyboard.type('jump together? ptj /')
-  await page.keyboard.press('Enter')
-  await expect(second.getByRole('log')).toContainText('jump together? ptj /')
+  expect(sockets).toEqual([])
   await page.keyboard.press('Escape')
   await expect(page.locator('canvas')).toBeFocused()
   await page.keyboard.press('Shift+Tab')
@@ -80,8 +104,17 @@ test('Pond chat is local until requested and does not intercept game controls or
   await page.keyboard.press('Enter')
   await expect(page.locator('canvas')).toHaveAttribute('data-score', '1')
   expect(sockets).toEqual([])
+  await page.keyboard.press('t')
+  await button(page, 'Join online').click()
   await button(second, 'Join online').click()
-  await expect.poll(() => sockets.length).toBe(1)
+  await expect.poll(() => sockets.length).toBe(2)
+  await expect(page.getByText('2 here')).toBeVisible()
+  await field(page).click()
+  await page.keyboard.type('jump together? ptj /')
+  await page.keyboard.press('Enter')
+  await expect(second.getByRole('log')).toContainText('jump together? ptj /')
+  await button(second, 'Leave chat').click()
+  await expect(second.getByText('Offline')).toBeVisible()
   await second.close()
 })
 
@@ -89,6 +122,7 @@ test('a Worlds invite preserves the landing point, releases mouse capture and jo
   page,
   context,
 }) => {
+  const sockets = await routeRelay(context)
   await page.goto('/?worlds')
   await button(page, 'Land').click()
   const canvas = page.locator('canvas')
@@ -101,9 +135,21 @@ test('a Worlds invite preserves the landing point, releases mouse capture and jo
   const other = await context.newPage()
   await other.goto(await link.inputValue())
   await button(other, 'Land').click()
+  expect(sockets).toEqual([])
   await other.keyboard.press('t')
   await expect(field(other)).toBeFocused()
+  await button(other, 'Join online').click()
   await page.bringToFront()
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('t')
+  await expect(field(page)).toBeFocused()
+  await button(page, 'Join online').click()
+  await expect.poll(() => sockets.length).toBe(2)
+  await expect(page.getByText('2 here')).toBeVisible()
+  await field(page).click()
+  await page.keyboard.type('invite ptj')
+  await page.keyboard.press('Enter')
+  await expect(other.locator('.log')).toContainText('invite ptj')
   await page.keyboard.press('Escape')
   await page.keyboard.press('Shift+Tab')
   const dialog = page.getByRole('dialog')
@@ -111,9 +157,6 @@ test('a Worlds invite preserves the landing point, releases mouse capture and jo
   await expect(dialog).toContainText('2 here')
   await dialog.getByRole('button', { name: 'Planet chat' }).click()
   await expect(field(page)).toBeFocused()
-  await page.keyboard.type('invite ptj')
-  await page.keyboard.press('Enter')
-  await expect(other.locator('.log')).toContainText('invite ptj')
   await page.keyboard.press('Escape')
   await page.keyboard.press('Tab')
   await expect(page.getByRole('heading', { name: 'Inventory' })).toBeVisible()

@@ -743,9 +743,9 @@
     }
   }
 
-  async function startSharedWorld(kind: 'fips' | 'local') {
+  async function startSharedWorld() {
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return
-    const target = createWorldTarget(kind)
+    const target = createWorldTarget()
     await joinWorldNow(target, true)
     if (worldTarget) {
       // Persist an initial encrypted checkpoint shortly after boot so empty-room reloads keep the world.
@@ -829,7 +829,7 @@
     void bootRuntime(currentSeed || 1337, ROLE_SOLO)
   }
 
-  async function startHosting(mode: 'fips' | 'local') {
+  async function startHosting() {
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return
     netError = ''
     hostBusyNote = ''
@@ -872,7 +872,7 @@
     netPeers = 0
     netRole = ROLE_HOST
     activeAccess = chosenAccess
-    hostBusyNote = mode === 'fips' ? 'Connecting to FIPS…' : 'Starting local room…'
+    hostBusyNote = 'Connecting to FIPS…'
     const hostNet = new SandboxNet(ROLE_HOST, {
       onStatus(status, detail) {
         netStatus = status
@@ -891,9 +891,9 @@
     })
     net = hostNet
     try {
-      const target = await hostNet.host(currentSeed, mode, { access: chosenAccess, checkPeer })
+      const target = await hostNet.host(currentSeed, { access: chosenAccess, checkPeer })
       inviteUrl = buildInvite(target)
-      if (mode === 'fips' && chosenAccess !== 'link' && target.kind === 'fips') {
+      if (chosenAccess !== 'link') {
         const gameKey = sessionGameKeyFromSearch(location.search)
         const canonicalQuery = canonicalGameQueryFromSearch(location.search)
         if (gameKey && canonicalQuery) {
@@ -922,11 +922,9 @@
       }
       hostBusyNote = ''
       flash(
-        mode === 'local'
-          ? 'Local multiplayer room ready.'
-          : chosenAccess === 'link'
-            ? 'Hosting multiplayer over FIPS.'
-            : `Hosting ${accessLabel(chosenAccess).toLowerCase()} session over FIPS.`,
+        chosenAccess === 'link'
+          ? 'Hosting multiplayer over FIPS.'
+          : `Hosting ${accessLabel(chosenAccess).toLowerCase()} session over FIPS.`,
       )
     } catch (err) {
       net?.close()
@@ -2003,11 +2001,8 @@
         {/if}
       </p>
       <div class="stack">
-        <button class="primary" disabled={netStatus === 'connecting'} onclick={() => void startSharedWorld('fips')}>
+        <button class="primary" disabled={netStatus === 'connecting'} onclick={() => void startSharedWorld()}>
           {netStatus === 'connecting' ? 'Connecting…' : 'Create shared world (FIPS P2P)'}
-        </button>
-        <button class="secondary" disabled={netStatus === 'connecting'} onclick={() => void startSharedWorld('local')}>
-          Create local shared world (same device)
         </button>
       </div>
     {:else if netTab === 'host'}
@@ -2072,11 +2067,8 @@
         </div>
       {/if}
       <div class="stack">
-        <button class="primary" disabled={netStatus === 'connecting'} onclick={() => startHosting('fips')}>
+        <button class="primary" disabled={netStatus === 'connecting'} onclick={() => startHosting()}>
           {netStatus === 'connecting' ? hostBusyNote || 'Connecting…' : 'Host online (FIPS P2P)'}
-        </button>
-        <button class="secondary" disabled={netStatus === 'connecting'} onclick={() => startHosting('local')}>
-          Host local tabs (same device)
         </button>
       </div>
     {:else}

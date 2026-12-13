@@ -31,29 +31,86 @@ test('a world link contains a deterministic, verified Hashtree block', async () 
 })
 
 test(
-  'same-origin guests see poses, chat and departure, scoped to one planet',
+  'online guests on a relay see poses, chat and departure, scoped to one planet',
   { timeout: 5000 },
   async (t) => {
     const { nhash } = await snapshot(json)
     const { nhash: other } = await snapshot('{}')
+    const relay = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    const subs = new Map<import('ws').WebSocket, { id: string; tag: string }>()
+    relay.on('connection', (ws) => {
+      ws.on('message', (raw: Buffer) => {
+        const frame = JSON.parse(raw.toString())
+        if (frame[0] === 'REQ') {
+          const [, id, filter] = frame
+          subs.set(ws, { id, tag: filter?.['#x']?.[0] ?? '' })
+        } else if (frame[0] === 'EVENT') {
+          const ev = frame[1]
+          const tag = ev?.tags?.find((x: string[]) => x[0] === 'x')?.[1] ?? ''
+          for (const [client, sub] of subs) {
+            if (client.readyState === client.OPEN && sub.tag === tag) {
+              client.send(JSON.stringify(['EVENT', sub.id, ev]))
+            }
+          }
+        }
+      })
+      ws.on('close', () => subs.delete(ws))
+    })
+    t.after(() => {
+      for (const c of relay.clients) c.terminate()
+      relay.close()
+    })
+    await once(relay, 'listening')
+    const address = relay.address()
+    assert.ok(address && typeof address !== 'string')
+    const url = 'ws://127.0.0.1:' + address.port
     const seen: (Pose | null)[] = []
     const chat = deferred<string[]>()
     const gone = deferred<void>()
-    const local = new Room(nhash, {
-      peer(id, p) {
-        assert.equal(id, guest.id)
-        seen.push(p)
-        if (!p) gone.resolve()
+    const readyLocal = deferred<void>()
+    const readyGuest = deferred<void>()
+    const readyOutsider = deferred<void>()
+    const local = new Room(
+      nhash,
+      {
+        peer(id, p) {
+          assert.equal(id, guest.id)
+          seen.push(p)
+          if (!p) gone.resolve()
+        },
+        chat: (...args) => chat.resolve(args),
+        status(s) {
+          if (s === 'connected') readyLocal.resolve()
+        },
       },
-      chat: (...args) => chat.resolve(args),
-    })
-    const guest = new Room(nhash, quiet)
-    const outsider = new Room(other, quiet)
+      url,
+    )
+    const guest = new Room(
+      nhash,
+      {
+        ...quiet,
+        status(s) {
+          if (s === 'connected') readyGuest.resolve()
+        },
+      },
+      url,
+    )
+    const outsider = new Room(
+      other,
+      {
+        ...quiet,
+        status(s) {
+          if (s === 'connected') readyOutsider.resolve()
+        },
+      },
+      url,
+    )
     t.after(() => {
       guest.close()
       local.close()
       outsider.close()
     })
+    await Promise.all([readyLocal.promise, readyGuest.promise, readyOutsider.promise])
     outsider.update(pose)
     outsider.say('outside')
     for (const gear of [['unknown'], ['hammer', 'lantern'], ['hood', 'beanie']]) {
@@ -75,7 +132,7 @@ test(
 
 test('insecure external relays and embedded credentials are refused', async () => {
   const { nhash } = await snapshot(json)
-  for (const address of ['ws://relay.example', 'wss://u:p@relay.example', 'file:///']) {
+  for (const address of ['', 'ws://relay.example', 'wss://u:p@relay.example', 'file:///']) {
     assert.throws(() => new Room(nhash, quiet, address))
   }
 })

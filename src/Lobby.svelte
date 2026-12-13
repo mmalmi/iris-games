@@ -11,7 +11,7 @@
     error = '',
     hash = ''
   let lines: { name: string; text: string }[] = []
-  let mode: RoomStatus = 'local',
+  let mode: RoomStatus = 'offline',
     room: Room | undefined
   let here = 1
   const peers = new Set<string>()
@@ -23,6 +23,10 @@
     here = 1
     error = message = ''
     lines = []
+    if (!online) {
+      mode = 'offline'
+      return
+    }
     try {
       room = new Room(
         hash,
@@ -41,7 +45,7 @@
             mode = s
           },
         },
-        online ? onlineRoom : undefined,
+        onlineRoom,
       )
       // The lobby uses the same guest protocol, never in-game positions or account IDs.
       room.update({ name, color: '#d5ff78', position: [0, 0, 0] })
@@ -50,7 +54,11 @@
     }
   }
   function send() {
-    if (!room?.say(message)) {
+    if (!room) {
+      error = 'Join online to send messages.'
+      return
+    }
+    if (!room.say(message)) {
       error = 'Couldn’t send. Check your connection.'
       return
     }
@@ -70,7 +78,6 @@
     void sha256(new TextEncoder().encode('iris-games/chat/v1/' + channel)).then((digest) => {
       if (closed) return
       hash = nhashEncode({ hash: digest })
-      connect()
     })
     return () => {
       closed = true
@@ -80,14 +87,15 @@
 </script>
 
 <div class="room">
-  <b>{mode === 'local' ? 'Local tabs' : mode === 'connected' ? 'Online' : mode}</b>{here} here
+  <b>{mode === 'connected' ? 'Online' : mode === 'connecting' ? 'Connecting…' : 'Offline'}</b
+  >{mode === 'connected' ? `${here} here` : 'Not connected'}
 </div>
 <div class="log" role="log" bind:this={log}>
   {#each lines as line}<div><b>{line.name}</b> {line.text}</div>{:else}
     <p>
-      {mode === 'local'
-        ? 'Only tabs on this device can read this chat. Join online to chat across devices.'
-        : 'Say hello to other players.'}
+      {mode === 'connected'
+        ? 'Say hello to other players.'
+        : 'Join online to chat with other players.'}
     </p>
   {/each}
 </div>
@@ -105,14 +113,14 @@
     bind:this={input}
     bind:value={message}
   />
-  <button aria-label="Send" disabled={!message.trim() || !room || mode === 'connecting' || mode === 'offline'}
+  <button aria-label="Send" disabled={!message.trim() || !room || mode !== 'connected'}
     ><Icon name="send" /></button
   >
 </form>
 {#if error}<p role="alert">{error}</p>{/if}
 <p>Online chat is public. Others can see and save your guest name and messages.</p>
-<button class="join" disabled={!hash} onclick={() => connect(mode === 'local')}
-  >{mode === 'local' ? 'Join online' : 'Local only'}</button
+<button class="join" disabled={!hash} onclick={() => connect(mode === 'offline')}
+  >{mode === 'offline' ? 'Join online' : 'Leave chat'}</button
 >
 
 <style>

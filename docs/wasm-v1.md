@@ -1,6 +1,6 @@
 # Generic `wasm-v1` Sandbox & P2P Multiplayer ABI
 
-`wasm-v1` lets any 2D or 3D game ship as a self-contained Haps package (`target = "iris-game-v1"`) with **zero host imports**, **no JavaScript**, and **browser-hosted P2P multiplayer** over FIPS (or local tabs for offline testing).
+`wasm-v1` lets any 2D or 3D game ship as a self-contained Haps package (`target = "iris-game-v1"`) with **zero host imports**, **no JavaScript**, and **browser-hosted P2P multiplayer** over FIPS.
 
 ## Package layout
 
@@ -65,7 +65,7 @@ Compile with Rust (`--target wasm32-unknown-unknown`, `-C link-arg=--max-memory=
 
 ## Browser-hosted P2P multiplayer
 
-Games never pick relays, URLs, or peer addresses. When a player hosts from the **Multiplayer** menu, Iris Games starts either a FIPS P2P session (`#join=<host-fips-peer>.<secret>`) or a same-device `BroadcastChannel` room (`#join=local.<secret>`), sets `InputState.net_role = 1` on the host's live worker, and forwards framed inbox/outbox packets (supporting both unreliable datagrams and reliable fragmented messages up to 64 KiB). Joining peers receive the host's `seed` in the handshake and boot the exact same verified `game.wasm` with `role = 2`.
+Games never pick relays, URLs, or peer addresses. When a player hosts from the **Multiplayer** menu, Iris Games starts a FIPS P2P session (`#join=<host-fips-peer>.<secret>`), sets `InputState.net_role = 1` on the host's live worker, and forwards framed inbox/outbox packets (supporting both unreliable datagrams and reliable fragmented messages up to 64 KiB). Joining peers receive the host's `seed` in the handshake and boot the exact same verified `game.wasm` with `role = 2`.
 
 ## Encrypted Hashtree persistence
 
