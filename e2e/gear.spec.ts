@@ -100,7 +100,7 @@ test('small touch display supports the wardrobe, quick slots and joystick sprint
     await button(page, 'Equip Crimson cloak').tap()
     await button(page, 'Select Hammer').tap()
     await page.getByRole('button', { name: 'Bind slot 3' }).tap()
-    await expect(page.locator('dialog')).toBeInViewport({ ratio: 1 })
+    await expect(page.getByRole('dialog')).toBeInViewport({ ratio: 1 })
     await button(page, 'Close').tap()
     await button(page, 'Quick slot 3, Hammer').tap()
     await expect(button(page, 'Build with hammer')).toBeInViewport()
