@@ -202,6 +202,14 @@
   let lookLastY = 0
   let touchStickX = 0
   let touchStickY = 0
+  let rtsTouchId = -1
+  let rtsStartX = 0
+  let rtsStartY = 0
+  let rtsMoved = false
+  let rtsRmbFired = false
+  let rtsPanBtn = 0
+  let rtsLongTimer: ReturnType<typeof setTimeout> | undefined
+  let rtsTapRelease = false
 
   const baseLink = new URLSearchParams(location.search).has('game')
     ? location.origin + location.pathname + location.search
@@ -1177,8 +1185,56 @@
     touchMoveY = -touchStickY / maxR
   }
 
+  $: directPointerTouch = !bundle.spec.pointerLock && bundle.spec.touchControls === 'none'
+
+  function clearRtsTouch() {
+    clearTimeout(rtsLongTimer)
+    rtsLongTimer = undefined
+    if (rtsPanBtn) {
+      mouseHeld &= ~rtsPanBtn
+      rtsPanBtn = 0
+    }
+    rtsTouchId = -1
+    rtsMoved = false
+    rtsRmbFired = false
+  }
+
   function onCanvasTouchStart(e: TouchEvent) {
     audio?.unlock()
+    if (directPointerTouch) {
+      if (paused || netModalOpen) return
+      e.preventDefault()
+      const rect = glCanvas.getBoundingClientRect()
+      // 2-finger tap issues RMB order at the primary finger location
+      if (e.touches.length >= 2 && rtsTouchId !== -1 && !rtsMoved && !rtsRmbFired) {
+        clearTimeout(rtsLongTimer)
+        rtsRmbFired = true
+        mousePressed |= 2 << 8
+        return
+      }
+      const t = e.changedTouches[0]
+      if (!t || rtsTouchId !== -1) return
+      rtsTouchId = t.identifier
+      mouseX = t.clientX - rect.left
+      mouseY = t.clientY - rect.top
+      rtsStartX = mouseX
+      rtsStartY = mouseY
+      rtsMoved = false
+      rtsRmbFired = false
+      rtsPanBtn = 0
+      const sidebarW = rect.width < 780 ? 176 : 216
+      const inSidebar = mouseX >= rect.width - sidebarW
+      if (!inSidebar) {
+        clearTimeout(rtsLongTimer)
+        rtsLongTimer = setTimeout(() => {
+          if (rtsTouchId !== -1 && !rtsMoved && !rtsRmbFired) {
+            rtsRmbFired = true
+            mousePressed |= 2 << 8
+          }
+        }, 320)
+      }
+      return
+    }
     for (const t of Array.from(e.changedTouches)) {
       if (lookTouchId === -1) {
         lookTouchId = t.identifier
@@ -1190,6 +1246,25 @@
 
   function onCanvasTouchMove(e: TouchEvent) {
     if (paused || netModalOpen) return
+    if (directPointerTouch) {
+      e.preventDefault()
+      const rect = glCanvas.getBoundingClientRect()
+      for (const t of Array.from(e.changedTouches)) {
+        if (t.identifier === rtsTouchId) {
+          mouseX = t.clientX - rect.left
+          mouseY = t.clientY - rect.top
+          if (!rtsMoved && Math.hypot(mouseX - rtsStartX, mouseY - rtsStartY) > 12) {
+            rtsMoved = true
+            clearTimeout(rtsLongTimer)
+            const sidebarW = rect.width < 780 ? 176 : 216
+            rtsPanBtn = rtsStartX >= rect.width - sidebarW ? 1 : 4
+            mouseHeld |= rtsPanBtn
+            if (rtsPanBtn === 1) mousePressed |= 1 << 8
+          }
+        }
+      }
+      return
+    }
     for (const t of Array.from(e.changedTouches)) {
       if (t.identifier === lookTouchId) {
         mouseDx += (t.clientX - lookLastX) * 1.8
@@ -1201,6 +1276,20 @@
   }
 
   function onCanvasTouchEnd(e: TouchEvent) {
+    if (directPointerTouch) {
+      for (const t of Array.from(e.changedTouches)) {
+        if (t.identifier === rtsTouchId) {
+          const wasTap = !rtsMoved && !rtsRmbFired
+          clearRtsTouch()
+          if (wasTap && !paused && !netModalOpen) {
+            mouseHeld |= 1
+            mousePressed |= 1 << 8
+            rtsTapRelease = true
+          }
+        }
+      }
+      return
+    }
     for (const t of Array.from(e.changedTouches)) {
       if (t.identifier === lookTouchId) lookTouchId = -1
     }
@@ -1335,6 +1424,10 @@
               timeMs: now - startTime,
             }
             pressedLo = pressedHi = mousePressed = 0
+            if (rtsTapRelease) {
+              mouseHeld &= ~1
+              rtsTapRelease = false
+            }
             mouseDx = mouseDy = wheelY = 0
             const inbox: NetInMessage[] = net?.drainInbox() ?? []
             runtime.step(dt, input, inbox)
@@ -1384,6 +1477,7 @@
       cancelAnimationFrame(raf)
       clearTimeout(saveTimer)
       clearTimeout(noticeTimer)
+      clearTimeout(rtsLongTimer)
       sessionsAbort?.abort()
       hostAbort?.abort()
       worldAbort?.abort()
