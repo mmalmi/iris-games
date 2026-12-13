@@ -11,14 +11,17 @@ export class SynthPlayer {
   private active?: SynthSource
   private filter: BiquadFilterNode
 
-  constructor(private readonly ctx: AudioContext) {
+  constructor(
+    private readonly ctx: AudioContext,
+    output: AudioNode,
+  ) {
     this.level = ctx.createGain()
     this.level.gain.value = 0
     this.pan = ctx.createStereoPanner()
     this.filter = ctx.createBiquadFilter()
     this.filter.type = 'highpass'
     this.filter.frequency.value = 35
-    this.filter.connect(this.level).connect(this.pan).connect(ctx.destination)
+    this.filter.connect(this.level).connect(this.pan).connect(output)
   }
 
   update(source?: SynthSource) {

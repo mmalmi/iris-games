@@ -1,0 +1,87 @@
+<script lang="ts">
+  import './styles.css'
+  import Icon from './Icon.svelte'
+  import { arcade, gameLibrary } from './entries'
+  import { parseWatch } from './live/links'
+  import type { Account } from './accounts'
+  import Live from './live/Live.svelte'
+  import Profile from './live/Profile.svelte'
+  const pond = arcade() === 'pond'
+  const watch = parseWatch(location.hash)
+  let paused = false,
+    streaming = false
+  let audio: MediaStream | undefined
+  let account: Account | undefined
+  function pause(active: boolean) {
+    paused = active
+    if (!active) canvas()?.focus({ preventScroll: true })
+  }
+  function canvas() {
+    return document.querySelector<HTMLCanvasElement>('canvas[data-pond]')!
+  }
+</script>
+
+<svelte:head>
+  <title>{pond ? 'Pond Hop' : 'Watch live'} · Iris Games</title>
+  <link rel="icon" href="./games.svg" />
+</svelte:head>
+<svelte:window onhashchange={() => location.reload()} />
+{#if pond}
+  {#await import('./pond/Pond.svelte') then Game}
+    <svelte:component
+      this={Game.default}
+      {paused}
+      audioTap={(track: MediaStream | undefined) => (audio = track)}
+    />
+    <div class="bar">
+      <a class="glass" href={gameLibrary}><Icon name="back" size={18} />Games</a>
+      <Live game="Pond Hop" getCanvas={canvas} {account} {audio} {pause} bind:streaming />
+      {#if !streaming}<Profile bind:account {pause} />{/if}
+    </div>
+  {/await}
+{:else if watch}
+  <Live {watch} />
+{:else}
+  <section>
+    <h1>Invalid stream link</h1>
+    <a class="glass" href={gameLibrary}>Back to Games</a>
+  </section>
+{/if}
+
+<style>
+  .bar {
+    position: absolute;
+    top: max(env(safe-area-inset-top), 12px);
+    left: 3%;
+    right: 3%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .bar :global(button),
+  .bar :global(dialog),
+  .bar a {
+    pointer-events: auto;
+  }
+  .bar :global(.glass) {
+    background: #052e35c9;
+    height: 40px;
+  }
+  .bar :global(.glass:hover) {
+    background: #05323a;
+  }
+  a {
+    color: white;
+    text-decoration: none;
+  }
+  .bar a {
+    margin-right: auto;
+    gap: 6px;
+    padding: 0 15px;
+  }
+  section {
+    text-align: center;
+    margin: 15vh auto;
+  }
+</style>

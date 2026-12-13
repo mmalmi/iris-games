@@ -46,6 +46,7 @@ export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin
     config: () => ({
       define: {
         __MATERIALS_NHASH__: JSON.stringify(nhash),
+        __LOCAL_GAME__: JSON.stringify(project !== 'examples/star-run'),
         __GAME_NHASH__: JSON.stringify(game.nhash),
         __GAME_TITLE__: JSON.stringify(game.title),
         __GAME_OBJECTIVE__: JSON.stringify(game.objective),

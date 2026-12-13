@@ -32,10 +32,8 @@ test('library, games and shared links stay on Games and load the player on deman
     'href',
     /^https:\/\/git\.iris\.to\/#\/npub1[a-z0-9]+\/iris-games\/docs\/games\.md$/,
   )
-  await expect(page.getByRole('link', { name: 'Play Star Run' })).toHaveAttribute(
-    'href',
-    catalog + '/' + link,
-  )
+  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute('href', './?pond')
+  await expect(page.getByText('Star Run')).toHaveCount(0)
   await page.evaluate(async () => {
     await Promise.all([...document.images].map((image) => image.decode()))
   })
@@ -52,16 +50,17 @@ test('library, games and shared links stay on Games and load the player on deman
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await page.getByRole('link', { name: 'Iris Worlds' }).click()
   await expect(page).toHaveURL(catalog + '/')
-  const documents = requests.filter((path) => path === '/').length
-  await page.getByRole('link', { name: 'Play Star Run' }).click()
-  await expect(page.getByRole('heading', { name: 'Star Run' })).toBeVisible()
-  await expect(page).toHaveURL(catalog + '/' + link)
-  expect(requests.filter((path) => path === '/')).toHaveLength(documents)
-  await page.getByRole('button', { name: 'Games', exact: true }).click()
+  await page.getByRole('link', { name: 'Play Pond Hop' }).click()
+  await expect(page).toHaveURL(catalog + '/?pond')
+  await expect(page.locator('canvas[data-pond]')).toBeVisible()
+  await page.getByRole('link', { name: 'Games', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+  // Existing links still open the retired sample in the package player.
+  const documents = requests.filter((path) => path === '/').length
   await page.goto(catalog + '/' + link)
   await expect(page).toHaveURL(catalog + '/' + link)
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
+  expect(requests.filter((path) => path === '/')).toHaveLength(documents)
   await page.goto(planet)
   await expect(page).toHaveURL(planet)
   await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()

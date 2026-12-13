@@ -19,7 +19,7 @@ const run = (bin, ...args) => JSON.parse(execFileSync(bin, args, { encoding: 'ut
 const packages = Object.values(run('pnpm', 'licenses', 'list', '--prod', '--json')).flat()
 for (const p of packages) {
   if (
-    !/^(@noble\/|@scure\/|@hashtree\/|@iris\/|@msgpack\/|@fontsource-variable\/|nostr-social-graph$|minidenticons$|nostr-tools$|svelte$|clsx$|esm-env$)/.test(
+    !/^(@fips\/|@noble\/|@scure\/|@hashtree\/|@iris\/|@msgpack\/|@fontsource-variable\/|nostr-social-graph$|minidenticons$|nostr-tools$|svelte$|clsx$|esm-env$)/.test(
       p.name,
     )
   )

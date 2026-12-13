@@ -1,14 +1,18 @@
 import { mount, unmount } from 'svelte'
-import { showLibrary } from './entries'
+import { arcade, showLibrary } from './entries'
 
 const target = document.getElementById('app')!
 
-if (showLibrary()) {
+if (arcade()) {
+  const { default: Arcade } = await import('./Arcade.svelte')
+  mount(Arcade, { target })
+} else if (showLibrary()) {
   const { default: Games } = await import('./Games.svelte')
   const library = mount(Games, { target, props: { playLocal: openPlayer } })
   let opened = false
   function openShared() {
-    if (!showLibrary()) void openPlayer().catch(() => location.reload())
+    if (arcade()) location.reload()
+    else if (!showLibrary()) void openPlayer().catch(() => location.reload())
   }
   window.addEventListener('hashchange', openShared)
   openShared()

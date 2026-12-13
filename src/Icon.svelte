@@ -2,6 +2,7 @@
   export let name: string
   export let size = 20
   const icons: Record<string, string> = {
+    live: 'M12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6ZM7.2 7.2a6.8 6.8 0 0 0 0 9.6M16.8 7.2a6.8 6.8 0 0 1 0 9.6M4.6 4.6a10.5 10.5 0 0 0 0 14.8M19.4 4.6a10.5 10.5 0 0 1 0 14.8',
     drop:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
     sort:'M3 5h11m-11 6h8m-8 6h5M18 5v15l-4-4m4 4 4-4',
     run:'M13 3a1.8 1.8 0 1 1 3.6 0 1.8 1.8 0 0 1-3.6 0ZM5 11l2-4 5.5-.5 4 5H21M13 7l-4 6 6 3-.8 5m-5-7-2 4H2',

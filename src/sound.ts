@@ -2,11 +2,11 @@ import type { SoundMix } from './ambience'
 import { SynthPlayer } from './synth-player'
 import { accent, impact, piano, layers, makeNoise, texture, tone, footfall, type Layer } from './synthesis'
 
-function channel(ctx: AudioContext, kind: Layer, noise: AudioBuffer) {
+function channel(ctx: AudioContext, kind: Layer, noise: AudioBuffer, output: AudioNode) {
   const level = ctx.createGain()
   const stereo = ctx.createStereoPanner()
   level.gain.value = 0
-  level.connect(stereo).connect(ctx.destination)
+  level.connect(stereo).connect(output)
   const stop = texture(kind, level, noise)
   let timer: number | undefined
   function playAccent() {
@@ -34,6 +34,22 @@ function channel(ctx: AudioContext, kind: Layer, noise: AudioBuffer) {
 
 export class Sound {
   private audio?: AudioContext
+  private output?: GainNode
+  private tap?: MediaStreamAudioDestinationNode
+  capture() {
+    if (!this.tap && this.audio && this.output) {
+      this.tap = this.audio.createMediaStreamDestination()
+      this.output.connect(this.tap)
+    }
+    return this.tap?.stream
+  }
+
+  stopCapture() {
+    if (!this.tap) return
+    this.output?.disconnect(this.tap)
+    for (const track of this.tap.stream.getTracks()) track.stop()
+    this.tap = undefined
+  }
   private synth?: SynthPlayer
   private noise?: AudioBuffer
   private cues?: GainNode
@@ -48,7 +64,9 @@ export class Sound {
     if (this.enabled === enabled) return
     if (!this.audio) {
       this.audio = new AudioContext()
-      this.synth = new SynthPlayer(this.audio)
+      this.output = this.audio.createGain()
+      this.output.connect(this.audio.destination)
+      this.synth = new SynthPlayer(this.audio, this.output)
     }
     this.enabled = enabled
     this.sync()
@@ -69,7 +87,7 @@ export class Sound {
     }
     void this.audio.resume()
     this.cues = this.audio.createGain()
-    this.cues.connect(this.audio.destination)
+    this.cues.connect(this.output!)
     this.scene(this.mix)
   }
 
@@ -84,7 +102,7 @@ export class Sound {
       if (target && target.gain > 0) {
         if (!track) {
           this.noise ??= makeNoise(ctx)
-          track = channel(ctx, kind, this.noise)
+          track = channel(ctx, kind, this.noise, this.output!)
           this.tracks.set(kind, track)
         }
         if (this.fading.has(kind)) {
@@ -168,6 +186,7 @@ export class Sound {
   }
 
   dispose() {
+    this.stopCapture()
     this.silence()
     this.synth?.dispose()
     void this.audio?.close()

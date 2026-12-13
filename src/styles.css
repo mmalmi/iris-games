@@ -1089,6 +1089,29 @@ form input {
 .compact-audio {
   display: none;
 }
+@media (max-width: 448px) {
+  header .glass.broadcast {
+    position: absolute;
+    right: 0;
+    top: 46px;
+  }
+  .brand {
+    white-space: nowrap;
+  }
+  header .brand img {
+    display: none;
+  }
+}
+@media (max-width: 350px) {
+  header .glass:not(.square),
+  .landed header .glass:not(.square) {
+    padding: 0 7px;
+  }
+  header .brand,
+  .atlas header .brand {
+    font-size: 17px;
+  }
+}
 @media (max-width: 670px), (max-height: 540px) {
   .travel .compact-audio {
     display: inline-flex;

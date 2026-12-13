@@ -3,7 +3,7 @@
   import { worldHome } from './entries'
   import { featured, featuredName, featuredObjective } from './games'
   import worlds from './covers/worlds.webp'
-  import race from './covers/star-run.webp'
+  import pond from './covers/pond.webp'
 
   export let playLocal: (files: File[]) => Promise<void>
   const games = [
@@ -15,14 +15,15 @@
     },
     {
       name: featuredName,
-      url: location.origin + location.pathname + featured,
-      cover: race,
+      url: featured,
+      cover: pond,
       description: featuredObjective,
     },
   ]
   let picker: HTMLInputElement
   let message = ''
   let opening = false
+  let live = false
   async function select() {
     const files = picker.files
     if (!files?.length || opening) return
@@ -74,7 +75,7 @@
     </header>
     <section aria-label="Game library">
       {#each games as game, i}
-        <a href={game.url} class="cover" class:sunset={i === 1} aria-label={'Play ' + game.name}>
+        <a href={game.url} class="cover" class:pond={i === 1} aria-label={'Play ' + game.name}>
           <img alt="" src={game.cover} width="864" height="1080" />
           <div class="details">
             <h2>{game.name}</h2>
@@ -90,6 +91,21 @@
       {/each}
     </section>
     <footer>
+      <button onclick={() => (live = true)}>
+        <svg
+          width="20"
+          height="20"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="#ff809a"
+          stroke-width="2"
+          stroke-linecap="round"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="3" fill="#ff809a" />
+          <path d="M7 7a7 7 0 0 0 0 10M17 7a7 7 0 0 1 0 10M4 4a11 11 0 0 0 0 16M20 4a11 11 0 0 1 0 16" />
+        </svg>Live streams
+      </button>
       <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
       <button onclick={() => picker.click()} disabled={opening}>
         <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -104,6 +120,13 @@
     </footer>
   </div>
 </main>
+{#if live}
+  {#await import('./live/Directory.svelte') then Directory}
+    <svelte:component this={Directory.default} close={() => (live = false)} />
+  {:catch}
+    <p role="alert">Couldn’t load live streams. Refresh to try again.</p>
+  {/await}
+{/if}
 
 <style>
   main {
@@ -194,8 +217,8 @@
     background: var(--base);
     box-shadow: 0 18px 48px #02030e44;
   }
-  .sunset {
-    --base: #24151f;
+  .pond {
+    --base: #072527;
   }
   .cover img,
   .cover::after {
@@ -213,6 +236,9 @@
     border-radius: inherit;
     background: linear-gradient(transparent 35%, #080914ab 62%, var(--base) 83%);
     box-shadow: inset 0 0 0 1px #ffffff24;
+  }
+  .cover.pond img {
+    object-position: 50% 9%;
   }
   .details {
     padding: 7%;
@@ -248,8 +274,8 @@
     border-radius: 30px;
     text-shadow: none;
   }
-  .sunset .play {
-    background: #ffcc89;
+  .pond .play {
+    background: #ffe479;
   }
   .cover:hover .play,
   .cover:focus-visible .play {
@@ -258,9 +284,14 @@
   footer {
     margin-top: clamp(16px, 3vh, 32px);
     text-align: center;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
   }
   button {
-    margin: auto;
+    margin: 0;
     padding: 0 18px;
     border-radius: 22px;
     background: #ffffff09;
@@ -351,6 +382,12 @@
     }
     footer {
       margin-top: 14px;
+      gap: 6px;
+    }
+    footer button {
+      font-size: 14px;
+      padding: 0 10px;
+      gap: 6px;
     }
   }
 </style>

@@ -1,0 +1,207 @@
+import { strict as assert } from 'node:assert'
+import { hkdfSync } from 'node:crypto'
+import { test } from 'node:test'
+import { v2 as nip44 } from 'nostr-tools/nip44'
+import { createWrap, unwrapEvent, wrapEvent } from 'nostr-tools/nip59'
+import {
+  finalizeEvent,
+  getEventHash,
+  getPublicKey,
+  verifyEvent,
+  type Event,
+  type EventTemplate,
+} from 'nostr-tools/pure'
+import { LiveChat } from '../src/live/chat.ts'
+
+function identity(byte: number) {
+  const key = new Uint8Array(32).fill(byte)
+  const pubkey = getPublicKey(key)
+  return {
+    key,
+    pubkey,
+    getPublicKey: () => pubkey,
+    signEvent: (draft: EventTemplate) => finalizeEvent(draft, key),
+    nip44Encrypt: (recipient: string, text: string) =>
+      nip44.encrypt(text, nip44.utils.getConversationKey(key, recipient)),
+  }
+}
+
+const author = identity(1)
+const viewer = identity(2)
+const address = '30311:' + author.pubkey + ':evening'
+const secret = 'ab'.repeat(33)
+// Independent implementation of the Iris Video link room derivation.
+const roomKey = new Uint8Array(
+  hkdfSync('sha256', Buffer.from(secret, 'hex'), 'iris-video/link-chat/v1', address, 32),
+)
+const recipient = getPublicKey(roomKey)
+const draft = { kind: 1311, tags: [['a', address]], created_at: 1700000000, content: 'The fires are lit.' }
+
+test('public chat signs 1311 and 7 events, handles early reactions and counts each emoji once per author', async () => {
+  const chat = new LiveChat(address)
+  assert.deepEqual(chat.filters, [
+    { kinds: [1311], '#a': [address], limit: 40 },
+    { kinds: [7], '#a': [address], limit: 40 },
+  ])
+  const message = await chat.post('  evening  ', author)
+  assert.equal(message.kind, 1311)
+  assert.equal(message.content, 'evening')
+  assert.deepEqual(message.tags, [['a', address]])
+  assert.equal(chat.receive(message), true)
+  assert.equal(chat.receive(message), false)
+  const heart = await chat.react(message.id, '❤️', viewer)
+  assert.equal(heart.kind, 7)
+  assert.equal(heart.content, '+')
+  assert.deepEqual(heart.tags, [
+    ['a', address],
+    ['e', message.id],
+    ['p', author.pubkey],
+    ['k', '1311'],
+  ])
+  const other = new LiveChat(address)
+  assert.equal(other.receive(heart), false)
+  assert.equal(other.receive(message), true)
+  for (const content of ['', '+', '❤', '❤️']) {
+    assert.equal(other.receive(viewer.signEvent({ ...heart, content })), false)
+  }
+  for (const emoji of ['😂', '👏', '😮'])
+    assert.equal(other.receive(await chat.react(message.id, emoji, viewer)), true)
+  assert.equal(other.receive(await chat.react(message.id, '👏', author)), true)
+  const row = other.rows(viewer.pubkey)[0]
+  assert.deepEqual(
+    row.reactions.map((r) => [r.emoji, r.count, r.mine]),
+    [
+      ['❤️', 1, true],
+      ['😂', 1, true],
+      ['👏', 2, true],
+      ['😮', 1, true],
+    ],
+  )
+  row.reactions[0].count = 99
+  assert.deepEqual(other.rows(author.pubkey)[0].reactions[0], { emoji: '❤️', count: 1, mine: false })
+  await assert.rejects(chat.react(message.id, '-', viewer))
+  await assert.rejects(chat.react(heart.id, '😮', viewer))
+})
+
+test('relay input and local signers are verified even with a cached verification symbol', async () => {
+  const chat = new LiveChat(address)
+  const event = author.signEvent({ ...draft })
+  assert.ok(verifyEvent(event))
+  for (const bad of [
+    { ...event, content: 'mutated' },
+    { ...event, sig: 'a'.repeat(128) },
+    { ...event, id: 'g'.repeat(64) },
+    { ...event, tags: [null] },
+    null,
+    {},
+    { ...event, tags: Array(17).fill(['a', address]) },
+    author.signEvent({ ...draft, created_at: Math.floor(Date.now() / 1000) + 3600 }),
+    author.signEvent({ ...draft, content: '  ' }),
+    author.signEvent({ ...draft, content: 'x'.repeat(2001) }),
+    author.signEvent({ ...draft, tags: [['a', address + '-other']] }),
+  ])
+    assert.equal(chat.receive(bad as Event), false)
+  assert.deepEqual(chat.rows(''), [])
+  await assert.rejects(chat.post('  ', author))
+  await assert.rejects(chat.post('x'.repeat(2001), author))
+  await assert.rejects(chat.post('text', { ...viewer, signEvent: author.signEvent }))
+  await assert.rejects(
+    chat.post('text', { ...author, signEvent: (d) => author.signEvent({ ...d, content: 'changed' }) }),
+  )
+  assert.equal(chat.receive(event), true)
+})
+
+test('keeps only the latest forty rows in deterministic order despite out-of-order history', () => {
+  const chat = new LiveChat(address)
+  const events = Array.from({ length: 42 }, (_, i) =>
+    author.signEvent({ ...draft, content: String(i), created_at: draft.created_at + Math.floor(i / 2) }),
+  )
+  for (const e of [...events].reverse()) chat.receive(e)
+  assert.deepEqual(
+    chat.rows('').map((r) => r.id),
+    events
+      .slice(2)
+      .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+      .map((e) => e.id),
+  )
+  assert.equal(chat.receive(events[0]), false)
+})
+
+test('link messages and reactions interoperate with NIP-59 without sending public metadata', async () => {
+  const chat = new LiveChat(address, secret)
+  assert.deepEqual(chat.filters, [{ kinds: [1059], '#p': [recipient], limit: 80 }])
+  const wire = await chat.post(draft.content, author)
+  const post = unwrapEvent(wire, roomKey)
+  assert.equal(post.kind, 1311)
+  assert.equal(post.pubkey, author.pubkey)
+  assert.equal(post.content, draft.content)
+  assert.deepEqual(post.tags, draft.tags)
+  assert.equal(chat.receive(wire), true)
+  const reaction = await chat.react(post.id, '👏', viewer)
+  assert.equal(unwrapEvent(reaction, roomKey).kind, 7)
+  const other = new LiveChat(address, secret.toUpperCase())
+  for (const event of [wire, reaction]) {
+    assert.equal(event.kind, 1059)
+    assert.ok(verifyEvent(event))
+    assert.deepEqual(event.tags, [['p', recipient]])
+    for (const text of [draft.content, post.id, address, secret, viewer.pubkey, author.pubkey, '👏'])
+      assert.ok(!JSON.stringify(event).includes(text))
+    assert.equal(new LiveChat(address).receive(event), false)
+    assert.equal(new LiveChat(address, secret.slice(2)).receive(event), false)
+    assert.equal(new LiveChat(address + '-other', secret).receive(event), false)
+    assert.equal(other.receive({ ...event, sig: 'a'.repeat(128) }), false)
+    assert.equal(other.receive(event), true)
+    assert.equal(other.receive(event), false)
+  }
+  assert.deepEqual(other.rows(viewer.pubkey)[0].reactions[2], { emoji: '👏', count: 1, mine: true })
+  const incoming = wrapEvent({ ...draft, content: 'from another client' }, viewer.key, recipient)
+  assert.equal(other.receive(incoming), true)
+  assert.equal(other.rows('')[0].text, 'from another client')
+})
+
+test('no plaintext fallback, cross-room substitution, forged seals or impersonated rumors', async () => {
+  for (const key of ['', '00', 'gg'.repeat(32), 'aa'.repeat(34)])
+    assert.throws(() => new LiveChat(address, key))
+  const chat = new LiveChat(address, secret)
+  await assert.rejects(chat.post('text', { ...author, nip44Encrypt: undefined }), /NIP-44/)
+  await assert.rejects(chat.post('text', { ...author, nip44Encrypt: (_, text) => text }))
+  await assert.rejects(chat.post('text', { ...author, signEvent: viewer.signEvent }))
+  assert.equal(chat.receive(author.signEvent({ ...draft })), false)
+  assert.equal(
+    chat.receive(wrapEvent({ ...draft, tags: [['a', address + '-other']] }, viewer.key, recipient)),
+    false,
+  )
+  const message = { ...draft, pubkey: author.pubkey }
+  const rumor = { ...message, id: getEventHash(message) }
+  function seal(sender: typeof author, payload: unknown) {
+    return sender.signEvent({
+      kind: 13,
+      tags: [],
+      created_at: draft.created_at,
+      content: sender.nip44Encrypt(recipient, JSON.stringify(payload)),
+    })
+  }
+  for (const bad of [
+    seal(viewer, rumor),
+    seal(author, { ...rumor, id: '1'.repeat(64) }),
+    { ...seal(author, rumor), sig: 'a'.repeat(128) },
+    seal(author, { ...rumor, tags: null }),
+    seal(author, null),
+  ])
+    assert.equal(chat.receive(createWrap(bad, recipient)), false)
+  assert.deepEqual(chat.rows(''), [])
+  assert.equal(chat.receive(createWrap(seal(author, rumor), recipient)), true)
+  assert.equal(chat.receive(createWrap(seal(author, rumor), recipient)), false)
+})
+
+test('a 32-byte broadcast secret accepts a full-length Unicode message without plaintext fallback', async () => {
+  const stream = '30311:' + author.pubkey + ':02' + 'd7'.repeat(32)
+  const chat = new LiveChat(stream, secret.slice(2))
+  const text = '🔥'.repeat(1000)
+  const wire = await chat.post(text, author)
+  assert.equal(wire.kind, 1059)
+  assert.equal(chat.receive({ ...wire, content: 'A'.repeat(50000) }), false)
+  assert.equal(chat.receive(wire), true)
+  assert.equal(chat.rows('')[0].text, text)
+  assert.throws(() => new LiveChat('not-an-address', secret))
+})

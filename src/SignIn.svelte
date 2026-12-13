@@ -7,6 +7,7 @@
   export let current: Account | undefined
   export let select: (account: Account) => void
   export let back: () => void
+  export let allowGuestEdit = true
 
   let profiles: Account[] = []
   let loading = supported,
@@ -165,7 +166,7 @@
     </fieldset>
     {#if busy}<p role="status">Connecting…</p>{/if}
   {/if}
-  {#if !creating}
+  {#if !creating && allowGuestEdit}
     <button class="wide guest" onclick={back}>{current ? 'Back to explorer' : 'Customize guest'}</button>
   {/if}
 </div>

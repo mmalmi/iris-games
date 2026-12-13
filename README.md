@@ -2,15 +2,31 @@
 
 [Source on Iris Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games)
 
-[Iris Games](https://games.iris.to) is a static game library. Choose **Iris Worlds** or **Star Run**, or open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
+[Iris Games](https://games.iris.to) is a static game library. Choose **Iris Worlds** or **Pond Hop**, or open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
 
 Both games and their shared links open directly on games.iris.to. Existing worlds.iris.to links still work there. Each site keeps its own browser saves, inventory and local multiplayer rooms. A game opened from a folder runs in the current tab. Its files stay on your device.
+
+## Pond Hop
+
+[Play Pond Hop](https://games.iris.to/?pond). Tap the pond, click or press Space when the next lily pad or log glows. The position at takeoff decides the landing. A perfect jump earns two points. The gaps get tighter as you go. After a splash, hop to retry. Your best score and sound setting stay in this browser.
+
+Pond Hop is a built-in 2D game with a dedicated canvas renderer. The original Star Run package stays available as a [creator example](examples/star-run) and through existing links.
+
+## Live streams
+
+Choose **Stream game** in either game, then **Go live**. Copy the watch link and close the panel to play. Open it again for stream chat, reactions and **End stream**. Players can use a temporary guest identity or explicitly choose their signed-in profile. The stream captures the game canvas and game sound only. Viewers start muted. Keep the game tab visible to keep video moving.
+
+- **Link only** is the default. Anyone with the complete link can watch and read the encrypted chat. The link carries a secret in the fragment. Treat it as an invitation and share it privately.
+- **Public** publishes a live activity and makes the game discoverable under **Live streams**. Anyone can save the announcement, chat messages and reactions. Closing the tab abruptly may leave a listing visible until its 12-minute timeout.
+
+The browser sends VP8 video and optional Opus sound over authenticated FIPS sessions with Iris Calls framing. A stream serves up to six viewers directly, with no central recording. WebCodecs support and upload bandwidth limit playback. Direct connections may reveal IP addresses to peers. No camera, microphone or screen permission is needed. Opening a watch link shows a preview screen. The viewer connects only after pressing **Watch stream**.
+
+Public chat uses the same address as Iris Video, with kind 30311 live activities, 1311 messages and kind 7 reactions. The public chat panel links to Iris Video. Link-only chat uses its NIP-44 seals and NIP-59 envelopes. Relays can retain encrypted envelopes. Planet chat, positions and inventory stay separate. Public discovery requests a bounded set of recent signed events and constructs watch links locally. Game content cannot select a network service or start a broadcast.
 
 ## Iris Worlds
 
 [Play Iris Worlds](https://games.iris.to/?worlds) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
 
-- **Play Star Run** from the library or **My worlds → Star Run**. Run down the road to pick up speed with each star. The game uses a planet recipe, WebAssembly rules and a pinned physics engine.
 - **Explore** with WASD. Hold Shift to sprint or press C to toggle walking. The running figure toggles sprint on touchscreens. Rest or jog to recover stamina. Click after landing to capture the mouse and press Esc to release it. Dragging still works. Jump with Space and toss a ball with F.
 - **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit. Your current planet, view and spot stay saved across reloads in this browser.
 - **Remix** a starter planet from orbit. Try “A snowy forest with a lighthouse, three moons, low gravity, 6 km across.” Adjust the sliders and save in this browser.
@@ -78,6 +94,6 @@ pnpm e2e
 
 The test server binds to loopback. Browser tests use full Chromium for pointer lock, an isolated loopback relay, a mocked model response and disposable browser contexts. The sign-in test serves both origins locally with a temporary Iris Kit vault. Release archives for Iris Kit, the social graph and Hashtree are pinned by URL and SHA-512 in pnpm-lock.yaml. The benchmark checks the shipped WASM module and reports idle, walking and active physics step timings. Run it on a quiet machine for comparisons.
 
-The static site is built in `dist/`. Both domains share the existing `iris-worlds` Pages project. Deploy tested output with `pnpm release:site` from a clean, published master commit. Keep the WASM and web client from the same build. Third-party notices ship in `THIRD_PARTY.txt`. The library covers are in-game captures of the starting planet and the Star Run course.
+The static site is built in `dist/`. Both domains share the existing `iris-worlds` Pages project. Deploy tested output with `pnpm release:site` from a clean, published master commit. Keep the WASM and web client from the same build. Third-party notices ship in `THIRD_PARTY.txt`. The library uses a capture of the starting planet and a scene drawn by the Pond Hop renderer. Regenerate the pond cover with `node scripts/pond-cover.mjs`.
 
 The [surface art pack](https://games.iris.to/materials.json) is a public Hashtree directory. Use its `nhash` with a read-only store that fetches `./blocks/<sha256>` relative to the manifest and verifies each hash. The directory includes `sources.json` with CC0 asset links, checksums and conversion settings. The client pins the root at build time and loads images on landing. World links cannot add hosts, replace the pack or supply executable content. Mirroring requires copying the blocks as well as the root identifier.

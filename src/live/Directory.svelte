@@ -1,0 +1,115 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import { followDirectory, type Directory } from './directory'
+  import Icon from '../Icon.svelte'
+  export let close: () => void
+  let dialog: HTMLDialogElement
+  let streams: ReturnType<Directory['streams']> = []
+  let status = 'Looking for live games…'
+  onMount(() => {
+    dialog.showModal()
+    return followDirectory((list, message) => {
+      streams = list
+      status = message
+    })
+  })
+</script>
+
+<dialog bind:this={dialog} onclose={close} aria-label="Live streams">
+  <div>
+    <h2>Live streams</h2>
+    <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
+  </div>
+  {#each streams as item (item.link)}
+    <a href={'./' + item.link}>
+      <Icon name="live" size={23} /><span
+        ><bdi>{item.title}</bdi><small>Player {item.host.slice(0, 8)}</small></span
+      ><Icon name="right" />
+    </a>
+  {:else}
+    <p role="status">{status}</p>
+  {/each}
+  <p>To share your game, open it and choose <strong><Icon name="live" size={16} /> Stream game</strong>.</p>
+</dialog>
+
+<style>
+  dialog {
+    width: min(380px, 82vw);
+    padding: 22px;
+    border-radius: 22px;
+    background: #14162d;
+    border: 1px solid #ffffff24;
+    color: #fff;
+    max-height: 75dvh;
+    font:
+      450 16px/1.45 'Outfit Variable',
+      sans-serif;
+  }
+  dialog::backdrop {
+    background: #03041aa8;
+    backdrop-filter: blur(8px);
+  }
+  h2 {
+    margin: 0;
+    font-size: 24px;
+    letter-spacing: -0.03em;
+  }
+  div,
+  a,
+  strong,
+  button {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  div {
+    justify-content: space-between;
+  }
+  button {
+    border: 0;
+    background: #ffffff0b;
+    padding: 10px;
+    border-radius: 99px;
+    color: white;
+    cursor: pointer;
+  }
+  a {
+    background: #ffffff09;
+    margin-top: 12px;
+    border-radius: 15px;
+    padding: 12px;
+    color: #ff7f96;
+    text-decoration: none;
+  }
+  a:hover,
+  button:hover {
+    background: #ffffff17;
+  }
+  span {
+    flex: 1;
+    overflow-wrap: anywhere;
+    color: white;
+    font-size: 18px;
+  }
+  small {
+    display: block;
+    color: #a6aacd;
+    font-size: 14px;
+  }
+  p {
+    color: #c6cae3;
+    font-size: 15px;
+  }
+  p:last-child {
+    padding-top: 15px;
+    border-top: 1px solid #ffffff20;
+    margin-bottom: 0;
+  }
+  strong {
+    display: inline-flex;
+    gap: 4px;
+    vertical-align: middle;
+    color: #fff;
+    font-weight: 580;
+  }
+</style>

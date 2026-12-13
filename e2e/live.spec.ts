@@ -1,0 +1,205 @@
+import { once } from 'node:events'
+import { expect, test, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
+import { matchFilters, type Filter } from 'nostr-tools/filter'
+import { verifyEvent, type Event } from 'nostr-tools/pure'
+import { WebSocket } from 'ws'
+import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed.ts'
+
+// Disable LAN candidates so the loopback FIPS route carries the media.
+test.use({
+  serviceWorkers: 'block',
+  launchOptions: {
+    args: ['--enable-unsafe-swiftshader', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+  },
+})
+test.setTimeout(50000)
+
+// A single isolated NIP-01 store for both intercepted relay URLs. Keep the
+// raw requests too, to check that no link credentials escape via a filter.
+class Relay {
+  readonly wire: string[] = []
+  readonly events = new Map<string, Event>()
+  private readonly clients = new Map<WebSocketRoute, Map<string, Filter[]>>()
+  accept(socket: WebSocketRoute) {
+    const subscriptions = new Map<string, Filter[]>()
+    this.clients.set(socket, subscriptions)
+    socket.onClose(() => this.clients.delete(socket))
+    socket.onMessage((raw) => {
+      this.wire.push(raw.toString())
+      const [op, data, ...filters] = JSON.parse(raw.toString())
+      if (op === 'CLOSE') subscriptions.delete(data)
+      if (op === 'REQ') {
+        subscriptions.set(data, filters)
+        for (const e of this.events.values())
+          if (matchFilters(filters, e)) socket.send(JSON.stringify(['EVENT', data, e]))
+        socket.send(JSON.stringify(['EOSE', data]))
+      }
+      if (op === 'EVENT') {
+        const event: Event = data
+        const valid = verifyEvent(event)
+        socket.send(JSON.stringify(['OK', event.id, valid, valid ? '' : 'bad signature']))
+        if (!valid || this.events.has(event.id)) return
+        this.events.set(event.id, event)
+        for (const [client, requests] of this.clients)
+          for (const [id, filters] of requests)
+            if (matchFilters(filters, event)) client.send(JSON.stringify(['EVENT', id, event]))
+      }
+    })
+  }
+}
+
+// Never use connectToServer. The only network socket opened by this bridge
+// targets a freshly allocated loopback port, independent of the requested URL.
+async function bridge(socket: WebSocketRoute, seed: string) {
+  const local = new WebSocket(seed, { perMessageDeflate: false })
+  local.on('error', () => void socket.close())
+  local.on('close', () => void socket.close())
+  local.on('message', (data) =>
+    socket.send(Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data)),
+  )
+  socket.onMessage((data) => {
+    if (local.readyState === WebSocket.OPEN) local.send(data)
+  })
+  socket.onClose(() => local.terminate())
+  await once(local, 'open')
+}
+
+async function isolate(context: BrowserContext, base: string, seed: string, relay: Relay) {
+  expect(new URL(base).hostname).toBe('127.0.0.1')
+  expect(new URL(seed).hostname).toBe('127.0.0.1')
+  const sockets: string[] = []
+  const blocked: string[] = []
+  await context.route('**/*', (route) => {
+    const url = new URL(route.request().url())
+    if (url.origin === base) return route.continue()
+    blocked.push(url.origin)
+    return route.abort()
+  })
+  await context.routeWebSocket('**/*', (socket) => {
+    const url = new URL(socket.url()).href
+    sockets.push(url)
+    if (url === 'wss://fips1.iris.to/fips') return bridge(socket, seed)
+    if (url === 'wss://temp.iris.to/' || url === 'wss://relay.damus.io/') return relay.accept(socket)
+    if (url !== 'wss://fips2.iris.to/fips') blocked.push(url)
+    return socket.close()
+  })
+  return { sockets, blocked }
+}
+
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+async function expectPlayback(page: Page) {
+  const canvas = page.locator('canvas[data-playing=true]')
+  await expect(canvas).toBeVisible({ timeout: 20000 })
+  const sample = () =>
+    canvas.evaluate((element: HTMLCanvasElement) => {
+      const ctx = element.getContext('2d')!
+      const { data } = ctx.getImageData(0, 0, element.width, element.height)
+      const pixels = new Uint32Array(data.buffer)
+      const values: number[] = []
+      for (let i = 0; i < pixels.length; i += 79) values.push(pixels[i])
+      return values
+    })
+  const initial = await sample()
+  expect(new Set(initial).size).toBeGreaterThan(16)
+  await expect
+    .poll(async () => (await sample()).filter((value, i) => value !== initial[i]).length)
+    .toBeGreaterThan(8)
+}
+
+for (const [visibility, game] of [
+  ['Link only', 'Pond Hop'],
+  ['Public', 'Pond Hop'],
+  ['Link only', 'Iris Worlds'],
+]) {
+  test(
+    visibility + ' ' + game + ' broadcast carries gameplay, chat and reactions across two isolated contexts',
+    async ({ browser, page, baseURL }) => {
+      const privateStream = visibility === 'Link only'
+      const failures: string[] = []
+      page.on('pageerror', (error) => failures.push(error.message))
+      const relay = new Relay()
+      const guest = await browser.newContext({ serviceWorkers: 'block' })
+      const seed = await startLocalFipsWebSocketSeed()
+      try {
+        const hostNetwork = await isolate(page.context(), baseURL!, seed.url, relay)
+        const viewerNetwork = await isolate(guest, baseURL!, seed.url, relay)
+        await page.goto(game === 'Pond Hop' ? '/?pond' : '/?worlds')
+        if (game === 'Iris Worlds') {
+          await button(page, 'Land').click()
+          await expect(page.locator('canvas[data-view=surface]')).toBeVisible()
+        }
+        await button(page, 'Stream game').click()
+        const mode = page.getByRole('radio', { name: visibility })
+        if (!privateStream) await mode.check({ timeout: 4000 })
+        await expect(mode).toBeChecked()
+        expect(hostNetwork.sockets).toEqual([])
+        await button(page, 'Go live').click()
+        const field = page.getByLabel('Watch link')
+        await expect(field).toHaveValue(/^http:.*#watch=/)
+        const link = await field.inputValue()
+        const url = new URL(link)
+        expect(url.origin).toBe(baseURL)
+        const [host, peer, secret] = url.hash.slice('#watch='.length).split('.')
+        expect(!!secret).toBe(privateStream)
+        await button(page, 'Close').click()
+        if (game === 'Pond Hop') {
+          await page.keyboard.press('Space')
+          await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-score', '1')
+        }
+        const viewer = await guest.newPage()
+        viewer.on('pageerror', (error) => failures.push(error.message))
+        if (!privateStream) {
+          await viewer.goto('/?games')
+          await button(viewer, 'Live streams').click()
+          const entry = viewer.getByRole('link', { name: /Pond Hop.*Player/ })
+          await expect(entry).toHaveAttribute('href', './' + url.hash)
+          await entry.click()
+          await expect(viewer).toHaveURL(link)
+        } else await viewer.goto(link)
+        await expect(button(viewer, 'Watch stream')).toBeVisible()
+        if (privateStream) expect(viewerNetwork.sockets).toEqual([])
+        expect(viewerNetwork.sockets.some((url) => url.includes('/fips'))).toBe(false)
+        await button(viewer, 'Watch stream').click()
+        await page.bringToFront()
+        await expectPlayback(viewer)
+        expect(seed.connectedPeers()).toHaveLength(2)
+        await button(page, 'Stream game').click()
+        const message = 'Greetings from the lily pads'
+        const input = page.getByLabel('Stream message')
+        await input.fill(message)
+        await input.press('Enter')
+        await expect(viewer.getByText(message, { exact: true })).toBeVisible()
+        await button(viewer, 'React ❤️').click()
+        await expect(button(page, 'React ❤️')).toContainText('1')
+        await button(page, 'End stream').click()
+        await expect(viewer.getByText('Stream ended', { exact: true })).toBeVisible()
+        const events = () => [...relay.events.values()]
+        if (privateStream) {
+          expect(events().map((e) => e.kind)).toEqual([1059, 1059])
+          const capture = relay.wire.join('\n')
+          for (const hidden of [message, host, peer, secret, '❤️']) expect(capture).not.toContain(hidden)
+        } else {
+          const status = (state: string) =>
+            events().find((e) => e.kind === 30311 && e.tags.some((t) => t[0] === 'status' && t[1] === state))
+          await expect.poll(() => !!status('ended')).toBe(true)
+          const live = status('live')!
+          expect(live.pubkey).toBe(host)
+          expect(live.tags).toContainEqual(['d', peer])
+          expect(live.tags).toContainEqual(['r', link])
+          expect(status('ended')!.created_at).toBeGreaterThan(live.created_at)
+          const post = events().find((e) => e.kind === 1311)!
+          expect(post.content).toBe(message)
+          expect(post.tags).toContainEqual(['a', '30311:' + host + ':' + peer])
+          const reaction = events().find((e) => e.kind === 7)!
+          expect(reaction.content).toBe('+')
+          expect(reaction.tags).toContainEqual(['e', post.id])
+        }
+        expect([...hostNetwork.blocked, ...viewerNetwork.blocked]).toEqual([])
+        expect(failures).toEqual([])
+      } finally {
+        await Promise.all([guest.close(), page.close()])
+        await seed.close()
+      }
+    },
+  )
+}

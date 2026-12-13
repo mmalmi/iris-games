@@ -5,10 +5,16 @@ const onWorlds = location.origin === worldsOrigin
 export const gameLibrary = onGames || onWorlds ? gamesOrigin + '/' : './?games'
 export const worldHome = onGames ? './?worlds' : './'
 
+export function arcade() {
+  if (location.hash.startsWith('#watch=')) return 'watch'
+  if (!location.hash && location.search === '?pond') return 'pond'
+  return ''
+}
+
 // Both sites serve the same static build. A shared link always plays on
 // the host that received it, even when opened from the library in this tab.
 export function showLibrary() {
-  if (location.hash.startsWith('#game=') || location.hash.startsWith('#nhash1')) return false
+  if (arcade() || location.hash.startsWith('#game=') || location.hash.startsWith('#nhash1')) return false
   return onGames
     ? !new URLSearchParams(location.search).has('worlds')
     : !onWorlds && location.search === '?games'

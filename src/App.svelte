@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import './styles.css'
-  import { gameLibrary, onGames, showLibrary, worldHome } from './entries'
+  import { arcade, gameLibrary, onGames, showLibrary, worldHome } from './entries'
+  import Live from './live/Live.svelte'
   import { Game } from './game'
   import type { GamePackage } from './game-package'
   import type { Effects } from './worker-physics'
@@ -206,6 +207,16 @@
     draftColor = '',
     peerCount = 0
   let account: Account | undefined
+  let streaming = false
+  let broadcastPanel = false
+  $: streamAudio = streaming && volume && ready && landed ? sound.capture() : undefined
+  $: if (!streaming) sound.stopCapture()
+  function pauseForStream(active: boolean) {
+    broadcastPanel = active
+    game.paused = active
+    if (active) game.releaseMouse()
+    else if (landed) canvas.focus({ preventScroll: true })
+  }
   const startup = new AbortController()
   let aim: HTMLDivElement, modal: HTMLDialogElement
   let locked = false
@@ -719,6 +730,7 @@
     notice('Saved to My worlds on this device')
   }
   function keyboard(e: KeyboardEvent) {
+    if (broadcastPanel) return
     if (
       e.key === 'Tab' &&
       !e.altKey &&
@@ -878,7 +890,7 @@
     if (e.key === libraryKey || e.key === null) reloadLibrary()
   }}
   onhashchange={() => {
-    if (showLibrary() || gamePackage || gameLink || location.hash.startsWith('#game=')) {
+    if (arcade() || showLibrary() || gamePackage || gameLink || location.hash.startsWith('#game=')) {
       location.reload()
       return
     }
@@ -904,7 +916,8 @@
   {#if !ready}
     <section class="loading" role="status">
       <img alt="" src="./orbit.svg" width="56" />{failure || 'Finding your planet…'}
-      {#if failure && (gameLink || folder)}<button class="accent" onclick={goHome}>Back to {backLabel}</button>{/if}
+      {#if failure && (gameLink || folder)}<button class="accent" onclick={goHome}>Back to {backLabel}</button
+        >{/if}
     </section>
   {:else}
     <header>
@@ -940,14 +953,22 @@
               ><Icon name="share" /></button
             >{/if}
         {:else if gamePackage}
-          <button class="glass library" onclick={goHome}
-            ><Icon name="back" size={18} />{backLabel}</button
-          >
+          <button class="glass library" onclick={goHome}><Icon name="back" size={18} />{backLabel}</button>
         {:else}
           <button class="glass library" onclick={() => open('library')}
             ><Icon name="library" size={18} /> My worlds</button
           >
         {/if}
+        {#key account?.pubkey}
+          <Live
+            game={gamePackage ? 'Game' : 'Iris Worlds'}
+            getCanvas={() => canvas}
+            audio={streamAudio}
+            {account}
+            pause={pauseForStream}
+            bind:streaming
+          />
+        {/key}
         <button
           class="glass square volume"
           aria-label={volume ? 'Mute audio' : 'Enable audio'}
@@ -1299,7 +1320,7 @@
     <button
       class="saveItem gameEntry"
       onclick={() => {
-        location.hash = featured
+        location.assign(featured)
       }}
       ><Icon name="star" size={28} /><span>{featuredName}<small>{featuredObjective}</small></span><Icon
         name="right"
