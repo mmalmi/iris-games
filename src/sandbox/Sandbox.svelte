@@ -77,6 +77,21 @@
     parseSaveHash,
     type SaveSigner,
   } from './storage'
+  import {
+    DEFAULT_ESCAPE_ALIAS,
+    ESCAPE_ALIAS_ACTION,
+    escapeAliasStorageKey,
+    formatKeyLabel,
+    fullscreenHint,
+    isAllowedEscapeAlias,
+    pointerUnlockHint,
+    readEscapeAlias,
+    resolvePhysicalKey,
+    shouldLockEscape,
+    supportsFullscreen,
+    supportsKeyboardLock,
+    syncEscapeKeyboardLock,
+  } from './escape'
 
   export let bundle: PreparedSandbox
 
@@ -95,6 +110,13 @@
   let rebindingAction = ''
   let keyOverrides: Record<string, string> = {} // physicalKeyCode -> defaultGameKeyCode
   let actionToKey: Record<string, string> = {} // action -> currently bound physicalKeyCode
+  let escapeAlias = DEFAULT_ESCAPE_ALIAS
+  let fullscreenSupported = false
+  let keyboardLockSupported = false
+  let fullscreen = false
+  let keyboardLocked = false
+  let keyboardLockSeq = 0
+  let pointerLockHintShown = false
   let social: Community
   let unread = false
   let account: Account | undefined
@@ -192,6 +214,8 @@
   let mousePressed = 0
   let touchMoveX = 0
   let touchMoveY = 0
+  let heldEscapeCodes = new Set<string>()
+  let escapePulseFrames = 0
 
   // Touch tracking
   let moveTouchId = -1
@@ -432,14 +456,56 @@
     return location.origin + location.pathname + location.search + formatJoin(target)
   }
 
+  async function updateKeyboardLock(): Promise<boolean> {
+    const wantLock = shouldLockEscape({
+      fullscreen,
+      paused,
+      modalOpen: netModalOpen || controlsModalOpen || savesModalOpen,
+    })
+    const seq = ++keyboardLockSeq
+    const locked = await syncEscapeKeyboardLock(wantLock)
+    if (seq !== keyboardLockSeq) {
+      if (locked) void syncEscapeKeyboardLock(false)
+      return false
+    }
+    keyboardLocked = locked
+    return locked
+  }
+
+  async function toggleFullscreen() {
+    if (!fullscreenSupported) return
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen()
+      } else {
+        await document.documentElement.requestFullscreen()
+      }
+    } catch {
+      flash('Could not change fullscreen mode.')
+    }
+  }
+
+  async function onFullscreenChange() {
+    const wasFullscreen = fullscreen
+    fullscreen = Boolean(document.fullscreenElement)
+    const locked = await updateKeyboardLock()
+    if (!wasFullscreen && fullscreen) {
+      flash(fullscreenHint({ keyboardLocked: locked, escapeAlias }))
+      glCanvas?.focus({ preventScroll: true })
+    }
+  }
+
   function pause(active: boolean) {
     paused = active
     if (active) {
       keysLo = keysHi = mouseHeld = 0
+      heldEscapeCodes.clear()
+      escapePulseFrames = 0
       if (document.pointerLockElement === glCanvas) document.exitPointerLock()
     } else {
       glCanvas?.focus({ preventScroll: true })
     }
+    void updateKeyboardLock()
   }
 
   function openNetModal(tab: 'host' | 'world' | 'sessions' = 'host') {
@@ -1010,6 +1076,16 @@
     }
     actionToKey = act
     keyOverrides = rev
+    escapeAlias = readEscapeAlias(typeof localStorage !== 'undefined' ? localStorage : undefined, bundle.gameId)
+  }
+
+  function saveEscapeAlias(code: string) {
+    escapeAlias = code
+    try {
+      localStorage.setItem(escapeAliasStorageKey(bundle.gameId), code)
+    } catch {
+      /* Storage optional. */
+    }
   }
 
   function saveKeyBindings(next: Record<string, string>) {
@@ -1024,6 +1100,7 @@
   function resetKeyBindings() {
     try {
       localStorage.removeItem(bindingsKey())
+      localStorage.removeItem(escapeAliasStorageKey(bundle.gameId))
     } catch {
       /* Storage optional. */
     }
@@ -1031,13 +1108,16 @@
     rebuildKeyMap()
   }
 
-  function formatKeyCode(code: string) {
-    if (code.startsWith('Key')) return code.slice(3)
-    if (code.startsWith('Digit')) return code.slice(5)
-    if (code.startsWith('Arrow')) return code.slice(5)
-    if (code === 'ShiftLeft' || code === 'ShiftRight') return 'Shift'
-    if (code === 'ControlLeft' || code === 'ControlRight') return 'Ctrl'
-    return code
+  function sendGameEscape() {
+    if (controlsModalOpen) closeControlsModal()
+    if (netModalOpen) closeNetModal()
+    if (savesModalOpen) closeSavesModal()
+    if (paused) pause(false)
+    audio?.unlock()
+    const bit = 1 << KEY_LO.Escape
+    if (!(keysLo & bit)) pressedLo |= bit
+    keysLo |= bit
+    escapePulseFrames = 2
   }
 
   function openControlsModal() {
@@ -1055,7 +1135,21 @@
   }
 
   function setKey(code: string, down: boolean) {
-    const mapped = keyOverrides[code] ?? code
+    const mapped = resolvePhysicalKey(code, keyOverrides, escapeAlias)
+    if (mapped === 'Escape') {
+      const bit = 1 << KEY_LO.Escape
+      if (down) {
+        heldEscapeCodes.add(code)
+        if (!(keysLo & bit)) pressedLo |= bit
+        keysLo |= bit
+      } else {
+        heldEscapeCodes.delete(code)
+        if (heldEscapeCodes.size === 0 && escapePulseFrames === 0) {
+          keysLo &= ~bit
+        }
+      }
+      return true
+    }
     const lo = KEY_LO[mapped]
     if (lo !== undefined) {
       if (down) {
@@ -1086,6 +1180,18 @@
         rebindingAction = ''
         return
       }
+      if (rebindingAction === ESCAPE_ALIAS_ACTION) {
+        if (e.code === 'Backspace' || e.code === 'Delete') {
+          rebindingAction = ''
+          saveEscapeAlias('')
+          return
+        }
+        if (isAllowedEscapeAlias(e.code)) {
+          rebindingAction = ''
+          saveEscapeAlias(e.code)
+        }
+        return
+      }
       if (KEY_LO[e.code] !== undefined || KEY_HI[e.code] !== undefined) {
         const next = { ...actionToKey, [rebindingAction]: e.code }
         rebindingAction = ''
@@ -1098,7 +1204,15 @@
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
     audio?.unlock()
     if (setKey(e.code, true)) {
-      if (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow')) e.preventDefault()
+      if (
+        e.code === 'Escape' ||
+        e.code === 'Space' ||
+        e.code === 'Tab' ||
+        e.code.startsWith('Arrow') ||
+        (escapeAlias && e.code === escapeAlias)
+      ) {
+        e.preventDefault()
+      }
     }
   }
 
@@ -1141,7 +1255,20 @@
   }
 
   function onPointerLockChange() {
+    const wasLocked = pointerLocked
     pointerLocked = document.pointerLockElement === glCanvas
+    if (
+      wasLocked &&
+      !pointerLocked &&
+      !pointerLockHintShown &&
+      !paused &&
+      !netModalOpen &&
+      !controlsModalOpen &&
+      !savesModalOpen
+    ) {
+      pointerLockHintShown = true
+      flash(pointerUnlockHint({ escapeAlias, keyboardLockSupported }))
+    }
   }
 
   // Touch handlers
@@ -1319,6 +1446,9 @@
 
   onMount(() => {
     rebuildKeyMap()
+    fullscreenSupported = supportsFullscreen()
+    keyboardLockSupported = supportsKeyboardLock()
+    fullscreen = Boolean(document.fullscreenElement)
     touchMode =
       bundle.spec.touchControls !== 'none' &&
       (window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window)
@@ -1424,6 +1554,12 @@
               timeMs: now - startTime,
             }
             pressedLo = pressedHi = mousePressed = 0
+            if (escapePulseFrames > 0) {
+              escapePulseFrames--
+              if (escapePulseFrames === 0 && heldEscapeCodes.size === 0) {
+                keysLo &= ~(1 << KEY_LO.Escape)
+              }
+            }
             if (rtsTapRelease) {
               mouseHeld &= ~1
               rtsTapRelease = false
@@ -1444,6 +1580,8 @@
 
     const onBlur = () => {
       keysLo = keysHi = mouseHeld = 0
+      heldEscapeCodes.clear()
+      escapePulseFrames = 0
     }
     const onHide = () => {
       if (document.visibilityState === 'hidden') {
@@ -1468,6 +1606,7 @@
     window.addEventListener('blur', onBlur)
     window.addEventListener('pagehide', onPageHide)
     document.addEventListener('pointerlockchange', onPointerLockChange)
+    document.addEventListener('fullscreenchange', onFullscreenChange)
     document.addEventListener('visibilitychange', onHide)
 
     return () => {
@@ -1482,11 +1621,13 @@
       hostAbort?.abort()
       worldAbort?.abort()
       void publisher?.stop()
+      void syncEscapeKeyboardLock(false)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
       window.removeEventListener('pagehide', onPageHide)
       document.removeEventListener('pointerlockchange', onPointerLockChange)
+      document.removeEventListener('fullscreenchange', onFullscreenChange)
       document.removeEventListener('visibilitychange', onHide)
       net?.close()
       runtime?.stop()
@@ -1511,6 +1652,9 @@
     data-net={netStatus}
     data-peers={netPeers}
     data-frames={frameCount}
+    data-fullscreen={fullscreen ? '1' : '0'}
+    data-keyboard-lock={keyboardLocked ? '1' : '0'}
+    data-escape-alias={escapeAlias}
     tabindex="0"
     bind:this={glCanvas}
     onmousedown={onMouseDown}
@@ -1555,11 +1699,40 @@
     <button class="glass square" aria-label={muted ? 'Unmute' : 'Mute'} onclick={toggleMute}>
       <Icon name={muted ? 'muted' : 'sound'} />
     </button>
-    {#if bundle.spec.controls.length}
-      <button class="glass square" aria-label="Controls" title="Controls & keybinds" onclick={openControlsModal}>
-        <Icon name="help" />
+    {#if fullscreenSupported}
+      <button
+        class="glass square fs-btn"
+        aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+        aria-pressed={fullscreen}
+        title={fullscreen
+          ? 'Exit fullscreen'
+          : keyboardLockSupported
+            ? 'Fullscreen (captures Esc for game)'
+            : 'Fullscreen'}
+        onclick={toggleFullscreen}
+      >
+        <svg
+          aria-hidden="true"
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          {#if fullscreen}
+            <path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" />
+          {:else}
+            <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />
+          {/if}
+        </svg>
       </button>
     {/if}
+    <button class="glass square" aria-label="Controls" title="Controls & keybinds" onclick={openControlsModal}>
+      <Icon name="help" />
+    </button>
     <button
       class="glass square"
       class:unread
@@ -1949,6 +2122,12 @@
 
 <dialog
   bind:this={controlsDialog}
+  oncancel={(e) => {
+    if (rebindingAction) {
+      e.preventDefault()
+      rebindingAction = ''
+    }
+  }}
   onclose={() => {
     controlsModalOpen = false
     rebindingAction = ''
@@ -1960,8 +2139,22 @@
     <h2>Controls</h2>
     <button aria-label="Close" onclick={closeControlsModal}><Icon name="close" /></button>
   </div>
-  <p>Click any action and press a new key to rebind it for this game.</p>
+  <p class="controls-note">
+    {#if keyboardLockSupported}
+      Shift+Tab opens Iris Games. Fullscreen captures Esc taps for the game (hold Esc to exit).
+    {:else}
+      Shift+Tab opens Iris Games. Use the Esc alias or Send Esc when the browser captures Esc.
+    {/if}
+  </p>
   <div class="binds">
+    <button
+      class="bind-row"
+      class:listening={rebindingAction === ESCAPE_ALIAS_ACTION}
+      onclick={() => (rebindingAction = rebindingAction === ESCAPE_ALIAS_ACTION ? '' : ESCAPE_ALIAS_ACTION)}
+    >
+      <span>Game Esc alias</span>
+      <kbd>{rebindingAction === ESCAPE_ALIAS_ACTION ? 'Press key · Backspace clears' : formatKeyLabel(escapeAlias)}</kbd>
+    </button>
     {#each bundle.spec.controls as binding}
       <button
         class="bind-row"
@@ -1969,12 +2162,13 @@
         onclick={() => (rebindingAction = rebindingAction === binding.action ? '' : binding.action)}
       >
         <span>{binding.action}</span>
-        <kbd>{rebindingAction === binding.action ? 'Press key…' : formatKeyCode(actionToKey[binding.action] ?? binding.key)}</kbd>
+        <kbd>{rebindingAction === binding.action ? 'Press key…' : formatKeyLabel(actionToKey[binding.action] ?? binding.key)}</kbd>
       </button>
     {/each}
   </div>
   <div class="row">
-    <button class="secondary" onclick={resetKeyBindings}>Reset defaults</button>
+    <button class="secondary" onclick={sendGameEscape}>Send Esc</button>
+    <button class="secondary" onclick={resetKeyBindings}>Reset</button>
     <button class="primary" onclick={closeControlsModal}>Done</button>
   </div>
 </dialog>
@@ -2411,6 +2605,11 @@
     color: #adb1cb;
     font-size: 14px;
   }
+  .controls-note {
+    color: #b7bcd9;
+    font-size: 13px;
+    margin: 0 0 10px;
+  }
   .binds {
     display: flex;
     flex-direction: column;
@@ -2498,6 +2697,9 @@
     .bar :global(.profile) {
       padding: 0 10px;
       max-width: 72px;
+    }
+    .fs-btn {
+      display: none;
     }
   }
   .pad {

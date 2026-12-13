@@ -39,6 +39,7 @@ function buildSandboxTestWasm(): Uint8Array {
   const section = (id: number, body: number[]) => bytes.push(id, ...uleb(body.length), ...body)
   const str = (s: string) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))]
   const i32Const = (v: number) => [0x41, ...sleb(v)]
+  const i32Load = (offset: number) => [0x28, 2, ...uleb(offset)]
   const i32Store = (offset: number) => [0x36, 2, ...uleb(offset)]
 
   // Types: 0 = (i32, i32) -> i32; 1 = (f32) -> i32; 2 = () -> i32; 3 = (i32) -> i32
@@ -118,9 +119,23 @@ function buildSandboxTestWasm(): Uint8Array {
     0x0b,
   ]
 
-  // step(dt): write 1 HUD_RECT (24 bytes) at 1024, set header.hud_len = 24, return 1 (STEP_RENDER)
+  // step(dt): count Escape rising edges (KEY_LO bit 21 in keysPressedLo at 256+24),
+  // write 2 HUD_RECTs (48 bytes) at 1024 (2nd rect encodes Escape count in R channel), return 1
   const stepCode: number[] = [
     0,
+    ...i32Const(256),
+    ...i32Load(24),
+    ...i32Const(1 << 21),
+    0x71, // i32.and
+    0x04,
+    0x40, // if (void)
+    ...i32Const(16000),
+    ...i32Const(16000),
+    ...i32Load(0),
+    ...i32Const(1),
+    0x6a, // i32.add
+    ...i32Store(0),
+    0x0b, // end if
     ...i32Const(1024),
     ...i32Const(1), // HUD_RECT
     ...i32Store(0),
@@ -139,9 +154,32 @@ function buildSandboxTestWasm(): Uint8Array {
     ...i32Const(1024),
     ...i32Const(0xff78ffd5 | 0), // green rect
     ...i32Store(20),
+    ...i32Const(1048),
+    ...i32Const(1), // HUD_RECT #2 (escape counter indicator)
+    ...i32Store(0),
+    ...i32Const(1048),
+    ...i32Const(0x43020000), // x = 130.0f
+    ...i32Store(4),
+    ...i32Const(1048),
+    ...i32Const(0x42800000), // y = 64.0f
+    ...i32Store(8),
+    ...i32Const(1048),
+    ...i32Const(0x41c00000), // w = 24.0f
+    ...i32Store(12),
+    ...i32Const(1048),
+    ...i32Const(0x41c00000), // h = 24.0f
+    ...i32Store(16),
+    ...i32Const(1048),
+    ...i32Const(0xff000000 | 0),
+    ...i32Const(16000),
+    ...i32Load(0),
+    ...i32Const(0xff),
+    0x71, // i32.and
+    0x72, // i32.or
+    ...i32Store(20),
     ...i32Const(64),
-    ...i32Const(24),
-    ...i32Store(44), // header.hud_len = 24
+    ...i32Const(48),
+    ...i32Store(44), // header.hud_len = 48
     ...i32Const(1),
     0x0b,
   ]
@@ -879,4 +917,112 @@ test('Option 2: dynamic host election and seamless 3-peer live host failover ove
     await Promise.allSettled([ctxA.close(), ctxB.close(), ctxC.close()])
     await seed.close()
   }
+})
+
+test('wasm-v1 supports fullscreen Escape keyboard lock, Esc alias rebinding, and Send Esc', async ({
+  page,
+  baseURL,
+}) => {
+  await page.addInitScript(() => {
+    const calls: string[] = []
+    let fsEl: Element | null = null
+    ;(window as unknown as Record<string, unknown>).__kbCalls = calls
+    Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, get: () => true })
+    Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => fsEl })
+    Element.prototype.requestFullscreen = async function () {
+      fsEl = this
+      document.dispatchEvent(new Event('fullscreenchange'))
+    }
+    document.exitFullscreen = async () => {
+      fsEl = null
+      document.dispatchEvent(new Event('fullscreenchange'))
+    }
+    Object.defineProperty(navigator, 'keyboard', {
+      configurable: true,
+      value: {
+        async lock(keys?: readonly string[]) {
+          calls.push('lock:' + (keys ?? []).join(','))
+        },
+        unlock() {
+          calls.push('unlock')
+        },
+      },
+    })
+  })
+
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto(baseURL! + '/' + pin)
+  const openDialog = page.getByRole('dialog', { name: 'Open game' })
+  await expect(openDialog).toBeVisible({ timeout: 15000 })
+  await openDialog.getByRole('button', { name: 'Play' }).click()
+
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+  await expect(canvas).toHaveAttribute('data-escape-alias', 'Backslash')
+
+  const readEscCount = () =>
+    page.evaluate(() => {
+      const hud = document.querySelector('canvas.hud') as HTMLCanvasElement | null
+      const ctx = hud?.getContext('2d')
+      if (!hud || !ctx) return -1
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      return ctx.getImageData(Math.round(140 * dpr), Math.round(74 * dpr), 1, 1).data[0]
+    })
+
+  await expect.poll(readEscCount).toBe(0)
+
+  // 1. Direct Escape key reaches the WASM guest.
+  await page.keyboard.press('Escape')
+  await expect.poll(readEscCount).toBe(1)
+
+  // 2. Default Esc alias (Backslash) reaches the WASM guest as Escape.
+  await page.keyboard.press('Backslash')
+  await expect.poll(readEscCount).toBe(2)
+
+  // 3. Controls modal allows rebinding Esc alias (F10), cancelling rebind with Escape, and Send Esc.
+  await page.getByRole('button', { name: 'Controls' }).click()
+  const controlsDialog = page.getByRole('dialog', { name: 'Controls' })
+  await expect(controlsDialog).toBeVisible()
+  const aliasRow = controlsDialog.getByRole('button', { name: /Game Esc alias/ })
+  await aliasRow.click()
+  await expect(aliasRow).toContainText('Press key')
+  // Pressing Escape while listening cancels rebinding without closing Controls.
+  await page.keyboard.press('Escape')
+  await expect(controlsDialog).toBeVisible()
+  await expect(aliasRow).toContainText('\\')
+  // Rebind Game Esc alias to F10.
+  await aliasRow.click()
+  await page.keyboard.press('F10')
+  await expect(aliasRow).toContainText('F10')
+  await expect(canvas).toHaveAttribute('data-escape-alias', 'F10')
+  // Send Esc closes Controls and injects an Escape pulse into the WASM guest.
+  await controlsDialog.getByRole('button', { name: 'Send Esc' }).click()
+  await expect(controlsDialog).not.toBeVisible()
+  await expect.poll(readEscCount).toBe(3)
+
+  // Rebound F10 alias reaches the WASM guest; old Backslash no longer triggers Escape.
+  await page.keyboard.press('Backslash')
+  await page.waitForTimeout(120)
+  expect(await readEscCount()).toBe(3)
+  await page.keyboard.press('F10')
+  await expect.poll(readEscCount).toBe(4)
+
+  // 4. Fullscreen captures Escape via Chromium Keyboard Lock, unlocks during modals, and re-locks on close.
+  await page.getByRole('button', { name: 'Fullscreen' }).click()
+  await expect(canvas).toHaveAttribute('data-fullscreen', '1')
+  await expect(canvas).toHaveAttribute('data-keyboard-lock', '1')
+  await expect(page.getByRole('status')).toContainText('Tap Esc for game, hold Esc to exit')
+
+  await page.getByRole('button', { name: 'Controls' }).click()
+  await expect(canvas).toHaveAttribute('data-keyboard-lock', '0')
+  await controlsDialog.getByRole('button', { name: 'Done' }).click()
+  await expect(canvas).toHaveAttribute('data-keyboard-lock', '1')
+
+  await page.getByRole('button', { name: 'Exit fullscreen' }).click()
+  await expect(canvas).toHaveAttribute('data-fullscreen', '0')
+  await expect(canvas).toHaveAttribute('data-keyboard-lock', '0')
+
+  const kbCalls = await page.evaluate(() => (window as unknown as { __kbCalls: string[] }).__kbCalls)
+  expect(kbCalls.filter((c) => c === 'lock:Escape').length).toBeGreaterThanOrEqual(2)
+  expect(kbCalls[kbCalls.length - 1]).toBe('unlock')
 })
