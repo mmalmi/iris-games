@@ -2,7 +2,9 @@
 
 [Source on Iris Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games)
 
-[Iris Games](https://games.iris.to) is a static game store. Press **/** to search by title, genre or publisher and use the heart to save a game on this device. Choose **Iris Worlds** or **Pond Hop**, browse community packages on Haps or open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
+[Iris Games](https://games.iris.to) is a static game store. Browse **Categories** or press **/** to search by title, genre or publisher. Select a screenshot to preview a game. Use the heart to save it on this device. **Library** brings together saved games and games in your local play history, with the most recently played first. Switch between list and grid views in either tab.
+
+Play **Iris Worlds** or **Pond Hop**, browse packages on Haps or open a local game folder. The store loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
 
 Both games and their shared links open directly on games.iris.to. Existing worlds.iris.to links still work there. Each site keeps its own browser saves, inventory and local multiplayer rooms. A game opened from a folder runs in the current tab. Its files stay on your device.
 
@@ -93,7 +95,7 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open the printed URL for the player or append `?games` for the library. On games.iris.to the library is the default and `?worlds` opens the planet player. Shared game and planet fragments open directly on either site.
+Open the printed URL for the player, append `?games` for the store or `?library` for your collection. On games.iris.to the store is the default and `?worlds` opens the planet player. Shared game and planet fragments open directly on either site.
 
 ```sh
 pnpm check

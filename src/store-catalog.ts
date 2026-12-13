@@ -89,14 +89,20 @@ export function coverStyle(seed: string): { from: string; to: string; accent: st
   }
 }
 
+const genres: [string, RegExp][] = [
+  ['Strategy', /\b(rts|strategy)\b/],
+  ['Shooter', /\b(fps|shooter|deathmatch)\b/],
+  ['Sandbox', /voxel|block|craft|world|sandbox/],
+  ['Arcade', /hop|run|arcade|jump|race/],
+  ['Action', /\b(action|combat|battles?)\b/],
+]
+
 function inferTags(listing: Listing): { genre: string; mode: string } {
   const hay = (listing.name + ' ' + (listing.title ?? '') + ' ' + listing.description).toLowerCase()
-  const genre = /voxel|block|craft|classic|world|sandbox/.test(hay)
-    ? 'Sandbox'
-    : /hop|run|arcade|jump|race/.test(hay)
-      ? 'Arcade'
-      : 'Game'
-  const mode = /multiplayer|p2p|friends|co-?op/.test(hay) ? 'Multiplayer' : 'v' + listing.version
+  const genre = genres.find(([, pattern]) => pattern.test(hay))?.[0] ?? 'Game'
+  const mode = /multiplayer|p2p|friends|co-?op/.test(hay)
+    ? 'Multiplayer'
+    : /single[- ]?player/.test(hay) ? 'Single player' : 'v' + listing.version
   return { genre, mode }
 }
 
@@ -120,7 +126,7 @@ export function mergeStoreGames(
       // Keep bundled local art as offline-ready fallback while enriching with live Haps screenshots.
       byKey.set(key, {
         ...existing,
-        images: item.images.length ? item.images : existing.images,
+        images: [...new Set([...existing.images, ...item.images])],
         version: existing.version ?? item.version,
         updatedAt: item.updatedAt,
       })

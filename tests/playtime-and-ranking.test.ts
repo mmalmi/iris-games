@@ -33,7 +33,7 @@ import {
   trainGameLinearModel,
   type RankableGame,
 } from '../src/game-linear.ts'
-import { sortStoreGames, type StoreGame } from '../src/store-catalog.ts'
+import { mergeStoreGames, sortStoreGames, type StoreGame } from '../src/store-catalog.ts'
 import type { PublisherRelationship } from '../src/publisher-trust.ts'
 
 function memoryStorage(): HistoryStorage {
@@ -302,6 +302,33 @@ test('Bayesian Ridge linear model trains on gaming history, lifts unseen matchin
   assert.equal(resetModel.stage, 'insufficient-data')
   assert.equal(scoreGameLinear(resetModel, catalog).size, 0)
   assert.equal(readViewerHistory(viewer, storage).games[catalog[1].key].playSeconds, 5400)
+})
+
+test('store categories use specific genres and distinguish play modes from versions', () => {
+  const author = makePubkey()
+  const descriptions = [
+    'Classic strategy RTS with co-op.',
+    'Multiplayer shooter with deathmatch arenas.',
+    'Single-player action battles.',
+    'A voxel sandbox.',
+  ]
+  const listings = descriptions.map((description, i) => ({
+    author,
+    name: 'game-' + i,
+    description,
+    updatedAt: 1,
+    images: [],
+    version: '1.0.0',
+    payload: 'htree://nhash1test',
+    release: { version: '1.0.0', id: '0'.repeat(64), cid: '0'.repeat(64), target: 'iris-game-v1' },
+  }))
+  const games = mergeStoreGames([], listings, author, () => makeRel())
+  assert.deepEqual(games.map((game) => [game.genre, game.mode]), [
+    ['Strategy', 'Multiplayer'],
+    ['Shooter', 'Multiplayer'],
+    ['Action', 'Single player'],
+    ['Sandbox', 'v1.0.0'],
+  ])
 })
 
 test('sortStoreGames cleanly separates For you, Hot, Latest and Most played while demoting muted publishers', () => {
