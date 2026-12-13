@@ -3,6 +3,7 @@ import {
   DRAW_BYTES,
   INPUT_WORLD_ONLY_LOAD,
   MAX_DRAWS,
+  STEP_OPEN_MULTIPLAYER,
   STEP_RENDER,
   checkSlice,
   readAudioCues,
@@ -106,9 +107,14 @@ function handleStep(req: StepRequest) {
   view.setUint32(headerBase + 92, 0, true) // pcm_frames
 
   const t0 = performance.now()
-  const stepFlags = exportsObj.step(dt) | 0
+  let stepFlags = exportsObj.step(dt) | 0
   credit -= performance.now() - t0
   if (credit < 0) throw Error('Game exceeded CPU time budget')
+
+  // Check the original input packet, never the game's writable copy. A held
+  // button or a standing request must not reopen a dismissed dialog.
+  const { keysPressedLo, keysPressedHi, mouseButtons } = req.input
+  if (!(keysPressedLo || keysPressedHi || (mouseButtons & 0x700))) stepFlags &= ~STEP_OPEN_MULTIPLAYER
 
   // Re-acquire memory views in case WASM grew its linear memory during step.
   ;({ view, bytes } = memView())

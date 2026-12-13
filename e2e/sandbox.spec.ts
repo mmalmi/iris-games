@@ -13,7 +13,7 @@ import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 // - exports memory (min 2, max 4 pages), init(seed, role) -> 64, step(dt) -> 1
 // - populates AbiHeader at byte 64, sky gradient in SceneState at byte 512,
 //   and emits a HUD rect + network ping frame when connected.
-function buildSandboxTestWasm(): Uint8Array {
+function buildSandboxTestWasm(requestMenu = false): Uint8Array {
   const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
   const uleb = (n: number) => {
     const out: number[] = []
@@ -181,7 +181,8 @@ function buildSandboxTestWasm(): Uint8Array {
     ...i32Const(64),
     ...i32Const(48),
     ...i32Store(44), // header.hud_len = 48
-    ...i32Const(1),
+    // A game requesting the menu every frame must still need a fresh input edge.
+    ...i32Const(requestMenu ? 9 : 1),
     0x0b,
   ]
 
@@ -207,7 +208,7 @@ function buildSandboxTestWasm(): Uint8Array {
   return new Uint8Array(bytes)
 }
 
-async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string) {
+async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu = false) {
   const key = generateSecretKey()
   const manifest = {
     engine: 'wasm-v1',
@@ -220,7 +221,7 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string) {
   }
   const files = {
     'game.json': json(manifest),
-    'game.wasm': buildSandboxTestWasm(),
+    'game.wasm': buildSandboxTestWasm(requestMenu),
   }
   const { blocks, release, put } = await catalog(files)
   const pkg = release.package
@@ -289,6 +290,25 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string) {
     pin: gameQuery({ ...address, nhash: manifestHash(release.manifest) }),
   }
 }
+
+test('a game menu can request Multiplayer on a fresh press without starting a session', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page], undefined, true)
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  const dialog = page.getByRole('dialog', { name: 'Multiplayer' })
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await expect(dialog).toBeHidden()
+  await page.keyboard.press('Enter')
+  await expect(dialog).toBeVisible()
+  await expect(canvas).toHaveAttribute('data-role', 'solo')
+  await expect(canvas).toHaveAttribute('data-net', 'idle')
+  await dialog.getByRole('button', { name: 'Close' }).click()
+  const closed = Number(await canvas.getAttribute('data-frames'))
+  await expect.poll(async () => Number(await canvas.getAttribute('data-frames'))).toBeGreaterThan(closed + 3)
+  await expect(dialog).toBeHidden()
+  await canvas.click()
+  await expect(dialog).toBeVisible()
+})
 
 test('wasm-v1 Haps package runs in worker sandbox and connects host and guest over FIPS P2P', async ({
   context,

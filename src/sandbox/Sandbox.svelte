@@ -28,12 +28,14 @@
     watchPublishers,
   } from '../publisher-directory'
   import {
+    INPUT_MULTIPLAYER_MENU,
     KEY_HI,
     KEY_LO,
     ROLE_CLIENT,
     ROLE_HOST,
     ROLE_MESH,
     ROLE_SOLO,
+    STEP_OPEN_MULTIPLAYER,
     STEP_SAVE_DIRTY,
     type FramePacket,
     type InputPacket,
@@ -1306,6 +1308,13 @@
         if (frame.pcm && frame.pcmRate) audio?.playPcm(frame.pcm, frame.pcmRate)
         if (frame.netOut.length) net?.sendOutbox(frame.netOut)
         if (frame.stepFlags & STEP_SAVE_DIRTY) scheduleSave()
+        if (
+          (frame.stepFlags & STEP_OPEN_MULTIPLAYER) &&
+          bundle.spec.multiplayer &&
+          !paused &&
+          !anyModalOpen &&
+          document.hasFocus()
+        ) openNetModal()
       },
       stopped(reason: string) {
         failure = reason
@@ -1834,7 +1843,11 @@
               width: Math.round(w),
               height: Math.round(h),
               dpr,
-              flags: (pointerLocked ? 1 : 0) | (touchMode ? 2 : 0) | (!paused && !netModalOpen ? 4 : 0),
+              flags:
+                (pointerLocked ? 1 : 0) |
+                (touchMode ? 2 : 0) |
+                (!paused && !netModalOpen ? 4 : 0) |
+                (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0),
               keysLo: paused || netModalOpen ? 0 : keysLo,
               keysHi: paused || netModalOpen ? 0 : keysHi,
               keysPressedLo: paused || netModalOpen ? 0 : pressedLo,

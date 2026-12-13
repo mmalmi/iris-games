@@ -23,6 +23,7 @@ export const MAX_SAVE_BYTES = 4 * 1024 * 1024
 export const STEP_RENDER = 1 << 0
 export const STEP_POINTER_LOCK = 1 << 1
 export const STEP_SAVE_DIRTY = 1 << 2
+export const STEP_OPEN_MULTIPLAYER = 1 << 3
 
 export const MESH_OP_UPLOAD = 1
 export const MESH_OP_DELETE = 2
@@ -60,6 +61,7 @@ export const ROLE_CLIENT = 2
 export const ROLE_MESH = 3
 
 export const INPUT_WORLD_ONLY_LOAD = 1 << 3
+export const INPUT_MULTIPLAYER_MENU = 1 << 4
 
 export const KEY_LO: Record<string, number> = {
   KeyW: 0,

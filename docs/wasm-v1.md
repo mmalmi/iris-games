@@ -38,7 +38,7 @@ Compile with Rust (`--target wasm32-unknown-unknown`, `-C link-arg=--max-memory=
 
 - `memory`: bounded unshared linear memory (≤ 1024 pages = 64 MiB).
 - `init(seed: i32, role: i32) -> i32`: `role` is `0` (solo), `1` (host), or `2` (client). Returns the 8-byte-aligned byte offset of `AbiHeader` in linear memory.
-- `step(dt_ms: f32) -> i32`: advances simulation and fills output buffers. Return bitflags: `1` = render frame, `2` = pointer lock requested, `4` = save dirty.
+- `step(dt_ms: f32) -> i32`: advances simulation and fills output buffers. Return bitflags: `1` = render frame, `2` = pointer lock requested, `4` = save dirty, `8` = open the Multiplayer dialog.
 - Optional `load_save(len: i32) -> i32` and `write_save() -> i32` using `save_ptr`/`save_cap`.
 
 ## `AbiHeader` (128 bytes, little-endian, 8-byte aligned)
@@ -64,6 +64,8 @@ Compile with Rust (`--target wasm32-unknown-unknown`, `-C link-arg=--max-memory=
 - `DrawCall` (80 bytes): `mesh_id: u32`, `flags: u32` (`bit0=translucent`, `bit1=unlit`, `bit2=double_sided`, `bit3=overlay`, `bit4=alpha_cutout`, `bit5=lines`), `tint_rgba: u32`, `tex_override: u32`, `model: [f32; 16]`.
 
 ## Browser-hosted P2P multiplayer
+
+When `InputState.flags & 16` is set, a game can offer a Multiplayer menu item. Return `STEP_OPEN_MULTIPLAYER` (8) from `step` on the same frame as the player's key or mouse button press, including a touch action. The player opens its existing dialog only for multiplayer games with focus and no active overlay. Hosting, joining and sharing still require the player's choices. Older players leave the capability bit clear.
 
 Games never pick relays, URLs, or peer addresses. When a player hosts from the **Multiplayer** menu, Iris Games starts a FIPS P2P session (`#join=<host-fips-peer>.<secret>`), sets `InputState.net_role = 1` on the host's live worker, and forwards framed inbox/outbox packets (supporting both unreliable datagrams and reliable fragmented messages up to 64 KiB). Joining peers receive the host's `seed` in the handshake and boot the exact same verified `game.wasm` with `role = 2`.
 
