@@ -15,11 +15,14 @@ async function ready(page: Page, url = '/') {
   )
   console.log('first planet (ms)', Date.now() - now)
 }
-async function link(page: Page) {
+async function openShareLink(page: Page) {
   await button(page, 'Share planet').click()
   const field = page.getByLabel('Planet link')
   await expect(field).toHaveValue(/#nhash1/)
-  const url = await field.inputValue()
+  return field.inputValue()
+}
+async function link(page: Page) {
+  const url = await openShareLink(page)
   await button(page, 'Close').click()
   return url
 }
@@ -692,7 +695,9 @@ test('location, flight, objects and orbit view persist across reloads on desktop
     })
     await expect(mobile.getByLabel('Stars collected')).toHaveText('1 / 5')
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-    const mobileLink = await link(mobile)
+    // Keep the game paused through reload. Closing the dialog lets the avatar
+    // coast after joystick release, changing the position we just captured.
+    const mobileLink = await openShareLink(mobile)
     await mobile.reload()
     await expect(mobile.locator('main[data-ready=true]')).toBeVisible()
     await expect(mobile.locator('canvas')).toHaveAttribute('data-view', 'surface')
