@@ -17,7 +17,14 @@ export async function block(hash: Hash, limit: number, signal: AbortSignal) {
     redirect: 'error',
     credentials: 'omit',
   })
-  if (!response.ok || !response.body) throw Error('Missing block')
+  return checkedBlock(response, hash, limit)
+}
+
+export async function checkedBlock(response: Response, hash: Hash, limit: number) {
+  if (!response.ok || !response.body) {
+    await response.body?.cancel()
+    throw Error('Missing block')
+  }
   const reader = response.body.getReader()
   const buffer = new Uint8Array(limit)
   let length = 0

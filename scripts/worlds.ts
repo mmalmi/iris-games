@@ -1,14 +1,17 @@
 import { constants, copyFile, mkdir, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
-import { buildGame } from './game-pack.ts'
+import { basename, dirname, join, resolve } from 'node:path'
+import { packHaps } from './haps-pack.ts'
+import { buildGame, pondProject } from './game-pack.ts'
 
 const usage = `pnpm games new <projectDir>
 pnpm games check <projectDir>
 pnpm games export <projectDir> [outputDir]
 pnpm games build <projectDir> [outputDir]
+pnpm games pack <projectDir> <catalogDir>
 pnpm games dev <projectDir>
 
-Export writes the four game files. Build writes a pointer and a directory of Hashtree blocks.
+Export writes only runtime files. Build also packages Worlds as Hashtree blocks.
+Pack uses the Haps CLI and your local publisher key. It never publishes.
 Run pnpm physics once for the bundled engine. A project's own physics.wasm takes precedence.
 Compile only trusted rules.rs sources. To check a binary, supply rules.wasm without rules.rs.
 The build destination defaults to <projectDir>/dist. Use a fresh directory for each build.`
@@ -22,9 +25,10 @@ async function main() {
   const [command, project, dest, ...rest] = process.argv.slice(2)
   if (!command || command === '--help' || command === '-h') return console.log(usage)
   if (
-    !['new', 'check', 'build', 'export', 'dev'].includes(command) ||
+    !['new', 'check', 'build', 'export', 'dev', 'pack'].includes(command) ||
     !project ||
-    (dest !== undefined && (!['build', 'export'].includes(command) || !dest)) ||
+    (command === 'pack' && !dest) ||
+    (dest !== undefined && (!['build', 'export', 'pack'].includes(command) || !dest)) ||
     rest.length
   )
     throw Error(usage)
@@ -37,6 +41,17 @@ async function main() {
     for (const file of ['game.json', 'world.json', 'rules.rs']) {
       await copyFile(join('examples/star-run', file), join(dir, file), constants.COPYFILE_EXCL)
     }
+    const name = basename(dir)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .slice(0, 100)
+    await writeFile(
+      join(dir, 'haps.toml'),
+      'name = "' +
+        name +
+        '"\nversion = "0.1.0"\ntarget = "iris-game-v1"\ndescription = "A planet challenge."\n',
+      { flag: 'wx' },
+    )
     console.log('Created a game. Run pnpm physics once, then pnpm games dev ' + JSON.stringify(project))
     return
   }
@@ -49,7 +64,26 @@ async function main() {
     // The Vite plugin compiles the project. Print the exact root it serves.
     const nhash = JSON.parse(server.config.define!.__GAME_NHASH__)
     await server.listen()
-    console.log(server.resolvedUrls!.local[0] + '#game=' + nhash)
+    console.log(
+      server.resolvedUrls!.local[0] +
+        (server.config.define!.__LOCAL_GAME__ === 'true' ? '#game=' + nhash : '?pond'),
+    )
+    return
+  }
+  const pond = pondProject(dir)
+  if (command === 'pack') {
+    const { files } = pond ?? (await buildGame(dir))
+    await fresh(output)
+    const link = await packHaps(dir, files, output)
+    console.log('Packed locally. After publishing, play at ' + link)
+    return
+  }
+  if (pond) {
+    if (command !== 'check') {
+      await fresh(output)
+      await writeFile(join(output, 'game.json'), pond.files['game.json'], { flag: 'wx' })
+    }
+    console.log(pond.spec.title + ' · pond-v1')
     return
   }
   const { nhash, outputs, files } = await buildGame(dir)

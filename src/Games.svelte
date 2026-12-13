@@ -1,11 +1,19 @@
 <script lang="ts">
   import '@fontsource-variable/outfit'
-  import { worldHome } from './entries'
+  import type { Launch } from './game-import'
+  import { gameLibrary, hasPackageLink, worldHome } from './entries'
   import { featured, featuredName, featuredObjective } from './games'
   import worlds from './covers/worlds.webp'
   import pond from './covers/pond.webp'
 
-  export let playLocal: (files: File[]) => Promise<void>
+  export let playLocal: Launch
+  let linked = hasPackageLink()
+  let haps = linked
+  function closeHaps() {
+    haps = false
+    if (linked) history.replaceState(null, '', gameLibrary)
+    linked = false
+  }
   const games = [
     {
       name: 'Iris Worlds',
@@ -27,7 +35,7 @@
   async function select() {
     const files = picker.files
     if (!files?.length || opening) return
-    if (files.length > 16) {
+    if (files.length > 128) {
       message = 'Choose a single exported game folder.'
       picker.value = ''
       return
@@ -39,7 +47,7 @@
     } catch {
       opening = false
       picker.value = ''
-      message = 'Could not load the player. Reload and try again.'
+      message = 'Choose a game export or a Haps catalog with one game release.'
     }
   }
 </script>
@@ -91,7 +99,7 @@
       {/each}
     </section>
     <footer>
-      <button onclick={() => (live = true)}>
+      <button aria-label="Live streams" onclick={() => (live = true)}>
         <svg
           width="20"
           height="20"
@@ -104,22 +112,50 @@
         >
           <circle cx="12" cy="12" r="3" fill="#ff809a" />
           <path d="M7 7a7 7 0 0 0 0 10M17 7a7 7 0 0 1 0 10M4 4a11 11 0 0 0 0 16M20 4a11 11 0 0 1 0 16" />
-        </svg>Live streams
+        </svg><span>Live<span class="wide"> streams</span></span>
+      </button>
+      <button aria-label="Browse Haps" onclick={() => (haps = true)}>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <rect x="2" y="2" width="9" height="9" rx="2.5" /><rect
+            x="13"
+            y="2"
+            width="9"
+            height="9"
+            rx="2.5"
+          /><rect x="2" y="13" width="9" height="9" rx="2.5" /><rect
+            x="13"
+            y="13"
+            width="9"
+            height="9"
+            rx="2.5"
+          />
+        </svg><span><span class="wide">Browse </span>Haps</span>
       </button>
       <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
-      <button onclick={() => picker.click()} disabled={opening}>
+      <button
+        aria-label={opening ? 'Opening…' : 'Open game folder'}
+        onclick={() => picker.click()}
+        disabled={opening}
+      >
         <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
           <path d="M2 5a2 2 0 0 1 2-2h5l3 3h7a2 2 0 0 1 2 2v1H6a2 2 0 0 0-1.9 1.3L2 17Z" />
           <path
             d="M5.5 11.5A1 1 0 0 1 6.4 11h15.4a1 1 0 0 1 1 1.3l-2.5 7A2.4 2.4 0 0 1 18 21H4.4a1.6 1.6 0 0 1-1.5-2.1Z"
           />
         </svg>
-        {opening ? 'Opening…' : 'Open game folder'}
+        {#if opening}Opening…{:else}<span>Open <span class="wide">game </span>folder</span>{/if}
       </button>
       {#if message}<p role="alert">{message}</p>{/if}
     </footer>
   </div>
 </main>
+{#if haps}
+  {#await import('./Haps.svelte') then Haps}
+    <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} />
+  {:catch}
+    <p role="alert">Couldn’t load Haps. Refresh to try again.</p>
+  {/await}
+{/if}
 {#if live}
   {#await import('./live/Directory.svelte') then Directory}
     <svelte:component this={Directory.default} close={() => (live = false)} />
@@ -383,6 +419,9 @@
     footer {
       margin-top: 14px;
       gap: 6px;
+    }
+    .wide {
+      display: none;
     }
     footer button {
       font-size: 14px;

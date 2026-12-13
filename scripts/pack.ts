@@ -2,7 +2,7 @@ import { HashTree, LinkType, MemoryStore, nhashEncode, toHex, type DirEntry } fr
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
-import { buildGame } from './game-pack.ts'
+import { buildGame, pondProject } from './game-pack.ts'
 
 // Every block is public and stored just once. A Hashtree reader can use the
 // static /blocks/<sha256> files as a read-only store, including in dev.
@@ -35,7 +35,10 @@ export async function materialPack() {
 
 export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin> {
   const { nhash, outputs } = await materialPack()
-  const game = await buildGame(project)
+  const customPond = pondProject(project)
+  const pond = customPond ?? pondProject('examples/pond-hop')!
+  const localWorld = !customPond && project !== 'examples/star-run'
+  const game = await buildGame(customPond ? 'examples/star-run' : project)
   for (const [path, data] of game.outputs) outputs.set(path, data)
   outputs.set(
     'game.json',
@@ -46,10 +49,11 @@ export async function packsPlugin(project = 'examples/star-run'): Promise<Plugin
     config: () => ({
       define: {
         __MATERIALS_NHASH__: JSON.stringify(nhash),
-        __LOCAL_GAME__: JSON.stringify(project !== 'examples/star-run'),
+        __LOCAL_GAME__: JSON.stringify(localWorld),
+        __POND_GAME__: JSON.stringify(pond.files['game.json'].toString()),
         __GAME_NHASH__: JSON.stringify(game.nhash),
-        __GAME_TITLE__: JSON.stringify(game.title),
-        __GAME_OBJECTIVE__: JSON.stringify(game.objective),
+        __GAME_TITLE__: JSON.stringify(localWorld ? game.title : pond.spec.title),
+        __GAME_OBJECTIVE__: JSON.stringify(localWorld ? game.objective : pond.spec.objective),
       },
     }),
     configureServer(server) {

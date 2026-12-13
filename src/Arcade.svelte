@@ -1,3 +1,7 @@
+<script module lang="ts">
+  declare const __POND_GAME__: string
+</script>
+
 <script lang="ts">
   import './styles.css'
   import Icon from './Icon.svelte'
@@ -6,7 +10,9 @@
   import type { Account } from './accounts'
   import Live from './live/Live.svelte'
   import Profile from './live/Profile.svelte'
-  const pond = arcade() === 'pond'
+  import { parsePond, type PondSpec } from './pond/spec'
+  export let pond: { spec: PondSpec; scoreId: string } | undefined = undefined
+  const spec = pond?.spec ?? (arcade() === 'pond' ? parsePond(__POND_GAME__) : undefined)
   const watch = parseWatch(location.hash)
   let paused = false,
     streaming = false
@@ -22,20 +28,22 @@
 </script>
 
 <svelte:head>
-  <title>{pond ? 'Pond Hop' : 'Watch live'} · Iris Games</title>
+  <title>{spec?.title ?? 'Watch live'} · Iris Games</title>
   <link rel="icon" href="./games.svg" />
 </svelte:head>
 <svelte:window onhashchange={() => location.reload()} />
-{#if pond}
+{#if spec}
   {#await import('./pond/Pond.svelte') then Game}
     <svelte:component
       this={Game.default}
+      {spec}
+      scoreId={pond?.scoreId ?? ''}
       {paused}
       audioTap={(track: MediaStream | undefined) => (audio = track)}
     />
     <div class="bar">
       <a class="glass" href={gameLibrary}><Icon name="back" size={18} />Games</a>
-      <Live game="Pond Hop" getCanvas={canvas} {account} {audio} {pause} bind:streaming />
+      <Live game={spec.title} getCanvas={canvas} {account} {audio} {pause} bind:streaming />
       {#if !streaming}<Profile bind:account {pause} />{/if}
     </div>
   {/await}

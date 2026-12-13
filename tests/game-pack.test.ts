@@ -36,7 +36,7 @@ function project(t: TestContext) {
   const dir = join(tmp, 'my game')
   const result = cli('new', dir)
   assert.equal(result.status, 0, result.stderr)
-  assert.deepEqual(readdirSync(dir).sort(), ['game.json', 'rules.rs', 'world.json'])
+  assert.deepEqual(readdirSync(dir).sort(), ['game.json', 'haps.toml', 'rules.rs', 'world.json'])
   return dir
 }
 
@@ -132,4 +132,20 @@ test('the CLI preserves existing projects and refuses malformed game inputs', as
   await assert.rejects(buildGame(dir), /game.json/)
   writeFileSync(join(dir, 'world.json'), '{')
   await assert.rejects(buildGame(dir), /world/i)
+})
+
+test('Pond check and export use canonical game data without a physics build or project source', (t) => {
+  const dir = project(t)
+  const raw = readFileSync('examples/pond-hop/game.json', 'utf8')
+  writeFileSync(join(dir, 'game.json'), raw)
+  writeFileSync(join(dir, 'rules.rs'), 'invalid source, never compiled')
+  const output = join(dir, 'runtime')
+  assert.equal(cli('check', dir).status, 0)
+  assert.equal(cli('export', dir, output).status, 0)
+  assert.deepEqual(readdirSync(output), ['game.json'])
+  const bytes = readFileSync(join(output, 'game.json'), 'utf8')
+  assert.equal(bytes, JSON.stringify(JSON.parse(raw)))
+  assert.notEqual(cli('export', dir, output).status, 0)
+  writeFileSync(join(dir, 'game.json'), JSON.stringify({ ...JSON.parse(raw), script: 'blocked' }))
+  assert.notEqual(cli('check', dir).status, 0)
 })

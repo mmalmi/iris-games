@@ -1,0 +1,4 @@
+name = "star-run"
+version = "1.0.0"
+target = "iris-game-v1"
+description = "Collect five stars on a tiny planet."

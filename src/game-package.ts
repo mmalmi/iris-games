@@ -1,4 +1,5 @@
 import { decodeTreeNode, LinkType, nhashDecode, nhashEncode, hashEquals, sha256, toHex } from '@hashtree/core'
+import type { GameInput } from './game-import'
 import { block } from './pack'
 import { parseWorld } from './world'
 import { gameLimits as limits, parseGame } from './game-spec'
@@ -64,24 +65,34 @@ export async function openGame(
 }
 
 // Both folder layouts stay in memory and use the same verified game loader.
-export async function openFolder(files: File[], signal: AbortSignal, effects: Effects) {
+export async function openFolder(files: GameInput, signal: AbortSignal, effects: Effects) {
+  if (files instanceof Map) {
+    if (files.size !== gameFiles.length) throw Error('Invalid game payload.')
+    return openFlat(
+      (name) => {
+        const data = files.get(name)
+        if (!data) throw Error('Missing game file.')
+        return data
+      },
+      signal,
+      effects,
+    )
+  }
   if (files.length > 16) throw Error('Select one built game folder.')
   const pointer = files.find((f) => /^[^/]+\/game\.json$/.test(f.webkitRelativePath))
   if (!pointer || pointer.size > limits['game.json']) throw Error('Missing game manifest.')
   if (files.length === gameFiles.length) {
     const base = pointer.webkitRelativePath.slice(0, -'game.json'.length)
-    const { nhash, store } = await gameDirectory(async (name) => {
-      signal.throwIfAborted()
-      const file = files.find((f) => f.webkitRelativePath === base + name)
-      if (!file || file.size > limits[name]) throw Error('Missing or oversized game file.')
-      return new Uint8Array(await file.arrayBuffer())
-    })
-    return openGame('#game=' + nhash, signal, effects, async (hash, limit, abort) => {
-      abort.throwIfAborted()
-      const bytes = await store.get(hash)
-      if (!bytes || bytes.length > limit) throw Error('Missing game block.')
-      return bytes
-    })
+    return openFlat(
+      async (name) => {
+        signal.throwIfAborted()
+        const file = files.find((f) => f.webkitRelativePath === base + name)
+        if (!file || file.size > limits[name]) throw Error('Missing or oversized game file.')
+        return new Uint8Array(await file.arrayBuffer())
+      },
+      signal,
+      effects,
+    )
   }
   if (files.length < 6) throw Error('Select one built game folder.')
   const { nhash } = JSON.parse(await pointer.text())
@@ -93,6 +104,16 @@ export async function openFolder(files: File[], signal: AbortSignal, effects: Ef
     if (!file || file.size > limit) throw Error('Invalid local block.')
     const bytes = new Uint8Array(await file.arrayBuffer())
     if (!hashEquals(await sha256(bytes), hash)) throw Error('Invalid local block.')
+    return bytes
+  })
+}
+
+async function openFlat(read: Parameters<typeof gameDirectory>[0], signal: AbortSignal, effects: Effects) {
+  const { nhash, store } = await gameDirectory(read)
+  return openGame('#game=' + nhash, signal, effects, async (hash, limit, abort) => {
+    abort.throwIfAborted()
+    const bytes = await store.get(hash)
+    if (!bytes || bytes.length > limit) throw Error('Missing game block.')
     return bytes
   })
 }

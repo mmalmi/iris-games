@@ -1,0 +1,4 @@
+name = "pond-hop"
+version = "1.0.0"
+target = "iris-game-v1"
+description = "Time your jumps from pad to pad. How far can you hop?"

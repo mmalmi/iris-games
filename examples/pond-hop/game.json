@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "engine": "pond-v1",
+  "title": "Pond Hop",
+  "objective": "Time your jumps from pad to pad. How far can you hop?",
+  "jumpSeconds": 0.44,
+  "landingWindow": 0.92,
+  "perfectWindow": 0.38,
+  "points": 1,
+  "perfectPoints": 2,
+  "rampRows": 18,
+  "speed": 0.98,
+  "speedGain": 1.23,
+  "shrink": 0.133,
+  "pattern": [
+    { "kind": "pad", "radius": 0.346 },
+    { "kind": "log", "radius": 0.425 },
+    { "kind": "pad", "radius": 0.346 },
+    { "kind": "pad", "radius": 0.346 },
+    { "kind": "pad", "radius": 0.346 }
+  ],
+  "water": ["#08899a", "#2bc6bd", "#199fb1", "#097792", "#075472"],
+  "scarf": ["#ff7243", "#fc7037", "#ff9840"]
+}

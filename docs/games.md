@@ -1,6 +1,8 @@
 # Make a game for Iris Games
 
-Start with [Star Run](../examples/star-run). Its world sets the scene, its targets form a course and its Rust rules give the player a burst of speed for every star. The browser handles drawing, controls, sound, accounts and social features.
+For a 2D timing game, copy [Pond Hop](../examples/pond-hop). Edit `game.json`, then use **Open game folder** at [Iris Games](https://games.iris.to) to play your copy. Its `pond-v1` engine draws the scene and handles input and sound. The [settings](../src/pond/spec.ts) control the jump time, difficulty, points, repeating pad and log pattern, water and scarf colors. Keep the JSON under 2 KiB. Scores are saved separately for each set of game settings. You can [publish with Haps](#publish-with-haps) directly from this folder.
+
+For a 3D game, start with [Star Run](../examples/star-run). Its world sets the scene, its targets form a course and its Rust rules give the player a burst of speed for every star. The browser handles drawing, controls, sound, accounts and social features.
 
 ## Local workflow
 
@@ -19,7 +21,7 @@ Open the printed loopback link. Press **Play** and run forward with W or the joy
 
 Try giving a local coding assistant this task.
 
-> Read docs/games.md and the files in my-game. Make a moon jumping challenge. Set gravity to 3, choose a night sky and remove the star targets. Give me a point and a chime for each successful jump. Win after six jumps. Update the name and objective. Change only the three project files. Show me the diff.
+> Read docs/games.md and the files in my-game. Make a moon jumping challenge. Set gravity to 3, choose a night sky and remove the star targets. Give me a point and a chime for each successful jump. Win after six jumps. Update the name and objective. Change only game.json, world.json and rules.rs. Show me the diff.
 
 After review, check the project and create a portable export.
 
@@ -30,7 +32,36 @@ pnpm games export ./my-game ./moon-v1
 
 Choose **Open game folder** at [Iris Games](https://games.iris.to) and select `moon-v1` in a browser with directory selection. You can also open it in [Iris Worlds](https://games.iris.to/?worlds) under **My worlds**. The player reads the folder locally. It never uploads the files. Use a fresh destination for each export. Omitting that argument uses the project's `dist` directory. The old `pnpm worlds` command still works.
 
-## Game directory
+## Publish with Haps
+
+Both game types use the standard Haps manifest. `pnpm games new` creates one. Edit the name, version and description before packing. Use lowercase letters, digits, hyphens or underscores for the package name.
+
+```toml
+name = "moon-jump"
+version = "1.0.0"
+target = "iris-game-v1"
+description = "Jump six times under a midnight sky."
+```
+
+Install the [Haps CLI](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/haps/PUBLISHING.md). If this is your first package, run `haps identity init` once. Keep the publisher key outside all game and catalog folders. Pack into a fresh directory.
+
+```sh
+pnpm games pack ./my-game ./moon-catalog
+```
+
+This stages just the runtime files, calls `haps pack` and prints a future Play link. No upload happens. Select `moon-catalog` with **Open game folder** to try the signed package locally. The picker accepts a single release and at most 128 files. For Pond Hop the payload consists of `game.json` alone. A Worlds game uses the four runtime files below. Both must be self-contained, with no native commands, executable flags, app launchers or dependencies.
+
+When ready to make the package public, run the following command with the same publisher identity and a publication name you control.
+
+```sh
+haps publish ./moon-catalog --name moon-games
+```
+
+The package announcement links to `https://games.iris.to/?game=<publisher-npub>/moon-jump`. The release link adds `&version=1.0.0`. Use the link from the pack command with older Haps clients. Haps builds with Play link support include the URL in the event’s `r` tag and tag the listing `iris-game` for **Browse Haps**. No separate post is required. Keep historical release files available when updating. To extend an existing catalog, export to a fresh stage, bump the version in the manifest and use `haps pack ./my-game/haps.toml --target iris-game-v1 --payload ./stage --out ./moon-catalog` before publishing again.
+
+On **Play**, Games looks up that publisher and package, reads the release and file manifest from Hashtree and pins the chosen version in the browser address bar. An unavailable version fails closed. Browsing and playback use fixed public services, which can see those requests. Games checks content hashes, file sizes and the runtime interface. It does not require publisher trust or an audit, install software, or run any build instructions. Haps native installation rules remain unchanged.
+
+## Worlds game directory
 
 The export is a public Hashtree directory with four files. The manifest describes the challenge. Version 1 uses the Iris Worlds renderer and a fixed set of filenames.
 
@@ -87,8 +118,8 @@ Implement the complete [Engine interface](../src/physics.ts) with the [specified
 
 For static hosting, `pnpm games build ./my-game ./moon-blocks` produces the same hash in a second layout. The outer `game.json` points to the directory in `blocks/`. The directory and each of the four files occupy one SHA-256 block. Both layouts work with **Open game folder**. The player verifies and bounds each read.
 
-For a web link, copy the five files in `blocks/` into the static player's `blocks/` directory, preserve existing blocks, and append the printed `#game=…` fragment to its URL. Keep old blocks available for old links. Building does not publish to a network. The public player only fetches blocks mirrored on its own origin.
+For a web link, copy the five files in `blocks/` into the static player's `blocks/` directory, preserve existing blocks, and append the printed `#game=…` fragment to its URL. Keep old blocks available for old links. Building does not publish to a network. The `#game` route only fetches blocks mirrored on its own origin.
 
 The package can supply no host imports, start functions or shared memory. The [module policy](../src/wasm-policy.ts) bounds numeric WASM, tables and linear memory. Physics allows 2 MiB of code and 32 MiB of linear memory. Rules allow 256 KiB and 4 MiB respectively. The worker has 5 seconds to initialize and a 250 ms deadline per batch. A rolling time budget grants 6 ms per simulation step with a burst allowance of 150 ms. Invalid results, traps and timeouts end the run. Returning to orbit terminates the worker. These are practical limits on top of the browser's [WebAssembly sandbox](https://webassembly.org/docs/security/), with no guarantee against browser defects or resource exhaustion.
 
-The host retains account access, signing, networking, chat, input, rendering and storage. Players on the same game hash can share presence and chat. Scores and simulation are local. This first interface supports challenges on the existing planet renderer. Editable terrain, arbitrary new meshes, shared game state and competitive score verification need further interfaces.
+The host retains account access, signing, networking, chat, input, rendering and storage. Players on the same game hash can share presence and chat. Scores and simulation are local. The Worlds interface supports challenges on the existing planet renderer. Editable terrain, arbitrary new meshes, shared game state and competitive score verification need further interfaces.

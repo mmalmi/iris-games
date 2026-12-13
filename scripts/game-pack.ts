@@ -6,6 +6,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { parsePond } from '../src/pond/spec.ts'
 import { gameLimits, parseGame } from '../src/game-spec.ts'
 import { checkModule } from '../src/wasm-policy.ts'
 import { parseWorld } from '../src/world.ts'
@@ -90,4 +91,16 @@ export async function buildGame(dir: string, defaultPhysics = 'public/physics.wa
   const outputs = new Map<string, Uint8Array>()
   for (const hash of store.keys()) outputs.set('blocks/' + toHex(hash), (await store.get(hash))!)
   return { nhash, files, outputs, title: world.name, objective: game.objective }
+}
+
+// A Pond package is all data. Keep its file set separate from Worlds so a
+// mistyped engine or malformed game cannot switch execution modes.
+export function pondProject(dir: string) {
+  const raw = input(join(dir, 'game.json'), 2048)!
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(raw)
+  if (validate('game.json', () => JSON.parse(text))?.engine !== 'pond-v1') return
+  const spec = validate('game.json', () => parsePond(text))
+  const bytes = Buffer.from(JSON.stringify(spec))
+  if (bytes.length > 2048) throw Error('Pond game exceeds 2048 bytes after encoding.')
+  return { spec, files: { 'game.json': bytes } }
 }

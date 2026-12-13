@@ -1,31 +1,47 @@
 import { mount, unmount } from 'svelte'
 import { arcade, showLibrary } from './entries'
+import type { GameInput } from './game-import'
 
 const target = document.getElementById('app')!
+let active: ReturnType<typeof mount>
+let generation = 0
+
+function openShared() {
+  if (arcade()) location.reload()
+  else if (!showLibrary()) void openPlayer().catch(() => location.reload())
+}
+
+async function openPlayer(input?: GameInput, query?: string) {
+  const id = ++generation
+  const prepared = input ? await (await import('./game-import')).prepare(input) : undefined
+  const start = prepared?.pond
+    ? await arcadePlayer(prepared.pond)
+    : await worldPlayer(prepared?.folder, query)
+  if (id !== generation || (!input && showLibrary())) return
+  window.removeEventListener('hashchange', openShared)
+  if (active) await unmount(active)
+  if (query) history.replaceState(null, '', query)
+  else if (input && location.hash) history.replaceState(null, '', location.pathname + location.search)
+  active = start()
+}
+
+async function arcadePlayer(pond?: { spec: import('./pond/spec').PondSpec; scoreId: string }) {
+  const { default: Arcade } = await import('./Arcade.svelte')
+  return () => mount(Arcade, { target, props: { pond } })
+}
+
+async function worldPlayer(folder?: GameInput, query?: string) {
+  const { default: App } = await import('./App.svelte')
+  return () => mount(App, { target, props: { folder, query, playLocal: openPlayer } })
+}
 
 if (arcade()) {
-  const { default: Arcade } = await import('./Arcade.svelte')
-  mount(Arcade, { target })
+  active = (await arcadePlayer())()
 } else if (showLibrary()) {
   const { default: Games } = await import('./Games.svelte')
-  const library = mount(Games, { target, props: { playLocal: openPlayer } })
-  let opened = false
-  function openShared() {
-    if (arcade()) location.reload()
-    else if (!showLibrary()) void openPlayer().catch(() => location.reload())
-  }
+  active = mount(Games, { target, props: { playLocal: openPlayer } })
   window.addEventListener('hashchange', openShared)
   openShared()
-  async function openPlayer(folder?: File[]) {
-    const { default: App } = await import('./App.svelte')
-    // Back and forward can both fire while the player bundle downloads.
-    if (opened || (!folder && showLibrary())) return
-    opened = true
-    window.removeEventListener('hashchange', openShared)
-    await unmount(library)
-    mount(App, { target, props: { folder } })
-  }
 } else {
-  const { default: App } = await import('./App.svelte')
-  mount(App, { target })
+  active = (await worldPlayer())()
 }

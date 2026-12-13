@@ -33,20 +33,23 @@
   import type { Room, RoomStatus } from './social'
   import type { V } from './math'
   import type { Account } from './accounts'
-  export let folder: File[] | undefined = undefined
-  const gameLink = location.hash.startsWith('#game=') ? location.hash : ''
+  import type { GameInput, Launch } from './game-import'
+  export let playLocal: Launch
+  export let folder: GameInput | undefined = undefined
+  export let query: string | undefined = undefined
+  const gameLink = query ?? (location.hash.startsWith('#game=') ? location.hash : '')
   const backLabel = onGames || folder ? 'Games' : 'Worlds'
   let gamePackage: GamePackage | undefined
   let launching = false,
     opening = false,
-    localGame = !!folder,
+    localGame = !!folder && !query,
     won = false,
     points = 0
   let launch: AbortController | undefined
   let picker: HTMLInputElement
   let lastCue = -Infinity
   function goHome() {
-    if (onGames) location.assign(gameLibrary)
+    if (onGames || query) location.assign(gameLibrary)
     else if (localGame) location.reload()
     else location.assign(location.pathname)
   }
@@ -74,7 +77,7 @@
       notice('Game stopped. Its simulation exceeded a limit or returned an invalid result.')
     },
   }
-  async function readGame(files?: File[]) {
+  async function readGame(files?: GameInput) {
     const { openGame, openFolder } = await import('./game-package')
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 10000)
@@ -96,13 +99,8 @@
     const id = loadId
     opening = true
     try {
-      if (picker.files.length > 16) throw Error()
-      const loaded = await readGame(Array.from(picker.files))
-      if (id !== loadId || panel !== 'library') return
-      gamePackage = loaded
-      localGame = true
-      if (location.hash) history.replaceState(null, '', worldHome)
-      await loadLink()
+      if (picker.files.length > 128) throw Error()
+      await playLocal(Array.from(picker.files))
     } catch {
       if (id !== loadId || panel !== 'library') return
       closePanel()
@@ -257,7 +255,7 @@
     help: 'Flight manual',
     profile: 'Your explorer',
     login: 'Sign in',
-    share: 'Share planet',
+    share: query ? 'Share game' : 'Share planet',
     chat: 'Planet chat',
   }
   function notice(s: string) {
@@ -846,11 +844,12 @@
         if (landed) void tick().then(() => canvas.focus({ preventScroll: true }))
       })
       .catch((e) => {
-        failure = folder
-          ? 'Could not open this folder. Choose a game export.'
-          : gameLink
-            ? 'This game is unavailable or could not be verified.'
-            : (e as Error).message
+        failure =
+          folder && !query
+            ? 'Could not open this folder. Choose a game export.'
+            : gameLink
+              ? 'This game is unavailable or could not be verified.'
+              : (e as Error).message
         if (!gameLink && !folder) console.error(e)
       })
     return () => {
@@ -949,8 +948,10 @@
           <button class="glass" onclick={() => open('chat')} aria-label="Planet chat"
             ><Icon name="chat" />{peerCount + 1}</button
           >
-          {#if !localGame}<button class="glass square" onclick={() => open('share')} aria-label="Share planet"
-              ><Icon name="share" /></button
+          {#if !localGame}<button
+              class="glass square"
+              onclick={() => open('share')}
+              aria-label={query ? 'Share game' : 'Share planet'}><Icon name="share" /></button
             >{/if}
         {:else if gamePackage}
           <button class="glass library" onclick={goHome}><Icon name="back" size={18} />{backLabel}</button>
@@ -1020,8 +1021,10 @@
           >
           {#if !gamePackage}
             <button class="glass" onclick={() => open('edit')}><Icon name="spark" />Remix</button>{/if}
-          {#if !localGame}<button class="glass square" aria-label="Share planet" onclick={() => open('share')}
-              ><Icon name="share" size={20} /></button
+          {#if !localGame}<button
+              class="glass square"
+              aria-label={query ? 'Share game' : 'Share planet'}
+              onclick={() => open('share')}><Icon name="share" size={20} /></button
             >{/if}
         </div>
       </section>
@@ -1383,7 +1386,7 @@
         spot</label
       >{/if}
     <label
-      >Planet link<input
+      >{query ? 'Game link' : 'Planet link'}<input
         value={link + (pinEnabled ? pin : '')}
         readonly
         onclick={(e) => e.currentTarget.select()}

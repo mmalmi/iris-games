@@ -1,0 +1,190 @@
+import { toHex } from '@hashtree/core'
+import { SimplePool } from 'nostr-tools/pool'
+import type { Event } from 'nostr-tools/pure'
+import type { Filter } from 'nostr-tools/filter'
+import { gameQuery, gameTarget, isVersion, compareVersions, type GameAddress } from './haps-address.ts'
+import { hapsPayloadReader, readHapsFiles, readHapsJson } from './haps-files.ts'
+import { checkedBlock } from './pack.ts'
+
+const relays = ['wss://vault.iris.to', 'wss://relay.primal.net', 'wss://relay.damus.io']
+const servers = ['https://cdn.iris.to', 'https://blossom.primal.net']
+type Pointer = { version: string; id: string; cid: string; target: string }
+export type Listing = GameAddress & {
+  version: string
+  description: string
+  payload: string
+  release: Pointer | Event
+}
+
+function listing(event: Event, version?: string): Listing | undefined {
+  const head = JSON.parse(event.content)
+  if (
+    head?.schema !== 'haps.package-head.v1' ||
+    !Array.isArray(head.releases) ||
+    head.releases.length > 64 ||
+    typeof head.payload !== 'string' ||
+    !/^htree:\/\/nhash1[a-z0-9]{1,180}$/.test(head.payload) ||
+    !event.tags.some((t) => t[0] === 'haps_head' && t[1] === '1')
+  )
+    return
+  const name = event.tags.find((t) => t[0] === 'd')![1]
+  const choices: Pointer[] = head.releases.filter(
+    (r: Pointer) =>
+      r?.target === gameTarget &&
+      isVersion(r.version) &&
+      (!version || r.version === version) &&
+      typeof r.id === 'string' &&
+      /^[a-f0-9]{64}$/.test(r.id) &&
+      typeof r.cid === 'string' &&
+      r.cid.length <= 132,
+  )
+  const release = choices.sort((a, b) => compareVersions(b.version, a.version))[0]
+  if (!release) return
+  const address = { author: event.pubkey, name, version: release.version }
+  gameQuery(address)
+  const description =
+    typeof head.description === 'string'
+      ? head.description
+          .replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')
+          .trim()
+          .slice(0, 120)
+      : ''
+  return { ...address, description, release, payload: head.payload }
+}
+
+// Resolve replacements first so a removed game or a missing version cannot
+// silently select an older listing on another relay.
+export function selectGames(events: Event[], address?: GameAddress) {
+  const latest = new Map<string, Event>()
+  for (const event of events) {
+    if (event.kind !== 32267 || event.content.length > 16384 || event.tags.length > 100) continue
+    const names = event.tags.filter((tag) => tag[0] === 'd')
+    const name = names[0]?.[1]
+    if (
+      names.length !== 1 ||
+      !name ||
+      (address && (event.pubkey !== address.author || name !== address.name))
+    )
+      continue
+    const key = event.pubkey + '/' + name
+    const old = latest.get(key)
+    if (
+      !old ||
+      event.created_at > old.created_at ||
+      (event.created_at === old.created_at && event.id < old.id)
+    )
+      latest.set(key, event)
+  }
+  const games: Listing[] = []
+  for (const event of [...latest.values()].sort((a, b) => b.created_at - a.created_at)) {
+    try {
+      const row = listing(event, address?.version)
+      if (row) games.push(row)
+    } catch {
+      /* An unrelated or malformed package cannot hide the rest. */
+    }
+    if (games.length >= 40) break
+  }
+  return games
+}
+
+// A lookup is always initiated by the player. Ignore relay hints and URLs in
+// third-party events, including any r tags meant for external clients.
+async function lookup(signal: AbortSignal, filter: Filter) {
+  signal.throwIfAborted()
+  const pool = new SimplePool()
+  const events: Event[] = []
+  let sub: ReturnType<SimplePool['subscribe']> | undefined
+  let finish: () => void
+  const onAbort = () => finish()
+  try {
+    await new Promise<void>((resolve) => {
+      finish = resolve
+      signal.addEventListener('abort', onAbort, { once: true })
+      sub = pool.subscribe(relays, filter, {
+        abort: signal,
+        maxWait: 4500,
+        onevent(event) {
+          if (events.length < 120 && event.content.length <= 16384 && event.tags.length <= 100)
+            events.push(event)
+          if (events.length === 120) resolve()
+        },
+        oneose: resolve,
+        onclose: () => resolve(),
+      })
+    })
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    await sub?.close()
+    pool.destroy()
+  }
+  signal.throwIfAborted()
+  return events
+}
+
+export async function discoverGames(signal: AbortSignal, address?: GameAddress) {
+  const events = await lookup(signal, {
+    kinds: [32267],
+    ...(address
+      ? { authors: [address.author], '#d': [address.name], limit: 1 }
+      : { '#t': ['iris-game'], limit: 40 }),
+  })
+  const matches = selectGames(events, address)
+  if (matches.length || !address?.version) return matches
+
+  // Package heads retain a bounded set of recent releases. An older version
+  // can still be found by its exact release event, using the same catalog.
+  const { author, name, version } = address
+  const head = selectGames(events, { author, name })[0]
+  if (!head) return []
+  const tag = 'haps/release/' + name + '/' + version + '/' + gameTarget
+  const releases = await lookup(signal, { kinds: [30078], authors: [author], '#d': [tag], limit: 1 })
+  const release = releases
+    .filter(
+      (e) => e.kind === 30078 && e.pubkey === author && e.tags.some((t) => t[0] === 'd' && t[1] === tag),
+    )
+    .sort((a, b) => b.created_at - a.created_at)[0]
+  return release ? [{ ...head, version, release }] : []
+}
+
+async function remoteBlock(hash: Uint8Array, limit: number, signal: AbortSignal) {
+  const hex = toHex(hash)
+  for (const server of servers) {
+    for (const suffix of ['.bin', '']) {
+      signal.throwIfAborted()
+      try {
+        const response = await fetch(server + '/' + hex + suffix, {
+          redirect: 'error',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+        })
+        if (response.status === 404 && suffix) {
+          await response.body?.cancel()
+          continue
+        }
+        return await checkedBlock(response, hash, limit)
+      } catch {
+        break
+      }
+    }
+  }
+  throw Error('Game download failed.')
+}
+
+export async function downloadGame(game: Listing, signal: AbortSignal) {
+  const read = hapsPayloadReader(game.payload, remoteBlock, signal)
+  const event =
+    'cid' in game.release ? ((await readHapsJson(game.release.cid, read, signal)) as Event) : game.release
+  const data = JSON.parse(event.content)
+  if (
+    event.kind !== 30078 ||
+    event.id !== game.release.id ||
+    event.pubkey !== game.author ||
+    data.package?.name !== game.name ||
+    data.package?.version !== game.version ||
+    data.package?.target !== gameTarget
+  )
+    throw Error('Game and listing differ.')
+  return readHapsFiles(event, read, signal)
+}

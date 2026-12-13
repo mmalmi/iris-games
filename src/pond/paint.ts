@@ -20,9 +20,19 @@ function logo(c: Brush, x: number, y: number, s: number, t: number, text: string
   c.save()
   c.translate(x, y)
   c.scale(s, s)
+  // Long names and scripts with joined letters need a single shaped line.
   c.font = '900 62px "Outfit Variable",sans-serif'
   c.textAlign = 'center'
   c.textBaseline = 'middle'
+  const width = c.measureText(text).width
+  if (width > 286 || /[^ -~]/.test(text)) {
+    const fit = Math.min(1, 286 / width)
+    c.scale(fit, fit)
+    type(c, text, 62, 0, 5, ink, 10)
+    type(c, text, 62, 0, 0, cream, 8)
+    c.restore()
+    return
+  }
   const widths = [...text].map((letter) => c.measureText(letter).width - 1)
   for (let layer = 0; layer < 3; layer++) {
     let left = -widths.reduce((a, b) => a + b) / 2
@@ -111,7 +121,9 @@ export class PondView {
   unit = 1
   soundX = 0
   soundY = 0
-  constructor(canvas: HTMLCanvasElement) {
+  water: string[]
+  constructor(canvas: HTMLCanvasElement, water: string[]) {
+    this.water = water
     this.c = canvas.getContext('2d', { alpha: false })!
   }
   resize() {
@@ -128,7 +140,7 @@ export class PondView {
     c.setTransform(d, 0, 0, d, 0, 0)
     const b = this.back.getContext('2d')!
     b.scale(d, d)
-    bank(b, w, h, this.unit)
+    bank(b, w, h, this.unit, this.water)
     c.lineCap = c.lineJoin = 'round'
   }
   soundAt(x: number, y: number) {
@@ -180,7 +192,7 @@ export class PondView {
       const depth = j - g.scroll
       const y = base - (depth - 0.18 * Math.max(0, depth - 1)) * step + (j === 0 ? squash * s : 0)
       if (y < -80 * s || y > h + 85 * s) continue
-      const padData = target(row, t)
+      const padData = target(g.spec, row, t)
       const x = cx + span * (j < 0 ? g.previous : j === 0 ? current : fly && j === 1 ? g.landing : padData.x)
       const r = span * padData.r
       const active = j === 1 && !fly && !lost
@@ -245,16 +257,25 @@ export class PondView {
         arc,
         t + 0.3,
         landing,
+        g.spec.scarf,
       )
       if (play && g.age < 0.83 && g.perfect) {
         c.save()
         c.globalAlpha = 1 - smooth((g.age - 0.51) / 0.32)
-        type(c, 'Perfect +2', 22 * q, cx, base - (121 + g.age * 55) * s, '#fff378', 5 * q)
+        type(
+          c,
+          'Perfect +' + g.spec.perfectPoints,
+          22 * q,
+          cx,
+          base - (121 + g.age * 55) * s,
+          '#fff378',
+          5 * q,
+        )
         c.restore()
       }
     } else if (g.age < 0.85) burst(c, cx, base, s, g.age / 0.85, true)
     const titleY = 62 + 0.109 * field
-    if (intro) logo(c, cx, titleY, Math.min(s * 1.15, (w - 128) / 282), t, 'Pond Hop')
+    if (intro) logo(c, cx, titleY, Math.min(s * 1.15, (w - 128) / 282), t, g.spec.title)
     else if (lost && g.age > 0.24) {
       logo(c, cx, titleY + 0.106 * field, Math.min(s * 1.13, (w - 35) / 260), t, 'Splash!')
       type(

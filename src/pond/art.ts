@@ -156,11 +156,17 @@ export function log(c: Brush, x: number, y: number, r: number) {
 
 // Painted pond margins. Cache this layer, including the many fine veins,
 // stones and underwater patches, until the canvas resolution changes.
-export function bank(c: Brush, w: number, h: number, s: number) {
+export function bank(
+  c: Brush,
+  w: number,
+  h: number,
+  s: number,
+  water = ['#08899a', '#2bc6bd', '#199fb1', '#097792', '#075472'],
+) {
   let seed = 339
   const rand = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296
   c.lineCap = 'round'
-  c.fillStyle = wash(c, 0, h, '#08899a', '#2bc6bd', '#199fb1', '#097792', '#075472')
+  c.fillStyle = wash(c, 0, h, ...water)
   c.fillRect(0, 0, w, h)
   const reach = Math.max(w * 0.65, h * 0.73)
   c.fillStyle = glow(c, 0.54 * w, 0.28 * h, reach, '#b7ffe343', '#08889c05', '#033654af')
@@ -282,7 +288,16 @@ export function bank(c: Brush, w: number, h: number, s: number) {
   c.fillRect(0, 0, w, h)
 }
 
-export function frog(c: Brush, x: number, y: number, s: number, air: number, time: number, squish: number) {
+export function frog(
+  c: Brush,
+  x: number,
+  y: number,
+  s: number,
+  air: number,
+  time: number,
+  squish: number,
+  scarf = ['#ff7243', '#fc7037', '#ff9840'],
+) {
   c.save()
   c.translate(x, y)
   const pulse = sin(time * 3.4)
@@ -311,11 +326,11 @@ export function frog(c: Brush, x: number, y: number, s: number, air: number, tim
   c.save()
   c.translate(-29, -25)
   c.rotate(0.16 * sin(time * 4) - air * 0.48)
-  path(c, 'M0 0 Q-16 -23 -40 -16 L-33 -6 L-37 0 Q-16 -5 0 8', '#ff7243', '#973d22', 2)
+  path(c, 'M0 0 Q-16 -23 -40 -16 L-33 -6 L-37 0 Q-16 -5 0 8', scarf[0], '#973d22', 2)
   c.restore()
-  oval(c, 0, -26, 38, 12, '#fc7037')
+  oval(c, 0, -26, 38, 12, scarf[1])
   stroke(c, '#903e21', 2.2)
-  oval(c, -24, -26, 10, 9, '#ff9840')
+  oval(c, -24, -26, 10, 9, scarf[2])
   for (const sign of [-1, 1]) {
     c.save()
     c.scale(sign, 1)

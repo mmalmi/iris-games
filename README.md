@@ -2,7 +2,7 @@
 
 [Source on Iris Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games)
 
-[Iris Games](https://games.iris.to) is a static game library. Choose **Iris Worlds** or **Pond Hop**, or open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
+[Iris Games](https://games.iris.to) is a static game library. Choose **Iris Worlds** or **Pond Hop**, browse community packages on Haps or open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
 
 Both games and their shared links open directly on games.iris.to. Existing worlds.iris.to links still work there. Each site keeps its own browser saves, inventory and local multiplayer rooms. A game opened from a folder runs in the current tab. Its files stay on your device.
 
@@ -10,7 +10,7 @@ Both games and their shared links open directly on games.iris.to. Existing world
 
 [Play Pond Hop](https://games.iris.to/?pond). Tap the pond, click or press Space when the next lily pad or log glows. The position at takeoff decides the landing. A perfect jump earns two points. The gaps get tighter as you go. After a splash, hop to retry. Your best score and sound setting stay in this browser.
 
-Pond Hop is a built-in 2D game with a dedicated canvas renderer. The original Star Run package stays available as a [creator example](examples/star-run) and through existing links.
+The site bundles the [Pond Hop package](examples/pond-hop) for instant play. It uses the same game settings and host canvas renderer as downloaded Pond games. The original Star Run package stays available as a [creator example](examples/star-run) and through existing links.
 
 ## Live streams
 
@@ -43,7 +43,9 @@ The offline editor recognizes a limited set of phrases. Optional model editing s
 
 Planet shares carry a small Hashtree block and its nhash in the URL fragment. The receiver verifies the block before reading it. No storage service, geolocation permission or publishing account is required. A landing point is optional and separate from the content hash. Anyone with the link can read and remix the snapshot. Saves are local to the browser. Keep links to worlds you want to take elsewhere.
 
-Game links use a separate `#game=nhash1…` route. The static player verifies a public Hashtree directory from its own origin or a folder you choose. Pressing **Play** loads the two checked WASM modules into a disposable worker. Neither module gets imports. Games cannot choose a gateway, relay or model endpoint. A content hash identifies the exact bytes and says nothing about who made them.
+[Haps game packages](docs/games.md#publish-with-haps) use `?game=<publisher-npub>/<package-name>` and an optional `&version=…`. Open **Browse Haps** to look up recent listings or press **Play** on a package link. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes and execution limits. A local Haps catalog can contain one game release.
+
+Legacy game links use the separate `#game=nhash1…` route. The static player verifies a public Hashtree directory from its own origin or a folder you choose. Pressing **Play** loads the two checked WASM modules into a disposable worker. Neither module gets imports. Games cannot choose a gateway, relay or model endpoint. A content hash identifies the exact bytes and says nothing about who made them.
 
 Play as a guest or choose **Sign in** on games.iris.to or worlds.iris.to. The Iris Kit account switcher loads shared profiles through login.iris.to. Each site remembers the selected profile, suit and in-game alias in this browser. Signing out affects only the current site. A guest with no previous selection makes no login request. Local development and preview domains have guest access.
 

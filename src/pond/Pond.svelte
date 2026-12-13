@@ -3,8 +3,11 @@
   import { onMount } from 'svelte'
   import { PondGame, type Result } from './game.ts'
   import { PondView } from './paint.ts'
+  import type { PondSpec } from './spec.ts'
   import { makeSound } from './sound.ts'
 
+  export let spec: PondSpec
+  export let scoreId = ''
   export let paused = false
   export let audioTap: (destination: MediaStream | undefined) => void = () => {}
   let canvas: HTMLCanvasElement
@@ -16,7 +19,7 @@
   $: sound?.mute(stopped || muted)
 
   onMount(() => {
-    const key = 'iris-games.pond.best'
+    const key = 'iris-games.pond.best' + (scoreId ? '.' + scoreId : '')
     const muteKey = 'iris-games.pond.mute'
     let best = 0
     try {
@@ -25,8 +28,8 @@
     } catch {
       /* Playing without persistent storage is fine. */
     }
-    const game = new PondGame(best)
-    const view = new PondView(canvas)
+    const game = new PondGame(spec, best)
+    const view = new PondView(canvas, spec.water)
     const touch = matchMedia('(pointer:coarse)').matches
     let frame = 0,
       last = 0
@@ -132,7 +135,7 @@
   bind:this={canvas}
   data-pond
   data-paused={String(stopped)}
-  aria-label="Pond Hop. Tap or press Space to hop. Press M for sound."
+  aria-label="{spec.title}. {spec.objective} Tap or press Space to hop. Press M for sound."
   tabindex="0"
 ></canvas>
 <span aria-live="polite">{status}</span>

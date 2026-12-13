@@ -1,0 +1,139 @@
+import { catalog, json, event, upload } from './haps-fixture.ts'
+import { encodeTreeNode, HashTree, LinkType, MemoryStore, nhashEncode, toHex } from '@hashtree/core'
+import { strict as assert } from 'node:assert'
+import { test } from 'node:test'
+import { gameLimits } from '../src/game-spec.ts'
+import { hapsPayloadReader, openHapsFolder, readHapsFiles, readHapsJson } from '../src/haps-files.ts'
+
+const signal = new AbortController().signal
+test('Haps pack canonical CHK files and a local catalog need no publisher trust setup', async () => {
+  const { folder, release, cid, entries } = await catalog()
+  // Native haps pack 0.1.30 with the two bytes "{}" in game.json.
+  assert.equal(
+    release.manifest,
+    '8e9de675515cb9bc0e8c8d62e1951540a65a1d277ae9962a1912b630205be9b3:01cca83ba6f5acceba2ebae9bd7cbba877d9cde291d4b80dabcda442a1bf9cad7b',
+  )
+  const files = await folder()
+  const expected = new Map([['game.json', json({})]])
+  assert.deepEqual(await openHapsFolder(files, signal), expected)
+  assert.deepEqual(await openHapsFolder(files.reverse(), signal), expected)
+  await assert.rejects(openHapsFolder([...files, files[0]], signal), /Invalid Haps catalog/)
+  await assert.rejects(openHapsFolder(await folder([cid, cid]), signal), /one game release/)
+  const hash = entries[0].cid.slice(4, 64)
+  await assert.rejects(
+    openHapsFolder(
+      files.filter((file) => file.name !== hash),
+      signal,
+    ),
+    /Missing/,
+  )
+})
+
+test('rejects native commands, malformed names, incomplete sets and oversized files before payload reads', async () => {
+  const { release, entries, read, put } = await catalog()
+  const fail = async (): Promise<never> => assert.fail('unexpected file lookup')
+  for (const item of [
+    { target: 'windows' },
+    { commands: { run: 'game.json' } },
+    { app: 'game.app' },
+    { dependencies: [{}] },
+  ]) {
+    await assert.rejects(
+      readHapsFiles(event({ ...release, package: { ...release.package, ...item } }), fail, signal),
+      /self-contained/,
+    )
+  }
+  const invalid = [
+    { path: '../game.json' },
+    { path: 'constructor' },
+    { path: 'physics.wasm' },
+    { executable: true },
+    { size: 2049 },
+    { size: 0 },
+    { size: 0.5 },
+    { cid: 'https://example.invalid/' },
+    { cid: 'ab'.repeat(32) + ':03' + 'ab'.repeat(32) },
+  ]
+  for (const files of [
+    [],
+    [...entries, ...entries],
+    Array(4).fill(entries[0]),
+    ...invalid.map((change) => [{ ...entries[0], ...change }]),
+  ]) {
+    const manifest = await put(json({ schema: 'haps.files.v1', files }))
+    let reads = 0
+    await assert.rejects(
+      readHapsFiles(
+        event({ ...release, manifest }),
+        async (hash) => {
+          reads++
+          return read(hash)
+        },
+        signal,
+      ),
+    )
+    assert.equal(reads, 1)
+  }
+})
+
+test('checks inner hashes, decryption, exact length and abort before fetching', async () => {
+  const { release, entries, read, put } = await catalog()
+  await assert.rejects(
+    readHapsFiles(event(release), async () => json({}), signal),
+    /Invalid Haps block/,
+  )
+  await assert.rejects(
+    readHapsFiles(event(release), async () => assert.fail('unexpected read'), AbortSignal.abort()),
+    /abort/i,
+  )
+  for (const change of [{ size: 1 }, { size: 3 }, { cid: entries[0].cid.slice(0, 67) + '00'.repeat(32) }]) {
+    const manifest = await put(json({ schema: 'haps.files.v1', files: [{ ...entries[0], ...change }] }))
+    await assert.rejects(readHapsFiles(event({ ...release, manifest }), read, signal))
+  }
+})
+
+test('bounded remote reads handle a full-size physics module split across outer blocks', async () => {
+  const data = Object.fromEntries(
+    Object.entries(gameLimits).map(([name, size]) => [name, new Uint8Array(size)]),
+  )
+  const { blocks, cid } = await catalog(data)
+  const { payload, store } = await upload(blocks)
+  const requests = new Set<string>()
+  const read = hapsPayloadReader(
+    payload,
+    async (hash, limit) => {
+      assert.ok(!requests.has(toHex(hash)))
+      requests.add(toHex(hash))
+      const bytes = await store.get(hash)
+      assert.ok(bytes && bytes.length <= limit)
+      return bytes
+    },
+    signal,
+  )
+  const release = await readHapsJson(cid, read, signal)
+  const result = await readHapsFiles(release, read, signal)
+  assert.deepEqual(Object.fromEntries(result), data)
+  assert.ok(requests.size <= 22)
+  await assert.rejects(
+    readHapsJson(
+      cid,
+      hapsPayloadReader(payload, async () => json({}), signal),
+      signal,
+    ),
+    /Invalid Haps block/,
+  )
+  for (const invalid of ['https://example.invalid', payload + '/path', payload + '?extra=1'])
+    assert.throws(() => hapsPayloadReader(invalid, read, signal))
+})
+
+test('repeated directory fanout runs out of work budget even on cache hits', async () => {
+  const tree = new HashTree({ store: new MemoryStore() })
+  const leaf = encodeTreeNode({ type: LinkType.Dir, links: [] })
+  const child = { type: LinkType.Dir, hash: await tree.putBlob(leaf), size: 0 }
+  const root = encodeTreeNode({ type: LinkType.Fanout, links: Array(80).fill(child) })
+  const payload = 'htree://' + nhashEncode(await tree.putBlob(root))
+  let requests = 0
+  const read = hapsPayloadReader(payload, async () => (++requests === 1 ? root : leaf), signal)
+  await assert.rejects(readHapsJson('ab'.repeat(32), read, signal), /Too many Haps blocks/)
+  assert.equal(requests, 2)
+})

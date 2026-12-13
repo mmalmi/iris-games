@@ -13,8 +13,14 @@ export function arcade() {
 
 // Both sites serve the same static build. A shared link always plays on
 // the host that received it, even when opened from the library in this tab.
+export function hasPackageLink() {
+  const params = new URLSearchParams(location.search)
+  return !location.hash && (params.has('game') || params.has(''))
+}
+
 export function showLibrary() {
   if (arcade() || location.hash.startsWith('#game=') || location.hash.startsWith('#nhash1')) return false
+  if (hasPackageLink()) return true
   return onGames
     ? !new URLSearchParams(location.search).has('worlds')
     : !onWorlds && location.search === '?games'
