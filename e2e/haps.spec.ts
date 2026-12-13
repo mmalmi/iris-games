@@ -5,9 +5,20 @@ import { fromHex, decodeTreeNode, nhashDecode, toHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { gameQuery, manifestHash } from '../src/haps-address'
 
+// Valid 1x1 PNG bytes for mocked imgproxy artwork responses.
+const artworkPng = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+  'base64',
+)
+
 // A publisher, signed relay announcements and immutable double-wrapped
 // Hashtree blocks, all isolated from public relays, profiles and storage.
-async function fixture(page: Page, files?: Record<string, Uint8Array>, direct = false) {
+async function fixture(
+  page: Page,
+  files?: Record<string, Uint8Array>,
+  direct = false,
+  extraTags: string[][] = [],
+) {
   const key = generateSecretKey()
   const game = {
     ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
@@ -48,6 +59,7 @@ async function fixture(page: Page, files?: Record<string, Uint8Array>, direct = 
         ['t', 'iris-game'],
         ['haps_head', '1'],
         ['r', 'https://invalid.example/'],
+        ...extraTags,
       ],
       content: JSON.stringify(content),
     },
@@ -94,6 +106,9 @@ async function fixture(page: Page, files?: Record<string, Uint8Array>, direct = 
   await page.route(/^https:/, async (r) => {
     const url = r.request().url()
     requests.push(url)
+    if (url.startsWith('https://imgproxy.iris.to/')) {
+      return r.fulfill({ contentType: 'image/png', body: artworkPng })
+    }
     const hex = url.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
     if (!hex) return r.abort()
     const bytes = direct
@@ -161,9 +176,37 @@ test('store automatically discovers Haps games without downloading payloads unti
   await discoveredCard.click()
   const dialog = page.getByRole('dialog', { name: 'Open game' })
   await expect(dialog).toContainText('Hop under the stars.')
+  await expect(dialog).not.toContainText(/community/i)
   await dialog.getByRole('button', { name: 'Play' }).click()
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
   expect(new URL(page.url()).search).toBe(pin)
+})
+
+test('discovered Haps listings render icon and screenshots through imgproxy without calling external hosts or CDN payloads', async ({
+  page,
+}) => {
+  const icon = `https://cdn.iris.to/${'1a'.repeat(32)}.png`
+  const shot = `https://cdn.iris.to/${'2b'.repeat(32)}.png`
+  const { requests } = await fixture(page, undefined, false, [
+    ['icon', icon],
+    ['image', shot],
+    ['image', 'https://untrusted.example/leak.png'],
+  ])
+  await page.goto('/?games')
+  const card = page.getByRole('link', { name: 'Play Game' })
+  await expect(card.locator('img.cover-img')).toHaveAttribute('src', /^https:\/\/imgproxy\.iris\.to\//)
+  expect(requests.some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(false)
+  expect(requests.some((r) => r.includes('untrusted.example'))).toBe(false)
+
+  await card.click()
+  const dialog = page.getByRole('dialog', { name: 'Open game' })
+  await expect(dialog.getByRole('button', { name: 'View Game screenshot 1' })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: /View Game screenshot/ })).toHaveCount(1)
+  await expect(dialog).not.toContainText(/community/i)
+  await dialog.getByRole('button', { name: 'View Game screenshot 1' }).click()
+  await expect(dialog.getByRole('button', { name: 'Close preview' })).toBeVisible()
+  await dialog.getByRole('button', { name: 'Close preview' }).click()
+  await expect(dialog.getByRole('button', { name: 'Close preview' })).toHaveCount(0)
 })
 
 test('a shared 3D Haps game keeps the release link, room and worker sandbox', async ({ page, baseURL }) => {

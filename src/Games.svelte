@@ -1,6 +1,8 @@
 <script lang="ts">
   import '@fontsource-variable/outfit'
   import { onMount } from 'svelte'
+  import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
+  import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
   import Community from './Community.svelte'
   import Publisher from './Publisher.svelte'
@@ -15,7 +17,7 @@
     setViewer,
     watchPublishers,
   } from './publisher-directory'
-  import { discoverGames, type Listing } from './haps'
+  import { discoverGames, isListingImage, type Listing } from './haps'
   import { coverStyle, mergeStoreGames, type StoreGame } from './store-catalog'
   import { canShortcut } from './shortcuts'
   import worldHero from './covers/worlds-wide.webp'
@@ -41,7 +43,13 @@
     selectedListing = listing
     haps = true
   }
-  const featuredGames: StoreGame[] = [
+  const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
+  let failedCovers = new Set<string>()
+  function markCoverFailed(url: string) {
+    if (failedCovers.has(url)) return
+    failedCovers = new Set([...failedCovers, url])
+  }
+  const bundledGames: StoreGame[] = [
     {
       key: `${shelf.author}/iris-worlds`,
       packageName: 'iris-worlds',
@@ -51,10 +59,10 @@
       publisher: 'Iris Games',
       cover: worlds,
       hero: worldHero,
+      images: [worldHero],
       genre: 'Sandbox',
       mode: 'Multiplayer',
       description: shelf.worlds.objective,
-      featured: true,
     },
     {
       key: `${shelf.author}/pond-hop`,
@@ -65,10 +73,10 @@
       publisher: 'Iris Games',
       cover: pond,
       hero: pondHero,
+      images: [pondHero],
       genre: featuredName === 'Pond Hop' ? 'Arcade' : 'Challenge',
       mode: 'Single player',
       description: featuredObjective,
-      featured: true,
     },
   ]
   let discovered: Listing[] = []
@@ -85,7 +93,7 @@
     hadAccount = false
     setViewer(null)
   }
-  const discoveryCacheKey = 'iris-games.discovered.v1'
+  const discoveryCacheKey = 'iris-games.discovered.v2'
   function loadCachedListings() {
     try {
       const raw = JSON.parse(sessionStorage.getItem(discoveryCacheKey) || 'null')
@@ -96,7 +104,8 @@
             typeof item.author === 'string' &&
             typeof item.name === 'string' &&
             typeof item.version === 'string' &&
-            typeof item.payload === 'string',
+            typeof item.payload === 'string' &&
+            Array.isArray(item.images),
         )
       }
     } catch {
@@ -130,7 +139,7 @@
   let catalogAbort: AbortController | undefined
   onMount(() => {
     loadCachedListings()
-    const initialAuthors = [...new Set([...featuredGames.map((g) => g.author), ...discovered.map((g) => g.author)])]
+    const initialAuthors = [...new Set([...bundledGames.map((g) => g.author), ...discovered.map((g) => g.author)])]
     watchPublishers(initialAuthors)
     void hydrateCached()
     if (!linked) {
@@ -166,11 +175,13 @@
       message = 'Your changes will last until you leave this page.'
     }
   }
-  $: allGames = mergeStoreGames(featuredGames, discovered, shelf.author, (author) =>
+  $: allGames = mergeStoreGames(bundledGames, discovered, shelf.author, (author) =>
     relationshipFor($publisherDirectory, author),
   )
   $: choices = allGames.map((g) => ({ name: g.name, link: new URL(g.url, location.href).href }))
-  $: hero = featuredGames[index]
+  $: heroGames = allGames.filter((g) => Boolean(g.hero))
+  $: hero = heroGames[index % heroGames.length] ?? allGames[0]
+  $: heroLink = choices.find((c) => c.name === hero.name)?.link ?? choices[0].link
   $: filtered = allGames.filter(
     (g) =>
       (!savedOnly || saved.includes(g.url)) &&
@@ -248,14 +259,36 @@
   </header>
   <div class="rail page">
     <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
-      <img alt="" src={hero.hero} width="1470" height="600" fetchpriority="high" />
+      {#if isListingImage(hero.hero)}
+        <ProxyImg
+          src={hero.hero}
+          alt=""
+          ariaHidden={true}
+          width={1470}
+          height={600}
+          {imgProxy}
+          loadOriginalIfProxyFails={false}
+          loading="eager"
+          class="hero-img"
+        />
+      {:else if hero.hero}
+        <img alt="" src={hero.hero} width="1470" height="600" fetchpriority="high" />
+      {/if}
       <div class="copy" aria-live="polite">
         <span class="feature"><Icon name="star" size={15} />Featured game</span>
         <h2>{hero.name}</h2>
         <p>{hero.description}</p>
         <div class="cta">
-          <a class="primary" aria-label="Play featured game" href={hero.url}
-            ><Icon name="play" size={16} /> Play now</a
+          <a
+            class="primary"
+            aria-label="Play featured game"
+            href={hero.url}
+            onclick={(e) => {
+              if (hero.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                e.preventDefault()
+                openListing(hero.listing)
+              }
+            }}><Icon name="play" size={16} /> Play now</a
           >
           <button
             class="round"
@@ -267,11 +300,11 @@
         </div>
       </div>
       <div class="flip">
-        {#each featuredGames as g, i}
+        {#each heroGames as g, i}
           <button
             class="dot"
-            class:current={index === i}
-            aria-pressed={index === i}
+            class:current={index % heroGames.length === i}
+            aria-pressed={index % heroGames.length === i}
             aria-label={'Feature ' + g.name}
             onclick={() => (index = i)}
           ></button>
@@ -279,13 +312,13 @@
         <button
           class="arrow"
           aria-label="Previous featured game"
-          onclick={() => (index = (index + featuredGames.length - 1) % featuredGames.length)}
+          onclick={() => (index = (index + heroGames.length - 1) % heroGames.length)}
           ><Icon name="left" size={16} /></button
         >
         <button
           class="arrow"
           aria-label="Next featured game"
-          onclick={() => (index = (index + 1) % featuredGames.length)}><Icon name="right" size={16} /></button
+          onclick={() => (index = (index + 1) % heroGames.length)}><Icon name="right" size={16} /></button
         >
       </div>
     </section>
@@ -331,8 +364,25 @@
                 }
               }}
             >
-              {#if game.cover}
-                <img alt="" src={game.cover} width="120" height="140" />
+              {#if game.cover && !failedCovers.has(game.cover)}
+                {#if isListingImage(game.cover)}
+                  <span class="cover-slot">
+                    <ProxyImg
+                      src={game.cover}
+                      alt=""
+                      ariaHidden={true}
+                      width={120}
+                      height={140}
+                      square={true}
+                      {imgProxy}
+                      loadOriginalIfProxyFails={false}
+                      class="cover-img"
+                      onError={() => markCoverFailed(game.cover!)}
+                    />
+                  </span>
+                {:else}
+                  <img alt="" src={game.cover} width="120" height="140" />
+                {/if}
               {:else}
                 {@const art = coverStyle(game.key)}
                 <span
@@ -363,7 +413,7 @@
                     size={20}
                   />
                 </span>
-                {#if !game.featured && game.description}
+                {#if game.description}
                   <p class="blurb">{game.description}</p>
                 {/if}
                 <div class="tags"><span>{game.genre}</span><span>{game.mode}</span></div>
@@ -408,7 +458,7 @@
   bind:unread
   bind:account
   game={hero.name}
-  link={choices[index].link}
+  link={heroLink}
   {choices}
   store
 />
@@ -577,6 +627,7 @@
     background: #10132b;
   }
   .hero > img,
+  .hero :global(.hero-img),
   .hero:before,
   .hero:after {
     position: absolute;
@@ -764,12 +815,25 @@
     flex: 1;
   }
   .tile > img,
+  .cover-slot,
   .cover-art {
     object-fit: cover;
     border-radius: 10px;
     width: 116px;
     height: 134px;
     flex: none;
+  }
+  .cover-slot {
+    overflow: hidden;
+    background: #101325;
+    box-shadow: inset 0 0 0 1px #ffffff14;
+    display: block;
+  }
+  .cover-slot :global(.cover-img) {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
   }
   .cover-art {
     display: flex;
@@ -873,6 +937,7 @@
       gap: 13px;
     }
     .tile > img,
+    .cover-slot,
     .cover-art {
       width: 94px;
       height: 108px;
@@ -946,7 +1011,8 @@
       height: clamp(348px, 94vw, 410px);
       border-radius: 19px;
     }
-    .hero > img {
+    .hero > img,
+    .hero :global(.hero-img) {
       height: 84%;
       object-position: 72% 29%;
     }
@@ -1041,7 +1107,9 @@
       padding: 9px 10px 9px 9px;
       gap: 14px;
     }
-    .tile > img {
+    .tile > img,
+    .cover-slot,
+    .cover-art {
       width: 81px;
       height: 101px;
     }
@@ -1084,7 +1152,9 @@
       height: 35px;
       width: 35px;
     }
-    .tile > img {
+    .tile > img,
+    .cover-slot,
+    .cover-art {
       width: 72px;
       height: 94px;
     }

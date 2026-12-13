@@ -24,10 +24,37 @@ import { remoteBlock } from './pack.ts'
 type Pointer = { version: string; id: string; cid: string; target: string }
 export type Listing = GameAddress & {
   version: string
+  title?: string
   description: string
+  icon?: string
+  images: string[]
   payload: string
   release: Pointer | Event
   updatedAt: number
+}
+
+// Match Haps content-addressed artwork rules: only SHA-256 blobs on known CDNs.
+export function isListingImage(url: unknown): url is string {
+  return (
+    typeof url === 'string' &&
+    /^https:\/\/(?:cdn\.zapstore\.dev|cdn\.iris\.to|upload\.iris\.to)\/[a-f0-9]{64}(?:\.(?:png|webp|jpg|jpeg))?$/.test(
+      url,
+    )
+  )
+}
+
+function cleanText(value: unknown, limit: number): string {
+  if (typeof value !== 'string') return ''
+  return value
+    .replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, limit)
+}
+
+function singleTag(tags: string[][], key: string): string | undefined {
+  const matches = tags.filter((t) => t[0] === key)
+  return matches.length === 1 && typeof matches[0][1] === 'string' ? matches[0][1] : undefined
 }
 
 function listing(event: Event, version?: string): Listing | undefined {
@@ -56,14 +83,26 @@ function listing(event: Event, version?: string): Listing | undefined {
   if (!release) return
   const address = { author: event.pubkey, name, version: release.version }
   gameQuery(address)
-  const description =
-    typeof head.description === 'string'
-      ? head.description
-          .replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')
-          .trim()
-          .slice(0, 120)
-      : ''
-  return { ...address, description, release, payload: head.payload, updatedAt: event.created_at }
+  const rawTitle = singleTag(event.tags, 'name')
+  const cleanedTitle = rawTitle && rawTitle !== name ? cleanText(rawTitle, 120) : ''
+  const title = cleanedTitle || undefined
+  const summary = cleanText(singleTag(event.tags, 'summary'), 200)
+  const description = summary || cleanText(head.description, 120)
+  const rawIcon = singleTag(event.tags, 'icon')
+  const icon = rawIcon && isListingImage(rawIcon) ? rawIcon : undefined
+  const images = [
+    ...new Set(event.tags.filter((t) => t[0] === 'image' && isListingImage(t[1])).map((t) => t[1])),
+  ].slice(0, 8)
+  return {
+    ...address,
+    title,
+    description,
+    icon,
+    images,
+    release,
+    payload: head.payload,
+    updatedAt: event.created_at,
+  }
 }
 
 // Resolve replacements first so a removed game or a missing version cannot

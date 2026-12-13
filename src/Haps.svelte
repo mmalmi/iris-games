@@ -1,9 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
+  import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import { shelf } from './shelf'
   import type { Launch } from './game-import'
   import { gameQuery, parseAddress, type GameAddress } from './haps-address'
   import { discoverGames, downloadGame, downloadPin, type Listing, type LoadProgress } from './haps'
+  import { formatGameTitle } from './store-catalog'
   import Icon from './Icon.svelte'
   import ProgressBar from './ProgressBar.svelte'
   import Publisher from './Publisher.svelte'
@@ -20,12 +23,18 @@
   export let close: () => void
   export let linked: boolean
   export let selected: Listing | undefined = undefined
+  const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
   let dialog: HTMLDialogElement
   let address: GameAddress | undefined
   let results: Listing[] = []
   let search = ''
+  let previewIndex: number | null = null
+  $: dialogTitle =
+    selected?.title || (address ? formatGameTitle(address.name) : linked || selected ? 'Open game' : 'Haps games')
+  $: screenshots = selected?.images ?? []
   $: matches = results.filter((item) =>
     [
+      item.title ?? '',
       item.name.replaceAll('-', ' '),
       item.name,
       publisherLabel(item.author, $publisherDirectory.profiles.get(item.author), fallbackPublisher(item.author)),
@@ -64,6 +73,12 @@
   const stop = new AbortController()
   function fallbackPublisher(author: string) {
     return author === shelf.author ? 'Iris Games' : ''
+  }
+  function onCancel(e: Event) {
+    if (previewIndex !== null) {
+      e.preventDefault()
+      previewIndex = null
+    }
   }
   onMount(() => {
     dialog.showModal()
@@ -131,7 +146,7 @@
           : 'This game couldn’t be found on Haps.'
         return
       }
-      progressLabel = 'Opening ' + game.name + '…'
+      progressLabel = 'Opening ' + (game.title || formatGameTitle(game.name)) + '…'
       const latest = gameQuery(game)
       const pinned = [shelf.pond, shelf.worlds].find(
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === game.version,
@@ -154,9 +169,32 @@
   }
 </script>
 
-<dialog bind:this={dialog} onclose={close} aria-label={linked || selected ? 'Open game' : 'Haps games'}>
+<dialog
+  bind:this={dialog}
+  class:wide={screenshots.length > 0}
+  onclose={close}
+  oncancel={onCancel}
+  aria-label={linked || selected ? 'Open game' : 'Haps games'}
+>
   <header>
-    <h2>{address?.name ?? (linked || selected ? 'Open game' : 'Haps games')}</h2>
+    <div class="title-row">
+      {#if selected?.icon}
+        <span class="title-icon">
+          <ProxyImg
+            src={selected.icon}
+            alt=""
+            ariaHidden={true}
+            width={46}
+            height={46}
+            square={true}
+            {imgProxy}
+            loadOriginalIfProxyFails={false}
+            class="icon-img"
+          />
+        </span>
+      {/if}
+      <h2>{dialogTitle}</h2>
+    </div>
     <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
   </header>
   {#if address}
@@ -175,11 +213,33 @@
         />
       </div>
     {/if}
+    {#if screenshots.length}
+      <div class="shots" role="region" aria-label="Screenshots">
+        {#each screenshots as shot, i (shot)}
+          <button
+            type="button"
+            class="shot"
+            aria-label={`View ${dialogTitle} screenshot ${i + 1}`}
+            onclick={() => (previewIndex = i)}
+          >
+            <ProxyImg
+              src={shot}
+              alt={`${dialogTitle} screenshot ${i + 1}`}
+              width={480}
+              height={270}
+              {imgProxy}
+              loadOriginalIfProxyFails={false}
+              class="shot-img"
+            />
+          </button>
+        {/each}
+      </div>
+    {/if}
     {#if selected?.description}<p>{selected.description}</p>{/if}
     <p>
       {location.hash.startsWith('#join=')
         ? 'Load this game from Haps and connect directly to the host browser.'
-        : 'Load this community game from Haps and play in your browser.'}
+        : 'Load this game from Haps and play in your browser.'}
     </p>
     <button class="primary" disabled={busy} onclick={() => launch()}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"
@@ -197,9 +257,25 @@
     {#if !matches.length}<p role="status">No matching games.</p>{/if}
   {/if}
   {#each matches as game}
+    {@const thumb = game.icon ?? game.images[0]}
     <button class="result" disabled={busy} onclick={() => launch(game)}>
+      {#if thumb}
+        <span class="thumb">
+          <ProxyImg
+            src={thumb}
+            alt=""
+            ariaHidden={true}
+            width={44}
+            height={44}
+            square={true}
+            {imgProxy}
+            loadOriginalIfProxyFails={false}
+            class="icon-img"
+          />
+        </span>
+      {/if}
       <span class="info"
-        ><strong>{game.name}</strong>
+        ><strong>{game.title || formatGameTitle(game.name)}</strong>
         <span class="meta">
           <Publisher
             pubkey={game.author}
@@ -215,6 +291,43 @@
     </button>
   {/each}
   {#if !linked && !selected && !results.length && !busy}<button class="refresh" onclick={browse}>Try again</button>{/if}
+  {#if previewIndex !== null && screenshots[previewIndex]}
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+    <div class="lightbox" onclick={() => (previewIndex = null)}>
+      <div class="lightbox-frame" onclick={(e) => e.stopPropagation()}>
+        <ProxyImg
+          src={screenshots[previewIndex]}
+          alt={`${dialogTitle} screenshot ${previewIndex + 1}`}
+          width={1280}
+          height={720}
+          {imgProxy}
+          loadOriginalIfProxyFails={false}
+          loading="eager"
+          class="lightbox-img"
+        />
+        <div class="lightbox-bar">
+          {#if screenshots.length > 1}
+            <button
+              type="button"
+              aria-label="Previous screenshot"
+              onclick={() => (previewIndex = (previewIndex! + screenshots.length - 1) % screenshots.length)}
+              ><Icon name="left" size={16} /></button
+            >
+            <span>{previewIndex + 1} / {screenshots.length}</span>
+            <button
+              type="button"
+              aria-label="Next screenshot"
+              onclick={() => (previewIndex = (previewIndex! + 1) % screenshots.length)}
+              ><Icon name="right" size={16} /></button
+            >
+          {/if}
+          <button type="button" aria-label="Close preview" onclick={() => (previewIndex = null)}
+            ><Icon name="close" size={16} /></button
+          >
+        </div>
+      </div>
+    </div>
+  {/if}
 </dialog>
 
 <style>
@@ -225,21 +338,46 @@
     color: white;
     width: min(385px, 81vw);
     padding: 22px;
-    max-height: 75dvh;
+    max-height: 82dvh;
     font:
       450 16px/1.45 'Outfit Variable',
       sans-serif;
     overflow-wrap: anywhere;
+  }
+  dialog.wide {
+    width: min(560px, 90vw);
   }
   dialog::backdrop {
     background: #03041ab8;
     backdrop-filter: blur(8px);
   }
   header,
+  .title-row,
   button {
     display: flex;
     align-items: center;
     gap: 10px;
+  }
+  .title-row {
+    min-width: 0;
+  }
+  .title-icon,
+  .thumb {
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    overflow: hidden;
+    flex: none;
+    background: #0c0e1f;
+    box-shadow: inset 0 0 0 1px #ffffff1c;
+    display: block;
+  }
+  .title-icon :global(.icon-img),
+  .thumb :global(.icon-img) {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
   }
   header,
   .result {
@@ -250,6 +388,68 @@
     font-size: 25px;
     letter-spacing: -0.03em;
     margin: 0;
+  }
+  .shots {
+    display: flex;
+    gap: 10px;
+    overflow-x: auto;
+    margin: 14px 0 4px;
+    padding-bottom: 4px;
+    scroll-snap-type: x proximity;
+  }
+  .shot {
+    padding: 0;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #0a0c1b;
+    box-shadow: inset 0 0 0 1px #ffffff1f;
+    flex: none;
+    scroll-snap-align: start;
+    height: 138px;
+    width: 245px;
+  }
+  .shot :global(.shot-img) {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .shot:hover {
+    box-shadow: inset 0 0 0 1.5px #d5ff78;
+  }
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    background: #03041ad9;
+    backdrop-filter: blur(8px);
+    display: grid;
+    place-items: center;
+    padding: 18px;
+    z-index: 20;
+  }
+  .lightbox-frame {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    max-width: min(92vw, 1080px);
+    max-height: 90dvh;
+  }
+  .lightbox-frame :global(.lightbox-img) {
+    max-width: 100%;
+    max-height: calc(90dvh - 56px);
+    width: auto;
+    height: auto;
+    border-radius: 14px;
+    box-shadow: 0 20px 60px #00000099;
+    display: block;
+  }
+  .lightbox-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 14px;
+    color: #d7d9ee;
   }
   button {
     background: #ffffff0b;

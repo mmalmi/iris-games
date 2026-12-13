@@ -11,12 +11,12 @@ export type StoreGame = {
   publisher: string
   cover?: string
   hero?: string
+  images: string[]
   genre: string
   mode: string
   description: string
   version?: string
   updatedAt?: number
-  featured: boolean
   listing?: Listing
 }
 
@@ -61,47 +61,62 @@ export function coverStyle(seed: string): { from: string; to: string; accent: st
 }
 
 function inferTags(listing: Listing): { genre: string; mode: string } {
-  const hay = (listing.name + ' ' + listing.description).toLowerCase()
+  const hay = (listing.name + ' ' + (listing.title ?? '') + ' ' + listing.description).toLowerCase()
   const genre = /voxel|block|craft|classic|world|sandbox/.test(hay)
     ? 'Sandbox'
     : /hop|run|arcade|jump|race/.test(hay)
       ? 'Arcade'
-      : 'Haps'
+      : 'Game'
   const mode = /multiplayer|p2p|friends|co-?op/.test(hay) ? 'Multiplayer' : 'v' + listing.version
   return { genre, mode }
 }
 
-// Merge featured shelf items with live-discovered Haps packages, deduplicating by
-// (author, packageName) and ranking in-network publishers first (like Haps catalog-web).
+// Merge bundled offline entries with live-discovered Haps listings into one unified store catalog,
+// deduplicating by (author, packageName) and ranking trusted/in-network publishers first.
 export function mergeStoreGames(
-  featured: StoreGame[],
+  bundled: StoreGame[],
   discovered: Listing[],
   shelfAuthor: string,
   relationship: (author: string) => PublisherRelationship,
 ): StoreGame[] {
-  const featuredKeys = new Set(featured.map((g) => `${g.author}/${g.packageName}`))
-  const community: StoreGame[] = []
+  const byKey = new Map<string, StoreGame>()
+  for (const game of bundled) {
+    byKey.set(`${game.author}/${game.packageName}`, { ...game })
+  }
+  const extra: StoreGame[] = []
   for (const item of discovered) {
     const key = `${item.author}/${item.name}`
-    if (featuredKeys.has(key)) continue
+    const existing = byKey.get(key)
+    if (existing) {
+      // Keep bundled local art as offline-ready fallback while enriching with live Haps screenshots.
+      byKey.set(key, {
+        ...existing,
+        images: item.images.length ? item.images : existing.images,
+        version: existing.version ?? item.version,
+        updatedAt: item.updatedAt,
+      })
+      continue
+    }
     const { genre, mode } = inferTags(item)
-    community.push({
+    extra.push({
       key,
       packageName: item.name,
-      name: formatGameTitle(item.name),
+      name: item.title || formatGameTitle(item.name),
       url: './' + gameQuery({ author: item.author, name: item.name }),
       author: item.author,
       publisher: item.author === shelfAuthor ? 'Iris Games' : '',
+      cover: item.icon ?? item.images[0],
+      hero: item.images[0],
+      images: item.images,
       genre,
       mode,
       description: item.description,
       version: item.version,
       updatedAt: item.updatedAt,
-      featured: false,
       listing: item,
     })
   }
-  community.sort((a, b) => {
+  extra.sort((a, b) => {
     const ra = relationship(a.author)
     const rb = relationship(b.author)
     const rank = (r: PublisherRelationship, author: string) =>
@@ -112,5 +127,5 @@ export function mergeStoreGames(
       a.name.localeCompare(b.name)
     )
   })
-  return [...featured, ...community]
+  return [...byKey.values(), ...extra]
 }

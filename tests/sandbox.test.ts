@@ -28,6 +28,8 @@ import { MemoryStore, HashTree } from '@hashtree/core'
 import { ReliableCodec, formatJoin, parseJoin, roomTag } from '../src/sandbox/net.ts'
 import { HashtreeSaveStorage, formatSaveHash, parseSaveHash, saveRootKey } from '../src/sandbox/storage.ts'
 import { formatGameTitle, mergeStoreGames, type StoreGame } from '../src/store-catalog.ts'
+import { isListingImage, selectGames } from '../src/haps.ts'
+import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { emptyRelationship } from '../src/publisher-trust.ts'
 import { prepare } from '../src/game-import.ts'
 import { readHapsFiles, type LoadProgress } from '../src/haps-files.ts'
@@ -397,14 +399,56 @@ describe('wasm-v1 unified Hashtree storage (local + Blossom fallback)', () => {
   })
 })
 
-describe('store catalog Haps discovery merge and trust ranking', () => {
-  it('deduplicates featured packages and ranks in-network publishers before unknown and muted', () => {
+describe('store catalog Haps discovery merge, artwork and trust ranking', () => {
+  it('validates content-addressed listing artwork and parses title/icon/images from kind 32267', () => {
+    const icon = `https://cdn.iris.to/${'aa'.repeat(32)}.png`
+    const shot1 = `https://cdn.iris.to/${'bb'.repeat(32)}.png`
+    const shot2 = `https://cdn.zapstore.dev/${'cc'.repeat(32)}.webp`
+    assert.equal(isListingImage(icon), true)
+    assert.equal(isListingImage(shot2), true)
+    assert.equal(isListingImage('https://evil.example/tracker.png'), false)
+    assert.equal(isListingImage('https://cdn.iris.to/not-a-hash.png'), false)
+
+    const sk = generateSecretKey()
+    const event = finalizeEvent(
+      {
+        kind: 32267,
+        created_at: 1700000000,
+        tags: [
+          ['d', 'iris-classic'],
+          ['name', 'Iris Classic'],
+          ['t', 'haps'],
+          ['t', 'iris-game'],
+          ['haps_head', '1'],
+          ['icon', icon],
+          ['image', shot1],
+          ['image', shot1], // duplicate
+          ['image', 'https://evil.example/a.png'], // rejected
+          ['image', shot2],
+        ],
+        content: JSON.stringify({
+          schema: 'haps.package-head.v1',
+          payload: 'htree://nhash1qqstestpayload',
+          description: 'Classic voxel sandbox.',
+          card: '0'.repeat(64),
+          releases: [{ id: '1'.repeat(64), cid: '2'.repeat(64), version: '0.1.0', target: 'iris-game-v1' }],
+        }),
+      },
+      sk,
+    )
+    const [parsed] = selectGames([event])
+    assert.equal(parsed.title, 'Iris Classic')
+    assert.equal(parsed.icon, icon)
+    assert.deepEqual(parsed.images, [shot1, shot2])
+  })
+
+  it('deduplicates packages, carries artwork, and ranks in-network publishers before unknown and muted', () => {
     assert.equal(formatGameTitle('iris-voxel-survival'), 'Iris Voxel Survival')
     const shelfAuthor = 'a'.repeat(64)
     const friendAuthor = 'b'.repeat(64)
     const strangerAuthor = 'c'.repeat(64)
     const mutedAuthor = 'd'.repeat(64)
-    const featured: StoreGame[] = [
+    const bundled: StoreGame[] = [
       {
         key: `${shelfAuthor}/pond-hop`,
         packageName: 'pond-hop',
@@ -412,29 +456,33 @@ describe('store catalog Haps discovery merge and trust ranking', () => {
         url: './?game=pond',
         author: shelfAuthor,
         publisher: 'Iris Games',
+        images: [],
         genre: 'Arcade',
         mode: 'Single player',
         description: 'Hop',
-        featured: true,
       },
     ]
-    const makeListing = (author: string, name: string, updatedAt: number) => ({
+    const icon = `https://cdn.iris.to/${'11'.repeat(32)}.png`
+    const shot = `https://cdn.iris.to/${'22'.repeat(32)}.png`
+    const makeListing = (author: string, name: string, updatedAt: number, withArt = false) => ({
       author,
       name,
       version: '0.1.0',
       description: 'Voxel sandbox multiplayer',
+      icon: withArt ? icon : undefined,
+      images: withArt ? [shot] : [],
       payload: 'htree://nhash1test',
       release: { version: '0.1.0', id: '0'.repeat(64), cid: '0'.repeat(64), target: 'iris-game-v1' },
       updatedAt,
     })
     const merged = mergeStoreGames(
-      featured,
+      bundled,
       [
-        makeListing(shelfAuthor, 'pond-hop', 500), // duplicate of featured
+        makeListing(shelfAuthor, 'pond-hop', 500, true), // deduplicated with bundled
         makeListing(mutedAuthor, 'spam-game', 900),
         makeListing(strangerAuthor, 'stranger-craft', 800),
         makeListing(friendAuthor, 'friend-blocks', 400),
-        makeListing(shelfAuthor, 'iris-classic', 700),
+        makeListing(shelfAuthor, 'iris-classic', 700, true),
       ],
       shelfAuthor,
       (author) => {
@@ -448,5 +496,9 @@ describe('store catalog Haps discovery merge and trust ranking', () => {
       merged.map((g) => g.packageName),
       ['pond-hop', 'iris-classic', 'friend-blocks', 'stranger-craft', 'spam-game'],
     )
+    assert.deepEqual(merged[0].images, [shot])
+    assert.equal(merged[1].cover, icon)
+    assert.equal(merged[1].hero, shot)
+    assert.deepEqual(merged[1].images, [shot])
   })
 })
