@@ -86,6 +86,8 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
+    padding: 0 8px;
+    white-space: nowrap;
     background: #ffffff12;
     border: 0;
     border-radius: 20px;

@@ -800,13 +800,16 @@
     .round {
       height: 44px;
       font-size: 16px;
+      padding: 0 17px;
+      white-space: nowrap;
     }
     .cta {
       margin-top: 16px;
     }
     .search {
       min-width: 0;
-      width: 42%;
+      flex: 1;
+      max-width: 220px;
       padding: 0 9px;
       gap: 4px;
       height: 37px;
@@ -884,17 +887,19 @@
     .tile {
       gap: 10px;
     }
-    .search {
-      width: 46%;
-    }
     .tabs {
       gap: 10px;
     }
     .tabs button {
       font-size: 15px;
     }
-    .search input {
+    .search input::placeholder {
       font-size: 14px;
+    }
+  }
+  @media (max-width: 350px) {
+    .search :global(svg) {
+      display: none;
     }
   }
 </style>

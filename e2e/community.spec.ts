@@ -114,3 +114,28 @@ test('a Worlds invite preserves the landing point, releases mouse capture and jo
   await expect(page.getByRole('heading', { name: 'Inventory' })).toBeVisible()
   await other.close()
 })
+
+test('the narrow store keeps search and the featured game actions on one line', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 680 })
+  await page.goto('/?games')
+  const play = page.getByRole('link', { name: 'Play featured game' })
+  await expect(play).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+  const lines = await play.evaluate((el) => {
+    const range = document.createRange()
+    range.selectNodeContents(el.lastChild!)
+    return range.getClientRects().length
+  })
+  expect(lines).toBe(1)
+  const search = page.getByRole('searchbox')
+  const space = await search.evaluate((el: HTMLInputElement) => {
+    const ctx = document.createElement('canvas').getContext('2d')!
+    ctx.font = getComputedStyle(el, '::placeholder').font
+    return el.clientWidth - ctx.measureText(el.placeholder).width
+  })
+  expect(space).toBeGreaterThan(15)
+  await button(page, 'Invite to play').click()
+  await expect(page.getByLabel('Invite link')).toHaveValue(/iris-worlds&version=/)
+  await page.getByRole('combobox').selectOption({ label: 'Pond Hop' })
+  await expect(page.getByLabel('Invite link')).toHaveValue(/pond-hop&version=/)
+})
