@@ -259,8 +259,10 @@ async function createFipsLink(
     ])
 
   const identity = await generateIdentity()
-  const peerHex = toHex(identity.publicKey)
-  const peerFull = '02' + peerHex
+  // identity.publicKey is already a 33-byte compressed secp256k1 key (66 hex chars: 02/03 + xOnly).
+  // FipsNode peerId is the 32-byte x-only hex (64 chars).
+  const peerFull = toHex(identity.publicKey)
+  const peerHex = toHex(identity.xOnlyPubkey)
   const connections = new Set<RTCPeerConnection>()
   let directConnected = false
   let dialAfter = 0
@@ -338,8 +340,14 @@ async function createFipsLink(
     localAddr: peerHex,
     peerFull,
     send(dstAddr: string, data: Uint8Array) {
+      const dst =
+        dstAddr === hostShort && hostPeerFull
+          ? hostPeerFull
+          : dstAddr.length === 66
+            ? dstAddr
+            : '02' + dstAddr
       void node
-        .sendDatagram({ dst: '02' + dstAddr, srcPort: PORT, dstPort: PORT, payload: data })
+        .sendDatagram({ dst, srcPort: PORT, dstPort: PORT, payload: data })
         .catch(() => {})
     },
     tryDirect() {
@@ -627,10 +635,21 @@ export class SandboxNet {
     }
   }
 
-  drainInbox(): NetInMessage[] {
+  drainInbox(maxBytes = 32_768): NetInMessage[] {
     if (!this.inbox.length) return []
-    const out = this.inbox
-    this.inbox = []
+    const out: NetInMessage[] = []
+    let used = 0
+    let count = 0
+    for (const msg of this.inbox) {
+      const len = msg.payload?.byteLength ?? 0
+      const frame = (8 + len + 3) & ~3
+      if (count > 0 && used + frame > maxBytes) break
+      out.push(msg)
+      used += frame
+      count++
+    }
+    if (count === this.inbox.length) this.inbox = []
+    else this.inbox = this.inbox.slice(count)
     return out
   }
 

@@ -25,6 +25,7 @@ import {
   writeNetIn,
 } from '../src/sandbox/abi.ts'
 import { MemoryStore, HashTree } from '@hashtree/core'
+import { generateIdentity, toHex } from '@fips/core'
 import { ReliableCodec, formatJoin, parseJoin, roomTag } from '../src/sandbox/net.ts'
 import { HashtreeSaveStorage, formatSaveHash, parseSaveHash, saveRootKey } from '../src/sandbox/storage.ts'
 import { formatGameTitle, mergeStoreGames, type StoreGame } from '../src/store-catalog.ts'
@@ -340,6 +341,18 @@ describe('wasm-v1 P2P join links and reliable fragmentation', () => {
     const fipsHash = formatJoin({ kind: 'fips', peer, secret })
     assert.deepEqual(parseJoin(fipsHash), { kind: 'fips', peer, secret })
     assert.equal(parseJoin('#join=wss://evil.example/room'), undefined)
+  })
+
+  it('roundtrips real @fips/core generated compressed public keys through formatJoin/parseJoin', async () => {
+    for (let i = 0; i < 6; i++) {
+      const id = await generateIdentity()
+      const peerFull = toHex(id.publicKey)
+      assert.equal(peerFull.length, 66)
+      assert.equal(toHex(id.xOnlyPubkey), peerFull.slice(2))
+      const secret = 'c'.repeat(48)
+      const parsed = parseJoin(formatJoin({ kind: 'fips', peer: peerFull, secret }))
+      assert.deepEqual(parsed, { kind: 'fips', peer: peerFull, secret })
+    }
   })
 
   it('fragments, reassembles, and ACKs multi-kilobyte reliable chunks', () => {
