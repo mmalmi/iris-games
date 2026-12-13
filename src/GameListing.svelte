@@ -383,7 +383,7 @@
 
           <button
             type="button"
-            class="secondary"
+            class="secondary save-btn"
             class:saved={isSaved}
             aria-pressed={isSaved}
             onclick={() => onToggleSave(resolvedGame)}
@@ -514,24 +514,26 @@
       }}
     >
       <div class="lightbox-frame">
-        {#if isListingImage(gallery[previewIndex])}
-          <ProxyImg
-            src={gallery[previewIndex]}
-            alt={`${resolvedGame?.name ?? 'Game'} screenshot ${previewIndex + 1}`}
-            width={1280}
-            height={720}
-            {imgProxy}
-            loadOriginalIfProxyFails={false}
-            loading="eager"
-            class="lightbox-img"
-          />
-        {:else}
-          <img
-            class="lightbox-img"
-            src={gallery[previewIndex]}
-            alt={`${resolvedGame?.name ?? 'Game'} screenshot ${previewIndex + 1}`}
-          />
-        {/if}
+        <div class="lightbox-stage">
+          {#if isListingImage(gallery[previewIndex])}
+            <ProxyImg
+              src={gallery[previewIndex]}
+              alt={`${resolvedGame?.name ?? 'Game'} screenshot ${previewIndex + 1}`}
+              width={1280}
+              height={720}
+              {imgProxy}
+              loadOriginalIfProxyFails={false}
+              loading="eager"
+              class="lightbox-img"
+            />
+          {:else}
+            <img
+              class="lightbox-img"
+              src={gallery[previewIndex]}
+              alt={`${resolvedGame?.name ?? 'Game'} screenshot ${previewIndex + 1}`}
+            />
+          {/if}
+        </div>
         <div class="lightbox-bar">
           {#if gallery.length > 1}
             <button
@@ -614,6 +616,8 @@
     display: grid;
     gap: 14px;
     justify-items: start;
+    align-content: center;
+    min-height: 214px;
   }
   .state-actions {
     display: flex;
@@ -767,6 +771,9 @@
   .secondary:hover {
     background: #ffffff1f;
   }
+  .save-btn {
+    min-width: 102px;
+  }
   .secondary.saved {
     color: #ff87a7;
     box-shadow: inset 0 0 0 1px #ff87a74d;
@@ -903,6 +910,7 @@
     padding-top: 4px;
   }
   .link-chip {
+    min-width: 178px;
     padding: 7px 13px;
     font-size: 13px;
     font-weight: 560;
@@ -930,15 +938,23 @@
     flex-direction: column;
     align-items: center;
     gap: 12px;
-    max-width: min(92vw, 1080px);
+    width: min(92vw, 1080px);
     max-height: 90dvh;
   }
-  .lightbox-frame :global(.lightbox-img),
-  .lightbox-frame .lightbox-img {
-    max-width: 100%;
+  .lightbox-stage {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    aspect-ratio: 16 / 9;
     max-height: calc(90dvh - 56px);
+  }
+  .lightbox-stage :global(.lightbox-img),
+  .lightbox-stage .lightbox-img {
+    max-width: 100%;
+    max-height: 100%;
     width: auto;
     height: auto;
+    object-fit: contain;
     border-radius: 14px;
     box-shadow: 0 20px 60px #00000099;
     display: block;

@@ -1,0 +1,122 @@
+import { expect, test } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
+import { decode } from 'nostr-tools/nip19'
+import { buildSessionEvent, SESSION_TAG, sessionGameKeyFromSearch } from '../src/sandbox/lobby'
+import { playPath } from './fixtures/featured'
+
+const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
+const shelfAuthor = decode(lock.publisher).data as string
+
+test('store header and modals stay anchored without layout shifts while async chunks and relay data load', async ({
+  page,
+}) => {
+  const now = Math.floor(Date.now() / 1000)
+  const key = generateSecretKey()
+  const gameQuery = playPath('pond-hop').slice(1)
+  const sessionEvent = finalizeEvent(
+    buildSessionEvent({
+      gameKey: sessionGameKeyFromSearch(gameQuery)!,
+      gameQuery,
+      title: 'Pond Room 1',
+      peer: '02' + '1'.repeat(64),
+      secret: 'a'.repeat(48),
+      access: 'open',
+      anonymous: true,
+      players: 1,
+      maxPlayers: 4,
+      startedAt: now,
+      nowSec: now,
+    }),
+    key,
+  )
+
+  // Delay lazy chunks and relay responses to reproduce real-world async loading.
+  await page.route('**/assets/*.js', async (route) => {
+    await new Promise((r) => setTimeout(r, 80))
+    await route.continue()
+  })
+  await page.routeWebSocket('**/*', (ws) => {
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      setTimeout(() => {
+        try {
+          if (filter?.['#t']?.includes(SESSION_TAG)) {
+            ws.send(JSON.stringify(['EVENT', id, sessionEvent]))
+          }
+          ws.send(JSON.stringify(['EOSE', id]))
+        } catch {
+          /* Socket closed. */
+        }
+      }, 150)
+    })
+  })
+
+  await page.goto('/?games')
+  const liveBtn = page.getByRole('button', { name: 'Live streams' })
+  const addBtn = page.getByRole('button', { name: 'Add game' })
+  await expect(liveBtn).toBeVisible()
+
+  const liveBefore = (await liveBtn.boundingBox())!
+  const addBefore = (await addBtn.boundingBox())!
+
+  // Wait for Open sessions badge to stream in and confirm sibling nav buttons did not shift.
+  const sessionsBtn = page.getByRole('navigation').getByRole('button', { name: 'Open sessions' })
+  await expect(sessionsBtn).toContainText('1')
+  const liveAfter = (await liveBtn.boundingBox())!
+  const addAfter = (await addBtn.boundingBox())!
+  expect(Math.abs(liveAfter.x - liveBefore.x)).toBeLessThanOrEqual(1)
+  expect(Math.abs(addAfter.x - addBefore.x)).toBeLessThanOrEqual(1)
+
+  async function expectStableDialogTop(openFn: () => Promise<void>, afterFn?: () => Promise<void>) {
+    await page.evaluate(() => {
+      const win = window as unknown as { __dlgTops?: number[]; __dlgTimer?: number }
+      win.__dlgTops = []
+      const record = () => {
+        const d = document.querySelector('dialog[open]')
+        if (!d) return
+        const top = Math.round(d.getBoundingClientRect().top)
+        if (win.__dlgTops!.at(-1) !== top) win.__dlgTops!.push(top)
+      }
+      win.__dlgTimer = window.setInterval(record, 16)
+    })
+    await openFn()
+    await expect(page.locator('dialog[open]')).toBeVisible()
+    await page.waitForTimeout(350)
+    if (afterFn) {
+      await afterFn()
+      await page.waitForTimeout(250)
+    }
+    const tops = await page.evaluate(() => {
+      const win = window as unknown as { __dlgTops?: number[]; __dlgTimer?: number }
+      window.clearInterval(win.__dlgTimer)
+      return win.__dlgTops ?? []
+    })
+    expect(tops.length).toBeGreaterThan(0)
+    expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(1)
+    await page.keyboard.press('Escape')
+    await expect(page.locator('dialog[open]')).toHaveCount(0)
+  }
+
+  // Community Chat, Friends + tab switches, Sign in, Open sessions, Live streams, and Profile Card
+  // must all keep a fixed top edge while async chunks/data load or tabs switch.
+  await expectStableDialogTop(() => page.getByRole('button', { name: 'Sign in' }).click())
+  await expectStableDialogTop(() => page.getByRole('button', { name: 'Chat' }).click())
+  await expectStableDialogTop(
+    () => page.getByRole('button', { name: 'Friends' }).click(),
+    async () => {
+      await page.getByRole('dialog').getByRole('button', { name: /Invite/ }).click()
+      await page.getByRole('dialog').getByRole('button', { name: /Chat/ }).click()
+    },
+  )
+  await expectStableDialogTop(
+    () => sessionsBtn.click(),
+    async () => {
+      await expect(page.getByRole('dialog').getByRole('link')).toHaveCount(1)
+      await page.getByRole('button', { name: 'Refresh sessions' }).click()
+    },
+  )
+  await expectStableDialogTop(() => liveBtn.click())
+  await expectStableDialogTop(() => page.locator(`article [data-publisher="${shelfAuthor}"]`).first().click())
+})

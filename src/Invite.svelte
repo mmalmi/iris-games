@@ -49,7 +49,9 @@
   <p>This game needs a shareable link before you can invite someone.</p>
 {/if}
 {#if friends}
-  {#await import('./Friends.svelte') then Friends}
+  {#await import('./Friends.svelte')}
+    <div class="friends-loading" role="status">Loading friends…</div>
+  {:then Friends}
     <svelte:component
       this={Friends.default}
       {account}
@@ -116,5 +118,12 @@
   .copy {
     background: var(--green);
     color: #171727;
+  }
+  .friends-loading {
+    display: grid;
+    place-items: center;
+    min-height: 52px;
+    color: var(--muted);
+    font-size: 14px;
   }
 </style>

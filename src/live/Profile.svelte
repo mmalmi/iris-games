@@ -1,12 +1,17 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import type { Account } from '../accounts'
+  import { gamesOrigin, worldsOrigin } from '../entries'
+  import { readSavedSelection } from '../publisher-directory'
   import Icon from '../Icon.svelte'
   export let account: Account | undefined = undefined
   export let pause: (value: boolean) => void = () => {}
   const request = new AbortController()
+  const allowShared = location.origin === gamesOrigin || location.origin === worldsOrigin
+  let pendingSelection = allowShared ? readSavedSelection() : null
   let modal: HTMLDialogElement
   let open = false
+  $: if (account) pendingSelection = null
   onMount(() => {
     try {
       if (localStorage.getItem('iris:shared-login:selection')) {
@@ -16,8 +21,14 @@
             if (!request.signal.aborted) account = profile
           })
           .catch(() => {})
+          .finally(() => {
+            if (!request.signal.aborted) pendingSelection = null
+          })
+      } else {
+        pendingSelection = null
       }
     } catch {
+      pendingSelection = null
       /* Local storage may be disabled. */
     }
     return () => request.abort()
@@ -43,7 +54,7 @@
     open = true
     pause(true)
     modal.showModal()
-  }}>{account?.name || (account ? 'Profile' : 'Sign in')}</button
+  }}>{account?.name || (account ? 'Profile' : pendingSelection ? pendingSelection.name || 'Profile' : 'Sign in')}</button
 >
 <dialog
   bind:this={modal}
@@ -57,7 +68,9 @@
     <button class="bare" aria-label="Close" onclick={close}><Icon name="close" /></button>
   </div>
   {#if open}
-    {#await import('../SignIn.svelte') then SignIn}
+    {#await import('../SignIn.svelte')}
+      <div class="signin-loading" role="status">Loading sign-in…</div>
+    {:then SignIn}
       <svelte:component
         this={SignIn.default}
         current={account}
@@ -68,12 +81,19 @@
         back={close}
         allowGuestEdit={false}
       />
+      {#if account}<button class="secondary wide" onclick={logout}>Sign out</button>{/if}
     {/await}
-    {#if account}<button class="secondary wide" onclick={logout}>Sign out</button>{/if}
   {/if}
 </dialog>
 
 <style>
+  .signin-loading {
+    display: grid;
+    place-items: center;
+    min-height: 210px;
+    color: var(--muted);
+    font-size: 14px;
+  }
   .profile {
     max-width: 125px;
     display: block;

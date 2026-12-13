@@ -84,7 +84,7 @@
   .publisher {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     min-width: 0;
     max-width: 100%;
     vertical-align: middle;
@@ -103,9 +103,6 @@
       0 1px 4px #04051280;
     line-height: 1;
   }
-  .publisher.has-badge .pub-avatar {
-    margin-right: 2px;
-  }
   .pub-avatar :global(.pub-face) {
     width: var(--pub-size, 20px);
     height: var(--pub-size, 20px);
@@ -121,11 +118,15 @@
   .pub-avatar :global(.pub-badge) {
     position: absolute;
     top: -3px;
-    right: -4px;
+    right: -3px;
     box-shadow:
       0 0 0 1.8px var(--pub-ring, #181a2b),
       0 1px 4px #040512a6;
     transition: box-shadow 0.18s;
+  }
+  .publisher :global(.iris-favorite-star) {
+    line-height: 1;
+    flex: 0 0 auto;
   }
   .pub-avatar :global(.iris-social-distance-badge.pub-badge.self),
   .pub-avatar :global(.iris-social-distance-badge.pub-badge.following) {

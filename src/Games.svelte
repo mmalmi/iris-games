@@ -1,5 +1,4 @@
 <script lang="ts">
-  import '@fontsource-variable/outfit'
   import { onMount } from 'svelte'
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
@@ -19,6 +18,8 @@
     fetchPublisherContext,
     hydrateCached,
     publisherDirectory,
+    readSavedSelection,
+    readSavedViewer,
     relationshipFor,
     setViewer,
     watchPublishers,
@@ -46,7 +47,14 @@
   import pondHero from './covers/pond-wide.webp'
   import type { Launch } from './game-import'
   import { shelf, previousPin } from './shelf'
-  import { gameLibrary, hasListingLink, hasPackageLink, hasSettingsLink, settingsRoute } from './entries'
+  import {
+    gameLibrary,
+    hasListingLink,
+    hasPackageLink,
+    hasSettingsLink,
+    onGames,
+    settingsRoute,
+  } from './entries'
   import { featured, featuredName, featuredObjective } from './games'
   import worlds from './covers/worlds.webp'
   import pond from './covers/pond.webp'
@@ -185,11 +193,18 @@
     unread = false,
     account: Account | undefined = undefined,
     hadAccount = false
+  const initialViewer = readSavedViewer()
+  let pendingAccount: { pubkey: string; name?: string } | null = onGames ? readSavedSelection() : null
+  if (initialViewer) {
+    setViewer(initialViewer)
+    setRelationsViewer(initialViewer)
+  }
   let profileCard: { pubkey: string; fallbackName?: string } | null = null
   function openProfileCard(pubkey: string, fallbackName = '') {
     profileCard = { pubkey, fallbackName }
   }
   $: if (account) {
+    pendingAccount = null
     hadAccount = true
     setViewer(account.pubkey)
     setRelationsViewer(account.pubkey)
@@ -218,6 +233,14 @@
       /* Cache optional. */
     }
   }
+  loadCachedListings()
+  watchPublishers([
+    ...new Set([
+      ...bundledGames.map((g) => g.author),
+      ...discovered.map((g) => g.author),
+      ...(initialViewer ? [initialViewer] : []),
+    ]),
+  ])
   async function refreshCatalog(signal: AbortSignal) {
     discovering = true
     try {
@@ -271,9 +294,6 @@
   $: syncStorePresence($gamePersonal.settings.showPresence, $gamePersonal.settings.showPlaying, account)
   onMount(() => {
     const mountAbort = new AbortController()
-    loadCachedListings()
-    const initialAuthors = [...new Set([...bundledGames.map((g) => g.author), ...discovered.map((g) => g.author)])]
-    watchPublishers(initialAuthors)
     void hydrateCached()
     try {
       if (localStorage.getItem('iris:shared-login:selection')) {
@@ -287,8 +307,14 @@
             }
           })
           .catch(() => {})
+          .finally(() => {
+            if (!mountAbort.signal.aborted) pendingAccount = null
+          })
+      } else {
+        pendingAccount = null
       }
     } catch {
+      pendingAccount = null
       /* Guest browsing stays available. */
     }
     if (!linked && view === 'store') {
@@ -478,7 +504,7 @@
 </svelte:head>
 
 <svelte:window onkeydown={shortcut} />
-<main inert={socialOpen} aria-hidden={socialOpen ? 'true' : undefined}>
+<main class="store-root" inert={socialOpen} aria-hidden={socialOpen ? 'true' : undefined}>
   <header>
     <div class="rail">
       <h1>
@@ -532,13 +558,14 @@
           onclick={() => social.show('chat')}><Icon name="chat" /></button
         >
         <button
+          class="friends-btn"
           class:unread={$friendChatStore.totalUnread > 0}
           title="Friends (P)"
           aria-label="Friends"
           aria-keyshortcuts="P"
           onclick={() => social.show('friends')}
         >
-          <Icon name="friends" /><span>Friends</span>
+          <Icon name="friends" /><span class="btn-label">Friends</span>
           {#if $friendChatStore.totalUnread > 0}
             <span class="unread-badge" aria-hidden="true">{$friendChatStore.totalUnread}</span>
           {/if}
@@ -552,17 +579,18 @@
           href={settingsRoute}
           onclick={handleSettingsLink}><Icon name="settings" size={19} /></a
         >
-        {#if account}
-          {@const myProfile = $publisherDirectory.profiles.get(account.pubkey) ?? null}
-          {@const myName = publisherLabel(account.pubkey, myProfile, account.name || 'Your profile')}
+        {#if account || pendingAccount}
+          {@const headerAccount = account ?? pendingAccount!}
+          {@const myProfile = $publisherDirectory.profiles.get(headerAccount.pubkey) ?? null}
+          {@const myName = publisherLabel(headerAccount.pubkey, myProfile, headerAccount.name || 'Your profile')}
           <button
             class="profile-btn"
             title={`${myName} · switch profiles`}
-            aria-label="Your profile"
+            aria-label={account ? 'Your profile' : 'Profile'}
             onclick={() => social.show('login')}
           >
             <Avatar
-              pubkey={account.pubkey}
+              pubkey={headerAccount.pubkey}
               profile={myProfile}
               name={myName}
               fallbackName={myName}
@@ -587,7 +615,9 @@
   </header>
   <div class="rail page">
     {#if view === 'settings'}
-      {#await import('./Settings.svelte') then Settings}
+      {#await import('./Settings.svelte')}
+        <div class="view-loading" aria-busy="true"></div>
+      {:then Settings}
         <svelte:component
           this={Settings.default}
           viewer={activeViewer}
@@ -602,7 +632,9 @@
         <p role="alert">Couldn’t load Settings. Refresh to try again.</p>
       {/await}
     {:else if view === 'listing'}
-      {#await import('./GameListing.svelte') then GameListing}
+      {#await import('./GameListing.svelte')}
+        <div class="view-loading" aria-busy="true"></div>
+      {:then GameListing}
         <svelte:component
           this={GameListing.default}
           address={listingAddress}
@@ -849,17 +881,22 @@
 {/if}
 
 <style>
+  :global(html:has(main.store-root)) {
+    scrollbar-gutter: stable;
+  }
   main {
     background: radial-gradient(ellipse at 42% 14%, #181a34, transparent 65%), #0a0b15;
     min-height: 100svh;
     color: #f8f8ff;
     font:
-      450 16px/1.35 'Outfit Variable',
-      sans-serif;
+      450 16px/1.35 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
     --lime: #d5ff78;
     --soft: #adb0c8;
     color-scheme: dark;
     -webkit-font-smoothing: antialiased;
+  }
+  .view-loading {
+    min-height: 60svh;
   }
   main * {
     box-sizing: border-box;
@@ -944,14 +981,28 @@
   nav {
     white-space: nowrap;
   }
+  .sessions {
+    position: relative;
+  }
   .session-count {
-    min-width: 21px;
-    padding: 2px 6px;
-    border-radius: 12px;
-    font-size: 13px;
+    position: absolute;
+    top: 13px;
+    right: -17px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: 11px;
     font-weight: 700;
+    line-height: 1;
     color: #101222;
     background: var(--lime);
+    box-shadow: 0 0 0 2px #0d0e1b;
+    pointer-events: none;
+    z-index: 1;
   }
   .live :global(svg) {
     color: #ff7499;
@@ -999,7 +1050,13 @@
   .tools .icon-btn.active {
     border-color: var(--lime);
   }
+  .tools .friends-btn {
+    position: relative;
+  }
   .tools .unread-badge {
+    position: absolute;
+    top: -4px;
+    right: -4px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1012,6 +1069,8 @@
     font-size: 11px;
     font-weight: 700;
     line-height: 1;
+    box-shadow: 0 0 0 2px #0d0e1b;
+    pointer-events: none;
   }
   .by :global([data-publisher]:hover .pub-name) {
     color: #fff;
@@ -1332,10 +1391,23 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
+  .tabs {
+    position: relative;
+  }
   .discovering {
-    align-self: center;
+    position: absolute;
+    left: calc(100% + 16px);
+    top: 50%;
+    transform: translateY(-50%);
+    white-space: nowrap;
+    pointer-events: none;
     font-size: 13px;
     color: var(--soft);
+  }
+  @media (max-width: 1080px) {
+    .discovering {
+      display: none;
+    }
   }
   h3 {
     font-size: 25px;
@@ -1438,7 +1510,7 @@
     .tools {
       gap: 6px;
     }
-    .tools button:not(.sign-in-btn) span {
+    .tools button:not(.sign-in-btn) .btn-label {
       display: none;
     }
     .tools button:not(.sign-in-btn) {
@@ -1509,7 +1581,7 @@
     .page {
       padding: 17px 0;
     }
-    .tools span {
+    .tools .btn-label {
       display: none;
     }
     .tools button,
@@ -1521,9 +1593,6 @@
     .tools .sign-in-btn {
       width: auto;
       padding: 0 13px;
-    }
-    .tools .sign-in-btn span {
-      display: inline;
     }
     .search {
       width: 200px;
@@ -1542,6 +1611,10 @@
       order: 1;
       justify-content: space-between;
       gap: 4px;
+    }
+    .session-count {
+      top: 3px;
+      right: -16px;
     }
     header .rail:has(.add, .sessions) .tools {
       margin-left: auto;

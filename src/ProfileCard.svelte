@@ -375,12 +375,6 @@
         </div>
       {/if}
 
-      {#if actionError}
-        <p class="feedback error" role="alert">{actionError}</p>
-      {:else if actionNotice}
-        <p class="feedback" role="status">{actionNotice}</p>
-      {/if}
-
       {#if profile?.about}
         <p class="about" data-testid="profile-about" dir="auto">{profile.about}</p>
       {/if}
@@ -444,7 +438,13 @@
       {/if}
 
       <footer class="card-foot">
-        <span class="privacy-note">Follow is public · Favorite is private</span>
+        {#if actionError}
+          <span class="privacy-note error" role="alert">{actionError}</span>
+        {:else if actionNotice}
+          <span class="privacy-note notice" role="status">{actionNotice}</span>
+        {:else}
+          <span class="privacy-note">Follow is public · Favorite is private</span>
+        {/if}
         {#if socialUrl}
           <a href={socialUrl} target="_blank" rel="noopener noreferrer" class="social-link">
             Iris Social
@@ -460,7 +460,8 @@
   .profile-card-dialog {
     box-sizing: border-box;
     width: min(410px, calc(100vw - 24px));
-    max-height: 90dvh;
+    margin: clamp(16px, 10dvh, 84px) auto auto;
+    max-height: calc(100dvh - 2 * clamp(16px, 10dvh, 84px));
     padding: 0;
     border-radius: 22px;
     border: 1px solid #ffffff20;
@@ -468,8 +469,7 @@
     color: #f8f8ff;
     box-shadow: 0 24px 60px #02030dcc;
     font:
-      450 15px/1.4 'Outfit Variable',
-      sans-serif;
+      450 15px/1.4 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
     color-scheme: dark;
     overflow: auto;
   }
@@ -548,6 +548,8 @@
   .name-col {
     display: grid;
     gap: 2px;
+    align-content: start;
+    min-height: 64px;
     min-width: 0;
     flex: 1;
   }
@@ -595,8 +597,8 @@
     align-items: center;
     gap: 6px;
     font-size: 12.5px;
+    line-height: 18px;
     color: #9be8a4;
-    margin-top: 2px;
   }
   .presence-line.playing {
     color: #d5ff78;
@@ -696,6 +698,7 @@
   }
 
   .msg-btn {
+    min-width: 108px;
     padding: 0 15px;
     background: #ffffff14;
     color: #f0f2ff;
@@ -713,12 +716,13 @@
     background: #d5ff7834;
   }
 
-  .feedback {
-    margin: 0;
-    font-size: 13px;
+  .privacy-note {
+    min-width: 0;
+  }
+  .privacy-note.notice {
     color: #c5c9e4;
   }
-  .feedback.error {
+  .privacy-note.error {
     color: #ff9eb0;
   }
 

@@ -366,8 +366,7 @@
   .caption span,
   .caption button {
     font:
-      450 13px 'Outfit Variable',
-      sans-serif;
+      450 13px var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
     color: var(--muted);
     text-transform: none;
     letter-spacing: 0;

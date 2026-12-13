@@ -78,7 +78,12 @@
 </svelte:head>
 <svelte:window onhashchange={() => location.reload()} />
 {#if spec}
-  {#await import('./pond/Pond.svelte') then Game}
+  {#await import('./pond/Pond.svelte')}
+    <section role="status">
+      <p>Opening game…</p>
+      <ProgressBar label="Loading Pond Hop…" />
+    </section>
+  {:then Game}
     <svelte:component
       this={Game.default}
       {spec}

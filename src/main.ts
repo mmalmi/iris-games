@@ -1,3 +1,4 @@
+import './fonts.css'
 import { mount, unmount } from 'svelte'
 import { arcade, showLibrary } from './entries'
 import type { WorldsSpec } from './worlds-spec'

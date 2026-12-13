@@ -136,7 +136,9 @@
   {#if chatStarted}
     <div hidden={panel !== 'chat'}>
       <p>{store ? 'Store lobby' : game}</p>
-      {#await import('./Lobby.svelte') then Lobby}
+      {#await import('./Lobby.svelte')}
+        <div class="panel-loading chat-loading" role="status">Loading chat…</div>
+      {:then Lobby}
         <svelte:component
           this={Lobby.default}
           channel={store ? 'store' : channel}
@@ -148,7 +150,9 @@
   {/if}
   {#if active}
     {#if panel === 'login'}
-      {#await import('./SignIn.svelte') then SignIn}
+      {#await import('./SignIn.svelte')}
+        <div class="panel-loading login-loading" role="status">Loading sign-in…</div>
+      {:then SignIn}
         <svelte:component
           this={SignIn.default}
           current={account}
@@ -235,17 +239,29 @@
     --muted: #b9bdd4;
     box-sizing: border-box;
     width: min(420px, 94%);
-    max-height: 90dvh;
+    margin: clamp(12px, 5dvh, 56px) auto auto;
+    max-height: calc(100dvh - 2 * clamp(12px, 5dvh, 56px));
     padding: 22px;
     border-radius: 22px;
     color: white;
     background: #181a30;
     border: 1px solid #ffffff20;
     font:
-      450 16px/1.35 'Outfit Variable',
-      sans-serif;
+      450 16px/1.35 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
     color-scheme: dark;
     overflow-wrap: anywhere;
+  }
+  .panel-loading {
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .chat-loading {
+    min-height: calc(clamp(110px, 26dvh, 230px) + 215px);
+  }
+  .login-loading {
+    min-height: 210px;
   }
   dialog:focus {
     outline: none;
@@ -258,6 +274,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
     font-size: 15px;
     color: var(--muted);
   }
@@ -268,6 +285,9 @@
     border: 1px solid #ffffff17;
     border-radius: 10px;
     padding: 7px 12px;
+    min-width: 0;
+    max-width: 62%;
+    text-overflow: ellipsis;
   }
   .head,
   .switch,

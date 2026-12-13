@@ -34,30 +34,43 @@
     <h2>Live streams</h2>
     <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
   </div>
-  {#each streams as item (item.link)}
-    <a href={'./' + item.link}>
-      <Icon name="live" size={23} /><span
-        ><bdi>{item.title}</bdi><small>Player {item.host.slice(0, 8)}</small></span
-      ><Icon name="right" />
-    </a>
-  {:else}
-    <p role="status">{status}</p>
-  {/each}
-  <p>To share your game, open it and choose <strong><Icon name="live" size={16} /> Stream game</strong>.</p>
+  <section class="streams-body">
+    {#each streams as item (item.link)}
+      <a href={'./' + item.link}>
+        <Icon name="live" size={23} /><span
+          ><bdi>{item.title}</bdi><small>Player {item.host.slice(0, 8)}</small></span
+        ><Icon name="right" />
+      </a>
+    {:else}
+      <p class="empty" role="status">{status}</p>
+    {/each}
+  </section>
+  <p class="footer-hint">
+    To share your game, open it and choose <strong><Icon name="live" size={16} /> Stream game</strong>.
+  </p>
 </dialog>
 
 <style>
   dialog {
-    width: min(380px, 82vw);
+    box-sizing: border-box;
+    width: min(380px, 90vw);
+    margin: clamp(16px, 8dvh, 72px) auto auto;
     padding: 22px;
     border-radius: 22px;
     background: #14162d;
     border: 1px solid #ffffff24;
     color: #fff;
-    max-height: 75dvh;
+    max-height: calc(100dvh - 2 * clamp(16px, 8dvh, 72px));
     font:
-      450 16px/1.45 'Outfit Variable',
-      sans-serif;
+      450 16px/1.45 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
+  }
+  .streams-body {
+    min-height: 112px;
+    display: flex;
+    flex-direction: column;
+  }
+  .streams-body .empty {
+    margin: 18px 0;
   }
   dialog:focus {
     outline: none;
@@ -117,7 +130,7 @@
     color: #c6cae3;
     font-size: 15px;
   }
-  p:last-child {
+  .footer-hint {
     padding-top: 15px;
     border-top: 1px solid #ffffff20;
     margin-bottom: 0;

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import '@fontsource-variable/outfit'
   import { onMount } from 'svelte'
   import { PondGame, type Result } from './game.ts'
   import { PondView } from './paint.ts'

@@ -105,6 +105,22 @@ export function isDirectlyFollowing(viewer: string | null, subject: string): boo
   return graph.isFollowing(viewer, subject)
 }
 
+export function readSavedSelection(): { pubkey: string; name?: string } | null {
+  try {
+    const raw = localStorage.getItem(SELECTION_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { kind?: unknown; pubkey?: unknown; name?: unknown }
+    if (parsed.kind === 'shared' && isHexPubkey(parsed.pubkey)) {
+      const name =
+        typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim().slice(0, 80) : undefined
+      return name ? { pubkey: parsed.pubkey, name } : { pubkey: parsed.pubkey }
+    }
+  } catch {
+    /* Storage is optional. */
+  }
+  return null
+}
+
 export function readSavedViewer(): string | null {
   try {
     const raw = localStorage.getItem(SELECTION_STORAGE_KEY)

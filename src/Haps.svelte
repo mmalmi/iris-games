@@ -20,6 +20,13 @@
   export let close: () => void
   let dialog: HTMLDialogElement
   let address: GameAddress | undefined
+  let message = ''
+  try {
+    address = parseAddress(location.search)
+    if (!address.nhash) watchPublishers([address.author])
+  } catch {
+    message = 'This game link is invalid.'
+  }
   $: dialogTitle = address ? formatGameTitle(address.name) : 'Open game'
   $: activePlayedLabel =
     address && !address.nhash
@@ -27,7 +34,6 @@
           readViewerHistory($publisherDirectory.viewer).games[`${address.author}/${address.name}`]?.playSeconds ?? 0,
         )
       : ''
-  let message = ''
   let busy = false
   let progressLabel = ''
   let progressValue: number | undefined = undefined
@@ -74,14 +80,8 @@
   onMount(() => {
     dialog.showModal()
     void hydrateCached()
-    try {
-      address = parseAddress(location.search)
-      if (!address.nhash) {
-        watchPublishers([address.author])
-        void ensureGraph()
-      }
-    } catch {
-      message = 'This game link is invalid.'
+    if (address && !address.nhash) {
+      void ensureGraph()
     }
     return () => stop.abort()
   })
@@ -189,16 +189,17 @@
 
 <style>
   dialog {
+    box-sizing: border-box;
     background: #14162d;
     border: 1px solid #ffffff24;
     border-radius: 22px;
     color: white;
-    width: min(385px, 81vw);
+    width: min(385px, 90vw);
+    margin: clamp(16px, 10dvh, 84px) auto auto;
     padding: 22px;
-    max-height: 82dvh;
+    max-height: calc(100dvh - 2 * clamp(16px, 10dvh, 84px));
     font:
-      450 16px/1.45 'Outfit Variable',
-      sans-serif;
+      450 16px/1.45 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
     overflow-wrap: anywhere;
   }
   dialog:focus {

@@ -1,17 +1,44 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
   import Icon from './Icon.svelte'
+  import { gameQuery } from './haps-address'
   import { formatLastPlayed, type GameHistoryEntry } from './playtime'
-  import type { StoreGame } from './store-catalog'
+  import { formatGameTitle, type StoreGame } from './store-catalog'
 
   export let games: StoreGame[]
   export let history: Record<string, GameHistoryEntry>
   export let cover: Snippet<[StoreGame]>
   export let onPlay: (game: StoreGame) => void
 
-  $: recent = games
-    .filter((game) => history[game.key]?.lastPlayedAt > 0)
-    .sort((a, b) => history[b.key].lastPlayedAt - history[a.key].lastPlayedAt)
+  function fallbackGame(entry: GameHistoryEntry): StoreGame | null {
+    const slash = entry.key.indexOf('/')
+    if (slash <= 0) return null
+    const packageName = entry.key.slice(slash + 1)
+    if (!packageName) return null
+    try {
+      return {
+        key: entry.key,
+        packageName,
+        name: entry.name || formatGameTitle(packageName),
+        url: './' + gameQuery({ author: entry.author, name: packageName }),
+        author: entry.author,
+        publisher: '',
+        images: [],
+        genre: entry.genre || 'Game',
+        mode: entry.mode || '',
+        description: entry.description || '',
+      }
+    } catch {
+      return null
+    }
+  }
+
+  $: gamesByKey = new Map(games.map((game) => [game.key, game]))
+  $: recent = Object.values(history)
+    .filter((entry) => entry.lastPlayedAt > 0)
+    .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)
+    .map((entry) => gamesByKey.get(entry.key) ?? fallbackGame(entry))
+    .filter((game): game is StoreGame => game !== null)
     .slice(0, 12)
 
   let strip: HTMLDivElement

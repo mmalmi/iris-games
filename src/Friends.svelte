@@ -419,16 +419,31 @@
           <span class="avatar-dot" class:playing={status.status === 'playing'}></span>
         {/if}
       </span>
-      <div class="identity">
-        <span class="name-line">
-          <strong dir="auto">{label}</strong>
-          {#if unreadCount > 0}<span class="unread-pill" aria-label={`${unreadCount} unread`}>{unreadCount}</span>{/if}
-        </span>
-        {#if !status && label !== short}
-          <small>{short}</small>
-        {/if}
-      </div>
+      <span class="name-line">
+        <strong dir="auto">{label}</strong>
+        {#if unreadCount > 0}<span class="unread-pill" aria-label={`${unreadCount} unread`}>{unreadCount}</span>{/if}
+      </span>
     </button>
+    <div class="sub-slot">
+      {#if status}
+        <div class="status-sub" class:playing={status.status === 'playing'}>
+          <span class="status-dot" aria-hidden="true"></span>
+          {#if status.status === 'playing' && status.gameName}
+            {#if status.listingPath}
+              <a class="playing-link" href={status.listingPath}>Playing {status.gameName}</a>
+            {:else}
+              <span>Playing {status.gameName}</span>
+            {/if}
+          {:else}
+            <span>Online{status.fipsPeer ? ' · Direct chat ready' : ''}</span>
+          {/if}
+        </div>
+      {:else if label !== short}
+        <small class="npub-sub">{short}</small>
+      {:else}
+        <small class="npub-sub" aria-hidden="true">&nbsp;</small>
+      {/if}
+    </div>
     <div class="row-actions">
       <button
         type="button"
@@ -446,16 +461,19 @@
       {#if status?.fipsPeer || hasThread}
         <button
           type="button"
-          class="dm-btn"
+          class="dm-btn row-cta"
           aria-label={`Message ${label}`}
           onclick={() => openDm(person)}
         >
           Message
         </button>
       {:else if link}
-        <button type="button" aria-label={'Invite ' + label} onclick={() => choose(person)}>Invite</button>
+        <button type="button" class="row-cta" aria-label={'Invite ' + label} onclick={() => choose(person)}
+          >Invite</button
+        >
       {:else}
         <a
+          class="row-cta"
           href={chatAddress(person.pubkey)}
           target="_blank"
           rel="noopener noreferrer"
@@ -464,20 +482,6 @@
       {/if}
     </div>
   </div>
-  {#if status}
-    <div class="status-sub" class:playing={status.status === 'playing'}>
-      <span class="status-dot" aria-hidden="true"></span>
-      {#if status.status === 'playing' && status.gameName}
-        {#if status.listingPath}
-          <a class="playing-link" href={status.listingPath}>Playing {status.gameName}</a>
-        {:else}
-          <span>Playing {status.gameName}</span>
-        {/if}
-      {:else}
-        <span>Online{status.fipsPeer ? ' · Direct chat ready' : ''}</span>
-      {/if}
-    </div>
-  {/if}
 {/snippet}
 
 <div class="friends">
@@ -570,47 +574,49 @@
 
     {#if sendError}<p class="dm-error" role="alert">{sendError}</p>{/if}
 
-    {#if !presenceEnabled}
-      <div class="dm-gate">
-        <p>Go online to send live direct messages.</p>
-        <button type="button" class="action" onclick={goOnline}>Go online</button>
-      </div>
-    {:else if !$friendChatStore.connected}
-      <p class="dm-note" role="status">Connecting to FIPS network…</p>
-    {:else if !friendStatus?.fipsPeer}
-      <div class="dm-gate">
-        <p>{friendLabel} isn’t reachable live right now.</p>
-        <a class="action" href={chatAddress(friend.pubkey)} target="_blank" rel="noopener noreferrer"
-          >Open Iris Chat {@render external()}</a
+    <div class="dm-footer">
+      {#if !presenceEnabled}
+        <div class="dm-gate">
+          <p>Go online to send live direct messages.</p>
+          <button type="button" class="action" onclick={goOnline}>Go online</button>
+        </div>
+      {:else if !$friendChatStore.connected}
+        <p class="dm-note" role="status">Connecting to FIPS network…</p>
+      {:else if !friendStatus?.fipsPeer}
+        <div class="dm-gate">
+          <p>{friendLabel} isn’t reachable live right now.</p>
+          <a class="action" href={chatAddress(friend.pubkey)} target="_blank" rel="noopener noreferrer"
+            >Open Iris Chat {@render external()}</a
+          >
+        </div>
+      {:else}
+        <form
+          class="dm-form"
+          onsubmit={(e) => {
+            e.preventDefault()
+            sendDm()
+          }}
         >
-      </div>
-    {:else}
-      <form
-        class="dm-form"
-        onsubmit={(e) => {
-          e.preventDefault()
-          sendDm()
-        }}
-      >
-        <input
-          type="text"
-          aria-label="Direct message"
-          placeholder={`Message ${friendLabel}`}
-          maxlength="500"
-          autocomplete="off"
-          bind:this={dmInput}
-          bind:value={draft}
-        />
-        <button
-          type="submit"
-          class="send-btn"
-          aria-label="Send direct message"
-          disabled={!draft.trim()}
-        >
-          <Icon name="send" size={18} />
-        </button>
-      </form>
-    {/if}
+          <input
+            type="text"
+            aria-label="Direct message"
+            placeholder={`Message ${friendLabel}`}
+            maxlength="500"
+            autocomplete="off"
+            bind:this={dmInput}
+            bind:value={draft}
+          />
+          <button
+            type="submit"
+            class="send-btn"
+            aria-label="Send direct message"
+            disabled={!draft.trim()}
+          >
+            <Icon name="send" size={18} />
+          </button>
+        </form>
+      {/if}
+    </div>
   {:else if selected}
     {@const friend = selected}
     <div class="prompt">
@@ -653,7 +659,7 @@
     {/if}
     <div class="prompt">
       <p role="status">{failed ? 'Couldn’t find your public follows.' : 'People you follow on Iris'}</p>
-      <button type="button" onclick={load} disabled={busy}
+      <button type="button" class="load-btn" onclick={load} disabled={busy}
         >{busy ? 'Loading…' : failed ? 'Try again' : 'Load friends'}</button
       >
     </div>
@@ -679,34 +685,28 @@
       maxlength="96"
       autocomplete="off"
     />
-    {#if onlineCount > 0 || favoritesCount > 0}
-      <div class="filter-bar" role="group" aria-label="Filter friends">
-        <button type="button" class="pill" aria-pressed={filter === 'all'} onclick={() => (filter = 'all')}
-          >All</button
-        >
-        {#if onlineCount > 0}
-          <button
-            type="button"
-            class="pill"
-            aria-pressed={filter === 'online'}
-            onclick={() => (filter = 'online')}>Online ({onlineCount})</button
-          >
-        {/if}
-        {#if favoritesCount > 0}
-          <button
-            type="button"
-            class="pill"
-            aria-pressed={filter === 'favorites'}
-            onclick={() => (filter = 'favorites')}>Favorites ({favoritesCount})</button
-          >
-        {/if}
-      </div>
-    {/if}
+    <div class="filter-bar" role="group" aria-label="Filter friends">
+      <button type="button" class="pill" aria-pressed={filter === 'all'} onclick={() => (filter = 'all')}
+        >All</button
+      >
+      <button
+        type="button"
+        class="pill"
+        aria-pressed={filter === 'online'}
+        onclick={() => (filter = 'online')}>{onlineCount > 0 ? `Online (${onlineCount})` : 'Online'}</button
+      >
+      <button
+        type="button"
+        class="pill"
+        aria-pressed={filter === 'favorites'}
+        onclick={() => (filter = 'favorites')}>{favoritesCount > 0 ? `Favorites (${favoritesCount})` : 'Favorites'}</button
+      >
+    </div>
     <div class="people">
       {#if directLookupPubkey}
         {@const lookup = makeFriend(directLookupPubkey)}
         <div class="person-group lookup-row">
-          <div class="person">
+          <div class="lookup-person">
             <div class="identity">
               <strong>{lookup.name || lookup.npub.slice(0, 12) + '…' + lookup.npub.slice(-6)}</strong>
               <small>Open profile card to follow or favorite</small>
@@ -764,11 +764,10 @@
     text-align: left;
     color: #f9f9ff;
     font:
-      480 15px/1.35 'Outfit Variable',
-      sans-serif;
+      480 15px/1.35 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
   }
   .prompt,
-  .person,
+  .lookup-person,
   .dm-head {
     display: flex;
     align-items: center;
@@ -776,6 +775,9 @@
   }
   .prompt {
     justify-content: space-between;
+  }
+  .load-btn {
+    min-width: 112px;
   }
   .online-bar {
     display: flex;
@@ -837,34 +839,67 @@
     min-width: 0;
   }
   .person {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr) auto;
+    grid-template-rows: 20px 18px;
+    column-gap: 10px;
+    row-gap: 1px;
+    align-items: center;
     min-width: 0;
   }
   .person-group:last-child {
     border-bottom: 0;
   }
   .person-trigger {
-    display: flex;
+    grid-column: 1 / 3;
+    grid-row: 1 / 3;
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr);
+    grid-template-rows: 20px 18px;
+    column-gap: 10px;
+    row-gap: 1px;
     align-items: center;
-    gap: 10px;
-    flex: 1 1 0;
+    justify-items: start;
+    width: 100%;
     min-width: 0;
     overflow: hidden;
     height: auto;
     padding: 2px 4px;
+    margin: -2px -4px;
     border-radius: 12px;
     background: transparent;
-    justify-content: flex-start;
     text-align: left;
   }
   .person-trigger:hover {
     background: #ffffff0c;
   }
   .avatar-slot {
+    grid-column: 1;
+    grid-row: 1 / 3;
     position: relative;
     width: 36px;
     height: 36px;
     flex: none;
     border-radius: 50%;
+  }
+  .person-trigger .name-line {
+    grid-column: 2;
+    grid-row: 1;
+    max-width: 100%;
+  }
+  .sub-slot {
+    grid-column: 2;
+    grid-row: 2;
+    min-width: 0;
+    min-height: 18px;
+    display: flex;
+    align-items: center;
+    pointer-events: none;
+    z-index: 1;
+  }
+  .npub-sub {
+    line-height: 18px;
+    min-width: 0;
   }
   .avatar-slot :global(.friend-face) {
     width: 36px;
@@ -937,10 +972,18 @@
   }
 
   .row-actions {
+    grid-column: 3;
+    grid-row: 1 / 3;
     display: flex;
     align-items: center;
     gap: 6px;
     flex: none;
+  }
+  .row-cta {
+    min-width: 78px;
+    height: 34px;
+    padding: 0 12px;
+    font-size: 13.5px;
   }
   .star-btn {
     width: 34px;
@@ -973,10 +1016,17 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    margin: 2px 0 2px 50px;
     font-size: 12.5px;
+    line-height: 18px;
     color: #9be8a4;
-    max-width: calc(100% - 54px);
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .status-sub span:not(.status-dot) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .status-sub.playing {
     color: #d5ff78;
@@ -1000,6 +1050,7 @@
     text-underline-offset: 2px;
     overflow: hidden;
     text-overflow: ellipsis;
+    pointer-events: auto;
   }
   .playing-link:hover {
     background: none;
@@ -1162,6 +1213,11 @@
     font-size: 13.5px;
     color: #c3c6df;
   }
+  .dm-footer {
+    min-height: 44px;
+    display: grid;
+    align-items: center;
+  }
   .dm-gate {
     display: grid;
     gap: 8px;
@@ -1235,8 +1291,6 @@
   }
   .friends :global(.person-trigger),
   .person-trigger {
-    flex: 1 1 0;
-    flex-shrink: 1;
     min-width: 0;
     overflow: hidden;
   }

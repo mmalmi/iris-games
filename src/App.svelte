@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import './styles.css'
-  import { arcade, gameLibrary, onGames, showLibrary, usePublicBlocks, worldHome } from './entries'
+  import { arcade, gameLibrary, onGames, showLibrary, usePublicBlocks, worldHome, worldsOrigin } from './entries'
   import Invite from './Invite.svelte'
   import { socialShortcut } from './shortcuts'
   import { onlineRoom } from './relays'
@@ -15,7 +15,7 @@
   import { parseWorlds, type WorldsSpec } from './worlds-spec'
   import { shelf } from './shelf'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from './playtime'
-  import { readSavedViewer } from './publisher-directory'
+  import { readSavedSelection, readSavedViewer } from './publisher-directory'
   import { friendChatStore } from './friend-chat'
   import { loadPhysics } from './physics'
   import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World, type Item } from './world'
@@ -230,6 +230,8 @@
   let peerNames: Record<string, string> = {}
   let returnToFriends = false
   let account: Account | undefined
+  let pendingAccount =
+    !collection && !folder && (onGames || location.origin === worldsOrigin) ? readSavedSelection() : null
   let streaming = false
   let broadcastPanel = false
   let playSession: PlaySessionController | undefined
@@ -416,6 +418,7 @@
     }
   }
   function setExplorer(next?: Account) {
+    pendingAccount = null
     const prevGuest = guest,
       prevColor = color
     if (landed) void join()
@@ -855,6 +858,11 @@
             if (profile && !startup.signal.aborted) setExplorer(profile)
           })
           .catch(() => notice('Could not restore your profile. Playing as a guest.'))
+          .finally(() => {
+            if (!startup.signal.aborted) pendingAccount = null
+          })
+      } else {
+        pendingAccount = null
       }
     } catch {
       notice('Local saves are unavailable.')
@@ -984,7 +992,7 @@
   ></canvas>
   {#if !ready}
     <section class="loading" role="status">
-      <img alt="" src="./orbit.svg" width="56" />{failure || 'Finding your planet…'}
+      <img alt="" src="./orbit.svg" width="56" height="56" />{failure || 'Finding your planet…'}
       {#if !failure}<ProgressBar label="Loading engine…" />{/if}
       {#if failure && (gameLink || folder)}<button class="accent" onclick={goHome}>Back to {backLabel}</button
         >{/if}
@@ -1004,7 +1012,7 @@
         {/if}
       {:else}
         <a class="brand" href={gameLibrary} title="All games"
-          ><img alt="" src={gamePackage ? './games.svg' : './orbit.svg'} width="40" />{gamePackage
+          ><img alt="" src={gamePackage ? './games.svg' : './orbit.svg'} width="40" height="40" />{gamePackage
             ? 'Iris Games'
             : 'Iris Worlds'}</a
         >
@@ -1061,7 +1069,7 @@
         <button class="glass square" onclick={() => open('help')} aria-label="Controls"
           ><Icon name="help" size={22} /></button
         >
-        {#if !account && !landed && !folder}
+        {#if !account && !pendingAccount && !landed && !folder}
           <button class="glass login" onclick={() => open('login')}>Sign in</button>
         {:else}
           <button
@@ -1070,7 +1078,7 @@
             title={guest}
             style:--suit={color}
             onclick={() => open('profile')}
-            aria-label="Explorer profile"
+            aria-label={account || landed || folder ? 'Explorer profile' : 'Profile'}
             >{#if landed && equipment.clothes.length}<ItemArt
                 kind={equipment.clothes.find((c) => c === 'hood' || c === 'beanie') ?? equipment.clothes[0]}
               />{:else}<span></span>{/if}</button
@@ -1419,7 +1427,7 @@
     {#if !saved.length}<p>Remix a planet and save it here. Your worlds stay in this browser.</p>{/if}
     {#each saved as w}
       <button class="saveItem" onclick={() => choose(w)}
-        ><img alt="" width="47" src={mini(w)} /><span>{w.name}<small>{w.biome} · {w.landmark}</small></span
+        ><img alt="" width="47" height="47" src={mini(w)} /><span>{w.name}<small>{w.biome} · {w.landmark}</small></span
         ><Icon name="right" /></button
       >
     {/each}
@@ -1487,7 +1495,7 @@
         login={() => open('login')}
         friends={panel === 'friends'}
       />
-    {:else}<p role="status">Creating invite…</p>{/if}
+    {:else}<div class="panel-wait" role="status">Creating invite…</div>{/if}
     {#if panel === 'invite'}<button class="secondary wide" onclick={() => open('friends')}
         ><Icon name="friends" />Choose a friend</button
       >{/if}
@@ -1515,7 +1523,7 @@
     {@render socialButtons()}
   {:else if panel === 'login'}
     {#await import('./SignIn.svelte')}
-      <p role="status">Opening Iris Login…</p>
+      <div class="panel-wait login-wait" role="status">Opening Iris Login…</div>
     {:then module}
       <svelte:component
         this={module.default}
@@ -1638,6 +1646,16 @@
   .contacts button {
     flex: 1;
     padding: 0 9px;
+  }
+  .panel-wait {
+    display: grid;
+    place-items: center;
+    min-height: 150px;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .panel-wait.login-wait {
+    min-height: 210px;
   }
   @media (max-width: 850px) {
     .people {

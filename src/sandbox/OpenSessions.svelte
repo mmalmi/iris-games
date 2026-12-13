@@ -110,60 +110,62 @@
   <header>
     <h2>Open sessions</h2>
     <div class="actions">
-      <button aria-label="Refresh sessions" disabled={busy} onclick={start}>
+      <button class="refresh-btn" aria-label="Refresh sessions" disabled={busy} onclick={start}>
         {busy ? '…' : 'Refresh'}
       </button>
       <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
     </div>
   </header>
-  {#if busy && !ranked.length}
-    <p class="status" role="status">Looking for open sessions…</p>
-  {:else if profiles && ranked.length}
-    <div class="list">
-      {#each ranked as session (session.id)}
-        <a
-          class="row"
-          href={session.joinUrl}
-          onclick={(e) => {
-            if (
-              onOpenProfile &&
-              !session.anonymous &&
-              e.target instanceof Element &&
-              e.target.closest('[data-publisher]')
-            ) {
-              e.preventDefault()
-              onOpenProfile(session.host)
-            }
-          }}
-        >
-          <div class="info">
-            <div class="top">
-              <strong>{session.title}</strong>
-              <span class="pill" class:social={session.access !== 'open'}>{accessLabel(session.access)}</span>
+  <div class="sessions-body">
+    {#if busy && !ranked.length}
+      <p class="status" role="status">Looking for open sessions…</p>
+    {:else if profiles && ranked.length}
+      <div class="list">
+        {#each ranked as session (session.id)}
+          <a
+            class="row"
+            href={session.joinUrl}
+            onclick={(e) => {
+              if (
+                onOpenProfile &&
+                !session.anonymous &&
+                e.target instanceof Element &&
+                e.target.closest('[data-publisher]')
+              ) {
+                e.preventDefault()
+                onOpenProfile(session.host)
+              }
+            }}
+          >
+            <div class="info">
+              <div class="top">
+                <strong>{session.title}</strong>
+                <span class="pill" class:social={session.access !== 'open'}>{accessLabel(session.access)}</span>
+              </div>
+              <div class="meta">
+                {#if session.anonymous}
+                  <span class="anon">Browser host</span>
+                {:else}
+                  <Publisher
+                    pubkey={session.host}
+                    profile={$publisherDirectory.profiles.get(session.host)}
+                    relationship={relationshipFor($publisherDirectory, session.host)}
+                    favorite={$userRelations.favorites.has(session.host)}
+                    size={20}
+                  />
+                {/if}
+                <span class="sep" aria-hidden="true">·</span>
+                <span class="count">{session.players} / {session.maxPlayers}</span>
+              </div>
             </div>
-            <div class="meta">
-              {#if session.anonymous}
-                <span class="anon">Browser host</span>
-              {:else}
-                <Publisher
-                  pubkey={session.host}
-                  profile={$publisherDirectory.profiles.get(session.host)}
-                  relationship={relationshipFor($publisherDirectory, session.host)}
-                  favorite={$userRelations.favorites.has(session.host)}
-                  size={20}
-                />
-              {/if}
-              <span class="sep" aria-hidden="true">·</span>
-              <span class="count">{session.players} / {session.maxPlayers}</span>
-            </div>
-          </div>
-          <span class="join-cta">Join <Icon name="right" size={16} /></span>
-        </a>
-      {/each}
-    </div>
-  {:else if profiles}
-    <p class="status" role="status">{message || 'No open multiplayer sessions right now.'}</p>
-  {/if}
+            <span class="join-cta">Join <Icon name="right" size={16} /></span>
+          </a>
+        {/each}
+      </div>
+    {:else if profiles}
+      <p class="status" role="status">{message || 'No open multiplayer sessions right now.'}</p>
+    {/if}
+  </div>
   <p class="hint">Open any multiplayer game and choose <strong>Multiplayer</strong> to host an open or friends session.</p>
 </dialog>
 
@@ -175,12 +177,21 @@
     color: white;
     box-sizing: border-box;
     width: min(506px, 94vw);
+    margin: clamp(16px, 8dvh, 72px) auto auto;
     padding: 22px;
-    max-height: 78dvh;
+    max-height: calc(100dvh - 2 * clamp(16px, 8dvh, 72px));
     font:
-      450 16px/1.45 'Outfit Variable',
-      sans-serif;
+      450 16px/1.45 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
     overflow-wrap: anywhere;
+  }
+  .refresh-btn {
+    min-width: 78px;
+    justify-content: center;
+  }
+  .sessions-body {
+    min-height: 150px;
+    display: flex;
+    flex-direction: column;
   }
   dialog::backdrop {
     background: #03041ab8;

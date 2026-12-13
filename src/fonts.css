@@ -1,0 +1,14 @@
+@import '@fontsource-variable/outfit';
+
+@font-face {
+  font-family: 'Outfit Fallback';
+  src: local('Arial'), local('Helvetica Neue'), local('Helvetica');
+  size-adjust: 95.5%;
+  ascent-override: 94.2%;
+  descent-override: 26.2%;
+  line-gap-override: 0%;
+}
+
+:root {
+  --font-ui: 'Outfit Variable', 'Outfit Fallback', sans-serif;
+}

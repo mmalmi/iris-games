@@ -90,11 +90,13 @@
   }
 </script>
 
-<div class="account">
+<div class="account" class:supported>
   {#if !supported}
     <p>Shared profiles are available on <a href={gamesOrigin}>games.iris.to</a>.</p>
   {:else if loading}
-    <p role="status">Looking for Iris profiles…</p>
+    <div class="account-loading">
+      <p role="status">Looking for Iris profiles…</p>
+    </div>
   {:else if failed}
     <p role="alert">Couldn’t reach Iris Login. You can still play as a guest.</p>
     <button class="secondary wide" onclick={refresh}>Try again</button>
@@ -184,6 +186,14 @@
     --accent: var(--green);
     --accent-contrast: #15200a;
     --danger-text: #ffbcb8;
+  }
+  .account.supported {
+    min-height: 210px;
+  }
+  .account-loading {
+    min-height: 180px;
+    display: grid;
+    place-items: center;
   }
   .account form {
     display: block;

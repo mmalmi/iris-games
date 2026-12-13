@@ -111,9 +111,9 @@
   let keyOverrides: Record<string, string> = {} // physicalKeyCode -> defaultGameKeyCode
   let actionToKey: Record<string, string> = {} // action -> currently bound physicalKeyCode
   let escapeAlias = DEFAULT_ESCAPE_ALIAS
-  let fullscreenSupported = false
-  let keyboardLockSupported = false
-  let fullscreen = false
+  let fullscreenSupported = typeof document !== 'undefined' ? supportsFullscreen() : false
+  let keyboardLockSupported = typeof navigator !== 'undefined' ? supportsKeyboardLock() : false
+  let fullscreen = typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
   let keyboardLocked = false
   let keyboardLockSeq = 0
   let pointerLockHintShown = false
@@ -1992,122 +1992,124 @@
         }}>Open sessions</button
       >
     </div>
-    {#if netTab === 'world'}
-      <p>
-        {#if preferredWorldMode() === 'mesh'}
-          Create a persistent shared-secret world. Edits merge via CRDT mesh with no single host and sync encrypted to Hashtree.
-        {:else}
-          Create a persistent shared-secret world. An online player hosts automatically and hands over if they leave.
-        {/if}
-      </p>
-      <div class="stack">
-        <button class="primary" disabled={netStatus === 'connecting'} onclick={() => void startSharedWorld()}>
-          {netStatus === 'connecting' ? 'Connecting…' : 'Create shared world (FIPS P2P)'}
-        </button>
-      </div>
-    {:else if netTab === 'host'}
-      <p>Host directly from your browser—no separate game server needed.</p>
-      <div class="access-grid" role="radiogroup" aria-label="Who can join">
-        <button
-          type="button"
-          role="radio"
-          aria-checked={hostAccess === 'link'}
-          class="access-opt"
-          class:selected={hostAccess === 'link'}
-          onclick={() => (hostAccess = 'link')}
-        >
-          <strong>Invite link</strong>
-          <span>Private · anyone with link</span>
-        </button>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={hostAccess === 'open'}
-          class="access-opt"
-          class:selected={hostAccess === 'open'}
-          onclick={() => (hostAccess = 'open')}
-        >
-          <strong>Open</strong>
-          <span>Listed · anyone can join</span>
-        </button>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={hostAccess === 'follows'}
-          class="access-opt"
-          class:selected={hostAccess === 'follows'}
-          onclick={() => (hostAccess = 'follows')}
-        >
-          <strong>Follows</strong>
-          <span>People you follow</span>
-        </button>
-        <button
-          type="button"
-          role="radio"
-          aria-checked={hostAccess === 'fof'}
-          class="access-opt"
-          class:selected={hostAccess === 'fof'}
-          onclick={() => (hostAccess = 'fof')}
-        >
-          <strong>Friends of friends</strong>
-          <span>Social graph ≤ 2 hops</span>
-        </button>
-      </div>
-      {#if (hostAccess === 'follows' || hostAccess === 'fof') && !account}
-        <div class="sign-hint">
-          <span>Sign in with Nostr to gate access with your social graph.</span>
+    <div class="mp-panel">
+      {#if netTab === 'world'}
+        <p>
+          {#if preferredWorldMode() === 'mesh'}
+            Create a persistent shared-secret world. Edits merge via CRDT mesh with no single host and sync encrypted to Hashtree.
+          {:else}
+            Create a persistent shared-secret world. An online player hosts automatically and hands over if they leave.
+          {/if}
+        </p>
+        <div class="stack">
+          <button class="primary" disabled={netStatus === 'connecting'} onclick={() => void startSharedWorld()}>
+            {netStatus === 'connecting' ? 'Connecting…' : 'Create shared world (FIPS P2P)'}
+          </button>
+        </div>
+      {:else if netTab === 'host'}
+        <p>Host directly from your browser—no separate game server needed.</p>
+        <div class="access-grid" role="radiogroup" aria-label="Who can join">
           <button
             type="button"
-            class="link-btn"
-            onclick={() => {
-              closeNetModal()
-              social.show('friends')
-            }}>Sign in</button
+            role="radio"
+            aria-checked={hostAccess === 'link'}
+            class="access-opt"
+            class:selected={hostAccess === 'link'}
+            onclick={() => (hostAccess = 'link')}
           >
+            <strong>Invite link</strong>
+            <span>Private · anyone with link</span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={hostAccess === 'open'}
+            class="access-opt"
+            class:selected={hostAccess === 'open'}
+            onclick={() => (hostAccess = 'open')}
+          >
+            <strong>Open</strong>
+            <span>Listed · anyone can join</span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={hostAccess === 'follows'}
+            class="access-opt"
+            class:selected={hostAccess === 'follows'}
+            onclick={() => (hostAccess = 'follows')}
+          >
+            <strong>Follows</strong>
+            <span>People you follow</span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={hostAccess === 'fof'}
+            class="access-opt"
+            class:selected={hostAccess === 'fof'}
+            onclick={() => (hostAccess = 'fof')}
+          >
+            <strong>Friends of friends</strong>
+            <span>Social graph ≤ 2 hops</span>
+          </button>
         </div>
-      {/if}
-      <div class="stack">
-        <button class="primary" disabled={netStatus === 'connecting'} onclick={() => startHosting()}>
-          {netStatus === 'connecting' ? hostBusyNote || 'Connecting…' : 'Host online (FIPS P2P)'}
-        </button>
-      </div>
-    {:else}
-      <div class="sessions-head">
-        <span class="sublabel">Open {bundle.spec.title} worlds</span>
-        <button class="link-btn" disabled={loadingSessions} onclick={refreshOpenSessions}>
-          {loadingSessions ? 'Checking…' : 'Refresh'}
-        </button>
-      </div>
-      {#if loadingSessions && !rankedOpenSessions.length}
-        <p class="muted" role="status">Looking for open sessions…</p>
-      {:else if rankedOpenSessions.length}
-        <div class="sessions-list">
-          {#each rankedOpenSessions as s (s.id)}
-            <button class="session-row" onclick={() => joinOpenSession(s)}>
-              <div class="session-info">
-                <div class="session-top">
-                  {#if s.anonymous}
-                    <strong>Browser host</strong>
-                  {:else}
-                    <Publisher
-                      pubkey={s.host}
-                      profile={$publisherDirectory.profiles.get(s.host)}
-                      relationship={relationshipFor($publisherDirectory, s.host)}
-                      size={20}
-                    />
-                  {/if}
-                  <span class="badge" class:social={s.access !== 'open'}>{accessLabel(s.access)}</span>
-                </div>
-                <span class="session-sub">{s.players} / {s.maxPlayers} players</span>
-              </div>
-              <span class="join-tag">Join</span>
-            </button>
-          {/each}
+        {#if (hostAccess === 'follows' || hostAccess === 'fof') && !account}
+          <div class="sign-hint">
+            <span>Sign in with Nostr to gate access with your social graph.</span>
+            <button
+              type="button"
+              class="link-btn"
+              onclick={() => {
+                closeNetModal()
+                social.show('friends')
+              }}>Sign in</button
+            >
+          </div>
+        {/if}
+        <div class="stack">
+          <button class="primary" disabled={netStatus === 'connecting'} onclick={() => startHosting()}>
+            {netStatus === 'connecting' ? hostBusyNote || 'Connecting…' : 'Host online (FIPS P2P)'}
+          </button>
         </div>
       {:else}
-        <p class="muted" role="status">{sessionsMessage || 'No open sessions for this game yet.'}</p>
+        <div class="sessions-head">
+          <span class="sublabel">Open {bundle.spec.title} worlds</span>
+          <button class="link-btn refresh-btn" disabled={loadingSessions} onclick={refreshOpenSessions}>
+            {loadingSessions ? 'Checking…' : 'Refresh'}
+          </button>
+        </div>
+        {#if loadingSessions && !rankedOpenSessions.length}
+          <p class="muted" role="status">Looking for open sessions…</p>
+        {:else if rankedOpenSessions.length}
+          <div class="sessions-list">
+            {#each rankedOpenSessions as s (s.id)}
+              <button class="session-row" onclick={() => joinOpenSession(s)}>
+                <div class="session-info">
+                  <div class="session-top">
+                    {#if s.anonymous}
+                      <strong>Browser host</strong>
+                    {:else}
+                      <Publisher
+                        pubkey={s.host}
+                        profile={$publisherDirectory.profiles.get(s.host)}
+                        relationship={relationshipFor($publisherDirectory, s.host)}
+                        size={20}
+                      />
+                    {/if}
+                    <span class="badge" class:social={s.access !== 'open'}>{accessLabel(s.access)}</span>
+                  </div>
+                  <span class="session-sub">{s.players} / {s.maxPlayers} players</span>
+                </div>
+                <span class="join-tag">Join</span>
+              </button>
+            {/each}
+          </div>
+        {:else}
+          <p class="muted" role="status">{sessionsMessage || 'No open sessions for this game yet.'}</p>
+        {/if}
       {/if}
-    {/if}
+    </div>
   {/if}
   {#if netError}<p class="err" role="alert">{netError}</p>{/if}
 </dialog>
@@ -2330,15 +2332,24 @@
     margin: 0 0 18px;
   }
   dialog {
+    box-sizing: border-box;
     background: #14162d;
     border: 1px solid #ffffff24;
     border-radius: 20px;
     color: white;
-    width: min(390px, 86vw);
+    width: min(390px, 90vw);
+    margin: clamp(16px, 8dvh, 72px) auto auto;
+    max-height: calc(100dvh - 2 * clamp(16px, 8dvh, 72px));
     padding: 22px;
     font:
-      450 15px/1.45 'Outfit Variable',
-      sans-serif;
+      450 15px/1.45 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
+  }
+  .mp-panel {
+    min-height: 270px;
+  }
+  .refresh-btn {
+    min-width: 84px;
+    text-align: center;
   }
   dialog::backdrop {
     background: #03041ab8;

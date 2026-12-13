@@ -349,7 +349,7 @@
             <strong>Reset taste model</strong>
             <span class="sub">Clears learned For you preferences without erasing tracked playtime.</span>
           </div>
-          <button type="button" class="ghost-btn" onclick={handleResetTaste}>
+          <button type="button" class="ghost-btn reset-taste-btn" onclick={handleResetTaste}>
             {tasteResetDone ? 'Taste reset' : 'Reset taste'}
           </button>
         </div>
@@ -421,6 +421,7 @@
   .viewer-pill {
     display: inline-flex;
     align-items: center;
+    min-height: 34px;
     gap: 7px;
     padding: 6px 12px;
     border-radius: 999px;
@@ -652,6 +653,9 @@
     color: #e4e6f5;
     box-shadow: inset 0 0 0 1px #ffffff16;
     white-space: nowrap;
+  }
+  .reset-taste-btn {
+    min-width: 108px;
   }
   .ghost-btn:hover {
     background: #ffffff1c;
