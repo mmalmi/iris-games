@@ -5,7 +5,6 @@ export const onGames = location.origin === gamesOrigin
 const onWorlds = location.origin === worldsOrigin
 export const gameLibrary = onGames || onWorlds ? gamesOrigin + '/' : './?games'
 export const settingsRoute = './?settings'
-export const collectionRoute = './?library'
 export const worldHome = onGames ? './' + shelf.worlds.query : './'
 if (!location.hash) {
   const pin = previousPin(location.search)
@@ -46,10 +45,6 @@ export function hasSettingsLink() {
   return !location.hash && new URLSearchParams(location.search).has('settings')
 }
 
-export function hasCollectionLink() {
-  return !location.hash && location.search === '?library'
-}
-
 export function showLibrary() {
   if (
     arcade() ||
@@ -59,7 +54,7 @@ export function showLibrary() {
   )
     return false
   if (hasPackageLink()) return true
-  if (!onWorlds && (hasListingLink() || hasSettingsLink() || hasCollectionLink())) return true
+  if (!onWorlds && (hasListingLink() || hasSettingsLink())) return true
   return onGames
     ? !new URLSearchParams(location.search).has('worlds')
     : !onWorlds && location.search === '?games'

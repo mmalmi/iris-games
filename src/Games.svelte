@@ -2,8 +2,7 @@
   import '@fontsource-variable/outfit'
   import { onMount } from 'svelte'
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
-  import GameArt from './GameArt.svelte'
-  import GameShowcase from './GameShowcase.svelte'
+  import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
   import Community from './Community.svelte'
@@ -19,10 +18,11 @@
     setViewer,
     watchPublishers,
   } from './publisher-directory'
-  import { discoverGames, type Listing } from './haps'
+  import { discoverGames, isListingImage, type Listing } from './haps'
   import { listingQuery, parseListingAddress, type ListingAddress } from './haps-address'
   import {
     STORE_SORT_OPTIONS,
+    coverStyle,
     mergeStoreGames,
     parseStoreSort,
     sortStoreGames,
@@ -43,28 +43,13 @@
   import pondHero from './covers/pond-wide.webp'
   import type { Launch } from './game-import'
   import { shelf, previousPin } from './shelf'
-  import {
-    collectionRoute,
-    gameLibrary,
-    hasCollectionLink,
-    hasListingLink,
-    hasPackageLink,
-    hasSettingsLink,
-    settingsRoute,
-  } from './entries'
-  import mossfall from './covers/worlds-mossfall.webp'
-  import saffron from './covers/worlds-saffron.webp'
-  import pondJump from './covers/pond-jump.webp'
-  import pondLog from './covers/pond-log.webp'
+  import { gameLibrary, hasListingLink, hasPackageLink, hasSettingsLink, settingsRoute } from './entries'
   import { featured, featuredName, featuredObjective } from './games'
+  import worlds from './covers/worlds.webp'
+  import pond from './covers/pond.webp'
 
   export let playLocal: Launch
-  type StoreView = 'store' | 'library' | 'listing' | 'settings'
-  function currentView(): StoreView {
-    if (hasSettingsLink()) return 'settings'
-    if (hasListingLink()) return 'listing'
-    return hasCollectionLink() ? 'library' : 'store'
-  }
+  type StoreView = 'store' | 'listing' | 'settings'
   function tryParseListing(search: string): ListingAddress | null {
     try {
       return parseListingAddress(search)
@@ -74,38 +59,44 @@
   }
   let linked = hasPackageLink()
   let haps = linked
-  let view: StoreView = currentView()
+  let view: StoreView = hasSettingsLink() ? 'settings' : hasListingLink() ? 'listing' : 'store'
   let listingAddress: ListingAddress | null = view === 'listing' ? tryParseListing(location.search) : null
   let inviteOverride: { name: string; link: string } | undefined = undefined
 
   function syncRouteFromLocation() {
-    inviteOverride = undefined
     linked = hasPackageLink()
-    haps = linked
-    view = currentView()
-    listingAddress = view === 'listing' ? tryParseListing(location.search) : null
-    if (view === 'store' || view === 'library') ensureCatalogStarted()
+    if (linked) {
+      haps = true
+      view = 'store'
+      listingAddress = null
+      return
+    }
+    if (hasSettingsLink()) {
+      view = 'settings'
+      listingAddress = null
+    } else if (hasListingLink()) {
+      view = 'listing'
+      listingAddress = tryParseListing(location.search)
+    } else {
+      view = 'store'
+      listingAddress = null
+      ensureCatalogStarted()
+    }
   }
 
   function closeHaps() {
     haps = false
     if (linked) history.replaceState(null, '', gameLibrary)
     linked = false
-    ensureCatalogStarted()
   }
   function openStore() {
-    openCatalog('store')
-  }
-  function openCatalog(next: 'store' | 'library') {
     inviteOverride = undefined
-    if (view !== next || linked) history.pushState(null, '', next === 'library' ? collectionRoute : gameLibrary)
-    view = next
-    linked = false
+    view = 'store'
     listingAddress = null
-    query = ''
-    category = ''
-    savedOnly = false
-    collectionTab = 'All games'
+    if (hasListingLink() || hasSettingsLink() || linked) {
+      history.pushState(null, '', gameLibrary)
+      linked = false
+    }
     ensureCatalogStarted()
     window.scrollTo(0, 0)
   }
@@ -134,19 +125,10 @@
     noteGameAction(activeViewer, game, 'open')
     openListingByAddress(game.author, game.packageName)
   }
-  function handleCatalogLink(e: MouseEvent, next: 'store' | 'library') {
+  function handleStoreLink(e: MouseEvent) {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
     e.preventDefault()
-    openCatalog(next)
-  }
-  function handleListingLink(e: MouseEvent, game: StoreGame) {
-    if (query.trim().length >= 2) noteGameSearch(activeViewer, query)
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-      noteGameAction(activeViewer, game, 'open')
-      return
-    }
-    e.preventDefault()
-    openListingGame(game)
+    openStore()
   }
   function handleSettingsLink(e: MouseEvent) {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
@@ -158,6 +140,11 @@
     queueMicrotask(() => social.show('invite'))
   }
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
+  let failedCovers = new Set<string>()
+  function markCoverFailed(url: string) {
+    if (failedCovers.has(url)) return
+    failedCovers = new Set([...failedCovers, url])
+  }
   const bundledGames: StoreGame[] = [
     {
       key: `${shelf.author}/iris-worlds`,
@@ -166,9 +153,9 @@
       url: './' + shelf.worlds.query,
       author: shelf.author,
       publisher: 'Iris Games',
-      cover: worldHero,
+      cover: worlds,
       hero: worldHero,
-      images: [worldHero, mossfall, saffron],
+      images: [worldHero],
       genre: 'Sandbox',
       mode: 'Multiplayer',
       description: shelf.worlds.objective,
@@ -180,9 +167,9 @@
       url: featured,
       author: shelf.author,
       publisher: 'Iris Games',
-      cover: pondHero,
+      cover: pond,
       hero: pondHero,
-      images: [pondHero, pondJump, pondLog],
+      images: [pondHero],
       genre: featuredName === 'Pond Hop' ? 'Arcade' : 'Challenge',
       mode: 'Single player',
       description: featuredObjective,
@@ -310,7 +297,7 @@
     } catch {
       /* Guest browsing stays available. */
     }
-    if (!linked && (view === 'store' || view === 'library')) {
+    if (!linked && view === 'store') {
       ensureCatalogStarted()
     }
     const onReturn = () => {
@@ -329,26 +316,9 @@
       window.removeEventListener('popstate', syncRouteFromLocation)
     }
   })
-  let index = 0
-  let query = ''
-  let savedOnly = false
-  let category = ''
-  const collectionTabs = ['All games', 'Recently played', 'Saved'] as const
-  let collectionTab: typeof collectionTabs[number] = 'All games'
-  let storeGrid = false
-  let libraryGrid = true
-  let communityMenu: HTMLDetailsElement
-  function closeMenu(e: Event) {
-    if (communityMenu && !communityMenu.contains(e.target as Node)) communityMenu.open = false
-  }
-  function communityAction(action: 'friends' | 'chat' | 'invite' | 'sessions') {
-    communityMenu.open = false
-    if (action === 'sessions') openSessions = true
-    else social.show(action)
-  }
-  function stepHero(step: number) {
-    index = (index + step + heroGames.length) % heroGames.length
-  }
+  let index = 0,
+    query = '',
+    savedOnly = false
   const sortKey = 'iris-games.sort.v1'
   let sort: StoreSort = 'for-you'
   try {
@@ -405,7 +375,7 @@
       : baseChoices
   $: heroGames = allGames.filter((g) => Boolean(g.hero))
   $: hero = heroGames[index % heroGames.length] ?? allGames[0]
-  $: heroLink = new URL(hero.url, location.href).href
+  $: heroLink = baseChoices.find((c) => c.name === hero.name)?.link ?? baseChoices[0].link
   $: activeSocialTarget =
     inviteOverride ??
     (view === 'listing' && activeListingGame
@@ -419,27 +389,9 @@
     personalScoreFor: (key) => $gamePersonal.scores.get(key),
     query,
   })
-  $: library = view === 'library'
-  $: gridView = library ? libraryGrid : storeGrid
-  $: categories = [...new Set(allGames.flatMap((g) => [g.genre, g.mode]))]
-    .filter((name) => name !== 'Game' && !/^v\d/.test(name))
-    .sort()
-  $: collection = allGames
-    .filter((g) => {
-      const played = !!$gamePersonal.history[g.key]?.lastPlayedAt
-      const favorite = saved.includes(g.url)
-      if (collectionTab === 'Saved') return favorite
-      if (collectionTab === 'Recently played') return played
-      return favorite || played
-    })
-    .sort((a, b) =>
-      ($gamePersonal.history[b.key]?.lastPlayedAt ?? 0) - ($gamePersonal.history[a.key]?.lastPlayedAt ?? 0) ||
-      a.name.localeCompare(b.name),
-    )
-  $: filtered = (library ? collection : sortedGames).filter(
+  $: filtered = sortedGames.filter(
     (g) =>
-      (library || !savedOnly || saved.includes(g.url)) &&
-      (library || !category || g.genre === category || g.mode === category) &&
+      (!savedOnly || saved.includes(g.url)) &&
       [
         g.name,
         g.packageName,
@@ -451,18 +403,9 @@
       ].some((s) => s.toLowerCase().includes(query.trim().toLowerCase())),
   )
   function shortcut(e: KeyboardEvent) {
-    if (e.key === 'Escape' && communityMenu.open) {
-      communityMenu.open = false
-      communityMenu.querySelector('summary')?.focus()
-    }
-    if (!search || !canShortcut(e)) return
-    if (e.key === '/') {
-      e.preventDefault()
-      search.focus()
-    } else if (e.target instanceof Element && e.target.closest('.flip, .arrow')) {
-      if (e.key === 'ArrowLeft') stepHero(-1)
-      if (e.key === 'ArrowRight') stepHero(1)
-    }
+    if (view !== 'store' || !search || !canShortcut(e) || e.key !== '/') return
+    e.preventDefault()
+    search.focus()
   }
   let picker: HTMLInputElement
   let message = ''
@@ -491,39 +434,23 @@
 </script>
 
 <svelte:head>
-  <title>{library ? 'Library · Iris Games' : 'Iris Games'}</title>
+  <title>Iris Games</title>
   <link rel="icon" href="./games.svg" />
 </svelte:head>
 
-<svelte:window onkeydown={shortcut} onpointerdown={closeMenu} onfocusin={closeMenu} />
-<div class="games" inert={socialOpen} aria-hidden={socialOpen ? 'true' : undefined}>
+<svelte:window onkeydown={shortcut} />
+<main inert={socialOpen} aria-hidden={socialOpen ? 'true' : undefined}>
   <header>
     <div class="rail">
       <h1>
-        <a class="brand-link" href={gameLibrary} onclick={(e) => handleCatalogLink(e, 'store')}
+        <a class="brand-link" href={gameLibrary} onclick={handleStoreLink}
           ><img alt="" src="./games.svg" width="38" height="38" />Iris Games</a
         >
       </h1>
-      <nav aria-label="Main">
-        <a
-          aria-current={view === 'store' ? 'page' : view === 'listing' ? 'true' : undefined}
-          href={gameLibrary}
-          onclick={(e) => handleCatalogLink(e, 'store')}>Store</a
+      <nav>
+        <a aria-current={view === 'store' ? 'page' : undefined} href={gameLibrary} onclick={handleStoreLink}
+          >Store</a
         >
-        <a
-          aria-current={library ? 'page' : undefined}
-          href={collectionRoute}
-          onclick={(e) => handleCatalogLink(e, 'library')}>Library</a
-        >
-        <details bind:this={communityMenu}>
-          <summary>Community <Icon name="down" size={14} /></summary>
-          <div class="menu">
-            <button onclick={() => communityAction('chat')}><Icon name="chat" />Store chat</button>
-            <button onclick={() => communityAction('friends')}><Icon name="friends" />Friends list</button>
-            <button onclick={() => communityAction('invite')}><Icon name="share" />Invite a friend</button>
-            <button onclick={() => communityAction('sessions')}><Icon name="grid" />Multiplayer sessions</button>
-          </div>
-        </details>
         <button aria-label="Live streams" onclick={() => (live = true)}
           ><Icon name="live" size={18} />Live</button
         >
@@ -585,7 +512,7 @@
       </div>
     </div>
   </header>
-  <main class="rail page">
+  <div class="rail page">
     {#if view === 'settings'}
       {#await import('./Settings.svelte') then Settings}
         <svelte:component
@@ -619,42 +546,103 @@
         <p role="alert">Couldn’t load this game listing. Refresh to try again.</p>
       {/await}
     {:else}
-      <div class="store-bar" class:library>
-        {#if library}
-          <h2>Library</h2>
-        {:else}
-          <button
-            aria-pressed={!savedOnly && !category}
-            onclick={() => { category = ''; savedOnly = false; query = '' }}>All games</button
+    <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
+      {#if isListingImage(hero.hero)}
+        <ProxyImg
+          src={hero.hero}
+          alt=""
+          ariaHidden={true}
+          width={1470}
+          height={600}
+          {imgProxy}
+          loadOriginalIfProxyFails={false}
+          loading="eager"
+          class="hero-img"
+        />
+      {:else if hero.hero}
+        <img alt="" src={hero.hero} width="1470" height="600" fetchpriority="high" />
+      {/if}
+      <div class="copy" aria-live="polite">
+        <span class="feature"><Icon name="star" size={15} />Featured game</span>
+        <h2>{hero.name}</h2>
+        <p>{hero.description}</p>
+        <div class="cta">
+          <a
+            class="primary"
+            aria-label="Play featured game"
+            href={hero.listing ? './' + listingQuery({ author: hero.author, name: hero.packageName }) : hero.url}
+            onclick={(e) => {
+              if (hero.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                e.preventDefault()
+                openListingGame(hero)
+              } else {
+                noteGameAction(activeViewer, hero, 'open')
+              }
+            }}><Icon name="play" size={16} /> Play now</a
           >
-          <label class="category" class:active={category}>
-            {category || 'Categories'}<Icon name="down" size={14} />
-            <select
-              aria-label="Categories"
-              bind:value={category}
-              onchange={() => (savedOnly = false)}
-            >
-              <option value="">All categories</option>
-              {#each categories as name}
-                <option value={name}>{name}</option>
-              {/each}
-            </select>
-          </label>
-          <button aria-pressed={savedOnly} onclick={() => { savedOnly = !savedOnly; category = '' }}>
-            <Icon name="saved" size={15} />Saved
-          </button>
-        {/if}
-        <button aria-label="Browse Haps" onclick={() => (haps = true)}
-          ><Icon name="grid" size={14} />Browse Haps</button
+          <button
+            class="round"
+            title="Invite to play (J)"
+            aria-label="Invite to play"
+            aria-keyshortcuts="J"
+            onclick={() => {
+              noteGameAction(activeViewer, hero, 'invite')
+              social.show('invite')
+            }}><Icon name="friends" /> Invite</button
+          >
+        </div>
+      </div>
+      <div class="flip">
+        {#each heroGames as g, i}
+          <button
+            class="dot"
+            class:current={index % heroGames.length === i}
+            aria-pressed={index % heroGames.length === i}
+            aria-label={'Feature ' + g.name}
+            onclick={() => (index = i)}
+          ></button>
+        {/each}
+        <button
+          class="arrow"
+          aria-label="Previous featured game"
+          onclick={() => (index = (index + heroGames.length - 1) % heroGames.length)}
+          ><Icon name="left" size={16} /></button
         >
-        <label class="search">
-          <input
+        <button
+          class="arrow"
+          aria-label="Next featured game"
+          onclick={() => (index = (index + 1) % heroGames.length)}><Icon name="right" size={16} /></button
+        >
+      </div>
+    </section>
+    <section aria-label="Game library">
+      <div class="filter">
+        <div class="tabs">
+          <button aria-pressed={!savedOnly} onclick={() => (savedOnly = false)}>All games</button>
+          <button aria-pressed={savedOnly} onclick={() => (savedOnly = true)}
+            ><Icon name="saved" size={16} />Saved</button
+          >
+          {#if discovering}
+            <span class="discovering" aria-live="polite">Discovering…</span>
+          {/if}
+        </div>
+        <div class="sort-pills" role="group" aria-label="Sort games">
+          {#each STORE_SORT_OPTIONS as option (option.id)}
+            <button
+              type="button"
+              aria-pressed={sort === option.id}
+              onclick={() => setSort(option.id)}>{option.label}</button
+            >
+          {/each}
+        </div>
+        <label class="search"
+          ><Icon name="search" size={18} /><input
             aria-label="Search games"
             type="search"
             aria-keyshortcuts="/"
             bind:this={search}
             bind:value={query}
-            placeholder={library ? 'Search library' : 'Search the store'}
+            placeholder="Search games"
             onkeydown={(e) => {
               if (e.key === 'Escape') {
                 query = ''
@@ -663,140 +651,83 @@
                 noteGameSearch(activeViewer, query)
               }
             }}
-          />
-          {#if !query}<kbd>/</kbd>{/if}
-          <Icon name="search" size={19} />
-        </label>
+          />{#if !query}<kbd>/</kbd>{/if}</label
+        >
       </div>
-
-      {#snippet featuredGames()}
-        <section class="feature" aria-label="Featured games" aria-roledescription="carousel">
-          <div class="section-title">Featured &amp; Recommended</div>
-          <div class="carousel">
-            {#key hero.key}
-              <GameShowcase game={hero} onDetails={(e) => handleListingLink(e, hero)}>
-                <div class="actions">
-                  <a
-                    class="primary"
-                    aria-label={hero.listing ? 'View featured game' : 'Play featured game'}
-                    href={hero.listing ? './' + listingQuery({ author: hero.author, name: hero.packageName }) : hero.url}
-                    onclick={(e) => {
-                      if (hero.listing) handleListingLink(e, hero)
-                      else noteGameAction(activeViewer, hero, 'open')
-                    }}>
-                    <Icon name={hero.listing ? 'grid' : 'play'} size={16} /> {hero.listing ? 'View game' : 'Play now'}
-                  </a>
-                  <button
-                    class="secondary"
-                    title="Invite to play (J)"
-                    aria-label="Invite to play"
-                    aria-keyshortcuts="J"
-                    onclick={() => {
-                      noteGameAction(activeViewer, hero, 'invite')
-                      social.show('invite')
-                    }}><Icon name="friends" size={18} /> Invite</button
-                  >
-                </div>
-              </GameShowcase>
-            {/key}
-            <button class="arrow prev" aria-label="Previous featured game" onclick={() => stepHero(-1)}
-              ><Icon name="left" size={32} /></button
-            >
-            <button class="arrow next" aria-label="Next featured game" onclick={() => stepHero(1)}
-              ><Icon name="right" size={32} /></button
-            >
-          </div>
-          <div class="flip">
-            {#each heroGames as g, i (g.key)}
-              <button
-                class="dot"
-                aria-pressed={index % heroGames.length === i}
-                aria-label={'Feature ' + g.name}
-                onclick={() => (index = i)}
-              ></button>
-            {/each}
-          </div>
-        </section>
-      {/snippet}
-      {@const showFeature = !library && !query.trim() && !category}
-      {#if showFeature && !savedOnly}{@render featuredGames()}{/if}
-      <section class="catalog" aria-label="Game library">
-        <div class="filter">
-          <div class="tabs" role="group" aria-label={library ? 'Library filters' : 'Sort games'}>
-            {#if library}
-              {#each collectionTabs as tab}
-                <button aria-pressed={collectionTab === tab} onclick={() => (collectionTab = tab)}>{tab}</button>
-              {/each}
+      {#if sort === 'for-you' && $gamePersonal.summary.hasData && !query.trim()}
+        {@const summary = $gamePersonal.summary}
+        {@const totalLabel = formatPlaytime(summary.totalPlaySeconds).replace(/ played$/, '')}
+        <div class="taste-note">
+          <span>
+            {#if summary.playedGames > 0}
+              Tuned locally from {summary.playedGames} played {summary.playedGames === 1 ? 'game' : 'games'}{#if totalLabel}
+                {' '}({totalLabel}){/if}
             {:else}
-              {#each STORE_SORT_OPTIONS as option (option.id)}
-                <button
-                  aria-pressed={sort === option.id}
-                  onclick={() => setSort(option.id)}>{option.label}</button
-                >
-              {/each}
+              Tuned locally from your activity
             {/if}
-          </div>
-          <span class="count" aria-live="polite">
-            {discovering ? 'Discovering…' : filtered.length + (filtered.length === 1 ? ' game' : ' games')}
           </span>
-          <div class="layout" role="group" aria-label="Game layout">
-            {#each ['list', 'grid'] as mode}
-              <button
-                aria-label={mode === 'list' ? 'List view' : 'Grid view'}
-                aria-pressed={gridView === (mode === 'grid')}
-                onclick={() => {
-                  if (library) libraryGrid = mode === 'grid'
-                  else storeGrid = mode === 'grid'
-                }}><Icon name={mode} size={16} /></button
-              >
-            {/each}
-          </div>
+          <button type="button" onclick={() => clearPersonalTaste(activeViewer)}>Reset taste</button>
         </div>
-        {#if !library && sort === 'for-you' && $gamePersonal.summary.hasData && !query.trim()}
-          {@const summary = $gamePersonal.summary}
-          {@const totalLabel = formatPlaytime(summary.totalPlaySeconds).replace(/ played$/, '')}
-          <div class="taste-note">
-            <span>
-              {#if summary.playedGames > 0}
-                Tuned locally from {summary.playedGames} played {summary.playedGames === 1 ? 'game' : 'games'}{#if totalLabel}
-                  {' '}({totalLabel}){/if}
+      {/if}
+      <div class="grid">
+        {#each filtered as game (game.key)}
+          {@const playedLabel = formatPlaytime($gamePersonal.history[game.key]?.playSeconds ?? 0)}
+          {@const listingHref = './' + listingQuery({ author: game.author, name: game.packageName })}
+          <article>
+            <a
+              class="tile"
+              href={listingHref}
+              aria-label={game.name}
+              onclick={(e) => {
+                if (query.trim().length >= 2) noteGameSearch(activeViewer, query)
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                  e.preventDefault()
+                  openListingGame(game)
+                } else {
+                  noteGameAction(activeViewer, game, 'open')
+                }
+              }}
+            >
+              {#if game.cover && !failedCovers.has(game.cover)}
+                {#if isListingImage(game.cover)}
+                  <span class="cover-slot">
+                    <ProxyImg
+                      src={game.cover}
+                      alt=""
+                      ariaHidden={true}
+                      width={120}
+                      height={140}
+                      square={true}
+                      {imgProxy}
+                      loadOriginalIfProxyFails={false}
+                      class="cover-img"
+                      onError={() => markCoverFailed(game.cover!)}
+                    />
+                  </span>
+                {:else}
+                  <img alt="" src={game.cover} width="120" height="140" />
+                {/if}
               {:else}
-                Tuned locally from your activity
-              {/if}
-            </span>
-            <button type="button" onclick={() => clearPersonalTaste(activeViewer)}>Reset taste</button>
-          </div>
-        {/if}
-        <div class="grid" class:cards={gridView}>
-          {#each filtered as game (game.key)}
-            {@const playedLabel = formatPlaytime($gamePersonal.history[game.key]?.playSeconds ?? 0)}
-            {@const listingHref = './' + listingQuery({ author: game.author, name: game.packageName })}
-            <article class:in-library={library}>
-              <a
-                class="tile"
-                href={listingHref}
-                aria-label={game.name}
-                onclick={(e) => handleListingLink(e, game)}
-              >
-                <span class="cover" class:banner={!game.listing}>
-                  <GameArt
-                    src={game.hero || game.cover}
-                    gameKey={game.key}
-                    width={gridView ? 540 : 320}
-                    height={gridView ? 300 : 160}
-                  />
+                {@const art = coverStyle(game.key)}
+                <span
+                  class="cover-art"
+                  aria-hidden="true"
+                  style="background: linear-gradient(145deg, {art.from}, {art.to})"
+                >
+                  <svg viewBox="0 0 64 64" width="44" height="44" fill="none">
+                    <path
+                      d="M32 8 54 20v24L32 56 10 44V20L32 8Z"
+                      stroke={art.accent}
+                      stroke-width="2.5"
+                      fill="rgba(255,255,255,0.06)"
+                    />
+                    <path d="M10 20 32 32l22-12M32 32v24" stroke={art.accent} stroke-width="2" opacity="0.65" />
+                  </svg>
+                  <span style="color: {art.accent}">{art.initials}</span>
                 </span>
-                <div class="info">
-                  <h3>{game.name}</h3>
-                  <div class="meta">
-                    <span>{game.genre}</span>
-                    <span>{game.mode}</span>
-                    {#if playedLabel}<span class="played">{playedLabel}</span>{/if}
-                  </div>
-                  {#if game.description}
-                    <p>{game.description}</p>
-                  {/if}
-                </div>
+              {/if}
+              <div class="info">
+                <h3>{game.name}</h3>
                 <span class="by">
                   <Publisher
                     pubkey={game.author}
@@ -806,960 +737,950 @@
                     size={20}
                   />
                 </span>
-              </a>
-              {#if library}
-                <a
-                  class="launch"
-                  aria-label={'Play ' + game.name}
-                  href={game.url}
-                  onclick={() => noteGameAction(activeViewer, game, 'open')}
-                ><Icon name="play" size={14} /><span>Play</span></a>
-              {/if}
-              <button
-                class="save"
-                aria-pressed={saved.includes(game.url)}
-                aria-label={(saved.includes(game.url) ? 'Unsave ' : 'Save ') + game.name}
-                onclick={() => toggle(game)}
-                ><Icon name={saved.includes(game.url) ? 'saved' : 'heart'} /></button
-              >
-            </article>
-          {:else}
-            <div class="empty" role="status">
-              {#if query.trim() || (!library && category)}
-                <p>No matching games.</p>
-                <button onclick={() => { query = ''; category = '' }}>Clear filters</button>
-              {:else if library && collectionTab !== 'Saved'}
-                <Icon name="library" size={36} />
-                {#if collectionTab === 'Recently played'}
-                  <p>No recently played games.</p>
-                {:else}
-                  <p>Save a game in the store to add it to your library.</p>
+                {#if game.description}
+                  <p class="blurb">{game.description}</p>
                 {/if}
-                <a href={gameLibrary} onclick={(e) => handleCatalogLink(e, 'store')}>Browse the store</a>
-              {:else}
-                <p>Tap a heart to save a game on this device.</p>
-              {/if}
-            </div>
-          {/each}
-        </div>
-      </section>
-      {#if showFeature && savedOnly}{@render featuredGames()}{/if}
-      <footer>
-        <button aria-label="Open sessions" onclick={() => (openSessions = true)}
-          ><Icon name="friends" size={16} />Open sessions</button
-        >
-        <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
-        <button
-          aria-label={opening ? 'Opening…' : 'Open game folder'}
-          onclick={() => picker.click()}
-          disabled={opening}><Icon name="folder" size={17} />{opening ? 'Opening…' : 'Open folder'}</button
-        >
-        <a
-          class="build"
-          href="https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md"
-          >Create a game <Icon name="external" size={15} /></a
-        >
-      </footer>
-      {#if message}<p role="alert">{message}</p>{/if}
+                <div class="tags">
+                  <span>{game.genre}</span><span>{game.mode}</span>
+                  {#if playedLabel}<span class="played">{playedLabel}</span>{/if}
+                </div>
+              </div>
+            </a>
+            <button
+              class="save"
+              aria-pressed={saved.includes(game.url)}
+              aria-label={(saved.includes(game.url) ? 'Unsave ' : 'Save ') + game.name}
+              onclick={() => toggle(game)}
+              ><Icon name={saved.includes(game.url) ? 'saved' : 'heart'} /></button
+            >
+          </article>
+        {:else}
+          <p class="empty" role="status">
+            {query.trim() ? 'No matching games.' : 'Tap a heart to save a game on this device.'}
+          </p>
+        {/each}
+      </div>
+    </section>
+    <footer>
+      <button aria-label="Browse Haps" onclick={() => (haps = true)}
+        ><Icon name="grid" size={15} />Browse Haps</button
+      >
+      <button aria-label="Open sessions" onclick={() => (openSessions = true)}
+        ><Icon name="friends" size={16} />Open sessions</button
+      >
+      <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
+      <button
+        aria-label={opening ? 'Opening…' : 'Open game folder'}
+        onclick={() => picker.click()}
+        disabled={opening}><Icon name="folder" size={17} />{opening ? 'Opening…' : 'Open folder'}</button
+      >
+      <a
+        class="build"
+        href="https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md"
+        >Create a game <Icon name="external" size={15} /></a
+      >
+    </footer>
+    {#if message}<p role="alert">{message}</p>{/if}
     {/if}
-  </main>
-</div>
-<div class="store-dialogs">
-  <Community
-    bind:this={social}
-    bind:unread
-    bind:account
-    game={activeSocialTarget.name}
-    link={activeSocialTarget.link}
-    {choices}
-    pause={(active) => (socialOpen = active)}
-    store
-  />
-  {#if haps}
-    {#await import('./Haps.svelte') then Haps}
-      <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} />
-    {:catch}
-      <p role="alert">Couldn’t load Haps. Refresh to try again.</p>
-    {/await}
-  {/if}
-  {#if live}
-    {#await import('./live/Directory.svelte') then Directory}
-      <svelte:component this={Directory.default} close={() => (live = false)} />
-    {:catch}
-      <p role="alert">Couldn’t load live streams. Refresh to try again.</p>
-    {/await}
-  {/if}
-  {#if openSessions}
-    {#await import('./sandbox/OpenSessions.svelte') then OpenSessions}
-      <svelte:component this={OpenSessions.default} close={() => (openSessions = false)} />
-    {:catch}
-      <p role="alert">Couldn’t load open sessions. Refresh to try again.</p>
-    {/await}
-  {/if}
-</div>
+  </div>
+</main>
+<Community
+  bind:this={social}
+  bind:unread
+  bind:account
+  game={activeSocialTarget.name}
+  link={activeSocialTarget.link}
+  {choices}
+  pause={(active) => (socialOpen = active)}
+  store
+/>
+{#if haps}
+  {#await import('./Haps.svelte') then Haps}
+    <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} />
+  {:catch}
+    <p role="alert">Couldn’t load Haps. Refresh to try again.</p>
+  {/await}
+{/if}
+{#if live}
+  {#await import('./live/Directory.svelte') then Directory}
+    <svelte:component this={Directory.default} close={() => (live = false)} />
+  {:catch}
+    <p role="alert">Couldn’t load live streams. Refresh to try again.</p>
+  {/await}
+{/if}
+{#if openSessions}
+  {#await import('./sandbox/OpenSessions.svelte') then OpenSessions}
+    <svelte:component this={OpenSessions.default} close={() => (openSessions = false)} />
+  {:catch}
+    <p role="alert">Couldn’t load open sessions. Refresh to try again.</p>
+  {/await}
+{/if}
 
 <style>
-  .games {
-    --accent: #66c0f4;
-    --green: #94ce3e;
-    --play: linear-gradient(110deg, #76a927, #477f15);
-    --soft: #a7bfd2;
-    --panel: #152535;
-    --control: #2a475e;
+  main {
+    background: radial-gradient(ellipse at 42% 14%, #181a34, transparent 65%), #0a0b15;
     min-height: 100svh;
-    background:
-      radial-gradient(ellipse 75% 570px at 48% 70px, #2d5776, transparent),
-      linear-gradient(#1b354c, #1a2b3d 660px, #152333);
-    color: #f3f7fb;
-    font: 400 16px/1.35 -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+    color: #f8f8ff;
+    font:
+      450 16px/1.35 'Outfit Variable',
+      sans-serif;
+    --lime: #d5ff78;
+    --soft: #adb0c8;
     color-scheme: dark;
     -webkit-font-smoothing: antialiased;
   }
-  .games :global(*) {
+  main * {
     box-sizing: border-box;
   }
   .rail {
-    width: min(1072px, calc(100% - 112px));
+    width: min(1150px, 92%);
     margin: auto;
   }
-  h1, h2, h3, p {
-    margin: 0;
+  header {
+    border-bottom: 1px solid #ffffff0f;
+    background: #0d0e1bee;
   }
-  button, a, summary, .category, .search, .tools, nav, header .rail, .store-bar,
-  .filter, .layout, .tabs, .flip, .meta, .taste-note, footer {
+  header .rail,
+  h1,
+  nav,
+  .tools,
+  .cta,
+  .flip,
+  .filter,
+  .tabs,
+  .search,
+  .tile,
+  .tags,
+  footer,
+  .feature,
+  button,
+  a {
     display: flex;
     align-items: center;
   }
-  button, a, summary {
-    color: inherit;
-    background: none;
-    text-decoration: none;
-    font: inherit;
-    border: 0;
-    padding: 0;
-    gap: 8px;
-    justify-content: center;
-    cursor: pointer;
-    transition: color 0.15s, background-color 0.15s;
-  }
-  .games :global(:is(button, a, summary):focus-visible), .category:focus-within {
-    outline: 2px solid var(--accent);
-    outline-offset: -2px;
-  }
-  header {
-    background: #171d25;
-    box-shadow: 0 2px 6px #0002;
-  }
   header .rail {
-    min-height: 76px;
-    gap: clamp(24px, 4vw, 56px);
+    height: 76px;
+    gap: 50px;
+  }
+  h1,
+  h2,
+  h3,
+  p {
+    margin: 0;
   }
   h1 {
-    font: 660 25px 'Outfit Variable', sans-serif;
-    letter-spacing: -0.035em;
+    font-size: 25px;
+    letter-spacing: -0.045em;
+    font-weight: 650;
     white-space: nowrap;
   }
   .brand-link {
-    gap: 10px;
+    gap: 11px;
+    font-weight: inherit;
   }
-  nav {
-    gap: clamp(18px, 2.2vw, 30px);
+  a,
+  button {
+    gap: 8px;
+    cursor: pointer;
+    background: none;
+    border: 0;
+    text-decoration: none;
+    color: inherit;
+    padding: 0;
+    justify-content: center;
+    font: inherit;
+    font-weight: 540;
+    transition:
+      background 0.15s,
+      color 0.15s;
   }
-  nav > :is(a, button), summary {
+  :is(button, a):focus-visible {
+    outline: 2px solid var(--lime);
+    outline-offset: -2px;
+  }
+  nav,
+  .tabs {
+    align-self: stretch;
+    gap: 28px;
+  }
+  nav a,
+  nav button,
+  .tabs button,
+  .tools button,
+  .tools a,
+  footer > * {
+    color: var(--soft);
+  }
+  nav button :global(svg) {
+    color: #ff7499;
+  }
+  nav a[aria-current='page'],
+  .tabs button[aria-pressed='true'] {
+    color: white;
     position: relative;
-    text-transform: uppercase;
-    color: #d7dce2;
-    font-size: 15px;
-    font-weight: 650;
-    letter-spacing: 0.025em;
-    min-height: 44px;
-    gap: 5px;
   }
-  summary {
-    list-style: none;
-  }
-  summary::-webkit-details-marker {
-    display: none;
-  }
-  nav > button :global(svg) {
-    color: #ff6d79;
-  }
-  nav > a[aria-current] {
-    color: #4ab6ff;
-  }
-  nav > a[aria-current]::after {
+  nav a[aria-current='page']:after,
+  .tabs button[aria-pressed='true']:after {
     content: '';
     position: absolute;
-    inset: auto 0 3px;
+    inset: auto 0 0;
     height: 3px;
-    background: currentColor;
+    background: var(--lime);
+    border-radius: 8px;
   }
-  nav :is(a, button, summary):hover, details[open] summary, footer > :hover {
+  nav a:hover {
     color: white;
   }
-  details {
-    position: relative;
-  }
-  .menu {
-    position: absolute;
-    z-index: 4;
-    top: 100%;
-    left: -12px;
-    padding: 5px;
-    background: #243444;
-    box-shadow: 0 6px 20px #0008;
-    width: max-content;
-  }
-  .menu button {
-    justify-content: start;
-    color: #d9e3eb;
-    font-size: 15px;
-    width: 100%;
-    padding: 11px 16px;
-    gap: 12px;
-  }
-  .menu button:hover, .tools > :hover, .tools .active {
-    background: #3a566e;
-    color: white;
+  nav > *,
+  .tabs button {
+    height: 100%;
   }
   .tools {
     margin-left: auto;
-    gap: 5px;
-    color: #c3ceda;
+    gap: 10px;
   }
-  .tools > * {
-    height: 35px;
-    border-radius: 2px;
-    background: #2a3440;
-    padding: 0 12px;
-    font-size: 14px;
-    white-space: nowrap;
+  .tools button,
+  .tools .icon-btn {
+    background: #ffffff0b;
+    height: 40px;
+    padding: 0 16px;
+    border: 1px solid #ffffff10;
+    color: #e5e6f4;
+    border-radius: 25px;
+    font-size: 15px;
   }
-  .tools .icon-btn, .tools .profile-btn {
-    width: 36px;
+  .tools .icon-btn {
+    width: 40px;
     padding: 0;
-    overflow: hidden;
   }
-  .tools .sign-in-btn, .tools .profile-btn {
-    margin-left: 8px;
+  .tools button.unread,
+  .tools .icon-btn.active {
+    border-color: var(--lime);
+  }
+  .tools .icon-btn.active {
+    color: var(--lime);
+    background: #d5ff7816;
+  }
+  .tools button:hover,
+  .tools .icon-btn:hover,
+  .arrow:hover,
+  .round:hover {
+    background: #ffffff26;
   }
   .tools .sign-in-btn {
-    background: #28465e;
-    color: #b7dff8;
+    background: #d5ff781c;
+    border-color: #d5ff784d;
+    color: var(--lime);
+    font-weight: 600;
   }
-  .tools .unread, .tools .profile-btn {
-    box-shadow: 0 0 0 1px var(--accent);
+  .tools .sign-in-btn:hover {
+    background: #d5ff7830;
+    color: #fff;
+  }
+  .tools .profile-btn {
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border-radius: 50%;
+    overflow: hidden;
+    background: #181a2e;
+    border: 1.5px solid #ffffff26;
+  }
+  .tools .profile-btn:hover {
+    border-color: var(--lime);
+    background: #181a2e;
+  }
+  .tools .profile-btn :global(.header-avatar) {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    display: block;
   }
   .page {
-    padding: 24px 0 36px;
+    padding: 28px 0;
   }
-  .store-bar {
-    background: linear-gradient(105deg, #387eab, #34649c 44%, #244781 78%, #1c3e78);
-    box-shadow: 0 2px 6px #0005;
-    min-height: 44px;
-    padding: 0 5px 0 0;
-    margin-bottom: 28px;
-  }
-  .store-bar > button, .category {
+  .hero {
+    isolation: isolate;
+    overflow: hidden;
+    border-radius: 24px;
     position: relative;
-    font-size: 14px;
-    font-weight: 600;
-    align-self: stretch;
-    padding: 0 clamp(14px, 2vw, 24px);
-    gap: 7px;
-    white-space: nowrap;
+    height: clamp(340px, 34vw, 436px);
+    display: flex;
+    align-items: center;
+    background: #10132b;
   }
-  .store-bar button[aria-pressed='true'], .category.active {
-    background: #b2e3ff26;
-    box-shadow: inset 0 -3px #8cd8ff;
-  }
-  .store-bar button:hover, .category:hover {
-    background: #80cbff36;
-  }
-  .category select {
+  .hero > img,
+  .hero :global(.hero-img),
+  .hero:before,
+  .hero:after {
     position: absolute;
     inset: 0;
     width: 100%;
-    opacity: 0;
-    cursor: pointer;
-    font: inherit;
+    height: 100%;
+    object-fit: cover;
+    object-position: 70% 40%;
+    z-index: -2;
   }
-  .store-bar.library {
-    background: none;
-    box-shadow: none;
-    padding: 0;
-    gap: 15px;
+  .hero:before,
+  .hero:after {
+    content: '';
+    z-index: -1;
+    background: linear-gradient(90deg, #090b21eb, #0c102598 34%, transparent 65%);
   }
-  .library h2 {
-    font-size: 30px;
-    font-weight: 500;
-    margin-right: auto;
+  .hero:after {
+    z-index: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px #ffffff18;
+    background: linear-gradient(0deg, #07091b5c, transparent 25%);
   }
-  .library button {
-    background: var(--control);
-  }
-  .search {
-    margin-left: auto;
-    padding: 0 10px 0 12px;
-    width: clamp(210px, 25vw, 300px);
-    height: 34px;
-    border-radius: 2px;
-    gap: 10px;
-    background: #122940dc;
-    color: #8ed4ff;
-    box-shadow: 0 0 0 1px #0f233e80, inset 0 1px 3px #08162673;
-  }
-  .library .search {
-    margin-left: 0;
-    height: 42px;
-  }
-  .search:focus-within {
-    outline: 1px solid var(--accent);
-  }
-  input[type='search'] {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: none;
-    outline: none;
-    color: white;
-    padding: 0;
-    font: inherit;
-    font-size: 14px;
-  }
-  input::placeholder {
-    color: #b0c9df;
-    font-style: italic;
-  }
-  kbd {
-    color: var(--soft);
-    font-size: 12px;
-    border-radius: 2px;
-    padding: 0 5px;
-    border: 1px solid #ffffff36;
-  }
-  .catalog + .feature {
-    margin-top: 30px;
-  }
-  .section-title {
-    text-transform: uppercase;
-    font-size: 14px;
-    font-weight: 500;
-    letter-spacing: 0.1em;
-    margin-bottom: 10px;
-  }
-  .carousel {
+  .copy {
     position: relative;
+    z-index: 1;
+    margin-left: 5.5%;
+    width: 40%;
   }
+  .feature {
+    gap: 8px;
+    color: var(--lime);
+    text-transform: uppercase;
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    font-weight: 670;
+  }
+  h2 {
+    font-size: clamp(52px, 5.6vw, 78px);
+    font-weight: 710;
+    line-height: 1.04;
+    letter-spacing: -0.055em;
+    margin: 15px 0 13px;
+    text-wrap: balance;
+  }
+  .copy p {
+    color: #e0e1ef;
+    max-width: 330px;
+    font-size: clamp(17px, 1.55vw, 20px);
+    line-height: 1.4;
+    text-wrap: balance;
+  }
+  .cta {
+    margin-top: 30px;
+    gap: 12px;
+  }
+  .primary,
+  .round {
+    height: 49px;
+    border-radius: 30px;
+    padding: 0 25px;
+    font-size: 17px;
+    font-weight: 630;
+    gap: 10px;
+  }
+  .primary {
+    color: #101523;
+    background: var(--lime);
+  }
+  .primary:hover {
+    background: #e5ffa8;
+  }
+  .round,
   .arrow {
-    position: absolute;
-    top: 50%;
-    transform: translateY(-50%);
-    height: 104px;
-    width: 46px;
-    background: linear-gradient(var(--direction), #06132397, transparent);
-    color: #d5e7f2;
-  }
-  .prev {
-    right: 100%;
-    --direction: 90deg;
-  }
-  .next {
-    left: 100%;
-    --direction: -90deg;
-  }
-  .arrow:hover {
-    background: linear-gradient(var(--direction), #70b1de77, transparent);
     color: white;
+    background: #ffffff13;
+    box-shadow: inset 0 0 0 1px #ffffff25;
+    backdrop-filter: blur(14px);
+  }
+  .round {
+    font-weight: 550;
+    padding: 0 19px;
   }
   .flip {
-    justify-content: center;
-    margin: 1px auto 15px;
-    flex-wrap: wrap;
+    position: absolute;
+    right: 24px;
+    bottom: 22px;
+    z-index: 1;
   }
+  .arrow {
+    border-radius: 50%;
+    width: 37px;
+    height: 37px;
+    margin-left: 9px;
+    background: #0d102977;
+  }
+
   .dot {
+    padding: 0 4px;
     height: 36px;
-    padding: 0 3px;
   }
-  .dot::after {
+  .dot:after {
     content: '';
-    width: 19px;
+    width: 8px;
     height: 8px;
-    border-radius: 2px;
-    background: #a4c4db52;
+    border-radius: 8px;
+    background: #ffffff8a;
+    box-shadow: 0 1px 5px #090a1b66;
   }
-  .dot:hover::after, .dot[aria-pressed='true']::after {
-    background: #c3e1f4;
+  .dot.current:after {
+    width: 24px;
+    background: white;
   }
   .filter {
-    gap: 16px;
-    border-bottom: 1px solid #4a718c;
-    margin-bottom: 10px;
-  }
-  .tabs {
-    margin-right: auto;
-  }
-  .tabs button {
-    color: #a7cbe4;
-    height: 40px;
-    padding: 0 18px;
-    font-size: 15px;
-    font-weight: 500;
-    white-space: nowrap;
-  }
-  .tabs button:hover, .layout button:hover {
-    background: #a2dcff16;
-    color: white;
-  }
-  .tabs button[aria-pressed='true'] {
-    color: white;
-    background: #355873;
-    box-shadow: inset 0 3px var(--accent);
-  }
-  .count {
-    color: var(--soft);
-    font-size: 13px;
-  }
-  .layout {
-    gap: 2px;
-  }
-  .layout button {
-    color: #91aac1;
-    width: 34px;
-    height: 32px;
-    border-radius: 2px;
-  }
-  .layout button[aria-pressed='true'] {
-    background: #41647f;
-    color: white;
-  }
-  .taste-note {
     justify-content: space-between;
-    font-size: 13px;
-    color: var(--soft);
-    margin-bottom: 10px;
-    gap: 10px;
+    margin: 16px 0 20px;
+    min-height: 72px;
+    border-bottom: 1px solid #ffffff1a;
+    gap: 16px;
   }
-  .taste-note button, .empty :is(a, button) {
-    color: var(--accent);
-    white-space: nowrap;
-    padding: 6px 10px;
-    background: #64bef315;
-  }
-  .grid {
-    display: grid;
-    gap: 6px;
-    grid-template-columns: minmax(0, 1fr);
-  }
-  article {
-    position: relative;
-    --pub-ring: #132231;
-    background: var(--pub-ring);
-    transition: background-color 0.14s;
-  }
-  article:hover, article:focus-within {
-    --pub-ring: #2b475e;
-  }
-  .tile {
-    justify-content: start;
-    gap: 20px;
-    height: 100%;
-    padding-right: 84px;
-  }
-  .cover {
-    width: 188px;
-    height: 92px;
-    background: #101721;
-    flex: none;
-    overflow: hidden;
-  }
-  .cover.banner {
-    --art-position: 100% center;
-  }
-  .info {
-    min-width: 0;
-    flex: 1;
-  }
-  h3, .info p {
-    white-space: nowrap;
-    text-overflow: ellipsis;
-    overflow: hidden;
-  }
-  h3 {
-    font-size: 19px;
-    line-height: 1.25;
-    font-weight: 550;
-    color: #ecf5ff;
-    margin-bottom: 4px;
-  }
-  .meta {
-    font-size: 13px;
-    color: #89c8ef;
-    gap: 7px;
-    flex-wrap: wrap;
-  }
-  .meta > span + span::before {
-    content: '·';
-    margin-right: 7px;
-    color: #7799b6;
-  }
-  .meta .played {
-    color: #a7d96f;
-  }
-  .info p {
-    font-size: 14px;
-    margin-top: 6px;
-    color: var(--soft);
-  }
-  .by {
+  .sort-pills {
     display: flex;
-    width: 14%;
-    color: #c0cede;
-    font-size: 14px;
+    align-items: center;
+    gap: 3px;
+    margin-left: auto;
+    padding: 3px;
+    border-radius: 999px;
+    background: #ffffff08;
+    border: 1px solid #ffffff12;
   }
-  .save {
-    position: absolute;
-    right: 14px;
-    top: calc(50% - 22px);
-    height: 44px;
-    width: 44px;
-    color: #9ab6cd;
-    border-radius: 2px;
+  .sort-pills button {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 560;
+    color: var(--soft);
+    white-space: nowrap;
   }
-  .save:hover {
+  .sort-pills button:hover {
     color: white;
     background: #ffffff10;
   }
-  .save[aria-pressed='true'] {
-    color: #ff829b;
+  .sort-pills button[aria-pressed='true'] {
+    color: var(--lime);
+    background: #d5ff781c;
+    box-shadow: inset 0 0 0 1px #d5ff7836;
   }
-  .launch {
-    position: absolute;
-    top: calc(50% - 18px);
-    right: 76px;
-    height: 36px;
-    padding: 0 18px;
-    border-radius: 2px;
+  .taste-note {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: -8px 0 14px;
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .taste-note button {
+    font-size: 13px;
+    color: var(--soft);
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: #ffffff0a;
+    white-space: nowrap;
+    flex: none;
+  }
+  .taste-note button:hover {
     color: white;
-    background: var(--play);
+    background: #ffffff18;
+  }
+  .tabs button {
+    font-size: 19px;
+    font-weight: 570;
+    letter-spacing: -0.02em;
+  }
+  .search {
+    width: 260px;
+    gap: 9px;
+    background: #ffffff0a;
+    border: 1px solid #ffffff14;
+    border-radius: 25px;
+    padding: 0 13px;
+    height: 40px;
+    color: var(--soft);
+  }
+  .search:focus-within {
+    border-color: var(--lime);
+  }
+  .search input {
+    color: white;
+    background: none;
+    border: 0;
+    outline: 0;
+    font: inherit;
     font-size: 15px;
-    font-weight: 600;
-    text-shadow: 0 1px 3px #1c390d99;
+    min-width: 0;
+    flex: 1;
   }
-  .launch:hover {
-    filter: brightness(1.15);
+  input::placeholder {
+    color: var(--soft);
   }
-  .grid:not(.cards) .in-library .tile {
-    padding-right: 196px;
+  kbd {
+    border: 1px solid #ffffff25;
+    border-radius: 5px;
+    width: 19px;
+    text-align: center;
+    font-size: 13px;
   }
-  .cards .in-library .by {
-    width: calc(100% - 172px);
-    min-height: 34px;
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
   }
-  .cards .in-library .save {
-    bottom: 10px;
+  article {
+    position: relative;
+    background: #181a2b;
+    --pub-ring: #181a2b;
+    border-radius: 17px;
+    box-shadow: inset 0 0 0 1px #ffffff0f;
+    transition: background 0.18s;
   }
-  .cards .launch {
-    top: auto;
-    bottom: 14px;
-    right: 54px;
+  article:hover {
+    background: #222439;
+    --pub-ring: #222439;
   }
-  .grid.cards {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 295px), 1fr));
-    gap: 16px;
+  .tile {
+    border-radius: inherit;
+    justify-content: start;
+    padding: 12px 14px 12px 12px;
+    gap: 22px;
+    height: 100%;
   }
-  .cards .tile {
-    flex-direction: column;
-    gap: 10px;
-    align-items: stretch;
-    padding: 0 0 15px;
+  .tile > div {
+    min-width: 0;
+    flex: 1;
   }
-  .cards .cover {
+  .tile > img,
+  .cover-slot,
+  .cover-art {
+    object-fit: cover;
+    border-radius: 10px;
+    width: 116px;
+    height: 134px;
+    flex: none;
+  }
+  .cover-slot {
+    overflow: hidden;
+    background: #101325;
+    box-shadow: inset 0 0 0 1px #ffffff14;
+    display: block;
+  }
+  .cover-slot :global(.cover-img) {
     width: 100%;
-    height: auto;
-    aspect-ratio: 1.94;
+    height: 100%;
+    object-fit: cover;
+    display: block;
   }
-  .cards .info {
-    margin: 2px 15px 0;
+  .cover-art {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    box-shadow: inset 0 0 0 1px #ffffff1c;
   }
-  .cards .by {
-    margin-left: 15px;
-    width: calc(100% - 80px);
+  .cover-art span {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    opacity: 0.9;
   }
-  .cards .save {
-    top: auto;
-    right: 4px;
-    bottom: 4px;
+  .blurb {
+    margin-top: 6px;
+    color: #c2c5dc;
+    font-size: 14px;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .discovering {
+    align-self: center;
+    font-size: 13px;
+    color: var(--soft);
+  }
+  h3 {
+    font-size: 25px;
+    letter-spacing: -0.035em;
+    font-weight: 620;
+    margin-right: 42px;
+  }
+  .by {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    color: #b8bad2;
+    font-size: 15px;
+    margin-top: 6px;
+  }
+  .tags {
+    gap: 7px;
+    flex-wrap: wrap;
+    margin-top: 14px;
+  }
+  .tags span {
+    background: #ffffff0c;
+    padding: 5px 11px;
+    font-size: 13px;
+    border-radius: 16px;
+    color: #dadaee;
+  }
+  .tags span.played {
+    background: #d5ff7816;
+    color: var(--lime);
+    box-shadow: inset 0 0 0 1px #d5ff782b;
+  }
+  .save {
+    position: absolute;
+    right: 11px;
+    top: 11px;
+    color: #bbbfd8;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+  }
+  .save:hover {
+    background: #ffffff10;
+  }
+  .save[aria-pressed='true'] {
+    color: #ff87a7;
   }
   .empty {
     grid-column: 1/-1;
-    display: grid;
-    justify-items: center;
     text-align: center;
-    gap: 16px;
-    padding: 64px 14px;
+    padding: 40px 0;
     color: var(--soft);
-    background: #101e2b99;
   }
   footer {
-    gap: 26px;
-    margin-top: 24px;
-    border-top: 1px solid #ffffff1f;
-    color: var(--soft);
-    font-size: 14px;
+    gap: 28px;
+    margin-top: 19px;
+    font-size: 15px;
   }
   footer > * {
-    min-height: 54px;
+    min-height: 44px;
   }
-  .build {
+  footer .build {
     margin-left: auto;
   }
-  @media (max-width: 1050px) {
-    .grid:not(.cards) .in-library .tile {
-      padding-right: 160px;
-    }
-    .grid:not(.cards) .launch {
-      right: 58px;
-    }
-    .rail {
-      width: 92%;
-    }
-    .arrow {
-      width: 4vw;
-    }
-    header .rail {
-      gap: 24px;
-    }
-    nav {
-      gap: 16px;
-    }
-    .tools button:not(.sign-in-btn) span {
-      display: none;
-    }
-    .tools button:not(.sign-in-btn) {
-      width: 36px;
-      padding: 0;
-    }
-    .store-bar > button, .category {
-      padding: 0 16px;
-    }
-    .tile {
-      gap: 14px;
-      padding-right: 60px;
-    }
-    .save {
-      right: 7px;
-    }
-    .by {
-      width: 17%;
-    }
+  footer :is(a, button):hover,
+  nav button:hover,
+  .tabs button:hover {
+    color: white;
   }
-  @media (max-width: 895px) {
-    header .rail {
-      gap: 18px;
-    }
-    h1 {
-      font-size: 21px;
-    }
-    h1 img {
-      width: 32px;
-      height: 32px;
-    }
-    nav > :is(a, button), summary {
-      font-size: 14px;
-    }
-    .tools .sign-in-btn span, .count, kbd {
-      display: none;
-    }
-    .tools .sign-in-btn {
-      margin: 0;
-      width: 36px;
-      padding: 0;
-    }
-    .cover {
-      width: 148px;
-      height: 84px;
-    }
-    .store-bar > button, .category {
-      padding: 0 12px;
-      font-size: 13px;
-    }
-    .tabs button {
-      padding: 0 13px;
-    }
-    .meta, .info p, .by {
-      font-size: 13px;
-    }
-  }
-  @media (max-width: 740px) {
-    .grid:not(.cards) .in-library .tile {
-      padding-right: 60px;
-    }
-    .grid:not(.cards) .in-library .save {
-      right: 8px;
-      top: 0;
-    }
-    .grid:not(.cards) .launch {
-      right: 8px;
-      bottom: 8px;
-      width: 44px;
-      padding: 0;
-      top: auto;
-    }
-    .grid:not(.cards) .launch span {
-      display: none;
-    }
-    .page {
-      padding-top: 16px;
-    }
-    header .rail {
-      justify-content: space-between;
+  @media (max-width: 960px) {
+    .filter {
       flex-wrap: wrap;
-      gap: 0;
-      padding-top: 8px;
+      row-gap: 10px;
+      padding: 10px 0 12px;
+      min-height: 0;
     }
-    nav {
+    .tabs {
+      min-height: 44px;
+    }
+    .sort-pills {
       order: 3;
+      margin-left: 0;
       width: 100%;
-      justify-content: space-between;
-      gap: 4px;
+      overflow-x: auto;
+      scrollbar-width: none;
     }
-    nav > :is(a, button), summary {
-      min-height: 46px;
-      font-size: 13px;
+    .sort-pills button {
+      flex: 1 0 auto;
+      padding: 0 9px;
     }
-    .menu {
-      left: auto;
-      right: 0;
+    .sort-pills::-webkit-scrollbar {
+      display: none;
     }
-    .tools {
-      gap: 4px;
-    }
-    .tools .icon-btn, .tools button:not(.sign-in-btn), .tools .sign-in-btn {
-      width: 38px;
-      height: 38px;
-    }
-    .store-bar {
-      padding: 0;
-      flex-wrap: wrap;
-      margin-bottom: 20px;
-    }
-    .store-bar > button, .category {
-      flex: 1;
-      justify-content: center;
-      padding: 0 6px;
-      min-height: 40px;
-      gap: 4px;
-    }
-    .store-bar.library {
-      gap: 8px;
-    }
-    .library button {
-      flex: none;
-      padding: 0 12px;
-    }
-    .search, .library .search {
-      width: 100%;
-      height: 40px;
-      margin: 0;
-      background: #122335;
-    }
-    input[type='search'] {
-      font-size: 16px;
-    }
-    .catalog + .feature {
-    margin-top: 30px;
   }
-  .section-title {
-      font-size: 12px;
+  @media (max-width: 860px) {
+    .hero {
+      height: 325px;
     }
-    .arrow {
-      width: 40px;
-      height: 64px;
-      top: 23vw;
+    .grid {
+      grid-template-columns: 1fr;
+      gap: 13px;
     }
-    .prev {
-      left: 0;
+    .tile > img,
+    .cover-slot,
+    .cover-art {
+      width: 94px;
+      height: 108px;
     }
-    .next {
-      left: auto;
-      right: 0;
+    .tags {
+      margin-top: 10px;
     }
-    .flip {
-      margin-bottom: 6px;
+    .copy {
+      width: 47%;
+      margin-left: 4%;
     }
-    .dot {
-      padding: 0 5px;
+    .cta {
+      margin-top: 20px;
     }
     .filter {
-      gap: 4px;
+      margin: 8px 0 15px;
     }
-    .layout button {
-      width: 32px;
-      height: 36px;
+    header .rail {
+      gap: 26px;
+      height: 64px;
     }
-    .tabs button {
-      padding: 0 9px;
-      font-size: 14px;
+    .tabs,
+    nav {
+      gap: 19px;
     }
-    .tile {
-      padding-right: 50px;
-      gap: 12px;
-      display: grid;
-      grid-template-columns: 30% minmax(0, 1fr);
-      grid-template-rows: 1fr auto;
-      row-gap: 6px;
+    .page {
+      padding: 17px 0;
     }
-    .cover {
-      width: 100%;
-      height: 100%;
-      min-height: 92px;
-      grid-row: span 2;
-      position: relative;
-      overflow: hidden;
-    }
-    .cover.banner {
-      --art-position: 84% center;
-    }
-    .grid:not(.cards) .cover :global(img) {
-      position: absolute;
-      inset: 0;
-    }
-    .by {
-      width: 100%;
-      padding-bottom: 9px;
-    }
-    .save {
-      right: 2px;
-    }
-    h3 {
-      font-size: 17px;
-      margin: 9px 0 3px;
-    }
-    .meta {
-      font-size: 12px;
-      gap: 4px;
-    }
-    .meta > span + span::before {
-      margin-right: 4px;
-    }
-    .info p {
+    .tools span {
       display: none;
     }
-    .cards .tile {
-      display: flex;
+    .tools button,
+    .tools .icon-btn,
+    .tools .profile-btn {
+      padding: 0;
+      width: 40px;
     }
-    .cards .by {
-      padding-bottom: 0;
+    .tools .sign-in-btn {
+      width: auto;
+      padding: 0 13px;
+    }
+    .tools .sign-in-btn span {
+      display: inline;
+    }
+    .search {
+      width: 200px;
+    }
+  }
+  @media (max-width: 640px) {
+    nav a,
+    kbd,
+    .discovering {
+      display: none;
+    }
+    header .rail {
+      gap: 0;
+    }
+    .tools {
+      margin-left: 10px;
+      gap: 6px;
+    }
+    .tools .sign-in-btn {
+      width: 38px;
+      height: 38px;
+      padding: 0;
+    }
+    .tools .sign-in-btn span {
+      display: none;
+    }
+    nav {
+      margin-left: auto;
+    }
+    nav button {
+      font-size: 15px;
+      gap: 5px;
+    }
+    h1 {
+      font-size: 20px;
+    }
+    .brand-link {
+      gap: 7px;
+    }
+    h1 img {
+      width: 30px;
+      height: 30px;
+    }
+    .hero {
+      align-items: flex-end;
+      height: clamp(348px, 94vw, 410px);
+      border-radius: 19px;
+    }
+    .hero > img,
+    .hero :global(.hero-img) {
+      height: 84%;
+      object-position: 72% 29%;
+    }
+    .hero:before {
+      background:
+        linear-gradient(0deg, #0b0e22 16%, #0b0e22c2 35%, transparent 75%),
+        linear-gradient(50deg, #0b0e22b0, transparent 65%);
+    }
+    .copy {
+      margin: 0 0 22px 6%;
+      width: 88%;
+      pointer-events: none;
+    }
+    .cta > * {
+      pointer-events: auto;
+    }
+    .flip {
+      top: 11px;
+      right: 11px;
+      bottom: auto;
+      background: #11142970;
+      border-radius: 24px;
+      backdrop-filter: blur(8px);
+    }
+    .arrow {
+      background: transparent;
+      box-shadow: none;
+      margin: 0;
+      width: 33px;
+      height: 35px;
+      backdrop-filter: none;
+    }
+    .arrow:nth-last-child(2) {
+      order: -1;
+    }
+    .dot {
+      padding: 0 3px;
+    }
+    .dot:after {
+      width: 6px;
+      height: 6px;
+    }
+    .dot.current:after {
+      width: 13px;
+    }
+    h2 {
+      font-size: 44px;
+      margin: 9px 0;
+    }
+    .feature {
+      font-size: 10px;
+    }
+    .copy p {
+      font-size: 16px;
+      max-width: 295px;
+    }
+    .primary,
+    .round {
+      height: 44px;
+      font-size: 16px;
+      padding: 0 17px;
+      white-space: nowrap;
+    }
+    .cta {
+      margin-top: 16px;
+    }
+    .search {
+      min-width: 0;
+      flex: 1;
+      max-width: 220px;
+      padding: 0 9px;
+      gap: 4px;
+      height: 37px;
+    }
+    .search input {
+      font-size: 16px;
+    }
+    .tabs {
+      gap: 15px;
+    }
+    .tabs button {
+      font-size: 16px;
+      gap: 5px;
+    }
+    .tabs button :global(svg) {
+      display: none;
+    }
+    .filter {
+      gap: 6px;
+    }
+    .tile {
+      padding: 9px 10px 9px 9px;
+      gap: 14px;
+    }
+    .tile > img,
+    .cover-slot,
+    .cover-art {
+      width: 81px;
+      height: 101px;
+    }
+    h3 {
+      font-size: 20px;
+    }
+    .by {
+      font-size: 14px;
+    }
+    .tags {
+      gap: 5px;
+    }
+    .tags span {
+      font-size: 12px;
+      padding: 4px 8px;
+    }
+    .save {
+      top: 6px;
+      right: 6px;
     }
     footer {
-      font-size: 13px;
       justify-content: space-between;
       gap: 4px;
       flex-wrap: wrap;
-    }
-    footer > * {
-      gap: 4px;
-    }
-    .build {
-      margin-left: 0;
-    }
-  }
-  @media (max-width: 480px) {
-    .cards .launch {
-      padding: 0 12px;
-    }
-    .cards .in-library .by {
-      width: calc(100% - 150px);
-    }
-    .rail {
-      width: 94%;
-    }
-    .brand-link {
-      gap: 6px;
-    }
-    .tabs button {
-      padding: 0 7px;
       font-size: 13px;
     }
-    .store-bar > button :global(svg), footer :global(svg) {
+    footer > * {
+      gap: 5px;
+    }
+    footer .build {
+      margin: 0;
+    }
+  }
+  @media (max-width: 390px) {
+    .rail {
+      width: min(1150px, 94%);
+    }
+    footer :global(svg) {
       display: none;
     }
-    .store-bar > button, .category {
-      padding: 0 5px;
-      font-size: 12px;
+    h1 {
+      font-size: 17px;
     }
-    .store-bar.library button {
-      padding: 0 12px;
+    .brand-link {
+      gap: 5px;
+    }
+    h1 img {
+      width: 24px;
+      height: 24px;
+    }
+    nav button {
+      font-size: 13px;
+      gap: 3px;
+    }
+    .tools {
+      margin-left: 6px;
+      gap: 4px;
+    }
+    .tools button,
+    .tools .icon-btn,
+    .tools .profile-btn,
+    .tools .sign-in-btn {
+      height: 32px;
+      width: 32px;
+    }
+    .tile > img,
+    .cover-slot,
+    .cover-art {
+      width: 72px;
+      height: 94px;
+    }
+    .tags span {
+      padding: 4px 6px;
     }
     .tile {
-      gap: 5px 10px;
-      padding-right: 44px;
+      gap: 10px;
     }
-  }
-  @media (max-width: 383px) {
-    h1 {
-      font-size: 18px;
-    }
-    .tools .icon-btn, .tools button:not(.sign-in-btn), .tools .sign-in-btn {
-      width: 33px;
-      height: 34px;
-    }
-    nav > :is(a, button), summary {
-      font-size: 12px;
+    .tabs {
+      gap: 10px;
     }
     .tabs button {
-      padding: 0 5px;
-      font-size: 12px;
+      font-size: 15px;
     }
-    .layout button {
-      width: 29px;
-    }
-    .store-bar > button, .category, footer {
-      font-size: 11px;
-      padding: 0 3px;
-    }
-    .store-bar:not(.library) > button, .category {
-      flex: auto;
-    }
-    .meta {
-      font-size: 11px;
+    .search input::placeholder {
+      font-size: 14px;
     }
   }
-  .store-dialogs :global(dialog) {
-    --green: #66c0f4;
-    --muted: #acc3d7;
-    box-sizing: border-box;
-    background: linear-gradient(140deg, #21384c, #142433);
-    border: 1px solid #496780;
-    border-top: 3px solid #66c0f4;
-    border-radius: 3px;
-    box-shadow: 0 8px 36px #0009;
-    font: 400 16px/1.4 -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
-  }
-  .store-dialogs :global(dialog :is(button, input, select, .row, .log, .result, .account-action-button)) {
-    border-radius: 3px;
-  }
-  .store-dialogs :global(dialog button[aria-pressed='true']) {
-    background: #66c0f41a;
-    color: #85d0ff;
-  }
-  .store-dialogs :global(dialog select) {
-    background: #152535;
-    max-width: 55%;
-  }
-  @media (max-height: 800px) and (min-width: 741px) {
-    header .rail {
-      min-height: 66px;
-    }
-    .page {
-      padding-top: 16px;
-    }
-    .store-bar {
-      margin-bottom: 20px;
-    }
-    .flip {
-      margin-bottom: 6px;
+  @media (max-width: 350px) {
+    .search :global(svg) {
+      display: none;
     }
   }
 </style>

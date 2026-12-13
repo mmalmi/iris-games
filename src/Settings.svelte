@@ -177,7 +177,7 @@
           <div class="stats-grid">
             <div class="stat">
               <span class="stat-label">Total active</span>
-              <strong class="stat-value" class:highlight={summary.totalSeconds > 0}>
+              <strong class="stat-value" class:lime={summary.totalSeconds > 0}>
                 {formatDuration(summary.totalSeconds)}
               </strong>
             </div>
@@ -364,10 +364,10 @@
     margin: 0 auto;
     display: grid;
     gap: 22px;
-    --iris-settings-surface: var(--panel);
+    --iris-settings-surface: #15172a;
     --iris-settings-divider: #ffffff12;
-    --iris-settings-muted: var(--soft);
-    --iris-settings-focus: var(--accent);
+    --iris-settings-muted: #adb0c8;
+    --iris-settings-focus: #d5ff78;
     --iris-settings-row-hover: #ffffff0a;
     --iris-settings-shadow: inset 0 0 0 1px #ffffff12;
   }
@@ -386,7 +386,7 @@
     color: var(--soft);
     text-decoration: none;
     padding: 4px 10px 4px 6px;
-    border-radius: 2px;
+    border-radius: 999px;
     background: #ffffff0a;
     border: 1px solid #ffffff12;
   }
@@ -423,21 +423,21 @@
     align-items: center;
     gap: 7px;
     padding: 6px 12px;
-    border-radius: 2px;
-    background: var(--panel);
+    border-radius: 999px;
+    background: #181a2e;
     border: 1px solid #ffffff16;
     color: #d9dbf0;
     font: inherit;
     font-size: 13px;
     font-weight: 560;
     cursor: pointer;
-    --pub-ring: var(--panel);
+    --pub-ring: #181a2e;
     max-width: 100%;
     transition: background 0.15s, border-color 0.15s, color 0.15s;
   }
   .viewer-pill:hover {
-    background: var(--control);
-    border-color: #66c0f466;
+    background: #232642;
+    border-color: #d5ff7866;
     color: #fff;
   }
 
@@ -446,7 +446,7 @@
     gap: 24px;
   }
   .settings-page :global(.iris-settings-group-surface) {
-    border-radius: 3px;
+    border-radius: 18px;
   }
   .settings-page :global(.iris-settings-group-item-default) {
     padding: 15px 18px;
@@ -486,6 +486,7 @@
     line-height: 1.4;
   }
 
+  /* Accessible lime pill switch */
   .switch {
     position: relative;
     display: inline-flex;
@@ -523,15 +524,15 @@
     transition: transform 0.16s ease, background 0.16s ease;
   }
   .switch input:checked + .slider {
-    background: var(--accent);
-    box-shadow: inset 0 0 0 1px var(--accent);
+    background: #d5ff78;
+    box-shadow: inset 0 0 0 1px #d5ff78;
   }
   .switch input:checked + .slider::after {
     transform: translateX(20px);
     background: #101523;
   }
   .switch input:focus-visible + .slider {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--lime);
     outline-offset: 2px;
   }
 
@@ -564,8 +565,8 @@
     letter-spacing: -0.02em;
     color: #fff;
   }
-  .stat-value.highlight {
-    color: var(--accent);
+  .stat-value.lime {
+    color: var(--lime);
   }
   .clear-wrap {
     display: flex;
@@ -604,7 +605,7 @@
     white-space: nowrap;
   }
   .game-link:hover .game-title {
-    color: var(--accent);
+    color: var(--lime);
   }
   .game-meta {
     font-size: 13px;
@@ -621,10 +622,10 @@
     align-items: center;
     gap: 5px;
     padding: 5px 10px;
-    border-radius: 2px;
-    background: #66c0f416;
-    color: var(--accent);
-    box-shadow: inset 0 0 0 1px #66c0f42b;
+    border-radius: 999px;
+    background: #d5ff7816;
+    color: var(--lime);
+    box-shadow: inset 0 0 0 1px #d5ff782b;
     font-size: 13px;
     font-weight: 600;
     white-space: nowrap;
@@ -640,7 +641,7 @@
     border: 0;
     font: inherit;
     cursor: pointer;
-    border-radius: 2px;
+    border-radius: 999px;
     transition: background 0.15s, color 0.15s;
   }
   .ghost-btn {
@@ -685,8 +686,8 @@
     align-items: center;
     gap: 3px;
     padding: 3px;
-    border-radius: 2px;
-    background: #102134;
+    border-radius: 999px;
+    background: #0d0f20;
     border: 1px solid #ffffff14;
     flex-wrap: nowrap;
     max-width: 100%;
@@ -700,7 +701,7 @@
     height: 30px;
     padding: 0 11px;
     border: 0;
-    border-radius: 2px;
+    border-radius: 999px;
     background: transparent;
     color: var(--soft);
     font: inherit;
@@ -714,9 +715,9 @@
     background: #ffffff10;
   }
   .sort-control button[aria-pressed='true'] {
-    color: var(--accent);
-    background: #66c0f41c;
-    box-shadow: inset 0 0 0 1px #66c0f436;
+    color: var(--lime);
+    background: #d5ff781c;
+    box-shadow: inset 0 0 0 1px #d5ff7836;
   }
 
   @media (max-width: 640px) {
