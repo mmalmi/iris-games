@@ -8,10 +8,15 @@ test('store filters locally, remembers favorites, and invites to the featured re
   page,
   baseURL,
 }) => {
-  const requests: string[] = []
-  page.on('websocket', (s) => requests.push(s.url()))
+  const httpRequests: string[] = []
+  await page.routeWebSocket('**/*', (ws) => {
+    ws.onMessage((raw) => {
+      const [type, id] = JSON.parse(String(raw))
+      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
   page.on('request', (r) => {
-    if (!r.url().startsWith(baseURL + '/')) requests.push(r.url())
+    if (!r.url().startsWith(baseURL + '/')) httpRequests.push(r.url())
   })
   await page.goto('/?games')
   await expect(button(page, 'All games')).toBeVisible()
@@ -39,7 +44,7 @@ test('store filters locally, remembers favorites, and invites to the featured re
   await page.keyboard.press('Escape')
   await button(page, 'Unsave Pond Hop').click()
   await expect(page.getByRole('status')).toContainText('save a game')
-  expect(requests).toEqual([])
+  expect(httpRequests).toEqual([])
 })
 
 test('Pond chat is local until requested and does not intercept game controls or typing', async ({

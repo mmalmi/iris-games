@@ -159,13 +159,13 @@ test('store cards show publisher small avatars and update checkmarks from signed
     }
   }, viewerPubkey)
 
-  let relayHits = 0
+  let followQueries = 0
   await page.routeWebSocket('**/*', (ws) => {
-    relayHits++
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
       if (type !== 'REQ') return
       if (filter.kinds?.includes(3) && filter.authors?.includes(viewerPubkey)) {
+        followQueries++
         ws.send(JSON.stringify(['EVENT', id, followList]))
       }
       ws.send(JSON.stringify(['EOSE', id]))
@@ -177,7 +177,7 @@ test('store cards show publisher small avatars and update checkmarks from signed
   await expect(publishers).toHaveCount(2)
   await expect(publishers.first().locator('.iris-avatar')).toBeVisible()
   await expect(publishers.first().locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
-  expect(relayHits).toBe(0)
+  expect(followQueries).toBe(0)
 
   await page.getByRole('button', { name: 'Friends', exact: true }).click()
   await page.getByRole('button', { name: 'Sign in', exact: true }).click()
@@ -191,15 +191,15 @@ test('store cards show publisher small avatars and update checkmarks from signed
   await expect(badges.first()).toHaveClass(/following/)
   await expect(badges.first()).toHaveAttribute('aria-label', 'Following')
 
-  // Reloading hydrates the persisted graph from IndexedDB with zero relay hits.
-  const hitsBeforeReload = relayHits
+  // Reloading hydrates the persisted graph from IndexedDB with zero follow-list queries.
+  const followQueriesBeforeReload = followQueries
   await page.reload()
   await expect(publishers.locator('[data-testid="social-distance-badge"]')).toHaveCount(2)
   await expect(publishers.first().locator('[data-testid="social-distance-badge"]')).toHaveAttribute(
     'aria-label',
     'Following',
   )
-  expect(relayHits).toBe(hitsBeforeReload)
+  expect(followQueries).toBe(followQueriesBeforeReload)
   expect(unexpected).toEqual([])
 })
 

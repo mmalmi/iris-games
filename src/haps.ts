@@ -27,6 +27,7 @@ export type Listing = GameAddress & {
   description: string
   payload: string
   release: Pointer | Event
+  updatedAt: number
 }
 
 function listing(event: Event, version?: string): Listing | undefined {
@@ -62,7 +63,7 @@ function listing(event: Event, version?: string): Listing | undefined {
           .trim()
           .slice(0, 120)
       : ''
-  return { ...address, description, release, payload: head.payload }
+  return { ...address, description, release, payload: head.payload, updatedAt: event.created_at }
 }
 
 // Resolve replacements first so a removed game or a missing version cannot

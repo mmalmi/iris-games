@@ -185,7 +185,7 @@ export class SandboxAudio {
     if (!this.ctx) {
       this.ctx = new AudioContext()
       this.master = this.ctx.createGain()
-      this.master.gain.value = 0.6
+      this.master.gain.value = 0.95
       this.master.connect(this.ctx.destination)
     }
     if (this.ctx.state === 'suspended') void this.ctx.resume()
@@ -198,9 +198,11 @@ export class SandboxAudio {
 
   setEnabled(on: boolean) {
     this.enabled = on
-    if (!this.ctx) return
-    if (on) void this.ctx.resume()
-    else void this.ctx.suspend()
+    if (on) {
+      this.ensure()
+      return
+    }
+    if (this.ctx) void this.ctx.suspend()
   }
 
   capture() {
@@ -223,20 +225,27 @@ export class SandboxAudio {
   play(cues: AudioCueData[]) {
     if (!cues.length || !this.enabled) return
     const ctx = this.ctx
-    if (!ctx || ctx.state !== 'running' || !this.master) return
+    if (!ctx || !this.master) return
+    if (ctx.state === 'suspended') {
+      void ctx.resume()
+      return
+    }
+    if (ctx.state !== 'running') return
     const now = ctx.currentTime
     if (now < this.lastCue) return
     this.lastCue = now + 0.025
     for (const cue of cues.slice(0, 6)) {
       const freq = Math.max(40, Math.min(4000, Number.isFinite(cue.freq) ? cue.freq : 220))
-      const dur = Math.max(0.015, Math.min(1.2, (Number.isFinite(cue.durMs) ? cue.durMs : 80) / 1000))
-      const gainVal = Math.max(0, Math.min(0.8, Number.isFinite(cue.gain) ? cue.gain : 0.3))
+      const dur = Math.max(0.02, Math.min(1.2, (Number.isFinite(cue.durMs) ? cue.durMs : 80) / 1000))
+      const rawGain = Math.max(0, Math.min(0.85, Number.isFinite(cue.gain) ? cue.gain : 0.3))
+      // Bandpass-filtered noise loses most broadband energy; apply makeup gain so footsteps & digging are audible.
+      const gainVal = cue.kind === 4 ? Math.min(0.95, rawGain * 2.8) : Math.min(0.9, rawGain * 1.35)
       const panVal = Math.max(-1, Math.min(1, Number.isFinite(cue.pan) ? cue.pan : 0))
       if (gainVal <= 0.001) continue
 
       const g = ctx.createGain()
       g.gain.setValueAtTime(gainVal, now)
-      g.gain.exponentialRampToValueAtTime(0.0008, now + dur)
+      g.gain.exponentialRampToValueAtTime(0.001, now + dur)
       const p = ctx.createStereoPanner()
       p.pan.value = panVal
       g.connect(p).connect(this.master)
@@ -252,7 +261,7 @@ export class SandboxAudio {
         const filter = ctx.createBiquadFilter()
         filter.type = 'bandpass'
         filter.frequency.value = freq
-        filter.Q.value = 1.2
+        filter.Q.value = 0.85
         src.connect(filter).connect(g)
         src.start(now, Math.random() * 0.5, dur)
       } else {

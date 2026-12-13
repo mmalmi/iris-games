@@ -7,12 +7,16 @@
   import type { Account } from './accounts'
   import { publisherLabel } from './publisher-trust'
   import {
+    ensureGraph,
+    fetchPublisherContext,
     hydrateCached,
     publisherDirectory,
     relationshipFor,
     setViewer,
     watchPublishers,
   } from './publisher-directory'
+  import { discoverGames, type Listing } from './haps'
+  import { coverStyle, mergeStoreGames, type StoreGame } from './store-catalog'
   import { canShortcut } from './shortcuts'
   import worldHero from './covers/worlds-wide.webp'
   import pondHero from './covers/pond-wide.webp'
@@ -26,13 +30,21 @@
   export let playLocal: Launch
   let linked = hasPackageLink()
   let haps = linked
+  let selectedListing: Listing | undefined = undefined
   function closeHaps() {
     haps = false
+    selectedListing = undefined
     if (linked) history.replaceState(null, '', gameLibrary)
     linked = false
   }
-  const games = [
+  function openListing(listing: Listing) {
+    selectedListing = listing
+    haps = true
+  }
+  const featuredGames: StoreGame[] = [
     {
+      key: `${shelf.author}/iris-worlds`,
+      packageName: 'iris-worlds',
       name: shelf.worlds.title,
       url: './' + shelf.worlds.query,
       author: shelf.author,
@@ -42,8 +54,11 @@
       genre: 'Sandbox',
       mode: 'Multiplayer',
       description: shelf.worlds.objective,
+      featured: true,
     },
     {
+      key: `${shelf.author}/pond-hop`,
+      packageName: 'pond-hop',
       name: featuredName,
       url: featured,
       author: shelf.author,
@@ -53,8 +68,11 @@
       genre: featuredName === 'Pond Hop' ? 'Arcade' : 'Challenge',
       mode: 'Single player',
       description: featuredObjective,
+      featured: true,
     },
   ]
+  let discovered: Listing[] = []
+  let discovering = false
   let social: Community,
     search: HTMLInputElement,
     unread = false,
@@ -67,9 +85,59 @@
     hadAccount = false
     setViewer(null)
   }
+  const discoveryCacheKey = 'iris-games.discovered.v1'
+  function loadCachedListings() {
+    try {
+      const raw = JSON.parse(sessionStorage.getItem(discoveryCacheKey) || 'null')
+      if (Array.isArray(raw) && raw.length) {
+        discovered = raw.filter(
+          (item): item is Listing =>
+            !!item &&
+            typeof item.author === 'string' &&
+            typeof item.name === 'string' &&
+            typeof item.version === 'string' &&
+            typeof item.payload === 'string',
+        )
+      }
+    } catch {
+      /* Cache optional. */
+    }
+  }
+  async function refreshCatalog(signal: AbortSignal) {
+    discovering = true
+    try {
+      const found = await discoverGames(signal)
+      if (signal.aborted) return
+      if (found.length) {
+        discovered = found
+        try {
+          sessionStorage.setItem(discoveryCacheKey, JSON.stringify(found))
+        } catch {
+          /* Cache optional. */
+        }
+        const authors = [...new Set(found.map((item) => item.author))]
+        watchPublishers(authors)
+        void ensureGraph()
+        const extra = authors.filter((a) => a !== shelf.author)
+        if (extra.length) void fetchPublisherContext(extra, signal).catch(() => {})
+      }
+    } catch {
+      /* Offline or relays unavailable; keep featured and cached listings. */
+    } finally {
+      if (!signal.aborted) discovering = false
+    }
+  }
+  let catalogAbort: AbortController | undefined
   onMount(() => {
-    watchPublishers(games.map((g) => g.author))
+    loadCachedListings()
+    const initialAuthors = [...new Set([...featuredGames.map((g) => g.author), ...discovered.map((g) => g.author)])]
+    watchPublishers(initialAuthors)
     void hydrateCached()
+    if (!linked) {
+      catalogAbort = new AbortController()
+      void refreshCatalog(catalogAbort.signal)
+    }
+    return () => catalogAbort?.abort()
   })
   let index = 0,
     query = '',
@@ -79,10 +147,13 @@
   try {
     const list: unknown = JSON.parse(localStorage.getItem(savedKey) || '[]')
     if (Array.isArray(list)) {
-      const favorites = list
-        .filter((v) => typeof v === 'string' && v.startsWith('./?game='))
-        .map((v) => './' + previousPin(v.slice(2)))
-      saved = games.filter((g) => favorites.includes(g.url) || list.includes(g.url)).map((g) => g.url)
+      saved = [
+        ...new Set(
+          list
+            .filter((v): v is string => typeof v === 'string' && v.startsWith('./?game='))
+            .map((v) => './' + previousPin(v.slice(2))),
+        ),
+      ]
     }
   } catch {
     /* Saving is optional. */
@@ -95,13 +166,17 @@
       message = 'Your changes will last until you leave this page.'
     }
   }
-  const choices = games.map((g) => ({ name: g.name, link: new URL(g.url, location.href).href }))
-  $: hero = games[index]
-  $: filtered = games.filter(
+  $: allGames = mergeStoreGames(featuredGames, discovered, shelf.author, (author) =>
+    relationshipFor($publisherDirectory, author),
+  )
+  $: choices = allGames.map((g) => ({ name: g.name, link: new URL(g.url, location.href).href }))
+  $: hero = featuredGames[index]
+  $: filtered = allGames.filter(
     (g) =>
       (!savedOnly || saved.includes(g.url)) &&
       [
         g.name,
+        g.packageName,
         g.genre,
         g.mode,
         publisherLabel(g.author, $publisherDirectory.profiles.get(g.author), g.publisher),
@@ -192,7 +267,7 @@
         </div>
       </div>
       <div class="flip">
-        {#each games as g, i}
+        {#each featuredGames as g, i}
           <button
             class="dot"
             class:current={index === i}
@@ -204,13 +279,13 @@
         <button
           class="arrow"
           aria-label="Previous featured game"
-          onclick={() => (index = (index + games.length - 1) % games.length)}
+          onclick={() => (index = (index + featuredGames.length - 1) % featuredGames.length)}
           ><Icon name="left" size={16} /></button
         >
         <button
           class="arrow"
           aria-label="Next featured game"
-          onclick={() => (index = (index + 1) % games.length)}><Icon name="right" size={16} /></button
+          onclick={() => (index = (index + 1) % featuredGames.length)}><Icon name="right" size={16} /></button
         >
       </div>
     </section>
@@ -221,6 +296,9 @@
           <button aria-pressed={savedOnly} onclick={() => (savedOnly = true)}
             ><Icon name="saved" size={16} />Saved</button
           >
+          {#if discovering}
+            <span class="discovering" aria-live="polite">Discovering…</span>
+          {/if}
         </div>
         <label class="search"
           ><Icon name="search" size={18} /><input
@@ -240,11 +318,41 @@
         >
       </div>
       <div class="grid">
-        {#each filtered as game (game.url)}
+        {#each filtered as game (game.key)}
           <article>
-            <a class="tile" href={game.url} aria-label={'Play ' + game.name}>
-              <img alt="" src={game.cover} width="120" height="140" />
-              <div>
+            <a
+              class="tile"
+              href={game.url}
+              aria-label={'Play ' + game.name}
+              onclick={(e) => {
+                if (game.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                  e.preventDefault()
+                  openListing(game.listing)
+                }
+              }}
+            >
+              {#if game.cover}
+                <img alt="" src={game.cover} width="120" height="140" />
+              {:else}
+                {@const art = coverStyle(game.key)}
+                <span
+                  class="cover-art"
+                  aria-hidden="true"
+                  style="background: linear-gradient(145deg, {art.from}, {art.to})"
+                >
+                  <svg viewBox="0 0 64 64" width="44" height="44" fill="none">
+                    <path
+                      d="M32 8 54 20v24L32 56 10 44V20L32 8Z"
+                      stroke={art.accent}
+                      stroke-width="2.5"
+                      fill="rgba(255,255,255,0.06)"
+                    />
+                    <path d="M10 20 32 32l22-12M32 32v24" stroke={art.accent} stroke-width="2" opacity="0.65" />
+                  </svg>
+                  <span style="color: {art.accent}">{art.initials}</span>
+                </span>
+              {/if}
+              <div class="info">
                 <h3>{game.name}</h3>
                 <span class="by">
                   <Publisher
@@ -255,6 +363,9 @@
                     size={20}
                   />
                 </span>
+                {#if !game.featured && game.description}
+                  <p class="blurb">{game.description}</p>
+                {/if}
                 <div class="tags"><span>{game.genre}</span><span>{game.mode}</span></div>
               </div>
             </a>
@@ -303,7 +414,7 @@
 />
 {#if haps}
   {#await import('./Haps.svelte') then Haps}
-    <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} />
+    <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} selected={selectedListing} />
   {:catch}
     <p role="alert">Couldn’t load Haps. Refresh to try again.</p>
   {/await}
@@ -652,12 +763,43 @@
     min-width: 0;
     flex: 1;
   }
-  .tile > img {
+  .tile > img,
+  .cover-art {
     object-fit: cover;
     border-radius: 10px;
     width: 116px;
     height: 134px;
     flex: none;
+  }
+  .cover-art {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    box-shadow: inset 0 0 0 1px #ffffff1c;
+  }
+  .cover-art span {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    opacity: 0.9;
+  }
+  .blurb {
+    margin-top: 6px;
+    color: #c2c5dc;
+    font-size: 14px;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .discovering {
+    align-self: center;
+    font-size: 13px;
+    color: var(--soft);
   }
   h3 {
     font-size: 25px;
@@ -730,7 +872,8 @@
       grid-template-columns: 1fr;
       gap: 13px;
     }
-    .tile > img {
+    .tile > img,
+    .cover-art {
       width: 94px;
       height: 108px;
     }
@@ -772,7 +915,8 @@
   }
   @media (max-width: 640px) {
     nav a,
-    kbd {
+    kbd,
+    .discovering {
       display: none;
     }
     header .rail {

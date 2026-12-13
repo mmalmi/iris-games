@@ -19,6 +19,7 @@
   export let play: Launch
   export let close: () => void
   export let linked: boolean
+  export let selected: Listing | undefined = undefined
   let dialog: HTMLDialogElement
   let address: GameAddress | undefined
   let results: Listing[] = []
@@ -67,7 +68,11 @@
   onMount(() => {
     dialog.showModal()
     void hydrateCached()
-    if (linked) {
+    if (selected) {
+      address = { author: selected.author, name: selected.name, version: selected.version }
+      watchPublishers([selected.author])
+      void ensureGraph()
+    } else if (linked) {
       try {
         address = parseAddress(location.search)
         if (!address.nhash) {
@@ -119,7 +124,7 @@
         signal.throwIfAborted()
         return await play(files, gameQuery(address))
       }
-      const game = row ?? (await discoverGames(signal, address))[0]
+      const game = row ?? selected ?? (await discoverGames(signal, address))[0]
       if (!game) {
         message = address?.version
           ? 'This version couldn’t be found on Haps.'
@@ -149,9 +154,9 @@
   }
 </script>
 
-<dialog bind:this={dialog} onclose={close} aria-label={linked ? 'Open game' : 'Haps games'}>
+<dialog bind:this={dialog} onclose={close} aria-label={linked || selected ? 'Open game' : 'Haps games'}>
   <header>
-    <h2>{address?.name ?? (linked ? 'Open game' : 'Haps games')}</h2>
+    <h2>{address?.name ?? (linked || selected ? 'Open game' : 'Haps games')}</h2>
     <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
   </header>
   {#if address}
@@ -166,10 +171,11 @@
           relationship={relationshipFor($publisherDirectory, address.author)}
           fallback={fallbackPublisher(address.author)}
           size={22}
-          suffix={address.version ? 'Archived release' : 'Latest release'}
+          suffix={selected ? 'v' + selected.version : address.version ? 'Archived release' : 'Latest release'}
         />
       </div>
     {/if}
+    {#if selected?.description}<p>{selected.description}</p>{/if}
     <p>
       {location.hash.startsWith('#join=')
         ? 'Load this game from Haps and connect directly to the host browser.'
@@ -208,7 +214,7 @@
       </span><Icon name="right" />
     </button>
   {/each}
-  {#if !linked && !results.length && !busy}<button class="refresh" onclick={browse}>Try again</button>{/if}
+  {#if !linked && !selected && !results.length && !busy}<button class="refresh" onclick={browse}>Try again</button>{/if}
 </dialog>
 
 <style>

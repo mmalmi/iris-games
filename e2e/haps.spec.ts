@@ -145,15 +145,23 @@ test('Haps Play link waits for consent, resolves only its publisher and pins the
   await expect(dialog.getByRole('status')).toContainText('invalid')
 })
 
-test('discover a Haps game on demand and open a Pond folder without a network lookup', async ({ page }) => {
+test('store automatically discovers Haps games without downloading payloads until Play, and opens local Pond folders', async ({
+  page,
+}) => {
   const { requests, pin } = await fixture(page)
   await page.goto('/?games')
+  // Discovered game appears directly in the main store grid without fetching any CDN payload blocks.
+  const discoveredCard = page.getByRole('link', { name: 'Play Game' })
+  await expect(discoveredCard).toBeVisible()
+  expect(requests.some((r) => r.startsWith('https://'))).toBe(false)
   await page.locator('input[webkitdirectory]').setInputFiles('examples/pond-hop')
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
   await page.goto('/?games')
-  expect(requests).toEqual([])
-  await page.getByRole('button', { name: 'Browse Haps' }).click()
-  await page.getByRole('button', { name: /Hop under the stars/ }).click()
+  await expect(discoveredCard).toBeVisible()
+  await discoveredCard.click()
+  const dialog = page.getByRole('dialog', { name: 'Open game' })
+  await expect(dialog).toContainText('Hop under the stars.')
+  await dialog.getByRole('button', { name: 'Play' }).click()
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
   expect(new URL(page.url()).search).toBe(pin)
 })

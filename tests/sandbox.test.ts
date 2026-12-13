@@ -27,6 +27,8 @@ import {
 import { MemoryStore, HashTree } from '@hashtree/core'
 import { ReliableCodec, formatJoin, parseJoin, roomTag } from '../src/sandbox/net.ts'
 import { HashtreeSaveStorage, formatSaveHash, parseSaveHash, saveRootKey } from '../src/sandbox/storage.ts'
+import { formatGameTitle, mergeStoreGames, type StoreGame } from '../src/store-catalog.ts'
+import { emptyRelationship } from '../src/publisher-trust.ts'
 import { prepare } from '../src/game-import.ts'
 import { readHapsFiles, type LoadProgress } from '../src/haps-files.ts'
 import { catalog, json } from './haps-fixture.ts'
@@ -392,5 +394,59 @@ describe('wasm-v1 unified Hashtree storage (local + Blossom fallback)', () => {
     const restored = await freshDevice.readByHash(saved.nhash, remoteStore)
     assert.ok(restored)
     assert.deepEqual(restored, raw)
+  })
+})
+
+describe('store catalog Haps discovery merge and trust ranking', () => {
+  it('deduplicates featured packages and ranks in-network publishers before unknown and muted', () => {
+    assert.equal(formatGameTitle('iris-voxel-survival'), 'Iris Voxel Survival')
+    const shelfAuthor = 'a'.repeat(64)
+    const friendAuthor = 'b'.repeat(64)
+    const strangerAuthor = 'c'.repeat(64)
+    const mutedAuthor = 'd'.repeat(64)
+    const featured: StoreGame[] = [
+      {
+        key: `${shelfAuthor}/pond-hop`,
+        packageName: 'pond-hop',
+        name: 'Pond Hop',
+        url: './?game=pond',
+        author: shelfAuthor,
+        publisher: 'Iris Games',
+        genre: 'Arcade',
+        mode: 'Single player',
+        description: 'Hop',
+        featured: true,
+      },
+    ]
+    const makeListing = (author: string, name: string, updatedAt: number) => ({
+      author,
+      name,
+      version: '0.1.0',
+      description: 'Voxel sandbox multiplayer',
+      payload: 'htree://nhash1test',
+      release: { version: '0.1.0', id: '0'.repeat(64), cid: '0'.repeat(64), target: 'iris-game-v1' },
+      updatedAt,
+    })
+    const merged = mergeStoreGames(
+      featured,
+      [
+        makeListing(shelfAuthor, 'pond-hop', 500), // duplicate of featured
+        makeListing(mutedAuthor, 'spam-game', 900),
+        makeListing(strangerAuthor, 'stranger-craft', 800),
+        makeListing(friendAuthor, 'friend-blocks', 400),
+        makeListing(shelfAuthor, 'iris-classic', 700),
+      ],
+      shelfAuthor,
+      (author) => {
+        const base = emptyRelationship(author, 'e'.repeat(64), false)
+        if (author === friendAuthor) return { ...base, follows: true, distance: 1 }
+        if (author === mutedAuthor) return { ...base, muted: true }
+        return base
+      },
+    )
+    assert.deepEqual(
+      merged.map((g) => g.packageName),
+      ['pond-hop', 'iris-classic', 'friend-blocks', 'stranger-craft', 'spam-game'],
+    )
   })
 })
