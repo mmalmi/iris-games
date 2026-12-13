@@ -1,0 +1,91 @@
+import { expect, test } from '@playwright/test'
+import { decodeTreeNode, nhashDecode, toHex } from '@hashtree/core'
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { gameFiles } from '../src/game-directory'
+
+const catalog = 'https://games.iris.to'
+const player = 'https://worlds.iris.to'
+const root = JSON.parse(readFileSync('dist/game.json', 'utf8')).nhash
+const link = '#game=' + root
+
+test('library is lightweight, keeps player sessions together and forwards shared links', async ({
+  page,
+  baseURL,
+}) => {
+  const unexpected: string[] = []
+  const requests: string[] = []
+  const csp = readFileSync('dist/_headers', 'utf8').match(/Content-Security-Policy: (.+)/)![1]
+  await page.route('**/*', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.origin !== catalog && url.origin !== player) {
+      unexpected.push(url.origin)
+      return route.abort()
+    }
+    requests.push(url.pathname)
+    const response = await page.request.get(baseURL + url.pathname)
+    return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
+  })
+  await page.goto(catalog)
+  await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Play Star Run' })).toHaveAttribute('href', player + '/' + link)
+  await page.evaluate(async () => {
+    await Promise.all([...document.images].map((image) => image.decode()))
+  })
+  expect(requests.filter((path) => /\.wasm|\/blocks\/|\/(App|accounts)-/.test(path))).toEqual([])
+  await page.getByRole('link', { name: 'Play Iris Worlds' }).click()
+  await expect(page).toHaveURL(player + '/')
+  await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
+  await expect(page).toHaveTitle('Iris Worlds')
+  await page.getByRole('button', { name: 'Share planet', exact: true }).click()
+  const input = page.getByLabel('Planet link')
+  await expect(input).toHaveValue(/#nhash1/)
+  const planet = await input.inputValue()
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await page.getByRole('link', { name: 'Iris Worlds' }).click()
+  await expect(page).toHaveURL(catalog + '/')
+  await page.getByRole('link', { name: 'Play Star Run' }).click()
+  await expect(page.getByRole('heading', { name: 'Star Run' })).toBeVisible()
+  await page.goto(catalog + '/' + link)
+  await expect(page).toHaveURL(player + '/' + link)
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
+  await page.goto(catalog + '/' + new URL(planet).hash)
+  await expect(page).toHaveURL(planet)
+  await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
+  expect(unexpected).toEqual([])
+})
+
+test('open a plain game directory from the library, play it and reject oversized files', async ({ page }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'iris-game-'))
+  try {
+    const node = decodeTreeNode(readFileSync('dist/blocks/' + toHex(nhashDecode(root).hash)))
+    for (const name of gameFiles) {
+      const file = node.links.find((entry) => entry.name === name)!
+      copyFileSync('dist/blocks/' + toHex(file.hash), join(dir, name))
+    }
+    const fetched: string[] = []
+    page.on('request', (req) => {
+      if (req.url().includes('/blocks/') || req.method() !== 'GET') fetched.push(req.url())
+    })
+    await page.goto('/?games')
+    const picker = page.locator('input[webkitdirectory]')
+    await picker.setInputFiles(dir)
+    await expect(page.getByRole('heading', { name: 'Star Run' })).toBeVisible()
+    expect(page.workers()).toHaveLength(0)
+    expect(fetched).toEqual([])
+    await page.getByRole('button', { name: 'Play', exact: true }).click()
+    await expect(page.getByLabel('Game score')).toHaveText('0 / 50')
+    await page.getByRole('button', { name: 'Orbit', exact: true }).click()
+    await page.getByRole('button', { name: 'Games', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+    writeFileSync(join(dir, 'rules.wasm'), Buffer.alloc(256 * 1024 + 1))
+    await picker.setInputFiles(dir)
+    await expect(page.getByRole('status')).toContainText('Could not open')
+    expect(page.workers()).toHaveLength(0)
+    await page.getByRole('button', { name: 'Back to Games' }).click()
+    await expect(page.getByRole('link', { name: 'Play Iris Worlds' })).toBeVisible()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
+  import './styles.css'
+  import { gameLibrary } from './entries'
   import { Game } from './game'
   import type { GamePackage } from './game-package'
   import type { Effects } from './worker-physics'
@@ -30,11 +32,12 @@
   import type { Room, RoomStatus } from './social'
   import type { V } from './math'
   import type { Account } from './accounts'
+  export let folder: File[] | undefined = undefined
   const gameLink = location.hash.startsWith('#game=') ? location.hash : ''
   let gamePackage: GamePackage | undefined
   let launching = false,
     opening = false,
-    localGame = false,
+    localGame = !!folder,
     won = false,
     points = 0
   let launch: AbortController | undefined
@@ -81,8 +84,8 @@
     }
   }
   async function boot() {
-    if (!gameLink) return loadPhysics()
-    gamePackage = await readGame()
+    if (!gameLink && !folder) return loadPhysics()
+    gamePackage = await readGame(folder)
     return gamePackage.physics
   }
   async function openLocal() {
@@ -100,7 +103,7 @@
     } catch {
       if (id !== loadId || panel !== 'library') return
       closePanel()
-      notice('Select the output folder from a Worlds build.')
+      notice('Select an exported game folder.')
     } finally {
       if (picker) picker.value = ''
       opening = false
@@ -783,7 +786,7 @@
     reloadLibrary()
     try {
       volume = localStorage.getItem(mutedKey) !== 'true'
-      if (localStorage.getItem('iris:shared-login:selection')) {
+      if (!folder && localStorage.getItem('iris:shared-login:selection')) {
         void import('./accounts')
           .then(({ restore }) => restore(startup.signal))
           .then((profile) => {
@@ -829,8 +832,12 @@
         if (landed) void tick().then(() => canvas.focus({ preventScroll: true }))
       })
       .catch((e) => {
-        failure = gameLink ? 'This game is unavailable or could not be verified.' : (e as Error).message
-        if (!gameLink) console.error(e)
+        failure = folder
+          ? 'Could not open this folder. Choose a game export.'
+          : gameLink
+            ? 'This game is unavailable or could not be verified.'
+            : (e as Error).message
+        if (!gameLink && !folder) console.error(e)
       })
     return () => {
       saveLocation(true)
@@ -849,6 +856,10 @@
   $: if (game) game.color = color
   $: saved = library?.worlds ?? []
 </script>
+
+<svelte:head>
+  <title>{gamePackage ? gamePackage.world.name + ' · Iris Games' : 'Iris Worlds'}</title>
+</svelte:head>
 
 <svelte:document
   onvisibilitychange={() => {
@@ -892,6 +903,7 @@
     <section class="loading" role="status">
       <img alt="" src="./orbit.svg" width="56" />{failure || 'Finding your planet…'}
       {#if failure && gameLink}<button class="accent" onclick={goHome}>Back to Worlds</button>{/if}
+      {#if failure && folder}<button class="accent" onclick={goHome}>Back to Games</button>{/if}
     </section>
   {:else}
     <header>
@@ -907,7 +919,11 @@
           </div>
         {/if}
       {:else}
-        <div class="brand"><img alt="" src="./orbit.svg" width="40" />Iris Worlds</div>
+        <a class="brand" href={gameLibrary} title="All games"
+          ><img alt="" src={gamePackage ? './games.svg' : './orbit.svg'} width="40" />{gamePackage
+            ? 'Iris Games'
+            : 'Iris Worlds'}</a
+        >
       {/if}
       <nav>
         {#if landed}
@@ -923,7 +939,9 @@
               ><Icon name="share" /></button
             >{/if}
         {:else if gamePackage}
-          <button class="glass library" onclick={goHome}><Icon name="back" size={18} />Worlds</button>
+          <button class="glass library" onclick={goHome}
+            ><Icon name="back" size={18} />{folder ? 'Games' : 'Worlds'}</button
+          >
         {:else}
           <button class="glass library" onclick={() => open('library')}
             ><Icon name="library" size={18} /> My worlds</button
@@ -937,7 +955,7 @@
         <button class="glass square" onclick={() => open('help')} aria-label="Controls"
           ><Icon name="help" size={22} /></button
         >
-        {#if !account && !landed}
+        {#if !account && !landed && !folder}
           <button class="glass login" onclick={() => open('login')}>Sign in</button>
         {:else}
           <button

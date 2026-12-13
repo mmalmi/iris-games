@@ -1,4 +1,4 @@
-# Make a game for Iris Worlds
+# Make a game for Iris Games
 
 Start with [Star Run](../examples/star-run). Its world sets the scene, its targets form a course and its Rust rules give the player a burst of speed for every star. The browser handles drawing, controls, sound, accounts and social features.
 
@@ -10,9 +10,9 @@ Use the [repository toolchain](../README.md#build-and-verification). From the re
 rustup target add wasm32-unknown-unknown
 pnpm install --frozen-lockfile
 pnpm physics
-pnpm worlds new ./my-game
-pnpm worlds check ./my-game
-pnpm worlds dev ./my-game
+pnpm games new ./my-game
+pnpm games check ./my-game
+pnpm games dev ./my-game
 ```
 
 Open the printed loopback link. Press **Play** and run forward with W or the joystick. Restart the dev command to recompile after editing. Only compile trusted local source. Review generated Rust before running even the check command. Compilation has the local compiler's file access. The browser sandbox applies to the finished binary.
@@ -24,11 +24,31 @@ Try giving a local coding assistant this task.
 After review, check the project and create a portable export.
 
 ```sh
-pnpm worlds check ./my-game
-pnpm worlds build ./my-game ./moon-v1
+pnpm games check ./my-game
+pnpm games export ./my-game ./moon-v1
 ```
 
-In [Worlds](https://worlds.iris.to), choose **My worlds → Open game folder** and select `moon-v1` in a browser with directory selection. The player reads the selected build locally. It never uploads the folder. You can also send the whole export to another player. Choose a fresh output directory for each build. Omitting that argument uses the project's `dist` directory.
+Choose **Open game folder** at [Iris Games](https://games.iris.to) and select `moon-v1` in a browser with directory selection. You can also open it in [Iris Worlds](https://worlds.iris.to) under **My worlds**. The player reads the folder locally. It never uploads the files. Use a fresh destination for each export. Omitting that argument uses the project's `dist` directory. The old `pnpm worlds` command still works.
+
+## Game directory
+
+The export is a public Hashtree directory with four files. The manifest describes the challenge. Version 1 uses the Iris Worlds renderer and a fixed set of filenames.
+
+```text
+moon-v1/
+  game.json
+  world.json
+  physics.wasm
+  rules.wasm
+```
+
+For example, a game that awards a point for each jump can use this `game.json`.
+
+```json
+{"version":1,"objective":"Jump six times.","goal":6,"targets":[]}
+```
+
+The rule that counts jumps belongs in `rules.wasm`. The manifest cannot select a script, relay or network endpoint. The game hash covers the exact bytes of all four files, so editing any of them creates a new game version. Opening a local directory computes its hash. To verify a game against a known hash, use the corresponding published link.
 
 ## Files and interfaces for version 1
 
@@ -65,7 +85,9 @@ Implement the complete [Engine interface](../src/physics.ts) with the [specified
 
 ## Packaging and execution
 
-The export's top-level `game.json` is a pointer. Its public Hashtree directory contains exactly the four files described above, with compiled rules replacing the source. The directory and each file occupy one SHA-256 block. The player verifies and bounds each read. For a web link, copy the five files in `blocks/` into the static player's `blocks/` directory, preserve existing blocks, and append the printed `#game=…` fragment to its URL. Keep old blocks available for old links. Building does not publish to a network. The public player only fetches blocks mirrored on its own origin.
+For static hosting, `pnpm games build ./my-game ./moon-blocks` produces the same hash in a second layout. The outer `game.json` points to the directory in `blocks/`. The directory and each of the four files occupy one SHA-256 block. Both layouts work with **Open game folder**. The player verifies and bounds each read.
+
+For a web link, copy the five files in `blocks/` into the static player's `blocks/` directory, preserve existing blocks, and append the printed `#game=…` fragment to its URL. Keep old blocks available for old links. Building does not publish to a network. The public player only fetches blocks mirrored on its own origin.
 
 The package can supply no host imports, start functions or shared memory. The [module policy](../src/wasm-policy.ts) bounds numeric WASM, tables and linear memory. Physics allows 2 MiB of code and 32 MiB of linear memory. Rules allow 256 KiB and 4 MiB respectively. The worker has 5 seconds to initialize and a 250 ms deadline per batch. A rolling time budget grants 6 ms per simulation step with a burst allowance of 150 ms. Invalid results, traps and timeouts end the run. Returning to orbit terminates the worker. These are practical limits on top of the browser's [WebAssembly sandbox](https://webassembly.org/docs/security/), with no guarantee against browser defects or resource exhaustion.
 

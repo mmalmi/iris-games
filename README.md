@@ -1,8 +1,14 @@
-# Iris Worlds
+# Iris Games
+
+[Iris Games](https://games.iris.to) is a static game library. Choose **Iris Worlds** or **Star Run**, or open a local game folder. The library loads the player only when you choose a game. [Create a game](docs/games.md) with a local coding assistant or your own tools.
+
+Both published games run on [worlds.iris.to](https://worlds.iris.to) so existing links, profiles, inventory and multiplayer rooms keep working. You can also paste a planet or game fragment after `https://games.iris.to/`. A game opened from a folder runs in the current tab as a local build. Its files stay on your device.
+
+## Iris Worlds
 
 [Play Iris Worlds](https://worlds.iris.to) in a browser with WebGL 2 and WebAssembly. Explore a spherical world, collect five stars, fly to another settlement, and send a friend a link to the place you found.
 
-- **Play a game** from **My worlds → Star Run**. Run down the road to pick up speed with each star. [Build your own game locally](docs/games.md) with a world recipe, WebAssembly rules and an optional replacement physics engine.
+- **Play Star Run** from the library or **My worlds → Star Run**. Run down the road to pick up speed with each star. The game uses a planet recipe, WebAssembly rules and a pinned physics engine.
 - **Explore** with WASD. Hold Shift to sprint or press C to toggle walking. The running figure toggles sprint on touchscreens. Rest or jog to recover stamina. Click after landing to capture the mouse and press Esc to release it. Dragging still works. Jump with Space and toss a ball with F.
 - **Travel** with G to fly or touch down. Press M to visit a town. Esc returns to orbit. Your current planet, view and spot stay saved across reloads in this browser.
 - **Remix** a starter planet from orbit. Try “A snowy forest with a lighthouse, three moons, low gravity, 6 km across.” Adjust the sliders and save in this browser.
@@ -57,6 +63,8 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
+Open the printed URL for the player or append `?games` for the library. Locally the two pages share a loopback origin. Production selects the entry point by hostname.
+
 ```sh
 pnpm check
 pnpm test
@@ -68,6 +76,6 @@ pnpm e2e
 
 The test server binds to loopback. Browser tests use full Chromium for pointer lock, an isolated loopback relay, a mocked model response and disposable browser contexts. The sign-in test serves both origins locally with a temporary Iris Kit vault. Release archives for Iris Kit, the social graph and Hashtree are pinned by URL and SHA-512 in pnpm-lock.yaml. The benchmark checks the shipped WASM module and reports idle, walking and active physics step timings. Run it on a quiet machine for comparisons.
 
-The static site is built in `dist/`. Deploy tested output to the `iris-worlds` Pages project from a clean, published master commit. Keep the WASM and web client from the same build. Third-party notices ship in `THIRD_PARTY.txt`.
+The static site is built in `dist/`. Both domains share the existing `iris-worlds` Pages project. Deploy tested output with `pnpm release:site` from a clean, published master commit. Keep the WASM and web client from the same build. Third-party notices ship in `THIRD_PARTY.txt`. The library covers are in-game captures of the starting planet and the Star Run course.
 
 The [surface art pack](https://worlds.iris.to/materials.json) is a public Hashtree directory. Use its `nhash` with a read-only store that fetches `./blocks/<sha256>` relative to the manifest and verifies each hash. The directory includes `sources.json` with CC0 asset links, checksums and conversion settings. The client pins the root at build time and loads images on landing. World links cannot add hosts, replace the pack or supply executable content. Mirroring requires copying the blocks as well as the root identifier.

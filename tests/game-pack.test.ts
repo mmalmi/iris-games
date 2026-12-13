@@ -84,6 +84,16 @@ test('source builds canonical public blocks, and precompiled inputs reproduce th
   const check = cli('check', dir)
   assert.equal(check.status, 0, check.stderr)
   assert.ok(check.stdout.includes(nhash))
+  const folder = join(dir, 'folder')
+  const exported = cli('export', dir, folder)
+  assert.equal(exported.status, 0, exported.stderr)
+  assert.ok(exported.stdout.includes('#game=' + nhash))
+  assert.deepEqual(readdirSync(folder).sort(), files.map((item) => item.name).sort())
+  for (const file of files) {
+    assert.ok(readFileSync(join(folder, file.name)).equals((await tree.readFile(file.cid))!))
+  }
+  assert.notEqual(cli('export', dir, folder).status, 0)
+  assert.equal((await buildGame(folder, 'unused-default.wasm')).nhash, nhash)
   const output = join(dir, 'release')
   const build = cli('build', dir, output)
   assert.equal(build.status, 0, build.stderr)

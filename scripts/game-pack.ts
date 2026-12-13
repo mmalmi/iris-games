@@ -1,4 +1,5 @@
-import { HashTree, LinkType, MemoryStore, nhashEncode, toHex, type DirEntry } from '@hashtree/core'
+import { toHex } from '@hashtree/core'
+import { gameDirectory } from '../src/game-directory.ts'
 import { execFile } from 'node:child_process'
 import { lstatSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -79,22 +80,14 @@ export async function buildGame(dir: string, defaultPhysics = 'public/physics.wa
   const rules = source ? await compile(source) : input(join(dir, 'rules.wasm'), rulesLimit)!
   validate('rules.wasm', () => checkModule(rules, 'rules'))
 
-  const store = new MemoryStore()
-  const tree = new HashTree({ store })
-  const entries: DirEntry[] = []
-  const options = { unencrypted: true }
-  for (const [name, bytes] of [
-    ['game.json', Buffer.from(JSON.stringify(game))],
-    ['physics.wasm', physics],
-    ['rules.wasm', rules],
-    ['world.json', Buffer.from(JSON.stringify(world))],
-  ] as const) {
-    // Compact numeric literals may expand when written in canonical form.
-    if (bytes.length > gameLimits[name]) throw Error(name + ' exceeds its size limit after encoding.')
-    entries.push({ name, type: LinkType.File, ...(await tree.putFile(bytes, options)) })
+  const files = {
+    'game.json': Buffer.from(JSON.stringify(game)),
+    'physics.wasm': physics,
+    'rules.wasm': rules,
+    'world.json': Buffer.from(JSON.stringify(world)),
   }
-  const root = await tree.putDirectory(entries, options)
+  const { nhash, store } = await gameDirectory((name) => files[name])
   const outputs = new Map<string, Uint8Array>()
   for (const hash of store.keys()) outputs.set('blocks/' + toHex(hash), (await store.get(hash))!)
-  return { nhash: nhashEncode(root.cid), outputs, title: world.name, objective: game.objective }
+  return { nhash, files, outputs, title: world.name, objective: game.objective }
 }

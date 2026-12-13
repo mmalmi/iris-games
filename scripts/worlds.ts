@@ -2,11 +2,13 @@ import { constants, copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { buildGame } from './game-pack.ts'
 
-const usage = `pnpm worlds new <projectDir>
-pnpm worlds check <projectDir>
-pnpm worlds build <projectDir> [outputDir]
-pnpm worlds dev <projectDir>
+const usage = `pnpm games new <projectDir>
+pnpm games check <projectDir>
+pnpm games export <projectDir> [outputDir]
+pnpm games build <projectDir> [outputDir]
+pnpm games dev <projectDir>
 
+Export writes the four game files. Build writes a pointer and a directory of Hashtree blocks.
 Run pnpm physics once for the bundled engine. A project's own physics.wasm takes precedence.
 Compile only trusted rules.rs sources. To check a binary, supply rules.wasm without rules.rs.
 The build destination defaults to <projectDir>/dist. Use a fresh directory for each build.`
@@ -20,9 +22,9 @@ async function main() {
   const [command, project, dest, ...rest] = process.argv.slice(2)
   if (!command || command === '--help' || command === '-h') return console.log(usage)
   if (
-    !['new', 'check', 'build', 'dev'].includes(command) ||
+    !['new', 'check', 'build', 'export', 'dev'].includes(command) ||
     !project ||
-    (dest !== undefined && (command !== 'build' || !dest)) ||
+    (dest !== undefined && (!['build', 'export'].includes(command) || !dest)) ||
     rest.length
   )
     throw Error(usage)
@@ -35,7 +37,7 @@ async function main() {
     for (const file of ['game.json', 'world.json', 'rules.rs']) {
       await copyFile(join('examples/star-run', file), join(dir, file), constants.COPYFILE_EXCL)
     }
-    console.log('Created a game. Run pnpm physics once, then pnpm worlds dev ' + JSON.stringify(project))
+    console.log('Created a game. Run pnpm physics once, then pnpm games dev ' + JSON.stringify(project))
     return
   }
 
@@ -50,8 +52,12 @@ async function main() {
     console.log(server.resolvedUrls!.local[0] + '#game=' + nhash)
     return
   }
-  const { nhash, outputs } = await buildGame(dir)
-  if (command === 'build') {
+  const { nhash, outputs, files } = await buildGame(dir)
+  if (command === 'export') {
+    await fresh(output)
+    for (const [name, bytes] of Object.entries(files))
+      await writeFile(join(output, name), bytes, { flag: 'wx' })
+  } else if (command === 'build') {
     await fresh(output)
     await mkdir(join(output, 'blocks'))
     for (const [name, bytes] of outputs) await writeFile(join(output, name), bytes, { flag: 'wx' })
