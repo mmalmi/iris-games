@@ -29,7 +29,10 @@ export function arcade() {
 export function hasPackageLink() {
   const params = new URLSearchParams(location.search)
   return (
-    (!location.hash || location.hash.startsWith('#join=') || location.hash.startsWith('#save=')) &&
+    (!location.hash ||
+      location.hash.startsWith('#join=') ||
+      location.hash.startsWith('#save=') ||
+      location.hash.startsWith('#world=')) &&
     (params.has('game') || params.has(''))
   )
 }

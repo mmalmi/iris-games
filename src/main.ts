@@ -38,7 +38,11 @@ async function openPlayer(input?: GameInput, query?: string) {
   window.removeEventListener('hashchange', openShared)
   if (active) await unmount(active)
   const keepHash =
-    location.hash.startsWith('#join=') || location.hash.startsWith('#save=') ? location.hash : ''
+    location.hash.startsWith('#join=') ||
+    location.hash.startsWith('#save=') ||
+    location.hash.startsWith('#world=')
+      ? location.hash
+      : ''
   if (query) history.replaceState(null, '', query + keepHash)
   else if (input && location.hash && !keepHash)
     history.replaceState(null, '', location.pathname + location.search)

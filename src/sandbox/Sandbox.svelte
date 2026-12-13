@@ -28,6 +28,7 @@
     KEY_LO,
     ROLE_CLIENT,
     ROLE_HOST,
+    ROLE_MESH,
     ROLE_SOLO,
     STEP_SAVE_DIRTY,
     type FramePacket,
@@ -45,8 +46,20 @@
     type AuthSigner,
     type ConnectedPeer,
     type JoinTarget,
+    type NetSession,
     type NetSessionStatus,
   } from './net'
+  import {
+    SandboxElectedNet,
+    SandboxMeshNet,
+    WorldCheckpointStore,
+    createWorldTarget,
+    formatWorldHash,
+    parseWorldHash,
+    type WorldCheckpointPayload,
+    type WorldMode,
+    type WorldTarget,
+  } from './world-room'
   import {
     SessionPublisher,
     accessLabel,
@@ -112,7 +125,7 @@
   let inviteUrl = ''
   let inviteCopied = false
   let netModalOpen = false
-  let netTab: 'host' | 'sessions' = 'host'
+  let netTab: 'host' | 'world' | 'sessions' = 'host'
   let hostAccess: SessionAccess = 'link'
   let activeAccess: SessionAccess = 'link'
   let hostListed = false
@@ -127,8 +140,20 @@
   let joinAuthError = ''
   let joinNeedsSignIn = false
   let currentSeed = 0
-  let net: SandboxNet | undefined
+  let net: NetSession | undefined
   let hadAccount = false
+
+  // Persistent shared-secret world state (#world=...)
+  let worldTarget: WorldTarget | undefined
+  let worldMode: WorldMode | '' = ''
+  let worldStore: WorldCheckpointStore | undefined
+  let worldLink = ''
+  let worldCopied = false
+  let worldRev = 0
+  let worldSyncNote = ''
+  let worldAbort: AbortController | undefined
+  let worldSaveInFlight = false
+  let seenRemoteCheckpoints = new Set<string>()
 
   $: if (account) {
     hadAccount = true
@@ -189,7 +214,16 @@
 
   function saveSlotId() {
     const g = new URLSearchParams(location.search).get('game')
-    return g ? 'pkg:' + g : 'id:' + bundle.gameId
+    const base = g ? 'pkg:' + g : 'id:' + bundle.gameId
+    return worldStore ? `${base}:${worldStore.channel.slotId}` : base
+  }
+
+  function buildWorldLink(target: WorldTarget) {
+    return location.origin + location.pathname + location.search + formatWorldHash(target)
+  }
+
+  function preferredWorldMode(): WorldMode {
+    return bundle.spec.netMode === 'mesh' ? 'mesh' : 'elected'
   }
 
   async function resolveAuthSigner(signal?: AbortSignal): Promise<AuthSigner | undefined> {
@@ -276,8 +310,13 @@
         saveMessage = 'This game has nothing to save yet.'
         return
       }
-      await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
-      saveMessage = `Saved locally (${Math.max(1, Math.round(data.byteLength / 1024))} KB).`
+      if (worldStore && worldTarget) {
+        await persistWorldCheckpoint()
+        saveMessage = `Saved & synced shared world (${Math.max(1, Math.round(data.byteLength / 1024))} KB).`
+      } else {
+        await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
+        saveMessage = `Saved locally (${Math.max(1, Math.round(data.byteLength / 1024))} KB).`
+      }
     } catch (err) {
       saveMessage = err instanceof Error ? err.message : 'Save failed.'
     } finally {
@@ -394,11 +433,16 @@
     }
   }
 
-  function openNetModal(tab: 'host' | 'sessions' = 'host') {
+  function openNetModal(tab: 'host' | 'world' | 'sessions' = 'host') {
     netModalOpen = true
     netError = ''
     inviteCopied = false
-    netTab = netRole === ROLE_SOLO ? tab : 'host'
+    worldCopied = false
+    if (netRole === ROLE_SOLO && !worldTarget) {
+      netTab = tab
+    } else {
+      netTab = worldTarget ? 'world' : 'host'
+    }
     pause(true)
     hostDialog?.showModal()
     if (netTab === 'sessions') void refreshOpenSessions()
@@ -437,6 +481,213 @@
     }
   }
 
+  async function persistWorldCheckpoint() {
+    if (!runtime || !worldStore || !worldTarget || worldSaveInFlight) return
+    const data = await runtime.requestSave()
+    if (!data || !data.byteLength) return
+    worldSaveInFlight = true
+    try {
+      // Always persist personal local progress (position/inventory/hotbar) for this world.
+      await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
+      const shouldPublishShared =
+        (worldMode === 'mesh' && netRole === ROLE_MESH) ||
+        (worldMode === 'elected' && netRole === ROLE_HOST)
+      if (!shouldPublishShared) return
+      const dTag =
+        worldMode === 'mesh' && net instanceof SandboxMeshNet
+          ? 'crdt:' + net.writerTag
+          : 'world-head'
+      worldRev += 1
+      let signer: SaveSigner | undefined
+      if (account) {
+        try {
+          signer = await saveSigner()
+        } catch {
+          /* Fall back to inline/local persistence. */
+        }
+      }
+      worldSyncNote = 'Syncing…'
+      const saved = await worldStore.saveCheckpoint(data, { dTag, rev: worldRev, signer })
+      if (worldMode === 'mesh' && net instanceof SandboxMeshNet) {
+        net.announceHead(saved)
+      } else if (worldMode === 'elected' && net instanceof SandboxElectedNet) {
+        net.setCheckpointRev(worldRev)
+      }
+      worldSyncNote = `Synced (${Math.max(1, Math.round(data.byteLength / 1024))} KB)`
+    } catch {
+      worldSyncNote = 'Saved locally'
+    } finally {
+      worldSaveInFlight = false
+    }
+  }
+
+  async function applyRemoteMeshCheckpoint(payload: WorldCheckpointPayload) {
+    if (!worldStore || !runtime || worldMode !== 'mesh') return
+    const key = `${payload.dTag}:${payload.nhash}`
+    if (seenRemoteCheckpoints.has(key)) return
+    seenRemoteCheckpoints.add(key)
+    const bytes = await worldStore.resolvePayloadBytes(payload)
+    if (bytes && bytes.byteLength > 0 && runtime) {
+      await runtime.applySave(bytes)
+    }
+  }
+
+  async function joinWorldNow(target: WorldTarget, updateHash = false) {
+    const mode = preferredWorldMode()
+    worldAbort?.abort()
+    worldAbort = new AbortController()
+    const signal = worldAbort.signal
+
+    pendingJoinTarget = undefined
+    joinAuthError = ''
+    joinNeedsSignIn = false
+    failure = ''
+    netError = ''
+    ready = false
+    loadLabel = mode === 'mesh' ? 'Joining CRDT mesh world…' : 'Joining shared world…'
+    loadPercent = undefined
+
+    net?.close()
+    void publisher?.stop()
+    publisher = undefined
+    hostListed = false
+    connectedPeers = []
+    netPeers = 0
+    seenRemoteCheckpoints = new Set()
+
+    worldTarget = target
+    worldMode = mode
+    worldLink = buildWorldLink(target)
+    worldRev = 0
+    worldSyncNote = ''
+    if (updateHash) {
+      history.replaceState(null, '', location.pathname + location.search + formatWorldHash(target))
+    }
+
+    try {
+      if (mode === 'mesh') {
+        const meshNet = new SandboxMeshNet(target, {
+          onStatus(status, detail) {
+            netStatus = status
+            if (detail) flash(detail)
+          },
+          onPeersChanged(count) {
+            netPeers = count
+          },
+          onRemoteCheckpoint(payload) {
+            void applyRemoteMeshCheckpoint(payload)
+          },
+        })
+        const store = new WorldCheckpointStore(target, meshNet.channel, 'mesh')
+        worldStore = store
+        net = meshNet
+        netRole = ROLE_MESH
+
+        const [started, checkpoints, personalLocal] = await Promise.all([
+          meshNet.start(),
+          store.loadAll(signal),
+          hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey),
+        ])
+        if (signal.aborted) return
+
+        loadLabel = 'Loading shared CRDT world…'
+        loadPercent = 82
+        await bootRuntime(started.seed, ROLE_MESH, personalLocal?.bytes)
+        if (signal.aborted) return
+
+        for (const cp of checkpoints) {
+          seenRemoteCheckpoints.add(`${cp.dTag}:${cp.nhash}`)
+          if (cp.rev > worldRev) worldRev = cp.rev
+          await runtime?.applySave(cp.bytes)
+        }
+        if (checkpoints.length) {
+          worldSyncNote = `Loaded ${checkpoints.length} encrypted ${checkpoints.length === 1 ? 'snapshot' : 'snapshots'}`
+        }
+        flash('Connected to hostless CRDT shared world.')
+      } else {
+        const electedNet = new SandboxElectedNet(target, {
+          onStatus(status, detail) {
+            netStatus = status
+            if (detail) flash(detail)
+          },
+          onRoleChanged(nextRole, detail) {
+            netRole = nextRole
+            if (detail) flash(detail)
+            if (nextRole === ROLE_HOST) {
+              scheduleSave()
+            }
+          },
+          onPeersChanged(count) {
+            netPeers = count
+          },
+        })
+        const store = new WorldCheckpointStore(target, electedNet.channel, 'elected')
+        worldStore = store
+        net = electedNet
+
+        const [started, checkpoints, personalLocal] = await Promise.all([
+          electedNet.start(),
+          store.loadAll(signal),
+          hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey),
+        ])
+        if (signal.aborted) return
+
+        netRole = started.role
+        loadLabel = started.role === ROLE_HOST ? 'Loading shared world as host…' : 'Syncing from active host…'
+        loadPercent = 82
+        await bootRuntime(started.seed, started.role, personalLocal?.bytes)
+        if (signal.aborted) return
+
+        const latest = checkpoints[0]
+        if (latest) {
+          worldRev = latest.rev
+          electedNet.setCheckpointRev(worldRev)
+          if (started.role === ROLE_HOST) {
+            await runtime?.applySave(latest.bytes)
+          }
+          worldSyncNote = 'Loaded encrypted snapshot'
+        }
+        flash(
+          started.role === ROLE_HOST
+            ? 'Shared world ready — you are hosting (auto-failover enabled).'
+            : 'Joined shared world (auto-failover enabled).',
+        )
+      }
+    } catch (err) {
+      if (signal.aborted) return
+      net?.close()
+      net = undefined
+      worldTarget = undefined
+      worldMode = ''
+      worldStore = undefined
+      worldLink = ''
+      netRole = ROLE_SOLO
+      netStatus = 'error'
+      joinNeedsSignIn = false
+      joinAuthError = err instanceof Error ? err.message : 'Could not join shared world.'
+    }
+  }
+
+  async function startSharedWorld(kind: 'fips' | 'local') {
+    if (!bundle.spec.multiplayer || netStatus === 'connecting') return
+    const target = createWorldTarget(kind)
+    await joinWorldNow(target, true)
+    if (worldTarget) {
+      // Persist an initial encrypted checkpoint shortly after boot so empty-room reloads keep the world.
+      scheduleSave()
+    }
+  }
+
+  async function copyWorldLink() {
+    if (!worldLink) return
+    try {
+      await navigator.clipboard.writeText(worldLink)
+      worldCopied = true
+    } catch {
+      flash('Select and copy the shared world link.')
+    }
+  }
+
   async function joinTargetNow(target: JoinTarget) {
     pendingJoinTarget = target
     joinAuthError = ''
@@ -451,15 +702,16 @@
     hostListed = false
     netRole = ROLE_CLIENT
     netStatus = 'connecting'
-    net = new SandboxNet(ROLE_CLIENT, {
+    const clientNet = new SandboxNet(ROLE_CLIENT, {
       onStatus(status, detail) {
         netStatus = status
         if (detail) flash(detail)
       },
     })
+    net = clientNet
     try {
       const signer = await resolveAuthSigner()
-      const { seed } = await net.join(target, { signer })
+      const { seed } = await clientNet.join(target, { signer })
       pendingJoinTarget = undefined
       loadLabel = 'Generating world…'
       loadPercent = 82
@@ -494,7 +746,7 @@
     pendingJoinTarget = undefined
     joinAuthError = ''
     joinNeedsSignIn = false
-    if (location.hash.startsWith('#join=')) {
+    if (location.hash.startsWith('#join=') || location.hash.startsWith('#world=')) {
       history.replaceState(null, '', location.pathname + location.search)
     }
     loadLabel = 'Generating world…'
@@ -546,7 +798,7 @@
     netRole = ROLE_HOST
     activeAccess = chosenAccess
     hostBusyNote = mode === 'fips' ? 'Connecting to FIPS…' : 'Starting local room…'
-    net = new SandboxNet(ROLE_HOST, {
+    const hostNet = new SandboxNet(ROLE_HOST, {
       onStatus(status, detail) {
         netStatus = status
         if (detail) netError = detail
@@ -562,8 +814,9 @@
         }
       },
     })
+    net = hostNet
     try {
-      const target = await net.host(currentSeed, mode, { access: chosenAccess, checkPeer })
+      const target = await hostNet.host(currentSeed, mode, { access: chosenAccess, checkPeer })
       inviteUrl = buildInvite(target)
       if (mode === 'fips' && chosenAccess !== 'link' && target.kind === 'fips') {
         const gameKey = sessionGameKeyFromSearch(location.search)
@@ -610,26 +863,38 @@
     }
   }
 
-  function stopMultiplayer() {
+  async function stopMultiplayer() {
     hostAbort?.abort()
+    worldAbort?.abort()
+    if (worldStore && worldTarget) {
+      await persistWorldCheckpoint().catch(() => {})
+    }
     void publisher?.stop()
     publisher = undefined
     hostListed = false
     net?.close()
     net = undefined
+    const wasWorld = Boolean(worldTarget)
+    const wasClient = netRole === ROLE_CLIENT
+    worldTarget = undefined
+    worldMode = ''
+    worldStore = undefined
+    worldLink = ''
+    worldSyncNote = ''
+    worldRev = 0
     inviteUrl = ''
     netPeers = 0
     connectedPeers = []
     netStatus = 'idle'
     netError = ''
     hostBusyNote = ''
-    if (netRole === ROLE_CLIENT) {
-      // Restart locally in solo mode after disconnecting from a remote host.
+    if (wasClient || wasWorld) {
+      // Restart locally in solo mode after leaving a remote host or shared world.
       netRole = ROLE_SOLO
-      if (location.hash.startsWith('#join=')) {
+      if (location.hash.startsWith('#join=') || location.hash.startsWith('#world=')) {
         history.replaceState(null, '', location.pathname + location.search)
       }
-      void bootRuntime(currentSeed, ROLE_SOLO)
+      void bootRuntime(1337, ROLE_SOLO)
     } else {
       netRole = ROLE_SOLO
     }
@@ -662,15 +927,20 @@
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   let lastSavedAt = 0
   function scheduleSave() {
-    if (netRole === ROLE_CLIENT) return
+    if (!worldStore && netRole === ROLE_CLIENT) return
     const now = performance.now()
     if (saveTimer !== undefined) return
-    const delay = Math.max(0, 4000 - (now - lastSavedAt))
+    const interval = worldStore ? 1500 : 4000
+    const delay = Math.max(0, interval - (now - lastSavedAt))
     saveTimer = setTimeout(async () => {
       saveTimer = undefined
       lastSavedAt = performance.now()
-      const data = await runtime?.requestSave()
-      if (data && data.byteLength > 0) await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
+      if (worldStore && worldTarget) {
+        await persistWorldCheckpoint()
+      } else {
+        const data = await runtime?.requestSave()
+        if (data && data.byteLength > 0) await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
+      }
     }, delay)
   }
 
@@ -985,7 +1255,11 @@
         if (cancelled) return
 
         const joinTarget = bundle.spec.multiplayer ? parseJoin(location.hash) : undefined
-        if (joinTarget) {
+        const initialWorld = bundle.spec.multiplayer ? parseWorldHash(location.hash) : undefined
+        if (initialWorld) {
+          await joinWorldNow(initialWorld)
+          if (cancelled) return
+        } else if (joinTarget) {
           await joinTargetNow(joinTarget)
           if (cancelled) return
         } else {
@@ -1068,13 +1342,21 @@
       keysLo = keysHi = mouseHeld = 0
     }
     const onHide = () => {
-      if (document.visibilityState === 'hidden' && netRole !== ROLE_CLIENT) {
-        void runtime?.requestSave().then((d) => {
-          if (d && d.byteLength > 0) return hashtreeSaves.save(saveSlotId(), d, account?.pubkey)
-        })
+      if (document.visibilityState === 'hidden') {
+        if (worldStore && worldTarget) {
+          void persistWorldCheckpoint()
+        } else if (netRole !== ROLE_CLIENT) {
+          void runtime?.requestSave().then((d) => {
+            if (d && d.byteLength > 0) return hashtreeSaves.save(saveSlotId(), d, account?.pubkey)
+          })
+        }
       }
     }
     const onPageHide = () => {
+      if (worldStore && worldTarget) {
+        void persistWorldCheckpoint()
+      }
+      net?.close()
       void publisher?.stop()
     }
     window.addEventListener('keydown', onKeyDown)
@@ -1093,6 +1375,7 @@
       clearTimeout(noticeTimer)
       sessionsAbort?.abort()
       hostAbort?.abort()
+      worldAbort?.abort()
       void publisher?.stop()
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
@@ -1118,7 +1401,8 @@
     class="gl"
     data-sandbox
     data-state={failure ? 'error' : ready ? 'ready' : 'loading'}
-    data-role={netRole === ROLE_HOST ? 'host' : netRole === ROLE_CLIENT ? 'client' : 'solo'}
+    data-role={netRole === ROLE_MESH ? 'mesh' : netRole === ROLE_HOST ? 'host' : netRole === ROLE_CLIENT ? 'client' : 'solo'}
+    data-world={worldMode}
     data-net={netStatus}
     data-peers={netPeers}
     data-frames={frameCount}
@@ -1142,7 +1426,13 @@
       <button class="glass mp" class:live={netStatus === 'hosting' || netStatus === 'connected'} onclick={() => openNetModal()}>
         <Icon name="friends" size={17} />
         <span>
-          {#if netStatus === 'hosting'}
+          {#if worldMode === 'mesh' && netStatus === 'connected'}
+            Mesh · {netPeers + 1}
+          {:else if worldMode === 'elected' && netRole === ROLE_HOST && netStatus === 'hosting'}
+            Auto-host · {netPeers + 1}
+          {:else if worldMode === 'elected' && netStatus === 'connected'}
+            Shared · {netPeers + 1}
+          {:else if netStatus === 'hosting'}
             Host · {netPeers + 1}
           {:else if netStatus === 'connected'}
             Joined
@@ -1295,7 +1585,32 @@
     <h2>Multiplayer</h2>
     <button aria-label="Close" onclick={closeNetModal}><Icon name="close" /></button>
   </div>
-  {#if netRole === ROLE_HOST && netStatus === 'hosting'}
+  {#if worldTarget}
+    <div class="status-pills">
+      <span class="badge">
+        {worldMode === 'mesh' ? 'CRDT Mesh · No host' : netRole === ROLE_HOST ? 'Auto-host · Hosting' : 'Auto-host · Failover ready'}
+      </span>
+      <span class="badge listed">{netPeers + 1} {netPeers === 0 ? 'player' : 'players'}</span>
+      {#if worldSyncNote}<span class="badge listed">{worldSyncNote}</span>{/if}
+    </div>
+    <p>
+      {#if worldMode === 'mesh'}
+        Peer-to-peer CRDT world. Anyone with this secret link can drop in anytime and edits merge with no host.
+      {:else if netRole === ROLE_HOST}
+        Your browser is the active host for this shared world. If you leave, another online player automatically takes over.
+      {:else}
+        Connected to the active world host. If they leave, another online player automatically takes over.
+      {/if}
+    </p>
+    <label class="field">
+      Shared world link
+      <input readonly value={worldLink} onclick={(e) => (e.currentTarget as HTMLInputElement).select()} />
+    </label>
+    <div class="row">
+      <button class="primary" onclick={copyWorldLink}>{worldCopied ? 'Copied' : 'Copy world link'}</button>
+      <button class="secondary" onclick={() => void stopMultiplayer()}>Leave world</button>
+    </div>
+  {:else if netRole === ROLE_HOST && netStatus === 'hosting'}
     <div class="status-pills">
       <span class="badge">{accessLabel(activeAccess)}</span>
       {#if hostListed}<span class="badge listed">Listed in Open sessions</span>{/if}
@@ -1340,6 +1655,12 @@
       >
       <button
         role="tab"
+        aria-selected={netTab === 'world'}
+        class:active={netTab === 'world'}
+        onclick={() => (netTab = 'world')}>Shared world</button
+      >
+      <button
+        role="tab"
         aria-selected={netTab === 'sessions'}
         class:active={netTab === 'sessions'}
         onclick={() => {
@@ -1348,7 +1669,23 @@
         }}>Open sessions</button
       >
     </div>
-    {#if netTab === 'host'}
+    {#if netTab === 'world'}
+      <p>
+        {#if preferredWorldMode() === 'mesh'}
+          Create a persistent shared-secret world. Edits merge via CRDT mesh with no single host and sync encrypted to Hashtree.
+        {:else}
+          Create a persistent shared-secret world. An online player hosts automatically and hands over if they leave.
+        {/if}
+      </p>
+      <div class="stack">
+        <button class="primary" disabled={netStatus === 'connecting'} onclick={() => void startSharedWorld('fips')}>
+          {netStatus === 'connecting' ? 'Connecting…' : 'Create shared world (FIPS P2P)'}
+        </button>
+        <button class="secondary" disabled={netStatus === 'connecting'} onclick={() => void startSharedWorld('local')}>
+          Create local shared world (same device)
+        </button>
+      </div>
+    {:else if netTab === 'host'}
       <p>Host directly from your browser—no separate game server needed.</p>
       <div class="access-grid" role="radiogroup" aria-label="Who can join">
         <button
@@ -1547,7 +1884,7 @@
   bind:unread
   overlayOnly
   game={bundle.spec.title}
-  link={inviteUrl || baseLink}
+  link={worldLink || inviteUrl || baseLink}
   channel={bundle.gameId}
 />
 

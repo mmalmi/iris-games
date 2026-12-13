@@ -7,6 +7,7 @@ export const sandboxLimits = {
 } as const
 
 export type TouchMode = 'fps' | 'dpad' | 'none'
+export type NetMode = 'host' | 'mesh' | 'elected'
 export type ControlBinding = { action: string; key: string }
 
 export type SandboxSpec = {
@@ -14,6 +15,7 @@ export type SandboxSpec = {
   title: string
   objective: string
   multiplayer: boolean
+  netMode: NetMode
   pointerLock: boolean
   touchControls: TouchMode
   assets: string[]
@@ -28,6 +30,7 @@ const allowedKeys = new Set([
   'title',
   'objective',
   'multiplayer',
+  'netMode',
   'pointerLock',
   'touchControls',
   'assets',
@@ -67,6 +70,10 @@ export function parseSandbox(json: string): SandboxSpec {
   }
   if (spec.multiplayer !== undefined && typeof spec.multiplayer !== 'boolean') {
     throw Error('Invalid multiplayer flag.')
+  }
+  const netMode = spec.netMode ?? 'host'
+  if (netMode !== 'host' && netMode !== 'mesh' && netMode !== 'elected') {
+    throw Error('Invalid netMode value.')
   }
   if (spec.pointerLock !== undefined && typeof spec.pointerLock !== 'boolean') {
     throw Error('Invalid pointerLock flag.')
@@ -118,6 +125,7 @@ export function parseSandbox(json: string): SandboxSpec {
     title: spec.title.trim(),
     objective: spec.objective.trim(),
     multiplayer: spec.multiplayer ?? false,
+    netMode,
     pointerLock: spec.pointerLock ?? false,
     touchControls: touch,
     assets,

@@ -11,6 +11,7 @@ export class SandboxRuntime {
   private pending = false
   private deadline?: ReturnType<typeof setTimeout>
   private saveWaiter?: (bytes: Uint8Array | null) => void
+  private loadWaiters: Array<(ok: boolean) => void> = []
   private callbacks: SandboxCallbacks
   private disposed = false
 
@@ -69,6 +70,9 @@ export class SandboxRuntime {
         const waiter = this.saveWaiter
         this.saveWaiter = undefined
         waiter?.(data.data ? new Uint8Array(data.data as ArrayBuffer) : null)
+      } else if (data?.type === 'loaded') {
+        const waiter = this.loadWaiters.shift()
+        waiter?.(Boolean(data.ok))
       } else if (data?.type === 'error') {
         this.fail(data.message || 'Simulation stopped.')
       }
@@ -109,6 +113,24 @@ export class SandboxRuntime {
     })
   }
 
+  async applySave(bytes: Uint8Array): Promise<boolean> {
+    if (!this.worker || this.disposed || !bytes.byteLength) return false
+    return new Promise((resolve) => {
+      const done = (ok: boolean) => {
+        clearTimeout(timer)
+        resolve(ok)
+      }
+      const timer = setTimeout(() => {
+        const idx = this.loadWaiters.indexOf(done)
+        if (idx >= 0) this.loadWaiters.splice(idx, 1)
+        resolve(false)
+      }, 2000)
+      this.loadWaiters.push(done)
+      const copy = new Uint8Array(bytes)
+      this.worker?.postMessage({ type: 'loadSave', data: copy }, [copy.buffer])
+    })
+  }
+
   private clearDeadline() {
     if (this.deadline !== undefined) {
       clearTimeout(this.deadline)
@@ -128,6 +150,7 @@ export class SandboxRuntime {
     this.clearDeadline()
     this.saveWaiter?.(null)
     this.saveWaiter = undefined
+    for (const waiter of this.loadWaiters.splice(0)) waiter(false)
     this.worker?.terminate()
     this.worker = undefined
   }

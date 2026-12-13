@@ -58,6 +58,16 @@ export class AuthRejectedError extends Error {
   }
 }
 
+export type NetSession = {
+  readonly role: number
+  readonly peerId: number
+  readonly peerCount: number
+  readonly isConnected: boolean
+  drainInbox(maxBytes?: number): NetInMessage[]
+  sendOutbox(messages: NetOutMessage[]): void
+  close(): void
+}
+
 export type NetCallbacks = {
   onStatus(status: NetSessionStatus, detail?: string): void
   onWelcome?(peerId: number, seed: number): void
@@ -66,24 +76,24 @@ export type NetCallbacks = {
 
 const PORT = 39514
 const SEEDS = ['wss://fips2.iris.to/fips', 'wss://fips1.iris.to/fips']
-const MAX_PEERS = 8
-const MAX_FRAG = 900
+export const MAX_PEERS = 8
+export const MAX_FRAG = 900
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
-const PEER_TIMEOUT_MS = 14_000
+export const PEER_TIMEOUT_MS = 14_000
 const AUTH_NONCE_TTL_MS = 30_000
 const MAX_PENDING_AUTH = 64
 const AUTH_KIND = 22242
 const AUTH_APP = 'iris-games/p2p-auth/v1'
 
-const TYPE_HELLO = 1
-const TYPE_WELCOME = 2
-const TYPE_LEAVE = 3
-const TYPE_PING = 4
-const TYPE_PONG = 5
-const TYPE_UNRELIABLE = 6
-const TYPE_REL_FRAG = 7
-const TYPE_REL_ACK = 8
+export const TYPE_HELLO = 1
+export const TYPE_WELCOME = 2
+export const TYPE_LEAVE = 3
+export const TYPE_PING = 4
+export const TYPE_PONG = 5
+export const TYPE_UNRELIABLE = 6
+export const TYPE_REL_FRAG = 7
+export const TYPE_REL_ACK = 8
 const TYPE_AUTH_CHALLENGE = 9
 const TYPE_AUTH_PROOF = 10
 const TYPE_AUTH_REJECT = 11
@@ -113,13 +123,13 @@ export function roomTag(secret: string): Uint8Array {
   return sha256(utf8ToBytes('iris-games/p2p/v1/' + secret)).subarray(0, 16)
 }
 
-function sameTag(packet: Uint8Array, tag: Uint8Array): boolean {
+export function sameTag(packet: Uint8Array, tag: Uint8Array): boolean {
   if (packet.byteLength < 17) return false
   for (let i = 0; i < 16; i++) if (packet[i] !== tag[i]) return false
   return true
 }
 
-function wrapPacket(tag: Uint8Array, type: number, body?: Uint8Array): Uint8Array {
+export function wrapPacket(tag: Uint8Array, type: number, body?: Uint8Array): Uint8Array {
   const out = new Uint8Array(17 + (body?.byteLength ?? 0))
   out.set(tag, 0)
   out[16] = type
@@ -265,13 +275,16 @@ export class ReliableCodec {
   }
 }
 
-type RawLink = {
+export type RawLink = {
   localAddr: string
+  peerFull?: string
+  rememberPeerFull?(peerFull: string): void
+  tryDirect?(targetPeerFull?: string): void
   send(dstAddr: string, data: Uint8Array): void
   close(): void
 }
 
-function createLocalLink(
+export function createLocalLink(
   channelName: string,
   localAddr: string,
   onPacket: (fromAddr: string, data: Uint8Array) => void,
@@ -286,6 +299,7 @@ function createLocalLink(
   }
   return {
     localAddr,
+    peerFull: localAddr,
     send(dstAddr: string, data: Uint8Array) {
       try {
         bc.postMessage({ from: localAddr, to: dstAddr, data })
@@ -299,13 +313,13 @@ function createLocalLink(
   }
 }
 
-async function createFipsLink(
-  hostMode: boolean,
+export async function createFipsLink(
+  acceptIncoming: boolean,
   hostPeerFull: string | undefined,
   allowPeer: (peerKey: string) => boolean,
   onPacket: (fromAddr: string, data: Uint8Array) => void,
   signal: AbortSignal,
-): Promise<RawLink & { peerFull: string; tryDirect?: () => void }> {
+): Promise<RawLink & { peerFull: string }> {
   const [{ FipsNode, generateIdentity, toHex }, { WebSocketTransport }, { WebRtcTransport }] =
     await Promise.all([
       import('@fips/core'),
@@ -319,8 +333,13 @@ async function createFipsLink(
   const peerFull = toHex(identity.publicKey)
   const peerHex = toHex(identity.xOnlyPubkey)
   const connections = new Set<RTCPeerConnection>()
-  let directConnected = false
-  let dialAfter = 0
+  const knownFullKeys = new Map<string, string>()
+  const directConnectedPeers = new Set<string>()
+  const dialAfterByPeer = new Map<string, number>()
+
+  if (hostPeerFull && /^0[23][0-9a-f]{64}$/.test(hostPeerFull)) {
+    knownFullKeys.set(hostPeerFull.slice(2), hostPeerFull)
+  }
 
   const direct = new WebRtcTransport({
     rtcPeerConnection: class extends RTCPeerConnection {
@@ -336,8 +355,8 @@ async function createFipsLink(
     relays: [],
     advertiseOnNostr: false,
     autoConnect: false,
-    acceptConnections: hostMode,
-    allowIncomingPeer: (key) => hostMode && allowPeer(key.slice(-64)),
+    acceptConnections: acceptIncoming,
+    allowIncomingPeer: (key) => acceptIncoming && allowPeer(key.slice(-64)),
     maxConnections: MAX_PEERS,
     ordered: false,
     maxRetransmits: 0,
@@ -354,11 +373,11 @@ async function createFipsLink(
   const online = new Promise<void>((resolve) => {
     admit = resolve
   })
-  const hostShort = hostPeerFull?.slice(2)
   node.on('peer', (event) => {
     if (event.remoteAddr.transport === 'websocket' && event.state === 'connected') admit()
-    if (event.remoteAddr.transport === 'webrtc' && hostShort && event.peerId === hostShort) {
-      directConnected = event.state === 'connected'
+    if (event.remoteAddr.transport === 'webrtc') {
+      if (event.state === 'connected') directConnectedPeers.add(event.peerId)
+      else directConnectedPeers.delete(event.peerId)
     }
   })
 
@@ -394,22 +413,29 @@ async function createFipsLink(
   return {
     localAddr: peerHex,
     peerFull,
+    rememberPeerFull(full: string) {
+      if (/^0[23][0-9a-f]{64}$/.test(full)) {
+        knownFullKeys.set(full.slice(2), full)
+      }
+    },
     send(dstAddr: string, data: Uint8Array) {
       const dst =
-        dstAddr === hostShort && hostPeerFull
-          ? hostPeerFull
-          : dstAddr.length === 66
-            ? dstAddr
-            : '02' + dstAddr
+        dstAddr.length === 66
+          ? dstAddr
+          : (knownFullKeys.get(dstAddr) ?? '02' + dstAddr)
       void node
         .sendDatagram({ dst, srcPort: PORT, dstPort: PORT, payload: data })
         .catch(() => {})
     },
-    tryDirect() {
-      if (!hostMode && hostPeerFull && !directConnected && performance.now() > dialAfter) {
-        dialAfter = performance.now() + 30_000
-        void node.connect({ transport: 'webrtc', addr: hostPeerFull }).catch(() => {})
-      }
+    tryDirect(targetPeerFull = hostPeerFull) {
+      if (!targetPeerFull || !/^0[23][0-9a-f]{64}$/.test(targetPeerFull)) return
+      const short = targetPeerFull.slice(2)
+      if (short === peerHex || directConnectedPeers.has(short)) return
+      const now = performance.now()
+      if (now <= (dialAfterByPeer.get(short) ?? 0)) return
+      dialAfterByPeer.set(short, now + 30_000)
+      knownFullKeys.set(short, targetPeerFull)
+      void node.connect({ transport: 'webrtc', addr: targetPeerFull }).catch(() => {})
     },
     close() {
       unregister()
@@ -420,7 +446,7 @@ async function createFipsLink(
   }
 }
 
-export class SandboxNet {
+export class SandboxNet implements NetSession {
   readonly role: number
   private callbacks: NetCallbacks
   private codec = new ReliableCodec()

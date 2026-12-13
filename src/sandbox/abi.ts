@@ -56,6 +56,9 @@ export const NET_BROADCAST = 0xffff
 export const ROLE_SOLO = 0
 export const ROLE_HOST = 1
 export const ROLE_CLIENT = 2
+export const ROLE_MESH = 3
+
+export const INPUT_WORLD_ONLY_LOAD = 1 << 3
 
 export const KEY_LO: Record<string, number> = {
   KeyW: 0,

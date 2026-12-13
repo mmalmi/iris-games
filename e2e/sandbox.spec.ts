@@ -41,11 +41,24 @@ function buildSandboxTestWasm(): Uint8Array {
   const i32Const = (v: number) => [0x41, ...sleb(v)]
   const i32Store = (offset: number) => [0x36, 2, ...uleb(offset)]
 
-  // Types: 0 = (i32, i32) -> i32; 1 = (f32) -> i32
-  section(1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7d, 1, 0x7f])
-  section(3, [2, 0, 1])
+  // Types: 0 = (i32, i32) -> i32; 1 = (f32) -> i32; 2 = () -> i32; 3 = (i32) -> i32
+  section(1, [
+    4,
+    0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+    0x60, 1, 0x7d, 1, 0x7f,
+    0x60, 0, 1, 0x7f,
+    0x60, 1, 0x7f, 1, 0x7f,
+  ])
+  section(3, [4, 0, 1, 2, 3])
   section(5, [1, 1, 2, 4])
-  section(7, [3, ...str('memory'), 2, 0, ...str('init'), 0, 0, ...str('step'), 0, 1])
+  section(7, [
+    5,
+    ...str('memory'), 2, 0,
+    ...str('init'), 0, 0,
+    ...str('step'), 0, 1,
+    ...str('write_save'), 0, 2,
+    ...str('load_save'), 0, 3,
+  ])
 
   // init(seed, role): write AbiHeader at 64, SceneState sky at 512, return 64
   const initCode: number[] = [
@@ -84,6 +97,13 @@ function buildSandboxTestWasm(): Uint8Array {
     ...i32Const(64),
     ...i32Const(4096),
     ...i32Store(72),
+    // header.save_ptr = 12288, cap = 1024
+    ...i32Const(64),
+    ...i32Const(12288),
+    ...i32Store(80),
+    ...i32Const(64),
+    ...i32Const(1024),
+    ...i32Store(84),
     // scene.flags = 2 (sky gradient), skyTop = #2266cc, skyHorizon = #99ccff
     ...i32Const(512),
     ...i32Const(2),
@@ -126,7 +146,25 @@ function buildSandboxTestWasm(): Uint8Array {
     0x0b,
   ]
 
-  section(10, [2, ...uleb(initCode.length), ...initCode, ...uleb(stepCode.length), ...stepCode])
+  // write_save(): write 4-byte marker at save_ptr (12288) and return 4
+  const writeSaveCode: number[] = [
+    0,
+    ...i32Const(12288),
+    ...i32Const(0x31564c49), // "ILV1"
+    ...i32Store(0),
+    ...i32Const(4),
+    0x0b,
+  ]
+  // load_save(len): return 1
+  const loadSaveCode: number[] = [0, ...i32Const(1), 0x0b]
+
+  section(10, [
+    4,
+    ...uleb(initCode.length), ...initCode,
+    ...uleb(stepCode.length), ...stepCode,
+    ...uleb(writeSaveCode.length), ...writeSaveCode,
+    ...uleb(loadSaveCode.length), ...loadSaveCode,
+  ])
   return new Uint8Array(bytes)
 }
 
@@ -469,6 +507,376 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
       .toBe(true)
   } finally {
     await Promise.all([hostCtx.close(), friendCtx.close(), strangerCtx.close()])
+    await seed.close()
+  }
+})
+
+function createLiveMockRelay() {
+  const stored = new Map<string, Event>()
+  const observed: Event[] = []
+  const subs = new Set<{ ws: WebSocketRoute; id: string; filters: Filter[]; closed: boolean }>()
+
+  const storeEvent = (ev: Event) => {
+    observed.push(ev)
+    if (ev.kind >= 20000 && ev.kind < 30000) return // Ephemeral: broadcast only, never persist.
+    if (ev.kind >= 30000 && ev.kind < 40000) {
+      const d = ev.tags.find((t) => t[0] === 'd')?.[1] ?? ''
+      const key = `${ev.kind}:${ev.pubkey}:${d}`
+      const prev = stored.get(key)
+      if (!prev || ev.created_at >= prev.created_at) stored.set(key, ev)
+      return
+    }
+    stored.set(ev.id, ev)
+  }
+
+  return {
+    stored,
+    observed,
+    addPreloaded(ev: Event) {
+      storeEvent(ev)
+    },
+    attach(ws: WebSocketRoute) {
+      const wsSubs = new Map<string, { ws: WebSocketRoute; id: string; filters: Filter[]; closed: boolean }>()
+      ws.onClose(() => {
+        for (const s of wsSubs.values()) {
+          s.closed = true
+          subs.delete(s)
+        }
+        wsSubs.clear()
+      })
+      ws.onMessage((raw) => {
+        let parsed: unknown[]
+        try {
+          parsed = JSON.parse(String(raw)) as unknown[]
+        } catch {
+          return
+        }
+        const [op, id, ...rest] = parsed
+        if (op === 'REQ' && typeof id === 'string') {
+          const filters = rest as Filter[]
+          for (const ev of stored.values()) {
+            if (matchFilters(filters, ev)) ws.send(JSON.stringify(['EVENT', id, ev]))
+          }
+          ws.send(JSON.stringify(['EOSE', id]))
+          const entry = { ws, id, filters, closed: false }
+          wsSubs.set(id, entry)
+          subs.add(entry)
+        } else if (op === 'CLOSE' && typeof id === 'string') {
+          const prev = wsSubs.get(id)
+          if (prev) {
+            prev.closed = true
+            subs.delete(prev)
+            wsSubs.delete(id)
+          }
+        } else if (op === 'EVENT' && id && typeof id === 'object') {
+          const ev = id as Event
+          const ok = verifyEvent(ev)
+          if (ok) {
+            storeEvent(ev)
+            for (const s of subs) {
+              if (!s.closed && matchFilters(s.filters, ev)) {
+                try {
+                  s.ws.send(JSON.stringify(['EVENT', s.id, ev]))
+                } catch {
+                  /* Socket already closed. */
+                }
+              }
+            }
+          }
+          ws.send(JSON.stringify(['OK', ev.id, ok, '']))
+        }
+      })
+    },
+  }
+}
+
+async function buildWorldTestPackage(netMode: 'mesh' | 'elected', title: string) {
+  const now = Math.floor(Date.now() / 1000)
+  const wasm = buildSandboxTestWasm()
+  const gameSpec = {
+    engine: 'wasm-v1',
+    title,
+    objective: `Shared world ${netMode} E2E test.`,
+    multiplayer: true,
+    netMode,
+    pointerLock: true,
+    touchControls: 'fps',
+    assets: [],
+  }
+  const { blocks, release, put } = await catalog({ 'game.json': json(gameSpec), 'game.wasm': wasm })
+  const pkg = release.package
+  const pkgKey = generateSecretKey()
+  const relEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: now,
+      tags: [['d', `haps/release/${pkg.name}/${pkg.version}/${pkg.target}`]],
+      content: JSON.stringify(release),
+    },
+    pkgKey,
+  )
+  const cid = await put(json(relEvent))
+  const { payload, store } = await upload(blocks)
+  const headEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: now,
+      tags: [
+        ['d', pkg.name],
+        ['name', title],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: gameSpec.objective,
+        card: cid,
+        releases: [{ id: relEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    pkgKey,
+  )
+  return {
+    blocks,
+    store,
+    headEvent,
+    pin: gameQuery({ author: relEvent.pubkey, name: pkg.name, nhash: manifestHash(release.manifest) }),
+  }
+}
+
+test('Option 1: hostless CRDT mesh shared world connects 3 peers over FIPS, survives departure, and persists encrypted snapshots', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const relay = createLiveMockRelay()
+  const { blocks, store, headEvent, pin } = await buildWorldTestPackage('mesh', 'Classic Mesh')
+  relay.addPreloaded(headEvent)
+
+  const wirePage = async (page: Page) => {
+    page.on('pageerror', (err) => {
+      throw err
+    })
+    await page.routeWebSocket('**/*', (ws) => {
+      const url = new URL(ws.url()).href
+      if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+      if (url === 'wss://fips2.iris.to/fips') return void ws.close()
+      relay.attach(ws)
+    })
+    await page.route(/^https:/, async (route) => {
+      const hex = route.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+      if (!hex) return route.abort()
+      const bytes =
+        blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+        (await store.get(fromHex(hex)))
+      if (!bytes) return route.abort()
+      return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+    })
+  }
+
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  const ctxC = await browser.newContext()
+  const ctxD = await browser.newContext()
+  try {
+    const pageA = await ctxA.newPage()
+    const pageB = await ctxB.newPage()
+    const pageC = await ctxC.newPage()
+    await Promise.all([wirePage(pageA), wirePage(pageB), wirePage(pageC)])
+
+    // 1. Peer A creates a hostless CRDT mesh shared world over FIPS.
+    await pageA.goto(baseURL + '/' + pin)
+    await pageA.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
+    const canvasA = pageA.locator('canvas[data-sandbox]')
+    await expect(canvasA).toHaveAttribute('data-state', 'ready')
+
+    await pageA.getByRole('button', { name: 'Multiplayer' }).click()
+    const mpA = pageA.getByRole('dialog', { name: 'Multiplayer' })
+    await mpA.getByRole('tab', { name: 'Shared world' }).click()
+    await mpA.getByRole('button', { name: /Create shared world \(FIPS P2P\)/ }).click()
+    const worldInput = mpA.getByLabel('Shared world link')
+    await expect(worldInput).toHaveValue(/#world=[0-9a-f]{64}$/, { timeout: 15000 })
+    const worldUrl = await worldInput.inputValue()
+    const worldSecret = worldUrl.split('#world=')[1]
+    await mpA.getByRole('button', { name: 'Close' }).click()
+
+    await expect(canvasA).toHaveAttribute('data-role', 'mesh')
+    await expect(canvasA).toHaveAttribute('data-world', 'mesh')
+    await expect(canvasA).toHaveAttribute('data-net', 'connected')
+
+    // 2. Peers B and C join the #world= link in isolated browser contexts -> 3-way mesh over FIPS!
+    await pageB.goto(worldUrl)
+    const dlgB = pageB.getByRole('dialog', { name: 'Open game' })
+    await expect(dlgB).toContainText('shared P2P world')
+    await dlgB.getByRole('button', { name: 'Play' }).click()
+
+    await pageC.goto(worldUrl)
+    await pageC.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
+
+    const canvasB = pageB.locator('canvas[data-sandbox]')
+    const canvasC = pageC.locator('canvas[data-sandbox]')
+    await expect(canvasA).toHaveAttribute('data-peers', '2', { timeout: 20000 })
+    await expect(canvasB).toHaveAttribute('data-role', 'mesh', { timeout: 20000 })
+    await expect(canvasB).toHaveAttribute('data-peers', '2', { timeout: 20000 })
+    await expect(canvasC).toHaveAttribute('data-role', 'mesh', { timeout: 20000 })
+    await expect(canvasC).toHaveAttribute('data-peers', '2', { timeout: 20000 })
+
+    // Verify encrypted checkpoint (kind 30078) landed on relay with zero plaintext secret leak!
+    await expect
+      .poll(() => relay.observed.some((ev) => ev.kind === 30078 && ev.tags.some((t) => t[0] === 'd' && t[1].startsWith('crdt:'))), {
+        timeout: 10000,
+      })
+      .toBe(true)
+    for (const ev of relay.observed) {
+      if (ev.kind === 20078 || (ev.kind === 30078 && ev.tags.some((t) => t[0] === 'd' && t[1].startsWith('crdt:')))) {
+        expect(ev.content).not.toContain(worldSecret)
+        expect(ev.content).not.toContain('Classic Mesh')
+      }
+    }
+
+    // 3. Peer A leaves completely! Peers B & C remain directly connected in mesh with zero interruption!
+    await ctxA.close()
+    await expect(canvasB).toHaveAttribute('data-peers', '1', { timeout: 15000 })
+    await expect(canvasC).toHaveAttribute('data-peers', '1', { timeout: 15000 })
+    await expect(canvasB).toHaveAttribute('data-role', 'mesh')
+    await expect(canvasC).toHaveAttribute('data-role', 'mesh')
+    await expect(canvasB).toHaveAttribute('data-net', 'connected')
+    await expect(canvasC).toHaveAttribute('data-net', 'connected')
+
+    // 4. Close ALL peers (0 online!), then Peer D opens the #world= link and loads the encrypted snapshot!
+    await ctxB.close()
+    await ctxC.close()
+    const pageD = await ctxD.newPage()
+    await wirePage(pageD)
+    await pageD.goto(worldUrl)
+    await pageD.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
+    const canvasD = pageD.locator('canvas[data-sandbox]')
+    await expect(canvasD).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+    await expect(canvasD).toHaveAttribute('data-role', 'mesh')
+    await pageD.getByRole('button', { name: /Mesh/ }).click()
+    await expect(pageD.getByRole('dialog', { name: 'Multiplayer' })).toContainText(/Loaded \d+ encrypted snapshot/)
+  } finally {
+    await Promise.allSettled([ctxA.close(), ctxB.close(), ctxC.close(), ctxD.close()])
+    await seed.close()
+  }
+})
+
+test('Option 2: dynamic host election and seamless 3-peer live host failover over FIPS', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const relay = createLiveMockRelay()
+  const { blocks, store, headEvent, pin } = await buildWorldTestPackage('elected', 'Survival AutoHost')
+  relay.addPreloaded(headEvent)
+
+  const wirePage = async (page: Page) => {
+    page.on('pageerror', (err) => {
+      throw err
+    })
+    await page.routeWebSocket('**/*', (ws) => {
+      const url = new URL(ws.url()).href
+      if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+      if (url === 'wss://fips2.iris.to/fips') return void ws.close()
+      relay.attach(ws)
+    })
+    await page.route(/^https:/, async (route) => {
+      const hex = route.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+      if (!hex) return route.abort()
+      const bytes =
+        blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+        (await store.get(fromHex(hex)))
+      if (!bytes) return route.abort()
+      return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+    })
+  }
+
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  const ctxC = await browser.newContext()
+  try {
+    const pageA = await ctxA.newPage()
+    const pageB = await ctxB.newPage()
+    const pageC = await ctxC.newPage()
+    await Promise.all([wirePage(pageA), wirePage(pageB), wirePage(pageC)])
+
+    // 1. Peer A creates the auto-host shared world and is elected initial Host.
+    await pageA.goto(baseURL + '/' + pin)
+    await pageA.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
+    const canvasA = pageA.locator('canvas[data-sandbox]')
+    await expect(canvasA).toHaveAttribute('data-state', 'ready')
+
+    await pageA.getByRole('button', { name: 'Multiplayer' }).click()
+    const mpA = pageA.getByRole('dialog', { name: 'Multiplayer' })
+    await mpA.getByRole('tab', { name: 'Shared world' }).click()
+    await mpA.getByRole('button', { name: /Create shared world \(FIPS P2P\)/ }).click()
+    const worldInput = mpA.getByLabel('Shared world link')
+    await expect(worldInput).toHaveValue(/#world=[0-9a-f]{64}$/, { timeout: 15000 })
+    const worldUrl = await worldInput.inputValue()
+    await mpA.getByRole('button', { name: 'Close' }).click()
+
+    await expect(canvasA).toHaveAttribute('data-role', 'host')
+    await expect(canvasA).toHaveAttribute('data-world', 'elected')
+    await expect(canvasA).toHaveAttribute('data-net', 'hosting')
+
+    // 2. Peers B and C join the #world= link -> both connect to Host A as clients!
+    await pageB.goto(worldUrl)
+    await pageB.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
+    await pageC.goto(worldUrl)
+    await pageC.getByRole('dialog', { name: 'Open game' }).getByRole('button', { name: 'Play' }).click()
+
+    const canvasB = pageB.locator('canvas[data-sandbox]')
+    const canvasC = pageC.locator('canvas[data-sandbox]')
+    await expect(canvasB).toHaveAttribute('data-role', 'client', { timeout: 20000 })
+    await expect(canvasB).toHaveAttribute('data-net', 'connected', { timeout: 20000 })
+    await expect(canvasC).toHaveAttribute('data-role', 'client', { timeout: 20000 })
+    await expect(canvasC).toHaveAttribute('data-net', 'connected', { timeout: 20000 })
+    await expect(canvasA).toHaveAttribute('data-peers', '2', { timeout: 20000 })
+
+    // Record frame counters before failover to prove WASM NEVER restarts during promotion/migration!
+    const framesB0 = Number(await canvasB.getAttribute('data-frames'))
+    const framesC0 = Number(await canvasC.getAttribute('data-frames'))
+    expect(pageB.workers()).toHaveLength(1)
+    expect(pageC.workers()).toHaveLength(1)
+
+    // 3. Close Host A! One of B/C must seamlessly promote to Host in-place, and the other reconnects!
+    await ctxA.close()
+
+    await expect
+      .poll(
+        async () => {
+          const rB = await canvasB.getAttribute('data-role')
+          const nB = await canvasB.getAttribute('data-net')
+          const pB = await canvasB.getAttribute('data-peers')
+          const rC = await canvasC.getAttribute('data-role')
+          const nC = await canvasC.getAttribute('data-net')
+          const pC = await canvasC.getAttribute('data-peers')
+          return (
+            (rB === 'host' && nB === 'hosting' && pB === '1' && rC === 'client' && nC === 'connected') ||
+            (rC === 'host' && nC === 'hosting' && pC === '1' && rB === 'client' && nB === 'connected')
+          )
+        },
+        { timeout: 20000 },
+      )
+      .toBe(true)
+
+    // Verify neither surviving peer rebooted its WASM worker!
+    expect(pageB.workers()).toHaveLength(1)
+    expect(pageC.workers()).toHaveLength(1)
+    expect(Number(await canvasB.getAttribute('data-frames'))).toBeGreaterThan(framesB0)
+    expect(Number(await canvasC.getAttribute('data-frames'))).toBeGreaterThan(framesC0)
+
+    // 4. Close the newly promoted Host too -> last remaining peer seamlessly takes over as Host!
+    const bIsHost = (await canvasB.getAttribute('data-role')) === 'host'
+    const survivor = bIsHost ? canvasC : canvasB
+    await (bIsHost ? ctxB : ctxC).close()
+    await expect(survivor).toHaveAttribute('data-role', 'host', { timeout: 20000 })
+    await expect(survivor).toHaveAttribute('data-net', 'hosting', { timeout: 20000 })
+    await expect(survivor).toHaveAttribute('data-peers', '0', { timeout: 20000 })
+  } finally {
+    await Promise.allSettled([ctxA.close(), ctxB.close(), ctxC.close()])
     await seed.close()
   }
 })

@@ -259,7 +259,9 @@
     <p>
       {location.hash.startsWith('#join=')
         ? 'Load this game from Haps and connect directly to the host browser.'
-        : 'Load this game from Haps and play in your browser.'}
+        : location.hash.startsWith('#world=')
+          ? 'Load this game from Haps and join this shared P2P world.'
+          : 'Load this game from Haps and play in your browser.'}
     </p>
     <button class="primary" disabled={busy} onclick={() => launch()}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"

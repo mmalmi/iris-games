@@ -1,6 +1,7 @@
 import { checkModule } from '../wasm-policy.ts'
 import {
   DRAW_BYTES,
+  INPUT_WORLD_ONLY_LOAD,
   MAX_DRAWS,
   STEP_RENDER,
   checkSlice,
@@ -29,7 +30,8 @@ type GameExports = {
 type InitRequest = { type: 'init'; wasm: Uint8Array; seed: number; role: number; save?: Uint8Array }
 type StepRequest = { type: 'step'; dtMs: number; input: InputPacket; netIn: NetInMessage[] }
 type SaveRequest = { type: 'save' }
-type Request = InitRequest | StepRequest | SaveRequest
+type LoadSaveRequest = { type: 'loadSave'; data: Uint8Array }
+type Request = InitRequest | StepRequest | SaveRequest | LoadSaveRequest
 
 const post = self.postMessage.bind(self) as (message: unknown, transfer?: Transferable[]) => void
 
@@ -149,11 +151,38 @@ function handleSave() {
   post({ type: 'saved', data: copy }, [copy])
 }
 
+function handleLoadSave(req: LoadSaveRequest) {
+  if (!exportsObj) throw Error('Not initialized')
+  if (!exportsObj.load_save || !req.data.byteLength) {
+    post({ type: 'loaded', ok: false })
+    return
+  }
+  const { view, bytes } = memView()
+  const header = readHeader(view, headerBase)
+  if (header.saveCap === 0) {
+    post({ type: 'loaded', ok: false })
+    return
+  }
+  const len = Math.min(req.data.byteLength, header.saveCap)
+  bytes.set(req.data.subarray(0, len), header.savePtr)
+  const prevFlags = view.getUint32(header.inputPtr + 12, true)
+  view.setUint32(header.inputPtr + 12, (prevFlags | INPUT_WORLD_ONLY_LOAD) >>> 0, true)
+  let ok = false
+  try {
+    ok = (exportsObj.load_save(len) | 0) !== 0
+  } finally {
+    const cur = memView().view
+    cur.setUint32(header.inputPtr + 12, prevFlags >>> 0, true)
+  }
+  post({ type: 'loaded', ok })
+}
+
 self.onmessage = ({ data }: MessageEvent<Request>) => {
   try {
     if (data.type === 'init') handleInit(data)
     else if (data.type === 'step') handleStep(data)
     else if (data.type === 'save') handleSave()
+    else if (data.type === 'loadSave') handleLoadSave(data)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Simulation failed'
     post({ type: 'error', message })

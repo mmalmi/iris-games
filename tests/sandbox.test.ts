@@ -36,7 +36,21 @@ import {
   parseJoin,
   roomTag,
 } from '../src/sandbox/net.ts'
-import { ROLE_CLIENT, ROLE_HOST } from '../src/sandbox/abi.ts'
+import { ROLE_CLIENT, ROLE_HOST, ROLE_MESH } from '../src/sandbox/abi.ts'
+import {
+  WORLD_PRESENCE_KIND,
+  WORLD_STATE_KIND,
+  WorldCheckpointStore,
+  WorldSharedChannel,
+  base64ToBytes,
+  bytesToBase64,
+  createWorldTarget,
+  electHost,
+  formatWorldHash,
+  parseWorldHash,
+  writerIdFromKey,
+  writerTagFromKey,
+} from '../src/sandbox/world-room.ts'
 import { gameQuery } from '../src/haps-address.ts'
 import {
   buildSessionEvent,
@@ -772,6 +786,210 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
     assert.deepEqual(
       ranked.map((s) => s.host),
       [friendPk, strangerPk],
+    )
+  })
+})
+
+describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failover)', () => {
+  it('parses netMode in wasm-v1 manifests and rejects invalid values', () => {
+    const meshSpec = parseSandbox(
+      JSON.stringify({
+        engine: 'wasm-v1',
+        title: 'Classic CRDT',
+        objective: 'Hostless mesh voxel world.',
+        multiplayer: true,
+        netMode: 'mesh',
+      }),
+    )
+    assert.equal(meshSpec.netMode, 'mesh')
+    const electedSpec = parseSandbox(
+      JSON.stringify({
+        engine: 'wasm-v1',
+        title: 'Survival Auto-Host',
+        objective: 'Auto-failover survival world.',
+        multiplayer: true,
+        netMode: 'elected',
+      }),
+    )
+    assert.equal(electedSpec.netMode, 'elected')
+    const defaultSpec = parseSandbox(
+      JSON.stringify({ engine: 'wasm-v1', title: 'Legacy', objective: 'Default host mode.' }),
+    )
+    assert.equal(defaultSpec.netMode, 'host')
+    assert.throws(() =>
+      parseSandbox(
+        JSON.stringify({
+          engine: 'wasm-v1',
+          title: 'Bad',
+          objective: 'Invalid netMode.',
+          netMode: 'wss://evil.example',
+        }),
+      ),
+    )
+  })
+
+  it('validates #world= hashes and rejects external endpoints', () => {
+    const fips = createWorldTarget('fips')
+    assert.deepEqual(parseWorldHash(formatWorldHash(fips)), fips)
+    const local = createWorldTarget('local')
+    assert.deepEqual(parseWorldHash(formatWorldHash(local)), local)
+    assert.equal(parseWorldHash('#world=wss://evil.example/room'), undefined)
+    assert.equal(parseWorldHash('#world=short'), undefined)
+    assert.equal(parseWorldHash('#join=local.0123456789abcdef'), undefined)
+    assert.equal(ROLE_MESH, 3)
+  })
+
+  it('encrypts SharedChannel presence and checkpoints with NIP-44 and rejects forgeries', async () => {
+    const secret = 'ab'.repeat(32)
+    const ch = new WorldSharedChannel(secret)
+    const chSame = new WorldSharedChannel(secret)
+    assert.equal(ch.publicKey, chSame.publicKey)
+    assert.equal(ch.seed, chSame.seed)
+    assert.deepEqual(ch.fipsTag, chSame.fipsTag)
+
+    const peerFull = '02' + '1'.repeat(64)
+    const now = 1797200000
+    const ev = ch.createPresenceEvent(
+      {
+        v: 1,
+        t: 'here',
+        peer: peerFull,
+        mode: 'mesh',
+        epoch: 0,
+        hosting: false,
+        rev: 0,
+        sentAt: now * 1000,
+      },
+      now,
+    )
+    assert.equal(ev.kind, WORLD_PRESENCE_KIND)
+    assert.equal(ev.pubkey, ch.publicKey)
+    // Ciphertext and tags must never leak the secret or peer FIPS pubkey to relays.
+    assert.ok(!ev.content.includes(peerFull))
+    assert.ok(!ev.content.includes(secret))
+    assert.ok(!JSON.stringify(ev.tags).includes(peerFull))
+
+    const dec = ch.decryptPresenceEvent(ev, now + 5)
+    assert.deepEqual(dec, {
+      v: 1,
+      t: 'here',
+      peer: peerFull,
+      mode: 'mesh',
+      epoch: 0,
+      hosting: false,
+      rev: 0,
+      sentAt: now * 1000,
+    })
+
+    // Reject stale presence (> 90s), wrong secret, and forged pubkeys.
+    assert.equal(ch.decryptPresenceEvent(ev, now + 200), undefined)
+    const other = new WorldSharedChannel('cd'.repeat(32))
+    assert.equal(other.decryptPresenceEvent(ev, now + 5), undefined)
+    const forgedSk = generateSecretKey()
+    const forged = finalizeEvent(
+      { kind: WORLD_PRESENCE_KIND, created_at: now, tags: [['p', ch.publicKey]], content: ev.content },
+      forgedSk,
+    )
+    assert.equal(ch.decryptPresenceEvent(forged, now), undefined)
+
+    // Encrypted checkpoint roundtrip + d-tag binding check.
+    const raw = new Uint8Array([73, 67, 76, 86, 2, 0, 1, 2, 3, 4])
+    const store = new HashtreeSaveStorage(new MemoryStore())
+    const saved = await store.save('test-world', raw)
+    const cpPayload = {
+      v: 1 as const,
+      mode: 'mesh' as const,
+      dTag: 'crdt:' + writerTagFromKey('deadbeef'.repeat(4)),
+      nhash: saved.nhash,
+      size: saved.size,
+      rev: 3,
+      updatedAt: now,
+      inline: bytesToBase64(raw),
+    }
+    const cpEv = ch.createCheckpointEvent(cpPayload, now)
+    assert.equal(cpEv.kind, WORLD_STATE_KIND)
+    assert.ok(!cpEv.content.includes(saved.nhash))
+    const cpDec = ch.decryptCheckpointEvent(cpEv)
+    assert.deepEqual(cpDec, cpPayload)
+    assert.deepEqual(base64ToBytes(cpDec!.inline!), raw)
+
+    // Replay into another d-tag fails because inner dTag must match outer d tag.
+    const replayed = finalizeEvent(
+      { kind: WORLD_STATE_KIND, created_at: now, tags: [['d', 'other-slot'], ['p', ch.publicKey]], content: cpEv.content },
+      ch.secretKey,
+    )
+    assert.equal(ch.decryptCheckpointEvent(replayed), undefined)
+
+    // Writer ID derivation is deterministic and non-zero.
+    const wid = writerIdFromKey('0123456789abcdef0123456789abcdef')
+    assert.ok(wid > 0 && wid <= 0xffffffff)
+    assert.equal(wid, writerIdFromKey('0123456789abcdef0123456789abcdef'))
+
+    // Local WorldCheckpointStore roundtrips encrypted Hashtree checkpoints in memory.
+    const localTarget = createWorldTarget('local')
+    const cpStore = new WorldCheckpointStore(localTarget, new WorldSharedChannel(localTarget.secret), 'elected')
+    const written = await cpStore.saveCheckpoint(raw, { dTag: 'world-head', rev: 1 })
+    assert.equal(written.rev, 1)
+    const loaded = await cpStore.loadAll(AbortSignal.timeout(2000))
+    assert.equal(loaded.length, 1)
+    assert.deepEqual(loaded[0].bytes, raw)
+  })
+
+  it('elects hosts deterministically with sticky incumbent, failover, and split-brain healing', () => {
+    const peerA = '02' + '1'.repeat(64)
+    const peerB = '02' + '5'.repeat(64)
+    const peerC = '03' + '9'.repeat(64)
+
+    // 1. Cold start (no active host): lowest peer key wins deterministically regardless of input order.
+    assert.equal(
+      electHost([
+        { peer: peerC, hosting: false, epoch: 0, rev: 0 },
+        { peer: peerA, hosting: false, epoch: 0, rev: 0 },
+        { peer: peerB, hosting: false, epoch: 0, rev: 0 },
+      ]),
+      peerA,
+    )
+
+    // 2. Sticky incumbent: even when lower-pubkey peerA joins later, active host peerC stays host.
+    assert.equal(
+      electHost([
+        { peer: peerA, hosting: false, epoch: 0, rev: 0 },
+        { peer: peerC, hosting: true, epoch: 1, rev: 4 },
+        { peer: peerB, hosting: false, epoch: 0, rev: 0 },
+      ]),
+      peerC,
+    )
+
+    // 3. Failover: when active host peerC drops, remaining peers [peerB, peerA] both elect peerA.
+    assert.equal(
+      electHost([
+        { peer: peerB, hosting: false, epoch: 0, rev: 0 },
+        { peer: peerA, hosting: false, epoch: 0, rev: 0 },
+      ]),
+      peerA,
+    )
+
+    // 4. Split-brain healing: higher epoch wins; equal epoch -> higher rev wins; equal rev -> lowest peer wins.
+    assert.equal(
+      electHost([
+        { peer: peerA, hosting: true, epoch: 1, rev: 9 },
+        { peer: peerC, hosting: true, epoch: 2, rev: 1 },
+      ]),
+      peerC,
+    )
+    assert.equal(
+      electHost([
+        { peer: peerA, hosting: true, epoch: 2, rev: 3 },
+        { peer: peerB, hosting: true, epoch: 2, rev: 7 },
+      ]),
+      peerB,
+    )
+    assert.equal(
+      electHost([
+        { peer: peerB, hosting: true, epoch: 2, rev: 7 },
+        { peer: peerA, hosting: true, epoch: 2, rev: 7 },
+      ]),
+      peerA,
     )
   })
 })
