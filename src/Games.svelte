@@ -1,6 +1,6 @@
 <script lang="ts">
   import '@fontsource-variable/outfit'
-  import { player } from './entries'
+  import { worldHome } from './entries'
   import { featured, featuredName, featuredObjective } from './games'
   import worlds from './covers/worlds.webp'
   import race from './covers/star-run.webp'
@@ -9,11 +9,16 @@
   const games = [
     {
       name: 'Iris Worlds',
-      url: player,
+      url: worldHome,
       cover: worlds,
       description: 'Build your own planet and explore it with friends.',
     },
-    { name: featuredName, url: player + featured, cover: race, description: featuredObjective },
+    {
+      name: featuredName,
+      url: location.origin + location.pathname + featured,
+      cover: race,
+      description: featuredObjective,
+    },
   ]
   let picker: HTMLInputElement
   let message = ''

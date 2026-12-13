@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 
 const home = 'https://worlds.iris.to'
+const catalog = 'https://games.iris.to'
 const login = 'https://login.iris.to'
 
 // Run the actual Kit host in a separate origin, with a disposable vault that
@@ -15,7 +16,7 @@ const bridge = `<!doctype html><script type="module">
     readState: async () => JSON.parse(sessionStorage.getItem('test-vault')) || { identities: [] },
     writeState: async value => sessionStorage.setItem('test-vault', JSON.stringify(value)),
   })
-  createSharedLoginBridgeHost({ vault, allowedOrigins: ['${home}'] }).start()
+  createSharedLoginBridgeHost({ vault, allowedOrigins: ['${home}', '${catalog}'] }).start()
 </script>`
 
 async function kitBundle() {
@@ -45,7 +46,7 @@ async function offlineOrigins(context: BrowserContext, baseURL: string) {
   })
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
-    if (url.origin === home) {
+    if (url.origin === home || url.origin === catalog) {
       const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
     }
@@ -63,6 +64,30 @@ async function offlineOrigins(context: BrowserContext, baseURL: string) {
 }
 
 test.use({ serviceWorkers: 'block' })
+
+test('Games offers shared Iris profiles on request and restores the chosen one', async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  const activity = await offlineOrigins(context, baseURL!)
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await page.goto(catalog)
+  await page.getByRole('link', { name: 'Play Iris Worlds' }).click()
+  await expect(button('Sign in')).toBeVisible()
+  expect(activity.visits).toBe(0)
+  await button('Sign in').click()
+  await button('Create profile').click()
+  await page.getByLabel('What’s your name?').fill('Piper')
+  await button('Create profile').click()
+  await expect(page.getByLabel('Display name')).toHaveValue('Piper')
+  await button('Done').click()
+  await page.reload()
+  await expect(page).toHaveURL(catalog + '/?worlds')
+  await button('Explorer profile').click()
+  await expect(page.getByLabel('Display name')).toHaveValue('Piper')
+  expect(activity.unexpected).toEqual([])
+})
 
 test('guest visits stay local and shared profiles survive reload, switch and sign out', async ({
   context,

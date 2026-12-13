@@ -28,7 +28,7 @@ pnpm games check ./my-game
 pnpm games export ./my-game ./moon-v1
 ```
 
-Choose **Open game folder** at [Iris Games](https://games.iris.to) and select `moon-v1` in a browser with directory selection. You can also open it in [Iris Worlds](https://worlds.iris.to) under **My worlds**. The player reads the folder locally. It never uploads the files. Use a fresh destination for each export. Omitting that argument uses the project's `dist` directory. The old `pnpm worlds` command still works.
+Choose **Open game folder** at [Iris Games](https://games.iris.to) and select `moon-v1` in a browser with directory selection. You can also open it in [Iris Worlds](https://games.iris.to/?worlds) under **My worlds**. The player reads the folder locally. It never uploads the files. Use a fresh destination for each export. Omitting that argument uses the project's `dist` directory. The old `pnpm worlds` command still works.
 
 ## Game directory
 

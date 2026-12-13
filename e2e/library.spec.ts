@@ -6,11 +6,10 @@ import { join } from 'node:path'
 import { gameFiles } from '../src/game-directory'
 
 const catalog = 'https://games.iris.to'
-const player = 'https://worlds.iris.to'
 const root = JSON.parse(readFileSync('dist/game.json', 'utf8')).nhash
 const link = '#game=' + root
 
-test('library is lightweight, keeps player sessions together and forwards shared links', async ({
+test('library, games and shared links stay on Games and load the player on demand', async ({
   page,
   baseURL,
 }) => {
@@ -19,7 +18,7 @@ test('library is lightweight, keeps player sessions together and forwards shared
   const csp = readFileSync('dist/_headers', 'utf8').match(/Content-Security-Policy: (.+)/)![1]
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url())
-    if (url.origin !== catalog && url.origin !== player) {
+    if (url.origin !== catalog) {
       unexpected.push(url.origin)
       return route.abort()
     }
@@ -33,30 +32,45 @@ test('library is lightweight, keeps player sessions together and forwards shared
     'href',
     /^https:\/\/git\.iris\.to\/#\/npub1[a-z0-9]+\/iris-games\/docs\/games\.md$/,
   )
-  await expect(page.getByRole('link', { name: 'Play Star Run' })).toHaveAttribute('href', player + '/' + link)
+  await expect(page.getByRole('link', { name: 'Play Star Run' })).toHaveAttribute(
+    'href',
+    catalog + '/' + link,
+  )
   await page.evaluate(async () => {
     await Promise.all([...document.images].map((image) => image.decode()))
   })
   expect(requests.filter((path) => /\.wasm|\/blocks\/|\/(App|accounts)-/.test(path))).toEqual([])
   await page.getByRole('link', { name: 'Play Iris Worlds' }).click()
-  await expect(page).toHaveURL(player + '/')
+  await expect(page).toHaveURL(catalog + '/?worlds')
   await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
   await expect(page).toHaveTitle('Iris Worlds')
   await page.getByRole('button', { name: 'Share planet', exact: true }).click()
   const input = page.getByLabel('Planet link')
   await expect(input).toHaveValue(/#nhash1/)
   const planet = await input.inputValue()
+  expect(planet.startsWith(catalog + '/#nhash1')).toBe(true)
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await page.getByRole('link', { name: 'Iris Worlds' }).click()
   await expect(page).toHaveURL(catalog + '/')
+  const documents = requests.filter((path) => path === '/').length
   await page.getByRole('link', { name: 'Play Star Run' }).click()
   await expect(page.getByRole('heading', { name: 'Star Run' })).toBeVisible()
+  await expect(page).toHaveURL(catalog + '/' + link)
+  expect(requests.filter((path) => path === '/')).toHaveLength(documents)
+  await page.getByRole('button', { name: 'Games', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
   await page.goto(catalog + '/' + link)
-  await expect(page).toHaveURL(player + '/' + link)
+  await expect(page).toHaveURL(catalog + '/' + link)
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
-  await page.goto(catalog + '/' + new URL(planet).hash)
+  await page.goto(planet)
   await expect(page).toHaveURL(planet)
   await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Next planet' }).click()
+  await expect(page).toHaveURL(catalog + '/?worlds')
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
+  await page.getByRole('link', { name: 'Iris Worlds' }).click()
+  await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
   expect(unexpected).toEqual([])
 })
 

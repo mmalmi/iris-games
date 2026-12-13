@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
   import './styles.css'
-  import { gameLibrary } from './entries'
+  import { gameLibrary, onGames, showLibrary, worldHome } from './entries'
   import { Game } from './game'
   import type { GamePackage } from './game-package'
   import type { Effects } from './worker-physics'
@@ -34,6 +34,7 @@
   import type { Account } from './accounts'
   export let folder: File[] | undefined = undefined
   const gameLink = location.hash.startsWith('#game=') ? location.hash : ''
+  const backLabel = onGames || folder ? 'Games' : 'Worlds'
   let gamePackage: GamePackage | undefined
   let launching = false,
     opening = false,
@@ -44,7 +45,8 @@
   let picker: HTMLInputElement
   let lastCue = -Infinity
   function goHome() {
-    if (localGame) location.reload()
+    if (onGames) location.assign(gameLibrary)
+    else if (localGame) location.reload()
     else location.assign(location.pathname)
   }
   const effects: Effects = {
@@ -98,7 +100,7 @@
       if (id !== loadId || panel !== 'library') return
       gamePackage = loaded
       localGame = true
-      if (location.hash) history.replaceState(null, '', location.pathname)
+      if (location.hash) history.replaceState(null, '', worldHome)
       await loadLink()
     } catch {
       if (id !== loadId || panel !== 'library') return
@@ -294,7 +296,7 @@
   function choose(w: World, i = -1, clear = true, persistLocation = true) {
     leave(false)
     closePanel()
-    if (clear && location.hash) history.replaceState(null, '', location.pathname)
+    if (clear && location.hash) history.replaceState(null, '', worldHome)
     current = w
     index = i
     game.setWorld(w, gamePackage?.physics, gamePackage?.spec.targets)
@@ -664,7 +666,7 @@
     nearby = undefined
     link = hash = ''
     copied = false
-    history.replaceState(null, '', location.pathname)
+    history.replaceState(null, '', worldHome)
     void join()
     if (panel) closePanel()
     canvas.focus({ preventScroll: true })
@@ -876,7 +878,7 @@
     if (e.key === libraryKey || e.key === null) reloadLibrary()
   }}
   onhashchange={() => {
-    if (gamePackage || gameLink || location.hash.startsWith('#game=')) {
+    if (showLibrary() || gamePackage || gameLink || location.hash.startsWith('#game=')) {
       location.reload()
       return
     }
@@ -902,8 +904,7 @@
   {#if !ready}
     <section class="loading" role="status">
       <img alt="" src="./orbit.svg" width="56" />{failure || 'Finding your planet…'}
-      {#if failure && gameLink}<button class="accent" onclick={goHome}>Back to Worlds</button>{/if}
-      {#if failure && folder}<button class="accent" onclick={goHome}>Back to Games</button>{/if}
+      {#if failure && (gameLink || folder)}<button class="accent" onclick={goHome}>Back to {backLabel}</button>{/if}
     </section>
   {:else}
     <header>
@@ -940,7 +941,7 @@
             >{/if}
         {:else if gamePackage}
           <button class="glass library" onclick={goHome}
-            ><Icon name="back" size={18} />{folder ? 'Games' : 'Worlds'}</button
+            ><Icon name="back" size={18} />{backLabel}</button
           >
         {:else}
           <button class="glass library" onclick={() => open('library')}

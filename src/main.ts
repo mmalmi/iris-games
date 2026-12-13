@@ -1,26 +1,25 @@
 import { mount, unmount } from 'svelte'
-import { player, showLibrary } from './entries'
+import { showLibrary } from './entries'
 
 const target = document.getElementById('app')!
 
-function openShared() {
-  const hash = location.hash
-  if (!hash.startsWith('#game=') && !hash.startsWith('#nhash1')) return false
-  location.replace(player + hash)
-  return true
-}
-
-if (showLibrary) {
-  if (!openShared()) {
-    window.addEventListener('hashchange', openShared)
-    const { default: Games } = await import('./Games.svelte')
-    const library = mount(Games, { target, props: { playLocal } })
-    async function playLocal(folder: File[]) {
-      const { default: App } = await import('./App.svelte')
-      window.removeEventListener('hashchange', openShared)
-      await unmount(library)
-      mount(App, { target, props: { folder } })
-    }
+if (showLibrary()) {
+  const { default: Games } = await import('./Games.svelte')
+  const library = mount(Games, { target, props: { playLocal: openPlayer } })
+  let opened = false
+  function openShared() {
+    if (!showLibrary()) void openPlayer().catch(() => location.reload())
+  }
+  window.addEventListener('hashchange', openShared)
+  openShared()
+  async function openPlayer(folder?: File[]) {
+    const { default: App } = await import('./App.svelte')
+    // Back and forward can both fire while the player bundle downloads.
+    if (opened || (!folder && showLibrary())) return
+    opened = true
+    window.removeEventListener('hashchange', openShared)
+    await unmount(library)
+    mount(App, { target, props: { folder } })
   }
 } else {
   const { default: App } = await import('./App.svelte')

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
   import AccountSwitcher from '@iris/svelte-ui/AccountSwitcher.svelte'
-  import { iris, supported, home, type Account } from './accounts'
+  import { iris, supported, type Account } from './accounts'
+  import { gamesOrigin, onGames } from './entries'
 
   export let current: Account | undefined
   export let select: (account: Account) => void
@@ -69,7 +70,7 @@
   }
   async function remote() {
     const { requestBrowserSigner } = await import('@iris/identity/browserSigner')
-    const session = await requestBrowserSigner({ name: 'Iris Worlds', signal })
+    const session = await requestBrowserSigner({ name: onGames ? 'Iris Games' : 'Iris Worlds', signal })
     if (session) return iris.importRemoteSigner(session, { signal })
   }
   async function importKey(value: string) {
@@ -90,7 +91,7 @@
 
 <div class="account">
   {#if !supported}
-    <p>Shared profiles are available on <a href={home}>worlds.iris.to</a>.</p>
+    <p>Shared profiles are available on <a href={gamesOrigin}>games.iris.to</a>.</p>
   {:else if loading}
     <p role="status">Looking for Iris profiles…</p>
   {:else if failed}
