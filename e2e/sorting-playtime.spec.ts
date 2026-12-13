@@ -155,9 +155,10 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   await expect(turboCard).toContainText('20m played')
 
   // Default For you uses local linear taste: unseen Sandbox/Multiplayer Voxel Orbit
-  // ranks ahead of newer Arcade Turbo Hop, and shows the local-taste strip.
+  // ranks ahead of newer Arcade Turbo Hop, without showing a taste banner or Reset taste button on Store.
   const titles = () => page.locator('.grid article h3').allTextContents()
-  await expect(page.getByText(/Tuned locally from 2 played games/)).toBeVisible()
+  await expect(page.getByText(/Tuned locally/)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Reset taste' })).toHaveCount(0)
   await expect.poll(async () => {
     const order = await titles()
     return order.indexOf('Voxel Orbit') < order.indexOf('Turbo Hop')
@@ -185,10 +186,18 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
     return order.indexOf('Turbo Hop') < order.indexOf('Voxel Orbit')
   }).toBe(true)
 
-  // Resetting taste in For you clears personalized tuning while keeping tracked playtime hours.
-  await page.getByRole('button', { name: 'For you', exact: true }).click()
+  // Resetting taste via Settings reverts For you ranking while keeping tracked playtime hours.
+  await page.getByRole('link', { name: 'Settings', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible()
   await page.getByRole('button', { name: 'Reset taste', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Store' }).click()
+  await page.getByRole('button', { name: 'For you', exact: true }).click()
   await expect(page.getByText(/Tuned locally/)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Reset taste' })).toHaveCount(0)
+  await expect.poll(async () => {
+    const order = await titles()
+    return order.indexOf('Turbo Hop') < order.indexOf('Voxel Orbit')
+  }).toBe(true)
   await expect(worldsCard).toContainText('2.5h played')
 
   // A phone can show one full card and part of the next. Arrows must not skip the middle game.

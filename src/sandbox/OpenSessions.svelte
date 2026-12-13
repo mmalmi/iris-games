@@ -10,7 +10,7 @@
     relationshipFor,
     watchPublishers,
   } from '../publisher-directory'
-  import { accessLabel, discoverOpenSessions, rankOpenSessions, SESSION_HEARTBEAT_MS, type OpenSession } from './lobby'
+  import { accessLabel, rankOpenSessions, subscribeOpenSessions, type OpenSession } from './lobby'
   import { userRelations } from '../user-relations'
 
   export let count = 0
@@ -19,7 +19,7 @@
   let sessions: OpenSession[] = []
   let busy = false
   let message = ''
-  let request: AbortController | undefined
+  let sub: { close: () => void } | undefined
   let profiles: AbortController | undefined
   const requestedHosts = new Set<string>()
 
@@ -39,24 +39,23 @@
     void fetchPublisherContext(hosts, profiles.signal).catch(() => {})
   }
 
-  async function refresh() {
-    if (busy || document.hidden) return
-    request = new AbortController()
-    const { signal } = request
+  function stop() {
+    sub?.close()
+    sub = undefined
+    busy = false
+  }
+
+  function start() {
+    stop()
+    if (document.hidden) return
     busy = true
     message = ''
-    try {
-      const found = await discoverOpenSessions(signal)
-      if (signal.aborted) return
+    sub = subscribeOpenSessions((found, state) => {
       sessions = found.filter((s) => s.players < s.maxPlayers)
+      busy = state.loading
+      message = state.error
       loadHosts()
-    } catch {
-      if (signal.aborted) return
-      sessions = []
-      message = 'Couldn’t load open sessions.'
-    } finally {
-      if (!signal.aborted) busy = false
-    }
+    })
   }
 
   export function show() {
@@ -65,7 +64,7 @@
     void hydrateCached()
     void ensureGraph()
     loadHosts()
-    void refresh()
+    if ((!sub || message) && !document.hidden) start()
   }
   function close() {
     profiles?.abort()
@@ -74,23 +73,20 @@
   }
 
   onMount(() => {
-    let timer: ReturnType<typeof setInterval>
-    function pause() {
-      clearInterval(timer)
-      request?.abort()
-      busy = false
-    }
     function sync() {
-      pause()
-      if (document.hidden) return
-      void refresh()
-      timer = setInterval(refresh, SESSION_HEARTBEAT_MS)
+      if (document.hidden) stop()
+      else if (!sub) start()
+    }
+    function reconnect() {
+      if (!document.hidden) start()
     }
     sync()
     document.addEventListener('visibilitychange', sync)
+    window.addEventListener('online', reconnect)
     return () => {
       document.removeEventListener('visibilitychange', sync)
-      pause()
+      window.removeEventListener('online', reconnect)
+      stop()
       close()
     }
   })
@@ -114,7 +110,7 @@
   <header>
     <h2>Open sessions</h2>
     <div class="actions">
-      <button aria-label="Refresh sessions" disabled={busy} onclick={refresh}>
+      <button aria-label="Refresh sessions" disabled={busy} onclick={start}>
         {busy ? '…' : 'Refresh'}
       </button>
       <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>

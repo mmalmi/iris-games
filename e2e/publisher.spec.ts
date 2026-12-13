@@ -203,7 +203,7 @@ test('store cards show publisher small avatars and update checkmarks from signed
   expect(unexpected).toEqual([])
 })
 
-test('Browse Haps and publisher links render proxied avatars and follow-distance badges without breaking consent', async ({
+test('store cards and publisher links render proxied avatars and follow-distance badges without breaking consent', async ({
   page,
 }) => {
   const { direct, trusted, friend } = await samplePublicGraphPublishers()
@@ -307,7 +307,7 @@ test('Browse Haps and publisher links render proxied avatars and follow-distance
   await expect(openDialog).toContainText('Content link')
   await expect(openDialog.locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
 
-  // 2. Browse Haps with a signed-in viewer fetches kind-0 avatar (via imgproxy) and viewer follows.
+  // 2. Store grid with a signed-in viewer fetches kind-0 avatar (via imgproxy) and viewer follows.
   await page.addInitScript(
     (pubkey) => {
       localStorage.setItem('iris:shared-login:selection', JSON.stringify({ kind: 'shared', pubkey }))
@@ -316,12 +316,9 @@ test('Browse Haps and publisher links render proxied avatars and follow-distance
   )
   await page.setViewportSize({ width: 360, height: 740 })
   await page.goto('/?games')
-  await page.getByRole('button', { name: 'Add game' }).click()
-  await page.getByRole('button', { name: 'Browse Haps' }).click()
-  const hapsDialog = page.getByRole('dialog', { name: 'Haps games' })
-  await expect(hapsDialog).toBeVisible()
 
-  const knownRow = hapsDialog.locator(`[data-publisher="${knownPubkey}"]`)
+  const grid = page.locator('.grid')
+  const knownRow = grid.locator(`[data-publisher="${knownPubkey}"]`)
   await expect(knownRow).toContainText('Nova Studio')
   await expect(knownRow.locator('img.iris-avatar-image')).toHaveAttribute(
     'src',
@@ -333,7 +330,7 @@ test('Browse Haps and publisher links render proxied avatars and follow-distance
     'Following',
   )
 
-  const strangerRow = hapsDialog.locator(`[data-publisher="${strangerPubkey}"]`)
+  const strangerRow = grid.locator(`[data-publisher="${strangerPubkey}"]`)
   await expect(strangerRow).toContainText(npubEncode(strangerPubkey).slice(0, 12))
   await expect(strangerRow.locator('.iris-minidenticon')).toBeVisible()
   await expect(strangerRow.locator('[data-testid="social-distance-badge"]')).toHaveCount(0)

@@ -16,7 +16,9 @@ export const SESSION_TTL_SEC = 150
 export const SESSION_EXPIRY_SEC = 180
 export const SESSION_ENDED_EXPIRY_SEC = 60
 export const SESSION_HEARTBEAT_MS = 45_000
+export const SESSION_PRUNE_MS = 15_000
 export const SESSION_MAX_PLAYERS = 9
+const MAX_TRACKED_SESSIONS = 200
 
 export type ListedAccess = Exclude<SessionAccess, 'link'>
 
@@ -126,6 +128,33 @@ export function buildSessionEvent(input: SessionAnnouncementInput): EventTemplat
   }
 }
 
+function validSessionEventKey(event: Event, nowSec: number): string | undefined {
+  if (
+    !event ||
+    event.kind !== SESSION_KIND ||
+    !isHexPubkey(event.pubkey) ||
+    typeof event.content !== 'string' ||
+    event.content.length > 256 ||
+    !Array.isArray(event.tags) ||
+    event.tags.length > 24 ||
+    !Number.isSafeInteger(event.created_at) ||
+    event.created_at > nowSec + 120
+  ) {
+    return undefined
+  }
+  const d = singleTag(event.tags, 'd')
+  if (!d || !d.startsWith(`${SESSION_TAG}:`)) return undefined
+  return `${event.pubkey}:${d}`
+}
+
+function isNewerSessionEvent(event: Event, prev: Event | undefined): boolean {
+  return (
+    !prev ||
+    event.created_at > prev.created_at ||
+    (event.created_at === prev.created_at && event.id < prev.id)
+  )
+}
+
 export function selectSessions(
   events: readonly Event[],
   nowSec = Math.floor(Date.now() / 1000),
@@ -133,31 +162,12 @@ export function selectSessions(
 ): OpenSession[] {
   const latest = new Map<string, Event>()
   for (const event of events) {
-    if (
-      !event ||
-      event.kind !== SESSION_KIND ||
-      !isHexPubkey(event.pubkey) ||
-      typeof event.content !== 'string' ||
-      event.content.length > 256 ||
-      !Array.isArray(event.tags) ||
-      event.tags.length > 24 ||
-      !Number.isSafeInteger(event.created_at) ||
-      event.created_at > nowSec + 120
-    ) {
-      continue
-    }
-    const d = singleTag(event.tags, 'd')
-    if (!d || !d.startsWith(`${SESSION_TAG}:`)) continue
-    if (!verifyEvent(event)) continue
-    const key = `${event.pubkey}:${d}`
+    const key = validSessionEventKey(event, nowSec)
+    if (!key) continue
     const prev = latest.get(key)
-    if (
-      !prev ||
-      event.created_at > prev.created_at ||
-      (event.created_at === prev.created_at && event.id < prev.id)
-    ) {
-      latest.set(key, event)
-    }
+    if (prev && (prev.id === event.id || !isNewerSessionEvent(event, prev))) continue
+    if (!verifyEvent(event)) continue
+    latest.set(key, event)
   }
 
   const sessions: OpenSession[] = []
@@ -292,6 +302,143 @@ export async function discoverOpenSessions(
   }
   signal.throwIfAborted()
   return selectSessions(events, Math.floor(Date.now() / 1000), filterGameKey)
+}
+
+export type OpenSessionsState = {
+  loading: boolean
+  error: string
+}
+
+export type SubscribeOpenSessionsOptions = {
+  relays?: readonly string[]
+  pruneMs?: number
+  now?: () => number
+}
+
+function sessionSignature(sessions: readonly OpenSession[]): string {
+  return sessions
+    .map((s) => `${s.id}:${s.updatedAt}:${s.players}/${s.maxPlayers}:${s.access}:${s.title}`)
+    .join('|')
+}
+
+export function subscribeOpenSessions(
+  onUpdate: (sessions: OpenSession[], state: OpenSessionsState) => void,
+  filterGameKey?: string,
+  options?: SubscribeOpenSessionsOptions,
+): { close: () => void } {
+  const now = options?.now ?? Date.now
+  const pruneMs = options?.pruneMs ?? SESSION_PRUNE_MS
+  const targetRelays = options?.relays ? [...options.relays] : relays
+  if (!targetRelays.length) {
+    onUpdate([], { loading: false, error: 'Couldn’t load open sessions.' })
+    return { close() {} }
+  }
+
+  const startSec = Math.floor(now() / 1000)
+  const pool = new SimplePool({ enableReconnect: true })
+  const events = new Map<string, Event>()
+  let loading = true
+  let error = ''
+  let closed = false
+  let lastSig: string | undefined
+
+  const pruneExpired = (nowSec: number) => {
+    const cutoff = nowSec - SESSION_TTL_SEC
+    for (const [key, ev] of events) {
+      if (ev.created_at < cutoff) events.delete(key)
+    }
+  }
+
+  const emit = (active: OpenSession[], force: boolean) => {
+    if (closed) return
+    const sig = sessionSignature(active)
+    if (!force && sig === lastSig) return
+    lastSig = sig
+    onUpdate(active, { loading, error })
+  }
+
+  pool.verifyEvent = (event) => {
+    const nowSec = Math.floor(now() / 1000)
+    if (!validSessionEventKey(event, nowSec)) return false
+    if (event.created_at < nowSec - SESSION_TTL_SEC) return false
+    return verifyEvent(event)
+  }
+
+  const sub = pool.subscribe(
+    targetRelays,
+    {
+      kinds: [SESSION_KIND],
+      '#t': [filterGameKey ? `iris-game:${filterGameKey}` : SESSION_TAG],
+      since: startSec - SESSION_TTL_SEC - 30,
+      limit: 60,
+    },
+    {
+      maxWait: 3500,
+      onevent(event) {
+        if (closed) return
+        const nowSec = Math.floor(now() / 1000)
+        const key = validSessionEventKey(event, nowSec)
+        if (!key) return
+        if (event.created_at < nowSec - SESSION_TTL_SEC) return
+        const prev = events.get(key)
+        if (prev && (prev.id === event.id || !isNewerSessionEvent(event, prev))) return
+        if (!verifyEvent(event)) return
+        if (!prev && events.size >= MAX_TRACKED_SESSIONS) {
+          pruneExpired(nowSec)
+          if (events.size >= MAX_TRACKED_SESSIONS) {
+            let oldestKey: string | undefined
+            let oldestAt = Infinity
+            for (const [k, ev] of events) {
+              if (ev.created_at < oldestAt) {
+                oldestAt = ev.created_at
+                oldestKey = k
+              }
+            }
+            if (!oldestKey || event.created_at < oldestAt) return
+            events.delete(oldestKey)
+          }
+        }
+        events.set(key, event)
+        error = ''
+        emit(selectSessions([...events.values()], nowSec, filterGameKey), true)
+      },
+      oneose() {
+        if (closed) return
+        loading = false
+        const nowSec = Math.floor(now() / 1000)
+        pruneExpired(nowSec)
+        emit(selectSessions([...events.values()], nowSec, filterGameKey), true)
+      },
+      onclose() {
+        if (closed) return
+        loading = false
+        const nowSec = Math.floor(now() / 1000)
+        pruneExpired(nowSec)
+        const active = selectSessions([...events.values()], nowSec, filterGameKey)
+        error = active.length ? '' : 'Couldn’t load open sessions.'
+        emit(active, true)
+      },
+    },
+  )
+
+  const pruneTimer = setInterval(() => {
+    if (closed) return
+    const nowSec = Math.floor(now() / 1000)
+    pruneExpired(nowSec)
+    emit(selectSessions([...events.values()], nowSec, filterGameKey), false)
+  }, pruneMs)
+
+  return {
+    close() {
+      if (closed) return
+      closed = true
+      clearInterval(pruneTimer)
+      void Promise.resolve(sub.close())
+        .catch(() => {})
+        .then(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+        .finally(() => pool.destroy())
+    },
+  }
 }
 
 export class SessionPublisher {

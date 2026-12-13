@@ -188,13 +188,14 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   expect(afterResumedPlay?.buckets?.guest?.games?.[pondKey]?.playSeconds).toBeGreaterThan(1200)
   expect(afterResumedPlay?.buckets?.guest?.games?.[pondKey]?.sessions).toBe(3)
 
-  // Toggle Personalize For you OFF and verify Store hides local taste banner while keeping playtime.
+  // Toggle Personalize For you OFF and verify Store stays free of local taste banners while keeping playtime.
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
   const personalizeSwitch = page.getByRole('switch', { name: 'Personalize For you' })
   await expect(personalizeSwitch).toBeChecked()
   await personalizeSwitch.click()
   await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Store' }).click()
   await expect(page.getByText(/Tuned locally/)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Reset taste' })).toHaveCount(0)
   await expect(page.locator('article', { hasText: 'Iris Worlds' })).toContainText('2.5h played')
 
   // Clear one game's playtime and then clear all in Settings.

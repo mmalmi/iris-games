@@ -36,7 +36,6 @@
   } from './store-catalog'
   import { formatPlaytime } from './playtime'
   import {
-    clearPersonalTaste,
     gamePersonal,
     noteGameAction,
     noteGameSearch,
@@ -62,7 +61,6 @@
     }
   }
   let linked = hasPackageLink()
-  let haps = linked
   let view: StoreView = hasSettingsLink() ? 'settings' : hasListingLink() ? 'listing' : 'store'
   let listingAddress: ListingAddress | null = view === 'listing' ? tryParseListing(location.search) : null
   let inviteOverride: { name: string; link: string } | undefined = undefined
@@ -70,7 +68,6 @@
   function syncRouteFromLocation() {
     linked = hasPackageLink()
     if (linked) {
-      haps = true
       view = 'store'
       listingAddress = null
       return
@@ -89,9 +86,11 @@
   }
 
   function closeHaps() {
-    haps = false
-    if (linked) history.replaceState(null, '', gameLibrary)
-    linked = false
+    if (linked) {
+      linked = false
+      history.replaceState(null, '', gameLibrary)
+    }
+    ensureCatalogStarted()
   }
   function openStore() {
     inviteOverride = undefined
@@ -491,8 +490,9 @@
         <a aria-current={view === 'store' ? 'page' : undefined} href={gameLibrary} onclick={handleStoreLink}
           >Store</a
         >
-        {#if browsing}
+        {#if !linked}
           <button
+            class="sessions"
             aria-haspopup="dialog"
             onclick={() => openSessions.show()}
           >
@@ -509,9 +509,6 @@
       </nav>
       {#if browsing}
         <div id="add-game" popover="auto">
-          <button popovertarget="add-game" popovertargetaction="hide" onclick={() => (haps = true)}>
-            <Icon name="grid" size={16} />Browse Haps
-          </button>
           <button
             aria-label={opening ? 'Opening…' : 'Open game folder'}
             popovertarget="add-game"
@@ -739,21 +736,6 @@
           onPlay={(game) => noteGameAction(activeViewer, game, 'open')}
         />
       {/if}
-      {#if sort === 'for-you' && $gamePersonal.summary.hasData && !query.trim()}
-        {@const summary = $gamePersonal.summary}
-        {@const totalLabel = formatPlaytime(summary.totalPlaySeconds).replace(/ played$/, '')}
-        <div class="taste-note">
-          <span>
-            {#if summary.playedGames > 0}
-              Tuned locally from {summary.playedGames} played {summary.playedGames === 1 ? 'game' : 'games'}{#if totalLabel}
-                {' '}({totalLabel}){/if}
-            {:else}
-              Tuned locally from your activity
-            {/if}
-          </span>
-          <button type="button" onclick={() => clearPersonalTaste(activeViewer)}>Reset taste</button>
-        </div>
-      {/if}
       <div class="grid">
         {#each filtered as game (game.key)}
           {@const playedLabel = formatPlaytime($gamePersonal.history[game.key]?.playSeconds ?? 0)}
@@ -844,9 +826,9 @@
   }}
   onOpenGame={openListingByAddress}
 />
-{#if haps}
+{#if linked}
   {#await import('./Haps.svelte') then Haps}
-    <svelte:component this={Haps.default} play={playLocal} close={closeHaps} {linked} />
+    <svelte:component this={Haps.default} play={playLocal} close={closeHaps} />
   {:catch}
     <p role="alert">Couldn’t load Haps. Refresh to try again.</p>
   {/await}
@@ -858,7 +840,7 @@
     <p role="alert">Couldn’t load live streams. Refresh to try again.</p>
   {/await}
 {/if}
-{#if browsing}
+{#if !linked}
   <OpenSessions
     bind:this={openSessions}
     bind:count={sessionCount}
@@ -1238,28 +1220,6 @@
     background: #d5ff781c;
     box-shadow: inset 0 0 0 1px #d5ff7836;
   }
-  .taste-note {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin: -8px 0 14px;
-    font-size: 13px;
-    color: var(--soft);
-  }
-  .taste-note button {
-    font-size: 13px;
-    color: var(--soft);
-    padding: 3px 10px;
-    border-radius: 999px;
-    background: #ffffff0a;
-    white-space: nowrap;
-    flex: none;
-  }
-  .taste-note button:hover {
-    color: white;
-    background: #ffffff18;
-  }
   .tabs button {
     font-size: 19px;
     font-weight: 570;
@@ -1570,20 +1530,20 @@
     }
   }
   @media (max-width: 920px) {
-    header .rail:has(.add) {
+    header .rail:has(.add, .sessions) {
       flex-wrap: wrap;
       gap: 0;
       height: auto;
       padding-top: 12px;
     }
-    nav:has(.add) {
+    nav:has(.add, .sessions) {
       width: 100%;
       height: 46px;
       order: 1;
       justify-content: space-between;
       gap: 4px;
     }
-    header .rail:has(.add) .tools {
+    header .rail:has(.add, .sessions) .tools {
       margin-left: auto;
     }
   }

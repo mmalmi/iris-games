@@ -2,13 +2,13 @@
 
 [Source on Iris Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games)
 
-[Iris Games](https://games.iris.to) is a static game store. Press **/** to search by title, genre or publisher and use the heart to save a game on this device. Under the search bar, **Recently played** lists up to 12 games from your local play history, newest first. It hides during a search, in **Saved** and when playtime tracking is off. Use **Add game** to browse community packages on Haps or open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
+[Iris Games](https://games.iris.to) is a static game store. Press **/** to search by title, genre or publisher and use the heart to save a game on this device. Under the search bar, **Recently played** lists up to 12 games from your local play history, newest first. It hides during a search, in **Saved** and when playtime tracking is off. The store discovers community Haps packages automatically; use **Add game** to open a local game folder. The library loads the player only when you choose a game. [Create a game](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md) with a local coding assistant or your own tools.
 
 Both games and their shared links open directly on games.iris.to. Existing worlds.iris.to links still work there. Each site keeps its own browser saves, inventory and local multiplayer rooms. A game opened from a folder runs in the current tab. Its files stay on your device.
 
 ## Play with friends
 
-**Open sessions** in the store header shows a count when listed sessions have room for another player. The store refreshes the count every 45 seconds while visible. Open the list to check access requirements and choose a session to join.
+**Open sessions** in the store header shows a count when listed sessions have room for another player. The store keeps a live subscription open while visible so the count and list update automatically. Open the list to check access requirements and choose a session to join.
 
 Use the chat and friends buttons or press **T** for chat, **P** for friends and **J** for an invite. **Shift+Tab** opens friends while the game canvas has focus. Press **Esc** to close the panel. In Worlds, **Enter** also opens chat after landing. In Pond Hop it still jumps. During a broadcast, **Shift+T** opens stream chat.
 
@@ -53,7 +53,7 @@ The offline editor recognizes a limited set of phrases. Optional model editing s
 
 Planet shares carry a small Hashtree block and its nhash in the URL fragment. The receiver verifies the block before reading it. No storage service, geolocation permission or publishing account is required. A landing point is optional and separate from the content hash. Anyone with the link can read and remix the snapshot. Saves are local to the browser. Keep links to worlds you want to take elsewhere.
 
-[Haps game packages](docs/games.md#publish-with-haps) use `?game=<publisher-npub>/<package-name>` for the latest game. Play links and invitations add `&nhash=…` for the exact files. Choose **Add game** → **Browse Haps** to look up recent listings or press **Play** on a package link. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes and execution limits. A local Haps catalog can contain one game release.
+[Haps game packages](docs/games.md#publish-with-haps) use `?game=<publisher-npub>/<package-name>` for the latest game. Play links and invitations add `&nhash=…` for the exact files. The store discovers recent listings in the main grid, and package links wait until you press **Play**. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes and execution limits. A local Haps catalog can contain one game release.
 
 The [library lock](games.lock.json) pins the public package addresses and Haps file manifests. The static build reproduces their exact Hashtree objects and serves a checked mirror. This allows a featured release to start without a relay lookup. Local previews and the older `?pond` and `?worlds` routes use that mirror. A game cannot replace the host physics module. The browser checks that module against a hash built into the player before it can run on the main thread.
 

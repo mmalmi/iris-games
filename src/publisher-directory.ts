@@ -409,7 +409,7 @@ export async function ingestGraphEvents(events: readonly Event[]): Promise<void>
 /**
  * Fetch verified publisher profiles (kind 0) — and the signed-in viewer's
  * follow/mute lists (kinds 3 & 10000) when signed in — from the fixed directory
- * relays. Only called after an explicit user action such as Browse Haps.
+ * relays when loading discovered store listings or open sessions.
  */
 export async function fetchPublisherContext(authors: readonly string[], signal: AbortSignal): Promise<void> {
   signal.throwIfAborted()

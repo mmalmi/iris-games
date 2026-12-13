@@ -57,10 +57,16 @@ import {
   SESSION_ENDED_EXPIRY_SEC,
   SESSION_EXPIRY_SEC,
   SESSION_KIND,
+  SESSION_PRUNE_MS,
+  SESSION_TTL_SEC,
   buildSessionEvent,
   rankOpenSessions,
   selectSessions,
+  subscribeOpenSessions,
+  type OpenSession,
+  type OpenSessionsState,
 } from '../src/sandbox/lobby.ts'
+import { WebSocketServer, type WebSocket as WsSocket } from 'ws'
 import { HashtreeSaveStorage, formatSaveHash, parseSaveHash, saveRootKey } from '../src/sandbox/storage.ts'
 import { formatGameTitle, mergeStoreGames, type StoreGame } from '../src/store-catalog.ts'
 import { isListingImage, selectGames } from '../src/haps.ts'
@@ -853,6 +859,167 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
       ranked.map((s) => s.host),
       [friendPk, strangerPk],
     )
+  })
+
+  it('streams live open sessions, replaces with ended tombstones without resurrection, and prunes expired sessions', async () => {
+    assert.equal(SESSION_PRUNE_MS, 15_000)
+
+    const hostSk = generateSecretKey()
+    const hostPk = getPublicKey(hostSk)
+    const gameKey = `${hostPk}/iris-classic`
+    const query = gameQuery({ author: hostPk, name: 'iris-classic' })
+    const peerA = '02' + 'a'.repeat(64)
+    const peerB = '03' + 'b'.repeat(64)
+    const secret = 'e'.repeat(48)
+    let fakeNowSec = 1797200000
+
+    const openA = finalizeEvent(
+      buildSessionEvent({
+        gameKey,
+        gameQuery: query,
+        title: 'Live Alpha',
+        access: 'open',
+        players: 1,
+        peer: peerA,
+        secret,
+        startedAt: fakeNowSec - 10,
+        nowSec: fakeNowSec,
+      }),
+      hostSk,
+    )
+    const endedA = finalizeEvent(
+      buildSessionEvent({
+        gameKey,
+        gameQuery: query,
+        title: 'Live Alpha',
+        access: 'open',
+        players: 1,
+        peer: peerA,
+        secret,
+        startedAt: fakeNowSec - 10,
+        ended: true,
+        nowSec: fakeNowSec + 5,
+      }),
+      hostSk,
+    )
+    const shortExpiryDraft = buildSessionEvent({
+      gameKey,
+      gameQuery: query,
+      title: 'Short Expiry',
+      access: 'open',
+      players: 1,
+      peer: peerB,
+      secret,
+      startedAt: fakeNowSec,
+      nowSec: fakeNowSec + 6,
+    })
+    const shortExpiryB = finalizeEvent(
+      {
+        ...shortExpiryDraft,
+        tags: shortExpiryDraft.tags.map((t) =>
+          t[0] === 'expiration' ? ['expiration', String(fakeNowSec + 30)] : t,
+        ),
+      },
+      hostSk,
+    )
+
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    const subs = new Map<WsSocket, string>()
+    let closeCount = 0
+    wss.on('connection', (ws) => {
+      ws.on('close', () => {
+        subs.delete(ws)
+        closeCount++
+      })
+      ws.on('message', (raw) => {
+        const [type, id] = JSON.parse(String(raw))
+        if (type === 'REQ') {
+          subs.set(ws, id)
+          ws.send(JSON.stringify(['EVENT', id, openA]))
+          ws.send(JSON.stringify(['EOSE', id]))
+        } else if (type === 'CLOSE') {
+          subs.delete(ws)
+        }
+      })
+    })
+    await new Promise<void>((resolve) => wss.once('listening', resolve))
+    const addr = wss.address()
+    assert.ok(addr && typeof addr !== 'string')
+    const relayUrl = `ws://127.0.0.1:${addr.port}`
+
+    const updates: Array<{ sessions: OpenSession[]; state: OpenSessionsState }> = []
+    const waiters: Array<() => void> = []
+    const waitFor = (predicate: () => boolean, timeoutMs = 3000) =>
+      new Promise<void>((resolve, reject) => {
+        if (predicate()) return resolve()
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for live session update')), timeoutMs)
+        const check = () => {
+          if (!predicate()) return
+          clearTimeout(timer)
+          resolve()
+        }
+        waiters.push(check)
+      })
+    const pushEvent = (ev: typeof openA) => {
+      for (const [ws, id] of subs) ws.send(JSON.stringify(['EVENT', id, ev]))
+    }
+
+    const sub = subscribeOpenSessions(
+      (sessions, state) => {
+        updates.push({ sessions, state })
+        for (const fn of [...waiters]) fn()
+      },
+      gameKey,
+      { relays: [relayUrl], pruneMs: 30, now: () => fakeNowSec * 1000 },
+    )
+
+    try {
+      // 1. Initial open session arrives and EOSE clears loading.
+      await waitFor(() => updates.some((u) => !u.state.loading && u.sessions.length === 1))
+      assert.equal(updates.at(-1)?.sessions[0].title, 'Live Alpha')
+
+      // 2. Live ended event immediately clears the session over the open subscription.
+      pushEvent(endedA)
+      await waitFor(() => updates.at(-1)?.sessions.length === 0)
+
+      // 3. Replaying the older open event cannot resurrect the ended session.
+      const beforeReplay = updates.length
+      pushEvent(openA)
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(updates.length, beforeReplay)
+      assert.equal(updates.at(-1)?.sessions.length, 0)
+
+      // 4. Live open session with NIP-40 expiration arrives immediately, then expires via prune timer.
+      pushEvent(shortExpiryB)
+      await waitFor(() => updates.at(-1)?.sessions.length === 1 && updates.at(-1)?.sessions[0].title === 'Short Expiry')
+      fakeNowSec += 35
+      await waitFor(() => updates.at(-1)?.sessions.length === 0)
+
+      // 5. Session without short NIP-40 expiry still expires past SESSION_TTL_SEC.
+      const ttlSession = finalizeEvent(
+        buildSessionEvent({
+          gameKey,
+          gameQuery: query,
+          title: 'TTL Session',
+          access: 'open',
+          players: 1,
+          peer: peerA,
+          secret,
+          startedAt: fakeNowSec,
+          nowSec: fakeNowSec,
+        }),
+        hostSk,
+      )
+      pushEvent(ttlSession)
+      await waitFor(() => updates.at(-1)?.sessions.length === 1 && updates.at(-1)?.sessions[0].title === 'TTL Session')
+      fakeNowSec += SESSION_TTL_SEC + 5
+      await waitFor(() => updates.at(-1)?.sessions.length === 0)
+    } finally {
+      sub.close()
+      await new Promise((r) => setTimeout(r, 50))
+      wss.close()
+    }
+    assert.ok(closeCount >= 1)
   })
 })
 
