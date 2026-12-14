@@ -125,7 +125,7 @@
         muted: false,
         toggleMute: null,
         component: Sandbox,
-        props: { bundle },
+        props: { bundle, onQuit: () => quitPlayer(playerId, gameLibrary) },
       }
     } else {
       const { default: Watch } = await import('./Watch.svelte')
@@ -227,7 +227,8 @@
     const component: Component<any> = mod.default
     const kind: PlayerSpec['kind'] = 'sandbox'
     const title = prepared.sandbox.spec.title
-    const props: Record<string, unknown> = { bundle: prepared.sandbox }
+    const returnUrl = isDockableMenuRoute(classifyRoute(new URL(location.href))) ? location.href : gameLibrary
+    const props: Record<string, unknown> = { bundle: prepared.sandbox, onQuit: () => quitPlayer(playerId, returnUrl) }
 
     let playerUrl = location.pathname + location.search + (sessionKey || '')
     if (query) {
@@ -352,6 +353,12 @@
       activePlayer.hash = extractSessionHash(location.hash)
     }
     navigate(gameLibrary)
+  }
+
+  function quitPlayer(playerId: number, returnUrl: string) {
+    if (activePlayer?.id !== playerId || playerMinimized) return
+    closePlayer()
+    navigate(returnUrl, { replace: true })
   }
 
   function closePlayer() {

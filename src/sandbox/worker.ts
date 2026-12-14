@@ -4,6 +4,7 @@ import {
   INPUT_WORLD_ONLY_LOAD,
   MAX_DRAWS,
   STEP_OPEN_MULTIPLAYER,
+  STEP_QUIT,
   STEP_RENDER,
   checkSlice,
   readAudioCues,
@@ -117,7 +118,7 @@ function handleStep(req: StepRequest) {
   // Check the original input packet, never the game's writable copy. A held
   // button or a standing request must not reopen a dismissed dialog.
   const { keysPressedLo, keysPressedHi, mouseButtons } = req.input
-  if (!(keysPressedLo || keysPressedHi || (mouseButtons & 0x700))) stepFlags &= ~STEP_OPEN_MULTIPLAYER
+  if (!(keysPressedLo || keysPressedHi || (mouseButtons & 0x700))) stepFlags &= ~(STEP_OPEN_MULTIPLAYER | STEP_QUIT)
 
   // Re-acquire memory views in case WASM grew its linear memory during step.
   ;({ view, bytes } = memView())

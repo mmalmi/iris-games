@@ -13,7 +13,7 @@ import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 // - exports memory (min 2, max 4 pages), init(seed, role) -> 64, step(dt) -> 1
 // - populates AbiHeader at byte 64, sky gradient in SceneState at byte 512,
 //   and emits a HUD rect + network ping frame when connected.
-function buildSandboxTestWasm(requestMenu = false, pcm = false): Uint8Array {
+function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false): Uint8Array {
   const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
   const uleb = (n: number) => {
     const out: number[] = []
@@ -188,7 +188,7 @@ function buildSandboxTestWasm(requestMenu = false, pcm = false): Uint8Array {
       ...i32Const(64), 0x20, 0, ...i32Const(16), 0xb3, 0x94, 0xa9, ...i32Store(92),
     ] : []),
     // A game requesting the menu every frame must still need a fresh input edge.
-    ...i32Const(requestMenu ? 9 : 1),
+    ...i32Const(requestMenu === 'quit' ? 17 : requestMenu ? 9 : 1),
     // Odd Escape counts request pointer capture, even counts display a menu.
     ...i32Const(16000),
     ...i32Load(0),
@@ -222,7 +222,7 @@ function buildSandboxTestWasm(requestMenu = false, pcm = false): Uint8Array {
   return new Uint8Array(bytes)
 }
 
-async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu = false, pcm = false) {
+async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu: boolean | 'quit' = false, pcm = false) {
   const key = generateSecretKey()
   const manifest = {
     engine: 'wasm-v1',
@@ -282,7 +282,7 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu
     await page.routeWebSocket('**/*', (ws) => {
       const url = new URL(ws.url()).href
       if (fipsSeedUrl && url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, fipsSeedUrl)
-      if (url === 'wss://fips2.iris.to/fips') return void ws.close()
+      if (new URL(url).pathname === '/fips') return void ws.close()
       ws.onMessage((message) => {
         const [type, id] = JSON.parse(String(message))
         if (type !== 'REQ') return
@@ -414,6 +414,120 @@ test('menus release pointer capture and in-game key swaps persist', async ({ pag
     await expect(down.locator('kbd')).toHaveText('W')
     await controls.getByRole('button', { name: 'Done' }).click()
   }
+})
+
+test('a pinned game reopens from IndexedDB with HTTP block requests blocked', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  // Seed the previous cache format with one verified block. Older versions
+  // kept access times in the same record as the potentially large payload.
+  await page.addInitScript(() => {
+    const db = indexedDB.open('iris-games-p2p-blocks', 1)
+    db.onupgradeneeded = () => {
+      const blocks = db.result.createObjectStore('blocks', { keyPath: 'hash' })
+      blocks.createIndex('lastAccess', 'lastAccess')
+      blocks.put({
+        hash: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+        data: new TextEncoder().encode('abc'), size: 3, lastAccess: 1,
+      })
+    }
+    db.onsuccess = () => db.result.close()
+    db.onerror = (e) => e.preventDefault() // a later visit already uses v2
+  })
+  let transfers = 0
+  await page.route(/\/[a-f0-9]{64}(?:\.bin)?$/, route => {
+    transfers++
+    return route.fallback()
+  })
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  expect(transfers).toBeGreaterThan(0)
+  const stats = () => page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = indexedDB.open('iris-games-p2p-blocks')
+      open.onsuccess = () => resolve(open.result)
+      open.onerror = () => reject(open.error)
+    })
+    const tx = db.transaction(['metadata', 'blocks'])
+    const usage = tx.objectStore('metadata').get('totals')
+    const blocks = tx.objectStore('blocks').getAll()
+    await new Promise<void>(resolve => { tx.oncomplete = () => resolve() })
+    db.close()
+    return {
+      count: usage.result.count, bytes: usage.result.bytes,
+      rows: blocks.result.length, actual: blocks.result.reduce((n, b) => n + b.data.byteLength, 0),
+      migrated: blocks.result.some(b => b.size === 3 && new TextDecoder().decode(b.data) === 'abc'),
+    }
+  })
+  const before = await stats()
+  expect(before.migrated).toBe(true)
+  expect(before.count).toBe(before.rows)
+  expect(before.bytes).toBe(before.actual)
+  transfers = 0
+  await page.route(/\/[a-f0-9]{64}(?:\.bin)?$/, route => {
+    transfers++
+    return route.abort()
+  })
+  await page.reload()
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  expect(transfers).toBe(0)
+  expect(await stats()).toEqual(before)
+})
+
+test('quit requires a new input and closes the player instead of docking it', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page], undefined, 'quit')
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect.poll(async () => Number(await canvas.getAttribute('data-frames'))).toBeGreaterThan(8)
+  await page.keyboard.press('y')
+  await expect(page.getByRole('searchbox')).toBeVisible()
+  await expect(canvas).toHaveCount(0)
+  await expect(page.getByTestId('mini-player')).toHaveCount(0)
+  expect(new URL(page.url()).search).toBe('')
+})
+
+test('game chat shortcut respects bindings and FPS is opt-in across reloads', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  const fps = page.getByTestId('fps-counter')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await expect(fps).toHaveCount(0)
+  await page.keyboard.press('Escape') // fixture enters gameplay
+  await canvas.click()
+  await expect.poll(() => page.evaluate(() => Boolean(document.pointerLockElement))).toBe(true)
+  await page.keyboard.press('t')
+  const chat = page.getByRole('dialog', { name: 'Chat' })
+  await expect(chat).toBeVisible()
+  await expect(chat.getByRole('button', { name: /Join online/i })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(chat).not.toBeVisible()
+  await page.keyboard.press('Shift+Tab')
+  const toggle = page.getByRole('button', { name: 'Show FPS' })
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  await page.keyboard.press('Shift+Tab')
+  await expect(fps).toHaveText(/^[1-9]\d* FPS$/)
+  await page.reload()
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await expect(fps).toBeVisible()
+  await page.keyboard.press('Shift+Tab')
+  await toggle.click()
+  await expect(fps).toHaveCount(0)
+  await page.keyboard.press('c')
+  const controls = page.getByRole('dialog', { name: 'Controls' })
+  await controls.getByRole('button', { name: /Move up/ }).click()
+  await page.keyboard.press('t')
+  await controls.getByRole('button', { name: 'Done' }).click()
+  await page.keyboard.press('Escape')
+  await canvas.click()
+  await expect.poll(() => page.evaluate(() => Boolean(document.pointerLockElement))).toBe(true)
+  await page.keyboard.press('t')
+  await expect(chat).not.toBeVisible()
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.press('t')
+  await expect(chat).toBeVisible()
 })
 
 test('overlay keeps resume, play and social actions accessible on small screens', async ({ page }) => {

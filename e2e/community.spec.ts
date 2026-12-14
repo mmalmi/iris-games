@@ -124,12 +124,14 @@ test('Sandbox game chat starts offline until requested, connects online, and doe
     await p.goto(starCatch.playPath)
     await expect(p.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
     await expect(button(p, 'Chat')).not.toBeVisible()
-    // Bare 't' does not steal game input in a wasm-v1 sandbox; Shift+Tab opens the overlay.
-    await p.keyboard.press('t')
-    await expect(p.getByRole('dialog')).toHaveCount(0)
-    await p.keyboard.press('Shift+Tab')
-    await expect(button(p, 'Chat')).toBeVisible()
-    await button(p, 'Chat').click()
+    if (p === page) {
+      // Unbound T opens game chat directly, without joining the room.
+      await p.keyboard.press('t')
+    } else {
+      await p.keyboard.press('Shift+Tab')
+      await expect(button(p, 'Chat')).toBeVisible()
+      await button(p, 'Chat').click()
+    }
     await expect(field(p)).toBeFocused()
     await expect(p.getByText('Offline')).toBeVisible()
     await expect(button(p, 'Send')).toBeDisabled()

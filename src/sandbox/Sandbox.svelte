@@ -2,6 +2,7 @@
   import '../styles.css'
   import { onDestroy, onMount, tick } from 'svelte'
   import { p2pActivity } from '../p2p-policy'
+  import { canShortcut } from '../shortcuts'
   import Community from '../Community.svelte'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from '../playtime'
   import { readSavedViewer } from '../publisher-directory'
@@ -51,6 +52,8 @@
     ROLE_MESH,
     ROLE_SOLO,
     STEP_OPEN_MULTIPLAYER,
+    STEP_QUIT,
+    INPUT_QUIT,
     STEP_POINTER_LOCK,
     STEP_SAVE_DIRTY,
     type FramePacket,
@@ -115,6 +118,7 @@
 
   export let bundle: PreparedSandbox
   export let minimized = false
+  export let onQuit: (() => void) | undefined = undefined
   export let onReturnToStore: (() => void) | undefined = undefined
   export let onExpandPlayer: (() => void) | undefined = undefined
   export let onPlayerState: ((patch: PlayerStatePatch) => void) | undefined = undefined
@@ -190,6 +194,36 @@
   let failure = ''
   let ready = false
   let frameCount = 0
+  const fpsKey = 'iris-games.showFps'
+  let showFps = false
+  let fps = 0
+  let fpsStart = 0
+  let sampledFrames = 0
+  try {
+    showFps = localStorage.getItem(fpsKey) === 'true'
+  } catch { /* Optional display preference. */ }
+
+  function toggleFps() {
+    showFps = !showFps
+    fps = fpsStart = 0
+    try {
+      localStorage.setItem(fpsKey, String(showFps))
+    } catch { /* Still usable for this game. */ }
+  }
+
+  function sampleFps(now: number) {
+    if (!fpsStart || now - fpsStart > 2500) {
+      fpsStart = now
+      sampledFrames = 0
+      return
+    }
+    sampledFrames++
+    if (now - fpsStart >= 1000) {
+      fps = Math.round((sampledFrames * 1000) / (now - fpsStart))
+      fpsStart = now
+      sampledFrames = 0
+    }
+  }
   let loadLabel = 'Starting game…'
   let loadPercent: number | undefined = 10
   let noticeText = ''
@@ -1425,6 +1459,36 @@
 
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   let lastSavedAt = 0
+  async function saveProgress() {
+    if (pendingRestore) return
+    lastSavedAt = performance.now()
+    if (worldStore && worldTarget) {
+      await persistWorldCheckpoint()
+    } else {
+      const data = await runtime?.requestSave()
+      if (data && data.byteLength > 0) await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
+    }
+  }
+
+  let quitting = false
+  async function quitGame(game: SandboxRuntime) {
+    if (quitting || game !== runtime || !onQuit) return
+    quitting = true
+    if (saveTimer !== undefined) {
+      clearTimeout(saveTimer)
+      saveTimer = undefined
+      try {
+        await saveProgress()
+      } catch {
+        quitting = false
+        flash('Could not save your game.')
+        return
+      }
+    }
+    if (runtime === game && !minimized) onQuit()
+    quitting = false
+  }
+
   function scheduleSave() {
     if (!worldStore && netRole === ROLE_CLIENT) return
     const now = performance.now()
@@ -1433,14 +1497,7 @@
     const delay = Math.max(0, interval - (now - lastSavedAt))
     saveTimer = setTimeout(async () => {
       saveTimer = undefined
-      if (pendingRestore) return
-      lastSavedAt = performance.now()
-      if (worldStore && worldTarget) {
-        await persistWorldCheckpoint()
-      } else {
-        const data = await runtime?.requestSave()
-        if (data && data.byteLength > 0) await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
-      }
+      await saveProgress()
     }, delay)
   }
 
@@ -1456,10 +1513,15 @@
         renderer?.render(frame, w, h, dpr)
         if (!ready) ready = true
         frameCount++
+        if (showFps && frame.scene && !minimized) sampleFps(performance.now())
         if (frame.audioCues.length) audio?.play(frame.audioCues)
         if (frame.pcm && frame.pcmRate) audio?.playPcm(frame.pcm, frame.pcmRate)
         if (frame.netOut.length) net?.sendOutbox(frame.netOut)
         if (frame.stepFlags & STEP_SAVE_DIRTY) scheduleSave()
+        if ((frame.stepFlags & STEP_QUIT) && !paused && !minimized && !anyModalOpen && document.hasFocus()) {
+          void quitGame(game)
+          return
+        }
         if (
           (frame.stepFlags & STEP_OPEN_MULTIPLAYER) &&
           bundle.spec.multiplayer &&
@@ -1731,6 +1793,15 @@
     }
     if (paused || netModalOpen || controlsModalOpen || savesModalOpen) return
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+    // Leave game bindings and text input in pointer-lock games' menus alone.
+    if (
+      e.code === 'KeyT' && !e.shiftKey && ready && canShortcut(e) &&
+      !keyOverrides.KeyT && escapeAlias !== e.code && (!bundle.spec.pointerLock || wantsPointerLock)
+    ) {
+      e.preventDefault()
+      social.show('chat')
+      return
+    }
     audio?.unlock()
     if (setKey(e.code, true)) {
       if (
@@ -2066,7 +2137,7 @@
           // A docked solo preview stays animated at about 20 fps. Keep the
           // normal cadence for broadcasts, multiplayer and foreground input.
           const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
-          if (runtime && !runtime.busy && !failure && (!preview || now - lastTime >= 49)) {
+          if (runtime && !runtime.busy && !quitting && !failure && (!preview || now - lastTime >= 49)) {
             // Match the worker's 100 ms ceiling. Shorter caps slow simulation
             // and starve PCM on slow displays and after missed refreshes.
             const dt = Math.min(100, Math.max(1, now - lastTime))
@@ -2083,7 +2154,8 @@
                 (pointerLocked ? 1 : 0) |
                 (touchMode ? 2 : 0) |
                 (!blocked ? 4 : 0) |
-                (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0),
+                (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0) |
+                (onQuit && !blocked ? INPUT_QUIT : 0),
               keysLo: blocked ? 0 : keysLo,
               keysHi: blocked ? 0 : keysHi,
               keysPressedLo: blocked ? 0 : pressedLo,
@@ -2290,6 +2362,9 @@
     ontouchcancel={onCanvasTouchEnd}
   ></canvas>
   <canvas class="hud" bind:this={hudCanvas}></canvas>
+  {#if showFps && fps && !minimized}
+    <span class="fps-counter" data-testid="fps-counter">{fps} FPS</span>
+  {/if}
 
   {#if overlayFocused && !minimized}
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
@@ -2384,6 +2459,13 @@
       <button class="utility" aria-label={muted ? 'Unmute' : 'Mute'} onclick={toggleMute}>
         <Icon name={muted ? 'muted' : 'sound'} size={18} /><span>{muted ? 'Unmute' : 'Mute'}</span>
       </button>
+      <button
+        class="utility fps-toggle"
+        aria-label="Show FPS"
+        aria-pressed={showFps}
+        title="Show frames per second"
+        onclick={toggleFps}
+      >FPS</button>
       {#if fullscreenSupported}
         <button
           class="utility"
@@ -3014,6 +3096,26 @@
   }
   .hud {
     pointer-events: none;
+  }
+  .fps-counter {
+    position: absolute;
+    top: max(8px, env(safe-area-inset-top));
+    left: max(8px, env(safe-area-inset-left));
+    pointer-events: none;
+    padding: 3px 7px;
+    background: #080b19c9;
+    color: #fff;
+    font: 600 12px/1.35 ui-monospace, monospace;
+    border-radius: 6px;
+  }
+  .utilities .fps-toggle {
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 650;
+  }
+  .utilities .fps-toggle[aria-pressed='true'] {
+    color: var(--green);
+    background: #dcff8021;
   }
   .overlay-scrim {
     position: fixed;

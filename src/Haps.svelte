@@ -66,7 +66,7 @@
       progressDetail = ''
     } else if (p.phase === 'download' && p.total && p.total > 0) {
       const loaded = p.loaded ?? 0
-      progressLabel = 'Downloading…'
+      progressLabel = 'Loading game files…'
       progressValue = (loaded / p.total) * 100
       progressDetail = `${formatBytes(loaded)} / ${formatBytes(p.total)}`
     } else if (p.phase === 'verify') {

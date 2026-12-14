@@ -72,9 +72,10 @@
   let cacheTimer: ReturnType<typeof setTimeout> | undefined
 
   function formatBytes(bytes: number): string {
+    if (bytes >= 1024 ** 3) return `${bytes / 1024 ** 3} GiB`
     if (bytes < 1024) return `${bytes} B`
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
   }
 
   async function refreshCacheStats() {
@@ -542,7 +543,7 @@
               {#if cacheStats}
                 {formatBytes(Math.max(cacheStats.idbBytes, cacheStats.ramBytes))} of {formatBytes(cacheStats.maxIdbBytes)} used. Keeps verified game and index blocks for faster loads and direct sharing.
               {:else}
-                Bounded local cache for verified game and index blocks (up to 48 MB).
+                Bounded local cache for verified game and index blocks (up to 1 GiB).
               {/if}
             </span>
           </div>

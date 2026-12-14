@@ -2,9 +2,11 @@ import { hashEquals, sha256, toHex, type Hash, type Store } from '@hashtree/core
 
 export const MAX_CACHE_BLOCK_BYTES = 2 * 1024 * 1024 + 64
 export const DEFAULT_RAM_CACHE_BYTES = 16 * 1024 * 1024
-export const DEFAULT_IDB_CACHE_BYTES = 48 * 1024 * 1024
+export const DEFAULT_IDB_CACHE_BYTES = 1024 ** 3
 export const P2P_BLOCK_DB_NAME = 'iris-games-p2p-blocks'
 const BLOCKS_STORE = 'blocks'
+const METADATA = 'metadata'
+const TOTALS = 'totals'
 const ACCESS_INDEX = 'lastAccess'
 
 export interface BlockCacheStats {
@@ -27,22 +29,79 @@ export interface BoundedBlockStoreOptions {
 interface StoredRow {
   hash: string
   data: Uint8Array
+}
+
+interface CacheEntry {
+  hash: string
   size: number
   lastAccess: number
 }
 
+// Totals share the metadata store, but have no lastAccess so the LRU skips them.
+function emptyTotals() {
+  return { hash: TOTALS, bytes: 0, count: 0 }
+}
+
 function openCacheDb(dbName: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(dbName, 1)
+    const req = indexedDB.open(dbName, 2)
+    let blocked = false
+    req.onblocked = () => {
+      blocked = true
+      reject(new Error('Cache upgrade blocked'))
+    }
     req.onupgradeneeded = () => {
       const db = req.result
+      const meta = db.createObjectStore(METADATA, { keyPath: 'hash' })
+      meta.createIndex(ACCESS_INDEX, 'lastAccess')
       if (!db.objectStoreNames.contains(BLOCKS_STORE)) {
-        const store = db.createObjectStore(BLOCKS_STORE, { keyPath: 'hash' })
-        store.createIndex(ACCESS_INDEX, 'lastAccess', { unique: false })
+        db.createObjectStore(BLOCKS_STORE, { keyPath: 'hash' })
+        return
+      }
+      // Index the old 48 MiB cache once, preserving already downloaded blocks.
+      const blocks = req.transaction!.objectStore(BLOCKS_STORE)
+      if (blocks.indexNames.contains(ACCESS_INDEX)) blocks.deleteIndex(ACCESS_INDEX)
+      const totals = emptyTotals()
+      const scan = blocks.openCursor()
+      scan.onsuccess = () => {
+        const cursor = scan.result
+        if (!cursor) {
+          meta.put(totals)
+          return
+        }
+        const row = cursor.value as StoredRow & CacheEntry
+        if (row.data instanceof Uint8Array && row.data.length > 0) {
+          meta.put({ hash: row.hash, size: row.data.byteLength, lastAccess: row.lastAccess || 0 })
+          totals.bytes += row.data.byteLength
+          totals.count++
+        } else {
+          cursor.delete()
+        }
+        cursor.continue()
       }
     }
-    req.onsuccess = () => resolve(req.result)
+    req.onsuccess = () => {
+      const db = req.result
+      db.onversionchange = () => db.close()
+      if (blocked) db.close()
+      else resolve(db)
+    }
     req.onerror = () => reject(req.error)
+  })
+}
+
+// Serialize accounting and eviction across tabs. Aborted transactions (e.g.
+// quota exhaustion) leave both the old blocks and their metadata intact.
+function writeCache(db: IDBDatabase, write: (blocks: IDBObjectStore, meta: IDBObjectStore) => void) {
+  return new Promise<boolean>((resolve) => {
+    try {
+      const tx = db.transaction([BLOCKS_STORE, METADATA], 'readwrite')
+      tx.oncomplete = () => resolve(true)
+      tx.onabort = () => resolve(false)
+      write(tx.objectStore(BLOCKS_STORE), tx.objectStore(METADATA))
+    } catch {
+      resolve(false)
+    }
   })
 }
 
@@ -63,11 +122,6 @@ export class BoundedBlockStore implements Store {
   private readonly ram = new Map<string, Uint8Array>()
   private ramBytes = 0
   private idbPromise?: Promise<IDBDatabase | null>
-  private idbBytesEstimate = 0
-  private idbCountEstimate = 0
-  private idbScanned = false
-  private idbWriteChain: Promise<void> = Promise.resolve()
-
   constructor(options: BoundedBlockStoreOptions = {}) {
     this.dbName = options.dbName ?? P2P_BLOCK_DB_NAME
     this.maxBlockBytes = options.maxBlockBytes ?? MAX_CACHE_BLOCK_BYTES
@@ -122,62 +176,6 @@ export class BoundedBlockStore implements Store {
     return true
   }
 
-  private async ensureIdbStats(db: IDBDatabase): Promise<void> {
-    if (this.idbScanned) return
-    this.idbScanned = true
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(BLOCKS_STORE, 'readonly')
-        const store = tx.objectStore(BLOCKS_STORE)
-        let bytes = 0
-        let count = 0
-        const req = store.openCursor()
-        req.onsuccess = () => {
-          const cursor = req.result
-          if (!cursor) return
-          const row = cursor.value as Partial<StoredRow>
-          const sz = typeof row?.size === 'number' && row.size > 0 ? row.size : (row?.data?.byteLength ?? 0)
-          bytes += sz
-          count += 1
-          cursor.continue()
-        }
-        tx.oncomplete = () => {
-          this.idbBytesEstimate = bytes
-          this.idbCountEstimate = count
-          resolve()
-        }
-        tx.onerror = () => resolve()
-      } catch {
-        resolve()
-      }
-    })
-  }
-
-  private async evictIdbIfNeeded(db: IDBDatabase): Promise<void> {
-    if (this.idbBytesEstimate <= this.maxIdbBytes) return
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(BLOCKS_STORE, 'readwrite')
-        const index = tx.objectStore(BLOCKS_STORE).index(ACCESS_INDEX)
-        const req = index.openCursor()
-        req.onsuccess = () => {
-          const cursor = req.result
-          if (!cursor || this.idbBytesEstimate <= this.maxIdbBytes) return
-          const row = cursor.value as Partial<StoredRow>
-          const sz = typeof row?.size === 'number' && row.size > 0 ? row.size : (row?.data?.byteLength ?? 0)
-          cursor.delete()
-          this.idbBytesEstimate = Math.max(0, this.idbBytesEstimate - sz)
-          this.idbCountEstimate = Math.max(0, this.idbCountEstimate - 1)
-          cursor.continue()
-        }
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => resolve()
-      } catch {
-        resolve()
-      }
-    })
-  }
-
   async put(hash: Hash, data: Uint8Array): Promise<boolean> {
     if (!data || data.byteLength <= 0 || data.byteLength > this.maxBlockBytes) return false
     if (!hashEquals(await sha256(data), hash)) return false
@@ -195,42 +193,42 @@ export class BoundedBlockStore implements Store {
     const db = await this.getDb()
     if (!db) return !hadRam
 
+    if (copy.byteLength > this.maxIdbBytes) return !hadRam
     let inserted = false
-    const op = this.idbWriteChain.then(async () => {
-      await this.ensureIdbStats(db)
-      const now = Date.now()
-      await new Promise<void>((resolve) => {
-        try {
-          const tx = db.transaction(BLOCKS_STORE, 'readwrite')
-          const store = tx.objectStore(BLOCKS_STORE)
-          const getReq = store.get(key)
-          getReq.onsuccess = () => {
-            const existing = getReq.result as StoredRow | undefined
-            if (existing) {
-              if (now - existing.lastAccess > 30_000) {
-                store.put({ ...existing, lastAccess: now })
-              }
-            } else {
-              inserted = true
-              const row: StoredRow = { hash: key, data: copy, size: copy.byteLength, lastAccess: now }
-              store.put(row)
-              this.idbBytesEstimate += copy.byteLength
-              this.idbCountEstimate += 1
-            }
-          }
-          tx.oncomplete = () => resolve()
-          tx.onerror = () => resolve()
-        } catch {
-          resolve()
+    const saved = await writeCache(db, (blocks, meta) => {
+      const lookup = meta.get(key)
+      const usage = meta.get(TOTALS)
+      usage.onsuccess = () => {
+        const now = Date.now()
+        const existing = lookup.result as CacheEntry | undefined
+        if (existing) {
+          if (now - existing.lastAccess > 60_000) meta.put({ ...existing, lastAccess: now })
+          return
         }
-      })
-      if (this.idbBytesEstimate > this.maxIdbBytes) {
-        await this.evictIdbIfNeeded(db)
+        const totals = usage.result ?? emptyTotals()
+        const insert = () => {
+          blocks.put({ hash: key, data: copy })
+          meta.put({ hash: key, size: copy.byteLength, lastAccess: now })
+          totals.bytes += copy.byteLength
+          totals.count++
+          meta.put(totals)
+          inserted = true
+        }
+        if (totals.bytes + copy.byteLength <= this.maxIdbBytes) return insert()
+        const oldest = meta.index(ACCESS_INDEX).openCursor()
+        oldest.onsuccess = () => {
+          const cursor = oldest.result
+          if (!cursor || totals.bytes + copy.byteLength <= this.maxIdbBytes) return insert()
+          const entry = cursor.value as CacheEntry
+          blocks.delete(entry.hash)
+          cursor.delete()
+          totals.bytes -= entry.size
+          totals.count--
+          cursor.continue()
+        }
       }
     })
-    this.idbWriteChain = op.catch(() => {})
-    await op
-    return inserted || !hadRam
+    return (saved && inserted) || !hadRam
   }
 
   async get(hash: Hash): Promise<Uint8Array | null> {
@@ -241,23 +239,21 @@ export class BoundedBlockStore implements Store {
     const db = await this.getDb()
     if (!db) return null
 
-    const row = await new Promise<StoredRow | null>((resolve) => {
+    const { row, entry } = await new Promise<{ row?: StoredRow, entry?: CacheEntry }>((resolve) => {
       try {
-        const tx = db.transaction(BLOCKS_STORE, 'readonly')
-        const req = tx.objectStore(BLOCKS_STORE).get(key)
-        req.onsuccess = () => {
-          const value = req.result as StoredRow | undefined
-          if (value && value.data instanceof Uint8Array) resolve(value)
-          else resolve(null)
-        }
-        req.onerror = () => resolve(null)
+        const tx = db.transaction([BLOCKS_STORE, METADATA], 'readonly')
+        const data = tx.objectStore(BLOCKS_STORE).get(key)
+        const info = tx.objectStore(METADATA).get(key)
+        tx.oncomplete = () => resolve({ row: data.result, entry: info.result })
+        tx.onabort = () => resolve({})
       } catch {
-        resolve(null)
+        resolve({})
       }
     })
     if (!row) return null
 
     if (
+      !(row.data instanceof Uint8Array) ||
       row.data.byteLength <= 0 ||
       row.data.byteLength > this.maxBlockBytes ||
       !hashEquals(await sha256(row.data), hash)
@@ -266,28 +262,19 @@ export class BoundedBlockStore implements Store {
       return null
     }
 
-    const clean = copyCompact(row.data)
-    this.putRam(key, clean)
+    this.putRam(key, row.data)
 
-    // Lazily bump lastAccess in IDB (throttled to avoid write amplification on hot blocks).
+    // Touch metadata only. Never resurrect a block cleared by a concurrent tab.
     const now = Date.now()
-    if (now - row.lastAccess > 60_000) {
-      const touch = this.idbWriteChain.then(
-        () =>
-          new Promise<void>((resolve) => {
-            try {
-              const tx = db.transaction(BLOCKS_STORE, 'readwrite')
-              tx.objectStore(BLOCKS_STORE).put({ ...row, lastAccess: now })
-              tx.oncomplete = () => resolve()
-              tx.onerror = () => resolve()
-            } catch {
-              resolve()
-            }
-          }),
-      )
-      this.idbWriteChain = touch.catch(() => {})
+    if (entry && now - entry.lastAccess > 60_000) {
+      void writeCache(db, (_, meta) => {
+        const current = meta.get(key)
+        current.onsuccess = () => {
+          if (current.result?.lastAccess === entry.lastAccess) meta.put({ ...entry, lastAccess: now })
+        }
+      })
     }
-    return clean.slice()
+    return row.data
   }
 
   async has(hash: Hash): Promise<boolean> {
@@ -313,69 +300,50 @@ export class BoundedBlockStore implements Store {
     const db = await this.getDb()
     if (!db) return hadRam
     let existed = false
-    const op = this.idbWriteChain.then(async () => {
-      await this.ensureIdbStats(db)
-      await new Promise<void>((resolve) => {
-        try {
-          const tx = db.transaction(BLOCKS_STORE, 'readwrite')
-          const store = tx.objectStore(BLOCKS_STORE)
-          const getReq = store.get(key)
-          getReq.onsuccess = () => {
-            const existing = getReq.result as StoredRow | undefined
-            if (existing) {
-              existed = true
-              store.delete(key)
-              this.idbBytesEstimate = Math.max(0, this.idbBytesEstimate - existing.size)
-              this.idbCountEstimate = Math.max(0, this.idbCountEstimate - 1)
-            }
-          }
-          tx.oncomplete = () => resolve()
-          tx.onerror = () => resolve()
-        } catch {
-          resolve()
-        }
-      })
+    const deleted = await writeCache(db, (blocks, meta) => {
+      const lookup = meta.get(key)
+      const usage = meta.get(TOTALS)
+      usage.onsuccess = () => {
+        if (!lookup.result) return
+        const totals = usage.result ?? emptyTotals()
+        totals.bytes -= lookup.result.size
+        totals.count--
+        meta.put(totals)
+        meta.delete(key)
+        blocks.delete(key)
+        existed = true
+      }
     })
-    this.idbWriteChain = op.catch(() => {})
-    await op
-    return hadRam || existed
+    return hadRam || (deleted && existed)
   }
 
   async clear(): Promise<void> {
     this.ram.clear()
     this.ramBytes = 0
     const db = await this.getDb()
-    if (!db) return
-    const op = this.idbWriteChain.then(
-      () =>
-        new Promise<void>((resolve) => {
-          try {
-            const tx = db.transaction(BLOCKS_STORE, 'readwrite')
-            tx.objectStore(BLOCKS_STORE).clear()
-            tx.oncomplete = () => {
-              this.idbBytesEstimate = 0
-              this.idbCountEstimate = 0
-              this.idbScanned = true
-              resolve()
-            }
-            tx.onerror = () => resolve()
-          } catch {
-            resolve()
-          }
-        }),
-    )
-    this.idbWriteChain = op.catch(() => {})
-    await op
+    if (db) await writeCache(db, (blocks, meta) => {
+      blocks.clear()
+      meta.clear()
+    })
   }
 
   async stats(): Promise<BlockCacheStats> {
     const db = await this.getDb()
-    if (db) await this.ensureIdbStats(db)
+    const totals = await new Promise<ReturnType<typeof emptyTotals>>((resolve) => {
+      if (!db) return resolve(emptyTotals())
+      try {
+        const req = db.transaction(METADATA).objectStore(METADATA).get(TOTALS)
+        req.onsuccess = () => resolve(req.result ?? emptyTotals())
+        req.onerror = () => resolve(emptyTotals())
+      } catch {
+        resolve(emptyTotals())
+      }
+    })
     return {
       ramBytes: this.ramBytes,
       ramCount: this.ram.size,
-      idbBytes: this.idbBytesEstimate,
-      idbCount: this.idbCountEstimate,
+      idbBytes: totals.bytes,
+      idbCount: totals.count,
       maxRamBytes: this.maxRamBytes,
       maxIdbBytes: this.maxIdbBytes,
     }
@@ -386,7 +354,6 @@ export class BoundedBlockStore implements Store {
     this.ramBytes = 0
     const p = this.idbPromise
     this.idbPromise = undefined
-    this.idbScanned = false
     if (p) {
       void p.then((db) => db?.close()).catch(() => {})
     }

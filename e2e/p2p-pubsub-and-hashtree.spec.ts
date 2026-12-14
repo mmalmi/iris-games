@@ -203,6 +203,8 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
     await expect(page.locator('main')).toContainText(/1 peer connected/i)
     await expect(page.locator('main')).toContainText(/1 block shared/i)
 
+    await expect(page.locator('main')).toContainText('of 1 GiB used')
+
     // Verify narrow mobile viewport has zero horizontal overflow in Settings.
     await page.setViewportSize({ width: 375, height: 740 })
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
