@@ -15,7 +15,9 @@ out="$PWD/../.work/and-build"
 mkdir -p "$out"
 tmp="$(mktemp -d "$out/tmp.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# Android updates ship independently of desktop packages.
+version=0.1.3
+version_code=4
 mkdir -p "$tmp"/{classes,assets/star-catch,dex}
 cargo ndk -t arm64-v8a -P 26 build --release --locked -p iris-games --lib
 "$llvm"/aarch64-linux-android26-clang -std=c17 -Wall -Werror -fPIC -fvisibility=hidden -Os -shared \
@@ -28,7 +30,7 @@ cp ../examples/star-catch/game.json "$tmp/assets/star-catch/"
 rustc ../examples/star-catch/game.rs --crate-type cdylib --target wasm32-unknown-unknown \
   -O -C strip=symbols -C link-arg=--max-memory=67108864 -o "$tmp/assets/star-catch/game.wasm"
 aapt2 compile --dir android/res -o "$tmp/res.zip"
-aapt2 link -I "$sdk" --manifest android/AndroidManifest.xml --version-code 3 --version-name "$version" \
+aapt2 link -I "$sdk" --manifest android/AndroidManifest.xml --version-code "$version_code" --version-name "$version" \
   -A "$tmp/assets" -o "$tmp/resources.apk" "$tmp/res.zip"
 javac -J-XX:ActiveProcessorCount=3 -encoding UTF-8 -g:none --release 8 -classpath "$sdk" \
   -d "$tmp/classes" android/src/*.java

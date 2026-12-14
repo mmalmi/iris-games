@@ -1,0 +1,27 @@
+{
+  "schema": "haps.listing.v1",
+  "channel": "zapstore",
+  "publisher": "a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235",
+  "id": "to.iris.games",
+  "name": "Iris Games",
+  "summary": "Discover multiplayer games, host a session and invite friends to play.",
+  "description": "Iris Games is a multiplayer game platform and social network. Explore a community catalog of games you can play solo or with friends. Build a world together in Voxel Classic or race to dig up treasure in Lanibombers.\n\nHost a peer-to-peer game on your phone and share an invite, or join a friend’s session. The built-in player also opens game links and runs games you import from a folder.\n\nKeep games in your library for offline play. Solo saves stay on your device. For profiles, chat and live streams, visit games.iris.to.\n\nDirect connections can reveal your IP address to other players.",
+  "icon": {
+    "file": "media/iris-games.png",
+    "url": "https://cdn.iris.to/1bfb566cc238dd955425dde0fc0084924ee4a7a2e30da2666c080ca3c506107b.png"
+  },
+  "images": [
+    {
+      "file": "media/android-store.png",
+      "url": "https://cdn.iris.to/46d920b8b248c36f9f4e1693fdaf58b4fd932a630792de165bc0bfb31240c74e.png"
+    },
+    {
+      "file": "media/android-voxel.png",
+      "url": "https://cdn.iris.to/6a11b398da179c84d6b6e9373e8df5a82889cc7e7da7553cb04b77e484983cf8.png"
+    },
+    {
+      "file": "media/android-more.png",
+      "url": "https://cdn.iris.to/546bebb9eb18bb9cd5769bd0cc5a7f450c220c75111b288770405cbccece7b8c.png"
+    }
+  ]
+}

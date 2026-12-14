@@ -18,7 +18,7 @@ rustup target add aarch64-linux-android wasm32-unknown-unknown
 bash native/android/build.sh
 ~~~
 
-The build reads Cargo.lock and compiles Star Catch from source. It creates a zip-aligned, unsigned APK in the ignored .work/and-build directory. Use a separate signing step before installation. The Android version name follows native/Cargo.toml. Increment the version code in build.sh before releasing an update.
+The build reads Cargo.lock and compiles Star Catch from source. It creates a zip-aligned, unsigned APK in the ignored .work/and-build directory. Use a separate signing step before installation. Android updates can ship independently of desktop builds. Increment the version name and code in build.sh before publishing.
 
 ## Verify a signed build
 
@@ -33,4 +33,6 @@ The test checks offline launch, visible feedback from tapping the game, pause, r
 
 ## Zapstore listing
 
-The root `zapstore.yaml` reads a signed `.work/zapstore/iris-games.apk`, a 512 × 512 `icon.png` and two portrait screenshots, `library.png` and `game.png`, from the same directory. Generate the icon with the desktop icon script and use screenshots from the tested APK with a fresh library. Verify the release certificate against the prior release, version code, architecture, APK signature and alignment. Keep signing credentials outside the checkout. Use zsp 0.4.10 with the release commit and verify the signed event references and publicly retrieved bytes before announcing the release.
+The root `zapstore.yaml` reads a signed `.work/zapstore/iris-games.apk` and the reviewed artwork in `listings/media`. Keep the copy and screenshot order in sync with `listings/to.iris.games.json`. Use the live game catalog for the first image. Capture gameplay in a fresh emulator profile. Reopen a saved 3D world after an app update as well as running the offline check.
+
+Verify the certificate against the prior release, version code, architecture, APK signature and alignment. Keep signing credentials outside the checkout. Use zsp 0.4.10 with the release commit. Check the listing against the reviewed source before publishing. The Iris App Store reader requires an explicit `.png` suffix on Iris CDN artwork. Verify each downloaded file against the SHA-256 in its URL. Keep the APK and release references unchanged when editing listing text or artwork.

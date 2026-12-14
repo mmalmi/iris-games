@@ -1,0 +1,23 @@
+{
+  "schema": "haps.listing.v1",
+  "channel": "haps",
+  "publisher": "a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235",
+  "id": "iris-games",
+  "name": "Iris Games",
+  "summary": "Discover multiplayer games, host a session and invite friends to play.",
+  "description": "Iris Games is a multiplayer game platform and social network. Explore a community catalog of games you can play solo or with friends. Build a world together in Voxel Classic or race to dig up treasure in Lanibombers.\n\nBrowse games by creator, open a shared game link or import a game you made. Play solo offline, meet other players in the lobby and invite friends to a peer-to-peer multiplayer session.\n\nThe desktop player runs on Mac, Linux and Windows. Visit games.iris.to to watch live games or stream your own.",
+  "icon": {
+    "file": "media/iris-games.png",
+    "url": "https://cdn.iris.to/1bfb566cc238dd955425dde0fc0084924ee4a7a2e30da2666c080ca3c506107b.png"
+  },
+  "images": [
+    {
+      "file": "media/mac-store.png",
+      "url": "https://cdn.iris.to/76a66e210cbf69971db6b8f88660a511898839cfcf6a10b8e36beb236bd317cc.png"
+    },
+    {
+      "file": "media/mac-voxel.png",
+      "url": "https://cdn.iris.to/8d1f24972a9f9862f04d54df17b79d2fd75b54c11b4dc2067ccd7e5d2d9a5374.png"
+    }
+  ]
+}

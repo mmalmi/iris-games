@@ -26,6 +26,29 @@ fn tag<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
     let value = tags.next()?.content()?;
     tags.next().is_none().then_some(value)
 }
+// A gallery can contain several image tags. Only the first supported
+// content hash is needed. Identity and release tags still require uniqueness.
+fn cover(tags: &nostr::Tags) -> Option<[u8; 32]> {
+    tags.iter()
+        .filter(|t| t.as_slice().first().is_some_and(|s| s == "image"))
+        .filter_map(|t| t.content())
+        .find_map(crate::covers::digest)
+}
+
+#[test]
+fn selects_one_pinned_cover_from_a_gallery() {
+    let first = format!("https://cdn.iris.to/{}.png", "ab".repeat(32));
+    let next = format!("https://cdn.iris.to/{}.webp", "cd".repeat(32));
+    let tags = nostr::Tags::parse([
+        ["icon", next.as_str()],
+        ["image", "https://example.org/cover.png"],
+        ["image", first.as_str()],
+        ["image", next.as_str()],
+    ])
+    .unwrap();
+    assert_eq!(cover(&tags), Some([0xab; 32]));
+}
+
 impl Listing {
     fn select(event: Event, name: String, version: Option<&str>) -> Option<Self> {
         let head: Value = serde_json::from_str(&event.content).ok()?;
@@ -138,10 +161,7 @@ pub async fn resolve(r: &Reader, a: Address, library: &Path) -> Result<Value> {
         discover(r, &a).await
     };
     if !a.play {
-        let art = games
-            .iter()
-            .map(|g| tag(&g.event, "image").and_then(crate::covers::digest))
-            .collect();
+        let art = games.iter().map(|g| cover(&g.event.tags)).collect();
         let profiles = crate::names::profiles(
             r,
             games

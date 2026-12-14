@@ -15,6 +15,9 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     private TextView status;
     private String title, mode, id;
     private volatile String invite;
+    // ART’s default Java thread stack is too small for the native interpreter
+    // and shader compiler on larger 3D games. Reserve space on this thread only.
+    private static final long GAME_STACK_BYTES = 8L << 20;
     private Thread worker;
     private final Object clock = new Object();
     private volatile boolean running, paused, muted;
@@ -124,7 +127,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         running = true;
         invite = null;
         Surface surface = holder.getSurface();
-        worker = new Thread(() -> gameLoop(surface), "Iris Game");
+        worker = new Thread(null, () -> gameLoop(surface), "Iris Game", GAME_STACK_BYTES);
         worker.start();
     }
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {

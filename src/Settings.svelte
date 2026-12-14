@@ -553,14 +553,17 @@
       </SettingsGroupItem>
     </SettingsGroup>
     <p class="native-note">
-      <a href="https://appstore.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-games" target="_blank" rel="noreferrer">Desktop app on Haps</a>
-      · <a href="https://zapstore.dev/apps/to.iris.games" target="_blank" rel="noreferrer">Android app on Zapstore</a>
+      <a href="https://appstore.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-games" target="_blank" rel="noreferrer">Desktop app on Iris App Store</a>
+      <a href="https://zapstore.dev/apps/to.iris.games" target="_blank" rel="noreferrer">Android app on Zapstore</a>
     </p>
   </div>
 </div>
 
 <style>
   .native-note {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 16px;
     margin: 0;
     font-size: 13px;
     color: var(--iris-settings-muted);

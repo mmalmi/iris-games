@@ -14,6 +14,19 @@ import { buildPublishedWasmGame, makeWasmFiles } from '../tests/wasm-fixture'
 
 const catalog = 'https://games.iris.to'
 
+test('Settings links to Iris App Store and Zapstore on small screens', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 })
+  await page.routeWebSocket('**/*', socket => socket.close())
+  await page.goto('/#/settings')
+  await expect(page.getByRole('link', { name: 'Desktop app on Iris App Store', exact: true })).toHaveAttribute(
+    'href', /^https:\/\/appstore\.iris\.to\/#\/[^/]+\/iris-games$/,
+  )
+  await expect(page.getByRole('link', { name: 'Android app on Zapstore' })).toHaveAttribute(
+    'href', 'https://zapstore.dev/apps/to.iris.games',
+  )
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+})
+
 test('library, games and shared links stay on Games and load the player on demand', async ({
   page,
   baseURL,

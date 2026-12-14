@@ -244,3 +244,21 @@ fn suspended_step_keeps_one_input_and_hides_partial_output() -> Result<()> {
     assert_eq!(game.save()?.unwrap(), [9; 4]);
     Ok(())
 }
+
+#[test]
+fn restoring_a_world_is_metered_separately_from_init() -> Result<()> {
+    let module = guest(
+        "(i32.store (i32.const 80) (i32.const 768)) (i32.store (i32.const 84) (i32.const 1))",
+        "",
+        r#"(func (export "load_save") (param i32) (result i32)
+              (local $i i32)
+              (local.set $i (i32.const 80000000))
+              (loop $rebuild
+                (i32.store (i32.const 512) (i32.add (local.get $i) (i32.load (i32.const 512))))
+                (br_if $rebuild (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+              (i32.load8_u (i32.const 768)))"#,
+    );
+    let game = Runtime::new(&module, 1, &[], Some(&[1]), 0)?;
+    assert!(game.store.get_fuel()? <= SLICE);
+    Ok(())
+}

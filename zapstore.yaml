@@ -2,18 +2,21 @@ repository: https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3a
 pubkey: npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag
 release_source: .work/zapstore/iris-games.apk
 name: Iris Games
-summary: Play small games offline or invite friends to join.
+summary: Discover multiplayer games, host a session and invite friends to play.
 description: |-
-  Tap to catch a star as it crosses the gate. Catch five in a row to win. Star Catch comes with Iris Games and works offline.
+  Iris Games is a multiplayer game platform and social network. Explore a community catalog of games you can play solo or with friends. Build a world together in Voxel Classic or race to dig up treasure in Lanibombers.
 
-  Browse the store, open an Iris Games link or import a game folder. Installed games and solo saves stay on your device. In multiplayer games, host a session and share the invite with friends. Direct connections may reveal your IP address to other players.
+  Host a peer-to-peer game on your phone and share an invite, or join a friend’s session. The built-in player also opens game links and runs games you import from a folder.
 
-  This Android preview supports 64-bit ARM devices. Use the web player for profiles, chat and livestreams.
+  Keep games in your library for offline play. Solo saves stay on your device. For profiles, chat and live streams, visit games.iris.to.
+
+  Direct connections can reveal your IP address to other players.
 website: https://games.iris.to/
-icon: .work/zapstore/icon.png
+icon: listings/media/iris-games.png
 images:
-  - .work/zapstore/library.png
-  - .work/zapstore/game.png
+  - listings/media/android-store.png
+  - listings/media/android-voxel.png
+  - listings/media/android-more.png
 tags:
   - games
   - multiplayer

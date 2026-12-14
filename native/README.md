@@ -6,7 +6,7 @@ This preview plays the same zero-import `wasm-v1` games as the browser. The Rust
 
 In the [web player](https://games.iris.to/), open **Settings** for the desktop and Android downloads. You can keep playing in your browser after installing. Regular Games links stay on the web. **Open in app** uses the separate Iris Games scheme.
 
-Haps handles installation and updates on Mac (Apple Silicon and Intel), Linux (x64 and ARM64) and Windows (x64). Zapstore handles Android (ARM64). The player has no separate background updater. The Mac app is ad hoc signed and has no Apple notarization. The Windows executable has no Authenticode signature. Review the [security notes](AUDIT.md) before installation.
+Get the desktop player from Iris App Store. Haps handles installation and updates on Mac (Apple Silicon and Intel), Linux (x64 and ARM64) and Windows (x64). Zapstore handles Android (ARM64). The player has no separate background updater. The Mac app is ad hoc signed and has no Apple notarization. The Windows executable has no Authenticode signature. Review the [security notes](AUDIT.md) before installation.
 
 ## Desktop profiles and settings
 

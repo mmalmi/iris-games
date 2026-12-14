@@ -29,6 +29,9 @@ const PER_FRAME: Duration = Duration::from_millis(50);
 // Games can unpack data in load_asset or defer the work to init. Charge
 // both against one startup budget, independent of how a game splits its files.
 const BASE_FUEL: u64 = 500_000_000;
+// Restoring a small seed can regenerate a whole world. This allowance is
+// independent of unused pack fuel and shares the original startup deadline.
+const RESTORE_FUEL: u64 = 2_000_000_000;
 const MAX_PACK_FUEL: u64 = 16_000_000_000;
 const STARTUP_TIME: Duration = Duration::from_secs(4);
 
@@ -162,10 +165,16 @@ impl Runtime {
         if let (Some(load), Some(data)) = (load_save, save.filter(|s| !s.is_empty())) {
             ensure!(data.len() <= h[21] as usize, "Save exceeds game capacity");
             memory.write(&mut store, h[20] as usize, data)?;
-            ensure!(
-                load.call(&mut store, data.len() as u32)? != 0,
-                "Game rejected save"
-            );
+            let mut remaining = RESTORE_FUEL;
+            let accepted = metered_call(
+                &mut store,
+                &load,
+                data.len() as u32,
+                &mut remaining,
+                deadline,
+            )
+            .context("Game save restoration failed")?;
+            ensure!(accepted != 0, "Game rejected save");
         }
         Ok(Self {
             store,
