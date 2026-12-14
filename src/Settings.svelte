@@ -170,6 +170,20 @@
   </header>
 
   <div class="groups">
+    {#if viewer}
+      <SettingsGroup title="Profile">
+        <SettingsGroupItem isLast={true}>
+          {#await import('./ProfileEditor.svelte')}
+            <p class="empty-note" role="status">Loading profile editor…</p>
+          {:then { default: ProfileEditor }}
+            <ProfileEditor pubkey={viewer} />
+          {:catch}
+            <p class="empty-note" role="alert">Couldn’t load profile editor.</p>
+          {/await}
+        </SettingsGroupItem>
+      </SettingsGroup>
+    {/if}
+
     <SettingsGroup title="Playtime">
       <SettingsGroupItem>
         <label class="row toggle-row">

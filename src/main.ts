@@ -18,6 +18,9 @@ window.addEventListener('vite:preloadError', (event) => {
   }
 })
 
+if (location.pathname === '/create/' || location.pathname === '/create.html') {
+  history.replaceState(history.state, '', '/create' + location.search + location.hash)
+}
 if (!location.hash) {
   const pin = previousPin(location.search)
   if (pin !== location.search) history.replaceState(history.state, '', pin)
@@ -27,4 +30,6 @@ const initialRoute = classifyRoute(location)
 const initialStore =
   initialRoute.kind === 'library' ? (await import('./Games.svelte')).default : null
 
-mount(Shell, { target: document.getElementById('app')!, props: { initialStore } })
+const target = document.getElementById('app')!
+target.replaceChildren()
+mount(Shell, { target, props: { initialStore } })

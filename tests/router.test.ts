@@ -69,6 +69,14 @@ test('classifies store, listing, settings, Pond Hop, and third-party game routes
     classifyRoute({ origin: 'http://127.0.0.1:5173', pathname: '/', search: '?settings', hash: '' }),
     { kind: 'library', view: 'settings', url: '/?settings', hash: '' },
   )
+  assert.deepEqual(
+    classifyRoute({ origin: GAMES_ORIGIN, pathname: '/create', search: '', hash: '' }),
+    { kind: 'library', view: 'create', url: '/create', hash: '' },
+  )
+  assert.deepEqual(
+    classifyRoute({ origin: 'http://127.0.0.1:5173', pathname: '/create/', search: '', hash: '#wasm-v1-abi' }),
+    { kind: 'library', view: 'create', url: '/create/#wasm-v1-abi', hash: '#wasm-v1-abi' },
+  )
 
   const pondRoute = classifyRoute({
     origin: GAMES_ORIGIN,
@@ -122,6 +130,10 @@ test('classifies store, listing, settings, Pond Hop, and third-party game routes
   )
   assert.equal(
     isDockableMenuRoute(classifyRoute({ origin: GAMES_ORIGIN, pathname: '/', search: '?settings', hash: '' })),
+    true,
+  )
+  assert.equal(
+    isDockableMenuRoute(classifyRoute({ origin: GAMES_ORIGIN, pathname: '/create', search: '', hash: '' })),
     true,
   )
 })

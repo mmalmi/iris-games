@@ -31,7 +31,8 @@
   $: if (active && panel === 'login') signInPromise ??= import('./SignIn.svelte')
   let active = false,
     chatStarted = false,
-    standaloneLogin = false
+    standaloneLogin = false,
+    editingProfile = false
   let dmPubkey: string | null = null
   let request: AbortController | undefined
   function restore() {
@@ -54,6 +55,7 @@
   function login() {
     request?.abort()
     standaloneLogin = false
+    editingProfile = false
     panel = 'login'
   }
   async function logout() {
@@ -61,6 +63,7 @@
     await iris.signOut({ localOnly: true })
     iris.destroy()
     account = undefined
+    editingProfile = false
     if (standaloneLogin) close()
   }
   export function close() {
@@ -68,6 +71,7 @@
     dialog?.close()
     active = false
     standaloneLogin = false
+    editingProfile = false
     pause(false)
   }
   export function isOpen() {
@@ -85,6 +89,7 @@
       standaloneLogin = false
     }
     panel = tab
+    editingProfile = false
     if (tab === 'friends') restore()
     if (tab === 'chat') {
       chatStarted = true
@@ -132,7 +137,7 @@
 <svelte:window onkeydown={keyboard} />
 <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <dialog
-  aria-label={panel === 'login' && account ? 'Your profile' : names[panel]}
+  aria-label={panel === 'login' && account ? (editingProfile ? 'Edit profile' : 'Your profile') : names[panel]}
   bind:this={dialog}
   onclick={onDialogClick}
   oncancel={(e) => {
@@ -141,7 +146,15 @@
   }}
 >
   <div class="head">
-    <h2>{panel === 'invite' ? 'Invite to play' : panel === 'login' && account ? 'Your profile' : names[panel]}</h2>
+    <h2>
+      {panel === 'invite'
+        ? 'Invite to play'
+        : panel === 'login' && account
+          ? editingProfile
+            ? 'Edit profile'
+            : 'Your profile'
+          : names[panel]}
+    </h2>
     <button aria-label="Close" onclick={close}><Icon name="close" /></button>
   </div>
   {#if panel !== 'login'}
@@ -176,10 +189,37 @@
     </div>
   {/if}
   {#if active}
-    {#if panel === 'login' && signInPromise}
+    {#if panel === 'login' && editingProfile && account}
+      <div class="edit-profile-wrap">
+        {#await import('./ProfileEditor.svelte')}
+          <div class="panel-loading login-loading" role="status">Loading profile editor…</div>
+        {:then { default: ProfileEditor }}
+          <ProfileEditor
+            pubkey={account.pubkey}
+            compact
+            onCancel={() => (editingProfile = false)}
+            onSaved={(_ev, fields) => {
+              if (account && fields.name) account = { ...account, name: fields.name }
+              editingProfile = false
+            }}
+          />
+        {:catch}<p role="alert">Couldn’t load profile editor.</p>{/await}
+      </div>
+    {:else if panel === 'login' && signInPromise}
       {#await signInPromise}
         <div class="panel-loading login-loading" role="status">Loading sign-in…</div>
       {:then SignIn}
+        {#if account}
+          <button
+            class="edit-profile-btn"
+            type="button"
+            data-testid="account-edit-profile"
+            onclick={() => (editingProfile = true)}
+          >
+            <Icon name="pen" size={16} />
+            Edit profile
+          </button>
+        {/if}
         <svelte:component
           this={SignIn.default}
           current={account}
@@ -375,6 +415,20 @@
   .pick {
     width: 100%;
     font-weight: 550;
+  }
+  .edit-profile-wrap {
+    margin-top: 16px;
+  }
+  .edit-profile-btn {
+    width: 100%;
+    margin-top: 14px;
+    font-weight: 640;
+    color: #101125;
+    background: var(--green);
+  }
+  .edit-profile-btn:hover {
+    background: var(--green);
+    filter: brightness(1.06);
   }
   .signout {
     width: 100%;

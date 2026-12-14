@@ -73,6 +73,7 @@
   let dialog = $state<HTMLDialogElement | undefined>(undefined)
   let actionError = $state('')
   let actionNotice = $state('')
+  let editing = $state(false)
   let livePresence = $state<FriendPresence | null>(null)
   let fetchAbort: AbortController | undefined
 
@@ -90,6 +91,7 @@
       if (!el.open) el.showModal()
       actionError = ''
       actionNotice = ''
+      editing = false
       livePresence = null
       fetchAbort?.abort()
       const abort = new AbortController()
@@ -118,6 +120,7 @@
       }
     } else {
       fetchAbort?.abort()
+      editing = false
       if (el.open) el.close()
     }
   })
@@ -348,7 +351,44 @@
         </button>
       </div>
 
-      {#if !isSelf}
+      {#if isSelf}
+        {#if editing}
+          <div class="editor-panel">
+            {#await import('./ProfileEditor.svelte')}
+              <p class="privacy-note" role="status">Loading profile editor…</p>
+            {:then { default: ProfileEditor }}
+              <ProfileEditor
+                pubkey={validPubkey}
+                compact
+                onCancel={() => (editing = false)}
+                onSaved={() => {
+                  editing = false
+                  actionError = ''
+                  actionNotice = 'Profile saved.'
+                }}
+              />
+            {:catch}
+              <p class="privacy-note error" role="alert">Couldn’t load profile editor.</p>
+            {/await}
+          </div>
+        {:else}
+          <div class="actions">
+            <button
+              type="button"
+              class="edit-profile-btn"
+              data-testid="profile-edit"
+              onclick={() => {
+                actionError = ''
+                actionNotice = ''
+                editing = true
+              }}
+            >
+              <Icon name="pen" size={15} />
+              Edit profile
+            </button>
+          </div>
+        {/if}
+      {:else}
         {#if effectiveFriendState === 'incoming' && onAcceptFriendRequest}
           <div class="friend-req-bar" data-testid="profile-friend-incoming">
             <span>Sent you a friend request (mutual favorite)</span>
@@ -506,7 +546,7 @@
         {:else if actionNotice}
           <span class="privacy-note notice" role="status">{actionNotice}</span>
         {:else}
-          <span class="privacy-note">Follow is public · Favorite is private</span>
+          <span class="privacy-note">{isSelf ? 'Your public Nostr profile' : 'Follow is public · Favorite is private'}</span>
         {/if}
         {#if socialUrl}
           <a href={socialUrl} target="_blank" rel="noopener noreferrer" class="social-link">
@@ -829,6 +869,29 @@
   }
   .msg-btn.primary:hover {
     background: #d5ff7834;
+  }
+  .edit-profile-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 38px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 999px;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 660;
+    cursor: pointer;
+    background: #d5ff78;
+    color: #101125;
+    transition: filter 0.14s;
+  }
+  .edit-profile-btn:hover {
+    filter: brightness(1.06);
+  }
+  .editor-panel {
+    padding: 2px 0 4px;
   }
 
   .privacy-note {

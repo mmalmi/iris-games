@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  buildCreateOutputs,
+  extractBundleHeadTags,
+  renderMarkdown,
+  rewriteDocHref,
+} from '../scripts/create-page.ts'
+
+test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sitemap.xml and /docs/* from docs/', () => {
+  const sampleIndex = `<!doctype html><html><head><script type="module" crossorigin src="./assets/index-12345678.js"></script><link rel="stylesheet" crossorigin href="./assets/index-abcdefgh.css"></head></html>`
+  const headTags = extractBundleHeadTags(sampleIndex)
+  assert.ok(headTags.includes('<script type="module" crossorigin src="/assets/index-12345678.js"></script>'))
+  assert.ok(headTags.includes('href="/assets/index-abcdefgh.css"'))
+
+  const outputs = buildCreateOutputs(undefined, undefined, headTags)
+  assert.deepEqual(
+    [...outputs.keys()].sort(),
+    ['create.html', 'create.md', 'docs/games.md', 'docs/wasm-v1.md', 'llms.txt', 'og-image.webp', 'robots.txt', 'sitemap.xml'],
+  )
+
+  const dec = new TextDecoder('utf-8', { fatal: true })
+  const html = dec.decode(outputs.get('create.html')!)
+  const md = dec.decode(outputs.get('create.md')!)
+  const llms = dec.decode(outputs.get('llms.txt')!)
+  const robots = dec.decode(outputs.get('robots.txt')!)
+  const sitemap = dec.decode(outputs.get('sitemap.xml')!)
+
+  // Zero github.com links anywhere in generated text outputs.
+  for (const [name, bytes] of outputs) {
+    if (name.endsWith('.webp')) continue
+    assert.equal(dec.decode(bytes).includes('github.com'), false, `${name} must not link to github.com`)
+  }
+
+  // Same essential workflow instructions appear in pre-rendered HTML and raw Markdown.
+  for (const token of [
+    'https://games.iris.to/create',
+    'https://appstore.iris.to/install.sh',
+    'htree://self/my-game',
+    'https://git.iris.to/',
+    'haps pack',
+    'haps publish',
+    'https://games.iris.to/?listing=',
+    'https://games.iris.to/?game=',
+    'wasm-v1',
+    'AbiHeader',
+    'STEP_OPEN_MULTIPLAYER',
+  ]) {
+    assert.ok(html.includes(token), `create.html missing ${token}`)
+    assert.ok(md.includes(token), `create.md missing ${token}`)
+  }
+
+  // SEO metadata: canonical, Open Graph, Twitter Card, JSON-LD TechArticle, and alternate markdown/llms links.
+  assert.ok(html.includes('<link rel="canonical" href="https://games.iris.to/create" />'))
+  assert.ok(html.includes('<link rel="alternate" type="text/markdown" href="/create.md"'))
+  assert.ok(html.includes('<link rel="alternate" type="text/plain" href="/llms.txt"'))
+  assert.ok(html.includes('property="og:image" content="https://games.iris.to/og-image.webp"'))
+  assert.ok(html.includes('"@type":"TechArticle"'))
+  assert.ok(html.includes('src="/assets/index-12345678.js"'))
+
+  // No broken relative ../ paths survive in rendered HTML or create.md.
+  assert.equal(html.includes('href="../'), false)
+  assert.equal(md.includes('](../'), false)
+
+  // Discovery files point cleanly to canonical https://games.iris.to URLs.
+  assert.ok(robots.includes('Sitemap: https://games.iris.to/sitemap.xml'))
+  assert.ok(sitemap.includes('<loc>https://games.iris.to/</loc>'))
+  assert.ok(sitemap.includes('<loc>https://games.iris.to/create</loc>'))
+  assert.ok(llms.includes('https://games.iris.to/create'))
+  assert.ok(llms.includes('https://games.iris.to/create.md'))
+  assert.ok(llms.includes('https://games.iris.to/docs/wasm-v1.md'))
+  assert.ok(llms.includes('https://git.iris.to/agents.html'))
+  assert.ok((outputs.get('og-image.webp')?.byteLength ?? 0) > 1000)
+})
+
+test('renderMarkdown escapes raw HTML and rewrites relative repo links to git.iris.to', () => {
+  const html = renderMarkdown('# Title\n\nCheck `<script>alert(1)</script>` and [policy](../src/wasm-policy.ts).')
+  assert.equal(html.includes('<script>alert'), false)
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+  assert.ok(
+    html.includes(
+      'https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/src/wasm-policy.ts',
+    ),
+  )
+  assert.equal(rewriteDocHref('wasm-v1.md', 'html'), '#wasm-v1-abi')
+  assert.equal(rewriteDocHref('wasm-v1.md', 'markdown'), 'https://games.iris.to/docs/wasm-v1.md')
+})

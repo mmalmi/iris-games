@@ -49,7 +49,9 @@
   import type { Launch } from './game-import'
   import { shelf, previousPin } from './shelf'
   import {
+    createRoute,
     gameLibrary,
+    hasCreateLink,
     hasListingLink,
     hasPackageLink,
     hasSettingsLink,
@@ -67,7 +69,7 @@
   export let routeTick = 0
   export let hasBackgroundGame = false
   let lastRouteTick = routeTick
-  type StoreView = 'store' | 'listing' | 'settings'
+  type StoreView = 'store' | 'listing' | 'settings' | 'create'
   function tryParseListing(search: string): ListingAddress | null {
     try {
       return parseListingAddress(search)
@@ -76,7 +78,13 @@
     }
   }
   let linked = hasPackageLink()
-  let view: StoreView = hasSettingsLink() ? 'settings' : hasListingLink() ? 'listing' : 'store'
+  let view: StoreView = hasSettingsLink()
+    ? 'settings'
+    : hasListingLink()
+      ? 'listing'
+      : hasCreateLink()
+        ? 'create'
+        : 'store'
   let listingAddress: ListingAddress | null = view === 'listing' ? tryParseListing(location.search) : null
   let inviteOverride: { name: string; link: string } | undefined = undefined
 
@@ -97,6 +105,9 @@
     } else if (hasListingLink()) {
       view = 'listing'
       listingAddress = tryParseListing(location.search)
+    } else if (hasCreateLink()) {
+      view = 'create'
+      listingAddress = null
     } else {
       view = 'store'
       listingAddress = null
@@ -129,18 +140,25 @@
     inviteOverride = undefined
     view = 'store'
     listingAddress = null
-    if (hasListingLink() || hasSettingsLink() || linked) {
+    if (hasListingLink() || hasSettingsLink() || hasCreateLink() || linked) {
       history.pushState(null, '', gameLibrary)
       linked = false
     }
     ensureCatalogStarted()
     window.scrollTo(0, 0)
   }
+  function openCreate() {
+    inviteOverride = undefined
+    view = 'create'
+    listingAddress = null
+    if (!hasCreateLink() || location.search) history.pushState(null, '', createRoute)
+    window.scrollTo(0, 0)
+  }
   function openSettings() {
     inviteOverride = undefined
     view = 'settings'
     listingAddress = null
-    if (!hasSettingsLink()) history.pushState(null, '', settingsRoute)
+    if (!hasSettingsLink() || hasCreateLink()) history.pushState(null, '', settingsRoute)
     window.scrollTo(0, 0)
   }
   function openListingByAddress(author: string, packageName: string) {
@@ -154,7 +172,7 @@
     }
     listingAddress = target
     view = 'listing'
-    if (location.search !== nextQuery) history.pushState(null, '', './' + nextQuery)
+    if (location.pathname !== '/' || location.search !== nextQuery) history.pushState(null, '', '/' + nextQuery)
     window.scrollTo(0, 0)
   }
   function openListingGame(game: StoreGame) {
@@ -165,6 +183,11 @@
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
     e.preventDefault()
     openStore()
+  }
+  function handleCreateLink(e: MouseEvent) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+    e.preventDefault()
+    openCreate()
   }
   function handleSettingsLink(e: MouseEvent) {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
@@ -531,7 +554,7 @@
   {#if view === 'store'}
     <title>Iris Games</title>
   {/if}
-  <link rel="icon" href="./games.svg" />
+  <link rel="icon" href="/games.svg" />
 </svelte:head>
 
 <svelte:window onkeydown={shortcut} />
@@ -540,7 +563,7 @@
     <div class="rail">
       <h1>
         <a class="brand-link" href={gameLibrary} onclick={handleStoreLink}
-          ><img alt="" src="./games.svg" width="38" height="38" />Iris Games</a
+          ><img alt="" src="/games.svg" width="38" height="38" />Iris Games</a
         >
       </h1>
       <nav>
@@ -560,25 +583,13 @@
         <button class="live" aria-label="Live streams" onclick={() => (live = true)}
           ><Icon name="live" size={18} />Live</button
         >
-        {#if browsing}
-          <button class="add" popovertarget="add-game"><Icon name="plus" size={17} />Add game</button>
-        {/if}
+        <a
+          class="add"
+          aria-current={view === 'create' ? 'page' : undefined}
+          href={createRoute}
+          onclick={handleCreateLink}><Icon name="plus" size={17} />Add game</a
+        >
       </nav>
-      {#if browsing}
-        <div id="add-game" popover="auto">
-          <button
-            aria-label={opening ? 'Opening…' : 'Open game folder'}
-            popovertarget="add-game"
-            popovertargetaction="hide"
-            onclick={() => picker.click()}
-            disabled={opening}><Icon name="folder" size={17} />{opening ? 'Opening…' : 'Open folder'}</button
-          >
-          <a
-            href="https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games/docs/games.md"
-            ><Icon name="external" size={16} />Create a game</a
-          >
-        </div>
-      {/if}
       <div class="tools">
         <button
           class="icon-btn"
@@ -661,6 +672,19 @@
         />
       {:catch}
         <p role="alert">Couldn’t load Settings. Refresh to try again.</p>
+      {/await}
+    {:else if view === 'create'}
+      {#await import('./CreateGame.svelte')}
+        <div class="view-loading" aria-busy="true"></div>
+      {:then CreateGame}
+        <svelte:component
+          this={CreateGame.default}
+          {opening}
+          error={message}
+          onOpenFolder={() => picker.click()}
+        />
+      {:catch}
+        <p role="alert">Couldn’t load the Add game guide. Refresh to try again.</p>
       {/await}
     {:else if view === 'listing'}
       {#await import('./GameListing.svelte')}
@@ -889,9 +913,9 @@
         {/each}
       </div>
     </section>
-    <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
     {#if message}<p role="alert">{message}</p>{/if}
     {/if}
+    <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
   </div>
 </main>
 <Community
@@ -1537,41 +1561,7 @@
     padding: 40px 0;
     color: var(--soft);
   }
-  #add-game {
-    position: fixed;
-    inset: 64px 0 auto;
-    margin: 0 auto;
-    padding: 6px;
-    width: 184px;
-    background: #1b1e33;
-    color: #eef0ff;
-    border: 1px solid #ffffff20;
-    border-radius: 16px;
-    box-shadow: 0 12px 32px #0006;
-    font-size: 15px;
-  }
-  @supports (position-area: bottom) {
-    #add-game {
-      inset: auto;
-      position-area: bottom span-left;
-      justify-self: end;
-      margin: 0;
-    }
-  }
-  #add-game > * {
-    width: 100%;
-    justify-content: start;
-    min-height: 42px;
-    padding: 0 12px;
-    gap: 12px;
-    border-radius: 10px;
-  }
-  #add-game > :hover {
-    background: #ffffff10;
-  }
-  #add-game :global(svg) {
-    color: var(--lime);
-  }
+  nav a:hover,
   nav button:hover,
   .tabs button:hover {
     color: white;
@@ -1697,7 +1687,7 @@
     }
   }
   @media (max-width: 640px) {
-    nav a,
+    nav a:not(.add),
     kbd,
     .discovering {
       display: none;

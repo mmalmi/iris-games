@@ -1,8 +1,9 @@
 import { shelf, previousPin } from './shelf'
 export const gamesOrigin = 'https://games.iris.to'
 export const onGames = location.origin === gamesOrigin
-export const gameLibrary = onGames ? gamesOrigin + '/' : './'
-export const settingsRoute = './?settings'
+export const gameLibrary = onGames ? gamesOrigin + '/' : '/'
+export const settingsRoute = '/?settings'
+export const createRoute = '/create'
 if (!location.hash) {
   const pin = previousPin(location.search)
   if (pin !== location.search) history.replaceState(null, '', pin)
@@ -38,6 +39,11 @@ export function hasListingLink() {
 
 export function hasSettingsLink() {
   return !location.hash && new URLSearchParams(location.search).has('settings')
+}
+
+export function hasCreateLink() {
+  const p = location.pathname
+  return p === '/create' || p === '/create/' || p === '/create.html'
 }
 
 export function showLibrary() {

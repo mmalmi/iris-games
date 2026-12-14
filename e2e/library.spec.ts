@@ -40,16 +40,9 @@ test('library, games and shared links stay on Games and load the player on deman
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
   await expect(page.locator('footer')).toHaveCount(0)
   await expect(page.getByRole('region', { name: 'Recently played' })).toHaveCount(0)
-  const add = page.getByRole('button', { name: 'Add game' })
-  await add.click()
+  const add = page.getByRole('link', { name: 'Add game' })
+  await expect(add).toHaveAttribute('href', '/create')
   await expect(page.getByRole('button', { name: 'Browse Haps' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Open game folder' })).toBeVisible()
-  await expect(page.getByRole('link', { name: 'Create a game' })).toHaveAttribute(
-    'href',
-    /^https:\/\/git\.iris\.to\/#\/npub1[a-z0-9]+\/iris-games\/docs\/games\.md$/,
-  )
-  await page.keyboard.press('Escape')
-  await expect(page.getByRole('link', { name: 'Create a game' })).toBeHidden()
   await expect(page.getByRole('link', { name: 'Pond Hop', exact: true })).toHaveAttribute(
     'href',
     /^\.\/\?listing=npub1[a-z0-9]{58}\/pond-hop$/,
@@ -76,6 +69,74 @@ test('library, games and shared links stay on Games and load the player on deman
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
   await page.unrouteAll({ behavior: 'wait' })
   expect(unexpected).toEqual([])
+})
+
+test('Add game tab renders at /create with static HTML for agents, local folder opener, and SEO files', async ({
+  page,
+  baseURL,
+}) => {
+  const pageErrors: string[] = []
+  page.on('pageerror', (err) => pageErrors.push(err.message))
+  await page.routeWebSocket('**/*', (ws) => {
+    ws.onMessage((raw) => {
+      const [type, id] = JSON.parse(String(raw))
+      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+
+  // Raw HTML response at /create contains complete instructions & SEO metadata without running JavaScript.
+  const rawHtmlRes = await page.request.get(baseURL + '/create')
+  expect(rawHtmlRes.status()).toBe(200)
+  const rawHtml = await rawHtmlRes.text()
+  expect(rawHtml).toContain('Create and publish a game on Iris Games')
+  expect(rawHtml).toContain('htree://self/my-game')
+  expect(rawHtml).toContain('haps publish')
+  expect(rawHtml).toContain('AbiHeader')
+  expect(rawHtml).toContain('rel="canonical" href="https://games.iris.to/create"')
+  expect(rawHtml).toContain('"@type":"TechArticle"')
+  expect(rawHtml).not.toContain('github.com')
+
+  // Plain-text Markdown, llms.txt, robots.txt, sitemap.xml, and OG image all resolve cleanly.
+  const mdRes = await page.request.get(baseURL + '/create.md')
+  expect(mdRes.status()).toBe(200)
+  expect(await mdRes.text()).toContain('htree://self/my-game')
+  const llmsRes = await page.request.get(baseURL + '/llms.txt')
+  expect(llmsRes.status()).toBe(200)
+  expect(await llmsRes.text()).toContain('https://games.iris.to/create')
+  const robotsRes = await page.request.get(baseURL + '/robots.txt')
+  expect(robotsRes.status()).toBe(200)
+  expect(await robotsRes.text()).toContain('Sitemap: https://games.iris.to/sitemap.xml')
+  const sitemapRes = await page.request.get(baseURL + '/sitemap.xml')
+  expect(sitemapRes.status()).toBe(200)
+  expect(await sitemapRes.text()).toContain('https://games.iris.to/create')
+  const ogRes = await page.request.get(baseURL + '/og-image.webp')
+  expect(ogRes.status()).toBe(200)
+
+  // Clicking the Add game tab (not a dropdown) opens /create inside the app with Open game folder & zero overflow.
+  await page.goto('/')
+  const addTab = page.getByRole('navigation').getByRole('link', { name: 'Add game' })
+  await addTab.click()
+  await expect(page).toHaveURL(/\/create$/)
+  await expect(addTab).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('heading', { level: 1, name: 'Create and publish a game on Iris Games' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Open game folder' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Copy URL' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Raw Markdown' })).toHaveAttribute('href', '/create.md')
+
+  // Cold-loading /create hydrates cleanly into the Add game tab and supports mobile 360px with zero overflow.
+  await page.reload()
+  await expect(page.getByRole('navigation').getByRole('link', { name: 'Add game' })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
+  await expect(page.getByRole('button', { name: 'Open game folder' })).toBeVisible()
+  await page.setViewportSize({ width: 360, height: 740 })
+  await expect(page.getByRole('navigation').getByRole('link', { name: 'Add game' })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+  await page.getByRole('heading', { name: 'Iris Games', exact: true }).getByRole('link').click()
+  await expect(page).toHaveURL(/\/$/)
+  await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+  expect(pageErrors).toEqual([])
 })
 
 test('open a plain game directory from the library, play it and reject oversized files', async ({ page }) => {

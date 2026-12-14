@@ -3,5 +3,3 @@
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(), microphone=(), geolocation=()
   X-Content-Type-Options: nosniff
-/physics.wasm
-  Cache-Control: no-cache

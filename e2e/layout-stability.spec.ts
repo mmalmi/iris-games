@@ -55,7 +55,7 @@ test('store header and modals stay anchored without layout shifts while async ch
 
   await page.goto('/?games')
   const liveBtn = page.getByRole('button', { name: 'Live streams' })
-  const addBtn = page.getByRole('button', { name: 'Add game' })
+  const addBtn = page.getByRole('link', { name: 'Add game' })
   await expect(liveBtn).toBeVisible()
 
   const liveBefore = (await liveBtn.boundingBox())!

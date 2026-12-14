@@ -403,6 +403,32 @@ function isBoundedGraphEvent(event: Event): boolean {
 }
 
 /**
+ * Ingest an already-signed Nostr kind-0 profile event into the in-memory profile
+ * directory after verifying bounds and signature.
+ */
+export async function ingestProfileEvent(event: Event): Promise<boolean> {
+  if (event.kind !== 0 || !isHexPubkey(event.pubkey) || !isHexPubkey(event.id)) return false
+  if (typeof event.sig !== 'string' || event.sig.length !== 128) return false
+  if (typeof event.content !== 'string' || event.content.length > 16384) return false
+  if (!Number.isSafeInteger(event.created_at) || event.created_at < 0 || event.created_at > Date.now() / 1000 + 300) {
+    return false
+  }
+  const { verifyEvent } = await import('nostr-tools/pure')
+  if (!verifyEvent(event)) return false
+  const prev = profiles.get(event.pubkey)
+  if (prev && (prev.created_at ?? 0) > event.created_at) return false
+  fetchedProfiles.add(event.pubkey)
+  const parsed = parseProfileEvent(event)
+  if (parsed) {
+    profiles.set(event.pubkey, parsed)
+  } else {
+    profiles.delete(event.pubkey)
+  }
+  emit()
+  return true
+}
+
+/**
  * Ingest already-signed Nostr kind-3 (follows) or kind-10000 (mutes) events
  * into the social graph after verifying signatures and bounds.
  */

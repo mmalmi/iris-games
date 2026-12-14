@@ -25,7 +25,7 @@ export type PlayerMatch = {
 export type ClassifiedRoute =
   | {
       kind: 'library'
-      view: 'store' | 'listing' | 'settings' | 'package'
+      view: 'store' | 'listing' | 'settings' | 'create' | 'package'
       url: string
       packageKey?: string
       author?: string
@@ -84,6 +84,10 @@ export function packageIdentity(search: string, hash: string): {
   }
 }
 
+export function isCreatePath(pathname: string): boolean {
+  return pathname === '/create' || pathname === '/create/' || pathname === '/create.html'
+}
+
 export function classifyRoute(loc: LocationLike): ClassifiedRoute {
   const hash = loc.hash || ''
   const search = normalizeSearch(loc.search || '', hash)
@@ -130,6 +134,9 @@ export function classifyRoute(loc: LocationLike): ClassifiedRoute {
   }
   if (!hash && params.has('settings')) {
     return { kind: 'library', view: 'settings', url, hash }
+  }
+  if (isCreatePath(pathname)) {
+    return { kind: 'library', view: 'create', url, hash }
   }
   return { kind: 'library', view: 'store', url, hash }
 }

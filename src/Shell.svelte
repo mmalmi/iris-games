@@ -387,14 +387,19 @@
     void syncLocation().catch(() => location.reload())
   }
 
+  function isSpaPath(pathname: string): boolean {
+    return pathname === '/' || pathname === '/create' || pathname === '/create/' || pathname === '/create.html'
+  }
+
   function onDocumentClick(e: MouseEvent) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
     const link = (e.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null
     if (!link || link.target || link.hasAttribute('download')) return
     const rawHref = link.getAttribute('href')
-    if (!rawHref) return
+    if (!rawHref || rawHref.startsWith('#')) return
     const resolved = isSameOriginUrl(rawHref, location.origin, location.href)
-    if (!resolved || resolved.pathname !== location.pathname) return
+    if (!resolved || (!isSpaPath(resolved.pathname) && resolved.pathname !== location.pathname)) return
+    if (resolved.pathname === location.pathname && resolved.search === location.search && resolved.hash) return
     e.preventDefault()
     navigate(resolved.pathname + resolved.search + resolved.hash)
   }
