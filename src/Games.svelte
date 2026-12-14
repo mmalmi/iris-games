@@ -74,6 +74,7 @@
   } from './entries'
 
   export let playLocal: Launch
+  export let openRoute: (href: string) => void
   export let resumeGame:
     | ((match: { author: string; packageName: string; nhash?: string; hash?: string }) => boolean)
     | undefined = undefined
@@ -1031,8 +1032,7 @@
                   e.preventDefault()
                   query = ''
                   search.blur()
-                  if (navigate) navigate(currentHashBasePath() + route)
-                  else location.hash = route
+                  openRoute(currentHashBasePath() + route)
                 } else if (!/[#?]|:\/\//.test(query)) {
                   noteGameSearch(activeViewer, query)
                 }

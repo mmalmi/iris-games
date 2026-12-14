@@ -443,6 +443,7 @@
   {@const GamesView = storeComponent}
   <div class="iris-store-host" class:has-mini={Boolean(activePlayer && playerMinimized)}>
     <GamesView
+      openRoute={navigate}
       playLocal={openPlayer}
       {resumeGame}
       {routeTick}

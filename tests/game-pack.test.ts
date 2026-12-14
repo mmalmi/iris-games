@@ -70,7 +70,7 @@ test('CLI checks and exports wasm-v1 sandbox projects and rejects invalid module
   assert.notEqual(cli('export', dir, out).status, 0)
 
   assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(out, 'game.json'), 'utf8')), 'memoryMiB'), false)
-  writeFileSync(join(dir, 'game.wasm'), minimalSandboxWasm([128, 32])) // 4096 pages
+  writeFileSync(join(dir, 'game.wasm'), buildTestWasm({ maxPages: 4096 }))
   assert.throws(() => sandboxProject(dir), /memory or table limit/)
   writeFileSync(join(dir, 'game.json'), JSON.stringify({ ...manifest, memoryMiB: 256 }))
   const large = sandboxProject(dir)!
