@@ -183,7 +183,7 @@ impl Input {
                 | (u32::from(axis(Axis::TriggerLeft) > 0.25) << 1);
         }
         let mut bytes = [0; 128];
-        let flags = 4 | (u32::from(self.touch) << 1) | u32::from(locked);
+        let flags = 4 | 32 | (u32::from(self.touch) << 1) | u32::from(locked);
         for (i, num) in [size.0, size.1, dpr.to_bits(), flags].iter().enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&num.to_le_bytes());
         }
@@ -224,10 +224,10 @@ fn short_taps_survive_one_frame_and_high_mask_is_aligned() {
     };
     let mut next = || input.packet((320, 240), 1., 0., 16., true, None);
     let first = next();
-    assert_eq!((first[12], first[24], first[53]), (5, 16, 1));
+    assert_eq!((first[12], first[24], first[53]), (37, 16, 1));
     let second = next();
     assert_eq!((second[24], second[53]), (0, 0));
     input.touch = true;
     let touch = input.packet((320, 240), 1., 0., 16., false, None);
-    assert_eq!(touch[12], 6);
+    assert_eq!(touch[12], 38);
 }

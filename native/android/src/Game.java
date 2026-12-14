@@ -23,7 +23,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     private volatile boolean running, paused, muted;
     private int width, height;
     private long pending;
-    private boolean menu, foreground;
+    private volatile boolean menu, foreground;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -191,6 +191,13 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                         status.setVisibility(View.GONE);
                         controls.setContentDescription("Playing " + title);
                     });
+                }
+                if ((flags & 16) != 0 && foreground && !menu) {
+                    running = false;
+                    runOnUiThread(() -> {
+                        if (!isDestroyed() && !isFinishing()) finish();
+                    });
+                    break;
                 }
                 if ((flags & 8) != 0) runOnUiThread(this::menu);
                 if (!mode.isEmpty() && time-lastStatus >= 500000000L) {

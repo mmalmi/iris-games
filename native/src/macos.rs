@@ -140,12 +140,19 @@ unsafe extern "C" fn iris_frame(
     height: u32,
     scale: f32,
     has_audio: *mut bool,
+    step_flags: *mut u32,
 ) -> Text {
     error(guard(|| {
         let win = unsafe { &mut *window };
         win.player
             .step_into(unsafe { &*input }, dt, &mut win.frame)?;
-        unsafe { *has_audio = !win.frame.cues.is_empty() || !win.frame.pcm.is_empty() };
+        unsafe {
+            *has_audio = !win.frame.cues.is_empty() || !win.frame.pcm.is_empty();
+            *step_flags = win.frame.flags;
+        }
+        if win.frame.flags & 16 != 0 {
+            return Ok(());
+        }
         win.renderer.render(&win.frame, width, height, scale)
     }))
 }

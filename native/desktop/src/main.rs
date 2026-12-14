@@ -708,6 +708,7 @@ fn main() -> Result<()> {
             continue;
         }
         let dpr = w as f32 / size.0 as f32;
+        let mut quit_game = false;
         if let Some(active) = game.as_mut() {
             if !focused && !smoke && active.player.status().is_none() {
                 continue;
@@ -721,6 +722,10 @@ fn main() -> Result<()> {
             );
             let mut waiting = false;
             let result = step.and_then(|()| {
+                if focused && !smoke && active.frame.flags & 16 != 0 {
+                    quit_game = true;
+                    return Ok(());
+                }
                 if active.start_audio
                     && (!active.frame.cues.is_empty() || !active.frame.pcm.is_empty())
                 {
@@ -752,43 +757,45 @@ fn main() -> Result<()> {
                 redraw = true;
                 continue;
             }
-            if let Some(status) = active.player.status() {
-                let title = if tooltip.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-                    "Invite copied".to_owned()
-                } else {
-                    let copy = if status.role == 1 || status.invite.starts_with("#world=") {
-                        "   ·   F3 Copy invite"
+            if !quit_game {
+                if let Some(status) = active.player.status() {
+                    let title = if tooltip.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                        "Invite copied".to_owned()
                     } else {
-                        ""
+                        let copy = if status.role == 1 || status.invite.starts_with("#world=") {
+                            "   ·   F3 Copy invite"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "{}   ·   {}{copy}   ·   F1 Library",
+                            active.title, status.detail
+                        )
                     };
-                    format!(
-                        "{}   ·   {}{copy}   ·   F1 Library",
-                        active.title, status.detail
-                    )
-                };
-                if window.title() != title {
-                    window.set_title(&title)?;
-                }
-            }
-            if smoke {
-                // Exclude the first five complete frames for pipeline setup.
-                // Count time spent on a suspended frame until it finishes.
-                if smoke_frames >= 5 {
-                    smoke_time += start.elapsed();
-                }
-                if !active.player.is_stepping() {
-                    smoke_frames += 1;
-                }
-                if smoke_frames == 15 {
-                    println!("10 warm frames (step + render): {smoke_time:?}");
-                    if smoke_time > Duration::from_secs(1) {
-                        bail!("Smoke test exceeded the 100 ms average frame budget")
+                    if window.title() != title {
+                        window.set_title(&title)?;
                     }
-                    break;
                 }
+                if smoke {
+                    // Exclude the first five complete frames for pipeline setup.
+                    // Count time spent on a suspended frame until it finishes.
+                    if smoke_frames >= 5 {
+                        smoke_time += start.elapsed();
+                    }
+                    if !active.player.is_stepping() {
+                        smoke_frames += 1;
+                    }
+                    if smoke_frames == 15 {
+                        println!("10 warm frames (step + render): {smoke_time:?}");
+                        if smoke_time > Duration::from_secs(1) {
+                            bail!("Smoke test exceeded the 100 ms average frame budget")
+                        }
+                        break;
+                    }
+                }
+                let interval = if waiting { 80_000 } else { 16_667 };
+                std::thread::sleep(Duration::from_micros(interval).saturating_sub(start.elapsed()));
             }
-            let interval = if waiting { 80_000 } else { 16_667 };
-            std::thread::sleep(Duration::from_micros(interval).saturating_sub(start.elapsed()));
         } else if redraw {
             let frame = Layout::new(size, &lib).frame(&lib, &font);
             renderer.render(&frame, w, h, dpr)?;
@@ -796,6 +803,21 @@ fn main() -> Result<()> {
             if smoke {
                 launch = lib.play(0, "")?;
             }
+        }
+        if quit_game {
+            if let Some(mut g) = game.take() {
+                let result = g.player.save();
+                lib.home()?;
+                if let Err(e) = result {
+                    lib.notice = e.to_string()
+                }
+            }
+            tooltip = None;
+            window.set_title("Iris Games")?;
+            mouse.set_relative_mouse_mode(&window, false);
+            text.start(&window);
+            renderer.clear_game();
+            redraw = true;
         }
     }
     if let Some(mut game) = game {

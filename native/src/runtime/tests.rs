@@ -264,3 +264,87 @@ fn restoring_a_world_is_metered_separately_from_init() -> Result<()> {
     assert!(game.store.get_fuel()? <= SLICE);
     Ok(())
 }
+
+#[test]
+fn quit_and_menu_flags_require_fresh_host_input() -> Result<()> {
+    // Always return STEP_RENDER | STEP_OPEN_MULTIPLAYER | STEP_QUIT (25), even
+    // after tampering with the guest's writable copy of the input packet.
+    let module = wat::parse_str(
+        r#"(module
+        (memory (export "memory") 1 4)
+        (func (export "init") (param i32 i32) (result i32)
+            (i32.store (i32.const 0) (i32.const 0x5741534d))
+            (i32.store (i32.const 4) (i32.const 1))
+            (i32.store (i32.const 8) (i32.const 128))
+            (i32.store (i32.const 12) (i32.const 256))
+            i32.const 0)
+        (func (export "step") (param f32) (result i32)
+            (i32.store (i32.const 140) (i32.const 36))
+            (i32.store (i32.const 156) (i32.const 1024))
+            i32.const 25)
+    )"#,
+    )
+    .unwrap();
+    let mut game = run(&module)?;
+
+    // Held keys without a fresh press edge cannot quit or open the menu.
+    let mut held_only = [0u8; 128];
+    held_only[12..16].copy_from_slice(&(4u32 | INPUT_QUIT).to_le_bytes());
+    held_only[20..24].copy_from_slice(&(1u32 << 10).to_le_bytes());
+    assert_eq!(game.step(&held_only, 16.0, |_| vec![])?.flags, 1);
+
+    // Fresh key press without INPUT_QUIT allows menu (8) but blocks quit (16).
+    let mut no_quit_cap = [0u8; 128];
+    no_quit_cap[12..16].copy_from_slice(&4u32.to_le_bytes());
+    no_quit_cap[28..32].copy_from_slice(&(1u32 << 10).to_le_bytes());
+    assert_eq!(
+        game.step(&no_quit_cap, 16.0, |_| vec![])?.flags,
+        1 | STEP_OPEN_MULTIPLAYER
+    );
+
+    // Fresh key press with INPUT_QUIT allows STEP_QUIT.
+    let mut press_y = no_quit_cap;
+    press_y[12..16].copy_from_slice(&(4u32 | INPUT_QUIT).to_le_bytes());
+    assert_eq!(
+        game.step(&press_y, 16.0, |_| vec![])?.flags,
+        1 | STEP_OPEN_MULTIPLAYER | STEP_QUIT
+    );
+
+    // Fresh mouse click (bit 8) with INPUT_QUIT also allows STEP_QUIT.
+    let mut click = [0u8; 128];
+    click[12..16].copy_from_slice(&(4u32 | INPUT_QUIT).to_le_bytes());
+    click[52..56].copy_from_slice(&(1u32 << 8).to_le_bytes());
+    assert_eq!(
+        game.step(&click, 16.0, |_| vec![])?.flags,
+        1 | STEP_OPEN_MULTIPLAYER | STEP_QUIT
+    );
+
+    // Yielded steps preserve the starting input's action mask on resume.
+    let slow = wat::parse_str(
+        r#"(module
+        (memory (export "memory") 1 4)
+        (func (export "init") (param i32 i32) (result i32)
+            (i32.store (i32.const 0) (i32.const 0x5741534d))
+            (i32.store (i32.const 4) (i32.const 1))
+            (i32.store (i32.const 8) (i32.const 128))
+            (i32.store (i32.const 12) (i32.const 256))
+            i32.const 0)
+        (func (export "step") (param f32) (result i32)
+            (local $count i32)
+            (local.set $count (i32.const 5000000))
+            (loop $work (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
+            i32.const 17)
+    )"#,
+    )
+    .unwrap();
+    let mut slow_game = run(&slow)?;
+    let first = slow_game.step_for(&press_y, 16.0, |_| vec![], Duration::ZERO)?;
+    assert_eq!(first.flags, 0);
+    assert!(slow_game.is_stepping());
+    let mut final_flags = 0;
+    while slow_game.is_stepping() {
+        final_flags = slow_game.step(&[0u8; 128], 16.0, |_| vec![])?.flags;
+    }
+    assert_eq!(final_flags, 1 | STEP_QUIT);
+    Ok(())
+}

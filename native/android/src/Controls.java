@@ -126,7 +126,7 @@ final class Controls extends View {
     }
     synchronized void snapshot(int width, int height, long nanos) {
         packet.putInt(0,Math.round(width/scale)).putInt(4,Math.round(height/scale))
-              .putFloat(8,scale).putInt(12,6).putLong(16,held|direction).putLong(24,pressed)
+              .putFloat(8,scale).putInt(12,6 | 32).putLong(16,held|direction).putLong(24,pressed)
               .putFloat(32,dx).putFloat(36,dy).putFloat(40,x).putFloat(44,y)
               .putInt(52,buttons | (clicks << 8)).putFloat(56,moveX).putFloat(60,moveY)
               .putDouble(80,nanos/1e6);

@@ -187,7 +187,10 @@ unsafe extern "C" fn ig_frame(
         game.player
             .step_into(unsafe { &*input }, dt, &mut game.frame)?;
         let audio = !game.frame.pcm.is_empty() || !game.frame.cues.is_empty();
-        unsafe { *flags = (game.frame.flags & 9) | ((audio as u32) << 1) };
+        unsafe { *flags = (game.frame.flags & 25) | ((audio as u32) << 1) };
+        if game.frame.flags & 16 != 0 {
+            return Ok(());
+        }
         game.renderer.render(&game.frame, width, height, dpr)
     })
     .err()

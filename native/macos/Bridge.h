@@ -8,7 +8,7 @@ char *iris_request(const char *action, const char *input, const char *library);
 void iris_string_free(char *);
 void *iris_open(void *view, const char *path, const char *saves, const char *mode,
                 const char *font, const char *expected_id, char **error);
-char *iris_frame(void *player, const uint8_t input[128], float dt, uint32_t width, uint32_t height, float scale, bool *has_audio);
+char *iris_frame(void *player, const uint8_t input[128], float dt, uint32_t width, uint32_t height, float scale, bool *has_audio, uint32_t *step_flags);
 char *iris_status(void *player);
 char *iris_close(void *player);
 

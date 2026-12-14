@@ -26,6 +26,27 @@ const SLICE: u64 = 16_000_000;
 const BURST: Duration = Duration::from_secs(1);
 const PER_FRAME: Duration = Duration::from_millis(50);
 
+const STEP_OPEN_MULTIPLAYER: u32 = 1 << 3;
+const STEP_QUIT: u32 = 1 << 4;
+const INPUT_QUIT: u32 = 1 << 5;
+
+fn step_action_mask(input: &[u8; 128]) -> u32 {
+    let flags = u32::from_le_bytes(input[12..16].try_into().unwrap());
+    let keys_pressed_lo = u32::from_le_bytes(input[24..28].try_into().unwrap());
+    let keys_pressed_hi = u32::from_le_bytes(input[28..32].try_into().unwrap());
+    let mouse_buttons = u32::from_le_bytes(input[52..56].try_into().unwrap());
+    let fresh = keys_pressed_lo != 0 || keys_pressed_hi != 0 || (mouse_buttons & 0x700) != 0;
+    if !fresh {
+        return 0;
+    }
+    STEP_OPEN_MULTIPLAYER
+        | if flags & INPUT_QUIT != 0 {
+            STEP_QUIT
+        } else {
+            0
+        }
+}
+
 // Games can unpack data in load_asset or defer the work to init. Charge
 // both against one startup budget, independent of how a game splits its files.
 const BASE_FUEL: u64 = 500_000_000;
@@ -79,7 +100,7 @@ pub struct Runtime {
     write_save: Option<TypedFunc<(), u32>>,
     credit: Duration,
     frame_fuel: u64,
-    paused: Option<(TypedResumableCallOutOfFuel<u32>, u64)>,
+    paused: Option<(TypedResumableCallOutOfFuel<u32>, u64, u32)>,
 }
 
 impl Runtime {
@@ -235,41 +256,44 @@ impl Runtime {
         frame: &mut Frame,
     ) -> Result<()> {
         let start = Instant::now();
-        let (mut call, mut fuel) = if let Some((pending, fuel)) = self.paused.take() {
-            self.store.set_fuel(SLICE.min(fuel))?;
-            (pending.resume(&mut self.store)?, fuel)
-        } else {
-            let mem = self.memory.data_mut(&mut self.store);
-            let h = abi::header(mem, self.header)?;
-            let at = h[2] as usize;
-            mem[at..at + 128].copy_from_slice(input);
-            let inbox = network(h[15] as usize);
-            ensure!(inbox.len() <= h[15] as usize, "Network inbox overflow");
-            if !inbox.is_empty() {
-                let start = h[14] as usize;
-                mem[start..start + inbox.len()].copy_from_slice(&inbox);
-            }
-            mem[self.header + 64..self.header + 68]
-                .copy_from_slice(&(inbox.len() as u32).to_le_bytes());
-            // Clear output counts before each guest call.
-            for offset in [20, 28, 36, 44, 52, 76, 92] {
-                mem[self.header + offset..self.header + offset + 4].fill(0);
-            }
-            self.credit = (self.credit + PER_FRAME).min(BURST);
-            let dt = if dt.is_finite() {
-                dt.clamp(0.0, 100.0)
+        let (mut call, mut fuel, allowed_actions) =
+            if let Some((pending, fuel, allowed_actions)) = self.paused.take() {
+                self.store.set_fuel(SLICE.min(fuel))?;
+                (pending.resume(&mut self.store)?, fuel, allowed_actions)
             } else {
-                16.67
+                let allowed_actions = step_action_mask(input);
+                let mem = self.memory.data_mut(&mut self.store);
+                let h = abi::header(mem, self.header)?;
+                let at = h[2] as usize;
+                mem[at..at + 128].copy_from_slice(input);
+                let inbox = network(h[15] as usize);
+                ensure!(inbox.len() <= h[15] as usize, "Network inbox overflow");
+                if !inbox.is_empty() {
+                    let start = h[14] as usize;
+                    mem[start..start + inbox.len()].copy_from_slice(&inbox);
+                }
+                mem[self.header + 64..self.header + 68]
+                    .copy_from_slice(&(inbox.len() as u32).to_le_bytes());
+                // Clear output counts before each guest call.
+                for offset in [20, 28, 36, 44, 52, 76, 92] {
+                    mem[self.header + offset..self.header + offset + 4].fill(0);
+                }
+                self.credit = (self.credit + PER_FRAME).min(BURST);
+                let dt = if dt.is_finite() {
+                    dt.clamp(0.0, 100.0)
+                } else {
+                    16.67
+                };
+                self.store.set_fuel(SLICE)?;
+                (
+                    self.step
+                        .call_resumable(&mut self.store, dt)
+                        .context("Game step failed")?,
+                    self.frame_fuel,
+                    allowed_actions,
+                )
             };
-            self.store.set_fuel(SLICE)?;
-            (
-                self.step
-                    .call_resumable(&mut self.store, dt)
-                    .context("Game step failed")?,
-                self.frame_fuel,
-            )
-        };
-        let flags = loop {
+        let mut flags = loop {
             let elapsed = start.elapsed();
             match call {
                 TypedResumableCall::Finished(flags) => {
@@ -288,7 +312,7 @@ impl Runtime {
                     );
                     if elapsed >= quantum {
                         self.credit -= elapsed;
-                        self.paused = Some((pending, fuel));
+                        self.paused = Some((pending, fuel, allowed_actions));
                         // Memory is mid-update. Do not expose partial commands or consume more input.
                         frame.clear();
                         return Ok(());
@@ -298,6 +322,8 @@ impl Runtime {
                 }
             }
         };
+        // Check the host's original input packet, never the guest's writable copy.
+        flags &= !(STEP_OPEN_MULTIPLAYER | STEP_QUIT) | allowed_actions;
         // Guest memory can grow or completely change during any call.
         abi::decode_into(self.memory.data(&self.store), self.header, flags, frame)
     }

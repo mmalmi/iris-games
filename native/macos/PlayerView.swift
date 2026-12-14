@@ -315,7 +315,7 @@ final class PlayerView: NSView {
     inputWords[1] = UInt32(bounds.height)
     inputWords[2] = Float(scale).bitPattern
     if active {
-      inputWords[3] = 4 | (captured ? 1 : 0)
+      inputWords[3] = 4 | (captured ? 1 : 0) | 32
       let keys = held | pad.keys
       let edges = pressed | (pad.keys & ~previousPad)
       inputWords[4] = UInt32(truncatingIfNeeded: keys)
@@ -343,12 +343,14 @@ final class PlayerView: NSView {
     let renderWidth = visible ? UInt32(bounds.width * scale) : 0
     let renderHeight = visible ? UInt32(bounds.height * scale) : 0
     var hasAudio = false
+    var stepFlags: UInt32 = 0
     let failure = inputWords.withUnsafeBytes { bytes in
       iris_frame(
         player, bytes.bindMemory(to: UInt8.self).baseAddress, Float(dt),
-        renderWidth, renderHeight, Float(scale), &hasAudio)
+        renderWidth, renderHeight, Float(scale), &hasAudio, &stepFlags)
     }
     if let failure { onExit?(takeString(failure)); return }
+    if active && (stepFlags & 16) != 0 { onExit?(nil); return }
     if hasAudio && !audioAttempted {
       audioAttempted = true
       audio = startAudio(player, muted: muted)
