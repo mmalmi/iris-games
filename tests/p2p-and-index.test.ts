@@ -254,11 +254,11 @@ test('nostr-bus queries the signed Hashtree Nostr event index (@hashtree/nostr-p
 
   const { blocks, release, put } = await catalog({
     'game.json': json({
-      schema: 'pond-v1',
+      engine: 'wasm-v1',
       title: 'Archive Quest',
-      points: 1,
-      perfectPoints: 2,
+      objective: 'Explore.',
     }),
+    'game.wasm': new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]),
   })
   const releaseEvent = finalizeEvent(
     {
@@ -466,7 +466,8 @@ test('real P2P nostr-pubsub client supports query, live subscribe, and publish w
 
     // 2. Peer A publishes a game listing (kind 32267) and an open session (kind 30078).
     const { blocks, release, put } = await catalog({
-      'game.json': json({ schema: 'pond-v1', title: 'Mesh Hopper', points: 1, perfectPoints: 2 }),
+      'game.json': json({ engine: 'wasm-v1', title: 'Mesh Hopper', objective: 'Hop across.' }),
+      'game.wasm': new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]),
     })
     const releaseEvent = finalizeEvent(
       {

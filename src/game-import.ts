@@ -1,4 +1,3 @@
-import { parsePond } from './pond/spec.ts'
 import { isSandboxAsset, parseSandbox, sandboxLimits, type SandboxSpec } from './sandbox/spec.ts'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { sha256 } from '@noble/hashes/sha2.js'
@@ -69,10 +68,7 @@ export async function prepare(input: GameInput) {
     } else {
       const files = input.filter((f) => !/^([^/]+)\/(haps\.toml|\.DS_Store)$/.test(f.webkitRelativePath))
       const manifestFile = files.find((f) => /^[^/]+\/game\.json$/.test(f.webkitRelativePath))
-      if (files.length === 1 && manifestFile) {
-        if (manifestFile.size > 2048) throw Error('Oversized game.')
-        payload = new Map([['game.json', new Uint8Array(await manifestFile.arrayBuffer())]])
-      } else if (
+      if (
         manifestFile &&
         manifestFile.size <= sandboxLimits['game.json'] &&
         files.some((f) => /^[^/]+\/game\.wasm$/.test(f.webkitRelativePath))
@@ -103,14 +99,8 @@ export async function prepare(input: GameInput) {
       }
     }
   }
-  if (payload instanceof Map && payload.size === 1 && payload.has('game.json')) {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(payload.get('game.json'))
-    const spec = parsePond(text)
-    const scoreId = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(spec))))
-    return { pond: { spec, scoreId } }
-  }
   if (payload instanceof Map && payload.has('game.json') && payload.has('game.wasm')) {
     return { sandbox: buildSandbox(payload) }
   }
-  throw Error('Unsupported game folder. Expected a wasm-v1 or pond-v1 game.')
+  throw Error('Unsupported game folder. Expected a wasm-v1 game.')
 }

@@ -1,10 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { shelf } from './shelf'
   import type { Launch } from './game-import'
   import {
     extractHashParam,
-    gameQuery,
     nhashHash,
     parseAddress,
     parseNhashAddress,
@@ -19,14 +17,12 @@
     type Listing,
     type LoadProgress,
   } from './haps'
-  import { pondPlayHash } from './router'
   import { formatGameTitle } from './store-catalog'
   import { recordGameAction } from './playtime'
   import Icon from './Icon.svelte'
   import ProgressBar from './ProgressBar.svelte'
   import { publisherDirectory } from './publisher-directory'
   export let play: Launch
-  export let navigate: ((href: string, options?: { replace?: boolean }) => void) | undefined = undefined
   export let close: () => void
   export let listing: Listing | undefined = undefined
   let dialog: HTMLDialogElement
@@ -140,16 +136,6 @@
           },
           'open',
         )
-      }
-      const latest = gameQuery(game)
-      const pinned = [shelf.pond].find(
-        (item) => item.query.startsWith(latest + '&nhash=') && item.version === game.version,
-      )
-      if (pinned) {
-        const pondTarget = './' + pondPlayHash()
-        if (navigate) navigate(pondTarget, { replace: true })
-        else location.replace(pondTarget)
-        return
       }
       const { files, nhash } = await downloadGame(game, signal, handleProgress)
       signal.throwIfAborted()

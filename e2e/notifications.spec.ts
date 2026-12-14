@@ -1,4 +1,5 @@
 import { expect, test, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
+import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 
 async function routeRelay(context: BrowserContext) {
   const subs = new Map<WebSocketRoute, { id: string; tag: string }>()
@@ -216,29 +217,42 @@ test('clicking a background chat notification from a docked game expands the gam
   page,
   context,
 }) => {
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Docked game chat notification test.',
+  })
+  await context.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    const bytes = hex ? await starCatch.getBlock(hex) : null
+    if (!bytes) return r.abort()
+    return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+  })
   await routeRelay(context)
   await installNotificationHarness(page, 'granted')
 
-  await page.goto('/?pond')
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-  await page.keyboard.press('t')
+  await page.goto(starCatch.playPath)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+  await page.keyboard.press('Shift+Tab')
+  await page.getByRole('button', { name: 'Chat', exact: true }).click()
   await page.getByRole('button', { name: 'Join online', exact: true }).click()
 
   const second = await context.newPage()
   try {
-    await second.goto('/?pond')
-    await expect(second.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-    await second.keyboard.press('t')
+    await second.goto(starCatch.playPath)
+    await expect(second.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await second.keyboard.press('Shift+Tab')
+    await second.getByRole('button', { name: 'Chat', exact: true }).click()
     await second.getByRole('button', { name: 'Join online', exact: true }).click()
     await expect(page.getByText('2 here')).toBeVisible()
 
-    // Return to Store so Pond Hop stays alive docked in the corner mini-player.
+    // Return to Store so Star Catch stays alive docked in the corner mini-player.
     await page.keyboard.press('Escape')
     await page.keyboard.press('Shift+Tab')
     await page.getByRole('link', { name: 'Games', exact: true }).click()
     await expect(page.getByTestId('mini-player')).toBeVisible()
 
-    // Background the tab and send a Pond Hop chat message from the second tab.
+    // Background the tab and send a Star Catch chat message from the second tab.
     await page.evaluate(() => {
       ;(window as unknown as { __notifHarness: { setBackground: (h: boolean, f: boolean) => void } }).__notifHarness.setBackground(
         true,
@@ -251,7 +265,7 @@ test('clicking a background chat notification from a docked game expands the gam
     await expect.poll(async () => (await readHarness(page)).notifications.length).toBe(1)
     expect((await readHarness(page)).notifications[0].body).toBe('hop back in!')
 
-    // Clicking the notification expands Pond Hop back to fullscreen and focuses its Chat input.
+    // Clicking the notification expands Star Catch back to fullscreen and focuses its Chat input.
     await page.evaluate(() => {
       ;(window as unknown as { __notifHarness: { clickLast: () => boolean } }).__notifHarness.clickLast()
     })

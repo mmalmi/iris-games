@@ -57,9 +57,8 @@
     syncGamePersonal,
   } from './game-linear-store'
   import { canShortcut } from './shortcuts'
-  import pondHero from './covers/pond-wide.webp'
   import type { Launch } from './game-import'
-  import { shelf, previousPin } from './shelf'
+  import { shelf } from './shelf'
   import {
     createRoute,
     gameLibrary,
@@ -72,11 +71,8 @@
     onGames,
     settingsRoute,
   } from './entries'
-  import { featured, featuredName, featuredObjective } from './games'
-  import pond from './covers/pond.webp'
 
   export let playLocal: Launch
-  export let navigate: ((href: string, options?: { replace?: boolean }) => void) | undefined = undefined
   export let resumeGame:
     | ((match: { author: string; packageName: string; nhash?: string; hash?: string }) => boolean)
     | undefined = undefined
@@ -328,22 +324,7 @@
     if (failedCovers.has(url)) return
     failedCovers = new Set([...failedCovers, url])
   }
-  const bundledGames: StoreGame[] = [
-    {
-      key: `${shelf.author}/pond-hop`,
-      packageName: 'pond-hop',
-      name: featuredName,
-      url: featured,
-      author: shelf.author,
-      publisher: 'Iris Games',
-      cover: pond,
-      hero: pondHero,
-      images: [pondHero],
-      genre: 'Arcade',
-      mode: 'Single player',
-      description: featuredObjective,
-    },
-  ]
+  const bundledGames: StoreGame[] = []
   let discovered: Listing[] = []
   let discovering = false
   let social: Community,
@@ -578,7 +559,7 @@
       return null
     }
     if (raw.startsWith('./?game=') || raw.startsWith('?game=')) {
-      const q = previousPin(raw.startsWith('./') ? raw.slice(2) : raw)
+      const q = raw.startsWith('./') ? raw.slice(2) : raw
       try {
         return './' + playHash(parseAddress(q))
       } catch {
@@ -620,13 +601,19 @@
       ? [inviteOverride, ...baseChoices]
       : baseChoices
   $: heroGames = allGames.filter((g) => Boolean(g.hero))
-  $: hero = heroGames[index % heroGames.length] ?? allGames[0]
-  $: heroLink = baseChoices.find((c) => c.name === hero.name)?.link ?? baseChoices[0].link
+  $: hero = heroGames.length ? heroGames[index % heroGames.length] : allGames[0]
+  $: heroLink = hero
+    ? (baseChoices.find((c) => c.name === hero.name)?.link ??
+      baseChoices[0]?.link ??
+      new URL(gameLibrary, location.href).href)
+    : new URL(gameLibrary, location.href).href
   $: activeSocialTarget =
     inviteOverride ??
     (view === 'listing' && activeListingGame
       ? { name: activeListingGame.name, link: new URL(activeListingGame.url, location.href).href }
-      : { name: hero.name, link: heroLink })
+      : hero
+        ? { name: hero.name, link: heroLink }
+        : { name: 'Iris Games', link: new URL(gameLibrary, location.href).href })
   $: sortedGames = sortStoreGames(allGames, {
     sort,
     shelfAuthor: shelf.author,
@@ -886,7 +873,6 @@
           viewer={activeViewer}
           {saved}
           play={playLocal}
-          onNavigate={navigate}
           onResumeGame={resumeGame}
           onOpenStore={openStore}
           onOpenSettings={openSettings}
@@ -906,6 +892,7 @@
         <a class="primary" href={gameLibrary} onclick={handleStoreLink}>Back to Store</a>
       </section>
     {:else}
+    {#if heroGames.length}
     <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
       <SwipeCarousel
         items={heroGames}
@@ -1000,6 +987,7 @@
         {/snippet}
       </SwipeCarousel>
     </section>
+    {/if}
     <section aria-label="Game library">
       <div class="filter">
         <div class="tabs">
@@ -1103,7 +1091,13 @@
           </article>
         {:else}
           <p class="empty" role="status">
-            {query.trim() ? 'No matching games.' : 'Tap a heart to save a game on this device.'}
+            {query.trim()
+              ? 'No matching games.'
+              : savedOnly
+                ? 'Tap a heart to save a game on this device.'
+                : discovering
+                  ? 'Discovering games…'
+                  : 'No games found yet.'}
           </p>
         {/each}
       </div>
@@ -1148,7 +1142,6 @@
       <svelte:component
         this={Haps.default}
         play={playLocal}
-        {navigate}
         close={closeHaps}
         listing={pendingPlayListing}
       />

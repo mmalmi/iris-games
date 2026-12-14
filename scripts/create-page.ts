@@ -51,8 +51,7 @@ function renderInline(raw: string): string {
     const resolved = rewriteDocHref(href, 'html')
     const external = /^https?:\/\//.test(resolved) && !resolved.startsWith(GAMES_ORIGIN)
     const rel = external ? ' rel="noopener noreferrer"' : ''
-    const download = resolved === '/examples/pond-hop/game.json' ? ' download="game.json"' : ''
-    return `<a href="${escapeHtml(resolved)}"${rel}${download}>${label}</a>`
+    return `<a href="${escapeHtml(resolved)}"${rel}>${label}</a>`
   })
   text = text.replaceAll(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   text = text.replaceAll(/\*([^*]+)\*/g, '<em>$1</em>')
@@ -229,7 +228,7 @@ export function renderCreatePageHtml(
   bundleHeadTags = '',
 ): string {
   const description =
-    'Start with a working Rust or no-code game, test it locally, then publish to Iris Games with Haps and share source on Iris Git.'
+    'Start with a working Rust WebAssembly game, test it locally, then publish to Iris Games with Haps and share source on Iris Git.'
   const schema = {
     '@context': 'https://schema.org',
     '@type': 'TechArticle',
@@ -325,7 +324,7 @@ export function buildCreateOutputs(
   gamesMd = readFileSync('docs/games.md', 'utf8'),
   wasmAbiMd = readFileSync('docs/wasm-v1.md', 'utf8'),
   bundleHeadTags = '',
-  ogImage: Uint8Array = readFileSync('src/covers/pond-wide.webp'),
+  ogImage: Uint8Array = readFileSync('src/og-image.webp'),
 ): Map<string, Uint8Array> {
   const enc = new TextEncoder()
   const data = createGuideData(gamesMd, wasmAbiMd)
@@ -340,8 +339,8 @@ export function buildCreateOutputs(
 
 ## Create and publish a game
 
-- [Create a game](${CREATE_URL}): Build a wasm-v1 or pond-v1 game, test it locally and optionally publish with Haps and share source on Iris Git.
-- [Markdown guide](${GAMES_ORIGIN}/create.md): The same steps and wasm-v1 reference, with links to both starters.
+- [Create a game](${CREATE_URL}): Build a wasm-v1 game, test it locally and optionally publish with Haps and share source on Iris Git.
+- [Markdown guide](${GAMES_ORIGIN}/create.md): The same steps and wasm-v1 reference, with links to the Star Catch starter.
 - [Generic wasm-v1 Sandbox ABI](${GAMES_ORIGIN}/docs/wasm-v1.md): Binary ABI header, memory/asset limits, WebGL draw calls, HUD, audio, FIPS P2P networking, and encrypted Hashtree saves.
 
 ## Related Iris tools (no GitHub account required)
@@ -360,8 +359,6 @@ export function buildCreateOutputs(
     ['og-image.webp', ogImage],
     ['examples/star-catch/game.rs', readFileSync('examples/star-catch/game.rs')],
     ['examples/star-catch/game.json', readFileSync('examples/star-catch/game.json')],
-    ['examples/pond-hop/game.json', readFileSync('examples/pond-hop/game.json')],
-    ['docs/pond-spec.txt', readFileSync('src/pond/spec.ts')],
     ['docs/wasm-abi.txt', readFileSync('src/sandbox/abi.ts')],
     ['docs/games.md', enc.encode(normalizeMarkdownLinks(gamesMd))],
     ['docs/wasm-v1.md', enc.encode(normalizeMarkdownLinks(wasmAbiMd))],

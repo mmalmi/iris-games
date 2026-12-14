@@ -3,9 +3,16 @@ import { hapsBlockPath } from '../src/haps-files.ts'
 
 export const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 export const event = (value: unknown) => ({ kind: 30078, content: JSON.stringify(value) })
-const spec = { name: 'game', version: '1.0.0', target: 'iris-game-v1', commands: {} }
+const defaultSpec = { name: 'game', version: '1.0.0', target: 'iris-game-v1', commands: {} }
 
-export async function catalog(files: Record<string, Uint8Array> = { 'game.json': json({}) }) {
+export async function catalog(
+  files: Record<string, Uint8Array> = {
+    'game.json': json({ engine: 'wasm-v1', title: 'Test', objective: 'Test.' }),
+    'game.wasm': new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]),
+  },
+  specOverride?: Partial<typeof defaultSpec>,
+) {
+  const spec = { ...defaultSpec, ...specOverride }
   const store = new MemoryStore()
   const tree = new HashTree({ store })
   const blocks = new Map<string, Uint8Array>()

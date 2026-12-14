@@ -1,11 +1,8 @@
 import {
   extractSessionHash,
-  manifestHash,
   parseAddress,
   parseHashRoute,
-  playHash,
 } from './haps-address.ts'
-import { previousPin, shelf } from './shelf.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
 
@@ -17,7 +14,7 @@ export type LocationLike = {
 }
 
 export type PlayerMatch = {
-  kind: 'pond' | 'sandbox' | 'watch'
+  kind: 'sandbox' | 'watch'
   key: string
   url: string
   local?: boolean
@@ -40,8 +37,7 @@ export type ClassifiedRoute =
       hash: string
     }
   | {
-      kind: 'pond' | 'sandbox-dev' | 'watch'
-      featured: boolean
+      kind: 'sandbox-dev' | 'watch'
       key: string
       url: string
       author?: string
@@ -49,26 +45,6 @@ export type ClassifiedRoute =
       nhash?: string
       hash: string
     }
-
-export function pondPlayHash(): string {
-  if (shelf.pond.query === '?pond') return '?pond'
-  return playHash({
-    author: shelf.author,
-    name: 'pond-hop',
-    nhash: manifestHash(shelf.pond.manifest),
-  })
-}
-
-function isBundledPondPlay(author: string, name: string, nhash?: string, version?: string): boolean {
-  if (version) return false
-  if (author !== shelf.author || name !== 'pond-hop') return false
-  if (shelf.pond.query === '?pond') return !nhash
-  return nhash === manifestHash(shelf.pond.manifest)
-}
-
-export function normalizeSearch(search: string, hash: string): string {
-  return hash ? search : previousPin(search)
-}
 
 export function isPackageHash(hash: string): boolean {
   return (
@@ -131,12 +107,12 @@ export function isCreatePath(pathname: string): boolean {
 
 export function classifyRoute(loc: LocationLike): ClassifiedRoute {
   const hash = loc.hash || ''
-  const search = normalizeSearch(loc.search || '', hash)
+  const search = loc.search || ''
   const pathname = loc.pathname || '/'
   const url = pathname + search + hash
 
   if (hash.startsWith('#watch=')) {
-    return { kind: 'watch', featured: false, key: 'watch:' + hash, url, hash }
+    return { kind: 'watch', key: 'watch:' + hash, url, hash }
   }
 
   if (hash.startsWith('#/')) {
@@ -168,18 +144,6 @@ export function classifyRoute(loc: LocationLike): ClassifiedRoute {
       }
     }
     if (parsed.kind === 'play') {
-      if (!sessionHash && isBundledPondPlay(parsed.author, parsed.name, parsed.nhash, parsed.version)) {
-        return {
-          kind: 'pond',
-          featured: true,
-          key: 'featured:pond',
-          url,
-          author: parsed.author,
-          packageName: parsed.name,
-          nhash: parsed.nhash,
-          hash: '',
-        }
-      }
       const id = packageIdentity(hash, hash)
       return {
         kind: 'library',
@@ -205,21 +169,8 @@ export function classifyRoute(loc: LocationLike): ClassifiedRoute {
     }
   }
 
-  if (!hash && (search === shelf.pond.query || search === '?pond')) {
-    const id = packageIdentity(shelf.pond.query, '')
-    return {
-      kind: 'pond',
-      featured: true,
-      key: 'featured:pond',
-      url,
-      author: id.author,
-      packageName: id.packageName,
-      nhash: id.nhash,
-      hash,
-    }
-  }
   if (search === '?sandbox') {
-    return { kind: 'sandbox-dev', featured: false, key: 'sandbox-dev', url, hash }
+    return { kind: 'sandbox-dev', key: 'sandbox-dev', url, hash }
   }
 
   if (isPackageSearch(search, hash)) {

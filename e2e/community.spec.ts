@@ -1,19 +1,31 @@
 import { test, expect, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
-import { playPath } from './fixtures/featured'
+import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const field = (page: Page) => page.getByLabel('Chat message')
+const artworkPng = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+  'base64',
+)
 
-async function routeRelay(context: BrowserContext) {
+async function routeRelay(context: BrowserContext, listings: unknown[] = []) {
   const sockets: string[] = []
   const subs = new Map<WebSocketRoute, { id: string; tag: string }>()
   await context.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     sockets.push(ws.url())
     ws.onMessage((raw) => {
       const frame = JSON.parse(String(raw))
       if (frame[0] === 'REQ') {
         const [, id, filter] = frame
-        subs.set(ws, { id, tag: filter?.['#x']?.[0] ?? '' })
+        if (filter?.['#x']?.[0]) {
+          subs.set(ws, { id, tag: filter['#x'][0] })
+          return
+        }
+        if (filter?.kinds?.includes(32267)) {
+          for (const ev of listings) ws.send(JSON.stringify(['EVENT', id, ev]))
+        }
+        ws.send(JSON.stringify(['EOSE', id]))
       } else if (frame[0] === 'EVENT') {
         const ev = frame[1]
         const tag = ev?.tags?.find((x: string[]) => x[0] === 'x')?.[1] ?? ''
@@ -37,99 +49,119 @@ test('store filters locally, remembers favorites, and invites to the featured re
   page,
   baseURL,
 }) => {
-  const httpRequests: string[] = []
+  const heroShot = `https://cdn.iris.to/${'ab'.repeat(32)}.png`
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch falling stars in solo arcade play.',
+    images: [heroShot],
+  })
+  const unexpectedHttp: string[] = []
+  await page.route(/^https:\/\/imgproxy\.iris\.to\//, (route) =>
+    route.fulfill({ contentType: 'image/png', body: artworkPng }),
+  )
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
-      const [type, id] = JSON.parse(String(raw))
-      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      ws.send(JSON.stringify(['EOSE', id]))
     })
   })
   page.on('request', (r) => {
-    if (!r.url().startsWith(baseURL + '/')) httpRequests.push(r.url())
+    if (!r.url().startsWith(baseURL + '/') && !r.url().startsWith('https://imgproxy.iris.to/')) {
+      unexpectedHttp.push(r.url())
+    }
   })
   await page.goto('/?games')
   await expect(button(page, 'All games')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toBeVisible()
   await page.keyboard.press('/')
   const search = page.getByRole('searchbox')
   await expect(search).toBeFocused()
   await page.keyboard.type('multiplayer')
-  await expect(page.getByRole('link', { name: 'Pond Hop', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await page.keyboard.press('Escape')
-  await button(page, 'Save Pond Hop').click()
+  await button(page, 'Save Star Catch').click()
   await page.reload()
   await button(page, 'Saved').click()
-  await expect(page.getByRole('link', { name: 'Pond Hop', exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Play featured game' })).toHaveAttribute(
     'href',
-    '.' + playPath('pond-hop'),
+    '.' + starCatch.unpinnedPlayPath,
   )
   await page.keyboard.press('j')
-  await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + playPath('pond-hop'))
+  await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + starCatch.unpinnedPlayPath)
   await button(page, 'Choose a friend').click()
   await expect(button(page, 'Sign in')).toBeVisible()
   await page.keyboard.press('Escape')
-  await button(page, 'Unsave Pond Hop').click()
+  await button(page, 'Unsave Star Catch').click()
   await expect(page.getByRole('status')).toContainText('save a game')
-  expect(httpRequests).toEqual([])
+  expect(unexpectedHttp).toEqual([])
 })
 
-test('Pond chat starts offline until requested, connects online, and does not intercept game controls or typing', async ({
+test('Sandbox game chat starts offline until requested, connects online, and does not intercept game controls or typing', async ({
   page,
   context,
   baseURL,
 }) => {
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch falling stars.',
+  })
+  await context.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    const bytes = hex ? await starCatch.getBlock(hex) : null
+    if (!bytes) return r.abort()
+    return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+  })
   const second = await context.newPage()
-  const sockets = await routeRelay(context)
+  const sockets = await routeRelay(context, [starCatch.listingEvent])
   for (const p of [page, second]) {
-    await p.goto('/?pond')
-    await expect(p.locator('canvas')).toHaveAttribute('data-state', 'ready')
+    await p.goto(starCatch.playPath)
+    await expect(p.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
     await expect(button(p, 'Chat')).not.toBeVisible()
-    if (p === page) {
-      await p.keyboard.press('t')
-    } else {
-      await p.keyboard.press('Shift+Tab')
-      await expect(button(p, 'Chat')).toBeVisible()
-      await button(p, 'Chat').click()
-    }
+    // Bare 't' does not steal game input in a wasm-v1 sandbox; Shift+Tab opens the overlay.
+    await p.keyboard.press('t')
+    await expect(p.getByRole('dialog')).toHaveCount(0)
+    await p.keyboard.press('Shift+Tab')
+    await expect(button(p, 'Chat')).toBeVisible()
+    await button(p, 'Chat').click()
     await expect(field(p)).toBeFocused()
-    await expect(p.locator('canvas')).toHaveAttribute('data-paused', 'true')
     await expect(p.getByText('Offline')).toBeVisible()
     await expect(button(p, 'Send')).toBeDisabled()
   }
-  expect(sockets).toEqual([])
+  const socketsBeforeJoin = sockets.length
   await page.keyboard.press('Escape')
-  await expect(page.locator('canvas')).toBeFocused()
   await page.keyboard.press('Shift+Tab')
   await expect(button(page, 'Friends')).toBeVisible()
-  await expect(page.locator('canvas')).toHaveAttribute('data-paused', 'true')
   await button(page, 'Friends').click()
   await expect(page.getByRole('dialog', { name: 'Friends' })).toBeVisible()
-  await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + playPath('pond-hop'))
+  await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + starCatch.playPath)
   await page.keyboard.press('Shift+Tab')
   await expect(page.getByRole('dialog', { name: 'Friends' })).toHaveCount(0)
-  await expect(page.locator('canvas')).toHaveAttribute('data-paused', 'false')
-  await page.keyboard.press('Enter')
-  await expect(page.locator('canvas')).toHaveAttribute('data-score', '1')
-  expect(sockets).toEqual([])
-  await page.keyboard.press('t')
+  expect(sockets.length).toBe(socketsBeforeJoin)
+
+  await page.keyboard.press('Shift+Tab')
+  await button(page, 'Chat').click()
   await button(page, 'Join online').click()
   await button(second, 'Join online').click()
-  await expect.poll(() => sockets.length).toBe(2)
+  await expect.poll(() => sockets.length).toBe(socketsBeforeJoin + 2)
   await expect(page.getByText('2 here')).toBeVisible()
   await field(page).click()
-  await page.keyboard.type('jump together? ptj /')
+  await page.keyboard.type('play together? ptj /')
   await page.keyboard.press('Enter')
-  await expect(second.getByRole('log')).toContainText('jump together? ptj /')
+  await expect(second.getByRole('log')).toContainText('play together? ptj /')
+
   // Ambient chat toast appears while playing without stealing focus; Shift+Tab jumps straight to Chat.
   await page.keyboard.press('Escape')
-  await expect(page.locator('canvas')).toHaveAttribute('data-paused', 'false')
   await field(second).click()
   await second.keyboard.type('ambient ping!')
   await second.keyboard.press('Enter')
   await expect(page.getByTestId('overlay-toast-chat')).toContainText('ambient ping!')
-  await expect(page.locator('canvas')).toHaveAttribute('data-paused', 'false')
   await page.keyboard.press('Shift+Tab')
   await expect(page.getByRole('log')).toContainText('ambient ping!')
   await button(second, 'Leave chat').click()
@@ -138,6 +170,25 @@ test('Pond chat starts offline until requested, connects online, and does not in
 })
 
 test('the narrow store keeps search and the featured game actions on one line', async ({ page }) => {
+  const heroShot = `https://cdn.iris.to/${'cd'.repeat(32)}.png`
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch falling stars.',
+    images: [heroShot],
+  })
+  await page.route(/^https:\/\/imgproxy\.iris\.to\//, (route) =>
+    route.fulfill({ contentType: 'image/png', body: artworkPng }),
+  )
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
   await page.setViewportSize({ width: 320, height: 680 })
   await page.goto('/')
   const play = page.getByRole('link', { name: 'Play featured game' })
@@ -157,5 +208,5 @@ test('the narrow store keeps search and the featured game actions on one line', 
   })
   expect(space).toBeGreaterThan(15)
   await button(page, 'Invite to play').click()
-  await expect(page.getByLabel('Invite link')).toHaveValue(/pond-hop\/play\?nhash=nhash1/)
+  await expect(page.getByLabel('Invite link')).toHaveValue(/star-catch\/play/)
 })

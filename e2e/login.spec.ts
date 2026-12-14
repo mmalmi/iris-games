@@ -1,5 +1,5 @@
 import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
-import { playPath, featuredBlock } from './fixtures/featured'
+import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { expect, test, type BrowserContext } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -55,7 +55,6 @@ async function offlineOrigins(context: BrowserContext, baseURL: string) {
   })
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
-    if (await featuredBlock(route)) return
     if (url.origin === catalog) {
       const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
@@ -201,6 +200,11 @@ test('the store can invite an Iris contact without publishing anything or puttin
   const activity = await offlineOrigins(context, baseURL!)
   const owner = generateSecretKey(),
     friend = getPublicKey(generateSecretKey())
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch stars with friends.',
+  })
   const list = finalizeEvent(
     { kind: 3, created_at: Math.floor(Date.now() / 1000), tags: [['p', friend, '', 'River']], content: '' },
     owner,
@@ -232,8 +236,10 @@ test('the store can invite an Iris contact without publishing anything or puttin
       if (
         type === 'REQ' &&
         Array.isArray(filter?.kinds) &&
-        filter.kinds.every((k: number) => k === 32267 || k === 30064 || k === 37195)
+        (filter.kinds.every((k: number) => k === 32267 || k === 30064 || k === 37195) ||
+          (filter.kinds.every((k: number) => k === 0) && filter.authors?.every((a: string) => a === starCatch.author)))
       ) {
+        if (filter.kinds.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }
@@ -265,6 +271,7 @@ test('the store can invite an Iris contact without publishing anything or puttin
     })
   })
   await page.goto(catalog)
+  await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toBeVisible()
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   await button('Friends').click()
   await button('Sign in').click()
@@ -275,7 +282,7 @@ test('the store can invite an Iris contact without publishing anything or puttin
   const filter = page.getByRole('searchbox', { name: 'Find a friend' })
   await filter.fill('riv')
   await button('Invite River').click()
-  const invite = catalog + playPath('pond-hop')
+  const invite = catalog + starCatch.unpinnedPlayPath
   const popup = context.waitForEvent('page')
   await button('Copy & open Iris Chat').click()
   const chat = await popup

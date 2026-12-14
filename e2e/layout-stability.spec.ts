@@ -1,24 +1,25 @@
 import { expect, test } from '@playwright/test'
-import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
-import { decode } from 'nostr-tools/nip19'
 import { buildSessionEvent, SESSION_TAG, sessionGameKeyFromSearch } from '../src/sandbox/lobby'
-import { legacyPlayPath } from './fixtures/featured'
-
-const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
-const shelfAuthor = decode(lock.publisher).data as string
+import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 
 test('store header and modals stay anchored without layout shifts while async chunks and relay data load', async ({
   page,
 }) => {
   const now = Math.floor(Date.now() / 1000)
   const key = generateSecretKey()
-  const gameQuery = legacyPlayPath('pond-hop').slice(1)
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch stars.',
+    createdAt: now,
+  })
+  const gameQuery = starCatch.legacyPlayPath.slice(1)
   const sessionEvent = finalizeEvent(
     buildSessionEvent({
       gameKey: sessionGameKeyFromSearch(gameQuery)!,
       gameQuery,
-      title: 'Pond Room 1',
+      title: 'Star Room 1',
       peer: '02' + '1'.repeat(64),
       secret: 'a'.repeat(48),
       access: 'open',
@@ -43,6 +44,9 @@ test('store header and modals stay anchored without layout shifts while async ch
       if (type !== 'REQ') return
       setTimeout(() => {
         try {
+          if (filter?.kinds?.includes(32267)) {
+            ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+          }
           if (filter?.['#t']?.includes(SESSION_TAG)) {
             ws.send(JSON.stringify(['EVENT', id, sessionEvent]))
           }
@@ -119,15 +123,23 @@ test('store header and modals stay anchored without layout shifts while async ch
     },
   )
   await expectStableDialogTop(() => liveBtn.click())
-  await expectStableDialogTop(() => page.locator(`article [data-publisher="${shelfAuthor}"]`).first().click())
+  await expect(page.locator(`article [data-publisher="${starCatch.author}"]`).first()).toBeVisible()
+  await expectStableDialogTop(() => page.locator(`article [data-publisher="${starCatch.author}"]`).first().click())
 })
 
 test('copy buttons retain their width and sibling alignment when clicked', async ({ page }) => {
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch stars.',
+  })
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
-      const [type, id] = JSON.parse(String(raw))
-      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      ws.send(JSON.stringify(['EOSE', id]))
     })
   })
   await page.addInitScript(() => {
@@ -175,7 +187,7 @@ test('copy buttons retain their width and sibling alignment when clicked', async
   ).toHaveLength(2)
 
   // Game listing copy buttons (Copy listing link -> Listing link copied, Copy direct play URL -> Direct play URL copied)
-  await page.goto(`/?listing=${lock.publisher}/pond-hop`)
+  await page.goto(`/?listing=${starCatch.npub}/${starCatch.name}`)
   const copyListingBtn = page.getByRole('button', { name: 'Copy listing link' })
   const copyPlayBtn = page.getByRole('button', { name: 'Copy direct play URL' })
   await expect(copyListingBtn).toBeVisible()

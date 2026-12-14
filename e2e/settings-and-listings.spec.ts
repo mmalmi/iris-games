@@ -1,20 +1,15 @@
 import { expect, test, type BrowserContext } from '@playwright/test'
-import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
-import { decode } from 'nostr-tools/nip19'
-import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
 import { listingHash } from '../src/haps-address'
 import { PLAYTIME_STORAGE_KEY } from '../src/playtime'
 import { PRESENCE_KIND, buildPresenceEvent } from '../src/presence'
-import { featuredBlock, playPath } from './fixtures/featured'
+import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
 
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
-const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
-const shelfAuthor = decode(lock.publisher).data as string
 
 const bridge = `<!doctype html><script type="module">
   import { createSharedLoginBridgeHost, createSharedLoginVault } from '/identity.js'
@@ -39,14 +34,23 @@ async function kitBundle() {
   return result[0].output[0].code
 }
 
-async function offlineGamesOrigin(context: BrowserContext, baseURL: string) {
+async function offlineGamesOrigin(context: BrowserContext, baseURL: string, games: PublishedWasmGame[] = []) {
   const headers = await readFile('dist/_headers', 'utf8')
   const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
   if (!csp) throw new Error('Missing production CSP')
   const kit = await kitBundle()
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
-    if (await featuredBlock(route)) return
+    const hex = url.href.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (hex) {
+      for (const g of games) {
+        const bytes = await g.getBlock(hex)
+        if (bytes) {
+          return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+        }
+      }
+      return route.abort()
+    }
     if (url.origin === gamesOrigin) {
       const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
@@ -68,8 +72,14 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   const now = Math.floor(Date.now() / 1000)
   const sandboxStudioSk = generateSecretKey()
   const sandboxAuthor = getPublicKey(sandboxStudioSk)
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch falling stars.',
+    createdAt: now - 3600,
+  })
   const orbitKey = `${sandboxAuthor}/orbit-arena`
-  const pondKey = `${shelfAuthor}/pond-hop`
+  const starKey = `${starCatch.author}/${starCatch.name}`
   const seededHistory = {
     v: 1,
     buckets: {
@@ -88,13 +98,13 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
             sessions: 4,
             lastPlayedAt: now - 120,
           },
-          [pondKey]: {
-            key: pondKey,
-            author: shelfAuthor,
-            name: 'Pond Hop',
+          [starKey]: {
+            key: starKey,
+            author: starCatch.author,
+            name: 'Star Catch',
             genre: 'Arcade',
             mode: 'Single player',
-            description: 'Hop across floating lily pads.',
+            description: 'Catch falling stars.',
             playSeconds: 1200,
             sessions: 2,
             lastPlayedAt: now - 3600,
@@ -108,12 +118,22 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
-      const [type, id] = JSON.parse(String(raw))
-      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      ws.send(JSON.stringify(['EOSE', id]))
     })
   })
+  await page.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    const bytes = hex ? await starCatch.getBlock(hex) : null
+    if (!bytes) return r.abort()
+    return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+  })
   page.on('request', (r) => {
-    if (!r.url().startsWith(baseURL + '/')) external.push(r.url())
+    if (!r.url().startsWith(baseURL + '/') && !r.url().startsWith('https://cdn.iris.to/')) {
+      external.push(r.url())
+    }
   })
 
   await page.addInitScript(
@@ -132,23 +152,22 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await expect(page.locator('.stats-grid')).toContainText('2h 50m')
   await expect(page.locator('.game-row', { hasText: 'Orbit Arena' })).toContainText('2h 30m')
   await expect(page.locator('.game-row', { hasText: 'Orbit Arena' })).toContainText('4 sessions')
-  await expect(page.locator('.game-row', { hasText: 'Pond Hop' })).toContainText('20m')
+  await expect(page.locator('.game-row', { hasText: 'Star Catch' })).toContainText('20m')
 
   // Clicking a played game in Settings opens its dedicated listing page showing playtime.
-  await page.locator('.game-row a', { hasText: 'Pond Hop' }).click()
-  await expect(page).toHaveURL(new RegExp(`${listingHash({ author: shelfAuthor, name: 'pond-hop' }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
+  await page.locator('.game-row a', { hasText: 'Star Catch' }).click()
+  await expect(page).toHaveURL(
+    new RegExp(`${listingHash({ author: starCatch.author, name: starCatch.name }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`),
+  )
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('20m')
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('2')
-  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute(
-    'href',
-    '.' + playPath('pond-hop'),
-  )
+  await expect(page.getByRole('button', { name: 'Play Star Catch' })).toBeVisible()
 
   // Return to Settings via the listing page's Playtime Settings link.
   await page.getByRole('region', { name: 'Your playtime' }).getByRole('link', { name: 'Settings' }).click()
   await expect(page).toHaveURL(/\/#\/settings$/)
 
-  // Turn Track active playtime OFF, reload, and verify Pond Hop records zero new time or sessions.
+  // Turn Track active playtime OFF, reload, and verify Star Catch records zero new time or sessions.
   const trackingSwitch = page.getByRole('switch', { name: 'Track active playtime' })
   await expect(trackingSwitch).toBeChecked()
   await trackingSwitch.click()
@@ -156,13 +175,13 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await page.reload()
   await expect(page.getByRole('switch', { name: 'Track active playtime' })).not.toBeChecked()
 
-  await page.goto('/?pond')
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-  await page.keyboard.press('Space')
+  await page.goto(starCatch.playPath)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   await page.waitForTimeout(1200)
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+  await page.getByRole('button', { name: 'Close Star Catch' }).click()
 
   const recent = page.getByRole('region', { name: 'Recently played' })
   await expect(recent).toHaveCount(0)
@@ -170,28 +189,28 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
     (key) => JSON.parse(localStorage.getItem(key) || 'null'),
     PLAYTIME_STORAGE_KEY,
   )
-  expect(afterPausedPlay?.buckets?.guest?.games?.[pondKey]?.playSeconds).toBe(1200)
-  expect(afterPausedPlay?.buckets?.guest?.games?.[pondKey]?.sessions).toBe(2)
+  expect(afterPausedPlay?.buckets?.guest?.games?.[starKey]?.playSeconds).toBe(1200)
+  expect(afterPausedPlay?.buckets?.guest?.games?.[starKey]?.sessions).toBe(2)
 
   // Turn tracking back ON and verify new play session records cleanly.
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
   await page.getByRole('switch', { name: 'Track active playtime' }).click()
   await expect(page.getByRole('switch', { name: 'Track active playtime' })).toBeChecked()
 
-  await page.goto('/?pond')
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-  await page.keyboard.press('Space')
+  await page.goto(starCatch.playPath)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   await page.waitForTimeout(1200)
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
+  await page.getByRole('button', { name: 'Close Star Catch' }).click()
 
-  await expect(recent.getByRole('link').first()).toContainText('Pond Hop')
+  await expect(recent.getByRole('link').first()).toContainText('Star Catch')
   const afterResumedPlay = await page.evaluate(
     (key) => JSON.parse(localStorage.getItem(key) || 'null'),
     PLAYTIME_STORAGE_KEY,
   )
-  expect(afterResumedPlay?.buckets?.guest?.games?.[pondKey]?.playSeconds).toBeGreaterThan(1200)
-  expect(afterResumedPlay?.buckets?.guest?.games?.[pondKey]?.sessions).toBe(3)
+  expect(afterResumedPlay?.buckets?.guest?.games?.[starKey]?.playSeconds).toBeGreaterThan(1200)
+  expect(afterResumedPlay?.buckets?.guest?.games?.[starKey]?.sessions).toBe(3)
 
   // Toggle Personalize For you OFF and verify Store stays free of local taste banners while keeping playtime.
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
@@ -201,12 +220,12 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Store' }).click()
   await expect(page.getByText(/Tuned locally/)).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Reset taste' })).toHaveCount(0)
-  await expect(page.locator('article', { hasText: 'Pond Hop' })).toContainText('20m played')
+  await expect(page.locator('article', { hasText: 'Star Catch' })).toContainText('20m played')
 
   // Clear one game's playtime and then clear all in Settings.
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
-  await page.getByRole('button', { name: 'Clear playtime for Pond Hop' }).click()
-  await expect(page.locator('.game-row', { hasText: 'Pond Hop' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Clear playtime for Star Catch' }).click()
+  await expect(page.locator('.game-row', { hasText: 'Star Catch' })).toHaveCount(0)
   await expect(page.locator('.game-row', { hasText: 'Orbit Arena' })).toHaveCount(1)
 
   await page.getByRole('button', { name: 'Clear all' }).click()
@@ -218,8 +237,8 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   for (const width of [320, 360]) {
     await page.setViewportSize({ width, height: 680 })
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
-    await page.goto('/' + listingHash({ author: shelfAuthor, name: 'pond-hop' }))
-    await expect(page.getByRole('heading', { name: 'Pond Hop' })).toBeVisible()
+    await page.goto(starCatch.listingPath)
+    await expect(page.getByRole('heading', { name: 'Star Catch' })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
     await page.goto('/?games')
     await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
@@ -235,7 +254,12 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   page,
   baseURL,
 }) => {
-  await offlineGamesOrigin(context, baseURL!)
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch falling stars.',
+  })
+  await offlineGamesOrigin(context, baseURL!, [starCatch])
   const viewerSk = generateSecretKey()
   const viewerPk = getPublicKey(viewerSk)
   const friendSk = generateSecretKey()
@@ -249,7 +273,7 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   const friendPlaying = finalizeEvent(
     buildPresenceEvent({
       mode: 'playing',
-      game: { author: shelfAuthor, packageName: 'pond-hop', name: 'Pond Hop' },
+      game: { author: starCatch.author, packageName: starCatch.name, name: starCatch.title },
       nowSec: now,
     }),
     friendSk,
@@ -290,7 +314,9 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
       if (type !== 'REQ') return
       const id = a
       const filter = b
-      if (filter.kinds?.includes(3) && filter.authors?.includes(viewerPk)) {
+      if (filter.kinds?.includes(32267)) {
+        ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      } else if (filter.kinds?.includes(3) && filter.authors?.includes(viewerPk)) {
         ws.send(JSON.stringify(['EVENT', id, followList]))
       } else if (filter.kinds?.includes(PRESENCE_KIND) && filter.authors?.includes(friendPk)) {
         ws.send(JSON.stringify(['EVENT', id, friendPlaying]))
@@ -337,34 +363,37 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   await page.reload()
   await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
 
-  // Friends list shows River playing Pond Hop with link to Pond Hop's listing page.
+  // Friends list shows River playing Star Catch with link to Star Catch's listing page.
   await page.getByRole('button', { name: 'Friends', exact: true }).click()
   await page.getByRole('button', { name: 'Load friends', exact: true }).click()
-  const playingLink = page.getByRole('link', { name: 'Playing Pond Hop' })
+  const playingLink = page.getByRole('link', { name: 'Playing Star Catch' })
   await expect(playingLink).toBeVisible()
-  await expect(playingLink).toHaveAttribute('href', './' + listingHash({ author: shelfAuthor, name: 'pond-hop' }))
+  await expect(playingLink).toHaveAttribute(
+    'href',
+    './' + listingHash({ author: starCatch.author, name: starCatch.name }),
+  )
   await page.keyboard.press('Escape')
 
   // Turning Show online presence OFF immediately publishes a clear NIP-38 status.
   await page.getByRole('switch', { name: 'Show online presence' }).click()
   await expect.poll(() => publishedEvents.some((e) => e.kind === PRESENCE_KIND && e.content === '')).toBe(true)
-  // Re-enable before launching Pond Hop.
+  // Re-enable before launching Star Catch.
   await page.getByRole('switch', { name: 'Show online presence' }).click()
   await expect(page.getByRole('switch', { name: 'Show what you’re playing' })).toBeChecked()
 
-  // Launch Pond Hop and verify it publishes a NIP-38 currently-playing event with the canonical listing URL.
-  await page.goto(gamesOrigin + '/?pond')
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+  // Launch Star Catch and verify it publishes a NIP-38 currently-playing event with the canonical listing URL.
+  await page.goto(gamesOrigin + starCatch.playPath)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   await expect
     .poll(() =>
       publishedEvents.some(
         (e) =>
           e.kind === PRESENCE_KIND &&
-          e.content === 'Pond Hop' &&
+          e.content === 'Star Catch' &&
           e.tags.some(
             (t) =>
               t[0] === 'r' &&
-              t[1] === 'https://games.iris.to/' + listingHash({ author: shelfAuthor, name: 'pond-hop' }),
+              t[1] === 'https://games.iris.to/' + listingHash({ author: starCatch.author, name: starCatch.name }),
           ),
       ),
     )
@@ -381,46 +410,11 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
 test('cold-loading a third-party Haps listing page loads metadata only until Play and handles invalid links', async ({
   page,
 }) => {
-  const key = generateSecretKey()
-  const game = {
-    ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
-    title: 'Starlight Pond',
-  }
-  const { blocks, release, put } = await buildCatalog({ 'game.json': json(game) })
-  const pkg = { ...release.package, name: 'starlight-pond' }
-  const createdAt = Math.floor(Date.now() / 1000)
-  const releaseEvent = finalizeEvent(
-    {
-      kind: 30078,
-      created_at: createdAt,
-      tags: [['d', `haps/release/${pkg.name}/1.0.0/iris-game-v1`]],
-      content: JSON.stringify({ ...release, package: pkg }),
-    },
-    key,
-  )
-  const cid = await put(json(releaseEvent))
-  const { payload, store } = await upload(blocks)
-  const head = finalizeEvent(
-    {
-      kind: 32267,
-      created_at: createdAt,
-      tags: [
-        ['d', pkg.name],
-        ['name', 'Starlight Pond'],
-        ['t', 'haps'],
-        ['t', 'iris-game'],
-        ['haps_head', '1'],
-      ],
-      content: JSON.stringify({
-        schema: 'haps.package-head.v1',
-        payload,
-        description: 'Leap across glowing starlight pads.',
-        card: cid,
-        releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: pkg.version }],
-      }),
-    },
-    key,
-  )
+  const starlight = await buildPublishedWasmGame({
+    name: 'starlight-arena',
+    title: 'Starlight Arena',
+    description: 'Leap across glowing starlight arenas.',
+  })
 
   const cdnRequests: string[] = []
   await page.routeWebSocket('**/*', (ws) => {
@@ -429,7 +423,7 @@ test('cold-loading a third-party Haps listing page loads metadata only until Pla
       const [type, id, filter] = JSON.parse(String(raw))
       if (type !== 'REQ') return
       if (filter.kinds?.includes(32267)) {
-        ws.send(JSON.stringify(['EVENT', id, head]))
+        ws.send(JSON.stringify(['EVENT', id, starlight.listingEvent]))
       }
       ws.send(JSON.stringify(['EOSE', id]))
     })
@@ -437,24 +431,21 @@ test('cold-loading a third-party Haps listing page loads metadata only until Pla
   await page.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
     cdnRequests.push(r.request().url())
     const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
-    if (!hex) return r.abort()
-    const { fromHex } = await import('@hashtree/core')
-    const bytes = await store.get(fromHex(hex))
+    const bytes = hex ? await starlight.getBlock(hex) : null
     if (!bytes) return r.abort()
     return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
   })
 
   // Cold load the separate listing URL: renders details & playtime without fetching any game payload blocks.
-  const listing = listingHash({ author: head.pubkey, name: pkg.name })
-  await page.goto('/' + listing)
-  await expect(page.getByRole('heading', { name: 'Starlight Pond' })).toBeVisible()
-  await expect(page.locator('main')).toContainText('Leap across glowing starlight pads.')
+  await page.goto(starlight.listingPath)
+  await expect(page.getByRole('heading', { name: 'Starlight Arena' })).toBeVisible()
+  await expect(page.locator('main')).toContainText('Leap across glowing starlight arenas.')
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('Not played yet')
   expect(cdnRequests).toEqual([])
 
   // Clicking Play downloads and launches into the separate pinned #/npub/game/play?nhash= URL.
-  await page.getByRole('button', { name: 'Play Starlight Pond' }).click()
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+  await page.getByRole('button', { name: 'Play Starlight Arena' }).click()
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   expect(new URL(page.url()).hash).toContain('/play?nhash=')
   expect(cdnRequests.length).toBeGreaterThan(0)
 

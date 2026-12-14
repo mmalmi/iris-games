@@ -1,5 +1,4 @@
 import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
 import { expect, test, type WebSocketRoute } from '@playwright/test'
 import { MemoryStore, fromHex, sha256, toHex } from '@hashtree/core'
 import { TcpBlobTransport } from '@hashtree/fips-transport'
@@ -16,6 +15,7 @@ import { gameQuery } from '../src/haps-address.ts'
 import { PUBLIC_P2P_NOSTR_KINDS } from '../src/p2p-policy.ts'
 import { buildSessionEvent } from '../src/sandbox/lobby.ts'
 import { catalog, json, upload } from '../tests/haps-fixture.ts'
+import { makeWasmFiles } from '../tests/wasm-fixture.ts'
 
 test.use({
   serviceWorkers: 'block',
@@ -66,17 +66,13 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
   })
 
   try {
-    // Build a real Haps package ("Mesh Pond") and load every Hashtree block ONLY into the FIPS peer's store.
+    // Build a real wasm-v1 Haps package ("Mesh Orbit") and load every Hashtree block ONLY into the FIPS peer's store.
     const authorSk = generateSecretKey()
     const authorPk = getPublicKey(authorSk)
     const nowSec = Math.floor(Date.now() / 1000)
-    const pondGame = {
-      ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
-      title: 'Mesh Pond',
-      points: 7,
-      perfectPoints: 10,
-    }
-    const { blocks, release, put } = await catalog({ 'game.json': json(pondGame) })
+    const { blocks, release, put } = await catalog(
+      makeWasmFiles({ title: 'Mesh Orbit', objective: 'Discovered over P2P.' }),
+    )
     const releaseEvent = finalizeEvent(
       {
         kind: 30078,
@@ -107,7 +103,7 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
         created_at: nowSec,
         tags: [
           ['d', release.package.name],
-          ['name', 'Mesh Pond'],
+          ['name', 'Mesh Orbit'],
           ['t', 'haps'],
           ['t', 'iris-game'],
           ['haps_head', '1'],
@@ -148,7 +144,7 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
       buildSessionEvent({
         gameKey: `${authorPk}/${release.package.name}`,
         gameQuery: gameQuery({ author: authorPk, name: release.package.name }),
-        title: 'Mesh Pond Live Room',
+        title: 'Mesh Orbit Live Room',
         access: 'open',
         players: 1,
         peer: seed.localPeerId,
@@ -164,26 +160,24 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
       .poll(async () => {
         await seedFeed.publish!(listingEvent as NostrEvent, { id: 'seed', kind: 'local-index' }).catch(() => {})
         await seedFeed.publish!(sessionEvent as NostrEvent, { id: 'seed', kind: 'local-index' }).catch(() => {})
-        return await page.getByRole('link', { name: 'Mesh Pond', exact: true }).isVisible()
+        return await page.getByRole('link', { name: 'Mesh Orbit', exact: true }).isVisible()
       }, { timeout: 15000, intervals: [250, 500, 750] })
       .toBe(true)
 
     // Live open session count badge updates purely over P2P nostr-pubsub!
     await expect(page.getByRole('button', { name: /Open sessions/i })).toContainText('1', { timeout: 8000 })
 
-    // 3. Open Mesh Pond listing and Play -> downloads every Hashtree block purely over P2P (zero Blossom CDNs).
-    await page.getByRole('link', { name: 'Mesh Pond', exact: true }).click()
-    await page.getByRole('button', { name: 'Play Mesh Pond' }).click()
-    const pond = page.locator('canvas[data-pond]')
-    await expect(pond).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
-    await expect(page).toHaveTitle('Mesh Pond · Iris Games')
-    await page.keyboard.press('Space')
-    await expect(pond).toHaveAttribute('data-score', '7')
+    // 3. Open Mesh Orbit listing and Play -> downloads every Hashtree block purely over P2P (zero Blossom CDNs).
+    await page.getByRole('link', { name: 'Mesh Orbit', exact: true }).click()
+    await page.getByRole('button', { name: 'Play Mesh Orbit' }).click()
+    const sandbox = page.locator('canvas[data-sandbox]')
+    await expect(sandbox).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+    await expect(page).toHaveTitle('Mesh Orbit · Iris Games')
 
     // 4. Delete the sample block from the seed's store so any subsequent fetch MUST come from the browser!
     await blobStore.delete(fromHex(sampleHashHex))
 
-    // Gameplay throttling proof: while Mesh Pond is in foreground, browser MUST NOT serve cached blocks.
+    // Gameplay throttling proof: while Mesh Orbit is in foreground, browser MUST NOT serve cached blocks.
     const duringGame = await seedBlobTransport.get(fromHex(sampleHashHex), [browserPeerId], 0, AbortSignal.timeout(3000))
     expect(duringGame).toBeNull()
 
@@ -191,7 +185,7 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
     // browser is idle browsing -> serves the exact cached block by hash!
     await page.goBack()
     await expect(page.getByTestId('mini-player')).toBeVisible()
-    await page.getByRole('button', { name: 'Close Mesh Pond' }).click()
+    await page.getByRole('button', { name: 'Close Mesh Orbit' }).click()
     await expect(page.getByTestId('mini-player')).toHaveCount(0)
 
     const afterGame = await seedBlobTransport.get(fromHex(sampleHashHex), [browserPeerId], 0, AbortSignal.timeout(5000))

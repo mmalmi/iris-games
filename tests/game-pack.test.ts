@@ -3,46 +3,8 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { dataProject, sandboxProject } from '../scripts/game-pack.ts'
-
-const i32 = 0x7f
-const f32 = 0x7d
-const sized = (xs: number[]) => [
-  ...(xs.length < 128 ? [xs.length] : [128 | (xs.length & 127), xs.length >> 7]),
-  ...xs,
-]
-const name = (s: string) => sized([...new TextEncoder().encode(s)])
-
-function minimalSandboxWasm() {
-  const fns: [string, number[], number][] = [
-    ['init', [i32, i32], i32],
-    ['step', [f32], i32],
-  ]
-  const sections: Record<number, number[]> = {
-    1: [fns.length, ...fns.flatMap(([, args, res]) => [0x60, ...sized(args), 1, res])],
-    3: [fns.length, ...fns.map((_, i) => i)],
-    5: [1, 1, 1, 2],
-    7: [
-      fns.length + 1,
-      ...fns.flatMap(([n], i) => [...name(n), 0, i]),
-      ...name('memory'),
-      2,
-      0,
-    ],
-    10: [fns.length, ...fns.flatMap(() => sized([0, 0, 0x0b]))],
-  }
-  return new Uint8Array([
-    0,
-    97,
-    115,
-    109,
-    1,
-    0,
-    0,
-    0,
-    ...Object.entries(sections).flatMap(([id, bytes]) => [+id, ...sized(bytes)]),
-  ])
-}
+import { sandboxProject } from '../scripts/game-pack.ts'
+import { buildTestWasm } from './wasm-fixture.ts'
 
 function cli(...args: string[]) {
   return spawnSync(process.execPath, ['--experimental-strip-types', 'scripts/games.ts', ...args], {
@@ -58,30 +20,22 @@ function project(t: TestContext) {
   const dir = join(tmp, 'my game')
   const result = cli('new', dir)
   assert.equal(result.status, 0, result.stderr)
-  assert.deepEqual(readdirSync(dir).sort(), ['game.json', 'haps.toml'])
+  assert.deepEqual(readdirSync(dir).sort(), ['game.rs', 'haps.toml', 'stage'])
   return dir
 }
 
-test('CLI scaffolds Pond projects, preserves existing folders, and exports canonical runtime files', (t) => {
+test('CLI scaffolds Star Catch wasm-v1 projects and preserves existing folders', (t) => {
   const dir = project(t)
-  const raw = readFileSync('examples/pond-hop/game.json', 'utf8')
-  assert.equal(readFileSync(join(dir, 'game.json'), 'utf8'), raw)
-  writeFileSync(join(dir, 'game.json'), JSON.stringify({ ...JSON.parse(raw), title: 'Custom Pond' }))
+  assert.equal(readFileSync(join(dir, 'game.rs'), 'utf8'), readFileSync('examples/star-catch/game.rs', 'utf8'))
+  assert.equal(
+    readFileSync(join(dir, 'stage', 'game.json'), 'utf8'),
+    readFileSync('examples/star-catch/game.json', 'utf8'),
+  )
   assert.notEqual(cli('new', dir).status, 0)
-  assert.equal(JSON.parse(readFileSync(join(dir, 'game.json'), 'utf8')).title, 'Custom Pond')
-
-  const output = join(dir, 'runtime')
-  const checked = cli('check', dir)
-  assert.equal(checked.status, 0, checked.stderr)
-  assert.ok(checked.stdout.includes('Custom Pond · pond-v1'))
-  const exported = cli('export', dir, output)
-  assert.equal(exported.status, 0, exported.stderr)
-  assert.deepEqual(readdirSync(output), ['game.json'])
-  assert.ok(dataProject(dir)!.files['game.json'].equals(readFileSync(join(output, 'game.json'))))
-  assert.notEqual(cli('export', dir, output).status, 0)
-
-  writeFileSync(join(dir, 'game.json'), JSON.stringify({ ...JSON.parse(raw), script: 'blocked' }))
-  assert.notEqual(cli('check', dir).status, 0)
+  // Rejects non-wasm-v1 manifests (including legacy pond-v1)
+  writeFileSync(join(dir, 'stage', 'game.json'), JSON.stringify({ version: 1, engine: 'pond-v1', title: 'Old' }))
+  assert.equal(sandboxProject(join(dir, 'stage')), undefined)
+  assert.notEqual(cli('check', join(dir, 'stage')).status, 0)
 })
 
 test('CLI checks and exports wasm-v1 sandbox projects and rejects invalid modules or manifests', (t) => {
@@ -96,7 +50,7 @@ test('CLI checks and exports wasm-v1 sandbox projects and rejects invalid module
     objective: 'Score points.',
     assets: ['assets/level.pak'],
   }
-  const wasm = minimalSandboxWasm()
+  const wasm = buildTestWasm()
   const asset = new Uint8Array([1, 2, 3, 4])
   writeFileSync(join(dir, 'game.json'), JSON.stringify(manifest))
   writeFileSync(join(dir, 'game.wasm'), wasm)
@@ -113,6 +67,7 @@ test('CLI checks and exports wasm-v1 sandbox projects and rejects invalid module
   assert.ok(exported.stdout.includes('Arena · wasm-v1'))
   assert.deepEqual(readdirSync(out).sort(), ['assets', 'game.json', 'game.wasm'])
   assert.deepEqual(readFileSync(join(out, 'assets/level.pak')), Buffer.from(asset))
+  assert.notEqual(cli('export', dir, out).status, 0)
 
   writeFileSync(join(dir, 'game.wasm'), 'not wasm')
   assert.throws(() => sandboxProject(dir), /game\.wasm/)

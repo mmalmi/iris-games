@@ -11,7 +11,6 @@ import {
   rewriteDocHref,
 } from '../scripts/create-page.ts'
 import { entryRoute, guideLinks, HAPS_GUIDE, IRIS_GIT_OWNER } from '../src/site-links.ts'
-import { parsePond } from '../src/pond/spec.ts'
 import { parseSandbox } from '../src/sandbox/spec.ts'
 
 test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sitemap.xml and /docs/* from docs/', () => {
@@ -24,8 +23,8 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   assert.deepEqual(
     [...outputs.keys()].sort(),
     [
-      'create.html', 'create.md', 'docs/games.md', 'docs/pond-spec.txt', 'docs/wasm-abi.txt', 'docs/wasm-v1.md',
-      'examples/pond-hop/game.json', 'examples/star-catch/game.json', 'examples/star-catch/game.rs',
+      'create.html', 'create.md', 'docs/games.md', 'docs/wasm-abi.txt', 'docs/wasm-v1.md',
+      'examples/star-catch/game.json', 'examples/star-catch/game.rs',
       'llms.txt', 'og-image.webp', 'robots.txt', 'sitemap.xml',
     ],
   )
@@ -112,15 +111,19 @@ test('renderMarkdown escapes raw HTML and rewrites relative repo links to git.ir
   assert.equal(rewriteDocHref('wasm-v1.md', 'markdown'), 'https://games.iris.to/docs/wasm-v1.md')
 })
 
-test('the guide ships both playable starters and keeps publishing opt-in', () => {
+test('the guide ships the Star Catch starter and keeps publishing opt-in', () => {
   const outputs = buildCreateOutputs()
   const read = (file: string) => new TextDecoder().decode(outputs.get(file))
   const guide = read('create.md')
-  for (const path of ['pond-hop/game.json', 'star-catch/game.json', 'star-catch/game.rs']) {
+  const html = read('create.html')
+  for (const path of ['star-catch/game.json', 'star-catch/game.rs']) {
     const url = '/examples/' + path
-    assert.ok(guide.includes('https://games.iris.to' + url) && read('create.html').includes(url), url)
+    assert.ok(guide.includes('https://games.iris.to' + url) && html.includes(url), url)
   }
-  parsePond(read('examples/pond-hop/game.json'))
+  for (const removed of ['pond-hop/game.json', 'pond-spec.txt', 'Pond Hop']) {
+    assert.equal(guide.includes(removed), false, `create.md should not mention ${removed}`)
+    assert.equal(html.includes(removed), false, `create.html should not mention ${removed}`)
+  }
   parseSandbox(read('examples/star-catch/game.json'))
   assert.match(read('examples/star-catch/game.rs'), /fn step\(/)
   assert.match(guide, /Open game folder[\s\S]+Publish a browser game with Haps/)

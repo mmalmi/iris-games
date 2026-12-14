@@ -5,15 +5,19 @@ import { test } from 'node:test'
 import { hapsPayloadReader, openHapsFolder, readHapsFiles, readHapsJson } from '../src/haps-files.ts'
 
 const signal = new AbortController().signal
+const minimalWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])
+const minimalJson = json({ engine: 'wasm-v1', title: 'Test', objective: 'Test.' })
+
 test('Haps pack canonical CHK files and a local catalog need no publisher trust setup', async () => {
-  const { folder, release, cid, entries } = await catalog()
-  // Native haps pack 0.1.30 with the two bytes "{}" in game.json.
-  assert.equal(
-    release.manifest,
-    '8e9de675515cb9bc0e8c8d62e1951540a65a1d277ae9962a1912b630205be9b3:01cca83ba6f5acceba2ebae9bd7cbba877d9cde291d4b80dabcda442a1bf9cad7b',
-  )
+  const { folder, cid, entries } = await catalog({
+    'game.json': minimalJson,
+    'game.wasm': minimalWasm,
+  })
   const files = await folder()
-  const expected = new Map([['game.json', json({})]])
+  const expected = new Map([
+    ['game.json', minimalJson],
+    ['game.wasm', minimalWasm],
+  ])
   assert.deepEqual(await openHapsFolder(files, signal), expected)
   assert.deepEqual(await openHapsFolder(files.reverse(), signal), expected)
   await assert.rejects(openHapsFolder([...files, files[0]], signal), /Invalid Haps catalog/)
@@ -29,7 +33,10 @@ test('Haps pack canonical CHK files and a local catalog need no publisher trust 
 })
 
 test('rejects native commands, malformed names, incomplete sets and oversized files before payload reads', async () => {
-  const { release, entries, read, put } = await catalog()
+  const { release, entries, read, put } = await catalog({
+    'game.json': minimalJson,
+    'game.wasm': minimalWasm,
+  })
   const fail = async (): Promise<never> => assert.fail('unexpected file lookup')
   for (const item of [
     { target: 'windows' },
@@ -42,12 +49,13 @@ test('rejects native commands, malformed names, incomplete sets and oversized fi
       /self-contained/,
     )
   }
-  const invalid = [
+  const [jsonEntry, wasmEntry] = entries
+  const invalidJson = [
     { path: '../game.json' },
     { path: 'constructor' },
     { path: 'physics.wasm' },
     { executable: true },
-    { size: 2049 },
+    { size: 4097 },
     { size: 0 },
     { size: 0.5 },
     { cid: 'https://example.invalid/' },
@@ -55,9 +63,12 @@ test('rejects native commands, malformed names, incomplete sets and oversized fi
   ]
   for (const files of [
     [],
-    [...entries, ...entries],
-    Array(4).fill(entries[0]),
-    ...invalid.map((change) => [{ ...entries[0], ...change }]),
+    [jsonEntry], // single-file pond-v1 manifest must be rejected
+    [wasmEntry],
+    [...entries, jsonEntry],
+    Array(40).fill(jsonEntry),
+    ...invalidJson.map((change) => [{ ...jsonEntry, ...change }, wasmEntry]),
+    [jsonEntry, { ...wasmEntry, size: 4 * 1024 * 1024 + 1 }],
   ]) {
     const manifest = await put(json({ schema: 'haps.files.v1', files }))
     let reads = 0
@@ -76,7 +87,10 @@ test('rejects native commands, malformed names, incomplete sets and oversized fi
 })
 
 test('checks inner hashes, decryption, exact length and abort before fetching', async () => {
-  const { release, entries, read, put } = await catalog()
+  const { release, entries, read, put } = await catalog({
+    'game.json': minimalJson,
+    'game.wasm': minimalWasm,
+  })
   await assert.rejects(
     readHapsFiles(event(release), async () => json({}), signal),
     /Invalid Haps block/,
@@ -85,8 +99,13 @@ test('checks inner hashes, decryption, exact length and abort before fetching', 
     readHapsFiles(event(release), async () => assert.fail('unexpected read'), AbortSignal.abort()),
     /abort/i,
   )
-  for (const change of [{ size: 1 }, { size: 3 }, { cid: entries[0].cid.slice(0, 67) + '00'.repeat(32) }]) {
-    const manifest = await put(json({ schema: 'haps.files.v1', files: [{ ...entries[0], ...change }] }))
+  const [jsonEntry, wasmEntry] = entries
+  for (const change of [
+    { size: 1 },
+    { size: jsonEntry.size + 1 },
+    { cid: jsonEntry.cid.slice(0, 67) + '00'.repeat(32) },
+  ]) {
+    const manifest = await put(json({ schema: 'haps.files.v1', files: [{ ...jsonEntry, ...change }, wasmEntry] }))
     await assert.rejects(readHapsFiles(event({ ...release, manifest }), read, signal))
   }
 })

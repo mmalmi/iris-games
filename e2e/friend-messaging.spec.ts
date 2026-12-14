@@ -1,21 +1,18 @@
 import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { expect, test, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
 import { build } from 'vite'
-import { decode, npubEncode } from 'nostr-tools/nip19'
+import { npubEncode } from 'nostr-tools/nip19'
 import { matchFilters, type Filter } from 'nostr-tools/filter'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
 import { WebSocket } from 'ws'
 import { PRESENCE_KIND } from '../src/presence'
-import { featuredBlock } from './fixtures/featured'
+import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
-const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
-const shelfAuthor = decode(lock.publisher).data as string
 
 test.use({
   serviceWorkers: 'block',
@@ -121,7 +118,6 @@ async function wireOrigin(
   const kit = await kitBundle()
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
-    if (await featuredBlock(route)) return
     if (url.origin === gamesOrigin) {
       const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
@@ -189,6 +185,16 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
 
   const relay = new MemoryRelay()
   // Profiles (kind 0) including bio (`about`) for the publisher and both users.
+  const studioSk = generateSecretKey()
+  const studioAuthor = getPublicKey(studioSk)
+  const studioGame = await buildPublishedWasmGame({
+    key: studioSk,
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Open browser worlds & cozy arcade games.',
+    createdAt: now,
+  })
+  relay.seed(studioGame.listingEvent)
   relay.seed(
     finalizeEvent(
       {
@@ -200,8 +206,7 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
           about: 'Open browser worlds & cozy arcade games.',
         }),
       },
-      // Signed as Alice for testing Bob/Alice; shelfAuthor bio is tested via Bob/Alice profile cards too.
-      aliceSk,
+      studioSk,
     ),
   )
   relay.seed(
@@ -212,7 +217,7 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
         tags: [],
         content: JSON.stringify({
           display_name: 'Alice',
-          about: 'Loves spherical worlds and speedrunning Pond Hop.',
+          about: 'Loves spherical worlds and speedrunning Star Catch.',
         }),
       },
       aliceSk,
@@ -349,7 +354,8 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     await signInWithExtension(bobPage)
 
     // 1. Alice clicks the publisher on a Store card -> opens Profile Card modal.
-    await page.locator(`article [data-publisher="${shelfAuthor}"]`).first().click()
+    await expect(page.locator(`article [data-publisher="${studioAuthor}"]`).first()).toBeVisible()
+    await page.locator(`article [data-publisher="${studioAuthor}"]`).first().click()
     const profileCard = page.getByTestId('profile-card')
     await expect(profileCard).toBeVisible()
     await expect(profileCard.getByTestId('profile-favorite')).toHaveAttribute('aria-pressed', 'false')
@@ -362,7 +368,7 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     await expect(profileCard).toContainText('private favorites')
     expect(relay.published.length).toBe(publishedBeforeFav)
 
-    // Public Follow: safely merges onto Alice's kind-3 list (keeping Bob & Offline Sam!) and adds shelfAuthor.
+    // Public Follow: safely merges onto Alice's kind-3 list (keeping Bob & Offline Sam!) and adds studioAuthor.
     await profileCard.getByTestId('profile-follow').click()
     await expect(profileCard.getByTestId('profile-follow')).toHaveText('Following', { timeout: 10_000 })
     const followEvents = relay.published.filter((e) => e.kind === 3 && e.pubkey === alicePk)
@@ -370,14 +376,14 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     const latestFollowTags = followEvents.at(-1)!.tags
     expect(latestFollowTags.some((t) => t[0] === 'p' && t[1] === bobPk)).toBe(true)
     expect(latestFollowTags.some((t) => t[0] === 'p' && t[1] === offlinePk)).toBe(true)
-    expect(latestFollowTags.some((t) => t[0] === 'p' && t[1] === shelfAuthor)).toBe(true)
+    expect(latestFollowTags.some((t) => t[0] === 'p' && t[1] === studioAuthor)).toBe(true)
 
     // Close Profile Card with Escape and confirm private favorite persists across reload.
     await page.keyboard.press('Escape')
     await expect(profileCard).not.toBeVisible()
     await page.reload()
     await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
-    await expect(page.locator(`article [data-publisher="${shelfAuthor}"] .iris-favorite-star`).first()).toBeVisible()
+    await expect(page.locator(`article [data-publisher="${studioAuthor}"] .iris-favorite-star`).first()).toBeVisible()
 
     // 2. Bob goes online via Friends -> publishes NIP-38 with a valid ['fips', '02...'|'03...'] tag.
     await bobPage.getByRole('button', { name: 'Friends', exact: true }).click()

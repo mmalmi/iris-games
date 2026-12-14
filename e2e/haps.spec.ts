@@ -2,10 +2,13 @@ import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { HASHTREE_ROOT_KIND } from '@hashtree/nostr'
 import { HASHTREE_INDEX_ARCHIVE_AUTHOR, HASHTREE_INDEX_NAME } from '../src/nostr-bus'
 import { expect, test, type Page } from '@playwright/test'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { fromHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
+import { makeWasmFiles } from '../tests/wasm-fixture'
 import { gameQuery, manifestHash, playHash } from '../src/haps-address'
 
 // Valid 1x1 PNG bytes for mocked imgproxy artwork responses.
@@ -23,13 +26,9 @@ async function fixture(
   extraTags: string[][] = [],
 ) {
   const key = generateSecretKey()
-  const game = {
-    ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
-    title: 'Moon Pond',
-    points: 7,
-    perfectPoints: 10,
-  }
-  const { blocks, release, put } = await catalog(files ?? { 'game.json': json(game) })
+  const { blocks, release, put } = await catalog(
+    files ?? makeWasmFiles({ title: 'Moon Star', objective: 'Catch stars under the moon.' }),
+  )
   const pkg = release.package
   const created_at = Math.floor(Date.now() / 1000)
   const event = finalizeEvent(
@@ -158,18 +157,15 @@ test('Haps Play link auto-launches, resolves only its publisher and pins the fil
 }) => {
   const { requests, link, pin } = await fixture(page)
   await page.goto('/' + link)
-  const pond = page.locator('canvas[data-pond]')
-  await expect(pond).toHaveAttribute('data-state', 'ready')
-  await expect(page).toHaveTitle('Moon Pond · Iris Games')
+  const sandbox = page.locator('canvas[data-sandbox]')
+  await expect(sandbox).toHaveAttribute('data-state', 'ready')
+  await expect(page).toHaveTitle('Moon Star · Iris Games')
   expect(new URL(page.url()).hash).toBe(pin)
-  await page.keyboard.press('Space')
-  await expect(pond).toHaveAttribute('data-score', '7')
-  expect(await page.evaluate(() => localStorage.getItem('iris-games.pond.best'))).toBeNull()
   expect(requests.some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
   expect(requests.some((r) => r.includes('invalid.example'))).toBe(false)
   const first = requests.length
   await page.reload()
-  await expect(pond).toHaveAttribute('data-state', 'ready')
+  await expect(sandbox).toHaveAttribute('data-state', 'ready')
   expect(requests.slice(first).some((r) => r.startsWith('wss:'))).toBe(false)
   const before = requests.length
   const dialog = page.getByRole('dialog', { name: 'Open game' })
@@ -177,7 +173,7 @@ test('Haps Play link auto-launches, resolves only its publisher and pins the fil
   await expect(dialog.getByRole('status')).toContainText('version')
   expect(requests.slice(before).every((r) => r.startsWith('wss:'))).toBe(true)
   await page.goto('/' + link + '&version=0.8.0')
-  await expect(pond).toHaveAttribute('data-state', 'ready')
+  await expect(sandbox).toHaveAttribute('data-state', 'ready')
   expect(new URL(page.url()).hash).toBe(pin)
   const beforeBad = requests.length
   await page.goto('/?game=bad')
@@ -185,27 +181,35 @@ test('Haps Play link auto-launches, resolves only its publisher and pins the fil
   expect(requests.slice(beforeBad)).toEqual([])
 })
 
-test('store automatically discovers Haps games without downloading payloads until Play, and opens local Pond folders', async ({
+test('store automatically discovers Haps games without downloading payloads until Play, and opens local wasm-v1 folders', async ({
   page,
 }) => {
   const { requests, pin } = await fixture(page)
-  await page.goto('/?games')
-  // Discovered game appears directly in the main store grid without fetching any CDN payload blocks.
-  const discoveredCard = page.getByRole('link', { name: 'Game', exact: true })
-  await expect(discoveredCard).toBeVisible()
-  expect(requests.some((r) => r.startsWith('https://'))).toBe(false)
-  await page.locator('input[webkitdirectory]').setInputFiles('examples/pond-hop')
-  await expect(page.locator('canvas[data-pond]')).toBeVisible()
-  await page.goto('/?games')
-  await expect(discoveredCard).toBeVisible()
-  await discoveredCard.click()
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
-  await expect(page.getByRole('dialog')).toHaveCount(0)
-  await expect(page.locator('main')).toContainText('Hop under the stars.')
-  await expect(page.locator('main')).not.toContainText(/community/i)
-  await page.getByRole('button', { name: 'Play Game' }).click()
-  await expect(page.locator('canvas[data-pond]')).toBeVisible()
-  expect(new URL(page.url()).hash).toBe(pin)
+  const dir = mkdtempSync(join(tmpdir(), 'iris-wasm-local-'))
+  try {
+    const localFiles = makeWasmFiles({ title: 'Local Star', objective: 'Play locally.' })
+    writeFileSync(join(dir, 'game.json'), localFiles['game.json'])
+    writeFileSync(join(dir, 'game.wasm'), localFiles['game.wasm'])
+    await page.goto('/?games')
+    // Discovered game appears directly in the main store grid without fetching any CDN payload blocks.
+    const discoveredCard = page.getByRole('link', { name: 'Game', exact: true })
+    await expect(discoveredCard).toBeVisible()
+    expect(requests.some((r) => r.startsWith('https://'))).toBe(false)
+    await page.locator('input[webkitdirectory]').setInputFiles(dir)
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await page.goto('/?games')
+    await expect(discoveredCard).toBeVisible()
+    await discoveredCard.click()
+    await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.locator('main')).toContainText('Hop under the stars.')
+    await expect(page.locator('main')).not.toContainText(/community/i)
+    await page.getByRole('button', { name: 'Play Game' }).click()
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    expect(new URL(page.url()).hash).toBe(pin)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('discovered Haps listings render icon and screenshots through imgproxy without calling external hosts or CDN payloads', async ({
@@ -315,13 +319,14 @@ test('gallery modal preloads only prev and next screenshots at lightbox size thr
   await expect(dialog).toHaveCount(0)
 })
 
-test('a pinned manifest reads two direct objects with no relay or version lookup', async ({ page }) => {
+test('a pinned manifest reads three direct objects with no relay or version lookup', async ({ page }) => {
   const { requests, pin } = await fixture(page, undefined, true)
   await page.goto('/' + pin)
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-  expect(requests).toHaveLength(2)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+  expect(requests).toHaveLength(3)
   expect(requests.every((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
-  await page.keyboard.press('j')
+  await page.keyboard.press('Shift+Tab')
+  await page.getByRole('button', { name: 'Friends', exact: true }).click()
   await expect(page.getByLabel('Invite link')).toHaveValue(page.url())
   expect(new URL(page.url()).hash).toBe(pin)
 })
@@ -338,7 +343,7 @@ test('a missing pin cannot silently play the latest available game', async ({ pa
 test('a cold pinned link can read the exact files from a catalog-only publisher', async ({ page }) => {
   const { requests, pin } = await fixture(page)
   await page.goto('/' + pin)
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   expect(requests.some((r) => r.startsWith('wss:'))).toBe(true)
   expect(new URL(page.url()).hash).toBe(pin)
 })

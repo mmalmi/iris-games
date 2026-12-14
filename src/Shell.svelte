@@ -16,12 +16,11 @@
     type ClassifiedRoute,
   } from './router'
   import { extractHashParam, extractSessionHash, withHashParam } from './haps-address'
-  import { previousPin, shelf } from './shelf'
   import { p2pActivity } from './p2p-policy'
 
   type PlayerSpec = {
     id: number
-    kind: 'pond' | 'sandbox' | 'watch'
+    kind: 'sandbox' | 'watch'
     key: string
     url: string
     local: boolean
@@ -102,7 +101,7 @@
   }
 
   async function mountRoutePlayer(
-    route: Extract<ClassifiedRoute, { kind: 'pond' | 'sandbox-dev' | 'watch' }>,
+    route: Extract<ClassifiedRoute, { kind: 'sandbox-dev' | 'watch' }>,
     id: number,
   ) {
     const playerId = nextPlayerId++
@@ -129,11 +128,11 @@
         props: { bundle },
       }
     } else {
-      const { default: Arcade } = await import('./Arcade.svelte')
+      const { default: Watch } = await import('./Watch.svelte')
       if (id !== generation) return
       spec = {
         id: playerId,
-        kind: route.kind === 'watch' ? 'watch' : 'pond',
+        kind: 'watch',
         key: route.key,
         url: route.url,
         local: false,
@@ -141,11 +140,11 @@
         packageName: route.packageName,
         nhash: route.nhash,
         hash: route.hash,
-        title: route.kind === 'pond' ? shelf.pond.title : 'Watch live',
-        dockable: route.kind === 'pond',
+        title: 'Watch live',
+        dockable: false,
         muted: false,
         toggleMute: null,
-        component: Arcade,
+        component: Watch,
         props: {},
       }
     }
@@ -157,13 +156,6 @@
 
   async function syncLocation() {
     const id = ++generation
-    if (!location.hash) {
-      const pin = previousPin(location.search)
-      if (pin !== location.search) {
-        history.replaceState(history.state, '', pin)
-      }
-    }
-
     const route = classifyRoute(location)
     const state = history.state
 
@@ -230,27 +222,12 @@
     const isLocal = !query
     const playerId = nextPlayerId++
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let component: Component<any>
-    let kind: PlayerSpec['kind']
-    let title: string
-    let props: Record<string, unknown>
-
-    if (prepared.sandbox) {
-      const mod = await import('./sandbox/Sandbox.svelte')
-      if (id !== generation) return
-      component = mod.default
-      kind = 'sandbox'
-      title = prepared.sandbox.spec.title
-      props = { bundle: prepared.sandbox }
-    } else {
-      const mod = await import('./Arcade.svelte')
-      if (id !== generation) return
-      component = mod.default
-      kind = 'pond'
-      title = prepared.pond.spec.title
-      props = { pond: prepared.pond }
-    }
+    const mod = await import('./sandbox/Sandbox.svelte')
+    if (id !== generation) return
+    const component: Component<any> = mod.default
+    const kind: PlayerSpec['kind'] = 'sandbox'
+    const title = prepared.sandbox.spec.title
+    const props: Record<string, unknown> = { bundle: prepared.sandbox }
 
     let playerUrl = location.pathname + location.search + (sessionKey || '')
     if (query) {
@@ -399,8 +376,6 @@
           activePlayer.author = classified.author
           activePlayer.packageName = classified.packageName
           activePlayer.nhash = classified.nhash
-        } else if (classified.kind === 'pond') {
-          activePlayer.key = classified.key
         }
       }
     }
@@ -469,7 +444,6 @@
   <div class="iris-store-host" class:has-mini={Boolean(activePlayer && playerMinimized)}>
     <GamesView
       playLocal={openPlayer}
-      {navigate}
       {resumeGame}
       {routeTick}
       {initialSubView}

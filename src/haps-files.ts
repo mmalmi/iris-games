@@ -154,49 +154,34 @@ export async function readHapsManifest(
     throw Error('Invalid Haps file manifest.')
 
   const paths = manifest.files.map((f) => (record(f) && typeof f.path === 'string' ? f.path : ''))
-  const isSandbox = paths.includes('game.json') && paths.includes('game.wasm')
+  if (!paths.includes('game.json') || !paths.includes('game.wasm')) {
+    throw Error('Incomplete game manifest.')
+  }
+  if (manifest.files.length > sandboxLimits.assets + 2) throw Error('Too many files in game manifest.')
   const files = new Map<string, { cid: ReturnType<typeof parseCid>; size: number }>()
-
-  if (isSandbox) {
-    if (manifest.files.length > sandboxLimits.assets + 2) throw Error('Too many files in game manifest.')
-    let totalSize = 0
-    for (const file of manifest.files) {
-      if (
-        !record(file) ||
-        typeof file.path !== 'string' ||
-        files.has(file.path) ||
-        file.executable !== false ||
-        typeof file.size !== 'number' ||
-        !Number.isSafeInteger(file.size) ||
-        file.size < 1
-      )
-        throw Error('Invalid game file in Haps package.')
-      const limit =
-        file.path === 'game.json'
-          ? sandboxLimits['game.json']
-          : file.path === 'game.wasm'
-            ? sandboxLimits['game.wasm']
-            : isSandboxAsset(file.path)
-              ? sandboxLimits.asset
-              : 0
-      if (!limit || file.size > limit) throw Error('Invalid game file in Haps package.')
-      totalSize += file.size
-      if (totalSize > sandboxLimits.total) throw Error('Game package exceeds size limit.')
-      files.set(file.path, { cid: parseCid(file.cid), size: file.size })
-    }
-  } else {
-    if (manifest.files.length !== 1) throw Error('Incomplete game manifest.')
-    const file = manifest.files[0]
+  let totalSize = 0
+  for (const file of manifest.files) {
     if (
       !record(file) ||
-      file.path !== 'game.json' ||
+      typeof file.path !== 'string' ||
+      files.has(file.path) ||
       file.executable !== false ||
       typeof file.size !== 'number' ||
       !Number.isSafeInteger(file.size) ||
-      file.size < 1 ||
-      file.size > 2048
+      file.size < 1
     )
       throw Error('Invalid game file in Haps package.')
+    const limit =
+      file.path === 'game.json'
+        ? sandboxLimits['game.json']
+        : file.path === 'game.wasm'
+          ? sandboxLimits['game.wasm']
+          : isSandboxAsset(file.path)
+            ? sandboxLimits.asset
+            : 0
+    if (!limit || file.size > limit) throw Error('Invalid game file in Haps package.')
+    totalSize += file.size
+    if (totalSize > sandboxLimits.total) throw Error('Game package exceeds size limit.')
     files.set(file.path, { cid: parseCid(file.cid), size: file.size })
   }
   // Validate the entire, exact file set before asking for any payload blocks.
