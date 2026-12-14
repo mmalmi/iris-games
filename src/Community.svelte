@@ -6,6 +6,9 @@
   import Icon from './Icon.svelte'
   import Invite from './Invite.svelte'
   export let game: string, link: string
+  export let sessionViewer: string | null = null
+  export let inviteMode: 'session' | 'guest' | 'game' = 'game'
+  export let setupMultiplayer: (() => void) | undefined = undefined
   export let choices: { name: string; link: string }[] = []
   let selection = ''
   $: target = choices.find((c) => c.link === selection) ?? { name: game, link }
@@ -242,13 +245,25 @@
             >{#each choices as item}<option value={item.link}>{item.name}</option>{/each}</select
           ></label
         >
-      {:else}
-        <p>Invite someone to play <strong>{game}</strong>. Each player has their own score.</p>
+      {:else if panel === 'invite'}
+        {#if inviteMode === 'session'}
+          <p>Anyone with access can use this link to join your <strong>{game}</strong> session.</p>
+        {:else if inviteMode === 'guest'}
+          <p>This link opens <strong>{game}</strong>. Ask the host for a link to this session.</p>
+        {:else if setupMultiplayer}
+          <p>Host a session to play together, or share the game link below for separate games.</p>
+          <button class="pick" onclick={() => { close(); setupMultiplayer?.() }}>
+            <Icon name="friends" />Set up multiplayer
+          </button>
+        {:else}
+          <p>Share <strong>{game}</strong> with a friend.</p>
+        {/if}
       {/if}
       <Invite
         link={target.link}
         game={target.name}
-        {account}
+        viewer={account?.pubkey ?? sessionViewer}
+        showLink={panel === 'invite' || !overlayOnly}
         {login}
         friends={panel === 'friends'}
         {dmPubkey}

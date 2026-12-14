@@ -31,7 +31,7 @@
     registerDmFocusHandler,
   } from '../notifications'
   import { publisherLabel } from '../profile-name'
-  import { markMutualFavorite, setFavoriteUser, setRelationsViewer, userRelations } from '../user-relations'
+  import { markMutualFavorite, setRelationsViewer, userRelations } from '../user-relations'
   import {
     ensureGraph,
     fetchPublisherContext,
@@ -155,6 +155,8 @@
   let profileCardFallback = ''
   let sentFriendRequests = new Set<string>()
   let incomingFriendRequests = new Set<string>()
+  let friendError = ''
+  let friendBusy = new Set<string>()
   let streamViewers = 0
   let streamUnread = false
   $: effectiveViewer = account?.pubkey ?? sessionViewerPubkey ?? null
@@ -250,6 +252,7 @@
   let seenRemoteCheckpoints = new Set<string>()
 
   $: if (account) {
+    if (sessionViewerPubkey && sessionViewerPubkey !== account.pubkey) resetSessionFriends()
     hadAccount = true
     sessionViewerPubkey = account.pubkey
     setViewer(account.pubkey)
@@ -266,6 +269,8 @@
     }
   } else if (hadAccount) {
     hadAccount = false
+    sessionViewerPubkey = null
+    resetSessionFriends()
     setViewer(null)
   }
 
@@ -273,7 +278,6 @@
   $: authenticatedPeers = connectedPeers.filter(
     (p): p is { peerId: number; pubkey: string; isHost?: boolean } => Boolean(p.pubkey),
   )
-  $: incomingRequestPubkeys = [...incomingFriendRequests]
 
   let runtime: SandboxRuntime | undefined
   let binaryAssets: SandboxBinaryAsset[] = []
@@ -614,8 +618,9 @@
     overlayFocused = true
     syncPauseSideEffects(true)
     void tick().then(() => {
-      const target = barEl?.querySelector<HTMLElement>('a, button')
-      target?.focus({ preventScroll: true })
+      if (!overlayFocused) return
+      barEl.scrollTop = 0
+      barEl.querySelector<HTMLElement>('.resume')?.focus({ preventScroll: true })
     })
   }
 
@@ -745,22 +750,43 @@
     unregisterDm = undefined
   })
 
+  function resetSessionFriends() {
+    sentFriendRequests = new Set()
+    incomingFriendRequests = new Set()
+    friendBusy = new Set()
+    friendError = ''
+  }
+
+  function updateSessionPeers(count: number, peers: ConnectedPeer[]) {
+    netPeers = count
+    connectedPeers = peers
+    const keys = peers.map((p) => p.pubkey).filter((pk): pk is string => Boolean(pk))
+    if (keys.length) {
+      watchPublishers(keys)
+      void fetchPublisherContext(keys, AbortSignal.timeout(4500)).catch(() => {})
+    }
+    sentFriendRequests = new Set([...sentFriendRequests].filter((pk) => keys.includes(pk)))
+    incomingFriendRequests = new Set([...incomingFriendRequests].filter((pk) => keys.includes(pk)))
+  }
+
   function handleIncomingFriendRequest(fromPubkey: string) {
     watchPublishers([fromPubkey])
     void fetchPublisherContext([fromPubkey], AbortSignal.timeout(4500)).catch(() => {})
     const name = publisherLabel(fromPubkey, $publisherDirectory.profiles.get(fromPubkey) ?? null)
-    if (sentFriendRequests.has(fromPubkey) || (effectiveViewer && $userRelations.favorites.has(fromPubkey))) {
-      void acceptSessionFriendRequest(fromPubkey)
-      return
-    }
+    // A private favorite alone does not grant consent to a two-way friendship.
+    const crossed = sentFriendRequests.has(fromPubkey) || $userRelations.mutualFavorites.has(fromPubkey)
     const next = new Set(incomingFriendRequests)
     next.add(fromPubkey)
     incomingFriendRequests = next
+    if (crossed) {
+      runFriendAction(fromPubkey, true)
+      return
+    }
     if (!isAppInForeground()) {
       notifyBackgroundMessage({
         id: `friend-req:${fromPubkey}:${Date.now()}`,
         title: name,
-        body: 'Sent you a friend request (mutual favorite)',
+        body: 'Sent you a friend request',
         tag: 'iris-games:friend-req:' + fromPubkey,
         onClick: () => {
           if (minimized) onExpandPlayer?.()
@@ -772,7 +798,7 @@
       alertsRef?.pushToast({
         kind: 'friend_req',
         title: name,
-        body: 'Sent you a friend request (mutual favorite)',
+        body: 'Sent you a friend request',
         pubkey: fromPubkey,
         durationMs: 9000,
       })
@@ -780,6 +806,7 @@
   }
 
   function handleFriendAccepted(fromPubkey: string) {
+    if (!sentFriendRequests.has(fromPubkey)) return
     watchPublishers([fromPubkey])
     const name = publisherLabel(fromPubkey, $publisherDirectory.profiles.get(fromPubkey) ?? null)
     const nextSent = new Set(sentFriendRequests)
@@ -799,56 +826,71 @@
     })
   }
 
-  async function sendSessionFriendRequest(targetPubkey: string) {
-    if (incomingFriendRequests.has(targetPubkey)) {
-      await acceptSessionFriendRequest(targetPubkey)
-      return
-    }
-    if (!(net instanceof SandboxNet)) throw Error('Join a multiplayer session to send a friend request.')
-    const signer = await resolveAuthSigner()
-    if (!signer) {
-      social?.show('friends')
-      return
-    }
-    sessionViewerPubkey = signer.pubkey
-    setViewer(signer.pubkey)
-    setRelationsViewer(signer.pubkey)
-    const name = publisherLabel(targetPubkey, $publisherDirectory.profiles.get(targetPubkey) ?? null)
-    setFavoriteUser(signer.pubkey, targetPubkey, true, name)
-    await net.announceIdentity(signer)
-    const ok = await net.sendFriendRequest(targetPubkey, signer)
-    if (!ok) throw Error('Could not deliver friend request.')
-    const next = new Set(sentFriendRequests)
-    next.add(targetPubkey)
-    sentFriendRequests = next
-    flash(`Friend request sent to ${name}.`)
+  function runFriendAction(pubkey: string, accept = false) {
+    const action = accept ? acceptSessionFriendRequest : sendSessionFriendRequest
+    const session = net
+    void action(pubkey).catch((err) => {
+      if (session === net) friendError = err instanceof Error ? err.message : 'Try again while connected.'
+    })
   }
 
-  async function acceptSessionFriendRequest(fromPubkey: string) {
-    const signer = await resolveAuthSigner()
-    if (!signer) {
-      social?.show('friends')
-      return
+  function sendSessionFriendRequest(pubkey: string) {
+    return sendFriendAction(pubkey, incomingFriendRequests.has(pubkey))
+  }
+
+  function acceptSessionFriendRequest(pubkey: string) {
+    return sendFriendAction(pubkey, true)
+  }
+
+  async function sendFriendAction(pubkey: string, accept: boolean) {
+    const session = net
+    const viewer = effectiveViewer
+    if (friendBusy.has(pubkey)) return
+    friendError = ''
+    friendBusy = new Set(friendBusy).add(pubkey)
+    try {
+      const signer = await resolveAuthSigner()
+      if (!signer || (effectiveViewer && signer.pubkey !== effectiveViewer)) {
+        throw Error('Sign in with your player profile to add friends.')
+      }
+      if (
+        !(session instanceof SandboxNet) ||
+        session !== net ||
+        !authenticatedPeers.some((p) => p.pubkey === pubkey)
+      ) {
+        throw Error('This player is no longer connected.')
+      }
+      if (!(await session.announceIdentity(signer)) || viewer !== effectiveViewer) {
+        throw Error('Couldn’t verify your profile. Rejoin with the same profile and try again.')
+      }
+      const ok = accept
+        ? await session.acceptFriendRequest(pubkey, signer)
+        : await session.sendFriendRequest(pubkey, signer)
+      if (!ok || session !== net || viewer !== effectiveViewer) {
+        throw Error(accept ? 'Couldn’t accept the request. Try again.' : 'Couldn’t send the request. Try again.')
+      }
+      sessionViewerPubkey = signer.pubkey
+      setViewer(signer.pubkey)
+      setRelationsViewer(signer.pubkey)
+      const name = publisherLabel(pubkey, $publisherDirectory.profiles.get(pubkey) ?? null)
+      if (accept) {
+        ignoreSessionFriendRequest(pubkey)
+        sentFriendRequests.delete(pubkey)
+        sentFriendRequests = new Set(sentFriendRequests)
+        markMutualFavorite(signer.pubkey, pubkey, name)
+        flash(`You and ${name} are now friends.`)
+      } else {
+        sentFriendRequests = new Set(sentFriendRequests).add(pubkey)
+        flash(`Friend request sent to ${name}.`)
+      }
+    } finally {
+      friendBusy.delete(pubkey)
+      friendBusy = new Set(friendBusy)
     }
-    sessionViewerPubkey = signer.pubkey
-    setViewer(signer.pubkey)
-    setRelationsViewer(signer.pubkey)
-    const name = publisherLabel(fromPubkey, $publisherDirectory.profiles.get(fromPubkey) ?? null)
-    const nextIn = new Set(incomingFriendRequests)
-    nextIn.delete(fromPubkey)
-    incomingFriendRequests = nextIn
-    const nextSent = new Set(sentFriendRequests)
-    nextSent.delete(fromPubkey)
-    sentFriendRequests = nextSent
-    markMutualFavorite(signer.pubkey, fromPubkey, name)
-    if (net instanceof SandboxNet) {
-      await net.announceIdentity(signer)
-      await net.acceptFriendRequest(fromPubkey, signer)
-    }
-    flash(`${name} added as mutual favorite.`)
   }
 
   function ignoreSessionFriendRequest(fromPubkey: string) {
+    friendError = ''
     const next = new Set(incomingFriendRequests)
     next.delete(fromPubkey)
     incomingFriendRequests = next
@@ -1130,21 +1172,14 @@
     publisher = undefined
     hostListed = false
     netRole = ROLE_CLIENT
+    resetSessionFriends()
     netStatus = 'connecting'
     const clientNet = new SandboxNet(ROLE_CLIENT, {
       onStatus(status, detail) {
         netStatus = status
         if (detail) flash(detail)
       },
-      onPeersChanged(count, peers) {
-        netPeers = count
-        connectedPeers = peers
-        const pubkeys = peers.map((p) => p.pubkey).filter((pk): pk is string => Boolean(pk))
-        if (pubkeys.length) {
-          watchPublishers(pubkeys)
-          void fetchPublisherContext(pubkeys, AbortSignal.timeout(4500)).catch(() => {})
-        }
-      },
+      onPeersChanged: updateSessionPeers,
       onFriendRequest: handleIncomingFriendRequest,
       onFriendAccepted: handleFriendAccepted,
     })
@@ -1248,8 +1283,7 @@
     publisher = undefined
     hostListed = false
     connectedPeers = []
-    sentFriendRequests = new Set()
-    incomingFriendRequests = new Set()
+    resetSessionFriends()
     netPeers = 0
     netRole = ROLE_HOST
     activeAccess = chosenAccess
@@ -1260,14 +1294,8 @@
         if (detail) netError = detail
       },
       onPeersChanged(count, peers) {
-        netPeers = count
-        connectedPeers = peers
+        updateSessionPeers(count, peers)
         publisher?.setPlayers(count + 1)
-        const pubkeys = peers.map((p) => p.pubkey).filter((pk): pk is string => Boolean(pk))
-        if (pubkeys.length) {
-          watchPublishers(pubkeys)
-          void fetchPublisherContext(pubkeys, AbortSignal.timeout(4500)).catch(() => {})
-        }
       },
       onFriendRequest: handleIncomingFriendRequest,
       onFriendAccepted: handleFriendAccepted,
@@ -1341,8 +1369,7 @@
     inviteUrl = ''
     netPeers = 0
     connectedPeers = []
-    sentFriendRequests = new Set()
-    incomingFriendRequests = new Set()
+    resetSessionFriends()
     netStatus = 'idle'
     netError = ''
     hostBusyNote = ''
@@ -1607,6 +1634,17 @@
       return
     }
     if (overlayFocused && !anyModalOpen) {
+      // Shift+Tab is the game shortcut. Keep forward Tab inside the overlay,
+      // including after a request button disappears on acceptance.
+      if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const items = barEl.querySelectorAll<HTMLElement>('button:enabled, a[href], input:enabled')
+        const last = Array.from(items).filter((el) => !el.closest('dialog')).at(-1)
+        if (!barEl.contains(document.activeElement) || document.activeElement === last) {
+          e.preventDefault()
+          items[0]?.focus()
+        }
+        return
+      }
       if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault()
         closeOverlay(true)
@@ -1620,19 +1658,16 @@
         }
         if (e.code === 'KeyT') {
           e.preventDefault()
-          overlayFocused = false
           social.show('chat')
           return
         }
         if (e.code === 'KeyP') {
           e.preventDefault()
-          overlayFocused = false
           social.show('friends')
           return
         }
         if (e.code === 'KeyJ') {
           e.preventDefault()
-          overlayFocused = false
           social.show('invite')
           return
         }
@@ -2092,6 +2127,76 @@
   })
 </script>
 
+{#snippet sessionPlayers()}
+  {#each authenticatedPeers as p (p.peerId)}
+    {@const reqState = friendRequestStateFor(
+      p.pubkey,
+      $userRelations.mutualFavorites,
+      sentFriendRequests,
+      incomingFriendRequests,
+    )}
+    <div class="overlay-player-row" class:requested={reqState === 'incoming'} data-testid="overlay-player-row">
+      <button
+        type="button"
+        class="peer-profile-btn"
+        onclick={() =>
+          openPlayerProfile(
+            p.pubkey,
+            publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null),
+          )}
+      >
+        <Publisher
+          pubkey={p.pubkey}
+          profile={$publisherDirectory.profiles.get(p.pubkey)}
+          relationship={relationshipFor($publisherDirectory, p.pubkey)}
+          size={28}
+          suffix={p.isHost ? 'Host' : ''}
+        />
+        {#if reqState === 'incoming'}<span class="request-label">Friend request</span>{/if}
+      </button>
+      {#if reqState === 'incoming'}
+        <div class="req-inline">
+          <button
+            type="button"
+            class="mini-btn accent"
+            data-testid="overlay-accept-friend"
+            disabled={friendBusy.has(p.pubkey)} onclick={() => runFriendAction(p.pubkey, true)}>Accept</button
+          >
+          <button
+            type="button"
+            class="mini-btn"
+            disabled={friendBusy.has(p.pubkey)} onclick={() => ignoreSessionFriendRequest(p.pubkey)}>Ignore</button
+          >
+        </div>
+      {:else if reqState === 'friends'}
+        <span class="mini-tag" data-testid="overlay-friends-badge">Friends</span>
+      {:else if reqState === 'sent'}
+        <span class="mini-tag muted" data-testid="overlay-request-sent">Request sent</span>
+      {:else if p.pubkey === effectiveViewer}
+        <span class="mini-tag muted">Your profile</span>
+      {:else if net instanceof SandboxNet}
+        <button
+          type="button"
+          class="mini-btn"
+          data-testid="overlay-add-friend"
+          title="Send a private friend request"
+          disabled={friendBusy.has(p.pubkey)} onclick={() => runFriendAction(p.pubkey)}><Icon name="plus" size={15} />Add friend</button
+        >
+      {/if}
+    </div>
+  {/each}
+  {#each connectedPeers.filter((p) => !p.pubkey) as p (p.peerId)}
+    <div class="overlay-player-row anonymous">
+      <Icon name="user" size={18} />{p.isHost ? 'Host' : 'Guest ' + p.peerId}
+      <span>Guest profile</span>
+    </div>
+  {/each}
+  {#if net instanceof SandboxNet && connectedPeers.some((p) => !p.pubkey)}
+    <p class="guest-hint">Both players need to sign in to add each other as friends.</p>
+  {/if}
+  {#if friendError}<p class="friend-error" role="alert">{friendError}</p>{/if}
+{/snippet}
+
 <svelte:head>
   {#if !minimized}
     <title>{bundle.spec.title} · Iris Games</title>
@@ -2134,124 +2239,143 @@
   <div
     class="bar"
     class:open={overlayFocused && !minimized}
-    class:hidden={minimized}
-    role="toolbar"
+    role={overlayFocused ? 'dialog' : undefined}
     aria-label="Iris overlay"
+    aria-modal={overlayFocused || undefined}
     data-testid="iris-overlay-bar"
     bind:this={barEl}
   >
-    <a class="glass" href={gameLibrary} onclick={handleBackToGames}><Icon name="back" size={18} />Games</a>
-    {#if bundle.spec.multiplayer}
-      <button
-        class="glass mp"
-        class:live={netStatus === 'hosting' || netStatus === 'connected'}
-        class:unread={incomingFriendRequests.size > 0}
-        onclick={() => openNetModal()}
-      >
-        <Icon name="friends" size={17} />
+    <div class="bar-head">
+      <img src="./games.svg" width="36" height="36" alt="" />
+      <div class="playing">
+        <h2>{bundle.spec.title}</h2>
         <span>
-          {#if worldMode === 'mesh' && netStatus === 'connected'}
-            Shared · {netPeers + 1}
-          {:else if worldMode === 'elected' && netRole === ROLE_HOST && netStatus === 'hosting'}
-            Host · {netPeers + 1}
-          {:else if worldMode === 'elected' && netStatus === 'connected'}
-            Shared · {netPeers + 1}
-          {:else if netStatus === 'hosting'}
-            Host · {netPeers + 1}
-          {:else if netStatus === 'connected'}
-            Joined
+          {#if netStatus === 'hosting' || netStatus === 'connected'}
+            <i></i>{worldMode ? 'Shared world' : netRole === ROLE_HOST ? 'Hosting' : 'Multiplayer'}
+            · {netPeers + 1} {netPeers === 0 ? 'player' : 'players'}
           {:else if netStatus === 'connecting'}
             Connecting…
           {:else}
-            Multiplayer
+            Single player
           {/if}
         </span>
+      </div>
+      <button class="accent resume" aria-label="Resume game" onclick={() => closeOverlay(true)}>
+        <Icon name="play" size={15} />Resume
+        {#if !touchMode}<kbd aria-hidden="true">Shift+Tab</kbd>{/if}
       </button>
-    {/if}
-    <button class="glass square" aria-label="Saves" title="Saves" onclick={openSavesModal}>
-      <Icon name="library" />
-    </button>
-    <button class="glass square" aria-label={muted ? 'Unmute' : 'Mute'} onclick={toggleMute}>
-      <Icon name={muted ? 'muted' : 'sound'} />
-    </button>
-    {#if fullscreenSupported}
-      <button
-        class="glass square fs-btn"
-        aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-        aria-pressed={fullscreen}
-        title={fullscreen
-          ? 'Exit fullscreen'
-          : keyboardLockSupported
-            ? 'Fullscreen (captures Esc for game)'
-            : 'Fullscreen'}
-        onclick={toggleFullscreen}
-      >
-        <svg
-          aria-hidden="true"
-          width="18"
-          height="18"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          {#if fullscreen}
-            <path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" />
-          {:else}
-            <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />
+    </div>
+
+    {#if !minimized && overlayFocused && (netPeers > 0 || incomingFriendRequests.size > 0)}
+      <aside class="overlay-players" aria-label="Players in session" data-testid="overlay-players-card">
+        <div class="overlay-players-head">
+          <strong>Playing together</strong>
+          {#if netPeers > 0}
+            <label class="show-players">
+              <input type="checkbox" checked={showPlayers} onchange={togglePlayers} /> Show players in game
+            </label>
           {/if}
-        </svg>
-      </button>
+        </div>
+        <div class="overlay-players-list">{@render sessionPlayers()}</div>
+      </aside>
     {/if}
-    <button class="glass" aria-label="Controls" title="Controls & keybinds (C)" onclick={openControlsModal}>
-      <Icon name="help" /><span class="controls-label">Controls</span>
-    </button>
-    <button
-      class="glass square"
-      class:unread
-      aria-label="Chat"
-      title="Chat (T)"
-      onclick={() => {
-        overlayFocused = false
-        social.show('chat')
-      }}><Icon name="chat" /></button
-    >
-    <button
-      class="glass square"
-      class:unread={$friendChatStore.totalUnread > 0}
-      aria-label="Friends"
-      title="Friends (P)"
-      onclick={() => {
-        overlayFocused = false
-        social.show('friends')
-      }}><Icon name="friends" /></button
-    >
-    <Live
-      bind:this={liveRef}
-      game={bundle.spec.title}
-      getCanvas={() => glCanvas}
-      {account}
-      audio={audioStream}
-      {pause}
-      bind:streaming
-      bind:viewers={streamViewers}
-      bind:unread={streamUnread}
-      disabled={minimized}
-      onChat={handleStreamChat}
-      onFocusStream={() => {
-        if (minimized) onExpandPlayer?.()
-        closeAllOverlayModals(false)
-      }}
-    />
-    {#if !streaming}<Profile bind:this={profileRef} bind:account {pause} />{/if}
-    <button class="glass resume" aria-label="Resume game" onclick={() => closeOverlay(true)}>
-      <span class="resume-label">Resume</span>{#if !touchMode}<kbd>Shift+Tab</kbd>{/if}<span
-        class="resume-icon"
-        aria-hidden="true"><Icon name="close" size={18} /></span
-      >
-    </button>
+
+    <div class="overlay-actions">
+      <section>
+        <h3>Game</h3>
+        {#if bundle.spec.multiplayer}
+          <button onclick={() => openNetModal()}>
+            <Icon name="multiplayer" size={19} />
+            {#if worldMode && (netStatus === 'connected' || netStatus === 'hosting')}
+              Shared world
+            {:else if netStatus === 'hosting'}
+              Host settings
+            {:else if netStatus === 'connected'}
+              Session
+            {:else}
+              Multiplayer
+            {/if}
+          </button>
+        {/if}
+        <button aria-label="Controls" aria-keyshortcuts="C" onclick={openControlsModal}>
+          <Icon name="settings" size={19} />Controls<kbd>C</kbd>
+        </button>
+        <button onclick={openSavesModal}><Icon name="library" size={19} />Saves</button>
+      </section>
+      <section>
+        <h3>Social</h3>
+        <button aria-label="Friends" aria-keyshortcuts="P" onclick={() => social.show('friends')}>
+          <Icon name="friends" size={19} />Friends
+          {#if $friendChatStore.totalUnread}<span class="unread">{$friendChatStore.totalUnread}</span>{/if}
+          <kbd>P</kbd>
+        </button>
+        <button aria-label="Chat" aria-keyshortcuts="T" onclick={() => social.show('chat')}>
+          <Icon name="chat" size={19} />Chat
+          {#if unread}<span class="unread">New</span>{/if}
+          <kbd>T</kbd>
+        </button>
+        <button aria-label="Invite" aria-keyshortcuts="J" onclick={() => social.show('invite')}>
+          <Icon name="send" size={19} />Invite<kbd>J</kbd>
+        </button>
+      </section>
+    </div>
+    <div class="utilities">
+      <a aria-label="Games" href={gameLibrary} onclick={handleBackToGames}><Icon name="back" size={17} />Games</a>
+      <button class="utility" aria-label={muted ? 'Unmute' : 'Mute'} onclick={toggleMute}>
+        <Icon name={muted ? 'muted' : 'sound'} size={18} /><span>{muted ? 'Unmute' : 'Mute'}</span>
+      </button>
+      {#if fullscreenSupported}
+        <button
+          class="utility"
+          aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+          aria-pressed={fullscreen}
+          title={fullscreen
+            ? 'Exit fullscreen'
+            : keyboardLockSupported
+              ? 'Fullscreen (captures Esc for game)'
+              : 'Fullscreen'}
+          onclick={toggleFullscreen}
+        >
+          <svg
+            aria-hidden="true"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            {#if fullscreen}
+              <path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" />
+            {:else}
+              <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />
+            {/if}
+          </svg>
+          <span>{fullscreen ? 'Windowed' : 'Fullscreen'}</span>
+        </button>
+      {/if}
+      <Live
+        showLabel
+        bind:this={liveRef}
+        game={bundle.spec.title}
+        getCanvas={() => glCanvas}
+        {account}
+        audio={audioStream}
+        {pause}
+        bind:streaming
+        bind:viewers={streamViewers}
+        bind:unread={streamUnread}
+        disabled={minimized}
+        onChat={handleStreamChat}
+        onFocusStream={() => {
+          if (minimized) onExpandPlayer?.()
+          closeAllOverlayModals(false)
+        }}
+      />
+      {#if !streaming}<Profile bind:this={profileRef} bind:account {pause} />{/if}
+    </div>
   </div>
 
   {#if ready && !minimized && !paused && !anyModalOpen && showPlayers && netPeers > 0}
@@ -2265,110 +2389,6 @@
       {:else if netPeers > 3}
         <span>+{netPeers - 3}</span>
       {/if}
-    </aside>
-  {/if}
-
-  {#if !minimized && overlayFocused && (netPeers > 0 || incomingRequestPubkeys.length > 0)}
-    <aside class="overlay-players" aria-label="Players in session" data-testid="overlay-players-card">
-      <div class="overlay-players-head">
-        <strong>Playing together</strong>
-        <span>{netPeers + 1} online</span>
-      </div>
-      {#if netPeers > 0}
-        <label class="show-players"><input type="checkbox" checked={showPlayers} onchange={togglePlayers} /> Show players in game</label>
-      {/if}
-      <div class="overlay-players-list">
-        {#each connectedPeers.filter((p) => !p.pubkey) as p (p.peerId)}
-          <div class="overlay-player-row">{p.isHost ? 'Host' : 'Guest ' + p.peerId}</div>
-        {/each}
-        {#each authenticatedPeers as p (p.pubkey)}
-          {@const reqState = friendRequestStateFor(
-            p.pubkey,
-            $userRelations.mutualFavorites,
-            sentFriendRequests,
-            incomingFriendRequests,
-          )}
-          <div class="overlay-player-row" data-testid="overlay-player-row">
-            <button
-              type="button"
-              class="peer-profile-btn"
-              onclick={() =>
-                openPlayerProfile(
-                  p.pubkey,
-                  publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null),
-                )}
-            >
-              <Publisher
-                pubkey={p.pubkey}
-                profile={$publisherDirectory.profiles.get(p.pubkey)}
-                relationship={relationshipFor($publisherDirectory, p.pubkey)}
-                size={22}
-                suffix={p.isHost ? 'Host' : ''}
-              />
-            </button>
-            {#if reqState === 'incoming'}
-              <div class="req-inline">
-                <button
-                  type="button"
-                  class="mini-btn accent"
-                  data-testid="overlay-accept-friend"
-                  onclick={() => void acceptSessionFriendRequest(p.pubkey)}>Accept</button
-                >
-                <button
-                  type="button"
-                  class="mini-btn"
-                  onclick={() => ignoreSessionFriendRequest(p.pubkey)}>Ignore</button
-                >
-              </div>
-            {:else if reqState === 'friends'}
-              <span class="mini-tag" data-testid="overlay-friends-badge">Friends</span>
-            {:else if reqState === 'sent'}
-              <span class="mini-tag muted" data-testid="overlay-request-sent">Sent</span>
-            {:else if net instanceof SandboxNet}
-              <button
-                type="button"
-                class="mini-btn"
-                data-testid="overlay-add-friend"
-                title="Send private friend request (mutual favorite)"
-                onclick={() => void sendSessionFriendRequest(p.pubkey)}>Add friend</button
-              >
-            {/if}
-          </div>
-        {/each}
-        {#each incomingRequestPubkeys.filter((pk) => !authenticatedPeers.some((p) => p.pubkey === pk)) as pk (pk)}
-          <div class="overlay-player-row" data-testid="overlay-player-row">
-            <button
-              type="button"
-              class="peer-profile-btn"
-              onclick={() =>
-                openPlayerProfile(
-                  pk,
-                  publisherLabel(pk, $publisherDirectory.profiles.get(pk) ?? null),
-                )}
-            >
-              <Publisher
-                pubkey={pk}
-                profile={$publisherDirectory.profiles.get(pk)}
-                relationship={relationshipFor($publisherDirectory, pk)}
-                size={22}
-              />
-            </button>
-            <div class="req-inline">
-              <button
-                type="button"
-                class="mini-btn accent"
-                data-testid="overlay-accept-friend"
-                onclick={() => void acceptSessionFriendRequest(pk)}>Accept</button
-              >
-              <button
-                type="button"
-                class="mini-btn"
-                onclick={() => ignoreSessionFriendRequest(pk)}>Ignore</button
-              >
-            </div>
-          </div>
-        {/each}
-      </div>
     </aside>
   {/if}
 
@@ -2587,53 +2607,10 @@
       Invite link
       <input readonly value={inviteUrl} onclick={(e) => (e.currentTarget as HTMLInputElement).select()} />
     </label>
-    {#if authenticatedPeers.length}
+    {#if netPeers || incomingFriendRequests.size}
       <div class="peers-list">
         <span class="sublabel">Connected players</span>
-        {#each authenticatedPeers as p (p.peerId)}
-          {@const reqState = friendRequestStateFor(
-            p.pubkey,
-            $userRelations.mutualFavorites,
-            sentFriendRequests,
-            incomingFriendRequests,
-          )}
-          <div class="peer-row">
-            <button
-              type="button"
-              class="peer-profile-btn"
-              onclick={() =>
-                openPlayerProfile(
-                  p.pubkey,
-                  publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null),
-                )}
-            >
-              <Publisher
-                pubkey={p.pubkey}
-                profile={$publisherDirectory.profiles.get(p.pubkey)}
-                relationship={relationshipFor($publisherDirectory, p.pubkey)}
-                size={22}
-              />
-            </button>
-            {#if reqState === 'incoming'}
-              <button
-                type="button"
-                class="mini-btn accent"
-                onclick={() => void acceptSessionFriendRequest(p.pubkey)}>Accept</button
-              >
-            {:else if reqState === 'friends'}
-              <span class="mini-tag">Friends</span>
-            {:else if reqState === 'sent'}
-              <span class="mini-tag muted">Sent</span>
-            {:else if net instanceof SandboxNet}
-              <button
-                type="button"
-                class="mini-btn"
-                title="Send private friend request (mutual favorite)"
-                onclick={() => void sendSessionFriendRequest(p.pubkey)}>Add friend</button
-              >
-            {/if}
-          </div>
-        {/each}
+        {@render sessionPlayers()}
       </div>
     {/if}
     <div class="row">
@@ -2642,54 +2619,10 @@
     </div>
   {:else if netRole === ROLE_CLIENT}
     <p>Connected to host running {bundle.spec.title}.</p>
-    {#if authenticatedPeers.length}
+    {#if netPeers || incomingFriendRequests.size}
       <div class="peers-list">
         <span class="sublabel">Players in session</span>
-        {#each authenticatedPeers as p (p.pubkey)}
-          {@const reqState = friendRequestStateFor(
-            p.pubkey,
-            $userRelations.mutualFavorites,
-            sentFriendRequests,
-            incomingFriendRequests,
-          )}
-          <div class="peer-row">
-            <button
-              type="button"
-              class="peer-profile-btn"
-              onclick={() =>
-                openPlayerProfile(
-                  p.pubkey,
-                  publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null),
-                )}
-            >
-              <Publisher
-                pubkey={p.pubkey}
-                profile={$publisherDirectory.profiles.get(p.pubkey)}
-                relationship={relationshipFor($publisherDirectory, p.pubkey)}
-                size={22}
-                suffix={p.isHost ? 'Host' : ''}
-              />
-            </button>
-            {#if reqState === 'incoming'}
-              <button
-                type="button"
-                class="mini-btn accent"
-                onclick={() => void acceptSessionFriendRequest(p.pubkey)}>Accept</button
-              >
-            {:else if reqState === 'friends'}
-              <span class="mini-tag">Friends</span>
-            {:else if reqState === 'sent'}
-              <span class="mini-tag muted">Sent</span>
-            {:else if net instanceof SandboxNet}
-              <button
-                type="button"
-                class="mini-btn"
-                title="Send private friend request (mutual favorite)"
-                onclick={() => void sendSessionFriendRequest(p.pubkey)}>Add friend</button
-              >
-            {/if}
-          </div>
-        {/each}
+        {@render sessionPlayers()}
       </div>
     {/if}
     <button class="secondary" onclick={stopMultiplayer}>Disconnect</button>
@@ -2955,6 +2888,9 @@
   disabled={minimized}
   game={bundle.spec.title}
   link={worldLink || inviteUrl || baseLink}
+  sessionViewer={sessionViewerPubkey}
+  inviteMode={worldLink || inviteUrl ? 'session' : netStatus === 'connected' ? 'guest' : 'game'}
+  setupMultiplayer={bundle.spec.multiplayer && netRole === ROLE_SOLO ? () => openNetModal() : undefined}
   channel={bundle.gameId}
   onOpenProfile={(pk, fallbackName) => openPlayerProfile(pk, fallbackName ?? '')}
   onChatMessage={({ name, text }) => alertsRef?.pushToast({ kind: 'chat', title: name, body: text })}
@@ -3027,77 +2963,173 @@
     z-index: 4;
   }
   .bar {
-    position: absolute;
-    top: max(env(safe-area-inset-top), 12px);
-    left: 16px;
-    right: 16px;
+    position: fixed;
+    inset: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+      max(10px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+    margin: auto;
+    max-width: 638px;
+    height: fit-content;
+    max-height: calc(100dvh - max(10px, env(safe-area-inset-top)) - max(10px, env(safe-area-inset-bottom)));
+    overflow: auto;
+    overscroll-behavior: contain;
+    visibility: hidden;
+    border-radius: 22px;
+    border: 1px solid #ffffff24;
+    background: #14172ff7;
+    color: white;
+    box-shadow: 0 24px 80px #02041588;
+    z-index: 6;
+    --gutter: 22px;
+  }
+  .bar,
+  .overlay-players-list {
+    touch-action: pan-y;
+  }
+  .bar.open,
+  .bar :global(dialog[open]) {
+    visibility: visible;
+  }
+  .bar-head,
+  .utilities {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    pointer-events: none;
-    z-index: 6;
+    gap: 12px;
+    padding: 18px var(--gutter);
   }
-  .bar.hidden {
-    display: none;
+  .bar-head {
+    border-bottom: 1px solid var(--line);
   }
-  .bar :global(button),
-  .bar :global(dialog),
-  .bar a {
-    pointer-events: auto;
+  .playing {
+    flex: 1;
+    min-width: 0;
   }
-  .bar > :global(:not(dialog)) {
-    transition:
-      opacity 140ms ease,
-      transform 140ms ease;
+  .playing h2 {
+    margin: 0;
+    font-size: 21px;
+    line-height: 1.24;
+    font-weight: 650;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .bar:not(.open) > :global(:not(dialog)) {
-    opacity: 0;
-    visibility: hidden;
-    pointer-events: none;
-    transform: translateY(-8px);
-  }
-  .bar a {
-    margin-right: auto;
-    color: white;
-    text-decoration: none;
+  .playing span {
+    display: flex;
+    align-items: center;
     gap: 6px;
-    padding: 0 15px;
+    margin-top: 2px;
+    font-size: 13px;
+    color: #bdc3da;
   }
-  .bar :global(.glass) {
-    background: #10152acc;
-    height: 40px;
+  .playing i {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--green);
   }
   .resume {
-    gap: 7px;
-    padding: 0 13px;
-    font-size: 14px;
-    font-weight: 600;
+    padding: 0 16px;
+    gap: 8px;
   }
-  .resume kbd {
+  .bar kbd {
+    font: 550 12px/1.35 var(--font-ui, sans-serif);
     padding: 2px 6px;
     border-radius: 6px;
-    background: #ffffff18;
-    border: 1px solid #ffffff28;
-    font: 600 11px/1.25 inherit;
-    color: #d6dcf5;
+    border: 1px solid #ffffff29;
+    color: #d3d8ec;
+    margin-left: auto;
+    background: #02051b40;
   }
-  .resume-icon {
-    display: none;
+  .bar .resume kbd {
+    border-color: #15200a30;
+    background: #ffffff42;
+    color: inherit;
+    margin-left: 4px;
+  }
+  .overlay-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+    padding: 18px var(--gutter) 20px;
+  }
+  .overlay-actions h3,
+  .overlay-players-head strong {
+    margin: 0;
+    color: #c1c6df;
+    font-size: 12px;
+    font-weight: 620;
+    letter-spacing: 0.075em;
+    text-transform: uppercase;
+  }
+  .overlay-actions section {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .overlay-actions h3 {
+    margin-bottom: 4px;
+  }
+  .overlay-actions button {
+    position: relative;
+    justify-content: flex-start;
+    gap: 12px;
+    height: 46px;
+    border-radius: 12px;
+    padding: 0 14px;
+    background: #ffffff0e;
+  }
+  .overlay-actions button :global(svg) {
+    color: #c3ccff;
+  }
+  .overlay-actions button:hover,
+  .overlay-actions button:focus-visible {
+    background: #ffffff20;
+  }
+  .unread {
+    padding: 3px 7px;
+    border-radius: 99px;
+    color: #121b0b;
+    background: var(--green);
+    font-size: 12px;
+  }
+  .utilities {
+    gap: 3px;
+    padding: 10px calc(var(--gutter) - 8px);
+    border-top: 1px solid var(--line);
+    background: #070a1d47;
+    flex-wrap: wrap;
+  }
+  .utilities a,
+  .utilities .utility,
+  .utilities :global(button.glass) {
+    display: inline-flex;
     align-items: center;
-    justify-content: center;
+    gap: 6px;
+    height: 40px;
+    padding: 0 10px;
+    font-size: 14px;
+    color: #e2e5f7;
+    border-radius: 10px;
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
   }
-  @media (max-width: 480px) {
-    .resume {
-      width: 40px;
-      padding: 0;
-    }
-    .resume-label {
-      display: none;
-    }
-    .resume-icon {
-      display: inline-flex;
-    }
+  .utilities a {
+    text-decoration: none;
+    margin-right: auto;
+  }
+  .utilities :global(button.profile) {
+    display: block;
+    background: #ffffff10;
+    margin-left: 4px;
+  }
+  .utilities a:hover,
+  .utilities .utility:hover,
+  .utilities :global(button.glass:hover) {
+    background: #ffffff1a;
+  }
+  .utilities a:focus-visible {
+    outline: 2px solid var(--green);
   }
   .session-roster {
     position: fixed;
@@ -3138,53 +3170,60 @@
     height: 16px;
     accent-color: #9cafff;
   }
-  @media (max-width: 930px) {
-    .controls-label {
-      display: none;
-    }
-  }
   .overlay-players {
-    position: fixed;
-    top: calc(max(env(safe-area-inset-top), 12px) + 54px);
-    right: 16px;
-    width: min(330px, calc(100vw - 32px));
-    max-height: calc(100dvh - 100px);
-    overflow: auto;
-    padding: 12px 14px;
-    border-radius: 18px;
-    background: #14172fe8;
-    border: 1px solid #ffffff24;
-    backdrop-filter: blur(14px);
-    box-shadow: 0 14px 36px #00000059;
-    color: white;
-    z-index: 6;
-    display: grid;
-    gap: 10px;
+    padding: 14px var(--gutter) 0;
   }
   .overlay-players-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 13px;
-  }
-  .overlay-players-head span {
-    color: #b9bdd4;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-bottom: 6px;
   }
   .overlay-players-list {
     display: grid;
-    gap: 6px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+    max-height: min(185px, 30dvh);
+    overflow: auto;
+    padding: 4px;
+    margin: -4px;
   }
   .overlay-player-row {
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
-    padding: 6px 8px;
+    padding: 4px 10px;
     border-radius: 12px;
     background: #ffffff0c;
+    --pub-ring: #1d2038;
+  }
+  .anonymous {
+    min-height: 48px;
+  }
+  .anonymous span {
+    margin-left: auto;
+    color: #b9bdd4;
+    font-size: 13px;
+  }
+  .guest-hint {
+    margin: 0;
+    font-size: 13px;
+    color: #b9bdd4;
+  }
+  .friend-error {
+    color: #ffbeb8;
+    font-size: 14px;
+    margin: 4px 0;
+  }
+  .request-label {
+    color: #d5ff78;
+    font-size: 13px;
   }
   .peer-profile-btn {
     display: flex;
+    justify-content: flex-start;
     align-items: center;
     min-width: 0;
     flex: 1;
@@ -3211,8 +3250,14 @@
     padding: 5px 10px;
     background: #ffffff14;
     color: white;
-    font: 600 12px/1.2 inherit;
+    font-weight: 600;
+    height: 36px;
+    gap: 4px;
+    font-size: 13px;
     cursor: pointer;
+  }
+  .mini-btn:not(.accent):hover {
+    background: #ffffff28;
   }
   .mini-btn.accent {
     border-color: transparent;
@@ -3232,16 +3277,136 @@
     background: #ffffff12;
     color: #b9bdd4;
   }
-  .mp {
-    padding: 0 14px;
-    gap: 7px;
+  @media (max-width: 610px), (max-height: 510px) {
+    .bar {
+      --gutter: 14px;
+      border-radius: 16px;
+    }
+    .bar-head {
+      padding-block: 10px;
+      gap: 8px;
+    }
+    .overlay-actions {
+      padding-block: 12px;
+      gap: 8px;
+    }
+    .overlay-actions button {
+      padding: 0 10px;
+      gap: 8px;
+      height: 44px;
+      font-size: 14px;
+    }
+    .overlay-players {
+      padding-top: 10px;
+    }
+    .utilities {
+      padding-block: 5px;
+    }
+    .utilities a,
+    .utilities .utility,
+    .utilities :global(button.glass) {
+      padding: 0 8px;
+    }
   }
-  .mp.live {
-    box-shadow: inset 0 0 0 1.5px var(--green);
-    color: var(--green);
+  @media (max-width: 540px), (pointer: coarse) {
+    .bar kbd {
+      display: none;
+    }
+    .overlay-actions .unread {
+      position: absolute;
+      right: 3px;
+      top: -4px;
+    }
   }
-  .unread {
-    box-shadow: inset 0 0 0 2px var(--green);
+  @media (max-width: 540px) {
+    .playing h2 {
+      font-size: 17px;
+    }
+    .bar-head img {
+      display: none;
+    }
+    .utilities .utility span {
+      display: none;
+    }
+    .utilities .utility {
+      width: 40px;
+    }
+    .resume {
+      padding: 0 12px;
+    }
+    .requested .peer-profile-btn {
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: center;
+      height: 54px;
+      gap: 2px;
+    }
+    .request-label {
+      font-size: 12px;
+    }
+    .overlay-player-row {
+      padding-inline: 5px;
+      gap: 4px;
+    }
+    .mini-btn {
+      padding: 0 8px;
+    }
+  }
+  @media (max-width: 365px) {
+    .utilities :global(.stream-label) {
+      display: none;
+    }
+    .utilities :global(button.profile) {
+      max-width: 68px;
+    }
+  }
+  @media (max-height: 440px) and (min-width: 541px) {
+    .overlay-actions {
+      padding-block: 8px;
+    }
+    .overlay-actions section {
+      gap: 3px;
+    }
+    .overlay-actions button {
+      height: 38px;
+    }
+    .overlay-actions h3 {
+      margin-bottom: 0;
+    }
+    .overlay-players-head {
+      margin-bottom: 3px;
+    }
+    .utilities {
+      padding-block: 2px;
+    }
+  }
+  @media (max-height: 440px) and (min-width: 700px) {
+    .bar:has(.overlay-players) {
+      display: grid;
+      max-width: 820px;
+      grid-template-columns: minmax(0, 0.9fr) minmax(0, 1fr);
+    }
+    .bar-head,
+    .utilities {
+      grid-column: 1 / -1;
+    }
+    .overlay-players {
+      padding: 8px 0 8px var(--gutter);
+      min-width: 0;
+    }
+    .overlay-players-list {
+      max-height: 118px;
+    }
+    .requested .peer-profile-btn {
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: center;
+      height: 54px;
+      gap: 2px;
+    }
+    .overlay-actions kbd {
+      display: none;
+    }
   }
   .overlay {
     position: absolute;
@@ -3479,16 +3644,6 @@
     gap: 8px;
     margin: 10px 0;
   }
-  .peer-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 8px 10px;
-    border-radius: 11px;
-    background: #ffffff0a;
-    --pub-ring: #1d2038;
-  }
   .sessions-head {
     display: flex;
     align-items: center;
@@ -3613,37 +3768,6 @@
     grid-template-columns: repeat(2, 60px);
     gap: 8px;
     z-index: 4;
-  }
-  @media (max-width: 560px) {
-    .bar {
-      left: 8px;
-      right: 8px;
-      gap: 4px;
-    }
-    .bar :global(.glass) {
-      height: 36px;
-      font-size: 13px;
-    }
-    .bar :global(.square) {
-      width: 36px;
-      padding: 0;
-    }
-    .bar a {
-      padding: 0 10px;
-    }
-    .mp {
-      padding: 0 10px;
-    }
-    .mp span {
-      display: none;
-    }
-    .bar :global(.profile) {
-      padding: 0 10px;
-      max-width: 72px;
-    }
-    .fs-btn {
-      display: none;
-    }
   }
   .pad {
     height: 52px;

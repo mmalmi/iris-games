@@ -28,6 +28,7 @@
   export let viewers = 0
   export let unread = false
   export let disabled = false
+  export let showLabel = false
   export let onChat: ((msg: { pubkey: string; text: string }) => void) | undefined = undefined
   export let onOpenChange: ((open: boolean) => void) | undefined = undefined
   export let onFocusStream: (() => void) | undefined = undefined
@@ -225,13 +226,16 @@
   </section>
 {:else}
   <button
-    class="glass square broadcast"
+    class="glass broadcast"
+    class:square={!showLabel}
     class:active={streaming}
     title={streaming ? 'Stream chat and controls (Shift + T)' : 'Stream game'}
     aria-label="Stream game"
     onclick={show}
   >
-    <Icon name="live" size={21} />{#if unread || issue}<i></i>{/if}
+    <Icon name="live" size={showLabel ? 18 : 21} />
+    {#if showLabel}<span class="stream-label">{streaming ? 'Live' : 'Stream'}</span>{/if}
+    {#if unread || issue}<i></i>{/if}
   </button>
   <dialog
     class="studio"

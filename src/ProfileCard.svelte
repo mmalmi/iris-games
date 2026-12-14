@@ -246,7 +246,7 @@
     friendBusy = true
     try {
       await onSendFriendRequest(validPubkey)
-      actionNotice = 'Friend request sent (private mutual favorite).'
+      actionNotice = 'Private friend request sent.'
     } catch (err) {
       actionError = err instanceof Error ? err.message : 'Couldn’t send friend request.'
     } finally {
@@ -261,7 +261,7 @@
     friendBusy = true
     try {
       await onAcceptFriendRequest(validPubkey)
-      actionNotice = 'Added as mutual favorite.'
+      actionNotice = 'You’re now friends.'
     } catch (err) {
       actionError = err instanceof Error ? err.message : 'Couldn’t accept friend request.'
     } finally {
@@ -393,7 +393,7 @@
       {:else}
         {#if effectiveFriendState === 'incoming' && onAcceptFriendRequest}
           <div class="friend-req-bar" data-testid="profile-friend-incoming">
-            <span>Sent you a friend request (mutual favorite)</span>
+            <span>Sent you a friend request</span>
             <div class="friend-req-actions">
               <button
                 type="button"
@@ -437,7 +437,7 @@
               class="add-friend-btn"
               data-testid="profile-add-friend"
               disabled={friendBusy}
-              title="Send private friend request (mutual favorite)"
+              title="Send a private friend request"
               onclick={handleSendFriendReq}
             >
               <Icon name="friends" size={16} />

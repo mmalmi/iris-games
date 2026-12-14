@@ -339,6 +339,33 @@ test('menus release pointer capture and in-game key swaps persist', async ({ pag
   }
 })
 
+test('overlay keeps resume, play and social actions accessible on small screens', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  const panel = page.getByTestId('iris-overlay-bar')
+  for (const [width, height] of [[320, 568], [740, 330], [1170, 760]]) {
+    await page.setViewportSize({ width, height })
+    await page.keyboard.press('Shift+Tab')
+    await expect(panel.getByRole('button', { name: 'Resume game' })).toBeFocused()
+    for (const name of ['Friends', 'Chat', 'Controls', 'Saves', 'Multiplayer', 'Invite']) {
+      await panel.getByRole('button', { name, exact: true }).click({ trial: true })
+    }
+    expect(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+    await page.keyboard.press('Enter')
+    await expect(canvas).toBeFocused()
+    await expect(panel).not.toBeVisible()
+  }
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.press('j')
+  const invite = page.getByRole('dialog', { name: 'Invite' })
+  await invite.getByRole('button', { name: 'Set up multiplayer' }).click()
+  await expect(page.getByRole('dialog', { name: 'Multiplayer' })).toBeVisible()
+  await page.keyboard.press('Shift+Tab')
+  await expect(canvas).toBeFocused()
+})
+
 test('a game menu can request Multiplayer on a fresh press without starting a session', async ({ page }) => {
   const { pin } = await setupHapsSandbox([page], undefined, true)
   await page.goto('/' + pin)
@@ -428,7 +455,15 @@ test('wasm-v1 player shows touch controls on mobile touch viewports', async ({ b
     await expect(page.getByRole('button', { name: 'Place' })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Jump' })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Multiplayer' })).not.toBeVisible()
-    await expect(page.getByTestId('touch-overlay-trigger')).toBeVisible()
+    const trigger = page.getByTestId('touch-overlay-trigger')
+    await expect(trigger).toBeVisible()
+    await trigger.tap()
+    const overlay = page.getByTestId('iris-overlay-bar')
+    await overlay.getByRole('button', { name: 'Controls' }).tap()
+    await page.getByRole('dialog', { name: 'Controls' }).getByRole('button', { name: 'Done' }).tap()
+    await trigger.tap()
+    await overlay.getByRole('button', { name: 'Resume game' }).tap()
+    await expect(trigger).toBeVisible()
   } finally {
     await page.close()
   }
@@ -455,8 +490,12 @@ async function exposeSigner(page: Page, sk: Uint8Array) {
     Object.assign(window, {
       nostr: {
         getPublicKey: async () => pk,
-        signEvent: (draft: unknown) =>
-          (window as unknown as { __signNostrDraft: (d: unknown) => Promise<unknown> }).__signNostrDraft(draft),
+        signEvent: async (draft: EventTemplate) => {
+          if (sessionStorage.getItem('rejectFriend') && draft.tags.some(([tag]) => tag === 'friend')) {
+            throw Error('Cancelled')
+          }
+          return (window as unknown as { __signNostrDraft: (d: unknown) => Promise<unknown> }).__signNostrDraft(draft)
+        },
       },
     })
   }, pubkey)
@@ -1205,6 +1244,7 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
 
   const hostCtx = await browser.newContext()
   const guestCtx = await browser.newContext()
+  const thirdCtx = await browser.newContext()
   try {
     const hostPage = await hostCtx.newPage()
     const guestPage = await guestCtx.newPage()
@@ -1240,6 +1280,12 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     const playersCard = guestPage.getByTestId('overlay-players-card')
     await expect(playersCard).toBeVisible({ timeout: 10000 })
     await expect(playersCard).toContainText('Alice')
+    // A cancelled signature must not mark the request sent, or break the overlay.
+    await guestPage.evaluate(() => sessionStorage.setItem('rejectFriend', '1'))
+    await playersCard.getByTestId('overlay-add-friend').click()
+    await expect(playersCard.getByRole('alert')).toBeVisible()
+    await expect(playersCard.getByTestId('overlay-add-friend')).toBeEnabled()
+    await guestPage.evaluate(() => sessionStorage.removeItem('rejectFriend'))
     await playersCard.getByRole('button', { name: /Alice/ }).click()
     const card = guestPage.getByTestId('profile-card')
     await expect(card).toBeVisible()
@@ -1255,6 +1301,13 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     await hostPage.keyboard.press('Shift+Tab')
     const hostPlayers = hostPage.getByTestId('overlay-players-card')
     await expect(hostPlayers).toBeVisible()
+    await hostPage.setViewportSize({ width: 360, height: 640 })
+    await hostPage.getByRole('button', { name: 'Resume game' }).click({ trial: true })
+    await hostPage.evaluate(() => sessionStorage.setItem('rejectFriend', '1'))
+    await hostPlayers.getByTestId('overlay-accept-friend').click()
+    await expect(hostPlayers.getByRole('alert')).toBeVisible()
+    await expect(hostPlayers.getByTestId('overlay-friends-badge')).toHaveCount(0)
+    await hostPage.evaluate(() => sessionStorage.removeItem('rejectFriend'))
     await hostPlayers.getByTestId('overlay-accept-friend').click()
     await expect(hostPlayers.getByTestId('overlay-friends-badge')).toBeVisible()
 
@@ -1263,6 +1316,18 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     await guestPage.keyboard.press('Shift+Tab')
     await expect(guestPage.getByTestId('overlay-players-card').getByTestId('overlay-friends-badge')).toBeVisible()
     expect(relay.observed.some((ev) => ev.kind === 3)).toBe(false)
+
+    // Extension-authenticated players keep their new friends in the social panel.
+    await hostPage.keyboard.press('p')
+    const friends = hostPage.getByRole('dialog', { name: 'Friends' })
+    await expect(friends.getByRole('button', { name: 'Remove Bob from favorites' })).toBeVisible()
+    await hostPage.keyboard.press('Shift+Tab')
+    await hostPage.keyboard.press('Shift+Tab')
+    await hostPage.getByRole('button', { name: 'Invite', exact: true }).click()
+    const invite = hostPage.getByRole('dialog', { name: 'Invite' })
+    await expect(invite.getByLabel('Invite link')).toHaveValue(inviteUrl)
+    await expect(invite).not.toContainText('own score')
+    await hostPage.keyboard.press('Shift+Tab')
 
     // Both saved private mutual favorites locally.
     const hostMutual = await hostPage.evaluate(
@@ -1275,8 +1340,35 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     )
     expect(hostMutual).toContain(guestPk)
     expect(guestMutual).toContain(hostPk)
+
+    // A request between two guests is routed through the host. Ignoring it must
+    // not add either person, including if the signed player leaves afterwards.
+    const third = await thirdCtx.newPage()
+    const thirdPk = await exposeSigner(third, generateSecretKey())
+    await wirePage(third)
+    await third.goto(inviteUrl)
+    await expect(third.locator('canvas[data-sandbox]')).toHaveAttribute('data-net', 'connected', { timeout: 15000 })
+    await third.keyboard.press('Shift+Tab')
+    const bob = third.getByTestId('overlay-players-card').getByTestId('overlay-player-row').filter({ hasText: 'Bob' })
+    await bob.getByTestId('overlay-add-friend').click()
+    await expect(bob.getByTestId('overlay-request-sent')).toBeVisible()
+    const ignored = playersCard.getByTestId('overlay-player-row').filter({ hasText: 'Friend request' })
+    await ignored.getByRole('button', { name: 'Ignore' }).click()
+    await expect(ignored).toHaveCount(0)
+    await expect(playersCard.getByTestId('overlay-add-friend')).toHaveCount(1)
+    await third.getByRole('button', { name: 'Session', exact: true }).click()
+    await third.getByRole('button', { name: 'Disconnect' }).click()
+    await expect(guestCanvas).toHaveAttribute('data-peers', '1', { timeout: 15000 })
+    await expect(playersCard.getByTestId('overlay-player-row')).toHaveCount(1)
+    const saved = await guestPage.evaluate(
+      (pk) => JSON.parse(localStorage.getItem(`iris-games:mutual-favorites:v1:${pk}`) || '[]'),
+      guestPk,
+    )
+    expect(saved).toContain(hostPk)
+    expect(saved).not.toContain(thirdPk)
+    expect(relay.observed.some((ev) => ev.kind === 3)).toBe(false)
   } finally {
-    await Promise.all([hostCtx.close(), guestCtx.close()])
+    await Promise.all([hostCtx.close(), guestCtx.close(), thirdCtx.close()])
     await seed.close()
   }
 })

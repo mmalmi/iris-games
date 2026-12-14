@@ -1,8 +1,8 @@
 <script lang="ts">
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
-  import type { Account } from './accounts'
-  export let link: string, game: string, login: () => void, account: Account | undefined
+  export let link: string, game: string, login: () => void, viewer: string | null
+  export let showLink = true
   export let friends: boolean
   export let dmPubkey: string | null = null
   export let onClearDm: (() => void) | undefined = undefined
@@ -37,7 +37,7 @@
   }
 </script>
 
-{#if link}
+{#if showLink && link}
   <div class="invite">
     <label>Invite link<input readonly value={link} bind:this={field} onclick={() => field.select()} /></label>
     <div>
@@ -48,7 +48,7 @@
     </div>
     {#if error}<p role="status">{error}</p>{/if}
   </div>
-{:else}
+{:else if showLink}
   <p>This game needs a shareable link before you can invite someone.</p>
 {/if}
 {#if friends && friendsPromise}
@@ -57,7 +57,7 @@
   {:then Friends}
     <svelte:component
       this={Friends.default}
-      {account}
+      {viewer}
       {link}
       {game}
       {login}

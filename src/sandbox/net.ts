@@ -455,6 +455,7 @@ export class SandboxNet implements NetSession {
   private lastHostSeen = 0
   private connected = false
   private joinSigner?: AuthSigner
+  private announcedPeer?: string
   private authInFlight = false
   private authProofSent = false
   private lastAuthProof?: Uint8Array
@@ -621,10 +622,11 @@ export class SandboxNet implements NetSession {
   async announceIdentity(signer: AuthSigner): Promise<boolean> {
     if (this.closed || !this.link) return false
     if (this.role === ROLE_HOST) {
-      this.hostSigner = signer
-      this.hostPubkey = signer.pubkey
+      if (this.hostProof?.pubkey === signer.pubkey) return true
       const proof = await this.signIdentityProof(signer, 'host')
       if (!proof || this.closed || !this.link) return false
+      this.hostSigner = signer
+      this.hostPubkey = signer.pubkey
       this.hostProof = proof
       const pkt = this.encodePeerProofPacket(0, proof)
       for (const addr of this.addrToPeer.keys()) {
@@ -633,9 +635,12 @@ export class SandboxNet implements NetSession {
       return true
     }
     if (this.role === ROLE_CLIENT && this.connected) {
-      this.joinSigner = signer
+      // A peer can only have one verified identity for the life of this link.
+      if (this.announcedPeer) return this.announcedPeer === signer.pubkey
       const proof = await this.signIdentityProof(signer, 'peer')
       if (!proof || this.closed || !this.link) return false
+      this.joinSigner = signer
+      this.announcedPeer = signer.pubkey
       this.link.send(this.hostAddr, this.encodePeerProofPacket(this.assignedPeerId, proof))
       return true
     }
@@ -680,7 +685,7 @@ export class SandboxNet implements NetSession {
     } catch {
       return false
     }
-    if (!this.verifyFriendEvent(signed, action, targetPubkey)) return false
+    if (this.verifyFriendEvent(signed, action, targetPubkey)?.from !== signer.pubkey) return false
     const pkt = wrapPacket(
       this.tag,
       action === 'req' ? TYPE_FRIEND_REQ : TYPE_FRIEND_ACCEPT,
@@ -696,6 +701,7 @@ export class SandboxNet implements NetSession {
       return false
     }
     if (this.role === ROLE_CLIENT && this.connected) {
+      if (!this.getConnectedPeers().some((peer) => peer.pubkey === targetPubkey)) return false
       this.link.send(this.hostAddr, pkt)
       return true
     }
@@ -759,6 +765,7 @@ export class SandboxNet implements NetSession {
   async join(target: JoinTarget, options?: JoinOptions): Promise<{ peerId: number; seed: number }> {
     this.joinTarget = target
     this.joinSigner = options?.signer
+    this.announcedPeer = undefined
     this.authInFlight = false
     this.authProofSent = false
     this.lastAuthProof = undefined

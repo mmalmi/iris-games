@@ -3,7 +3,6 @@
   import { decode, npubEncode } from 'nostr-tools/nip19'
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
-  import type { Account } from './accounts'
   import { chatAddress, findFriends, follows, nameBatch, withNames, type Friend } from './friends'
   import {
     friendChatStore,
@@ -34,7 +33,7 @@
   import Icon from './Icon.svelte'
   import ProfileCard from './ProfileCard.svelte'
 
-  export let account: Account | undefined
+  export let viewer: string | null
   export let link: string
   export let game: string
   export let login: () => void
@@ -64,7 +63,7 @@
   let localProfileTarget: { pubkey: string; fallbackName?: string } | null = null
 
   let handledDmPubkey: string | null = null
-  $: if ((account?.pubkey ?? '') !== owner) reset(account?.pubkey ?? '')
+  $: if ((viewer ?? '') !== owner) reset(viewer ?? '')
   $: setRelationsViewer(owner || null)
   $: if (selected && target !== link) selected = undefined
   $: presence = mergePresence(relayPresence, $friendChatStore.presence)
@@ -498,7 +497,7 @@
 {/snippet}
 
 <div class="friends">
-  {#if !account}
+  {#if !viewer}
     <div class="prompt">
       <p>Find people you follow on Iris.</p>
       <button type="button" onclick={login}>Sign in</button>
