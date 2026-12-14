@@ -93,7 +93,6 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   const listHash = listingHash({ author: authorPk, name: pkg.name })
   const playUrl = playHash({ author: authorPk, name: pkg.name })
   const pinNhash = manifestHash(release.manifest)
-  const pinPlay = playHash({ author: authorPk, name: pkg.name, nhash: pinNhash })
   const directNhash = nhashHash(pinNhash)
 
   // 1. Cold-load #/npub1... renders the full publisher profile page and published games without sending npub to HTTP server.
@@ -123,12 +122,12 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   await expect(page).toHaveURL(new RegExp(profHash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
   await expect(profilePage).toBeVisible()
 
-  // 4. Direct #/npub/game/play launches and pins to #/npub/game/play?nhash=...
+  // 4. Direct #/npub/game/play launches and stays on clean #/npub/game/play (never pinning ?nhash=).
   await page.goto('/' + playUrl)
   const sandbox = page.locator('canvas[data-sandbox]')
   await expect(sandbox).toHaveAttribute('data-state', 'ready')
   await expect(page).toHaveTitle('Aurora Star · Iris Games')
-  expect(new URL(page.url()).hash).toBe(pinPlay)
+  expect(new URL(page.url()).hash).toBe(playUrl)
 
   // 5. Cold-loading direct #/nhash1... immutable (CHK-encrypted) revision launches with ZERO Nostr relay queries and ZERO nhash in HTTP requests.
   await page.goto('about:blank')
@@ -148,11 +147,11 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
 })
 
-test('search opens a publisher, a game and a pasted pinned Games link on desktop and touch', async ({ browser, baseURL }) => {
+test('search opens a publisher, a game, a play link and a standalone nhash on desktop and touch', async ({ browser, baseURL }) => {
   const publisher = npubEncode('12'.repeat(32))
   const name = publisher + '/star-catch'
   const pin = manifestHash('ab'.repeat(32))
-  const route = '#/' + name + '/play?nhash=' + pin
+  const route = '#/' + name + '/play'
   for (const hasTouch of [false, true]) {
     const page = await browser.newPage({ baseURL, hasTouch, viewport: { width: hasTouch ? 390 : 1120, height: 800 } })
     for (const [query, expected] of [[publisher, '#/' + publisher], [name, '#/' + name],

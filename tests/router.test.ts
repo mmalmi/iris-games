@@ -16,8 +16,7 @@ const sampleManifest = 'a9a80b4ed851eca01c4e50cd7784ea6dbbb276894d5da716d1482622
 const sampleNhash = manifestHash(sampleManifest)
 const thirdPartyAuthor = 'a'.repeat(64)
 const thirdPartyNpub = npubEncode(thirdPartyAuthor)
-const thirdPartyPin = `?game=${thirdPartyNpub}/lanibombers&nhash=${sampleNhash}`
-const thirdPartyUnpinned = `?game=${thirdPartyNpub}/lanibombers`
+const thirdPartyPlay = `?game=${thirdPartyNpub}/lanibombers`
 
 test('classifies store, listing, settings, create, sandbox-dev, watch, and package routes across origins', () => {
   assert.deepEqual(
@@ -76,7 +75,7 @@ test('classifies store, listing, settings, create, sandbox-dev, watch, and packa
   const pkgRoute = classifyRoute({
     origin: GAMES_ORIGIN,
     pathname: '/',
-    search: thirdPartyPin,
+    search: thirdPartyPlay,
     hash: '#join=abc',
   })
   assert.equal(pkgRoute.kind, 'library')
@@ -84,7 +83,7 @@ test('classifies store, listing, settings, create, sandbox-dev, watch, and packa
     assert.equal(pkgRoute.view, 'package')
     assert.equal(pkgRoute.author, thirdPartyAuthor)
     assert.equal(pkgRoute.packageName, 'lanibombers')
-    assert.equal(pkgRoute.nhash, sampleNhash)
+    assert.equal(pkgRoute.nhash, undefined)
     assert.equal(pkgRoute.hash, '#join=abc')
     assert.equal(isDockableMenuRoute(pkgRoute), false)
   }
@@ -117,33 +116,25 @@ test('classifies store, listing, settings, create, sandbox-dev, watch, and packa
 test('matches running players for Back/Forward expansion and Play-again resume', () => {
   const sandboxPlayer = {
     kind: 'sandbox' as const,
-    key: `pkg:${thirdPartyAuthor}/lanibombers@${sampleNhash}`,
-    url: '/' + thirdPartyPin,
+    key: `pkg:${thirdPartyAuthor}/lanibombers`,
+    url: '/' + thirdPartyPlay,
     author: thirdPartyAuthor,
     packageName: 'lanibombers',
-    nhash: sampleNhash,
     hash: '',
   }
-  const forwardToPinned = classifyRoute({
+  const forwardToPlay = classifyRoute({
     origin: GAMES_ORIGIN,
     pathname: '/',
-    search: thirdPartyPin,
-    hash: '',
-  })
-  const forwardToUnpinned = classifyRoute({
-    origin: GAMES_ORIGIN,
-    pathname: '/',
-    search: thirdPartyUnpinned,
+    search: thirdPartyPlay,
     hash: '',
   })
   const forwardToDifferentRoom = classifyRoute({
     origin: GAMES_ORIGIN,
     pathname: '/',
-    search: thirdPartyPin,
+    search: thirdPartyPlay,
     hash: '#join=room2',
   })
-  assert.equal(playerMatchesRoute(sandboxPlayer, forwardToPinned, null), true)
-  assert.equal(playerMatchesRoute(sandboxPlayer, forwardToUnpinned, null), true)
+  assert.equal(playerMatchesRoute(sandboxPlayer, forwardToPlay, null), true)
   assert.equal(playerMatchesRoute(sandboxPlayer, forwardToDifferentRoom, null), false)
   assert.equal(
     playerMatchesGameAddress(sandboxPlayer, { author: thirdPartyAuthor, packageName: 'lanibombers' }),
@@ -173,12 +164,12 @@ test('matches running players for Back/Forward expansion and Play-again resume',
   assert.equal(playerMatchesRoute(localPlayer, storeRoute, { irisLocalPlayer: 8 }), false)
 })
 
-test('pushes history when launching from listing/store and replaces only when pinning a direct ?game= link', () => {
+test('pushes history when launching from listing/store and replaces only when canonicalizing a direct ?game= link', () => {
   assert.equal(shouldReplaceHistoryForLaunch(`?listing=${thirdPartyNpub}/lanibombers`, ''), false)
   assert.equal(shouldReplaceHistoryForLaunch('?games', ''), false)
   assert.equal(shouldReplaceHistoryForLaunch('', ''), false)
-  assert.equal(shouldReplaceHistoryForLaunch(thirdPartyUnpinned, ''), true)
-  assert.equal(shouldReplaceHistoryForLaunch(thirdPartyPin, '#join=room1'), true)
+  assert.equal(shouldReplaceHistoryForLaunch(thirdPartyPlay, ''), true)
+  assert.equal(shouldReplaceHistoryForLaunch(thirdPartyPlay, '#join=room1'), true)
 })
 
 test('same-origin check allows internal routes and rejects cross-origin targets', () => {
@@ -190,8 +181,7 @@ test('same-origin check allows internal routes and rejects cross-origin targets'
 test('classifies #/ profile, listing, play, nhash, settings, and invalid routes cleanly', () => {
   const profHash = profileHash({ author: thirdPartyAuthor })
   const listHash = listingHash({ author: thirdPartyAuthor, name: 'lanibombers' })
-  const playUnpinnedHash = playHash({ author: thirdPartyAuthor, name: 'lanibombers' })
-  const playPinnedHash = playHash({ author: thirdPartyAuthor, name: 'lanibombers', nhash: sampleNhash })
+  const playRouteHash = playHash({ author: thirdPartyAuthor, name: 'lanibombers' })
   const directNhash = nhashHash(sampleNhash)
 
   assert.deepEqual(
@@ -218,15 +208,27 @@ test('classifies #/ profile, listing, play, nhash, settings, and invalid routes 
     origin: GAMES_ORIGIN,
     pathname: '/',
     search: '',
-    hash: playPinnedHash + '&join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48),
+    hash: playRouteHash + '?join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48),
   })
   assert.equal(pkgHashRoute.kind, 'library')
   if (pkgHashRoute.kind === 'library') {
     assert.equal(pkgHashRoute.view, 'package')
     assert.equal(pkgHashRoute.author, thirdPartyAuthor)
     assert.equal(pkgHashRoute.packageName, 'lanibombers')
-    assert.equal(pkgHashRoute.nhash, sampleNhash)
+    assert.equal(pkgHashRoute.nhash, undefined)
     assert.equal(pkgHashRoute.hash, '#join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48))
+  }
+
+  // Unverified ?nhash= pins on #/npub/game/play are rejected as invalid routes.
+  const spoofedPin = classifyRoute({
+    origin: GAMES_ORIGIN,
+    pathname: '/',
+    search: '',
+    hash: playRouteHash + '?nhash=' + sampleNhash,
+  })
+  assert.equal(spoofedPin.kind, 'library')
+  if (spoofedPin.kind === 'library') {
+    assert.equal(spoofedPin.view, 'invalid')
   }
 
   const nhashRoute = classifyRoute({
@@ -256,6 +258,6 @@ test('classifies #/ profile, listing, play, nhash, settings, and invalid routes 
 
   assert.equal(shouldReplaceHistoryForLaunch('', listHash), false)
   assert.equal(shouldReplaceHistoryForLaunch('', profHash), false)
-  assert.equal(shouldReplaceHistoryForLaunch('', playUnpinnedHash), true)
+  assert.equal(shouldReplaceHistoryForLaunch('', playRouteHash), true)
   assert.equal(shouldReplaceHistoryForLaunch('', directNhash), true)
 })

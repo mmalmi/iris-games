@@ -140,8 +140,10 @@ test('prompts notification permission once on first chat open, notifies in backg
         if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
         if (new URL(url).pathname === '/fips') return void ws.close()
         ws.onMessage((raw) => {
-          const [type, id] = JSON.parse(String(raw))
-          if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+          const [type, id, filter] = JSON.parse(String(raw))
+          if (type !== 'REQ') return
+          if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+          ws.send(JSON.stringify(['EOSE', id]))
         })
       })
     }
@@ -271,8 +273,10 @@ test('clicking a background chat notification from a docked game expands the gam
         if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
         if (new URL(url).pathname === '/fips') return void ws.close()
         ws.onMessage((raw) => {
-          const [type, id] = JSON.parse(String(raw))
-          if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+          const [type, id, filter] = JSON.parse(String(raw))
+          if (type !== 'REQ') return
+          if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+          ws.send(JSON.stringify(['EOSE', id]))
         })
       })
     }
@@ -357,8 +361,10 @@ test('multiplayer host gets native notifications when a player joins or leaves w
         if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
         if (new URL(url).pathname === '/fips') return void ws.close()
         ws.onMessage((raw) => {
-          const [type, id] = JSON.parse(String(raw))
-          if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+          const [type, id, filter] = JSON.parse(String(raw))
+          if (type !== 'REQ') return
+          if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+          ws.send(JSON.stringify(['EOSE', id]))
         })
       })
     }

@@ -5,7 +5,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event
 import { fromHex } from '@hashtree/core'
 import { WebSocket } from 'ws'
 import { catalog, json, upload } from '../tests/haps-fixture'
-import { gameQuery, manifestHash } from '../src/haps-address'
+import { gameQuery } from '../src/haps-address'
 import { SESSION_KIND } from '../src/sandbox/lobby'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 
@@ -318,7 +318,7 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu
   }
 
   return {
-    pin: gameQuery({ ...address, nhash: manifestHash(release.manifest) }),
+    pin: gameQuery(address),
   }
 }
 
@@ -786,7 +786,7 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
     pkgKey,
   )
   relayEvents.set(headEvent.id, headEvent)
-  const pin = gameQuery({ author: relEvent.pubkey, name: pkg.name, nhash: manifestHash(release.manifest) })
+  const pin = gameQuery({ author: relEvent.pubkey, name: pkg.name })
 
   const wirePage = async (page: Page) => {
     await page.routeWebSocket('**/*', (ws) => {
@@ -1024,7 +1024,7 @@ async function buildWorldTestPackage(netMode: 'mesh' | 'elected', title: string)
     blocks,
     store,
     headEvent,
-    pin: gameQuery({ author: relEvent.pubkey, name: pkg.name, nhash: manifestHash(release.manifest) }),
+    pin: gameQuery({ author: relEvent.pubkey, name: pkg.name }),
   }
 }
 
@@ -1450,7 +1450,7 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     pkgKey,
   )
   relay.addPreloaded(headEvent)
-  const pin = gameQuery({ author: relEvent.pubkey, name: pkg.name, nhash: manifestHash(release.manifest) })
+  const pin = gameQuery({ author: relEvent.pubkey, name: pkg.name })
 
   const wirePage = async (page: Page) => {
     page.on('pageerror', (err) => {

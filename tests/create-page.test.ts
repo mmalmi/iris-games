@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { npubEncode } from 'nostr-tools/nip19'
-import { listingHash, manifestHash, playHash } from '../src/haps-address.ts'
+import { listingHash, playHash } from '../src/haps-address.ts'
 import {
   buildCreateOutputs,
   createGuideData,
@@ -48,7 +48,7 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
     HAPS_GUIDE,
     'htree://self/my-game',
     'https://git.iris.to/',
-    'pinned play URL',
+    'play URL',
     'wasm-v1',
     'AbiHeader',
     'keys_pressed_lo',
@@ -137,25 +137,23 @@ test('the guide ships the Star Catch starter and keeps publishing opt-in', () =>
   assert.match(guide, /performance test part of the release gate/)
 })
 
-test('the guide gives players the tested release first and matches the current game routes', () => {
+test('the guide gives players the play URL first and matches the current game routes', () => {
   const { agentPrompt, combinedMarkdown, guideHtml } = createGuideData()
   const game = { author: 'ab'.repeat(32), name: 'my-game' }
-  const nhash = manifestHash('cd'.repeat(32))
-  const routes = [playHash({ ...game, nhash }), playHash(game), listingHash(game)]
+  const routes = [playHash(game), listingHash(game)]
   for (const guide of [combinedMarkdown, guideHtml]) {
     const examples = guide
       .replaceAll('&lt;', '<')
       .replaceAll('&gt;', '>')
       .replaceAll('<npub>', npubEncode(game.author))
       .replaceAll('<name>', game.name)
-      .replaceAll('<nhash>', nhash)
     assert.deepEqual(
       examples.match(/https:\/\/games\.iris\.to\/#\/[^<`\s]+/g),
       routes.map((route) => 'https://games.iris.to/' + route),
     )
-    assert.doesNotMatch(guide, /\?game=|\?listing=/)
+    assert.doesNotMatch(guide, /\?game=|\?listing=|\?nhash=/)
   }
-  assert.match(agentPrompt, /pinned play URL/)
+  assert.match(agentPrompt, /test the play URL/)
   assert.match(agentPrompt, /ZIP only on request/)
 })
 

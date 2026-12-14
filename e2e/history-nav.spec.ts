@@ -48,7 +48,7 @@ test('browser back/forward preserves history from third-party Haps games and kee
   const card = page.getByRole('link', { name: 'Moon Star', exact: true })
   await expect(card).toBeVisible()
 
-  // Store -> Listing -> Play (pushes #/npub/game/play?nhash=... without erasing listing history)
+  // Store -> Listing -> Play (pushes #/npub/game/play without erasing listing history)
   await card.click()
   await expect(page).toHaveURL(new RegExp(listing.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
   await page.getByRole('button', { name: 'Play Moon Star' }).click()

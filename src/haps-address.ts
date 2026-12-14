@@ -2,8 +2,8 @@ import { fromHex, nhashDecode, nhashEncode, objectKeyFromHex, toHex } from '@has
 import { decode, npubEncode } from 'nostr-tools/nip19'
 
 export const gameTarget = 'iris-game-v1'
-// version is accepted only when opening an old link. New pins are file manifests.
-export type GameAddress = { author: string; name: string; nhash?: string; version?: string }
+// version is accepted only when opening an old link.
+export type GameAddress = { author: string; name: string; version?: string }
 const namePattern = /^[a-z0-9_-]{1,100}$/
 const versionPattern =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w-]+(?:\.[\w-]+)*))?(?:\+[\w-]+(?:\.[\w-]+)*)?$/
@@ -54,10 +54,9 @@ export function manifestCid(nhash: string) {
   return toHex(cid.hash) + (cid.key ? ':' + toHex(cid.key) : '')
 }
 
-export function gameQuery({ author, name, nhash }: Omit<GameAddress, 'version'>) {
+export function gameQuery({ author, name }: Omit<GameAddress, 'version'>) {
   if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game address.')
-  if (nhash !== undefined) manifestCid(nhash)
-  return '?game=' + npubEncode(author) + '/' + name + (nhash ? '&nhash=' + nhash : '')
+  return '?game=' + npubEncode(author) + '/' + name
 }
 
 export type ListingAddress = { author: string; name: string }
@@ -71,7 +70,7 @@ export type ParsedHashRoute =
   | { kind: 'create' }
   | { kind: 'profile'; author: string }
   | { kind: 'listing'; author: string; name: string }
-  | { kind: 'play'; author: string; name: string; nhash?: string; version?: string }
+  | { kind: 'play'; author: string; name: string; version?: string }
   | { kind: 'nhash'; nhash: string }
   | { kind: 'invalid' }
 
@@ -92,10 +91,9 @@ export function listingHash({ author, name }: ListingAddress): string {
   return '#/' + npubEncode(author) + '/' + name
 }
 
-export function playHash({ author, name, nhash }: Omit<GameAddress, 'version'>): string {
+export function playHash({ author, name }: Omit<GameAddress, 'version'>): string {
   if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game address.')
-  if (nhash !== undefined) manifestCid(nhash)
-  return '#/' + npubEncode(author) + '/' + name + '/play' + (nhash ? '?nhash=' + nhash : '')
+  return '#/' + npubEncode(author) + '/' + name + '/play'
 }
 
 export function nhashHash(nhash: string): string {
@@ -228,21 +226,12 @@ export function parseHashRoute(hash: string): ParsedHashRoute | null {
     }
     const params = new URLSearchParams(rawQuery)
     const versions = params.getAll('version')
-    const pins = params.getAll('nhash')
-    if (versions.length + pins.length > 1) return { kind: 'invalid' }
-    if (pins.length) {
-      try {
-        manifestCid(pins[0])
-      } catch {
-        return { kind: 'invalid' }
-      }
-    }
+    if (params.has('nhash') || versions.length > 1) return { kind: 'invalid' }
     if (versions.length && !isVersion(versions[0])) return { kind: 'invalid' }
     return {
       kind: 'play',
       author,
       name,
-      ...(pins.length ? { nhash: pins[0] } : {}),
       ...(versions.length ? { version: versions[0] } : {}),
     }
   }
@@ -291,7 +280,6 @@ export function parseAddress(input: string, hash = ''): GameAddress {
       return {
         author: parsed.author,
         name: parsed.name,
-        ...(parsed.nhash ? { nhash: parsed.nhash } : {}),
         ...(parsed.version ? { version: parsed.version } : {}),
       }
     }
@@ -301,16 +289,13 @@ export function parseAddress(input: string, hash = ''): GameAddress {
   const params = new URLSearchParams(input)
   const paths = [...params.getAll('game'), ...params.getAll('')]
   const versions = params.getAll('version')
-  const pins = params.getAll('nhash')
-  if (paths.length !== 1 || versions.length + pins.length > 1) throw Error('Invalid game link.')
-  if (pins.length) manifestCid(pins[0])
+  if (paths.length !== 1 || params.has('nhash') || versions.length > 1) throw Error('Invalid game link.')
   const [npub, name, ...rest] = paths[0].split('/')
   if (rest.length || !name || !namePattern.test(name) || (versions.length && !isVersion(versions[0])))
     throw Error('Invalid game link.')
   return {
     author: decodeStrictNpub(npub),
     name,
-    ...(pins.length ? { nhash: pins[0] } : {}),
     ...(versions.length ? { version: versions[0] } : {}),
   }
 }

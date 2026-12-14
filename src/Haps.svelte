@@ -14,7 +14,6 @@
     discoverGames,
     downloadGame,
     downloadNhash,
-    downloadPin,
     type Listing,
     type LoadProgress,
   } from './haps'
@@ -41,7 +40,6 @@
   }
   const presetListing =
     address &&
-    !address.nhash &&
     !address.version &&
     listing &&
     listing.author === address.author &&
@@ -113,11 +111,6 @@
         return await play(files, nhashHash(nhashOnly))
       }
       if (!address) return
-      if (address.nhash) {
-        const files = await downloadPin(address, signal, handleProgress)
-        signal.throwIfAborted()
-        return await play(files, playHash(address))
-      }
       const game = presetListing ?? (await discoverGames(signal, address))[0]
       if (!game) {
         message = address.version
@@ -138,9 +131,9 @@
           'open',
         )
       }
-      const { files, nhash } = await downloadGame(game, signal, handleProgress)
+      const { files } = await downloadGame(game, signal, handleProgress)
       signal.throwIfAborted()
-      await play(files, playHash({ ...game, nhash }))
+      await play(files, playHash(game))
     } catch {
       if (!stop.signal.aborted) {
         message = 'Couldn’t open this game. Check the link or try again.'

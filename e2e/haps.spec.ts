@@ -9,7 +9,7 @@ import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { fromHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
-import { gameQuery, manifestHash, playHash } from '../src/haps-address'
+import { gameQuery, manifestHash, nhashHash, playHash } from '../src/haps-address'
 
 // Valid 1x1 PNG bytes for mocked imgproxy artwork responses.
 const artworkPng = Buffer.from(
@@ -145,28 +145,31 @@ async function fixture(
     if (!bytes) return r.abort()
     return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
   })
+  const nhash = manifestHash(release.manifest)
   return {
     requests,
     link: gameQuery(address),
-    pin: playHash({ ...address, nhash: manifestHash(release.manifest) }),
+    play: playHash(address),
+    nhash,
+    direct: nhashHash(nhash),
   }
 }
 
-test('Haps Play link auto-launches, resolves only its publisher and pins the file manifest', async ({
+test('Haps Play link auto-launches, resolves only its publisher and stays on clean #/npub/game/play', async ({
   page,
 }) => {
-  const { requests, link, pin } = await fixture(page)
+  const { requests, link, play } = await fixture(page)
   await page.goto('/' + link)
   const sandbox = page.locator('canvas[data-sandbox]')
   await expect(sandbox).toHaveAttribute('data-state', 'ready')
   await expect(page).toHaveTitle('Moon Star · Iris Games')
-  expect(new URL(page.url()).hash).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(play)
   expect(requests.some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
   expect(requests.some((r) => r.includes('invalid.example'))).toBe(false)
   const first = requests.length
   await page.reload()
   await expect(sandbox).toHaveAttribute('data-state', 'ready')
-  expect(requests.slice(first).some((r) => r.startsWith('wss:'))).toBe(false)
+  expect(requests.slice(first).some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(false)
   const before = requests.length
   const dialog = page.getByRole('dialog', { name: 'Open game' })
   await page.goto('/' + link + '&version=9.9.9')
@@ -174,7 +177,7 @@ test('Haps Play link auto-launches, resolves only its publisher and pins the fil
   expect(requests.slice(before).every((r) => r.startsWith('wss:'))).toBe(true)
   await page.goto('/' + link + '&version=0.8.0')
   await expect(sandbox).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(play)
   const beforeBad = requests.length
   await page.goto('/?game=bad')
   await expect(dialog.getByRole('status')).toContainText('invalid')
@@ -184,7 +187,7 @@ test('Haps Play link auto-launches, resolves only its publisher and pins the fil
 test('store automatically discovers Haps games without downloading payloads until Play, and opens local wasm-v1 folders', async ({
   page,
 }) => {
-  const { requests, pin } = await fixture(page)
+  const { requests, play } = await fixture(page)
   const dir = mkdtempSync(join(tmpdir(), 'iris-wasm-local-'))
   try {
     const localFiles = makeWasmFiles({ title: 'Local Star', objective: 'Play locally.' })
@@ -206,7 +209,7 @@ test('store automatically discovers Haps games without downloading payloads unti
     await expect(page.locator('main')).not.toContainText(/community/i)
     await page.getByRole('button', { name: 'Play Game' }).click()
     await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-    expect(new URL(page.url()).hash).toBe(pin)
+    expect(new URL(page.url()).hash).toBe(play)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -319,31 +322,38 @@ test('gallery modal preloads only prev and next screenshots at lightbox size thr
   await expect(dialog).toHaveCount(0)
 })
 
-test('a pinned manifest reads three direct objects with no relay or version lookup', async ({ page }) => {
-  const { requests, pin } = await fixture(page, undefined, true)
-  await page.goto('/' + pin)
+test('a standalone #/nhash link reads three direct objects with no relay or version lookup', async ({ page }) => {
+  const { requests, direct } = await fixture(page, undefined, true)
+  await page.goto('/' + direct)
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   expect(requests).toHaveLength(3)
   expect(requests.every((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('button', { name: 'Friends', exact: true }).click()
   await expect(page.getByLabel('Invite link')).toHaveValue(page.url())
-  expect(new URL(page.url()).hash).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(direct)
 })
-test('a missing pin cannot silently play the latest available game', async ({ page }) => {
-  const { link } = await fixture(page)
+
+test('unverified ?nhash= overrides on author play routes are rejected and missing #/nhash links never fall back', async ({
+  page,
+}) => {
+  const { link, play, nhash } = await fixture(page)
   const bad = manifestHash('cc'.repeat(32))
+
+  // #/npub/game/play?nhash=... is rejected as invalid so an attacker cannot spoof a publisher build/save slot.
+  await page.goto('/' + play + '?nhash=' + nhash)
+  await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible()
+  await expect(page.locator('canvas')).toHaveCount(0)
+
+  // Legacy ?game=npub/game&nhash=... is also refused.
   await page.goto('/' + link + '&nhash=' + bad)
   const modal = page.getByRole('dialog', { name: 'Open game' })
+  await expect(modal.getByRole('status')).toContainText('invalid')
+  await expect(page.locator('canvas')).toHaveCount(0)
+
+  // A missing standalone #/nhash cannot silently play the latest available game.
+  await page.goto('/#/' + bad)
   await expect(modal.getByRole('status')).toContainText('Couldn’t open')
   await expect(modal.getByRole('button', { name: 'Try again' })).toBeVisible()
   await expect(page.locator('canvas')).toHaveCount(0)
-})
-
-test('a cold pinned link can read the exact files from a catalog-only publisher', async ({ page }) => {
-  const { requests, pin } = await fixture(page)
-  await page.goto('/' + pin)
-  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-  expect(requests.some((r) => r.startsWith('wss:'))).toBe(true)
-  expect(new URL(page.url()).hash).toBe(pin)
 })

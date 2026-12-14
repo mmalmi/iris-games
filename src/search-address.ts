@@ -29,7 +29,7 @@ export function searchAddress(input: string): string | undefined {
   if (!route || route.kind === 'invalid') return
   if (!site && !rest.startsWith('#/') && !/^(profile|listing|play|nhash)$/.test(route.kind)) return
   const params = new URLSearchParams(hash.split('?')[1])
-  const allowed = route.kind === 'play' ? ['nhash', 'version'] : []
+  const allowed = route.kind === 'play' ? ['version'] : []
   const sessions = ['join', 'world', 'save']
   if (sessions.filter((key) => params.has(key)).length > 1) return
   for (const [key, val] of params) {

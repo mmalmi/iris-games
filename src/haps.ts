@@ -202,7 +202,6 @@ async function lookup(signal: AbortSignal, filter: Filter) {
 }
 
 export async function discoverGames(signal: AbortSignal, address?: GameAddress) {
-  if (address?.nhash) throw Error('Resolve a hash directly.')
   const events = await lookup(signal, {
     kinds: [32267],
     ...(address
@@ -339,40 +338,4 @@ export async function downloadNhash(
     signal.throwIfAborted()
   }
   return await readHapsManifest(manifest, remoteBlock, signal, onProgress)
-}
-
-export async function downloadPin(
-  address: GameAddress,
-  signal: AbortSignal,
-  onProgress?: (progress: LoadProgress) => void,
-) {
-  if (!address.nhash || address.version) throw Error('Missing game hash.')
-  onProgress?.({ phase: 'discover' })
-  const manifest = manifestCid(address.nhash)
-  const fromCatalog = (payload: string, abort: AbortSignal) =>
-    readHapsManifest(manifest, hapsPayloadReader(payload, remoteBlock, abort), abort, onProgress)
-  try {
-    const last = JSON.parse(sessionStorage.getItem(recent) || 'null')
-    if (last?.nhash === address.nhash) return await fromCatalog(last.payload, signal)
-  } catch {
-    signal.throwIfAborted()
-  }
-  try {
-    return await readHapsManifest(
-      manifest,
-      (hash, limit, request, progress) =>
-        remoteBlock(hash, limit, AbortSignal.any([request, AbortSignal.timeout(6000)]), progress),
-      signal,
-      onProgress,
-    )
-  } catch {
-    signal.throwIfAborted()
-  }
-  // Some publishers mirror only the outer directory. Resolve its location
-  // once and read the SAME manifest, even if a newer game is now available.
-  const [listing] = await discoverGames(signal, { author: address.author, name: address.name })
-  if (!listing) throw Error('Missing game catalog.')
-  const files = await fromCatalog(listing.payload, signal)
-  remember(address.nhash, listing.payload)
-  return files
 }

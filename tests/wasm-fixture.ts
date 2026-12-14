@@ -267,8 +267,8 @@ export async function buildPublishedWasmGame(options?: {
     payload,
     listingPath: '/' + listingHash({ author, name }),
     unpinnedPlayPath: '/' + playHash({ author, name }),
-    playPath: '/' + playHash({ author, name, nhash }),
-    legacyPlayPath: '/' + gameQuery({ author, name, nhash }),
+    playPath: '/' + playHash({ author, name }),
+    legacyPlayPath: '/' + gameQuery({ author, name }),
     releaseEvent,
     listingEvent,
     getBlock: async (hex: string) =>

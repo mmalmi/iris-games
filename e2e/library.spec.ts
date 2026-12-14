@@ -257,8 +257,10 @@ test('corrupted remote Haps blocks are refused without launching a player', asyn
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
-      const [type, id] = JSON.parse(String(raw))
-      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      ws.send(JSON.stringify(['EOSE', id]))
     })
   })
   await page.route('**/*', async (r) => {
@@ -266,7 +268,7 @@ test('corrupted remote Haps blocks are refused without launching a player', asyn
     const hex = url.href.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
     if (hex) {
       if (corrupt) return r.fulfill({ body: 'invalid bytes', headers: { 'access-control-allow-origin': '*' } })
-      const body = starCatch.getDirectBlock(hex)
+      const body = await starCatch.getBlock(hex)
       if (body) return r.fulfill({ body: Buffer.from(body), headers: { 'access-control-allow-origin': '*' } })
       return r.abort()
     }

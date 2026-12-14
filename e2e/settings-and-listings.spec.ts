@@ -443,10 +443,10 @@ test('cold-loading a third-party Haps listing page loads metadata only until Pla
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('Not played yet')
   expect(cdnRequests).toEqual([])
 
-  // Clicking Play downloads and launches into the separate pinned #/npub/game/play?nhash= URL.
+  // Clicking Play downloads and launches into the clean #/npub/game/play URL without pinning ?nhash=.
   await page.getByRole('button', { name: 'Play Starlight Arena' }).click()
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toContain('/play?nhash=')
+  expect(new URL(page.url()).hash).toBe(starlight.playPath.slice(1))
   expect(cdnRequests.length).toBeGreaterThan(0)
 
   // Invalid listing URL shows a clean error with Back to Store.

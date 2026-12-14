@@ -22,25 +22,23 @@ import {
 import { selectGames } from '../src/haps.ts'
 
 const address = { author: 'ac'.repeat(32), name: 'pond-hop_2' }
-test('publisher paths, hash pins and compact links round trip without selectable hosts', () => {
+test('publisher paths, standalone nhash links and compact links round trip without selectable hosts or unverified play pins', () => {
   const latest = gameQuery(address)
   assert.deepEqual(parseAddress(latest), address)
   assert.deepEqual(parseAddress(latest.replace('?game=', '?=')), address)
   const cid = '12'.repeat(32) + ':01' + '34'.repeat(32)
-  const exact = { ...address, nhash: manifestHash(cid) }
-  assert.equal(manifestCid(exact.nhash), cid)
-  assert.equal(gameQuery(exact), latest + '&nhash=' + exact.nhash)
+  const nhash = manifestHash(cid)
+  assert.equal(manifestCid(nhash), cid)
   assert.deepEqual(parseAddress(latest + '&version=1.2.3-beta.42%2Barm.5'), {
     ...address,
     version: '1.2.3-beta.42+arm.5',
   })
-  assert.deepEqual(parseAddress(gameQuery(exact)), exact)
   for (const path of [
     latest + '&nhash=',
     latest + '&nhash=bad',
-    latest + '&nhash=' + exact.nhash.toUpperCase(),
-    gameQuery(exact) + '&nhash=' + exact.nhash,
-    gameQuery(exact) + '&version=1.0.0',
+    latest + '&nhash=' + nhash,
+    latest + '&nhash=' + nhash.toUpperCase(),
+    latest + '&nhash=' + nhash + '&version=1.0.0',
     latest + '/file',
     latest + '/../x',
     latest + '%2Fmore',
@@ -54,7 +52,7 @@ test('publisher paths, hash pins and compact links round trip without selectable
     assert.throws(() => parseAddress(path))
   assert.deepEqual(parseAddress(latest + '&relay=wss://example.invalid'), address)
 
-  // Canonical #/ routes round-trip strictly for profiles, listings, play links, and immutable nhash revisions.
+  // Canonical #/ routes round-trip strictly for profiles, listings, play links, and immutable standalone nhash links.
   const prof = profileHash({ author: address.author })
   assert.deepEqual(parseHashRoute(prof), { kind: 'profile', author: address.author })
   assert.deepEqual(parseProfileAddress(prof), { author: address.author })
@@ -67,21 +65,17 @@ test('publisher paths, hash pins and compact links round trip without selectable
   assert.deepEqual(parseHashRoute(playLatest), { kind: 'play', ...address })
   assert.deepEqual(parseAddress('', playLatest), address)
 
-  const playExact = playHash(exact)
-  assert.deepEqual(parseHashRoute(playExact), { kind: 'play', ...exact })
-  assert.deepEqual(parseAddress(playExact), exact)
+  const directNhash = nhashHash(nhash)
+  assert.deepEqual(parseHashRoute(directNhash), { kind: 'nhash', nhash })
+  assert.deepEqual(parseNhashAddress(directNhash), { nhash })
 
-  const directNhash = nhashHash(exact.nhash)
-  assert.deepEqual(parseHashRoute(directNhash), { kind: 'nhash', nhash: exact.nhash })
-  assert.deepEqual(parseNhashAddress(directNhash), { nhash: exact.nhash })
-
-  const joined = withHashParam('https://games.iris.to/' + playExact, 'join', '02' + 'a'.repeat(64) + '.' + 'b'.repeat(48))
-  assert.ok(joined.includes('/play?nhash=' + exact.nhash + '&join='))
-  assert.equal(withoutHashSessionParams(joined), 'https://games.iris.to/' + playExact)
+  const joined = withHashParam('https://games.iris.to/' + playLatest, 'join', '02' + 'a'.repeat(64) + '.' + 'b'.repeat(48))
+  assert.ok(joined.includes('/play?join='))
+  assert.equal(withoutHashSessionParams(joined), 'https://games.iris.to/' + playLatest)
 
   const nhashJoined = withHashParam('https://games.iris.to/' + directNhash, 'world', 'c'.repeat(48))
   assert.equal(nhashJoined, 'https://games.iris.to/' + directNhash + '?world=' + 'c'.repeat(48))
-  assert.deepEqual(parseHashRoute(new URL(nhashJoined).hash), { kind: 'nhash', nhash: exact.nhash })
+  assert.deepEqual(parseHashRoute(new URL(nhashJoined).hash), { kind: 'nhash', nhash })
   assert.equal(withoutHashSessionParams(nhashJoined), 'https://games.iris.to/' + directNhash)
 
   for (const badHash of [
@@ -90,7 +84,8 @@ test('publisher paths, hash pins and compact links round trip without selectable
     prof + '?extra=1',
     list + '?extra=1',
     playLatest + '/extra',
-    playExact + '&version=1.0.0',
+    playLatest + '?nhash=' + nhash,
+    playLatest + '?nhash=' + nhash + '&version=1.0.0',
     '#/unknown',
   ]) {
     assert.deepEqual(parseHashRoute(badHash), { kind: 'invalid' })

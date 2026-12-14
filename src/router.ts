@@ -71,12 +71,11 @@ export function packageIdentity(target: string, hash: string): {
     const parsed = parseHashRoute(target)
     if (parsed?.kind === 'play') {
       const base = `pkg:${parsed.author}/${parsed.name}`
-      const pinPart = parsed.nhash ? `@${parsed.nhash}` : parsed.version ? `@v:${parsed.version}` : ''
+      const versionPart = parsed.version ? `@v:${parsed.version}` : ''
       return {
-        key: `${base}${pinPart}${sessionPart}`,
+        key: `${base}${versionPart}${sessionPart}`,
         author: parsed.author,
         packageName: parsed.name,
-        nhash: parsed.nhash,
       }
     }
     if (parsed?.kind === 'nhash') {
@@ -89,12 +88,11 @@ export function packageIdentity(target: string, hash: string): {
   try {
     const addr = parseAddress(target)
     const base = `pkg:${addr.author}/${addr.name}`
-    const pinPart = addr.nhash ? `@${addr.nhash}` : addr.version ? `@v:${addr.version}` : ''
+    const versionPart = addr.version ? `@v:${addr.version}` : ''
     return {
-      key: `${base}${pinPart}${sessionPart}`,
+      key: `${base}${versionPart}${sessionPart}`,
       author: addr.author,
       packageName: addr.name,
-      nhash: addr.nhash,
     }
   } catch {
     return { key: `raw:${target}${sessionPart}` }
@@ -152,7 +150,6 @@ export function classifyRoute(loc: LocationLike): ClassifiedRoute {
         packageKey: id.key,
         author: parsed.author,
         packageName: parsed.name,
-        nhash: parsed.nhash,
         hash: sessionHash,
       }
     }

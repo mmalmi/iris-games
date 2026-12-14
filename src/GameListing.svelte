@@ -307,9 +307,9 @@
       }
       progressLabel = 'Opening ' + (targetListing.title || formatGameTitle(targetListing.name)) + '…'
       noteGameAction(viewer, active, 'open')
-      const { files, nhash } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))
+      const { files } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))
       signal.throwIfAborted()
-      await play(files, playHash({ ...targetListing, nhash }))
+      await play(files, playHash(targetListing))
       if (activeLaunch === request) launchModalOpen = false
     } catch {
       if (activeLaunch === request && !request.signal.aborted) {
