@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::time::{Duration, Instant};
 use wasmi::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
-    TypedResumableCall, WasmParams,
+    TypedResumableCall, TypedResumableCallOutOfFuel, WasmParams,
 };
 
 pub(crate) const DEFAULT_MEMORY_MIB: u16 = 128;
@@ -20,18 +20,21 @@ pub(crate) fn check_memory_mib(mib: u16) -> Result<()> {
     Ok(())
 }
 
-// A single world-generation frame can take hundreds of millions of Wasmi
-// fuel units. Meter in slices so a slow instruction mix cannot monopolize
-// that entire allowance. Allow the interpreter up to 50 ms a frame
-// with a 500 ms burst for world generation and loading assets.
+// A level transition may take longer than one refresh. Yield between slices
+// and charge all resumptions to the same step. No extra credit while paused.
 const SLICE: u64 = 16_000_000;
-const BURST: Duration = Duration::from_millis(500);
+const BURST: Duration = Duration::from_secs(1);
 const PER_FRAME: Duration = Duration::from_millis(50);
 
-// A compressed pack can require more work than a normal initialization.
-// Only load_asset earns this allowance. All packs share one ceiling and deadline.
-const ASSET_FUEL: u64 = 6_000_000_000;
-const ASSET_TIME: Duration = Duration::from_secs(4);
+// Games can unpack data in load_asset or defer the work to init. Charge
+// both against one startup budget, independent of how a game splits its files.
+const BASE_FUEL: u64 = 500_000_000;
+const MAX_PACK_FUEL: u64 = 16_000_000_000;
+const STARTUP_TIME: Duration = Duration::from_secs(4);
+
+fn pack_fuel(bytes: u64) -> u64 {
+    bytes.saturating_mul(1400).min(MAX_PACK_FUEL)
+}
 
 fn metered_call<P: WasmParams>(
     store: &mut Store<StoreLimits>,
@@ -72,6 +75,8 @@ pub struct Runtime {
     step: TypedFunc<f32, u32>,
     write_save: Option<TypedFunc<(), u32>>,
     credit: Duration,
+    frame_fuel: u64,
+    paused: Option<(TypedResumableCallOutOfFuel<u32>, u64)>,
 }
 
 impl Runtime {
@@ -112,7 +117,7 @@ impl Runtime {
             .build();
         let mut store = Store::new(&engine, limits);
         store.limiter(|limits| limits);
-        store.set_fuel(500_000_000)?;
+        store.set_fuel(BASE_FUEL)?;
         let instance = Instance::new(&mut store, &module, &[])?;
         let memory = instance
             .get_memory(&store, "memory")
@@ -132,32 +137,27 @@ impl Runtime {
         let load = optional("load_asset")
             .map(|name| instance.get_typed_func::<(u32, u32, u32), u32>(&store, name))
             .transpose()?;
+        let deadline = Instant::now() + STARTUP_TIME;
+        let bytes = assets.iter().map(|(_, data)| data.len() as u64).sum();
+        let pack_budget = pack_fuel(bytes);
+        let mut fuel = store.get_fuel()? + pack_budget;
         if !assets.is_empty() {
             let (alloc, load) = alloc.zip(load).context("Missing binary asset exports")?;
-            let deadline = Instant::now() + ASSET_TIME;
-            let mut remaining = ASSET_FUEL;
             for (slot, bytes) in assets {
-                ensure!(Instant::now() < deadline, "Asset loading timed out");
                 let len = u32::try_from(bytes.len())?;
-                let ptr = alloc
-                    .call(&mut store, len)
+                let ptr = metered_call(&mut store, &alloc, len, &mut fuel, deadline)
                     .context("Game asset allocation failed")?;
                 memory.write(&mut store, ptr as usize, bytes)?;
-                let base = store.get_fuel()?;
-                let extra = (u64::from(len) * 320).min(remaining);
-                let mut fuel = base + extra;
                 let accepted =
                     metered_call(&mut store, &load, (*slot, ptr, len), &mut fuel, deadline)
                         .context("Game asset loading failed")?;
                 ensure!(accepted != 0, "Game rejected binary asset");
-                // Unspent asset fuel must never transfer to init, saves or other calls.
-                remaining -= (base + extra - fuel).min(extra);
-                store.set_fuel(base.min(fuel))?;
             }
         }
-        let header = init
-            .call(&mut store, (seed, role))
+        let header = metered_call(&mut store, &init, (seed, role), &mut fuel, deadline)
             .context("Game initialization failed")? as usize;
+        // Never grant unused pack fuel to save loading or subsequent steps.
+        store.set_fuel(fuel.min(BASE_FUEL))?;
         let h = abi::header(memory.data(&store), header)?;
         if let (Some(load), Some(data)) = (load_save, save.filter(|s| !s.is_empty())) {
             ensure!(data.len() <= h[21] as usize, "Save exceeds game capacity");
@@ -174,7 +174,13 @@ impl Runtime {
             step,
             write_save,
             credit: BURST,
+            frame_fuel: (SLICE * 64 + pack_budget / 2).min(SLICE * 512),
+            paused: None,
         })
+    }
+
+    pub fn is_stepping(&self) -> bool {
+        self.paused.is_some()
     }
 
     pub fn step(
@@ -183,47 +189,87 @@ impl Runtime {
         dt: f32,
         network: impl FnOnce(usize) -> Vec<u8>,
     ) -> Result<Frame> {
-        let mem = self.memory.data_mut(&mut self.store);
-        let h = abi::header(mem, self.header)?;
-        let at = h[2] as usize;
-        mem[at..at + 128].copy_from_slice(input);
-        let inbox = network(h[15] as usize);
-        ensure!(inbox.len() <= h[15] as usize, "Network inbox overflow");
-        if !inbox.is_empty() {
-            let start = h[14] as usize;
-            mem[start..start + inbox.len()].copy_from_slice(&inbox);
-        }
-        mem[self.header + 64..self.header + 68]
-            .copy_from_slice(&(inbox.len() as u32).to_le_bytes());
-        // Clear output counts before each guest call.
-        for offset in [20, 28, 36, 44, 52, 76, 92] {
-            mem[self.header + offset..self.header + offset + 4].fill(0);
-        }
-        self.credit = (self.credit + PER_FRAME).min(BURST);
-        let dt = if dt.is_finite() {
-            dt.clamp(0.0, 100.0)
-        } else {
-            16.67
-        };
+        self.step_for(input, dt, network, PER_FRAME)
+    }
+
+    fn step_for(
+        &mut self,
+        input: &[u8; 128],
+        dt: f32,
+        network: impl FnOnce(usize) -> Vec<u8>,
+        quantum: Duration,
+    ) -> Result<Frame> {
         let start = Instant::now();
-        let mut fuel = SLICE * 64;
-        let flags = metered_call(
-            &mut self.store,
-            &self.step,
-            dt,
-            &mut fuel,
-            start + self.credit,
-        )
-        .context("Game step failed")?;
-        self.credit = self
-            .credit
-            .checked_sub(start.elapsed())
-            .context("Game exceeded CPU time budget")?;
+        let (mut call, mut fuel) = if let Some((pending, fuel)) = self.paused.take() {
+            self.store.set_fuel(SLICE.min(fuel))?;
+            (pending.resume(&mut self.store)?, fuel)
+        } else {
+            let mem = self.memory.data_mut(&mut self.store);
+            let h = abi::header(mem, self.header)?;
+            let at = h[2] as usize;
+            mem[at..at + 128].copy_from_slice(input);
+            let inbox = network(h[15] as usize);
+            ensure!(inbox.len() <= h[15] as usize, "Network inbox overflow");
+            if !inbox.is_empty() {
+                let start = h[14] as usize;
+                mem[start..start + inbox.len()].copy_from_slice(&inbox);
+            }
+            mem[self.header + 64..self.header + 68]
+                .copy_from_slice(&(inbox.len() as u32).to_le_bytes());
+            // Clear output counts before each guest call.
+            for offset in [20, 28, 36, 44, 52, 76, 92] {
+                mem[self.header + offset..self.header + offset + 4].fill(0);
+            }
+            self.credit = (self.credit + PER_FRAME).min(BURST);
+            let dt = if dt.is_finite() {
+                dt.clamp(0.0, 100.0)
+            } else {
+                16.67
+            };
+            self.store.set_fuel(SLICE)?;
+            (
+                self.step
+                    .call_resumable(&mut self.store, dt)
+                    .context("Game step failed")?,
+                self.frame_fuel,
+            )
+        };
+        let flags = loop {
+            let elapsed = start.elapsed();
+            match call {
+                TypedResumableCall::Finished(flags) => {
+                    self.credit = self
+                        .credit
+                        .checked_sub(elapsed)
+                        .context("Game exceeded CPU time budget")?;
+                    break flags;
+                }
+                TypedResumableCall::HostTrap(_) => bail!("Unexpected game host call"),
+                TypedResumableCall::OutOfFuel(pending) => {
+                    fuel = fuel.saturating_sub(SLICE);
+                    ensure!(
+                        fuel > 0 && elapsed < self.credit,
+                        "Game exhausted execution fuel"
+                    );
+                    if elapsed >= quantum {
+                        self.credit -= elapsed;
+                        self.paused = Some((pending, fuel));
+                        // Memory is mid-update. Do not expose partial commands or consume more input.
+                        return Ok(Frame::default());
+                    }
+                    self.store.set_fuel(SLICE.min(fuel))?;
+                    call = pending.resume(&mut self.store)?;
+                }
+            }
+        };
         // Guest memory can grow or completely change during any call.
         abi::decode(self.memory.data(&self.store), self.header, flags)
     }
 
     pub fn save(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.is_stepping() {
+            return Ok(None);
+        }
         let Some(write) = self.write_save else {
             return Ok(None);
         };

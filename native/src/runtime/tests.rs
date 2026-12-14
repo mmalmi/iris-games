@@ -198,7 +198,7 @@ fn binary_assets_require_both_hooks_and_game_approval() -> Result<()> {
 }
 
 #[test]
-fn large_asset_decoding_resumes_without_banking_initialization_fuel() -> Result<()> {
+fn large_asset_decoding_resumes_without_banking_fuel_for_saves() -> Result<()> {
     // A real byte-wise pass over a 2 MiB pack crosses the interpreter slice.
     let module = guest_with_max(
         "",
@@ -215,6 +215,32 @@ fn large_asset_decoding_resumes_without_banking_initialization_fuel() -> Result<
         33,
     );
     let game = Runtime::new(&module, 1, &[(1, vec![1; 2 * 1024 * 1024])], None, 0)?;
-    assert!(game.store.get_fuel()? <= 500_000_000);
+    assert!(game.store.get_fuel()? <= BASE_FUEL);
+    assert_eq!(pack_fuel(0), 0);
+    assert_eq!(pack_fuel(48 * 1024 * 1024), MAX_PACK_FUEL);
+    Ok(())
+}
+
+#[test]
+fn suspended_step_keeps_one_input_and_hides_partial_output() -> Result<()> {
+    let code = guest(
+        "(i32.store (i32.const 80) (i32.const 768)) (i32.store (i32.const 84) (i32.const 4))",
+        r#"(local $count i32)
+           (local.set $count (i32.const 5000000))
+           (loop $work (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
+           (i32.store (i32.const 768) (i32.load (i32.const 128)))"#,
+        r#"(func (export "write_save") (result i32) i32.const 4)"#,
+    );
+    let mut game = run(&code)?;
+    let first = game.step_for(&[9; 128], 16.0, |_| vec![], Duration::ZERO)?;
+    assert_eq!(first.flags, 0);
+    assert!(game.is_stepping());
+    assert!(game.save()?.is_none());
+    let credit = game.credit;
+    while game.is_stepping() {
+        game.step(&[7; 128], 16.0, |_| panic!("inbox consumed twice"))?;
+    }
+    assert!(game.credit < credit);
+    assert_eq!(game.save()?.unwrap(), [9; 4]);
     Ok(())
 }

@@ -111,6 +111,9 @@ impl Player {
         )?);
         Ok(())
     }
+    pub fn is_stepping(&self) -> bool {
+        self.engine.as_ref().is_some_and(Runtime::is_stepping)
+    }
     pub fn status(&self) -> Option<Status> {
         self.network.as_ref().map(Session::status)
     }
@@ -164,7 +167,7 @@ impl Player {
         Ok(frame)
     }
     pub fn save(&mut self) -> Result<()> {
-        if self.network.is_some() {
+        if self.network.is_some() || self.is_stepping() {
             return Ok(());
         }
         let data = match &mut self.engine {

@@ -32,7 +32,9 @@ relay.on('connection', socket => {
 const seed = await startLocalFipsWebSocketSeed()
 const root = fileURLToPath(new URL('../../../', import.meta.url))
 const server = await createServer({
-  configFile: false, root, logLevel: 'error', cacheDir: '.work/native-vite',
+  // Only serve the networking modules. Unknown paths must not fall through
+  // to the store's HTML and Svelte entry point in this isolated test server.
+  appType: 'custom', configFile: false, root, logLevel: 'error', cacheDir: '.work/native-vite',
   optimizeDeps: { entries: ['src/sandbox/world-room.ts'] },
   server: { host: '127.0.0.1', port: 0, hmr: false },
 })
@@ -42,6 +44,8 @@ try {
   const origin = server.resolvedUrls.local[0]
   browser = await chromium.launch({ channel: 'chromium', headless: true })
   const page = await browser.newPage()
+  const pageErrors = []
+  page.on('pageerror', error => pageErrors.push(error))
   await page.route('**/*', route => {
     const url = route.request().url()
     if (url === origin) return route.fulfill({ contentType: 'text/html', body: '<!doctype html>' })
@@ -54,7 +58,9 @@ try {
     const upstream = new WebSocket(url.hostname === 'temp.iris.to' ? localRelay : seed.url)
     upstream.on('error', () => void ws.close())
     upstream.on('close', () => void ws.close())
-    upstream.on('message', data => ws.send(data))
+    // Node ws exposes text as a Buffer too. Preserve relay text frames
+    // and binary FIPS packets when forwarding them into Chromium.
+    upstream.on('message', (data, binary) => ws.send(binary ? data : data.toString()))
     ws.onMessage(data => {
       if (upstream.readyState === WebSocket.OPEN) upstream.send(data)
       else upstream.once('open', () => upstream.send(data))
@@ -91,6 +97,7 @@ try {
   // Wait for the native side to confirm delivery before stopping the test seed.
   await page.waitForFunction(() => window.session.drainInbox().some(m => m.kind === 0 && m.flags === 37 && m.payload[0] === 42))
   await page.evaluate(() => window.session.close())
+  if (pageErrors.length) throw pageErrors[0]
 } finally {
   await browser?.close()
   await server.close()

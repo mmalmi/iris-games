@@ -767,10 +767,13 @@ fn main() -> Result<()> {
                 }
             }
             if smoke {
-                smoke_frames += 1;
-                // Exclude the first five frames for shader and pipeline setup.
-                if smoke_frames > 5 {
+                // Exclude the first five complete frames for pipeline setup.
+                // Count time spent on a suspended frame until it finishes.
+                if smoke_frames >= 5 {
                     smoke_time += start.elapsed();
+                }
+                if !active.player.is_stepping() {
+                    smoke_frames += 1;
                 }
                 if smoke_frames == 15 {
                     println!("10 warm frames (step + render): {smoke_time:?}");
