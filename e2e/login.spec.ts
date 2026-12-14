@@ -1,3 +1,4 @@
+import { HASHTREE_INDEX_ARCHIVE_AUTHOR, HASHTREE_INDEX_NAME, HASHTREE_INDEX_ROOT_KINDS } from '../src/nostr-bus'
 import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { expect, test, type BrowserContext } from '@playwright/test'
@@ -233,10 +234,17 @@ test('the store can invite an Iris contact without publishing anything or puttin
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }
+      if (type === 'REQ' && filter.kinds?.[0] === HASHTREE_INDEX_ROOT_KINDS[0]) {
+        expect(filter.kinds).toEqual(HASHTREE_INDEX_ROOT_KINDS)
+        expect(filter.authors).toEqual([HASHTREE_INDEX_ARCHIVE_AUTHOR])
+        expect(filter['#d']).toEqual([HASHTREE_INDEX_NAME])
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
       if (
         type === 'REQ' &&
         Array.isArray(filter?.kinds) &&
-        (filter.kinds.every((k: number) => k === 32267 || k === 30064 || k === 37195) ||
+        (filter.kinds.every((k: number) => k === 32267 || k === 37195) ||
           (filter.kinds.every((k: number) => k === 0) && filter.authors?.every((a: string) => a === starCatch.author)))
       ) {
         if (filter.kinds.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
