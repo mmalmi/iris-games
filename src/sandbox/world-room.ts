@@ -687,6 +687,7 @@ export type WorldStartOptions = {
   createLink?: (onPacket: (fromAddr: string, data: Uint8Array) => void) => RawLink & { peerFull: string }
   createBus?: (onMessage: (msg: WorldPresenceMessage) => void) => PresenceBusLike
   discoveryWaitMs?: number
+  maxPlayers?: number
 }
 
 export type MeshCallbacks = {
@@ -721,6 +722,7 @@ export class SandboxMeshNet implements NetSession {
 
   private myPeerFull = ''
   private nextPeerId = 1
+  private maxPeers = MAX_MESH_PEERS
   private addrToPeer = new Map<string, { peerId: number; peerFull: string; seen: number }>()
   private peerToAddr = new Map<number, string>()
   private presencePeers = new Map<string, { peerFull: string; seen: number; lastDial: number }>()
@@ -749,6 +751,10 @@ export class SandboxMeshNet implements NetSession {
   }
 
   async start(options?: WorldStartOptions): Promise<{ seed: number }> {
+    this.maxPeers =
+      options?.maxPlayers !== undefined && Number.isFinite(options.maxPlayers)
+        ? Math.max(1, Math.min(MAX_MESH_PEERS, Math.round(options.maxPlayers) - 1))
+        : MAX_MESH_PEERS
     this.callbacks.onStatus('connecting')
     const fips = options?.createLink
       ? options.createLink((from, data) => this.onPacket(from, data))
@@ -758,7 +764,7 @@ export class SandboxMeshNet implements NetSession {
           (key) => this.presencePeers.has(key) || this.addrToPeer.has(key),
           (from, data) => this.onPacket(from, data),
           this.abort.signal,
-          MAX_MESH_PEERS,
+          this.maxPeers,
         )
     this.link = fips
     this.myPeerFull = fips.peerFull
@@ -874,7 +880,7 @@ export class SandboxMeshNet implements NetSession {
   }
 
   private dialPeer(short: string, peerFull: string, now: number) {
-    if (!this.link || this.addrToPeer.size >= MAX_MESH_PEERS) return
+    if (!this.link || this.addrToPeer.size >= this.maxPeers) return
     const p = this.presencePeers.get(short)
     if (p) p.lastDial = now
     this.link.rememberPeerFull?.(peerFull)
@@ -898,7 +904,7 @@ export class SandboxMeshNet implements NetSession {
       }
       return existing.peerId
     }
-    if (this.addrToPeer.size >= MAX_MESH_PEERS) return undefined
+    if (this.addrToPeer.size >= this.maxPeers) return undefined
     const resolvedFull =
       (peerFull && isValidPeerId(peerFull) ? peerFull : undefined) ??
       this.presencePeers.get(fromAddr)?.peerFull ??
@@ -1154,6 +1160,7 @@ export class SandboxElectedNet implements NetSession {
 
   // Host state
   private nextPeerId = 1
+  private maxPeers = MAX_PEERS
   private addrToPeer = new Map<string, { peerId: number; seen: number }>()
   private peerToAddr = new Map<number, string>()
 
@@ -1205,6 +1212,10 @@ export class SandboxElectedNet implements NetSession {
   }
 
   async start(options?: WorldStartOptions): Promise<{ role: number; peerId: number; seed: number }> {
+    this.maxPeers =
+      options?.maxPlayers !== undefined && Number.isFinite(options.maxPlayers)
+        ? Math.max(1, Math.min(MAX_PEERS, Math.round(options.maxPlayers) - 1))
+        : MAX_PEERS
     this.callbacks.onStatus('connecting')
     const fips = options?.createLink
       ? options.createLink((from, data) => this.onPacket(from, data))
@@ -1214,6 +1225,7 @@ export class SandboxElectedNet implements NetSession {
           () => this.phase === 'host',
           (from, data) => this.onPacket(from, data),
           this.abort.signal,
+          this.maxPeers,
         )
     this.link = fips
     this.myPeerFull = fips.peerFull
@@ -1566,7 +1578,7 @@ export class SandboxElectedNet implements NetSession {
       if (announced && isValidPeerId(announced)) this.link?.rememberPeerFull?.(announced)
       let peer = this.addrToPeer.get(fromAddr)
       if (!peer) {
-        if (this.addrToPeer.size >= MAX_PEERS) return
+        if (this.addrToPeer.size >= this.maxPeers) return
         const peerId = this.nextPeerId++
         peer = { peerId, seen: now }
         this.addrToPeer.set(fromAddr, peer)

@@ -21,11 +21,11 @@ use world::World;
 mod tests;
 
 const PORT: u16 = 39514;
-const MAX_PEERS: usize = 31;
+const MAX_PEERS: usize = 63;
 const MAX_MESH_PEERS: usize = 8;
 /// Native `fips_core` reserves 4 candidate sockets per STUN URL per WebRTC connection (cap 96),
 /// allowing 8 direct WebRTC peers with the 3 default STUN URLs while native UDP and WebSocket
-/// routed links serve all `MAX_PEERS` (31) remote players.
+/// routed links serve all `MAX_PEERS` (63) remote players.
 const MAX_WEBRTC_CONNECTIONS: usize = 8;
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_MESSAGE: usize = 65_000;
@@ -280,7 +280,10 @@ fn game_config() -> Config {
     discovery.enabled = true;
     discovery.peerfinding_source = NostrPeerfindingSource::External;
     discovery.advert_relays.clear();
-    discovery.open_discovery_max_pending = 32;
+    discovery.open_discovery_max_pending = 64;
+    if config.node.limits.max_peers < 64 {
+        config.node.limits.max_peers = 64;
+    }
     config.transports.tcp = TransportInstances::Single(Default::default());
     config.transports.udp = TransportInstances::Single(UdpConfig {
         bind_addr: Some("0.0.0.0:0".to_string()),

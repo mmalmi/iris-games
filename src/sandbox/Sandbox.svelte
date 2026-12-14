@@ -15,6 +15,7 @@
   import Live from '../live/Live.svelte'
   import Profile from '../live/Profile.svelte'
   import { gameLibrary } from '../entries'
+  import { NATIVE_DESKTOP_APP_URL } from '../site-links'
   import type { Account } from '../accounts'
   import type { PreparedSandbox } from '../game-import'
   import type { PlayerStatePatch } from '../player-host'
@@ -67,6 +68,7 @@
     type NetInMessage,
   } from './abi'
   import { SandboxRuntime, type SandboxBinaryAsset } from './runtime'
+  import { effectiveMaxPlayers } from './spec'
   import { SandboxAudio, SandboxRenderer } from './renderer'
   import {
     AuthRejectedError,
@@ -272,6 +274,40 @@
   let netTab: 'host' | 'world' | 'sessions' = 'host'
   let hostAccess: SessionAccess = 'link'
   let activeAccess: SessionAccess = 'link'
+  let hostMaxPlayers = effectiveMaxPlayers(bundle.spec)
+  let hostMaxPlayersCustomized = false
+  let activeMaxPlayers = hostMaxPlayers
+  $: gameMaxPlayers = effectiveMaxPlayers(bundle.spec)
+  $: if (!hostMaxPlayersCustomized || hostMaxPlayers > gameMaxPlayers) {
+    hostMaxPlayers = gameMaxPlayers
+  }
+  $: if (hostMaxPlayers < 2) hostMaxPlayers = 2
+
+  function clampHostMaxPlayers(value: number): number {
+    if (!Number.isFinite(value)) return gameMaxPlayers
+    return Math.max(2, Math.min(gameMaxPlayers, Math.round(value)))
+  }
+
+  function maxPlayerPresets(max: number): number[] {
+    const base = max >= 32 ? [4, 8, 16, 32, 64] : [2, 4, 8, 16]
+    const out = base.filter((n) => n <= max)
+    if (!out.includes(max)) out.push(max)
+    return out
+  }
+
+  function setHostMaxPlayers(value: number) {
+    hostMaxPlayers = clampHostMaxPlayers(value)
+    hostMaxPlayersCustomized = true
+  }
+
+  function setLiveMaxPlayers(value: number) {
+    const clamped = clampHostMaxPlayers(value)
+    activeMaxPlayers = clamped
+    hostMaxPlayers = clamped
+    hostMaxPlayersCustomized = true
+    if (net instanceof SandboxNet) net.setMaxPlayers(clamped)
+    publisher?.setMaxPlayers(clamped)
+  }
   let hostListed = false
   let hostBusyNote = ''
   let openSessionsList: OpenSession[] = []
@@ -1268,7 +1304,7 @@
         netRole = ROLE_MESH
 
         const [started, checkpoints, personalLocal] = await Promise.all([
-          meshNet.start(),
+          meshNet.start({ maxPlayers: gameMaxPlayers }),
           store.loadAll(signal),
           hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey),
         ])
@@ -1317,7 +1353,7 @@
         net = electedNet
 
         const [started, checkpoints, personalLocal] = await Promise.all([
-          electedNet.start(),
+          electedNet.start({ maxPlayers: gameMaxPlayers }),
           store.loadAll(signal),
           hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey),
         ])
@@ -1480,6 +1516,7 @@
     hostAbort = new AbortController()
     const signal = hostAbort.signal
     const chosenAccess = hostAccess
+    const chosenMaxPlayers = clampHostMaxPlayers(hostMaxPlayers)
     const needsNostr = chosenAccess === 'follows' || chosenAccess === 'fof'
 
     let signer: AuthSigner | undefined
@@ -1524,6 +1561,7 @@
     netPeers = 0
     netRole = ROLE_HOST
     activeAccess = chosenAccess
+    activeMaxPlayers = chosenMaxPlayers
     hostBusyNote = 'Connecting…'
     peerNotifier.startSession('host')
     const hostNet = new SandboxNet(ROLE_HOST, {
@@ -1541,7 +1579,13 @@
     })
     net = hostNet
     try {
-      const target = await hostNet.host(currentSeed, { access: chosenAccess, signer, checkPeer })
+      const target = await hostNet.host(currentSeed, {
+        access: chosenAccess,
+        maxPlayers: chosenMaxPlayers,
+        maxConnections: Math.max(1, gameMaxPlayers - 1),
+        signer,
+        checkPeer,
+      })
       inviteUrl = buildInvite(target)
       if (chosenAccess !== 'link') {
         const gameKey = sessionGameKeyFromSearch(location.search, location.hash)
@@ -1555,6 +1599,7 @@
                 gameQuery: canonicalQuery,
                 title: bundle.spec.title,
                 access: chosenAccess as ListedAccess,
+                maxPlayers: chosenMaxPlayers,
                 peer: target.peer,
                 secret: target.secret,
                 startedAt: Math.floor(Date.now() / 1000),
@@ -2981,12 +3026,30 @@
   {:else if netRole === ROLE_HOST && netStatus === 'hosting'}
     <div class="status-pills">
       <span class="badge">{accessLabel(activeAccess)}</span>
+      <span class="badge listed">{netPeers + 1} / {activeMaxPlayers} players</span>
       {#if hostListed}<span class="badge listed">Listed in Open sessions</span>{/if}
     </div>
     <p>
-      Your browser is hosting this world ({netPeers + 1}
-      {netPeers === 0 ? 'player' : 'players'}). Keep this tab open while friends play.
+      Your browser is hosting this world ({netPeers + 1} / {activeMaxPlayers} players). Keep this tab open while friends play.
     </p>
+    {#if gameMaxPlayers > 2}
+      <div class="cap-box compact">
+        <div class="cap-head">
+          <label for="live-max-players">Max players</label>
+          <div class="cap-input-wrap">
+            <input
+              id="live-max-players"
+              type="number"
+              min="2"
+              max={gameMaxPlayers}
+              value={activeMaxPlayers}
+              onchange={(e) => setLiveMaxPlayers(Number((e.currentTarget as HTMLInputElement).value))}
+            />
+            <span class="cap-max">/ {gameMaxPlayers}</span>
+          </div>
+        </div>
+      </div>
+    {/if}
     <label class="field">
       Invite link
       <input readonly value={inviteUrl} onclick={(e) => (e.currentTarget as HTMLInputElement).select()} />
@@ -3001,6 +3064,9 @@
       <button class="primary" onclick={copyInvite}><CopyLabel copied={inviteCopied} label="Copy invite" /></button>
       <button class="secondary" onclick={stopMultiplayer}>Stop hosting</button>
     </div>
+    <p class="native-tip">
+      Need background hosting, direct peer connections, or offline LAN play? Use the <a href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">desktop app</a>.
+    </p>
   {:else if netRole === ROLE_CLIENT}
     <p>Connected to host running {bundle.spec.title}.</p>
     {#if netPeers || incomingFriendRequests.size}
@@ -3109,11 +3175,42 @@
             >
           </div>
         {/if}
+        {#if gameMaxPlayers > 2}
+          <div class="cap-box">
+            <div class="cap-head">
+              <label for="host-max-players">Max players</label>
+              <div class="cap-input-wrap">
+                <input
+                  id="host-max-players"
+                  type="number"
+                  min="2"
+                  max={gameMaxPlayers}
+                  value={hostMaxPlayers}
+                  onchange={(e) => setHostMaxPlayers(Number((e.currentTarget as HTMLInputElement).value))}
+                />
+                <span class="cap-max">/ {gameMaxPlayers}</span>
+              </div>
+            </div>
+            <div class="cap-presets" role="group" aria-label="Max player presets">
+              {#each maxPlayerPresets(gameMaxPlayers) as preset}
+                <button
+                  type="button"
+                  class="cap-chip"
+                  class:selected={hostMaxPlayers === preset}
+                  onclick={() => setHostMaxPlayers(preset)}>{preset}</button
+                >
+              {/each}
+            </div>
+          </div>
+        {/if}
         <div class="stack">
           <button class="primary" disabled={netStatus === 'connecting'} onclick={() => startHosting()}>
             {netStatus === 'connecting' ? hostBusyNote || 'Connecting…' : 'Host online'}
           </button>
         </div>
+        <p class="native-tip">
+          For background hosting without tab throttling, direct peer connections, and offline LAN play, try the <a href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">desktop app</a>.
+        </p>
       {:else}
         <div class="sessions-head">
           <span class="sublabel">Open {bundle.spec.title} worlds</span>
@@ -3877,6 +3974,17 @@
   .mp-panel {
     min-height: 270px;
   }
+  .native-tip {
+    margin: 12px 0 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: #9ba1c6;
+  }
+  .native-tip a {
+    color: #d5ff78;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
   .refresh-btn {
     min-width: 84px;
     text-align: center;
@@ -4015,6 +4123,82 @@
   .access-opt.selected {
     border-color: var(--green);
     background: #d5ff7816;
+  }
+  .cap-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 12px;
+    border: 1px solid #ffffff1c;
+    background: #ffffff08;
+    margin: 0 0 12px;
+  }
+  .cap-box.compact {
+    padding: 7px 12px;
+    margin: 4px 0 10px;
+  }
+  .cap-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .cap-head label {
+    font-size: 13px;
+    font-weight: 600;
+    color: #e2e5f5;
+  }
+  .cap-input-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .cap-input-wrap input {
+    width: 54px;
+    padding: 4px 6px;
+    border-radius: 8px;
+    border: 1px solid #ffffff24;
+    background: #0e101c;
+    color: white;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    text-align: center;
+    appearance: textfield;
+    -moz-appearance: textfield;
+  }
+  .cap-input-wrap input::-webkit-inner-spin-button,
+  .cap-input-wrap input::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  .cap-max {
+    font-size: 12px;
+    color: #9ba0be;
+  }
+  .cap-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .cap-chip {
+    flex: 1 1 0;
+    min-width: 40px;
+    padding: 5px 8px;
+    border-radius: 8px;
+    border: 1px solid #ffffff1c;
+    background: #ffffff0a;
+    color: #cfd3ea;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .cap-chip.selected {
+    border-color: var(--green);
+    background: #d5ff7822;
+    color: var(--green);
   }
   .sign-hint {
     display: flex;

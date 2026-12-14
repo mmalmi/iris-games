@@ -63,6 +63,8 @@ pub struct Manifest {
     pub pointer_lock: bool,
     #[serde(default = "host")]
     pub net_mode: String,
+    #[serde(default, deserialize_with = "max_players")]
+    pub max_players: Option<u16>,
     #[serde(default = "none")]
     touch_controls: String,
     #[serde(default)]
@@ -94,6 +96,19 @@ fn memory_mib<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
     }
     check_memory_mib(mib).map_err(serde::de::Error::custom)?;
     Ok(mib)
+}
+
+fn max_players<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    let Some(value) = Option::<f64>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let count = value as u16;
+    if value != f64::from(count) || !(2..=64).contains(&count) {
+        return Err(serde::de::Error::custom(
+            "Expected integer maxPlayers from 2 to 64",
+        ));
+    }
+    Ok(Some(count))
 }
 
 fn host() -> String {

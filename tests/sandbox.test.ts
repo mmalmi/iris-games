@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { checkModule } from '../src/wasm-policy.ts'
-import { parseSandbox, isSandboxAsset } from '../src/sandbox/spec.ts'
+import { effectiveMaxPlayers, parseSandbox, isSandboxAsset } from '../src/sandbox/spec.ts'
 import {
   ABI_HEADER_BYTES,
   ABI_MAGIC,
@@ -177,6 +177,19 @@ describe('wasm-v1 policy and manifest', () => {
     assert.equal(spec.touchControls, 'fps')
     assert.equal(spec.controls.length, 2)
     assert.equal(spec.controls[0].key, 'KeyF')
+    assert.equal(effectiveMaxPlayers(spec), 64)
+    const capped = parseSandbox(
+      JSON.stringify({ engine: 'wasm-v1', title: 'Arena', objective: 'Cap test.', multiplayer: true, maxPlayers: 40 }),
+    )
+    assert.equal(capped.maxPlayers, 40)
+    assert.equal(effectiveMaxPlayers(capped), 40)
+    const meshSpec = parseSandbox(
+      JSON.stringify({ engine: 'wasm-v1', title: 'Mesh', objective: 'Mesh cap.', multiplayer: true, netMode: 'mesh', maxPlayers: 32 }),
+    )
+    assert.equal(effectiveMaxPlayers(meshSpec), 9)
+    assert.throws(() => parseSandbox(JSON.stringify({ engine: 'wasm-v1', title: 'X', objective: 'Y', maxPlayers: 1 })))
+    assert.throws(() => parseSandbox(JSON.stringify({ engine: 'wasm-v1', title: 'X', objective: 'Y', maxPlayers: 65 })))
+    assert.throws(() => parseSandbox(JSON.stringify({ engine: 'wasm-v1', title: 'X', objective: 'Y', maxPlayers: 4.5 })))
     assert.equal(isSandboxAsset('assets/blocks/atlas.webp'), true)
     assert.equal(isSandboxAsset('../secret.png'), false)
     assert.equal(isSandboxAsset('assets/evil.js'), false)
@@ -1403,10 +1416,10 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
     assert.throws(() => readPcm(view, bytes, 1024, 4, 100, []), /Invalid PCM sample rate/)
   })
 
-  it('admits up to 31 remote peers (32 total), rejects the 32nd, and reuses one buffer on unreliable broadcast', async () => {
-    assert.equal(MAX_PEERS, 31)
+  it('admits up to 63 remote peers (64 total), enforces host maxPlayers cap + live updates, and reuses one buffer on unreliable broadcast', async () => {
+    assert.equal(MAX_PEERS, 63)
     assert.equal(MAX_MESH_PEERS, 8)
-    assert.equal(SESSION_MAX_PLAYERS, 32)
+    assert.equal(SESSION_MAX_PLAYERS, 64)
 
     const handlers = new Map<string, (from: string, data: Uint8Array) => void>()
     const sentFromHost: Uint8Array[] = []
@@ -1430,8 +1443,29 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
     const host = new SandboxNet(ROLE_HOST, { onStatus() {} })
     const clients: SandboxNet[] = []
     try {
-      const target = await host.host(1337, { createLink: makeLink('02' + '0'.repeat(64)) })
-      for (let i = 1; i <= MAX_PEERS; i++) {
+      const target = await host.host(1337, { maxPlayers: 4, createLink: makeLink('02' + '0'.repeat(64)) })
+      assert.equal(host.maxPlayers, 4)
+      for (let i = 1; i <= 3; i++) {
+        const c = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+        clients.push(c)
+        const hex = i.toString(16).padStart(64, '0')
+        const joined = await c.join(target, { createLink: makeLink('02' + hex) })
+        assert.equal(joined.peerId, i)
+      }
+      assert.equal(host.peerCount, 3)
+
+      // 4th remote (5th player) rejected while cap is 4.
+      const blocked = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+      clients.push(blocked)
+      await assert.rejects(
+        () => blocked.join(target, { createLink: makeLink('02' + (4).toString(16).padStart(64, '0')) }),
+        /session is full/i,
+      )
+
+      // Host raises cap live to full 64 players; remaining 60 remote peers join cleanly.
+      host.setMaxPlayers(64)
+      assert.equal(host.maxPlayers, 64)
+      for (let i = 4; i <= MAX_PEERS; i++) {
         const c = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
         clients.push(c)
         const hex = i.toString(16).padStart(64, '0')
@@ -1440,7 +1474,7 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       }
       assert.equal(host.peerCount, MAX_PEERS)
 
-      // 32nd remote (33rd total player) must be rejected as full.
+      // 64th remote (65th total player) must be rejected as full.
       const overflow = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
       clients.push(overflow)
       const overflowHex = (MAX_PEERS + 1).toString(16).padStart(64, '0')
@@ -1449,7 +1483,7 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
         /session is full/i,
       )
 
-      // Unreliable broadcast wraps once and hands the same buffer to all 31 peers.
+      // Unreliable broadcast wraps once and hands the same buffer to all 63 peers.
       captureHostSends = true
       host.sendOutbox([
         { target: NET_BROADCAST, reliable: false, channel: 0, payload: new Uint8Array([1, 2, 3, 4]) },

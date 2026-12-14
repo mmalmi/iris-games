@@ -14,6 +14,22 @@ export function memoryLimitMiB(value: unknown = 128): number {
   return value
 }
 
+export const MAX_GAME_PLAYERS = 64
+export const MAX_MESH_GAME_PLAYERS = 9
+
+export function maxPlayersLimit(value: unknown): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 2 || value > MAX_GAME_PLAYERS) {
+    throw Error(`Expected maxPlayers to be an integer from 2 to ${MAX_GAME_PLAYERS}.`)
+  }
+  return value
+}
+
+export function effectiveMaxPlayers(spec: Pick<SandboxSpec, 'netMode' | 'maxPlayers'>): number {
+  const ceiling = spec.netMode === 'mesh' ? MAX_MESH_GAME_PLAYERS : MAX_GAME_PLAYERS
+  return Math.min(ceiling, spec.maxPlayers ?? ceiling)
+}
+
 export type TouchMode = 'fps' | 'dpad' | 'none'
 export type NetMode = 'host' | 'mesh' | 'elected'
 export type ControlBinding = { action: string; key: string }
@@ -25,6 +41,7 @@ export type SandboxSpec = {
   memoryMiB: number
   multiplayer: boolean
   netMode: NetMode
+  maxPlayers?: number
   pointerLock: boolean
   touchControls: TouchMode
   assets: string[]
@@ -41,6 +58,7 @@ const allowedKeys = new Set([
   'memoryMiB',
   'multiplayer',
   'netMode',
+  'maxPlayers',
   'pointerLock',
   'touchControls',
   'assets',
@@ -138,6 +156,7 @@ export function parseSandbox(json: string): SandboxSpec {
       controls.push({ action: row.action.trim(), key: row.key })
     }
   }
+  const maxPlayers = maxPlayersLimit(spec.maxPlayers)
   return {
     engine: 'wasm-v1',
     title: spec.title.trim(),
@@ -145,6 +164,7 @@ export function parseSandbox(json: string): SandboxSpec {
     memoryMiB: memoryLimitMiB(spec.memoryMiB),
     multiplayer: spec.multiplayer ?? false,
     netMode,
+    ...(maxPlayers !== undefined ? { maxPlayers } : {}),
     pointerLock: spec.pointerLock ?? false,
     touchControls: touch,
     assets,

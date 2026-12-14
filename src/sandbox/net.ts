@@ -40,6 +40,8 @@ export type AuthSigner = {
 
 export type HostOptions = {
   access?: SessionAccess
+  maxPlayers?: number
+  maxConnections?: number
   signer?: AuthSigner
   checkPeer?: (guestPubkey: string) => SessionAdmission
   createLink?: (onPacket: (fromAddr: string, data: Uint8Array) => void) => RawLink & { peerFull: string }
@@ -98,10 +100,12 @@ export type NetCallbacks = {
 
 const PORT = 39514
 const SEEDS = ['wss://fips2.iris.to/fips', 'wss://fips1.iris.to/fips']
-export const MAX_PEERS = 31
+export const MAX_PEERS = 63
+export const MAX_PLAYERS = MAX_PEERS + 1
 export const MAX_MESH_PEERS = 8
+export const MAX_MESH_PLAYERS = MAX_MESH_PEERS + 1
 export const MAX_FRAG = 900
-const MAX_INBOX = 2048
+const MAX_INBOX = 4096
 const MAX_SEEN_IDS = 8192
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
@@ -375,7 +379,7 @@ export async function createFipsLink(
 
   const node = new FipsNode({
     identity,
-    transports: [new WebSocketTransport({ seedUrls: SEEDS, maxSendQueue: 1024 }), direct],
+    transports: [new WebSocketTransport({ seedUrls: SEEDS, maxSendQueue: 2048 }), direct],
     strictClient: true,
   })
 
@@ -490,6 +494,7 @@ export class SandboxNet implements NetSession {
   // Host state
   private seed = 0
   private nextPeerId = 1
+  private maxPeers = MAX_PEERS
   private access: SessionAccess = 'link'
   private hostSigner?: AuthSigner
   private hostPubkey?: string
@@ -527,6 +532,15 @@ export class SandboxNet implements NetSession {
 
   get peerCount() {
     return this.role === ROLE_HOST ? this.addrToPeer.size : this.connected ? 1 : 0
+  }
+
+  get maxPlayers() {
+    return this.maxPeers + 1
+  }
+
+  setMaxPlayers(limit: number) {
+    if (!Number.isFinite(limit)) return
+    this.maxPeers = Math.max(1, Math.min(MAX_PEERS, Math.round(limit) - 1))
   }
 
   get isConnected() {
@@ -783,6 +797,14 @@ export class SandboxNet implements NetSession {
   async host(seed: number, options?: HostOptions): Promise<JoinTarget> {
     this.seed = seed | 0
     this.access = options?.access ?? 'link'
+    this.maxPeers =
+      options?.maxPlayers !== undefined && Number.isFinite(options.maxPlayers)
+        ? Math.max(1, Math.min(MAX_PEERS, Math.round(options.maxPlayers) - 1))
+        : MAX_PEERS
+    const maxConn =
+      options?.maxConnections !== undefined && Number.isFinite(options.maxConnections)
+        ? Math.max(this.maxPeers, Math.min(MAX_PEERS, Math.round(options.maxConnections)))
+        : this.maxPeers
     this.hostSigner = options?.signer
     this.hostPubkey = options?.signer?.pubkey
     this.hostProof = undefined
@@ -800,7 +822,7 @@ export class SandboxNet implements NetSession {
           (key) => this.addrToPeer.has(key),
           (from, data) => this.onPacket(from, data),
           this.abort.signal,
-          MAX_PEERS,
+          maxConn,
         )
     this.link = fips
     if (this.hostSigner) {
@@ -1000,7 +1022,7 @@ export class SandboxNet implements NetSession {
   private admitPeer(fromAddr: string, now: number, pubkey?: string) {
     let peer = this.addrToPeer.get(fromAddr)
     if (!peer) {
-      if (this.addrToPeer.size >= MAX_PEERS) {
+      if (this.addrToPeer.size >= this.maxPeers) {
         this.sendAuthReject(fromAddr, 'This session is full.')
         return
       }
@@ -1046,7 +1068,7 @@ export class SandboxNet implements NetSession {
         return
       }
       if (this.access === 'follows' || this.access === 'fof') {
-        if (this.addrToPeer.size >= MAX_PEERS) {
+        if (this.addrToPeer.size >= this.maxPeers) {
           this.sendAuthReject(fromAddr, 'This session is full.')
           return
         }

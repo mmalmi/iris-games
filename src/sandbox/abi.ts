@@ -416,7 +416,7 @@ export function writeNetIn(
   view.setUint32(headerBase + 64, offset, true)
 }
 
-export const MAX_NET_OUT_FRAMES = 1024
+export const MAX_NET_OUT_FRAMES = 2048
 
 export function readNetOut(
   view: DataView,

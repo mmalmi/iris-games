@@ -55,9 +55,9 @@ fn fixed_transport_settings_validate_without_public_advertising_or_transit() {
         config.node.discovery.nostr.peerfinding_source,
         NostrPeerfindingSource::External
     );
-    assert_eq!(MAX_PEERS, 31);
+    assert_eq!(MAX_PEERS, 63);
     assert_eq!(MAX_MESH_PEERS, 8);
-    assert!(config.node.limits.max_peers >= 32);
+    assert!(config.node.limits.max_peers >= 64);
 }
 
 #[test]

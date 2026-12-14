@@ -17,7 +17,7 @@ export const SESSION_EXPIRY_SEC = 180
 export const SESSION_ENDED_EXPIRY_SEC = 60
 export const SESSION_HEARTBEAT_MS = 45_000
 export const SESSION_PRUNE_MS = 15_000
-export const SESSION_MAX_PLAYERS = 32
+export const SESSION_MAX_PLAYERS = 64
 const MAX_TRACKED_SESSIONS = 200
 
 export type ListedAccess = Exclude<SessionAccess, 'link'>
@@ -465,6 +465,16 @@ export class SessionPublisher {
     const clamped = Math.max(1, Math.min(SESSION_MAX_PLAYERS, Math.round(count)))
     if (clamped === this.players || this.stopped) return
     this.players = clamped
+    clearTimeout(this.debounce)
+    this.debounce = setTimeout(() => {
+      if (!this.stopped) void this.publish(false).catch(() => {})
+    }, 500)
+  }
+
+  setMaxPlayers(maxPlayers: number) {
+    const clamped = Math.max(2, Math.min(SESSION_MAX_PLAYERS, Math.round(maxPlayers)))
+    if (clamped === this.input.maxPlayers || this.stopped) return
+    this.input = { ...this.input, maxPlayers: clamped }
     clearTimeout(this.debounce)
     this.debounce = setTimeout(() => {
       if (!this.stopped) void this.publish(false).catch(() => {})
