@@ -58,6 +58,8 @@ The lobby check exchanges chat messages with the web client over loopback. The l
 
 ## Resource checks
 
+Before a release, run the checks above in release mode. The desktop smoke test skips five warm-up frames, then requires ten steps and renders to finish within a second of work. Repeat it with a representative game folder after `--smoke` to cover packed assets. A missed budget, failed load or missing output blocks release until reviewed.
+
 Use the same window size and refresh rate across builds. Start the bundled game with `--play star-catch` on Mac. Set `IRIS_GAMES_TEST_HOME` to a new temporary directory for each run. Its test keychain lives only for that process. Measure process launch to the first visible window separately from first input and rendering. With a focused window, play for several seconds, return to the library with ⌘W and sample again after it settles. Record CPU time, peak resident memory and total bundle bytes across repeated launches. Compare the same phases on the other platforms, using Android PSS for Android runs. Keep emulator and hardware measurements separate.
 
 The shared renderer uses a 2048 × 2048 single-channel glyph texture (4 MiB), batches compatible adjacent draws and allocates depth resources on demand. A solo game stops stepping when the desktop window loses focus. Connected desktop games continue to serve peers. The web player limits docked solo previews to about 20 fps while keeping broadcasts, multiplayer and active gameplay at their normal cadence.

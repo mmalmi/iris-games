@@ -183,3 +183,40 @@ impl Player {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::tests::guest;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn only_a_solo_game_receives_the_private_save() -> Result<()> {
+        let module = guest(
+            r#"(i32.store (i32.const 80) (i32.const 768))
+               (i32.store (i32.const 84) (i32.const 4))"#,
+            "",
+            r#"(func (export "load_save") (param i32) (result i32) i32.const 1)
+               (func (export "write_save") (result i32) i32.const 4)"#,
+        );
+        let package = Package::from_files(BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"A","objective":"B","multiplayer":true}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module),
+        ]))?;
+        let saves = tempfile::tempdir()?;
+        let file = saves.path().join(&package.id);
+        std::fs::write(&file, b"solo")?;
+        let mut player = Player::new(package, saves.path(), "")?;
+        let read = |player: &mut Player| player.engine.as_mut().unwrap().save();
+        assert_eq!(read(&mut player)?.unwrap(), b"solo");
+        for role in [1, 2, 3] {
+            player.start(42, role)?;
+            assert_eq!(read(&mut player)?.unwrap(), [0; 4]);
+        }
+        assert_eq!(std::fs::read(file)?, b"solo");
+        Ok(())
+    }
+}

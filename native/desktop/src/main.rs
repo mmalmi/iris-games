@@ -114,7 +114,7 @@ impl Game {
         pad: Option<&sdl3::gamepad::Gamepad>,
     ) -> Result<Frame> {
         let now = Instant::now();
-        let dt = (now.duration_since(self.last).as_secs_f32() * 1000.).clamp(1., 50.);
+        let dt = (now.duration_since(self.last).as_secs_f32() * 1000.).clamp(1., 100.);
         self.last = now;
         self.elapsed += f64::from(dt);
         let packet = self.input.packet(size, dpr, self.elapsed, dt, locked, pad);
@@ -539,6 +539,7 @@ fn main() -> Result<()> {
     let mut game: Option<Game> = None;
     let mut redraw = true;
     let mut smoke_frames = 0;
+    let mut smoke_time = Duration::ZERO;
     let text = video.text_input();
     if !smoke {
         text.start(&window)
@@ -767,7 +768,15 @@ fn main() -> Result<()> {
             }
             if smoke {
                 smoke_frames += 1;
+                // Exclude the first five frames for shader and pipeline setup.
+                if smoke_frames > 5 {
+                    smoke_time += start.elapsed();
+                }
                 if smoke_frames == 15 {
+                    println!("10 warm frames (step + render): {smoke_time:?}");
+                    if smoke_time > Duration::from_secs(1) {
+                        bail!("Smoke test exceeded the 100 ms average frame budget")
+                    }
                     break;
                 }
             }

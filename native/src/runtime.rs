@@ -3,14 +3,14 @@
 mod abi;
 pub(crate) mod policy;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::frame::Frame;
 use anyhow::{Context, Result, bail, ensure};
 use std::time::{Duration, Instant};
 use wasmi::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
-    TypedResumableCall,
+    TypedResumableCall, WasmParams,
 };
 
 pub(crate) const DEFAULT_MEMORY_MIB: u16 = 128;
@@ -27,6 +27,43 @@ pub(crate) fn check_memory_mib(mib: u16) -> Result<()> {
 const SLICE: u64 = 16_000_000;
 const BURST: Duration = Duration::from_millis(500);
 const PER_FRAME: Duration = Duration::from_millis(50);
+
+// A compressed pack can require more work than a normal initialization.
+// Only load_asset earns this allowance. All packs share one ceiling and deadline.
+const ASSET_FUEL: u64 = 6_000_000_000;
+const ASSET_TIME: Duration = Duration::from_secs(4);
+
+fn metered_call<P: WasmParams>(
+    store: &mut Store<StoreLimits>,
+    function: &TypedFunc<P, u32>,
+    args: P,
+    fuel: &mut u64,
+    deadline: Instant,
+) -> Result<u32> {
+    let mut slice = SLICE.min(*fuel);
+    store.set_fuel(slice)?;
+    let mut call = function.call_resumable(&mut *store, args)?;
+    loop {
+        *fuel -= slice;
+        match call {
+            TypedResumableCall::Finished(result) => {
+                *fuel += store.get_fuel()?;
+                ensure!(Instant::now() <= deadline, "Game exceeded CPU time budget");
+                return Ok(result);
+            }
+            TypedResumableCall::HostTrap(_) => bail!("Unexpected game host call"),
+            TypedResumableCall::OutOfFuel(pending) => {
+                ensure!(
+                    *fuel > 0 && Instant::now() < deadline,
+                    "Game exhausted execution fuel"
+                );
+                slice = SLICE.min(*fuel);
+                store.set_fuel(slice)?;
+                call = pending.resume(&mut *store)?;
+            }
+        }
+    }
+}
 
 pub struct Runtime {
     store: Store<StoreLimits>,
@@ -97,14 +134,25 @@ impl Runtime {
             .transpose()?;
         if !assets.is_empty() {
             let (alloc, load) = alloc.zip(load).context("Missing binary asset exports")?;
+            let deadline = Instant::now() + ASSET_TIME;
+            let mut remaining = ASSET_FUEL;
             for (slot, bytes) in assets {
+                ensure!(Instant::now() < deadline, "Asset loading timed out");
                 let len = u32::try_from(bytes.len())?;
-                let ptr = alloc.call(&mut store, len)?;
+                let ptr = alloc
+                    .call(&mut store, len)
+                    .context("Game asset allocation failed")?;
                 memory.write(&mut store, ptr as usize, bytes)?;
-                ensure!(
-                    load.call(&mut store, (*slot, ptr, len))? != 0,
-                    "Game rejected binary asset"
-                );
+                let base = store.get_fuel()?;
+                let extra = (u64::from(len) * 320).min(remaining);
+                let mut fuel = base + extra;
+                let accepted =
+                    metered_call(&mut store, &load, (*slot, ptr, len), &mut fuel, deadline)
+                        .context("Game asset loading failed")?;
+                ensure!(accepted != 0, "Game rejected binary asset");
+                // Unspent asset fuel must never transfer to init, saves or other calls.
+                remaining -= (base + extra - fuel).min(extra);
+                store.set_fuel(base.min(fuel))?;
             }
         }
         let header = init
@@ -158,27 +206,15 @@ impl Runtime {
             16.67
         };
         let start = Instant::now();
-        self.store.set_fuel(SLICE)?;
-        let mut call = self
-            .step
-            .call_resumable(&mut self.store, dt)
-            .context("Game step failed")?;
-        let mut slices = 1;
-        let flags = loop {
-            match call {
-                TypedResumableCall::Finished(flags) => break flags,
-                TypedResumableCall::HostTrap(_) => bail!("Unexpected game host call"),
-                TypedResumableCall::OutOfFuel(pending) => {
-                    ensure!(
-                        slices < 64 && start.elapsed() < self.credit,
-                        "Game exhausted execution fuel"
-                    );
-                    self.store.set_fuel(SLICE)?;
-                    slices += 1;
-                    call = pending.resume(&mut self.store)?;
-                }
-            }
-        };
+        let mut fuel = SLICE * 64;
+        let flags = metered_call(
+            &mut self.store,
+            &self.step,
+            dt,
+            &mut fuel,
+            start + self.credit,
+        )
+        .context("Game step failed")?;
         self.credit = self
             .credit
             .checked_sub(start.elapsed())

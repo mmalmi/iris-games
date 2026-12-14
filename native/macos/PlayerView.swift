@@ -254,7 +254,7 @@ final class PlayerView: NSView {
       last = nil
       return
     }
-    let dt = min(50, max(1, (now - (last ?? now - 1 / 60)) * 1000))
+    let dt = min(100, max(1, (now - (last ?? now - 1 / 60)) * 1000))
     last = now
     elapsed += dt
     if online && elapsed >= nextStatus {

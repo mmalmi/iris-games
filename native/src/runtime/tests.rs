@@ -1,7 +1,7 @@
 use super::*;
 use crate::frame::Hud;
 
-fn guest(init: &str, step: &str, extra: &str) -> Vec<u8> {
+pub(crate) fn guest(init: &str, step: &str, extra: &str) -> Vec<u8> {
     guest_with_max(init, step, extra, 4)
 }
 
@@ -179,4 +179,42 @@ fn save_and_network_bytes_are_scoped_to_their_buffers() {
     assert!(game.step(&[0; 128], 16.0, |_| vec![1; 13]).is_err());
     assert!(game.step(&[0; 128], 16.0, |_| vec![1; 12]).is_err());
     assert!(Runtime::new(&module, 42, &[], Some(b"xyzw"), 1).is_err());
+}
+
+#[test]
+fn binary_assets_require_both_hooks_and_game_approval() -> Result<()> {
+    let alloc = r#"(func (export "alloc_asset") (param i32) (result i32) i32.const 768)"#;
+    let load = r#"(func (export "load_asset") (param i32 i32 i32) (result i32)
+        (i32.eq (i32.load8_u (local.get 1)) (i32.const 42)))"#;
+    let start =
+        |hooks: &str, value| Runtime::new(&guest("", "", hooks), 1, &[(1, vec![value])], None, 0);
+    for hooks in [alloc, load] {
+        assert!(start(hooks, 42).is_err());
+    }
+    let both = format!("{alloc}{load}");
+    assert!(start(&both, 0).is_err());
+    start(&both, 42)?;
+    Ok(())
+}
+
+#[test]
+fn large_asset_decoding_resumes_without_banking_initialization_fuel() -> Result<()> {
+    // A real byte-wise pass over a 2 MiB pack crosses the interpreter slice.
+    let module = guest_with_max(
+        "",
+        "",
+        r#"(func (export "alloc_asset") (param i32) (result i32)
+               (drop (memory.grow (i32.const 32))) i32.const 65536)
+           (func (export "load_asset") (param i32 i32 i32) (result i32)
+               (local $sum i32)
+               (loop $bytes
+                   (local.set $sum (i32.add (local.get $sum) (i32.load8_u (local.get 1))))
+                   (local.set 1 (i32.add (local.get 1) (i32.const 1)))
+                   (br_if $bytes (local.tee 2 (i32.sub (local.get 2) (i32.const 1)))))
+               (i32.eq (local.get $sum) (i32.const 2097152)))"#,
+        33,
+    );
+    let game = Runtime::new(&module, 1, &[(1, vec![1; 2 * 1024 * 1024])], None, 0)?;
+    assert!(game.store.get_fuel()? <= 500_000_000);
+    Ok(())
 }

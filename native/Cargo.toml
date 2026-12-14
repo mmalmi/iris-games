@@ -59,6 +59,15 @@ opt-level = "s"
 [profile.release.package.wasmi]
 opt-level = 3
 
+[profile.release.package.wasmi_core]
+opt-level = 3
+
+[profile.release.package.wasmi_ir]
+opt-level = 3
+
+[profile.release.package.wasmi_collections]
+opt-level = 3
+
 [profile.release.package.iris-games]
 opt-level = 3
 
