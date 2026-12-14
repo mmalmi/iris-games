@@ -3,6 +3,7 @@ import type { SocialGraph } from 'nostr-social-graph'
 import type { Event } from 'nostr-tools/pure'
 import {
   PUBLIC_SOCIAL_ROOT,
+  OVERMUTE_THRESHOLD,
   computeRelationship,
   computeSocialContext,
   discoveryRoot,
@@ -84,6 +85,22 @@ export function socialContextFor(
     return { followedBy: { pubkeys: [], total: 0 }, followsViewer: false }
   }
   return computeSocialContext(graph, pubkey, currentViewer, effectiveRoot, limit)
+}
+
+/** These are public edges in our graph, not a global follower count. */
+export function profileConnections(subject: string) {
+  const follows: string[] = []
+  const followers: string[] = []
+  const current = graph
+  if (current && isHexPubkey(subject) && current.getInternalData().ids.has(subject)) {
+    const owner = currentViewer ?? effectiveRoot
+    const muted = current.getInternalData().ids.has(owner) ? current.getMutedByUser(owner) : new Set<string>()
+    const visible = (pk: string) =>
+      pk !== subject && isHexPubkey(pk) && !muted.has(pk) && !current.isOvermuted(pk, OVERMUTE_THRESHOLD)
+    for (const pk of current.getFollowedByUser(subject)) if (visible(pk)) follows.push(pk)
+    for (const pk of current.getFollowersByUser(subject)) if (visible(pk)) followers.push(pk)
+  }
+  return { follows, followers }
 }
 
 export function directFollowsFor(viewer: string | null): Set<string> {
@@ -582,6 +599,27 @@ export async function fetchPublisherContext(authors: readonly string[], signal: 
       await ingestGraphEvents([...latestGraph.values()])
     }
   }
+}
+
+// Reverse lookups are opt-in when expanding the list. Bound verification
+// work even when a popular account has thousands of contact lists.
+export async function loadKnownFollowers(subject: string, signal: AbortSignal) {
+  if (!isHexPubkey(subject)) return
+  const { queryPublicNostr } = await import('./nostr-bus.ts')
+  signal.throwIfAborted()
+  let budget = 48
+  let tags = 16384
+  const { events } = await queryPublicNostr([{ kinds: [3], '#p': [subject], limit: 40 }], {
+    signal,
+    timeoutMs: 3500,
+    includeIndex: true,
+    includeP2P: true,
+    beforeVerify(ev) {
+      return --budget >= 0 && ev.kind === 3 && isBoundedGraphEvent(ev as Event) &&
+        (tags -= ev.tags.length) >= 0 && ev.tags.some((t) => t[0] === 'p' && t[1] === subject)
+    },
+  })
+  if (!signal.aborted) await ingestGraphEvents(events)
 }
 
 /**

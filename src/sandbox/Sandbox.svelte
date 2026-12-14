@@ -2741,13 +2741,23 @@
     <aside class="session-roster" aria-label="Playing together" data-testid="session-roster">
       <Icon name="friends" size={15} />
       {#each visiblePeers as p (p.peerId)}
-        <span class="roster-player">
-          {#if p.pubkey}
-            <Publisher pubkey={p.pubkey} profile={$publisherDirectory.profiles.get(p.pubkey)} size={18} />
-          {:else}
-            <bdi>{guestLabel(p, guestNames)}</bdi>
-          {/if}
-        </span>
+        {#if p.pubkey}
+          <button
+            class="roster-player"
+            tabindex="-1"
+            disabled={pointerLocked}
+            onclick={() => p.pubkey && openPlayerProfile(p.pubkey)}
+          >
+            <Publisher
+              pubkey={p.pubkey}
+              profile={$publisherDirectory.profiles.get(p.pubkey)}
+              relationship={relationshipFor($publisherDirectory, p.pubkey)}
+              size={20}
+            />
+          </button>
+        {:else}
+          <span class="roster-player"><bdi>{guestLabel(p, guestNames)}</bdi></span>
+        {/if}
       {/each}
       {#if !visiblePeers.length}
         <span class="roster-count">{netPeers + 1} players</span>
@@ -3533,6 +3543,23 @@
     display: flex;
     align-items: center;
     overflow: hidden;
+  }
+  button.roster-player {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    padding: 4px 0;
+    margin: -4px 0;
+    text-align: left;
+    opacity: 1;
+  }
+  button.roster-player:enabled {
+    cursor: pointer;
+    pointer-events: auto;
+  }
+  button.roster-player:hover:enabled {
+    text-decoration: underline;
   }
   .roster-count {
     flex: none;

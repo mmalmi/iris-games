@@ -1386,6 +1386,14 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     ),
   )
 
+  const otherSk = generateSecretKey()
+  const otherPk = getPublicKey(otherSk)
+  relay.addPreloaded(finalizeEvent({ kind: 0, created_at: now, tags: [], content: '{"name":"Carla"}' }, otherSk))
+  relay.addPreloaded(finalizeEvent({ kind: 3, created_at: now, tags: [['p', hostPk]], content: '' }, guestSk))
+  relay.addPreloaded(finalizeEvent({ kind: 3, created_at: now, tags: [['p', otherPk]], content: '' }, hostSk))
+  // From here on record only events published by these pages.
+  relay.observed.length = 0
+
   const wasm = buildSandboxTestWasm(false, false, true)
   const gameSpec = {
     engine: 'wasm-v1',
@@ -1505,6 +1513,16 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
       await expect(page.locator('canvas.hud')).toHaveAttribute('data-host', 'Alice')
       await expect(page.locator('canvas.hud')).toHaveAttribute('data-guest', 'Bob')
     }
+    const roster = guestPage.getByTestId('session-roster')
+    await expect(roster.locator('.pub-badge.following')).toBeVisible()
+    await roster.getByRole('button', { name: /Alice/ }).click()
+    const preview = guestPage.getByTestId('profile-card')
+    await expect(preview.getByTestId('profile-page-link')).toHaveAttribute('href', /^\.\/#\/npub1/)
+    await preview.getByRole('button', { name: '1 follow', exact: true }).click()
+    await expect(preview.getByRole('region', { name: 'Follows' }).getByRole('link', { name: /Carla/ })).toBeVisible()
+    await preview.getByRole('button', { name: '1 known follower', exact: true }).click()
+    await expect(preview.getByRole('region', { name: 'Known followers' }).getByRole('link', { name: /Bob/ })).toBeVisible()
+    await preview.getByRole('button', { name: 'Close', exact: true }).click()
     await guestPage.keyboard.press('Shift+Tab')
     await guestPage.getByLabel('Show players in game').uncheck()
     await guestPage.keyboard.press('Shift+Tab')

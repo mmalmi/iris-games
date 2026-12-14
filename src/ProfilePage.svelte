@@ -7,6 +7,7 @@
   import SocialDistanceBadge from '@iris/svelte-ui/SocialDistanceBadge.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
+  import ProfileConnections from './ProfileConnections.svelte'
   import { gameLibrary } from './entries'
   import { chatAddress } from './friends'
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
@@ -108,7 +109,7 @@
       const toFetch = [pk, ...ctx.followedBy.pubkeys]
       watchPublishers(toFetch)
       void fetchPublisherContext(toFetch, abort.signal).catch(() => {})
-      if (viewer && viewer !== pk) {
+      if (viewer !== pk) {
         void fetchSubjectFollowList(pk, abort.signal).catch(() => {})
       }
     })
@@ -306,6 +307,9 @@
               </span>
             {/if}
           </div>
+          {#key validPubkey}
+            <ProfileConnections pubkey={validPubkey} />
+          {/key}
           {#if profile?.about}
             <p class="about" data-testid="profile-page-about">{profile.about}</p>
           {/if}
