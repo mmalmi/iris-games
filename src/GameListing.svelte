@@ -8,6 +8,7 @@
   } from '@iris/svelte-ui/imgproxy'
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
+  import MarkdownContent from './MarkdownContent.svelte'
   import ProgressBar from './ProgressBar.svelte'
   import Publisher from './Publisher.svelte'
   import SwipeCarousel from './SwipeCarousel.svelte'
@@ -19,7 +20,7 @@
     type HorizontalDragState,
   } from './swipe-carousel'
   import type { Launch } from './game-import'
-  import { discoverGames, downloadGame, isListingImage, type Listing, type LoadProgress } from './haps'
+  import { discoverGames, downloadGame, isListingImage, plainSummary, type Listing, type LoadProgress } from './haps'
   import {
     listingHash,
     playHash,
@@ -158,6 +159,18 @@
   const directPlayUrl = $derived.by(() => {
     if (!resolvedGame) return ''
     return new URL(resolvedGame.url, location.href).href
+  })
+
+  const aboutText = $derived(
+    resolvedGame?.about || resolvedGame?.description || 'Play directly in your browser on Iris Games.',
+  )
+
+  const showSummaryLead = $derived.by(() => {
+    const summary = resolvedGame?.description?.trim() ?? ''
+    const about = resolvedGame?.about?.trim() ?? ''
+    if (!summary || !about) return false
+    const plainAbout = plainSummary(about, 200)
+    return !plainAbout.startsWith(summary.slice(0, 60))
   })
 
   async function loadColdListing(target: ListingAddress, signal: AbortSignal) {
@@ -634,7 +647,10 @@
 
     <section class="panel about-panel" aria-label="About this game">
       <h3>About</h3>
-      <p class="desc">{resolvedGame.description || 'Play directly in your browser on Iris Games.'}</p>
+      {#if showSummaryLead && resolvedGame.description}
+        <p class="desc-lead">{resolvedGame.description}</p>
+      {/if}
+      <MarkdownContent text={aboutText} {onOpenProfile} />
       <div class="links-row">
         <button type="button" class="link-chip" onclick={() => copyUrl('listing', listingUrl)}>
           <CopyLabel
@@ -1218,11 +1234,12 @@
     box-shadow: inset 0 0 0 1.5px var(--lime);
   }
 
-  .desc {
+  .desc-lead {
     margin: 0;
-    color: #d7d9ee;
+    color: #eef0fb;
     font-size: 15px;
-    line-height: 1.55;
+    font-weight: 520;
+    line-height: 1.5;
     overflow-wrap: anywhere;
   }
   .links-row {

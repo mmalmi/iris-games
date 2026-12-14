@@ -28,6 +28,7 @@ export type StoreGame = {
   genre: string
   mode: string
   description: string
+  about?: string
   version?: string
   updatedAt?: number
   listing?: Listing
@@ -121,6 +122,7 @@ export function mergeStoreGames(
       byKey.set(key, {
         ...existing,
         images: item.images.length ? item.images : existing.images,
+        about: item.about ?? existing.about,
         version: existing.version ?? item.version,
         updatedAt: item.updatedAt,
       })
@@ -140,6 +142,7 @@ export function mergeStoreGames(
       genre,
       mode,
       description: item.description,
+      about: item.about,
       version: item.version,
       updatedAt: item.updatedAt,
       listing: item,
@@ -175,7 +178,7 @@ function lexicalMatch(game: StoreGame, terms: readonly string[]): number {
   if (!terms.length) return 0
   const title = (game.name + ' ' + game.packageName.replaceAll('-', ' ')).toLowerCase()
   const tags = (game.genre + ' ' + game.mode).toLowerCase()
-  const desc = game.description.toLowerCase()
+  const desc = (game.description + ' ' + (game.about ?? '')).toLowerCase()
   let hits = 0
   for (const term of terms) {
     if (title.includes(term)) hits += 1.0

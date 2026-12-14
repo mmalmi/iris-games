@@ -19,7 +19,7 @@ const run = (bin, ...args) => JSON.parse(execFileSync(bin, args, { encoding: 'ut
 const packages = Object.values(run('pnpm', 'licenses', 'list', '--prod', '--json')).flat()
 for (const p of packages) {
   if (
-    !/^(@fips\/|@noble\/|@scure\/|@hashtree\/|@iris\/|@msgpack\/|@fontsource-variable\/|nostr-pubsub(-reconcile)?$|nostr-social-graph$|minidenticons$|nostr-tools$|svelte$|clsx$|esm-env$)/.test(
+    !/^(@fips\/|@noble\/|@scure\/|@hashtree\/|@iris\/|@msgpack\/|@fontsource-variable\/|nostr-pubsub(-reconcile)?$|nostr-social-graph$|minidenticons$|nostr-tools$|svelte$|clsx$|esm-env$|markdown-it$|entities$|linkify-it$|mdurl$|punycode\.js$|uc\.micro$)/.test(
       p.name,
     )
   )
@@ -38,7 +38,7 @@ for (const p of packages) {
           ? 'FIPS TCP (https://github.com/mmalmi/fips-tcp) · Zero-Clause BSD\n\n' +
             'Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted.\n\n' +
             'THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.'
-          : read(path, /^license(\.md|\.txt)?$/i)
+          : read(path, /^license([.-]mit)?(\.md|\.txt)?$/i)
     include(pkg.name + ' ' + pkg.version, license)
   }
 }

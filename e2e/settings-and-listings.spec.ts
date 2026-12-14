@@ -455,3 +455,79 @@ test('cold-loading a third-party Haps listing page loads metadata only until Pla
   await page.getByRole('link', { name: 'Back to Store' }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
 })
+
+test('game listings render Markdown safely in About while keeping store cards plain text', async ({
+  page,
+  baseURL,
+}) => {
+  const markdownDescription = `## Controls
+
+Play **solo** or *co-op* over FIPS.
+
+- **Move:** arrow keys
+  - Dash with \`Space\`
+- See [the guide](https://games.iris.to/create)
+
+<script>window.__gamesMarkdownXss = 1</script>
+[blocked](javascript:alert(1))
+![tracker](https://evil.example/track.png)`
+
+  const starlight = await buildPublishedWasmGame({
+    name: 'markdown-arena',
+    title: 'Markdown Arena',
+    description: 'Fast **arcade** arena.',
+    tags: [
+      ['summary', 'Fast **arcade** arena.'],
+      ['description', markdownDescription],
+    ],
+  })
+
+  const external: string[] = []
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter.kinds?.includes(32267)) {
+        ws.send(JSON.stringify(['EVENT', id, starlight.listingEvent]))
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  page.on('request', (r) => {
+    if (!r.url().startsWith(baseURL + '/')) {
+      external.push(r.url())
+    }
+  })
+
+  // Store card strips raw Markdown markers cleanly.
+  await page.goto('/')
+  const card = page.locator('article', { hasText: 'Markdown Arena' })
+  await expect(card).toContainText('Fast arcade arena.')
+  await expect(card).not.toContainText('**')
+
+  // Opening the listing renders structured Markdown safely in About with zero unauthorized requests.
+  await card.getByRole('link', { name: 'Markdown Arena' }).click()
+  const about = page.getByRole('region', { name: 'About this game' })
+  await expect(about.locator('.desc-lead')).toHaveText('Fast arcade arena.')
+  await expect(about.locator('.md-content h2')).toHaveText('Controls')
+  await expect(about.locator('.md-content strong')).toContainText(['solo', 'Move:'])
+  await expect(about.locator('.md-content em')).toHaveText('co-op')
+  await expect(about.locator('.md-content code')).toHaveText('Space')
+  await expect(about.locator('.md-content ul ul li')).toHaveCount(1)
+  const guideLink = about.locator('.md-content a', { hasText: 'the guide' })
+  await expect(guideLink).toHaveAttribute('href', 'https://games.iris.to/create')
+  await expect(guideLink).toHaveAttribute('target', '_blank')
+  await expect(guideLink).toHaveAttribute('rel', 'noopener noreferrer')
+  await expect(about.locator('.md-content a[href^="javascript:"]')).toHaveCount(0)
+  await expect(about.locator('.md-content script')).toHaveCount(0)
+  await expect(about.locator('.md-content img')).toHaveCount(0)
+  await expect(about.locator('.md-content')).toContainText('blocked')
+  await expect(about.locator('.md-content')).toContainText('tracker')
+  expect(await page.evaluate(() => (window as unknown as { __gamesMarkdownXss?: number }).__gamesMarkdownXss)).toBeUndefined()
+
+  // Narrow mobile viewport keeps zero horizontal overflow.
+  await page.setViewportSize({ width: 360, height: 680 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+  expect(external).toEqual([])
+})

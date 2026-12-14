@@ -30,6 +30,7 @@ export type Listing = GameAddress & {
   version: string
   title?: string
   description: string
+  about?: string
   icon?: string
   images: string[]
   payload: string
@@ -52,6 +53,26 @@ function cleanText(value: unknown, limit: number): string {
   return value
     .replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')
     .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, limit)
+}
+
+export function plainSummary(value: unknown, limit = 200): string {
+  if (typeof value !== 'string') return ''
+  const stripped = value
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/[*_`~>]+/g, '')
+  return cleanText(stripped, limit)
+}
+
+function cleanMarkdown(value: unknown, limit: number): string {
+  if (typeof value !== 'string') return ''
+  return value
+    .replace(/\r\n?/g, '\n')
+    .replace(/(?![\n\t])[\p{Cc}\p{Bidi_Control}]/gu, ' ')
     .trim()
     .slice(0, limit)
 }
@@ -90,8 +111,13 @@ function listing(event: Event, version?: string): Listing | undefined {
   const rawTitle = singleTag(event.tags, 'name')
   const cleanedTitle = rawTitle && rawTitle !== name ? cleanText(rawTitle, 120) : ''
   const title = cleanedTitle || undefined
-  const summary = cleanText(singleTag(event.tags, 'summary'), 200)
-  const description = summary || cleanText(head.description, 120)
+  const rawSummary = singleTag(event.tags, 'summary')
+  const rawLongDescription = singleTag(event.tags, 'description')
+  const rawHeadDescription = typeof head.description === 'string' ? head.description : ''
+  const summary = plainSummary(rawSummary, 200)
+  const description =
+    summary || plainSummary(rawHeadDescription, 200) || plainSummary(rawLongDescription, 200)
+  const about = cleanMarkdown(rawLongDescription ?? (rawHeadDescription || rawSummary), 4096) || undefined
   const rawIcon = singleTag(event.tags, 'icon')
   const icon = rawIcon && isListingImage(rawIcon) ? rawIcon : undefined
   const images = [
@@ -101,6 +127,7 @@ function listing(event: Event, version?: string): Listing | undefined {
     ...address,
     title,
     description,
+    about,
     icon,
     images,
     release,
