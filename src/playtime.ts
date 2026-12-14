@@ -16,6 +16,8 @@ export interface GamesSettings {
   showPresence: boolean
   /** Opt-in: include which game you are currently playing in your presence status. */
   showPlaying: boolean
+  /** On by default: browser notifications for incoming messages when not in foreground. */
+  desktopNotifications: boolean
 }
 
 export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
@@ -23,6 +25,7 @@ export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   personalizeForYou: true,
   showPresence: false,
   showPlaying: false,
+  desktopNotifications: true,
 })
 
 const MAX_VIEWERS = 3
@@ -155,6 +158,10 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         typeof parsed?.showPlaying === 'boolean'
           ? parsed.showPlaying
           : DEFAULT_GAMES_SETTINGS.showPlaying,
+      desktopNotifications:
+        typeof parsed?.desktopNotifications === 'boolean'
+          ? parsed.desktopNotifications
+          : DEFAULT_GAMES_SETTINGS.desktopNotifications,
     }
   } catch {
     return { ...DEFAULT_GAMES_SETTINGS }
@@ -175,6 +182,10 @@ export function writeGamesSettings(
       typeof patch.showPresence === 'boolean' ? patch.showPresence : prev.showPresence,
     showPlaying:
       typeof patch.showPlaying === 'boolean' ? patch.showPlaying : prev.showPlaying,
+    desktopNotifications:
+      typeof patch.desktopNotifications === 'boolean'
+        ? patch.desktopNotifications
+        : prev.desktopNotifications,
   }
   if (storage) {
     try {
@@ -201,6 +212,10 @@ export function isPresenceEnabled(storage = defaultStorage()): boolean {
 export function isShowPlayingEnabled(storage = defaultStorage()): boolean {
   const settings = readGamesSettings(storage)
   return settings.showPresence && settings.showPlaying
+}
+
+export function isDesktopNotificationsEnabled(storage = defaultStorage()): boolean {
+  return readGamesSettings(storage).desktopNotifications
 }
 
 function readEnvelope(storage = defaultStorage()): StoredHistoryEnvelope {

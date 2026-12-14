@@ -12,6 +12,11 @@ import {
   type PresenceGame,
 } from './presence.ts'
 import { isHexPubkey } from './publisher-trust.ts'
+import {
+  focusRegisteredDm,
+  isAppInForeground,
+  notifyBackgroundMessage,
+} from './notifications.ts'
 
 const WORLDS_ORIGIN = 'https://worlds.iris.to'
 
@@ -667,12 +672,49 @@ let session: ActiveSession | null = null
 let activeGameGetter: () => PresenceGame | null = () => null
 let startingViewer: string | null = null
 let startGen = 0
+let lastBrowserNotifiedDmId = ''
+
+async function notifyFriendDmInBackground(msg: DirectMessage) {
+  if (isAppInForeground()) return
+  let senderName = 'Friend'
+  try {
+    const [{ get }, { publisherDirectory }, { publisherLabel }] = await Promise.all([
+      import('svelte/store'),
+      import('./publisher-directory.ts'),
+      import('./profile-name.ts'),
+    ])
+    const profile = get(publisherDirectory).profiles.get(msg.from) ?? null
+    senderName = publisherLabel(msg.from, profile)
+  } catch {
+    /* Fallback to generic sender title if profile lookup is unavailable. */
+  }
+  const body = msg.invite
+    ? msg.text
+      ? `Invited you to ${msg.invite.game}: ${msg.text}`
+      : `Invited you to ${msg.invite.game}`
+    : msg.text
+  if (!body) return
+  notifyBackgroundMessage({
+    id: 'dm:' + msg.id,
+    title: senderName,
+    body,
+    tag: 'iris-games:dm:' + msg.from,
+    onClick: () => {
+      focusRegisteredDm(msg.from)
+    },
+  })
+}
 
 function emitStore() {
   storeVersion++
   if (!session || session.stopped) {
     store.set({ ...emptySnapshot(), version: storeVersion })
     return
+  }
+  const lastIncoming = session.engine.getLastIncoming()
+  if (lastIncoming && lastIncoming.id !== lastBrowserNotifiedDmId) {
+    lastBrowserNotifiedDmId = lastIncoming.id
+    void notifyFriendDmInBackground(lastIncoming)
   }
   store.set({
     viewer: session.viewer,
@@ -682,7 +724,7 @@ function emitStore() {
     threads: session.engine.getThreads(),
     unread: session.engine.getUnread(),
     totalUnread: session.engine.getTotalUnread(),
-    lastIncoming: session.engine.getLastIncoming(),
+    lastIncoming,
     presence: session.engine.getAllPresence(),
     version: storeVersion,
   })

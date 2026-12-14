@@ -12,6 +12,7 @@
   import Publisher from './Publisher.svelte'
   import type { Account } from './accounts'
   import { friendChatStore } from './friend-chat'
+  import { registerDmFocusHandler } from './notifications'
   import { setRelationsViewer, userRelations } from './user-relations'
   import { publisherLabel } from './profile-name'
   import {
@@ -333,6 +334,12 @@
   )
   onMount(() => {
     const mountAbort = new AbortController()
+    const unregisterDm = registerDmFocusHandler((pubkey) => {
+      openSessions?.hide?.()
+      profileCard = null
+      live = false
+      social?.openDirectMessage(pubkey, true)
+    })
     void hydrateCached()
     try {
       if (localStorage.getItem('iris:shared-login:selection')) {
@@ -371,6 +378,7 @@
         presenceActive = false
         void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})
       }
+      unregisterDm()
       window.removeEventListener('focus', onReturn)
       window.removeEventListener('pageshow', onReturn)
     }
@@ -911,6 +919,11 @@
   {choices}
   pause={(active) => (socialOpen = active)}
   onOpenProfile={openProfileCard}
+  onFocusChat={() => {
+    openSessions?.hide?.()
+    profileCard = null
+    live = false
+  }}
   store
 />
 <ProfileCard

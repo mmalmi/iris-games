@@ -1,6 +1,6 @@
 <script lang="ts">
   import '../styles.css'
-  import { onMount, tick } from 'svelte'
+  import { onDestroy, onMount, tick } from 'svelte'
   import Community from '../Community.svelte'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from '../playtime'
   import { readSavedViewer } from '../publisher-directory'
@@ -16,6 +16,11 @@
   import type { PlayerStatePatch } from '../player-host'
   import type { SessionAccess } from '../publisher-trust'
   import { friendChatStore } from '../friend-chat'
+  import {
+    isAppInForeground,
+    notifyBackgroundMessage,
+    registerDmFocusHandler,
+  } from '../notifications'
   import { publisherLabel } from '../profile-name'
   import { markMutualFavorite, setFavoriteUser, setRelationsViewer, userRelations } from '../user-relations'
   import {
@@ -103,6 +108,7 @@
   export let bundle: PreparedSandbox
   export let minimized = false
   export let onReturnToStore: (() => void) | undefined = undefined
+  export let onExpandPlayer: (() => void) | undefined = undefined
   export let onPlayerState: ((patch: PlayerStatePatch) => void) | undefined = undefined
   let prevMinimized = minimized
 
@@ -683,6 +689,23 @@
     )
   }
 
+  let unregisterDm: (() => void) | undefined
+  function syncDmHandler(active: boolean) {
+    unregisterDm?.()
+    unregisterDm = undefined
+    if (active) {
+      unregisterDm = registerDmFocusHandler((pubkey) => {
+        closeAllOverlayModals(false)
+        social?.openDirectMessage(pubkey, true)
+      })
+    }
+  }
+  $: syncDmHandler(!minimized)
+  onDestroy(() => {
+    unregisterDm?.()
+    unregisterDm = undefined
+  })
+
   function handleIncomingFriendRequest(fromPubkey: string) {
     watchPublishers([fromPubkey])
     void fetchPublisherContext([fromPubkey], AbortSignal.timeout(4500)).catch(() => {})
@@ -694,13 +717,27 @@
     const next = new Set(incomingFriendRequests)
     next.add(fromPubkey)
     incomingFriendRequests = next
-    alertsRef?.pushToast({
-      kind: 'friend_req',
-      title: name,
-      body: 'Sent you a friend request (mutual favorite)',
-      pubkey: fromPubkey,
-      durationMs: 9000,
-    })
+    if (!isAppInForeground()) {
+      notifyBackgroundMessage({
+        id: `friend-req:${fromPubkey}:${Date.now()}`,
+        title: name,
+        body: 'Sent you a friend request (mutual favorite)',
+        tag: 'iris-games:friend-req:' + fromPubkey,
+        onClick: () => {
+          if (minimized) onExpandPlayer?.()
+          closeAllOverlayModals(false)
+          openOverlay()
+        },
+      })
+    } else {
+      alertsRef?.pushToast({
+        kind: 'friend_req',
+        title: name,
+        body: 'Sent you a friend request (mutual favorite)',
+        pubkey: fromPubkey,
+        durationMs: 9000,
+      })
+    }
   }
 
   function handleFriendAccepted(fromPubkey: string) {
@@ -2141,6 +2178,10 @@
       bind:unread={streamUnread}
       disabled={minimized}
       onChat={handleStreamChat}
+      onFocusStream={() => {
+        if (minimized) onExpandPlayer?.()
+        closeAllOverlayModals(false)
+      }}
     />
     {#if !streaming}<Profile bind:this={profileRef} bind:account {pause} />{/if}
     <button class="glass resume" aria-label="Resume game" onclick={() => closeOverlay(true)}>
@@ -2832,6 +2873,10 @@
   channel={bundle.gameId}
   onOpenProfile={(pk, fallbackName) => openPlayerProfile(pk, fallbackName ?? '')}
   onChatMessage={({ name, text }) => alertsRef?.pushToast({ kind: 'chat', title: name, body: text })}
+  onFocusChat={() => {
+    if (minimized) onExpandPlayer?.()
+    closeAllOverlayModals(false)
+  }}
 />
 
 {#if profileCardPubkey}

@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { onDestroy, tick } from 'svelte'
   import type { Account } from './accounts'
   import { socialShortcut, type SocialTab } from './shortcuts'
+  import { maybeRequestNotificationPermission } from './notifications'
   import Icon from './Icon.svelte'
   import Invite from './Invite.svelte'
   export let game: string, link: string
@@ -18,10 +19,16 @@
   export let unread = false
   export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   export let onChatMessage: ((msg: { name: string; text: string }) => void) | undefined = undefined
+  export let onFocusChat: (() => void) | undefined = undefined
   const tabs = ['chat', 'friends', 'invite'] as const
   const names = { chat: 'Chat', friends: 'Friends', invite: 'Invite', login: 'Sign in' }
   let panel: SocialTab | 'login' = 'friends',
     dialog: HTMLDialogElement
+  let lobbyRef: { focusInput?: () => void } | undefined
+  let lobbyPromise: Promise<typeof import('./Lobby.svelte')> | undefined
+  let signInPromise: Promise<typeof import('./SignIn.svelte')> | undefined
+  $: if (chatStarted) lobbyPromise ??= import('./Lobby.svelte')
+  $: if (active && panel === 'login') signInPromise ??= import('./SignIn.svelte')
   let active = false,
     chatStarted = false,
     standaloneLogin = false
@@ -66,25 +73,29 @@
   export function isOpen() {
     return active
   }
-  export function show(tab: SocialTab | 'login') {
+  export function show(tab: SocialTab | 'login', force = false) {
     if (!active) {
-      if (document.querySelector('dialog[open]')) return
+      if (!force && document.querySelector('dialog[open]')) return
       selection = link
       standaloneLogin = tab === 'login'
       pause(true)
       active = true
-      dialog.showModal()
+      if (!dialog.open) dialog.showModal()
     } else if (tab !== 'login') {
       standaloneLogin = false
     }
     panel = tab
     if (tab === 'friends') restore()
-    if (tab === 'chat') chatStarted = true
+    if (tab === 'chat') {
+      chatStarted = true
+      void maybeRequestNotificationPermission()
+      void tick().then(() => lobbyRef?.focusInput?.())
+    }
     dialog.scrollTop = 0
   }
-  export function openDirectMessage(pubkey: string) {
+  export function openDirectMessage(pubkey: string, force = false) {
     dmPubkey = pubkey
-    show('friends')
+    show('friends', force)
   }
   function keyboard(e: KeyboardEvent) {
     if (disabled) return
@@ -142,25 +153,31 @@
       {/each}
     </div>
   {/if}
-  {#if chatStarted}
+  {#if chatStarted && lobbyPromise}
     <div hidden={panel !== 'chat'}>
       <p>{store ? 'Store lobby' : game}</p>
-      {#await import('./Lobby.svelte')}
+      {#await lobbyPromise}
         <div class="panel-loading chat-loading" role="status">Loading chat…</div>
       {:then Lobby}
         <svelte:component
           this={Lobby.default}
+          bind:this={lobbyRef}
           channel={store ? 'store' : channel}
+          title={store ? 'Store lobby' : game}
           active={active && panel === 'chat'}
           bind:unread
           onMessage={onChatMessage}
+          onFocusChat={() => {
+            onFocusChat?.()
+            show('chat', true)
+          }}
         />
       {:catch}<p role="alert">Chat unavailable.</p>{/await}
     </div>
   {/if}
   {#if active}
-    {#if panel === 'login'}
-      {#await import('./SignIn.svelte')}
+    {#if panel === 'login' && signInPromise}
+      {#await signInPromise}
         <div class="panel-loading login-loading" role="status">Loading sign-in…</div>
       {:then SignIn}
         <svelte:component

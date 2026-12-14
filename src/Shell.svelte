@@ -499,6 +499,7 @@
           {...activePlayer.props}
           minimized={playerMinimized}
           onReturnToStore={returnToStore}
+          onExpandPlayer={expandPlayer}
           onPlayerState={(patch: PlayerStatePatch) => handlePlayerState(currentId, patch)}
         />
       {/key}

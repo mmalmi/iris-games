@@ -196,6 +196,11 @@ export function setShowPlaying(enabled: boolean): void {
   emit()
 }
 
+export function setDesktopNotifications(enabled: boolean): void {
+  settingsState = writeGamesSettings({ desktopNotifications: enabled })
+  emit()
+}
+
 export function setPersonalizeForYou(enabled: boolean): void {
   settingsState = writeGamesSettings({ personalizeForYou: enabled })
   if (!enabled) {

@@ -16,11 +16,13 @@
   import { publisherLabel } from './profile-name'
   import { publisherDirectory, readSavedViewer, watchPublishers } from './publisher-directory'
   import { friendChatStore } from './friend-chat'
+  import { registerDmFocusHandler } from './notifications'
   import { setRelationsViewer } from './user-relations'
   import type { PlayerStatePatch } from './player-host'
   export let pond: { spec: PondSpec; scoreId: string } | undefined = undefined
   export let minimized = false
   export let onReturnToStore: (() => void) | undefined = undefined
+  export let onExpandPlayer: (() => void) | undefined = undefined
   export let onPlayerState: ((patch: PlayerStatePatch) => void) | undefined = undefined
   let spec = pond?.spec
   let failed = false
@@ -93,6 +95,18 @@
     if (minimized) closeAllModals(false)
     else if (spec && !paused) canvas()?.focus({ preventScroll: true })
   }
+  let unregisterDm: (() => void) | undefined
+  function syncDmHandler(active: boolean) {
+    unregisterDm?.()
+    unregisterDm = undefined
+    if (active) {
+      unregisterDm = registerDmFocusHandler((pubkey) => {
+        closeAllModals(false)
+        social?.openDirectMessage(pubkey, true)
+      })
+    }
+  }
+  $: syncDmHandler(Boolean(spec) && !minimized)
   onMount(() => {
     const mq = typeof matchMedia !== 'undefined' ? matchMedia('(pointer: coarse)') : undefined
     const syncTouch = () => {
@@ -100,6 +114,8 @@
     }
     mq?.addEventListener?.('change', syncTouch)
     return () => {
+      unregisterDm?.()
+      unregisterDm = undefined
       mq?.removeEventListener?.('change', syncTouch)
       playSession?.stop()
       playSession = undefined
@@ -260,6 +276,10 @@
         bind:unread={streamUnread}
         disabled={minimized}
         onChat={handleStreamChat}
+        onFocusStream={() => {
+          if (minimized) onExpandPlayer?.()
+          closeAllModals(false)
+        }}
       />
       {#if !streaming}<Profile bind:this={profileRef} bind:account {pause} />{/if}
       <button class="glass resume" aria-label="Resume game" onclick={() => closeOverlay(true)}>
@@ -301,6 +321,10 @@
         profileCardFallback = fallbackName ?? ''
       }}
       onChatMessage={({ name, text }) => alertsRef?.pushToast({ kind: 'chat', title: name, body: text })}
+      onFocusChat={() => {
+        if (minimized) onExpandPlayer?.()
+        closeAllModals(false)
+      }}
     />
     {#if profileCardPubkey}
       {#await import('./ProfileCard.svelte') then { default: ProfileCard }}

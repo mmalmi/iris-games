@@ -18,11 +18,17 @@
     clearPersonalTaste,
     gamePersonal,
     removeGamePlaytime,
+    setDesktopNotifications,
     setPersonalizeForYou,
     setPlaytimeTracking,
     setShowPlaying,
     setShowPresence,
   } from './game-linear-store'
+  import {
+    getNotificationPermission,
+    requestNotificationPermission,
+    type BrowserNotificationPermission,
+  } from './notifications'
 
   interface Props {
     viewer: string | null
@@ -52,6 +58,8 @@
   const personalizeEnabled = $derived($gamePersonal.settings.personalizeForYou)
   const presenceEnabled = $derived($gamePersonal.settings.showPresence)
   const playingEnabled = $derived($gamePersonal.settings.showPlaying)
+  const notificationsEnabled = $derived($gamePersonal.settings.desktopNotifications)
+  let notifPermission = $state<BrowserNotificationPermission>(getNotificationPermission())
 
   function handleBackToStore(e: MouseEvent) {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
@@ -83,6 +91,18 @@
   function togglePlaying(e: Event) {
     const target = e.currentTarget as HTMLInputElement
     setShowPlaying(target.checked)
+  }
+
+  async function toggleNotifications(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setDesktopNotifications(target.checked)
+    if (target.checked && notifPermission === 'default') {
+      notifPermission = await requestNotificationPermission()
+    }
+  }
+
+  async function allowNotificationsNow() {
+    notifPermission = await requestNotificationPermission()
   }
 
   function handleResetTaste() {
@@ -303,6 +323,47 @@
       </SettingsGroupItem>
     </SettingsGroup>
 
+    <SettingsGroup title="Notifications">
+      <SettingsGroupItem isLast={true}>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Message notifications</strong>
+            <span class="sub">
+              Notify for incoming messages when Iris Games isn’t in the foreground. Clicking focuses the chat.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Message notifications"
+              checked={notificationsEnabled}
+              onchange={toggleNotifications}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+        <div class="notif-status-row">
+          <p class="presence-status">
+            {#if !notificationsEnabled}
+              Off · Background browser notifications are muted.
+            {:else if notifPermission === 'unsupported'}
+              Unavailable · This browser doesn’t support desktop notifications.
+            {:else if notifPermission === 'granted'}
+              Allowed · Active whenever Iris Games is in the background.
+            {:else if notifPermission === 'denied'}
+              Blocked · Enable notifications for this site in your browser settings.
+            {:else}
+              On · Browser permission will be requested when you first open chat.
+            {/if}
+          </p>
+          {#if notificationsEnabled && notifPermission === 'default'}
+            <button type="button" class="ghost-btn" onclick={allowNotificationsNow}>Allow now</button>
+          {/if}
+        </div>
+      </SettingsGroupItem>
+    </SettingsGroup>
+
     <SettingsGroup title="Store & recommendations">
       <SettingsGroupItem>
         <div class="row stack-mobile">
@@ -470,6 +531,19 @@
     margin: 10px 0 0;
     font-size: 13px;
     color: var(--soft);
+  }
+  .notif-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .notif-status-row .presence-status {
+    margin-top: 0;
+    flex: 1;
+    min-width: 180px;
   }
   .row-copy {
     display: grid;

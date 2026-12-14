@@ -10,6 +10,8 @@
     error = '',
     field: HTMLInputElement
   let native = typeof navigator.share === 'function'
+  let friendsPromise: Promise<typeof import('./Friends.svelte')> | undefined
+  $: if (friends) friendsPromise ??= import('./Friends.svelte')
   $: if (link) {
     copied = false
     error = ''
@@ -48,8 +50,8 @@
 {:else}
   <p>This game needs a shareable link before you can invite someone.</p>
 {/if}
-{#if friends}
-  {#await import('./Friends.svelte')}
+{#if friends && friendsPromise}
+  {#await friendsPromise}
     <div class="friends-loading" role="status">Loading friends…</div>
   {:then Friends}
     <svelte:component

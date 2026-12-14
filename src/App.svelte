@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
+  import { onDestroy, onMount, tick } from 'svelte'
   import { coolName } from '@iris/svelte-ui/profile'
   import './styles.css'
   import { arcade, gameLibrary, onGames, showLibrary, usePublicBlocks, worldHome, worldsOrigin } from './entries'
@@ -20,6 +20,13 @@
   import { publisherLabel } from './profile-name'
   import { publisherDirectory, readSavedSelection, readSavedViewer, watchPublishers } from './publisher-directory'
   import { friendChatStore } from './friend-chat'
+  import {
+    closeNotificationsByTag,
+    isAppInForeground,
+    maybeRequestNotificationPermission,
+    notifyBackgroundMessage,
+    registerDmFocusHandler,
+  } from './notifications'
   import { setRelationsViewer } from './user-relations'
   import { loadPhysics } from './physics'
   import { parseWorld, parseSynth, sounds, type SoundId, type Prop, type World, type Item } from './world'
@@ -54,6 +61,7 @@
   export let query: string | undefined = undefined
   export let minimized = false
   export let onReturnToStore: (() => void) | undefined = undefined
+  export let onExpandPlayer: (() => void) | undefined = undefined
   export let onPlayerState: ((patch: PlayerStatePatch) => void) | undefined = undefined
   let prevMinimized = minimized
   let worlds: World[] = []
@@ -589,8 +597,30 @@
       notice((e as Error).message)
     }
   }
+  let planetMsgSeq = 0
+  let unregisterDm: (() => void) | undefined
+  function syncDmHandler(active: boolean) {
+    unregisterDm?.()
+    unregisterDm = undefined
+    if (active) {
+      unregisterDm = registerDmFocusHandler((pubkey) => {
+        liveRef?.close()
+        profileCardPubkey = null
+        openFriendDm(pubkey)
+      })
+    }
+  }
+  $: syncDmHandler(!minimized)
+  onDestroy(() => {
+    unregisterDm?.()
+    unregisterDm = undefined
+  })
+
   async function join(address = '') {
-    if (address) startup.abort()
+    if (address) {
+      startup.abort()
+      void maybeRequestNotificationPermission()
+    }
     const id = ++loadId
     room?.close()
     room = undefined
@@ -619,8 +649,23 @@
             peerCount = game.peers.size
             if (!peerCount) labels = []
           },
-          chat: (_, name, text) => {
+          chat: (senderId, name, text) => {
             log = [...log.slice(-39), { name, text }]
+            const fromPeer = senderId !== room?.id
+            if (fromPeer && !isAppInForeground()) {
+              notifyBackgroundMessage({
+                id: `planet:${hash}:${senderId}:${++planetMsgSeq}`,
+                title: `${name} · ${current.name}`,
+                body: text,
+                tag: 'iris-games:planet:' + hash,
+                onClick: () => {
+                  if (minimized) onExpandPlayer?.()
+                  liveRef?.close()
+                  profileCardPubkey = null
+                  open('chat')
+                },
+              })
+            }
             if (panel !== 'chat') notice(name + ' · ' + text)
             else void tick().then(() => chatEnd?.scrollIntoView({ block: 'end' }))
           },
@@ -731,7 +776,11 @@
       pinEnabled = true
       void share()
     }
-    modal.showModal()
+    if (name === 'chat') {
+      void maybeRequestNotificationPermission()
+      if (hash) closeNotificationsByTag('iris-games:planet:' + hash)
+    }
+    if (!modal.open) modal.showModal()
     void tick().then(() => {
       modal.scrollTop = 0
       if (name === 'chat' && landed) {
@@ -1165,6 +1214,11 @@
             bind:unread={streamUnread}
             disabled={minimized}
             onChat={handleStreamChat}
+            onFocusStream={() => {
+              if (minimized) onExpandPlayer?.()
+              closePanel(false)
+              profileCardPubkey = null
+            }}
           />
         {/key}
         <button

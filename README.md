@@ -14,7 +14,7 @@ In games, the Iris overlay stays hidden while you play so the screen remains cle
 
 Copy an invite, use your device’s share sheet, or choose **Friends** and sign in to look up people you follow. **Load friends** requests public contacts and profile names. Opt into online presence to message online friends and send clickable same-origin game invites directly over encrypted FIPS (authenticated by your signed NIP-38 presence event, with no message storage on Nostr relays); offline friends fall back to opening Iris Chat. Click any friend or publisher to open their profile card to publicly follow on Nostr or save a private local favorite. No invitation is sent automatically.
 
-Store chat and Pond Hop chat each have a separate room. Chat starts offline; choose **Join online** for public chat. In Worlds, an invite includes the planet snapshot and optionally the current landing point. After landing, both players can choose **Join online** in planet chat to see one another. Each player keeps their own inventory and score.
+Store chat and Pond Hop chat each have a separate room. Chat starts offline; choose **Join online** for public chat. Background browser notifications for incoming messages are on by default (prompting for browser permission once when you first open chat and toggleable in **Settings**); clicking a notification brings Iris Games forward and focuses that chat. In Worlds, an invite includes the planet snapshot and optionally the current landing point. After landing, both players can choose **Join online** in planet chat to see one another. Each player keeps their own inventory and score.
 
 ## Pond Hop
 

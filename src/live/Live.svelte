@@ -1,7 +1,16 @@
 <script lang="ts">
   import { canShortcut } from '../shortcuts'
   import { onDestroy, tick } from 'svelte'
+  import { get } from 'svelte/store'
   import type { Account } from '../accounts'
+  import {
+    closeNotificationsByTag,
+    isAppInForeground,
+    maybeRequestNotificationPermission,
+    notifyBackgroundMessage,
+  } from '../notifications'
+  import { publisherLabel } from '../profile-name'
+  import { publisherDirectory } from '../publisher-directory'
   import Icon from '../Icon.svelte'
   import Chat from './Chat.svelte'
   import Profile from './Profile.svelte'
@@ -20,6 +29,7 @@
   export let disabled = false
   export let onChat: ((msg: { pubkey: string; text: string }) => void) | undefined = undefined
   export let onOpenChange: ((open: boolean) => void) | undefined = undefined
+  export let onFocusStream: (() => void) | undefined = undefined
   let screen: HTMLCanvasElement, modal: HTMLDialogElement
   let session: Session | undefined
   let controller: AbortController | undefined
@@ -47,9 +57,10 @@
     opened = true
     unread = false
     copied = false
+    closeNotificationsByTag('iris-games:stream')
     onOpenChange?.(true)
     pause(true)
-    modal.showModal()
+    if (!modal.open) modal.showModal()
   }
   function hide() {
     if (!opened && !modal?.open) return
@@ -89,6 +100,7 @@
   onDestroy(() => stop())
   async function start() {
     if (streaming) return
+    void maybeRequestNotificationPermission()
     note = issue = ''
     busy = true
     controller = new AbortController()
@@ -106,10 +118,27 @@
         profile: identify ? account?.pubkey : undefined,
         update(value) {
           const last = value.at(-1)
-          if (!opened && !watch && last && last.pubkey !== session?.me && last.id !== lastNotifiedRowId) {
+          if (last && last.pubkey !== session?.me && last.id !== lastNotifiedRowId) {
             lastNotifiedRowId = last.id
-            unread = true
-            onChat?.({ pubkey: last.pubkey, text: last.text })
+            if (!isAppInForeground()) {
+              const profile = get(publisherDirectory).profiles.get(last.pubkey) ?? null
+              const senderName = publisherLabel(last.pubkey, profile)
+              notifyBackgroundMessage({
+                id: 'stream:' + last.id,
+                title: `${senderName} · Stream chat`,
+                body: last.text,
+                tag: 'iris-games:stream',
+                onClick: () => {
+                  onFocusStream?.()
+                  if (!watch) openChat()
+                  else void tick().then(() => chat?.focus())
+                },
+              })
+            }
+            if (!opened && !watch) {
+              unread = true
+              if (isAppInForeground()) onChat?.({ pubkey: last.pubkey, text: last.text })
+            }
           }
           rows = value
         },

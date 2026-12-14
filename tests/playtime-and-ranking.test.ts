@@ -443,12 +443,13 @@ test('local settings toggle playtime tracking, personalization, presence and cle
   }
   const now = 1_750_000_000
 
-  // Safe defaults: tracking & local personalization ON; presence & playing strictly OFF.
+  // Safe defaults: tracking, local personalization & background message notifications ON; presence & playing strictly OFF.
   assert.deepEqual(readGamesSettings(storage), {
     playtimeTracking: true,
     personalizeForYou: true,
     showPresence: false,
     showPlaying: false,
+    desktopNotifications: true,
   })
   assert.equal(isPlaytimeTrackingEnabled(storage), true)
   assert.equal(isPersonalizationEnabled(storage), true)

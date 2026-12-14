@@ -285,6 +285,62 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
 
     await installExtensionSigner(page, aliceSk, alicePk)
     await installExtensionSigner(bobPage, bobSk, bobPk)
+    await bobPage.addInitScript(() => {
+      const state = {
+        visibility: 'visible' as DocumentVisibilityState,
+        focused: true,
+        focusCalls: 0,
+        notifications: [] as Array<{ title: string; body: string; tag: string; closed: boolean }>,
+        instances: [] as Array<{ onclick: ((ev: globalThis.Event) => unknown) | null }>,
+      }
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state.visibility })
+      Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => state.focused })
+      const origFocus = window.focus.bind(window)
+      Object.defineProperty(window, 'focus', {
+        configurable: true,
+        value: () => {
+          state.focusCalls++
+          try {
+            origFocus()
+          } catch {}
+        },
+      })
+      class MockNotification {
+        static permission: NotificationPermission = 'granted'
+        static async requestPermission(): Promise<NotificationPermission> {
+          return 'granted'
+        }
+        onclick: ((ev: globalThis.Event) => unknown) | null = null
+        onclose: ((ev: globalThis.Event) => unknown) | null = null
+        private readonly rec: { title: string; body: string; tag: string; closed: boolean }
+        constructor(title: string, options: NotificationOptions = {}) {
+          this.rec = { title, body: options.body ?? '', tag: options.tag ?? '', closed: false }
+          state.notifications.push(this.rec)
+          state.instances.push(this)
+        }
+        close() {
+          this.rec.closed = true
+        }
+      }
+      Object.assign(window, {
+        Notification: MockNotification,
+        __dmNotif: {
+          state,
+          setBackground(hidden: boolean, focused: boolean) {
+            state.visibility = hidden ? 'hidden' : 'visible'
+            state.focused = focused
+          },
+          clickLast() {
+            const last = state.instances.at(-1)
+            if (!last) return false
+            state.visibility = 'visible'
+            state.focused = true
+            last.onclick?.(new globalThis.Event('click'))
+            return true
+          },
+        },
+      })
+    })
 
     await page.goto(gamesOrigin + '/?games')
     await bobPage.goto(gamesOrigin + '/?games')
@@ -407,6 +463,42 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('On my way!', { timeout: 10_000 })
     await expect(bobLog).toContainText('Delivered', { timeout: 10_000 })
     if (shotDir) await page.screenshot({ path: `${shotDir}/dm-desktop.png` })
+
+    // 5. Bob closes Friends and backgrounds the tab -> Alice sends a DM -> Bob gets a background notification and clicking focuses Alice's DM thread!
+    await bobPage.keyboard.press('Escape')
+    await expect(bobPage.getByRole('dialog', { name: 'Friends' })).toHaveCount(0)
+    await bobPage.evaluate(() => {
+      ;(window as unknown as { __dmNotif: { setBackground: (h: boolean, f: boolean) => void } }).__dmNotif.setBackground(
+        true,
+        false,
+      )
+    })
+    await dmInput.fill('Ping while backgrounded!')
+    await page.getByRole('button', { name: 'Send direct message' }).click()
+    await expect
+      .poll(() =>
+        bobPage.evaluate(
+          () =>
+            (window as unknown as { __dmNotif: { state: { notifications: Array<{ body: string }> } } }).__dmNotif.state
+              .notifications.length,
+        ),
+      )
+      .toBe(1)
+    const dmNotif = await bobPage.evaluate(
+      () =>
+        (window as unknown as { __dmNotif: { state: { notifications: Array<{ title: string; body: string }> } } })
+          .__dmNotif.state.notifications[0],
+    )
+    expect(dmNotif.body).toBe('Ping while backgrounded!')
+    await bobPage.evaluate(() => {
+      ;(window as unknown as { __dmNotif: { clickLast: () => boolean } }).__dmNotif.clickLast()
+    })
+    await expect(bobPage.getByRole('textbox', { name: 'Direct message' })).toBeFocused()
+    await expect(bobPage.getByRole('log', { name: 'Direct messages' })).toContainText('Ping while backgrounded!')
+    const bobFocusCalls = await bobPage.evaluate(
+      () => (window as unknown as { __dmNotif: { state: { focusCalls: number } } }).__dmNotif.state.focusCalls,
+    )
+    expect(bobFocusCalls).toBe(1)
 
     // Verify ZERO DM content or kind-4/1059/1060 events ever touched the Nostr relay!
     const dmRelayEvents = relay.published.slice(relayCountBeforeDm).filter((e) => e.kind !== PRESENCE_KIND)

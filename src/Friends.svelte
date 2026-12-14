@@ -15,6 +15,7 @@
     syncFriendChatAllowed,
   } from './friend-chat'
   import { gamePersonal, setShowPresence } from './game-linear-store'
+  import { closeNotificationsByTag, maybeRequestNotificationPermission } from './notifications'
   import type { FriendPresence } from './presence'
   import {
     fetchPublisherContext,
@@ -62,13 +63,10 @@
   let target = ''
   let localProfileTarget: { pubkey: string; fallbackName?: string } | null = null
 
+  let handledDmPubkey: string | null = null
   $: if ((account?.pubkey ?? '') !== owner) reset(account?.pubkey ?? '')
   $: setRelationsViewer(owner || null)
   $: if (selected && target !== link) selected = undefined
-  $: if (dmPubkey && owner && isHexPubkey(dmPubkey) && dmPubkey !== owner) {
-    openDmByPubkey(dmPubkey)
-    onClearDm?.()
-  }
   $: presence = mergePresence(relayPresence, $friendChatStore.presence)
   $: presenceEnabled = $gamePersonal.settings.showPresence
 
@@ -80,8 +78,6 @@
   }
 
   let lastScrollKey = ''
-  $: activeThreads = chatTarget ? ($friendChatStore.threads.get(chatTarget.pubkey) ?? []) : []
-  $: scrollIfNew(chatTarget?.pubkey ?? '', activeThreads.length)
 
   function scrollIfNew(pubkey: string, count: number) {
     const key = pubkey ? `${pubkey}:${count}` : ''
@@ -107,6 +103,16 @@
     $friendChatStore.unread,
   )
   $: directLookupPubkey = parseDirectPubkey(term, owner, matches)
+  $: if (!dmPubkey) {
+    handledDmPubkey = null
+  } else if (owner && isHexPubkey(dmPubkey) && dmPubkey !== owner && dmPubkey !== handledDmPubkey) {
+    const targetPubkey = dmPubkey
+    handledDmPubkey = targetPubkey
+    openDmByPubkey(targetPubkey)
+    queueMicrotask(() => onClearDm?.())
+  }
+  $: activeThreads = chatTarget ? ($friendChatStore.threads.get(chatTarget.pubkey) ?? []) : []
+  $: scrollIfNew(chatTarget?.pubkey ?? '', activeThreads.length)
 
   onDestroy(() => {
     request.abort()
@@ -280,6 +286,7 @@
   function goOnline() {
     if (!owner) return
     setShowPresence(true)
+    void maybeRequestNotificationPermission()
     void startFriendChat(owner)
     const keys = [...new Set([...allEntries.map((p) => p.pubkey), ...quickPeople.map((p) => p.pubkey)])]
     if (keys.length) void refreshPresenceFor(keys, request.signal)
@@ -299,6 +306,8 @@
     draft = ''
     sendError = ''
     setActiveFriendThread(person.pubkey)
+    closeNotificationsByTag('iris-games:dm:' + person.pubkey)
+    void maybeRequestNotificationPermission()
     watchPublishers([person.pubkey])
     void fetchPublisherContext([person.pubkey], request.signal).catch(() => {})
     void tick().then(() => {
@@ -308,7 +317,9 @@
   }
 
   function openDmByPubkey(pubkey: string) {
-    const existing = allEntries.find((p) => p.pubkey === pubkey) ?? quickPeople.find((p) => p.pubkey === pubkey)
+    const existing =
+      (allEntries ?? []).find((p) => p.pubkey === pubkey) ??
+      (quickPeople ?? []).find((p) => p.pubkey === pubkey)
     openDm(existing ?? makeFriend(pubkey))
   }
 

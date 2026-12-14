@@ -3,10 +3,19 @@
   import { nhashEncode, sha256 } from '@hashtree/core'
   import { Room, type RoomStatus } from './social'
   import { onlineRoom } from './relays'
+  import {
+    closeNotificationsByTag,
+    isAppInForeground,
+    maybeRequestNotificationPermission,
+    notifyBackgroundMessage,
+  } from './notifications'
   import Icon from './Icon.svelte'
   export let channel: string, active: boolean
   export let unread = false
+  export let title = ''
   export let onMessage: ((msg: { name: string; text: string }) => void) | undefined = undefined
+  export let onFocusChat: (() => void) | undefined = undefined
+  let msgSeq = 0
   let input: HTMLInputElement, log: HTMLDivElement
   let message = '',
     error = '',
@@ -28,6 +37,7 @@
       mode = 'offline'
       return
     }
+    void maybeRequestNotificationPermission()
     try {
       room = new Room(
         hash,
@@ -37,11 +47,24 @@
             else peers.delete(id)
             here = peers.size + 1
           },
-          chat(_, name, text) {
-            lines = [...lines.slice(-39), { name, text }]
+          chat(senderId, senderName, text) {
+            lines = [...lines.slice(-39), { name: senderName, text }]
+            const fromPeer = senderId !== room?.id
+            if (fromPeer && !isAppInForeground()) {
+              notifyBackgroundMessage({
+                id: `lobby:${channel}:${senderId}:${++msgSeq}`,
+                title: title ? `${senderName} · ${title}` : senderName,
+                body: text,
+                tag: 'iris-games:chat:' + channel,
+                onClick: () => {
+                  onFocusChat?.()
+                  void tick().then(focusInput)
+                },
+              })
+            }
             if (!active) {
               unread = true
-              onMessage?.({ name, text })
+              if (fromPeer && isAppInForeground()) onMessage?.({ name: senderName, text })
             } else void tick().then(scroll)
           },
           status(s) {
@@ -71,10 +94,14 @@
   function scroll() {
     if (log) log.scrollTop = log.scrollHeight
   }
-  $: if (active && input) {
+  export function focusInput() {
     unread = false
-    input.focus({ preventScroll: true })
+    closeNotificationsByTag('iris-games:chat:' + channel)
+    input?.focus({ preventScroll: true })
     void tick().then(scroll)
+  }
+  $: if (active && input) {
+    focusInput()
   }
   onMount(() => {
     let closed = false
