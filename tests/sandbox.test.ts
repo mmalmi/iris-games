@@ -192,6 +192,11 @@ describe('wasm-v1 policy and manifest', () => {
     assert.ok(res.sandbox)
     assert.equal(res.sandbox.spec.title, 'Demo')
     assert.equal(res.sandbox.gameId.length, 64)
+
+    await assert.rejects(
+      prepare(new Map([['game.json', new TextEncoder().encode(JSON.stringify({ version: 1, engine: 'pond-v1', title: 'Old' }))]])),
+      /Expected a wasm-v1 game/,
+    )
   })
 
   it('reports monotonic byte progress when loading a wasm-v1 Haps package', async () => {

@@ -19,17 +19,7 @@ export function registerP2PBlockFetcher(fetcher: P2PBlockFetcher | null): void {
   p2pBlockFetcher = fetcher
 }
 
-// Game packages use bounded, hash-verified same-origin or mirror blocks.
-export async function block(hash: Hash, limit: number, signal: AbortSignal) {
-  const response = await fetch('./blocks/' + toHex(hash), {
-    signal,
-    mode: 'same-origin',
-    redirect: 'error',
-    credentials: 'omit',
-  })
-  return checkedBlock(response, hash, limit)
-}
-
+// Game packages use bounded, hash-verified remote blocks.
 export async function checkedBlock(
   response: Response,
   hash: Hash,

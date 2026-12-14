@@ -1,13 +1,12 @@
 import { expect, test, type BrowserContext } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
 import { BLOSSOM_AUTH_KIND } from '../src/profile-editor'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
-import { featuredBlock } from './fixtures/featured'
+import { makeWasmFiles } from '../tests/wasm-fixture'
 
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
@@ -53,7 +52,6 @@ async function setupSignedInContext(
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
     if (extraRoutes && (await extraRoutes(route))) return
-    if (await featuredBlock(route)) return
     if (url.origin === gamesOrigin) {
       const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
@@ -298,11 +296,9 @@ test('signed-in publisher can edit their own profile inline from ProfileCard', a
     sk,
   )
 
-  const game = {
-    ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
-    title: 'Pixel Dash',
-  }
-  const { blocks, release, put } = await buildCatalog({ 'game.json': json(game) })
+  const { blocks, release, put } = await buildCatalog(
+    makeWasmFiles({ title: 'Pixel Dash', objective: 'Dash across neon tiles.' }),
+  )
   const pkg = { ...release.package, name: 'pixel-dash' }
   const releaseEvent = finalizeEvent(
     {

@@ -1,6 +1,5 @@
 import { lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { parsePond } from '../src/pond/spec.ts'
 import { parseSandbox, sandboxLimits } from '../src/sandbox/spec.ts'
 import { checkModule } from '../src/wasm-policy.ts'
 
@@ -18,18 +17,6 @@ function input(path: string, limit: number, optional = false) {
   if (!stat?.isFile()) throw Error(`Expected a regular file at ${path}`)
   if (stat.size > limit) throw Error(`File exceeds ${limit} bytes at ${path}`)
   return readFileSync(path)
-}
-
-// Single-file pond-v1 games contain data only.
-export function dataProject(dir: string) {
-  const raw = input(join(dir, 'game.json'), sandboxLimits['game.json'])!
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(raw)
-  const engine = validate('game.json', () => JSON.parse(text))?.engine
-  if (engine === 'wasm-v1') return
-  const spec = validate('game.json', () => parsePond(text))
-  const bytes = Buffer.from(JSON.stringify(spec))
-  if (bytes.length > 2048) throw Error('Game exceeds 2048 bytes after encoding.')
-  return { spec, files: { 'game.json': bytes } }
 }
 
 // Generic zero-import wasm-v1 sandbox project: game.json + game.wasm + optional assets/*.

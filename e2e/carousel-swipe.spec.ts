@@ -1,59 +1,11 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { readFileSync } from 'node:fs'
-import { fromHex } from '@hashtree/core'
-import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
-import { catalog, json, upload } from '../tests/haps-fixture'
-import { manifestHash, playHash } from '../src/haps-address'
 import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
-import { playPath } from './fixtures/featured'
+import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
 
 const svgFor = (color: string, label: string) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450"><rect width="800" height="450" fill="${color}"/><text x="400" y="235" text-anchor="middle" fill="#fff" font-size="48" font-family="sans-serif">${label}</text></svg>`
 
-async function listingWithScreenshots(page: Page, shots: string[]) {
-  const key = generateSecretKey()
-  const game = {
-    ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
-    title: 'Swipe Gallery',
-  }
-  const { blocks, release, put } = await catalog({ 'game.json': json(game) })
-  const pkg = release.package
-  const created_at = Math.floor(Date.now() / 1000)
-  const event = finalizeEvent(
-    {
-      kind: 30078,
-      created_at,
-      tags: [['d', 'haps/release/game/1.0.0/iris-game-v1']],
-      content: JSON.stringify(release),
-    },
-    key,
-  )
-  const cid = await put(json(event))
-  const { payload, store } = await upload(blocks)
-  const address = { author: event.pubkey, name: pkg.name }
-  const head = finalizeEvent(
-    {
-      kind: 32267,
-      created_at,
-      tags: [
-        ['d', pkg.name],
-        ['name', 'Swipe Gallery'],
-        ['t', 'haps'],
-        ['t', 'iris-game'],
-        ['haps_head', '1'],
-        ...shots.map((url) => ['image', url]),
-      ],
-      content: JSON.stringify({
-        schema: 'haps.package-head.v1',
-        payload,
-        description: 'Gallery swipe and drag test fixture.',
-        card: cid,
-        releases: [{ id: event.id, cid, target: pkg.target, version: pkg.version }],
-      }),
-    },
-    key,
-  )
-
+async function mountCarouselGames(page: Page, games: PublishedWasmGame[], shots: string[]) {
   const requests: string[] = []
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
@@ -61,7 +13,7 @@ async function listingWithScreenshots(page: Page, shots: string[]) {
       const [type, id, filter] = JSON.parse(String(raw))
       if (type !== 'REQ') return
       if (filter.kinds?.[0] === 32267) {
-        ws.send(JSON.stringify(['EVENT', id, head]))
+        for (const g of games) ws.send(JSON.stringify(['EVENT', id, g.listingEvent]))
       } else if (filter.kinds?.[0] === SESSION_KIND && filter['#t']?.[0] === SESSION_TAG) {
         // No sessions needed.
       }
@@ -85,19 +37,17 @@ async function listingWithScreenshots(page: Page, shots: string[]) {
     }
     const hex = url.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
     if (hex) {
-      const bytes = await store.get(fromHex(hex))
-      if (bytes) {
-        return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+      for (const g of games) {
+        const bytes = await g.getBlock(hex)
+        if (bytes) {
+          return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+        }
       }
     }
     return route.abort()
   })
 
-  return {
-    requests,
-    playUrl: playHash(address),
-    pinUrl: playHash({ ...address, nhash: manifestHash(release.manifest) }),
-  }
+  return { requests }
 }
 
 async function mouseDrag(page: Page, locator: Locator, deltaX: number, deltaY = 0, steps = 8) {
@@ -130,16 +80,32 @@ async function dispatchTouchSwipe(locator: Locator, deltaX: number, deltaY = 0) 
 test('featured hero cards support mouse drag, touch swipe, click suppression, and seamless 2-card handoff', async ({
   page,
 }) => {
-  const heroShot = `https://cdn.iris.to/${'aa'.repeat(32)}.png`
-  const { playUrl, pinUrl } = await listingWithScreenshots(page, [heroShot])
+  const now = Math.floor(Date.now() / 1000)
+  const firstShot = `https://cdn.iris.to/${'bb'.repeat(32)}.png`
+  const secondShot = `https://cdn.iris.to/${'aa'.repeat(32)}.png`
+  const firstGame = await buildPublishedWasmGame({
+    name: 'alpha-orbit',
+    title: 'Alpha Orbit',
+    description: 'First featured wasm-v1 game.',
+    images: [firstShot],
+    createdAt: now,
+  })
+  const secondGame = await buildPublishedWasmGame({
+    name: 'swipe-gallery',
+    title: 'Swipe Gallery',
+    description: 'Gallery swipe and drag test fixture.',
+    images: [secondShot],
+    createdAt: now - 120,
+  })
+  await mountCarouselGames(page, [firstGame, secondGame], [firstShot, secondShot])
 
   await page.goto('/?games')
   const carousel = page.getByTestId('featured-carousel')
   const active = page.getByTestId('featured-carousel-active')
   const play = page.getByRole('link', { name: 'Play featured game' })
 
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
-  await expect(play).toHaveAttribute('href', '.' + playPath('pond-hop'))
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
+  await expect(play).toHaveAttribute('href', '.' + firstGame.unpinnedPlayPath)
   await expect(page.getByRole('button', { name: 'Feature Swipe Gallery' })).toBeVisible()
 
   // Ensure all 3 slides (active, prev, next) are decoded before dragging.
@@ -161,7 +127,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   })
   await mouseDrag(page, carousel, -180)
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
-  await expect(play).toHaveAttribute('href', './' + playUrl)
+  await expect(play).toHaveAttribute('href', '.' + secondGame.unpinnedPlayPath)
   await expect(page.getByRole('button', { name: 'Feature Swipe Gallery' })).toHaveAttribute('aria-pressed', 'true')
   expect(
     await active
@@ -173,8 +139,8 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   // Dragging starting directly over the Play now CTA switches cards without navigating away.
   const urlBefore = page.url()
   await mouseDrag(page, play, 180)
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
-  await expect(play).toHaveAttribute('href', '.' + playPath('pond-hop'))
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
+  await expect(play).toHaveAttribute('href', '.' + firstGame.unpinnedPlayPath)
   expect(page.url()).toBe(urlBefore)
 
   // Short slow drag below threshold snaps back to the current card without switching or navigating.
@@ -184,7 +150,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   await page.mouse.move(playBox.x + playBox.width / 2 - 20, playBox.y + playBox.height / 2, { steps: 6 })
   await page.waitForTimeout(300)
   await page.mouse.up()
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
   expect(page.url()).toBe(urlBefore)
 
   // Clicking Prev/Next buttons changes immediately without transform animation.
@@ -203,25 +169,25 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
 
   // Arrow keys navigate when focus is inside the featured carousel.
   await page.keyboard.press('ArrowLeft')
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
 
   // Mobile touch viewport: horizontal touch swipe advances, vertical touch gesture does not, zero overflow.
   await page.setViewportSize({ width: 375, height: 667 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
   await dispatchTouchSwipe(carousel, 10, -140)
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
   await dispatchTouchSwipe(carousel, -130, 6)
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
   await dispatchTouchSwipe(carousel, 130, -4)
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
 
   // Clicking Play now on a discovered featured card launches the game directly (not its listing page).
   await page.getByRole('button', { name: 'Feature Swipe Gallery' }).click()
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
   await play.click()
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toBe(pinUrl)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+  expect(new URL(page.url()).hash).toBe(secondGame.playPath.slice(1))
   await page.goBack()
   await expect(page.getByTestId('mini-player')).toContainText('Swipe Gallery')
 })
@@ -237,13 +203,19 @@ test('listing screenshots strip drags cleanly and lightbox supports mouse drag a
   ]
   const encodeShot = (url: string) => Buffer.from(url, 'utf8').toString('base64url')
   const encodedShots = shots.map(encodeShot)
-  const { requests } = await listingWithScreenshots(page, shots)
+  const galleryGame = await buildPublishedWasmGame({
+    name: 'swipe-gallery',
+    title: 'Swipe Gallery',
+    description: 'Gallery swipe and drag test fixture.',
+    images: shots,
+  })
+  const { requests } = await mountCarouselGames(page, [galleryGame], shots)
   const lightboxRequestsFor = (idx: number) =>
     requests.filter((u) => u.includes('/rs:fit:1280:720/') && u.endsWith('/' + encodedShots[idx]))
 
   await page.goto('/?games')
   await page.getByRole('link', { name: 'Swipe Gallery', exact: true }).click()
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/swipe-gallery$/)
 
   const strip = page.getByTestId('screenshots-strip')
   await expect(strip).toBeVisible()

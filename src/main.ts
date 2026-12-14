@@ -3,7 +3,6 @@ import './fonts.css'
 import { mount } from 'svelte'
 import Shell from './Shell.svelte'
 import { classifyRoute } from './router'
-import { previousPin } from './shelf'
 
 // Recover once if a newer deployment replaced hashed dynamic chunks while this tab stayed open.
 window.addEventListener('vite:preloadError', (event) => {
@@ -22,10 +21,6 @@ window.addEventListener('vite:preloadError', (event) => {
 const entry = entryRoute(new URL(location.href))
 if (entry !== location.pathname + location.search + location.hash) {
   history.replaceState(history.state, '', entry)
-}
-if (!location.hash) {
-  const pin = previousPin(location.search)
-  if (pin !== location.search) history.replaceState(history.state, '', pin)
 }
 
 const initialRoute = classifyRoute(location)

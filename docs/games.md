@@ -1,16 +1,8 @@
 # Create and publish a game on Iris Games
 
-## 1. Choose one starter
+## 1. Build the Star Catch starter
 
-Start in an empty folder. Both games run locally without an account.
-
-### Pond Hop · no code
-
-Save [game.json](https://games.iris.to/examples/pond-hop/game.json) in a new `stage` folder. Edit the [pond-v1 settings](https://games.iris.to/docs/pond-spec.txt) to change the pace, scoring, colors and obstacles. Keep the file within 2 KiB.
-
-### Star Catch · custom game
-
-Install [Rust with rustup](https://rustup.rs/), then run these commands with `curl` available. Edit [game.rs](https://games.iris.to/examples/star-catch/game.rs) for the rules and [stage/game.json](https://games.iris.to/examples/star-catch/game.json) for the title, objective and controls. See the [wasm-v1 reference](wasm-v1.md) for input, graphics and multiplayer.
+Start in an empty folder. Install [Rust with rustup](https://rustup.rs/), then run these commands with `curl` available. Edit [game.rs](https://games.iris.to/examples/star-catch/game.rs) for the rules and [stage/game.json](https://games.iris.to/examples/star-catch/game.json) for the title, objective and controls. See the [wasm-v1 reference](wasm-v1.md) for input, graphics and multiplayer.
 
 ```sh
 mkdir stage
@@ -25,9 +17,9 @@ chmod 644 stage/game.wasm
 
 ## 2. Play locally
 
-On [Add game](https://games.iris.to/create), choose **Open game folder** and select `stage`. Keep only `game.json` there for Pond Hop. For wasm-v1, include `game.wasm` and any declared assets too.
+On [Add game](https://games.iris.to/create), choose **Open game folder** and select `stage`. Include `game.json`, `game.wasm` and any declared assets. It runs locally without an account.
 
-Tap, click or press Space when the next pad glows in Pond Hop or the star crosses the gate in Star Catch. Test desktop and touch controls. After editing Rust, rerun `rustc` and `chmod`, then reopen `stage`.
+Tap, click or press Space when the star crosses the gate. Test desktop and touch controls. After editing Rust, rerun `rustc` and `chmod`, then reopen `stage`.
 
 For a local preview, run `pnpm games dev /path/to/stage` from an Iris Games checkout with dependencies installed. The printed URL works on that device while the server runs. Create a ZIP only on request.
 
@@ -46,8 +38,7 @@ Use the publisher, package name and manifest hash from Haps. Test the **pinned p
 After setting up Haps, replace `my-game` with your repository name. For a new public [Iris Git](https://git.iris.to/agents.html) repository, review your Git author details and add any extra source files and assets before committing.
 
 ```sh
-git add haps.toml stage/game.json
-[ ! -f game.rs ] || git add game.rs
+git add haps.toml game.rs stage/game.json
 git commit -m "Initial game"
 git remote add hashtree htree://self/my-game
 git push hashtree HEAD

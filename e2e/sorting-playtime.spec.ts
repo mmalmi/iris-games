@@ -1,55 +1,7 @@
 import { expect, test } from '@playwright/test'
-import { readFileSync } from 'node:fs'
-import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
-import { decode } from 'nostr-tools/nip19'
-import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
-import { playPath } from './fixtures/featured'
+import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { PLAYTIME_STORAGE_KEY } from '../src/playtime'
-
-const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
-const shelfAuthor = decode(lock.publisher).data as string
-
-async function mockListing(name: string, title: string, description: string, createdAt: number, key: Uint8Array) {
-  const game = {
-    ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
-    title,
-  }
-  const { blocks, release, put } = await buildCatalog({ 'game.json': json(game) })
-  const pkg = { ...release.package, name }
-  const releaseEvent = finalizeEvent(
-    {
-      kind: 30078,
-      created_at: createdAt,
-      tags: [['d', `haps/release/${name}/1.0.0/iris-game-v1`]],
-      content: JSON.stringify({ ...release, package: pkg }),
-    },
-    key,
-  )
-  const cid = await put(json(releaseEvent))
-  const { payload } = await upload(blocks)
-  return finalizeEvent(
-    {
-      kind: 32267,
-      created_at: createdAt,
-      tags: [
-        ['d', name],
-        ['name', title],
-        ['summary', description],
-        ['t', 'haps'],
-        ['t', 'iris-game'],
-        ['haps_head', '1'],
-      ],
-      content: JSON.stringify({
-        schema: 'haps.package-head.v1',
-        payload,
-        description,
-        card: cid,
-        releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: pkg.version }],
-      }),
-    },
-    key,
-  )
-}
+import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 
 test('store sort pills switch between For you, Hot, Latest and Most played with local linear taste and playtime', async ({
   page,
@@ -60,28 +12,37 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   const realmStudio = getPublicKey(realmStudioSk)
   const arcadeStudioSk = generateSecretKey()
   const arcadeStudio = getPublicKey(arcadeStudioSk)
+  const fourthStudioSk = generateSecretKey()
+  const fourthStudio = getPublicKey(fourthStudioSk)
 
-  const realmListing = await mockListing(
-    'block-realm',
-    'Block Realm',
-    'Build multiplayer sandbox worlds and explore them with friends.',
-    now - 86_400 * 14,
-    realmStudioSk,
-  )
-  const voxelListing = await mockListing(
-    'voxel-orbit',
-    'Voxel Orbit',
-    'Build voxel islands and multiplayer worlds with friends.',
-    now - 86_400 * 12,
-    sandboxStudioSk,
-  )
-  const newestArcade = await mockListing(
-    'turbo-hop',
-    'Turbo Hop',
-    'Fast single player arcade jumps.',
-    now - 60,
-    arcadeStudioSk,
-  )
+  const realmGame = await buildPublishedWasmGame({
+    key: realmStudioSk,
+    name: 'block-realm',
+    title: 'Block Realm',
+    description: 'Build multiplayer sandbox worlds and explore them with friends.',
+    createdAt: now - 86_400 * 14,
+  })
+  const voxelGame = await buildPublishedWasmGame({
+    key: sandboxStudioSk,
+    name: 'voxel-orbit',
+    title: 'Voxel Orbit',
+    description: 'Build voxel islands and multiplayer worlds with friends.',
+    createdAt: now - 86_400 * 12,
+  })
+  const turboGame = await buildPublishedWasmGame({
+    key: arcadeStudioSk,
+    name: 'turbo-hop',
+    title: 'Turbo Hop',
+    description: 'Fast single player arcade jumps.',
+    createdAt: now - 60,
+  })
+  const starGame = await buildPublishedWasmGame({
+    key: fourthStudioSk,
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch falling stars in single player arcade.',
+    createdAt: now - 86_400 * 20,
+  })
 
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
@@ -89,9 +50,10 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
       const [type, id, filter] = JSON.parse(String(raw))
       if (type !== 'REQ') return
       if (filter.kinds?.includes(32267)) {
-        ws.send(JSON.stringify(['EVENT', id, realmListing]))
-        ws.send(JSON.stringify(['EVENT', id, voxelListing]))
-        ws.send(JSON.stringify(['EVENT', id, newestArcade]))
+        ws.send(JSON.stringify(['EVENT', id, realmGame.listingEvent]))
+        ws.send(JSON.stringify(['EVENT', id, voxelGame.listingEvent]))
+        ws.send(JSON.stringify(['EVENT', id, turboGame.listingEvent]))
+        ws.send(JSON.stringify(['EVENT', id, starGame.listingEvent]))
       }
       ws.send(JSON.stringify(['EOSE', id]))
     })
@@ -216,10 +178,10 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   await page.setViewportSize({ width: 390, height: 900 })
   await page.evaluate(({ storageKey, author, now }) => {
     const data = JSON.parse(localStorage.getItem(storageKey)!)
-    const key = author + '/pond-hop'
-    data.buckets.guest.games[key] = { key, author, name: 'Pond Hop', sessions: 1, playSeconds: 30, lastPlayedAt: now - 900 }
+    const key = author + '/star-catch'
+    data.buckets.guest.games[key] = { key, author, name: 'Star Catch', sessions: 1, playSeconds: 30, lastPlayedAt: now - 900 }
     localStorage.setItem(storageKey, JSON.stringify(data))
-  }, { storageKey: PLAYTIME_STORAGE_KEY, author: shelfAuthor, now })
+  }, { storageKey: PLAYTIME_STORAGE_KEY, author: fourthStudio, now })
   await page.reload()
   await expect(links).toHaveCount(3)
   await expect(links.first()).toBeInViewport({ ratio: 0.99 })
@@ -235,31 +197,44 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   expect(overflow).toBe(false)
 })
 
-test('playing Pond Hop records active local play session without external requests', async ({
+test('playing a wasm-v1 game records active local play session and resumes from Recently played', async ({
   page,
-  baseURL,
 }) => {
-  const external: string[] = []
-  page.on('request', (r) => {
-    if (!r.url().startsWith(baseURL + '/')) external.push(r.url())
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch falling stars.',
   })
-  await page.goto('/?pond')
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-  await page.keyboard.press('Space')
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    const bytes = hex ? await starCatch.getBlock(hex) : null
+    if (!bytes) return r.abort()
+    return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+  })
+
+  await page.goto(starCatch.playPath)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   await page.waitForTimeout(1200)
-  // Leave Pond Hop back to the Store via Shift+Tab Iris overlay; unmount flushes active session cleanly.
+  // Leave Star Catch back to the Store via Shift+Tab Iris overlay; docking flushes active session cleanly.
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
 
   const stored = await page.evaluate((key) => JSON.parse(localStorage.getItem(key) || 'null'), PLAYTIME_STORAGE_KEY)
-  const pondKey = `${shelfAuthor}/pond-hop`
-  expect(stored?.buckets?.guest?.games?.[pondKey]?.sessions).toBeGreaterThanOrEqual(1)
-  expect(stored?.buckets?.guest?.games?.[pondKey]?.playSeconds).toBeGreaterThanOrEqual(1)
-  expect(external).toEqual([])
-  await page.getByRole('region', { name: 'Recently played' }).getByRole('link', { name: 'Play Pond Hop' }).click()
-  await expect(page).toHaveURL('.' + playPath('pond-hop'))
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'play')
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-score', '1')
+  const gameKey = `${starCatch.author}/${starCatch.name}`
+  expect(stored?.buckets?.guest?.games?.[gameKey]?.sessions).toBeGreaterThanOrEqual(1)
+  expect(stored?.buckets?.guest?.games?.[gameKey]?.playSeconds).toBeGreaterThanOrEqual(1)
+
+  await page.getByRole('region', { name: 'Recently played' }).getByRole('link', { name: 'Play Star Catch' }).click()
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   await expect(page.getByTestId('mini-player')).toHaveCount(0)
 })

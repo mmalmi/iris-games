@@ -21,13 +21,11 @@
   import type { Launch } from './game-import'
   import { discoverGames, downloadGame, isListingImage, type Listing, type LoadProgress } from './haps'
   import {
-    gameQuery,
     listingHash,
     playHash,
     profileHash,
     type ListingAddress,
   } from './haps-address'
-  import { pondPlayHash } from './router'
   import {
     ensureGraph,
     fetchPublisherContext,
@@ -48,7 +46,6 @@
     viewer: string | null
     saved: readonly string[]
     play: Launch
-    onNavigate?: (href: string, options?: { replace?: boolean }) => void
     onResumeGame?: (match: { author: string; packageName: string; nhash?: string }) => boolean
     onOpenStore: () => void
     onOpenSettings: () => void
@@ -63,7 +60,6 @@
     viewer,
     saved,
     play,
-    onNavigate,
     onResumeGame,
     onOpenStore,
     onOpenSettings,
@@ -298,16 +294,6 @@
       }
       progressLabel = 'Opening ' + (targetListing.title || formatGameTitle(targetListing.name)) + '…'
       noteGameAction(viewer, active, 'open')
-      const latest = gameQuery(targetListing)
-      const pinned = [shelf.pond].find(
-        (item) => item.query.startsWith(latest + '&nhash=') && item.version === targetListing.version,
-      )
-      if (pinned) {
-        const pondTarget = './' + pondPlayHash()
-        if (onNavigate) onNavigate(pondTarget)
-        else location.assign(pondTarget)
-        return
-      }
       const { files, nhash } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))
       signal.throwIfAborted()
       await play(files, playHash({ ...targetListing, nhash }))

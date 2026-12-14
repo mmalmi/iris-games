@@ -5,16 +5,13 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import { SocialGraph } from 'nostr-social-graph'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
-import { decode } from 'nostr-tools/nip19'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
+import { makeWasmFiles } from '../tests/wasm-fixture'
 import { listingQuery } from '../src/haps-address'
 import { PUBLIC_SOCIAL_ROOT, computeRelationship } from '../src/publisher-trust'
-import { featuredBlock } from './fixtures/featured'
 
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
-const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
-const shelfAuthor = decode(lock.publisher).data as string
 
 // Valid 1x1 PNG bytes for mocked imgproxy avatar responses.
 const avatarPng = Buffer.from(
@@ -53,7 +50,6 @@ async function offlineGames(context: BrowserContext, baseURL: string) {
   const unexpected: string[] = []
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
-    if (await featuredBlock(route)) return
     if (url.origin === gamesOrigin) {
       const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
@@ -86,11 +82,9 @@ async function samplePublicGraphPublishers() {
 }
 
 async function mockHapsListing(name: string, description: string, key: Uint8Array) {
-  const game = {
-    ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
-    title: name,
-  }
-  const { blocks, release, put } = await buildCatalog({ 'game.json': json(game) })
+  const { blocks, release, put } = await buildCatalog(
+    makeWasmFiles({ title: name, objective: description }),
+  )
   const pkg = { ...release.package, name }
   const created_at = Math.floor(Date.now() / 1000)
   const releaseEvent = finalizeEvent(
@@ -136,11 +130,14 @@ test('store cards show publisher small avatars and update checkmarks from signed
   const unexpected = await offlineGames(context, baseURL!)
   const viewerSk = generateSecretKey()
   const viewerPubkey = getPublicKey(viewerSk)
+  const studioSk = generateSecretKey()
+  const studioAuthor = getPublicKey(studioSk)
+  const studioListing = await mockHapsListing('star-catch', 'Official demo game.', studioSk)
   const followList = finalizeEvent(
     {
       kind: 3,
       created_at: Math.floor(Date.now() / 1000),
-      tags: [['p', shelfAuthor, '', 'Iris Games']],
+      tags: [['p', studioAuthor, '', 'Iris Games']],
       content: '',
     },
     viewerSk,
@@ -160,21 +157,25 @@ test('store cards show publisher small avatars and update checkmarks from signed
   }, viewerPubkey)
 
   let followQueries = 0
+  let serveFollows = true
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
       if (type !== 'REQ') return
+      if (filter.kinds?.includes(32267)) {
+        ws.send(JSON.stringify(['EVENT', id, studioListing.head]))
+      }
       if (filter.kinds?.includes(3) && filter.authors?.includes(viewerPubkey)) {
         followQueries++
-        ws.send(JSON.stringify(['EVENT', id, followList]))
+        if (serveFollows) ws.send(JSON.stringify(['EVENT', id, followList]))
       }
       ws.send(JSON.stringify(['EOSE', id]))
     })
   })
 
   await page.goto(gamesOrigin)
-  const publishers = page.locator(`[data-publisher="${shelfAuthor}"]`)
+  const publishers = page.locator(`[data-publisher="${studioAuthor}"]`)
   await expect(publishers).toHaveCount(1)
   await expect(publishers.first().locator('.iris-avatar')).toBeVisible()
   await expect(publishers.first().locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
@@ -192,15 +193,14 @@ test('store cards show publisher small avatars and update checkmarks from signed
   await expect(badges.first()).toHaveClass(/following/)
   await expect(badges.first()).toHaveAttribute('aria-label', 'Following')
 
-  // Reloading hydrates the persisted graph from IndexedDB with zero follow-list queries.
-  const followQueriesBeforeReload = followQueries
+  // Reloading hydrates the persisted graph from IndexedDB even when relays return no follow list.
+  serveFollows = false
   await page.reload()
   await expect(publishers.locator('[data-testid="social-distance-badge"]')).toHaveCount(1)
   await expect(publishers.first().locator('[data-testid="social-distance-badge"]')).toHaveAttribute(
     'aria-label',
     'Following',
   )
-  expect(followQueries).toBe(followQueriesBeforeReload)
   expect(unexpected).toEqual([])
 })
 

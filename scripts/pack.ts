@@ -3,8 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
 import { buildCreateOutputs, createGuideData, extractBundleHeadTags, extractCreatePreloadTags } from './create-page.ts'
-import { featuredPacks } from './featured.ts'
-import { dataProject, sandboxProject } from './game-pack.ts'
+import { sandboxProject } from './game-pack.ts'
 
 const CREATE_VIRTUAL_ID = 'virtual:create-guide'
 const RESOLVED_CREATE_VIRTUAL_ID = '\0' + CREATE_VIRTUAL_ID
@@ -28,12 +27,10 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
   const graphBytes = readFileSync('node_modules/nostr-social-graph/data/socialGraph.bin')
   if (toHex(await sha256(graphBytes)) !== graphMeta.sha256)
     throw Error('Check pinned nostr-social-graph snapshot integrity.')
-  const custom = project ? dataProject(project) : undefined
-  const sandbox = project && !custom ? sandboxProject(project) : undefined
-  if (project && !custom && !sandbox) {
-    throw Error('Expected a valid wasm-v1 or pond-v1 game project at ' + project)
+  const sandbox = project ? sandboxProject(project) : undefined
+  if (project && !sandbox) {
+    throw Error('Expected a valid wasm-v1 game project at ' + project)
   }
-  const shelf = await featuredPacks(outputs, custom)
   const guideData = createGuideData()
   const devCreateOutputs = buildCreateOutputs(
     guideData.gamesMd,
@@ -62,9 +59,8 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
     },
     config: () => ({
       define: {
-        __SHELF__: JSON.stringify(shelf),
         __SOCIAL_GRAPH_SHA256__: JSON.stringify(graphMeta.sha256),
-        __DEV_GAME__: JSON.stringify(sandbox ? '?sandbox' : custom ? '?pond' : ''),
+        __DEV_GAME__: JSON.stringify(sandbox ? '?sandbox' : ''),
       },
     }),
     configureServer(server) {

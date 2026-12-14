@@ -1,9 +1,13 @@
 import { once } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, test, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
 import { matchFilters, type Filter } from 'nostr-tools/filter'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
 import { WebSocket } from 'ws'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed.ts'
+import { makeWasmFiles } from '../tests/wasm-fixture.ts'
 
 // Disable LAN candidates so the loopback FIPS route carries the media.
 test.use({
@@ -112,8 +116,8 @@ async function expectPlayback(page: Page) {
 }
 
 for (const [visibility, game] of [
-  ['Link only', 'Pond Hop'],
-  ['Public', 'Pond Hop'],
+  ['Link only', 'Star Catch'],
+  ['Public', 'Star Catch'],
 ]) {
   test(
     visibility + ' ' + game + ' broadcast carries gameplay, chat and reactions across two isolated contexts',
@@ -124,11 +128,20 @@ for (const [visibility, game] of [
       const relay = new Relay()
       const guest = await browser.newContext({ serviceWorkers: 'block' })
       const seed = await startLocalFipsWebSocketSeed()
+      const dir = mkdtempSync(join(tmpdir(), 'iris-live-wasm-'))
       try {
+        const files = makeWasmFiles({ title: game, objective: 'Catch stars live.' })
+        writeFileSync(join(dir, 'game.json'), files['game.json'])
+        writeFileSync(join(dir, 'game.wasm'), files['game.wasm'])
         const hostNetwork = await isolate(page.context(), baseURL!, seed.url, relay)
         const viewerNetwork = await isolate(guest, baseURL!, seed.url, relay)
-        await page.goto('/?pond')
-        await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+        await page.goto('/')
+        await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+        await page.locator('input[webkitdirectory]').setInputFiles(dir)
+        await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+        hostNetwork.sockets.length = 0
+        relay.events.clear()
+        relay.wire.length = 0
         await page.keyboard.press('Shift+Tab')
         await button(page, 'Stream game').click()
         const mode = page.getByRole('radio', { name: visibility })
@@ -145,16 +158,12 @@ for (const [visibility, game] of [
         expect(!!secret).toBe(privateStream)
         await button(page, 'Close').click()
         await expect(page.getByTestId('overlay-live-pill')).toBeVisible()
-        if (game === 'Pond Hop') {
-          await page.keyboard.press('Space')
-          await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-score', '1')
-        }
         const viewer = await guest.newPage()
         viewer.on('pageerror', (error) => failures.push(error.message))
         if (!privateStream) {
           await viewer.goto('/?games')
           await button(viewer, 'Live streams').click()
-          const entry = viewer.getByRole('link', { name: /Pond Hop.*Player/ })
+          const entry = viewer.getByRole('link', { name: /Star Catch.*Player/ })
           await expect(entry).toHaveAttribute('href', './' + url.hash)
           await entry.click()
           await expect(viewer).toHaveURL(link)
@@ -172,7 +181,7 @@ for (const [visibility, game] of [
         expect(viewerNetwork.sockets.filter((u) => u.includes('/fips')).length).toBeGreaterThan(fipsBeforeWatch)
         expect(seed.connectedPeers().length).toBeGreaterThanOrEqual(Math.max(2, seedPeersBeforeWatch + 1))
         await page.keyboard.press('Shift+t')
-        const message = 'Greetings from the lily pads'
+        const message = 'Greetings from Star Catch'
         const input = page.getByLabel('Stream message')
         await expect(input).toBeFocused()
         await input.fill(message)
@@ -206,6 +215,7 @@ for (const [visibility, game] of [
         expect([...hostNetwork.blocked, ...viewerNetwork.blocked]).toEqual([])
         expect(failures).toEqual([])
       } finally {
+        rmSync(dir, { recursive: true, force: true })
         await Promise.all([guest.close(), page.close()])
         await seed.close()
       }

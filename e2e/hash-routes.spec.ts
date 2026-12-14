@@ -1,9 +1,9 @@
 import { expect, test } from '@playwright/test'
-import { readFileSync } from 'node:fs'
 import { fromHex } from '@hashtree/core'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { npubEncode } from 'nostr-tools/nip19'
 import { catalog, json, upload } from '../tests/haps-fixture'
+import { makeWasmFiles } from '../tests/wasm-fixture'
 import { listingHash, manifestHash, nhashHash, playHash, profileHash } from '../src/haps-address'
 
 test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted #/nhash revision all work client-side', async ({
@@ -13,14 +13,10 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   const authorPk = getPublicKey(authorSk)
   const authorNpub = npubEncode(authorPk)
 
-  const pondGame = {
-    ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
-    title: 'Aurora Pond',
-    points: 9,
-    perfectPoints: 12,
-  }
-  const { blocks, release, put } = await catalog({ 'game.json': json(pondGame) })
-  const pkg = { ...release.package, name: 'aurora-pond' }
+  const { blocks, release, put } = await catalog(
+    makeWasmFiles({ title: 'Aurora Star', objective: 'Catch northern lights.' }),
+  )
+  const pkg = { ...release.package, name: 'aurora-star' }
   const now = Math.floor(Date.now() / 1000)
   const releaseEvent = finalizeEvent(
     {
@@ -39,7 +35,7 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
       created_at: now,
       tags: [
         ['d', pkg.name],
-        ['name', 'Aurora Pond'],
+        ['name', 'Aurora Star'],
         ['t', 'haps'],
         ['t', 'iris-game'],
         ['haps_head', '1'],
@@ -47,7 +43,7 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
       content: JSON.stringify({
         schema: 'haps.package-head.v1',
         payload,
-        description: 'Hop across northern lights.',
+        description: 'Catch northern lights.',
         card: cid,
         releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: pkg.version }],
       }),
@@ -108,10 +104,10 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   await expect(profilePage.getByTestId('profile-page-about')).toContainText('Building tiny browser games on Haps.')
   await expect(profilePage).not.toContainText(/npub1|nhash1/i)
   await expect(profilePage.getByRole('button', { name: 'Copy profile link' })).toBeVisible()
-  const gameTile = profilePage.getByRole('link', { name: 'Aurora Pond', exact: true })
+  const gameTile = profilePage.getByRole('link', { name: 'Aurora Star', exact: true })
   await expect(gameTile).toBeVisible()
   await expect(gameTile).toHaveAttribute('href', './' + listHash)
-  expect(httpPaths.some((p) => p.includes(authorNpub) || p.includes('aurora-pond'))).toBe(false)
+  expect(httpPaths.some((p) => p.includes(authorNpub) || p.includes('aurora-star'))).toBe(false)
 
   // 2. Narrow mobile viewport (375px) on #/npub keeps zero horizontal overflow.
   await page.setViewportSize({ width: 375, height: 667 })
@@ -121,7 +117,7 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   // 3. Clicking a game on the profile page opens #/npub/game; clicking publisher navigates back to #/npub.
   await gameTile.click()
   await expect(page).toHaveURL(new RegExp(listHash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
-  await expect(page.getByRole('heading', { name: 'Aurora Pond' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Aurora Star' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Open in app' })).toHaveAttribute('href', 'iris-games://open/' + playUrl)
   await page.locator('.pub-trigger').click()
   await expect(page).toHaveURL(new RegExp(profHash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
@@ -129,21 +125,19 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
 
   // 4. Direct #/npub/game/play launches and pins to #/npub/game/play?nhash=...
   await page.goto('/' + playUrl)
-  const pond = page.locator('canvas[data-pond]')
-  await expect(pond).toHaveAttribute('data-state', 'ready')
+  const sandbox = page.locator('canvas[data-sandbox]')
+  await expect(sandbox).toHaveAttribute('data-state', 'ready')
+  await expect(page).toHaveTitle('Aurora Star · Iris Games')
   expect(new URL(page.url()).hash).toBe(pinPlay)
-  await page.keyboard.press('Space')
-  await expect(pond).toHaveAttribute('data-score', '9')
 
   // 5. Cold-loading direct #/nhash1... immutable (CHK-encrypted) revision launches with ZERO Nostr relay queries and ZERO nhash in HTTP requests.
   await page.goto('about:blank')
   const relayCountBeforeNhash = relayReqs.length
   const httpCountBeforeNhash = httpPaths.length
   await page.goto('/' + directNhash)
-  await expect(pond).toHaveAttribute('data-state', 'ready')
+  await expect(sandbox).toHaveAttribute('data-state', 'ready')
+  await expect(page).toHaveTitle('Aurora Star · Iris Games')
   expect(new URL(page.url()).hash).toBe(directNhash)
-  await page.keyboard.press('Space')
-  await expect(pond).toHaveAttribute('data-score', '9')
   expect(relayReqs.slice(relayCountBeforeNhash)).toEqual([])
   expect(httpPaths.slice(httpCountBeforeNhash).some((p) => p.includes(pinNhash))).toBe(false)
 

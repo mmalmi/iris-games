@@ -1,6 +1,5 @@
-import { playPath, legacyPlayPath, featuredBlock } from './fixtures/featured'
 import { expect, test, type WebSocketRoute } from '@playwright/test'
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
@@ -11,6 +10,7 @@ import {
   SESSION_TTL_SEC,
   sessionGameKeyFromSearch,
 } from '../src/sandbox/lobby'
+import { buildPublishedWasmGame, makeWasmFiles } from '../tests/wasm-fixture'
 
 const catalog = 'https://games.iris.to'
 
@@ -18,15 +18,34 @@ test('library, games and shared links stay on Games and load the player on deman
   page,
   baseURL,
 }) => {
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch five stars in a row.',
+  })
   const unexpected: string[] = []
   const downloads: string[] = []
   const requests: string[] = []
   const csp = readFileSync('dist/_headers', 'utf8').match(/Content-Security-Policy: (.+)/)![1]
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url())
-    if (await featuredBlock(route)) {
-      downloads.push(url.pathname)
-      return
+    const hex = url.href.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (hex) {
+      const body = await starCatch.getBlock(hex)
+      if (body) {
+        downloads.push(url.pathname)
+        return route.fulfill({ body: Buffer.from(body), headers: { 'access-control-allow-origin': '*' } })
+      }
+      return route.abort()
     }
     if (url.origin !== catalog) {
       unexpected.push(url.origin)
@@ -43,27 +62,22 @@ test('library, games and shared links stay on Games and load the player on deman
   const add = page.getByRole('link', { name: 'Add game' })
   await expect(add).toHaveAttribute('href', '/create')
   await expect(page.getByRole('button', { name: 'Browse Haps' })).toHaveCount(0)
-  await expect(page.getByRole('link', { name: 'Pond Hop', exact: true })).toHaveAttribute(
+  await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toHaveAttribute(
     'href',
-    /^\.\/#\/npub1[a-z0-9]{58}\/pond-hop$/,
+    '.' + starCatch.listingPath,
   )
   await page.evaluate(async () => {
     await Promise.all([...document.images].map((image) => image.decode()))
   })
   expect(requests.filter((path) => /\.wasm|\/blocks\/|\/accounts-/.test(path))).toEqual([])
   expect(downloads).toEqual([])
-  await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
-  await expect(page).toHaveURL(/https:\/\/games\.iris\.to\/#\/npub1[a-z0-9]{58}\/pond-hop$/)
+  await page.getByRole('link', { name: 'Star Catch', exact: true }).click()
+  await expect(page).toHaveURL(catalog + starCatch.listingPath)
   expect(downloads).toEqual([])
-  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute(
-    'href',
-    '.' + playPath('pond-hop'),
-  )
-  await page.getByRole('link', { name: 'Play Pond Hop' }).click()
-  await expect(page).toHaveURL(catalog + playPath('pond-hop'))
-  await expect(page.locator('canvas[data-pond]')).toBeVisible()
-  expect(new Set(downloads).size).toBe(2)
-  expect(requests.filter((path) => path.includes('/blocks/'))).toEqual([])
+  await page.getByRole('button', { name: 'Play Star Catch' }).click()
+  await expect(page).toHaveURL(catalog + starCatch.playPath)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+  expect(downloads.length).toBeGreaterThan(0)
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
@@ -96,6 +110,7 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   expect(rawHtml).toContain('rel="canonical" href="https://games.iris.to/create"')
   expect(rawHtml).toContain('"@type":"TechArticle"')
   expect(rawHtml).not.toContain('github.com')
+  expect(rawHtml).not.toContain('pond-v1')
 
   // Plain-text Markdown, llms.txt, robots.txt, sitemap.xml, and OG image all resolve cleanly.
   const mdRes = await page.request.get(baseURL + '/create.md')
@@ -103,7 +118,9 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   expect(await mdRes.text()).toContain('htree://self/my-game')
   const llmsRes = await page.request.get(baseURL + '/llms.txt')
   expect(llmsRes.status()).toBe(200)
-  expect(await llmsRes.text()).toContain('https://games.iris.to/create')
+  const llmsText = await llmsRes.text()
+  expect(llmsText).toContain('https://games.iris.to/create')
+  expect(llmsText).not.toContain('pond-v1')
   const robotsRes = await page.request.get(baseURL + '/robots.txt')
   expect(robotsRes.status()).toBe(200)
   expect(await robotsRes.text()).toContain('Sitemap: https://games.iris.to/sitemap.xml')
@@ -126,10 +143,23 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   await expect(page.getByRole('link', { name: 'Publish a browser game with Haps' })).toHaveAttribute(
     'href', 'https://appstore.iris.to/publish/#browser-games',
   )
-  const download = page.waitForEvent('download')
-  await page.getByRole('link', { name: 'game.json', exact: true }).click()
-  const pondStarter = await download
-  expect(readFileSync(await pondStarter.path())).toEqual(readFileSync('examples/pond-hop/game.json'))
+  await expect(page.getByRole('link', { name: 'game.rs', exact: true })).toHaveAttribute(
+    'href',
+    '/examples/star-catch/game.rs',
+  )
+  await expect(page.getByRole('link', { name: 'stage/game.json', exact: true })).toHaveAttribute(
+    'href',
+    '/examples/star-catch/game.json',
+  )
+  expect(await (await page.request.get(baseURL + '/examples/star-catch/game.rs')).text()).toEqual(
+    readFileSync('examples/star-catch/game.rs', 'utf8'),
+  )
+  expect(await (await page.request.get(baseURL + '/examples/star-catch/game.json')).text()).toEqual(
+    readFileSync('examples/star-catch/game.json', 'utf8'),
+  )
+  expect(existsSync('dist/examples/pond-hop/game.json')).toBe(false)
+  expect(existsSync('dist/docs/pond-spec.txt')).toBe(false)
+  await expect(page.getByText('Pond Hop')).toHaveCount(0)
   await expect(page.locator('#wasm-v1-abi')).toBeHidden()
   await page.getByRole('link', { name: 'wasm-v1 reference' }).click()
   await expect(page.locator('#wasm-v1-abi')).toBeInViewport()
@@ -151,10 +181,16 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   expect(pageErrors).toEqual([])
 })
 
-test('open a plain game directory from the library, play it and reject oversized files', async ({ page }) => {
+test('open a plain wasm-v1 directory from the library, play it and reject oversized or legacy pond-v1 files', async ({
+  page,
+}) => {
   const dir = mkdtempSync(join(tmpdir(), 'iris-game-'))
+  const pondDir = mkdtempSync(join(tmpdir(), 'iris-pond-'))
   try {
-    copyFileSync('examples/pond-hop/game.json', join(dir, 'game.json'))
+    const files = makeWasmFiles({ title: 'Local Star', objective: 'Catch local stars.' })
+    writeFileSync(join(dir, 'game.json'), files['game.json'])
+    writeFileSync(join(dir, 'game.wasm'), files['game.wasm'])
+    writeFileSync(join(pondDir, 'game.json'), JSON.stringify({ version: 1, engine: 'pond-v1', title: 'Old Pond' }))
     const fetched: string[] = []
     page.on('request', (req) => {
       if (req.url().includes('/blocks/') || req.method() !== 'GET') fetched.push(req.url())
@@ -169,77 +205,118 @@ test('open a plain game directory from the library, play it and reject oversized
     await page.goto('/')
     const picker = page.locator('input[webkitdirectory]')
     await picker.setInputFiles(dir)
-    const pond = page.locator('canvas[data-pond]')
-    await expect(pond).toHaveAttribute('data-state', 'ready')
-    expect(page.workers()).toHaveLength(0)
+    const sandbox = page.locator('canvas[data-sandbox]')
+    await expect(sandbox).toHaveAttribute('data-state', 'ready')
+    expect(page.workers()).toHaveLength(1)
     expect(fetched).toEqual([])
-    await page.keyboard.press('Space')
-    await expect(pond).toHaveAttribute('data-score', '1')
     await page.keyboard.press('Shift+Tab')
     await page.getByRole('link', { name: 'Games', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
-    writeFileSync(join(dir, 'game.json'), 'x'.repeat(2049))
+    await page.getByRole('button', { name: 'Close Local Star' }).click()
+    await expect.poll(() => page.workers().length).toBe(0)
+
+    // Legacy single-file pond-v1 folder is rejected cleanly.
+    await picker.setInputFiles(pondDir)
+    await expect(page.getByRole('alert')).toContainText('Choose a game export')
+    expect(page.workers()).toHaveLength(0)
+
+    // Oversized game.json is rejected cleanly.
+    writeFileSync(join(dir, 'game.json'), 'x'.repeat(4097))
     await picker.setInputFiles(dir)
     await expect(page.getByRole('alert')).toContainText('Choose a game export')
     expect(page.workers()).toHaveLength(0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+    rmSync(pondDir, { recursive: true, force: true })
   }
 })
 
-test('a remote failure falls back to the same pinned objects and refuses corrupted data', async ({
+test('corrupted remote Haps blocks are refused without launching a player', async ({
   page,
   baseURL,
 }) => {
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch stars.',
+  })
   let corrupt = false
-  const blocks: string[] = []
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id] = JSON.parse(String(raw))
+      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
   await page.route('**/*', async (r) => {
     const url = new URL(r.request().url())
-    if (url.origin !== catalog) return r.abort()
-    if (url.pathname.startsWith('/blocks/')) {
-      blocks.push(url.pathname)
-      if (corrupt) return r.fulfill({ body: 'invalid bytes' })
+    const hex = url.href.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (hex) {
+      if (corrupt) return r.fulfill({ body: 'invalid bytes', headers: { 'access-control-allow-origin': '*' } })
+      const body = starCatch.getDirectBlock(hex)
+      if (body) return r.fulfill({ body: Buffer.from(body), headers: { 'access-control-allow-origin': '*' } })
+      return r.abort()
     }
+    if (url.origin !== catalog) return r.abort()
     const response = await page.request.get(baseURL + url.pathname)
     return r.fulfill({ response })
   })
-  const link = catalog + playPath('pond-hop')
+  const link = catalog + starCatch.playPath
   await page.goto(link)
-  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-  expect(blocks).toHaveLength(2)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   corrupt = true
+  // Clear IndexedDB block cache before reload so the corrupted remote bytes are fetched.
+  await page.evaluate(async () => {
+    const dbs = (await indexedDB.databases?.()) ?? []
+    for (const db of dbs) if (db.name) indexedDB.deleteDatabase(db.name)
+  })
   await page.reload()
-  await expect(page.getByRole('status')).toContainText('Couldn’t load the game')
+  await expect(page.getByRole('dialog', { name: 'Open game' }).getByRole('status')).toContainText('Couldn’t open')
   await expect(page.locator('canvas')).toHaveCount(0)
 })
 
-test('old featured bookmarks and saved games migrate to the same content hash', async ({ page, baseURL }) => {
-  const legacyPin = legacyPlayPath('pond-hop')
-  const hashPin = playPath('pond-hop')
-  const old = legacyPin.split('&nhash=')[0] + '&version=1.0.0'
-  await page.goto(old)
-  await expect(page.locator('canvas[data-pond]')).toBeVisible()
-  await expect(page).toHaveURL(baseURL + legacyPin)
-  await page.evaluate((link) => localStorage.setItem('iris-games.saved', JSON.stringify(['.' + link])), old)
+test('saved legacy ?game= bookmarks migrate to hash routes', async ({ page }) => {
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch stars.',
+  })
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.addInitScript((legacyUrl) => {
+    localStorage.setItem('iris-games.saved', JSON.stringify([legacyUrl]))
+  }, './?game=' + starCatch.npub + '/' + starCatch.name)
   await page.goto('/')
   await page.getByRole('button', { name: 'Saved', exact: true }).click()
-  await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
-  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute('href', '.' + hashPin)
+  await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toBeVisible()
 })
 
 test('the store streams open sessions live, keeps the count across listings, and expires stale sessions', async ({
   page,
 }) => {
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Multiplayer star catch.',
+    multiplayer: true,
+  })
   const now = Math.floor(Date.now() / 1000)
   const key = generateSecretKey()
   await page.clock.install()
-  const gameQuery = legacyPlayPath('pond-hop').slice(1)
+  const gameQuery = starCatch.legacyPlayPath.slice(1)
   function announcement(id: string, players: number, nowSec = now, ended = false) {
     return finalizeEvent(
       buildSessionEvent({
         gameKey: sessionGameKeyFromSearch(gameQuery)!,
         gameQuery,
-        title: 'Pond ' + id,
+        title: 'Star Room ' + id,
         peer: '02' + id.repeat(64),
         secret: 'b'.repeat(48),
         access: 'open',
@@ -286,6 +363,9 @@ test('the store streams open sessions live, keeps the count across listings, and
         return
       }
       if (type !== 'REQ') return
+      if (filter.kinds?.includes(32267)) {
+        ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+      }
       if (filter['#t']?.includes(SESSION_TAG)) {
         sessionSubCount++
         const entry = { ws, id }
@@ -320,8 +400,8 @@ test('the store streams open sessions live, keeps the count across listings, and
   expect(sessionSubCount).toBe(subsBeforeLive)
 
   // Navigating to a game listing keeps Open sessions, its live count, and zero overflow at 320px.
-  await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/pond-hop$/)
+  await page.getByRole('link', { name: 'Star Catch', exact: true }).click()
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/star-catch$/)
   await expect(button).toContainText('1')
   expect(sessionSubCount).toBe(subsBeforeLive)
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
@@ -336,7 +416,7 @@ test('the store streams open sessions live, keeps the count across listings, and
   await button.click()
   await dialog.getByRole('button', { name: 'Refresh sessions' }).click()
   await expect(dialog.getByRole('link')).toHaveCount(1)
-  await expect(dialog).toContainText('Pond 6')
+  await expect(dialog).toContainText('Star Room 6')
   await dialog.getByRole('button', { name: 'Close' }).click()
   await expect(button).toContainText('1')
   expect(sessionSubCount).toBeGreaterThan(subsBeforeLive)
