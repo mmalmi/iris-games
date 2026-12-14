@@ -9,8 +9,14 @@
   import Icon from './Icon.svelte'
   import ProgressBar from './ProgressBar.svelte'
   import Publisher from './Publisher.svelte'
+  import SwipeCarousel from './SwipeCarousel.svelte'
   import { gameLibrary, settingsRoute } from './entries'
   import { createGalleryPreloader } from './gallery-preload'
+  import {
+    horizontalDragScroll,
+    scrollStripByPage,
+    type HorizontalDragState,
+  } from './swipe-carousel'
   import type { Launch } from './game-import'
   import { discoverGames, downloadGame, isListingImage, type Listing, type LoadProgress } from './haps'
   import { gameQuery, listingQuery, type ListingAddress } from './haps-address'
@@ -88,6 +94,14 @@
   let activeLaunch: AbortController | null = null
   let failedCover = $state(false)
   let previewIndex = $state<number | null>(null)
+  let shotsStrip = $state<HTMLDivElement | null>(null)
+  let shotsScroll = $state<HorizontalDragState>({
+    scrollable: false,
+    canScrollLeft: false,
+    canScrollRight: false,
+    dragging: false,
+  })
+  let lightboxCarousel = $state<SwipeCarousel<string> | undefined>(undefined)
   let copiedKind = $state<'' | 'listing' | 'play'>('')
   let copyTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -322,10 +336,12 @@
       previewIndex = null
     } else if (e.key === 'ArrowLeft' && gallery.length > 1) {
       e.preventDefault()
-      previewIndex = (previewIndex + gallery.length - 1) % gallery.length
+      if (lightboxCarousel) lightboxCarousel.navigate(-1)
+      else previewIndex = (previewIndex + gallery.length - 1) % gallery.length
     } else if (e.key === 'ArrowRight' && gallery.length > 1) {
       e.preventDefault()
-      previewIndex = (previewIndex + 1) % gallery.length
+      if (lightboxCarousel) lightboxCarousel.navigate(1)
+      else previewIndex = (previewIndex + 1) % gallery.length
     }
   }
 </script>
@@ -527,8 +543,46 @@
 
     {#if gallery.length}
       <section class="panel" aria-label="Screenshots">
-        <h3>Screenshots</h3>
-        <div class="shots" role="region" aria-label="Screenshots">
+        <div class="shots-head">
+          <h3>Screenshots</h3>
+          {#if shotsScroll.scrollable}
+            <div class="shots-nav">
+              <button
+                type="button"
+                class="strip-btn"
+                aria-label="Scroll screenshots left"
+                disabled={!shotsScroll.canScrollLeft}
+                onclick={() => scrollStripByPage(shotsStrip, -1)}
+              >
+                <Icon name="left" size={15} />
+              </button>
+              <button
+                type="button"
+                class="strip-btn"
+                aria-label="Scroll screenshots right"
+                disabled={!shotsScroll.canScrollRight}
+                onclick={() => scrollStripByPage(shotsStrip, 1)}
+              >
+                <Icon name="right" size={15} />
+              </button>
+            </div>
+          {/if}
+        </div>
+        <div
+          class="shots"
+          class:scrollable={shotsScroll.scrollable}
+          class:dragging={shotsScroll.dragging}
+          role="region"
+          aria-label="Screenshots"
+          data-testid="screenshots-strip"
+          bind:this={shotsStrip}
+          use:horizontalDragScroll={{
+            key: gallery.length,
+            onStateChange: (next) => {
+              shotsScroll = next
+            },
+          }}
+        >
           {#each gallery as shot, i (shot)}
             <button
               type="button"
@@ -553,6 +607,7 @@
                   alt={`${resolvedGame.name} screenshot ${i + 1}`}
                   width="520"
                   height="292"
+                  draggable="false"
                 />
               {/if}
             </button>
@@ -586,29 +641,45 @@
       aria-modal="true"
       aria-label="Screenshot preview"
       onclick={(e) => {
-        if (e.target === e.currentTarget) previewIndex = null
+        if (e.target === e.currentTarget && !lightboxCarousel?.isClickSuppressed()) {
+          previewIndex = null
+        }
       }}
     >
       <div class="lightbox-frame">
         <div class="lightbox-stage">
-          {#if isListingImage(gallery[previewIndex])}
-            <ProxyImg
-              src={gallery[previewIndex]}
-              alt={`${resolvedGame?.name ?? 'Game'} screenshot ${previewIndex + 1}`}
-              width={LIGHTBOX_WIDTH}
-              height={LIGHTBOX_HEIGHT}
-              {imgProxy}
-              loadOriginalIfProxyFails={false}
-              loading="eager"
-              class="lightbox-img"
-            />
-          {:else}
-            <img
-              class="lightbox-img"
-              src={gallery[previewIndex]}
-              alt={`${resolvedGame?.name ?? 'Game'} screenshot ${previewIndex + 1}`}
-            />
-          {/if}
+          <SwipeCarousel
+            bind:this={lightboxCarousel}
+            items={gallery}
+            index={previewIndex}
+            keyOf={(shot) => shot}
+            testId="screenshot-carousel"
+            class="lightbox-carousel"
+            slideClass="lightbox-slide"
+            onIndexChange={(next) => (previewIndex = next)}
+          >
+            {#snippet slide(entry)}
+              {#if isListingImage(entry.item)}
+                <ProxyImg
+                  src={entry.item}
+                  alt={`${resolvedGame?.name ?? 'Game'} screenshot ${entry.index + 1}`}
+                  width={LIGHTBOX_WIDTH}
+                  height={LIGHTBOX_HEIGHT}
+                  {imgProxy}
+                  loadOriginalIfProxyFails={false}
+                  loading="eager"
+                  class={entry.position === 0 ? 'lightbox-img' : 'lightbox-img-preload'}
+                />
+              {:else}
+                <img
+                  class={entry.position === 0 ? 'lightbox-img' : 'lightbox-img-preload'}
+                  src={entry.item}
+                  alt={`${resolvedGame?.name ?? 'Game'} screenshot ${entry.index + 1}`}
+                  draggable="false"
+                />
+              {/if}
+            {/snippet}
+          </SwipeCarousel>
         </div>
         <div class="lightbox-bar">
           {#if gallery.length > 1}
@@ -616,7 +687,7 @@
               type="button"
               class="lb-btn"
               aria-label="Previous screenshot"
-              onclick={() => (previewIndex = (previewIndex! + gallery.length - 1) % gallery.length)}
+              onclick={() => lightboxCarousel?.navigate(-1)}
               ><Icon name="left" size={16} /></button
             >
             <span>{previewIndex + 1} / {gallery.length}</span>
@@ -624,7 +695,7 @@
               type="button"
               class="lb-btn"
               aria-label="Next screenshot"
-              onclick={() => (previewIndex = (previewIndex! + 1) % gallery.length)}
+              onclick={() => lightboxCarousel?.navigate(1)}
               ><Icon name="right" size={16} /></button
             >
           {/if}
@@ -1026,12 +1097,70 @@
     display: grid;
     gap: 14px;
   }
+  .shots-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 32px;
+  }
+  .shots-nav {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .strip-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: 0;
+    background: #ffffff10;
+    color: inherit;
+    flex: none;
+    transition: background 0.15s;
+  }
+  .strip-btn:disabled {
+    opacity: 0.35;
+  }
+  .strip-btn:enabled {
+    cursor: pointer;
+  }
+  .strip-btn:enabled:hover {
+    background: #ffffff24;
+  }
+  .strip-btn:focus-visible {
+    outline: 2px solid var(--lime);
+    outline-offset: -2px;
+  }
   .shots {
     display: flex;
     gap: 12px;
     overflow-x: auto;
-    padding-bottom: 4px;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
     scroll-snap-type: x proximity;
+    -webkit-overflow-scrolling: touch;
+  }
+  .shots::-webkit-scrollbar {
+    display: none;
+  }
+  .shots.scrollable {
+    cursor: grab;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .shots.scrollable .shot {
+    cursor: grab;
+  }
+  .shots.dragging {
+    scroll-snap-type: none;
+    cursor: grabbing;
+  }
+  .shots.dragging .shot {
+    cursor: grabbing;
   }
   .shot {
     padding: 0;
@@ -1052,6 +1181,8 @@
     height: 100%;
     object-fit: cover;
     display: block;
+    -webkit-user-drag: none;
+    user-select: none;
   }
   .shot:hover {
     box-shadow: inset 0 0 0 1.5px var(--lime);
@@ -1104,14 +1235,23 @@
     max-height: 90dvh;
   }
   .lightbox-stage {
-    display: grid;
-    place-items: center;
+    position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
     max-height: calc(90dvh - 56px);
   }
+  .lightbox-stage :global(.lightbox-carousel) {
+    width: 100%;
+    height: 100%;
+    border-radius: 14px;
+  }
+  .lightbox-stage :global(.lightbox-slide) {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
   .lightbox-stage :global(.lightbox-img),
-  .lightbox-stage .lightbox-img {
+  .lightbox-stage :global(.lightbox-img-preload) {
     max-width: 100%;
     max-height: 100%;
     width: auto;

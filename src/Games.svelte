@@ -4,6 +4,7 @@
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
+  import SwipeCarousel from './SwipeCarousel.svelte'
   import OpenSessions from './sandbox/OpenSessions.svelte'
   import RecentlyPlayed from './RecentlyPlayed.svelte'
   import Community from './Community.svelte'
@@ -693,73 +694,100 @@
       {/await}
     {:else}
     <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
-      {#if isListingImage(hero.hero)}
-        <ProxyImg
-          src={hero.hero}
-          alt=""
-          ariaHidden={true}
-          width={1470}
-          height={600}
-          {imgProxy}
-          loadOriginalIfProxyFails={false}
-          loading="eager"
-          class="hero-img"
-        />
-      {:else if hero.hero}
-        <img alt="" src={hero.hero} width="1470" height="600" fetchpriority="high" />
-      {/if}
-      <div class="copy" aria-live="polite">
-        <span class="feature"><Icon name="star" size={15} />Featured game</span>
-        <h2>{hero.name}</h2>
-        <p>{hero.description}</p>
-        <div class="cta">
-          <a
-            class="primary"
-            aria-label="Play featured game"
-            href={hero.listing ? './' + listingQuery({ author: hero.author, name: hero.packageName }) : hero.url}
-            onclick={(e) => {
-              if (hero.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
-                e.preventDefault()
-                openListingGame(hero)
-              } else {
-                noteGameAction(activeViewer, hero, 'open')
-              }
-            }}><Icon name="play" size={16} /> Play now</a
-          >
-          <button
-            class="round"
-            title="Invite to play (J)"
-            aria-label="Invite to play"
-            aria-keyshortcuts="J"
-            onclick={() => {
-              noteGameAction(activeViewer, hero, 'invite')
-              social.show('invite')
-            }}><Icon name="friends" /> Invite</button
-          >
-        </div>
-      </div>
-      <div class="flip">
-        {#each heroGames as g, i}
-          <button
-            class="dot"
-            class:current={index % heroGames.length === i}
-            aria-pressed={index % heroGames.length === i}
-            aria-label={'Feature ' + g.name}
-            onclick={() => (index = i)}
-          ></button>
-        {/each}
-        <button
-          class="arrow"
-          aria-label="Previous featured game"
-          onclick={() => (index = (index + heroGames.length - 1) % heroGames.length)}
-          ><Icon name="left" size={16} /></button
-        >
-        <button
-          class="arrow"
-          aria-label="Next featured game"
-          onclick={() => (index = (index + 1) % heroGames.length)}><Icon name="right" size={16} /></button
-        >
-      </div>
+      <SwipeCarousel
+        items={heroGames}
+        index={heroGames.length ? index % heroGames.length : 0}
+        keyOf={(g) => g.key}
+        testId="featured-carousel"
+        class="hero-carousel"
+        slideClass="hero-slide"
+        keyboardNav
+        onIndexChange={(next) => (index = next)}
+      >
+        {#snippet slide(entry)}
+          {@const item = entry.item}
+          {#if isListingImage(item.hero)}
+            <ProxyImg
+              src={item.hero}
+              alt=""
+              ariaHidden={true}
+              width={1470}
+              height={600}
+              {imgProxy}
+              loadOriginalIfProxyFails={false}
+              loading="eager"
+              class="hero-img"
+            />
+          {:else if item.hero}
+            <img
+              class="hero-img"
+              alt=""
+              src={item.hero}
+              width="1470"
+              height="600"
+              draggable="false"
+              fetchpriority={entry.position === 0 ? 'high' : undefined}
+            />
+          {/if}
+          <div class="copy" aria-live={entry.position === 0 ? 'polite' : undefined}>
+            <span class="feature"><Icon name="star" size={15} />Featured game</span>
+            <h2>{item.name}</h2>
+            <p>{item.description}</p>
+            <div class="cta">
+              <a
+                class="primary"
+                aria-label="Play featured game"
+                draggable="false"
+                href={item.listing ? './' + listingQuery({ author: item.author, name: item.packageName }) : item.url}
+                onclick={(e) => {
+                  if (item.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                    e.preventDefault()
+                    openListingGame(item)
+                  } else {
+                    noteGameAction(activeViewer, item, 'open')
+                  }
+                }}><Icon name="play" size={16} /> Play now</a
+              >
+              <button
+                class="round"
+                title="Invite to play (J)"
+                aria-label="Invite to play"
+                aria-keyshortcuts="J"
+                onclick={() => {
+                  noteGameAction(activeViewer, item, 'invite')
+                  social.show('invite')
+                }}><Icon name="friends" /> Invite</button
+              >
+            </div>
+          </div>
+        {/snippet}
+        {#snippet overlay({ index: activeIndex, navigate, goTo })}
+          {#if heroGames.length > 1}
+            <div class="flip" data-carousel-control>
+              {#each heroGames as g, i (g.key)}
+                <button
+                  class="dot"
+                  class:current={activeIndex === i}
+                  aria-pressed={activeIndex === i}
+                  aria-label={'Feature ' + g.name}
+                  onclick={() => goTo(i)}
+                ></button>
+              {/each}
+              <button
+                class="arrow"
+                aria-label="Previous featured game"
+                onclick={() => navigate(-1)}
+                ><Icon name="left" size={16} /></button
+              >
+              <button
+                class="arrow"
+                aria-label="Next featured game"
+                onclick={() => navigate(1)}><Icon name="right" size={16} /></button
+              >
+            </div>
+          {/if}
+        {/snippet}
+      </SwipeCarousel>
     </section>
     <section aria-label="Game library">
       <div class="filter">
@@ -1165,38 +1193,49 @@
     border-radius: 24px;
     position: relative;
     height: clamp(340px, 34vw, 436px);
-    display: flex;
-    align-items: center;
     background: #10132b;
   }
-  .hero > img,
+  .hero :global(.hero-carousel) {
+    width: 100%;
+    height: 100%;
+  }
+  .hero :global(.hero-slide) {
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+    background: #10132b;
+  }
   .hero :global(.hero-img),
-  .hero:before,
+  .hero :global(.hero-slide):before,
   .hero:after {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
+  }
+  .hero :global(.hero-img) {
     object-fit: cover;
     object-position: 70% 40%;
-    z-index: -2;
+    z-index: 0;
   }
-  .hero:before,
+  .hero :global(.hero-slide):before {
+    content: '';
+    z-index: 1;
+    pointer-events: none;
+    background:
+      linear-gradient(0deg, #07091b5c, transparent 25%),
+      linear-gradient(90deg, #090b21eb, #0c102598 34%, transparent 65%);
+  }
   .hero:after {
     content: '';
-    z-index: -1;
-    background: linear-gradient(90deg, #090b21eb, #0c102598 34%, transparent 65%);
-  }
-  .hero:after {
-    z-index: 0;
+    z-index: 3;
     pointer-events: none;
     border-radius: inherit;
     box-shadow: inset 0 0 0 1px #ffffff18;
-    background: linear-gradient(0deg, #07091b5c, transparent 25%);
   }
   .copy {
     position: relative;
-    z-index: 1;
+    z-index: 2;
     margin-left: 5.5%;
     width: 40%;
   }
@@ -1258,7 +1297,7 @@
     position: absolute;
     right: 24px;
     bottom: 22px;
-    z-index: 1;
+    z-index: 4;
   }
   .arrow {
     border-radius: 50%;
@@ -1699,17 +1738,19 @@
       height: 30px;
     }
     .hero {
-      align-items: flex-end;
       height: clamp(348px, 94vw, 410px);
       border-radius: 19px;
     }
-    .hero > img,
+    .hero :global(.hero-slide) {
+      align-items: flex-end;
+    }
     .hero :global(.hero-img) {
       height: 84%;
       object-position: 72% 29%;
     }
-    .hero:before {
+    .hero :global(.hero-slide):before {
       background:
+        linear-gradient(0deg, #07091b5c, transparent 25%),
         linear-gradient(0deg, #0b0e22 16%, #0b0e22c2 35%, transparent 75%),
         linear-gradient(50deg, #0b0e22b0, transparent 65%);
     }

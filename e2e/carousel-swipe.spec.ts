@@ -1,0 +1,303 @@
+import { expect, test, type Locator, type Page } from '@playwright/test'
+import { readFileSync } from 'node:fs'
+import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
+import { catalog, json, upload } from '../tests/haps-fixture'
+import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
+import { playPath } from './fixtures/featured'
+
+const svgFor = (color: string, label: string) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450"><rect width="800" height="450" fill="${color}"/><text x="400" y="235" text-anchor="middle" fill="#fff" font-size="48" font-family="sans-serif">${label}</text></svg>`
+
+async function listingWithScreenshots(page: Page, shots: string[]) {
+  const key = generateSecretKey()
+  const game = {
+    ...JSON.parse(readFileSync('examples/pond-hop/game.json', 'utf8')),
+    title: 'Swipe Gallery',
+  }
+  const { blocks, release, put } = await catalog({ 'game.json': json(game) })
+  const pkg = release.package
+  const created_at = Math.floor(Date.now() / 1000)
+  const event = finalizeEvent(
+    {
+      kind: 30078,
+      created_at,
+      tags: [['d', 'haps/release/game/1.0.0/iris-game-v1']],
+      content: JSON.stringify(release),
+    },
+    key,
+  )
+  const cid = await put(json(event))
+  const { payload } = await upload(blocks)
+  const head = finalizeEvent(
+    {
+      kind: 32267,
+      created_at,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Swipe Gallery'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+        ...shots.map((url) => ['image', url]),
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: 'Gallery swipe and drag test fixture.',
+        card: cid,
+        releases: [{ id: event.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    key,
+  )
+
+  const requests: string[] = []
+  await page.routeWebSocket('**/*', (ws) => {
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter.kinds?.[0] === 32267) {
+        ws.send(JSON.stringify(['EVENT', id, head]))
+      } else if (filter.kinds?.[0] === SESSION_KIND && filter['#t']?.[0] === SESSION_TAG) {
+        // No sessions needed.
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+
+  const colors = ['#1e3a8a', '#0f766e', '#7c2d12', '#6b21a8']
+  await page.route(/^https:/, async (route) => {
+    const url = route.request().url()
+    requests.push(url)
+    if (url.startsWith('https://imgproxy.iris.to/')) {
+      const encoded = url.split('/').at(-1) ?? ''
+      const decoded = Buffer.from(encoded, 'base64url').toString('utf8')
+      const idx = Math.max(0, shots.indexOf(decoded))
+      return route.fulfill({
+        contentType: 'image/svg+xml',
+        headers: { 'cache-control': 'public, max-age=31536000, immutable' },
+        body: svgFor(colors[idx % colors.length], `Shot ${idx + 1}`),
+      })
+    }
+    return route.abort()
+  })
+
+  return { requests }
+}
+
+async function mouseDrag(page: Page, locator: Locator, deltaX: number, deltaY = 0, steps = 8) {
+  await locator.scrollIntoViewIfNeeded()
+  const box = (await locator.boundingBox())!
+  const startX = box.x + box.width * 0.65
+  const startY = box.y + box.height * 0.5
+  await page.mouse.move(startX, startY)
+  await page.mouse.down()
+  await page.mouse.move(startX + deltaX, startY + deltaY, { steps })
+  await page.mouse.up()
+}
+
+async function dispatchTouchSwipe(locator: Locator, deltaX: number, deltaY = 0) {
+  await locator.scrollIntoViewIfNeeded()
+  const box = (await locator.boundingBox())!
+  const startX = Math.round(box.x + box.width * 0.6)
+  const startY = Math.round(box.y + box.height * 0.5)
+  const base = { pointerId: 7, pointerType: 'touch', isPrimary: true, button: 0 }
+  await locator.dispatchEvent('pointerdown', { ...base, clientX: startX, clientY: startY })
+  await locator.dispatchEvent('pointermove', {
+    ...base,
+    clientX: startX + Math.round(deltaX * 0.35),
+    clientY: startY + Math.round(deltaY * 0.35),
+  })
+  await locator.dispatchEvent('pointermove', { ...base, clientX: startX + deltaX, clientY: startY + deltaY })
+  await locator.dispatchEvent('pointerup', { ...base, clientX: startX + deltaX, clientY: startY + deltaY })
+}
+
+test('featured hero cards support mouse drag, touch swipe, click suppression, and seamless 2-card handoff', async ({
+  page,
+}) => {
+  await page.routeWebSocket('**/*', (ws) => {
+    ws.onMessage((raw) => {
+      const [type, id] = JSON.parse(String(raw))
+      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+
+  await page.goto('/?games')
+  const carousel = page.getByTestId('featured-carousel')
+  const active = page.getByTestId('featured-carousel-active')
+  const play = page.getByRole('link', { name: 'Play featured game' })
+
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+  await expect(play).toHaveAttribute('href', '.' + playPath('iris-worlds'))
+
+  // Ensure all 3 slides (active, prev, next) are decoded before dragging.
+  await expect
+    .poll(() =>
+      carousel.evaluate(
+        (node) => [...node.querySelectorAll('img')].filter((img) => img.complete && img.naturalWidth > 0).length,
+      ),
+    )
+    .toBe(3)
+
+  // Drag left from the right side to switch to Pond Hop while keeping the incoming <img> mounted.
+  const incomingNext = await carousel.evaluateHandle((node) => {
+    const center = node.getBoundingClientRect().x + node.clientWidth / 2
+    return [...node.querySelectorAll('img')].find((img) => {
+      const r = img.getBoundingClientRect()
+      return r.x + r.width / 2 - center > node.clientWidth / 2
+    })!
+  })
+  await mouseDrag(page, carousel, -180)
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await expect(play).toHaveAttribute('href', '.' + playPath('pond-hop'))
+  await expect(page.getByRole('button', { name: 'Feature Pond Hop' })).toHaveAttribute('aria-pressed', 'true')
+  expect(
+    await active
+      .locator('img')
+      .evaluate((img, preview) => img === preview && preview.complete && preview.naturalWidth > 0, incomingNext),
+  ).toBe(true)
+  await incomingNext.dispose()
+
+  // Dragging starting directly over the Play now CTA switches cards without navigating away.
+  const urlBefore = page.url()
+  await mouseDrag(page, play, 180)
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+  expect(page.url()).toBe(urlBefore)
+
+  // Short slow drag below threshold snaps back to the current card without switching or navigating.
+  const playBox = (await play.boundingBox())!
+  await page.mouse.move(playBox.x + playBox.width / 2, playBox.y + playBox.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(playBox.x + playBox.width / 2 - 20, playBox.y + playBox.height / 2, { steps: 6 })
+  await page.waitForTimeout(300)
+  await page.mouse.up()
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+  expect(page.url()).toBe(urlBefore)
+
+  // Clicking Prev/Next buttons changes immediately without transform animation.
+  await carousel.evaluate((node) => {
+    const events: string[] = []
+    ;(window as unknown as { __heroTransitions?: string[] }).__heroTransitions = events
+    node.addEventListener('transitionrun', (ev) => {
+      if (ev instanceof TransitionEvent && ev.propertyName === 'transform') events.push(ev.propertyName)
+    })
+  })
+  await page.getByRole('button', { name: 'Next featured game' }).click()
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  expect(await page.evaluate(() => (window as unknown as { __heroTransitions?: string[] }).__heroTransitions)).toEqual(
+    [],
+  )
+
+  // Arrow keys navigate when focus is inside the featured carousel.
+  await page.keyboard.press('ArrowLeft')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+
+  // Mobile touch viewport: horizontal touch swipe advances, vertical touch gesture does not, zero overflow.
+  await page.setViewportSize({ width: 375, height: 667 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+  await dispatchTouchSwipe(carousel, 10, -140)
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+  await dispatchTouchSwipe(carousel, -130, 6)
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await dispatchTouchSwipe(carousel, 130, -4)
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+})
+
+test('listing screenshots strip drags cleanly and lightbox supports mouse drag and touch swipe with preloaded handoff', async ({
+  page,
+}) => {
+  const shots = [
+    `https://cdn.iris.to/${'11'.repeat(32)}.png`,
+    `https://cdn.iris.to/${'22'.repeat(32)}.png`,
+    `https://cdn.iris.to/${'33'.repeat(32)}.png`,
+    `https://cdn.iris.to/${'44'.repeat(32)}.png`,
+  ]
+  const encodeShot = (url: string) => Buffer.from(url, 'utf8').toString('base64url')
+  const encodedShots = shots.map(encodeShot)
+  const { requests } = await listingWithScreenshots(page, shots)
+  const lightboxRequestsFor = (idx: number) =>
+    requests.filter((u) => u.includes('/rs:fit:1280:720/') && u.endsWith('/' + encodedShots[idx]))
+
+  await page.goto('/?games')
+  await page.getByRole('link', { name: 'Swipe Gallery', exact: true }).click()
+  await expect(page).toHaveURL(/\?listing=npub1[a-z0-9]{58}\/game$/)
+
+  const strip = page.getByTestId('screenshots-strip')
+  await expect(strip).toBeVisible()
+  await expect(strip).toHaveAttribute('data-scrollable', 'true')
+
+  // Mouse dragging the screenshot strip scrolls horizontally and suppresses opening the lightbox.
+  const scrollBefore = await strip.evaluate((el) => el.scrollLeft)
+  await mouseDrag(page, strip, -240)
+  const scrollAfterDrag = await strip.evaluate((el) => el.scrollLeft)
+  expect(scrollAfterDrag).toBeGreaterThan(scrollBefore + 100)
+  await expect(page.getByRole('dialog', { name: 'Screenshot preview' })).toHaveCount(0)
+
+  // Header scroll buttons also scroll back cleanly.
+  await page.getByRole('button', { name: 'Scroll screenshots left' }).click()
+  await expect.poll(() => strip.evaluate((el) => el.scrollLeft)).toBeLessThan(scrollAfterDrag)
+
+  // Clicking a screenshot without dragging opens the lightbox.
+  await page.getByRole('button', { name: 'View Swipe Gallery screenshot 1' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Screenshot preview' })
+  const stage = page.getByTestId('screenshot-carousel')
+  await expect(dialog).toBeVisible()
+  await expect(dialog).toContainText('1 / 4')
+
+  await expect
+    .poll(() =>
+      stage.evaluate(
+        (node) => [...node.querySelectorAll('img')].filter((img) => img.complete && img.naturalWidth > 0).length,
+      ),
+    )
+    .toBe(3)
+  expect(lightboxRequestsFor(2)).toHaveLength(0)
+
+  // Mouse drag left advances 1/4 -> 2/4, reusing the preloaded incoming DOM image with no new network fetch.
+  const shot1CountBefore = lightboxRequestsFor(1).length
+  const incomingShot1 = await stage.evaluateHandle((node) => {
+    const center = node.getBoundingClientRect().x + node.clientWidth / 2
+    return [...node.querySelectorAll('img')].find((img) => {
+      const r = img.getBoundingClientRect()
+      return r.x + r.width / 2 - center > node.clientWidth / 2
+    })!
+  })
+  await mouseDrag(page, stage, -220)
+  await expect(dialog).toContainText('2 / 4')
+  await expect(dialog.locator('img.lightbox-img')).toHaveAttribute('src', new RegExp(`${encodedShots[1]}$`))
+  expect(
+    await dialog
+      .locator('img.lightbox-img')
+      .evaluate((img, preview) => img === preview && preview.complete && preview.naturalWidth > 0, incomingShot1),
+  ).toBe(true)
+  await incomingShot1.dispose()
+  expect(lightboxRequestsFor(1).length).toBe(shot1CountBefore)
+
+  // Releasing a drag out over the dark backdrop still switches slides and does NOT close the lightbox.
+  const stageBox = (await stage.boundingBox())!
+  await page.mouse.move(stageBox.x + stageBox.width * 0.5, stageBox.y + stageBox.height * 0.5)
+  await page.mouse.down()
+  await page.mouse.move(10, 10, { steps: 8 })
+  await page.mouse.up()
+  await expect(dialog).toBeVisible()
+  await expect(dialog).toContainText('3 / 4')
+
+  // Dragging right steps back to 2/4, then mobile touch swipe wraps and keeps zero overflow.
+  await mouseDrag(page, stage, 220)
+  await expect(dialog).toContainText('2 / 4')
+
+  await page.setViewportSize({ width: 375, height: 667 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+  await dispatchTouchSwipe(stage, 12, -130)
+  await expect(dialog).toContainText('2 / 4')
+  await dispatchTouchSwipe(stage, 140, 4)
+  await expect(dialog).toContainText('1 / 4')
+  await dispatchTouchSwipe(stage, 140, 2)
+  await expect(dialog).toContainText('4 / 4')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+
+  // Plain click on backdrop outside frame still closes the lightbox.
+  await page.mouse.click(8, 8)
+  await expect(dialog).toHaveCount(0)
+})
