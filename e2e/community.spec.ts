@@ -140,6 +140,8 @@ test('Sandbox game chat starts offline until requested, connects online, and doe
   await expect(button(page, 'Friends')).toBeVisible()
   await button(page, 'Friends').click()
   await expect(page.getByRole('dialog', { name: 'Friends' })).toBeVisible()
+  await page.getByText('Share game link', { exact: true }).click()
+  await expect(page.getByLabel('Invite link')).toBeVisible()
   await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + starCatch.playPath)
   await page.keyboard.press('Shift+Tab')
   await expect(page.getByRole('dialog', { name: 'Friends' })).toHaveCount(0)

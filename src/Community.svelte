@@ -263,7 +263,9 @@
         link={target.link}
         game={target.name}
         viewer={account?.pubkey ?? sessionViewer}
-        showLink={panel === 'invite' || !overlayOnly}
+        linkSummary={overlayOnly && panel === 'friends'
+          ? inviteMode === 'session' ? 'Share session invite' : 'Share game link'
+          : ''}
         {login}
         friends={panel === 'friends'}
         {dmPubkey}

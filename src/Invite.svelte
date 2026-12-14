@@ -2,7 +2,7 @@
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
   export let link: string, game: string, login: () => void, viewer: string | null
-  export let showLink = true
+  export let linkSummary = ''
   export let friends: boolean
   export let dmPubkey: string | null = null
   export let onClearDm: (() => void) | undefined = undefined
@@ -37,20 +37,23 @@
   }
 </script>
 
-{#if showLink && link}
-  <div class="invite">
-    <label>Invite link<input readonly value={link} bind:this={field} onclick={() => field.select()} /></label>
-    <div>
-      <button class="copy" onclick={copy}
-        ><CopyLabel {copied} icon="copy" iconSize={17} label="Copy invite" /></button
-      >
-      {#if native}<button onclick={share}><Icon name="share" size={17} />Share</button>{/if}
+{#snippet linkActions()}
+  {#if link}
+    <div class="invite">
+      <label>Invite link<input readonly value={link} bind:this={field} onclick={() => field.select()} /></label>
+      <div>
+        <button class="copy" onclick={copy}
+          ><CopyLabel {copied} icon="copy" iconSize={17} label="Copy invite" /></button
+        >
+        {#if native}<button onclick={share}><Icon name="share" size={17} />Share</button>{/if}
+      </div>
+      {#if error}<p role="status">{error}</p>{/if}
     </div>
-    {#if error}<p role="status">{error}</p>{/if}
-  </div>
-{:else if showLink}
-  <p>This game needs a shareable link before you can invite someone.</p>
-{/if}
+  {:else}
+    <p>This game needs a shareable link before you can invite someone.</p>
+  {/if}
+{/snippet}
+{#if !linkSummary}{@render linkActions()}{/if}
 {#if friends && friendsPromise}
   {#await friendsPromise}
     <div class="friends-loading" role="status">Loading friends…</div>
@@ -71,7 +74,24 @@
   {/await}
 {/if}
 
+{#if linkSummary}
+  <details>
+    <summary>{linkSummary}</summary>
+    {@render linkActions()}
+  </details>
+{/if}
+
 <style>
+  details {
+    margin-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  summary {
+    cursor: pointer;
+    padding: 14px 0 4px;
+    font-size: 15px;
+    color: #d3d9fa;
+  }
   .invite {
     margin: 14px 0;
   }
