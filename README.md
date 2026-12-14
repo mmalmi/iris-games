@@ -37,7 +37,7 @@ Public chat uses the same address as Iris Video, with kind 30311 live activities
 
 ## Data and trust
 
-[Haps game packages](docs/games.md#3-pack-with-haps) use `?game=<publisher-npub>/<package-name>` for the latest game. Play links and invitations add `&nhash=…` for the exact files. The store discovers recent listings in the main grid without downloading game payloads until you play, while direct `?game=` play and invite links load and connect automatically. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes, WASM module policy (`wasm-v1` zero-import worker sandbox), and execution limits. A local Haps catalog can contain one game release.
+[Haps game packages](docs/games.md#3-publish-with-haps) use `?game=<publisher-npub>/<package-name>` for the latest game. Play links and invitations add `&nhash=…` for the exact files. The store discovers recent listings in the main grid without downloading game payloads until you play, while direct `?game=` play and invite links load and connect automatically. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes, WASM module policy (`wasm-v1` zero-import worker sandbox), and execution limits. A local Haps catalog can contain one game release.
 
 The [library lock](games.lock.json) pins the public package address and Haps file manifest for Pond Hop. The static build reproduces its exact Hashtree objects and serves a checked mirror so Pond Hop can start offline or during mirror outages.
 
@@ -66,4 +66,4 @@ pnpm e2e
 
 The test server binds to loopback. Browser tests use full Chromium, an isolated loopback relay, a local FIPS WebSocket seed, and disposable browser contexts. The sign-in test serves both origins locally with a temporary Iris Kit vault. Release archives for Iris Kit, the social graph and Hashtree are pinned by URL and SHA-512 in `pnpm-lock.yaml`.
 
-The static site is built in `dist/`. Deploy tested output with `pnpm release:site` from a clean, published master commit. Third-party notices ship in `THIRD_PARTY.txt`. Regenerate the Pond Hop artwork with `node scripts/pond-cover.mjs` and `node scripts/hero-art.mjs`.
+The static site is built in `dist/`. Set `IRIS_NATIVE_RELEASE_GATE` to the approved Iris Apps `scripts/native-release-gate.mjs` and `IRIS_DRIVE_BIN` to the pinned Iris Drive CLI. Run `pnpm release:site` from a clean, published master commit. The gate checks the store and `/create.html` through a fresh Drive profile, promotes that build to the `games` tree, then the script deploys the same files to Pages. Third-party notices ship in `THIRD_PARTY.txt`. Regenerate the Pond Hop artwork with `node scripts/pond-cover.mjs` and `node scripts/hero-art.mjs`.

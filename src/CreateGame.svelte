@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { abiHtml, agentPrompt, createUrl, guideHtml } from 'virtual:create-guide'
+  import { guideLinks, HAPS_GUIDE } from './site-links'
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
 
@@ -8,6 +9,9 @@
   export let error = ''
   export let onOpenFolder: () => void
 
+  const links = guideLinks(new URL(location.href))
+  const prompt = links.markdown ? agentPrompt.replace(createUrl + '.md', links.markdown) : agentPrompt
+  let guide: HTMLElement
   let reference: HTMLDetailsElement
 
   function followAnchor() {
@@ -18,7 +22,16 @@
     }
   }
 
-  onMount(followAnchor)
+  onMount(() => {
+    for (const link of guide.querySelectorAll('a')) {
+      if (link.href === createUrl) link.href = links.create
+      if (link.href === HAPS_GUIDE) {
+        link.href = links.publish
+        if (links.hosted) link.target = '_blank'
+      }
+    }
+    followAnchor()
+  })
 
   let copied: '' | 'url' | 'prompt' = ''
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -49,7 +62,7 @@
       <h2>Build with a coding agent</h2>
       <p>Paste the prompt into your agent and add your game idea.</p>
       <div class="url-row">
-        <button type="button" class="primary" onclick={() => copy('prompt', agentPrompt)}>
+        <button type="button" class="primary" onclick={() => copy('prompt', prompt)}>
           <CopyLabel
             copied={copied === 'prompt'}
             icon="spark"
@@ -58,7 +71,7 @@
             copiedLabel="Prompt copied"
           />
         </button>
-        <button type="button" class="secondary" onclick={() => copy('url', createUrl)}>
+        <button type="button" class="secondary" onclick={() => copy('url', links.share ?? createUrl)}>
           <CopyLabel copied={copied === 'url'} icon="copy" iconSize={16} label="Copy URL" />
         </button>
         <a href="/create.md">Raw Markdown</a>
@@ -82,7 +95,7 @@
     </div>
   </div>
 
-  <article class="guide">
+  <article class="guide" bind:this={guide}>
     {@html guideHtml}
     <details bind:this={reference}>
       <summary>Technical reference for wasm-v1</summary>

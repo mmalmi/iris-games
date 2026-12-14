@@ -1,9 +1,10 @@
+import { guideLinks } from './site-links'
 import { shelf, previousPin } from './shelf'
 export const gamesOrigin = 'https://games.iris.to'
 export const onGames = location.origin === gamesOrigin
 export const gameLibrary = onGames ? gamesOrigin + '/' : '/'
 export const settingsRoute = '/?settings'
-export const createRoute = '/create'
+export const createRoute = guideLinks(new URL(location.href)).create
 if (!location.hash) {
   const pin = previousPin(location.search)
   if (pin !== location.search) history.replaceState(null, '', pin)

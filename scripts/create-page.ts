@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
+import { HAPS_GUIDE, IRIS_GIT_OWNER } from '../src/site-links.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
-export const IRIS_GIT_OWNER = 'npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm'
 export const IRIS_GAMES_REPO = `https://git.iris.to/#/${IRIS_GIT_OWNER}/iris-games`
 export const CREATE_URL = `${GAMES_ORIGIN}/create`
 export const OG_IMAGE_URL = `${GAMES_ORIGIN}/og-image.webp`
@@ -24,7 +24,7 @@ function slugify(text: string): string {
 
 export function rewriteDocHref(href: string, mode: 'html' | 'markdown'): string {
   const trimmed = href.trim()
-  if (mode === 'html' && trimmed.startsWith(GAMES_ORIGIN + '/examples/')) return trimmed.slice(GAMES_ORIGIN.length)
+  if (mode === 'html' && (trimmed.startsWith(GAMES_ORIGIN + '/examples/') || trimmed.startsWith(GAMES_ORIGIN + '/docs/'))) return trimmed.slice(GAMES_ORIGIN.length)
   if (trimmed === 'wasm-v1.md') {
     return mode === 'html' ? '#wasm-v1-abi' : `${GAMES_ORIGIN}/docs/wasm-v1.md`
   }
@@ -347,7 +347,7 @@ export function buildCreateOutputs(
 ## Related Iris tools (no GitHub account required)
 
 - [Iris Git for agents](https://git.iris.to/agents.html): Push and verify Git repositories over htree:// remotes.
-- [Haps publishing guide](https://git.iris.to/#/${IRIS_GIT_OWNER}/haps/PUBLISHING.md): Sign, pack, and publish Haps packages under a Nostr key.
+- [Haps publishing guide](${HAPS_GUIDE}): Pack, sign and verify a browser game. [Markdown](https://appstore.iris.to/publish.md)
 - [Iris Games source on Iris Git](${IRIS_GAMES_REPO}): Host store, sandbox ABI (src/sandbox/abi.ts), and WASM policy (src/wasm-policy.ts).
 `
 

@@ -8,6 +8,7 @@ import {
   renderMarkdown,
   rewriteDocHref,
 } from '../scripts/create-page.ts'
+import { entryRoute, guideLinks, HAPS_GUIDE, IRIS_GIT_OWNER } from '../src/site-links.ts'
 import { parsePond } from '../src/pond/spec.ts'
 import { parseSandbox } from '../src/sandbox/spec.ts'
 
@@ -43,12 +44,9 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   // Same essential workflow instructions appear in pre-rendered HTML and raw Markdown.
   for (const token of [
     'https://games.iris.to/create',
-    'https://appstore.iris.to/install.sh',
+    HAPS_GUIDE,
     'htree://self/my-game',
     'https://git.iris.to/',
-    'git config haps.publisher',
-    'haps pack',
-    'haps publish',
     'https://games.iris.to/?listing=',
     'https://games.iris.to/?game=',
     'wasm-v1',
@@ -124,9 +122,26 @@ test('the guide ships both playable starters and keeps publishing opt-in', () =>
   parsePond(read('examples/pond-hop/game.json'))
   parseSandbox(read('examples/star-catch/game.json'))
   assert.match(read('examples/star-catch/game.rs'), /fn step\(/)
-  assert.match(guide, /Open game folder[\s\S]+install\.sh/)
+  assert.match(guide, /Open game folder[\s\S]+Publish a browser game with Haps/)
+  assert.doesNotMatch(guide, /install\.sh|haps pack|haps publish/)
+  assert.ok(read('llms.txt').includes('https://appstore.iris.to/publish.md'))
   assert.doesNotMatch(guide, /git add \.|haps identity init/)
   const { agentPrompt } = createGuideData()
   assert.match(agentPrompt, /https:\/\/games.iris.to\/create.md/)
   assert.match(agentPrompt, /only if I ask/i)
+})
+
+test('Drive and Hashtree use published files and fixed publisher links', () => {
+  const url = new URL('http://games.test.iris.localhost:2543/create.html#wasm-v1-abi')
+  const links = guideLinks(url)
+  assert.equal(links.publish, `http://appstore.${IRIS_GIT_OWNER}.iris.localhost:2543/publish/index.html#browser-games`)
+  assert.equal(links.markdown, url.origin + '/create.md')
+  assert.equal(entryRoute(url), '/create.html#wasm-v1-abi')
+  const frame = new URL('https://test.hashtree.cc/htree/owner/games/create.html?htree_c=private&htree_r=1')
+  assert.equal(guideLinks(frame).publish, `https://apps.iris.to/#/${IRIS_GIT_OWNER}/appstore/publish/index.html`)
+  assert.equal(entryRoute(frame), '/create.html')
+  assert.equal(entryRoute(new URL('https://test.hashtree.cc/htree/id/index.html?htree_c=x')), '/')
+  const web = new URL('https://games.iris.localhost.example/create.html#play')
+  assert.equal(guideLinks(web).publish, HAPS_GUIDE)
+  assert.equal(entryRoute(web), '/create#play')
 })

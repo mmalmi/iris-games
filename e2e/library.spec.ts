@@ -90,7 +90,7 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   const rawHtml = await rawHtmlRes.text()
   expect(rawHtml).toContain('Create and publish a game on Iris Games')
   expect(rawHtml).toContain('htree://self/my-game')
-  expect(rawHtml).toContain('haps publish')
+  expect(rawHtml).toContain('https://appstore.iris.to/publish/#browser-games')
   expect(rawHtml).toContain('AbiHeader')
   expect(rawHtml).toContain('rel="canonical" href="https://games.iris.to/create"')
   expect(rawHtml).toContain('"@type":"TechArticle"')
@@ -122,6 +122,9 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   await expect(page.getByRole('button', { name: 'Open game folder' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Copy URL' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Raw Markdown' })).toHaveAttribute('href', '/create.md')
+  await expect(page.getByRole('link', { name: 'Publish a browser game with Haps' })).toHaveAttribute(
+    'href', 'https://appstore.iris.to/publish/#browser-games',
+  )
   const download = page.waitForEvent('download')
   await page.getByRole('link', { name: 'game.json', exact: true }).click()
   const pondStarter = await download

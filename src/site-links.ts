@@ -1,0 +1,32 @@
+export const IRIS_GIT_OWNER = 'npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm'
+export const HAPS_GUIDE = 'https://appstore.iris.to/publish/#browser-games'
+
+export function guideLinks(url: URL) {
+  const drive = url.hostname.endsWith('.iris.localhost')
+  const hosted = url.hostname.endsWith('.hashtree.cc')
+  const launcher = `https://apps.iris.to/#/${IRIS_GIT_OWNER}`
+  const port = url.port ? ':' + url.port : ''
+  return {
+    hosted,
+    create: drive || hosted ? '/create.html' : '/create',
+    share: drive ? url.origin + '/create.html' : hosted ? launcher + '/games/create.html' : undefined,
+    markdown: drive ? url.origin + '/create.md' : hosted ? `htree://${IRIS_GIT_OWNER}/games/create.md` : undefined,
+    publish: drive
+      ? `${url.protocol}//appstore.${IRIS_GIT_OWNER}.iris.localhost${port}/publish/index.html#browser-games`
+      : hosted ? launcher + '/appstore/publish/index.html' : HAPS_GUIDE,
+  }
+}
+
+// The browser launcher loads the entry in an iframe. Its transport parameters
+// belong to the launcher, never to a game, an invitation or a shared URL.
+export function entryRoute(url: URL) {
+  const links = guideLinks(url)
+  if (links.hosted && url.pathname.startsWith('/htree/') && /\/(create|index)\.html$/.test(url.pathname)) {
+    url.pathname = url.pathname.endsWith('/create.html') ? links.create : '/'
+    url.searchParams.delete('htree_c')
+    url.searchParams.delete('htree_r')
+  } else if (url.pathname === '/create/' || url.pathname === '/create.html') {
+    url.pathname = links.create
+  }
+  return url.pathname + url.search + url.hash
+}

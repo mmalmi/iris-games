@@ -1,3 +1,4 @@
+import { entryRoute } from './site-links'
 import './fonts.css'
 import { mount } from 'svelte'
 import Shell from './Shell.svelte'
@@ -18,8 +19,9 @@ window.addEventListener('vite:preloadError', (event) => {
   }
 })
 
-if (location.pathname === '/create/' || location.pathname === '/create.html') {
-  history.replaceState(history.state, '', '/create' + location.search + location.hash)
+const entry = entryRoute(new URL(location.href))
+if (entry !== location.pathname + location.search + location.hash) {
+  history.replaceState(history.state, '', entry)
 }
 if (!location.hash) {
   const pin = previousPin(location.search)
