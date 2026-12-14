@@ -1,6 +1,7 @@
 <script lang="ts">
   import '../styles.css'
   import { onDestroy, onMount, tick } from 'svelte'
+  import { get } from 'svelte/store'
   import { p2pActivity } from '../p2p-policy'
   import { canShortcut } from '../shortcuts'
   import Community from '../Community.svelte'
@@ -28,9 +29,11 @@
   import { friendChatStore } from '../friend-chat'
   import {
     isAppInForeground,
+    maybeRequestNotificationPermission,
     notifyBackgroundMessage,
     registerDmFocusHandler,
   } from '../notifications'
+  import { createSessionPeerNotifier } from './peer-notifications'
   import { publisherLabel } from '../profile-name'
   import { markMutualFavorite, setRelationsViewer, userRelations } from '../user-relations'
   import {
@@ -782,8 +785,25 @@
   $: p2pActivity.setMultiplayerActive(
     netStatus === 'connecting' || netStatus === 'hosting' || netStatus === 'connected',
   )
+  const peerNotifier = createSessionPeerNotifier({
+    gameId: bundle.gameId,
+    gameTitle: () => bundle.spec.title,
+    resolveName(pubkey) {
+      const p = get(publisherDirectory).profiles.get(pubkey)
+      const name = (p?.display_name || p?.name || '').trim()
+      return name || null
+    },
+    fallbackName(pubkey) {
+      return publisherLabel(pubkey, get(publisherDirectory).profiles.get(pubkey) ?? null)
+    },
+    onFocusGame() {
+      if (minimized) onExpandPlayer?.()
+    },
+  })
+
   onDestroy(() => {
     p2pActivity.setMultiplayerActive(false)
+    peerNotifier.stop()
     unregisterDm?.()
     unregisterDm = undefined
   })
@@ -795,7 +815,7 @@
     friendError = ''
   }
 
-  function updateSessionPeers(count: number, peers: ConnectedPeer[]) {
+  function updateSessionPeers(count: number, peers: ConnectedPeer[], active = true) {
     netPeers = count
     connectedPeers = peers
     const keys = peers.map((p) => p.pubkey).filter((pk): pk is string => Boolean(pk))
@@ -805,6 +825,7 @@
     }
     sentFriendRequests = new Set([...sentFriendRequests].filter((pk) => keys.includes(pk)))
     incomingFriendRequests = new Set([...incomingFriendRequests].filter((pk) => keys.includes(pk)))
+    if (active) peerNotifier.updatePeers(peers)
   }
 
   function handleIncomingFriendRequest(fromPubkey: string) {
@@ -1062,6 +1083,7 @@
     loadLabel = 'Joining shared world…'
     loadPercent = undefined
 
+    peerNotifier.stop()
     net?.close()
     void publisher?.stop()
     publisher = undefined
@@ -1069,6 +1091,7 @@
     connectedPeers = []
     netPeers = 0
     seenRemoteCheckpoints = new Set()
+    peerNotifier.startSession('world')
 
     worldTarget = target
     worldMode = mode
@@ -1090,6 +1113,7 @@
           },
           onPeersChanged(count) {
             netPeers = count
+            peerNotifier.updateWorldPeerCount(count, netStatus)
           },
           onRemoteCheckpoint(payload) {
             void applyRemoteMeshCheckpoint(payload)
@@ -1111,6 +1135,7 @@
         loadPercent = 82
         await bootRuntime(started.seed, ROLE_MESH, personalLocal?.bytes)
         if (signal.aborted) return
+        peerNotifier.markWorldReady(netPeers)
 
         for (const cp of checkpoints) {
           seenRemoteCheckpoints.add(`${cp.dTag}:${cp.nhash}`)
@@ -1131,11 +1156,13 @@
             netRole = nextRole
             if (detail) flash(detail)
             if (nextRole === ROLE_HOST) {
+              if (detail) peerNotifier.notifySessionEvent(detail)
               scheduleSave()
             }
           },
           onPeersChanged(count) {
             netPeers = count
+            peerNotifier.updateWorldPeerCount(count, netStatus)
           },
         })
         const store = new WorldCheckpointStore(target, electedNet.channel, 'elected')
@@ -1154,6 +1181,7 @@
         loadPercent = 82
         await bootRuntime(started.seed, started.role, personalLocal?.bytes)
         if (signal.aborted) return
+        peerNotifier.markWorldReady(netPeers)
 
         const latest = checkpoints[0]
         if (latest) {
@@ -1172,6 +1200,7 @@
       }
     } catch (err) {
       if (signal.aborted) return
+      peerNotifier.stop()
       net?.close()
       net = undefined
       worldTarget = undefined
@@ -1187,6 +1216,7 @@
 
   async function startSharedWorld() {
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return
+    void maybeRequestNotificationPermission()
     const target = createWorldTarget()
     await joinWorldNow(target, true)
     if (worldTarget) {
@@ -1213,6 +1243,7 @@
     ready = false
     loadLabel = 'Connecting to host…'
     loadPercent = undefined
+    peerNotifier.stop()
     net?.close()
     void publisher?.stop()
     publisher = undefined
@@ -1220,12 +1251,18 @@
     netRole = ROLE_CLIENT
     resetSessionFriends()
     netStatus = 'connecting'
+    peerNotifier.startSession('client')
     const clientNet = new SandboxNet(ROLE_CLIENT, {
       onStatus(status, detail) {
         netStatus = status
         if (detail) flash(detail)
+        if (status === 'closed' && detail && net === clientNet) {
+          peerNotifier.notifySessionEvent(detail)
+        }
       },
-      onPeersChanged: updateSessionPeers,
+      onPeersChanged(count, peers) {
+        updateSessionPeers(count, peers, clientNet.isConnected)
+      },
       onFriendRequest: handleIncomingFriendRequest,
       onFriendAccepted: handleFriendAccepted,
     })
@@ -1243,6 +1280,7 @@
       await bootRuntime(seed, ROLE_CLIENT)
       flash('Connected to host.')
     } catch (err) {
+      peerNotifier.stop()
       net?.close()
       net = undefined
       netRole = ROLE_SOLO
@@ -1261,6 +1299,7 @@
   }
 
   function joinOpenSession(session: OpenSession) {
+    void maybeRequestNotificationPermission()
     closeNetModal()
     const target: JoinTarget = { kind: 'fips', peer: session.peer, secret: session.secret }
     const nextUrl = withHashParam(cleanBaseRel(), 'join', `${target.peer}.${target.secret}`)
@@ -1285,6 +1324,7 @@
 
   async function startHosting() {
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return
+    void maybeRequestNotificationPermission()
     netError = ''
     hostBusyNote = ''
     hostAbort?.abort()
@@ -1324,6 +1364,7 @@
       setViewer(signer.pubkey)
     }
 
+    peerNotifier.stop()
     net?.close()
     await publisher?.stop()
     publisher = undefined
@@ -1334,13 +1375,14 @@
     netRole = ROLE_HOST
     activeAccess = chosenAccess
     hostBusyNote = 'Connecting…'
+    peerNotifier.startSession('host')
     const hostNet = new SandboxNet(ROLE_HOST, {
       onStatus(status, detail) {
         netStatus = status
         if (detail) netError = detail
       },
       onPeersChanged(count, peers) {
-        updateSessionPeers(count, peers)
+        updateSessionPeers(count, peers, hostNet.isConnected)
         publisher?.setPlayers(count + 1)
       },
       onFriendRequest: handleIncomingFriendRequest,
@@ -1384,6 +1426,7 @@
           : `Hosting ${accessLabel(chosenAccess).toLowerCase()} session.`,
       )
     } catch (err) {
+      peerNotifier.stop()
       net?.close()
       net = undefined
       netRole = ROLE_SOLO
@@ -1402,6 +1445,7 @@
     void publisher?.stop()
     publisher = undefined
     hostListed = false
+    peerNotifier.stop()
     net?.close()
     net = undefined
     const wasWorld = Boolean(worldTarget)
@@ -2204,7 +2248,14 @@
       heldEscapeCodes.clear()
       escapePulseFrames = 0
     }
+    const onFocus = () => {
+      peerNotifier.dismissNotifications()
+    }
     const onHide = () => {
+      if (document.visibilityState === 'visible' && isAppInForeground()) {
+        peerNotifier.dismissNotifications()
+        return
+      }
       if (document.visibilityState === 'hidden' && !pendingRestore) {
         if (worldStore && worldTarget) {
           void persistWorldCheckpoint()
@@ -2219,12 +2270,14 @@
       if (worldStore && worldTarget) {
         void persistWorldCheckpoint()
       }
+      peerNotifier.stop()
       net?.close()
       void publisher?.stop()
     }
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
     window.addEventListener('blur', onBlur)
+    window.addEventListener('focus', onFocus)
     window.addEventListener('pagehide', onPageHide)
     document.addEventListener('pointerlockchange', onPointerLockChange)
     document.addEventListener('fullscreenchange', onFullscreenChange)
@@ -2246,10 +2299,12 @@
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
+      window.removeEventListener('focus', onFocus)
       window.removeEventListener('pagehide', onPageHide)
       document.removeEventListener('pointerlockchange', onPointerLockChange)
       document.removeEventListener('fullscreenchange', onFullscreenChange)
       document.removeEventListener('visibilitychange', onHide)
+      peerNotifier.stop()
       net?.close()
       pendingRestore?.stop()
       runtime?.stop()

@@ -408,16 +408,16 @@
       <SettingsGroupItem isLast={true}>
         <label class="row toggle-row">
           <span class="row-copy">
-            <strong>Message notifications</strong>
+            <strong>Desktop notifications</strong>
             <span class="sub">
-              Notify for incoming messages when Iris Games isn’t in the foreground. Clicking focuses the chat.
+              Notify for incoming messages and multiplayer joins or leaves when Iris Games isn’t in the foreground.
             </span>
           </span>
           <span class="switch">
             <input
               type="checkbox"
               role="switch"
-              aria-label="Message notifications"
+              aria-label="Desktop notifications"
               checked={notificationsEnabled}
               onchange={toggleNotifications}
             />
@@ -435,7 +435,7 @@
             {:else if notifPermission === 'denied'}
               Blocked · Enable notifications for this site in your browser settings.
             {:else}
-              On · Browser permission will be requested when you first open chat.
+              On · Browser permission will be requested when you first open chat or multiplayer.
             {/if}
           </p>
           {#if notificationsEnabled && notifPermission === 'default'}

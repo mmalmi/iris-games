@@ -403,6 +403,9 @@ export async function createFipsLink(
     throw err
   }
 
+  const inFlight = new Set<Promise<unknown>>()
+  let closing = false
+
   return {
     localAddr: peerHex,
     peerFull,
@@ -412,16 +415,19 @@ export async function createFipsLink(
       }
     },
     send(dstAddr: string, data: Uint8Array) {
+      if (closing) return
       const dst =
         dstAddr.length === 66
           ? dstAddr
           : (knownFullKeys.get(dstAddr) ?? '02' + dstAddr)
-      void node
+      const pending = node
         .sendDatagram({ dst, srcPort: PORT, dstPort: PORT, payload: data })
         .catch(() => {})
+      inFlight.add(pending)
+      void pending.finally(() => inFlight.delete(pending))
     },
     tryDirect(targetPeerFull = hostPeerFull) {
-      if (!targetPeerFull || !/^0[23][0-9a-f]{64}$/.test(targetPeerFull)) return
+      if (closing || !targetPeerFull || !/^0[23][0-9a-f]{64}$/.test(targetPeerFull)) return
       const short = targetPeerFull.slice(2)
       if (short === peerHex || directConnectedPeers.has(short)) return
       const now = performance.now()
@@ -431,10 +437,23 @@ export async function createFipsLink(
       void node.connect({ transport: 'webrtc', addr: targetPeerFull }).catch(() => {})
     },
     close() {
+      if (closing) return
+      closing = true
       unregister()
-      void node.stop().catch(() => {})
-      for (const c of connections) c.close()
-      identity.secretKey.fill(0)
+      const finish = () => {
+        void node.stop().catch(() => {})
+        for (const c of connections) c.close()
+        identity.secretKey.fill(0)
+      }
+      if (inFlight.size === 0) {
+        finish()
+        return
+      }
+      // Give queued TYPE_LEAVE datagrams a brief window to encrypt and flush before tearing down sockets.
+      void Promise.race([
+        Promise.allSettled([...inFlight]).then(() => new Promise((r) => setTimeout(r, 20))),
+        new Promise((r) => setTimeout(r, 100)),
+      ]).then(finish)
     },
   }
 }
