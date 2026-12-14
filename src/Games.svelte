@@ -39,6 +39,7 @@
     settingsHash,
     type ListingAddress,
   } from './haps-address'
+  import { searchAddress } from './search-address'
   import { isCreatePath } from './router'
   import {
     STORE_SORT_OPTIONS,
@@ -1028,12 +1029,25 @@
             bind:this={search}
             bind:value={query}
             placeholder="Search games"
+            title="Search games or paste a link"
+            enterkeyhint="go"
+            autocapitalize="off"
+            spellcheck={false}
             onkeydown={(e) => {
               if (e.key === 'Escape') {
                 query = ''
                 search.blur()
-              } else if (e.key === 'Enter' && query.trim().length >= 2) {
-                noteGameSearch(activeViewer, query)
+              } else if (e.key === 'Enter' && !e.isComposing && query.trim().length >= 2) {
+                const route = searchAddress(query)
+                if (route) {
+                  e.preventDefault()
+                  query = ''
+                  search.blur()
+                  if (navigate) navigate(currentHashBasePath() + route)
+                  else location.hash = route
+                } else if (!/[#?]|:\/\//.test(query)) {
+                  noteGameSearch(activeViewer, query)
+                }
               }
             }}
           />{#if !query}<kbd>/</kbd>{/if}</label
@@ -1062,7 +1076,7 @@
                   openProfileCard(game.author, game.publisher)
                   return
                 }
-                if (query.trim().length >= 2) noteGameSearch(activeViewer, query)
+                if (query.trim().length >= 2 && !/[#?]|:\/\//.test(query)) noteGameSearch(activeViewer, query)
                 if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
                   e.preventDefault()
                   openListingGame(game)

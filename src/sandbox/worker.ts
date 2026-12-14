@@ -35,6 +35,7 @@ type BinaryAsset = { slot: number; bytes: Uint8Array }
 type InitRequest = {
   type: 'init'
   wasm: Uint8Array
+  memoryMiB?: number
   seed: number
   role: number
   save?: Uint8Array
@@ -57,7 +58,7 @@ function memView() {
 }
 
 function handleInit(req: InitRequest) {
-  checkModule(req.wasm, 'game')
+  checkModule(req.wasm, 'game', req.memoryMiB)
   const module = new WebAssembly.Module(req.wasm as BufferSource)
   const instance = new WebAssembly.Instance(module, {})
   exportsObj = instance.exports as unknown as GameExports

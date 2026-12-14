@@ -13,7 +13,7 @@ const sized = (xs: number[]) => [
 ]
 const name = (s: string) => sized([...new TextEncoder().encode(s)])
 
-function minimalSandboxWasm() {
+function minimalSandboxWasm(maxPages = [2]) {
   const fns: [string, number[], number][] = [
     ['init', [i32, i32], i32],
     ['step', [f32], i32],
@@ -21,7 +21,7 @@ function minimalSandboxWasm() {
   const sections: Record<number, number[]> = {
     1: [fns.length, ...fns.flatMap(([, args, res]) => [0x60, ...sized(args), 1, res])],
     3: [fns.length, ...fns.map((_, i) => i)],
-    5: [1, 1, 1, 2],
+    5: [1, 1, 1, ...maxPages],
     7: [
       fns.length + 1,
       ...fns.flatMap(([n], i) => [...name(n), 0, i]),
@@ -113,6 +113,13 @@ test('CLI checks and exports wasm-v1 sandbox projects and rejects invalid module
   assert.ok(exported.stdout.includes('Arena · wasm-v1'))
   assert.deepEqual(readdirSync(out).sort(), ['assets', 'game.json', 'game.wasm'])
   assert.deepEqual(readFileSync(join(out, 'assets/level.pak')), Buffer.from(asset))
+
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(out, 'game.json'), 'utf8')), 'memoryMiB'), false)
+  writeFileSync(join(dir, 'game.wasm'), minimalSandboxWasm([128, 32])) // 4096 pages
+  assert.throws(() => sandboxProject(dir), /memory or table limit/)
+  writeFileSync(join(dir, 'game.json'), JSON.stringify({ ...manifest, memoryMiB: 256 }))
+  const large = sandboxProject(dir)!
+  assert.equal(JSON.parse(new TextDecoder().decode(large.files['game.json'])).memoryMiB, 256)
 
   writeFileSync(join(dir, 'game.wasm'), 'not wasm')
   assert.throws(() => sandboxProject(dir), /game\.wasm/)

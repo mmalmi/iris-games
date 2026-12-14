@@ -68,7 +68,7 @@
   let editing = $state(false)
   let actionError = $state('')
   let actionNotice = $state('')
-  let copiedNpub = $state(false)
+  let copiedProfileLink = $state(false)
   let copyTimer: ReturnType<typeof setTimeout> | undefined
   let failedCovers = $state(new Set<string>())
   let fetchAbort: AbortController | undefined
@@ -145,7 +145,6 @@
   const displayName = $derived(validPubkey ? publisherLabel(validPubkey, profile, fallbackPublisher) : '')
   const isFallbackName = $derived(Boolean(validPubkey && !hasExplicitPublisherName(profile, fallbackPublisher)))
   const npub = $derived(validPubkey ? npubEncode(validPubkey) : '')
-  const shortNpub = $derived(npub ? `${npub.slice(0, 14)}…${npub.slice(-6)}` : '')
   const isSelf = $derived(Boolean(viewer && validPubkey && viewer === validPubkey))
 
   const following = $derived.by(() => {
@@ -197,14 +196,14 @@
     onOpenStore()
   }
 
-  async function copyNpub() {
+  async function copyProfileLink() {
     if (!npub) return
     try {
-      await navigator.clipboard.writeText(npub)
-      copiedNpub = true
+      await navigator.clipboard.writeText(new URL('#/' + npub, location.href).href)
+      copiedProfileLink = true
       clearTimeout(copyTimer)
       copyTimer = setTimeout(() => {
-        copiedNpub = false
+        copiedProfileLink = false
       }, 1800)
     } catch {
       /* Clipboard optional. */
@@ -292,9 +291,9 @@
             {/if}
           </div>
           <div class="meta-row">
-            <button type="button" class="npub-chip" onclick={copyNpub} title={npub}>
-              <Icon name={copiedNpub ? 'check' : 'copy'} size={14} />
-              <span>{copiedNpub ? 'Copied npub' : shortNpub}</span>
+            <button type="button" class="copy-profile-link" onclick={copyProfileLink}>
+              <Icon name={copiedProfileLink ? 'check' : 'copy'} size={14} />
+              <span>{copiedProfileLink ? 'Link copied' : 'Copy profile link'}</span>
             </button>
             {#if socialContext.followsViewer}
               <span class="pill">Follows you</span>
@@ -600,7 +599,7 @@
     font-size: 13px;
     color: var(--soft);
   }
-  .npub-chip {
+  .copy-profile-link {
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -613,7 +612,7 @@
     font-size: 12px;
     cursor: pointer;
   }
-  .npub-chip:hover {
+  .copy-profile-link:hover {
     background: #ffffff1a;
     color: #fff;
   }

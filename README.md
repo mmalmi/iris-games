@@ -45,6 +45,10 @@ Play as a guest or choose **Sign in** on games.iris.to. The Iris Kit account swi
 
 Each visit uses a temporary key for signed ephemeral Nostr presence and lobby chat, even with an Iris account. A display name does not prove account ownership. Lobby chat stays offline until you choose **Join online**. Connecting makes the display name, room digest and messages visible to the relay and other subscribers. The app does not load relay addresses or executable scripts from game packages.
 
+## Native player
+
+The [native desktop player](native/README.md) shares this repository and the game formats with the web store. Paste a publisher address, game address, exact content hash or Games link into either search field and press Return. Normal web links stay in your browser. The listing’s **Open in app** action uses the separate `iris-games:` URL scheme.
+
 ## Build and verification
 
 The reference build uses Node 26.13.1 and pnpm 10.28.2. No Rust toolchain or native graphics SDK is required. Use `pnpm-lock.yaml`, including the integrity pins for Iris Kit, the social graph, and Hashtree. The browser test runner uses Chromium from the pinned Playwright package.

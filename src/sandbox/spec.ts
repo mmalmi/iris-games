@@ -6,6 +6,13 @@ export const sandboxLimits = {
   assets: 32,
 } as const
 
+export function memoryLimitMiB(value: unknown = 128): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 256) {
+    throw Error('Expected memoryMiB to be an integer from 1 to 256.')
+  }
+  return value
+}
+
 export type TouchMode = 'fps' | 'dpad' | 'none'
 export type NetMode = 'host' | 'mesh' | 'elected'
 export type ControlBinding = { action: string; key: string }
@@ -14,6 +21,7 @@ export type SandboxSpec = {
   engine: 'wasm-v1'
   title: string
   objective: string
+  memoryMiB: number
   multiplayer: boolean
   netMode: NetMode
   pointerLock: boolean
@@ -29,6 +37,7 @@ const allowedKeys = new Set([
   'engine',
   'title',
   'objective',
+  'memoryMiB',
   'multiplayer',
   'netMode',
   'pointerLock',
@@ -124,6 +133,7 @@ export function parseSandbox(json: string): SandboxSpec {
     engine: 'wasm-v1',
     title: spec.title.trim(),
     objective: spec.objective.trim(),
+    memoryMiB: memoryLimitMiB(spec.memoryMiB),
     multiplayer: spec.multiplayer ?? false,
     netMode,
     pointerLock: spec.pointerLock ?? false,

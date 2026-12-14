@@ -552,10 +552,21 @@
         </div>
       </SettingsGroupItem>
     </SettingsGroup>
+    <p class="native-note">
+      <a href="https://appstore.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-games" target="_blank" rel="noreferrer">Iris Games for Mac</a>
+      · Apple Silicon preview on Haps
+    </p>
   </div>
 </div>
 
 <style>
+  .native-note {
+    margin: 0;
+    font-size: 13px;
+    color: var(--iris-settings-muted);
+  }
+  .native-note a { color: inherit; }
+
   .settings-page {
     max-width: 760px;
     margin: 0 auto;

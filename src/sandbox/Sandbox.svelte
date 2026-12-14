@@ -1419,7 +1419,7 @@
         failure = reason
       },
     })
-    await runtime.start(bundle.wasm, currentSeed, role, save, binaryAssets)
+    await runtime.start(bundle.wasm, currentSeed, role, save, binaryAssets, bundle.spec.memoryMiB)
   }
 
   function bindingsKey() {

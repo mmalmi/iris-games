@@ -40,8 +40,11 @@ export function sandboxProject(dir: string) {
   if (parsed?.engine !== 'wasm-v1') return
   const spec = validate('game.json', () => parseSandbox(text))
   const wasm = input(join(dir, 'game.wasm'), sandboxLimits['game.wasm'])!
-  validate('game.wasm', () => checkModule(wasm, 'game'))
-  const manifestBytes = Buffer.from(JSON.stringify(spec))
+  validate('game.wasm', () => checkModule(wasm, 'game', spec.memoryMiB))
+  // Preserve the published bytes of projects that omit the optional field.
+  const memoryMiB = parsed.memoryMiB === undefined ? undefined : spec.memoryMiB
+  const manifestBytes = Buffer.from(JSON.stringify({ ...spec, memoryMiB }))
+  if (manifestBytes.length > sandboxLimits['game.json']) throw Error('Game manifest too large after encoding.')
   const files: Record<string, Uint8Array> = {
     'game.json': manifestBytes,
     'game.wasm': wasm,

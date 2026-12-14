@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { coolName } from '../profile-name'
   import { onMount } from 'svelte'
   import { followDirectory, type Directory } from './directory'
   import Icon from '../Icon.svelte'
@@ -38,7 +39,7 @@
     {#each streams as item (item.link)}
       <a href={'./' + item.link}>
         <Icon name="live" size={23} /><span
-          ><bdi>{item.title}</bdi><small>Player {item.host.slice(0, 8)}</small></span
+          ><bdi>{item.title}</bdi><small>Player · {coolName(item.host)}</small></span
         ><Icon name="right" />
       </a>
     {:else}

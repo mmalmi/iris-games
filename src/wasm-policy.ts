@@ -1,4 +1,4 @@
-import { sandboxLimits } from './sandbox/spec.ts'
+import { memoryLimitMiB, sandboxLimits } from './sandbox/spec.ts'
 
 // Numeric core Wasm only, plus bounded funcref dispatch for Rust. This policy
 // constrains storage and the ABI. Execution still needs a killable worker.
@@ -113,7 +113,8 @@ function body(r: Reader) {
   }
 }
 
-export function checkModule(bytes: Uint8Array, role: 'game' = 'game'): void {
+export function checkModule(bytes: Uint8Array, role: 'game' = 'game', memoryMiB?: number): void {
+  const maxPages = memoryLimitMiB(memoryMiB) * 16 // WebAssembly pages are 64 KiB.
   const maxBytes = sandboxLimits['game.wasm']
   check(bytes.length <= maxBytes, 'module too large')
   check(bytes.buffer instanceof ArrayBuffer, 'shared module bytes')
@@ -150,7 +151,7 @@ export function checkModule(bytes: Uint8Array, role: 'game' = 'game'): void {
         check(r.byte() === 1, 'expected bounded unshared 32-bit memory or table')
         const min = r.uint(),
           max = r.uint()
-        const limit = id === 4 ? 4096 : 2048 // Table entries or 64 KiB pages.
+        const limit = id === 4 ? 4096 : maxPages
         check(min <= max && max <= limit, 'memory or table limit exceeded')
       })
     else if (id === 6)

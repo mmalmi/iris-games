@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
-import { sandboxLimits } from '../src/sandbox/spec.ts'
+import { SandboxRuntime } from '../src/sandbox/runtime.ts'
+import { parseSandbox, sandboxLimits } from '../src/sandbox/spec.ts'
 import { checkModule } from '../src/wasm-policy.ts'
 
 const i32 = 0x7f,
@@ -70,6 +71,38 @@ test('wasm-v1 games allow bounded memory, tables, optional hooks and extra expor
     true,
   )
   checkModule(Buffer.concat([Buffer.of(0xff), bytes]).subarray(1), 'game')
+})
+
+test('memoryMiB is an optional integer cap on declared memory, including growth', () => {
+  const parse = (memoryMiB?: unknown) =>
+    parseSandbox(JSON.stringify({ engine: 'wasm-v1', title: 'X', objective: 'Y', memoryMiB }))
+  assert.equal(parse().memoryMiB, 128)
+  const memory = (...max: number[]) => fixture(gameFns, { 5: [1, 1, 1, ...max] })
+  for (const invalid of [-1, 0, 1.5, 257, '256', null, false]) {
+    assert.throws(() => parse(invalid), /memoryMiB/)
+    assert.throws(() => checkModule(memory(1), 'game', invalid as number), /memoryMiB/)
+  }
+  assert.throws(() => checkModule(memory(1), 'game', Infinity), /memoryMiB/)
+  const small = memory(16)
+  checkModule(small, 'game', parse(1).memoryMiB)
+  const { exports } = new WebAssembly.Instance(new WebAssembly.Module(small))
+  const linear = exports.memory as WebAssembly.Memory
+  assert.equal(linear.grow(15), 1)
+  assert.equal(linear.buffer.byteLength, 1024 * 1024)
+  assert.throws(() => linear.grow(1), RangeError)
+  assert.throws(() => checkModule(memory(17), 'game', 1), /limit/)
+  const large = memory(128, 32) // 4096 pages
+  assert.throws(() => checkModule(large), /limit/)
+  assert.throws(() => checkModule(large, 'game', 255), /limit/)
+  checkModule(large, 'game', parse(256).memoryMiB)
+  assert.throws(() => checkModule(memory(129, 32), 'game', 256), /limit/)
+  assert.throws(() => checkModule(fixture(gameFns, { 5: [1, 0, 1] }), 'game', 256), /bounded/)
+  assert.throws(() => checkModule(new Uint8Array(sandboxLimits['game.wasm'] + 1), 'game', 256), /too large/)
+})
+
+test('host rejects a lower cap before starting a sandbox worker', async () => {
+  const runtime = new SandboxRuntime({ frame() {}, stopped() {} })
+  await assert.rejects(runtime.start(fixture(), 0, 0, undefined, undefined, 1), /memory or table limit/)
 })
 
 test('required and optional game exports must have exact numeric signatures and names', () => {

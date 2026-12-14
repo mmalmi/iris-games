@@ -152,6 +152,13 @@
     }
   })
 
+  const nativePlayUrl = $derived.by(() => {
+    if (!resolvedGame) return ''
+    const link = new URL(resolvedGame.url, location.href)
+    if (!link.hash.startsWith('#/')) return ''
+    return 'iris-games://open/' + link.hash
+  })
+
   const directPlayUrl = $derived.by(() => {
     if (!resolvedGame) return ''
     return new URL(resolvedGame.url, location.href).href
@@ -661,6 +668,9 @@
             copiedLabel="Direct play URL copied"
           />
         </button>
+        {#if nativePlayUrl}
+          <a class="link-chip" href={nativePlayUrl} title="Requires the Iris Games app">Open in app</a>
+        {/if}
       </div>
     </section>
   {/if}

@@ -106,6 +106,8 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   await expect(profilePage).toBeVisible()
   await expect(profilePage.getByRole('heading', { name: 'Aurora Studio' })).toBeVisible()
   await expect(profilePage.getByTestId('profile-page-about')).toContainText('Building tiny browser games on Haps.')
+  await expect(profilePage).not.toContainText(/npub1|nhash1/i)
+  await expect(profilePage.getByRole('button', { name: 'Copy profile link' })).toBeVisible()
   const gameTile = profilePage.getByRole('link', { name: 'Aurora Pond', exact: true })
   await expect(gameTile).toBeVisible()
   await expect(gameTile).toHaveAttribute('href', './' + listHash)
@@ -120,6 +122,7 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   await gameTile.click()
   await expect(page).toHaveURL(new RegExp(listHash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
   await expect(page.getByRole('heading', { name: 'Aurora Pond' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Open in app' })).toHaveAttribute('href', 'iris-games://open/' + playUrl)
   await page.locator('.pub-trigger').click()
   await expect(page).toHaveURL(new RegExp(profHash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
   await expect(profilePage).toBeVisible()
@@ -149,4 +152,23 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible()
   await page.getByRole('link', { name: 'Back to Store' }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+})
+
+test('search opens a publisher, a game and a pasted pinned Games link on desktop and touch', async ({ browser, baseURL }) => {
+  const publisher = npubEncode('12'.repeat(32))
+  const name = publisher + '/star-catch'
+  const pin = manifestHash('ab'.repeat(32))
+  const route = '#/' + name + '/play?nhash=' + pin
+  for (const hasTouch of [false, true]) {
+    const page = await browser.newPage({ baseURL, hasTouch, viewport: { width: hasTouch ? 390 : 1120, height: 800 } })
+    for (const [query, expected] of [[publisher, '#/' + publisher], [name, '#/' + name],
+        ['https://games.iris.to/' + route, route], [pin, '#/' + pin]]) {
+      await page.goto('/')
+      const search = page.getByRole('searchbox', { name: 'Search games' })
+      await search.fill(query)
+      await search.press('Enter')
+      await expect.poll(() => new URL(page.url()).hash).toBe(expected)
+    }
+    await page.close()
+  }
 })

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { coolName } from '../profile-name'
   import { tick } from 'svelte'
   import type { Session, Row } from './session'
   import Icon from '../Icon.svelte'
@@ -51,12 +52,12 @@
   <div class="transcript" role="log" aria-label="Stream chat" bind:this={log}>
     {#each rows as row (row.id)}
       <div class="message">
-        <b title={row.pubkey}
+        <b
           >{row.pubkey === session.me
             ? 'You'
             : row.pubkey === session.room.host
               ? 'Host'
-              : row.pubkey.slice(0, 8)}</b
+              : coolName(row.pubkey)}</b
         >
         <bdi>{row.text}</bdi>
         <div class="reactions">

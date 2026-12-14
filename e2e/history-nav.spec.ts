@@ -6,7 +6,7 @@ import { catalog, json, upload } from '../tests/haps-fixture'
 import { listingHash, manifestHash, playHash } from '../src/haps-address'
 import { playPath } from './fixtures/featured'
 
-function buildMinimalSandboxWasm(): Uint8Array {
+function buildMinimalSandboxWasm(maxPages = 4): Uint8Array {
   const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
   const uleb = (n: number) => {
     const out: number[] = []
@@ -41,7 +41,7 @@ function buildMinimalSandboxWasm(): Uint8Array {
     0x60, 1, 0x7d, 1, 0x7f,
   ])
   section(3, [2, 0, 1])
-  section(5, [1, 1, 2, 4])
+  section(5, [1, 1, 2, ...uleb(maxPages)])
   section(7, [
     3,
     ...str('memory'), 2, 0,
@@ -233,6 +233,7 @@ test('back nav keeps wasm-v1 sandbox worker live in the corner and terminates cl
     engine: 'wasm-v1',
     title: 'Orbit Arena',
     objective: 'Test sandbox mini-player',
+    memoryMiB: 256,
     multiplayer: false,
     pointerLock: false,
     touchControls: 'none',
@@ -244,7 +245,7 @@ test('back nav keeps wasm-v1 sandbox worker live in the corner and terminates cl
     title: 'Orbit Arena',
     files: {
       'game.json': json(manifest),
-      'game.wasm': buildMinimalSandboxWasm(),
+      'game.wasm': buildMinimalSandboxWasm(4096),
     },
   })
 

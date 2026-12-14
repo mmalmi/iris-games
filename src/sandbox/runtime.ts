@@ -27,10 +27,11 @@ export class SandboxRuntime {
     role: number,
     save?: Uint8Array,
     assets?: SandboxBinaryAsset[],
+    memoryMiB?: number,
   ) {
     this.stop()
     this.disposed = false
-    checkModule(wasm, 'game')
+    checkModule(wasm, 'game', memoryMiB)
     const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
     this.worker = worker
 
@@ -68,7 +69,7 @@ export class SandboxRuntime {
         return { slot: a.slot, bytes }
       })
       worker.postMessage(
-        { type: 'init', wasm: copy, seed, role, save: saveCopy, assets: assetCopies },
+        { type: 'init', wasm: copy, seed, role, save: saveCopy, assets: assetCopies, memoryMiB },
         transfer,
       )
     })
