@@ -29,15 +29,17 @@ On [Add game](https://games.iris.to/create), choose **Open game folder** and sel
 
 Tap, click or press Space when the next pad glows in Pond Hop or the star crosses the gate in Star Catch. Test desktop and touch controls. After editing Rust, rerun `rustc` and `chmod`, then reopen `stage`.
 
+For a local preview, run `pnpm games dev /path/to/stage` from an Iris Games checkout with dependencies installed. The printed URL works on that device while the server runs. Create a ZIP only on request.
+
 ## 3. Publish with Haps
 
-For local play, you’re done. To share your game publicly, follow [Publish a browser game with Haps](https://appstore.iris.to/publish/#browser-games) with your tested `stage` folder. Sign and test the catalog locally. Publish only with the creator’s approval.
+To publish, follow [Publish a browser game with Haps](https://appstore.iris.to/publish/#browser-games) with your tested `stage` folder. Publish only with the creator’s approval.
 
-Use the publisher, package name and pin from the verified play URL.
+Use the publisher, package name and manifest hash from Haps. Test the **pinned play URL** in a fresh browser session and give the player that link first.
 
-- **Store** `https://games.iris.to/?listing=<npub>/<name>`
-- **Latest** `https://games.iris.to/?game=<npub>/<name>`
-- **Exact release** `https://games.iris.to/?game=<npub>/<name>&nhash=<nhash>`
+- **Tested release** `https://games.iris.to/#/<npub>/<name>/play?nhash=<nhash>`
+- **Latest release** `https://games.iris.to/#/<npub>/<name>/play`
+- **Store page** `https://games.iris.to/#/<npub>/<name>`
 
 ### Share source on Iris Git (optional)
 
