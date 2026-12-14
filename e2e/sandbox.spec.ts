@@ -13,7 +13,7 @@ import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 // - exports memory (min 2, max 4 pages), init(seed, role) -> 64, step(dt) -> 1
 // - populates AbiHeader at byte 64, sky gradient in SceneState at byte 512,
 //   and emits a HUD rect + network ping frame when connected.
-function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false): Uint8Array {
+function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false, playerLabels = false): Uint8Array {
   const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
   const uleb = (n: number) => {
     const out: number[] = []
@@ -122,6 +122,17 @@ function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false
 
   // step(dt): count Escape rising edges (KEY_LO bit 21 in keysPressedLo at 256+24),
   // write 2 HUD_RECTs (48 bytes) at 1024 (2nd rect encodes Escape count in R channel), return 1
+  // Two HUD_TEXT commands requesting the host / first guest. Anonymous
+  // fallbacks are the only strings in game memory.
+  const label = (addr: number, ref: number, y: number) => [
+    ...i32Const(addr), ...i32Const(((ref << 26) | 3)), ...i32Store(0),
+    ...i32Const(addr), ...i32Const(0x42000000), ...i32Store(4), // x = 32
+    ...i32Const(addr), ...i32Const(y), ...i32Store(8),
+    ...i32Const(addr), ...i32Const(0x41800000), ...i32Store(12), // size = 16
+    ...i32Const(addr), ...i32Const(-1), ...i32Store(16),
+    ...i32Const(addr), ...i32Const(1152), ...i32Store(20),
+    ...i32Const(addr), ...i32Const(4), ...i32Store(24),
+  ]
   const stepCode: number[] = [
     0,
     ...i32Const(256),
@@ -178,9 +189,14 @@ function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false
     0x71, // i32.and
     0x72, // i32.or
     ...i32Store(20),
+    ...(playerLabels ? [
+      ...i32Const(1152), ...i32Const(0x72656550), ...i32Store(0), // "Peer"
+      ...label(1072, 1, 0x43000000), // y = 128
+      ...label(1100, 2, 0x43200000), // y = 160
+    ] : []),
     ...i32Const(64),
-    ...i32Const(48),
-    ...i32Store(44), // header.hud_len = 48
+    ...i32Const(playerLabels ? 104 : 48),
+    ...i32Store(44), // header.hud_len
     // Optional stereo silence. Write exactly dt_ms * 16 frames at 16 kHz.
     ...(pcm ? [
       ...i32Const(64), ...i32Const(16384), ...i32Store(88),
@@ -1074,6 +1090,7 @@ test('Option 1: hostless CRDT mesh shared world connects 3 peers over FIPS, surv
     await expect(canvasB).toHaveAttribute('data-peers', '2', { timeout: 20000 })
     await expect(canvasC).toHaveAttribute('data-role', 'mesh', { timeout: 20000 })
     await expect(canvasC).toHaveAttribute('data-peers', '2', { timeout: 20000 })
+    await expect(pageB.getByTestId('session-roster').locator('bdi')).toHaveCount(2)
 
     // Verify encrypted checkpoint (kind 30078) landed on relay with zero plaintext secret leak!
     await expect
@@ -1092,6 +1109,7 @@ test('Option 1: hostless CRDT mesh shared world connects 3 peers over FIPS, surv
     await ctxA.close()
     await expect(canvasB).toHaveAttribute('data-peers', '1', { timeout: 15000 })
     await expect(canvasC).toHaveAttribute('data-peers', '1', { timeout: 15000 })
+    await expect(pageB.getByTestId('session-roster').locator('bdi')).toHaveCount(1)
     await expect(canvasB).toHaveAttribute('data-role', 'mesh')
     await expect(canvasC).toHaveAttribute('data-role', 'mesh')
     await expect(canvasB).toHaveAttribute('data-net', 'connected')
@@ -1184,6 +1202,9 @@ test('Option 2: dynamic host election and seamless 3-peer live host failover ove
     await expect(canvasC).toHaveAttribute('data-role', 'client', { timeout: 20000 })
     await expect(canvasC).toHaveAttribute('data-net', 'connected', { timeout: 20000 })
     await expect(canvasA).toHaveAttribute('data-peers', '2', { timeout: 20000 })
+
+    await expect(pageB.getByTestId('session-roster')).toContainText('Host')
+    await expect(pageA.getByTestId('session-roster').locator('bdi')).toHaveCount(2)
 
     // Record frame counters before failover to prove WASM NEVER restarts during promotion/migration!
     const framesB0 = Number(await canvasB.getAttribute('data-frames'))
@@ -1365,7 +1386,7 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     ),
   )
 
-  const wasm = buildSandboxTestWasm()
+  const wasm = buildSandboxTestWasm(false, false, true)
   const gameSpec = {
     engine: 'wasm-v1',
     title: 'Coop Arena',
@@ -1466,6 +1487,29 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     await expect(guestCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
     await expect(guestCanvas).toHaveAttribute('data-net', 'connected', { timeout: 15000 })
     await expect(hostCanvas).toHaveAttribute('data-peers', '1', { timeout: 15000 })
+
+    for (const [page, name] of [[guestPage, 'Alice'], [hostPage, 'Bob']] as const) {
+      const strip = page.getByTestId('session-roster')
+      await expect(strip).toContainText(name)
+      await expect(strip.locator('.pub-avatar')).toBeVisible()
+      await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('canvas.hud')!
+        const ctx = canvas.getContext('2d')!
+        const draw = ctx.fillText.bind(ctx)
+        ctx.fillText = (text, x, y, width) => {
+          if (y === 128) canvas.dataset.host = text
+          if (y === 160) canvas.dataset.guest = text
+          draw(text, x, y, width)
+        }
+      })
+      await expect(page.locator('canvas.hud')).toHaveAttribute('data-host', 'Alice')
+      await expect(page.locator('canvas.hud')).toHaveAttribute('data-guest', 'Bob')
+    }
+    await guestPage.keyboard.press('Shift+Tab')
+    await guestPage.getByLabel('Show players in game').uncheck()
+    await guestPage.keyboard.press('Shift+Tab')
+    await expect(guestPage.locator('canvas.hud')).toHaveAttribute('data-host', 'Peer')
+    await expect(hostPage.getByTestId('session-roster')).toContainText('Bob')
 
     // Guest opens Shift+Tab overlay, sees Host's verified profile, opens ProfileCard, and sends private friend request.
     await guestPage.keyboard.press('Shift+Tab')

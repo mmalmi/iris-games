@@ -70,6 +70,10 @@ Use CSS pixels from the top left. Leave the scene zeroed for a black background.
 - **Rectangle** (24 bytes) starts with `u16 op = 1` (HUD_RECT), `u16 reserved = 0`, then four `f32` values (x, y, width, height) and color.
 - **Text** (28 bytes) starts with `u16 op = 3`, `u8 align` (0 left, 1 center, 2 right), `u8 flags` (1 bold, 2 shadow), then three `f32` values (x, y, size), color, `u32` UTF-8 pointer and `u32` byte length (≤ 256).
 
+For a multiplayer scoreboard, draw each name as a separate **Text** record. Keep a readable fallback in the string. For network peer IDs 0 through 62, set `flags = style | ((peer_id + 1) << 2)` with `style` between 0 and 3. Use the actual peer ID (host 0), never a score rank, bot index or team slot. Leave the upper bits zero for ordinary text and higher IDs. Reserve nine times the font size for the name.
+
+The browser draws a known player's display name when **Show players in game** is on. Other players and older versions render your fallback. The game receives no profile data. Treat labels as display text only. Players can use the Iris overlay to check a profile or add a friend.
+
 See [Star Catch source](https://games.iris.to/examples/star-catch/game.rs) for a working frame. The [ABI source](https://games.iris.to/docs/wasm-abi.txt) defines key masks and layouts for sprites, scenes, mesh uploads, textures and audio.
 
 ## Drawing in 3D

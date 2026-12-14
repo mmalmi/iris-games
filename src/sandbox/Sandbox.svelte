@@ -18,7 +18,7 @@
   import type { Account } from '../accounts'
   import type { PreparedSandbox } from '../game-import'
   import type { PlayerStatePatch } from '../player-host'
-  import type { SessionAccess } from '../publisher-trust'
+  import { explicitPublisherName, type SessionAccess } from '../publisher-trust'
   import { npubEncode } from 'nostr-tools/nip19'
   import {
     extractHashParam,
@@ -261,6 +261,10 @@
   let netStatus: NetSessionStatus = 'idle'
   let netPeers = 0
   let connectedPeers: ConnectedPeer[] = []
+  let guestNames = new Map<number, string>()
+  let viewportWidth = window.innerWidth
+  $: visiblePeers = connectedPeers.slice(0, viewportWidth < 560 ? 1 : viewportWidth < 800 ? 2 : 3)
+  $: hiddenPeers = netPeers - visiblePeers.length
   let netError = ''
   let inviteUrl = ''
   let inviteCopied = false
@@ -322,6 +326,31 @@
   $: authenticatedPeers = connectedPeers.filter(
     (p): p is { peerId: number; pubkey: string; isHost?: boolean } => Boolean(p.pubkey),
   )
+
+  // Keep the names in the player. A game can request a label for a
+  // numeric peer ID, but never receives the result or a profile key.
+  function scoreboardName(name: string) {
+    const chars = Array.from(name)
+    return chars.length > 16 ? chars.slice(0, 15).join('') + '…' : name
+  }
+
+  let hudNames: Map<number, string>
+  $: {
+    const labels = new Map<number, string>()
+    if (showPlayers && netPeers && net?.isConnected) {
+      for (const p of connectedPeers) {
+        const name = p.pubkey
+          ? explicitPublisherName($publisherDirectory.profiles.get(p.pubkey))
+          : guestNames.get(p.peerId)
+        if (name) labels.set(p.peerId, scoreboardName(name))
+      }
+      if (net instanceof SandboxNet && effectiveViewer) {
+        const name = explicitPublisherName($publisherDirectory.profiles.get(effectiveViewer), account?.name)
+        if (name) labels.set(net.peerId, scoreboardName(name))
+      }
+    }
+    hudNames = labels
+  }
 
   let runtime: SandboxRuntime | undefined
   let pendingRestore: SandboxRuntime | undefined
@@ -822,6 +851,7 @@
 
   function clearSessionChat() {
     chatMessages = []
+    guestNames = new Map()
     clearChatUnread()
   }
 
@@ -859,6 +889,11 @@
 
   function handleIncomingSessionChat(msg: SessionChatMessage) {
     if (msg.pubkey) watchPublishers([msg.pubkey])
+    // A name already shared in session chat is a guest alias, never a
+    // verified identity or a target for social actions.
+    else if (!msg.mine && msg.name && connectedPeers.some((p) => p.peerId === msg.peerId && !p.pubkey)) {
+      guestNames = new Map(guestNames).set(msg.peerId, msg.name)
+    }
     chatMessages = [...chatMessages.slice(-(MAX_CHAT_HISTORY - 1)), msg]
     const senderName = resolveChatSenderName(msg)
     const chatVisible = !minimized && Boolean(social?.isChatOpen())
@@ -907,13 +942,27 @@
     friendError = ''
   }
 
-  function updateSessionPeers(count: number, peers: ConnectedPeer[], active = true) {
+  function guestLabel(peer: ConnectedPeer, names: ReadonlyMap<number, string>) {
+    const prefix = worldMode === 'mesh' ? 'Player' : 'Guest'
+    return names.get(peer.peerId) || (peer.isHost ? 'Host' : `${prefix} ${peer.peerId}`)
+  }
+
+  function updateRoster(count: number, peers: ConnectedPeer[]) {
     netPeers = count
     connectedPeers = peers
+    if (guestNames.size) {
+      const guests = new Set(peers.filter((p) => !p.pubkey).map((p) => p.peerId))
+      guestNames = new Map([...guestNames].filter(([id]) => guests.has(id)))
+    }
+  }
+
+  function updateSessionPeers(count: number, peers: ConnectedPeer[], active = true) {
+    updateRoster(count, peers)
     const keys = peers.map((p) => p.pubkey).filter((pk): pk is string => Boolean(pk))
-    if (keys.length) {
-      watchPublishers(keys)
-      void fetchPublisherContext(keys, AbortSignal.timeout(4500)).catch(() => {})
+    if (count) {
+      const profiles = effectiveViewer ? [...keys, effectiveViewer] : keys
+      watchPublishers(profiles)
+      void fetchPublisherContext(profiles, AbortSignal.timeout(4500)).catch(() => {})
     }
     sentFriendRequests = new Set([...sentFriendRequests].filter((pk) => keys.includes(pk)))
     incomingFriendRequests = new Set([...incomingFriendRequests].filter((pk) => keys.includes(pk)))
@@ -1204,8 +1253,8 @@
             netStatus = status
             if (detail) flash(detail)
           },
-          onPeersChanged(count) {
-            netPeers = count
+          onPeersChanged(count, peers) {
+            updateRoster(count, peers)
             peerNotifier.updateWorldPeerCount(count, netStatus)
           },
           onRemoteCheckpoint(payload) {
@@ -1243,10 +1292,13 @@
       } else {
         const electedNet = new SandboxElectedNet(target, {
           onStatus(status, detail) {
+            // A replacement host reuses ID zero even if our role stays client.
+            if (status === 'connecting') updateRoster(0, [])
             netStatus = status
             if (detail) flash(detail)
           },
           onRoleChanged(nextRole, detail) {
+            guestNames = new Map()
             netRole = nextRole
             if (detail) flash(detail)
             if (nextRole === ROLE_HOST) {
@@ -1254,8 +1306,8 @@
               scheduleSave()
             }
           },
-          onPeersChanged(count) {
-            netPeers = count
+          onPeersChanged(count, peers) {
+            updateRoster(count, peers)
             peerNotifier.updateWorldPeerCount(count, netStatus)
           },
           onChat: handleIncomingSessionChat,
@@ -1654,7 +1706,7 @@
         // The manifest allows capture. The game decides when it needs it.
         wantsPointerLock = bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
         if (!wantsPointerLock && document.pointerLockElement === glCanvas) document.exitPointerLock()
-        renderer?.render(frame, w, h, dpr)
+        renderer?.render(frame, w, h, dpr, hudNames)
         if (!ready) ready = true
         frameCount++
         if (showFps && frame.scene && !minimized) sampleFps(performance.now())
@@ -2477,15 +2529,20 @@
   {/each}
   {#each connectedPeers.filter((p) => !p.pubkey) as p (p.peerId)}
     <div class="overlay-player-row anonymous">
-      <Icon name="user" size={18} />{p.isHost ? 'Host' : 'Guest ' + p.peerId}
+      <Icon name="user" size={18} /><bdi>{guestLabel(p, guestNames)}</bdi>
       <span>Guest profile</span>
     </div>
   {/each}
+  {#if netPeers > connectedPeers.length}
+    <p class="guest-hint">+{netPeers - connectedPeers.length} more in this world</p>
+  {/if}
   {#if net instanceof SandboxNet && connectedPeers.some((p) => !p.pubkey)}
     <p class="guest-hint">Both players need to sign in to add each other as friends.</p>
   {/if}
   {#if friendError}<p class="friend-error" role="alert">{friendError}</p>{/if}
 {/snippet}
+
+<svelte:window bind:innerWidth={viewportWidth} />
 
 <svelte:head>
   {#if !minimized}
@@ -2683,13 +2740,19 @@
   {#if ready && !minimized && !paused && !anyModalOpen && showPlayers && netPeers > 0}
     <aside class="session-roster" aria-label="Playing together" data-testid="session-roster">
       <Icon name="friends" size={15} />
-      {#each connectedPeers.slice(0, 3) as p}
-        <span>{p.pubkey ? publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null) : p.isHost ? 'Host' : 'Guest ' + p.peerId}</span>
+      {#each visiblePeers as p (p.peerId)}
+        <span class="roster-player">
+          {#if p.pubkey}
+            <Publisher pubkey={p.pubkey} profile={$publisherDirectory.profiles.get(p.pubkey)} size={18} />
+          {:else}
+            <bdi>{guestLabel(p, guestNames)}</bdi>
+          {/if}
+        </span>
       {/each}
-      {#if !connectedPeers.length}
-        <span>{netPeers + 1} players</span>
-      {:else if netPeers > 3}
-        <span>+{netPeers - 3}</span>
+      {#if !visiblePeers.length}
+        <span class="roster-count">{netPeers + 1} players</span>
+      {:else if hiddenPeers > 0}
+        <span class="roster-count">+{hiddenPeers}</span>
       {/if}
     </aside>
   {/if}
@@ -3465,12 +3528,23 @@
     pointer-events: none;
     z-index: 3;
   }
-  .session-roster span {
+  .roster-player {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+  }
+  .roster-count {
+    flex: none;
+    white-space: nowrap;
+  }
+  .roster-player bdi,
+  .anonymous bdi {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .session-roster span + span {
+  .roster-player + .roster-player {
     padding-left: 7px;
     border-left: 1px solid #ffffff44;
   }

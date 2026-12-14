@@ -527,7 +527,7 @@ export class SandboxRenderer {
     if (isIdentity(frame.scene.viewProj) && isIdentity(new Float32Array(frame.draws, 16, 16))) return tex
   }
 
-  render(frame: FramePacket, width: number, height: number, dpr: number) {
+  render(frame: FramePacket, width: number, height: number, dpr: number, names?: ReadonlyMap<number, string>) {
     if (frame.texOps.length) this.applyTexOps(frame.texOps)
     if (frame.meshOps.length) this.applyMeshOps(frame.meshOps)
     if (!frame.scene) return
@@ -548,7 +548,7 @@ export class SandboxRenderer {
     gl.viewport(0, 0, pw, ph)
 
     this.drawScene(frame.scene, frame.draws, frame.drawsCount)
-    this.drawHud(frame.hudOps, width, height, dpr)
+    this.drawHud(frame.hudOps, width, height, dpr, names)
   }
 
   private drawScene(scene: SceneData, drawsBuf: ArrayBuffer | undefined, drawsCount: number) {
@@ -675,7 +675,7 @@ export class SandboxRenderer {
     gl.bindVertexArray(null)
   }
 
-  private drawHud(ops: HudCommand[], width: number, height: number, dpr: number) {
+  private drawHud(ops: HudCommand[], width: number, height: number, dpr: number, names?: ReadonlyMap<number, string>) {
     const ctx = this.hud
     const pw = Math.max(1, Math.round(width * dpr))
     const ph = Math.max(1, Math.round(height * dpr))
@@ -715,6 +715,9 @@ export class SandboxRenderer {
         ctx.drawImage(tex.canvas, sx, sy, sw, sh, op.x, op.y, op.w, op.h)
         if (alpha < 1) ctx.globalAlpha = 1
       } else if (op.op === HUD_TEXT) {
+        // Bits 2..7 hold peer ID + 1. Zero preserves ordinary HUD text.
+        const ref = op.flags >>> 2
+        const name = ref ? names?.get(ref - 1) : undefined
         const weight = op.flags & 1 ? '650' : '500'
         const size = Math.max(8, Math.min(96, op.size || 14))
         ctx.font = `${weight} ${size}px 'Outfit Variable', system-ui, sans-serif`
@@ -722,10 +725,10 @@ export class SandboxRenderer {
         ctx.textBaseline = 'top'
         if (op.flags & 2) {
           ctx.fillStyle = 'rgba(0,0,0,0.65)'
-          ctx.fillText(op.text, op.x + 1.5, op.y + 1.5)
+          ctx.fillText(name || op.text, op.x + 1.5, op.y + 1.5, name ? size * 9 : undefined)
         }
         ctx.fillStyle = cssRgba(op.rgba)
-        ctx.fillText(op.text, op.x, op.y)
+        ctx.fillText(name || op.text, op.x, op.y, name ? size * 9 : undefined)
       }
     }
   }

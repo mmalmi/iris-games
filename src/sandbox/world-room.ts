@@ -33,6 +33,7 @@ import {
   createFipsLink,
   sameTag,
   wrapPacket,
+  type ConnectedPeer,
   type NetSession,
   type NetSessionStatus,
   type RawLink,
@@ -690,7 +691,7 @@ export type WorldStartOptions = {
 
 export type MeshCallbacks = {
   onStatus(status: NetSessionStatus, detail?: string): void
-  onPeersChanged?(count: number): void
+  onPeersChanged?(count: number, peers: ConnectedPeer[]): void
   onRemoteCheckpoint?(payload: WorldCheckpointPayload): void
   onChat?(msg: SessionChatMessage): void
 }
@@ -883,6 +884,10 @@ export class SandboxMeshNet implements NetSession {
     }
   }
 
+  private emitPeers() {
+    this.callbacks.onPeersChanged?.(this.addrToPeer.size, [...this.peerToAddr.keys()].map((peerId) => ({ peerId })))
+  }
+
   private ensurePeer(fromAddr: string, peerFull: string | undefined, now: number): number | undefined {
     const existing = this.addrToPeer.get(fromAddr)
     if (existing) {
@@ -903,7 +908,7 @@ export class SandboxMeshNet implements NetSession {
     this.addrToPeer.set(fromAddr, { peerId, peerFull: resolvedFull, seen: now })
     this.peerToAddr.set(peerId, fromAddr)
     this.inbox.push({ peerId, kind: NET_JOIN })
-    this.callbacks.onPeersChanged?.(this.addrToPeer.size)
+    this.emitPeers()
     if (this.myPeerFull < resolvedFull) {
       this.link?.tryDirect?.(resolvedFull)
     }
@@ -918,7 +923,7 @@ export class SandboxMeshNet implements NetSession {
     this.codec.dropPeer(fromAddr)
     this.chatQueue.dropPeer(fromAddr)
     this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
-    this.callbacks.onPeersChanged?.(this.addrToPeer.size)
+    this.emitPeers()
   }
 
   private onPacket(fromAddr: string, packet: Uint8Array) {
@@ -1108,7 +1113,7 @@ export class SandboxMeshNet implements NetSession {
 export type ElectedCallbacks = {
   onStatus(status: NetSessionStatus, detail?: string): void
   onRoleChanged(role: number, detail?: string): void
-  onPeersChanged?(count: number): void
+  onPeersChanged?(count: number, peers: ConnectedPeer[]): void
   onChat?(msg: SessionChatMessage): void
 }
 
@@ -1534,7 +1539,12 @@ export class SandboxElectedNet implements NetSession {
   }
 
   private emitPeerCount() {
-    this.callbacks.onPeersChanged?.(this.peerCount)
+    // A client knows only the current host's peer ID. Presence also
+    // includes other clients, whose IDs we must not guess.
+    const peers = this.currentRole === ROLE_HOST
+      ? [...this.peerToAddr.keys()].map((peerId) => ({ peerId }))
+      : this.connected ? [{ peerId: 0, isHost: true }] : []
+    this.callbacks.onPeersChanged?.(this.peerCount, peers)
   }
 
   private onPacket(fromAddr: string, packet: Uint8Array) {
