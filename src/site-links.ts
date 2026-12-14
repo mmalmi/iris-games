@@ -4,16 +4,17 @@ export const HAPS_GUIDE = 'https://appstore.iris.to/publish/#browser-games'
 export function guideLinks(url: URL) {
   const drive = url.hostname.endsWith('.iris.localhost')
   const hosted = url.hostname.endsWith('.hashtree.cc')
+  // Preserve the entry path when the launcher also knows the public web domain.
   const launcher = `https://apps.iris.to/#/${IRIS_GIT_OWNER}`
   const port = url.port ? ':' + url.port : ''
   return {
     hosted,
     create: drive || hosted ? '/create.html' : '/create',
-    share: drive ? url.origin + '/create.html' : hosted ? launcher + '/games/create.html' : undefined,
+    share: drive ? url.origin + '/create.html' : hosted ? launcher + '/games/create.html?htree=1' : undefined,
     markdown: drive ? url.origin + '/create.md' : hosted ? `htree://${IRIS_GIT_OWNER}/games/create.md` : undefined,
     publish: drive
       ? `${url.protocol}//appstore.${IRIS_GIT_OWNER}.iris.localhost${port}/publish/index.html#browser-games`
-      : hosted ? launcher + '/appstore/publish/index.html' : HAPS_GUIDE,
+      : hosted ? launcher + '/appstore/publish/index.html?htree=1' : HAPS_GUIDE,
   }
 }
 

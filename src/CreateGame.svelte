@@ -27,7 +27,7 @@
       if (link.href === createUrl) link.href = links.create
       if (link.href === HAPS_GUIDE) {
         link.href = links.publish
-        if (links.hosted) link.target = '_blank'
+        if (links.hosted) link.target = '_top'
       }
     }
     followAnchor()
