@@ -841,8 +841,7 @@ mod tests {
         let demo = action(&mut lib, Hit::Play(0))?.unwrap();
         assert_eq!(demo.package.manifest.engine, "wasm-v1");
         assert!(demo.mode.is_empty());
-        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
-        assert!(dir.path().join("settings.json").is_file());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
         Ok(())
     }
     #[test]
@@ -850,11 +849,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut lib = Library::new(dir.path().join("library"), true)?;
         let layout = Layout::new((680, 460), &lib);
-        let id = lib.settings.prefs.selected.clone().unwrap();
+        assert!(lib.settings.prefs.account().is_none());
         assert_eq!(layout.hit(588., 40., &lib), Some(Hit::Settings));
         for hit in [Hit::Settings, Hit::Sound, Hit::Peers, Hit::Create] {
             action(&mut lib, hit)?;
         }
+        assert!(dir.path().join("settings.json").is_file());
+        let id = lib.settings.prefs.selected.clone().unwrap();
+        action(&mut lib, Hit::Create)?;
         assert!(lib.options && lib.settings.prefs.muted && lib.settings.prefs.disable_peers);
         assert_ne!(lib.settings.prefs.selected.as_ref(), Some(&id));
         action(&mut lib, Hit::Switch)?;

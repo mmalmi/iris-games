@@ -140,23 +140,12 @@ impl Settings {
     }
 
     fn with_vault(root: &Path, vault: Vault) -> Result<Self> {
-        let mut settings = Self {
+        Ok(Self {
             root: root.into(),
             prefs: Preferences::load(root)?,
             vault,
             warning: None,
-        };
-        if !root.join("settings.json").exists() {
-            if let Err(e) = settings.apply("create") {
-                settings.warning = Some(format!("Playing as guest. {e}"));
-            }
-        } else if let Some(selected) = &settings.prefs.selected
-            && let Err(e) = settings.vault.get(selected)
-        {
-            settings.prefs.selected = None;
-            settings.warning = Some(e.to_string());
-        }
-        Ok(settings)
+        })
     }
 
     pub fn apply(&mut self, command: &str) -> Result<()> {
@@ -212,10 +201,16 @@ impl Settings {
 mod tests {
     use super::*;
     #[test]
-    fn first_launch_is_local_and_sign_out_survives_restart() -> Result<()> {
+    fn first_launch_is_guest_without_keychain_and_sign_out_survives_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let guest = dir.path().join("saves");
         let mut s = Settings::open(dir.path(), true)?;
+        assert!(s.prefs.account().is_none());
+        assert!(s.prefs.profiles.is_empty());
+        assert_eq!(s.prefs.saves(&guest), guest);
+        assert!(!dir.path().join("settings.json").exists());
+
+        s.apply("create")?;
         let first = s.prefs.account().unwrap().clone();
         assert_eq!(
             first.name,
@@ -252,12 +247,11 @@ mod tests {
         for _ in 0..2 {
             s.apply(&format!("import:{secret}"))?;
         }
-        assert_eq!(s.prefs.profiles.len(), 2);
+        assert_eq!(s.prefs.profiles.len(), 1);
         assert_eq!(s.prefs.account().unwrap().npub, npub);
         let text = std::fs::read_to_string(dir.path().join("settings.json"))?;
         assert!(!text.contains("nsec") && !text.contains(&keys.secret_key().to_secret_hex()));
         let mut locked = Settings::open(dir.path(), true)?;
-        assert!(locked.prefs.account().is_none());
         assert!(locked.apply(&format!("select:{npub}")).is_err());
         Ok(())
     }

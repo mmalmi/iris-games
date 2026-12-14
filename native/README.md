@@ -10,9 +10,9 @@ Get the desktop player from Iris App Store. Haps handles installation and update
 
 ## Desktop profiles and settings
 
-On first launch Iris Games creates a Nostr key in the system keychain and generates a name from its public key, just like the web app. Nothing is published. The desktop and browser profile lists are separate.
+On first launch Iris Games starts in guest mode without touching the system keychain. Nothing is published. The desktop and browser profile lists are separate.
 
-Open **Settings** (⌘, on Mac or F4 in the SDL player) to create another profile, sign in with an existing Nostr secret key, switch profiles or sign out. Signing out returns to guest mode and keeps your profiles and saves. Each profile has separate solo saves. To open older guest saves, sign out. If the keychain is unavailable you can still play as a guest.
+Open **Settings** (⌘, on Mac or F4 in the SDL player) to create a local profile, sign in with an existing Nostr secret key (stored in the system keychain), switch profiles or sign out. Signing out returns to guest mode and keeps your profiles and saves. Each profile has separate solo saves. To open older guest saves, sign out. If the keychain is unavailable you can still play as a guest.
 
 Settings also control game sound and store peer connections. With peers off the store uses its existing relays and mirrors. Multiplayer connections are separate.
 
