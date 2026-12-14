@@ -858,7 +858,7 @@
   function localChatDisplayName(): string | undefined {
     if (account) {
       const profile = get(publisherDirectory).profiles.get(account.pubkey) ?? null
-      return publisherLabel(account.pubkey, profile, account.name || 'You')
+      return explicitPublisherName(profile, account.name) || undefined
     }
     return undefined
   }
@@ -2737,36 +2737,6 @@
     </div>
   </div>
 
-  {#if ready && !minimized && !paused && !anyModalOpen && showPlayers && netPeers > 0}
-    <aside class="session-roster" aria-label="Playing together" data-testid="session-roster">
-      <Icon name="friends" size={15} />
-      {#each visiblePeers as p (p.peerId)}
-        {#if p.pubkey}
-          <button
-            class="roster-player"
-            tabindex="-1"
-            disabled={pointerLocked}
-            onclick={() => p.pubkey && openPlayerProfile(p.pubkey)}
-          >
-            <Publisher
-              pubkey={p.pubkey}
-              profile={$publisherDirectory.profiles.get(p.pubkey)}
-              relationship={relationshipFor($publisherDirectory, p.pubkey)}
-              size={20}
-            />
-          </button>
-        {:else}
-          <span class="roster-player"><bdi>{guestLabel(p, guestNames)}</bdi></span>
-        {/if}
-      {/each}
-      {#if !visiblePeers.length}
-        <span class="roster-count">{netPeers + 1} players</span>
-      {:else if hiddenPeers > 0}
-        <span class="roster-count">+{hiddenPeers}</span>
-      {/if}
-    </aside>
-  {/if}
-
   {#if !minimized}
     <OverlayAlerts
       bind:this={alertsRef}
@@ -2785,7 +2755,46 @@
       onOpenChat={() => social?.show('chat')}
       onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
       onOpenFriendRequest={() => openOverlay()}
-    />
+    >
+      {#if ready && !paused && showPlayers && netPeers > 0}
+        <aside class="session-roster" aria-label="Other players" data-testid="session-roster">
+          {#each visiblePeers as p, i (p.peerId)}
+            <div class="roster-row">
+              {#if p.pubkey}
+                <button
+                  class="roster-player"
+                  tabindex="-1"
+                  disabled={pointerLocked}
+                  onclick={() => p.pubkey && openPlayerProfile(p.pubkey)}
+                >
+                  <Publisher
+                    pubkey={p.pubkey}
+                    profile={$publisherDirectory.profiles.get(p.pubkey)}
+                    relationship={relationshipFor($publisherDirectory, p.pubkey)}
+                    size={20}
+                  />
+                </button>
+              {:else}
+                <span class="roster-player"><Icon name="user" size={20} /><bdi>{guestLabel(p, guestNames)}</bdi></span>
+              {/if}
+              {#if i === 0}
+                <button
+                  class="roster-count"
+                  tabindex="-1"
+                  disabled={pointerLocked}
+                  aria-label="Show all players"
+                  onclick={openOverlay}
+                >
+                  {#if hiddenPeers > 0}+{hiddenPeers}{:else}<Icon name="friends" size={14} />{/if}
+                </button>
+              {/if}
+            </div>
+          {:else}
+            <div class="roster-row"><Icon name="friends" size={14} />{netPeers + 1} players</div>
+          {/each}
+        </aside>
+      {/if}
+    </OverlayAlerts>
   {/if}
 
   {#if failure}
@@ -3521,59 +3530,62 @@
     outline: 2px solid var(--green);
   }
   .session-roster {
-    position: fixed;
-    top: max(env(safe-area-inset-top), 8px);
-    left: 50%;
-    transform: translateX(-50%);
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    max-width: min(45vw, 370px);
-    padding: 5px 10px;
-    border-radius: 16px;
+    width: min(148px, 44vw);
+    padding: 2px 6px;
+    box-sizing: border-box;
+    border-radius: 12px;
     color: white;
-    background: #101528bb;
+    background: #101528b3;
     font-size: 12px;
     line-height: 16px;
-    pointer-events: none;
-    z-index: 3;
   }
-  .roster-player {
-    min-width: 0;
+  .roster-row {
     display: flex;
     align-items: center;
-    overflow: hidden;
+    gap: 4px;
+    height: 30px;
   }
-  button.roster-player {
+  .session-roster button {
     border: 0;
     background: transparent;
     color: inherit;
     font: inherit;
-    padding: 4px 0;
-    margin: -4px 0;
-    text-align: left;
     opacity: 1;
+    cursor: inherit;
+    text-align: left;
   }
-  button.roster-player:enabled {
+  .roster-player, .roster-count {
+    display: flex;
+    align-items: center;
+    padding: 0 2px;
+    height: 100%;
+    border-radius: 8px;
+  }
+  .roster-player {
+    flex: 1;
+    justify-content: flex-start;
+    min-width: 0;
+    gap: 7px;
+    overflow: hidden;
+  }
+  .session-roster button:enabled {
     cursor: pointer;
     pointer-events: auto;
   }
-  button.roster-player:hover:enabled {
-    text-decoration: underline;
+  .session-roster button:hover:enabled {
+    background: #ffffff1a;
   }
-  .roster-count {
-    flex: none;
-    white-space: nowrap;
+  .session-roster .roster-count {
+    flex: 0 0 24px;
+    justify-content: center;
+    color: #d3d5e0;
+    font-variant-numeric: tabular-nums;
   }
   .roster-player bdi,
   .anonymous bdi {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .roster-player + .roster-player {
-    padding-left: 7px;
-    border-left: 1px solid #ffffff44;
   }
   .show-players {
     display: flex;

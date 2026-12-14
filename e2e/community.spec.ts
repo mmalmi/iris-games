@@ -178,7 +178,10 @@ test('in-game chat runs directly over the FIPS multiplayer session without publi
 
     // Wait for delivery before using the pending chat shortcut. Otherwise
     // Shift+Tab races the incoming packet and may open the main overlay.
-    await expect(guest.getByTestId('overlay-toast-chat')).toContainText('play together? ptj /')
+    const toast = guest.getByTestId('overlay-toast-chat')
+    await expect(toast).toContainText('play together? ptj /')
+    const roster = await guest.getByTestId('session-roster').boundingBox()
+    expect((await toast.boundingBox())!.y).toBeGreaterThanOrEqual(roster!.y + roster!.height)
     await guest.keyboard.press('Shift+Tab')
     await expect(guest.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
     await expect(guest.getByRole('log')).toContainText('play together? ptj /')

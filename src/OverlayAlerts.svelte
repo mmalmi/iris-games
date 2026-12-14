@@ -176,6 +176,26 @@
 
 {#if showAmbient}
   <div class="ambient-corner" aria-live="polite" data-testid="iris-overlay-ambient">
+    <div class="ambient-row roster-row">
+      <slot />
+      {#if touchMode && showTouchTrigger}
+        <button
+          type="button"
+          class="touch-trigger"
+          class:alert={totalUnread > 0 || streaming || streamUnread}
+          aria-label="Iris overlay"
+          data-testid="touch-overlay-trigger"
+          onclick={onOpenOverlay}
+        >
+          <img alt="" src="./games.svg" width="20" height="20" />
+          {#if totalUnread > 0 || streamUnread}
+            <span class="trigger-dot" aria-hidden="true"></span>
+          {:else if streaming}
+            <span class="trigger-dot live" aria-hidden="true"></span>
+          {/if}
+        </button>
+      {/if}
+    </div>
     <div class="ambient-row">
       {#if streaming}
         <button
@@ -211,24 +231,6 @@
           {#if !touchMode}<kbd>Shift+Tab</kbd>{/if}
         </button>
       {/if}
-
-      {#if touchMode && showTouchTrigger}
-        <button
-          type="button"
-          class="touch-trigger"
-          class:alert={totalUnread > 0 || streaming || streamUnread}
-          aria-label="Iris overlay"
-          data-testid="touch-overlay-trigger"
-          onclick={onOpenOverlay}
-        >
-          <img alt="" src="./games.svg" width="20" height="20" />
-          {#if totalUnread > 0 || streamUnread}
-            <span class="trigger-dot" aria-hidden="true"></span>
-          {:else if streaming}
-            <span class="trigger-dot live" aria-hidden="true"></span>
-          {/if}
-        </button>
-      {/if}
     </div>
 
     {#if startupHintVisible && !streaming && totalUnread === 0 && toasts.length === 0 && !notice}
@@ -239,7 +241,7 @@
     {/if}
 
     {#if notice}
-      <div class="toast info-toast" role="status" data-testid="overlay-notice">
+      <div class="overlay-toast info-toast" role="status" data-testid="overlay-notice">
         <span>{notice}</span>
       </div>
     {/if}
@@ -247,7 +249,7 @@
     {#each toasts as item (item.id)}
       <button
         type="button"
-        class="toast"
+        class="overlay-toast"
         class:accent={item.kind === 'invite' || item.kind === 'friend_req'}
         class:stream={item.kind === 'stream'}
         tabindex="-1"
@@ -296,9 +298,15 @@
     align-items: center;
     gap: 8px;
   }
+  .ambient-row:empty {
+    display: none;
+  }
+  .roster-row {
+    align-items: flex-start;
+  }
   .pill,
   .touch-trigger,
-  .toast {
+  .overlay-toast {
     pointer-events: auto;
     border: 1px solid #ffffff26;
     background: #10152ae0;
@@ -386,8 +394,11 @@
     pointer-events: none;
     animation: fade-in 180ms ease-out;
   }
-  .toast {
+  .overlay-toast {
     display: flex;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
     align-items: center;
     gap: 10px;
     width: 100%;
@@ -398,7 +409,7 @@
     cursor: pointer;
     animation: fade-in 160ms ease-out;
   }
-  .toast.info-toast {
+  .overlay-toast.info-toast {
     width: auto;
     padding: 8px 13px;
     border-radius: 999px;
@@ -407,11 +418,11 @@
     pointer-events: none;
     cursor: default;
   }
-  .toast.accent {
+  .overlay-toast.accent {
     border-color: #d5ff7866;
     background: #141c24ea;
   }
-  .toast.stream {
+  .overlay-toast.stream {
     border-color: #ff4f5e55;
   }
   .toast-icon {
@@ -425,7 +436,7 @@
     color: #d5ff78;
     flex: none;
   }
-  .toast.stream .toast-icon {
+  .overlay-toast.stream .toast-icon {
     color: #ff7a85;
   }
   .toast-copy {
