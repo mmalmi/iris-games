@@ -78,6 +78,8 @@
     }
   }
   let linked = hasPackageLink()
+  let linkedSearch = linked ? location.search : ''
+  let pendingPlayListing: Listing | undefined = undefined
   let view: StoreView = hasSettingsLink()
     ? 'settings'
     : hasListingLink()
@@ -94,11 +96,13 @@
     openSessions?.hide?.()
     live = false
     linked = hasPackageLink()
+    linkedSearch = linked ? location.search : ''
     if (linked) {
       view = 'store'
       listingAddress = null
       return
     }
+    pendingPlayListing = undefined
     if (hasSettingsLink()) {
       view = 'settings'
       listingAddress = null
@@ -120,8 +124,10 @@
   }
 
   function closeHaps() {
+    pendingPlayListing = undefined
     if (linked) {
       linked = false
+      linkedSearch = ''
       try {
         if (new URL(gameLibrary, location.href).origin === location.origin) {
           history.replaceState(null, '', gameLibrary)
@@ -754,13 +760,11 @@
                 class="primary"
                 aria-label="Play featured game"
                 draggable="false"
-                href={item.listing ? './' + listingQuery({ author: item.author, name: item.packageName }) : item.url}
+                href={item.url}
                 onclick={(e) => {
-                  if (item.listing && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
-                    e.preventDefault()
-                    openListingGame(item)
-                  } else {
-                    noteGameAction(activeViewer, item, 'open')
+                  noteGameAction(activeViewer, item, 'open')
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                    pendingPlayListing = item.listing
                   }
                 }}><Icon name="play" size={16} /> Play now</a
               >
@@ -949,7 +953,15 @@
 />
 {#if linked}
   {#await import('./Haps.svelte') then Haps}
-    <svelte:component this={Haps.default} play={playLocal} {navigate} close={closeHaps} />
+    {#key linkedSearch}
+      <svelte:component
+        this={Haps.default}
+        play={playLocal}
+        {navigate}
+        close={closeHaps}
+        listing={pendingPlayListing}
+      />
+    {/key}
   {:catch}
     <p role="alert">Couldn’t load this game. Refresh to try again.</p>
   {/await}

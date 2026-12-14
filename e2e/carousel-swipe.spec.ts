@@ -1,7 +1,9 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
+import { fromHex } from '@hashtree/core'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { catalog, json, upload } from '../tests/haps-fixture'
+import { gameQuery, manifestHash } from '../src/haps-address'
 import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { playPath } from './fixtures/featured'
 
@@ -27,7 +29,8 @@ async function listingWithScreenshots(page: Page, shots: string[]) {
     key,
   )
   const cid = await put(json(event))
-  const { payload } = await upload(blocks)
+  const { payload, store } = await upload(blocks)
+  const address = { author: event.pubkey, name: pkg.name }
   const head = finalizeEvent(
     {
       kind: 32267,
@@ -79,10 +82,21 @@ async function listingWithScreenshots(page: Page, shots: string[]) {
         body: svgFor(colors[idx % colors.length], `Shot ${idx + 1}`),
       })
     }
+    const hex = url.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (hex) {
+      const bytes = await store.get(fromHex(hex))
+      if (bytes) {
+        return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+      }
+    }
     return route.abort()
   })
 
-  return { requests }
+  return {
+    requests,
+    playUrl: gameQuery(address),
+    pinUrl: gameQuery({ ...address, nhash: manifestHash(release.manifest) }),
+  }
 }
 
 async function mouseDrag(page: Page, locator: Locator, deltaX: number, deltaY = 0, steps = 8) {
@@ -116,7 +130,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   page,
 }) => {
   const heroShot = `https://cdn.iris.to/${'aa'.repeat(32)}.png`
-  await listingWithScreenshots(page, [heroShot])
+  const { playUrl, pinUrl } = await listingWithScreenshots(page, [heroShot])
 
   await page.goto('/?games')
   const carousel = page.getByTestId('featured-carousel')
@@ -146,6 +160,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   })
   await mouseDrag(page, carousel, -180)
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
+  await expect(play).toHaveAttribute('href', './' + playUrl)
   await expect(page.getByRole('button', { name: 'Feature Swipe Gallery' })).toHaveAttribute('aria-pressed', 'true')
   expect(
     await active
@@ -199,6 +214,15 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   await dispatchTouchSwipe(carousel, 130, -4)
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+
+  // Clicking Play now on a discovered featured card launches the game directly (not its listing page).
+  await page.getByRole('button', { name: 'Feature Swipe Gallery' }).click()
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
+  await play.click()
+  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+  expect(new URL(page.url()).search).toBe(pinUrl)
+  await page.goBack()
+  await expect(page.getByTestId('mini-player')).toContainText('Swipe Gallery')
 })
 
 test('listing screenshots strip drags cleanly and lightbox supports mouse drag and touch swipe with preloaded handoff', async ({

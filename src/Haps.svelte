@@ -3,7 +3,7 @@
   import { shelf } from './shelf'
   import type { Launch } from './game-import'
   import { gameQuery, parseAddress, type GameAddress } from './haps-address'
-  import { discoverGames, downloadGame, downloadPin, type LoadProgress } from './haps'
+  import { discoverGames, downloadGame, downloadPin, type Listing, type LoadProgress } from './haps'
   import { formatGameTitle } from './store-catalog'
   import { recordGameAction } from './playtime'
   import Icon from './Icon.svelte'
@@ -12,6 +12,7 @@
   export let play: Launch
   export let navigate: ((href: string, options?: { replace?: boolean }) => void) | undefined = undefined
   export let close: () => void
+  export let listing: Listing | undefined = undefined
   let dialog: HTMLDialogElement
   let address: GameAddress | undefined
   let message = ''
@@ -20,7 +21,16 @@
   } catch {
     message = 'This game link is invalid.'
   }
-  $: dialogTitle = address ? formatGameTitle(address.name) : 'Open game'
+  const presetListing =
+    address &&
+    !address.nhash &&
+    !address.version &&
+    listing &&
+    listing.author === address.author &&
+    listing.name === address.name
+      ? listing
+      : undefined
+  $: dialogTitle = presetListing?.title || (address ? formatGameTitle(address.name) : 'Open game')
   let busy = false
   let progressLabel = ''
   let progressValue: number | undefined = undefined
@@ -84,7 +94,7 @@
         signal.throwIfAborted()
         return await play(files, gameQuery(address))
       }
-      const game = (await discoverGames(signal, address))[0]
+      const game = presetListing ?? (await discoverGames(signal, address))[0]
       if (!game) {
         message = address.version
           ? 'This version couldn’t be found.'
@@ -92,16 +102,18 @@
         return
       }
       progressLabel = 'Opening ' + (game.title || formatGameTitle(game.name)) + '…'
-      recordGameAction(
-        $publisherDirectory.viewer,
-        {
-          key: `${game.author}/${game.name}`,
-          author: game.author,
-          name: game.title || formatGameTitle(game.name),
-          description: game.description,
-        },
-        'open',
-      )
+      if (!presetListing) {
+        recordGameAction(
+          $publisherDirectory.viewer,
+          {
+            key: `${game.author}/${game.name}`,
+            author: game.author,
+            name: game.title || formatGameTitle(game.name),
+            description: game.description,
+          },
+          'open',
+        )
+      }
       const latest = gameQuery(game)
       const pinned = [shelf.pond].find(
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === game.version,
