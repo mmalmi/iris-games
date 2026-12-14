@@ -1,5 +1,7 @@
 pub mod activity;
 pub mod address;
+#[cfg(target_os = "android")]
+mod android;
 pub mod app;
 pub mod audio;
 mod catalog;

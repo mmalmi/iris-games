@@ -154,7 +154,9 @@ impl Player {
             self.pending.append(&mut frame.textures);
             frame.textures = std::mem::take(&mut self.pending);
         }
-        self.mixer.lock().unwrap().push(&frame);
+        if !frame.cues.is_empty() || !frame.pcm.is_empty() {
+            self.mixer.lock().unwrap().push(&frame);
+        }
         self.dirty |= frame.flags & 4 != 0;
         if self.dirty && self.last_save.elapsed() >= Duration::from_secs(3) {
             self.save()?

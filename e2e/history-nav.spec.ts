@@ -147,6 +147,21 @@ test('back nav keeps wasm-v1 sandbox worker live in the corner and terminates cl
     .poll(async () => Number((await canvas.getAttribute('data-frames')) || '0'))
     .toBeGreaterThan(framesBefore)
 
+  // The docked solo player should still animate without rendering at the
+  // display's full rate. Count frames in the page to exclude test-driver delay.
+  const rate = await canvas.evaluate(async (element) => {
+    const frames = () => Number(element.getAttribute('data-frames'))
+    const before = frames()
+    const begin = performance.now()
+    await new Promise<void>((resolve) => {
+      const sample = () => performance.now() - begin >= 900 ? resolve() : requestAnimationFrame(sample)
+      requestAnimationFrame(sample)
+    })
+    return ((frames() - before) * 1000) / (performance.now() - begin)
+  })
+  expect(rate).toBeGreaterThan(0)
+  expect(rate).toBeLessThanOrEqual(24)
+
   // Closing the corner mini-player terminates the sandbox worker cleanly.
   await mini.getByRole('button', { name: 'Close Orbit Arena' }).click()
   await expect(mini).toHaveCount(0)

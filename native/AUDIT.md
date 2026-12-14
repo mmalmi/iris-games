@@ -1,6 +1,6 @@
-# Desktop preview security review
+# Native preview security review
 
-Scope is the 0.1.1 Apple Silicon build in the root Haps recipe. This is a focused maintainer review. It does not certify third-party code or grant a Haps reader's approval.
+Scope covers the 0.1.2 desktop recipes and Android ARM64 preview. This is a focused maintainer review. It does not certify third-party code or grant a Haps reader's approval.
 
 ## Boundaries and checks
 
@@ -10,6 +10,9 @@ Scope is the 0.1.1 Apple Silicon build in the root Haps recipe. This is a focuse
 - Store and activity reads create a short-lived network client. They can reveal interest in a game or public profile to peers, relays and mirrors. Public data uses a scoped nostr-pubsub FileEventBus with at most 192 signed events. Expiry and freshness apply on read and relay replay. The disk file can retain stale bytes until later writes. Public game announcements, presence, session listings, livestreams, stream chat and reactions are eligible. Private rooms, messages and save events are excluded. Only verified blocks from public listings can enter the rate-limited same-machine sharing window. No forwarding.
 - The Mac bridge accepts host-owned pointers only. Audio has its own lifetime, bounded buffers and a nonblocking mixer lock. Release pointer capture on focus loss or exit. Stop display callbacks before destroying the view. Multiplayer never loads the solo save.
 - Regression checks cover malformed replies, wrong origins and checksums, content substitution, imported functions, memory growth, guest traps, expired events, invitation handling, encrypted presence and browser interoperability. Manual testing covered the Mac library, real public game discovery, offline and 3D play, full screen and the game menu.
+- Android exposes only the launcher. Opening an app link requires confirmation. The game and notices activities are private. The system picker grants access to the selected folder. The importer validates the manifest before copying bounded assets, uses private staging and rechecks the package. The renderer thread retains its surface through teardown. The application does not request broad file or microphone access.
+- The SDL shell accepts a single validated app URI, refuses extra arguments and keeps invitation fragments out of the saved game address. Windows release builds pin and verify the SDL import library and DLL archive. Linux builds verify the link inputs and use system SDL and D-Bus libraries at runtime.
+- Release checks exercise offline gameplay on Apple Silicon, Linux x64 and ARM64 with software Vulkan, Windows x64 in a VM and Android ARM64 in an emulator. The Intel Mac build has architecture, dependency and signature checks only. Physical GPU, controller and device compatibility vary. Native/browser network tests exercise the common core on Apple Silicon. They do not measure each platform's NAT traversal.
 
 ## Local rebuild
 
@@ -19,6 +22,6 @@ Two offline builds of 0.1.1 in separate directories on the same Mac with the ref
 
 Cargo.lock pins the Rust graph including platform and build dependencies. The release review checked the Apple Silicon dependency archives against the locked SHA-256 digests and inspected the recipe and build scripts for unpinned downloads. It did not independently read every line of every dependency, audit OS libraries, or reproduce a binary in an independent toolchain. The build includes third-party notices and assumes the system SDK, compiler and fonts described in the README.
 
-- The full lockfile scan reports [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) in curve25519-dalek 4.1.3, a WebRTC dependency. The affected x86 AVX-512 backend is absent on Apple Silicon. Reevaluate before shipping x86 builds.
+- The full lockfile scan reports [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) in curve25519-dalek 4.1.3, a WebRTC dependency. The affected AVX-512 backend is x86-only and requires nightly Rust in 4.1.3. The release builds use stable Rust 1.99.0. Recheck on compiler or dependency changes.
 - [RUSTSEC-2026-0253](https://rustsec.org/advisories/RUSTSEC-2026-0253.html) covers lru 0.16.4. The two Nostr dependencies instantiate the cache with plain event IDs and unit values. Neither uses a panicking key destructor or calls the affected cache removal path. Track a compatible upstream update.
-- Cargo also flags unmaintained transitive crates instant, nostr-relay-pool, paste, pin-utils and ttf-parser, and future compiler incompatibility in block 0.1.6. Recheck upstream fixes on upgrades.
+- Cargo also flags unmaintained transitive crates instant, nostr-relay-pool, paste, pin-utils, ttf-parser, zbus_names, zvariant and zvariant_derive, and future compiler incompatibility in block 0.1.6. Recheck upstream fixes on upgrades.

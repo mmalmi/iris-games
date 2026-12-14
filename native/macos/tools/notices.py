@@ -4,12 +4,17 @@ from pathlib import Path
 import subprocess
 import sys
 
+target = sys.argv[2] if len(sys.argv) > 2 else "aarch64-apple-darwin"
+package = sys.argv[3] if len(sys.argv) > 3 else "iris-games"
 metadata = json.loads(subprocess.check_output([
     "cargo", "metadata", "--locked", "--format-version", "1",
-    "--filter-platform", "aarch64-apple-darwin",
+    "--filter-platform", target,
 ]))
 nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
-pending = [metadata["resolve"]["root"]]
+pending = [p["id"] for p in metadata["packages"]
+           if p["id"] in metadata["workspace_members"] and p["name"] == package]
+if len(pending) != 1:
+    raise SystemExit("Unknown application package")
 active = set()
 while pending:
     current = pending.pop()
@@ -19,7 +24,7 @@ while pending:
                        if any(k["kind"] != "dev" for k in d["dep_kinds"]))
 
 notices = {}
-with open(sys.argv[1], "w", encoding="utf-8") as out:
+with open(sys.argv[1], "w", encoding="utf-8", newline="\n") as out:
     print("Iris Games • Rust dependencies\n", file=out)
     print(Path("macos/tools/iris-kit.txt").read_text(encoding="utf-8"), file=out)
     for pkg in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):

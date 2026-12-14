@@ -3,7 +3,8 @@ use wgpu::*;
 
 pub(super) struct Pipelines {
     pub sky: RenderPipeline,
-    pub meshes: [RenderPipeline; 6],
+    pub meshes: Vec<RenderPipeline>,
+    pub text: RenderPipeline,
     pub hud: RenderPipeline,
 }
 
@@ -29,6 +30,7 @@ impl Pipelines {
         format: TextureFormat,
         globals: &BindGroupLayout,
         diffuse: &BindGroupLayout,
+        with_depth: bool,
     ) -> Self {
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Game layout"),
@@ -47,7 +49,10 @@ impl Pipelines {
                 layout: Some(&layout),
                 vertex: VertexState {
                     module: &module,
-                    entry_point: Some(&format!("{name}_vertex")),
+                    entry_point: Some(&format!(
+                        "{}_vertex",
+                        if name == "text" { "hud" } else { name }
+                    )),
                     compilation_options: Default::default(),
                     buffers,
                 },
@@ -66,7 +71,7 @@ impl Pipelines {
                     topology,
                     ..Default::default()
                 },
-                depth_stencil: Some(DepthStencilState {
+                depth_stencil: with_depth.then_some(DepthStencilState {
                     format: DEPTH,
                     depth_write_enabled: depth && !alpha,
                     depth_compare: if depth {
@@ -85,10 +90,13 @@ impl Pipelines {
         use PrimitiveTopology::*;
         Self {
             sky: build("sky", &[], TriangleList, false, false, false),
-            meshes: std::array::from_fn(|i| {
-                let topology = if i % 3 == 2 { LineList } else { TriangleList };
-                build("mesh", &[MESH, DRAW], topology, i % 3 == 0, true, i >= 3)
-            }),
+            meshes: (0..if with_depth { 6 } else { 0 })
+                .map(|i| {
+                    let topology = if i % 3 == 2 { LineList } else { TriangleList };
+                    build("mesh", &[MESH, DRAW], topology, i % 3 == 0, true, i >= 3)
+                })
+                .collect(),
+            text: build("text", &[QUAD], TriangleStrip, false, false, true),
             hud: build("hud", &[QUAD], TriangleStrip, false, false, true),
         }
     }

@@ -49,7 +49,6 @@ struct SettingsView: View {
   @ObservedObject var settings: GameSettings
   @State private var key = ""
   @State private var adding = false
-  @State private var copied: String?
 
   private func signIn() {
     settings.update("import:" + key)
@@ -78,21 +77,11 @@ struct SettingsView: View {
                 HStack {
                   Image(systemName: current ? "checkmark.circle.fill" : "person.crop.circle.fill")
                     .font(.title2).foregroundStyle(current ? Color.green : Color.secondary)
-                  VStack(alignment: .leading) {
-                    Text(profile.name).font(.headline).lineLimit(1)
-                    Text(String(profile.npub.prefix(14)) + "…" + profile.npub.suffix(6))
-                      .font(.caption.monospaced()).foregroundStyle(.secondary)
-                  }
+                  Text(profile.name).font(.headline).lineLimit(1)
                 }.contentShape(Rectangle())
               }.buttonStyle(.plain).help(current ? "Current profile" : "Switch profile")
               Spacer()
               if current {
-                Button(copied == profile.npub ? "Copied" : "Copy npub") {
-                  NSPasteboard.general.clearContents()
-                  if NSPasteboard.general.setString(profile.npub, forType: .string) {
-                    copied = profile.npub
-                  }
-                }
                 Button("Sign out") { settings.update("signout") }
               }
             }

@@ -21,6 +21,7 @@ const TRANSLUCENT: u32 = 1;
 pub struct Renderer {
     surface: gpu::Surface<'static>,
     config: gpu::SurfaceConfiguration,
+    configured: bool,
     depth: Option<gpu::TextureView>,
     gpu: Graphics,
 }
@@ -53,6 +54,7 @@ impl Renderer {
         config.present_mode = gpu::PresentMode::AutoVsync;
         Ok(Self {
             surface,
+            configured: false,
             depth: None,
             gpu: Graphics::new(&adapter, config.format, font)?,
             config,
@@ -62,6 +64,7 @@ impl Renderer {
     /// Discard guest-owned resources between game sessions. Slot zero is the
     /// host's immutable white texture; the glyph atlas only contains font data.
     pub fn clear_game(&mut self) {
+        self.depth = None;
         self.gpu.meshes.clear();
         self.gpu.textures.retain(|slot, _| *slot == 0);
         self.gpu.resident = 0;
@@ -78,10 +81,16 @@ impl Renderer {
             width <= max_side && height <= max_side && dpr.is_finite() && dpr > 0.,
             "Invalid game viewport"
         );
-        if self.depth.is_none() || width != self.config.width || height != self.config.height {
+        if !self.configured || width != self.config.width || height != self.config.height {
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.gpu.device, &self.config);
+            self.configured = true;
+            self.depth = None;
+        }
+        // A 2D game or library needs no depth attachment. Keep one for the
+        // lifetime of a 3D session rather than reallocating on each empty frame.
+        if self.depth.is_none() && !frame.draws.is_empty() {
             self.depth = Some(self.gpu.depth_target(width, height));
         }
         let output = match self.surface.get_current_texture() {
@@ -91,6 +100,7 @@ impl Renderer {
                 match error {
                     gpu::SurfaceError::Timeout => return Ok(()),
                     gpu::SurfaceError::Lost | gpu::SurfaceError::Outdated => {
+                        self.configured = false;
                         self.depth = None;
                         return Ok(());
                     }
@@ -101,10 +111,19 @@ impl Renderer {
         let target = output.texture.create_view(&Default::default());
         let points = [width as f32 / dpr, height as f32 / dpr];
         self.gpu
-            .draw(frame, &target, self.depth.as_ref().unwrap(), points, dpr)?;
+            .draw(frame, &target, self.depth.as_ref(), points, dpr)?;
         output.present();
         Ok(())
     }
+}
+
+fn instance_end(draws: &[[u32; 20]], start: usize, end: usize) -> usize {
+    let first = &draws[start];
+    let mut i = start + 1;
+    while i < end && draws[i][0] == first[0] && draws[i][1] == first[1] && draws[i][3] == first[3] {
+        i += 1;
+    }
+    i
 }
 
 struct Geometry {
@@ -124,7 +143,12 @@ impl Geometry {
 struct Graphics {
     device: gpu::Device,
     queue: gpu::Queue,
-    pipelines: Pipelines,
+    flat: Pipelines,
+    world: Option<Pipelines>,
+    format: gpu::TextureFormat,
+    scene_layout: gpu::BindGroupLayout,
+    batch: hud::Batch,
+    draws: Vec<[u32; 20]>,
     scene: gpu::Buffer,
     globals: gpu::BindGroup,
     image_layout: gpu::BindGroupLayout,
@@ -199,14 +223,19 @@ impl Graphics {
                 },
             ],
         });
-        let pipelines = Pipelines::new(&device, format, &layout, &image_layout);
+        let flat = Pipelines::new(&device, format, &layout, &image_layout, false);
         let atlas = Atlas::new(&device, &image_layout, font)?;
         let white = Image::new(&device, &image_layout, 1, 1, 1);
         white.write(&queue, &[255; 4]);
         Ok(Self {
             device,
             queue,
-            pipelines,
+            flat,
+            format,
+            world: None,
+            scene_layout: layout,
+            batch: hud::Batch::default(),
+            draws: Vec::new(),
             scene,
             globals,
             image_layout,
@@ -327,9 +356,10 @@ impl Graphics {
         Ok(())
     }
 
-    fn ordered_draws(&self, frame: &Frame) -> Result<Vec<[u32; 20]>> {
+    fn order_draws(&mut self, frame: &Frame) -> Result<()> {
         ensure!(frame.draws.len() <= MAX_DRAWS, "Too many draws");
-        let mut draws = Vec::with_capacity(frame.draws.len());
+        let draws = &mut self.draws;
+        draws.clear();
         let mut total = 0u64;
         for mut draw in frame.draws.iter().copied() {
             let Some(mesh) = self.meshes.get(&draw[0]) else {
@@ -352,22 +382,37 @@ impl Graphics {
                 d[1] & TRANSLUCENT
             }
         });
-        Ok(draws)
+        Ok(())
     }
 
     fn draw(
         &mut self,
         frame: &Frame,
         target: &gpu::TextureView,
-        depth: &gpu::TextureView,
+        depth: Option<&gpu::TextureView>,
         points: [f32; 2],
         dpr: f32,
     ) -> Result<()> {
         let mut scene = [0u32; 36];
         scene[..32].copy_from_slice(&frame.scene);
         scene[32..34].copy_from_slice(&points.map(f32::to_bits));
-        let draws = self.ordered_draws(frame)?;
-        let hud = self.atlas.prepare(&self.queue, &frame.hud, dpr)?;
+        self.order_draws(frame)?;
+        let draws = &self.draws;
+        let pipelines = if depth.is_some() {
+            self.world.get_or_insert_with(|| {
+                Pipelines::new(
+                    &self.device,
+                    self.format,
+                    &self.scene_layout,
+                    &self.image_layout,
+                    true,
+                )
+            })
+        } else {
+            &self.flat
+        };
+        let hud = &mut self.batch;
+        self.atlas.prepare(&self.queue, &frame.hud, dpr, hud)?;
         let mut fill = 0.0;
         for q in &hud.quads {
             fill += q.rect[2].abs().min(points[0]) * q.rect[3].abs().min(points[1]);
@@ -380,7 +425,7 @@ impl Graphics {
         self.queue
             .write_buffer(&self.scene, 0, bytemuck::cast_slice(&scene));
         self.queue
-            .write_buffer(&self.instances, 0, bytemuck::cast_slice(&draws));
+            .write_buffer(&self.instances, 0, bytemuck::cast_slice(draws));
         self.queue
             .write_buffer(&self.quads, 0, bytemuck::cast_slice(&hud.quads));
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -401,8 +446,8 @@ impl Graphics {
                         store: gpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
-                    view: depth,
+                depth_stencil_attachment: depth.map(|view| gpu::RenderPassDepthStencilAttachment {
+                    view,
                     depth_ops: Some(gpu::Operations {
                         load: gpu::LoadOp::Clear(1.),
                         store: gpu::StoreOp::Discard,
@@ -413,13 +458,15 @@ impl Graphics {
             });
             pass.set_bind_group(0, &self.globals, &[]);
             if first {
-                pass.set_pipeline(&self.pipelines.sky);
+                pass.set_pipeline(&pipelines.sky);
                 pass.set_bind_group(1, &self.textures[&0].group, &[]);
                 pass.draw(0..3, 0..1);
             }
             if start != end {
                 pass.set_vertex_buffer(1, self.instances.slice(..));
-                for (i, d) in draws.iter().enumerate().take(end).skip(start) {
+                let mut i = start;
+                while i < end {
+                    let d = &draws[i];
                     let mesh = &self.meshes[&d[0]];
                     let tex = self.textures.get(&d[3]).unwrap_or(&self.textures[&0]);
                     let mode = if d[1] & 32 != 0 {
@@ -434,10 +481,14 @@ impl Graphics {
                     } else {
                         0
                     };
-                    pass.set_pipeline(&self.pipelines.meshes[mode + blend]);
+                    pass.set_pipeline(&pipelines.meshes[mode + blend]);
                     pass.set_bind_group(1, &tex.group, &[]);
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    let instance = i as u32..i as u32 + 1;
+                    // Adjacent draws share pipeline and resources. Per-instance
+                    // transforms and colors stay in author order in the buffer.
+                    let next = instance_end(draws, i, end);
+                    let instance = i as u32..next as u32;
+                    i = next;
                     if let Some(index) = &mesh.indices {
                         pass.set_index_buffer(index.slice(..), gpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..mesh.count, 0, instance);
@@ -447,12 +498,13 @@ impl Graphics {
                 }
             }
             if end == draws.len() && !hud.runs.is_empty() {
-                pass.set_pipeline(&self.pipelines.hud);
                 pass.set_vertex_buffer(0, self.quads.slice(..));
                 for (id, instances) in &hud.runs {
                     let image = if *id == TEXT_ATLAS {
+                        pass.set_pipeline(&pipelines.text);
                         &self.atlas.sheet
                     } else if let Some(image) = self.textures.get(id) {
+                        pass.set_pipeline(&pipelines.hud);
                         image
                     } else {
                         continue;

@@ -1,8 +1,14 @@
-# Iris Games for desktop
+# Iris Games for desktop and Android
 
 This preview plays the same zero-import `wasm-v1` games as the browser. The Rust player uses wasmi for game code and wgpu for drawing. It runs on its own without a web view, Drive daemon, account, or local HTTP server.
 
-## Profiles and settings
+## Downloads
+
+In the [web player](https://games.iris.to/), open **Settings** for the desktop and Android downloads. You can keep playing in your browser after installing. Regular Games links stay on the web. **Open in app** uses the separate Iris Games scheme.
+
+Haps handles installation and updates on Mac (Apple Silicon and Intel), Linux (x64 and ARM64) and Windows (x64). Zapstore handles Android (ARM64). The player has no separate background updater. The Mac app is ad hoc signed and has no Apple notarization. The Windows executable has no Authenticode signature. Review the [security notes](AUDIT.md) before installation.
+
+## Desktop profiles and settings
 
 On first launch Iris Games creates a Nostr key in the system keychain and generates a name from its public key, just like the web app. Nothing is published. The desktop and browser profile lists are separate.
 
@@ -20,20 +26,24 @@ Choose **Chat** and **Join online** to enter the public store lobby. Only sendin
 - Use ⌃⌘F for full screen. Click inside the game for mouse capture if supported. Esc releases it. Shift+Tab opens controls, mute and multiplayer information. ⌘W returns to the library. Extended game controllers support library selection, movement, camera, triggers and the game menu.
 - **Open sessions**, **Live** and the **Recent activity** button show recent public activity. Refresh to fetch new events. Use the browser for watching, broadcasting, access-controlled play, private social features, shared saves and persistent world checkpoints. Native world sessions provide live synchronization and host handoff. Game and save data are local to each installation.
 
+## Playing on Android
+
+Play the bundled game offline, open a game link or import a folder using **Add game**. The store uses public relays, mirrors and peers. Select a multiplayer game and choose **Host** or **Join** to connect. Open the in-game menu to mute, copy a host invitation or exit. Solo saves live in private app storage. Removing the app removes those saves. Use the web player for profiles, chat and streams.
+
 ## Building
 
-The [Haps recipe](../haps.toml) targets Apple Silicon with macOS 14 or newer. Haps manages installs and updates. There is no background updater. The app uses a local ad hoc signature and has no Apple notarization. Review the [security notes](AUDIT.md) before installation.
+The [Haps recipe](../haps.toml) has one build per desktop target. See the [Linux](linux/README.md), [Windows](windows/README.md) and [Android](android/README.md) instructions for platform dependencies and verification. Both Mac targets require macOS 14 or newer.
 
 The reference build uses stable Rust 1.99.0 with the `wasm32-unknown-unknown` target, Xcode 27.2 with Swift 6.4 in Swift 5 mode, the macOS SDK, Python 3.9+, and macOS system frameworks and fonts. Install these prerequisites separately. The recipe compiles the bundled example from source and loads dependencies through Cargo.lock. It requires no JavaScript tools.
 
 From the repository root on Apple Silicon, run
 
 ```sh
-bash native/macos/build.sh
-open 'native/target/Iris Games.app'
+bash native/macos/build.sh arm64
+open 'native/target/aarch64-apple-darwin/Iris Games.app'
 ```
 
-See [Linux and Windows](desktop/README.md) for the SDL3 shell. Run the following in `native` for the shared player and both shells on macOS with SDL3 and pkg-config. The web tests need the root frozen pnpm install. The multiplayer test also needs Playwright's Chromium.
+For Intel, install the `x86_64-apple-darwin` Rust target and pass `x86_64` to the script. See [desktop controls](desktop/README.md) for the SDL3 shell. Run the following in `native` for the shared player and both shells on macOS with SDL3 and pkg-config. The web tests need the root frozen pnpm install. The multiplayer test also needs Playwright's Chromium.
 
 ```sh
 cargo fmt --all --check
@@ -45,3 +55,11 @@ cargo test --release --locked net::tests::browser_interop -- --ignored
 ```
 
 The lobby check exchanges chat messages with the web client over loopback. The last check runs native and Chromium players against a local FIPS seed and temporary relay. It covers hosting in either direction, mesh worlds and elected host handoff. It requires no public announcement. Full public discovery and direct routes depend on network availability.
+
+## Resource checks
+
+Use the same window size and refresh rate across builds. Start the bundled game with `--play star-catch` on Mac. Set `IRIS_GAMES_TEST_HOME` to a new temporary directory for each run. Its test keychain lives only for that process. Measure process launch to the first visible window separately from first input and rendering. With a focused window, play for several seconds, return to the library with ⌘W and sample again after it settles. Record CPU time, peak resident memory and total bundle bytes across repeated launches. Compare the same phases on the other platforms, using Android PSS for Android runs. Keep emulator and hardware measurements separate.
+
+The shared renderer uses a 2048 × 2048 single-channel glyph texture (4 MiB), batches compatible adjacent draws and allocates depth resources on demand. A solo game stops stepping when the desktop window loses focus. Connected desktop games continue to serve peers. The web player limits docked solo previews to about 20 fps while keeping broadcasts, multiplayer and active gameplay at their normal cadence.
+
+Game authors can set `memoryMiB` between 1 and 256 in the manifest. The default is 128. This bounds WebAssembly linear memory. Graphics, networking, the interpreter and the operating system use additional memory.

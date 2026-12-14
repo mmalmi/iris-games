@@ -95,6 +95,12 @@ struct Hud {
                mix(uv.xy, uv.zw, corner), color);
 }
 
+// Font rasterization produces coverage only. Keep sprites and color textures RGBA.
+@fragment fn text_fragment(v: Hud) -> @location(0) vec4f {
+    let coverage = textureSample(sheet, filtering, v.uv).r;
+    return vec4f(v.color.rgb, v.color.a * coverage);
+}
+
 @fragment fn hud_fragment(v: Hud) -> @location(0) vec4f {
     return textureSample(sheet, filtering, v.uv) * v.color;
 }

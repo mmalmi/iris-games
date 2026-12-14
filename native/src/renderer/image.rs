@@ -14,6 +14,28 @@ impl Image {
         height: u32,
         flags: u32,
     ) -> Self {
+        Self::create(
+            device,
+            layout,
+            width,
+            height,
+            flags,
+            TextureFormat::Rgba8Unorm,
+        )
+    }
+
+    pub fn glyph_mask(device: &Device, layout: &BindGroupLayout, side: u32) -> Self {
+        Self::create(device, layout, side, side, 1, TextureFormat::R8Unorm)
+    }
+
+    fn create(
+        device: &Device,
+        layout: &BindGroupLayout,
+        width: u32,
+        height: u32,
+        flags: u32,
+        format: TextureFormat,
+    ) -> Self {
         let size = Extent3d {
             width,
             height,
@@ -29,7 +51,7 @@ impl Image {
             },
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
+            format,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
         });

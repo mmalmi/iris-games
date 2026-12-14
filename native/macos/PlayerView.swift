@@ -95,6 +95,7 @@ final class PlayerView: NSView {
   private var player: UnsafeMutableRawPointer?
   private var display: CADisplayLink?
   private var audio: AVAudioEngine?
+  private var audioAttempted = false
   private var last: CFTimeInterval?
   private var elapsed = 0.0
   private var held: UInt64 = 0, pressed: UInt64 = 0, previousPad: UInt64 = 0
@@ -111,7 +112,7 @@ final class PlayerView: NSView {
   var playing = true {
     didSet {
       if !playing { clearInput() }
-      last = nil
+      updateFocus(window?.isKeyWindow == true)
     }
   }
   var online = false
@@ -144,8 +145,14 @@ final class PlayerView: NSView {
     display = clock
     clock.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
     clock.add(to: .main, forMode: .common)
-    audio = startAudio(p, muted: muted)
+    audioAttempted = false
     window?.makeFirstResponder(self)
+  }
+  func updateFocus(_ focused: Bool) {
+    last = nil
+    if !focused { clearInput() }
+    // A connected player must keep stepping for other participants.
+    if !online { display?.isPaused = !focused || !playing }
   }
   @discardableResult func stop() -> String? {
     display?.invalidate()
@@ -293,11 +300,16 @@ final class PlayerView: NSView {
     dx = 0
     dy = 0
     wheel = 0
+    var hasAudio = false
     let failure = words.withUnsafeBytes { bytes in
       iris_frame(
         player, bytes.bindMemory(to: UInt8.self).baseAddress, Float(dt),
-        UInt32(bounds.width * scale), UInt32(bounds.height * scale), Float(scale))
+        UInt32(bounds.width * scale), UInt32(bounds.height * scale), Float(scale), &hasAudio)
     }
-    if let failure { onExit?(takeString(failure)) }
+    if let failure { onExit?(takeString(failure)); return }
+    if hasAudio && !audioAttempted {
+      audioAttempted = true
+      audio = startAudio(player, muted: muted)
+    }
   }
 }

@@ -41,7 +41,7 @@ Each visit uses a temporary key for signed ephemeral Nostr presence and lobby ch
 
 ## Native player
 
-The [native desktop player](native/README.md) shares this repository and the game formats with the web store. Paste a publisher address, game address, exact content hash or Games link into either search field and press Return. Normal web links stay in your browser. The listing’s **Open in app** action uses the separate `iris-games:` URL scheme.
+The [native player for desktop and Android](native/README.md) shares this repository and the game formats with the web store. Paste a publisher address, game address, exact content hash or Games link into either search field and press Return. Normal web links stay in your browser. The listing’s **Open in app** action uses the separate `iris-games:` URL scheme.
 
 ## Build and verification
 

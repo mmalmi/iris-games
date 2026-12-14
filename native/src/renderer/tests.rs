@@ -80,11 +80,25 @@ fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
         flags: 0,
         text: "Iris".into(),
     });
+    // A flat frame must leave the depth pipelines unallocated and use a
+    // single channel for text, even when switching to a 3D game next.
+    assert_eq!(
+        graphics.atlas.sheet.texture.format(),
+        gpu::TextureFormat::R8Unorm
+    );
+    graphics.draw(
+        &Frame::default(),
+        &target.create_view(&Default::default()),
+        None,
+        [64., 64.],
+        1.,
+    )?;
+    assert!(graphics.world.is_none());
     graphics.upload(&frame)?;
     graphics.draw(
         &frame,
         &target.create_view(&Default::default()),
-        &graphics.depth_target(64, 64),
+        Some(&graphics.depth_target(64, 64)),
         [64., 64.],
         1.,
     )?;
@@ -119,4 +133,18 @@ fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
     assert_eq!(pixel(32, 0), [255, 0, 0, 255]);
     assert!((48..64).any(|y| (0..24).any(|x| pixel(x, y)[1] > 128)));
     Ok(())
+}
+
+#[test]
+fn batches_only_adjacent_compatible_draws_within_each_pass() {
+    let mut draws = [[0u32; 20]; 6];
+    draws[1][2] = 0xff00ff00;
+    draws[2][4] = 1f32.to_bits();
+    draws[3][3] = 8;
+    draws[4][1] = super::OVERLAY;
+    draws[5][0] = 1;
+    assert_eq!(instance_end(&draws, 0, 6), 3);
+    assert_eq!(instance_end(&draws, 0, 2), 2);
+    assert_eq!(instance_end(&draws, 3, 6), 4);
+    assert_eq!(instance_end(&draws, 4, 6), 5);
 }

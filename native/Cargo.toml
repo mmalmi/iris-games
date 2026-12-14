@@ -1,6 +1,6 @@
 [package]
 name = "iris-games"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 
@@ -52,7 +52,15 @@ opt-level = 1
 
 [profile.release]
 debug = 0
-strip = "debuginfo"
+strip = "symbols"
+opt-level = "s"
+
+# Keep the interpreter and the player hot paths optimized for frame time.
+[profile.release.package.wasmi]
+opt-level = 3
+
+[profile.release.package.iris-games]
+opt-level = 3
 
 [workspace]
 members = ["desktop"]

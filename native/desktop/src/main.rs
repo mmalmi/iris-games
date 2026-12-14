@@ -43,7 +43,8 @@ fn font() -> Result<Vec<u8>> {
 
 struct Game {
     player: Player,
-    _audio: Option<sound::Playback>,
+    audio: Option<sound::Playback>,
+    start_audio: bool,
     title: String,
     capture: bool,
     link: String,
@@ -74,15 +75,14 @@ impl Game {
                 None
             }
         } else {
-            sound::start(sdl, player.mixer.clone())
-                .map_err(|e| eprintln!("Audio unavailable: {e}"))
-                .ok()
+            None
         };
         Ok(Self {
             title,
             capture,
             player,
-            _audio: audio,
+            audio,
+            start_audio: !muted && !smoke,
             link: launch.link,
             input: Input::default(),
             last: Instant::now(),
@@ -461,8 +461,21 @@ fn main() -> Result<()> {
     let smoke = args.next_if(|s| s == "--smoke").is_some();
     let url = !smoke && args.next_if(|s| s == "--url").is_some();
     let argument = args.next();
-    if url && let Some(arg) = argument.as_ref() {
-        scheme(arg.to_str().context("Invalid Iris Games link")?)?;
+    // Haps on Windows passes a single URI. The standalone handler uses --url.
+    let url = url
+        || argument
+            .as_deref()
+            .and_then(|a| a.to_str())
+            .is_some_and(|s| {
+                s.get(..11)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("iris-games:"))
+            });
+    if url {
+        let arg = argument
+            .as_deref()
+            .and_then(|a| a.to_str())
+            .context("Missing Iris Games link")?;
+        scheme(arg)?;
     }
     ensure!(args.next().is_none(), "Expected one game folder or link");
 
@@ -542,8 +555,12 @@ fn main() -> Result<()> {
             } else {
                 Some(events.wait_event())
             }
-        } else if !focused && !smoke {
-            events.wait_event_timeout_ms(100)
+        } else if !focused && !smoke && game.is_some() {
+            if game.as_ref().is_some_and(|g| g.player.status().is_none()) {
+                Some(events.wait_event())
+            } else {
+                events.wait_event_timeout_ms(50)
+            }
         } else {
             None
         };
@@ -701,6 +718,12 @@ fn main() -> Result<()> {
             );
             let mut waiting = false;
             let result = step.and_then(|frame| {
+                if active.start_audio && (!frame.cues.is_empty() || !frame.pcm.is_empty()) {
+                    active.start_audio = false;
+                    active.audio = sound::start(&sdl, active.player.mixer.clone())
+                        .map_err(|e| eprintln!("Audio unavailable: {e}"))
+                        .ok();
+                }
                 if frame.flags & 1 == 0
                     && let Some(status) = active.player.status()
                     && !status.connected

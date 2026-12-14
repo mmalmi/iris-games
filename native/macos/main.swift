@@ -233,7 +233,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     showLibrary()
     model.error = message ?? saveError
   }
-  func windowDidResignKey(_ notification: Notification) { player?.clearInput() }
+  func windowDidResignKey(_ notification: Notification) { player?.updateFocus(false) }
+  func windowDidBecomeKey(_ notification: Notification) { player?.updateFocus(true) }
   func windowWillExitFullScreen(_ notification: Notification) { player?.unlock() }
   func windowWillClose(_ notification: Notification) { player?.stop() }
   func applicationWillTerminate(_ notification: Notification) { player?.stop() }

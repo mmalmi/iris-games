@@ -1,0 +1,21 @@
+repository: https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games
+pubkey: npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag
+release_source: .work/zapstore/iris-games.apk
+name: Iris Games
+summary: Play small games offline or invite friends to join.
+description: |-
+  Tap to catch a star as it crosses the gate. Catch five in a row to win. Star Catch comes with Iris Games and works offline.
+
+  Browse the store, open an Iris Games link or import a game folder. Installed games and solo saves stay on your device. In multiplayer games, host a session and share the invite with friends. Direct connections may reveal your IP address to other players.
+
+  This Android preview supports 64-bit ARM devices. Use the web player for profiles, chat and livestreams.
+website: https://games.iris.to/
+icon: .work/zapstore/icon.png
+images:
+  - .work/zapstore/library.png
+  - .work/zapstore/game.png
+tags:
+  - games
+  - multiplayer
+  - nostr
+  - offline

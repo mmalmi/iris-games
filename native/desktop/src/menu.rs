@@ -326,7 +326,10 @@ impl Layout {
         if lib.options {
             let prefs = &lib.settings.prefs;
             let (name, detail) = match prefs.account() {
-                Some(profile) => (profile.name.as_str(), profile.npub.as_str()),
+                Some(profile) => (
+                    profile.name.as_str(),
+                    "Your solo saves are separate for each profile.",
+                ),
                 None => (
                     "Playing as guest",
                     "Create a local profile or sign in with your Nostr secret key.",

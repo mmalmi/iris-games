@@ -1,13 +1,62 @@
 # https://appstore.iris.to
 [package]
 name = "iris-games"
-version = "0.1.1"
+version = "0.1.2"
 target = "aarch64-apple-darwin"
 description = "Play Iris Games in a native window, offline or with friends."
+
+[targets."aarch64-apple-darwin".package]
 app = "Iris Games.app"
 
-[build]
-commands = [["bash", "native/macos/build.sh"]]
+[targets."aarch64-apple-darwin".build]
+commands = [["bash", "native/macos/build.sh", "arm64"]]
 
-[build.artifacts]
-"Iris Games.app" = "native/target/Iris Games.app"
+[targets."aarch64-apple-darwin".build.artifacts]
+"Iris Games.app" = "native/target/aarch64-apple-darwin/Iris Games.app"
+
+[targets."x86_64-apple-darwin".package]
+target = "x86_64-apple-darwin"
+app = "Iris Games.app"
+
+[targets."x86_64-apple-darwin".build]
+commands = [["bash", "native/macos/build.sh", "x86_64"]]
+
+[targets."x86_64-apple-darwin".build.artifacts]
+"Iris Games.app" = "native/target/x86_64-apple-darwin/Iris Games.app"
+
+[targets."x86_64-unknown-linux-gnu".package]
+target = "x86_64-unknown-linux-gnu"
+commands = { iris-games = "iris-games-desktop" }
+desktop = { name = "Iris Games", command = "iris-games", icon = "iris-games.svg" }
+
+[targets."x86_64-unknown-linux-gnu".build]
+commands = [["bash", "native/linux/build.sh", "x86_64"]]
+
+[targets."x86_64-unknown-linux-gnu".build.artifacts]
+"iris-games-desktop" = "native/target/linux-x86_64/iris-games-desktop"
+"THIRD_PARTY.txt" = "native/target/linux-x86_64/THIRD_PARTY.txt"
+"iris-games.svg" = "public/games.svg"
+
+[targets."aarch64-unknown-linux-gnu".package]
+target = "aarch64-unknown-linux-gnu"
+commands = { iris-games = "iris-games-desktop" }
+desktop = { name = "Iris Games", command = "iris-games", icon = "iris-games.svg" }
+
+[targets."aarch64-unknown-linux-gnu".build]
+commands = [["bash", "native/linux/build.sh", "aarch64"]]
+
+[targets."aarch64-unknown-linux-gnu".build.artifacts]
+"iris-games-desktop" = "native/target/linux-aarch64/iris-games-desktop"
+"THIRD_PARTY.txt" = "native/target/linux-aarch64/THIRD_PARTY.txt"
+"iris-games.svg" = "public/games.svg"
+
+[targets."x86_64-pc-windows-msvc".package]
+target = "x86_64-pc-windows-msvc"
+commands = { iris-games = "iris-games-desktop.exe" }
+desktop = { name = "Iris Games", command = "iris-games", icon = "IrisGames.ico", uri_schemes = ["iris-games"] }
+
+[targets."x86_64-pc-windows-msvc".build]
+commands = [["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "native/windows/build.ps1"]]
+
+[targets."x86_64-pc-windows-msvc".build.artifacts]
+"." = "native/windows/dist"

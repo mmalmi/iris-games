@@ -65,6 +65,10 @@ impl Mixer {
     /// No allocations, locks or calls to the game occur here.
     pub fn fill(&mut self, samples: &mut [f32]) {
         self.cooldown = self.cooldown.saturating_sub(samples.len() / 2);
+        if self.voices.is_empty() && self.pcm.is_empty() {
+            samples.fill(0.);
+            return;
+        }
         let (frames, tail) = samples.as_chunks_mut::<2>();
         for stereo in frames {
             let mut out = self.pcm.pop_front().unwrap_or_default();

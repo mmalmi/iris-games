@@ -43,6 +43,7 @@ struct Glyph {
 pub(super) struct Atlas {
     font: Font,
     cache: HashMap<(char, u32), Glyph>,
+    line: Vec<Glyph>,
     pub sheet: Image,
     x: u32,
     y: u32,
@@ -57,7 +58,8 @@ impl Atlas {
     ) -> Result<Self> {
         Ok(Self {
             font: Font::from_bytes(bytes, Default::default()).map_err(anyhow::Error::msg)?,
-            sheet: Image::new(device, layout, SIDE, SIDE, 1),
+            sheet: Image::glyph_mask(device, layout, SIDE),
+            line: Vec::new(),
             cache: HashMap::new(),
             x: 0,
             y: 0,
@@ -81,10 +83,6 @@ impl Atlas {
             "HUD text exceeds atlas budget"
         );
         if !bitmap.is_empty() {
-            let rgba: Vec<u8> = bitmap
-                .into_iter()
-                .flat_map(|a| [255, 255, 255, a])
-                .collect();
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     origin: wgpu::Origin3d {
@@ -94,9 +92,9 @@ impl Atlas {
                     },
                     ..self.sheet.texture.as_image_copy()
                 },
-                &rgba,
+                &bitmap,
                 wgpu::TexelCopyBufferLayout {
-                    bytes_per_row: Some(w * 4),
+                    bytes_per_row: Some(w),
                     ..Default::default()
                 },
                 wgpu::Extent3d {
@@ -116,7 +114,13 @@ impl Atlas {
         Ok(glyph)
     }
 
-    pub fn prepare(&mut self, queue: &wgpu::Queue, commands: &[Hud], scale: f32) -> Result<Batch> {
+    pub fn prepare(
+        &mut self,
+        queue: &wgpu::Queue,
+        commands: &[Hud],
+        scale: f32,
+        batch: &mut Batch,
+    ) -> Result<()> {
         // Never evict glyphs within a frame: earlier draw commands still refer to their UVs.
         if self.y > SIDE * 2 / 3 || self.cache.len() > 4096 {
             self.cache.clear();
@@ -124,7 +128,9 @@ impl Atlas {
             self.y = 0;
             self.row = 0;
         }
-        let mut batch = Batch::default();
+        batch.quads.clear();
+        batch.runs.clear();
+        let mut glyphs = std::mem::take(&mut self.line);
         for cmd in commands {
             match *cmd {
                 Hud::Rect { xywh, color } => batch.push(0, xywh, [0.; 4], color)?,
@@ -151,10 +157,10 @@ impl Atlas {
                         .font
                         .horizontal_line_metrics(px as f32)
                         .map_or(px as f32, |metrics| metrics.ascent);
-                    let glyphs: Vec<_> = text
-                        .chars()
-                        .map(|ch| self.glyph(queue, ch, px))
-                        .collect::<Result<_>>()?;
+                    glyphs.clear();
+                    for ch in text.chars() {
+                        glyphs.push(self.glyph(queue, ch, px)?);
+                    }
                     let width: f32 = glyphs.iter().map(|g| g.metrics.advance_width).sum();
                     let offset = match align {
                         1 => width * 0.5,
@@ -190,6 +196,7 @@ impl Atlas {
                 }
             }
         }
-        Ok(batch)
+        self.line = glyphs;
+        Ok(())
     }
 }

@@ -1,0 +1,23 @@
+1 ICON "IrisGames.ico"
+1 VERSIONINFO
+FILEVERSION @FILE_VERSION@
+PRODUCTVERSION @FILE_VERSION@
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Iris Games\0"
+            VALUE "FileVersion", "@VERSION@\0"
+            VALUE "OriginalFilename", "iris-games-desktop.exe\0"
+            VALUE "ProductName", "Iris Games\0"
+            VALUE "ProductVersion", "@VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

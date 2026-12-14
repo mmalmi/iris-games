@@ -1,0 +1,346 @@
+package to.iris.games;
+
+import android.app.*;
+import android.content.*;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.os.*;
+import android.text.*;
+import android.util.Base64;
+import android.view.*;
+import android.widget.*;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import java.util.ArrayList;
+import java.util.Locale;
+import java.io.*;
+import java.util.concurrent.*;
+import org.json.*;
+
+import static to.iris.games.Ui.*;
+
+public final class Library extends Activity {
+    // Keep at most one network lookup. Local play remains available while it runs.
+    private static final ExecutorService NETWORK = new ThreadPoolExecutor(0, 1, 15, TimeUnit.SECONDS,
+        new SynchronousQueue<Runnable>());
+    // Folder staging is private to this process and has a single writer.
+    private static final ExecutorService LOCAL = new ThreadPoolExecutor(1, 1, 15, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<Runnable>(1));
+    private final ArrayList<View> cards = new ArrayList<>();
+    private TextView noMatch;
+    private String filter = "";
+    private Ui ui;
+    private LinearLayout list;
+    private ScrollView scroll;
+    private String starter;
+    private int generation;
+    private boolean store;
+    private static final int PICK_FOLDER = 1;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        ui = new Ui(this);
+        scroll = new ScrollView(this);
+        scroll.setBackgroundColor(BG);
+        scroll.setClipToPadding(false);
+        ui.safeArea(scroll, 4);
+        list = ui.box(false);
+        list.setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(24));
+        scroll.addView(list, MATCH, WRAP);
+        setContentView(scroll);
+        if (Build.VERSION.SDK_INT >= 33)
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
+        loadLibrary();
+        if (state == null) handleLink(getIntent());
+    }
+    private void back() {
+        if (store) loadLibrary(); else finish();
+    }
+    @Override public void onBackPressed() { back(); }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleLink(intent);
+    }
+    private void handleLink(Intent intent) {
+        String link = intent.getDataString();
+        if (!Intent.ACTION_VIEW.equals(intent.getAction()) || link == null) return;
+        String prefix = "iris-games://open/";
+        if (!link.startsWith(prefix) || link.length() > 1024 || link.length() == prefix.length()
+            || link.startsWith(prefix + "/")) {
+            ui.toast("This game link is invalid."); return;
+        }
+        // Never echo a link or its private invitation in a handoff dialog.
+        new AlertDialog.Builder(this).setTitle("Open in Iris Games?")
+            .setMessage("Fetch this game or publisher from the Iris Games network?")
+            .setNegativeButton("Cancel",null).setPositiveButton("Open",(d,w) -> lookup(link)).show();
+    }
+
+    private void header(boolean browse) {
+        store = browse;
+        cards.clear();
+        noMatch = null;
+        list.removeAllViews();
+        LinearLayout row = ui.box(true);
+        ImageView mark = new ImageView(this);
+        mark.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
+        row.addView(mark, ui.dp(46), ui.dp(46));
+        ui.gap(row, 6);
+        row.addView(ui.label("Iris Games", 25, WHITE, true), new LinearLayout.LayoutParams(0, WRAP, 1));
+        row.addView(ui.button("Add game", false, this::add));
+        list.addView(row, MATCH, WRAP);
+        ui.gap(list, 12);
+        row = ui.box(true);
+        row.addView(ui.button("Library", !browse, this::loadLibrary), new LinearLayout.LayoutParams(0, WRAP, 1));
+        ui.gap(row, 8);
+        row.addView(ui.button("Store", browse, () -> lookup("")), new LinearLayout.LayoutParams(0, WRAP, 1));
+        list.addView(row, MATCH, WRAP);
+        ui.gap(list, 12);
+        EditText search = new EditText(this);
+        search.setHint("Search games");
+        search.setSingleLine(true);
+        search.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        search.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        search.setFilters(new InputFilter[] { new InputFilter.LengthFilter(1024) });
+        search.setTextColor(WHITE);
+        search.setHintTextColor(DIM);
+        search.setTextSize(16);
+        search.setPadding(ui.dp(15),0,ui.dp(15),0);
+        search.setBackground(ui.background(CARD,14));
+        search.setText(filter);
+        search.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+            public void onTextChanged(CharSequence s,int start,int before,int count) {}
+            public void afterTextChanged(Editable s) { filter = s.toString(); filterCards(); }
+        });
+        search.setOnEditorActionListener((view,action,key) -> {
+            if (action != EditorInfo.IME_ACTION_GO && (key == null || key.getKeyCode() != KeyEvent.KEYCODE_ENTER))
+                return false;
+            if (key != null && key.getAction() != KeyEvent.ACTION_DOWN) return true;
+            String value = search.getText().toString().trim();
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(view.getWindowToken(),0);
+            search.clearFocus();
+            if (isAddress(value)) lookup(value);
+            else filterCards();
+            return true;
+        });
+        list.addView(search,MATCH,ui.dp(48));
+        ui.gap(list, 14);
+        scroll.scrollTo(0,0);
+    }
+    private static boolean isAddress(String value) {
+        return value.startsWith("iris-games://open/") || value.startsWith("https://games.iris.to/")
+            || value.startsWith("games.iris.to/") || value.startsWith("#/") || value.startsWith("?game=")
+            || value.startsWith("?listing=") || value.startsWith("npub1") || value.startsWith("nhash1");
+    }
+    private void filterCards() {
+        String query = filter.trim().toLowerCase(Locale.ROOT);
+        int matches = 0;
+        for (View card : cards) {
+            boolean show = ((String)card.getTag()).contains(query);
+            card.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) matches++;
+        }
+        if (noMatch != null) noMatch.setVisibility(matches == 0 ? View.VISIBLE : View.GONE);
+    }
+    private void loading(boolean browse) {
+        header(browse);
+        ProgressBar spinner = new ProgressBar(this);
+        list.addView(spinner, MATCH, ui.dp(36));
+    }
+    private void error(boolean browse, String message) {
+        header(browse);
+        list.addView(ui.label(message == null ? "Couldn’t open this game." : message, 17, WHITE, false));
+        ui.gap(list, 14);
+        list.addView(ui.button("Back to library", true, this::loadLibrary));
+    }
+    private void run(boolean browse, String failure, Callable<JSONObject> task) {
+        int job = ++generation;
+        filter = "";
+        loading(browse);
+        Runnable request = () -> {
+            try {
+                JSONObject result = task.call();
+                runOnUiThread(() -> {
+                    if (job != generation || isDestroyed() || isFinishing()) return;
+                    try { content(browse, result); }
+                    catch (Exception e) { error(browse, "Couldn’t read this game."); }
+                });
+            } catch (Exception | LinkageError e) {
+                runOnUiThread(() -> {
+                    if (job == generation && !isDestroyed() && !isFinishing()) error(browse, failure);
+                });
+            }
+        };
+        try {
+            (browse ? NETWORK : LOCAL).execute(request);
+        } catch (RejectedExecutionException busy) {
+            error(browse, "A request is already in progress. Try again shortly.");
+        }
+    }
+    private void loadLibrary() {
+        run(false, "Couldn’t open your library.", () -> {
+            if (starter == null) starter = new Imports(this, null).install().getString("id");
+            return Imports.request(this, "library", "");
+        });
+    }
+    private void lookup(String address) {
+        if (address.length() > 1024) { ui.toast("Address too long"); return; }
+        run(true, address.isEmpty() ? "Couldn’t load the store. Check your connection." :
+            "Couldn’t open this game link. Check the link and try again.",
+            () -> Imports.request(this, "resolve", address));
+    }
+    private void openDialog() {
+        EditText text = new EditText(this);
+        text.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        text.setSingleLine(true);
+        text.setFilters(new InputFilter[] { new InputFilter.LengthFilter(1024) });
+        text.setHint("Paste a game or publisher link");
+        text.setSelectAllOnFocus(true);
+        new AlertDialog.Builder(this).setTitle("Open game link")
+            .setMessage("Fetch this game or publisher from the Iris Games network?")
+            .setView(text).setNegativeButton("Cancel", null)
+            .setPositiveButton("Open", (d, w) -> {
+                String query = text.getText().toString().trim();
+                if (!query.isEmpty()) lookup(query);
+            }).show();
+    }
+    private void add() {
+        new AlertDialog.Builder(this).setTitle("Add game")
+            .setItems(new String[]{"Open game link","Import game folder"}, (d, i) -> {
+                if (i == 0) openDialog();
+                else try {
+                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER);
+                } catch (ActivityNotFoundException e) { ui.toast("Folder picker not available"); }
+            }).show();
+    }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != PICK_FOLDER || result != RESULT_OK || data == null || data.getData() == null) return;
+        Uri folder = data.getData();
+        if ("content".equals(folder.getScheme()))
+            run(false, "Select a folder with a supported game and all its assets.",
+                () -> new Imports(this, folder).install());
+    }
+    private void content(boolean browse, JSONObject data) throws Exception {
+        if (data.has("id")) {
+            loadLibrary();
+            details(data);
+            return;
+        }
+        header(browse);
+        JSONArray games = data.getJSONArray("games");
+        if (games.length() == 0) {
+            list.addView(ui.label("No games found. Check your connection or try a game link.", 16, DIM, false));
+        }
+        for (int i = 0; i < games.length(); i++) card(games.getJSONObject(i));
+        if (games.length() > 0) {
+            noMatch = ui.label("No matching games",16,DIM,false);
+            list.addView(noMatch);
+            filterCards();
+        }
+        if (!browse) {
+            list.addView(ui.label("Play offline or browse the store to find more games.", 14, DIM, false));
+            ui.gap(list, 12);
+            list.addView(ui.button("About Iris Games", false, this::about));
+        }
+    }
+    private void about() {
+        new AlertDialog.Builder(this).setTitle("Iris Games")
+            .setMessage("Your games and solo saves stay on this device. The store uses public relays and peer connections. Multiplayer starts when you choose Host or Join.")
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Licenses", (d,w) -> startActivity(new Intent(this, Notices.class))).show();
+    }
+    private void card(JSONObject item) throws Exception {
+        String title = Ui.visible(item.getString("title"),"Iris Game");
+        JSONObject info = item.optJSONObject("manifest");
+        boolean local = info != null;
+        LinearLayout card = ui.box(false);
+        card.setBackground(ui.background(CARD, 20));
+        int pad = ui.dp(16);
+        card.setPadding(pad,pad,pad,pad);
+        if (local && item.optString("id").equals(starter)) {
+            card.addView(new Ui.Stars(this), MATCH, ui.dp(114));
+            ui.gap(card, 15);
+        } else if (!item.isNull("cover")) {
+            byte[] data = Base64.decode(item.getString("cover"), Base64.DEFAULT);
+            ImageView image = new ImageView(this);
+            image.setImageBitmap(BitmapFactory.decodeByteArray(data, 0, data.length));
+            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            image.setBackground(ui.background(BG, 12));
+            image.setClipToOutline(true);
+            card.addView(image, MATCH, ui.dp(146));
+            ui.gap(card, 15);
+        }
+        LinearLayout heading = ui.box(true);
+        TextView name = ui.label(title, 22, WHITE, true);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        heading.addView(name, new LinearLayout.LayoutParams(0, WRAP, 1));
+        ui.gap(heading, 10);
+        Button action = ui.button(local ? "Play" : "Get", true, () -> {
+            if (!local) lookup(item.optString("path") + "/play");
+            else if (info.optBoolean("multiplayer")) details(item);
+            else play(item,"");
+        });
+        action.setContentDescription((local ? "Play " : "Get ") + title);
+        heading.addView(action);
+        card.addView(heading, MATCH, WRAP);
+        if (!local) card.addView(ui.label(Ui.visible(item.optString("publisher"),"Publisher"), 14, MINT, false));
+        String description = Ui.visible((local ? info : item).optString("objective"), "");
+        if (!description.isEmpty()) {
+            ui.gap(card, 8);
+            TextView desc = ui.label(description, 15, DIM, false);
+            desc.setMaxLines(4);
+            desc.setEllipsize(TextUtils.TruncateAt.END);
+            desc.setLineSpacing(0, 1.15f);
+            card.addView(desc);
+        }
+        card.setTag(title.toLowerCase(Locale.ROOT));
+        cards.add(card);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH,WRAP);
+        params.bottomMargin = ui.dp(16);
+        list.addView(card,params);
+    }
+    private void details(JSONObject item) {
+        JSONObject spec = item.optJSONObject("manifest");
+        if (spec == null) return;
+        String link = item.isNull("session") ? "" : item.optString("session");
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle(Ui.visible(spec.optString("title"),"Iris Game"))
+            .setMessage(Ui.visible(spec.optString("objective"),""))
+            .setPositiveButton("Play solo", (d,w) -> play(item,""));
+        if (spec.optBoolean("multiplayer")) {
+            dialog.setNeutralButton("Host", (d,w) -> confirm(item,"host"))
+                .setNegativeButton("Join", (d,w) -> {
+                    if (link.startsWith("#join=") || link.startsWith("#world=")) confirm(item,link);
+                    else {
+                        EditText code = new EditText(this);
+                        code.setHint("Invitation from another player");
+                        code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                        code.setSingleLine(true);
+                        code.setFilters(new InputFilter[]{new InputFilter.LengthFilter(160)});
+                        new AlertDialog.Builder(this).setTitle("Paste an invite").setView(code)
+                            .setNegativeButton("Cancel",null).setPositiveButton("Continue",
+                            (a,b) -> confirm(item, code.getText().toString().trim())).show();
+                    }
+                });
+        } else dialog.setNegativeButton("Close",null);
+        dialog.show();
+    }
+    private void confirm(JSONObject item, String mode) {
+        boolean host = "host".equals(mode);
+        if (!host && !(mode.startsWith("#join=") || mode.startsWith("#world="))) {
+            ui.toast("Expected an Iris Games invite"); return;
+        }
+        String action = host ? "Host" : "Join";
+        new AlertDialog.Builder(this).setTitle(action + " multiplayer?")
+            .setMessage("Direct connections can reveal your IP address to other players.")
+            .setPositiveButton(action, (d,w) -> play(item,mode)).setNegativeButton("Cancel",null).show();
+    }
+    private void play(JSONObject item, String mode) {
+        JSONObject spec = item.optJSONObject("manifest");
+        if (spec == null) return;
+        startActivity(new Intent(this, Game.class).putExtra("id", item.optString("id"))
+            .putExtra("title", Ui.visible(item.optString("title"),"Iris Game")).putExtra("mode",mode)
+            .putExtra("touch",spec.optString("touchControls")));
+    }
+}

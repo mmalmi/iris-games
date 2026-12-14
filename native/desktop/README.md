@@ -19,7 +19,7 @@ The smoke check opens a hidden window with temporary storage, renders the launch
 
 Launch offline with Star Catch, open a game folder from the command line or drop the folder on the library. Games are copied into SDL's user preferences area for offline replay. Solo saves live beside the library, outside the package directories.
 
-Choose **Explore** to fetch public listings. Type to search, then press Enter. Paste an Iris Games link, publisher npub, package address, pinned nhash or invitation with Ctrl+V. A title search filters the public catalog on your device.
+Choose **Explore** to fetch public listings. Type to search, then press Enter. Paste an Iris Games link, publisher address, package address, content hash or invitation with Ctrl+V. A title search filters the public catalog on your device.
 
 - **Up / Down**, **Enter** and **Esc** select a game, open it and return to the library from search.
 - **F11** toggles fullscreen. In a game, **F1** saves and returns to the library. Click to capture the mouse in games that request it. **Esc** releases it.

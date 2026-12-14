@@ -2009,9 +2009,12 @@
 
         const loop = (now: number) => {
           if (cancelled) return
-          const dt = Math.min(50, Math.max(1, now - lastTime))
-          lastTime = now
-          if (runtime && !runtime.busy && !failure) {
+          // A docked solo preview stays animated at about 20 fps. Keep the
+          // normal cadence for broadcasts, multiplayer and foreground input.
+          const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
+          if (runtime && !runtime.busy && !failure && (!preview || now - lastTime >= 49)) {
+            const dt = Math.min(50, Math.max(1, now - lastTime))
+            lastTime = now
             const w = glCanvas.clientWidth || window.innerWidth
             const h = glCanvas.clientHeight || window.innerHeight
             const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
