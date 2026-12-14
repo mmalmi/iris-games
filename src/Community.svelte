@@ -3,34 +3,33 @@
   import type { Account } from './accounts'
   import { socialShortcut, type SocialTab } from './shortcuts'
   import { maybeRequestNotificationPermission } from './notifications'
+  import type { SessionChatBinding } from './SessionChat.svelte'
   import Icon from './Icon.svelte'
   import Invite from './Invite.svelte'
   export let game: string, link: string
   export let sessionViewer: string | null = null
   export let inviteMode: 'session' | 'guest' | 'game' = 'game'
   export let setupMultiplayer: (() => void) | undefined = undefined
+  export let sessionChat: SessionChatBinding | undefined = undefined
   export let choices: { name: string; link: string }[] = []
   let selection = ''
   $: target = choices.find((c) => c.link === selection) ?? { name: game, link }
   export let store = false,
-    channel = '',
     overlayOnly = false,
     manageOverlayKey = true,
     disabled = false
   export let account: Account | undefined = undefined
   export let pause: (active: boolean) => void = () => {}
-  export let unread = false
   export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
-  export let onChatMessage: ((msg: { name: string; text: string }) => void) | undefined = undefined
-  export let onFocusChat: (() => void) | undefined = undefined
-  const tabs = ['chat', 'friends', 'invite'] as const
+  $: tabs = sessionChat ? (['chat', 'friends', 'invite'] as const) : (['friends', 'invite'] as const)
   const names = { chat: 'Chat', friends: 'Friends', invite: 'Invite', login: 'Sign in' }
+  const keys: Record<SocialTab, string> = { chat: 'T', friends: 'P', invite: 'J' }
   let panel: SocialTab | 'login' = 'friends',
     dialog: HTMLDialogElement
-  let lobbyRef: { focusInput?: () => void } | undefined
-  let lobbyPromise: Promise<typeof import('./Lobby.svelte')> | undefined
+  let chatRef: { focusInput?: () => void } | undefined
+  let chatPromise: Promise<typeof import('./SessionChat.svelte')> | undefined
   let signInPromise: Promise<typeof import('./SignIn.svelte')> | undefined
-  $: if (chatStarted) lobbyPromise ??= import('./Lobby.svelte')
+  $: if (chatStarted && sessionChat) chatPromise ??= import('./SessionChat.svelte')
   $: if (active && panel === 'login') signInPromise ??= import('./SignIn.svelte')
   let active = false,
     chatStarted = false,
@@ -80,7 +79,11 @@
   export function isOpen() {
     return active
   }
+  export function isChatOpen() {
+    return active && panel === 'chat'
+  }
   export function show(tab: SocialTab | 'login', force = false) {
+    if (tab === 'chat' && !sessionChat) return
     if (!active) {
       if (!force && document.querySelector('dialog[open]')) return
       selection = link
@@ -96,8 +99,9 @@
     if (tab === 'friends') restore()
     if (tab === 'chat') {
       chatStarted = true
+      sessionChat?.onClearUnread?.()
       void maybeRequestNotificationPermission()
-      void tick().then(() => lobbyRef?.focusInput?.())
+      void tick().then(() => chatRef?.focusInput?.())
     }
     dialog.scrollTop = 0
   }
@@ -124,7 +128,7 @@
       return
     }
     const tab = socialShortcut(e)
-    if (!tab) return
+    if (!tab || (tab === 'chat' && !sessionChat)) return
     e.preventDefault()
     show(tab)
   }
@@ -162,31 +166,36 @@
   </div>
   {#if panel !== 'login'}
     <div class="switch">
-      {#each tabs as tab, i}
+      {#each tabs as tab}
         <button aria-pressed={tab === panel} onclick={() => show(tab)}
-          >{names[tab]}<kbd>{['T', 'P', 'J'][i]}</kbd></button
+          >{names[tab]}<kbd>{keys[tab]}</kbd></button
         >
       {/each}
     </div>
   {/if}
-  {#if chatStarted && lobbyPromise}
+  {#if chatStarted && sessionChat && chatPromise}
     <div hidden={panel !== 'chat'}>
-      <p>{store ? 'Store lobby' : game}</p>
-      {#await lobbyPromise}
+      <p>{game}</p>
+      {#await chatPromise}
         <div class="panel-loading chat-loading" role="status">Loading chat…</div>
-      {:then Lobby}
+      {:then SessionChat}
         <svelte:component
-          this={Lobby.default}
-          bind:this={lobbyRef}
-          channel={store ? 'store' : channel}
-          title={store ? 'Store lobby' : game}
+          this={SessionChat.default}
+          bind:this={chatRef}
+          messages={sessionChat.messages}
+          status={sessionChat.status}
+          peers={sessionChat.peers}
           active={active && panel === 'chat'}
-          bind:unread
-          onMessage={onChatMessage}
-          onFocusChat={() => {
-            onFocusChat?.()
-            show('chat', true)
-          }}
+          onSend={sessionChat.send}
+          onSetupMultiplayer={setupMultiplayer
+            ? () => {
+                close()
+                setupMultiplayer?.()
+              }
+            : undefined}
+          onInvite={() => show('invite')}
+          {onOpenProfile}
+          onClearUnread={sessionChat.onClearUnread}
         />
       {:catch}<p role="alert">Chat unavailable.</p>{/await}
     </div>

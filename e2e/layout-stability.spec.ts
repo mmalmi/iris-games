@@ -104,15 +104,14 @@ test('store header and modals stay anchored without layout shifts while async ch
     await expect(page.locator('dialog[open]')).toHaveCount(0)
   }
 
-  // Community Chat, Friends + tab switches, Sign in, Open sessions, Live streams, and Profile Card
+  // Community Friends + tab switches, Sign in, Open sessions, Live streams, and Profile Card
   // must all keep a fixed top edge while async chunks/data load or tabs switch.
   await expectStableDialogTop(() => page.getByRole('button', { name: 'Sign in' }).click())
-  await expectStableDialogTop(() => page.getByRole('button', { name: 'Chat' }).click())
   await expectStableDialogTop(
     () => page.getByRole('button', { name: 'Friends' }).click(),
     async () => {
       await page.getByRole('dialog').getByRole('button', { name: /Invite/ }).click()
-      await page.getByRole('dialog').getByRole('button', { name: /Chat/ }).click()
+      await page.getByRole('dialog').getByRole('button', { name: /Friends/ }).click()
     },
   )
   await expectStableDialogTop(

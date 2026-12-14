@@ -18,33 +18,6 @@ async function bridgeFipsSeed(socket: WebSocketRoute, seedUrl: string) {
   await once(local, 'open')
 }
 
-async function routeRelay(context: BrowserContext) {
-  const subs = new Map<WebSocketRoute, { id: string; tag: string }>()
-  await context.routeWebSocket('**/*', (ws) => {
-    if (ws.url().includes('/fips')) return ws.close()
-    ws.onMessage((raw) => {
-      const frame = JSON.parse(String(raw))
-      if (frame[0] === 'REQ') {
-        const [, id, filter] = frame
-        subs.set(ws, { id, tag: filter?.['#x']?.[0] ?? '' })
-      } else if (frame[0] === 'EVENT') {
-        const ev = frame[1]
-        const tag = ev?.tags?.find((x: string[]) => x[0] === 'x')?.[1] ?? ''
-        for (const [peer, sub] of subs) {
-          if (sub.tag === tag) {
-            try {
-              peer.send(JSON.stringify(['EVENT', sub.id, ev]))
-            } catch {
-              subs.delete(peer)
-            }
-          }
-        }
-      }
-    })
-    ws.onClose(() => subs.delete(ws))
-  })
-}
-
 async function installNotificationHarness(page: Page, initialPermission: NotificationPermission = 'default') {
   await page.addInitScript((perm: NotificationPermission) => {
     const state = {
@@ -142,37 +115,75 @@ async function readHarness(page: Page): Promise<HarnessRead> {
 }
 
 test('prompts notification permission once on first chat open, notifies in background, clicks focus chat, and respects Settings toggle', async ({
-  page,
-  context,
+  browser,
+  baseURL,
 }) => {
-  await routeRelay(context)
-  await installNotificationHarness(page, 'default')
-
-  await page.goto('/?games')
-  await expect(page.getByRole('button', { name: 'All games', exact: true })).toBeVisible()
-
-  // Never prompts on page load.
-  expect((await readHarness(page)).permissionRequests).toBe(0)
-
-  // Opening Chat for the first time prompts once and grants permission.
-  await page.getByRole('button', { name: 'Chat', exact: true }).click()
-  await expect(page.getByLabel('Chat message')).toBeFocused()
-  await expect.poll(async () => (await readHarness(page)).permissionRequests).toBe(1)
-  expect((await readHarness(page)).permission).toBe('granted')
-
-  // Closing and reopening Chat never nags again.
-  await page.keyboard.press('Escape')
-  await page.getByRole('button', { name: 'Chat', exact: true }).click()
-  expect((await readHarness(page)).permissionRequests).toBe(1)
-
-  // Connect both tabs to Store lobby chat.
-  await page.getByRole('button', { name: 'Join online', exact: true }).click()
-  const second = await context.newPage()
+  const seed = await startLocalFipsWebSocketSeed()
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Multiplayer FIPS chat notification test.',
+    multiplayer: true,
+  })
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
   try {
-    await second.goto('/?games')
-    await second.getByRole('button', { name: 'Chat', exact: true }).click()
-    await second.getByRole('button', { name: 'Join online', exact: true }).click()
-    await expect(page.getByText('2 here')).toBeVisible()
+    const wire = async (ctx: BrowserContext) => {
+      await ctx.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
+        const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+        const bytes = hex ? await starCatch.getBlock(hex) : null
+        if (!bytes) return r.abort()
+        return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+      })
+      await ctx.routeWebSocket('**/*', (ws) => {
+        const url = new URL(ws.url()).href
+        if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+        if (new URL(url).pathname === '/fips') return void ws.close()
+        ws.onMessage((raw) => {
+          const [type, id] = JSON.parse(String(raw))
+          if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+        })
+      })
+    }
+
+    await wire(hostCtx)
+    await wire(guestCtx)
+
+    const page = await hostCtx.newPage()
+    const second = await guestCtx.newPage()
+    await installNotificationHarness(page, 'default')
+
+    await page.goto(baseURL + starCatch.playPath)
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+
+    // Never prompts on page load.
+    expect((await readHarness(page)).permissionRequests).toBe(0)
+
+    // Opening Chat for the first time prompts once and grants permission.
+    await page.keyboard.press('t')
+    await expect(page.getByLabel('Chat message')).toBeFocused()
+    await expect.poll(async () => (await readHarness(page)).permissionRequests).toBe(1)
+    expect((await readHarness(page)).permission).toBe('granted')
+
+    // Closing and reopening Chat never nags again.
+    await page.keyboard.press('Escape')
+    await page.keyboard.press('t')
+    expect((await readHarness(page)).permissionRequests).toBe(1)
+
+    // Start hosting and connect a guest over FIPS.
+    await page.getByRole('button', { name: 'Set up multiplayer', exact: true }).click()
+    await page.getByRole('button', { name: 'Host online', exact: true }).click()
+    const inviteInput = page.getByLabel('Invite link')
+    await expect(inviteInput).toBeVisible({ timeout: 15_000 })
+    const inviteHref = await inviteInput.inputValue()
+    await page.keyboard.press('Escape')
+
+    await second.goto(inviteHref)
+    await expect(second.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+    await page.keyboard.press('t')
+    await expect(page.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
+    await second.keyboard.press('t')
+    await expect(second.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
 
     // While in foreground, incoming messages do NOT trigger OS notifications.
     await second.getByLabel('Chat message').fill('foreground message')
@@ -195,7 +206,7 @@ test('prompts notification permission once on first chat open, notifies in backg
     await expect.poll(async () => (await readHarness(page)).notifications.length).toBe(1)
     const firstNotif = (await readHarness(page)).notifications[0]
     expect(firstNotif.body).toBe('background ping!')
-    expect(firstNotif.title).toContain('Store lobby')
+    expect(firstNotif.title).toContain('Star Catch')
 
     // Clicking the notification focuses the window, opens Chat, and focuses the message input.
     await page.evaluate(() => {
@@ -209,6 +220,8 @@ test('prompts notification permission once on first chat open, notifies in backg
 
     // Desktop notifications switch in Settings is ON by default; turning it OFF mutes background alerts.
     await page.keyboard.press('Escape')
+    await page.keyboard.press('Shift+Tab')
+    await page.getByRole('link', { name: 'Games', exact: true }).click()
     await page.getByRole('link', { name: 'Settings', exact: true }).click()
     const notifSwitch = page.getByRole('switch', { name: 'Desktop notifications' })
     await expect(notifSwitch).toBeChecked()
@@ -223,53 +236,75 @@ test('prompts notification permission once on first chat open, notifies in backg
     })
     await second.getByLabel('Chat message').fill('muted background ping')
     await second.getByLabel('Chat message').press('Enter')
-    await page.waitForTimeout(300)
+    await page.waitForTimeout(350)
     expect((await readHarness(page)).notifications).toHaveLength(1)
   } finally {
-    await second.close()
+    await hostCtx.close()
+    await guestCtx.close()
+    await seed.close()
   }
 })
 
 test('clicking a background chat notification from a docked game expands the game and focuses its chat', async ({
-  page,
-  context,
+  browser,
+  baseURL,
 }) => {
+  const seed = await startLocalFipsWebSocketSeed()
   const starCatch = await buildPublishedWasmGame({
     name: 'star-catch',
     title: 'Star Catch',
     description: 'Docked game chat notification test.',
+    multiplayer: true,
   })
-  await context.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
-    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
-    const bytes = hex ? await starCatch.getBlock(hex) : null
-    if (!bytes) return r.abort()
-    return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
-  })
-  await routeRelay(context)
-  await installNotificationHarness(page, 'granted')
-
-  await page.goto(starCatch.playPath)
-  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-  await page.keyboard.press('Shift+Tab')
-  await page.getByRole('button', { name: 'Chat', exact: true }).click()
-  await page.getByRole('button', { name: 'Join online', exact: true }).click()
-
-  const second = await context.newPage()
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
   try {
-    await second.goto(starCatch.playPath)
-    await expect(second.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-    await second.keyboard.press('Shift+Tab')
-    await second.getByRole('button', { name: 'Chat', exact: true }).click()
-    await second.getByRole('button', { name: 'Join online', exact: true }).click()
-    await expect(page.getByText('2 here')).toBeVisible()
+    const wire = async (ctx: BrowserContext) => {
+      await ctx.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
+        const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+        const bytes = hex ? await starCatch.getBlock(hex) : null
+        if (!bytes) return r.abort()
+        return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+      })
+      await ctx.routeWebSocket('**/*', (ws) => {
+        const url = new URL(ws.url()).href
+        if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+        if (new URL(url).pathname === '/fips') return void ws.close()
+        ws.onMessage((raw) => {
+          const [type, id] = JSON.parse(String(raw))
+          if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+        })
+      })
+    }
+
+    await wire(hostCtx)
+    await wire(guestCtx)
+
+    const page = await hostCtx.newPage()
+    const second = await guestCtx.newPage()
+    await installNotificationHarness(page, 'granted')
+
+    await page.goto(baseURL + starCatch.playPath)
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await page.keyboard.press('Shift+Tab')
+    await page.getByRole('button', { name: 'Multiplayer', exact: true }).click()
+    await page.getByRole('button', { name: 'Host online', exact: true }).click()
+    const inviteInput = page.getByLabel('Invite link')
+    await expect(inviteInput).toBeVisible({ timeout: 15_000 })
+    const inviteHref = await inviteInput.inputValue()
+    await page.keyboard.press('Escape')
+
+    await second.goto(inviteHref)
+    await expect(second.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+    await second.keyboard.press('t')
+    await expect(second.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
 
     // Return to Store so Star Catch stays alive docked in the corner mini-player.
-    await page.keyboard.press('Escape')
     await page.keyboard.press('Shift+Tab')
     await page.getByRole('link', { name: 'Games', exact: true }).click()
     await expect(page.getByTestId('mini-player')).toBeVisible()
 
-    // Background the tab and send a Star Catch chat message from the second tab.
+    // Background the tab and send a Star Catch FIPS chat message from the guest.
     await page.evaluate(() => {
       ;(window as unknown as { __notifHarness: { setBackground: (h: boolean, f: boolean) => void } }).__notifHarness.setBackground(
         true,
@@ -290,7 +325,9 @@ test('clicking a background chat notification from a docked game expands the gam
     await expect(page.getByLabel('Chat message')).toBeFocused()
     await expect(page.getByRole('log')).toContainText('hop back in!')
   } finally {
-    await second.close()
+    await hostCtx.close()
+    await guestCtx.close()
+    await seed.close()
   }
 })
 

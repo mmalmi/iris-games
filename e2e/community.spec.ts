@@ -1,5 +1,8 @@
+import { once } from 'node:events'
 import { test, expect, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
+import { WebSocket } from 'ws'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
+import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const field = (page: Page) => page.getByLabel('Chat message')
@@ -8,44 +11,21 @@ const artworkPng = Buffer.from(
   'base64',
 )
 
-async function routeRelay(context: BrowserContext, listings: unknown[] = []) {
-  const sockets: string[] = []
-  const subs = new Map<WebSocketRoute, { id: string; tag: string }>()
-  await context.routeWebSocket('**/*', (ws) => {
-    if (ws.url().includes('/fips')) return ws.close()
-    sockets.push(ws.url())
-    ws.onMessage((raw) => {
-      const frame = JSON.parse(String(raw))
-      if (frame[0] === 'REQ') {
-        const [, id, filter] = frame
-        if (filter?.['#x']?.[0]) {
-          subs.set(ws, { id, tag: filter['#x'][0] })
-          return
-        }
-        if (filter?.kinds?.includes(32267)) {
-          for (const ev of listings) ws.send(JSON.stringify(['EVENT', id, ev]))
-        }
-        ws.send(JSON.stringify(['EOSE', id]))
-      } else if (frame[0] === 'EVENT') {
-        const ev = frame[1]
-        const tag = ev?.tags?.find((x: string[]) => x[0] === 'x')?.[1] ?? ''
-        for (const [peer, sub] of subs) {
-          if (sub.tag === tag) {
-            try {
-              peer.send(JSON.stringify(['EVENT', sub.id, ev]))
-            } catch {
-              subs.delete(peer)
-            }
-          }
-        }
-      }
-    })
-    ws.onClose(() => subs.delete(ws))
+async function bridgeFipsSeed(socket: WebSocketRoute, seedUrl: string) {
+  const local = new WebSocket(seedUrl, { perMessageDeflate: false })
+  local.on('error', () => void socket.close())
+  local.on('close', () => void socket.close())
+  local.on('message', (data) =>
+    socket.send(Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data)),
+  )
+  socket.onMessage((data) => {
+    if (local.readyState === WebSocket.OPEN) local.send(data)
   })
-  return sockets
+  socket.onClose(() => local.terminate())
+  await once(local, 'open')
 }
 
-test('store filters locally, remembers favorites, and invites to the featured release', async ({
+test('store filters locally, remembers favorites, has no public store chat, and invites to the featured release', async ({
   page,
   baseURL,
 }) => {
@@ -77,6 +57,9 @@ test('store filters locally, remembers favorites, and invites to the featured re
   await page.goto('/?games')
   await expect(button(page, 'All games')).toBeVisible()
   await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toBeVisible()
+  await expect(button(page, 'Chat')).toHaveCount(0)
+  await page.keyboard.press('t')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await page.keyboard.press('/')
   const search = page.getByRole('searchbox')
   await expect(search).toBeFocused()
@@ -94,6 +77,7 @@ test('store filters locally, remembers favorites, and invites to the featured re
   )
   await page.keyboard.press('j')
   await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + starCatch.unpinnedPlayPath)
+  await expect(page.getByRole('dialog').getByRole('button', { name: /Chat/ })).toHaveCount(0)
   await button(page, 'Choose a friend').click()
   await expect(button(page, 'Sign in')).toBeVisible()
   await page.keyboard.press('Escape')
@@ -102,75 +86,117 @@ test('store filters locally, remembers favorites, and invites to the featured re
   expect(unexpectedHttp).toEqual([])
 })
 
-test('Sandbox game chat starts offline until requested, connects online, and does not intercept game controls or typing', async ({
-  page,
-  context,
+test('in-game chat runs directly over the FIPS multiplayer session without publishing Nostr events', async ({
+  browser,
   baseURL,
 }) => {
+  const seed = await startLocalFipsWebSocketSeed()
   const starCatch = await buildPublishedWasmGame({
     name: 'star-catch',
     title: 'Star Catch',
-    description: 'Catch falling stars.',
+    description: 'Catch falling stars together.',
+    multiplayer: true,
   })
-  await context.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
-    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
-    const bytes = hex ? await starCatch.getBlock(hex) : null
-    if (!bytes) return r.abort()
-    return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
-  })
-  const second = await context.newPage()
-  const sockets = await routeRelay(context, [starCatch.listingEvent])
-  for (const p of [page, second]) {
-    await p.goto(starCatch.playPath)
-    await expect(p.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-    await expect(button(p, 'Chat')).not.toBeVisible()
-    if (p === page) {
-      // Unbound T opens game chat directly, without joining the room.
-      await p.keyboard.press('t')
-    } else {
-      await p.keyboard.press('Shift+Tab')
-      await expect(button(p, 'Chat')).toBeVisible()
-      await button(p, 'Chat').click()
+  const publishedRelayEvents: unknown[] = []
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
+  try {
+    const wire = async (ctx: BrowserContext) => {
+      await ctx.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
+        const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+        const bytes = hex ? await starCatch.getBlock(hex) : null
+        if (!bytes) return r.abort()
+        return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+      })
+      await ctx.routeWebSocket('**/*', (ws) => {
+        const url = new URL(ws.url()).href
+        if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+        if (new URL(url).pathname === '/fips') return void ws.close()
+        ws.onMessage((raw) => {
+          const frame = JSON.parse(String(raw))
+          if (frame[0] === 'REQ') {
+            const [, id, filter] = frame
+            if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+            ws.send(JSON.stringify(['EOSE', id]))
+          } else if (frame[0] === 'EVENT') {
+            publishedRelayEvents.push(frame[1])
+          }
+        })
+      })
     }
-    await expect(field(p)).toBeFocused()
-    await expect(p.getByText('Offline')).toBeVisible()
-    await expect(button(p, 'Send')).toBeDisabled()
+
+    await wire(hostCtx)
+    await wire(guestCtx)
+
+    const host = await hostCtx.newPage()
+    const guest = await guestCtx.newPage()
+
+    await host.goto(baseURL + starCatch.playPath)
+    await expect(host.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await expect(button(host, 'Chat')).not.toBeVisible()
+
+    // Unbound T opens in-game chat; while solo, no public Nostr lobby exists.
+    await host.keyboard.press('t')
+    await expect(field(host)).toBeFocused()
+    await expect(host.getByText('Not in a session')).toBeVisible()
+    await expect(button(host, 'Send')).toBeDisabled()
+    await expect(button(host, 'Join online')).toHaveCount(0)
+    await expect(host.getByText(/Online chat is public/i)).toHaveCount(0)
+    await expect(host.getByText(/Direct FIPS chat/i)).toBeVisible()
+
+    // Friends & share game link still work before hosting.
+    await host.keyboard.press('Escape')
+    await host.keyboard.press('Shift+Tab')
+    await expect(button(host, 'Friends')).toBeVisible()
+    await button(host, 'Friends').click()
+    await expect(host.getByRole('dialog', { name: 'Friends' })).toBeVisible()
+    await host.getByText('Share game link', { exact: true }).click()
+    await expect(host.getByLabel('Invite link')).toHaveValue(baseURL + starCatch.playPath)
+    await host.keyboard.press('Shift+Tab')
+    await expect(host.getByRole('dialog', { name: 'Friends' })).toHaveCount(0)
+
+    // Host a multiplayer session from Chat -> Set up multiplayer.
+    await host.keyboard.press('t')
+    await button(host, 'Set up multiplayer').click()
+    await button(host, 'Host online').click()
+    const inviteInput = host.getByLabel('Invite link')
+    await expect(inviteInput).toBeVisible({ timeout: 15_000 })
+    const inviteHref = await inviteInput.inputValue()
+    await host.keyboard.press('Escape')
+
+    // Guest joins the FIPS session via invite link.
+    await guest.goto(inviteHref)
+    await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+
+    // Both players open Chat and exchange messages directly over FIPS.
+    await host.keyboard.press('t')
+    await expect(host.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
+    await field(host).click()
+    await host.keyboard.type('play together? ptj /')
+    await host.keyboard.press('Enter')
+    await expect(host.getByRole('log')).toContainText('play together? ptj /')
+
+    await guest.keyboard.press('Shift+Tab')
+    await button(guest, 'Chat').click()
+    await expect(guest.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
+    await expect(guest.getByRole('log')).toContainText('play together? ptj /')
+
+    // Ambient chat toast appears while playing without stealing focus; Shift+Tab jumps straight to Chat.
+    await host.keyboard.press('Escape')
+    await field(guest).click()
+    await guest.keyboard.type('ambient ping!')
+    await guest.keyboard.press('Enter')
+    await expect(host.getByTestId('overlay-toast-chat')).toContainText('ambient ping!')
+    await host.keyboard.press('Shift+Tab')
+    await expect(host.getByRole('log')).toContainText('ambient ping!')
+
+    // Zero Nostr relay EVENT messages were published during chat!
+    expect(publishedRelayEvents).toEqual([])
+  } finally {
+    await hostCtx.close()
+    await guestCtx.close()
+    await seed.close()
   }
-  const socketsBeforeJoin = sockets.length
-  await page.keyboard.press('Escape')
-  await page.keyboard.press('Shift+Tab')
-  await expect(button(page, 'Friends')).toBeVisible()
-  await button(page, 'Friends').click()
-  await expect(page.getByRole('dialog', { name: 'Friends' })).toBeVisible()
-  await page.getByText('Share game link', { exact: true }).click()
-  await expect(page.getByLabel('Invite link')).toBeVisible()
-  await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + starCatch.playPath)
-  await page.keyboard.press('Shift+Tab')
-  await expect(page.getByRole('dialog', { name: 'Friends' })).toHaveCount(0)
-  expect(sockets.length).toBe(socketsBeforeJoin)
-
-  await page.keyboard.press('Shift+Tab')
-  await button(page, 'Chat').click()
-  await button(page, 'Join online').click()
-  await button(second, 'Join online').click()
-  await expect.poll(() => sockets.length).toBe(socketsBeforeJoin + 2)
-  await expect(page.getByText('2 here')).toBeVisible()
-  await field(page).click()
-  await page.keyboard.type('play together? ptj /')
-  await page.keyboard.press('Enter')
-  await expect(second.getByRole('log')).toContainText('play together? ptj /')
-
-  // Ambient chat toast appears while playing without stealing focus; Shift+Tab jumps straight to Chat.
-  await page.keyboard.press('Escape')
-  await field(second).click()
-  await second.keyboard.type('ambient ping!')
-  await second.keyboard.press('Enter')
-  await expect(page.getByTestId('overlay-toast-chat')).toContainText('ambient ping!')
-  await page.keyboard.press('Shift+Tab')
-  await expect(page.getByRole('log')).toContainText('ambient ping!')
-  await button(second, 'Leave chat').click()
-  await expect(second.getByText('Offline')).toBeVisible()
-  await second.close()
 })
 
 test('the narrow store keeps search and the featured game actions on one line', async ({ page }) => {

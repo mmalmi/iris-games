@@ -14,11 +14,11 @@ For a standalone 3D WebGL + Rust Rapier planet physics reference app, see [Iris 
 
 Press **T** during play to open game chat when the key is free. Press **Shift+Tab** or tap the Iris icon to open the game overlay. **Enter** on Resume, **Esc** or **Shift+Tab** returns to the game. Toggle **FPS** there to show rendered frames per second across games on this device. With the overlay open, press **C** for Controls, **P** for Friends, **T** for Chat or **J** for Invite. Host a multiplayer session first to share a link that joins your game. A game link on its own starts a separate game.
 
-**Playing together** lists other players and lets you hide their names during gameplay. With signed profiles in a hosted session, choose **Add friend**, then **Accept** or **Ignore** on the receiving side. Accepting saves each player as a private favorite on the other’s device. It doesn’t publish a follow. Chat, invitations and friend requests appear in the corner without interrupting gameplay. In the store, **T** opens chat, **P** opens friends, and **J** opens invite. During a broadcast, **Shift+T** opens stream chat.
+**Playing together** lists other players and lets you hide their names during gameplay. With signed profiles in a hosted session, choose **Add friend**, then **Accept** or **Ignore** on the receiving side. Accepting saves each player as a private favorite on the other’s device. It doesn’t publish a follow. Chat, invitations and friend requests appear in the corner without interrupting gameplay. In the store, **P** opens friends and **J** opens invite. During a broadcast, **Shift+T** opens stream chat.
 
 Copy an invite, use your device’s share sheet, or choose **Friends** and sign in to look up people you follow. **Load friends** requests public contacts and profile names. Opt into online presence to message online friends and send clickable same-origin game invites directly over encrypted FIPS (authenticated by your signed NIP-38 presence event, with no message storage on Nostr relays); offline friends fall back to opening Iris Chat. Click any friend or publisher to open their profile card to publicly follow on Nostr or save a private local favorite. No invitation is sent automatically.
 
-Store chat and each sandbox game have separate rooms. Chat starts offline; choose **Join online** for public chat. Background browser notifications for incoming messages are on by default (prompting for browser permission once when you first open chat and toggleable in **Settings**); clicking a notification brings Iris Games forward and focuses that chat.
+In-game chat runs directly over the active multiplayer FIPS session with players connected to the same game — messages are not Nostr-signed and never published to Nostr relays. Background browser notifications for incoming messages and multiplayer joins/leaves are on by default (prompting for browser permission once when you first open chat or multiplayer and toggleable in **Settings**); clicking a notification brings Iris Games forward and focuses that chat or game.
 
 ## Live streams
 
@@ -37,7 +37,7 @@ Public chat uses the same address as Iris Video, with kind 30311 live activities
 
 Play as a guest or choose **Sign in** on games.iris.to. The Iris Kit account switcher loads shared profiles through login.iris.to. The site remembers the selected profile in this browser. Signing out affects only the current site. A guest with no previous selection makes no login request. Local development and preview domains have guest access.
 
-Each visit uses a temporary key for signed ephemeral Nostr presence and lobby chat, even with an Iris account. A display name does not prove account ownership. Lobby chat stays offline until you choose **Join online**. Connecting makes the display name, room digest and messages visible to the relay and other subscribers. The app does not load relay addresses or executable scripts from game packages.
+In-game session chat stays inside the active FIPS multiplayer session: messages are unsigned datagrams over FIPS (not Nostr events) and are never published to relays. Direct friend messages over FIPS also send unsigned payloads. The app does not load relay addresses or executable scripts from game packages.
 
 ## Native player
 

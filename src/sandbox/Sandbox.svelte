@@ -28,12 +28,15 @@
   } from '../haps-address'
   import { friendChatStore } from '../friend-chat'
   import {
+    closeNotificationsByTag,
     isAppInForeground,
     maybeRequestNotificationPermission,
     notifyBackgroundMessage,
     registerDmFocusHandler,
   } from '../notifications'
   import { createSessionPeerNotifier } from './peer-notifications'
+  import { MAX_CHAT_HISTORY, type SessionChatMessage } from './session-chat'
+  import type { SessionChatBinding, SessionChatLine } from '../SessionChat.svelte'
   import { publisherLabel } from '../profile-name'
   import { markMutualFavorite, setRelationsViewer, userRelations } from '../user-relations'
   import {
@@ -155,6 +158,9 @@
   let alertsRef: OverlayAlerts
   let barEl: HTMLDivElement
   let unread = false
+  let chatMessages: SessionChatMessage[] = []
+  let chatNotifSeq = 0
+  const chatNotificationTag = 'iris-games:chat:' + bundle.gameId
   let account: Account | undefined
   let sessionViewerPubkey: string | null = null
   let overlayFocused = false
@@ -804,9 +810,95 @@
   onDestroy(() => {
     p2pActivity.setMultiplayerActive(false)
     peerNotifier.stop()
+    clearSessionChat()
     unregisterDm?.()
     unregisterDm = undefined
   })
+
+  function clearChatUnread() {
+    unread = false
+    closeNotificationsByTag(chatNotificationTag)
+  }
+
+  function clearSessionChat() {
+    chatMessages = []
+    clearChatUnread()
+  }
+
+  function localChatDisplayName(): string | undefined {
+    if (account) {
+      const profile = get(publisherDirectory).profiles.get(account.pubkey) ?? null
+      return publisherLabel(account.pubkey, profile, account.name || 'You')
+    }
+    return undefined
+  }
+
+  function resolveChatSenderName(msg: SessionChatMessage): string {
+    if (msg.pubkey) {
+      const profile = get(publisherDirectory).profiles.get(msg.pubkey) ?? null
+      return publisherLabel(msg.pubkey, profile, msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`))
+    }
+    return msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`)
+  }
+
+  $: sessionChatLines = chatMessages.map(
+    (msg): SessionChatLine => ({
+      id: msg.id,
+      name: msg.pubkey
+        ? publisherLabel(
+            msg.pubkey,
+            $publisherDirectory.profiles.get(msg.pubkey) ?? null,
+            msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`),
+          )
+        : msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`),
+      pubkey: msg.pubkey,
+      text: msg.text,
+      mine: msg.mine,
+    }),
+  )
+
+  function handleIncomingSessionChat(msg: SessionChatMessage) {
+    if (msg.pubkey) watchPublishers([msg.pubkey])
+    chatMessages = [...chatMessages.slice(-(MAX_CHAT_HISTORY - 1)), msg]
+    const senderName = resolveChatSenderName(msg)
+    const chatVisible = !minimized && Boolean(social?.isChatOpen())
+    if (!isAppInForeground()) {
+      notifyBackgroundMessage({
+        id: `session-chat:${bundle.gameId}:${++chatNotifSeq}`,
+        title: `${senderName} · ${bundle.spec.title}`,
+        body: msg.text,
+        tag: chatNotificationTag,
+        onClick: () => {
+          if (minimized) onExpandPlayer?.()
+          closeAllOverlayModals(false)
+          void tick().then(() => social?.show('chat', true))
+        },
+      })
+    }
+    if (!chatVisible) {
+      unread = true
+      if (isAppInForeground() && !minimized) {
+        alertsRef?.pushToast({ kind: 'chat', title: senderName, body: msg.text })
+      }
+    }
+  }
+
+  function sendSessionChat(text: string): boolean {
+    const sent = net?.sendChat?.(text, localChatDisplayName())
+    if (!sent) return false
+    chatMessages = [...chatMessages.slice(-(MAX_CHAT_HISTORY - 1)), sent]
+    return true
+  }
+
+  $: sessionChatBinding = bundle.spec.multiplayer
+    ? ({
+        messages: sessionChatLines,
+        status: netStatus,
+        peers: netPeers,
+        send: sendSessionChat,
+        onClearUnread: clearChatUnread,
+      } satisfies SessionChatBinding)
+    : undefined
 
   function resetSessionFriends() {
     sentFriendRequests = new Set()
@@ -1084,6 +1176,7 @@
     loadPercent = undefined
 
     peerNotifier.stop()
+    clearSessionChat()
     net?.close()
     void publisher?.stop()
     publisher = undefined
@@ -1118,6 +1211,7 @@
           onRemoteCheckpoint(payload) {
             void applyRemoteMeshCheckpoint(payload)
           },
+          onChat: handleIncomingSessionChat,
         })
         const store = new WorldCheckpointStore(target, meshNet.channel, 'mesh')
         worldStore = store
@@ -1164,6 +1258,7 @@
             netPeers = count
             peerNotifier.updateWorldPeerCount(count, netStatus)
           },
+          onChat: handleIncomingSessionChat,
         })
         const store = new WorldCheckpointStore(target, electedNet.channel, 'elected')
         worldStore = store
@@ -1244,6 +1339,7 @@
     loadLabel = 'Connecting to host…'
     loadPercent = undefined
     peerNotifier.stop()
+    clearSessionChat()
     net?.close()
     void publisher?.stop()
     publisher = undefined
@@ -1265,6 +1361,7 @@
       },
       onFriendRequest: handleIncomingFriendRequest,
       onFriendAccepted: handleFriendAccepted,
+      onChat: handleIncomingSessionChat,
     })
     net = clientNet
     try {
@@ -1365,6 +1462,7 @@
     }
 
     peerNotifier.stop()
+    clearSessionChat()
     net?.close()
     await publisher?.stop()
     publisher = undefined
@@ -1387,6 +1485,7 @@
       },
       onFriendRequest: handleIncomingFriendRequest,
       onFriendAccepted: handleFriendAccepted,
+      onChat: handleIncomingSessionChat,
     })
     net = hostNet
     try {
@@ -1446,6 +1545,7 @@
     publisher = undefined
     hostListed = false
     peerNotifier.stop()
+    clearSessionChat()
     net?.close()
     net = undefined
     const wasWorld = Boolean(worldTarget)
@@ -1817,7 +1917,7 @@
           openControlsModal()
           return
         }
-        if (e.code === 'KeyT') {
+        if (e.code === 'KeyT' && bundle.spec.multiplayer) {
           e.preventDefault()
           social.show('chat')
           return
@@ -1839,6 +1939,7 @@
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
     // Leave game bindings and text input in pointer-lock games' menus alone.
     if (
+      bundle.spec.multiplayer &&
       e.code === 'KeyT' && !e.shiftKey && ready && canShortcut(e) &&
       !keyOverrides.KeyT && escapeAlias !== e.code && (!bundle.spec.pointerLock || wantsPointerLock)
     ) {
@@ -2250,10 +2351,12 @@
     }
     const onFocus = () => {
       peerNotifier.dismissNotifications()
+      if (!minimized && social?.isChatOpen()) clearChatUnread()
     }
     const onHide = () => {
       if (document.visibilityState === 'visible' && isAppInForeground()) {
         peerNotifier.dismissNotifications()
+        if (!minimized && social?.isChatOpen()) clearChatUnread()
         return
       }
       if (document.visibilityState === 'hidden' && !pendingRestore) {
@@ -2499,11 +2602,13 @@
           {#if $friendChatStore.totalUnread}<span class="unread">{$friendChatStore.totalUnread}</span>{/if}
           <kbd>P</kbd>
         </button>
-        <button aria-label="Chat" aria-keyshortcuts="T" onclick={() => social.show('chat')}>
-          <Icon name="chat" size={19} />Chat
-          {#if unread}<span class="unread">New</span>{/if}
-          <kbd>T</kbd>
-        </button>
+        {#if bundle.spec.multiplayer}
+          <button aria-label="Chat" aria-keyshortcuts="T" onclick={() => social.show('chat')}>
+            <Icon name="chat" size={19} />Chat
+            {#if unread}<span class="unread">New</span>{/if}
+            <kbd>T</kbd>
+          </button>
+        {/if}
         <button aria-label="Invite" aria-keyshortcuts="J" onclick={() => social.show('invite')}>
           <Icon name="send" size={19} />Invite<kbd>J</kbd>
         </button>
@@ -3079,7 +3184,6 @@
   bind:this={social}
   bind:account
   {pause}
-  bind:unread
   overlayOnly
   manageOverlayKey={false}
   disabled={minimized}
@@ -3088,13 +3192,8 @@
   sessionViewer={sessionViewerPubkey}
   inviteMode={worldLink || inviteUrl ? 'session' : netStatus === 'connected' ? 'guest' : 'game'}
   setupMultiplayer={bundle.spec.multiplayer && netRole === ROLE_SOLO ? () => openNetModal() : undefined}
-  channel={bundle.gameId}
+  sessionChat={sessionChatBinding}
   onOpenProfile={(pk, fallbackName) => openPlayerProfile(pk, fallbackName ?? '')}
-  onChatMessage={({ name, text }) => alertsRef?.pushToast({ kind: 'chat', title: name, body: text })}
-  onFocusChat={() => {
-    if (minimized) onExpandPlayer?.()
-    closeAllOverlayModals(false)
-  }}
 />
 
 {#if profileCardPubkey}

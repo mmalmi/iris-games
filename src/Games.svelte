@@ -332,7 +332,6 @@
   let discovering = false
   let social: Community,
     search: HTMLInputElement,
-    unread = false,
     account: Account | undefined = undefined,
     hadAccount = false
   const initialViewer = readSavedViewer()
@@ -754,14 +753,6 @@
       </nav>
       <div class="tools">
         <button
-          class="icon-btn"
-          class:unread
-          title="Chat (T)"
-          aria-label="Chat"
-          aria-keyshortcuts="T"
-          onclick={() => social.show('chat')}><Icon name="chat" /></button
-        >
-        <button
           class="friends-btn"
           class:unread={$friendChatStore.totalUnread > 0}
           title="Friends (P)"
@@ -1124,18 +1115,12 @@
 </main>
 <Community
   bind:this={social}
-  bind:unread
   bind:account
   game={activeSocialTarget.name}
   link={activeSocialTarget.link}
   {choices}
   pause={(active) => (socialOpen = active)}
   onOpenProfile={openProfileCard}
-  onFocusChat={() => {
-    openSessions?.hide?.()
-    profileCard = null
-    live = false
-  }}
   store
 />
 <ProfileCard

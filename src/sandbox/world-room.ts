@@ -37,6 +37,19 @@ import {
   type NetSessionStatus,
   type RawLink,
 } from './net.ts'
+import {
+  SessionChatQueue,
+  TYPE_CHAT,
+  TYPE_CHAT_ACK,
+  decodeChatAck,
+  decodeChatPacket,
+  encodeChatAck,
+  encodeChatPacket,
+  randomChatId,
+  sanitizeChatName,
+  sanitizeChatText,
+  type SessionChatMessage,
+} from './session-chat.ts'
 import { createBlossomAdapter, hashtreeSaves, type SaveSigner } from './storage.ts'
 
 export type WorldMode = 'mesh' | 'elected'
@@ -664,10 +677,22 @@ class WorldPresenceBus {
   }
 }
 
+export type PresenceBusLike = {
+  send(msg: WorldPresenceMessage): void
+  close(): void
+}
+
+export type WorldStartOptions = {
+  createLink?: (onPacket: (fromAddr: string, data: Uint8Array) => void) => RawLink & { peerFull: string }
+  createBus?: (onMessage: (msg: WorldPresenceMessage) => void) => PresenceBusLike
+  discoveryWaitMs?: number
+}
+
 export type MeshCallbacks = {
   onStatus(status: NetSessionStatus, detail?: string): void
   onPeersChanged?(count: number): void
   onRemoteCheckpoint?(payload: WorldCheckpointPayload): void
+  onChat?(msg: SessionChatMessage): void
 }
 
 /**
@@ -685,9 +710,10 @@ export class SandboxMeshNet implements NetSession {
 
   private callbacks: MeshCallbacks
   private codec = new ReliableCodec()
+  private chatQueue = new SessionChatQueue()
   private inbox: NetInMessage[] = []
   private link?: RawLink
-  private bus?: WorldPresenceBus
+  private bus?: PresenceBusLike
   private abort = new AbortController()
   private timer?: ReturnType<typeof setInterval>
   private closed = false
@@ -721,24 +747,56 @@ export class SandboxMeshNet implements NetSession {
     return !this.closed && !!this.link
   }
 
-  async start(): Promise<{ seed: number }> {
+  async start(options?: WorldStartOptions): Promise<{ seed: number }> {
     this.callbacks.onStatus('connecting')
-    const fips = await createFipsLink(
-      true,
-      undefined,
-      (key) => this.presencePeers.has(key) || this.addrToPeer.has(key),
-      (from, data) => this.onPacket(from, data),
-      this.abort.signal,
-      MAX_MESH_PEERS,
-    )
+    const fips = options?.createLink
+      ? options.createLink((from, data) => this.onPacket(from, data))
+      : await createFipsLink(
+          true,
+          undefined,
+          (key) => this.presencePeers.has(key) || this.addrToPeer.has(key),
+          (from, data) => this.onPacket(from, data),
+          this.abort.signal,
+          MAX_MESH_PEERS,
+        )
     this.link = fips
     this.myPeerFull = fips.peerFull
 
-    this.bus = new WorldPresenceBus(this.target, this.channel, (msg) => this.onPresence(msg))
+    this.bus = options?.createBus
+      ? options.createBus((msg) => this.onPresence(msg))
+      : new WorldPresenceBus(this.target, this.channel, (msg) => this.onPresence(msg))
     this.sendHere()
     this.timer = setInterval(() => this.tick(), 120)
     this.callbacks.onStatus('connected')
     return { seed: this.channel.seed }
+  }
+
+  sendChat(text: string, displayName?: string): SessionChatMessage | null {
+    if (this.closed || !this.link || this.addrToPeer.size === 0) return null
+    const cleanText = sanitizeChatText(text)
+    if (!cleanText) return null
+    const cleanName = sanitizeChatName(displayName)
+    const id = randomChatId()
+    const pkt = encodeChatPacket(this.channel.fipsTag, {
+      id,
+      text: cleanText,
+      ...(cleanName ? { name: cleanName } : {}),
+    })
+    if (!pkt) return null
+    const now = performance.now()
+    for (const addr of this.addrToPeer.keys()) {
+      this.chatQueue.trackSend(addr, id, pkt, now)
+      this.link.send(addr, pkt)
+    }
+    return {
+      id,
+      peerId: this.writerId,
+      isHost: false,
+      name: cleanName || 'You',
+      text: cleanText,
+      mine: true,
+      createdAt: Date.now(),
+    }
   }
 
   announceHead(payload: WorldCheckpointPayload) {
@@ -858,6 +916,7 @@ export class SandboxMeshNet implements NetSession {
     this.addrToPeer.delete(fromAddr)
     this.peerToAddr.delete(peer.peerId)
     this.codec.dropPeer(fromAddr)
+    this.chatQueue.dropPeer(fromAddr)
     this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
     this.callbacks.onPeersChanged?.(this.addrToPeer.size)
   }
@@ -887,6 +946,29 @@ export class SandboxMeshNet implements NetSession {
 
     if (type === TYPE_PING) {
       this.link?.send(fromAddr, wrapPacket(this.channel.fipsTag, TYPE_PONG))
+    } else if (type === TYPE_CHAT_ACK) {
+      const ackId = decodeChatAck(body)
+      if (ackId) this.chatQueue.onAck(fromAddr, ackId)
+    } else if (type === TYPE_CHAT) {
+      const decoded = decodeChatPacket(body)
+      if (!decoded) return
+      const ack = encodeChatAck(this.channel.fipsTag, decoded.id)
+      if (this.chatQueue.hasSeen(fromAddr, decoded.id)) {
+        if (ack) this.link?.send(fromAddr, ack)
+        return
+      }
+      if (!this.chatQueue.allowInbound(fromAddr, now)) return
+      this.chatQueue.markSeen(fromAddr, decoded.id)
+      if (ack) this.link?.send(fromAddr, ack)
+      this.callbacks.onChat?.({
+        id: decoded.id,
+        peerId,
+        isHost: false,
+        name: decoded.name || `Player ${peerId}`,
+        text: decoded.text,
+        mine: false,
+        createdAt: Date.now(),
+      })
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
       this.inbox.push({ peerId, kind: NET_DATA, flags: body[0], payload: body.slice(1) })
     } else if (type === TYPE_REL_ACK) {
@@ -910,6 +992,7 @@ export class SandboxMeshNet implements NetSession {
     if (this.closed || !this.link) return
     const now = performance.now()
     this.codec.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
+    this.chatQueue.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
 
     if (now - this.lastHeartbeat >= PRESENCE_HEARTBEAT_MS) {
       this.sendHere()
@@ -1018,6 +1101,7 @@ export class SandboxMeshNet implements NetSession {
     this.addrToPeer.clear()
     this.peerToAddr.clear()
     this.presencePeers.clear()
+    this.chatQueue.clear()
   }
 }
 
@@ -1025,6 +1109,7 @@ export type ElectedCallbacks = {
   onStatus(status: NetSessionStatus, detail?: string): void
   onRoleChanged(role: number, detail?: string): void
   onPeersChanged?(count: number): void
+  onChat?(msg: SessionChatMessage): void
 }
 
 type PresencePeer = {
@@ -1047,9 +1132,10 @@ export class SandboxElectedNet implements NetSession {
 
   private callbacks: ElectedCallbacks
   private codec = new ReliableCodec()
+  private chatQueue = new SessionChatQueue()
   private inbox: NetInMessage[] = []
   private link?: RawLink
-  private bus?: WorldPresenceBus
+  private bus?: PresenceBusLike
   private abort = new AbortController()
   private timer?: ReturnType<typeof setInterval>
   private closed = false
@@ -1113,15 +1199,17 @@ export class SandboxElectedNet implements NetSession {
     }
   }
 
-  async start(): Promise<{ role: number; peerId: number; seed: number }> {
+  async start(options?: WorldStartOptions): Promise<{ role: number; peerId: number; seed: number }> {
     this.callbacks.onStatus('connecting')
-    const fips = await createFipsLink(
-      true,
-      undefined,
-      () => this.phase === 'host',
-      (from, data) => this.onPacket(from, data),
-      this.abort.signal,
-    )
+    const fips = options?.createLink
+      ? options.createLink((from, data) => this.onPacket(from, data))
+      : await createFipsLink(
+          true,
+          undefined,
+          () => this.phase === 'host',
+          (from, data) => this.onPacket(from, data),
+          this.abort.signal,
+        )
     this.link = fips
     this.myPeerFull = fips.peerFull
 
@@ -1130,19 +1218,22 @@ export class SandboxElectedNet implements NetSession {
       discoveredHost = resolve
     })
 
-    this.bus = new WorldPresenceBus(this.target, this.channel, (msg) => {
+    const handlePresence = (msg: WorldPresenceMessage) => {
       this.onPresence(msg)
       if (msg.t === 'here' && msg.mode === 'elected' && msg.hosting && msg.peer !== this.myPeerFull) {
         discoveredHost()
       }
-    })
+    }
+    this.bus = options?.createBus
+      ? options.createBus(handlePresence)
+      : new WorldPresenceBus(this.target, this.channel, handlePresence)
 
     // Announce ourselves so any active host immediately replies with its status.
     this.sendHere()
 
     await Promise.race([
       hostSeen,
-      new Promise<void>((resolve) => setTimeout(resolve, 1400)),
+      new Promise<void>((resolve) => setTimeout(resolve, options?.discoveryWaitMs ?? 1400)),
     ])
     this.abort.signal.throwIfAborted()
 
@@ -1285,10 +1376,69 @@ export class SandboxElectedNet implements NetSession {
     }
   }
 
+  private sendChatPacket(addr: string, id: string, pkt: Uint8Array, now: number) {
+    this.chatQueue.trackSend(addr, id, pkt, now)
+    this.link?.send(addr, pkt)
+  }
+
+  sendChat(text: string, displayName?: string): SessionChatMessage | null {
+    if (this.closed || !this.link) return null
+    const cleanText = sanitizeChatText(text)
+    if (!cleanText) return null
+    const cleanName = sanitizeChatName(displayName)
+    const id = randomChatId()
+    const now = performance.now()
+    const createdAt = Date.now()
+    if (this.phase === 'host') {
+      if (this.addrToPeer.size === 0) return null
+      const pkt = encodeChatPacket(this.channel.fipsTag, {
+        id,
+        peerId: 0,
+        text: cleanText,
+        ...(cleanName ? { name: cleanName } : {}),
+      })
+      if (!pkt) return null
+      for (const addr of this.addrToPeer.keys()) {
+        this.sendChatPacket(addr, id, pkt, now)
+      }
+      return {
+        id,
+        peerId: 0,
+        isHost: true,
+        name: cleanName || 'Host',
+        text: cleanText,
+        mine: true,
+        createdAt,
+      }
+    }
+    if (this.phase === 'client' && this.connected && this.hostAddr) {
+      const pkt = encodeChatPacket(this.channel.fipsTag, {
+        id,
+        text: cleanText,
+        ...(cleanName ? { name: cleanName } : {}),
+      })
+      if (!pkt) return null
+      this.sendChatPacket(this.hostAddr, id, pkt, now)
+      return {
+        id,
+        peerId: this.assignedPeerId,
+        isHost: false,
+        name: cleanName || `Guest ${this.assignedPeerId}`,
+        text: cleanText,
+        mine: true,
+        createdAt,
+      }
+    }
+    return null
+  }
+
   private becomeHost(liveTransition: boolean) {
     const wasRole = this.currentRole
     const oldHostAddr = this.hostAddr
-    if (oldHostAddr) this.codec.dropPeer(oldHostAddr)
+    if (oldHostAddr) {
+      this.codec.dropPeer(oldHostAddr)
+      this.chatQueue.dropPeer(oldHostAddr)
+    }
     this.hostFull = this.myPeerFull
     this.hostAddr = ''
     this.connected = false
@@ -1316,11 +1466,13 @@ export class SandboxElectedNet implements NetSession {
       for (const addr of this.addrToPeer.keys()) {
         this.link?.send(addr, bye)
         this.codec.dropPeer(addr)
+        this.chatQueue.dropPeer(addr)
       }
       this.addrToPeer.clear()
       this.peerToAddr.clear()
     } else if (this.hostAddr) {
       this.codec.dropPeer(this.hostAddr)
+      this.chatQueue.dropPeer(this.hostAddr)
     }
 
     this.phase = 'client'
@@ -1349,7 +1501,10 @@ export class SandboxElectedNet implements NetSession {
       this.presence.delete(dead)
       this.deadPeers.set(dead, performance.now() + DEAD_PEER_TTL_MS)
     }
-    if (this.hostAddr) this.codec.dropPeer(this.hostAddr)
+    if (this.hostAddr) {
+      this.codec.dropPeer(this.hostAddr)
+      this.chatQueue.dropPeer(this.hostAddr)
+    }
     const wasConnected = this.connected
     this.connected = false
     this.hostFull = undefined
@@ -1373,6 +1528,7 @@ export class SandboxElectedNet implements NetSession {
     this.addrToPeer.delete(addr)
     this.peerToAddr.delete(peer.peerId)
     this.codec.dropPeer(addr)
+    this.chatQueue.dropPeer(addr)
     this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
     this.emitPeerCount()
   }
@@ -1424,6 +1580,40 @@ export class SandboxElectedNet implements NetSession {
 
     if (type === TYPE_LEAVE) {
       this.dropHostClient(fromAddr)
+    } else if (type === TYPE_CHAT_ACK) {
+      const ackId = decodeChatAck(body)
+      if (ackId) this.chatQueue.onAck(fromAddr, ackId)
+    } else if (type === TYPE_CHAT) {
+      const decoded = decodeChatPacket(body)
+      if (!decoded) return
+      const ack = encodeChatAck(this.channel.fipsTag, decoded.id)
+      if (this.chatQueue.hasSeen(fromAddr, decoded.id)) {
+        if (ack) this.link?.send(fromAddr, ack)
+        return
+      }
+      if (!this.chatQueue.allowInbound(fromAddr, now)) return
+      this.chatQueue.markSeen(fromAddr, decoded.id)
+      if (ack) this.link?.send(fromAddr, ack)
+      this.callbacks.onChat?.({
+        id: decoded.id,
+        peerId: peer.peerId,
+        isHost: false,
+        name: decoded.name || `Guest ${peer.peerId}`,
+        text: decoded.text,
+        mine: false,
+        createdAt: Date.now(),
+      })
+      const relayPkt = encodeChatPacket(this.channel.fipsTag, {
+        id: decoded.id,
+        peerId: peer.peerId,
+        text: decoded.text,
+        ...(decoded.name ? { name: decoded.name } : {}),
+      })
+      if (relayPkt) {
+        for (const addr of this.addrToPeer.keys()) {
+          if (addr !== fromAddr) this.sendChatPacket(addr, decoded.id, relayPkt, now)
+        }
+      }
     } else if (type === TYPE_PING) {
       this.link?.send(fromAddr, wrapPacket(this.channel.fipsTag, TYPE_PONG))
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
@@ -1463,6 +1653,33 @@ export class SandboxElectedNet implements NetSession {
         this.emitPeerCount()
         if (this.hostFull) this.link?.tryDirect?.(this.hostFull)
       }
+    } else if (type === TYPE_CHAT_ACK) {
+      const ackId = decodeChatAck(body)
+      if (ackId) this.chatQueue.onAck(this.hostAddr, ackId)
+    } else if (type === TYPE_CHAT) {
+      if (!this.connected) return
+      const decoded = decodeChatPacket(body)
+      if (!decoded) return
+      const ack = encodeChatAck(this.channel.fipsTag, decoded.id)
+      if (this.chatQueue.hasSeen(this.hostAddr, decoded.id)) {
+        if (ack) this.link?.send(this.hostAddr, ack)
+        return
+      }
+      if (!this.chatQueue.allowInbound(this.hostAddr, now)) return
+      this.chatQueue.markSeen(this.hostAddr, decoded.id)
+      if (ack) this.link?.send(this.hostAddr, ack)
+      const senderPeerId = decoded.peerId ?? 0
+      if (senderPeerId === this.assignedPeerId) return
+      const isHost = senderPeerId === 0
+      this.callbacks.onChat?.({
+        id: decoded.id,
+        peerId: senderPeerId,
+        isHost,
+        name: decoded.name || (isHost ? 'Host' : `Guest ${senderPeerId}`),
+        text: decoded.text,
+        mine: false,
+        createdAt: Date.now(),
+      })
     } else if (type === TYPE_LEAVE) {
       this.handleHostLost()
     } else if (type === TYPE_PONG) {
@@ -1490,6 +1707,7 @@ export class SandboxElectedNet implements NetSession {
     if (this.closed || !this.link) return
     const now = performance.now()
     this.codec.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
+    this.chatQueue.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
 
     if (now - this.lastHeartbeat >= PRESENCE_HEARTBEAT_MS) {
       this.sendHere()
@@ -1624,5 +1842,6 @@ export class SandboxElectedNet implements NetSession {
     this.peerToAddr.clear()
     this.presence.clear()
     this.deadPeers.clear()
+    this.chatQueue.clear()
   }
 }

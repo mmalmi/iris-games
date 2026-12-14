@@ -1,0 +1,300 @@
+<script module lang="ts">
+  import type { NetSessionStatus } from './sandbox/net'
+
+  export interface SessionChatLine {
+    id: string
+    name: string
+    pubkey?: string
+    text: string
+    mine: boolean
+  }
+
+  export interface SessionChatBinding {
+    messages: SessionChatLine[]
+    status: NetSessionStatus
+    peers: number
+    send: (text: string) => boolean
+    onClearUnread?: () => void
+  }
+</script>
+
+<script lang="ts">
+  import { tick } from 'svelte'
+  import Icon from './Icon.svelte'
+
+  export let messages: SessionChatLine[] = []
+  export let status: NetSessionStatus = 'idle'
+  export let peers = 0
+  export let active = false
+  export let onSend: (text: string) => boolean
+  export let onSetupMultiplayer: (() => void) | undefined = undefined
+  export let onInvite: (() => void) | undefined = undefined
+  export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
+  export let onClearUnread: (() => void) | undefined = undefined
+
+  let input: HTMLInputElement | undefined
+  let log: HTMLDivElement | undefined
+  let draft = ''
+  let error = ''
+  let lastCount = 0
+
+  $: inSession = status === 'hosting' || status === 'connected'
+  $: canSend = inSession && peers > 0
+  $: if (canSend && error) error = ''
+
+  $: if (messages.length !== lastCount) {
+    lastCount = messages.length
+    if (active) void tick().then(scroll)
+  }
+
+  function send() {
+    if (!inSession) {
+      error = 'Host or join a multiplayer session to chat.'
+      return
+    }
+    if (peers <= 0) {
+      error = 'Waiting for another player to join this session.'
+      return
+    }
+    if (!draft.trim()) return
+    if (!onSend(draft)) {
+      error = 'Couldn’t send. Check your session connection.'
+      return
+    }
+    error = ''
+    draft = ''
+    input?.focus()
+    void tick().then(scroll)
+  }
+
+  function scroll() {
+    if (log) log.scrollTop = log.scrollHeight
+  }
+
+  export function focusInput() {
+    onClearUnread?.()
+    input?.focus({ preventScroll: true })
+    void tick().then(scroll)
+  }
+
+  $: if (active && input) {
+    focusInput()
+  }
+</script>
+
+<div class="room">
+  <span class="status">
+    {#if canSend}<i aria-hidden="true"></i>{/if}
+    <b>
+      {canSend
+        ? 'Connected'
+        : inSession
+          ? 'Waiting for players'
+          : status === 'connecting'
+            ? 'Connecting…'
+            : 'Offline'}
+    </b>
+  </span>
+  <span class="meta">
+    {#if inSession}
+      {peers + 1} {peers === 0 ? 'player' : 'players'} · FIPS
+    {:else if status === 'connecting'}
+      Joining session
+    {:else}
+      Not in a session
+    {/if}
+  </span>
+</div>
+
+<div class="log" role="log" bind:this={log}>
+  {#each messages as line (line.id)}
+    <div class:mine={line.mine}>
+      {#if line.pubkey && onOpenProfile && !line.mine}
+        <button
+          type="button"
+          class="sender-link"
+          onclick={() => onOpenProfile?.(line.pubkey!, line.name)}
+        >{line.name}</button>
+      {:else}
+        <b>{line.name}</b>
+      {/if}
+      <span dir="auto">{line.text}</span>
+    </div>
+  {:else}
+    <p>
+      {#if canSend}
+        Say hello to players in this session.
+      {:else if inSession}
+        Waiting for other players to join this game.
+      {:else if status === 'connecting'}
+        Connecting to players over FIPS…
+      {:else}
+        Host or join a multiplayer session to chat with players in this game.
+      {/if}
+    </p>
+  {/each}
+</div>
+
+<form
+  onsubmit={(e) => {
+    e.preventDefault()
+    send()
+  }}
+>
+  <input
+    aria-label="Chat message"
+    placeholder={canSend ? 'Send a message' : inSession ? 'Waiting for players…' : 'Join a multiplayer session to chat'}
+    maxlength="240"
+    autocomplete="off"
+    bind:this={input}
+    bind:value={draft}
+  />
+  <button type="submit" aria-label="Send" disabled={!draft.trim() || !canSend}>
+    <Icon name="send" />
+  </button>
+</form>
+
+{#if error}<p class="err" role="alert">{error}</p>{/if}
+
+<p class="note">
+  Direct FIPS chat with players in this game. Messages aren’t signed or published on Nostr.
+</p>
+
+{#if !inSession && status !== 'connecting' && onSetupMultiplayer}
+  <button type="button" class="action" onclick={onSetupMultiplayer}>Set up multiplayer</button>
+{:else if inSession && peers === 0 && onInvite}
+  <button type="button" class="action" onclick={onInvite}>Invite players</button>
+{/if}
+
+<style>
+  .room,
+  form {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 15px;
+    gap: 10px;
+  }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .status i {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    flex: none;
+  }
+  .meta {
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .log {
+    height: clamp(110px, 26dvh, 230px);
+    background: #0003;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    border-radius: 13px;
+    margin: 12px 0;
+    padding: 12px;
+    line-height: 1.55;
+  }
+  .log > div {
+    margin-bottom: 4px;
+  }
+  .log > div:last-child {
+    margin-bottom: 0;
+  }
+  .log b,
+  .sender-link {
+    color: var(--green);
+    font-weight: 620;
+    margin-right: 6px;
+  }
+  .log .mine b {
+    color: #eef3ff;
+  }
+  .sender-link {
+    display: inline;
+    background: none;
+    border: none;
+    padding: 0;
+    height: auto;
+    width: auto;
+    font: inherit;
+    font-weight: 620;
+    cursor: pointer;
+    border-radius: 0;
+  }
+  .sender-link:hover {
+    text-decoration: underline;
+    background: none;
+  }
+  p {
+    font-size: 14px;
+    color: var(--muted);
+    line-height: 1.45;
+    margin: 10px 0 0;
+  }
+  .log p {
+    margin: 0;
+  }
+  .err {
+    color: #ffb8c5;
+  }
+  .note {
+    font-size: 13.5px;
+  }
+  input {
+    font: inherit;
+    background: #0003;
+    color: white;
+    border: 1px solid #ffffff30;
+    border-radius: 16px;
+    flex: 1;
+    min-width: 0;
+    height: 42px;
+    padding: 0 12px;
+    box-sizing: border-box;
+  }
+  button[type='submit'] {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    cursor: pointer;
+    border: none;
+    background: var(--green);
+    color: #101123;
+    border-radius: 24px;
+    width: 42px;
+    padding: 0;
+    height: 42px;
+    font: inherit;
+    font-weight: 550;
+    flex: none;
+  }
+  button[type='submit']:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  .action {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    width: 100%;
+    height: 42px;
+    margin-top: 12px;
+    border: none;
+    border-radius: 24px;
+    background: #ffffff15;
+    color: white;
+    font: inherit;
+    font-weight: 550;
+    cursor: pointer;
+  }
+  .action:hover {
+    background: #ffffff22;
+  }
+</style>
