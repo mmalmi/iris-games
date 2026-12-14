@@ -6,10 +6,11 @@ private struct Destinations: View {
   @ObservedObject var model: Library
   private let accent = Color(red: 0.84, green: 1, blue: 0.47)
   var body: some View {
+    let inStore = (model.page != nil && model.page?.activity == nil) || (model.page == nil && model.showingStore)
     HStack(spacing: 3) {
-      destination("Library", "square.stack.fill", model.page == nil) { model.home() }
-      destination("Store", "bag.fill", model.page != nil && model.page?.activity == nil) {
-        model.load("")
+      destination("Store", "bag.fill", inStore) { model.openStore() }
+      destination("Library", "square.stack.fill", !inStore && model.page?.activity == nil) {
+        model.home()
       }
       destination(
         "Open sessions", "person.2.fill", model.page?.activity != nil && model.section == "session"

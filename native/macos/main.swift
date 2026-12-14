@@ -50,6 +50,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       let game = model.games.first(where: { $0.builtin == name })
     {
       model.play(game)
+    } else if pendingURL == nil {
+      model.openStore()
     }
   }
 

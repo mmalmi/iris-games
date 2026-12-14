@@ -15,7 +15,7 @@ struct LibraryView: View {
           model.page?.activity != nil
             ? (model.section == "session"
               ? "Open sessions" : model.section == "live" ? "Live streams" : "Activity")
-            : model.page?.title ?? "My games"
+            : model.page?.title ?? (model.showingStore ? "Store" : "My games")
         )
         .font(.system(size: 19, weight: .bold, design: .rounded)).lineLimit(1)
         if let path = model.page?.path, !path.isEmpty {
@@ -307,7 +307,7 @@ struct LibraryView: View {
           .fixedSize(horizontal: false, vertical: true)
         HStack(spacing: 18) {
           playButton { model.play(game) }
-          Button("Browse store") { model.load("") }.font(.system(size: 14, weight: .semibold))
+          Button("Browse store") { model.openStore() }.font(.system(size: 14, weight: .semibold))
         }.padding(.top, 6)
       }.padding(32)
     }

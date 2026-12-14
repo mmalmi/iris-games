@@ -64,9 +64,17 @@ final class Library: ObservableObject {
   static let worker = DispatchQueue(label: "to.iris.games.library", qos: .userInitiated)
   @Published var query = ""
   @Published var section = ""
+  @Published var showingStore = false
   func showActivity(_ filter: String) {
+    showingStore = false
     section = filter
     if page?.activity == nil { load("#/activity") }
+  }
+  func openStore() {
+    if showingStore && busy != nil { return }
+    section = ""
+    showingStore = true
+    load("")
   }
   @Published var games: [Game] = []
   @Published var page: Response?
@@ -117,6 +125,7 @@ final class Library: ObservableObject {
   }
   func home() {
     requestID = UUID()
+    showingStore = false
     page = nil
     busy = nil
     error = nil
@@ -175,11 +184,17 @@ final class Library: ObservableObject {
     if panel.runModal() == .OK, let url = panel.url { load(url.path, action: "import") }
   }
   func load(_ input: String, action: String = "resolve") {
-    guard active == nil, busy == nil, input.utf8.count <= (action == "import" ? 4096 : 1024),
+    guard active == nil, action != "import" || busy == nil,
+      input.utf8.count <= (action == "import" ? 4096 : 1024),
       !input.utf8.contains(0)
     else {
       error = "Invalid or busy. Please try again."
       return
+    }
+    if action == "resolve" && input != "#/activity" {
+      showingStore = input.isEmpty || (page?.activity == nil && showingStore)
+    } else if input == "#/activity" {
+      showingStore = false
     }
     query = ""
     selected = 0
@@ -204,6 +219,7 @@ final class Library: ObservableObject {
         }
         guard let id = result.id, let info = result.manifest else {
           self.page = result
+          self.showingStore = result.activity == nil
           return
         }
         let game = Game(id: id, manifest: info, link: result.link, builtin: nil)
@@ -218,6 +234,7 @@ final class Library: ObservableObject {
             return
           }
         }
+        self.showingStore = false
         self.page = nil
         if let invite = result.session {
           if invite.hasPrefix("#save=") {
