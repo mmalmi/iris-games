@@ -143,7 +143,8 @@ impl Reader {
             peers,
             cache,
             http,
-            budget: AtomicUsize::new(120 * 1024 * 1024),
+            // One pinned read plus its catalog retry, including tree overhead.
+            budget: AtomicUsize::new(2 * (crate::package::MAX_TOTAL + 32 * 1024 * 1024)),
             hits: AtomicUsize::new(0),
         })
     }

@@ -25,6 +25,10 @@ import {
   subscribePublicNostr,
 } from './nostr-bus.ts'
 
+// A 512 MiB game takes over seven minutes at 10 Mbit/s. Individual
+// requests still have short deadlines and the player can cancel at any time.
+export const GAME_DOWNLOAD_MS = 10 * 60 * 1000
+
 type Pointer = { version: string; id: string; cid: string; target: string }
 export type Listing = GameAddress & {
   version: string
@@ -356,8 +360,9 @@ export async function downloadPin(
   try {
     return await readHapsManifest(
       manifest,
-      remoteBlock,
-      AbortSignal.any([signal, AbortSignal.timeout(6000)]),
+      (hash, limit, request, progress) =>
+        remoteBlock(hash, limit, AbortSignal.any([request, AbortSignal.timeout(6000)]), progress),
+      signal,
       onProgress,
     )
   } catch {

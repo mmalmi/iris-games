@@ -31,7 +31,14 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
         .build()?;
     rt.block_on(async {
         let r = Reader::open(&discovery, !prefs.disable_peers).await?;
-        let response = tokio::time::timeout(Duration::from_secs(60), async {
+        // Game downloads can be hundreds of MiB. Keep discovery and individual
+        // block timeouts short, even on the longer play path.
+        let seconds = if address.as_ref().is_some_and(|a| a.play) {
+            600
+        } else {
+            60
+        };
+        let response = tokio::time::timeout(Duration::from_secs(seconds), async {
             if let Some(address) = address {
                 catalog::resolve(&r, address, library).await
             } else {
@@ -45,7 +52,7 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
 }
 
 pub struct Player {
-    package: Package,
+    package: Option<Package>,
     engine: Option<Runtime>,
     save_path: PathBuf,
     network: Option<Session>,
@@ -72,7 +79,7 @@ impl Player {
         };
         let save_path = saves.join(&package.id);
         let mut player = Self {
-            package,
+            package: Some(package),
             engine: None,
             save_path,
             network,
@@ -98,8 +105,9 @@ impl Player {
         } else {
             None
         };
-        let source = self.package.source();
-        let (assets, textures) = self.package.assets()?;
+        let package = self.package.as_ref().context("Game already started")?;
+        let source = package.source();
+        let (assets, textures) = package.assets()?;
         self.pending = textures;
         self.engine = Some(Runtime::with_memory_limit(
             source,
@@ -107,8 +115,10 @@ impl Player {
             &assets,
             save.as_deref(),
             role,
-            self.package.manifest.memory_mib,
+            package.manifest.memory_mib,
         )?);
+        // The guest owns the loaded packs now. Keep only the running instance.
+        self.package = None;
         Ok(())
     }
     pub fn is_stepping(&self) -> bool {
@@ -202,13 +212,14 @@ mod tests {
             r#"(func (export "load_save") (param i32) (result i32) i32.const 1)
                (func (export "write_save") (result i32) i32.const 4)"#,
         );
-        let package = Package::from_files(BTreeMap::from([
+        let files = BTreeMap::from([
             (
                 "game.json".into(),
                 br#"{"engine":"wasm-v1","title":"A","objective":"B","multiplayer":true}"#.to_vec(),
             ),
             ("game.wasm".into(), module),
-        ]))?;
+        ]);
+        let package = Package::from_files(files.clone())?;
         let saves = tempfile::tempdir()?;
         let file = saves.path().join(&package.id);
         std::fs::write(&file, b"solo")?;
@@ -216,6 +227,8 @@ mod tests {
         let read = |player: &mut Player| player.engine.as_mut().unwrap().save();
         assert_eq!(read(&mut player)?.unwrap(), b"solo");
         for role in [1, 2, 3] {
+            assert!(player.package.is_none());
+            player.package = Some(Package::from_files(files.clone())?);
             player.start(42, role)?;
             assert_eq!(read(&mut player)?.unwrap(), [0; 4]);
         }

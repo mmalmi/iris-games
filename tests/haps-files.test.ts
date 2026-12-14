@@ -69,6 +69,13 @@ test('rejects native commands, malformed names, incomplete sets and oversized fi
     Array(40).fill(jsonEntry),
     ...invalidJson.map((change) => [{ ...jsonEntry, ...change }, wasmEntry]),
     [jsonEntry, { ...wasmEntry, size: 4 * 1024 * 1024 + 1 }],
+    [...entries, { ...wasmEntry, path: 'assets/big.png', size: (32 << 20) + 1 }],
+    [...entries, { ...wasmEntry, path: 'assets/big.pak', size: (256 << 20) + 1 }],
+    [
+      ...entries,
+      { ...wasmEntry, path: 'assets/a.pak', size: 256 << 20 },
+      { ...wasmEntry, path: 'assets/b.pak', size: (256 << 20) - minimalJson.length - minimalWasm.length + 1 },
+    ],
   ]) {
     const manifest = await put(json({ schema: 'haps.files.v1', files }))
     let reads = 0
@@ -163,10 +170,10 @@ test('repeated directory fanout runs out of work budget even on cache hits', asy
   assert.equal(requests, 2)
 })
 
-test('streams multi-chunk (> 2 MiB) sandbox .pak assets with SHA-256 verification and progress', async () => {
+test('streams large multi-chunk sandbox .pak assets with SHA-256 verification and progress', async () => {
   const store = new MemoryStore()
   const tree = new HashTree({ store })
-  const pakSize = 2 * 1024 * 1024 + 4096
+  const pakSize = 65 * 1024 * 1024 + 4096
   const pak = new Uint8Array(pakSize)
   for (let i = 0; i < pakSize; i++) pak[i] = (i * 31 + 7) & 0xff
   const gameJson = json({ engine: 'wasm-v1', title: 'Big', objective: 'Test', assets: ['assets/pak0.pak'] })

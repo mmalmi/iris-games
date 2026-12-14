@@ -2,7 +2,7 @@
 //! this renderer drops. Only the game thread calls into a running player.
 use crate::{
     app::{Player, resolve},
-    package::{Package, manifest},
+    package::{MAX_IMAGE, MAX_MODULE, MAX_PACK, MAX_TOTAL, Package, manifest},
     renderer::Renderer,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -99,7 +99,10 @@ unsafe extern "C" fn ig_request(
                 std::fs::File::open(root.join("Import/game.json"))?
                     .take(4097)
                     .read_to_end(&mut bytes)?;
-                Ok(serde_json::to_value(manifest(&bytes)?)?)
+                Ok(
+                    json!({"spec": manifest(&bytes)?, "total": MAX_TOTAL, "module": MAX_MODULE,
+                    "pack": MAX_PACK, "image": MAX_IMAGE}),
+                )
             }
             "import" => {
                 let pkg = Package::open(&root.join("Import"))?;

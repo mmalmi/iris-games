@@ -15,7 +15,7 @@ final class Imports {
     private final Context app;
     private final Uri folder;
     private final File stage;
-    private int remaining = 48 << 20;
+    private int remaining = 4096;
     private int inspected;
 
     Imports(Context context, Uri folder) {
@@ -76,10 +76,16 @@ final class Imports {
         clear(stage);
         try {
             copy("game.json", 4096);
-            JSONObject spec = request(app, "manifest", "");
-            copy("game.wasm", 4 << 20);
+            JSONObject limits = request(app, "manifest", "");
+            remaining += limits.getInt("total") - 4096;
+            copy("game.wasm", limits.getInt("module"));
+            JSONObject spec = limits.getJSONObject("spec");
+            int pack = Math.min(limits.getInt("pack"), spec.getInt("memoryMiB") << 20);
             JSONArray assets = spec.getJSONArray("assets");
-            for (int i = 0; i < assets.length(); i++) copy(assets.getString(i), 32 << 20);
+            for (int i = 0; i < assets.length(); i++) {
+                String path = assets.getString(i);
+                copy(path, path.endsWith(".pak") ? pack : limits.getInt("image"));
+            }
             return request(app, "import", "");
         } finally {
             clear(stage);

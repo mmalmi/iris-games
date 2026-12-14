@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { parseSandbox, sandboxLimits } from '../src/sandbox/spec.ts'
+import { parseSandbox, sandboxFileLimit, sandboxLimits } from '../src/sandbox/spec.ts'
 import { checkModule } from '../src/wasm-policy.ts'
 
 function validate<T>(file: string, read: () => T): T {
@@ -38,9 +38,9 @@ export function sandboxProject(dir: string) {
   }
   let total = manifestBytes.byteLength + wasm.byteLength
   for (const rel of spec.assets) {
-    const asset = input(join(dir, rel), sandboxLimits.asset)!
+    const asset = input(join(dir, rel), Math.min(sandboxFileLimit(rel, spec.memoryMiB), sandboxLimits.total - total))!
+    if (!asset.byteLength) throw Error('Empty asset: ' + rel)
     total += asset.byteLength
-    if (total > sandboxLimits.total) throw Error('Sandbox package exceeds size limit.')
     files[rel] = asset
   }
   return { spec, files }

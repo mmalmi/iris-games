@@ -1,3 +1,4 @@
+import type { SandboxBinaryAsset } from './runtime.ts'
 import { checkModule } from '../wasm-policy.ts'
 import {
   DRAW_BYTES,
@@ -32,7 +33,6 @@ type GameExports = {
   load_asset?: (slot: number, ptr: number, len: number) => number
 }
 
-type BinaryAsset = { slot: number; bytes: Uint8Array }
 type InitRequest = {
   type: 'init'
   wasm: Uint8Array
@@ -40,7 +40,7 @@ type InitRequest = {
   seed: number
   role: number
   save?: Uint8Array
-  assets?: BinaryAsset[]
+  assets?: SandboxBinaryAsset[]
 }
 type StepRequest = { type: 'step'; dtMs: number; input: InputPacket; netIn: NetInMessage[] }
 type SaveRequest = { type: 'save' }
@@ -58,7 +58,7 @@ function memView() {
   return { view: new DataView(buf), bytes: new Uint8Array(buf) }
 }
 
-function handleInit(req: InitRequest) {
+async function handleInit(req: InitRequest) {
   checkModule(req.wasm, 'game', req.memoryMiB)
   const module = new WebAssembly.Module(req.wasm as BufferSource)
   const instance = new WebAssembly.Instance(module, {})
@@ -67,12 +67,18 @@ function handleInit(req: InitRequest) {
   if (req.assets?.length) {
     if (!exportsObj.alloc_asset || !exportsObj.load_asset) throw Error('Missing binary asset exports')
     for (const asset of req.assets) {
-      const len = asset.bytes.byteLength
+      const len = asset.bytes.size
       if (!len) continue
       const ptr = exportsObj.alloc_asset(len) >>> 0
       const { bytes } = memView()
       checkSlice(bytes.byteLength, ptr, len, 1)
-      bytes.set(asset.bytes, ptr)
+      // Copy directly into guest memory in bounded pieces. A 256 MiB pack
+      // does not need another 256 MiB scratch buffer in this worker.
+      const chunk = 4 * 1024 * 1024
+      for (let offset = 0; offset < len; offset += chunk) {
+        const part = await asset.bytes.slice(offset, offset + chunk).arrayBuffer()
+        bytes.set(new Uint8Array(part), ptr + offset)
+      }
       const ok = exportsObj.load_asset(asset.slot | 0, ptr, len) | 0
       if (ok === 0) throw Error('Game rejected binary asset')
     }
@@ -214,9 +220,9 @@ function handleLoadSave(req: LoadSaveRequest) {
   post({ type: 'loaded', ok })
 }
 
-self.onmessage = ({ data }: MessageEvent<Request>) => {
+self.onmessage = async ({ data }: MessageEvent<Request>) => {
   try {
-    if (data.type === 'init') handleInit(data)
+    if (data.type === 'init') await handleInit(data)
     else if (data.type === 'step') handleStep(data)
     else if (data.type === 'save') handleSave()
     else if (data.type === 'loadSave') handleLoadSave(data)

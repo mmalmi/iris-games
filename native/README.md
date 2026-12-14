@@ -64,4 +64,4 @@ Use the same window size and refresh rate across builds. Start the bundled game 
 
 The shared renderer uses a 2048 × 2048 single-channel glyph texture (4 MiB), batches compatible adjacent draws and allocates depth resources on demand. A solo game stops stepping when the desktop window loses focus. Connected desktop games continue to serve peers. The web player limits docked solo previews to about 20 fps while keeping broadcasts, multiplayer and active gameplay at their normal cadence.
 
-Game authors can set `memoryMiB` between 1 and 256 in the manifest. The default is 128. This bounds WebAssembly linear memory. Graphics, networking, the interpreter and the operating system use additional memory.
+The desktop, Android and web players accept [games up to 512 MiB](../docs/wasm-v1.md#files-and-limits), including packs up to 256 MiB each. Native players release the package buffers after starting the interpreter. Game authors can set `memoryMiB` between 1 and 512 in the manifest. The default is 128. This bounds WebAssembly linear memory. Graphics, networking, the interpreter and the operating system use additional memory.

@@ -6,7 +6,7 @@ export type SandboxCallbacks = {
   stopped(reason: string): void
 }
 
-export type SandboxBinaryAsset = { slot: number; bytes: Uint8Array }
+export type SandboxBinaryAsset = { slot: number; bytes: Blob }
 
 export class SandboxRuntime {
   private worker?: Worker
@@ -60,13 +60,8 @@ export class SandboxRuntime {
       const saveCopy = save ? new Uint8Array(save) : undefined
       const transfer: Transferable[] = [copy.buffer]
       if (saveCopy) transfer.push(saveCopy.buffer)
-      const assetCopies = assets?.map((a) => {
-        const bytes = new Uint8Array(a.bytes)
-        transfer.push(bytes.buffer)
-        return { slot: a.slot, bytes }
-      })
       worker.postMessage(
-        { type: 'init', wasm: copy, seed, role, save: saveCopy, assets: assetCopies, memoryMiB },
+        { type: 'init', wasm: copy, seed, role, save: saveCopy, assets, memoryMiB },
         transfer,
       )
     })

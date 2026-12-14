@@ -1,4 +1,4 @@
-import { isSandboxAsset, parseSandbox, sandboxLimits, type SandboxSpec } from './sandbox/spec.ts'
+import { sandboxFileLimit, parseSandbox, sandboxLimits, type SandboxSpec } from './sandbox/spec.ts'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { sha256 } from '@noble/hashes/sha2.js'
 
@@ -7,17 +7,22 @@ export type Launch = (input: GameInput, query?: string) => Promise<void>
 export type PreparedSandbox = {
   spec: SandboxSpec
   wasm: Uint8Array
-  assets: Map<string, Uint8Array>
+  assets: Map<string, Uint8Array | Blob>
   gameId: string
 }
 
-function sandboxGameId(entries: [string, Uint8Array][]) {
+async function sandboxGameId(entries: [string, Uint8Array][]) {
   const sorted = [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   const parts: Uint8Array[] = []
   const enc = new TextEncoder()
   for (const [name, bytes] of sorted) {
     parts.push(enc.encode(name + '\0'))
-    parts.push(sha256(bytes))
+    // Let the browser hash large packs off the main thread, one file at a time.
+    if (bytes.length >= 1024 * 1024 && globalThis.crypto?.subtle) {
+      parts.push(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as BufferSource)))
+    } else {
+      parts.push(sha256(bytes))
+    }
   }
   const total = parts.reduce((sum, p) => sum + p.byteLength, 0)
   const buf = new Uint8Array(total)
@@ -29,7 +34,7 @@ function sandboxGameId(entries: [string, Uint8Array][]) {
   return bytesToHex(sha256(buf))
 }
 
-function buildSandbox(map: Map<string, Uint8Array>): PreparedSandbox {
+async function buildSandbox(map: Map<string, Uint8Array>): Promise<PreparedSandbox> {
   const manifestBytes = map.get('game.json')
   const wasm = map.get('game.wasm')
   if (!manifestBytes || manifestBytes.byteLength > sandboxLimits['game.json']) {
@@ -42,18 +47,23 @@ function buildSandbox(map: Map<string, Uint8Array>): PreparedSandbox {
   const spec = parseSandbox(text)
   const expected = new Set(['game.json', 'game.wasm', ...spec.assets])
   if (map.size !== expected.size) throw Error('Unexpected files in wasm-v1 package.')
-  const assets = new Map<string, Uint8Array>()
+  const assets = new Map<string, Uint8Array | Blob>()
   let totalBytes = manifestBytes.byteLength + wasm.byteLength
   for (const asset of spec.assets) {
     const bytes = map.get(asset)
-    if (!bytes || !bytes.byteLength || bytes.byteLength > sandboxLimits.asset) {
+    if (!bytes || !bytes.byteLength || bytes.byteLength > sandboxFileLimit(asset, spec.memoryMiB)) {
       throw Error('Missing or oversized asset: ' + asset)
     }
     totalBytes += bytes.byteLength
     if (totalBytes > sandboxLimits.total) throw Error('Game package exceeds size limit.')
-    assets.set(asset, bytes)
   }
-  const gameId = sandboxGameId([...map.entries()])
+  const gameId = await sandboxGameId([...map.entries()])
+  // An immutable pack can be shared across worker restarts without making
+  // a fresh copy of the entire game on every launch.
+  for (const asset of spec.assets) {
+    const bytes = map.get(asset)!
+    assets.set(asset, asset.endsWith('.pak') ? new Blob([bytes as BlobPart]) : bytes)
+  }
   return { spec, wasm, assets, gameId }
 }
 
@@ -64,7 +74,7 @@ export async function prepare(input: GameInput) {
   if (Array.isArray(input)) {
     if (input.some((f) => /^[^/]+\/catalog\.json$/.test(f.webkitRelativePath))) {
       const { openHapsFolder } = await import('./haps-files')
-      payload = await openHapsFolder(input, AbortSignal.timeout(15000))
+      payload = await openHapsFolder(input, AbortSignal.timeout(120_000))
     } else {
       const files = input.filter((f) => !/^([^/]+)\/(haps\.toml|\.DS_Store)$/.test(f.webkitRelativePath))
       const manifestFile = files.find((f) => /^[^/]+\/game\.json$/.test(f.webkitRelativePath))
@@ -74,24 +84,26 @@ export async function prepare(input: GameInput) {
         files.some((f) => /^[^/]+\/game\.wasm$/.test(f.webkitRelativePath))
       ) {
         const base = manifestFile.webkitRelativePath.slice(0, -'game.json'.length)
-        const map = new Map<string, Uint8Array>()
+        const byName = new Map<string, File>()
         let total = 0
         for (const f of files) {
           if (!f.webkitRelativePath.startsWith(base)) throw Error('Invalid game folder layout.')
           const rel = f.webkitRelativePath.slice(base.length)
-          if (rel !== 'game.json' && rel !== 'game.wasm' && !isSandboxAsset(rel)) {
-            throw Error('Unsupported file in wasm-v1 folder: ' + rel)
-          }
-          const limit =
-            rel === 'game.json'
-              ? sandboxLimits['game.json']
-              : rel === 'game.wasm'
-                ? sandboxLimits['game.wasm']
-                : sandboxLimits.asset
+          const limit = sandboxFileLimit(rel)
+          if (!limit || byName.has(rel)) throw Error('Unsupported file in wasm-v1 folder: ' + rel)
           if (f.size < 1 || f.size > limit) throw Error('Oversized file in wasm-v1 folder.')
           total += f.size
           if (total > sandboxLimits.total) throw Error('Game folder exceeds size limit.')
-          map.set(rel, new Uint8Array(await f.arrayBuffer()))
+          byName.set(rel, f)
+        }
+        const json = new Uint8Array(await manifestFile.arrayBuffer())
+        const spec = parseSandbox(new TextDecoder('utf-8', { fatal: true }).decode(json))
+        if (byName.size !== spec.assets.length + 2) throw Error('Unexpected files in wasm-v1 package.')
+        const map = new Map([['game.json', json]])
+        for (const rel of ['game.wasm', ...spec.assets]) {
+          const file = byName.get(rel)
+          if (!file || file.size > sandboxFileLimit(rel, spec.memoryMiB)) throw Error('Missing or oversized file: ' + rel)
+          map.set(rel, new Uint8Array(await file.arrayBuffer()))
         }
         payload = map
       } else {
@@ -100,7 +112,7 @@ export async function prepare(input: GameInput) {
     }
   }
   if (payload instanceof Map && payload.has('game.json') && payload.has('game.wasm')) {
-    return { sandbox: buildSandbox(payload) }
+    return { sandbox: await buildSandbox(payload) }
   }
   throw Error('Unsupported game folder. Expected a wasm-v1 game.')
 }

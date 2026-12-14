@@ -61,7 +61,9 @@ fn memory_limits_apply_to_module_maximum_and_growth() {
     assert!(start(&large, 256).is_ok());
     assert!(start(&guest_with_max("", "", "", 4097), 256).is_err());
     assert!(start(&guest_with_max("", "", "", 17), 1).is_err());
-    for bad in [0, 257, u16::MAX] {
+    assert!(start(&guest_with_max("", "", "", 8192), 512).is_ok());
+    assert!(start(&guest_with_max("", "", "", 8193), 512).is_err());
+    for bad in [0, 513, u16::MAX] {
         assert!(start(&guest("", "", ""), bad).is_err());
     }
     let unbounded = wat::parse_str("(module (memory 1))").unwrap();
@@ -187,7 +189,7 @@ fn binary_assets_require_both_hooks_and_game_approval() -> Result<()> {
     let load = r#"(func (export "load_asset") (param i32 i32 i32) (result i32)
         (i32.eq (i32.load8_u (local.get 1)) (i32.const 42)))"#;
     let start =
-        |hooks: &str, value| Runtime::new(&guest("", "", hooks), 1, &[(1, vec![value])], None, 0);
+        |hooks: &str, value| Runtime::new(&guest("", "", hooks), 1, &[(1, &[value])], None, 0);
     for hooks in [alloc, load] {
         assert!(start(hooks, 42).is_err());
     }
@@ -214,7 +216,7 @@ fn large_asset_decoding_resumes_without_banking_fuel_for_saves() -> Result<()> {
                (i32.eq (local.get $sum) (i32.const 2097152)))"#,
         33,
     );
-    let game = Runtime::new(&module, 1, &[(1, vec![1; 2 * 1024 * 1024])], None, 0)?;
+    let game = Runtime::new(&module, 1, &[(1, &vec![1; 2 * 1024 * 1024])], None, 0)?;
     assert!(game.store.get_fuel()? <= BASE_FUEL);
     assert_eq!(pack_fuel(0), 0);
     assert_eq!(pack_fuel(48 * 1024 * 1024), MAX_PACK_FUEL);

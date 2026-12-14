@@ -10,6 +10,7 @@
     type GameAddress,
   } from './haps-address'
   import {
+    GAME_DOWNLOAD_MS,
     discoverGames,
     downloadGame,
     downloadNhash,
@@ -105,7 +106,7 @@
     progressDetail = ''
     const request = new AbortController()
     try {
-      const signal = AbortSignal.any([request.signal, stop.signal, AbortSignal.timeout(30000)])
+      const signal = AbortSignal.any([request.signal, stop.signal, AbortSignal.timeout(GAME_DOWNLOAD_MS)])
       if (nhashOnly) {
         const files = await downloadNhash(nhashOnly, signal, handleProgress)
         signal.throwIfAborted()

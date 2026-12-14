@@ -2080,7 +2080,7 @@
           const path = bundle.spec.assets[i]
           const bytes = bundle.assets.get(path)
           if (!bytes) continue
-          if (path.endsWith('.pak')) {
+          if (bytes instanceof Blob) {
             binaryAssets.push({ slot: i + 1, bytes })
           } else {
             const mime = path.endsWith('.webp') ? 'image/webp' : 'image/png'

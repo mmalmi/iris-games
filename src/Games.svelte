@@ -27,6 +27,7 @@
     watchPublishers,
   } from './publisher-directory'
   import { discoverGames, isListingImage, subscribePeerGames, type Listing } from './haps'
+  import { hapsFileLimit } from './haps-files'
   import { p2pActivity } from './p2p-policy'
   import {
     listingHash,
@@ -653,7 +654,7 @@
   async function select() {
     const files = picker.files
     if (!files?.length || opening) return
-    if (files.length > 128) {
+    if (files.length > hapsFileLimit) {
       message = 'Choose a single exported game folder.'
       picker.value = ''
       return

@@ -8,7 +8,7 @@ use wasmparser::{
 pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
     super::check_memory_mib(memory_mib)?;
     let max_pages = u64::from(memory_mib) * 16; // WebAssembly pages are 64 KiB.
-    ensure!(wasm.len() <= 4 * 1024 * 1024, "Module too large");
+    ensure!(wasm.len() <= crate::package::MAX_MODULE, "Module too large");
     let mut sections = 0;
     for entry in Parser::new(0).parse_all(wasm) {
         let entry = entry?;

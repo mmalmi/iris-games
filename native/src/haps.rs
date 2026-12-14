@@ -1,6 +1,9 @@
 //! Read a pinned Haps package directly or through its outer catalog directory.
 //! Only a hash and byte limit ever reach the host's network reader.
-use crate::{package::valid_asset, store::Reader};
+use crate::{
+    package::{MAX_TOTAL, file_limit},
+    store::Reader,
+};
 use anyhow::{Context, Result, bail, ensure};
 use hashtree_core::{
     Cid, Hash, LinkType, NHashData, decode_tree_node, decrypt_object, nhash_decode,
@@ -74,15 +77,10 @@ fn entries(data: &[u8]) -> Result<BTreeMap<String, (Cid, usize)>> {
         manifest.schema == "haps.files.v1" && (2..=34).contains(&manifest.files.len()),
         "Invalid Haps file manifest"
     );
-    let mut remaining = 48 * MB;
+    let mut remaining = MAX_TOTAL;
     let mut entries = BTreeMap::new();
     for file in manifest.files {
-        let limit = match file.path.as_str() {
-            "game.json" => 4096,
-            "game.wasm" => 4 * MB,
-            asset if valid_asset(asset) => 32 * MB,
-            _ => bail!("Unexpected game file"),
-        };
+        let limit = file_limit(&file.path);
         ensure!(
             !file.executable && (1..=limit.min(remaining)).contains(&file.size),
             "Invalid game file"
@@ -170,8 +168,8 @@ where
             read,
             root,
             dirs: HashMap::new(),
-            remaining: 64 * MB,
-            lookups: 1024,
+            remaining: MAX_TOTAL + 32 * MB,
+            lookups: 4096,
         })
     }
 
@@ -302,6 +300,25 @@ mod tests {
         assert_eq!(pin(&name).unwrap().to_string(), hash);
         assert!(pin(&format!("{name}/extra")).is_err());
         assert!(manifest_hash(&hash.to_uppercase()).is_err());
+    }
+
+    #[test]
+    fn large_package_boundaries_include_manifest_and_module() {
+        let hash = "ab".repeat(32);
+        let entry = |path: &str, size: usize| json!({"path":path,"size":size,"executable":false,"cid":hash});
+        let check = |path, a, b| {
+            let files = [
+                entry("game.json", 100),
+                entry("game.wasm", 8),
+                entry(path, a),
+                entry("assets/b.pak", b),
+            ];
+            entries(&serde_json::to_vec(&json!({"schema":"haps.files.v1","files":files})).unwrap())
+        };
+        assert!(check("assets/a.pak", 256 * MB, 256 * MB - 108).is_ok());
+        assert!(check("assets/a.pak", 256 * MB, 256 * MB - 107).is_err());
+        assert!(check("assets/a.pak", 256 * MB + 1, 1).is_err());
+        assert!(check("assets/a.png", 32 * MB + 1, 1).is_err());
     }
 
     #[tokio::test]

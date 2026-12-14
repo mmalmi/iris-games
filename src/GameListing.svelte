@@ -20,7 +20,7 @@
     type HorizontalDragState,
   } from './swipe-carousel'
   import type { Launch } from './game-import'
-  import { discoverGames, downloadGame, isListingImage, plainSummary, type Listing, type LoadProgress } from './haps'
+  import { GAME_DOWNLOAD_MS, discoverGames, downloadGame, isListingImage, plainSummary, type Listing, type LoadProgress } from './haps'
   import {
     listingHash,
     playHash,
@@ -297,7 +297,7 @@
     const request = new AbortController()
     activeLaunch = request
     try {
-      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)])
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(GAME_DOWNLOAD_MS)])
       const targetListing =
         active.listing ?? (await discoverGames(signal, { author: active.author, name: active.packageName }))[0]
       if (activeLaunch !== request || request.signal.aborted) return

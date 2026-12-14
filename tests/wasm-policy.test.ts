@@ -78,7 +78,7 @@ test('memoryMiB is an optional integer cap on declared memory, including growth'
     parseSandbox(JSON.stringify({ engine: 'wasm-v1', title: 'X', objective: 'Y', memoryMiB }))
   assert.equal(parse().memoryMiB, 128)
   const memory = (...max: number[]) => fixture(gameFns, { 5: [1, 1, 1, ...max] })
-  for (const invalid of [-1, 0, 1.5, 257, '256', null, false]) {
+  for (const invalid of [-1, 0, 1.5, 513, '256', null, false]) {
     assert.throws(() => parse(invalid), /memoryMiB/)
     assert.throws(() => checkModule(memory(1), 'game', invalid as number), /memoryMiB/)
   }
@@ -91,6 +91,8 @@ test('memoryMiB is an optional integer cap on declared memory, including growth'
   assert.equal(linear.buffer.byteLength, 1024 * 1024)
   assert.throws(() => linear.grow(1), RangeError)
   assert.throws(() => checkModule(memory(17), 'game', 1), /limit/)
+  checkModule(memory(128, 64), 'game', parse(512).memoryMiB) // 8192 pages
+  assert.throws(() => checkModule(memory(129, 64), 'game', 512), /limit/)
   const large = memory(128, 32) // 4096 pages
   assert.throws(() => checkModule(large), /limit/)
   assert.throws(() => checkModule(large, 'game', 255), /limit/)

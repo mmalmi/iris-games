@@ -9,9 +9,11 @@ import {
   toHex,
 } from '@hashtree/core'
 import { gameTarget, parseCid } from './haps-address.ts'
-import { isSandboxAsset, sandboxLimits } from './sandbox/spec.ts'
+import { sandboxFileLimit, sandboxLimits } from './sandbox/spec.ts'
 
-export const hapsFileLimit = 128
+const SINGLE_CHUNK_LIMIT = 2 * 1024 * 1024
+// Allow a tree root and a partial chunk per file plus local catalog metadata.
+export const hapsFileLimit = sandboxLimits.total / SINGLE_CHUNK_LIMIT + 2 * (sandboxLimits.assets + 2) + 32
 const jsonLimit = 16 * 1024
 const decoder = new TextDecoder('utf-8', { fatal: true })
 export type LoadProgress = {
@@ -51,8 +53,6 @@ async function checked(hash: Uint8Array, bytes: Uint8Array, limit: number) {
   // Network readers can return tiny views of large preallocated buffers.
   return bytes.buffer.byteLength > 2 * bytes.length ? new Uint8Array(bytes) : bytes
 }
-
-const SINGLE_CHUNK_LIMIT = 2 * 1024 * 1024
 
 // Haps stores small files in a single object (at most the default 2 MiB chunk)
 // and chunks larger files (> 2 MiB) into a Hashtree file tree.
@@ -171,27 +171,22 @@ export async function readHapsManifest(
       file.size < 1
     )
       throw Error('Invalid game file in Haps package.')
-    const limit =
-      file.path === 'game.json'
-        ? sandboxLimits['game.json']
-        : file.path === 'game.wasm'
-          ? sandboxLimits['game.wasm']
-          : isSandboxAsset(file.path)
-            ? sandboxLimits.asset
-            : 0
+    const limit = sandboxFileLimit(file.path)
     if (!limit || file.size > limit) throw Error('Invalid game file in Haps package.')
     totalSize += file.size
     if (totalSize > sandboxLimits.total) throw Error('Game package exceeds size limit.')
     files.set(file.path, { cid: parseCid(file.cid), size: file.size })
   }
   // Validate the entire, exact file set before asking for any payload blocks.
-  const total = Array.from(files.values()).reduce((sum, f) => sum + f.size, 0)
+  const total = totalSize
   const filesTotal = files.size
   let loaded = 0
   let filesDone = 0
   onProgress?.({ phase: 'download', loaded: 0, total, filesDone: 0, filesTotal })
-  const entries = await Promise.all(
-    Array.from(files, async ([name, { cid, size }]) => {
+  const entries = new Map<string, Uint8Array>()
+  const pending = files.entries()
+  async function loadFiles() {
+    for (const [name, { cid, size }] of pending) {
       let fileSeen = 0
       const bytes = await readHapsFileObject(cid, size, read, signal, (delta) => {
         const next = Math.min(size, fileSeen + delta)
@@ -203,11 +198,12 @@ export async function readHapsManifest(
       if (fileSeen < size) loaded += size - fileSeen
       filesDone++
       onProgress?.({ phase: 'download', loaded: Math.min(loaded, total), total, filesDone, filesTotal })
-      return [name, bytes] as const
-    }),
-  )
+      entries.set(name, bytes)
+    }
+  }
+  await Promise.all([loadFiles(), loadFiles()])
   onProgress?.({ phase: 'verify', loaded: total, total, filesDone: filesTotal, filesTotal })
-  return new Map(entries)
+  return entries
 }
 
 export function hapsBlockPath(hash: Uint8Array) {
@@ -245,8 +241,8 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
   const root = nhashDecode(name)
   if (nhashEncode(root) !== name) throw Error('Invalid Haps payload.')
   const cache = new Map<string, Promise<Uint8Array>>()
-  let remaining = 64 * 1024 * 1024
-  let totalLookups = 1024
+  let remaining = sandboxLimits.total + 32 * 1024 * 1024
+  let totalLookups = 4096
   function tree(limit: number, abort: AbortSignal, stepLookups = 64) {
     const readonly = async (): Promise<never> => {
       throw Error('Read-only catalog.')
@@ -271,7 +267,9 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
             })
             cache.set(key, pending)
           }
+          // Retain small directory nodes, never a second copy of the game.
           const data = await pending
+          if (data.length > 64 * 1024 && cache.get(key) === pending) cache.delete(key)
           if (data.length > limit) throw Error('Oversized Haps block.')
           return data
         },

@@ -16,7 +16,27 @@ use std::{
 };
 
 const MB: usize = 1024 * 1024;
-pub type Assets = (Vec<(u32, Vec<u8>)>, Vec<Texture>);
+pub(crate) const MAX_TOTAL: usize = 512 * MB;
+pub(crate) const MAX_PACK: usize = 256 * MB;
+pub(crate) const MAX_IMAGE: usize = 32 * MB;
+pub(crate) const MAX_MODULE: usize = 4 * MB;
+
+pub(crate) fn file_limit(path: &str) -> usize {
+    match path {
+        "game.json" => 4096,
+        "game.wasm" => MAX_MODULE,
+        name if valid_asset(name) => {
+            if name.ends_with(".pak") {
+                MAX_PACK
+            } else {
+                MAX_IMAGE
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub type Assets<'a> = (Vec<(u32, &'a [u8])>, Vec<Texture>);
 type Files = BTreeMap<String, Vec<u8>>;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -50,6 +70,17 @@ pub struct Manifest {
     #[serde(default)]
     assets: Vec<String>,
 }
+impl Manifest {
+    fn limit(&self, path: &str) -> usize {
+        let limit = file_limit(path);
+        if path.ends_with(".pak") {
+            limit.min(usize::from(self.memory_mib) * MB)
+        } else {
+            limit
+        }
+    }
+}
+
 fn default_memory_mib() -> u16 {
     DEFAULT_MEMORY_MIB
 }
@@ -146,9 +177,9 @@ impl Package {
         let mut total = 0;
         for (name, data) in &files {
             total += data.len();
-            let limit = if name == "game.wasm" { 4 * MB } else { 32 * MB };
+            let limit = spec.limit(name);
             ensure!(
-                !data.is_empty() && data.len() <= limit && total <= 48 * MB,
+                !data.is_empty() && data.len() <= limit && total <= MAX_TOTAL,
                 "Empty or oversized game file"
             );
             digest.update(name.as_bytes());
@@ -166,30 +197,28 @@ impl Package {
         let dir =
             Dir::open_ambient_dir(root, ambient_authority()).context("Select a game folder")?;
         let read = |path: &str, max: usize| -> Result<Vec<u8>> {
-            ensure!(
-                dir.symlink_metadata(path)?.is_file(),
-                "Expected a regular file"
-            );
-            let mut data = Vec::new();
+            let meta = dir.symlink_metadata(path)?;
+            ensure!(meta.is_file(), "Expected a regular file");
+            let size = usize::try_from(meta.len())?;
+            ensure!((1..=max).contains(&size), "Empty or oversized file");
+            // Reserve exactly once. Keep the read bounded if the file changes.
+            let mut data = Vec::with_capacity(size + 1);
             dir.open(path)?
-                .take((max + 1) as u64)
+                .take((size + 1) as u64)
                 .read_to_end(&mut data)?;
-            ensure!(
-                !data.is_empty() && data.len() <= max,
-                "Empty or oversized file"
-            );
+            ensure!(data.len() == size, "Game file changed while loading");
             Ok(data)
         };
         let json = read("game.json", 4096).context("Choose a folder containing game.json")?;
         let spec = manifest(&json)?;
-        let wasm = read("game.wasm", 4 * MB).context("Missing or oversized game.wasm")?;
-        let mut remaining = 48 * MB - json.len() - wasm.len();
+        let wasm = read("game.wasm", MAX_MODULE).context("Missing or oversized game.wasm")?;
+        let mut remaining = MAX_TOTAL - json.len() - wasm.len();
         let mut files = BTreeMap::from([("game.json".into(), json), ("game.wasm".into(), wasm)]);
-        for path in spec.assets {
-            let bytes = read(&path, remaining.min(32 * MB))
+        for path in &spec.assets {
+            let bytes = read(path, remaining.min(spec.limit(path)))
                 .context("Could not read the declared assets")?;
             remaining -= bytes.len();
-            files.insert(path, bytes);
+            files.insert(path.clone(), bytes);
         }
         Self::from_files(files)
     }
@@ -198,7 +227,7 @@ impl Package {
         &self.files["game.wasm"]
     }
 
-    pub fn assets(&self) -> Result<Assets> {
+    pub fn assets(&self) -> Result<Assets<'_>> {
         let mut pak = Vec::new();
         let mut images = Vec::new();
         let mut size = 0;
@@ -206,7 +235,7 @@ impl Package {
             let id = index as u32 + 1;
             let data = &self.files[path];
             if path.ends_with(".pak") {
-                pak.push((id, data.clone()));
+                pak.push((id, data.as_slice()));
                 continue;
             }
             let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
@@ -235,10 +264,24 @@ impl Package {
         std::fs::create_dir_all(library)?;
         let dest = library.join(&self.id);
         if dest.exists() {
-            ensure!(
-                Self::open(&dest)?.id == self.id,
-                "The installed game was modified"
-            );
+            // Compare an existing installation without allocating a second package.
+            let dir = Dir::open_ambient_dir(&dest, ambient_authority())?;
+            let mut buf = vec![0; 64 * 1024];
+            for (name, expected) in &self.files {
+                let meta = dir.symlink_metadata(name)?;
+                ensure!(
+                    meta.is_file() && meta.len() == expected.len() as u64,
+                    "The installed game was modified"
+                );
+                let mut file = dir.open(name)?;
+                for chunk in expected.chunks(buf.len()) {
+                    file.read_exact(&mut buf[..chunk.len()])?;
+                    ensure!(
+                        &buf[..chunk.len()] == chunk,
+                        "The installed game was modified"
+                    );
+                }
+            }
             return Ok(());
         }
         let staging = tempfile::tempdir_in(library)?;
@@ -263,13 +306,19 @@ mod tests {
             )
         };
         assert_eq!(parse("").unwrap().memory_mib, 128);
-        for (value, limit) in [("1", 1), ("1.0", 1), ("192", 192), ("256", 256)] {
+        for (value, limit) in [
+            ("1", 1),
+            ("1.0", 1),
+            ("192", 192),
+            ("256", 256),
+            ("512", 512),
+        ] {
             let info = parse(&format!(r#","memoryMiB":{value}"#)).unwrap();
             assert_eq!(info.memory_mib, limit);
             assert_eq!(serde_json::to_value(info).unwrap()["memoryMiB"], limit);
         }
         for value in [
-            "-1", "0", "1.5", "257", "65536", r#""256""#, "false", "null",
+            "-1", "0", "1.5", "513", "65536", r#""256""#, "false", "null",
         ] {
             assert!(
                 parse(&format!(r#","memoryMiB":{value}"#)).is_err(),

@@ -16,7 +16,7 @@ use wasmi::{
 pub(crate) const DEFAULT_MEMORY_MIB: u16 = 128;
 
 pub(crate) fn check_memory_mib(mib: u16) -> Result<()> {
-    ensure!((1..=256).contains(&mib), "Expected memoryMiB from 1 to 256");
+    ensure!((1..=512).contains(&mib), "Expected memoryMiB from 1 to 512");
     Ok(())
 }
 
@@ -86,7 +86,7 @@ impl Runtime {
     pub fn new(
         wasm: &[u8],
         seed: u32,
-        assets: &[(u32, Vec<u8>)],
+        assets: &[(u32, &[u8])],
         save: Option<&[u8]>,
         role: u32,
     ) -> Result<Self> {
@@ -96,7 +96,7 @@ impl Runtime {
     pub fn with_memory_limit(
         wasm: &[u8],
         seed: u32,
-        assets: &[(u32, Vec<u8>)],
+        assets: &[(u32, &[u8])],
         save: Option<&[u8]>,
         role: u32,
         memory_mib: u16,

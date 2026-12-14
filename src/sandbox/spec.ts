@@ -1,14 +1,15 @@
 export const sandboxLimits = {
   'game.json': 4096,
   'game.wasm': 4 * 1024 * 1024,
-  asset: 32 * 1024 * 1024,
-  total: 48 * 1024 * 1024,
+  image: 32 * 1024 * 1024,
+  pack: 256 * 1024 * 1024,
+  total: 512 * 1024 * 1024,
   assets: 32,
 } as const
 
 export function memoryLimitMiB(value: unknown = 128): number {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 256) {
-    throw Error('Expected memoryMiB to be an integer from 1 to 256.')
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 512) {
+    throw Error('Expected memoryMiB to be an integer from 1 to 512.')
   }
   return value
 }
@@ -48,6 +49,14 @@ const allowedKeys = new Set([
 
 export function isSandboxAsset(path: string): boolean {
   return path.length <= 128 && assetPattern.test(path)
+}
+
+// A pack is copied into linear memory in one piece. Games can reuse that
+// allocation between slots. Images are decoded by the host instead.
+export function sandboxFileLimit(path: string, memoryMiB = 512): number {
+  if (path === 'game.json' || path === 'game.wasm') return sandboxLimits[path]
+  if (!isSandboxAsset(path)) return 0
+  return path.endsWith('.pak') ? Math.min(sandboxLimits.pack, memoryMiB * 1024 * 1024) : sandboxLimits.image
 }
 
 export function parseSandbox(json: string): SandboxSpec {

@@ -118,7 +118,7 @@ test('back nav keeps wasm-v1 sandbox worker live in the corner and terminates cl
     name: 'orbit-arena',
     title: 'Orbit Arena',
     description: 'Test sandbox mini-player',
-    memoryMiB: 256,
+    memoryMiB: 512,
   })
   await mountRelayGames(page, [orbit])
   const listing = orbit.listingPath.slice(1)
