@@ -7,7 +7,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private let settings = GameSettings()
   private var window: NSWindow!
   private var library: NSView!
-  private lazy var toolbar = LibraryToolbar(model)
+  private lazy var toolbar = LibraryToolbar(model) { [weak self] in self?.addFolder() }
   private var player: PlayerView?
   private var pendingURL: String?
   private var status: PlayerView.Multiplayer?
@@ -154,7 +154,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       }
     }
   }
-  @objc private func addFolder() { if player == nil { model.openFolder() } }
+  @objc private func addFolder() {
+    guard player == nil, window.attachedSheet == nil, !settings.presented, model.join == nil,
+      model.error == nil
+    else { return }
+    model.openFolder(in: window)
+  }
   @objc private func back() { if player != nil { finish() } else { window.performClose(nil) } }
   @objc private func openBrowser() {
     if let link = model.active?.webLink { NSWorkspace.shared.open(link) }

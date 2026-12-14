@@ -45,6 +45,7 @@ private struct Destinations: View {
 // full screen follow macOS. The player gets the entire content area back.
 final class LibraryToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegate {
   private let model: Library
+  private let onAdd: () -> Void
   private let search = NSSearchField()
   private var query: AnyCancellable?
   let bar = NSToolbar(identifier: "IrisGamesLibrary")
@@ -54,8 +55,9 @@ final class LibraryToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegate {
   private let activity = NSToolbarItem.Identifier("activity")
   private let add = NSToolbarItem.Identifier("add")
 
-  init(_ library: Library) {
+  init(_ library: Library, onAdd: @escaping () -> Void) {
     model = library
+    self.onAdd = onAdd
     super.init()
     search.placeholderString = "Search games"
     search.setAccessibilityLabel("Search games")
@@ -88,7 +90,7 @@ final class LibraryToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegate {
     model.query = term
     model.search()
   }
-  @objc private func addGame() { model.openFolder() }
+  @objc private func addGame() { onAdd() }
   @objc private func showActivity() { model.showActivity("") }
   func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
     toolbarDefaultItemIdentifiers(toolbar)

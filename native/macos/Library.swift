@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 struct Control: Codable {
@@ -72,6 +73,7 @@ final class Library: ObservableObject {
   static let folder = store.appendingPathComponent("Library")
   static let index = store.appendingPathComponent("library.json")
   static let worker = DispatchQueue(label: "to.iris.games.library", qos: .userInitiated)
+  static let importer = DispatchQueue(label: "to.iris.games.import", qos: .userInitiated)
   @Published var query = ""
   @Published var section = ""
   @Published var showingStore = false
@@ -95,6 +97,8 @@ final class Library: ObservableObject {
   @Published var selected = 0
   var onPlay: ((Game, String) -> Void)?
   private var requestID = UUID()
+  private var openingFolder = false
+  private var importing = false
 
   init() {
     for name in ["star-catch"] {
@@ -185,16 +189,41 @@ final class Library: ObservableObject {
     }
     join = (game, token)
   }
-  func openFolder() {
+  private static func executableAvailable() -> Bool {
+    var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    let length = proc_pidpath(getpid(), &path, UInt32(path.count))
+    return length > 0 && FileManager.default.fileExists(atPath: String(cString: path))
+  }
+  func openFolder(in window: NSWindow) {
+    guard active == nil, !openingFolder, !importing, window.attachedSheet == nil else { return }
+    // ViewBridge's openAndSavePanelService validates the running executable via
+    // proc_pidpath/SecCode. If the app bundle was replaced or removed while running,
+    // NSOpenPanel silently fails and subsequent clicks stall for 10s each under launchd
+    // XPC throttling.
+    guard Self.executableAvailable() else {
+      error =
+        "Iris Games was updated or moved while running. Quit and reopen Iris Games to add a folder."
+      return
+    }
+    if window.isMiniaturized { window.deminiaturize(nil) }
+    openingFolder = true
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
     panel.prompt = "Add Game"
     panel.message = "Choose a game folder containing game.json."
-    if panel.runModal() == .OK, let url = panel.url { load(url.path, action: "import") }
+    panel.beginSheetModal(for: window) { [weak self] response in
+      guard let self else { return }
+      self.openingFolder = false
+      if response == .OK, let url = panel.url { self.load(url.path, action: "import") }
+    }
+    if window.attachedSheet == nil {
+      openingFolder = false
+      error = "Could not open the folder picker. Quit and reopen Iris Games and try again."
+    }
   }
   func load(_ input: String, action: String = "resolve", label: String? = nil) {
-    guard active == nil, action != "import" || busy == nil,
+    guard active == nil, action != "import" || !importing,
       input.utf8.count <= (action == "import" ? 4096 : 1024),
       !input.utf8.contains(0)
     else {
@@ -206,6 +235,7 @@ final class Library: ObservableObject {
     } else if input == "#/activity" {
       showingStore = false
     }
+    if action == "import" { importing = true }
     query = ""
     selected = 0
     error = nil
@@ -215,17 +245,29 @@ final class Library: ObservableObject {
       label
       ?? (action == "import"
         ? "Checking game…" : (input.isEmpty ? "Finding games…" : "Opening link…"))
-    Self.worker.async { [weak self] in
-      guard DispatchQueue.main.sync(execute: { self?.requestID == request }) else { return }
+    let queue = action == "import" ? Self.importer : Self.worker
+    queue.async { [weak self] in
+      guard
+        DispatchQueue.main.sync(execute: {
+          guard let self else { return false }
+          if self.requestID == request { return true }
+          if action == "import" { self.importing = false }
+          return false
+        })
+      else { return }
       let result = try? Self.request(action, input)
       DispatchQueue.main.async { [weak self] in
-        guard let self, self.requestID == request else { return }
+        guard let self else { return }
+        if action == "import" { self.importing = false }
+        guard self.requestID == request else { return }
         self.busy = nil
         guard let result else {
+          if action == "import", self.page == nil { self.showingStore = false }
           self.error = "Unable to open the game."
           return
         }
         if let message = result.error {
+          if action == "import", self.page == nil { self.showingStore = false }
           self.error = message
           return
         }
