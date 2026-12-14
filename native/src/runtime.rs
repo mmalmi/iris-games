@@ -198,9 +198,22 @@ impl Runtime {
         dt: f32,
         network: impl FnOnce(usize) -> Vec<u8>,
     ) -> Result<Frame> {
-        self.step_for(input, dt, network, PER_FRAME)
+        let mut frame = Frame::default();
+        self.step_for_into(input, dt, network, PER_FRAME, &mut frame)?;
+        Ok(frame)
     }
 
+    pub fn step_into(
+        &mut self,
+        input: &[u8; 128],
+        dt: f32,
+        network: impl FnOnce(usize) -> Vec<u8>,
+        frame: &mut Frame,
+    ) -> Result<()> {
+        self.step_for_into(input, dt, network, PER_FRAME, frame)
+    }
+
+    #[cfg(test)]
     fn step_for(
         &mut self,
         input: &[u8; 128],
@@ -208,6 +221,19 @@ impl Runtime {
         network: impl FnOnce(usize) -> Vec<u8>,
         quantum: Duration,
     ) -> Result<Frame> {
+        let mut frame = Frame::default();
+        self.step_for_into(input, dt, network, quantum, &mut frame)?;
+        Ok(frame)
+    }
+
+    fn step_for_into(
+        &mut self,
+        input: &[u8; 128],
+        dt: f32,
+        network: impl FnOnce(usize) -> Vec<u8>,
+        quantum: Duration,
+        frame: &mut Frame,
+    ) -> Result<()> {
         let start = Instant::now();
         let (mut call, mut fuel) = if let Some((pending, fuel)) = self.paused.take() {
             self.store.set_fuel(SLICE.min(fuel))?;
@@ -264,7 +290,8 @@ impl Runtime {
                         self.credit -= elapsed;
                         self.paused = Some((pending, fuel));
                         // Memory is mid-update. Do not expose partial commands or consume more input.
-                        return Ok(Frame::default());
+                        frame.clear();
+                        return Ok(());
                     }
                     self.store.set_fuel(SLICE.min(fuel))?;
                     call = pending.resume(&mut self.store)?;
@@ -272,7 +299,7 @@ impl Runtime {
             }
         };
         // Guest memory can grow or completely change during any call.
-        abi::decode(self.memory.data(&self.store), self.header, flags)
+        abi::decode_into(self.memory.data(&self.store), self.header, flags, frame)
     }
 
     pub fn save(&mut self) -> Result<Option<Vec<u8>>> {

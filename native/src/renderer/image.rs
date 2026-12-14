@@ -96,40 +96,37 @@ impl Image {
     }
 
     pub fn write(&self, queue: &Queue, rgba: &[u8]) {
-        let mut pixels = std::borrow::Cow::Borrowed(rgba);
         let mut size = self.texture.size();
-        for level in 0..self.texture.mip_level_count() {
-            if level != 0 {
-                let input = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
-                    size.width,
-                    size.height,
-                    pixels.as_ref(),
-                )
-                .unwrap();
-                size.width = (size.width / 2).max(1);
-                size.height = (size.height / 2).max(1);
-                pixels = std::borrow::Cow::Owned(
-                    image::imageops::resize(
-                        &input,
-                        size.width,
-                        size.height,
-                        image::imageops::Triangle,
-                    )
-                    .into_raw(),
-                );
-            }
+        let levels = self.texture.mip_level_count();
+        let upload = |level, data: &[u8], size: Extent3d| {
             queue.write_texture(
                 TexelCopyTextureInfo {
                     mip_level: level,
                     ..self.texture.as_image_copy()
                 },
-                &pixels,
+                data,
                 TexelCopyBufferLayout {
                     bytes_per_row: Some(size.width * 4),
                     ..Default::default()
                 },
                 size,
             );
+        };
+        upload(0, rgba, size);
+        if levels <= 1 {
+            return;
+        }
+        let mut src_buf = Vec::new();
+        let mut dst_buf = Vec::new();
+        for level in 1..levels {
+            let (sw, sh) = (size.width as usize, size.height as usize);
+            let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+            let src = if level == 1 { rgba } else { &src_buf };
+            downsample_rgba(src, sw, sh, &mut dst_buf, dw, dh);
+            size.width = dw as u32;
+            size.height = dh as u32;
+            upload(level, &dst_buf, size);
+            std::mem::swap(&mut src_buf, &mut dst_buf);
         }
     }
 
@@ -138,5 +135,52 @@ impl Image {
         self.texture.width() as u64
             * self.texture.height() as u64
             * if self.flags & 4 != 0 { 8 } else { 4 }
+    }
+}
+
+/// Fast integer 2x2 box filter for mipmap generation without pulling in generic image resize code.
+fn downsample_rgba(src: &[u8], sw: usize, sh: usize, dst: &mut Vec<u8>, dw: usize, dh: usize) {
+    dst.resize(dw * dh * 4, 0);
+    let stride = sw * 4;
+    for y in 0..dh {
+        let y0 = (y * 2).min(sh - 1) * stride;
+        let y1 = (y * 2 + 1).min(sh - 1) * stride;
+        let out_row = y * dw * 4;
+        for x in 0..dw {
+            let x0 = (x * 2).min(sw - 1) * 4;
+            let x1 = (x * 2 + 1).min(sw - 1) * 4;
+            let p00 = y0 + x0;
+            let p10 = y0 + x1;
+            let p01 = y1 + x0;
+            let p11 = y1 + x1;
+            let o = out_row + x * 4;
+            for c in 0..4 {
+                let sum = u32::from(src[p00 + c])
+                    + u32::from(src[p10 + c])
+                    + u32::from(src[p01 + c])
+                    + u32::from(src[p11 + c]);
+                dst[o + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::downsample_rgba;
+
+    #[test]
+    fn box_filter_averages_quadrants_and_handles_odd_edges() {
+        let src = [
+            0, 100, 200, 255, 4, 100, 200, 255, // row 0
+            8, 100, 200, 255, 12, 100, 200, 255, // row 1
+        ];
+        let mut dst = Vec::new();
+        downsample_rgba(&src, 2, 2, &mut dst, 1, 1);
+        assert_eq!(dst, [6, 100, 200, 255]);
+
+        let strip = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        downsample_rgba(&strip, 3, 1, &mut dst, 1, 1);
+        assert_eq!(dst, [30, 40, 50, 60]);
     }
 }

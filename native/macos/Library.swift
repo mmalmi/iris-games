@@ -30,8 +30,18 @@ struct Game: Identifiable, Codable {
 }
 struct Listing: Decodable, Identifiable {
   let title, objective, publisher, path, version: String
-  let cover: Data?
+  let coverImage: NSImage?
   var id: String { path }
+  enum CodingKeys: String, CodingKey { case title, objective, publisher, path, version, cover }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    title = try c.decode(String.self, forKey: .title)
+    objective = try c.decode(String.self, forKey: .objective)
+    publisher = try c.decode(String.self, forKey: .publisher)
+    path = try c.decode(String.self, forKey: .path)
+    version = try c.decode(String.self, forKey: .version)
+    coverImage = try c.decodeIfPresent(Data.self, forKey: .cover).flatMap(NSImage.init(data:))
+  }
 }
 struct Activity: Decodable {
   let title, kind, detail: String
@@ -151,7 +161,7 @@ final class Library: ObservableObject {
     ].contains(where: input.hasPrefix) {
       load(input)
     } else if page != nil {
-      if let row = listings.first { load(row.path + "/play") }
+      if let row = listings.first { load(row.path + "/play", label: "Loading \(row.title)…") }
     } else if let game = filtered.first {
       play(game)
     }
@@ -183,7 +193,7 @@ final class Library: ObservableObject {
     panel.message = "Choose a game folder containing game.json."
     if panel.runModal() == .OK, let url = panel.url { load(url.path, action: "import") }
   }
-  func load(_ input: String, action: String = "resolve") {
+  func load(_ input: String, action: String = "resolve", label: String? = nil) {
     guard active == nil, action != "import" || busy == nil,
       input.utf8.count <= (action == "import" ? 4096 : 1024),
       !input.utf8.contains(0)
@@ -202,7 +212,9 @@ final class Library: ObservableObject {
     let request = UUID()
     requestID = request
     busy =
-      action == "import" ? "Checking game…" : (input.isEmpty ? "Finding games…" : "Opening link…")
+      label
+      ?? (action == "import"
+        ? "Checking game…" : (input.isEmpty ? "Finding games…" : "Opening link…"))
     Self.worker.async { [weak self] in
       guard DispatchQueue.main.sync(execute: { self?.requestID == request }) else { return }
       let result = try? Self.request(action, input)

@@ -4,6 +4,7 @@
 use crate::{
     app::{Player, resolve},
     audio::Mixer,
+    frame::Frame,
     package::Package,
     renderer::Renderer,
 };
@@ -21,6 +22,7 @@ use std::{
 struct Window {
     player: Player,
     renderer: Renderer,
+    frame: Frame,
 }
 type Audio = Arc<Mutex<Mixer>>;
 type Text = *mut c_char;
@@ -115,7 +117,11 @@ unsafe extern "C" fn iris_open(
             })?
         };
         let renderer = Renderer::new(surface, &instance, &font)?;
-        Ok(Box::into_raw(Box::new(Window { player, renderer })))
+        Ok(Box::into_raw(Box::new(Window {
+            player,
+            renderer,
+            frame: Frame::default(),
+        })))
     });
     match result {
         Ok(p) => p,
@@ -137,9 +143,10 @@ unsafe extern "C" fn iris_frame(
 ) -> Text {
     error(guard(|| {
         let win = unsafe { &mut *window };
-        let frame = win.player.step(unsafe { &*input }, dt)?;
-        unsafe { *has_audio = !frame.cues.is_empty() || !frame.pcm.is_empty() };
-        win.renderer.render(&frame, width, height, scale)
+        win.player
+            .step_into(unsafe { &*input }, dt, &mut win.frame)?;
+        unsafe { *has_audio = !win.frame.cues.is_empty() || !win.frame.pcm.is_empty() };
+        win.renderer.render(&win.frame, width, height, scale)
     }))
 }
 #[unsafe(no_mangle)]

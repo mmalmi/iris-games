@@ -128,13 +128,19 @@ impl Player {
         self.network.as_ref().map(Session::status)
     }
     pub fn step(&mut self, input: &[u8; 128], dt: f32) -> Result<Frame> {
+        let mut frame = Frame::default();
+        self.step_into(input, dt, &mut frame)?;
+        Ok(frame)
+    }
+    pub fn step_into(&mut self, input: &[u8; 128], dt: f32, frame: &mut Frame) -> Result<()> {
         let mut bytes = *input;
         if let Some(status) = self.status() {
             if let Some(error) = status.error {
                 bail!("{error}")
             }
             if !status.connected {
-                return Ok(Frame::default());
+                frame.clear();
+                return Ok(());
             }
             if self.engine.is_none() {
                 self.start(status.seed, status.role)?
@@ -151,15 +157,19 @@ impl Player {
         } else {
             16.
         };
-        let mut frame =
-            self.engine
-                .as_mut()
-                .context("Waiting for game")?
-                .step(&bytes, dt, |cap| {
+        self.engine
+            .as_mut()
+            .context("Waiting for game")?
+            .step_into(
+                &bytes,
+                dt,
+                |cap| {
                     self.network
                         .as_mut()
                         .map_or_else(Vec::new, |net| net.receive(cap))
-                })?;
+                },
+                frame,
+            )?;
         if let Some(net) = &mut self.network {
             net.send(&frame.net)?
         }
@@ -168,13 +178,13 @@ impl Player {
             frame.textures = std::mem::take(&mut self.pending);
         }
         if !frame.cues.is_empty() || !frame.pcm.is_empty() {
-            self.mixer.lock().unwrap().push(&frame);
+            self.mixer.lock().unwrap().push(frame);
         }
         self.dirty |= frame.flags & 4 != 0;
         if self.dirty && self.last_save.elapsed() >= Duration::from_secs(3) {
             self.save()?
         }
-        Ok(frame)
+        Ok(())
     }
     pub fn save(&mut self) -> Result<()> {
         if self.network.is_some() || self.is_stepping() {

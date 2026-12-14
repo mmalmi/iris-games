@@ -43,6 +43,8 @@ struct Glyph {
 pub(super) struct Atlas {
     font: Font,
     cache: HashMap<(char, u32), Glyph>,
+    ascii: [Option<Glyph>; 128],
+    ascii_size: u32,
     line: Vec<Glyph>,
     pub sheet: Image,
     x: u32,
@@ -61,6 +63,8 @@ impl Atlas {
             sheet: Image::glyph_mask(device, layout, SIDE),
             line: Vec::new(),
             cache: HashMap::new(),
+            ascii: [None; 128],
+            ascii_size: 0,
             x: 0,
             y: 0,
             row: 0,
@@ -68,8 +72,20 @@ impl Atlas {
     }
 
     fn glyph(&mut self, queue: &wgpu::Queue, ch: char, size: u32) -> Result<Glyph> {
-        if let Some(g) = self.cache.get(&(ch, size)) {
-            return Ok(*g);
+        let ascii_index = (ch as u32) < 128;
+        if ascii_index {
+            if self.ascii_size != size {
+                self.ascii.fill(None);
+                self.ascii_size = size;
+            } else if let Some(g) = self.ascii[ch as usize] {
+                return Ok(g);
+            }
+        }
+        if let Some(&g) = self.cache.get(&(ch, size)) {
+            if ascii_index {
+                self.ascii[ch as usize] = Some(g);
+            }
+            return Ok(g);
         }
         let (metrics, bitmap) = self.font.rasterize(ch, size as f32);
         let (w, h) = (metrics.width as u32, metrics.height as u32);
@@ -109,6 +125,9 @@ impl Atlas {
             uv: [self.x, self.y, self.x + w, self.y + h].map(|n| n as f32 / SIDE as f32),
         };
         self.cache.insert((ch, size), glyph);
+        if ascii_index {
+            self.ascii[ch as usize] = Some(glyph);
+        }
         self.x += w;
         self.row = self.row.max(h);
         Ok(glyph)
@@ -124,6 +143,8 @@ impl Atlas {
         // Never evict glyphs within a frame: earlier draw commands still refer to their UVs.
         if self.y > SIDE * 2 / 3 || self.cache.len() > 4096 {
             self.cache.clear();
+            self.ascii.fill(None);
+            self.ascii_size = 0;
             self.x = 0;
             self.y = 0;
             self.row = 0;

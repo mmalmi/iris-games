@@ -7,7 +7,6 @@ mod pipelines;
 use self::{hud::Atlas, image::Image, pipelines::Pipelines};
 use crate::frame::{Frame, Mesh};
 use anyhow::{Context, Result, ensure};
-use std::collections::HashMap;
 use wgpu::{self as gpu, util::DeviceExt};
 
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth24Plus;
@@ -15,6 +14,8 @@ const TEXT_ATLAS: u32 = u32::MAX;
 const MAX_RESIDENT: u64 = 192 * 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
 const MAX_ELEMENTS: u64 = 8 * 1024 * 1024;
+const MAX_TEXTURES: usize = 64;
+const MAX_MESHES: usize = 4096;
 const OVERLAY: u32 = 8;
 const TRANSLUCENT: u32 = 1;
 
@@ -33,6 +34,7 @@ impl Renderer {
         font: &[u8],
     ) -> Result<Self> {
         let adapter = pollster::block_on(instance.request_adapter(&gpu::RequestAdapterOptions {
+            power_preference: gpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             ..Default::default()
         }))?;
@@ -65,15 +67,21 @@ impl Renderer {
     /// host's immutable white texture; the glyph atlas only contains font data.
     pub fn clear_game(&mut self) {
         self.depth = None;
-        self.gpu.meshes.clear();
-        self.gpu.textures.retain(|slot, _| *slot == 0);
+        for slot in &mut self.gpu.meshes {
+            *slot = None;
+        }
+        for slot in &mut self.gpu.textures[1..] {
+            *slot = None;
+        }
         self.gpu.resident = 0;
     }
 
     pub fn render(&mut self, frame: &Frame, width: u32, height: u32, dpr: f32) -> Result<()> {
         self.gpu.upload(frame)?;
         if frame.flags & 1 == 0 || width == 0 || height == 0 {
-            self.gpu.queue.submit([]);
+            if !frame.textures.is_empty() || !frame.meshes.is_empty() {
+                self.gpu.queue.submit([]);
+            }
             return Ok(());
         }
         let max_side = self.gpu.device.limits().max_texture_dimension_2d;
@@ -154,8 +162,8 @@ struct Graphics {
     image_layout: gpu::BindGroupLayout,
     instances: gpu::Buffer,
     quads: gpu::Buffer,
-    meshes: HashMap<u32, Geometry>,
-    textures: HashMap<u32, Image>,
+    meshes: Vec<Option<Geometry>>,
+    textures: Box<[Option<Image>; MAX_TEXTURES]>,
     atlas: Atlas,
     resident: u64,
 }
@@ -227,6 +235,9 @@ impl Graphics {
         let atlas = Atlas::new(&device, &image_layout, font)?;
         let white = Image::new(&device, &image_layout, 1, 1, 1);
         white.write(&queue, &[255; 4]);
+        let mut textures: Box<[Option<Image>; MAX_TEXTURES]> =
+            Box::new(std::array::from_fn(|_| None));
+        textures[0] = Some(white);
         Ok(Self {
             device,
             queue,
@@ -241,8 +252,8 @@ impl Graphics {
             image_layout,
             instances,
             quads,
-            meshes: HashMap::new(),
-            textures: HashMap::from([(0, white)]),
+            meshes: (0..=MAX_MESHES).map(|_| None).collect(),
+            textures,
             atlas,
             resident: 0,
         })
@@ -270,13 +281,14 @@ impl Graphics {
     fn upload(&mut self, frame: &Frame) -> Result<()> {
         for t in &frame.textures {
             ensure!(
-                (1..64).contains(&t.id)
+                (1..MAX_TEXTURES as u32).contains(&t.id)
                     && (1..=2048).contains(&t.width)
                     && (1..=2048).contains(&t.height)
                     && t.rgba.len() == (t.width * t.height * 4) as usize,
                 "Invalid texture upload"
             );
-            if let Some(old) = self.textures.get(&t.id) {
+            let slot = t.id as usize;
+            if let Some(old) = &self.textures[slot] {
                 if old.flags == t.flags
                     && old.texture.width() == t.width
                     && old.texture.height() == t.height
@@ -293,16 +305,14 @@ impl Graphics {
             let image = Image::new(&self.device, &self.image_layout, t.width, t.height, t.flags);
             image.write(&self.queue, &t.rgba);
             self.resident += image.bytes();
-            self.textures.insert(t.id, image);
+            self.textures[slot] = Some(image);
         }
         for op in &frame.meshes {
             let id = match op {
                 Mesh::Delete(id) | Mesh::Upload { id, .. } => *id,
             };
-            ensure!((1..=4096).contains(&id), "Invalid mesh ID");
-            if let Some(old) = self.meshes.remove(&id) {
-                self.resident -= old.bytes()
-            }
+            ensure!((1..=MAX_MESHES as u32).contains(&id), "Invalid mesh ID");
+            let slot = id as usize;
             let Mesh::Upload {
                 texture,
                 flags,
@@ -311,9 +321,15 @@ impl Graphics {
                 ..
             } = op
             else {
+                if let Some(old) = self.meshes[slot].take() {
+                    self.resident -= old.bytes();
+                }
                 continue;
             };
             if vertices.is_empty() {
+                if let Some(old) = self.meshes[slot].take() {
+                    self.resident -= old.bytes();
+                }
                 continue;
             }
             let vertex_count = vertices.len() / 36;
@@ -327,31 +343,58 @@ impl Graphics {
                         .all(|ix| (u32::from_le_bytes(*ix) as usize) < vertex_count),
                 "Invalid mesh indices"
             );
-            self.resident += (vertices.len() + indices.len()) as u64;
+            let count = if indices.is_empty() {
+                vertex_count
+            } else {
+                indices.len() / 4
+            } as u32;
+
+            // Reuse existing GPU buffers for dynamic per-frame mesh updates when capacity fits.
+            let vlen = vertices.len() as u64;
+            let ilen = indices.len() as u64;
+            if let Some(existing) = &mut self.meshes[slot] {
+                let v_cap = existing.vertices.size();
+                let v_ok = v_cap >= vlen && (v_cap <= 64 * 1024 || v_cap <= vlen * 4);
+                let i_ok = match (&existing.indices, ilen == 0) {
+                    (None, true) => true,
+                    (Some(buf), false) => {
+                        let i_cap = buf.size();
+                        i_cap >= ilen && (i_cap <= 64 * 1024 || i_cap <= ilen * 4)
+                    }
+                    _ => false,
+                };
+                if v_ok && i_ok {
+                    self.queue.write_buffer(&existing.vertices, 0, vertices);
+                    if let Some(buf) = &existing.indices {
+                        self.queue.write_buffer(buf, 0, indices);
+                    }
+                    existing.count = count;
+                    existing.texture = *texture;
+                    existing.flags = *flags;
+                    continue;
+                }
+            }
+
+            if let Some(old) = self.meshes[slot].take() {
+                self.resident -= old.bytes();
+            }
+            self.resident += vlen + ilen;
             ensure!(self.resident <= MAX_RESIDENT, "Mesh budget exceeded");
             let buffer = |contents: &[u8], usage| {
                 self.device
                     .create_buffer_init(&gpu::util::BufferInitDescriptor {
                         label: None,
-                        usage,
+                        usage: usage | gpu::BufferUsages::COPY_DST,
                         contents,
                     })
             };
-            self.meshes.insert(
-                id,
-                Geometry {
-                    vertices: buffer(vertices, gpu::BufferUsages::VERTEX),
-                    indices: (!indices.is_empty())
-                        .then(|| buffer(indices, gpu::BufferUsages::INDEX)),
-                    count: if indices.is_empty() {
-                        vertex_count
-                    } else {
-                        indices.len() / 4
-                    } as u32,
-                    texture: *texture,
-                    flags: *flags,
-                },
-            );
+            self.meshes[slot] = Some(Geometry {
+                vertices: buffer(vertices, gpu::BufferUsages::VERTEX),
+                indices: (!indices.is_empty()).then(|| buffer(indices, gpu::BufferUsages::INDEX)),
+                count,
+                texture: *texture,
+                flags: *flags,
+            });
         }
         Ok(())
     }
@@ -361,8 +404,10 @@ impl Graphics {
         let draws = &mut self.draws;
         draws.clear();
         let mut total = 0u64;
+        let mut needs_sort = false;
+        let mut last_bucket = 0u32;
         for mut draw in frame.draws.iter().copied() {
-            let Some(mesh) = self.meshes.get(&draw[0]) else {
+            let Some(mesh) = self.meshes.get(draw[0] as usize).and_then(Option::as_ref) else {
                 continue;
             };
             total += mesh.count as u64;
@@ -372,16 +417,27 @@ impl Graphics {
             if draw[3] == 0 {
                 draw[3] = mesh.texture
             }
+            let bucket = if draw[1] & OVERLAY != 0 {
+                2
+            } else {
+                draw[1] & TRANSLUCENT
+            };
+            if bucket < last_bucket {
+                needs_sort = true;
+            }
+            last_bucket = bucket;
             draws.push(draw);
         }
         // Keep author order inside the opaque, translucent and depth-reset overlay passes.
-        draws.sort_by_key(|d| {
-            if d[1] & OVERLAY != 0 {
-                2
-            } else {
-                d[1] & TRANSLUCENT
-            }
-        });
+        if needs_sort {
+            draws.sort_by_key(|d| {
+                if d[1] & OVERLAY != 0 {
+                    2
+                } else {
+                    d[1] & TRANSLUCENT
+                }
+            });
+        }
         Ok(())
     }
 
@@ -395,6 +451,14 @@ impl Graphics {
     ) -> Result<()> {
         let mut scene = [0u32; 36];
         scene[..32].copy_from_slice(&frame.scene);
+        // Pre-normalize the sun direction once on CPU instead of per fragment on GPU.
+        let sx = f32::from_bits(scene[20]);
+        let sy = f32::from_bits(scene[21]);
+        let sz = f32::from_bits(scene[22]);
+        let slen = (sx * sx + sy * sy + sz * sz).sqrt().max(0.00001);
+        scene[20] = (sx / slen).to_bits();
+        scene[21] = (sy / slen).to_bits();
+        scene[22] = (sz / slen).to_bits();
         scene[32..34].copy_from_slice(&points.map(f32::to_bits));
         self.order_draws(frame)?;
         let draws = &self.draws;
@@ -424,10 +488,15 @@ impl Graphics {
 
         self.queue
             .write_buffer(&self.scene, 0, bytemuck::cast_slice(&scene));
-        self.queue
-            .write_buffer(&self.instances, 0, bytemuck::cast_slice(draws));
-        self.queue
-            .write_buffer(&self.quads, 0, bytemuck::cast_slice(&hud.quads));
+        if !draws.is_empty() {
+            self.queue
+                .write_buffer(&self.instances, 0, bytemuck::cast_slice(draws));
+        }
+        if !hud.quads.is_empty() {
+            self.queue
+                .write_buffer(&self.quads, 0, bytemuck::cast_slice(&hud.quads));
+        }
+        let white = self.textures[0].as_ref().unwrap();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let overlay = draws.partition_point(|d| d[1] & OVERLAY == 0);
         for (first, start, end) in [(true, 0, overlay), (false, overlay, draws.len())] {
@@ -459,16 +528,25 @@ impl Graphics {
             pass.set_bind_group(0, &self.globals, &[]);
             if first {
                 pass.set_pipeline(&pipelines.sky);
-                pass.set_bind_group(1, &self.textures[&0].group, &[]);
+                pass.set_bind_group(1, &white.group, &[]);
                 pass.draw(0..3, 0..1);
             }
             if start != end {
                 pass.set_vertex_buffer(1, self.instances.slice(..));
+                let mut last_pipe = usize::MAX;
+                let mut last_tex = u32::MAX;
+                let mut last_mesh = u32::MAX;
                 let mut i = start;
                 while i < end {
                     let d = &draws[i];
-                    let mesh = &self.meshes[&d[0]];
-                    let tex = self.textures.get(&d[3]).unwrap_or(&self.textures[&0]);
+                    let mesh_id = d[0];
+                    let mesh = self.meshes[mesh_id as usize].as_ref().unwrap();
+                    let tex_id = d[3];
+                    let (resolved_tex_id, tex) = self
+                        .textures
+                        .get(tex_id as usize)
+                        .and_then(Option::as_ref)
+                        .map_or((0, white), |img| (tex_id, img));
                     let mode = if d[1] & 32 != 0 {
                         2
                     } else if d[1] & 4 != 0 {
@@ -481,16 +559,28 @@ impl Graphics {
                     } else {
                         0
                     };
-                    pass.set_pipeline(&pipelines.meshes[mode + blend]);
-                    pass.set_bind_group(1, &tex.group, &[]);
-                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    let pipe = mode + blend;
+                    if pipe != last_pipe {
+                        pass.set_pipeline(&pipelines.meshes[pipe]);
+                        last_pipe = pipe;
+                    }
+                    if resolved_tex_id != last_tex {
+                        pass.set_bind_group(1, &tex.group, &[]);
+                        last_tex = resolved_tex_id;
+                    }
+                    if mesh_id != last_mesh {
+                        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                        if let Some(index) = &mesh.indices {
+                            pass.set_index_buffer(index.slice(..), gpu::IndexFormat::Uint32);
+                        }
+                        last_mesh = mesh_id;
+                    }
                     // Adjacent draws share pipeline and resources. Per-instance
                     // transforms and colors stay in author order in the buffer.
                     let next = instance_end(draws, i, end);
                     let instance = i as u32..next as u32;
                     i = next;
-                    if let Some(index) = &mesh.indices {
-                        pass.set_index_buffer(index.slice(..), gpu::IndexFormat::Uint32);
+                    if mesh.indices.is_some() {
                         pass.draw_indexed(0..mesh.count, 0, instance);
                     } else {
                         pass.draw(0..mesh.count, instance);
@@ -499,17 +589,31 @@ impl Graphics {
             }
             if end == draws.len() && !hud.runs.is_empty() {
                 pass.set_vertex_buffer(0, self.quads.slice(..));
+                let mut last_is_text: Option<bool> = None;
+                let mut last_slot = u32::MAX - 1;
                 for (id, instances) in &hud.runs {
-                    let image = if *id == TEXT_ATLAS {
-                        pass.set_pipeline(&pipelines.text);
+                    let is_text = *id == TEXT_ATLAS;
+                    let image = if is_text {
                         &self.atlas.sheet
-                    } else if let Some(image) = self.textures.get(id) {
-                        pass.set_pipeline(&pipelines.hud);
+                    } else if let Some(image) =
+                        self.textures.get(*id as usize).and_then(Option::as_ref)
+                    {
                         image
                     } else {
                         continue;
                     };
-                    pass.set_bind_group(1, &image.group, &[]);
+                    if last_is_text != Some(is_text) {
+                        pass.set_pipeline(if is_text {
+                            &pipelines.text
+                        } else {
+                            &pipelines.hud
+                        });
+                        last_is_text = Some(is_text);
+                    }
+                    if *id != last_slot {
+                        pass.set_bind_group(1, &image.group, &[]);
+                        last_slot = *id;
+                    }
                     pass.draw(0..4, instances.clone());
                 }
             }

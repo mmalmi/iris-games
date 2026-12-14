@@ -5,16 +5,23 @@ use crate::{
     store::Reader,
 };
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::stream::{self, StreamExt};
 use hashtree_core::{
     Cid, Hash, LinkType, NHashData, decode_tree_node, decrypt_object, nhash_decode,
     nhash_encode_full, sha256, tree_walk::child_cid,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 const MB: usize = 1024 * 1024;
 const CHUNK: usize = 2 * MB;
 const JSON: usize = 16 * 1024;
+const PARALLEL: usize = 8;
 
 fn cid(text: &str) -> Result<Cid> {
     ensure!(
@@ -41,7 +48,7 @@ fn pin(text: &str) -> Result<Cid> {
 }
 
 pub async fn json(reader: &Reader, id: &str, payload: &str) -> Result<serde_json::Value> {
-    let mut catalog = Catalog::new(|h, limit| reader.get(h, limit), Some(payload))?;
+    let catalog = Catalog::new(|h, limit| reader.get(h, limit), Some(payload))?;
     let data = catalog.object(&cid(id)?, JSON).await?;
     Ok(serde_json::from_slice(&data)?)
 }
@@ -110,38 +117,74 @@ fn plaintext(cid: &Cid, raw: Vec<u8>) -> Result<Vec<u8>> {
 // Both the outer catalog and the inner Haps asset can be split into chunks.
 // Walk iteratively, account for repeated links, and never reserve a buffer
 // based on a subtree's untrusted size. A literal chunk may resemble a tree.
-async fn assemble(
-    root: Cid,
-    size: usize,
-    mut read: impl AsyncFnMut(Hash, usize) -> Result<Vec<u8>>,
-) -> Result<Vec<u8>> {
+async fn assemble<R, F>(root: Cid, size: usize, read: R) -> Result<Vec<u8>>
+where
+    R: Fn(Hash, usize) -> F,
+    F: Future<Output = Result<Vec<u8>>>,
+{
     let mut left = size.div_ceil(CHUNK) * 2 + 32;
     let mut pending = vec![(root, size, LinkType::Blob)];
     let mut out = Vec::with_capacity(size);
-    while let Some((id, len, kind)) = pending.pop() {
+    let max_chunk = (CHUNK + 64).min(size + 28);
+    while let Some(first) = pending.pop() {
         ensure!(left != 0, "Too many Haps file chunks");
         left -= 1;
-        let bytes = plaintext(&id, read(id.hash, (CHUNK + 64).min(size + 28)).await?)?;
-        if kind == LinkType::Blob && bytes.len() == len {
-            ensure!(out.len() + len <= size, "Oversized game file");
-            out.extend_from_slice(&bytes);
-            continue;
+
+        // Batch consecutive leaf chunks for parallel HTTP/2 fetching while preserving order.
+        let is_leaf = first.2 == LinkType::Blob && first.1 <= CHUNK;
+        let mut batch = vec![first];
+        if is_leaf {
+            while batch.len() < PARALLEL
+                && left > 0
+                && pending
+                    .last()
+                    .is_some_and(|item| item.2 == LinkType::Blob && item.1 <= CHUNK)
+            {
+                left -= 1;
+                batch.push(pending.pop().unwrap());
+            }
         }
-        let node = decode_tree_node(&bytes)?;
-        ensure!(
-            node.is_file() && pending.len() + node.links.len() <= left,
-            "Invalid Haps file tree"
-        );
-        let mut remaining = len;
-        for link in node.links.iter().rev() {
+
+        let mut fetched = stream::iter(batch.iter().cloned().enumerate())
+            .map(|(idx, (id, len, kind))| {
+                let fut = read(id.hash, max_chunk);
+                async move {
+                    let bytes = plaintext(&id, fut.await?)?;
+                    Ok::<_, anyhow::Error>((idx, id, len, kind, bytes))
+                }
+            })
+            .buffered(PARALLEL);
+
+        while let Some(item) = fetched.next().await {
+            let (idx, id, len, kind, bytes) = item?;
+            if kind == LinkType::Blob && bytes.len() == len {
+                ensure!(out.len() + len <= size, "Oversized game file");
+                out.extend_from_slice(&bytes);
+                continue;
+            }
+            // Unexpected tree node inside a batch: push unconsumed batch items back in order.
+            for rest in batch[idx + 1..].iter().rev() {
+                left += 1;
+                pending.push(rest.clone());
+            }
+            let node = decode_tree_node(&bytes)?;
             ensure!(
-                !link.link_type.is_directory_like() && (1..=remaining as u64).contains(&link.size),
-                "Invalid Haps chunk size"
+                node.is_file() && pending.len() + node.links.len() <= left,
+                "Invalid Haps file tree"
             );
-            remaining -= link.size as usize;
-            pending.push((child_cid(&id, link), link.size as usize, link.link_type));
+            let mut remaining = len;
+            for link in node.links.iter().rev() {
+                ensure!(
+                    !link.link_type.is_directory_like()
+                        && (1..=remaining as u64).contains(&link.size),
+                    "Invalid Haps chunk size"
+                );
+                remaining -= link.size as usize;
+                pending.push((child_cid(&id, link), link.size as usize, link.link_type));
+            }
+            ensure!(remaining == 0, "Incomplete Haps file tree");
+            break;
         }
-        ensure!(remaining == 0, "Incomplete Haps file tree");
     }
     ensure!(out.len() == size, "Incomplete game file");
     Ok(out)
@@ -150,9 +193,10 @@ async fn assemble(
 struct Catalog<R> {
     read: R,
     root: Option<Cid>,
-    dirs: HashMap<Hash, Vec<u8>>,
-    remaining: usize,
-    lookups: usize,
+    dirs: Mutex<HashMap<Hash, Arc<OnceCell<Vec<u8>>>>>,
+    remaining: AtomicUsize,
+    lookups: AtomicUsize,
+    slots: Semaphore,
 }
 
 impl<R, F> Catalog<R>
@@ -167,33 +211,53 @@ where
         Ok(Self {
             read,
             root,
-            dirs: HashMap::new(),
-            remaining: MAX_TOTAL + 32 * MB,
-            lookups: 4096,
+            dirs: Mutex::new(HashMap::new()),
+            remaining: AtomicUsize::new(MAX_TOTAL + 32 * MB),
+            lookups: AtomicUsize::new(4096),
+            slots: Semaphore::new(PARALLEL),
         })
     }
 
-    async fn fetch(&mut self, hash: Hash, limit: usize, directory: bool) -> Result<Vec<u8>> {
-        ensure!(self.lookups > 0, "Too many Haps blocks");
-        self.lookups -= 1;
-        if directory && let Some(data) = self.dirs.get(&hash) {
-            return Ok(data.clone());
-        }
-        let limit = limit.min(self.remaining);
-        ensure!(limit > 0, "Haps catalog too large");
-        let data = (self.read)(hash, limit).await?;
+    async fn read_bounded(&self, hash: Hash, limit: usize) -> Result<Vec<u8>> {
+        let _permit = self.slots.acquire().await.context("Download cancelled")?;
+        let avail = self.remaining.load(Ordering::Relaxed);
+        let cap = limit.min(avail);
+        ensure!(cap > 0, "Haps catalog too large");
+        let data = (self.read)(hash, cap).await?;
         ensure!(
-            !data.is_empty() && data.len() <= limit,
+            !data.is_empty() && data.len() <= cap,
             "Invalid Haps block length"
         );
-        self.remaining -= data.len();
-        if directory {
-            self.dirs.insert(hash, data.clone());
-        }
+        self.remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
+                r.checked_sub(data.len())
+            })
+            .ok()
+            .context("Haps catalog too large")?;
         Ok(data)
     }
 
-    async fn locate(&mut self, mut id: Cid, hash: Hash) -> Result<(Cid, usize)> {
+    async fn fetch(&self, hash: Hash, limit: usize, directory: bool) -> Result<Vec<u8>> {
+        self.lookups
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .ok()
+            .context("Too many Haps blocks")?;
+        if directory {
+            let cell = {
+                let mut map = self.dirs.lock().await;
+                map.entry(hash)
+                    .or_insert_with(|| Arc::new(OnceCell::new()))
+                    .clone()
+            };
+            let data = cell
+                .get_or_try_init(|| self.read_bounded(hash, limit))
+                .await?;
+            return Ok(data.clone());
+        }
+        self.read_bounded(hash, limit).await
+    }
+
+    async fn locate(&self, mut id: Cid, hash: Hash) -> Result<(Cid, usize)> {
         let hex = hex::encode(hash);
         let mut left = 64;
         for name in ["blobs", &hex[..2], &hex[2..4], &hex[4..]] {
@@ -235,35 +299,44 @@ where
         bail!("Missing Haps block")
     }
 
-    async fn block(&mut self, hash: Hash, limit: usize) -> Result<Vec<u8>> {
+    async fn block(&self, hash: Hash, limit: usize) -> Result<Vec<u8>> {
         let Some(root) = self.root.clone() else {
             return self.fetch(hash, limit, false).await;
         };
         let (file, size) = self.locate(root, hash).await?;
         ensure!((1..=limit).contains(&size), "Invalid catalog file length");
-        let data = assemble(file, size, async |h, n| self.fetch(h, n, false).await).await?;
+        let data = assemble(file, size, |h, n| self.fetch(h, n, false)).await?;
         // Directory membership alone does not authenticate the inner Haps object.
         ensure!(sha256(&data) == hash, "Invalid Haps catalog block");
         Ok(data)
     }
 
-    async fn object(&mut self, id: &Cid, limit: usize) -> Result<Vec<u8>> {
+    async fn object(&self, id: &Cid, limit: usize) -> Result<Vec<u8>> {
         let overhead = if id.key.is_some() { 28 } else { 0 };
         let bytes = plaintext(id, self.block(id.hash, limit + overhead).await?)?;
         ensure!(bytes.len() <= limit, "Oversized Haps object");
         Ok(bytes)
     }
 
-    async fn files(&mut self, nhash: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    async fn files(&self, nhash: &str) -> Result<BTreeMap<String, Vec<u8>>> {
         let manifest = self.object(&pin(nhash)?, JSON).await?;
+        let file_entries: Vec<(String, (Cid, usize))> = entries(&manifest)?.into_iter().collect();
+        let results = stream::iter(file_entries)
+            .map(|(name, (id, size))| async move {
+                let data = if size <= CHUNK {
+                    self.object(&id, size).await?
+                } else {
+                    assemble(id, size, |h, n| self.block(h, n)).await?
+                };
+                ensure!(data.len() == size, "Incomplete game file");
+                Ok::<_, anyhow::Error>((name, data))
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
         let mut files = BTreeMap::new();
-        for (name, (id, size)) in entries(&manifest)? {
-            let data = if size <= CHUNK {
-                self.object(&id, size).await?
-            } else {
-                assemble(id, size, async |h, n| self.block(h, n).await).await?
-            };
-            ensure!(data.len() == size, "Incomplete game file");
+        for item in results {
+            let (name, data) = item?;
             files.insert(name, data);
         }
         Ok(files)
@@ -357,7 +430,7 @@ mod tests {
             }
             let root = outer.put_directory(vec![link]).await?;
             let payload = format!("htree://{}", manifest_hash(&root.to_string())?);
-            let mut catalog = Catalog::new(read, Some(&payload))?;
+            let catalog = Catalog::new(read, Some(&payload))?;
             let result = catalog.object(&id, JSON).await;
             if valid {
                 assert_eq!(result?, manifest)

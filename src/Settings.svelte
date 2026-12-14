@@ -5,6 +5,7 @@
   import Icon from './Icon.svelte'
   import Publisher from './Publisher.svelte'
   import { gameLibrary } from './entries'
+  import { NATIVE_ANDROID_APP_URL, NATIVE_DESKTOP_APP_URL } from './site-links'
   import { listingHash } from './haps-address'
   import { publisherDirectory, relationshipFor } from './publisher-directory'
   import { STORE_SORT_OPTIONS, type StoreGame, type StoreSort } from './store-catalog'
@@ -553,23 +554,39 @@
         </div>
       </SettingsGroupItem>
     </SettingsGroup>
-    <p class="native-note">
-      <a href="https://appstore.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-games" target="_blank" rel="noreferrer">Desktop app on Iris App Store</a>
-      <a href="https://zapstore.dev/apps/to.iris.games" target="_blank" rel="noreferrer">Android app on Zapstore</a>
-    </p>
+
+    <SettingsGroup title="Native app">
+      <SettingsGroupItem isLast={true}>
+        <div class="native-card">
+          <div class="row-copy">
+            <strong>Host in the background, connect directly, play offline on LAN</strong>
+            <span class="sub">
+              Browser tabs throttle background hosting and rely on WebRTC. The native apps keep hosted sessions active in the background, make faster direct P2P connections, and support offline LAN play.
+            </span>
+          </div>
+          <div class="native-links">
+            <a class="ghost-btn" href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">Desktop app on Iris App Store</a>
+            <a class="ghost-btn" href={NATIVE_ANDROID_APP_URL} target="_blank" rel="noreferrer">Android app on Zapstore</a>
+          </div>
+        </div>
+      </SettingsGroupItem>
+    </SettingsGroup>
   </div>
 </div>
 
 <style>
-  .native-note {
+  .native-card {
+    display: grid;
+    gap: 12px;
+  }
+  .native-links {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px 16px;
-    margin: 0;
-    font-size: 13px;
-    color: var(--iris-settings-muted);
+    gap: 8px 10px;
   }
-  .native-note a { color: inherit; }
+  .native-links a {
+    text-decoration: none;
+  }
 
   .settings-page {
     max-width: 760px;

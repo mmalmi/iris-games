@@ -2,6 +2,7 @@
 //! this renderer drops. Only the game thread calls into a running player.
 use crate::{
     app::{Player, resolve},
+    frame::Frame,
     package::{MAX_IMAGE, MAX_MODULE, MAX_PACK, MAX_TOTAL, Package, manifest},
     renderer::Renderer,
 };
@@ -19,6 +20,7 @@ use std::{
 struct Game {
     player: Player,
     renderer: Renderer,
+    frame: Frame,
 }
 type Text = *mut c_char;
 
@@ -158,6 +160,7 @@ unsafe extern "C" fn ig_open(
         Ok(Box::into_raw(Box::new(Game {
             player,
             renderer: Renderer::new(surface, &instance, &font)?,
+            frame: Frame::default(),
         })))
     });
     match result {
@@ -181,10 +184,11 @@ unsafe extern "C" fn ig_frame(
 ) -> Text {
     guard(|| {
         let game = unsafe { &mut *game };
-        let frame = game.player.step(unsafe { &*input }, dt)?;
-        let audio = !frame.pcm.is_empty() || !frame.cues.is_empty();
-        unsafe { *flags = (frame.flags & 9) | ((audio as u32) << 1) };
-        game.renderer.render(&frame, width, height, dpr)
+        game.player
+            .step_into(unsafe { &*input }, dt, &mut game.frame)?;
+        let audio = !game.frame.pcm.is_empty() || !game.frame.cues.is_empty();
+        unsafe { *flags = (game.frame.flags & 9) | ((audio as u32) << 1) };
+        game.renderer.render(&game.frame, width, height, dpr)
     })
     .err()
     .map_or(ptr::null_mut(), error)

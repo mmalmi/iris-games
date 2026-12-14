@@ -10,8 +10,6 @@ export CARGO_TARGET_DIR="$PWD/../.work/linux-target"
 sysroot="$CARGO_TARGET_DIR/link/$arch"
 bash linux/inputs.sh "$arch" "$sysroot"
 export CARGO_BUILD_JOBS=3
-export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
-export CARGO_PROFILE_RELEASE_STRIP=symbols
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/home/build"$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"$'\x1f'"--remap-path-prefix=$PWD=/iris-games/native"$'\x1f'"--remap-path-prefix=$CARGO_TARGET_DIR=/target"
 export CFLAGS="-ffile-prefix-map=$HOME=/home/build -ffile-prefix-map=$PWD=/iris-games/native"
 export CXXFLAGS="$CFLAGS"

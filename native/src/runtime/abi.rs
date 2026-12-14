@@ -46,12 +46,10 @@ pub(super) fn header(mem: &[u8], at: usize) -> Result<[u32; 32]> {
     Ok(h)
 }
 
-pub(super) fn decode(mem: &[u8], base: usize, flags: u32) -> Result<Frame> {
+pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame) -> Result<()> {
+    frame.clear();
     let h = header(mem, base)?;
-    let mut frame = Frame {
-        flags,
-        ..Frame::default()
-    };
+    frame.flags = flags;
     ensure!(
         h[5] <= 256 * 1024 && h[7] <= 4096,
         "Upload command buffer too large"
@@ -133,19 +131,25 @@ pub(super) fn decode(mem: &[u8], base: usize, flags: u32) -> Result<Frame> {
         ensure!(len <= 65000 && count <= 1024, "Invalid network frame");
         take(&mut packets, len.next_multiple_of(4))?;
     }
-    frame.net = net.to_vec();
+    frame.net.extend_from_slice(net);
     if h[23] > 0 {
         ensure!(
             h[23] <= 8192 && (8000..=48000).contains(&h[24]),
             "Invalid PCM audio"
         );
         let pcm = span(mem, h[22], h[23] as usize * 4, 2)?;
-        frame.pcm = pcm
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| i16::from_le_bytes([p[0], p[1]]))
-            .collect();
+        #[cfg(target_endian = "little")]
+        {
+            frame.pcm.resize(h[23] as usize * 2, 0);
+            bytemuck::cast_slice_mut::<i16, u8>(&mut frame.pcm).copy_from_slice(pcm);
+        }
+        #[cfg(not(target_endian = "little"))]
+        frame.pcm.extend(
+            pcm.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| i16::from_le_bytes([p[0], p[1]])),
+        );
         frame.rate = h[24];
     }
 
@@ -156,8 +160,16 @@ pub(super) fn decode(mem: &[u8], base: usize, flags: u32) -> Result<Frame> {
             "Frame command limit exceeded"
         );
         let draws = span(mem, h[8], h[9] as usize * 80, 4)?;
-        frame.draws = draws.as_chunks::<80>().0.iter().map(|d| words(d)).collect();
-        frame.hud = hud(mem, span(mem, h[10], h[11] as usize, 4)?)?;
+        #[cfg(target_endian = "little")]
+        {
+            frame.draws.resize(h[9] as usize, [0; 20]);
+            bytemuck::cast_slice_mut::<[u32; 20], u8>(&mut frame.draws).copy_from_slice(draws);
+        }
+        #[cfg(not(target_endian = "little"))]
+        frame
+            .draws
+            .extend(draws.as_chunks::<80>().0.iter().map(|d| words(d)));
+        hud(mem, span(mem, h[10], h[11] as usize, 4)?, &mut frame.hud)?;
         let cues = span(mem, h[12], h[13] as usize * 20, 4)?;
         for c in cues.as_chunks::<20>().0 {
             let cue = Cue {
@@ -176,11 +188,10 @@ pub(super) fn decode(mem: &[u8], base: usize, flags: u32) -> Result<Frame> {
             frame.cues.push(cue);
         }
     }
-    Ok(frame)
+    Ok(())
 }
 
-fn hud(mem: &[u8], mut ops: &[u8]) -> Result<Vec<Hud>> {
-    let mut out = Vec::new();
+fn hud(mem: &[u8], mut ops: &[u8], out: &mut Vec<Hud>) -> Result<()> {
     while !ops.is_empty() {
         ensure!(out.len() < 2048, "Too many HUD commands");
         let op = word(take(&mut ops, 4)?, 0);
@@ -222,5 +233,5 @@ fn hud(mem: &[u8], mut ops: &[u8]) -> Result<Vec<Hud>> {
             _ => bail!("Unknown HUD command"),
         });
     }
-    Ok(out)
+    Ok(())
 }

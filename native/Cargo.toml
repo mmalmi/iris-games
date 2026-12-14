@@ -11,7 +11,7 @@ crate-type = ["staticlib", "rlib"]
 anyhow = "1"
 base64 = "0.22"
 bytemuck = {version = "1", features = ["derive"]}
-wgpu = "26"
+wgpu = { version = "26", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 pollster = "0.4"
 raw-window-handle = "0.6"
 fontdue = "0.9"
@@ -22,7 +22,7 @@ sha2 = "0.10"
 wasmi = {version="2", default-features=false, features=["std", "stable", "validate", "auto-dispatch", "deterministic"]}
 wasmparser = {version="0.228", default-features=false, features=["std"]}
 
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 nvpn-fips-core = { version = "=0.4.134", features = ["webrtc-transport"] }
 hashtree-fips-transport = {version = "=0.5.8", features = ["webrtc-endpoint"]}
 hex = "0.4"
@@ -43,7 +43,17 @@ futures-util = "0.3"
 semver = "1"
 
 
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "26", default-features = false, features = ["metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "26", default-features = false, features = ["dx12", "vulkan"] }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+wgpu = { version = "26", default-features = false, features = ["vulkan", "gles"] }
+
 [dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "process"] }
 wat = "1"
 
 [profile.dev]
@@ -53,7 +63,9 @@ opt-level = 1
 [profile.release]
 debug = 0
 strip = "symbols"
-opt-level = "s"
+opt-level = "z"
+lto = true
+codegen-units = 1
 
 # Keep the interpreter and the player hot paths optimized for frame time.
 [profile.release.package.wasmi]
@@ -69,6 +81,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.iris-games]
+opt-level = 3
+
+[profile.release.package.wgpu-core]
+opt-level = 3
+
+[profile.release.package.wgpu-hal]
 opt-level = 3
 
 [workspace]

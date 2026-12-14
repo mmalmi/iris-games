@@ -43,7 +43,7 @@ pub(crate) async fn load(reader: &Reader, hashes: Vec<Option<[u8; 32]>>) -> Vec<
             let data = reader.get(hash?, 2 * 1024 * 1024).await.ok()?;
             Some((i, thumbnail(&data)?))
         })
-        .buffer_unordered(3);
+        .buffer_unordered(6);
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(row) = requests.next().await {
             if let Some((i, data)) = row {

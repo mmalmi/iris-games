@@ -41,8 +41,23 @@ impl Mixer {
             self.pcm.clear();
             self.source_rate = 0;
         }
+        const INV_I16: f32 = 1.0 / 32768.0;
+        const INV_RATE: f32 = 1.0 / RATE as f32;
+        if rate == RATE {
+            let pairs = frame.pcm.as_chunks::<2>().0;
+            let count = pairs.len().min(8192);
+            self.pcm.reserve(count);
+            for pair in &pairs[..count] {
+                let sample = [pair[0] as f32 * INV_I16, pair[1] as f32 * INV_I16];
+                self.pcm.push_back(sample);
+                self.previous = sample;
+            }
+            self.source_rate = RATE;
+            self.phase = 0;
+            return;
+        }
         for pair in frame.pcm.as_chunks::<2>().0.iter().take(8192) {
-            let current = [pair[0] as f32 / 32768., pair[1] as f32 / 32768.];
+            let current = [pair[0] as f32 * INV_I16, pair[1] as f32 * INV_I16];
             if rate != self.source_rate {
                 self.source_rate = rate;
                 self.previous = current;
@@ -52,10 +67,11 @@ impl Mixer {
             self.phase += RATE;
             while self.phase >= rate {
                 self.phase -= rate;
-                let t = 1. - self.phase as f32 / RATE as f32;
-                self.pcm.push_back(std::array::from_fn(|i| {
-                    self.previous[i] + t * (current[i] - self.previous[i])
-                }));
+                let t = 1. - self.phase as f32 * INV_RATE;
+                self.pcm.push_back([
+                    self.previous[0] + t * (current[0] - self.previous[0]),
+                    self.previous[1] + t * (current[1] - self.previous[1]),
+                ]);
             }
             self.previous = current;
         }

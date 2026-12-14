@@ -38,11 +38,11 @@ xcrun swiftc -Osize -whole-module-optimization -file-prefix-map "$PWD=/iris-game
   -swift-version 5 -target "${arch}-apple-macosx14.0" -import-objc-header macos/Bridge.h \
   -module-name IrisGames -emit-object macos/*.swift -o "$out/IrisGames.o"
 xcrun swiftc -Osize -target "${arch}-apple-macosx14.0" -Xlinker -reproducible \
-  -Xlinker -oso_prefix -Xlinker "$PWD/" "$out/IrisGames.o" -Xlinker -dead_strip -L"$out/release" -liris_games -lc++ -lz -framework Metal -framework QuartzCore \
+  -Xlinker -oso_prefix -Xlinker "$PWD/" "$out/IrisGames.o" -Xlinker -dead_strip -Xlinker -no_exported_symbols -L"$out/release" -liris_games -lc++ -lz -framework Metal -framework QuartzCore \
   -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CoreGraphics -framework IOKit \
   -o "$app/Contents/MacOS/IrisGames"
 xcrun lipo -verify_arch "$arch" "$app/Contents/MacOS/IrisGames"
-strip -x "$app/Contents/MacOS/IrisGames"
+strip "$app/Contents/MacOS/IrisGames"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 if test -e "$destination"; then mv "$destination" "$stage/previous.app"; fi

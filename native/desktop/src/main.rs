@@ -49,6 +49,7 @@ struct Game {
     capture: bool,
     link: String,
     input: Input,
+    frame: Frame,
     last: Instant,
     elapsed: f64,
 }
@@ -85,6 +86,7 @@ impl Game {
             start_audio: !muted && !smoke,
             link: launch.link,
             input: Input::default(),
+            frame: Frame::default(),
             last: Instant::now(),
             elapsed: 0.,
         })
@@ -112,13 +114,13 @@ impl Game {
         dpr: f32,
         locked: bool,
         pad: Option<&sdl3::gamepad::Gamepad>,
-    ) -> Result<Frame> {
+    ) -> Result<()> {
         let now = Instant::now();
         let dt = (now.duration_since(self.last).as_secs_f32() * 1000.).clamp(1., 100.);
         self.last = now;
         self.elapsed += f64::from(dt);
         let packet = self.input.packet(size, dpr, self.elapsed, dt, locked, pad);
-        self.player.step(&packet, dt)
+        self.player.step_into(&packet, dt, &mut self.frame)
     }
 }
 
@@ -718,14 +720,16 @@ fn main() -> Result<()> {
                 pad.as_ref().filter(|_| focused),
             );
             let mut waiting = false;
-            let result = step.and_then(|frame| {
-                if active.start_audio && (!frame.cues.is_empty() || !frame.pcm.is_empty()) {
+            let result = step.and_then(|()| {
+                if active.start_audio
+                    && (!active.frame.cues.is_empty() || !active.frame.pcm.is_empty())
+                {
                     active.start_audio = false;
                     active.audio = sound::start(&sdl, active.player.mixer.clone())
                         .map_err(|e| eprintln!("Audio unavailable: {e}"))
                         .ok();
                 }
-                if frame.flags & 1 == 0
+                if active.frame.flags & 1 == 0
                     && let Some(status) = active.player.status()
                     && !status.connected
                 {
@@ -733,7 +737,7 @@ fn main() -> Result<()> {
                     let message = menu::waiting(size, &font, &active.title, &status.detail);
                     return renderer.render(&message, w, h, dpr);
                 }
-                renderer.render(&frame, w, h, dpr)
+                renderer.render(&active.frame, w, h, dpr)
             });
             if let Err(err) = result {
                 if smoke {

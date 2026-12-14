@@ -1,5 +1,8 @@
 export const IRIS_GIT_OWNER = 'npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm'
 export const HAPS_GUIDE = 'https://appstore.iris.to/publish/#browser-games'
+export const NATIVE_DESKTOP_APP_URL =
+  'https://appstore.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-games'
+export const NATIVE_ANDROID_APP_URL = 'https://zapstore.dev/apps/to.iris.games'
 
 export function guideLinks(url: URL) {
   const drive = url.hostname.endsWith('.iris.localhost')

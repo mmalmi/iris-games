@@ -188,7 +188,7 @@ struct LibraryView: View {
         LinearGradient(
           colors: [.indigo, .purple.opacity(0.25)], startPoint: .topLeading,
           endPoint: .bottomTrailing)
-        if let bytes = game.cover, let image = NSImage(data: bytes) {
+        if let image = game.coverImage {
           Image(nsImage: image).resizable().scaledToFill()
         } else {
           Image(systemName: "gamecontroller.fill").font(.system(size: expanded ? 64 : 32))
@@ -197,17 +197,17 @@ struct LibraryView: View {
       }
       .frame(width: expanded ? 288 : 108, height: expanded ? 260 : 96)
       .clipShape(RoundedRectangle(cornerRadius: 16))
-      .onTapGesture { if !expanded { model.load(game.path) } }
+      .onTapGesture { if !expanded { model.load(game.path, label: "Opening \(game.title)…") } }
       VStack(alignment: .leading, spacing: expanded ? 13 : 6) {
         Button {
-          if !expanded { model.load(game.path) }
+          if !expanded { model.load(game.path, label: "Opening \(game.title)…") }
         } label: {
           Text(game.title).font(.system(size: expanded ? 34 : 20, weight: .heavy, design: .rounded))
             .lineLimit(2)
         }
         HStack {
           Button {
-            model.load(String(game.path.prefix(63)))
+            model.load(String(game.path.prefix(63)), label: "Loading \(game.publisher)…")
           } label: {
             Label(game.publisher, systemImage: "person.crop.circle.fill").lineLimit(1)
           }.help("View publisher")
@@ -217,10 +217,15 @@ struct LibraryView: View {
           Text(game.objective).font(expanded ? .title3 : .body).lineLimit(expanded ? 7 : 2)
             .foregroundStyle(.white.opacity(0.8))
         }
-        if expanded { playButton { model.load(game.path + "/play") }.padding(.top, 6) }
+        if expanded {
+          playButton { model.load(game.path + "/play", label: "Loading \(game.title)…") }.padding(
+            .top, 6)
+        }
       }
       Spacer()
-      if !expanded { playButton { model.load(game.path + "/play") } }
+      if !expanded {
+        playButton { model.load(game.path + "/play", label: "Loading \(game.title)…") }
+      }
     }.padding(expanded ? 24 : 14)
       .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 22))
       .overlay(selection(number))

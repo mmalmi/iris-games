@@ -69,9 +69,9 @@ struct Vertex {
 
     var rgb = base.rgb;
     if ((v.flags & 2u) == 0u) {
-        let n = select(vec3f(0.0, 1.0, 0.0), normalize(v.normal), length(v.normal) > 0.001);
-        let sun = scene.sun / max(length(scene.sun), 0.00001);
-        let light = unpack4x8unorm(scene.sunlight).rgb * max(0.0, dot(n, sun));
+        let n2 = dot(v.normal, v.normal);
+        let n = select(vec3f(0.0, 1.0, 0.0), v.normal * inverseSqrt(n2), n2 > 1e-6);
+        let light = unpack4x8unorm(scene.sunlight).rgb * max(0.0, dot(n, scene.sun));
         rgb *= light + unpack4x8unorm(scene.ambient).rgb * (0.88 + 0.2 * n.y);
     }
     if ((scene.flags & 1u) != 0u && (v.flags & 8u) == 0u && scene.far > scene.near) {

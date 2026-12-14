@@ -108,6 +108,7 @@ final class PlayerView: NSView {
   private var captured = false
   private var menuDown = false
   private var nextStatus = 0.0
+  private var inputWords = [UInt32](repeating: 0, count: 32)
   var game: Game!
   var onExit: ((String?) -> Void)?
   var onMenu: (() -> Void)?
@@ -309,31 +310,31 @@ final class PlayerView: NSView {
     }
     menuDown = pad.menu
     let scale = min(2, window.backingScaleFactor)
-    var words = [UInt32](repeating: 0, count: 32)
-    words[0] = UInt32(bounds.width)
-    words[1] = UInt32(bounds.height)
-    words[2] = Float(scale).bitPattern
+    for i in 0..<inputWords.count { inputWords[i] = 0 }
+    inputWords[0] = UInt32(bounds.width)
+    inputWords[1] = UInt32(bounds.height)
+    inputWords[2] = Float(scale).bitPattern
     if active {
-      words[3] = 4 | (captured ? 1 : 0)
+      inputWords[3] = 4 | (captured ? 1 : 0)
       let keys = held | pad.keys
       let edges = pressed | (pad.keys & ~previousPad)
-      words[4] = UInt32(truncatingIfNeeded: keys)
-      words[5] = UInt32(keys >> 32)
-      words[6] = UInt32(truncatingIfNeeded: edges)
-      words[7] = UInt32(edges >> 32)
-      words[8] = (dx + pad.dx * Float(dt) * 0.8).bitPattern
-      words[9] = (dy + pad.dy * Float(dt) * 0.8).bitPattern
-      words[10] = Float(point.x).bitPattern
-      words[11] = Float(point.y).bitPattern
-      words[12] = wheel.bitPattern
-      words[13] = buttons | pad.buttons | ((clicked | (pad.buttons & ~previousTriggers)) << 8)
-      words[14] = pad.x.bitPattern
-      words[15] = pad.y.bitPattern
+      inputWords[4] = UInt32(truncatingIfNeeded: keys)
+      inputWords[5] = UInt32(keys >> 32)
+      inputWords[6] = UInt32(truncatingIfNeeded: edges)
+      inputWords[7] = UInt32(edges >> 32)
+      inputWords[8] = (dx + pad.dx * Float(dt) * 0.8).bitPattern
+      inputWords[9] = (dy + pad.dy * Float(dt) * 0.8).bitPattern
+      inputWords[10] = Float(point.x).bitPattern
+      inputWords[11] = Float(point.y).bitPattern
+      inputWords[12] = wheel.bitPattern
+      inputWords[13] = buttons | pad.buttons | ((clicked | (pad.buttons & ~previousTriggers)) << 8)
+      inputWords[14] = pad.x.bitPattern
+      inputWords[15] = pad.y.bitPattern
     }
     previousPad = pad.keys
     previousTriggers = pad.buttons
-    words[20] = UInt32(truncatingIfNeeded: elapsed.bitPattern)
-    words[21] = UInt32(elapsed.bitPattern >> 32)
+    inputWords[20] = UInt32(truncatingIfNeeded: elapsed.bitPattern)
+    inputWords[21] = UInt32(elapsed.bitPattern >> 32)
     pressed = 0
     clicked = 0
     dx = 0
@@ -342,7 +343,7 @@ final class PlayerView: NSView {
     let renderWidth = visible ? UInt32(bounds.width * scale) : 0
     let renderHeight = visible ? UInt32(bounds.height * scale) : 0
     var hasAudio = false
-    let failure = words.withUnsafeBytes { bytes in
+    let failure = inputWords.withUnsafeBytes { bytes in
       iris_frame(
         player, bytes.bindMemory(to: UInt8.self).baseAddress, Float(dt),
         renderWidth, renderHeight, Float(scale), &hasAudio)

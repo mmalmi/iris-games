@@ -13,6 +13,21 @@ pub struct Frame {
     pub rate: u32,
 }
 
+impl Frame {
+    pub fn clear(&mut self) {
+        self.flags = 0;
+        self.scene = [0; 32];
+        self.draws.clear();
+        self.meshes.clear();
+        self.textures.clear();
+        self.hud.clear();
+        self.cues.clear();
+        self.pcm.clear();
+        self.net.clear();
+        self.rate = 0;
+    }
+}
+
 #[derive(Debug)]
 pub enum Mesh {
     Delete(u32),
