@@ -106,6 +106,7 @@ const TYPE_PEER_PROOF = 12
 const TYPE_FRIEND_REQ = 13
 const TYPE_FRIEND_ACCEPT = 14
 const TYPE_PEER_LEFT = 15
+const TYPE_ROSTER = 16
 
 const MAX_SEEN_FRIEND_EVENTS = 256
 
@@ -458,7 +459,7 @@ export class SandboxNet implements NetSession {
   private authProofSent = false
   private lastAuthProof?: Uint8Array
   private rejectJoin?: (err: Error) => void
-  private clientRoster = new Map<number, { peerId: number; pubkey: string; isHost: boolean }>()
+  private clientRoster = new Map<number, ConnectedPeer>()
   private seenFriendEvents = new Set<string>()
   private tagHex = ''
 
@@ -485,6 +486,7 @@ export class SandboxNet implements NetSession {
     if (this.role === ROLE_HOST) {
       return [...this.addrToPeer.values()].map(({ peerId, pubkey }) => ({ peerId, pubkey, isHost: false }))
     }
+    if (!this.connected) return []
     const selfPubkey = this.joinSigner?.pubkey
     return [...this.clientRoster.values()]
       .filter((entry) => entry.peerId !== this.assignedPeerId && (!selfPubkey || entry.pubkey !== selfPubkey))
@@ -492,9 +494,8 @@ export class SandboxNet implements NetSession {
   }
 
   private emitPeersChanged() {
-    const count =
-      this.role === ROLE_HOST ? this.addrToPeer.size : this.connected ? Math.max(1, this.clientRoster.size) : 0
-    this.callbacks.onPeersChanged?.(count, this.getConnectedPeers())
+    const peers = this.getConnectedPeers()
+    this.callbacks.onPeersChanged?.(peers.length, peers)
   }
 
   private encodePeerProofPacket(peerId: number, proof: Event): Uint8Array {
@@ -900,6 +901,17 @@ export class SandboxNet implements NetSession {
     view.setInt32(2, this.seed, true)
     this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_WELCOME, wb))
     this.sendRosterTo(fromAddr)
+    // Share session-local slots even for anonymous guests. Only the
+    // existing signed proofs may attach a profile to a slot.
+    const ids = new Uint8Array(2 * this.addrToPeer.size)
+    const slots = new DataView(ids.buffer)
+    let offset = 0
+    for (const { peerId } of this.addrToPeer.values()) {
+      slots.setUint16(offset, peerId, true)
+      offset += 2
+    }
+    const roster = wrapPacket(this.tag, TYPE_ROSTER, ids)
+    for (const addr of this.addrToPeer.keys()) this.link?.send(addr, roster)
   }
 
   private sendAuthReject(fromAddr: string, reason: string) {
@@ -1129,12 +1141,22 @@ export class SandboxNet implements NetSession {
         this.inbox.push({ peerId: 0, kind: NET_JOIN })
         this.callbacks.onStatus('connected')
         this.callbacks.onWelcome?.(peerId, seed)
-        if (this.clientRoster.size > 0) this.emitPeersChanged()
+        if (!this.clientRoster.has(0)) this.clientRoster.set(0, { peerId: 0, isHost: true })
+        this.emitPeersChanged()
         this.link?.tryDirect?.()
         if (this.joinSigner) {
           void this.announceIdentity(this.joinSigner)
         }
       }
+    } else if (type === TYPE_ROSTER && body.length <= MAX_PEERS * 2 && body.length % 2 === 0) {
+      const slots = new DataView(body.buffer, body.byteOffset, body.length)
+      for (let i = 0; i < body.length; i += 2) {
+        const peerId = slots.getUint16(i, true)
+        if (!peerId || peerId === this.assignedPeerId || this.clientRoster.has(peerId)) continue
+        if (this.clientRoster.size >= MAX_PEERS) break
+        this.clientRoster.set(peerId, { peerId })
+      }
+      this.emitPeersChanged()
     } else if (type === TYPE_PEER_PROOF) {
       const decoded = this.decodePeerProofPacket(body)
       if (!decoded) return
@@ -1262,6 +1284,8 @@ export class SandboxNet implements NetSession {
     }
     this.addrToPeer.clear()
     this.peerToAddr.clear()
+    this.clientRoster.clear()
+    this.emitPeersChanged()
     this.pendingAuth.clear()
     this.lastAuthProof = undefined
     this.rejectJoin = undefined

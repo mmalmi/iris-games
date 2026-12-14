@@ -183,6 +183,14 @@ function buildSandboxTestWasm(requestMenu = false): Uint8Array {
     ...i32Store(44), // header.hud_len = 48
     // A game requesting the menu every frame must still need a fresh input edge.
     ...i32Const(requestMenu ? 9 : 1),
+    // Odd Escape counts request pointer capture, even counts display a menu.
+    ...i32Const(16000),
+    ...i32Load(0),
+    ...i32Const(1),
+    0x71, // i32.and
+    ...i32Const(1),
+    0x74, // i32.shl
+    0x72, // i32.or
     0x0b,
   ]
 
@@ -213,6 +221,7 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu
   const manifest = {
     engine: 'wasm-v1',
     title: 'Sandbox Cube',
+    controls: [{ action: 'Move up', key: 'KeyW' }, { action: 'Move down', key: 'KeyS' }],
     objective: 'Zero-import WASM multiplayer check.',
     multiplayer: true,
     pointerLock: true,
@@ -291,6 +300,45 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu
   }
 }
 
+test('menus release pointer capture and in-game key swaps persist', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  const locked = () => page.evaluate(() => Boolean(document.pointerLockElement))
+  await canvas.click()
+  await expect.poll(locked).toBe(false)
+  await page.keyboard.press('Escape')
+  const frame = Number(await canvas.getAttribute('data-frames'))
+  await expect.poll(async () => Number(await canvas.getAttribute('data-frames'))).toBeGreaterThan(frame + 4)
+  await canvas.click()
+  await expect.poll(locked).toBe(true)
+  await page.keyboard.press('Backslash')
+  await expect.poll(locked).toBe(false)
+  await canvas.click()
+  await expect.poll(locked).toBe(false)
+
+  const controls = page.getByRole('dialog', { name: 'Controls' })
+  for (const reload of [false, true]) {
+    if (reload) {
+      await page.reload()
+      await expect(canvas).toHaveAttribute('data-state', 'ready')
+    }
+    await page.keyboard.press('Shift+Tab')
+    await page.keyboard.press('c')
+    await expect(controls).toBeVisible()
+    const up = controls.getByRole('button', { name: /Move up/ })
+    const down = controls.getByRole('button', { name: /Move down/ })
+    if (!reload) {
+      await up.click()
+      await page.keyboard.press('s')
+    }
+    await expect(up.locator('kbd')).toHaveText('S')
+    await expect(down.locator('kbd')).toHaveText('W')
+    await controls.getByRole('button', { name: 'Done' }).click()
+  }
+})
+
 test('a game menu can request Multiplayer on a fresh press without starting a session', async ({ page }) => {
   const { pin } = await setupHapsSandbox([page], undefined, true)
   await page.goto('/' + pin)
@@ -348,6 +396,16 @@ test('wasm-v1 Haps package runs in worker sandbox and connects host and guest ov
     await expect(hostCanvas).toHaveAttribute('data-role', 'host')
     await expect(hostCanvas).toHaveAttribute('data-peers', '1', { timeout: 15000 })
     expect(guestPage.workers()).toHaveLength(1)
+    const strip = hostPage.getByTestId('session-roster')
+    await expect(strip).toBeVisible()
+    await expect(guestPage.getByTestId('session-roster')).toBeVisible()
+    for (const enabled of [false, true]) {
+      await hostPage.keyboard.press('Shift+Tab')
+      await hostPage.getByLabel('Show players in game').setChecked(enabled)
+      await hostPage.keyboard.press('Shift+Tab')
+      await expect(strip).toBeVisible({ visible: enabled })
+      await expect(guestPage.getByTestId('session-roster')).toBeVisible()
+    }
   } finally {
     await hostPage.close()
     await guestPage.close()

@@ -51,6 +51,7 @@
     ROLE_MESH,
     ROLE_SOLO,
     STEP_OPEN_MULTIPLAYER,
+    STEP_POINTER_LOCK,
     STEP_SAVE_DIRTY,
     type FramePacket,
     type InputPacket,
@@ -191,6 +192,22 @@
   let noticeText = ''
   let noticeTimer: ReturnType<typeof setTimeout> | undefined
   let pointerLocked = false
+  let wantsPointerLock = false
+  const playersKey = 'iris-games.showSessionPlayers'
+  let showPlayers = true
+  try {
+    showPlayers = localStorage.getItem(playersKey) !== 'false'
+  } catch {
+    // The preference still works for this session without storage.
+  }
+  function togglePlayers() {
+    showPlayers = !showPlayers
+    try {
+      localStorage.setItem(playersKey, String(showPlayers))
+    } catch {
+      // Storage is optional.
+    }
+  }
   let touchMode = false
 
   // Multiplayer UI state
@@ -1389,6 +1406,7 @@
 
   async function bootRuntime(seed: number, role: number, overrideSave?: Uint8Array) {
     runtime?.stop()
+    wantsPointerLock = false
     failure = ''
     currentSeed = seed | 0
     const save =
@@ -1399,6 +1417,9 @@
         const w = glCanvas.clientWidth || window.innerWidth
         const h = glCanvas.clientHeight || window.innerHeight
         const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+        // The manifest allows capture. The game decides when it needs it.
+        wantsPointerLock = bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
+        if (!wantsPointerLock && document.pointerLockElement === glCanvas) document.exitPointerLock()
         renderer?.render(frame, w, h, dpr)
         if (!ready) ready = true
         frameCount++
@@ -1571,6 +1592,10 @@
       }
       if (KEY_LO[e.code] !== undefined || KEY_HI[e.code] !== undefined) {
         const next = { ...actionToKey, [rebindingAction]: e.code }
+        // Swap occupied keys so neither action silently becomes unreachable.
+        for (const [action, key] of Object.entries(actionToKey)) {
+          if (action !== rebindingAction && key === e.code) next[action] = actionToKey[rebindingAction]
+        }
         rebindingAction = ''
         saveKeyBindings(next)
       }
@@ -1588,6 +1613,11 @@
         return
       }
       if (!e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        if (e.code === 'KeyC') {
+          e.preventDefault()
+          openControlsModal()
+          return
+        }
         if (e.code === 'KeyT') {
           e.preventDefault()
           overlayFocused = false
@@ -1634,8 +1664,13 @@
     if (paused || minimized || netModalOpen) return
     audio?.unlock()
     const bit = e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : 0
-    if (bundle.spec.pointerLock && !pointerLocked && e.button === 0 && !touchMode) {
-      glCanvas.requestPointerLock?.()
+    if (!pointerLocked) {
+      const rect = glCanvas.getBoundingClientRect()
+      mouseX = e.clientX - rect.left
+      mouseY = e.clientY - rect.top
+    }
+    if (wantsPointerLock && !pointerLocked && e.button === 0 && !touchMode) {
+      void glCanvas.requestPointerLock?.()?.catch(() => {})
     }
     if (bit) {
       mouseHeld |= bit
@@ -1669,6 +1704,7 @@
     pointerLocked = document.pointerLockElement === glCanvas
     if (
       wasLocked &&
+      wantsPointerLock &&
       !pointerLocked &&
       !pointerLockHintShown &&
       !paused &&
@@ -2169,8 +2205,8 @@
         </svg>
       </button>
     {/if}
-    <button class="glass square" aria-label="Controls" title="Controls & keybinds" onclick={openControlsModal}>
-      <Icon name="help" />
+    <button class="glass" aria-label="Controls" title="Controls & keybinds (C)" onclick={openControlsModal}>
+      <Icon name="help" /><span class="controls-label">Controls</span>
     </button>
     <button
       class="glass square"
@@ -2218,13 +2254,33 @@
     </button>
   </div>
 
-  {#if !minimized && overlayFocused && (authenticatedPeers.length > 0 || incomingRequestPubkeys.length > 0)}
+  {#if ready && !minimized && !paused && !anyModalOpen && showPlayers && netPeers > 0}
+    <aside class="session-roster" aria-label="Playing together" data-testid="session-roster">
+      <Icon name="friends" size={15} />
+      {#each connectedPeers.slice(0, 3) as p}
+        <span>{p.pubkey ? publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null) : p.isHost ? 'Host' : 'Guest ' + p.peerId}</span>
+      {/each}
+      {#if !connectedPeers.length}
+        <span>{netPeers + 1} players</span>
+      {:else if netPeers > 3}
+        <span>+{netPeers - 3}</span>
+      {/if}
+    </aside>
+  {/if}
+
+  {#if !minimized && overlayFocused && (netPeers > 0 || incomingRequestPubkeys.length > 0)}
     <aside class="overlay-players" aria-label="Players in session" data-testid="overlay-players-card">
       <div class="overlay-players-head">
         <strong>Playing together</strong>
-        <span>{authenticatedPeers.length + 1} online</span>
+        <span>{netPeers + 1} online</span>
       </div>
+      {#if netPeers > 0}
+        <label class="show-players"><input type="checkbox" checked={showPlayers} onchange={togglePlayers} /> Show players in game</label>
+      {/if}
       <div class="overlay-players-list">
+        {#each connectedPeers.filter((p) => !p.pubkey) as p (p.peerId)}
+          <div class="overlay-player-row">{p.isHost ? 'Host' : 'Guest ' + p.peerId}</div>
+        {/each}
         {#each authenticatedPeers as p (p.pubkey)}
           {@const reqState = friendRequestStateFor(
             p.pubkey,
@@ -2803,6 +2859,9 @@
     <button aria-label="Close" onclick={closeControlsModal}><Icon name="close" /></button>
   </div>
   <p class="controls-note">
+    {#if bundle.spec.controls.length}
+      Select an action and press a key. Assigned keys swap. Changes apply immediately on this device.
+    {/if}
     {#if keyboardLockSupported}
       Shift+Tab opens Iris Games. Fullscreen captures Esc taps for the game (hold Esc to exit).
     {:else}
@@ -3040,11 +3099,57 @@
       display: inline-flex;
     }
   }
+  .session-roster {
+    position: fixed;
+    top: max(env(safe-area-inset-top), 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    max-width: min(45vw, 370px);
+    padding: 5px 10px;
+    border-radius: 16px;
+    color: white;
+    background: #101528bb;
+    font-size: 12px;
+    line-height: 16px;
+    pointer-events: none;
+    z-index: 3;
+  }
+  .session-roster span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .session-roster span + span {
+    padding-left: 7px;
+    border-left: 1px solid #ffffff44;
+  }
+  .show-players {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .show-players input {
+    width: 16px;
+    height: 16px;
+    accent-color: #9cafff;
+  }
+  @media (max-width: 930px) {
+    .controls-label {
+      display: none;
+    }
+  }
   .overlay-players {
     position: fixed;
     top: calc(max(env(safe-area-inset-top), 12px) + 54px);
     right: 16px;
     width: min(330px, calc(100vw - 32px));
+    max-height: calc(100dvh - 100px);
+    overflow: auto;
     padding: 12px 14px;
     border-radius: 18px;
     background: #14172fe8;
