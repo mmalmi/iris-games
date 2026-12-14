@@ -53,11 +53,19 @@ struct Game {
 }
 
 impl Game {
-    fn new(launch: Launch, saved: &Path, sdl: &sdl3::Sdl, smoke: bool) -> Result<Self> {
+    fn new(
+        launch: Launch,
+        saved: &Path,
+        sdl: &sdl3::Sdl,
+        smoke: bool,
+        muted: bool,
+    ) -> Result<Self> {
         let title = launch.package.manifest.title.clone();
         let capture = launch.package.manifest.pointer_lock;
         let player = Player::new(launch.package, saved, &launch.mode)?;
-        let audio = if smoke {
+        let audio = if muted {
+            None
+        } else if smoke {
             // Exercise the real callback only when explicitly testing against
             // SDL's silent driver. Never play test sounds on the host device.
             if std::env::var("SDL_AUDIO_DRIVER").as_deref() == Ok("dummy") {
@@ -119,6 +127,45 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         return Ok(None);
     }
     match hit {
+        Hit::Chat => {
+            if lib.lobby.take().is_none() {
+                lib.lobby = Some(iris_games::lobby::Lobby::new(&lib.settings.prefs));
+            }
+            lib.draft.clear();
+            lib.notice.clear();
+        }
+        Hit::ChatSubmit => {
+            let room = lib.lobby.as_mut().context("Open the store lobby first")?;
+            lib.notice.clear();
+            if room.connected {
+                room.send(&lib.draft)?;
+                lib.draft.clear();
+            } else if !room.active() {
+                room.join()?;
+            }
+        }
+        Hit::Settings => {
+            lib.options = !lib.options;
+            lib.notice.clear();
+        }
+        Hit::Create => lib.settings.apply("create")?,
+        Hit::Switch => {
+            let prefs = &lib.settings.prefs;
+            let at = prefs
+                .profiles
+                .iter()
+                .position(|p| Some(&p.npub) == prefs.selected.as_ref());
+            if let Some(profile) = prefs
+                .profiles
+                .get(at.map_or(0, |i| (i + 1) % prefs.profiles.len()))
+            {
+                lib.settings.apply(&format!("select:{}", profile.npub))?;
+            }
+        }
+        Hit::Sound => lib.settings.apply("sound")?,
+        Hit::Peers => lib.settings.apply("peers")?,
+        Hit::SignOut => lib.settings.apply("signout")?,
+        Hit::Paste => bail!("Use Paste secret key in Settings"),
         Hit::Join => return Ok(lib.join()),
         Hit::Home => lib.home()?,
         Hit::Explore => lib.resolve(String::new(), false)?,
@@ -156,6 +203,96 @@ fn menu_event(
     if lib.busy() {
         return Ok(None);
     }
+    if let Some(room) = lib.lobby.as_ref() {
+        let hit = match e {
+            Event::KeyDown {
+                scancode: Some(Key::Escape | Key::F6),
+                repeat: false,
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::East,
+                ..
+            } => Some(Hit::Chat),
+            Event::KeyDown {
+                scancode: Some(Key::Return | Key::KpEnter),
+                repeat: false,
+                ..
+            } => Some(Hit::ChatSubmit),
+            Event::KeyDown {
+                scancode: Some(Key::Backspace),
+                ..
+            } => {
+                lib.draft.pop();
+                None
+            }
+            Event::TextInput { text, .. } if room.connected => {
+                if lib.draft.encode_utf16().count() + text.encode_utf16().count() <= 240 {
+                    lib.draft.push_str(text)
+                }
+                None
+            }
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => layout.hit(*x, *y, lib),
+            _ => None,
+        };
+        return if let Some(hit) = hit {
+            action(lib, hit)
+        } else {
+            Ok(None)
+        };
+    }
+    if lib.options {
+        let hit = match e {
+            Event::KeyDown {
+                scancode: Some(key),
+                repeat: false,
+                keymod,
+                ..
+            } => match key {
+                Key::Escape | Key::F4 => Some(Hit::Settings),
+                Key::Return | Key::KpEnter => Some(Hit::Switch),
+                Key::S => Some(Hit::Sound),
+                Key::P => Some(Hit::Peers),
+                Key::V
+                    if keymod.intersects(
+                        Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD,
+                    ) =>
+                {
+                    Some(Hit::Paste)
+                }
+                _ => None,
+            },
+            Event::GamepadButtonDown {
+                button: Button::East,
+                ..
+            } => Some(Hit::Settings),
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => layout.hit(*x, *y, lib),
+            _ => None,
+        };
+        let Some(hit) = hit else { return Ok(None) };
+        lib.notice.clear();
+        if hit == Hit::Paste {
+            let mut secret = zeroize::Zeroizing::new(video.clipboard().clipboard_text()?);
+            ensure!(
+                secret.len() <= 128 && secret.trim().starts_with("nsec1"),
+                "Copy a Nostr secret key starting with nsec1"
+            );
+            secret.insert_str(0, "import:");
+            lib.settings.apply(secret.as_str())?;
+            return Ok(None);
+        }
+        return action(lib, hit);
+    }
     if lib.invitation().is_some() {
         let hit = match e {
             Event::KeyDown {
@@ -189,6 +326,16 @@ fn menu_event(
         };
     }
     let hit = match e {
+        Event::KeyDown {
+            scancode: Some(Key::F4),
+            repeat: false,
+            ..
+        } => Some(Hit::Settings),
+        Event::KeyDown {
+            scancode: Some(Key::F6),
+            repeat: false,
+            ..
+        } => Some(Hit::Chat),
         Event::TextInput { text, .. } => {
             if lib.query.len() + text.len() <= 1024 {
                 lib.query.push_str(text)
@@ -203,6 +350,10 @@ fn menu_event(
             ..
         } if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD) => {
             let text = video.clipboard().clipboard_text()?;
+            ensure!(
+                !text.trim().starts_with("nsec1"),
+                "Use Settings to sign in with a key"
+            );
             ensure!(text.len() <= 1024, "That link is too long");
             lib.query = text.trim().to_owned();
             None
@@ -342,7 +493,7 @@ fn main() -> Result<()> {
         Some(dir) => dir.path().to_owned(),
         None => sdl3::filesystem::get_pref_path("Iris", "Games")?,
     };
-    let mut lib = Library::new(root.join("library"))?;
+    let mut lib = Library::new(root.join("library"), smoke)?;
     let saves = root.join("saves");
     let mut launch = if let Some(arg) = argument {
         let path = Path::new(&arg);
@@ -386,6 +537,8 @@ fn main() -> Result<()> {
         let first = if game.is_none() && launch.is_none() && !redraw {
             if lib.busy() {
                 events.wait_event_timeout_ms(40)
+            } else if lib.lobby.as_ref().is_some_and(|room| room.active()) {
+                events.wait_event_timeout_ms(160)
             } else {
                 Some(events.wait_event())
             }
@@ -494,6 +647,9 @@ fn main() -> Result<()> {
             renderer.clear_game();
             redraw = true;
         }
+        if let Some(room) = lib.lobby.as_mut() {
+            redraw |= room.poll();
+        }
         if lib.busy() {
             match lib.poll() {
                 Ok(next) => launch = next,
@@ -502,7 +658,13 @@ fn main() -> Result<()> {
             redraw |= !lib.busy();
         }
         if let Some(next) = launch.take() {
-            match Game::new(next, &saves, &sdl, smoke) {
+            match Game::new(
+                next,
+                &lib.settings.prefs.saves(&saves),
+                &sdl,
+                smoke,
+                lib.settings.prefs.muted,
+            ) {
                 Ok(started) => {
                     text.stop(&window);
                     window.set_title(&format!(
@@ -636,7 +798,7 @@ mod tests {
     #[test]
     fn launcher_starts_offline_and_ignores_invalid_links() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut lib = Library::new(dir.path().join("library"))?;
+        let mut lib = Library::new(dir.path().join("library"), true)?;
         assert_eq!(lib.games[0].title, "Star Catch");
         lib.query = "https://games.iris.to/#/invalid".into();
         assert!(action(&mut lib, Hit::Submit).is_err());
@@ -644,7 +806,32 @@ mod tests {
         let demo = action(&mut lib, Hit::Play(0))?.unwrap();
         assert_eq!(demo.package.manifest.engine, "wasm-v1");
         assert!(demo.mode.is_empty());
-        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        assert!(dir.path().join("settings.json").is_file());
+        Ok(())
+    }
+    #[test]
+    fn settings_can_switch_profiles_and_toggle_game_preferences_without_network() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::new(dir.path().join("library"), true)?;
+        let layout = Layout::new((680, 460), &lib);
+        let id = lib.settings.prefs.selected.clone().unwrap();
+        assert_eq!(layout.hit(588., 40., &lib), Some(Hit::Settings));
+        for hit in [Hit::Settings, Hit::Sound, Hit::Peers, Hit::Create] {
+            action(&mut lib, hit)?;
+        }
+        assert!(lib.options && lib.settings.prefs.muted && lib.settings.prefs.disable_peers);
+        assert_ne!(lib.settings.prefs.selected.as_ref(), Some(&id));
+        action(&mut lib, Hit::Switch)?;
+        assert_eq!(lib.settings.prefs.selected.as_ref(), Some(&id));
+        action(&mut lib, Hit::SignOut)?;
+        assert!(lib.settings.prefs.account().is_none() && !lib.busy());
+        action(&mut lib, Hit::Settings)?;
+        action(&mut lib, Hit::Chat)?;
+        let room = lib.lobby.as_mut().unwrap();
+        assert!(!room.active() && room.send("offline").is_err());
+        action(&mut lib, Hit::Chat)?;
+        assert!(lib.lobby.is_none());
         Ok(())
     }
 }

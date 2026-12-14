@@ -4,7 +4,7 @@ The desktop player uses the common Rust core and wgpu renderer. SDL3 supplies th
 
 ## Local build
 
-Run from the `native` directory with stable Rust and the `wasm32-unknown-unknown` target for the offline example. On Linux, install SDL3 development files, pkg-config, a Vulkan driver, and DejaVu Sans. On Windows, use the MSVC Rust toolchain, Visual Studio C++ build tools and vcpkg with SDL3 for your target. For a dynamic SDL3 build put the matching SDL3 DLL next to the executable. The same target can be tested on a Mac with SDL3 and pkg-config.
+Run from the `native` directory with stable Rust and the `wasm32-unknown-unknown` target for the offline example. On Linux, install SDL3 and D-Bus development files, pkg-config, a Vulkan driver, and DejaVu Sans. Profiles use the desktop Secret Service on Linux and Credential Manager on Windows. On Windows, use the MSVC Rust toolchain, Visual Studio C++ build tools and vcpkg with SDL3 for your target. For a dynamic SDL3 build put the matching SDL3 DLL next to the executable. The same target can be tested on a Mac with SDL3 and pkg-config.
 
 ```sh
 cargo build --release --locked -p iris-games-desktop
@@ -26,6 +26,8 @@ Choose **Explore** to fetch public listings. Type to search, then press Enter. P
 - **F2** hosts the selected multiplayer game. Once connected, **F3** copies a private invitation. For local-only games, select the same installed game on the other computer, paste the invitation fragment and press Enter.
 - When you open an invite, choose **Join game** or press **J** to connect. **Esc** declines. Other players may see your IP address when you connect.
 - On a controller, use the D-pad and south button to select and play. The north button explores, west hosts, and Start leaves a game. The left stick maps to WASD, the right stick moves the camera, and the triggers map to mouse buttons.
+- **Settings** (F4) lets you switch saved profiles, sign out, create a local profile or import a key with **Paste secret key**. You can also toggle game sound and store peers.
+- **Chat** (F6) opens the public store lobby. Choose **Join online**, type a message and press Enter to send it. Esc leaves.
 
 ## Optional app links
 

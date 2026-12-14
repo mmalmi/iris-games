@@ -168,3 +168,85 @@ unsafe extern "C" fn iris_mix(audio: *const Audio, pcm: *mut f32, frames: u32) {
 unsafe extern "C" fn iris_audio_free(audio: *mut Audio) {
     drop(unsafe { Box::from_raw(audio) })
 }
+
+use crate::settings::Settings;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_settings_open(root: *const c_char, err: *mut Text) -> *mut Settings {
+    match guard(|| {
+        Settings::open(
+            Path::new(unsafe { string(root)? }),
+            std::env::var_os("IRIS_GAMES_TEST_HOME").is_some(),
+        )
+    }) {
+        Ok(settings) => Box::into_raw(Box::new(settings)),
+        Err(e) => {
+            unsafe { *err = owned(e.to_string()) };
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_settings_update(handle: *mut Settings, command: *const c_char) -> Text {
+    let result = guard(|| {
+        let settings = unsafe { handle.as_mut() }.context("Missing settings")?;
+        let command = unsafe { string(command)? };
+        if !command.is_empty() {
+            settings.apply(command)?;
+        }
+        Ok(json!({
+            "prefs": settings.prefs,
+            "warning": settings.warning,
+        }))
+    });
+    owned(
+        result
+            .unwrap_or_else(|e| json!({"error":e.to_string()}))
+            .to_string(),
+    )
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_settings_close(handle: *mut Settings) {
+    drop(unsafe { Box::from_raw(handle) });
+}
+
+use crate::lobby::Lobby;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_lobby_open(handle: *const Settings) -> *mut Lobby {
+    let Some(settings) = (unsafe { handle.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(Lobby::new(&settings.prefs)))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_lobby_update(handle: *mut Lobby, command: *const c_char) -> Text {
+    let result = guard(|| {
+        let lobby = unsafe { handle.as_mut() }.context("Chat unavailable")?;
+        let command = unsafe { string(command)? };
+        let changed = lobby.poll();
+        match command {
+            "poll" if !changed => return Ok(None),
+            "read" | "poll" => {}
+            "join" => lobby.join()?,
+            _ => lobby.send(
+                command
+                    .strip_prefix("send:")
+                    .context("Unknown chat action")?,
+            )?,
+        }
+        Ok(Some(
+            json!({"name":lobby.name,"connected":lobby.connected,"active":lobby.active(),"lines":lobby.lines,"error":lobby.error}),
+        ))
+    });
+    let row = result.unwrap_or_else(|e| Some(json!({"error":e.to_string()})));
+    row.map_or(ptr::null_mut(), |value| owned(value.to_string()))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_lobby_close(handle: *mut Lobby) {
+    drop(unsafe { Box::from_raw(handle) });
+}

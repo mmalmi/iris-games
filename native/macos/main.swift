@@ -4,6 +4,7 @@ import SwiftUI
 
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private let model = Library()
+  private let settings = GameSettings()
   private var window: NSWindow!
   private var library: NSView!
   private lazy var toolbar = LibraryToolbar(model)
@@ -27,7 +28,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.collectionBehavior = .fullScreenPrimary
     window.acceptsMouseMovedEvents = true
     window.delegate = self
-    library = NSHostingView(rootView: LibraryView(model: model))
+    library = NSHostingView(rootView: LibraryView(model: model, settings: settings))
     window.toolbarStyle = .unified
     window.backgroundColor = NSColor(srgbRed: 0.045, green: 0.049, blue: 0.104, alpha: 1)
     showLibrary()
@@ -59,6 +60,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.contentView = library
     window.title = "Iris Games"
   }
+  @objc private func showSettings() {
+    guard window.attachedSheet == nil, player == nil, model.busy == nil, model.join == nil else {
+      return
+    }
+    settings.presented = true
+  }
   @objc private func find() { if player == nil { toolbar.focus() } }
   private func argument(_ key: String) -> String? {
     let args = CommandLine.arguments
@@ -78,6 +85,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     app.addItem(
       withTitle: "About Iris Games",
       action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    app.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+      .target = self
     app.addItem(.separator())
     app.addItem(
       withTitle: "Hide Iris Games", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -119,7 +128,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   private func libraryController() {
-    guard window.isKeyWindow, player == nil, model.busy == nil, model.join == nil,
+    guard window.isKeyWindow, !settings.presented, player == nil, model.busy == nil,
+      model.join == nil,
       let pad = Gamepad.pad
     else { return }
     let count = model.page == nil ? model.filtered.count : model.listings.count
@@ -184,7 +194,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     button("Resume") {}
     if status?.canInvite == true { button("Copy invite") { self.copyInvite() } }
     if game.webLink != nil { button("Open in browser") { self.openBrowser() } }
-    button(player.muted ? "Sound on" : "Mute") { player.muted.toggle() }
+    button(player.muted ? "Sound on" : "Mute") {
+      self.settings.update("sound")
+      player.muted = self.settings.prefs.muted
+    }
     button("Return to library") { self.finish() }
     alert.beginSheetModal(for: window) { answer in
       let i = answer.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
@@ -210,7 +223,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.titleVisibility = .visible
     window.contentView = view
     window.title = game.manifest.title + "    ·    Shift+Tab for menu"
-    view.start(game, mode: mode)
+    view.start(game, mode: mode, prefs: settings.prefs)
   }
   private func finish(_ message: String? = nil) {
     let saveError = player?.stop()

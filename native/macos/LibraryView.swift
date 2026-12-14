@@ -5,6 +5,8 @@ private let night = Color(red: 0.045, green: 0.049, blue: 0.104)
 
 struct LibraryView: View {
   @ObservedObject var model: Library
+  @ObservedObject var settings: GameSettings
+  @State private var chatting = false
 
   var body: some View {
     VStack(spacing: 0) {
@@ -26,6 +28,23 @@ struct LibraryView: View {
           }.help("Open in browser")
         }
         Spacer()
+        Button {
+          chatting = true
+        } label: {
+          Label("Chat", systemImage: "bubble.left.fill")
+        }.help("Store lobby").disabled(model.busy != nil)
+        Button {
+          settings.presented = true
+        } label: {
+          Label(settings.prefs.account?.name ?? "Sign in", systemImage: "person.crop.circle.fill")
+            .font(.system(size: 13, weight: .medium)).lineLimit(1).frame(
+              maxWidth: 140, alignment: .trailing)
+        }.help("Account and settings").disabled(model.busy != nil)
+        Button {
+          settings.presented = true
+        } label: {
+          Image(systemName: "gearshape.fill").frame(width: 28, height: 28)
+        }.accessibilityLabel("Settings").help("Settings (⌘,)").disabled(model.busy != nil)
         if model.page?.activity != nil {
           Button {
             model.load("#/activity")
@@ -96,6 +115,8 @@ struct LibraryView: View {
     }
     .background(night.ignoresSafeArea()).foregroundStyle(.white).preferredColorScheme(.dark)
     .buttonStyle(.plain)
+    .sheet(isPresented: $chatting) { LobbyView(settings: settings) }
+    .sheet(isPresented: $settings.presented) { SettingsView(settings: settings) }
     .alert(
       "Iris Games",
       isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })

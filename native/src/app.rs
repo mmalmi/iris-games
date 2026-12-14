@@ -23,15 +23,14 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
     } else {
         Some(Address::parse(input)?)
     };
-    let discovery = library
-        .parent()
-        .context("Missing data folder")?
-        .join("Discovery");
+    let root = library.parent().context("Missing data folder")?;
+    let prefs = crate::settings::Preferences::load(root)?;
+    let discovery = root.join("Discovery");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let r = Reader::open(&discovery).await?;
+        let r = Reader::open(&discovery, !prefs.disable_peers).await?;
         let response = tokio::time::timeout(Duration::from_secs(60), async {
             if let Some(address) = address {
                 catalog::resolve(&r, address, library).await

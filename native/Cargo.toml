@@ -27,6 +27,8 @@ nvpn-fips-core = { version = "=0.4.134", features = ["webrtc-transport"] }
 hashtree-fips-transport = {version = "=0.5.8", features = ["webrtc-endpoint"]}
 hex = "0.4"
 rand = "0.8"
+zeroize = "1"
+keyring = { version = "=3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 nostr = { version = "0.44", features = ["nip44"] }
 async-trait = "0.1"
 nostr-pubsub = { version = "=0.1.26", features = ["file-store"] }

@@ -10,7 +10,17 @@ const LILAC: u32 = 0xffffb4c3;
 const MUTED: u32 = 0xffd0b4b1;
 const MINT: u32 = 0xffb5fb98;
 
+#[derive(Copy, Clone, PartialEq, Debug)]
 pub enum Hit {
+    Chat,
+    ChatSubmit,
+    Settings,
+    Create,
+    Switch,
+    Paste,
+    SignOut,
+    Sound,
+    Peers,
     Join,
     Explore,
     Home,
@@ -87,6 +97,37 @@ pub fn waiting((w, h): (u32, u32), font: &Font, title: &str, detail: &str) -> Fr
     }
 }
 
+// Shared geometry for drawing and hit testing the launcher settings.
+fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
+    let prefs = &lib.settings.prefs;
+    let mut rows = vec![
+        (Hit::Settings, [width - 112., 24., 112., 42.], "Done"),
+        (Hit::Create, [0., 167., 154., 42.], "Create profile"),
+        (Hit::Paste, [164., 167., 166., 42.], "Paste secret key"),
+        (Hit::Sound, [0., 239., width, 50.], "Game sound"),
+        (
+            Hit::Peers,
+            [0., 297., width, 50.],
+            "Use peers for store downloads",
+        ),
+    ];
+    if prefs.profiles.len() > 1 || (prefs.account().is_none() && !prefs.profiles.is_empty()) {
+        rows.push((
+            Hit::Switch,
+            [340., 167., 137., 42.],
+            if prefs.account().is_some() {
+                "Switch profile"
+            } else {
+                "Sign in"
+            },
+        ));
+    }
+    if prefs.account().is_some() {
+        rows.push((Hit::SignOut, [width - 105., 167., 105., 42.], "Sign out"));
+    }
+    rows
+}
+
 pub struct Layout {
     left: f32,
     width: f32,
@@ -117,6 +158,24 @@ impl Layout {
         if xx < 0. || xx >= self.width {
             return None;
         }
+        if lib.lobby.is_some() {
+            return if (24.0..69.).contains(&y) && xx > self.width - 110. {
+                Some(Hit::Chat)
+            } else if (self.bottom - 109. ..self.bottom - 61.).contains(&y)
+                && xx > self.width - 136.
+            {
+                Some(Hit::ChatSubmit)
+            } else {
+                None
+            };
+        }
+        if lib.options {
+            return actions(lib, self.width)
+                .into_iter()
+                .find_map(|(hit, [l, t, w, h], _)| {
+                    ((l..l + w).contains(&xx) && (t..t + h).contains(&y)).then_some(hit)
+                });
+        }
         if lib.invitation().is_some() {
             return match (xx, y) {
                 (0.0..=180., 255.0..=303.) => Some(Hit::Join),
@@ -124,11 +183,12 @@ impl Layout {
                 _ => None,
             };
         }
-        if (24.0..69.).contains(&y) && xx > self.width - 224. {
-            return Some(if xx > self.width - 112. {
-                Hit::Explore
-            } else {
-                Hit::Home
+        if (24.0..69.).contains(&y) && xx > self.width - 360. {
+            return Some(match ((self.width - xx) / 90.) as usize {
+                0 => Hit::Settings,
+                1 => Hit::Chat,
+                2 => Hit::Explore,
+                _ => Hit::Home,
             });
         }
         if (86.0..140.).contains(&y) && xx > self.width - 84. {
@@ -159,7 +219,172 @@ impl Layout {
         p.rect([0., 0., x * 2. + w, self.bottom], INK);
         p.pixel(x, 28., 5., [28, 54, 99, 65, 99, 54, 28], LILAC);
         p.pixel(x + 10., 38., 2., [8, 8, 28, 127, 28, 8, 8], MINT);
-        p.text(x + 48., 25., 30., WHITE, "Iris Games", w - 275.);
+        p.text(
+            x + 48.,
+            25.,
+            30.,
+            WHITE,
+            if lib.options {
+                "Settings"
+            } else {
+                "Iris Games"
+            },
+            w - 380.,
+        );
+        if let Some(room) = &lib.lobby {
+            let end = self.bottom - 109.;
+            p.rect([right - 110., 24., 110., 42.], PANEL);
+            p.text(
+                right - 85.,
+                35.,
+                16.,
+                WHITE,
+                if room.active() { "Leave" } else { "Done" },
+                78.,
+            );
+            p.text(
+                x,
+                89.,
+                18.,
+                LILAC,
+                &format!("Store lobby   ·   Public chat as {}", room.name),
+                w,
+            );
+            if room.connected {
+                let count = ((end - 135.) / 32.) as usize;
+                for (i, line) in room
+                    .lines
+                    .iter()
+                    .skip(room.lines.len().saturating_sub(count))
+                    .enumerate()
+                {
+                    p.text(
+                        x,
+                        133. + i as f32 * 32.,
+                        16.,
+                        WHITE,
+                        &format!("{}   {}", line.name, line.text),
+                        w,
+                    );
+                }
+                p.rect([x, end, w - 146., 48.], PANEL);
+                p.text(
+                    x + 16.,
+                    end + 14.,
+                    16.,
+                    WHITE,
+                    if lib.draft.is_empty() {
+                        "Message"
+                    } else {
+                        &lib.draft
+                    },
+                    w - 178.,
+                );
+            } else {
+                p.text(
+                    x,
+                    137.,
+                    16.,
+                    MUTED,
+                    "Everyone can read your messages. Chat uses a temporary key.",
+                    w,
+                );
+            }
+            p.rect([right - 136., end, 136., 48.], MINT);
+            p.text(
+                right - 118.,
+                end + 14.,
+                16.,
+                INK,
+                if room.connected {
+                    "Send"
+                } else if room.active() {
+                    "Connecting…"
+                } else {
+                    "Join online"
+                },
+                115.,
+            );
+            p.text(
+                x,
+                self.bottom - 42.,
+                15.,
+                LILAC,
+                if lib.notice.is_empty() {
+                    room.error.as_deref().unwrap_or("Esc to return")
+                } else {
+                    &lib.notice
+                },
+                w,
+            );
+            return Frame {
+                flags: 1,
+                hud: p.hud,
+                ..Default::default()
+            };
+        }
+        if lib.options {
+            let prefs = &lib.settings.prefs;
+            let (name, detail) = match prefs.account() {
+                Some(profile) => (profile.name.as_str(), profile.npub.as_str()),
+                None => (
+                    "Playing as guest",
+                    "Create a local profile or sign in with your Nostr secret key.",
+                ),
+            };
+            p.text(x, 89., 22., WHITE, name, w);
+            p.text(x, 124., 15., MUTED, detail, w);
+            for (hit, [l, t, width, height], label) in actions(lib, w) {
+                let primary =
+                    hit == Hit::Switch || (hit == Hit::Create && prefs.account().is_none());
+                p.rect(
+                    [x + l, t, width, height],
+                    if primary { MINT } else { PANEL },
+                );
+                p.text(
+                    x + l + 18.,
+                    t + (height - 20.) / 2.,
+                    16.,
+                    if primary { INK } else { WHITE },
+                    label,
+                    width - 22.,
+                );
+                let on = match hit {
+                    Hit::Sound => !prefs.muted,
+                    Hit::Peers => !prefs.disable_peers,
+                    _ => continue,
+                };
+                p.text(
+                    right - 60.,
+                    t + 15.,
+                    16.,
+                    if on { MINT } else { MUTED },
+                    if on { "On" } else { "Off" },
+                    60.,
+                );
+            }
+            p.text(
+                x,
+                359.,
+                15.,
+                MUTED,
+                "With peers off, the store uses only relays and mirrors.",
+                w,
+            );
+            let hint = if lib.notice.is_empty() {
+                lib.settings.warning.as_deref().unwrap_or(
+                    "Profiles stay on this device. Keys are saved in the system keychain.",
+                )
+            } else {
+                &lib.notice
+            };
+            p.text(x, self.bottom - 45., 15., LILAC, hint, w);
+            return Frame {
+                flags: 1,
+                hud: p.hud,
+                ..Default::default()
+            };
+        }
         if let Some(title) = lib.invitation() {
             p.text(x, 108., 17., LILAC, "Multiplayer invitation", w);
             p.text(x, 142., 28., WHITE, title, w);
@@ -181,14 +406,17 @@ impl Layout {
                 ..Default::default()
             };
         }
-        for (i, name) in ["Library", "Explore"].iter().enumerate() {
-            let l = right - 224. + i as f32 * 112.;
+        for (i, name) in ["Library", "Explore", "Chat", "Settings"]
+            .iter()
+            .enumerate()
+        {
+            let l = right - 360. + i as f32 * 90.;
             let current = lib.title == *name;
             if current {
-                p.rect([l, 24., 112., 42.], PANEL)
+                p.rect([l, 24., 90., 42.], PANEL)
             }
             p.text(
-                l + 24.,
+                l + 14.,
                 35.,
                 16.,
                 if current { MINT } else { MUTED },

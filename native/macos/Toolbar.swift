@@ -123,9 +123,9 @@ final class LibraryToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegate {
       item.view = search
       item.visibilityPriority = .high
     case activity:
-      item.label = "Activity and chat"
+      item.label = "Recent activity"
       item.image = NSImage(
-        systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: item.label)
+        systemSymbolName: "waveform.path.ecg", accessibilityDescription: item.label)
       item.action = #selector(showActivity)
     case add:
       item.label = "Add game"

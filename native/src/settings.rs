@@ -1,0 +1,264 @@
+//! Device profiles never publish metadata. Only public IDs and settings go
+//! into the app's data directory. Games receive neither keys nor account IDs.
+use anyhow::{Context, Result, bail, ensure};
+use nostr::{
+    Keys, PublicKey, SecretKey,
+    nips::nip19::{FromBech32, ToBech32},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::Read,
+    path::{Path, PathBuf},
+};
+use zeroize::Zeroizing;
+
+const MAX_PROFILES: usize = 32;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Profile {
+    pub npub: String,
+    pub name: String,
+}
+
+impl Profile {
+    fn new(key: PublicKey) -> Result<Self> {
+        Ok(Self {
+            npub: key.to_bech32()?,
+            name: crate::names::fallback(key),
+        })
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub profiles: Vec<Profile>,
+    pub selected: Option<String>,
+    pub muted: bool,
+    pub disable_peers: bool,
+}
+
+impl Preferences {
+    pub fn load(root: &Path) -> Result<Self> {
+        let path = root.join("settings.json");
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(file.metadata()?.len() <= 8192, "Invalid settings file");
+        let mut prefs: Self = serde_json::from_reader(file.take(8193))?;
+        ensure!(prefs.profiles.len() <= MAX_PROFILES, "Invalid profile list");
+        for profile in &mut prefs.profiles {
+            *profile = Profile::new(PublicKey::from_bech32(&profile.npub)?)?;
+        }
+        ensure!(
+            prefs.selected.is_none() || prefs.account().is_some(),
+            "Invalid selection"
+        );
+        Ok(prefs)
+    }
+
+    pub fn account(&self) -> Option<&Profile> {
+        let selected = self.selected.as_ref()?;
+        self.profiles.iter().find(|p| &p.npub == selected)
+    }
+
+    pub fn saves(&self, guest: &Path) -> PathBuf {
+        match self.account() {
+            Some(account) => guest.join(&account.npub),
+            None => guest.to_owned(),
+        }
+    }
+}
+
+// Use an isolated, memory-only vault for smoke tests and disposable UI profiles.
+// Never fall back to writing secrets in a preferences file.
+enum Vault {
+    System,
+    Temporary(HashMap<String, Keys>),
+}
+
+fn entry(npub: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new("to.iris.games", npub).context("Could not open your system keychain")
+}
+
+impl Vault {
+    fn put(&mut self, npub: &str, keys: Keys) -> Result<()> {
+        match self {
+            Self::Temporary(map) => {
+                map.insert(npub.into(), keys);
+            }
+            Self::System => {
+                let password = Zeroizing::new(keys.secret_key().to_bech32()?);
+                entry(npub)?
+                    .set_password(&password)
+                    .context("Unlock your system keychain to save a profile")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn get(&self, npub: &str) -> Result<Keys> {
+        let keys = match self {
+            Self::Temporary(map) => map.get(npub).cloned().context("Missing profile")?,
+            Self::System => {
+                let raw = Zeroizing::new(
+                    entry(npub)?
+                        .get_password()
+                        .context("Unlock your keychain or sign in again")?,
+                );
+                Keys::new(SecretKey::from_bech32(&raw).context("Invalid saved key")?)
+            }
+        };
+        ensure!(
+            keys.public_key().to_bech32()? == npub,
+            "Saved key does not match this profile"
+        );
+        Ok(keys)
+    }
+}
+
+pub struct Settings {
+    root: PathBuf,
+    pub prefs: Preferences,
+    vault: Vault,
+    pub warning: Option<String>,
+}
+
+impl Settings {
+    pub fn open(root: &Path, isolated: bool) -> Result<Self> {
+        Self::with_vault(
+            root,
+            if isolated {
+                Vault::Temporary(HashMap::new())
+            } else {
+                Vault::System
+            },
+        )
+    }
+
+    fn with_vault(root: &Path, vault: Vault) -> Result<Self> {
+        let mut settings = Self {
+            root: root.into(),
+            prefs: Preferences::load(root)?,
+            vault,
+            warning: None,
+        };
+        if !root.join("settings.json").exists() {
+            if let Err(e) = settings.apply("create") {
+                settings.warning = Some(format!("Playing as guest. {e}"));
+            }
+        } else if let Some(selected) = &settings.prefs.selected
+            && let Err(e) = settings.vault.get(selected)
+        {
+            settings.prefs.selected = None;
+            settings.warning = Some(e.to_string());
+        }
+        Ok(settings)
+    }
+
+    pub fn apply(&mut self, command: &str) -> Result<()> {
+        let mut next = self.prefs.clone();
+        match command {
+            "sound" => next.muted = !next.muted,
+            "peers" => next.disable_peers = !next.disable_peers,
+            "signout" => next.selected = None,
+            _ if command.starts_with("select:") => {
+                let npub = &command[7..];
+                ensure!(
+                    next.profiles.iter().any(|p| p.npub == npub),
+                    "Unknown profile"
+                );
+                self.vault.get(npub)?;
+                next.selected = Some(npub.into());
+            }
+            _ => {
+                let keys = if command == "create" {
+                    Keys::generate()
+                } else if let Some(raw) = command.strip_prefix("import:") {
+                    let key = raw.trim();
+                    ensure!(
+                        key.len() == 63 && key.starts_with("nsec1"),
+                        "Enter a Nostr secret key starting with nsec1"
+                    );
+                    Keys::new(
+                        SecretKey::from_bech32(key)
+                            .map_err(|_| anyhow::anyhow!("Check your secret key"))?,
+                    )
+                } else {
+                    bail!("Unknown settings action")
+                };
+                let profile = Profile::new(keys.public_key())?;
+                next.profiles.retain(|p| p.npub != profile.npub);
+                ensure!(next.profiles.len() < MAX_PROFILES, "Profile limit reached");
+                self.vault.put(&profile.npub, keys)?;
+                next.selected = Some(profile.npub.clone());
+                next.profiles.insert(0, profile);
+            }
+        }
+        std::fs::create_dir_all(&self.root)?;
+        let file = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(&file, &next)?;
+        file.persist(self.root.join("settings.json"))?;
+        self.prefs = next;
+        self.warning = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn first_launch_is_local_and_sign_out_survives_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let guest = dir.path().join("saves");
+        let mut s = Settings::open(dir.path(), true)?;
+        let first = s.prefs.account().unwrap().clone();
+        assert_eq!(
+            first.name,
+            crate::names::fallback(PublicKey::from_bech32(&first.npub)?)
+        );
+        s.apply("sound")?;
+        s.apply("peers")?;
+        let mut s = Settings::with_vault(dir.path(), s.vault)?;
+        assert_eq!(s.prefs.saves(&guest), guest.join(&first.npub));
+        assert!(s.prefs.muted && s.prefs.disable_peers);
+        s.apply("create")?;
+        assert_ne!(s.prefs.saves(&guest), guest.join(&first.npub));
+        s.apply("signout")?;
+        let mut s = Settings::with_vault(dir.path(), s.vault)?;
+        assert!(s.prefs.account().is_none());
+        assert_eq!(s.prefs.saves(&guest), guest);
+        assert_eq!(s.prefs.profiles.len(), 2);
+        s.apply(&format!("select:{}", first.npub))?;
+        assert_eq!(s.prefs.saves(&guest), guest.join(&first.npub));
+        Ok(())
+    }
+
+    #[test]
+    fn import_is_private_and_never_treats_a_public_key_as_a_login() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = Settings::open(dir.path(), true)?;
+        let keys = Keys::generate();
+        let secret = keys.secret_key().to_bech32()?;
+        let npub = keys.public_key().to_bech32()?;
+        for invalid in [&npub[..], "nsec1invalid", "../saves"] {
+            assert!(s.apply(&format!("import:{invalid}")).is_err());
+            assert!(s.apply(&format!("select:{invalid}")).is_err());
+        }
+        for _ in 0..2 {
+            s.apply(&format!("import:{secret}"))?;
+        }
+        assert_eq!(s.prefs.profiles.len(), 2);
+        assert_eq!(s.prefs.account().unwrap().npub, npub);
+        let text = std::fs::read_to_string(dir.path().join("settings.json"))?;
+        assert!(!text.contains("nsec") && !text.contains(&keys.secret_key().to_secret_hex()));
+        let mut locked = Settings::open(dir.path(), true)?;
+        assert!(locked.prefs.account().is_none());
+        assert!(locked.apply(&format!("select:{npub}")).is_err());
+        Ok(())
+    }
+}

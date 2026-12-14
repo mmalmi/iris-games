@@ -14,7 +14,7 @@ private final class Samples {
 }
 
 // AVFoundation retains Samples through the final render callback, even after the window closes.
-private func startAudio(_ player: UnsafeMutableRawPointer) -> AVAudioEngine? {
+private func startAudio(_ player: UnsafeMutableRawPointer, muted: Bool) -> AVAudioEngine? {
   guard let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)
   else { return nil }
   let engine = AVAudioEngine()
@@ -36,7 +36,7 @@ private func startAudio(_ player: UnsafeMutableRawPointer) -> AVAudioEngine? {
   }
   engine.attach(node)
   engine.connect(node, to: engine.mainMixerNode, format: format)
-  engine.mainMixerNode.outputVolume = 0.4
+  engine.mainMixerNode.outputVolume = muted ? 0 : 0.4
   do {
     try engine.start()
     return engine
@@ -122,7 +122,10 @@ final class PlayerView: NSView {
     let peers, role: Int
     var canInvite: Bool { connected && (role == 1 || invite.hasPrefix("#world=")) }
   }
-  func start(_ item: Game, mode: String) {
+  func start(_ item: Game, mode: String, prefs: Preferences) {
+    muted = prefs.muted
+    var saves = Library.store.appendingPathComponent("Saves")
+    if let account = prefs.account { saves.appendPathComponent(account.npub) }
     game = item
     online = !mode.isEmpty
     wantsLayer = true
@@ -131,7 +134,7 @@ final class PlayerView: NSView {
     guard
       let p = iris_open(
         Unmanaged.passUnretained(self).toOpaque(), item.path,
-        Library.store.appendingPathComponent("Saves").path, mode, font, item.id, &error)
+        saves.path, mode, font, item.id, &error)
     else {
       onExit?(error.map(takeString) ?? "Could not open game")
       return
@@ -141,7 +144,7 @@ final class PlayerView: NSView {
     display = clock
     clock.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
     clock.add(to: .main, forMode: .common)
-    audio = startAudio(p)
+    audio = startAudio(p, muted: muted)
     window?.makeFirstResponder(self)
   }
   @discardableResult func stop() -> String? {

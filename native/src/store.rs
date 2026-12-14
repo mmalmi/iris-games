@@ -118,23 +118,27 @@ pub struct Reader {
 }
 impl Reader {
     pub async fn new() -> Result<Self> {
-        Self::start(None).await
+        Self::start(None, true).await
     }
 
-    pub async fn open(root: &Path) -> Result<Self> {
+    pub async fn open(root: &Path, use_peers: bool) -> Result<Self> {
         // A locked or damaged optional cache must not break reading a game.
-        Self::start(events::open(root).await.ok()).await
+        Self::start(events::open(root).await.ok(), use_peers).await
     }
 
-    async fn start(cache: Option<Arc<FileEventBus>>) -> Result<Self> {
+    async fn start(cache: Option<Arc<FileEventBus>>, use_peers: bool) -> Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
             .build()?;
-        let peers = timeout(Duration::from_secs(3), Peers::start(cache.clone()))
-            .await
-            .ok()
-            .and_then(Result::ok);
+        let peers = if use_peers {
+            timeout(Duration::from_secs(3), Peers::start(cache.clone()))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
         Ok(Self {
             peers,
             cache,

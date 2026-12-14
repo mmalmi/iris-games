@@ -28,6 +28,10 @@ struct Pending {
 }
 
 pub struct Library {
+    pub settings: iris_games::settings::Settings,
+    pub options: bool,
+    pub lobby: Option<iris_games::lobby::Lobby>,
+    pub draft: String,
     root: PathBuf,
     pub title: String,
     pub query: String,
@@ -117,8 +121,15 @@ impl Library {
         }
     }
 
-    pub fn new(root: PathBuf) -> Result<Self> {
+    pub fn new(root: PathBuf, isolated: bool) -> Result<Self> {
         let mut this = Self {
+            settings: iris_games::settings::Settings::open(
+                root.parent().context("Missing data folder")?,
+                isolated,
+            )?,
+            options: false,
+            lobby: None,
+            draft: String::new(),
             root,
             title: String::new(),
             query: String::new(),
@@ -340,7 +351,7 @@ impl Library {
 fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
     use serde_json::json;
     let temp = tempfile::tempdir()?;
-    let mut lib = Library::new(temp.path().join("library"))?;
+    let mut lib = Library::new(temp.path().join("library"), true)?;
     let package = Package::from_files(
         [
             (

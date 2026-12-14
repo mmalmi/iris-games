@@ -16,3 +16,12 @@ char *iris_close(void *player);
 void *iris_audio(void *player);
 void iris_mix(void *audio, float *stereo, uint32_t frames);
 void iris_audio_free(void *audio);
+
+// Main-thread only. One owner per application session.
+void *iris_settings_open(const char *root, char **error);
+char *iris_settings_update(void *settings, const char *command);
+void iris_settings_close(void *settings);
+
+void *iris_lobby_open(const void *settings);
+char *iris_lobby_update(void *lobby, const char *command);
+void iris_lobby_close(void *lobby);
