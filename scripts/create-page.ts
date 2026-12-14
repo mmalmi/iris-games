@@ -211,6 +211,18 @@ export function extractBundleHeadTags(indexHtml: string): string {
   return kept.join('\n    ')
 }
 
+export function extractCreatePreloadTags(assetFiles: Iterable<string>): string {
+  const tags: string[] = ['<link rel="preload" as="image" href="/games.svg" />']
+  for (const fileName of [...assetFiles].sort()) {
+    if (/^assets\/(Games|CreateGame)-[\w-]+\.js$/.test(fileName)) {
+      tags.push(`<link rel="modulepreload" crossorigin href="/${fileName}" />`)
+    } else if (/^assets\/(Games|CreateGame)-[\w-]+\.css$/.test(fileName)) {
+      tags.push(`<link rel="stylesheet" crossorigin href="/${fileName}" />`)
+    }
+  }
+  return tags.join('\n    ')
+}
+
 export function renderCreatePageHtml(
   data: ReturnType<typeof createGuideData>,
   bundleHeadTags = '',
@@ -271,6 +283,25 @@ export function renderCreatePageHtml(
       .static-create .table-wrap { overflow-x: auto; }
       .static-create table { width: 100%; border-collapse: collapse; }
       .static-create th, .static-create td { padding: 8px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.13); text-align: left; }
+      @media (scripting: enabled) {
+        .static-create {
+          opacity: 0;
+          height: 0;
+          padding: 0;
+          overflow: hidden;
+          pointer-events: none;
+          animation: static-create-reveal 0s linear 2.5s forwards;
+        }
+      }
+      @keyframes static-create-reveal {
+        to {
+          opacity: 1;
+          height: auto;
+          padding: 28px 20px 72px;
+          overflow: visible;
+          pointer-events: auto;
+        }
+      }
     </style>
   </head>
   <body style="margin: 0; background: #070921; color: #fff">

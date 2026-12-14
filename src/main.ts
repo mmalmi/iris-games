@@ -27,9 +27,20 @@ if (!location.hash) {
 }
 
 const initialRoute = classifyRoute(location)
-const initialStore =
-  initialRoute.kind === 'library' ? (await import('./Games.svelte')).default : null
+const [initialStore, initialSubView] =
+  initialRoute.kind === 'library'
+    ? await Promise.all([
+        import('./Games.svelte').then((m) => m.default),
+        initialRoute.view === 'create'
+          ? import('./CreateGame.svelte').then((m) => ({ view: 'create' as const, component: m.default }))
+          : initialRoute.view === 'settings'
+            ? import('./Settings.svelte').then((m) => ({ view: 'settings' as const, component: m.default }))
+            : initialRoute.view === 'listing'
+              ? import('./GameListing.svelte').then((m) => ({ view: 'listing' as const, component: m.default }))
+              : Promise.resolve(null),
+      ])
+    : [null, null]
 
 const target = document.getElementById('app')!
 target.replaceChildren()
-mount(Shell, { target, props: { initialStore } })
+mount(Shell, { target, props: { initialStore, initialSubView } })

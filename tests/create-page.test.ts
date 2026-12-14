@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import {
   buildCreateOutputs,
   extractBundleHeadTags,
+  extractCreatePreloadTags,
   renderMarkdown,
   rewriteDocHref,
 } from '../scripts/create-page.ts'
@@ -57,6 +58,21 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   assert.ok(html.includes('property="og:image" content="https://games.iris.to/og-image.webp"'))
   assert.ok(html.includes('"@type":"TechArticle"'))
   assert.ok(html.includes('src="/assets/index-12345678.js"'))
+  assert.ok(html.includes('@media (scripting: enabled)'))
+
+  const preloadTags = extractCreatePreloadTags([
+    'assets/Games-12345678.js',
+    'assets/Games-abcdefgh.css',
+    'assets/CreateGame-87654321.js',
+    'assets/CreateGame-hgfedcba.css',
+    'assets/Sandbox-00000000.js',
+  ])
+  assert.ok(preloadTags.includes('<link rel="preload" as="image" href="/games.svg" />'))
+  assert.ok(preloadTags.includes('<link rel="modulepreload" crossorigin href="/assets/Games-12345678.js" />'))
+  assert.ok(preloadTags.includes('<link rel="stylesheet" crossorigin href="/assets/Games-abcdefgh.css" />'))
+  assert.ok(preloadTags.includes('<link rel="modulepreload" crossorigin href="/assets/CreateGame-87654321.js" />'))
+  assert.ok(preloadTags.includes('<link rel="stylesheet" crossorigin href="/assets/CreateGame-hgfedcba.css" />'))
+  assert.equal(preloadTags.includes('Sandbox'), false)
 
   // No broken relative ../ paths survive in rendered HTML or create.md.
   assert.equal(html.includes('href="../'), false)

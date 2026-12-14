@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, type Component } from 'svelte'
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
@@ -68,7 +68,37 @@
     | undefined = undefined
   export let routeTick = 0
   export let hasBackgroundGame = false
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  export let initialSubView: { view: 'create' | 'settings' | 'listing'; component: Component<any> } | null = null
   let lastRouteTick = routeTick
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let createComponent: Component<any> | null = initialSubView?.view === 'create' ? initialSubView.component : null
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let settingsComponent: Component<any> | null = initialSubView?.view === 'settings' ? initialSubView.component : null
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let listingComponent: Component<any> | null = initialSubView?.view === 'listing' ? initialSubView.component : null
+  let createLoadError = false
+  let settingsLoadError = false
+  let listingLoadError = false
+
+  function ensureSubViewLoaded(target: StoreView) {
+    if (target === 'create' && !createComponent) {
+      createLoadError = false
+      void import('./CreateGame.svelte')
+        .then((m) => (createComponent = m.default))
+        .catch(() => (createLoadError = true))
+    } else if (target === 'settings' && !settingsComponent) {
+      settingsLoadError = false
+      void import('./Settings.svelte')
+        .then((m) => (settingsComponent = m.default))
+        .catch(() => (settingsLoadError = true))
+    } else if (target === 'listing' && !listingComponent) {
+      listingLoadError = false
+      void import('./GameListing.svelte')
+        .then((m) => (listingComponent = m.default))
+        .catch(() => (listingLoadError = true))
+    }
+  }
   type StoreView = 'store' | 'listing' | 'settings' | 'create'
   function tryParseListing(search: string): ListingAddress | null {
     try {
@@ -118,6 +148,7 @@
       ensureCatalogStarted()
     }
   }
+  $: ensureSubViewLoaded(view)
   $: if (routeTick !== lastRouteTick) {
     lastRouteTick = routeTick
     syncRouteFromLocation()
@@ -663,11 +694,9 @@
   </header>
   <div class="rail page">
     {#if view === 'settings'}
-      {#await import('./Settings.svelte')}
-        <div class="view-loading" aria-busy="true"></div>
-      {:then Settings}
+      {#if settingsComponent}
         <svelte:component
-          this={Settings.default}
+          this={settingsComponent}
           viewer={activeViewer}
           {sort}
           catalogGames={allGames}
@@ -676,28 +705,28 @@
           onOpenListing={openListingByAddress}
           onSignIn={() => social.show('login')}
         />
-      {:catch}
+      {:else if settingsLoadError}
         <p role="alert">Couldn’t load Settings. Refresh to try again.</p>
-      {/await}
-    {:else if view === 'create'}
-      {#await import('./CreateGame.svelte')}
+      {:else}
         <div class="view-loading" aria-busy="true"></div>
-      {:then CreateGame}
+      {/if}
+    {:else if view === 'create'}
+      {#if createComponent}
         <svelte:component
-          this={CreateGame.default}
+          this={createComponent}
           {opening}
           error={message}
           onOpenFolder={() => picker.click()}
         />
-      {:catch}
+      {:else if createLoadError}
         <p role="alert">Couldn’t load the Add game guide. Refresh to try again.</p>
-      {/await}
-    {:else if view === 'listing'}
-      {#await import('./GameListing.svelte')}
+      {:else}
         <div class="view-loading" aria-busy="true"></div>
-      {:then GameListing}
+      {/if}
+    {:else if view === 'listing'}
+      {#if listingComponent}
         <svelte:component
-          this={GameListing.default}
+          this={listingComponent}
           address={listingAddress}
           game={activeListingGame}
           viewer={activeViewer}
@@ -711,9 +740,11 @@
           onInvite={inviteForGame}
           onOpenProfile={openProfileCard}
         />
-      {:catch}
+      {:else if listingLoadError}
         <p role="alert">Couldn’t load this game listing. Refresh to try again.</p>
-      {/await}
+      {:else}
+        <div class="view-loading" aria-busy="true"></div>
+      {/if}
     {:else}
     <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
       <SwipeCarousel

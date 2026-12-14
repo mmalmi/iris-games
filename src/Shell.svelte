@@ -36,7 +36,15 @@
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let { initialStore = null }: { initialStore?: Component<any> | null } = $props()
+  type InitialSubView = { view: 'create' | 'settings' | 'listing'; component: Component<any> }
+  let {
+    initialStore = null,
+    initialSubView = null,
+  }: {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    initialStore?: Component<any> | null
+    initialSubView?: InitialSubView | null
+  } = $props()
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let storeComponent = $state.raw<Component<any> | null>(untrack(() => initialStore))
@@ -428,6 +436,7 @@
       {navigate}
       {resumeGame}
       {routeTick}
+      {initialSubView}
       hasBackgroundGame={Boolean(activePlayer && playerMinimized)}
     />
   </div>

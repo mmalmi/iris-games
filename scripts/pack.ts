@@ -2,7 +2,7 @@ import { sha256, toHex } from '@hashtree/core'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
-import { buildCreateOutputs, createGuideData, extractBundleHeadTags } from './create-page.ts'
+import { buildCreateOutputs, createGuideData, extractBundleHeadTags, extractCreatePreloadTags } from './create-page.ts'
 import { featuredPacks } from './featured.ts'
 import { dataProject, sandboxProject } from './game-pack.ts'
 
@@ -86,10 +86,12 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
     generateBundle() {
       for (const [fileName, source] of outputs) this.emitFile({ type: 'asset', fileName, source })
     },
-    writeBundle(options) {
+    writeBundle(options, bundle) {
       const dir = options.dir ?? 'dist'
       const indexSource = readFileSync(join(dir, 'index.html'), 'utf8')
-      const headTags = extractBundleHeadTags(indexSource)
+      const headTags = [extractBundleHeadTags(indexSource), extractCreatePreloadTags(Object.keys(bundle))]
+        .filter(Boolean)
+        .join('\n    ')
       if (!headTags.includes('<script type="module"')) {
         throw Error('Failed to extract app entry script from built index.html.')
       }

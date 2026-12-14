@@ -217,3 +217,55 @@ test('copy buttons retain their width and sibling alignment when clicked', async
   expect(Math.abs(inviteAfter.width - inviteBefore.width)).toBeLessThanOrEqual(0.5)
   expect(Math.abs(inviteAfter.height - inviteBefore.height)).toBeLessThanOrEqual(0.5)
 })
+
+test('/create mounts directly into the full guide without flashing static fallback or blank loading shell', async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  await page.routeWebSocket('**/*', (ws) => {
+    ws.onMessage((raw) => {
+      const [type, id] = JSON.parse(String(raw))
+      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  // Delay JS assets to expose any pre-hydration static flash or post-header lazy loading flash.
+  await page.route('**/assets/*.js', async (route) => {
+    await new Promise((r) => setTimeout(r, 120))
+    await route.continue()
+  })
+
+  await page.goto('/create', { waitUntil: 'domcontentloaded' })
+  // Before JS mounts, static fallback must be collapsed/hidden for scripted browsers.
+  const preMount = await page.evaluate(() => {
+    const el = document.querySelector('.static-create')
+    if (!el) return null
+    const cs = getComputedStyle(el)
+    return { opacity: cs.opacity, height: el.getBoundingClientRect().height }
+  })
+  if (preMount) {
+    expect(preMount.opacity).toBe('0')
+    expect(preMount.height).toBe(0)
+  }
+
+  // The moment header mounts, CreateGame must already be mounted with zero .view-loading flash.
+  await page.waitForSelector('header')
+  const firstMount = await page.evaluate(() => ({
+    hasHeader: Boolean(document.querySelector('header')),
+    hasCreateRoot: Boolean(document.querySelector('.create-root')),
+    hasLoading: Boolean(document.querySelector('.view-loading')),
+  }))
+  expect(firstMount).toEqual({ hasHeader: true, hasCreateRoot: true, hasLoading: false })
+
+  // Non-JS clients still see the full static guide immediately.
+  const noJsCtx = await browser.newContext({ javaScriptEnabled: false })
+  try {
+    const noJsPage = await noJsCtx.newPage()
+    await noJsPage.goto(baseURL + '/create')
+    const staticBox = await noJsPage.locator('.static-create').boundingBox()
+    expect(staticBox?.height ?? 0).toBeGreaterThan(200)
+    await expect(noJsPage.locator('.static-create h1')).toContainText('Create and publish a game on Iris Games')
+  } finally {
+    await noJsCtx.close()
+  }
+})
