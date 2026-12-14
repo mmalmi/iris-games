@@ -1,21 +1,18 @@
 import { constants, copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { packHaps } from './haps-pack.ts'
-import { buildGame, dataProject, sandboxProject } from './game-pack.ts'
+import { dataProject, sandboxProject } from './game-pack.ts'
 
 const usage = `pnpm games new <projectDir>
 pnpm games check <projectDir>
 pnpm games export <projectDir> [outputDir]
-pnpm games build <projectDir> [outputDir]
 pnpm games pack <projectDir> <catalogDir>
 pnpm games dev <projectDir>
 pnpm games mirror <outputDir>
 
-Export writes only runtime files. Build also packages Worlds as Hashtree blocks.
+Supports wasm-v1 sandbox packages (game.json + game.wasm + optional assets) and pond-v1 data games.
 Pack uses the Haps CLI and your local publisher key. It never publishes.
-Run pnpm physics once for the bundled engine. A project's own physics.wasm takes precedence.
-Compile only trusted rules.rs sources. To check a binary, supply rules.wasm without rules.rs.
-The build destination defaults to <projectDir>/dist. Use a fresh directory for each build.`
+The export destination defaults to <projectDir>/dist. Use a fresh directory for each export.`
 
 async function fresh(path: string) {
   await mkdir(dirname(path), { recursive: true })
@@ -26,10 +23,10 @@ async function main() {
   const [command, project, dest, ...rest] = process.argv.slice(2)
   if (!command || command === '--help' || command === '-h') return console.log(usage)
   if (
-    !['new', 'check', 'build', 'export', 'dev', 'pack', 'mirror'].includes(command) ||
+    !['new', 'check', 'export', 'dev', 'pack', 'mirror'].includes(command) ||
     !project ||
     (command === 'pack' && !dest) ||
-    (dest !== undefined && (!['build', 'export', 'pack'].includes(command) || !dest)) ||
+    (dest !== undefined && (!['export', 'pack'].includes(command) || !dest)) ||
     rest.length
   )
     throw Error(usage)
@@ -48,9 +45,7 @@ async function main() {
   }
   if (command === 'new') {
     await fresh(dir)
-    for (const file of ['game.json', 'world.json', 'rules.rs']) {
-      await copyFile(join('examples/star-run', file), join(dir, file), constants.COPYFILE_EXCL)
-    }
+    await copyFile(join('examples/pond-hop', 'game.json'), join(dir, 'game.json'), constants.COPYFILE_EXCL)
     const name = basename(dir)
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, '-')
@@ -59,10 +54,10 @@ async function main() {
       join(dir, 'haps.toml'),
       'name = "' +
         name +
-        '"\nversion = "0.1.0"\ntarget = "iris-game-v1"\ndescription = "A planet challenge."\n',
+        '"\nversion = "0.1.0"\ntarget = "iris-game-v1"\ndescription = "A browser game for Iris Games."\n',
       { flag: 'wx' },
     )
-    console.log('Created a game. Run pnpm physics once, then pnpm games dev ' + JSON.stringify(project))
+    console.log('Created a starter game. Run pnpm games dev ' + JSON.stringify(project))
     return
   }
 
@@ -71,53 +66,29 @@ async function main() {
     const { createServer } = await import('vite')
     const port = process.env.PORT ? Number(process.env.PORT) : undefined
     const server = await createServer({ server: { host: '127.0.0.1', port } })
-    // The Vite plugin compiles the project. Print the exact root it serves.
     await server.listen()
     console.log(server.resolvedUrls!.local[0] + JSON.parse(server.config.define!.__DEV_GAME__))
     return
   }
   const data = dataProject(dir)
   const sandbox = data ? undefined : sandboxProject(dir)
+  const resolved = data ?? sandbox
+  if (!resolved) throw Error('Expected a valid wasm-v1 or pond-v1 game project.')
   if (command === 'pack') {
-    const { files } = data ?? sandbox ?? (await buildGame(dir))
     await fresh(output)
-    const link = await packHaps(dir, files, output)
+    const link = await packHaps(dir, resolved.files, output)
     console.log('Packed locally. After publishing, play at ' + link)
     return
   }
-  if (data) {
-    if (command !== 'check') {
-      await fresh(output)
-      await writeFile(join(output, 'game.json'), data.files['game.json'], { flag: 'wx' })
-    }
-    console.log(data.spec.title + ' · ' + data.spec.engine)
-    return
-  }
-  if (sandbox) {
-    if (command !== 'check') {
-      await fresh(output)
-      for (const [name, bytes] of Object.entries(sandbox.files)) {
-        const fileDest = join(output, name)
-        await mkdir(dirname(fileDest), { recursive: true })
-        await writeFile(fileDest, bytes, { flag: 'wx' })
-      }
-    }
-    console.log(sandbox.spec.title + ' · ' + sandbox.spec.engine)
-    return
-  }
-  const { nhash, outputs, files } = await buildGame(dir)
-  if (command === 'export') {
+  if (command !== 'check') {
     await fresh(output)
-    for (const [name, bytes] of Object.entries(files))
-      await writeFile(join(output, name), bytes, { flag: 'wx' })
-  } else if (command === 'build') {
-    await fresh(output)
-    await mkdir(join(output, 'blocks'))
-    for (const [name, bytes] of outputs) await writeFile(join(output, name), bytes, { flag: 'wx' })
-    const pointer = JSON.stringify({ nhash, blocks: './blocks/' }) + '\n'
-    await writeFile(join(output, 'game.json'), pointer, { flag: 'wx' })
+    for (const [name, bytes] of Object.entries(resolved.files)) {
+      const fileDest = join(output, name)
+      await mkdir(dirname(fileDest), { recursive: true })
+      await writeFile(fileDest, bytes, { flag: 'wx' })
+    }
   }
-  console.log('#game=' + nhash)
+  console.log(resolved.spec.title + ' · ' + resolved.spec.engine)
 }
 
 main().catch((error) => {

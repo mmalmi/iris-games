@@ -19,10 +19,7 @@ const result = await build({
         if (id === entry) return entry
       },
       load(id) {
-        if (id === entry)
-          return ['pond/art', 'catalog', 'planet', 'math', 'render']
-            .map((file) => 'export * from "/src/' + file + '.ts"')
-            .join('\n')
+        if (id === entry) return 'export * from "/src/pond/art.ts"\n'
       },
     },
   ],
@@ -39,13 +36,8 @@ const browser = await chromium.launch({ args: ['--enable-unsafe-swiftshader'] })
 try {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 })
   await page.addScriptTag({ content: result.output[0].code })
-  for (const [name, draw, game] of [
-    ['pond', pond, spec('pond-hop')],
-    ['worlds', worlds, spec('iris-worlds').worlds],
-  ]) {
-    const data = await page.evaluate(draw, { width, height, game })
-    writeFileSync('src/covers/' + name + '-wide.webp', Buffer.from(data.split(',')[1], 'base64'))
-  }
+  const data = await page.evaluate(pond, { width, height, game: spec('pond-hop') })
+  writeFileSync('src/covers/pond-wide.webp', Buffer.from(data.split(',')[1], 'base64'))
 } finally {
   await browser.close()
 }
@@ -126,72 +118,4 @@ function pond({ width, height, game }) {
   out.height = height
   out.getContext('2d').drawImage(canvas, 0, 0, width, height)
   return out.toDataURL('image/webp', 0.88)
-}
-
-function worlds({ width, height, game: catalog }) {
-  const game = { ...catalog[0], trees: 182, flowers: 289 }
-  const {
-    Renderer,
-    planet,
-    blades,
-    palette,
-    matrix,
-    up,
-    right,
-    front,
-    mul,
-    rotate,
-    cross,
-    zero,
-    add,
-    norm,
-    east,
-    star,
-    glow,
-    oval,
-  } = Hero
-  const canvas = document.createElement('canvas')
-  document.body.append(canvas)
-  canvas.style.width = width + 'px'
-  canvas.style.height = height + 'px'
-  const r = new Renderer(canvas)
-  const p = planet(game)
-  const direction = norm([0.014, -0.17, 1])
-  const eye = mul(direction, 134)
-  const aim = add(mul(east(direction), -42), mul(up, 12))
-  r.begin(eye, aim, up, 0.67, palette(game).air, game.sky, 0, 0)
-  for (const [index, x, y, size] of [
-    [3, -102, 67, 0.53],
-    [1, 72, 58, 0.28],
-    [4, -137, -15, 0.19],
-  ]) {
-    const moon = planet({ ...catalog[index], trees: 5, rocks: 8, flowers: 0 })
-    const pos = add(
-      mul(direction, -110),
-      add(mul(east(direction), x), mul(cross(direction, east(direction)), y)),
-    )
-    r.draw(r.upload(moon.mesh), matrix(pos, mul(right, size), mul(up, size), mul(front, size)))
-  }
-  r.draw(r.upload(p.mesh))
-  r.draw(r.upload(p.shade), undefined, undefined, true)
-  r.draw(r.upload(blades()), p.hub.spin(0.68).matrix())
-  const u = rotate(right, up, 0.64)
-  r.draw(r.upload(p.sky), matrix(zero, u, up, cross(u, up)))
-  const out = document.createElement('canvas')
-  out.width = width
-  out.height = height
-  const c = out.getContext('2d')
-  c.drawImage(canvas, 0, 0, width, height)
-  for (const [x, y, size] of [
-    [690, 270, 8],
-    [1121, 71, 7],
-    [517, 98, 5],
-    [648, 475, 7],
-    [1380, 212, 7],
-  ]) {
-    oval(c, x, y, 27, 27, glow(c, x, y, 27, '#8dcfff55', '#72fff600'))
-    star(c, x, y, size, '#ffeab9')
-  }
-  r.dispose()
-  return out.toDataURL('image/webp', 0.92)
 }

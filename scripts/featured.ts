@@ -4,7 +4,7 @@ import { dataProject } from './game-pack.ts'
 import { gameQuery, manifestHash } from '../src/haps-address.ts'
 import { decode } from 'nostr-tools/nip19'
 
-// Reproduce the two native Haps objects and fail the release if a source edit
+// Reproduce the pinned native Haps object and fail the release if a source edit
 // would silently change an already published version. The site also serves
 // these exact Hashtree blocks for offline development and mirror outages.
 export async function featuredPacks(
@@ -23,21 +23,17 @@ export async function featuredPacks(
     outputs.set('blocks/' + hex, (await store.get(cid.hash))!)
     return hex + ':' + toHex(cid.key!)
   }
-  async function entry(name: string, engine: string) {
-    const local = project?.spec.engine === engine
+  async function entry(name: string) {
+    const local = project?.spec.engine === 'pond-v1'
     const game = local ? project : dataProject('examples/' + name)
-    if (!game || game.spec.engine !== engine) throw Error('Invalid game: ' + name)
+    if (!game || game.spec.engine !== 'pond-v1') throw Error('Invalid game: ' + name)
     const bytes = game.files['game.json']
     const file = { path: 'game.json', cid: await put(bytes), size: bytes.length, executable: false }
     const manifest = await put(Buffer.from(JSON.stringify({ schema: 'haps.files.v1', files: [file] })))
     const pinned = lock.releases[name]
     if (!local && manifest !== pinned.manifest)
       throw Error('Publish and pin the new ' + name + ' manifest before building.')
-    const query = local
-      ? name === 'pond-hop'
-        ? '?pond'
-        : '?worlds'
-      : gameQuery({ author, name, nhash: manifestHash(manifest) })
+    const query = local ? '?pond' : gameQuery({ author, name, nhash: manifestHash(manifest) })
     return {
       query,
       manifest,
@@ -49,7 +45,6 @@ export async function featuredPacks(
   return {
     publisher: lock.publisher,
     author,
-    pond: await entry('pond-hop', 'pond-v1'),
-    worlds: await entry('iris-worlds', 'worlds-v1'),
+    pond: await entry('pond-hop'),
   }
 }

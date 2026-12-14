@@ -66,7 +66,9 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   baseURL,
 }) => {
   const now = Math.floor(Date.now() / 1000)
-  const worldsKey = `${shelfAuthor}/iris-worlds`
+  const sandboxStudioSk = generateSecretKey()
+  const sandboxAuthor = getPublicKey(sandboxStudioSk)
+  const orbitKey = `${sandboxAuthor}/orbit-arena`
   const pondKey = `${shelfAuthor}/pond-hop`
   const seededHistory = {
     v: 1,
@@ -75,13 +77,13 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
         updatedAt: now - 120,
         searches: [],
         games: {
-          [worldsKey]: {
-            key: worldsKey,
-            author: shelfAuthor,
-            name: 'Iris Worlds',
+          [orbitKey]: {
+            key: orbitKey,
+            author: sandboxAuthor,
+            name: 'Orbit Arena',
             genre: 'Sandbox',
             mode: 'Multiplayer',
-            description: 'Build your own planet and explore it with friends.',
+            description: 'Build arenas and explore with friends.',
             playSeconds: 9000,
             sessions: 4,
             lastPlayedAt: now - 120,
@@ -120,25 +122,25 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
     { key: PLAYTIME_STORAGE_KEY, value: JSON.stringify(seededHistory) },
   )
 
-  await page.goto('/?games')
+  await page.goto('/')
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
   await expect(page).toHaveURL(/\/\?settings$/)
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible()
 
   // Playtime summary & per-game times are visible.
   await expect(page.locator('.stats-grid')).toContainText('2h 50m')
-  await expect(page.locator('.game-row', { hasText: 'Iris Worlds' })).toContainText('2h 30m')
-  await expect(page.locator('.game-row', { hasText: 'Iris Worlds' })).toContainText('4 sessions')
+  await expect(page.locator('.game-row', { hasText: 'Orbit Arena' })).toContainText('2h 30m')
+  await expect(page.locator('.game-row', { hasText: 'Orbit Arena' })).toContainText('4 sessions')
   await expect(page.locator('.game-row', { hasText: 'Pond Hop' })).toContainText('20m')
 
   // Clicking a played game in Settings opens its dedicated listing page showing playtime.
-  await page.locator('.game-row a', { hasText: 'Iris Worlds' }).click()
-  await expect(page).toHaveURL(new RegExp(`\\${listingQuery({ author: shelfAuthor, name: 'iris-worlds' }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
-  await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('2h 30m')
-  await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('4')
-  await expect(page.getByRole('link', { name: 'Play Iris Worlds' })).toHaveAttribute(
+  await page.locator('.game-row a', { hasText: 'Pond Hop' }).click()
+  await expect(page).toHaveURL(new RegExp(`\\${listingQuery({ author: shelfAuthor, name: 'pond-hop' }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
+  await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('20m')
+  await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('2')
+  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute(
     'href',
-    '.' + playPath('iris-worlds'),
+    '.' + playPath('pond-hop'),
   )
 
   // Return to Settings via the listing page's Playtime Settings link.
@@ -198,13 +200,13 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Store' }).click()
   await expect(page.getByText(/Tuned locally/)).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Reset taste' })).toHaveCount(0)
-  await expect(page.locator('article', { hasText: 'Iris Worlds' })).toContainText('2.5h played')
+  await expect(page.locator('article', { hasText: 'Pond Hop' })).toContainText('20m played')
 
   // Clear one game's playtime and then clear all in Settings.
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
   await page.getByRole('button', { name: 'Clear playtime for Pond Hop' }).click()
   await expect(page.locator('.game-row', { hasText: 'Pond Hop' })).toHaveCount(0)
-  await expect(page.locator('.game-row', { hasText: 'Iris Worlds' })).toHaveCount(1)
+  await expect(page.locator('.game-row', { hasText: 'Orbit Arena' })).toHaveCount(1)
 
   await page.getByRole('button', { name: 'Clear all' }).click()
   await page.getByRole('button', { name: 'Confirm clear' }).click()

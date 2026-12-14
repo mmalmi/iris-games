@@ -8,7 +8,6 @@ import {
   sha256,
   toHex,
 } from '@hashtree/core'
-import { gameLimits } from './game-spec.ts'
 import { gameTarget, parseCid } from './haps-address.ts'
 import { isSandboxAsset, sandboxLimits } from './sandbox/spec.ts'
 
@@ -186,23 +185,19 @@ export async function readHapsManifest(
       files.set(file.path, { cid: parseCid(file.cid), size: file.size })
     }
   } else {
-    const limits: Record<string, number> = manifest.files.length === 1 ? { 'game.json': 2048 } : gameLimits
-    if (manifest.files.length !== Object.keys(limits).length) throw Error('Incomplete game manifest.')
-    for (const file of manifest.files) {
-      if (
-        !record(file) ||
-        typeof file.path !== 'string' ||
-        !Object.hasOwn(limits, file.path) ||
-        files.has(file.path) ||
-        file.executable !== false ||
-        typeof file.size !== 'number' ||
-        !Number.isSafeInteger(file.size) ||
-        file.size < 1 ||
-        file.size > limits[file.path]
-      )
-        throw Error('Invalid game file in Haps package.')
-      files.set(file.path, { cid: parseCid(file.cid), size: file.size })
-    }
+    if (manifest.files.length !== 1) throw Error('Incomplete game manifest.')
+    const file = manifest.files[0]
+    if (
+      !record(file) ||
+      file.path !== 'game.json' ||
+      file.executable !== false ||
+      typeof file.size !== 'number' ||
+      !Number.isSafeInteger(file.size) ||
+      file.size < 1 ||
+      file.size > 2048
+    )
+      throw Error('Invalid game file in Haps package.')
+    files.set(file.path, { cid: parseCid(file.cid), size: file.size })
   }
   // Validate the entire, exact file set before asking for any payload blocks.
   const total = Array.from(files.values()).reduce((sum, f) => sum + f.size, 0)

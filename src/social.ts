@@ -1,5 +1,4 @@
 import { nhashDecode, toHex } from '@hashtree/core'
-import { clothing, isWearable, type WearableId } from './equipment.ts'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from 'nostr-tools/pure'
 
 type Vector = [number, number, number]
@@ -8,7 +7,6 @@ export type Pose = {
   direction?: Vector
   color: string
   name: string
-  gear?: WearableId[]
   state?: 'air' | 'flight'
   gesture?: boolean
   unlit?: boolean
@@ -27,20 +25,11 @@ const unsafeText = /[\p{Cc}\p{Bidi_Control}]/u
 const vector = (x: unknown) =>
   Array.isArray(x) && x.length === 3 && x.every((n) => Number.isFinite(n) && Math.abs(n) < 1e5)
 
-function validGear(gear: unknown) {
-  if (gear === undefined) return true
-  if (!Array.isArray(gear) || gear.length > 5 || !gear.every(isWearable)) return false
-  return (
-    new Set(gear.map((id) => clothing.find((piece) => piece.id === id)?.slot ?? 'hand')).size === gear.length
-  )
-}
-
 function validPose(p: Pose): boolean {
   return (
     !!p &&
     vector(p.position) &&
     (p.direction === undefined || vector(p.direction)) &&
-    validGear(p.gear) &&
     (p.state === undefined || p.state === 'flight' || p.state === 'air') &&
     (p.gesture === undefined || typeof p.gesture === 'boolean') &&
     (p.unlit === undefined || typeof p.unlit === 'boolean') &&
@@ -102,9 +91,9 @@ export class Room {
   }
 
   update(pose: Pose) {
-    // Whitelist visible appearance. Pack contents and item programs stay local.
-    const { name, color, position, direction, gear, state, gesture, unlit } = pose
-    this.pose = { name, color, position, direction, gear, state, gesture, unlit }
+    // Whitelist visible appearance fields only.
+    const { name, color, position, direction, state, gesture, unlit } = pose
+    this.pose = { name, color, position, direction, state, gesture, unlit }
   }
 
   say(text: string): boolean {

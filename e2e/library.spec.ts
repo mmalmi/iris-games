@@ -1,6 +1,5 @@
 import { playPath, featuredBlock } from './fixtures/featured'
 import { expect, test, type WebSocketRoute } from '@playwright/test'
-import { decodeTreeNode, nhashDecode, toHex } from '@hashtree/core'
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,11 +11,8 @@ import {
   SESSION_TTL_SEC,
   sessionGameKeyFromSearch,
 } from '../src/sandbox/lobby'
-import { gameFiles } from '../src/game-directory'
 
 const catalog = 'https://games.iris.to'
-const root = JSON.parse(readFileSync('dist/game.json', 'utf8')).nhash
-const link = '#game=' + root
 
 test('library, games and shared links stay on Games and load the player on demand', async ({
   page,
@@ -58,30 +54,14 @@ test('library, games and shared links stay on Games and load the player on deman
     'href',
     /^\.\/\?listing=npub1[a-z0-9]{58}\/pond-hop$/,
   )
-  await expect(page.getByText('Star Run')).toHaveCount(0)
   await page.evaluate(async () => {
     await Promise.all([...document.images].map((image) => image.decode()))
   })
-  expect(requests.filter((path) => /\.wasm|\/blocks\/|\/(App|accounts)-/.test(path))).toEqual([])
+  expect(requests.filter((path) => /\.wasm|\/blocks\/|\/accounts-/.test(path))).toEqual([])
   expect(downloads).toEqual([])
-  await page.getByRole('link', { name: 'Iris Worlds', exact: true }).click()
-  await expect(page).toHaveURL(/https:\/\/games\.iris\.to\/\?listing=npub1[a-z0-9]{58}\/iris-worlds$/)
-  expect(downloads).toEqual([])
-  await page.getByRole('link', { name: 'Play Iris Worlds' }).click()
-  await expect(page).toHaveURL(catalog + playPath('iris-worlds'))
-  await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
-  await expect(page).toHaveTitle('Iris Worlds')
-  expect(downloads).toHaveLength(3)
-  await page.getByRole('button', { name: 'Share planet', exact: true }).click()
-  const input = page.getByLabel('Planet link')
-  await expect(input).toHaveValue(/#nhash1/)
-  const planet = await input.inputValue()
-  expect(planet.startsWith(catalog + '/#nhash1')).toBe(true)
-  await page.getByRole('button', { name: 'Close', exact: true }).click()
-  await page.getByRole('link', { name: 'Iris Worlds' }).click()
-  await expect(page).toHaveURL(catalog + '/')
   await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
   await expect(page).toHaveURL(/https:\/\/games\.iris\.to\/\?listing=npub1[a-z0-9]{58}\/pond-hop$/)
+  expect(downloads).toEqual([])
   await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute(
     'href',
     '.' + playPath('pond-hop'),
@@ -89,25 +69,10 @@ test('library, games and shared links stay on Games and load the player on deman
   await page.getByRole('link', { name: 'Play Pond Hop' }).click()
   await expect(page).toHaveURL(catalog + playPath('pond-hop'))
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
-  expect(new Set(downloads).size).toBe(5)
+  expect(new Set(downloads).size).toBe(2)
   expect(requests.filter((path) => path.includes('/blocks/'))).toEqual([])
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
-  // Existing links still open the retired sample in the package player.
-  const documents = requests.filter((path) => path === '/').length
-  await page.goto(catalog + '/' + link)
-  await expect(page).toHaveURL(catalog + '/' + link)
-  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
-  expect(requests.filter((path) => path === '/')).toHaveLength(documents)
-  await page.goto(planet)
-  await expect(page).toHaveURL(planet)
-  await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Next planet' }).click()
-  await expect(page).toHaveURL(catalog + playPath('iris-worlds'))
-  await page.reload()
-  await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
-  await page.getByRole('link', { name: 'Iris Worlds' }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
   await page.unrouteAll({ behavior: 'wait' })
   expect(unexpected).toEqual([])
@@ -116,32 +81,33 @@ test('library, games and shared links stay on Games and load the player on deman
 test('open a plain game directory from the library, play it and reject oversized files', async ({ page }) => {
   const dir = mkdtempSync(join(tmpdir(), 'iris-game-'))
   try {
-    const node = decodeTreeNode(readFileSync('dist/blocks/' + toHex(nhashDecode(root).hash)))
-    for (const name of gameFiles) {
-      const file = node.links.find((entry) => entry.name === name)!
-      copyFileSync('dist/blocks/' + toHex(file.hash), join(dir, name))
-    }
+    copyFileSync('examples/pond-hop/game.json', join(dir, 'game.json'))
     const fetched: string[] = []
     page.on('request', (req) => {
       if (req.url().includes('/blocks/') || req.method() !== 'GET') fetched.push(req.url())
     })
-    await page.goto('/?games')
+    await page.routeWebSocket('**/*', (ws) => {
+      ws.onMessage((raw) => {
+        const [type, id] = JSON.parse(String(raw))
+        if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+      })
+    })
+    await page.goto('/')
     const picker = page.locator('input[webkitdirectory]')
     await picker.setInputFiles(dir)
-    await expect(page.getByRole('heading', { name: 'Star Run' })).toBeVisible()
+    const pond = page.locator('canvas[data-pond]')
+    await expect(pond).toHaveAttribute('data-state', 'ready')
     expect(page.workers()).toHaveLength(0)
     expect(fetched).toEqual([])
-    await page.getByRole('button', { name: 'Play', exact: true }).click()
-    await expect(page.getByLabel('Game score')).toHaveText('0 / 50')
-    await page.getByRole('button', { name: 'Orbit', exact: true }).click()
-    await page.getByRole('button', { name: 'Games', exact: true }).click()
+    await page.keyboard.press('Space')
+    await expect(pond).toHaveAttribute('data-score', '1')
+    await page.keyboard.press('Shift+Tab')
+    await page.getByRole('link', { name: 'Games', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
-    writeFileSync(join(dir, 'rules.wasm'), Buffer.alloc(256 * 1024 + 1))
+    writeFileSync(join(dir, 'game.json'), 'x'.repeat(2049))
     await picker.setInputFiles(dir)
-    await expect(page.getByRole('status')).toContainText('Could not open')
+    await expect(page.getByRole('alert')).toContainText('Choose a game export')
     expect(page.workers()).toHaveLength(0)
-    await page.getByRole('button', { name: 'Back to Games' }).click()
-    await expect(page.getByRole('link', { name: 'Iris Worlds', exact: true })).toBeVisible()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -163,12 +129,12 @@ test('a remote failure falls back to the same pinned objects and refuses corrupt
     const response = await page.request.get(baseURL + url.pathname)
     return r.fulfill({ response })
   })
-  const link = catalog + playPath('iris-worlds')
+  const link = catalog + playPath('pond-hop')
   await page.goto(link)
-  await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
-  expect(blocks).toHaveLength(3)
+  await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+  expect(blocks).toHaveLength(2)
   corrupt = true
-  await page.goto(catalog + playPath('pond-hop'))
+  await page.goto(link)
   await expect(page.getByRole('status')).toContainText('Couldn’t load the game')
   await expect(page.locator('canvas')).toHaveCount(0)
 })
@@ -180,7 +146,7 @@ test('old featured bookmarks and saved games migrate to the same content hash', 
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
   await expect(page).toHaveURL(baseURL + pin)
   await page.evaluate((link) => localStorage.setItem('iris-games.saved', JSON.stringify(['.' + link])), old)
-  await page.goto('/?games')
+  await page.goto('/')
   await page.getByRole('button', { name: 'Saved', exact: true }).click()
   await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
   await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute('href', '.' + pin)
@@ -255,7 +221,7 @@ test('the store streams open sessions live, keeps the count across listings, and
     })
   })
   await page.setViewportSize({ width: 320, height: 680 })
-  await page.goto('/?games')
+  await page.goto('/')
   const button = page.getByRole('navigation').getByRole('button', { name: 'Open sessions' })
   await expect(button).toContainText('2')
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)

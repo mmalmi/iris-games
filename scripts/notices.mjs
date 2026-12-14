@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 
 // Produce runtime notices from the same package directories used in the build.
@@ -38,30 +38,5 @@ for (const p of packages) {
     include(pkg.name + ' ' + pkg.version, license)
   }
 }
-const crates = run(
-  'cargo',
-  'metadata',
-  '--format-version',
-  '1',
-  '--manifest-path',
-  'engine/Cargo.toml',
-  '--locked',
-  '--offline',
-  '--filter-platform',
-  'wasm32-unknown-unknown',
-).packages
-const apache = read(dirname(crates.find((p) => p.name === 'arrayvec').manifest_path), /^LICENSE-APACHE$/)
-for (const crate of crates) {
-  if (!crate.source) continue
-  const root = dirname(crate.manifest_path),
-    name = crate.name + ' ' + crate.version
-  include(name, crate.license.includes('Apache-2.0') ? apache : read(root, /^license(-mit|\.txt)?$/i))
-  if (crate.license.includes('Unicode-3.0')) include(name, read(root, /^LICENSE-UNICODE$/))
-}
-const art = JSON.parse(readFileSync('src/materials/sources.json', 'utf8'))
-include(
-  art.provider + ' · ' + art.license,
-  [art.terms, ...new Set(art.files.map((file) => file.asset))].join('\n'),
-)
 const sections = [...groups].map(([text, names]) => names.sort().join(', ') + '\n\n' + text)
 writeFileSync('dist/THIRD_PARTY.txt', sections.sort().join('\n\n' + '-'.repeat(60) + '\n\n') + '\n')

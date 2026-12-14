@@ -174,7 +174,7 @@ test('store cards show publisher small avatars and update checkmarks from signed
 
   await page.goto(gamesOrigin)
   const publishers = page.locator(`[data-publisher="${shelfAuthor}"]`)
-  await expect(publishers).toHaveCount(2)
+  await expect(publishers).toHaveCount(1)
   await expect(publishers.first().locator('.iris-avatar')).toBeVisible()
   await expect(publishers.first().locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
   expect(followQueries).toBe(0)
@@ -187,14 +187,14 @@ test('store cards show publisher small avatars and update checkmarks from signed
   await page.keyboard.press('Escape')
 
   const badges = publishers.locator('[data-testid="social-distance-badge"]')
-  await expect(badges).toHaveCount(2)
+  await expect(badges).toHaveCount(1)
   await expect(badges.first()).toHaveClass(/following/)
   await expect(badges.first()).toHaveAttribute('aria-label', 'Following')
 
   // Reloading hydrates the persisted graph from IndexedDB with zero follow-list queries.
   const followQueriesBeforeReload = followQueries
   await page.reload()
-  await expect(publishers.locator('[data-testid="social-distance-badge"]')).toHaveCount(2)
+  await expect(publishers.locator('[data-testid="social-distance-badge"]')).toHaveCount(1)
   await expect(publishers.first().locator('[data-testid="social-distance-badge"]')).toHaveAttribute(
     'aria-label',
     'Following',

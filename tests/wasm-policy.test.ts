@@ -1,26 +1,15 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
+import { sandboxLimits } from '../src/sandbox/spec.ts'
 import { checkModule } from '../src/wasm-policy.ts'
 
 const i32 = 0x7f,
+  f32 = 0x7d,
   f64 = 0x7c
-const doubles = (n: number) => Array(n).fill(f64)
 type Fn = [name: string, args: number[], result?: number, body?: number[]]
-const rules: Fn[] = [
-  ['reset', [i32]],
-  ['tick', [i32, i32, i32, f64, f64, f64], i32],
-]
-const physics: Fn[] = [
-  ['reset', doubles(5)],
-  ['obstacle', doubles(4)],
-  ['clear_obstacles', []],
-  ['box_obstacle', doubles(12)],
-  ['trunk', doubles(8)],
-  ['rotor', doubles(11)],
-  ['struck', [], i32],
-  ['toss', doubles(7), i32],
-  ['step', [...doubles(4), i32], i32],
-  ['positions', [], i32],
+const gameFns: Fn[] = [
+  ['init', [i32, i32], i32],
+  ['step', [f32], i32],
 ]
 
 // Tiny modules with no external compiler. The unreachable instruction can
@@ -30,7 +19,7 @@ const sized = (xs: number[]) => [
   ...xs,
 ]
 const name = (s: string) => sized([...new TextEncoder().encode(s)])
-function fixture(fns = rules, extra: Record<number, number[]> = {}, memory = false) {
+function fixture(fns = gameFns, extra: Record<number, number[]> = {}, memory = true) {
   const sections: Record<number, number[]> = {
     1: [
       fns.length,
@@ -43,8 +32,9 @@ function fixture(fns = rules, extra: Record<number, number[]> = {}, memory = fal
       ...(memory ? [...name('memory'), 2, 0] : []),
     ],
     10: [fns.length, ...fns.flatMap(([, , , code]) => sized([...(code ?? [0, 0]), 0x0b]))],
-    ...extra,
   }
+  if (memory) sections[5] = [1, 1, 1, 64]
+  Object.assign(sections, extra)
   return new Uint8Array([
     0,
     97,
@@ -54,62 +44,59 @@ function fixture(fns = rules, extra: Record<number, number[]> = {}, memory = fal
     0,
     0,
     0,
-    ...Object.entries(sections).flatMap(([id, bytes]) => [+id, ...sized(bytes)]),
+    ...Object.entries(sections)
+      .sort(([a], [b]) => Number(a) - Number(b))
+      .flatMap(([id, bytes]) => [+id, ...sized(bytes)]),
   ])
 }
 
-test('numeric rules may have no memory and may export additional functions', () => {
-  checkModule(fixture(), 'rules')
+test('wasm-v1 games allow bounded memory, tables, optional hooks and extra exports', () => {
+  checkModule(fixture(), 'game')
   const bytes = fixture(
-    [...rules, ['speed', [], f64], ['cue', [], i32], ['extra', [i32]]],
+    [
+      ...gameFns,
+      ['load_save', [i32], i32],
+      ['write_save', [], i32],
+      ['alloc_asset', [i32], i32],
+      ['load_asset', [i32, i32, i32], i32],
+      ['extra', [i32]],
+    ],
     {
       4: [1, 0x70, 1, 1, 128, 32], // bounded 4096-entry function table
-      5: [1, 1, 1, 64],
+      5: [1, 1, 1, 128, 16], // bounded 2048-page memory (128 MiB)
       9: [1, 0, 0x41, 0, 0x0b, 1, 0],
       11: [1, 0, 0x41, 0, 0x0b, 2, 0xfb, 0xd0], // data, not instruction opcodes
     },
     true,
   )
-  checkModule(Buffer.concat([Buffer.of(0xff), bytes]).subarray(1), 'rules')
+  checkModule(Buffer.concat([Buffer.of(0xff), bytes]).subarray(1), 'game')
 })
 
-test('required and optional exports must have exact numeric signatures and names', () => {
+test('required and optional game exports must have exact numeric signatures and names', () => {
   const bad: Fn[][] = [
-    [rules[0]],
-    [['\ufeffreset', [i32]], rules[1]],
-    [['reset', [f64]], rules[1]],
-    [rules[0], ['tick', doubles(6), i32]],
-    [...rules, ['speed', [], i32]],
-    [...rules, ['cue', [i32], i32]],
+    [gameFns[0]],
+    [['\ufeffinit', [i32, i32], i32], gameFns[1]],
+    [['init', [f64, i32], i32], gameFns[1]],
+    [gameFns[0], ['step', [f64], i32]],
+    [...gameFns, ['load_save', [], i32]],
+    [...gameFns, ['write_save', [i32], i32]],
+    [...gameFns, ['alloc_asset', [f32], i32]],
+    [...gameFns, ['load_asset', [i32, i32], i32]],
   ]
   for (const fns of bad) {
     const bytes = fixture(fns)
     assert.ok(WebAssembly.validate(bytes))
-    assert.throws(() => checkModule(bytes, 'rules'), /export/)
+    assert.throws(() => checkModule(bytes, 'game'), /export/)
   }
-})
-
-test('physics requires its full ABI and an exported bounded memory of at most 512 pages', () => {
-  const mem = { 5: [1, 1, 1, 128, 4] }
-  checkModule(fixture(physics, mem, true), 'physics')
-  assert.throws(() => checkModule(fixture(physics, mem), 'physics'), /memory/)
-  assert.throws(() => checkModule(fixture(physics, { 5: [1, 1, 1, 129, 4] }, true), 'physics'), /limit/)
-  for (const [name] of physics) {
-    const bytes = fixture(
-      physics.filter(([n]) => n !== name),
-      mem,
-      true,
-    )
-    assert.throws(() => checkModule(bytes, 'physics'), new RegExp(name))
-  }
+  assert.throws(() => checkModule(fixture(gameFns, {}, false), 'game'), /memory/)
 })
 
 test('imports and start functions are forbidden even when native validation succeeds', () => {
-  const imported = fixture(rules, { 2: [1, ...name('env'), ...name('global'), 3, i32, 0] })
-  const start = fixture([...rules, ['start', []]], { 8: [2] })
+  const imported = fixture(gameFns, { 2: [1, ...name('env'), ...name('global'), 3, i32, 0] })
+  const start = fixture([...gameFns, ['start', []]], { 8: [2] })
   for (const bytes of [imported, start]) {
     assert.ok(WebAssembly.validate(bytes))
-    assert.throws(() => checkModule(bytes, 'rules'), /imports|start/)
+    assert.throws(() => checkModule(bytes, 'game'), /imports|start/)
   }
 })
 
@@ -118,48 +105,45 @@ test('rejects unbounded, shared, 64-bit, oversized and multiple memories and uns
     [1, 0, 1],
     [1, 3, 1, 2],
     [1, 5, 1, 2],
-    [1, 1, 1, 65],
+    [1, 1, 1, 129, 16], // 2049 pages > 2048 limit
     [2, 1, 1, 2, 1, 1, 2],
   ])
-    assert.throws(() => checkModule(fixture(rules, { 5: memory }), 'rules'), /bounded|limit/)
+    assert.throws(() => checkModule(fixture(gameFns, { 5: memory }), 'game'), /bounded|limit/)
   for (const table of [
     [1, 0x70, 0, 1],
     [1, 0x70, 1, 1, 129, 32],
     [1, 0x6f, 1, 1, 2],
     [2, 0x70, 1, 1, 2, 0x70, 1, 1, 2],
   ])
-    assert.throws(() => checkModule(fixture(rules, { 4: table }), 'rules'), /bounded|limit|funcref/)
+    assert.throws(() => checkModule(fixture(gameFns, { 4: table }), 'game'), /bounded|limit|funcref/)
 })
 
 test('rejects reference storage and instructions, GC types and excessive locals', () => {
   const ref = 0x6f
-  const helper = (code: number[]) => fixture([...rules, ['helper', [], undefined, code]])
+  const helper = (code: number[]) => fixture([...gameFns, ['helper', [], undefined, code]])
   for (const bytes of [
-    fixture([...rules, ['helper', [ref]]]),
-    fixture(rules, { 6: [1, ref, 0, 0xd0, ref, 0x0b] }),
+    fixture([...gameFns, ['helper', [ref]]]),
+    fixture(gameFns, { 6: [1, ref, 0, 0xd0, ref, 0x0b] }),
     helper([1, 1, ref]),
     helper([0, 0xd0, ref, 0x1a]),
     helper([1, 129, 16, i32]),
   ]) {
     assert.ok(WebAssembly.validate(bytes))
-    assert.throws(() => checkModule(bytes, 'rules'), /numeric|instruction|locals/)
+    assert.throws(() => checkModule(bytes, 'game'), /numeric|instruction|locals/)
   }
-  assert.throws(() => checkModule(fixture(rules, { 1: [1, 0x5f, 0] }), 'rules'), /unsupported type/)
+  assert.throws(() => checkModule(fixture(gameFns, { 1: [1, 0x5f, 0] }), 'game'), /unsupported type/)
 })
 
 test('bounds module size and section reads and preserves native type checks', () => {
-  for (const role of ['physics', 'rules'] as const) {
-    const cap = (role === 'physics' ? 2048 : 256) * 1024
-    assert.throws(() => checkModule(new Uint8Array(cap + 1), role), /too large/)
-  }
+  assert.throws(() => checkModule(new Uint8Array(sandboxLimits['game.wasm'] + 1), 'game'), /too large/)
   const bytes = fixture()
-  for (let n = 0; n < bytes.length; n++) assert.throws(() => checkModule(bytes.subarray(0, n), 'rules'))
+  for (let n = 0; n < bytes.length; n++) assert.throws(() => checkModule(bytes.subarray(0, n), 'game'))
   for (const suffix of [
     [0, 0xff, 0xff, 0xff, 0xff, 0x7f],
     [0, 0x80],
     [0, 3, 0],
   ])
-    assert.throws(() => checkModule(new Uint8Array([...bytes, ...suffix]), 'rules'))
-  const invalid = fixture([...rules, ['missing_result', [], i32, [0]]])
-  assert.throws(() => checkModule(invalid, 'rules'), /invalid module/)
+    assert.throws(() => checkModule(new Uint8Array([...bytes, ...suffix]), 'game'))
+  const invalid = fixture([...gameFns, ['missing_result', [], i32, [0]]])
+  assert.throws(() => checkModule(invalid, 'game'), /invalid module/)
 })

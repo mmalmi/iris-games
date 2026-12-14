@@ -1,20 +1,17 @@
 import { shelf, previousPin } from './shelf'
 export const gamesOrigin = 'https://games.iris.to'
-export const worldsOrigin = 'https://worlds.iris.to'
 export const onGames = location.origin === gamesOrigin
-const onWorlds = location.origin === worldsOrigin
-export const gameLibrary = onGames || onWorlds ? gamesOrigin + '/' : './?games'
+export const gameLibrary = onGames ? gamesOrigin + '/' : './'
 export const settingsRoute = './?settings'
-export const worldHome = onGames ? './' + shelf.worlds.query : './'
 if (!location.hash) {
   const pin = previousPin(location.search)
   if (pin !== location.search) history.replaceState(null, '', pin)
 }
-export function isFeatured(id: 'worlds' | 'pond') {
+export function isFeatured(id: 'pond') {
   return !location.hash && location.search === shelf[id].query
 }
-export function usePublicBlocks(id: 'worlds' | 'pond') {
-  return (onGames || onWorlds) && isFeatured(id)
+export function usePublicBlocks(id: 'pond') {
+  return onGames && isFeatured(id)
 }
 
 export function arcade() {
@@ -24,8 +21,6 @@ export function arcade() {
   return ''
 }
 
-// Both sites serve the same static build. A shared link always plays on
-// the host that received it, even when opened from the library in this tab.
 export function hasPackageLink() {
   const params = new URLSearchParams(location.search)
   return (
@@ -46,16 +41,5 @@ export function hasSettingsLink() {
 }
 
 export function showLibrary() {
-  if (
-    arcade() ||
-    isFeatured('worlds') ||
-    location.hash.startsWith('#game=') ||
-    location.hash.startsWith('#nhash1')
-  )
-    return false
-  if (hasPackageLink()) return true
-  if (!onWorlds && (hasListingLink() || hasSettingsLink())) return true
-  return onGames
-    ? !new URLSearchParams(location.search).has('worlds')
-    : !onWorlds && location.search === '?games'
+  return !arcade()
 }

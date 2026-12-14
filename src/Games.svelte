@@ -45,7 +45,6 @@
     syncGamePersonal,
   } from './game-linear-store'
   import { canShortcut } from './shortcuts'
-  import worldHero from './covers/worlds-wide.webp'
   import pondHero from './covers/pond-wide.webp'
   import type { Launch } from './game-import'
   import { shelf, previousPin } from './shelf'
@@ -58,7 +57,6 @@
     settingsRoute,
   } from './entries'
   import { featured, featuredName, featuredObjective } from './games'
-  import worlds from './covers/worlds.webp'
   import pond from './covers/pond.webp'
 
   export let playLocal: Launch
@@ -185,20 +183,6 @@
   }
   const bundledGames: StoreGame[] = [
     {
-      key: `${shelf.author}/iris-worlds`,
-      packageName: 'iris-worlds',
-      name: shelf.worlds.title,
-      url: './' + shelf.worlds.query,
-      author: shelf.author,
-      publisher: 'Iris Games',
-      cover: worlds,
-      hero: worldHero,
-      images: [worldHero],
-      genre: 'Sandbox',
-      mode: 'Multiplayer',
-      description: shelf.worlds.objective,
-    },
-    {
       key: `${shelf.author}/pond-hop`,
       packageName: 'pond-hop',
       name: featuredName,
@@ -208,7 +192,7 @@
       cover: pond,
       hero: pondHero,
       images: [pondHero],
-      genre: featuredName === 'Pond Hop' ? 'Arcade' : 'Challenge',
+      genre: 'Arcade',
       mode: 'Single player',
       description: featuredObjective,
     },

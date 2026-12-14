@@ -103,7 +103,7 @@
         'open',
       )
       const latest = gameQuery(game)
-      const pinned = [shelf.pond, shelf.worlds].find(
+      const pinned = [shelf.pond].find(
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === game.version,
       )
       if (pinned) {

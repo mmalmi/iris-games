@@ -2,7 +2,7 @@ import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
-import { fromHex, decodeTreeNode, nhashDecode, toHex } from '@hashtree/core'
+import { fromHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { gameQuery, manifestHash } from '../src/haps-address'
 
@@ -296,22 +296,6 @@ test('gallery modal preloads only prev and next screenshots at lightbox size thr
   await expect(dialog).toContainText('2 / 4')
   await page.getByRole('button', { name: 'Close preview' }).click()
   await expect(dialog).toHaveCount(0)
-})
-
-test('a shared 3D Haps game keeps the release link, room and worker sandbox', async ({ page, baseURL }) => {
-  const root = nhashDecode(JSON.parse(readFileSync('dist/game.json', 'utf8')).nhash)
-  const block = (hash: Uint8Array) => readFileSync('dist/blocks/' + toHex(hash))
-  const files = Object.fromEntries(decodeTreeNode(block(root.hash)).links.map((f) => [f.name, block(f.hash)]))
-  const { pin } = await fixture(page, files)
-  await page.goto('/' + pin)
-  await expect(page.getByRole('heading', { name: 'Star Run' })).toBeVisible()
-  expect(page.workers()).toHaveLength(0)
-  await page.getByRole('button', { name: 'Share game' }).click()
-  await expect(page.getByLabel('Game link')).toHaveValue(baseURL + '/' + pin)
-  await page.getByRole('button', { name: 'Close', exact: true }).click()
-  await page.getByRole('button', { name: 'Play', exact: true }).click()
-  await expect(page.getByLabel('Game score')).toHaveText('0 / 50')
-  expect(page.workers()).toHaveLength(1)
 })
 
 test('a pinned manifest reads two direct objects with no relay or version lookup', async ({ page }) => {

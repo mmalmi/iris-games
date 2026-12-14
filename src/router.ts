@@ -2,7 +2,6 @@ import { parseAddress } from './haps-address.ts'
 import { previousPin, shelf } from './shelf.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
-export const WORLDS_ORIGIN = 'https://worlds.iris.to'
 
 export type LocationLike = {
   origin: string
@@ -12,7 +11,7 @@ export type LocationLike = {
 }
 
 export type PlayerMatch = {
-  kind: 'worlds' | 'pond' | 'sandbox' | 'watch'
+  kind: 'pond' | 'sandbox' | 'watch'
   key: string
   url: string
   local?: boolean
@@ -35,7 +34,7 @@ export type ClassifiedRoute =
       hash: string
     }
   | {
-      kind: 'pond' | 'worlds' | 'sandbox-dev' | 'watch'
+      kind: 'pond' | 'sandbox-dev' | 'watch'
       featured: boolean
       key: string
       url: string
@@ -86,8 +85,6 @@ export function packageIdentity(search: string, hash: string): {
 }
 
 export function classifyRoute(loc: LocationLike): ClassifiedRoute {
-  const onGames = loc.origin === GAMES_ORIGIN
-  const onWorlds = loc.origin === WORLDS_ORIGIN
   const hash = loc.hash || ''
   const search = normalizeSearch(loc.search || '', hash)
   const pathname = loc.pathname || '/'
@@ -112,25 +109,6 @@ export function classifyRoute(loc: LocationLike): ClassifiedRoute {
   if (search === '?sandbox') {
     return { kind: 'sandbox-dev', featured: false, key: 'sandbox-dev', url, hash }
   }
-  if (!hash && search === shelf.worlds.query) {
-    const id = packageIdentity(shelf.worlds.query, '')
-    return {
-      kind: 'worlds',
-      featured: true,
-      key: 'featured:worlds',
-      url,
-      author: id.author,
-      packageName: id.packageName,
-      nhash: id.nhash,
-      hash,
-    }
-  }
-  if (hash.startsWith('#game=')) {
-    return { kind: 'worlds', featured: false, key: 'legacy:' + hash, url, hash }
-  }
-  if (hash.startsWith('#nhash1')) {
-    return { kind: 'worlds', featured: false, key: 'worlds:' + hash, url, hash }
-  }
 
   if (isPackageSearch(search, hash)) {
     const id = packageIdentity(search, hash)
@@ -147,27 +125,13 @@ export function classifyRoute(loc: LocationLike): ClassifiedRoute {
   }
 
   const params = new URLSearchParams(search)
-  if (!onWorlds && !hash && params.has('listing')) {
+  if (!hash && params.has('listing')) {
     return { kind: 'library', view: 'listing', url, hash }
   }
-  if (!onWorlds && !hash && params.has('settings')) {
+  if (!hash && params.has('settings')) {
     return { kind: 'library', view: 'settings', url, hash }
   }
-  if (onGames ? !params.has('worlds') : !onWorlds && search === '?games') {
-    return { kind: 'library', view: 'store', url, hash }
-  }
-
-  const id = packageIdentity(shelf.worlds.query, '')
-  return {
-    kind: 'worlds',
-    featured: true,
-    key: 'featured:worlds',
-    url,
-    author: id.author,
-    packageName: id.packageName,
-    nhash: id.nhash,
-    hash,
-  }
+  return { kind: 'library', view: 'store', url, hash }
 }
 
 export function isDockableMenuRoute(route: ClassifiedRoute): boolean {
@@ -201,16 +165,7 @@ export function playerMatchesRoute(
     }
     return false
   }
-  if (route.key === player.key) return true
-  if (
-    player.kind === 'worlds' &&
-    route.kind === 'worlds' &&
-    player.key === 'featured:worlds' &&
-    route.key === 'featured:worlds'
-  ) {
-    return true
-  }
-  return false
+  return route.key === player.key
 }
 
 export function playerMatchesGameAddress(

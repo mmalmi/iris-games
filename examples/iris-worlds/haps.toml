@@ -1,4 +1,0 @@
-name = "iris-worlds"
-version = "1.0.1"
-target = "iris-game-v1"
-description = "Build your own planet and explore it with friends."

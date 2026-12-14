@@ -18,8 +18,6 @@ import {
   notifyBackgroundMessage,
 } from './notifications.ts'
 
-const WORLDS_ORIGIN = 'https://worlds.iris.to'
-
 export const FRIEND_CHAT_PORT = 39521
 export const MAX_DM_TEXT = 500
 export const MAX_DM_PACKET_BYTES = 1280
@@ -108,7 +106,7 @@ export function sanitizeInvite(
     return undefined
   }
   if (parsed.username || parsed.password) return undefined
-  const allowed = new Set<string>([GAMES_ORIGIN, WORLDS_ORIGIN, ...extraOrigins])
+  const allowed = new Set<string>([GAMES_ORIGIN, ...extraOrigins])
   if (!allowed.has(parsed.origin)) return undefined
   const isLoopbackHttp =
     parsed.protocol === 'http:' &&

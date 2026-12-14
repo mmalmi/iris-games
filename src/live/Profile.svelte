@@ -1,14 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import type { Account } from '../accounts'
-  import { gamesOrigin, worldsOrigin } from '../entries'
+  import { gamesOrigin } from '../entries'
   import { readSavedSelection } from '../publisher-directory'
   import Icon from '../Icon.svelte'
   export let account: Account | undefined = undefined
   export let pause: (value: boolean) => void = () => {}
   export let onOpenChange: ((open: boolean) => void) | undefined = undefined
   const request = new AbortController()
-  const allowShared = location.origin === gamesOrigin || location.origin === worldsOrigin
+  const allowShared = location.origin === gamesOrigin
   let pendingSelection = allowShared ? readSavedSelection() : null
   let modal: HTMLDialogElement
   let open = false

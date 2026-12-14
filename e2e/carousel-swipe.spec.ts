@@ -115,20 +115,17 @@ async function dispatchTouchSwipe(locator: Locator, deltaX: number, deltaY = 0) 
 test('featured hero cards support mouse drag, touch swipe, click suppression, and seamless 2-card handoff', async ({
   page,
 }) => {
-  await page.routeWebSocket('**/*', (ws) => {
-    ws.onMessage((raw) => {
-      const [type, id] = JSON.parse(String(raw))
-      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
-    })
-  })
+  const heroShot = `https://cdn.iris.to/${'aa'.repeat(32)}.png`
+  await listingWithScreenshots(page, [heroShot])
 
   await page.goto('/?games')
   const carousel = page.getByTestId('featured-carousel')
   const active = page.getByTestId('featured-carousel-active')
   const play = page.getByRole('link', { name: 'Play featured game' })
 
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
-  await expect(play).toHaveAttribute('href', '.' + playPath('iris-worlds'))
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await expect(play).toHaveAttribute('href', '.' + playPath('pond-hop'))
+  await expect(page.getByRole('button', { name: 'Feature Swipe Gallery' })).toBeVisible()
 
   // Ensure all 3 slides (active, prev, next) are decoded before dragging.
   await expect
@@ -139,7 +136,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
     )
     .toBe(3)
 
-  // Drag left from the right side to switch to Pond Hop while keeping the incoming <img> mounted.
+  // Drag left from the right side to switch to Swipe Gallery while keeping the incoming <img> mounted.
   const incomingNext = await carousel.evaluateHandle((node) => {
     const center = node.getBoundingClientRect().x + node.clientWidth / 2
     return [...node.querySelectorAll('img')].find((img) => {
@@ -148,9 +145,8 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
     })!
   })
   await mouseDrag(page, carousel, -180)
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
-  await expect(play).toHaveAttribute('href', '.' + playPath('pond-hop'))
-  await expect(page.getByRole('button', { name: 'Feature Pond Hop' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
+  await expect(page.getByRole('button', { name: 'Feature Swipe Gallery' })).toHaveAttribute('aria-pressed', 'true')
   expect(
     await active
       .locator('img')
@@ -161,7 +157,8 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   // Dragging starting directly over the Play now CTA switches cards without navigating away.
   const urlBefore = page.url()
   await mouseDrag(page, play, 180)
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await expect(play).toHaveAttribute('href', '.' + playPath('pond-hop'))
   expect(page.url()).toBe(urlBefore)
 
   // Short slow drag below threshold snaps back to the current card without switching or navigating.
@@ -171,7 +168,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   await page.mouse.move(playBox.x + playBox.width / 2 - 20, playBox.y + playBox.height / 2, { steps: 6 })
   await page.waitForTimeout(300)
   await page.mouse.up()
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
   expect(page.url()).toBe(urlBefore)
 
   // Clicking Prev/Next buttons changes immediately without transform animation.
@@ -183,24 +180,24 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
     })
   })
   await page.getByRole('button', { name: 'Next featured game' }).click()
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
   expect(await page.evaluate(() => (window as unknown as { __heroTransitions?: string[] }).__heroTransitions)).toEqual(
     [],
   )
 
   // Arrow keys navigate when focus is inside the featured carousel.
   await page.keyboard.press('ArrowLeft')
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
 
   // Mobile touch viewport: horizontal touch swipe advances, vertical touch gesture does not, zero overflow.
   await page.setViewportSize({ width: 375, height: 667 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
   await dispatchTouchSwipe(carousel, 10, -140)
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
-  await dispatchTouchSwipe(carousel, -130, 6)
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
+  await dispatchTouchSwipe(carousel, -130, 6)
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
   await dispatchTouchSwipe(carousel, 130, -4)
-  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Iris Worlds')
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Pond Hop')
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
 })
 

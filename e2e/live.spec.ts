@@ -114,7 +114,6 @@ async function expectPlayback(page: Page) {
 for (const [visibility, game] of [
   ['Link only', 'Pond Hop'],
   ['Public', 'Pond Hop'],
-  ['Link only', 'Iris Worlds'],
 ]) {
   test(
     visibility + ' ' + game + ' broadcast carries gameplay, chat and reactions across two isolated contexts',
@@ -128,14 +127,9 @@ for (const [visibility, game] of [
       try {
         const hostNetwork = await isolate(page.context(), baseURL!, seed.url, relay)
         const viewerNetwork = await isolate(guest, baseURL!, seed.url, relay)
-        await page.goto(game === 'Pond Hop' ? '/?pond' : '/?worlds')
-        if (game === 'Iris Worlds') {
-          await button(page, 'Land').click()
-          await expect(page.locator('canvas[data-view=surface]')).toBeVisible()
-        } else {
-          await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-          await page.keyboard.press('Shift+Tab')
-        }
+        await page.goto('/?pond')
+        await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
+        await page.keyboard.press('Shift+Tab')
         await button(page, 'Stream game').click()
         const mode = page.getByRole('radio', { name: visibility })
         if (!privateStream) await mode.check({ timeout: 4000 })

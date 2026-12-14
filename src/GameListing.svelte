@@ -275,7 +275,7 @@
       progressLabel = 'Opening ' + (targetListing.title || formatGameTitle(targetListing.name)) + '…'
       noteGameAction(viewer, active, 'open')
       const latest = gameQuery(targetListing)
-      const pinned = [shelf.pond, shelf.worlds].find(
+      const pinned = [shelf.pond].find(
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === targetListing.version,
       )
       if (pinned) {

@@ -279,26 +279,39 @@ test('back nav keeps wasm-v1 sandbox worker live in the corner and terminates cl
 test('switching games, local folder history, and mobile viewport layout work cleanly with corner mini-player', async ({
   page,
 }) => {
-  await page.routeWebSocket('**/*', (ws) => {
-    ws.onMessage((raw) => {
-      const [type, id] = JSON.parse(String(raw))
-      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
-    })
+  const manifest = {
+    engine: 'wasm-v1',
+    title: 'Orbit Arena',
+    objective: 'Test sandbox switching',
+    multiplayer: false,
+    pointerLock: false,
+    touchControls: 'none',
+    controls: [],
+    assets: [],
+  }
+  const { pin } = await hapsFixture(page, {
+    name: 'orbit-arena',
+    title: 'Orbit Arena',
+    files: {
+      'game.json': json(manifest),
+      'game.wasm': buildMinimalSandboxWasm(),
+    },
   })
 
-  // Open Iris Worlds from Store -> click Iris Worlds link back to Store -> docks in corner.
-  await page.goto('/?games')
-  await page.getByRole('link', { name: 'Iris Worlds', exact: true }).click()
-  await page.getByRole('link', { name: 'Play Iris Worlds' }).click()
-  await expect(page).toHaveURL('.' + playPath('iris-worlds'))
-  await expect(page.getByRole('button', { name: 'Land', exact: true })).toBeVisible()
+  // Open Orbit Arena from Store -> Shift+Tab -> Games link back to Store -> docks in corner.
+  await page.goto('/')
+  await page.getByRole('link', { name: 'Orbit Arena', exact: true }).click()
+  await page.getByRole('button', { name: 'Play Orbit Arena' }).click()
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+  expect(new URL(page.url()).search).toBe(pin)
 
-  await page.getByRole('link', { name: 'Iris Worlds' }).click()
-  await expect(page).toHaveURL(/\/\?games$/)
+  await page.keyboard.press('Shift+Tab')
+  await page.getByRole('link', { name: 'Games', exact: true }).click()
+  await expect(page).toHaveURL(/\/$/)
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
   const mini = page.getByTestId('mini-player')
   await expect(mini).toBeVisible()
-  await expect(mini).toContainText('Iris Worlds')
+  await expect(mini).toContainText('Orbit Arena')
 
   // Settings navigation keeps mini-player alive; mobile 320px/360px has zero horizontal overflow.
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
@@ -310,20 +323,20 @@ test('switching games, local folder history, and mobile viewport layout work cle
   }
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goBack()
-  await expect(page).toHaveURL(/\/\?games$/)
+  await expect(page).toHaveURL(/\/$/)
   await expect(mini).toBeVisible()
 
-  // Launching a DIFFERENT game (Pond Hop) replaces the minimized Iris Worlds cleanly.
+  // Launching a DIFFERENT game (Pond Hop) replaces the minimized Orbit Arena cleanly.
   await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
   await page.getByRole('link', { name: 'Play Pond Hop' }).click()
   await expect(page).toHaveURL('.' + playPath('pond-hop'))
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
   await expect(mini).toHaveCount(0)
 
-  // Shift+Tab -> Games docks Pond Hop; clicking preview returns to Pond Hop.
+  // Shift+Tab -> Games docks Pond Hop; closing preview unmounts cleanly.
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
-  await expect(page).toHaveURL(/\/\?games$/)
+  await expect(page).toHaveURL(/\/$/)
   await expect(mini).toBeVisible()
   await expect(mini).toContainText('Pond Hop')
   await mini.getByRole('button', { name: 'Close Pond Hop' }).click()

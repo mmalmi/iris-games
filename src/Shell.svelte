@@ -18,7 +18,7 @@
 
   type PlayerSpec = {
     id: number
-    kind: 'worlds' | 'pond' | 'sandbox' | 'watch'
+    kind: 'pond' | 'sandbox' | 'watch'
     key: string
     url: string
     local: boolean
@@ -86,7 +86,7 @@
   }
 
   async function mountRoutePlayer(
-    route: Extract<ClassifiedRoute, { kind: 'pond' | 'worlds' | 'sandbox-dev' | 'watch' }>,
+    route: Extract<ClassifiedRoute, { kind: 'pond' | 'sandbox-dev' | 'watch' }>,
     id: number,
   ) {
     const playerId = nextPlayerId++
@@ -112,7 +112,7 @@
         component: Sandbox,
         props: { bundle },
       }
-    } else if (route.kind === 'pond' || route.kind === 'watch') {
+    } else {
       const { default: Arcade } = await import('./Arcade.svelte')
       if (id !== generation) return
       spec = {
@@ -132,26 +132,6 @@
         component: Arcade,
         props: {},
       }
-    } else {
-      const { default: App } = await import('./App.svelte')
-      if (id !== generation) return
-      spec = {
-        id: playerId,
-        kind: 'worlds',
-        key: route.key,
-        url: route.url,
-        local: false,
-        author: route.author,
-        packageName: route.packageName,
-        nhash: route.nhash,
-        hash: route.hash,
-        title: shelf.worlds.title,
-        dockable: true,
-        muted: false,
-        toggleMute: null,
-        component: App,
-        props: { playLocal: openPlayer },
-      }
     }
 
     activePlayer = spec
@@ -159,7 +139,7 @@
     showStore = false
   }
 
-  async function syncLocation(fromEvent: 'init' | 'popstate' | 'hashchange' | 'navigate' = 'init') {
+  async function syncLocation() {
     const id = ++generation
     if (!location.hash) {
       const pin = previousPin(location.search)
@@ -195,22 +175,6 @@
       }
       playerMinimized = false
       showStore = false
-      return
-    }
-
-    // In-place planet snapshot hash changes while Iris Worlds is already open fullscreen.
-    if (
-      (fromEvent === 'hashchange' || fromEvent === 'popstate') &&
-      activePlayer &&
-      !playerMinimized &&
-      activePlayer.kind === 'worlds' &&
-      route.kind === 'worlds' &&
-      !activePlayer.key.startsWith('legacy:') &&
-      !route.key.startsWith('legacy:')
-    ) {
-      activePlayer.url = route.url
-      activePlayer.key = route.key
-      activePlayer.hash = route.hash
       return
     }
 
@@ -265,25 +229,13 @@
       kind = 'sandbox'
       title = prepared.sandbox.spec.title
       props = { bundle: prepared.sandbox }
-    } else if (prepared.pond) {
+    } else {
       const mod = await import('./Arcade.svelte')
       if (id !== generation) return
       component = mod.default
       kind = 'pond'
       title = prepared.pond.spec.title
       props = { pond: prepared.pond }
-    } else {
-      const mod = await import('./App.svelte')
-      if (id !== generation) return
-      component = mod.default
-      kind = 'worlds'
-      title = prepared.collection?.title ?? 'Iris Worlds'
-      props = {
-        folder: prepared.folder,
-        query,
-        collection: prepared.collection,
-        playLocal: openPlayer,
-      }
     }
 
     let playerUrl = location.pathname + location.search + keepHash
@@ -342,7 +294,7 @@
       history.pushState(null, '', nextRel)
     }
     lastPopKey = currentHistoryKey()
-    void syncLocation('navigate').catch(() => location.reload())
+    void syncLocation().catch(() => location.reload())
   }
 
   function expandPlayer() {
@@ -416,7 +368,7 @@
           activePlayer.author = classified.author
           activePlayer.packageName = classified.packageName
           activePlayer.nhash = classified.nhash
-        } else if (classified.kind === 'worlds' || classified.kind === 'pond') {
+        } else if (classified.kind === 'pond') {
           activePlayer.key = classified.key
         }
       }
@@ -425,14 +377,14 @@
 
   function onPopstate() {
     lastPopKey = currentHistoryKey()
-    void syncLocation('popstate').catch(() => location.reload())
+    void syncLocation().catch(() => location.reload())
   }
 
   function onHashchange() {
     const key = currentHistoryKey()
     if (key === lastPopKey) return
     lastPopKey = key
-    void syncLocation('hashchange').catch(() => location.reload())
+    void syncLocation().catch(() => location.reload())
   }
 
   function onDocumentClick(e: MouseEvent) {
@@ -450,7 +402,7 @@
   onMount(() => {
     lastPopKey = currentHistoryKey()
     if (!showStore || classifyRoute(location).kind !== 'library') {
-      void syncLocation('init').catch(() => {})
+      void syncLocation().catch(() => {})
     }
     window.addEventListener('popstate', onPopstate)
     window.addEventListener('hashchange', onHashchange)

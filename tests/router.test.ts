@@ -7,27 +7,17 @@ import { manifestHash } from '../src/haps-address.ts'
 const lock = JSON.parse(readFileSync(new URL('../games.lock.json', import.meta.url), 'utf8')) as {
   publisher: string
   releases: {
-    'iris-worlds': { version: string; manifest: string }
     'pond-hop': { version: string; manifest: string }
   }
 }
 const shelfAuthor = decode(lock.publisher).data as string
-const worldsNhash = manifestHash(lock.releases['iris-worlds'].manifest)
 const pondNhash = manifestHash(lock.releases['pond-hop'].manifest)
-const worldsQuery = `?game=${lock.publisher}/iris-worlds&nhash=${worldsNhash}`
 const pondQuery = `?game=${lock.publisher}/pond-hop&nhash=${pondNhash}`
 
 Object.assign(globalThis, {
   __SHELF__: {
     publisher: lock.publisher,
     author: shelfAuthor,
-    worlds: {
-      query: worldsQuery,
-      version: lock.releases['iris-worlds'].version,
-      manifest: lock.releases['iris-worlds'].manifest,
-      title: 'Iris Worlds',
-      objective: '',
-    },
     pond: {
       query: pondQuery,
       version: lock.releases['pond-hop'].version,
@@ -40,7 +30,6 @@ Object.assign(globalThis, {
 
 const {
   GAMES_ORIGIN,
-  WORLDS_ORIGIN,
   classifyRoute,
   isDockableMenuRoute,
   isSameOriginUrl,
@@ -54,10 +43,14 @@ const thirdPartyNpub = npubEncode(thirdPartyAuthor)
 const thirdPartyPin = `?game=${thirdPartyNpub}/lanibombers&nhash=${pondNhash}`
 const thirdPartyUnpinned = `?game=${thirdPartyNpub}/lanibombers`
 
-test('classifies store, listing, settings, featured, and third-party game routes across origins', () => {
-  assert.equal(
-    classifyRoute({ origin: GAMES_ORIGIN, pathname: '/', search: '', hash: '' }).kind,
-    'library',
+test('classifies store, listing, settings, Pond Hop, and third-party game routes across origins', () => {
+  assert.deepEqual(
+    classifyRoute({ origin: GAMES_ORIGIN, pathname: '/', search: '', hash: '' }),
+    { kind: 'library', view: 'store', url: '/', hash: '' },
+  )
+  assert.deepEqual(
+    classifyRoute({ origin: 'http://127.0.0.1:5173', pathname: '/', search: '', hash: '' }),
+    { kind: 'library', view: 'store', url: '/', hash: '' },
   )
   assert.deepEqual(
     classifyRoute({ origin: 'http://127.0.0.1:5173', pathname: '/', search: '?games', hash: '' }),
@@ -94,21 +87,6 @@ test('classifies store, listing, settings, featured, and third-party game routes
   })
   assert.equal(shortPond.kind, 'pond')
   assert.equal(shortPond.key, 'featured:pond')
-
-  const worldsRoute = classifyRoute({
-    origin: GAMES_ORIGIN,
-    pathname: '/',
-    search: worldsQuery,
-    hash: '',
-  })
-  assert.equal(worldsRoute.kind, 'worlds')
-  assert.equal(worldsRoute.key, 'featured:worlds')
-
-  // worlds.iris.to defaults to Worlds player
-  assert.equal(
-    classifyRoute({ origin: WORLDS_ORIGIN, pathname: '/', search: '', hash: '' }).kind,
-    'worlds',
-  )
 
   // Third-party Haps package is classified as library/package with parsed identity
   const pkgRoute = classifyRoute({
@@ -177,7 +155,7 @@ test('matches running players for Back/Forward expansion and Play-again resume',
     true,
   )
   assert.equal(
-    playerMatchesGameAddress(pondPlayer, { author: shelfAuthor, packageName: 'iris-worlds' }),
+    playerMatchesGameAddress(pondPlayer, { author: shelfAuthor, packageName: 'other-game' }),
     false,
   )
 
@@ -216,14 +194,14 @@ test('matches running players for Back/Forward expansion and Play-again resume',
   const localPlayer = {
     kind: 'sandbox' as const,
     key: 'local:7',
-    url: '/?games',
+    url: '/',
     local: true,
     localId: 7,
   }
   const storeRoute = classifyRoute({
     origin: 'http://127.0.0.1:5173',
     pathname: '/',
-    search: '?games',
+    search: '',
     hash: '',
   })
   assert.equal(playerMatchesRoute(localPlayer, storeRoute, null), false)
@@ -240,7 +218,7 @@ test('pushes history when launching from listing/store and replaces only when pi
 })
 
 test('same-origin check allows internal routes and rejects cross-origin targets', () => {
-  assert.notEqual(isSameOriginUrl('./?games', GAMES_ORIGIN, GAMES_ORIGIN + '/?pond'), null)
-  assert.equal(isSameOriginUrl(GAMES_ORIGIN + '/', WORLDS_ORIGIN, WORLDS_ORIGIN + '/'), null)
+  assert.notEqual(isSameOriginUrl('./?settings', GAMES_ORIGIN, GAMES_ORIGIN + '/?pond'), null)
+  assert.equal(isSameOriginUrl('https://other.iris.to/', GAMES_ORIGIN, GAMES_ORIGIN + '/'), null)
   assert.equal(isSameOriginUrl('https://git.iris.to/#/foo', GAMES_ORIGIN, GAMES_ORIGIN + '/'), null)
 })

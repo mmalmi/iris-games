@@ -105,10 +105,6 @@ export async function prepare(input: GameInput) {
   }
   if (payload instanceof Map && payload.size === 1 && payload.has('game.json')) {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(payload.get('game.json'))
-    if (JSON.parse(text)?.engine === 'worlds-v1') {
-      const { parseWorlds } = await import('./worlds-spec')
-      return { collection: parseWorlds(text) }
-    }
     const spec = parsePond(text)
     const scoreId = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(spec))))
     return { pond: { spec, scoreId } }
@@ -116,5 +112,5 @@ export async function prepare(input: GameInput) {
   if (payload instanceof Map && payload.has('game.json') && payload.has('game.wasm')) {
     return { sandbox: buildSandbox(payload) }
   }
-  return { folder: payload }
+  throw Error('Unsupported game folder. Expected a wasm-v1 or pond-v1 game.')
 }

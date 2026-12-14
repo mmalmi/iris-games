@@ -2,7 +2,6 @@ import { catalog, json, event, upload } from './haps-fixture.ts'
 import { encodeTreeNode, HashTree, LinkType, MemoryStore, nhashEncode, toHex } from '@hashtree/core'
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
-import { gameLimits } from '../src/game-spec.ts'
 import { hapsPayloadReader, openHapsFolder, readHapsFiles, readHapsJson } from '../src/haps-files.ts'
 
 const signal = new AbortController().signal
@@ -92,10 +91,17 @@ test('checks inner hashes, decryption, exact length and abort before fetching', 
   }
 })
 
-test('bounded remote reads handle a full-size physics module split across outer blocks', async () => {
-  const data = Object.fromEntries(
-    Object.entries(gameLimits).map(([name, size]) => [name, new Uint8Array(size)]),
-  )
+test('bounded remote reads handle a multi-file wasm-v1 package split across outer blocks', async () => {
+  const data = {
+    'game.json': json({
+      engine: 'wasm-v1',
+      title: 'Split',
+      objective: 'Test',
+      assets: ['assets/blob.pak'],
+    }),
+    'game.wasm': new Uint8Array(256 * 1024),
+    'assets/blob.pak': new Uint8Array(1536 * 1024),
+  }
   const { blocks, cid } = await catalog(data)
   const { payload, store } = await upload(blocks)
   const requests = new Set<string>()

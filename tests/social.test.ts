@@ -1,9 +1,9 @@
 import { strict as assert } from 'node:assert'
 import { once } from 'node:events'
 import { test } from 'node:test'
+import { nhashEncode, sha256 } from '@hashtree/core'
 import { finalizeEvent, generateSecretKey, verifyEvent } from 'nostr-tools/pure'
 import { WebSocketServer } from 'ws'
-import { readSnapshot, snapshot } from '../src/share.ts'
 import { Room, type Pose } from '../src/social.ts'
 
 function deferred<T>() {
@@ -14,28 +14,19 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-const json = JSON.stringify({ name: 'Birch 🌲', seed: 56 })
+async function roomHash(channel: string) {
+  return nhashEncode({ hash: await sha256(new TextEncoder().encode('iris-games/chat/v1/' + channel)) })
+}
+
 const pose: Pose = { name: 'Oak', position: [1, 23, 8], direction: [0, -1, 0], color: '#AABBCC' }
 const quiet = { peer() {}, chat() {} }
 
-test('a world link contains a deterministic, verified Hashtree block', async () => {
-  const { fragment, nhash } = await snapshot(json)
-  assert.ok(fragment.startsWith('#nhash1'))
-  assert.deepEqual(await snapshot(json), { fragment, nhash })
-  assert.deepEqual(await readSnapshot(fragment), { json, nhash })
-  const other = await snapshot(json + ' ')
-  await assert.rejects(readSnapshot(fragment.replace(nhash, other.nhash)), /verification/)
-  await assert.rejects(readSnapshot(fragment + '&relay=wss://example.test'))
-  await assert.rejects(readSnapshot(fragment.slice(0, -5)))
-  await assert.rejects(snapshot('🌕'.repeat(513)))
-})
-
 test(
-  'online guests on a relay see poses, chat and departure, scoped to one planet',
+  'online guests on a relay see presence, chat and departure, scoped to one room',
   { timeout: 5000 },
   async (t) => {
-    const { nhash } = await snapshot(json)
-    const { nhash: other } = await snapshot('{}')
+    const nhash = await roomHash('store')
+    const other = await roomHash('other')
     const relay = new WebSocketServer({ host: '127.0.0.1', port: 0 })
     const subs = new Map<import('ws').WebSocket, { id: string; tag: string }>()
     relay.on('connection', (ws) => {
@@ -113,16 +104,12 @@ test(
     await Promise.all([readyLocal.promise, readyGuest.promise, readyOutsider.promise])
     outsider.update(pose)
     outsider.say('outside')
-    for (const gear of [['unknown'], ['hammer', 'lantern'], ['hood', 'beanie']]) {
-      guest.update({ ...pose, gear } as Pose)
-      assert.equal(guest.say('invalid outfit'), false)
-    }
-    const dressed: Pose = { ...pose, gear: ['hood', 'coat', 'pack', 'boots', 'lantern'], state: 'air' }
-    guest.update({ ...dressed, pack: [{ kind: 'dog' }] } as Pose)
+    const activePose: Pose = { ...pose, state: 'air' }
+    guest.update({ ...activePose, privateField: 'do-not-leak' } as Pose)
     assert.equal(guest.say('\u202ehello'), false)
     assert.equal(guest.say('  hello  '), true)
     assert.deepEqual(await chat.promise, [guest.id, 'Oak', 'hello'])
-    assert.deepEqual(seen[0], dressed)
+    assert.deepEqual(seen[0], activePose)
     guest.close()
     await gone.promise
     assert.equal(seen.at(-1), null)
@@ -131,7 +118,7 @@ test(
 )
 
 test('insecure external relays and embedded credentials are refused', async () => {
-  const { nhash } = await snapshot(json)
+  const nhash = await roomHash('store')
   for (const address of ['', 'ws://relay.example', 'wss://u:p@relay.example', 'file:///']) {
     assert.throws(() => new Room(nhash, quiet, address))
   }
@@ -141,7 +128,7 @@ test(
   'opt-in relay publishes signed events and rejects malformed, forged and replayed packets',
   { timeout: 5000 },
   async (t) => {
-    const { nhash } = await snapshot(json)
+    const nhash = await roomHash('store')
     const relay = new WebSocketServer({ host: '127.0.0.1', port: 0 })
     t.after(() => {
       for (const c of relay.clients) c.terminate()
@@ -197,21 +184,3 @@ test(
     assert.deepEqual(chats, ['hello', 'end'])
   },
 )
-
-test('landing coordinates move the visit without changing the planet or Nostr room', async () => {
-  const { arrival, landingPoint } = await import('../src/places.ts')
-  const { fragment } = await snapshot(json)
-  for (const point of [
-    [0, 34, 0],
-    [0, 0, -34],
-    [2.5, -17, 2],
-    [8, 0, 9],
-  ] as [number, number, number][]) {
-    const visit = arrival(fragment + landingPoint(point))
-    assert.equal(visit.fragment, fragment)
-    const size = Math.hypot(...point)
-    for (let i = 0; i < 3; i++) assert(Math.abs(visit.spot![i] - point[i] / size) < 0.0001)
-  }
-  for (const invalid of ['?at=0,200', '?at=91,0', '?at=9,NaN', '?at=0,0&relay=wss://any'])
-    assert.throws(() => arrival(fragment + invalid))
-})

@@ -9,7 +9,6 @@ pnpm install --frozen-lockfile
 pnpm check
 pnpm test
 pnpm build
-pnpm bench
 pnpm e2e
 
 test "$(git rev-parse HEAD)" = "$commit"

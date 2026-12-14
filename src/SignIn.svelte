@@ -3,7 +3,7 @@
   import AccountSwitcher from '@iris/svelte-ui/AccountSwitcher.svelte'
   import { coolName } from '@iris/svelte-ui/profile'
   import { iris, supported, type Account } from './accounts'
-  import { gamesOrigin, onGames } from './entries'
+  import { gamesOrigin } from './entries'
 
   export let current: Account | undefined
   export let select: (account: Account) => void
@@ -72,7 +72,7 @@
   }
   async function remote() {
     const { requestBrowserSigner } = await import('@iris/identity/browserSigner')
-    const session = await requestBrowserSigner({ name: onGames ? 'Iris Games' : 'Iris Worlds', signal })
+    const session = await requestBrowserSigner({ name: 'Iris Games', signal })
     if (session) return iris.importRemoteSigner(session, { signal })
   }
   async function importKey(value: string) {

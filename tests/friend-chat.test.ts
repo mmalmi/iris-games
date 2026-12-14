@@ -227,13 +227,14 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
   assert.equal(freshBob.handleDatagram(alicePeer.slice(2), noProofMsg), false)
   assert.equal(decodeWire(inbox.pop()!.payload)?.type, 'need_proof')
 
-  // Invite URL sanitizer restricts to canonical Iris Games / Worlds origins.
+  // Invite URL sanitizer restricts to canonical Iris Games origin.
   assert.equal(sanitizeInvite({ game: 'Evil', url: 'javascript:alert(1)' }), undefined)
   assert.equal(sanitizeInvite({ game: 'Evil', url: 'https://evil.example/?pond' }), undefined)
+  assert.equal(sanitizeInvite({ game: 'Evil', url: 'https://worlds.iris.to/#nhash1abc' }), undefined)
   assert.equal(sanitizeInvite({ game: 'Evil', url: 'https://user:pass@games.iris.to/?pond' }), undefined)
-  assert.deepEqual(sanitizeInvite({ game: 'Worlds', url: 'https://worlds.iris.to/#nhash1abc' }), {
-    game: 'Worlds',
-    url: 'https://worlds.iris.to/#nhash1abc',
+  assert.deepEqual(sanitizeInvite({ game: 'Pond Hop', url: 'https://games.iris.to/?pond' }), {
+    game: 'Pond Hop',
+    url: 'https://games.iris.to/?pond',
   })
 
   alice.close()

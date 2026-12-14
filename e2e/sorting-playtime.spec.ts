@@ -56,9 +56,18 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
 }) => {
   const now = Math.floor(Date.now() / 1000)
   const sandboxStudioSk = generateSecretKey()
+  const realmStudioSk = generateSecretKey()
+  const realmStudio = getPublicKey(realmStudioSk)
   const arcadeStudioSk = generateSecretKey()
   const arcadeStudio = getPublicKey(arcadeStudioSk)
 
+  const realmListing = await mockListing(
+    'block-realm',
+    'Block Realm',
+    'Build multiplayer sandbox worlds and explore them with friends.',
+    now - 86_400 * 14,
+    realmStudioSk,
+  )
   const voxelListing = await mockListing(
     'voxel-orbit',
     'Voxel Orbit',
@@ -79,6 +88,7 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
       const [type, id, filter] = JSON.parse(String(raw))
       if (type !== 'REQ') return
       if (filter.kinds?.includes(32267)) {
+        ws.send(JSON.stringify(['EVENT', id, realmListing]))
         ws.send(JSON.stringify(['EVENT', id, voxelListing]))
         ws.send(JSON.stringify(['EVENT', id, newestArcade]))
       }
@@ -86,9 +96,9 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
     })
   })
 
-  // Seed local guest gaming history: 2.5h played in Iris Worlds (Sandbox / Multiplayer)
+  // Seed local guest gaming history: 2.5h played in Block Realm (Sandbox / Multiplayer)
   // and 20m in Turbo Hop. Never leaves localStorage.
-  const worldsKey = `${shelfAuthor}/iris-worlds`
+  const realmKey = `${realmStudio}/block-realm`
   const turboKey = `${arcadeStudio}/turbo-hop`
   const seededHistory = {
     v: 1,
@@ -97,13 +107,13 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
         updatedAt: now - 300,
         searches: [],
         games: {
-          [worldsKey]: {
-            key: worldsKey,
-            author: shelfAuthor,
-            name: 'Iris Worlds',
+          [realmKey]: {
+            key: realmKey,
+            author: realmStudio,
+            name: 'Block Realm',
             genre: 'Sandbox',
             mode: 'Multiplayer',
-            description: 'Build your own planet and explore it with friends.',
+            description: 'Build multiplayer sandbox worlds and explore them with friends.',
             playSeconds: 9000,
             sessions: 4,
             lastPlayedAt: now - 300,
@@ -131,7 +141,8 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
     { key: PLAYTIME_STORAGE_KEY, value: JSON.stringify(seededHistory) },
   )
 
-  await page.goto('/?games')
+  await page.goto('/')
+  await expect(page.getByRole('link', { name: 'Block Realm', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Voxel Orbit', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Turbo Hop', exact: true })).toBeVisible()
 
@@ -139,7 +150,7 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   const links = recent.getByRole('link')
   await expect(links).toHaveCount(2)
   await expect(links.first()).toContainText('Turbo Hop')
-  await expect(links.last()).toContainText('Iris Worlds')
+  await expect(links.last()).toContainText('Block Realm')
   await page.getByRole('searchbox').fill('voxel')
   await expect(recent).toHaveCount(0)
   await page.getByRole('searchbox').clear()
@@ -149,8 +160,8 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   await expect(recent).toBeVisible()
 
   // Playtime badges render on played cards.
-  const worldsCard = page.locator('article', { has: page.getByRole('link', { name: 'Iris Worlds', exact: true }) })
-  await expect(worldsCard).toContainText('2.5h played')
+  const realmCard = page.locator('article', { has: page.getByRole('link', { name: 'Block Realm', exact: true }) })
+  await expect(realmCard).toContainText('2.5h played')
   const turboCard = page.locator('article', { has: page.getByRole('link', { name: 'Turbo Hop', exact: true }) })
   await expect(turboCard).toContainText('20m played')
 
@@ -168,9 +179,9 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   await page.getByRole('button', { name: 'Latest', exact: true }).click()
   await expect.poll(async () => (await titles())[0]).toBe('Turbo Hop')
 
-  // Most played puts Iris Worlds (2.5h) #1 and Turbo Hop (20m) #2.
+  // Most played puts Block Realm (2.5h) #1 and Turbo Hop (20m) #2.
   await page.getByRole('button', { name: 'Most played', exact: true }).click()
-  await expect.poll(async () => (await titles()).slice(0, 2)).toEqual(['Iris Worlds', 'Turbo Hop'])
+  await expect.poll(async () => (await titles()).slice(0, 2)).toEqual(['Block Realm', 'Turbo Hop'])
 
   // Selected sort persists across reload.
   await page.reload()
@@ -198,7 +209,7 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
     const order = await titles()
     return order.indexOf('Turbo Hop') < order.indexOf('Voxel Orbit')
   }).toBe(true)
-  await expect(worldsCard).toContainText('2.5h played')
+  await expect(realmCard).toContainText('2.5h played')
 
   // A phone can show one full card and part of the next. Arrows must not skip the middle game.
   await page.setViewportSize({ width: 390, height: 900 })

@@ -1,23 +1,7 @@
-import { gameLimits } from './game-spec.ts'
 import { sandboxLimits } from './sandbox/spec.ts'
 
 // Numeric core Wasm only, plus bounded funcref dispatch for Rust. This policy
 // constrains storage and the ABI. Execution still needs a killable worker.
-const physics = {
-  memory: 'memory',
-  reset: 'ddddd>',
-  obstacle: 'dddd>',
-  clear_obstacles: '>',
-  box_obstacle: 'dddddddddddd>',
-  trunk: 'dddddddd>',
-  rotor: 'ddddddddddd>',
-  struck: '>i',
-  toss: 'ddddddd>i',
-  step: 'ddddi>i',
-  positions: '>i',
-}
-const rules = { reset: 'i>', tick: 'iiiddd>i' }
-const optionalRules = { speed: '>d', cue: '>i' }
 const game = { memory: 'memory', init: 'ii>i', step: 'f>i' }
 const optionalGame = { load_save: 'i>i', write_save: '>i', alloc_asset: 'i>i', load_asset: 'iii>i' }
 
@@ -129,10 +113,8 @@ function body(r: Reader) {
   }
 }
 
-export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules' | 'game'): void {
-  const engine = role === 'physics'
-  const isGame = role === 'game'
-  const maxBytes = isGame ? sandboxLimits['game.wasm'] : gameLimits[engine ? 'physics.wasm' : 'rules.wasm']
+export function checkModule(bytes: Uint8Array, role: 'game' = 'game'): void {
+  const maxBytes = sandboxLimits['game.wasm']
   check(bytes.length <= maxBytes, 'module too large')
   check(bytes.buffer instanceof ArrayBuffer, 'shared module bytes')
   const input = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
@@ -143,11 +125,11 @@ export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules' | 'game
   const exports = new Map<string, string>()
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   let sections = 0
-  const maxTypes = isGame ? 2048 : 1024
-  const maxFuncs = isGame ? 8192 : 4096
-  const maxGlobals = isGame ? 512 : 256
-  const maxData = isGame ? 512 : 256
-  const maxBody = isGame ? 256 * 1024 : 128 * 1024
+  const maxTypes = 2048
+  const maxFuncs = 8192
+  const maxGlobals = 512
+  const maxData = 512
+  const maxBody = 256 * 1024
   while (!file.done) {
     check(++sections <= 128, 'too many sections')
     const id = file.byte()
@@ -168,7 +150,7 @@ export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules' | 'game
         check(r.byte() === 1, 'expected bounded unshared 32-bit memory or table')
         const min = r.uint(),
           max = r.uint()
-        const limit = id === 4 ? 4096 : isGame ? 2048 : engine ? 512 : 64 // Table entries or 64 KiB pages.
+        const limit = id === 4 ? 4096 : 2048 // Table entries or 64 KiB pages.
         check(min <= max && max <= limit, 'memory or table limit exceeded')
       })
     else if (id === 6)
@@ -201,12 +183,8 @@ export function checkModule(bytes: Uint8Array, role: 'physics' | 'rules' | 'game
     check(r.done)
   }
   check(WebAssembly.validate(input), 'invalid module')
-  const required = isGame ? game : engine ? physics : rules
-  for (const [name, type] of Object.entries(required))
+  for (const [name, type] of Object.entries(game))
     check(exports.get(name) === type, 'expected ' + role + ' export ' + name)
-  if (!engine) {
-    const opt = isGame ? optionalGame : optionalRules
-    for (const [name, type] of Object.entries(opt))
-      check(!exports.has(name) || exports.get(name) === type, 'invalid ' + name + ' export')
-  }
+  for (const [name, type] of Object.entries(optionalGame))
+    check(!exports.has(name) || exports.get(name) === type, 'invalid ' + name + ' export')
 }
