@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
   import type { Account } from './accounts'
   export let link: string, game: string, login: () => void, account: Account | undefined
@@ -41,7 +42,7 @@
     <label>Invite link<input readonly value={link} bind:this={field} onclick={() => field.select()} /></label>
     <div>
       <button class="copy" onclick={copy}
-        ><Icon name={copied ? 'check' : 'copy'} size={17} />{copied ? 'Copied' : 'Copy invite'}</button
+        ><CopyLabel {copied} icon="copy" iconSize={17} label="Copy invite" /></button
       >
       {#if native}<button onclick={share}><Icon name="share" size={17} />Share</button>{/if}
     </div>

@@ -11,6 +11,7 @@
   } from '../notifications'
   import { publisherLabel } from '../profile-name'
   import { publisherDirectory } from '../publisher-directory'
+  import CopyLabel from '../CopyLabel.svelte'
   import Icon from '../Icon.svelte'
   import Chat from './Chat.svelte'
   import Profile from './Profile.svelte'
@@ -255,7 +256,7 @@
           onclick={(e) => e.currentTarget.select()}
         />
         <button class="secondary" onclick={copy}
-          ><Icon name={copied ? 'check' : 'copy'} size={17} />{copied ? 'Copied' : 'Copy'}</button
+          ><CopyLabel {copied} icon="copy" iconSize={17} label="Copy" /></button
         >
       </div>
       <p>{session.room.secret ? 'Link only' : 'Public'} · Close this panel to play.</p>

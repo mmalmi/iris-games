@@ -120,3 +120,100 @@ test('store header and modals stay anchored without layout shifts while async ch
   await expectStableDialogTop(() => liveBtn.click())
   await expectStableDialogTop(() => page.locator(`article [data-publisher="${shelfAuthor}"]`).first().click())
 })
+
+test('copy buttons retain their width and sibling alignment when clicked', async ({ page }) => {
+  await page.routeWebSocket('**/*', (ws) => {
+    ws.onMessage((raw) => {
+      const [type, id] = JSON.parse(String(raw))
+      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.addInitScript(() => {
+    const writes: string[] = []
+    ;(window as unknown as { __copiedTexts?: string[] }).__copiedTexts = writes
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          writes.push(text)
+        },
+      },
+    })
+  })
+
+  // /create copy buttons (Copy URL -> Copied, Copy agent prompt -> Prompt copied)
+  await page.goto('/create')
+  const copyUrlBtn = page.getByRole('button', { name: 'Copy URL' })
+  const copyPromptBtn = page.getByRole('button', { name: 'Copy agent prompt' })
+  await expect(copyUrlBtn).toBeVisible()
+  await expect(copyPromptBtn).toBeVisible()
+
+  const urlBefore = (await copyUrlBtn.boundingBox())!
+  const promptBefore = (await copyPromptBtn.boundingBox())!
+
+  await copyUrlBtn.click()
+  const copiedUrlBtn = page.getByRole('button', { name: 'Copied' })
+  await expect(copiedUrlBtn).toBeVisible()
+  const urlAfter = (await copiedUrlBtn.boundingBox())!
+  const promptAfterUrlClick = (await copyPromptBtn.boundingBox())!
+  expect(Math.abs(urlAfter.width - urlBefore.width)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(urlAfter.height - urlBefore.height)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(promptAfterUrlClick.x - promptBefore.x)).toBeLessThanOrEqual(0.5)
+
+  await copyPromptBtn.click()
+  const copiedPromptBtn = page.getByRole('button', { name: 'Prompt copied' })
+  await expect(copiedPromptBtn).toBeVisible()
+  const promptAfter = (await copiedPromptBtn.boundingBox())!
+  const urlAfterPromptClick = (await page.getByRole('button', { name: 'Copy URL' }).boundingBox())!
+  expect(Math.abs(promptAfter.width - promptBefore.width)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(promptAfter.height - promptBefore.height)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(urlAfterPromptClick.x - urlBefore.x)).toBeLessThanOrEqual(0.5)
+  expect(
+    await page.evaluate(() => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? []),
+  ).toHaveLength(2)
+
+  // Game listing copy buttons (Copy listing link -> Listing link copied, Copy direct play URL -> Direct play URL copied)
+  await page.goto(`/?listing=${lock.publisher}/pond-hop`)
+  const copyListingBtn = page.getByRole('button', { name: 'Copy listing link' })
+  const copyPlayBtn = page.getByRole('button', { name: 'Copy direct play URL' })
+  await expect(copyListingBtn).toBeVisible()
+  await expect(copyPlayBtn).toBeVisible()
+
+  const listingBefore = (await copyListingBtn.boundingBox())!
+  const playBefore = (await copyPlayBtn.boundingBox())!
+
+  await copyListingBtn.click()
+  const copiedListingBtn = page.getByRole('button', { name: 'Listing link copied' })
+  await expect(copiedListingBtn).toBeVisible()
+  const listingAfter = (await copiedListingBtn.boundingBox())!
+  const playAfterListingClick = (await copyPlayBtn.boundingBox())!
+  expect(Math.abs(listingAfter.width - listingBefore.width)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(listingAfter.height - listingBefore.height)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(playAfterListingClick.x - playBefore.x)).toBeLessThanOrEqual(0.5)
+
+  await copyPlayBtn.click()
+  const copiedPlayBtn = page.getByRole('button', { name: 'Direct play URL copied' })
+  await expect(copiedPlayBtn).toBeVisible()
+  const playAfter = (await copiedPlayBtn.boundingBox())!
+  const listingAfterPlayClick = (await page.getByRole('button', { name: 'Copy listing link' }).boundingBox())!
+  expect(Math.abs(playAfter.width - playBefore.width)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(playAfter.height - playBefore.height)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(listingAfterPlayClick.x - listingBefore.x)).toBeLessThanOrEqual(0.5)
+  expect(
+    await page.evaluate(() => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? []),
+  ).toHaveLength(2)
+
+  // Invite modal copy button (Copy invite -> Copied)
+  await page.getByRole('button', { name: 'Friends' }).click()
+  const dlg = page.getByRole('dialog')
+  await dlg.getByRole('button', { name: /Invite/ }).click()
+  const copyInviteBtn = dlg.getByRole('button', { name: 'Copy invite' })
+  await expect(copyInviteBtn).toBeVisible()
+  const inviteBefore = (await copyInviteBtn.boundingBox())!
+  await copyInviteBtn.click()
+  const copiedInviteBtn = dlg.getByRole('button', { name: 'Copied' })
+  await expect(copiedInviteBtn).toBeVisible()
+  const inviteAfter = (await copiedInviteBtn.boundingBox())!
+  expect(Math.abs(inviteAfter.width - inviteBefore.width)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(inviteAfter.height - inviteBefore.height)).toBeLessThanOrEqual(0.5)
+})

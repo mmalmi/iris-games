@@ -6,6 +6,7 @@
     getCachedImgProxyUrl,
     resolveImgProxyUrl,
   } from '@iris/svelte-ui/imgproxy'
+  import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
   import ProgressBar from './ProgressBar.svelte'
   import Publisher from './Publisher.svelte'
@@ -621,12 +622,22 @@
       <p class="desc">{resolvedGame.description || 'Play directly in your browser on Iris Games.'}</p>
       <div class="links-row">
         <button type="button" class="link-chip" onclick={() => copyUrl('listing', listingUrl)}>
-          <Icon name={copiedKind === 'listing' ? 'check' : 'copy'} size={15} />
-          {copiedKind === 'listing' ? 'Listing link copied' : 'Copy listing link'}
+          <CopyLabel
+            copied={copiedKind === 'listing'}
+            icon="copy"
+            iconSize={15}
+            label="Copy listing link"
+            copiedLabel="Listing link copied"
+          />
         </button>
         <button type="button" class="link-chip" onclick={() => copyUrl('play', directPlayUrl)}>
-          <Icon name={copiedKind === 'play' ? 'check' : 'share'} size={15} />
-          {copiedKind === 'play' ? 'Direct play URL copied' : 'Copy direct play URL'}
+          <CopyLabel
+            copied={copiedKind === 'play'}
+            icon="share"
+            iconSize={15}
+            label="Copy direct play URL"
+            copiedLabel="Direct play URL copied"
+          />
         </button>
       </div>
     </section>
@@ -1203,7 +1214,6 @@
     padding-top: 4px;
   }
   .link-chip {
-    min-width: 178px;
     padding: 7px 13px;
     font-size: 13px;
     font-weight: 560;

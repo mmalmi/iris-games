@@ -1,5 +1,6 @@
 <script lang="ts">
   import { abiHtml, agentPrompt, createUrl, guideHtml, repoUrl } from 'virtual:create-guide'
+  import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
 
   export let opening = false
@@ -39,12 +40,16 @@
       <div class="url-row">
         <code class="url-chip">{createUrl}</code>
         <button type="button" class="primary" onclick={() => copy('url', createUrl)}>
-          <Icon name={copied === 'url' ? 'check' : 'copy'} size={16} />
-          {copied === 'url' ? 'Copied' : 'Copy URL'}
+          <CopyLabel copied={copied === 'url'} icon="copy" iconSize={16} label="Copy URL" />
         </button>
         <button type="button" class="secondary" onclick={() => copy('prompt', agentPrompt)}>
-          <Icon name={copied === 'prompt' ? 'check' : 'spark'} size={16} />
-          {copied === 'prompt' ? 'Prompt copied' : 'Copy agent prompt'}
+          <CopyLabel
+            copied={copied === 'prompt'}
+            icon="spark"
+            iconSize={16}
+            label="Copy agent prompt"
+            copiedLabel="Prompt copied"
+          />
         </button>
       </div>
       <div class="meta-links">

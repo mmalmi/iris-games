@@ -4,6 +4,7 @@
   import Community from '../Community.svelte'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from '../playtime'
   import { readSavedViewer } from '../publisher-directory'
+  import CopyLabel from '../CopyLabel.svelte'
   import Icon from '../Icon.svelte'
   import OverlayAlerts from '../OverlayAlerts.svelte'
   import ProgressBar from '../ProgressBar.svelte'
@@ -2489,7 +2490,7 @@
       <input readonly value={worldLink} onclick={(e) => (e.currentTarget as HTMLInputElement).select()} />
     </label>
     <div class="row">
-      <button class="primary" onclick={copyWorldLink}>{worldCopied ? 'Copied' : 'Copy world link'}</button>
+      <button class="primary" onclick={copyWorldLink}><CopyLabel copied={worldCopied} label="Copy world link" /></button>
       <button class="secondary" onclick={() => void stopMultiplayer()}>Leave world</button>
     </div>
   {:else if netRole === ROLE_HOST && netStatus === 'hosting'}
@@ -2555,7 +2556,7 @@
       </div>
     {/if}
     <div class="row">
-      <button class="primary" onclick={copyInvite}>{inviteCopied ? 'Copied' : 'Copy invite'}</button>
+      <button class="primary" onclick={copyInvite}><CopyLabel copied={inviteCopied} label="Copy invite" /></button>
       <button class="secondary" onclick={stopMultiplayer}>Stop hosting</button>
     </div>
   {:else if netRole === ROLE_CLIENT}
@@ -2854,7 +2855,7 @@
       <input readonly value={snapshotLink} onclick={(e) => (e.currentTarget as HTMLInputElement).select()} />
     </label>
     <div class="row">
-      <button class="primary" onclick={copySnapshot}>{snapshotCopied ? 'Copied' : 'Copy snapshot link'}</button>
+      <button class="primary" onclick={copySnapshot}><CopyLabel copied={snapshotCopied} label="Copy snapshot link" /></button>
     </div>
   {/if}
   {#if saveMessage}<p role="status">{saveMessage}</p>{/if}
