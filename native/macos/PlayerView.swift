@@ -94,6 +94,9 @@ final class PlayerView: NSView {
   override func makeBackingLayer() -> CALayer { CAMetalLayer() }
   private var player: UnsafeMutableRawPointer?
   private var display: CADisplayLink?
+  private var backgroundTimer: Timer?
+  private var backgroundActivity: NSObjectProtocol?
+  private var lastStepWall: CFTimeInterval = 0
   private var audio: AVAudioEngine?
   private var audioAttempted = false
   private var last: CFTimeInterval?
@@ -145,6 +148,25 @@ final class PlayerView: NSView {
     display = clock
     clock.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
     clock.add(to: .main, forMode: .common)
+    if online {
+      // Prevent macOS App Nap, timer coalescing, and idle system sleep while hosting/connected,
+      // and keep stepping if CADisplayLink stops while minimized or hidden.
+      backgroundActivity = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiated, .latencyCritical],
+        reason: "Keeping Iris Games multiplayer session active"
+      )
+      lastStepWall = CACurrentMediaTime()
+      let fallback = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        guard let self, self.online, self.player != nil else { return }
+        let now = CACurrentMediaTime()
+        if now - self.lastStepWall >= 0.045 {
+          self.step(at: now)
+        }
+      }
+      fallback.tolerance = 0.005
+      RunLoop.main.add(fallback, forMode: .common)
+      backgroundTimer = fallback
+    }
     audioAttempted = false
     window?.makeFirstResponder(self)
   }
@@ -154,9 +176,21 @@ final class PlayerView: NSView {
     // A connected player must keep stepping for other participants.
     if !online { display?.isPaused = !focused || !playing }
   }
+  deinit {
+    backgroundTimer?.invalidate()
+    if let activity = backgroundActivity {
+      ProcessInfo.processInfo.endActivity(activity)
+    }
+  }
   @discardableResult func stop() -> String? {
     display?.invalidate()
     display = nil
+    backgroundTimer?.invalidate()
+    backgroundTimer = nil
+    if let activity = backgroundActivity {
+      ProcessInfo.processInfo.endActivity(activity)
+      backgroundActivity = nil
+    }
     clearInput()
     audio?.stop()
     audio = nil
@@ -247,13 +281,18 @@ final class PlayerView: NSView {
   }
 
   @objc private func tick(_ link: CADisplayLink) {
-    let now = link.timestamp
+    step(at: link.timestamp)
+  }
+
+  private func step(at now: CFTimeInterval) {
     guard let player, let window, bounds.width > 1, bounds.height > 1 else { return }
-    let active = playing && window.isKeyWindow && !window.isMiniaturized
+    let visible = window.occlusionState.contains(.visible) && !window.isMiniaturized
+    let active = playing && window.isKeyWindow && visible
     if !active && !online {
       last = nil
       return
     }
+    lastStepWall = CACurrentMediaTime()
     let dt = min(100, max(1, (now - (last ?? now - 1 / 60)) * 1000))
     last = now
     elapsed += dt
@@ -300,11 +339,13 @@ final class PlayerView: NSView {
     dx = 0
     dy = 0
     wheel = 0
+    let renderWidth = visible ? UInt32(bounds.width * scale) : 0
+    let renderHeight = visible ? UInt32(bounds.height * scale) : 0
     var hasAudio = false
     let failure = words.withUnsafeBytes { bytes in
       iris_frame(
         player, bytes.bindMemory(to: UInt8.self).baseAddress, Float(dt),
-        UInt32(bounds.width * scale), UInt32(bounds.height * scale), Float(scale), &hasAudio)
+        renderWidth, renderHeight, Float(scale), &hasAudio)
     }
     if let failure { onExit?(takeString(failure)); return }
     if hasAudio && !audioAttempted {
