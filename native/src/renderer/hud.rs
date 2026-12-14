@@ -1,0 +1,195 @@
+use super::{Image, TEXT_ATLAS};
+use crate::frame::Hud;
+use anyhow::{Result, ensure};
+use fontdue::{Font, Metrics};
+use std::collections::HashMap;
+
+const SIDE: u32 = 2048;
+pub(super) const MAX_QUADS: usize = 32768;
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct Quad {
+    pub rect: [f32; 4],
+    uv: [f32; 4],
+    color: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    pub quads: Vec<Quad>,
+    pub runs: Vec<(u32, std::ops::Range<u32>)>,
+}
+
+impl Batch {
+    fn push(&mut self, slot: u32, rect: [f32; 4], uv: [f32; 4], color: u32) -> Result<()> {
+        ensure!(self.quads.len() < MAX_QUADS, "HUD exceeds glyph budget");
+        let index = self.quads.len() as u32;
+        self.quads.push(Quad { rect, uv, color });
+        match self.runs.last_mut() {
+            Some((id, range)) if *id == slot => range.end += 1,
+            _ => self.runs.push((slot, index..index + 1)),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Copy, Clone)]
+struct Glyph {
+    metrics: Metrics,
+    uv: [f32; 4],
+}
+
+pub(super) struct Atlas {
+    font: Font,
+    cache: HashMap<(char, u32), Glyph>,
+    pub sheet: Image,
+    x: u32,
+    y: u32,
+    row: u32,
+}
+
+impl Atlas {
+    pub fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        Ok(Self {
+            font: Font::from_bytes(bytes, Default::default()).map_err(anyhow::Error::msg)?,
+            sheet: Image::new(device, layout, SIDE, SIDE, 1),
+            cache: HashMap::new(),
+            x: 0,
+            y: 0,
+            row: 0,
+        })
+    }
+
+    fn glyph(&mut self, queue: &wgpu::Queue, ch: char, size: u32) -> Result<Glyph> {
+        if let Some(g) = self.cache.get(&(ch, size)) {
+            return Ok(*g);
+        }
+        let (metrics, bitmap) = self.font.rasterize(ch, size as f32);
+        let (w, h) = (metrics.width as u32, metrics.height as u32);
+        if self.x + w > SIDE {
+            self.y += self.row;
+            self.row = 0;
+            self.x = 0;
+        }
+        ensure!(
+            self.y + h <= SIDE && w <= SIDE && self.cache.len() < 8192,
+            "HUD text exceeds atlas budget"
+        );
+        if !bitmap.is_empty() {
+            let rgba: Vec<u8> = bitmap
+                .into_iter()
+                .flat_map(|a| [255, 255, 255, a])
+                .collect();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d {
+                        x: self.x,
+                        y: self.y,
+                        z: 0,
+                    },
+                    ..self.sheet.texture.as_image_copy()
+                },
+                &rgba,
+                wgpu::TexelCopyBufferLayout {
+                    bytes_per_row: Some(w * 4),
+                    ..Default::default()
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let glyph = Glyph {
+            metrics,
+            uv: [self.x, self.y, self.x + w, self.y + h].map(|n| n as f32 / SIDE as f32),
+        };
+        self.cache.insert((ch, size), glyph);
+        self.x += w;
+        self.row = self.row.max(h);
+        Ok(glyph)
+    }
+
+    pub fn prepare(&mut self, queue: &wgpu::Queue, commands: &[Hud], scale: f32) -> Result<Batch> {
+        // Never evict glyphs within a frame: earlier draw commands still refer to their UVs.
+        if self.y > SIDE * 2 / 3 || self.cache.len() > 4096 {
+            self.cache.clear();
+            self.x = 0;
+            self.y = 0;
+            self.row = 0;
+        }
+        let mut batch = Batch::default();
+        for cmd in commands {
+            match *cmd {
+                Hud::Rect { xywh, color } => batch.push(0, xywh, [0.; 4], color)?,
+                Hud::Sprite {
+                    texture,
+                    xywh,
+                    uv,
+                    color,
+                } => {
+                    // Like Canvas drawImage, sprite tint uses the alpha channel only.
+                    batch.push(texture, xywh, uv, color | 0x00ffffff)?;
+                }
+                Hud::Text {
+                    x,
+                    y,
+                    size,
+                    align,
+                    flags,
+                    color,
+                    ref text,
+                } => {
+                    let px = (size.clamp(8., 96.) * scale).round().clamp(1., 192.) as u32;
+                    let baseline = self
+                        .font
+                        .horizontal_line_metrics(px as f32)
+                        .map_or(px as f32, |metrics| metrics.ascent);
+                    let glyphs: Vec<_> = text
+                        .chars()
+                        .map(|ch| self.glyph(queue, ch, px))
+                        .collect::<Result<_>>()?;
+                    let width: f32 = glyphs.iter().map(|g| g.metrics.advance_width).sum();
+                    let offset = match align {
+                        1 => width * 0.5,
+                        2 => width,
+                        _ => 0.,
+                    };
+                    let mut line = |dx: f32, dy: f32, rgba: u32| -> Result<()> {
+                        let mut cursor = (x + dx) * scale - offset;
+                        for glyph in &glyphs {
+                            let m = glyph.metrics;
+                            if m.width > 0 && m.height > 0 {
+                                let rect = [
+                                    (cursor + m.xmin as f32).round(),
+                                    ((y + dy) * scale + baseline - m.ymin as f32 - m.height as f32)
+                                        .round(),
+                                    m.width as f32,
+                                    m.height as f32,
+                                ]
+                                .map(|v| v / scale);
+                                batch.push(TEXT_ATLAS, rect, glyph.uv, rgba)?;
+                            }
+                            cursor += m.advance_width;
+                        }
+                        Ok(())
+                    };
+                    if flags & 2 != 0 {
+                        line(1.5, 1.5, 0xa6000000)?;
+                    }
+                    if flags & 1 != 0 {
+                        line(1. / scale, 0., color)?;
+                    }
+                    line(0., 0., color)?;
+                }
+            }
+        }
+        Ok(batch)
+    }
+}

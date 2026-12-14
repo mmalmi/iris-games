@@ -1,0 +1,256 @@
+import AppKit
+import GameController
+import SwiftUI
+
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
+  private let model = Library()
+  private var window: NSWindow!
+  private var library: NSView!
+  private lazy var toolbar = LibraryToolbar(model)
+  private var player: PlayerView?
+  private var pendingURL: String?
+  private var status: PlayerView.Multiplayer?
+  private var padTimer: Timer?
+  private var lastButtons: UInt64 = 0
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    NSApp.setActivationPolicy(.regular)
+    NSApp.appearance = NSAppearance(named: .darkAqua)
+    buildMenu()
+    window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1060, height: 670),
+      styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false
+    )
+    window.title = "Iris Games"
+    window.minSize = NSSize(width: 750, height: 460)
+    window.isReleasedWhenClosed = false
+    window.collectionBehavior = .fullScreenPrimary
+    window.acceptsMouseMovedEvents = true
+    window.delegate = self
+    library = NSHostingView(rootView: LibraryView(model: model))
+    window.toolbarStyle = .unified
+    window.backgroundColor = NSColor(srgbRed: 0.045, green: 0.049, blue: 0.104, alpha: 1)
+    showLibrary()
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate()
+    model.onPlay = { [weak self] item, mode in self?.launch(item, mode) }
+    for name in [Notification.Name.GCControllerDidConnect, .GCControllerDidDisconnect] {
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(refreshController), name: name, object: nil)
+    }
+    refreshController()
+    if let pendingURL { openAddress(pendingURL) }
+    if let value = argument("--open") {
+      openAddress(value)
+    } else if let file = argument("--folder") {
+      model.load(file, action: "import")
+    } else if let name = argument("--play"),
+      let game = model.games.first(where: { $0.builtin == name })
+    {
+      model.play(game)
+    }
+  }
+
+  private func showLibrary() {
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.toolbar = toolbar.bar
+    window.contentView = library
+    window.title = "Iris Games"
+  }
+  @objc private func find() { if player == nil { toolbar.focus() } }
+  private func argument(_ key: String) -> String? {
+    let args = CommandLine.arguments
+    guard let i = args.firstIndex(of: key), i + 1 < args.count else { return nil }
+    return args[i + 1]
+  }
+  private func buildMenu() {
+    let menu = NSMenu()
+    func section(_ title: String) -> NSMenu {
+      let item = NSMenuItem()
+      let submenu = NSMenu(title: title)
+      item.submenu = submenu
+      menu.addItem(item)
+      return submenu
+    }
+    let app = section("Iris Games")
+    app.addItem(
+      withTitle: "About Iris Games",
+      action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    app.addItem(.separator())
+    app.addItem(
+      withTitle: "Hide Iris Games", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    app.addItem(
+      withTitle: "Quit Iris Games", action: #selector(NSApplication.terminate(_:)),
+      keyEquivalent: "q")
+    let play = section("Game")
+    func command(_ title: String, _ action: Selector, _ key: String) {
+      play.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
+    }
+    command("Search Games", #selector(find), "f")
+    command("Add Game Folder…", #selector(addFolder), "o")
+    command("Game Menu", #selector(gameMenu), "i")
+    command("Copy Invite", #selector(copyInvite), "k")
+    command("Open in Browser", #selector(openBrowser), "b")
+    command("Return to Library", #selector(back), "w")
+    let edit = section("Edit")
+    for (name, key, action) in [
+      ("Cut", "x", "cut:"), ("Copy", "c", "copy:"), ("Paste", "v", "paste:"),
+      ("Select All", "a", "selectAll:"),
+    ] {
+      edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key)
+    }
+    let view = section("View")
+    let full = view.addItem(
+      withTitle: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)),
+      keyEquivalent: "f")
+    full.keyEquivalentModifierMask = [.control, .command]
+    NSApp.mainMenu = menu
+  }
+  @objc private func refreshController() {
+    padTimer?.invalidate()
+    guard Gamepad.connected else {
+      lastButtons = 0
+      return
+    }
+    padTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
+      self?.libraryController()
+    }
+  }
+  private func libraryController() {
+    guard window.isKeyWindow, player == nil, model.busy == nil, model.join == nil,
+      let pad = Gamepad.pad
+    else { return }
+    let count = model.page == nil ? model.filtered.count : model.listings.count
+    let now = Gamepad().keys
+    let buttons = now & ~lastButtons
+    lastButtons = now
+    if buttons & (1 << 21) != 0 {
+      model.home()
+      return
+    }
+    guard count > 0 else { return }
+    if buttons & (1 << 16) != 0 { model.selected = max(0, model.selected - 1) }
+    if buttons & (1 << 17) != 0 { model.selected = min(count - 1, model.selected + 1) }
+    if buttons & (1 << 4) != 0 && pad.buttonA.isPressed {
+      let i = min(count - 1, model.selected)
+      if model.page != nil {
+        model.load(model.listings[i].path + "/play")
+      } else {
+        model.play(model.filtered[i])
+      }
+    }
+  }
+  @objc private func addFolder() { if player == nil { model.openFolder() } }
+  @objc private func back() { if player != nil { finish() } else { window.performClose(nil) } }
+  @objc private func openBrowser() {
+    if let link = model.active?.webLink { NSWorkspace.shared.open(link) }
+  }
+  @objc private func copyInvite() {
+    guard let status, status.canInvite else { return }
+    let link: String
+    if let url = model.active?.webLink {
+      link =
+        url.absoluteString + (url.absoluteString.contains("?") ? "&" : "?")
+        + status.invite.dropFirst()
+    } else {
+      link = status.invite
+    }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(link, forType: .string)
+    window.title = "Invite copied"
+  }
+  @objc private func gameMenu() {
+    guard let player, player.playing, let game = model.active else { return }
+    player.playing = false
+    let alert = NSAlert()
+    alert.messageText = game.manifest.title
+    var info = [game.manifest.objective]
+    if let status { info.append("\(status.detail) · Peers connected \(status.peers)") }
+    info.append(
+      game.manifest.controls.prefix(12).map {
+        $0.key.replacingOccurrences(of: "Key", with: "") + "   " + $0.action
+      }.joined(separator: "\n"))
+    info.append(
+      "Shift+Tab   Game menu\n⌃⌘F   Full screen"
+        + (game.manifest.pointerLock ? "\nEsc   Release mouse" : ""))
+    alert.informativeText = info.filter { !$0.isEmpty }.joined(separator: "\n\n")
+    var commands: [() -> Void] = []
+    func button(_ title: String, action: @escaping () -> Void) {
+      alert.addButton(withTitle: title)
+      commands.append(action)
+    }
+    button("Resume") {}
+    if status?.canInvite == true { button("Copy invite") { self.copyInvite() } }
+    if game.webLink != nil { button("Open in browser") { self.openBrowser() } }
+    button(player.muted ? "Sound on" : "Mute") { player.muted.toggle() }
+    button("Return to library") { self.finish() }
+    alert.beginSheetModal(for: window) { answer in
+      let i = answer.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+      if commands.indices.contains(i) { commands[i]() }
+      if self.player === player {
+        player.playing = true
+        self.window.makeFirstResponder(player)
+      }
+    }
+  }
+  private func launch(_ game: Game, _ mode: String) {
+    let view = PlayerView(frame: library.bounds)
+    player = view
+    view.onExit = { [weak self] error in self?.finish(error) }
+    view.onMenu = { [weak self] in self?.gameMenu() }
+    view.onStatus = { [weak self] status in
+      self?.status = status
+      self?.window.title =
+        game.manifest.title + "    ·    " + status.detail
+        + (status.canInvite ? "    ·    ⌘K Copy invite" : "")
+    }
+    window.toolbar = nil
+    window.titleVisibility = .visible
+    window.contentView = view
+    window.title = game.manifest.title + "    ·    Shift+Tab for menu"
+    view.start(game, mode: mode)
+  }
+  private func finish(_ message: String? = nil) {
+    let saveError = player?.stop()
+    player = nil
+    status = nil
+    model.active = nil
+    showLibrary()
+    model.error = message ?? saveError
+  }
+  func windowDidResignKey(_ notification: Notification) { player?.clearInput() }
+  func windowWillExitFullScreen(_ notification: Notification) { player?.unlock() }
+  func windowWillClose(_ notification: Notification) { player?.stop() }
+  func applicationWillTerminate(_ notification: Notification) { player?.stop() }
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+  private func openAddress(_ link: String) {
+    guard link.hasPrefix("iris-games://open/") || link.hasPrefix("https://games.iris.to/") else {
+      return
+    }
+    guard window != nil else {
+      pendingURL = link
+      return
+    }
+    guard player == nil, model.busy == nil, window.attachedSheet == nil, link.utf8.count <= 1024
+    else { return }
+    let prompt = NSAlert()
+    prompt.messageText = "Open this link in Iris Games?"
+    prompt.informativeText =
+      "Opening a link can contact public relays and peers and download a game. Only continue if you trust the sender."
+    prompt.addButton(withTitle: "Open")
+    prompt.addButton(withTitle: "Cancel")
+    prompt.beginSheetModal(for: window) { answer in
+      if answer == .alertFirstButtonReturn { self.model.load(link) }
+    }
+  }
+  func application(_ application: NSApplication, open urls: [URL]) {
+    if let url = urls.first { openAddress(url.absoluteString) }
+  }
+}
+
+let app = NSApplication.shared
+let delegate = App()
+app.delegate = delegate
+app.run()

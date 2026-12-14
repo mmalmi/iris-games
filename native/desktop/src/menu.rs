@@ -1,0 +1,288 @@
+use crate::library::Library;
+use fontdue::Font;
+use iris_games::frame::{Frame, Hud};
+
+// Colors are packed ABGR to match the game HUD command format.
+const INK: u32 = 0xff29150e;
+const PANEL: u32 = 0xff402821;
+const WHITE: u32 = 0xfffff8f6;
+const LILAC: u32 = 0xffffb4c3;
+const MUTED: u32 = 0xffd0b4b1;
+const MINT: u32 = 0xffb5fb98;
+
+pub enum Hit {
+    Join,
+    Explore,
+    Home,
+    Submit,
+    Play(usize),
+    Host(usize),
+}
+
+struct Line<'a> {
+    hud: Vec<Hud>,
+    font: &'a Font,
+}
+
+impl Line<'_> {
+    fn rect(&mut self, xywh: [f32; 4], color: u32) {
+        self.hud.push(Hud::Rect { xywh, color });
+    }
+    fn text(&mut self, x: f32, y: f32, size: f32, color: u32, s: &str, mut width: f32) {
+        let mut text = String::new();
+        for c in s.chars() {
+            if c.is_control() {
+                continue;
+            }
+            width -= self.font.metrics(c, size).advance_width;
+            if width < size {
+                text.push('…');
+                break;
+            }
+            text.push(c);
+        }
+        self.hud.push(Hud::Text {
+            x,
+            y,
+            size,
+            color,
+            text,
+            align: 0,
+            flags: 0,
+        });
+    }
+    fn pixel(&mut self, x: f32, y: f32, p: f32, rows: [u8; 7], color: u32) {
+        for (r, mask) in rows.into_iter().enumerate() {
+            for c in 0..7 {
+                if mask & (1 << (6 - c)) != 0 {
+                    self.rect([x + c as f32 * p, y + r as f32 * p, p, p], color);
+                }
+            }
+        }
+    }
+}
+
+pub fn waiting((w, h): (u32, u32), font: &Font, title: &str, detail: &str) -> Frame {
+    let mut p = Line {
+        font,
+        hud: Vec::new(),
+    };
+    let (w, h) = (w as f32, h as f32);
+    let x = 44.;
+    p.rect([0., 0., w, h], INK);
+    p.text(x, 56., 28., WHITE, title, w - 2. * x);
+    p.text(x, 114., 18., LILAC, detail, w - 2. * x);
+    p.text(
+        x,
+        h - 45.,
+        15.,
+        MUTED,
+        "F1 returns to the library",
+        w - 2. * x,
+    );
+    Frame {
+        flags: 1,
+        hud: p.hud,
+        ..Default::default()
+    }
+}
+
+pub struct Layout {
+    left: f32,
+    width: f32,
+    bottom: f32,
+    start: usize,
+    end: usize,
+}
+
+const LIST: f32 = 194.;
+const ROW: f32 = 76.;
+
+impl Layout {
+    pub fn new((w, h): (u32, u32), library: &Library) -> Self {
+        let width = (w as f32 - 88.).min(940.);
+        let count = ((h as f32 - LIST - 70.) / ROW).floor().max(1.) as usize;
+        let start = library.selected.saturating_sub(count - 1);
+        Self {
+            left: (w as f32 - width) / 2.,
+            width,
+            bottom: h as f32,
+            start,
+            end: (start + count).min(library.games.len()),
+        }
+    }
+
+    pub fn hit(&self, x: f32, y: f32, lib: &Library) -> Option<Hit> {
+        let xx = x - self.left;
+        if xx < 0. || xx >= self.width {
+            return None;
+        }
+        if lib.invitation().is_some() {
+            return match (xx, y) {
+                (0.0..=180., 255.0..=303.) => Some(Hit::Join),
+                (200.0..=340., 255.0..=303.) => Some(Hit::Home),
+                _ => None,
+            };
+        }
+        if (24.0..69.).contains(&y) && xx > self.width - 224. {
+            return Some(if xx > self.width - 112. {
+                Hit::Explore
+            } else {
+                Hit::Home
+            });
+        }
+        if (86.0..140.).contains(&y) && xx > self.width - 84. {
+            return Some(Hit::Submit);
+        }
+        if y >= LIST {
+            let i = self.start + ((y - LIST) / ROW) as usize;
+            if i < self.end {
+                return Some(
+                    if lib.games[i].can_host && xx > self.width - 178. && xx <= self.width - 98. {
+                        Hit::Host(i)
+                    } else {
+                        Hit::Play(i)
+                    },
+                );
+            }
+        }
+        None
+    }
+
+    pub fn frame(&self, lib: &Library, font: &Font) -> Frame {
+        let mut p = Line {
+            font,
+            hud: Vec::new(),
+        };
+        let (x, w) = (self.left, self.width);
+        let right = x + w;
+        p.rect([0., 0., x * 2. + w, self.bottom], INK);
+        p.pixel(x, 28., 5., [28, 54, 99, 65, 99, 54, 28], LILAC);
+        p.pixel(x + 10., 38., 2., [8, 8, 28, 127, 28, 8, 8], MINT);
+        p.text(x + 48., 25., 30., WHITE, "Iris Games", w - 275.);
+        if let Some(title) = lib.invitation() {
+            p.text(x, 108., 17., LILAC, "Multiplayer invitation", w);
+            p.text(x, 142., 28., WHITE, title, w);
+            p.text(
+                x,
+                194.,
+                16.,
+                MUTED,
+                "Other players may see your IP address when you connect.",
+                w,
+            );
+            p.rect([x, 255., 180., 48.], MINT);
+            p.text(x + 20., 268., 17., INK, "Join game   (J)", 160.);
+            p.rect([x + 200., 255., 140., 48.], PANEL);
+            p.text(x + 220., 268., 16., WHITE, "Cancel   (Esc)", 120.);
+            return Frame {
+                flags: 1,
+                hud: p.hud,
+                ..Default::default()
+            };
+        }
+        for (i, name) in ["Library", "Explore"].iter().enumerate() {
+            let l = right - 224. + i as f32 * 112.;
+            let current = lib.title == *name;
+            if current {
+                p.rect([l, 24., 112., 42.], PANEL)
+            }
+            p.text(
+                l + 24.,
+                35.,
+                16.,
+                if current { MINT } else { MUTED },
+                name,
+                98.,
+            );
+        }
+        p.rect([x, 86., w, 54.], PANEL);
+        let hint = if lib.query.is_empty() {
+            "Search games or paste a link"
+        } else if lib.query.contains("join=")
+            || lib.query.contains("world=")
+            || lib.query.contains("save=")
+            || lib.query.contains('%')
+        {
+            "Private game invite"
+        } else if crate::library::is_address(&lib.query) {
+            "Game link · Enter to open"
+        } else {
+            &lib.query
+        };
+        p.text(
+            x + 18.,
+            102.,
+            17.,
+            if lib.query.is_empty() { MUTED } else { WHITE },
+            hint,
+            w - 120.,
+        );
+        p.rect([right - 84., 86., 84., 54.], LILAC);
+        p.text(right - 66., 102., 17., INK, "Open", 66.);
+        p.text(x, 157., 18., WHITE, &lib.title, w - 100.);
+        if self.end - self.start < lib.games.len() && !lib.busy() {
+            p.text(
+                right - 96.,
+                159.,
+                15.,
+                MUTED,
+                &format!("{} / {}", lib.selected + 1, lib.games.len()),
+                96.,
+            );
+        }
+        if lib.busy() {
+            p.text(x, LIST + 16., 20., LILAC, "Loading games…", w);
+        } else if lib.games.is_empty() {
+            p.text(x, LIST + 16., 20., MUTED, "No games found", w);
+        } else {
+            for i in self.start..self.end {
+                let item = &lib.games[i];
+                let y = LIST + (i - self.start) as f32 * ROW;
+                let active = i == lib.selected;
+                let hue = [MINT, LILAC, 0xff85c4ff, 0xffffd383][i % 4];
+                p.rect([x, y, w, 68.], if active { 0xff53362c } else { 0xff37211b });
+                if active {
+                    p.rect([x, y, 4., 68.], MINT)
+                }
+                p.rect([x + 18., y + 12., 44., 44.], hue);
+                let sprite = if item.path.is_empty() {
+                    [34, 119, 85, 127, 62, 107, 99]
+                } else {
+                    [28, 62, 107, 127, 85, 34, 65]
+                };
+                p.pixel(x + 26., y + 20., 4., sprite, INK);
+                let label = w - if item.can_host { 272. } else { 184. };
+                p.text(x + 78., y + 10., 18., WHITE, &item.title, label);
+                p.text(x + 78., y + 36., 14., MUTED, &item.detail, label);
+                if item.can_host {
+                    p.text(right - 160., y + 24., 15., LILAC, "Host", 70.);
+                }
+                p.rect(
+                    [right - 94., y + 14., 78., 40.],
+                    if active { MINT } else { PANEL },
+                );
+                p.text(
+                    right - 73.,
+                    y + 24.,
+                    16.,
+                    if active { INK } else { WHITE },
+                    "Play",
+                    63.,
+                );
+            }
+        }
+        let help = "Drop a game folder   ·   F11 fullscreen   ·   F1 returns to the library";
+        let (hint, color) = if lib.notice.is_empty() {
+            (help, MUTED)
+        } else {
+            (lib.notice.as_str(), 0xff9ca6ff)
+        };
+        p.text(x, self.bottom - 45., 15., color, hint, w);
+        Frame {
+            flags: 1,
+            hud: p.hud,
+            ..Default::default()
+        }
+    }
+}

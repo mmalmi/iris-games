@@ -1,0 +1,295 @@
+import SwiftUI
+
+private let lime = Color(red: 0.84, green: 1.0, blue: 0.47)
+private let night = Color(red: 0.045, green: 0.049, blue: 0.104)
+
+struct LibraryView: View {
+  @ObservedObject var model: Library
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text(
+          model.page?.activity != nil
+            ? (model.section == "session"
+              ? "Open sessions" : model.section == "live" ? "Live streams" : "Activity")
+            : model.page?.title ?? "My games"
+        )
+        .font(.system(size: 19, weight: .bold, design: .rounded)).lineLimit(1)
+        if let path = model.page?.path, !path.isEmpty {
+          Button {
+            if let url = URL(string: "https://games.iris.to/#/" + path) {
+              NSWorkspace.shared.open(url)
+            }
+          } label: {
+            Image(systemName: "safari.fill").foregroundStyle(.secondary)
+          }.help("Open in browser")
+        }
+        Spacer()
+        if model.page?.activity != nil {
+          Button {
+            model.load("#/activity")
+          } label: {
+            Image(systemName: "arrow.clockwise")
+          }.help("Refresh")
+        }
+      }
+      .padding(.horizontal, 28).padding(.top, 14)
+      ScrollViewReader { reader in
+        ScrollView {
+          VStack(alignment: .leading, spacing: 16) {
+            if let loading = model.busy {
+              HStack {
+                ProgressView().controlSize(.small)
+                Text(loading)
+                Spacer()
+                Button("Cancel") { model.home() }
+              }
+            } else if let page = model.page {
+              if let items = page.activity {
+                activity(items)
+              } else if model.listings.isEmpty {
+                Text("No games found. Check the address or try again.").foregroundStyle(.secondary)
+              }
+              ForEach(Array(model.listings.enumerated()), id: \.element.id) { index, game in
+                storeCard(game, number: index, expanded: page.path == game.path).id(index)
+              }
+            } else {
+              if !model.query.isEmpty && model.filtered.isEmpty {
+                Text(
+                  model.query.contains("npub1") || model.query.contains("nhash1")
+                    ? "Press Return to open this address." : "No matching games in your library."
+                )
+                .foregroundStyle(.secondary)
+              }
+              ForEach(Array(model.filtered.enumerated()), id: \.element.id) { index, game in
+                if game.builtin == "star-catch" && model.query.isEmpty {
+                  banner(game, index: index).id(index)
+                } else {
+                  row(
+                    game.manifest.title, game.manifest.objective, number: index,
+                    symbol: "gamecontroller.fill",
+                    action: { model.play(game) }
+                  ) {
+                    if game.manifest.multiplayer {
+                      if game.webLink == nil {
+                        Button("Join") { model.localInvite(game) }
+                      }
+                      Button(game.manifest.netMode == "host" ? "Host" : "Start world") {
+                        model.play(game, mode: "host")
+                      }
+                    }
+                    if let url = game.webLink {
+                      Link(destination: url) {
+                        Image(systemName: "safari.fill")
+                      }.help("Open in browser")
+                    }
+                  }.id(index)
+                }
+              }
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 28).padding(
+            .vertical, 18)
+        }.onChange(of: model.selected) { _, i in reader.scrollTo(i) }
+      }
+    }
+    .background(night.ignoresSafeArea()).foregroundStyle(.white).preferredColorScheme(.dark)
+    .buttonStyle(.plain)
+    .alert(
+      "Iris Games",
+      isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })
+    ) {
+      Button("OK") { model.error = nil }
+    } message: {
+      Text(model.error ?? "")
+    }
+    .alert(
+      "Join " + (model.join?.0.manifest.title ?? "") + "?",
+      isPresented: Binding(
+        get: { model.join != nil }, set: { _ in })
+    ) {
+      Button("Join") {
+        if let (game, token) = model.join {
+          model.join = nil
+          model.play(game, mode: token)
+        }
+      }
+      Button("Cancel", role: .cancel) { model.join = nil }
+    } message: {
+      Text("Direct connections can reveal your IP address to other players.")
+    }
+  }
+
+  private func activity(_ items: [Activity]) -> some View {
+    TimelineView(.periodic(from: .now, by: 5)) { context in
+      let rows = items.filter { item in
+        item.expires > UInt64(context.date.timeIntervalSince1970)
+          && (model.section.isEmpty || item.kind == model.section
+            || (model.section == "live" && item.kind == "stream"))
+          && (model.query.isEmpty || item.title.localizedCaseInsensitiveContains(model.query)
+            || item.detail.localizedCaseInsensitiveContains(model.query))
+      }
+      if rows.isEmpty {
+        Text(
+          model.section == "session"
+            ? "No open sessions right now."
+            : model.section == "live" ? "No live streams right now." : "No recent public activity."
+        ).foregroundStyle(.secondary)
+      }
+      ForEach(Array(rows.enumerated()), id: \.offset) { _, item in
+        HStack {
+          VStack(alignment: .leading, spacing: 5) {
+            Text(item.kind == "presence" ? "Playing now" : item.kind.capitalized).foregroundStyle(
+              lime
+            ).font(.caption.bold())
+            Text(item.title).bold()
+            Text(item.detail).foregroundStyle(.secondary).lineLimit(4)
+          }
+          Spacer()
+          if let link = item.url, link.hasPrefix("https://games.iris.to/"),
+            let url = URL(string: link)
+          {
+            if link.contains("#watch=") {
+              Link("Watch in browser", destination: url)
+            } else {
+              Button("Open") { model.load(link) }
+            }
+          }
+        }.padding(16).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+      }
+    }
+  }
+
+  private func storeCard(_ game: Listing, number: Int, expanded: Bool) -> some View {
+    HStack(alignment: .center, spacing: expanded ? 28 : 18) {
+      ZStack {
+        LinearGradient(
+          colors: [.indigo, .purple.opacity(0.25)], startPoint: .topLeading,
+          endPoint: .bottomTrailing)
+        if let bytes = game.cover, let image = NSImage(data: bytes) {
+          Image(nsImage: image).resizable().scaledToFill()
+        } else {
+          Image(systemName: "gamecontroller.fill").font(.system(size: expanded ? 64 : 32))
+            .foregroundStyle(lime)
+        }
+      }
+      .frame(width: expanded ? 288 : 108, height: expanded ? 260 : 96)
+      .clipShape(RoundedRectangle(cornerRadius: 16))
+      .onTapGesture { if !expanded { model.load(game.path) } }
+      VStack(alignment: .leading, spacing: expanded ? 13 : 6) {
+        Button {
+          if !expanded { model.load(game.path) }
+        } label: {
+          Text(game.title).font(.system(size: expanded ? 34 : 20, weight: .heavy, design: .rounded))
+            .lineLimit(2)
+        }
+        HStack {
+          Button {
+            model.load(String(game.path.prefix(63)))
+          } label: {
+            Label(game.publisher, systemImage: "person.crop.circle.fill").lineLimit(1)
+          }.help("View publisher")
+          if expanded { Text("·  v" + game.version).font(.callout).lineLimit(1) }
+        }.foregroundStyle(.secondary)
+        if !game.objective.isEmpty {
+          Text(game.objective).font(expanded ? .title3 : .body).lineLimit(expanded ? 7 : 2)
+            .foregroundStyle(.white.opacity(0.8))
+        }
+        if expanded { playButton { model.load(game.path + "/play") }.padding(.top, 6) }
+      }
+      Spacer()
+      if !expanded { playButton { model.load(game.path + "/play") } }
+    }.padding(expanded ? 24 : 14)
+      .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 22))
+      .overlay(selection(number))
+  }
+
+  private func row<Actions: View>(
+    _ title: String, _ objective: String, number: Int, symbol: String,
+    action: @escaping () -> Void, @ViewBuilder actions: () -> Actions
+  ) -> some View {
+    HStack(spacing: 18) {
+      Image(systemName: symbol).font(.system(size: 30, weight: .medium))
+        .foregroundStyle(Color(red: 1, green: 0.87, blue: 0.46))
+        .frame(width: 74, height: 74)
+        .background(
+          LinearGradient(
+            colors: [.indigo, .purple.opacity(0.28)], startPoint: .topLeading,
+            endPoint: .bottomTrailing),
+          in: RoundedRectangle(cornerRadius: 16))
+      VStack(alignment: .leading, spacing: 6) {
+        Text(title).font(.system(size: 20, weight: .bold, design: .rounded))
+        Text(objective).lineLimit(3).foregroundStyle(.secondary)
+      }
+      Spacer()
+      actions()
+      playButton(action)
+    }
+    .padding(16).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
+    .overlay(selection(number))
+  }
+  private func selection(_ index: Int) -> some View {
+    RoundedRectangle(cornerRadius: 20)
+      .stroke(model.selected == index && Gamepad.connected ? lime : .clear, lineWidth: 2)
+  }
+  private func playButton(_ action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Label("Play", systemImage: "play.fill").font(.system(size: 15, weight: .bold))
+        .padding(.horizontal, 21).padding(.vertical, 11).background(lime, in: Capsule())
+        .foregroundStyle(night)
+    }
+  }
+  private func banner(_ game: Game, index: Int) -> some View {
+    ZStack(alignment: .bottomLeading) {
+      RadialGradient(
+        colors: [
+          Color(red: 0.36, green: 0.26, blue: 0.8), Color(red: 0.16, green: 0.14, blue: 0.41),
+          night,
+        ],
+        center: UnitPoint(x: 0.75, y: 0.47), startRadius: 0, endRadius: 580)
+      Canvas { ctx, size in
+        for i in 1...105 {
+          let x = size.width * CGFloat((i * 971) % 317) / 317
+          let y = size.height * CGFloat((i * i * 827) % 281) / 281
+          let r = CGFloat(i % 3 + 1)
+          ctx.fill(
+            Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+            with: .color(.white.opacity(x < 360 ? 0.12 : 0.5)))
+        }
+        let center = CGPoint(x: size.width * 0.73, y: size.height * 0.48)
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.rotate(by: .degrees(-17))
+        for i in 0...2 {
+          let r = CGFloat(176 + 45 * i)
+          ctx.stroke(
+            Path(ellipseIn: CGRect(x: -r, y: -r * 0.38, width: 2 * r, height: r * 0.76)),
+            with: .color(.white.opacity(0.27 - 0.07 * Double(i))), lineWidth: 1.6)
+        }
+        ctx.draw(
+          Text(Image(systemName: "star.fill")).font(.system(size: 142)).foregroundColor(.orange),
+          at: CGPoint(x: 0, y: 10))
+        ctx.draw(
+          Text(Image(systemName: "star.fill")).font(.system(size: 142)).foregroundColor(.yellow),
+          at: .zero)
+        for (x, y) in [(-116, -65), (128, 34), (92, 105)] {
+          ctx.draw(
+            Text(Image(systemName: "sparkle")).font(.system(size: 38)).foregroundColor(.white),
+            at: CGPoint(x: x, y: y))
+        }
+      }
+      VStack(alignment: .leading, spacing: 15) {
+        Label("OFFLINE GAME", systemImage: "star.fill").font(.caption.bold()).tracking(1.35)
+          .foregroundStyle(lime)
+        Text(game.manifest.title).font(.system(size: 44, weight: .heavy, design: .rounded))
+        Text(game.manifest.objective).font(.title3).frame(width: 290, alignment: .leading)
+          .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 18) {
+          playButton { model.play(game) }
+          Button("Browse store") { model.load("") }.font(.system(size: 14, weight: .semibold))
+        }.padding(.top, 6)
+      }.padding(32)
+    }
+    .frame(height: 360).clipShape(RoundedRectangle(cornerRadius: 20)).overlay(selection(index))
+  }
+}

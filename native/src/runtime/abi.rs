@@ -1,0 +1,226 @@
+//! Decoder for the packed little-endian records in docs/wasm-v1.md.
+//! Every guest span is checked before use, including pointers nested in commands.
+use crate::frame::{Cue, Frame, Hud, Mesh, Texture};
+use anyhow::{Context, Result, bail, ensure};
+
+fn span(mem: &[u8], ptr: u32, len: usize, align: u32) -> Result<&[u8]> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    ensure!(ptr.is_multiple_of(align), "Unaligned game buffer");
+    mem.get(ptr as usize..)
+        .and_then(|tail| tail.get(..len))
+        .context("Game buffer outside memory")
+}
+
+// Only called on exact-sized records returned by span, take, or as_chunks.
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+fn float(bytes: &[u8], at: usize) -> f32 {
+    f32::from_bits(word(bytes, at))
+}
+
+fn words<const N: usize>(bytes: &[u8]) -> [u32; N] {
+    std::array::from_fn(|i| word(bytes, i * 4))
+}
+
+fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    let (record, rest) = input
+        .split_at_checked(len)
+        .context("Truncated game command")?;
+    *input = rest;
+    Ok(record)
+}
+
+pub(super) fn header(mem: &[u8], at: usize) -> Result<[u32; 32]> {
+    let h = words::<32>(span(mem, u32::try_from(at)?, 128, 8)?);
+    ensure!(h[0] == 0x5741534d && h[1] == 1, "Invalid wasm-v1 header");
+    span(mem, h[2], 128, 4)?;
+    span(mem, h[3], 128, 4)?;
+    for (index, max) in [(14, 256 * 1024), (17, 256 * 1024), (20, 4 * 1024 * 1024)] {
+        ensure!(h[index + 1] <= max, "Game buffer capacity exceeds limit");
+        span(mem, h[index], h[index + 1] as usize, 4)?;
+    }
+    Ok(h)
+}
+
+pub(super) fn decode(mem: &[u8], base: usize, flags: u32) -> Result<Frame> {
+    let h = header(mem, base)?;
+    let mut frame = Frame {
+        flags,
+        ..Frame::default()
+    };
+    ensure!(
+        h[5] <= 256 * 1024 && h[7] <= 4096,
+        "Upload command buffer too large"
+    );
+    // Command limits alone do not account for overlapping or repeated uploads.
+    let mut budget = 64 * 1024 * 1024;
+    let mut copy = |ptr, len, align| -> Result<Vec<u8>> {
+        ensure!(len <= budget, "Frame upload budget exceeded");
+        budget -= len;
+        Ok(span(mem, ptr, len, align)?.to_vec())
+    };
+    let mut ops = span(mem, h[4], h[5] as usize, 4)?;
+    while !ops.is_empty() {
+        ensure!(frame.meshes.len() < 512, "Too many mesh operations");
+        let prefix = take(&mut ops, 8)?;
+        let id = word(prefix, 4);
+        ensure!((1..=4096).contains(&id), "Invalid mesh ID");
+        let op = word(prefix, 0);
+        frame.meshes.push(match op & 0xffff {
+            1 => {
+                let texture = op >> 16;
+                let [flags, vp, vc, ip, ic] = words(take(&mut ops, 20)?);
+                ensure!(
+                    texture < 64 && vc <= 131072 && ic <= 393216,
+                    "Invalid mesh upload"
+                );
+                let vertices = copy(vp, vc as usize * 36, 4)?;
+                let indices = copy(ip, ic as usize * 4, 4)?;
+                ensure!(
+                    indices
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|i| u32::from_le_bytes(*i) < vc),
+                    "Mesh index out of bounds"
+                );
+                Mesh::Upload {
+                    id,
+                    texture,
+                    flags,
+                    vertices,
+                    indices,
+                }
+            }
+            2 => Mesh::Delete(id),
+            _ => bail!("Unknown mesh operation"),
+        });
+    }
+    let mut ops = span(mem, h[6], h[7] as usize, 4)?;
+    while !ops.is_empty() {
+        ensure!(frame.textures.len() < 16, "Too many texture uploads");
+        let [op, size, flags, ptr] = words(take(&mut ops, 16)?);
+        let (id, width, height) = (op >> 16, size & 0xffff, size >> 16);
+        ensure!(
+            op & 0xffff == 1
+                && (1..64).contains(&id)
+                && (1..=2048).contains(&width)
+                && (1..=2048).contains(&height),
+            "Invalid texture upload"
+        );
+        let rgba = copy(ptr, (width * height * 4) as usize, 1)?;
+        frame.textures.push(Texture {
+            id,
+            width,
+            height,
+            flags,
+            rgba,
+        });
+    }
+
+    ensure!(h[19] <= h[18], "Network outbox overflow");
+    let net = span(mem, h[17], h[19] as usize, 4)?;
+    let mut packets = net;
+    let mut count = 0;
+    while !packets.is_empty() {
+        let header = take(&mut packets, 8)?;
+        let len = (word(header, 4) & 0xffff) as usize;
+        count += 1;
+        ensure!(len <= 65000 && count <= 256, "Invalid network frame");
+        take(&mut packets, len.next_multiple_of(4))?;
+    }
+    frame.net = net.to_vec();
+    if h[23] > 0 {
+        ensure!(
+            h[23] <= 8192 && (8000..=48000).contains(&h[24]),
+            "Invalid PCM audio"
+        );
+        let pcm = span(mem, h[22], h[23] as usize * 4, 2)?;
+        frame.pcm = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        frame.rate = h[24];
+    }
+
+    if flags & 1 != 0 {
+        frame.scene = words(span(mem, h[3], 128, 4)?);
+        ensure!(
+            h[9] <= 8192 && h[11] <= 256 * 1024 && h[13] <= 32,
+            "Frame command limit exceeded"
+        );
+        let draws = span(mem, h[8], h[9] as usize * 80, 4)?;
+        frame.draws = draws.as_chunks::<80>().0.iter().map(|d| words(d)).collect();
+        frame.hud = hud(mem, span(mem, h[10], h[11] as usize, 4)?)?;
+        let cues = span(mem, h[12], h[13] as usize * 20, 4)?;
+        for c in cues.as_chunks::<20>().0 {
+            let cue = Cue {
+                kind: word(c, 0) & 0xffff,
+                freq: float(c, 4),
+                ms: float(c, 8),
+                gain: float(c, 12),
+                pan: float(c, 16),
+            };
+            ensure!(
+                [cue.freq, cue.ms, cue.gain, cue.pan]
+                    .iter()
+                    .all(|v| v.is_finite()),
+                "Invalid audio cue"
+            );
+            frame.cues.push(cue);
+        }
+    }
+    Ok(frame)
+}
+
+fn hud(mem: &[u8], mut ops: &[u8]) -> Result<Vec<Hud>> {
+    let mut out = Vec::new();
+    while !ops.is_empty() {
+        ensure!(out.len() < 2048, "Too many HUD commands");
+        let op = word(take(&mut ops, 4)?, 0);
+        let xywh = |p: &[u8]| std::array::from_fn(|i| float(p, i * 4));
+        out.push(match op & 0xffff {
+            1 => {
+                let p = take(&mut ops, 20)?;
+                Hud::Rect {
+                    xywh: xywh(p),
+                    color: word(p, 16),
+                }
+            }
+            2 => {
+                let p = take(&mut ops, 40)?;
+                let texture = op >> 16;
+                ensure!(texture < 64, "Invalid sprite texture");
+                Hud::Sprite {
+                    texture,
+                    xywh: xywh(p),
+                    uv: xywh(&p[16..]),
+                    color: word(p, 32),
+                }
+            }
+            3 => {
+                let p = take(&mut ops, 24)?;
+                let len = word(p, 20);
+                ensure!(len <= 256, "HUD text too long");
+                let bytes = span(mem, word(p, 16), len as usize, 1)?;
+                Hud::Text {
+                    x: float(p, 0),
+                    y: float(p, 4),
+                    size: float(p, 8),
+                    color: word(p, 12),
+                    align: (op >> 16) as u8,
+                    flags: (op >> 24) as u8,
+                    text: String::from_utf8_lossy(bytes).into_owned(),
+                }
+            }
+            _ => bail!("Unknown HUD command"),
+        });
+    }
+    Ok(out)
+}

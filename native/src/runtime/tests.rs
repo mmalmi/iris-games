@@ -1,0 +1,182 @@
+use super::*;
+use crate::frame::Hud;
+
+fn guest(init: &str, step: &str, extra: &str) -> Vec<u8> {
+    guest_with_max(init, step, extra, 4)
+}
+
+fn guest_with_max(init: &str, step: &str, extra: &str, max_pages: u32) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(module
+        (memory (export "memory") 1 {max_pages})
+        (func (export "init") (param i32 i32) (result i32)
+            (i32.store (i32.const 0) (i32.const 0x5741534d))
+            (i32.store (i32.const 4) (i32.const 1))
+            (i32.store (i32.const 8) (i32.const 128))
+            (i32.store (i32.const 12) (i32.const 256))
+            {init}
+            i32.const 0)
+        (func (export "step") (param f32) (result i32) {step} i32.const 1)
+        {extra}
+    )"#
+    ))
+    .unwrap()
+}
+
+fn run(wasm: &[u8]) -> Result<Runtime> {
+    Runtime::new(wasm, 1, &[], None, 0)
+}
+
+#[test]
+fn rejects_capabilities_and_unbounded_resources() {
+    for (wat, detail) in [
+        (r#"(import "host" "f" (func))"#, "imports"),
+        ("(func $start) (start $start)", "start function"),
+        ("(table 2 funcref)", "funcref"),
+        ("(memory 1)", "bounded"),
+        ("(memory 1 2049)", "bounded"),
+        ("(memory 1 2 shared)", "bounded"),
+    ] {
+        let module = wat::parse_str(format!("(module {wat})")).unwrap();
+        let err = run(&module).err().unwrap().to_string();
+        assert!(err.contains(detail), "{err}");
+    }
+    assert!(
+        run(&guest(
+            "",
+            "",
+            r#"(func (export "write_save") (result f32) f32.const 0)"#
+        ))
+        .is_err()
+    );
+    assert!(run(&guest("", "", "(func (param funcref))")).is_err());
+}
+
+#[test]
+fn memory_limits_apply_to_module_maximum_and_growth() {
+    let start = |code: &[u8], limit| Runtime::with_memory_limit(code, 1, &[], None, 0, limit);
+    let large = guest_with_max("", "", "", 4096);
+    assert!(run(&large).is_err());
+    assert!(start(&large, 255).is_err());
+    assert!(start(&large, 256).is_ok());
+    assert!(start(&guest_with_max("", "", "", 4097), 256).is_err());
+    assert!(start(&guest_with_max("", "", "", 17), 1).is_err());
+    for bad in [0, 257, u16::MAX] {
+        assert!(start(&guest("", "", ""), bad).is_err());
+    }
+    let unbounded = wat::parse_str("(module (memory 1))").unwrap();
+    let err = start(&unbounded, 256).err().unwrap().to_string();
+    assert!(err.contains("bounded"), "{err}");
+
+    // Start at one page, grow to exactly 1 MiB, and fail the next page.
+    let code = guest_with_max(
+        r#"(if (i32.ne (memory.grow (i32.const 15)) (i32.const 1)) (then unreachable))
+           (if (i32.ne (memory.grow (i32.const 1)) (i32.const -1)) (then unreachable))"#,
+        "",
+        "",
+        16,
+    );
+    let game = start(&code, 1).unwrap();
+    assert_eq!(game.memory.data(&game.store).len(), 1024 * 1024);
+}
+
+#[test]
+fn player_uses_package_memory_limit() {
+    use crate::{app::Player, package::Package};
+    use std::collections::BTreeMap;
+    let saves = tempfile::tempdir().unwrap();
+    let launch = |pages: u32, memory_mib: u16| {
+        let json = serde_json::json!({
+            "engine": "wasm-v1", "title": "X", "objective": "Y", "memoryMiB": memory_mib
+        });
+        let pkg = Package::from_files(BTreeMap::from([
+            ("game.json".into(), serde_json::to_vec(&json).unwrap()),
+            ("game.wasm".into(), guest_with_max("", "", "", pages)),
+        ]))?;
+        Player::new(pkg, saves.path(), "")
+    };
+    assert!(launch(4096, 256).is_ok());
+    assert!(launch(17, 1).is_err());
+}
+
+#[test]
+fn handles_memory_growth_and_resets_stale_output() {
+    let code = guest(
+        "",
+        r#"
+        (if (i32.eq (memory.size) (i32.const 1)) (then
+            (drop (memory.grow (i32.const 1)))
+            (i32.store (i32.const 40) (i32.const 65536))
+            (i32.store (i32.const 44) (i32.const 24))
+            (i32.store (i32.const 65536) (i32.const 1))
+            (i32.store (i32.const 65556) (i32.load (i32.const 128)))
+        ))"#,
+        "",
+    );
+    let mut game = run(&code).unwrap();
+    let frame = game.step(&[9; 128], 16.0, |_| vec![]).unwrap();
+    assert!(matches!(
+        frame.hud.as_slice(),
+        [Hud::Rect {
+            color: 0x09090909,
+            ..
+        }]
+    ));
+    assert!(
+        game.step(&[0; 128], 16.0, |_| vec![])
+            .unwrap()
+            .hud
+            .is_empty()
+    );
+}
+
+#[test]
+fn untrusted_pointers_lengths_and_loops_trap() {
+    let mut game = run(&guest("", "(loop br 0)", "")).unwrap();
+    game.credit = Duration::ZERO;
+    let err = game.step(&[0; 128], 16.0, |_| vec![]).unwrap_err();
+    assert!(format!("{err:#}").contains("fuel"), "{err:#}");
+    for bad in [
+        "(i32.store (i32.const 8) (i32.const -4))",
+        "(i32.store (i32.const 36) (i32.const 8193))",
+        "(i32.store (i32.const 44) (i32.const 1))",
+        "(i32.store (i32.const 60) (i32.const -1))",
+        "(i32.store (i32.const 92) (i32.const 1))",
+        "(i32.store (i32.const 76) (i32.const 8))",
+        "(i32.store (i32.const 40) (i32.const 512)) (i32.store (i32.const 44) (i32.const 28))
+         (i32.store (i32.const 512) (i32.const 3)) (i32.store (i32.const 532) (i32.const -1))
+         (i32.store (i32.const 536) (i32.const 3))",
+    ] {
+        let mut game = run(&guest("", bad, "")).unwrap();
+        assert!(game.step(&[0; 128], 16.0, |_| vec![]).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn save_and_network_bytes_are_scoped_to_their_buffers() {
+    let module = guest(
+        r#"
+        (i32.store (i32.const 56) (i32.const 512)) (i32.store (i32.const 60) (i32.const 12))
+        (i32.store (i32.const 68) (i32.const 512)) (i32.store (i32.const 72) (i32.const 12))
+        (i32.store (i32.const 80) (i32.const 768)) (i32.store (i32.const 84) (i32.const 3))
+    "#,
+        "(i32.store (i32.const 76) (i32.load (i32.const 64)))",
+        r#"
+        (func (export "load_save") (param i32) (result i32) i32.const 1)
+        (func (export "write_save") (result i32) i32.const 3)
+    "#,
+    );
+    let mut game = Runtime::new(&module, 42, &[], Some(b"xyz"), 1).unwrap();
+    assert_eq!(game.save().unwrap().unwrap(), b"xyz");
+    let packet = [1, 0, 1, 1, 3, 0, 0, 0, 1, 2, 3, 0];
+    let frame = game
+        .step(&[0; 128], 16.0, |cap| {
+            assert_eq!(cap, 12);
+            packet.to_vec()
+        })
+        .unwrap();
+    assert_eq!(frame.net, packet);
+    assert!(game.step(&[0; 128], 16.0, |_| vec![1; 13]).is_err());
+    assert!(game.step(&[0; 128], 16.0, |_| vec![1; 12]).is_err());
+    assert!(Runtime::new(&module, 42, &[], Some(b"xyzw"), 1).is_err());
+}

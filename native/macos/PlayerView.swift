@@ -1,0 +1,300 @@
+import AVFoundation
+import AppKit
+import GameController
+import QuartzCore
+
+private final class Samples {
+  let source: UnsafeMutableRawPointer
+  let buffer = UnsafeMutablePointer<Float>.allocate(capacity: 16384)
+  init(_ player: UnsafeMutableRawPointer) { source = iris_audio(player) }
+  deinit {
+    iris_audio_free(source)
+    buffer.deallocate()
+  }
+}
+
+// AVFoundation retains Samples through the final render callback, even after the window closes.
+private func startAudio(_ player: UnsafeMutableRawPointer) -> AVAudioEngine? {
+  guard let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)
+  else { return nil }
+  let engine = AVAudioEngine()
+  guard engine.outputNode.outputFormat(forBus: 0).channelCount > 0 else { return nil }
+  let audio = Samples(player)
+  let node = AVAudioSourceNode(format: format) { _, _, count, output in
+    let buffers = UnsafeMutableAudioBufferListPointer(output)
+    guard buffers.count == 2, count <= 8192,
+      let left = buffers[0].mData?.assumingMemoryBound(to: Float.self),
+      let right = buffers[1].mData?.assumingMemoryBound(to: Float.self),
+      buffers[0].mDataByteSize >= count * 4, buffers[1].mDataByteSize >= count * 4
+    else { return -1 }
+    iris_mix(audio.source, audio.buffer, count)
+    for i in 0..<Int(count) {
+      left[i] = audio.buffer[i * 2]
+      right[i] = audio.buffer[i * 2 + 1]
+    }
+    return 0
+  }
+  engine.attach(node)
+  engine.connect(node, to: engine.mainMixerNode, format: format)
+  engine.mainMixerNode.outputVolume = 0.4
+  do {
+    try engine.start()
+    return engine
+  } catch { return nil }
+}
+
+// The bit positions are the public wasm-v1 input contract, independent of keyboard layout.
+let physicalKeys: [UInt16: Int] = [
+  13: 0, 0: 1, 1: 2, 2: 3, 49: 4, 56: 5, 60: 5, 59: 6, 62: 6, 14: 7, 12: 8, 3: 9,
+  15: 10, 8: 11, 5: 12, 11: 13, 34: 14, 48: 15, 126: 16, 125: 17, 123: 18, 124: 19,
+  36: 20, 76: 20, 53: 21, 18: 22, 19: 23, 20: 24, 21: 25, 23: 26, 22: 27, 26: 28,
+  28: 29, 25: 30, 29: 31, 7: 32, 6: 33, 9: 34, 4: 35, 46: 36, 45: 37, 40: 38,
+  37: 39, 31: 40, 32: 41, 16: 42, 33: 43, 30: 44, 27: 45, 24: 46, 51: 47, 38: 48,
+  35: 49, 17: 50, 44: 51, 47: 52, 43: 53, 50: 54,
+]
+struct Gamepad {
+  static var pad: GCExtendedGamepad? { GCController.controllers().first?.extendedGamepad }
+  static var connected: Bool { pad != nil }
+  var x: Float = 0, y: Float = 0, dx: Float = 0, dy: Float = 0
+  var keys: UInt64 = 0
+  var buttons: UInt32 = 0
+  var menu = false
+  init(fps: Bool = false) {
+    guard let g = Self.pad else { return }
+    func axis(_ a: Float) -> Float { abs(a) < 0.18 ? 0 : a }
+    x = axis(g.leftThumbstick.xAxis.value)
+    y = -axis(g.leftThumbstick.yAxis.value)
+    dx = axis(g.rightThumbstick.xAxis.value)
+    dy = -axis(g.rightThumbstick.yAxis.value)
+    func key(_ active: Bool, _ bit: Int) { if active { keys |= 1 << bit } }
+    let base = fps ? 0 : 16
+    key(y < -0.3, base)
+    key(x < -0.3, fps ? 1 : 18)
+    key(y > 0.3, fps ? 2 : 17)
+    key(x > 0.3, fps ? 3 : 19)
+    key(g.dpad.up.isPressed, 16)
+    key(g.dpad.down.isPressed, 17)
+    key(g.dpad.left.isPressed, 18)
+    key(g.dpad.right.isPressed, 19)
+    key(g.buttonA.isPressed, 4)
+    key(g.buttonB.isPressed, 21)
+    key(g.buttonX.isPressed, 20)
+    key(g.buttonY.isPressed, 7)
+    key(g.leftShoulder.isPressed, 5)
+    key(g.rightShoulder.isPressed, 15)
+    if g.rightTrigger.isPressed { buttons |= 1 }
+    if g.leftTrigger.isPressed { buttons |= 2 }
+    menu = g.buttonMenu.isPressed
+  }
+}
+
+final class PlayerView: NSView {
+  override var acceptsFirstResponder: Bool { true }
+  override var isFlipped: Bool { true }
+  override func makeBackingLayer() -> CALayer { CAMetalLayer() }
+  private var player: UnsafeMutableRawPointer?
+  private var display: CADisplayLink?
+  private var audio: AVAudioEngine?
+  private var last: CFTimeInterval?
+  private var elapsed = 0.0
+  private var held: UInt64 = 0, pressed: UInt64 = 0, previousPad: UInt64 = 0
+  private var buttons: UInt32 = 0, clicked: UInt32 = 0, previousTriggers: UInt32 = 0
+  private var dx: Float = 0, dy: Float = 0, wheel: Float = 0
+  private var point = NSPoint.zero
+  private var captured = false
+  private var menuDown = false
+  private var nextStatus = 0.0
+  var game: Game!
+  var onExit: ((String?) -> Void)?
+  var onMenu: (() -> Void)?
+  var onStatus: ((Multiplayer) -> Void)?
+  var playing = true {
+    didSet {
+      if !playing { clearInput() }
+      last = nil
+    }
+  }
+  var online = false
+  var muted = false { didSet { audio?.mainMixerNode.outputVolume = muted ? 0 : 0.4 } }
+  struct Multiplayer: Decodable {
+    let detail, invite: String
+    let connected: Bool
+    let peers, role: Int
+    var canInvite: Bool { connected && (role == 1 || invite.hasPrefix("#world=")) }
+  }
+  func start(_ item: Game, mode: String) {
+    game = item
+    online = !mode.isEmpty
+    wantsLayer = true
+    var error: UnsafeMutablePointer<CChar>?
+    let font = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+    guard
+      let p = iris_open(
+        Unmanaged.passUnretained(self).toOpaque(), item.path,
+        Library.store.appendingPathComponent("Saves").path, mode, font, item.id, &error)
+    else {
+      onExit?(error.map(takeString) ?? "Could not open game")
+      return
+    }
+    player = p
+    let clock = displayLink(target: self, selector: #selector(tick(_:)))
+    display = clock
+    clock.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+    clock.add(to: .main, forMode: .common)
+    audio = startAudio(p)
+    window?.makeFirstResponder(self)
+  }
+  @discardableResult func stop() -> String? {
+    display?.invalidate()
+    display = nil
+    clearInput()
+    audio?.stop()
+    audio = nil
+    guard let p = player else { return nil }
+    player = nil
+    return iris_close(p).map(takeString)
+  }
+  func clearInput() {
+    unlock()
+    held = 0
+    pressed = 0
+    buttons = 0
+    clicked = 0
+    dx = 0
+    dy = 0
+    wheel = 0
+  }
+  func unlock() {
+    if captured {
+      CGAssociateMouseAndMouseCursorPosition(1)
+      NSCursor.unhide()
+      captured = false
+    }
+  }
+  override func keyDown(with e: NSEvent) {
+    if e.isARepeat { return }
+    if e.keyCode == 103 {
+      window?.toggleFullScreen(nil)
+      return
+    }
+    if e.keyCode == 48 && e.modifierFlags.contains(.shift) {
+      onMenu?()
+      return
+    }
+    if e.keyCode == 53 && captured {
+      unlock()
+      return
+    }
+    if let n = physicalKeys[e.keyCode] {
+      pressed |= 1 << n
+      held |= 1 << n
+    }
+  }
+  override func keyUp(with e: NSEvent) {
+    if let n = physicalKeys[e.keyCode] { held &= ~(1 << n) }
+  }
+  override func flagsChanged(with e: NSEvent) {
+    for (flag, bit) in [(NSEvent.ModifierFlags.shift, 5), (.control, 6)] {
+      if e.modifierFlags.contains(flag) { held |= 1 << bit } else { held &= ~(1 << bit) }
+    }
+  }
+  override func mouseDown(with e: NSEvent) {
+    guard playing, let game else { return }
+    window?.makeFirstResponder(self)
+    if game.manifest.pointerLock && !captured && window?.isKeyWindow == true {
+      if CGAssociateMouseAndMouseCursorPosition(0) == .success {
+        NSCursor.hide()
+        captured = true
+      }
+    }
+    move(e)
+    buttons |= 1
+    clicked |= 1
+  }
+  override func mouseUp(with e: NSEvent) { buttons &= ~1 }
+  override func rightMouseDown(with e: NSEvent) {
+    move(e)
+    buttons |= 2
+    clicked |= 2
+  }
+  override func rightMouseUp(with e: NSEvent) { buttons &= ~2 }
+  override func otherMouseDown(with e: NSEvent) {
+    move(e)
+    buttons |= 4
+    clicked |= 4
+  }
+  override func otherMouseUp(with e: NSEvent) { buttons &= ~4 }
+  override func scrollWheel(with e: NSEvent) { wheel -= Float(e.scrollingDeltaY) }
+  override func mouseMoved(with e: NSEvent) { move(e) }
+  override func mouseDragged(with e: NSEvent) { move(e) }
+  override func rightMouseDragged(with e: NSEvent) { move(e) }
+  private func move(_ e: NSEvent) {
+    point = convert(e.locationInWindow, from: nil)
+    if captured || buttons != 0 {
+      dx += Float(e.deltaX)
+      dy += Float(e.deltaY)
+    }
+  }
+
+  @objc private func tick(_ link: CADisplayLink) {
+    let now = link.timestamp
+    guard let player, let window, bounds.width > 1, bounds.height > 1 else { return }
+    let active = playing && window.isKeyWindow && !window.isMiniaturized
+    if !active && !online {
+      last = nil
+      return
+    }
+    let dt = min(50, max(1, (now - (last ?? now - 1 / 60)) * 1000))
+    last = now
+    elapsed += dt
+    if online && elapsed >= nextStatus {
+      nextStatus = elapsed + 300
+      let data = Data(takeString(iris_status(player)).utf8)
+      if let status = try? JSONDecoder().decode(Multiplayer.self, from: data) { onStatus?(status) }
+    }
+    let pad = Gamepad(fps: game.manifest.pointerLock)
+    if active && pad.menu && !menuDown {
+      menuDown = true
+      onMenu?()
+      return
+    }
+    menuDown = pad.menu
+    let scale = min(2, window.backingScaleFactor)
+    var words = [UInt32](repeating: 0, count: 32)
+    words[0] = UInt32(bounds.width)
+    words[1] = UInt32(bounds.height)
+    words[2] = Float(scale).bitPattern
+    if active {
+      words[3] = 4 | (captured ? 1 : 0)
+      let keys = held | pad.keys
+      let edges = pressed | (pad.keys & ~previousPad)
+      words[4] = UInt32(truncatingIfNeeded: keys)
+      words[5] = UInt32(keys >> 32)
+      words[6] = UInt32(truncatingIfNeeded: edges)
+      words[7] = UInt32(edges >> 32)
+      words[8] = (dx + pad.dx * Float(dt) * 0.8).bitPattern
+      words[9] = (dy + pad.dy * Float(dt) * 0.8).bitPattern
+      words[10] = Float(point.x).bitPattern
+      words[11] = Float(point.y).bitPattern
+      words[12] = wheel.bitPattern
+      words[13] = buttons | pad.buttons | ((clicked | (pad.buttons & ~previousTriggers)) << 8)
+      words[14] = pad.x.bitPattern
+      words[15] = pad.y.bitPattern
+    }
+    previousPad = pad.keys
+    previousTriggers = pad.buttons
+    words[20] = UInt32(truncatingIfNeeded: elapsed.bitPattern)
+    words[21] = UInt32(elapsed.bitPattern >> 32)
+    pressed = 0
+    clicked = 0
+    dx = 0
+    dy = 0
+    wheel = 0
+    let failure = words.withUnsafeBytes { bytes in
+      iris_frame(
+        player, bytes.bindMemory(to: UInt8.self).baseAddress, Float(dt),
+        UInt32(bounds.width * scale), UInt32(bounds.height * scale), Float(scale))
+    }
+    if let failure { onExit?(takeString(failure)) }
+  }
+}

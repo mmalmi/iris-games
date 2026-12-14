@@ -1,0 +1,18 @@
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+// All returned UTF-8 strings are owned and must be released with iris_string_free.
+// Resolve and import can run on a worker. Surface calls are confined to the main thread.
+char *iris_request(const char *action, const char *input, const char *library);
+void iris_string_free(char *);
+void *iris_open(void *view, const char *path, const char *saves, const char *mode,
+                const char *font, const char *expected_id, char **error);
+char *iris_frame(void *player, const uint8_t input[128], float dt, uint32_t width, uint32_t height, float scale);
+char *iris_status(void *player);
+char *iris_close(void *player);
+
+// The audio thread owns its own reference, independent of the window lifetime.
+void *iris_audio(void *player);
+void iris_mix(void *audio, float *stereo, uint32_t frames);
+void iris_audio_free(void *audio);

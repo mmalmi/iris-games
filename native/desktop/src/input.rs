@@ -1,0 +1,233 @@
+//! Translate desktop events to the shared 128-byte wasm-v1 input record.
+use sdl3::{
+    event::Event,
+    gamepad::{Axis, Button, Gamepad},
+    keyboard::Scancode as Key,
+    mouse::MouseButton,
+};
+
+const KEYS: &[Key] = {
+    use Key::*;
+    &[
+        W,
+        A,
+        S,
+        D,
+        Space,
+        LShift,
+        LCtrl,
+        E,
+        Q,
+        F,
+        R,
+        C,
+        G,
+        B,
+        I,
+        Tab,
+        Up,
+        Down,
+        Left,
+        Right,
+        Return,
+        Escape,
+        _1,
+        _2,
+        _3,
+        _4,
+        _5,
+        _6,
+        _7,
+        _8,
+        _9,
+        _0,
+        X,
+        Z,
+        V,
+        H,
+        M,
+        N,
+        K,
+        L,
+        O,
+        U,
+        Y,
+        LeftBracket,
+        RightBracket,
+        Minus,
+        Equals,
+        Backspace,
+        J,
+        P,
+        T,
+        Slash,
+        Period,
+        Comma,
+        Grave,
+    ]
+};
+
+fn bit(key: Key) -> u64 {
+    let code = match key {
+        Key::RShift => Key::LShift,
+        Key::RCtrl => Key::LCtrl,
+        Key::KpEnter => Key::Return,
+        k => k,
+    };
+    KEYS.iter().position(|k| *k == code).map_or(0, |i| 1 << i)
+}
+
+fn button(b: MouseButton) -> u32 {
+    match b {
+        MouseButton::Left => 1,
+        MouseButton::Right => 2,
+        MouseButton::Middle => 4,
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
+pub struct Input {
+    held: u64,
+    pressed: u64,
+    buttons: u32,
+    pad_keys: u64,
+    pad_buttons: u32,
+    cursor: [f32; 2],
+    delta: [f32; 2],
+    wheel: f32,
+    touch: bool,
+}
+
+impl Input {
+    pub fn event(&mut self, e: &Event) {
+        match *e {
+            Event::KeyDown {
+                scancode: Some(k),
+                repeat: false,
+                ..
+            } => {
+                self.touch = false;
+                self.pressed |= bit(k);
+                self.held |= bit(k);
+            }
+            Event::KeyUp {
+                scancode: Some(k), ..
+            } => self.held &= !bit(k),
+            Event::MouseMotion {
+                x, y, xrel, yrel, ..
+            } => {
+                self.cursor = [x, y];
+                self.delta[0] += xrel;
+                self.delta[1] += yrel;
+            }
+            Event::MouseButtonDown {
+                x, y, mouse_btn, ..
+            } => {
+                self.cursor = [x, y];
+                let mask = button(mouse_btn);
+                self.buttons |= mask | mask << 8;
+            }
+            Event::MouseButtonUp { mouse_btn, .. } => self.buttons &= !button(mouse_btn),
+            // SDL forwards a tap as a left click. Set the input flag too
+            // so the game's prompt can switch from keyboard to touch.
+            Event::FingerDown { .. } => self.touch = true,
+            Event::MouseWheel { y, .. } => self.wheel -= y,
+            _ => {}
+        }
+    }
+
+    pub fn packet(
+        &mut self,
+        size: (u32, u32),
+        dpr: f32,
+        ms: f64,
+        dt: f32,
+        locked: bool,
+        pad: Option<&Gamepad>,
+    ) -> [u8; 128] {
+        let (mut keys, mut buttons) = (0, 0);
+        if let Some(pad) = pad {
+            use Button::*;
+            for (b, key) in [
+                (South, Key::Space),
+                (East, Key::Escape),
+                (West, Key::E),
+                (North, Key::F),
+                (DPadUp, Key::Up),
+                (DPadDown, Key::Down),
+                (DPadLeft, Key::Left),
+                (DPadRight, Key::Right),
+                (LeftShoulder, Key::LShift),
+                (RightShoulder, Key::Return),
+            ] {
+                if pad.button(b) {
+                    keys |= bit(key)
+                }
+            }
+            let axis = |a| {
+                let v = f32::from(pad.axis(a)) / 32768.;
+                ((v.abs() - 0.18) / 0.82).max(0.) * v.signum()
+            };
+            for (value, negative, positive) in [
+                (axis(Axis::LeftX), Key::A, Key::D),
+                (axis(Axis::LeftY), Key::W, Key::S),
+            ] {
+                if value.abs() > 0.2 {
+                    keys |= bit(if value < 0. { negative } else { positive })
+                }
+            }
+            self.delta[0] += axis(Axis::RightX) * dt;
+            self.delta[1] += axis(Axis::RightY) * dt;
+            buttons = u32::from(axis(Axis::TriggerRight) > 0.25)
+                | (u32::from(axis(Axis::TriggerLeft) > 0.25) << 1);
+        }
+        let mut bytes = [0; 128];
+        let flags = 4 | (u32::from(self.touch) << 1) | u32::from(locked);
+        for (i, num) in [size.0, size.1, dpr.to_bits(), flags].iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&num.to_le_bytes());
+        }
+        bytes[16..24].copy_from_slice(&(self.held | keys).to_le_bytes());
+        bytes[24..32].copy_from_slice(&(self.pressed | (keys & !self.pad_keys)).to_le_bytes());
+        for (i, val) in self
+            .delta
+            .into_iter()
+            .chain(self.cursor)
+            .chain([self.wheel])
+            .enumerate()
+        {
+            bytes[32 + i * 4..36 + i * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let mouse = self.buttons | buttons | ((buttons & !self.pad_buttons) << 8);
+        bytes[52..56].copy_from_slice(&mouse.to_le_bytes());
+        bytes[80..88].copy_from_slice(&ms.to_le_bytes());
+        self.pad_keys = keys;
+        self.pad_buttons = buttons;
+        self.pressed = 0;
+        self.buttons &= 7;
+        self.delta = [0.; 2];
+        self.wheel = 0.;
+        bytes
+    }
+}
+
+#[test]
+fn short_taps_survive_one_frame_and_high_mask_is_aligned() {
+    assert_eq!(bit(Key::W), 1);
+    assert_eq!(bit(Key::_0), 1 << 31);
+    assert_eq!(bit(Key::Backspace), 1 << 47);
+    assert_eq!(bit(Key::Grave), 1 << 54);
+    let mut input = Input {
+        pressed: bit(Key::Space),
+        buttons: 1 << 8,
+        ..Default::default()
+    };
+    let mut next = || input.packet((320, 240), 1., 0., 16., true, None);
+    let first = next();
+    assert_eq!((first[12], first[24], first[53]), (5, 16, 1));
+    let second = next();
+    assert_eq!((second[24], second[53]), (0, 0));
+    input.touch = true;
+    let touch = input.packet((320, 240), 1., 0., 16., false, None);
+    assert_eq!(touch[12], 6);
+}

@@ -1,0 +1,184 @@
+//! Shared player lifecycle. Platform shells own windows, inputs and audio devices.
+use crate::{
+    address::Address,
+    audio::Mixer,
+    catalog,
+    frame::{Frame, Texture},
+    net::{Session, Status},
+    package::Package,
+    runtime::Runtime,
+    store::Reader,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub fn resolve(input: &str, library: &Path) -> Result<Value> {
+    let address = if input == "#/activity" {
+        None
+    } else {
+        Some(Address::parse(input)?)
+    };
+    let discovery = library
+        .parent()
+        .context("Missing data folder")?
+        .join("Discovery");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let r = Reader::open(&discovery).await?;
+        let response = tokio::time::timeout(Duration::from_secs(60), async {
+            if let Some(address) = address {
+                catalog::resolve(&r, address, library).await
+            } else {
+                crate::activity::load(&r).await
+            }
+        })
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), r.close()).await;
+        response.context("The game request timed out")?
+    })
+}
+
+pub struct Player {
+    package: Package,
+    engine: Option<Runtime>,
+    save_path: PathBuf,
+    network: Option<Session>,
+    pending: Vec<Texture>,
+    last_save: Instant,
+    dirty: bool,
+    pub mixer: std::sync::Arc<std::sync::Mutex<Mixer>>,
+}
+impl Player {
+    pub fn new(package: Package, saves: &Path, mode: &str) -> Result<Self> {
+        let seed = rand::random();
+        let info = &package.manifest;
+        let network = if mode.is_empty() {
+            None
+        } else {
+            ensure!(info.multiplayer, "This game is single player");
+            Some(if info.net_mode != "host" {
+                Session::world((mode != "host").then_some(mode), info.net_mode == "elected")?
+            } else if mode == "host" {
+                Session::host(seed)?
+            } else {
+                Session::join(mode)?
+            })
+        };
+        let save_path = saves.join(&package.id);
+        let mut player = Self {
+            package,
+            engine: None,
+            save_path,
+            network,
+            pending: vec![],
+            last_save: Instant::now(),
+            dirty: false,
+            mixer: Default::default(),
+        };
+        if player.network.is_none() {
+            player.start(seed, 0)?
+        }
+        Ok(player)
+    }
+    fn start(&mut self, seed: u32, role: u32) -> Result<()> {
+        // A shared room must not receive the player's local single-player save.
+        let save = if role == 0 && self.save_path.try_exists()? {
+            let file = std::fs::File::open(&self.save_path)?;
+            let mut data = vec![];
+            use std::io::Read;
+            file.take(4 * 1024 * 1024 + 1).read_to_end(&mut data)?;
+            ensure!(data.len() <= 4 * 1024 * 1024, "Oversized save");
+            Some(data)
+        } else {
+            None
+        };
+        let source = self.package.source();
+        let (assets, textures) = self.package.assets()?;
+        self.pending = textures;
+        self.engine = Some(Runtime::with_memory_limit(
+            source,
+            seed,
+            &assets,
+            save.as_deref(),
+            role,
+            self.package.manifest.memory_mib,
+        )?);
+        Ok(())
+    }
+    pub fn status(&self) -> Option<Status> {
+        self.network.as_ref().map(Session::status)
+    }
+    pub fn step(&mut self, input: &[u8; 128], dt: f32) -> Result<Frame> {
+        let mut bytes = *input;
+        if let Some(status) = self.status() {
+            if let Some(error) = status.error {
+                bail!("{error}")
+            }
+            if !status.connected {
+                return Ok(Frame::default());
+            }
+            if self.engine.is_none() {
+                self.start(status.seed, status.role)?
+            }
+            for (slot, value) in [status.role, status.peer_id, status.peer_count, 1]
+                .into_iter()
+                .enumerate()
+            {
+                bytes[64 + 4 * slot..68 + 4 * slot].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let dt = if dt.is_finite() {
+            dt.clamp(0., 100.)
+        } else {
+            16.
+        };
+        let mut frame =
+            self.engine
+                .as_mut()
+                .context("Waiting for game")?
+                .step(&bytes, dt, |cap| {
+                    self.network
+                        .as_mut()
+                        .map_or_else(Vec::new, |net| net.receive(cap))
+                })?;
+        if let Some(net) = &mut self.network {
+            net.send(&frame.net)?
+        }
+        if !self.pending.is_empty() {
+            self.pending.append(&mut frame.textures);
+            frame.textures = std::mem::take(&mut self.pending);
+        }
+        self.mixer.lock().unwrap().push(&frame);
+        self.dirty |= frame.flags & 4 != 0;
+        if self.dirty && self.last_save.elapsed() >= Duration::from_secs(3) {
+            self.save()?
+        }
+        Ok(frame)
+    }
+    pub fn save(&mut self) -> Result<()> {
+        if self.network.is_some() {
+            return Ok(());
+        }
+        let data = match &mut self.engine {
+            Some(w) => w.save()?,
+            None => None,
+        };
+        if let Some(bytes) = data {
+            let dir = self.save_path.parent().context("Missing save folder")?;
+            std::fs::create_dir_all(dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(&bytes)?;
+            file.persist(&self.save_path)?;
+        }
+        self.last_save = Instant::now();
+        self.dirty = false;
+        Ok(())
+    }
+}

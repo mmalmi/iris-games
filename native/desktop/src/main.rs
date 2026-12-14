@@ -1,0 +1,650 @@
+//! Native Linux and Windows launcher. SDL owns the platform window and devices.
+//! Graphics, simulation, storage and networking live in the shared player.
+mod input;
+mod library;
+mod menu;
+mod sound;
+
+use anyhow::{Context, Result, bail, ensure};
+use input::Input;
+use iris_games::{app::Player, frame::Frame, renderer::Renderer};
+use library::{Launch, Library};
+use menu::{Hit, Layout};
+use sdl3::{
+    event::{Event, WindowEvent},
+    gamepad::Button,
+    keyboard::{Mod, Scancode as Key},
+    mouse::MouseButton,
+    video::FullscreenType,
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+fn font() -> Result<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    let paths = ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"];
+    #[cfg(target_os = "macos")]
+    let paths = ["/System/Library/Fonts/Supplemental/Arial.ttf"];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+    ];
+    paths
+        .into_iter()
+        .find_map(|p| std::fs::read(p).ok())
+        .context("Install a system sans serif font")
+}
+
+struct Game {
+    player: Player,
+    _audio: Option<sound::Playback>,
+    title: String,
+    capture: bool,
+    link: String,
+    input: Input,
+    last: Instant,
+    elapsed: f64,
+}
+
+impl Game {
+    fn new(launch: Launch, saved: &Path, sdl: &sdl3::Sdl, smoke: bool) -> Result<Self> {
+        let title = launch.package.manifest.title.clone();
+        let capture = launch.package.manifest.pointer_lock;
+        let player = Player::new(launch.package, saved, &launch.mode)?;
+        let audio = if smoke {
+            // Exercise the real callback only when explicitly testing against
+            // SDL's silent driver. Never play test sounds on the host device.
+            if std::env::var("SDL_AUDIO_DRIVER").as_deref() == Ok("dummy") {
+                Some(sound::start(sdl, player.mixer.clone())?)
+            } else {
+                None
+            }
+        } else {
+            sound::start(sdl, player.mixer.clone())
+                .map_err(|e| eprintln!("Audio unavailable: {e}"))
+                .ok()
+        };
+        Ok(Self {
+            title,
+            capture,
+            player,
+            _audio: audio,
+            link: launch.link,
+            input: Input::default(),
+            last: Instant::now(),
+            elapsed: 0.,
+        })
+    }
+
+    fn invite(&self) -> Option<String> {
+        let status = self.player.status()?;
+        if (status.role != 1 && !status.invite.starts_with("#world=")) || !status.connected {
+            return None;
+        }
+        if self.link.is_empty() {
+            return Some(status.invite);
+        }
+        let separator = if self.link.contains('?') { '&' } else { '?' };
+        Some(format!(
+            "{}{separator}{}",
+            self.link,
+            status.invite.trim_start_matches('#')
+        ))
+    }
+
+    fn step(
+        &mut self,
+        size: (u32, u32),
+        dpr: f32,
+        locked: bool,
+        pad: Option<&sdl3::gamepad::Gamepad>,
+    ) -> Result<Frame> {
+        let now = Instant::now();
+        let dt = (now.duration_since(self.last).as_secs_f32() * 1000.).clamp(1., 50.);
+        self.last = now;
+        self.elapsed += f64::from(dt);
+        let packet = self.input.packet(size, dpr, self.elapsed, dt, locked, pad);
+        self.player.step(&packet, dt)
+    }
+}
+
+fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
+    if lib.busy() {
+        return Ok(None);
+    }
+    match hit {
+        Hit::Join => return Ok(lib.join()),
+        Hit::Home => lib.home()?,
+        Hit::Explore => lib.resolve(String::new(), false)?,
+        Hit::Play(i) => return lib.play(i, ""),
+        Hit::Host(i) => return lib.play(i, "host"),
+        Hit::Submit => {
+            let query = std::mem::take(&mut lib.query);
+            let name = query.trim();
+            if name.is_empty() {
+                return lib.play(lib.selected, "");
+            }
+            if name.starts_with("#join=") || name.starts_with("#world=") {
+                return lib.play(lib.selected, name);
+            }
+            if !library::is_address(name)
+                && let Some(i) = lib
+                    .games
+                    .iter()
+                    .position(|g| g.title.eq_ignore_ascii_case(name))
+            {
+                return lib.play(i, "");
+            }
+            lib.resolve(query, false)?;
+        }
+    }
+    Ok(None)
+}
+
+fn menu_event(
+    lib: &mut Library,
+    layout: &Layout,
+    e: &Event,
+    video: &sdl3::VideoSubsystem,
+) -> Result<Option<Launch>> {
+    if lib.busy() {
+        return Ok(None);
+    }
+    if lib.invitation().is_some() {
+        let hit = match e {
+            Event::KeyDown {
+                scancode: Some(Key::J),
+                repeat: false,
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::South,
+                ..
+            } => Some(Hit::Join),
+            Event::KeyDown {
+                scancode: Some(Key::Escape),
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::East,
+                ..
+            } => Some(Hit::Home),
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => layout.hit(*x, *y, lib),
+            _ => None,
+        };
+        return match hit {
+            Some(hit) => action(lib, hit),
+            None => Ok(None),
+        };
+    }
+    let hit = match e {
+        Event::TextInput { text, .. } => {
+            if lib.query.len() + text.len() <= 1024 {
+                lib.query.push_str(text)
+            }
+            lib.notice.clear();
+            None
+        }
+        Event::KeyDown {
+            scancode: Some(Key::V),
+            keymod,
+            repeat: false,
+            ..
+        } if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD) => {
+            let text = video.clipboard().clipboard_text()?;
+            ensure!(text.len() <= 1024, "That link is too long");
+            lib.query = text.trim().to_owned();
+            None
+        }
+        Event::KeyDown {
+            scancode: Some(Key::Backspace),
+            ..
+        } => {
+            lib.query.pop();
+            None
+        }
+        Event::KeyDown {
+            scancode: Some(Key::Up),
+            ..
+        }
+        | Event::GamepadButtonDown {
+            button: Button::DPadUp,
+            ..
+        } => {
+            lib.select(-1);
+            None
+        }
+        Event::KeyDown {
+            scancode: Some(Key::Down),
+            ..
+        }
+        | Event::GamepadButtonDown {
+            button: Button::DPadDown,
+            ..
+        } => {
+            lib.select(1);
+            None
+        }
+        Event::KeyDown {
+            scancode: Some(Key::Escape),
+            ..
+        }
+        | Event::GamepadButtonDown {
+            button: Button::East,
+            ..
+        } => Some(Hit::Home),
+        Event::KeyDown {
+            scancode: Some(Key::Return | Key::KpEnter),
+            repeat: false,
+            ..
+        }
+        | Event::GamepadButtonDown {
+            button: Button::South,
+            ..
+        } => Some(Hit::Submit),
+        Event::KeyDown {
+            scancode: Some(Key::F2),
+            repeat: false,
+            ..
+        }
+        | Event::GamepadButtonDown {
+            button: Button::West,
+            ..
+        } => Some(Hit::Host(lib.selected)),
+        Event::GamepadButtonDown {
+            button: Button::North,
+            ..
+        } => Some(Hit::Explore),
+        Event::MouseWheel { y, .. } if *y != 0. => {
+            lib.select(-y.signum() as isize);
+            None
+        }
+        Event::MouseButtonDown {
+            mouse_btn: MouseButton::Left,
+            x,
+            y,
+            ..
+        } => layout.hit(*x, *y, lib),
+        Event::DropFile { filename, .. } => return lib.import(Path::new(filename)).map(Some),
+        _ => None,
+    };
+    if let Some(hit) = hit {
+        action(lib, hit)
+    } else {
+        Ok(None)
+    }
+}
+
+// Scheme handlers must never enter the filesystem import branch, even if a
+// platform forwards a malformed URL, local path, UNC path or option.
+fn scheme(value: &str) -> Result<()> {
+    ensure!(
+        value
+            .strip_prefix("iris-games://open/")
+            .is_some_and(|s| !s.starts_with('/'))
+            && !value.contains(['"', '\'', '\0'])
+            && value.trim() == value,
+        "Expected an Iris Games app link"
+    );
+    let address = iris_games::address::Address::parse(value)?;
+    ensure!(
+        address.author.is_some() || address.pin.is_some(),
+        "Empty app link"
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let smoke = args.next_if(|s| s == "--smoke").is_some();
+    let url = !smoke && args.next_if(|s| s == "--url").is_some();
+    let argument = args.next();
+    if url && let Some(arg) = argument.as_ref() {
+        scheme(arg.to_str().context("Invalid Iris Games link")?)?;
+    }
+    ensure!(args.next().is_none(), "Expected one game folder or link");
+
+    let sdl = sdl3::init()?;
+    let video = sdl.video()?;
+    let mut builder = video.window("Iris Games", 1024, 680);
+    builder.position_centered().resizable().high_pixel_density();
+    if smoke {
+        builder.hidden();
+    }
+    let mut window = builder.build()?;
+    window.set_minimum_size(680, 460)?;
+    let instance = wgpu::Instance::default();
+    // SAFETY: SDL owns both raw handles until window drops. The only surface
+    // stays in renderer, declared after window and dropped before it.
+    let surface = unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::from_window(&window)?)?
+    };
+    let bytes = font()?;
+    let mut renderer = Renderer::new(surface, &instance, &bytes)?;
+    let font = fontdue::Font::from_bytes(bytes, Default::default()).map_err(anyhow::Error::msg)?;
+    let test_dir = if smoke {
+        Some(tempfile::tempdir()?)
+    } else {
+        None
+    };
+    let root = match test_dir.as_ref() {
+        Some(dir) => dir.path().to_owned(),
+        None => sdl3::filesystem::get_pref_path("Iris", "Games")?,
+    };
+    let mut lib = Library::new(root.join("library"))?;
+    let saves = root.join("saves");
+    let mut launch = if let Some(arg) = argument {
+        let path = Path::new(&arg);
+        let uri = arg.to_str().is_some_and(|s| s.contains("://"));
+        if !url && !uri && path.is_dir() {
+            Some(lib.import(path)?)
+        } else {
+            ensure!(!smoke, "Smoke mode accepts only a local game folder");
+            lib.resolve(
+                arg.into_string()
+                    .map_err(|_| anyhow::anyhow!("Invalid Games link"))?,
+                false,
+            )?;
+            None
+        }
+    } else {
+        None
+    };
+    let mut events = sdl.event_pump()?;
+    let pads = sdl.gamepad().ok();
+    let first_pad = || {
+        let pads = pads.as_ref()?;
+        pads.gamepads()
+            .ok()?
+            .into_iter()
+            .find_map(|id| pads.open(id).ok())
+    };
+    let mut pad = first_pad();
+    let mut focused = true;
+    let mut game: Option<Game> = None;
+    let mut redraw = true;
+    let mut smoke_frames = 0;
+    let text = video.text_input();
+    if !smoke {
+        text.start(&window)
+    }
+    let mouse = sdl.mouse();
+    let mut tooltip = None;
+    'main: loop {
+        // Block while idle. Catalog work happens off the window thread.
+        let first = if game.is_none() && launch.is_none() && !redraw {
+            if lib.busy() {
+                events.wait_event_timeout_ms(40)
+            } else {
+                Some(events.wait_event())
+            }
+        } else if !focused && !smoke {
+            events.wait_event_timeout_ms(100)
+        } else {
+            None
+        };
+        let mut leave = false;
+        for e in first.into_iter().chain(events.poll_iter().take(256)) {
+            match e {
+                Event::Quit { .. }
+                | Event::Window {
+                    win_event: WindowEvent::CloseRequested,
+                    ..
+                } => break 'main,
+                Event::Window {
+                    win_event: WindowEvent::FocusLost,
+                    ..
+                } => {
+                    focused = false;
+                    mouse.set_relative_mouse_mode(&window, false);
+                    if let Some(g) = &mut game {
+                        g.input = Input::default();
+                    }
+                }
+                Event::Window {
+                    win_event: WindowEvent::FocusGained,
+                    ..
+                } => focused = true,
+                Event::GamepadAdded { .. } | Event::GamepadRemoved { .. } => pad = first_pad(),
+                Event::KeyDown {
+                    scancode: Some(Key::F11),
+                    repeat: false,
+                    ..
+                } => {
+                    window.set_fullscreen(window.fullscreen_state() == FullscreenType::Off)?;
+                }
+                Event::KeyDown {
+                    scancode: Some(Key::F1),
+                    ..
+                }
+                | Event::GamepadButtonDown {
+                    button: Button::Start,
+                    ..
+                } if game.is_some() => leave = true,
+                Event::KeyDown {
+                    scancode: Some(Key::F3),
+                    repeat: false,
+                    ..
+                } if game.is_some() => {
+                    if let Some(link) = game.as_ref().and_then(Game::invite) {
+                        video.clipboard().set_clipboard_text(&link)?;
+                        tooltip = Some(Instant::now());
+                    }
+                }
+                _ if game.is_some() && focused => {
+                    let g = game.as_mut().unwrap();
+                    if g.capture
+                        && matches!(
+                            e,
+                            Event::MouseButtonDown {
+                                mouse_btn: MouseButton::Left,
+                                ..
+                            }
+                        )
+                    {
+                        mouse.set_relative_mouse_mode(&window, true);
+                    }
+                    if matches!(
+                        e,
+                        Event::KeyDown {
+                            scancode: Some(Key::Escape),
+                            ..
+                        }
+                    ) {
+                        mouse.set_relative_mouse_mode(&window, false);
+                    }
+                    g.input.event(&e);
+                }
+                Event::Window { .. } => redraw = true,
+                Event::MouseMotion { .. } | Event::GamepadAxisMotion { .. } => {}
+                _ if game.is_none() && launch.is_none() && focused => {
+                    redraw = true;
+                    let layout = Layout::new(window.size(), &lib);
+                    match menu_event(&mut lib, &layout, &e, &video) {
+                        Ok(next) => launch = next,
+                        Err(err) => lib.notice = err.to_string(),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if leave {
+            if let Some(mut g) = game.take() {
+                let result = g.player.save();
+                lib.home()?;
+                if let Err(e) = result {
+                    lib.notice = e.to_string()
+                }
+            }
+            tooltip = None;
+            window.set_title("Iris Games")?;
+            mouse.set_relative_mouse_mode(&window, false);
+            text.start(&window);
+            renderer.clear_game();
+            redraw = true;
+        }
+        if lib.busy() {
+            match lib.poll() {
+                Ok(next) => launch = next,
+                Err(err) => lib.notice = err.to_string(),
+            }
+            redraw |= !lib.busy();
+        }
+        if let Some(next) = launch.take() {
+            match Game::new(next, &saves, &sdl, smoke) {
+                Ok(started) => {
+                    text.stop(&window);
+                    window.set_title(&format!(
+                        "{}   ·   F1 Library   ·   F11 Fullscreen",
+                        started.title
+                    ))?;
+                    renderer.clear_game();
+                    game = Some(started);
+                }
+                Err(err) if !smoke => {
+                    lib.notice = err.to_string();
+                    redraw = true
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let size = window.size();
+        let (w, h) = window.size_in_pixels();
+        if size.0 == 0 || size.1 == 0 || w == 0 || h == 0 {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let dpr = w as f32 / size.0 as f32;
+        if let Some(active) = game.as_mut() {
+            if !focused && !smoke && active.player.status().is_none() {
+                continue;
+            }
+            let start = Instant::now();
+            let step = active.step(
+                size,
+                dpr,
+                mouse.relative_mouse_mode(&window),
+                pad.as_ref().filter(|_| focused),
+            );
+            let mut waiting = false;
+            let result = step.and_then(|frame| {
+                if frame.flags & 1 == 0
+                    && let Some(status) = active.player.status()
+                    && !status.connected
+                {
+                    waiting = true;
+                    let message = menu::waiting(size, &font, &active.title, &status.detail);
+                    return renderer.render(&message, w, h, dpr);
+                }
+                renderer.render(&frame, w, h, dpr)
+            });
+            if let Err(err) = result {
+                if smoke {
+                    return Err(err);
+                }
+                game = None;
+                renderer.clear_game();
+                mouse.set_relative_mouse_mode(&window, false);
+                text.start(&window);
+                window.set_title("Iris Games")?;
+                lib.notice = format!("Game stopped. {err}");
+                redraw = true;
+                continue;
+            }
+            if let Some(status) = active.player.status() {
+                let title = if tooltip.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                    "Invite copied".to_owned()
+                } else {
+                    let copy = if status.role == 1 || status.invite.starts_with("#world=") {
+                        "   ·   F3 Copy invite"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{}   ·   {}{copy}   ·   F1 Library",
+                        active.title, status.detail
+                    )
+                };
+                if window.title() != title {
+                    window.set_title(&title)?;
+                }
+            }
+            if smoke {
+                smoke_frames += 1;
+                if smoke_frames == 15 {
+                    break;
+                }
+            }
+            let interval = if waiting { 80_000 } else { 16_667 };
+            std::thread::sleep(Duration::from_micros(interval).saturating_sub(start.elapsed()));
+        } else if redraw {
+            let frame = Layout::new(size, &lib).frame(&lib, &font);
+            renderer.render(&frame, w, h, dpr)?;
+            redraw = false;
+            if smoke {
+                launch = lib.play(0, "")?;
+            }
+        }
+    }
+    if let Some(mut game) = game {
+        game.player.save()?;
+    }
+    if smoke && smoke_frames != 15 {
+        bail!("Incomplete game smoke test")
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const PIN: &str = "nhash1qqs2n2qtfmv9rm9qr389pnthsn4xmwajw6y56hd8zmg5sf3zll4vt3g9yyqngfg9t0ytv5z6ttz9tznq8grp4v487tvhn3l3lkc45ehu7y398pgtaekvn";
+
+    #[test]
+    fn handler_only_accepts_games_addresses() {
+        let url = format!("iris-games://open/#/{PIN}");
+        assert!(scheme(&url).is_ok());
+        for v in [
+            "iris-games://open/",
+            "https://games.iris.to/",
+            "file:///tmp",
+            "iris-games://other/",
+            "--smoke",
+            "C:\\Games",
+            "iris-games://open/../../games",
+            "iris-games://open/%2e%2e",
+            "iris-games://open//server/share",
+            "iris-games://open/https://example.org",
+        ] {
+            assert!(scheme(v).is_err(), "{v}");
+        }
+        assert!(scheme(&format!("iris-games://open//{PIN}")).is_err());
+        assert!(scheme(&format!("{url}?relay=wss://example.org")).is_err());
+    }
+
+    #[test]
+    fn launcher_starts_offline_and_ignores_invalid_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::new(dir.path().join("library"))?;
+        assert_eq!(lib.games[0].title, "Star Catch");
+        lib.query = "https://games.iris.to/#/invalid".into();
+        assert!(action(&mut lib, Hit::Submit).is_err());
+        assert!(!lib.busy());
+        let demo = action(&mut lib, Hit::Play(0))?.unwrap();
+        assert_eq!(demo.package.manifest.engine, "wasm-v1");
+        assert!(demo.mode.is_empty());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Iris Games
+Comment=Play Iris Games
+Exec=iris-games-desktop --url %u
+TryExec=iris-games-desktop
+Icon=iris-games
+Terminal=false
+Categories=Game;
+MimeType=x-scheme-handler/iris-games;

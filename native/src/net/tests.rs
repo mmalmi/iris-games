@@ -1,0 +1,210 @@
+use super::*;
+use fips_core::config::PeerConfig;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const SEED: u32 = 0xfabc1234;
+
+fn wait(mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(
+            start.elapsed() < Duration::from_secs(26),
+            "session did not become ready"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn joined(session: &Session) -> bool {
+    let s = session.status();
+    assert_eq!(s.error, None);
+    s.connected && s.peer_count == 1
+}
+
+fn next(session: &mut Session) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    wait(|| {
+        assert_eq!(session.status().error, None);
+        bytes = session.receive(MAX_FRAME);
+        !bytes.is_empty()
+    });
+    bytes
+}
+
+fn payload(target: u16, reliable: bool, value: u8) -> Vec<u8> {
+    let len: u16 = if reliable { 2601 } else { 5 };
+    let mut bytes = vec![0; (8 + len as usize).next_multiple_of(4)];
+    bytes[..2].copy_from_slice(&target.to_le_bytes());
+    bytes[2] = reliable as u8;
+    bytes[3] = 37;
+    bytes[4..6].copy_from_slice(&len.to_le_bytes());
+    bytes[8..8 + len as usize].fill(value);
+    bytes
+}
+
+#[test]
+fn fixed_transport_settings_validate_without_public_advertising_or_transit() {
+    let config = game_config();
+    config.validate().unwrap();
+    assert!(config.node.strict_client_only);
+    assert!(!config.node.discovery.nostr.advertise);
+    assert!(config.node.discovery.nostr.advert_relays.is_empty());
+    assert_eq!(
+        config.node.discovery.nostr.peerfinding_source,
+        NostrPeerfindingSource::External
+    );
+}
+
+#[test]
+fn rejects_malformed_invites_without_connecting() {
+    let link = format!(
+        "#join={}.{}",
+        Identity::generate().pubkey_full(),
+        "aa".repeat(24)
+    );
+    assert!(parse_invite(&link).is_ok());
+    assert!(Session::world(Some("#world=abc"), false).is_err());
+    assert!(Session::world(Some(&format!("#world={}&relay=abc", "aa".repeat(32))), true).is_err());
+    for malformed in [
+        link.replace("#join=", "#launch="),
+        format!("{link}&relay=abc"),
+        link.replace('.', ".!"),
+        link[..80].to_owned(),
+        format!("#join={}.{}", "01".repeat(33), "22".repeat(28)),
+    ] {
+        assert!(Session::join(&malformed).is_err());
+    }
+}
+
+#[test]
+fn native_udp_round_trip() {
+    fn loopback_udp(addr: &str) -> Config {
+        let mut config = base_config();
+        config.transports.udp = TransportInstances::Single(UdpConfig {
+            bind_addr: Some(addr.to_owned()),
+            public: Some(false),
+            accept_connections: Some(true),
+            advertise_on_nostr: Some(false),
+            ..Default::default()
+        });
+        config
+    }
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let mut host = Session::start(SEED, None, loopback_udp(&addr)).unwrap();
+    wait(|| host.status().connected || host.status().error.is_some());
+    assert_eq!(host.status().error, None);
+    let link = host.status().invite;
+    let key = parse_invite(&link).unwrap().0;
+    let mut config = loopback_udp("127.0.0.1:0");
+    config
+        .peers
+        .push(PeerConfig::for_peer_with_address(key, "udp", addr));
+    let mut client = Session::start(0, Some(&link), config).unwrap();
+    wait(|| joined(&client) && joined(&host));
+    assert_eq!(client.status().seed, SEED);
+    assert_eq!(client.status().peer_id, 1);
+    assert_eq!(next(&mut host), [1, 0, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(next(&mut client), [0, 0, 1, 0, 0, 0, 0, 0]);
+    host.send(&payload(u16::MAX, true, 77)).unwrap();
+    let mut expected = payload(0, true, 77);
+    expected[2] = 0;
+    assert_eq!(next(&mut client), expected);
+    client.send(&payload(0, false, 42)).unwrap();
+    assert_eq!(next(&mut host), payload(1, false, 42));
+    wait(|| client.status().detail.contains("UDP"));
+    drop(client);
+    assert_eq!(next(&mut host), [1, 0, 2, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+#[ignore = "Requires frozen web dependencies and Playwright Chromium"]
+fn browser_interop() {
+    for mode in ["host", "guest", "mesh", "elected"] {
+        eprintln!("Testing browser {mode}");
+        let mut child = Command::new("node")
+            .args(["--experimental-strip-types", "src/net/browser.mjs", mode])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        let seed = stdout.next().unwrap().unwrap();
+        assert!(seed.starts_with("ws://127.0.0.1:"));
+        let relay = stdout.next().unwrap().unwrap();
+        assert!(relay.starts_with("ws://127.0.0.1:"));
+        let mut config = base_config();
+        config.transports.websocket = TransportInstances::Single(WebSocketConfig {
+            seed_urls: vec![seed],
+            ..Default::default()
+        });
+        config.transports.webrtc = TransportInstances::Single(WebRtcConfig {
+            auto_connect: Some(true),
+            accept_connections: Some(true),
+            ordered: Some(false),
+            max_retransmits: Some(0),
+            stun_servers: Some(vec![]),
+            ..Default::default()
+        });
+        let mut expected_seed = SEED;
+        let mut session = if matches!(mode, "mesh" | "elected") {
+            let line = stdout.next().unwrap().unwrap();
+            let (link, seed) = line.split_once(' ').unwrap();
+            expected_seed = seed.parse().unwrap();
+            let id = Identity::generate();
+            let mut world =
+                World::new(Some(link), mode == "elected", id.pubkey_full().to_string()).unwrap();
+            world.relays = vec![relay];
+            Session::start_world(id, world, config).unwrap()
+        } else if mode == "host" {
+            Session::start(0, Some(&stdout.next().unwrap().unwrap()), config).unwrap()
+        } else {
+            let host = Session::start(SEED, None, config).unwrap();
+            writeln!(child.stdin.as_mut().unwrap(), "{}", host.status().invite).unwrap();
+            host
+        };
+        let mut last_status = String::new();
+        wait(|| {
+            let current = session.status().detail;
+            if last_status != current {
+                eprintln!("{mode} {current}");
+                last_status = current;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "Browser stopped before joining"
+            );
+            joined(&session)
+        });
+        assert_eq!(session.status().seed, expected_seed);
+        assert_eq!(
+            session.status().role,
+            match mode {
+                "guest" => 1,
+                "mesh" => 3,
+                _ => 2,
+            }
+        );
+        assert_eq!(next(&mut session)[2], 1);
+        session.send(&payload(u16::MAX, true, 72)).unwrap();
+        assert_eq!(
+            next(&mut session),
+            payload(matches!(mode, "guest" | "mesh") as u16, false, 41)
+        );
+        // An optional stricter test on machines with usable ICE interfaces
+        // checks the native initiator upgrades beyond the shared seed.
+        if mode == "host" && std::env::var_os("IRIS_TEST_DIRECT").is_some() {
+            wait(|| session.status().detail.contains("WebRTC"));
+        }
+        session.send(&payload(u16::MAX, false, 42)).unwrap();
+        assert!(child.wait().unwrap().success());
+        if mode == "elected" {
+            wait(|| session.status().role == 1 && session.status().connected);
+        }
+    }
+}

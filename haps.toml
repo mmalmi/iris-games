@@ -1,0 +1,13 @@
+# https://appstore.iris.to
+[package]
+name = "iris-games"
+version = "0.1.0"
+target = "aarch64-apple-darwin"
+description = "Play Iris Games in a native window, offline or with friends."
+app = "Iris Games.app"
+
+[build]
+commands = [["bash", "native/macos/build.sh"]]
+
+[build.artifacts]
+"Iris Games.app" = "native/target/Iris Games.app"
