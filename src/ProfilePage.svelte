@@ -13,6 +13,7 @@
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
   import { discoverAuthorGames, isListingImage, type Listing } from './haps'
   import { listingHash } from './haps-address'
+  import { followAuthorStreams, type LiveStreamListing } from './live/directory'
   import { isPresenceEnabled } from './playtime'
   import type { FriendPresence } from './presence'
   import { hasExplicitPublisherName, publisherLabel } from './profile-name'
@@ -66,6 +67,7 @@
   let fetchedListings = $state<Listing[]>([])
   let loadingGames = $state(false)
   let livePresence = $state<FriendPresence | null>(null)
+  let authorLiveStreams = $state<LiveStreamListing[]>([])
   let editing = $state(false)
   let actionError = $state('')
   let actionNotice = $state('')
@@ -91,6 +93,7 @@
     actionNotice = ''
     editing = false
     livePresence = null
+    authorLiveStreams = []
     fetchedListings = []
     failedCovers = new Set()
     fetchAbort?.abort()
@@ -100,6 +103,9 @@
     }
     const abort = new AbortController()
     fetchAbort = abort
+    const stopStreams = followAuthorStreams(pk, (streams) => {
+      if (!abort.signal.aborted) authorLiveStreams = streams
+    })
     loadingGames = true
     void hydrateCached()
     watchPublishers([pk])
@@ -132,7 +138,10 @@
         })
         .catch(() => {})
     }
-    return () => abort.abort()
+    return () => {
+      stopStreams()
+      abort.abort()
+    }
   })
 
   onDestroy(() => {
@@ -313,6 +322,13 @@
           {#if profile?.about}
             <p class="about" data-testid="profile-page-about">{profile.about}</p>
           {/if}
+
+          {#each authorLiveStreams as stream (stream.link)}
+            <div class="live-row" data-testid="profile-live-stream">
+              <span class="live-dot" aria-hidden="true"></span>
+              <a href={stream.link}>Live now: {stream.title} — Watch</a>
+            </div>
+          {/each}
 
           {#if effectivePresence?.status === 'playing' && effectivePresence.gameName}
             <div class="presence-row">
@@ -639,6 +655,26 @@
     line-height: 1.5;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .live-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: #ff6b6b;
+  }
+  .live-row .live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #ff4d4f;
+    flex: none;
+  }
+  .live-row a {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
   .presence-row {
     display: inline-flex;

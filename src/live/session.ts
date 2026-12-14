@@ -3,7 +3,7 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import { naddrEncode } from 'nostr-tools/nip19'
 import { createNostrIdentitySignerFromSecretKey } from '@iris/identity/signers'
 import { LiveChat, type Signer } from './chat.ts'
-import { address, announcement, invite, type Broadcast } from './links.ts'
+import { address, announcement, GAMES_SITE_URL, invite, type Broadcast } from './links.ts'
 import { connectVideo, freshPeer } from './transport.ts'
 import { startCapture, startPlayback } from './media.ts'
 import { publishPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
@@ -66,7 +66,7 @@ export async function startSession(options: Options) {
   }
   async function advertise(ended: boolean) {
     last = Math.max(last + 1, now())
-    const event = await signer.signEvent(announcement(room, game!, location.origin, started, last, ended))
+    const event = await signer.signEvent(announcement(room, game!, GAMES_SITE_URL, started, last, ended))
     if (event.pubkey !== room.host || (!ended && controller.signal.aborted)) return
     await publish(event)
   }

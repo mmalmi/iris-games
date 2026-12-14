@@ -6,7 +6,8 @@ import { subscribePublicNostr } from '../nostr-bus.ts'
 export const relays = [onlineRoom, 'wss://relay.damus.io']
 const now = () => Math.floor(Date.now() / 1000)
 const lifetime = 12 * 60
-type Listing = { link: string; host: string; title: string; time: number; live: boolean }
+export type LiveStreamListing = { link: string; host: string; title: string; time: number; live: boolean }
+type Listing = LiveStreamListing
 
 export class Directory {
   private recent = new Map<string, Listing>()
@@ -77,6 +78,38 @@ export function followDirectory(change: (streams: Listing[], status: string) => 
       onEose({ anySourceCompleted }) {
         const current = directory.streams()
         refresh(current.length || anySourceCompleted ? 'No public games are live right now.' : 'Couldn’t reach the stream directory.')
+      },
+    },
+    {
+      relays,
+      includeIndex: false,
+      includeP2P: true,
+      deadline: Date.now() + 5000,
+    },
+  )
+  const timer = setInterval(() => refresh(), 30000)
+  return () => {
+    closed = true
+    clearInterval(timer)
+    subscription.close()
+  }
+}
+
+export function followAuthorStreams(pubkey: string, change: (streams: LiveStreamListing[]) => void) {
+  const directory = new Directory()
+  let closed = false
+  const refresh = () => {
+    if (!closed) change(directory.streams().filter((row) => row.host === pubkey))
+  }
+  const subscription = subscribePublicNostr(
+    [{ kinds: [30311], authors: [pubkey], '#t': ['iris-games'], since: now() - lifetime, limit: 10 }],
+    {
+      onEvent(event) {
+        directory.receive(event)
+        refresh()
+      },
+      onEose() {
+        refresh()
       },
     },
     {
