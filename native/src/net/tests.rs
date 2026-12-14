@@ -55,6 +55,22 @@ fn fixed_transport_settings_validate_without_public_advertising_or_transit() {
         config.node.discovery.nostr.peerfinding_source,
         NostrPeerfindingSource::External
     );
+    assert_eq!(MAX_PEERS, 31);
+    assert_eq!(MAX_MESH_PEERS, 8);
+    assert!(config.node.limits.max_peers >= 32);
+}
+
+#[test]
+fn unreliable_inbox_overflow_drops_gracefully_without_failing_session() {
+    let mut inbox = Inbox::default();
+    let body = [7u8; 256];
+    for _ in 0..MAX_INBOX_PACKETS + 64 {
+        inbox.push_unreliable(1, 0, 0, &body);
+    }
+    assert!(inbox.packets.len() <= MAX_INBOX_PACKETS);
+    assert!(inbox.bytes <= 4 * MAX_FRAME);
+    let drained = inbox.drain(MAX_FRAME);
+    assert!(!drained.is_empty());
 }
 
 #[test]

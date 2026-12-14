@@ -137,7 +137,16 @@ function handleStep(req: StepRequest) {
     header.netOutCap > 0
       ? readNetOut(view, bytes, header.netOutPtr, header.netOutLen, header.netOutCap)
       : []
-  for (const m of netOut) transfer.push(m.payload.buffer)
+  if (netOut.length > 0) {
+    const seen = new Set<ArrayBufferLike>()
+    for (const m of netOut) {
+      const buf = m.payload.buffer
+      if (!seen.has(buf)) {
+        seen.add(buf)
+        transfer.push(buf)
+      }
+    }
+  }
 
   const { pcm, pcmRate } = readPcm(view, bytes, header.pcmPtr, header.pcmFrames, header.pcmRate, transfer)
 

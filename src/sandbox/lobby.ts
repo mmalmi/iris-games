@@ -17,7 +17,7 @@ export const SESSION_EXPIRY_SEC = 180
 export const SESSION_ENDED_EXPIRY_SEC = 60
 export const SESSION_HEARTBEAT_MS = 45_000
 export const SESSION_PRUNE_MS = 15_000
-export const SESSION_MAX_PLAYERS = 9
+export const SESSION_MAX_PLAYERS = 32
 const MAX_TRACKED_SESSIONS = 200
 
 export type ListedAccess = Exclude<SessionAccess, 'link'>

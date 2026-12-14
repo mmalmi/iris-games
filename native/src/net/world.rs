@@ -1,6 +1,6 @@
 //! Shared world discovery. Relays see a room-specific key and encrypted,
 //! short-lived presence only. Game traffic stays on authenticated FIPS links.
-use super::MAX_PEERS;
+use super::{MAX_MESH_PEERS, MAX_PEERS};
 use anyhow::{Context, Result, ensure};
 use fips_core::PeerIdentity;
 use futures_util::{SinkExt, StreamExt};
@@ -180,10 +180,18 @@ impl World {
         serde_json::from_str(&message).ok()
     }
 
+    fn peer_limit(&self) -> usize {
+        if self.elected {
+            MAX_PEERS
+        } else {
+            MAX_MESH_PEERS
+        }
+    }
+
     pub fn lost(&mut self, key: PeerIdentity) {
         let addr = key.pubkey_full().to_string();
         self.peers.remove(&addr);
-        if self.dead.len() < MAX_PEERS * 2 {
+        if self.dead.len() < self.peer_limit() * 2 {
             self.dead.insert(addr, Instant::now());
         }
     }
@@ -219,7 +227,7 @@ impl World {
                         continue;
                     };
                     if !self.peers.contains_key(&peer) {
-                        if self.peers.len() >= MAX_PEERS {
+                        if self.peers.len() >= self.peer_limit() {
                             continue;
                         }
                         reply = true;

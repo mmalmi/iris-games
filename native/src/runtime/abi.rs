@@ -130,7 +130,7 @@ pub(super) fn decode(mem: &[u8], base: usize, flags: u32) -> Result<Frame> {
         let header = take(&mut packets, 8)?;
         let len = (word(header, 4) & 0xffff) as usize;
         count += 1;
-        ensure!(len <= 65000 && count <= 256, "Invalid network frame");
+        ensure!(len <= 65000 && count <= 1024, "Invalid network frame");
         take(&mut packets, len.next_multiple_of(4))?;
     }
     frame.net = net.to_vec();

@@ -19,6 +19,7 @@ import {
 } from './abi.ts'
 import {
   MAX_FRAG,
+  MAX_MESH_PEERS,
   MAX_PEERS,
   ReliableCodec,
   TYPE_HELLO,
@@ -728,6 +729,7 @@ export class SandboxMeshNet implements NetSession {
       (key) => this.presencePeers.has(key) || this.addrToPeer.has(key),
       (from, data) => this.onPacket(from, data),
       this.abort.signal,
+      MAX_MESH_PEERS,
     )
     this.link = fips
     this.myPeerFull = fips.peerFull
@@ -813,7 +815,7 @@ export class SandboxMeshNet implements NetSession {
   }
 
   private dialPeer(short: string, peerFull: string, now: number) {
-    if (!this.link || this.addrToPeer.size >= MAX_PEERS) return
+    if (!this.link || this.addrToPeer.size >= MAX_MESH_PEERS) return
     const p = this.presencePeers.get(short)
     if (p) p.lastDial = now
     this.link.rememberPeerFull?.(peerFull)
@@ -833,7 +835,7 @@ export class SandboxMeshNet implements NetSession {
       }
       return existing.peerId
     }
-    if (this.addrToPeer.size >= MAX_PEERS) return undefined
+    if (this.addrToPeer.size >= MAX_MESH_PEERS) return undefined
     const resolvedFull =
       (peerFull && isValidPeerId(peerFull) ? peerFull : undefined) ??
       this.presencePeers.get(fromAddr)?.peerFull ??
@@ -939,7 +941,7 @@ export class SandboxMeshNet implements NetSession {
     }
   }
 
-  drainInbox(maxBytes = 32_768): NetInMessage[] {
+  drainInbox(maxBytes = 65_536): NetInMessage[] {
     if (!this.inbox.length) return []
     const out: NetInMessage[] = []
     let used = 0
@@ -961,8 +963,16 @@ export class SandboxMeshNet implements NetSession {
     const now = performance.now()
     for (const msg of messages) {
       if (msg.target === NET_BROADCAST) {
-        for (const addr of this.addrToPeer.keys()) {
-          this.sendToAddr(addr, msg, now)
+        if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
+          if (this.addrToPeer.size === 0) continue
+          const pkt = this.wrapUnreliable(msg)
+          for (const addr of this.addrToPeer.keys()) {
+            this.link.send(addr, pkt)
+          }
+        } else {
+          for (const addr of this.addrToPeer.keys()) {
+            this.sendToAddr(addr, msg, now)
+          }
         }
       } else {
         const addr = this.peerToAddr.get(msg.target)
@@ -971,12 +981,18 @@ export class SandboxMeshNet implements NetSession {
     }
   }
 
+  private wrapUnreliable(msg: NetOutMessage): Uint8Array {
+    const out = new Uint8Array(18 + msg.payload.byteLength)
+    out.set(this.channel.fipsTag, 0)
+    out[16] = TYPE_UNRELIABLE
+    out[17] = msg.channel & 0xff
+    out.set(msg.payload, 18)
+    return out
+  }
+
   private sendToAddr(addr: string, msg: NetOutMessage, now: number) {
     if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
-      const body = new Uint8Array(1 + msg.payload.byteLength)
-      body[0] = msg.channel & 0xff
-      body.set(msg.payload, 1)
-      this.link?.send(addr, wrapPacket(this.channel.fipsTag, TYPE_UNRELIABLE, body))
+      this.link?.send(addr, this.wrapUnreliable(msg))
     } else {
       const packets = this.codec.encode(this.channel.fipsTag, addr, msg.channel, msg.payload, now)
       for (const pkt of packets) this.link?.send(addr, pkt)
@@ -1521,7 +1537,7 @@ export class SandboxElectedNet implements NetSession {
     }
   }
 
-  drainInbox(maxBytes = 32_768): NetInMessage[] {
+  drainInbox(maxBytes = 65_536): NetInMessage[] {
     if (!this.inbox.length) return []
     const out: NetInMessage[] = []
     let used = 0
@@ -1544,8 +1560,16 @@ export class SandboxElectedNet implements NetSession {
     for (const msg of messages) {
       if (this.phase === 'host') {
         if (msg.target === NET_BROADCAST) {
-          for (const addr of this.addrToPeer.keys()) {
-            this.sendToAddr(addr, msg, now)
+          if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
+            if (this.addrToPeer.size === 0) continue
+            const pkt = this.wrapUnreliable(msg)
+            for (const addr of this.addrToPeer.keys()) {
+              this.link.send(addr, pkt)
+            }
+          } else {
+            for (const addr of this.addrToPeer.keys()) {
+              this.sendToAddr(addr, msg, now)
+            }
           }
         } else {
           const addr = this.peerToAddr.get(msg.target)
@@ -1557,12 +1581,18 @@ export class SandboxElectedNet implements NetSession {
     }
   }
 
+  private wrapUnreliable(msg: NetOutMessage): Uint8Array {
+    const out = new Uint8Array(18 + msg.payload.byteLength)
+    out.set(this.channel.fipsTag, 0)
+    out[16] = TYPE_UNRELIABLE
+    out[17] = msg.channel & 0xff
+    out.set(msg.payload, 18)
+    return out
+  }
+
   private sendToAddr(addr: string, msg: NetOutMessage, now: number) {
     if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
-      const body = new Uint8Array(1 + msg.payload.byteLength)
-      body[0] = msg.channel & 0xff
-      body.set(msg.payload, 1)
-      this.link?.send(addr, wrapPacket(this.channel.fipsTag, TYPE_UNRELIABLE, body))
+      this.link?.send(addr, this.wrapUnreliable(msg))
     } else {
       const packets = this.codec.encode(this.channel.fipsTag, addr, msg.channel, msg.payload, now)
       for (const pkt of packets) this.link?.send(addr, pkt)

@@ -1,6 +1,6 @@
 use super::codec::{self, Codec, half, packet};
 use super::{
-    Inbox, MAX_MESSAGE, MAX_PEERS, PORT, Status,
+    Inbox, MAX_MESH_PEERS, MAX_MESSAGE, MAX_PEERS, PORT, Status,
     world::{World, parse_peer},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -140,7 +140,7 @@ impl<'a> Room<'a> {
                 if let Some(i) = index {
                     self.peers[i].seen = Instant::now();
                 } else {
-                    if self.peers.len() >= MAX_PEERS || self.next_id == u16::MAX {
+                    if self.peers.len() >= MAX_MESH_PEERS || self.next_id == u16::MAX {
                         return Ok(());
                     }
                     self.add(from.unwrap(), self.next_id)?;
@@ -212,7 +212,7 @@ impl<'a> Room<'a> {
                 self.inbox
                     .lock()
                     .unwrap()
-                    .push(peer.id, 0, body[0], &body[1..])?;
+                    .push_unreliable(peer.id, 0, body[0], &body[1..]);
             }
             codec::ACK => peer.codec.ack(body),
             codec::FRAGMENT => {
@@ -275,7 +275,7 @@ impl<'a> Room<'a> {
         while !frame.is_empty() {
             count += 1;
             ensure!(
-                frame.len() >= 8 && count <= 256,
+                frame.len() >= 8 && count <= 1024,
                 "Invalid multiplayer frame."
             );
             let target = half(frame);
@@ -285,17 +285,29 @@ impl<'a> Room<'a> {
                 len <= MAX_MESSAGE && size <= frame.len(),
                 "Invalid game packet length."
             );
+            let reliable = frame[2] != 0;
+            let channel = frame[3];
+            let payload = &frame[8..8 + len];
+            let shared_unrel = if !reliable && target == u16::MAX && payload.len() <= 900 {
+                Some([self.tag.as_slice(), &[codec::DATA, channel], payload].concat())
+            } else {
+                None
+            };
             for peer in &mut self.peers {
                 if self.host.is_some() || target == u16::MAX || target == peer.id {
-                    for packet in
-                        peer.codec
-                            .encode(&self.tag, frame[2] != 0, frame[3], &frame[8..8 + len])?
-                    {
-                        // Datagram send is best effort. Reliable frames remain in the codec until ACK.
+                    if let Some(ref pkt) = shared_unrel {
                         let _ = self
                             .endpoint
-                            .send_datagram(peer.key, PORT, PORT, packet)
+                            .send_datagram(peer.key, PORT, PORT, pkt.clone())
                             .await;
+                    } else {
+                        for packet in peer.codec.encode(&self.tag, reliable, channel, payload)? {
+                            // Datagram send is best effort. Reliable frames remain in the codec until ACK.
+                            let _ = self
+                                .endpoint
+                                .send_datagram(peer.key, PORT, PORT, packet)
+                                .await;
+                        }
                     }
                 }
             }

@@ -9,8 +9,10 @@ import {
   HUD_RECT,
   HUD_TEXT,
   INPUT_BYTES,
+  MAX_NET_OUT_FRAMES,
   MESH_OP_DELETE,
   MESH_OP_UPLOAD,
+  NET_BROADCAST,
   NET_DATA,
   TEX_OP_UPLOAD,
   VERTEX_BYTES,
@@ -31,12 +33,15 @@ import { SocialGraph } from 'nostr-social-graph'
 import {
   AuthRejectedError,
   AuthRequiredError,
+  MAX_MESH_PEERS,
+  MAX_PEERS,
   ReliableCodec,
   SandboxNet,
   formatJoin,
   parseJoin,
   roomTag,
 } from '../src/sandbox/net.ts'
+import { SESSION_MAX_PLAYERS } from '../src/sandbox/lobby.ts'
 import { ROLE_CLIENT, ROLE_HOST, ROLE_MESH } from '../src/sandbox/abi.ts'
 import {
   WORLD_PRESENCE_KIND,
@@ -1396,5 +1401,100 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
 
     assert.throws(() => readPcm(view, bytes, 1024, 99999, 11025, []), /PCM frame count/)
     assert.throws(() => readPcm(view, bytes, 1024, 4, 100, []), /Invalid PCM sample rate/)
+  })
+
+  it('admits up to 31 remote peers (32 total), rejects the 32nd, and reuses one buffer on unreliable broadcast', async () => {
+    assert.equal(MAX_PEERS, 31)
+    assert.equal(MAX_MESH_PEERS, 8)
+    assert.equal(SESSION_MAX_PLAYERS, 32)
+
+    const handlers = new Map<string, (from: string, data: Uint8Array) => void>()
+    const sentFromHost: Uint8Array[] = []
+    let captureHostSends = false
+    const makeLink = (peerFull: string) => (onPacket: (from: string, data: Uint8Array) => void) => {
+      const localAddr = peerFull.slice(2)
+      handlers.set(localAddr, onPacket)
+      return {
+        localAddr,
+        peerFull,
+        send(dstAddr: string, data: Uint8Array) {
+          if (captureHostSends && localAddr === '0'.repeat(64)) sentFromHost.push(data)
+          queueMicrotask(() => handlers.get(dstAddr)?.(localAddr, data))
+        },
+        close() {
+          handlers.delete(localAddr)
+        },
+      }
+    }
+
+    const host = new SandboxNet(ROLE_HOST, { onStatus() {} })
+    const clients: SandboxNet[] = []
+    try {
+      const target = await host.host(1337, { createLink: makeLink('02' + '0'.repeat(64)) })
+      for (let i = 1; i <= MAX_PEERS; i++) {
+        const c = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+        clients.push(c)
+        const hex = i.toString(16).padStart(64, '0')
+        const joined = await c.join(target, { createLink: makeLink('02' + hex) })
+        assert.equal(joined.peerId, i)
+      }
+      assert.equal(host.peerCount, MAX_PEERS)
+
+      // 32nd remote (33rd total player) must be rejected as full.
+      const overflow = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+      clients.push(overflow)
+      const overflowHex = (MAX_PEERS + 1).toString(16).padStart(64, '0')
+      await assert.rejects(
+        () => overflow.join(target, { createLink: makeLink('02' + overflowHex) }),
+        /session is full/i,
+      )
+
+      // Unreliable broadcast wraps once and hands the same buffer to all 31 peers.
+      captureHostSends = true
+      host.sendOutbox([
+        { target: NET_BROADCAST, reliable: false, channel: 0, payload: new Uint8Array([1, 2, 3, 4]) },
+      ])
+      assert.equal(sentFromHost.length, MAX_PEERS)
+      for (const pkt of sentFromHost) {
+        assert.equal(pkt, sentFromHost[0])
+      }
+    } finally {
+      for (const c of clients) c.close()
+      host.close()
+    }
+  })
+
+  it('readNetOut handles up to 1024 frames backed by a single shared slab', () => {
+    const count = 400
+    const frameBytes = 12 // 8-byte header + 4-byte payload
+    const mem = new ArrayBuffer(count * frameBytes + 64)
+    const view = new DataView(mem)
+    const bytes = new Uint8Array(mem)
+    for (let i = 0; i < count; i++) {
+      const off = i * frameBytes
+      view.setUint16(off + 0, i + 1, true)
+      view.setUint8(off + 2, 0)
+      view.setUint8(off + 3, 0)
+      view.setUint16(off + 4, 4, true)
+      view.setUint32(off + 8, i, true)
+    }
+    const frames = readNetOut(view, bytes, 0, count * frameBytes, count * frameBytes)
+    assert.equal(frames.length, count)
+    const sharedBuf = frames[0].payload.buffer
+    for (let i = 0; i < count; i++) {
+      assert.equal(frames[i].target, i + 1)
+      assert.equal(frames[i].payload.buffer, sharedBuf)
+      assert.equal(new DataView(frames[i].payload.buffer, frames[i].payload.byteOffset, 4).getUint32(0, true), i)
+    }
+
+    // Exceeding MAX_NET_OUT_FRAMES still throws.
+    const tooMany = MAX_NET_OUT_FRAMES + 1
+    const bigMem = new ArrayBuffer(tooMany * 8)
+    const bigView = new DataView(bigMem)
+    const bigBytes = new Uint8Array(bigMem)
+    assert.throws(
+      () => readNetOut(bigView, bigBytes, 0, tooMany * 8, tooMany * 8),
+      /Too many outgoing network frames/,
+    )
   })
 })

@@ -96,12 +96,26 @@ export class SandboxRuntime {
     this.pending = true
     this.deadline = setTimeout(() => this.fail('Game simulation timed out.'), 1000)
     const transfer: Transferable[] = []
-    const cloned = netIn.map((msg) => {
-      if (!msg.payload) return msg
-      const copy = new Uint8Array(msg.payload)
-      transfer.push(copy.buffer)
-      return { ...msg, payload: copy }
-    })
+    let totalBytes = 0
+    for (const msg of netIn) {
+      if (msg.payload) totalBytes += msg.payload.byteLength
+    }
+    let cloned: NetInMessage[]
+    if (totalBytes > 0) {
+      const slab = new Uint8Array(totalBytes)
+      let off = 0
+      cloned = netIn.map((msg) => {
+        if (!msg.payload || msg.payload.byteLength === 0) return msg
+        const len = msg.payload.byteLength
+        slab.set(msg.payload, off)
+        const view = slab.subarray(off, off + len)
+        off += len
+        return { ...msg, payload: view }
+      })
+      transfer.push(slab.buffer)
+    } else {
+      cloned = netIn
+    }
     this.worker.postMessage({ type: 'step', dtMs, input, netIn: cloned }, transfer)
     return true
   }

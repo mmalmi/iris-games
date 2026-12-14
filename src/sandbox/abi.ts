@@ -416,6 +416,8 @@ export function writeNetIn(
   view.setUint32(headerBase + 64, offset, true)
 }
 
+export const MAX_NET_OUT_FRAMES = 1024
+
 export function readNetOut(
   view: DataView,
   bytes: Uint8Array,
@@ -426,6 +428,9 @@ export function readNetOut(
   if (len === 0) return []
   if (len > cap || len > MAX_NET_BYTES) throw Error('Network outbox overflow')
   checkSlice(view.byteLength, ptr, len, 4)
+  // Copy the outbox region once into a single detached slab so worker postMessage
+  // transfers 1 ArrayBuffer instead of N separate buffers per frame.
+  const slab = bytes.slice(ptr, ptr + len)
   const out: NetOutMessage[] = []
   let offset = 0
   while (offset < len) {
@@ -435,10 +440,10 @@ export function readNetOut(
     const channel = view.getUint8(ptr + offset + 3)
     const size = view.getUint16(ptr + offset + 4, true)
     if (size > MAX_NET_PACKET || offset + 8 + size > len) throw Error('Invalid network payload length')
-    const payload = bytes.slice(ptr + offset + 8, ptr + offset + 8 + size)
+    const payload = slab.subarray(offset + 8, offset + 8 + size)
     out.push({ target, reliable, channel, payload })
     offset += align4(8 + size)
-    if (out.length > 256) throw Error('Too many outgoing network frames')
+    if (out.length > MAX_NET_OUT_FRAMES) throw Error('Too many outgoing network frames')
   }
   return out
 }

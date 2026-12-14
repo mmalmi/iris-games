@@ -21,9 +21,15 @@ use world::World;
 mod tests;
 
 const PORT: u16 = 39514;
-const MAX_PEERS: usize = 8;
+const MAX_PEERS: usize = 31;
+const MAX_MESH_PEERS: usize = 8;
+/// Native `fips_core` reserves 4 candidate sockets per STUN URL per WebRTC connection (cap 96),
+/// allowing 8 direct WebRTC peers with the 3 default STUN URLs while native UDP and WebSocket
+/// routed links serve all `MAX_PEERS` (31) remote players.
+const MAX_WEBRTC_CONNECTIONS: usize = 8;
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_MESSAGE: usize = 65_000;
+const MAX_INBOX_PACKETS: usize = 4096;
 const SEEDS: [&str; 2] = ["wss://fips2.iris.to/fips", "wss://fips1.iris.to/fips"];
 
 #[derive(Clone, Debug)]
@@ -57,9 +63,25 @@ impl Inbox {
         ensure!(
             body.len() <= MAX_MESSAGE
                 && self.bytes + size <= 4 * MAX_FRAME
-                && self.packets.len() < 2048,
+                && self.packets.len() < MAX_INBOX_PACKETS,
             "Multiplayer inbox exceeded its limit."
         );
+        self.push_unchecked(peer, kind, channel, body, size);
+        Ok(())
+    }
+
+    fn push_unreliable(&mut self, peer: u16, kind: u8, channel: u8, body: &[u8]) {
+        if body.len() > MAX_MESSAGE {
+            return;
+        }
+        let size = (8 + body.len()).next_multiple_of(4);
+        if self.bytes + size > 4 * MAX_FRAME || self.packets.len() >= MAX_INBOX_PACKETS {
+            return;
+        }
+        self.push_unchecked(peer, kind, channel, body, size);
+    }
+
+    fn push_unchecked(&mut self, peer: u16, kind: u8, channel: u8, body: &[u8], size: usize) {
         let mut bytes = vec![0; size];
         bytes[..2].copy_from_slice(&peer.to_le_bytes());
         bytes[2] = kind;
@@ -68,7 +90,6 @@ impl Inbox {
         bytes[8..8 + body.len()].copy_from_slice(body);
         self.bytes += size;
         self.packets.push_back(bytes);
-        Ok(())
     }
 
     fn drain(&mut self, capacity: usize) -> Vec<u8> {
@@ -176,7 +197,7 @@ impl Session {
         config: Config,
     ) -> Result<Self> {
         let (sender, status) = watch::channel(initial);
-        let (outbox, outgoing) = mpsc::channel(16);
+        let (outbox, outgoing) = mpsc::channel(64);
         let (stop, closed) = tokio::sync::oneshot::channel();
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let received = inbox.clone();
@@ -237,10 +258,10 @@ fn base_config() -> Config {
     let mut config = Config::new();
     config.node.control.enabled = false;
     config.node.strict_client_only = true;
-    config.node.limits.max_peers = 16;
-    config.node.limits.max_links = 32;
-    config.node.limits.max_connections = 32;
-    config.node.limits.max_pending_inbound = 32;
+    config.node.limits.max_peers = 64;
+    config.node.limits.max_links = 64;
+    config.node.limits.max_connections = 64;
+    config.node.limits.max_pending_inbound = 64;
     config.node.discovery.local.enabled = false;
     config.node.discovery.lan.enabled = false;
     config.node.discovery.nostr.enabled = false;
@@ -259,7 +280,7 @@ fn game_config() -> Config {
     discovery.enabled = true;
     discovery.peerfinding_source = NostrPeerfindingSource::External;
     discovery.advert_relays.clear();
-    discovery.open_discovery_max_pending = 16;
+    discovery.open_discovery_max_pending = 32;
     config.transports.tcp = TransportInstances::Single(Default::default());
     config.transports.udp = TransportInstances::Single(UdpConfig {
         bind_addr: Some("0.0.0.0:0".to_string()),
@@ -276,7 +297,7 @@ fn game_config() -> Config {
         advertise_on_nostr: Some(false),
         auto_connect: Some(true),
         accept_connections: Some(true),
-        max_connections: Some(MAX_PEERS),
+        max_connections: Some(MAX_WEBRTC_CONNECTIONS),
         ordered: Some(false),
         max_retransmits: Some(0),
         ..Default::default()

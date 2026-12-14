@@ -81,8 +81,11 @@ export type NetCallbacks = {
 
 const PORT = 39514
 const SEEDS = ['wss://fips2.iris.to/fips', 'wss://fips1.iris.to/fips']
-export const MAX_PEERS = 8
+export const MAX_PEERS = 31
+export const MAX_MESH_PEERS = 8
 export const MAX_FRAG = 900
+const MAX_INBOX = 2048
+const MAX_SEEN_IDS = 8192
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
 export const PEER_TIMEOUT_MS = 14_000
@@ -228,7 +231,7 @@ export class ReliableCodec {
 
     const frag = body.slice(9)
     if (total === 1) {
-      this.seen.set(seenKey, now)
+      this.rememberSeen(seenKey, now)
       return { ack, completed: { channel, payload: frag } }
     }
 
@@ -244,7 +247,7 @@ export class ReliableCodec {
     }
     if (state.received === state.total) {
       this.incoming.delete(seenKey)
-      this.seen.set(seenKey, now)
+      this.rememberSeen(seenKey, now)
       let fullLen = 0
       for (const p of state.parts) fullLen += p!.byteLength
       const payload = new Uint8Array(fullLen)
@@ -258,7 +261,16 @@ export class ReliableCodec {
     return { ack }
   }
 
+  private rememberSeen(key: string, now: number) {
+    if (this.seen.size >= MAX_SEEN_IDS) {
+      const oldest = this.seen.keys().next().value
+      if (oldest !== undefined) this.seen.delete(oldest)
+    }
+    this.seen.set(key, now)
+  }
+
   pollRetransmits(now: number, send: (addr: string, packet: Uint8Array) => void) {
+    if (this.pending.size === 0 && this.incoming.size === 0 && this.seen.size === 0) return
     for (const [key, item] of this.pending) {
       if (now - item.sentAt < RETRANSMIT_MS) continue
       if (item.retries >= MAX_RETRIES) {
@@ -299,6 +311,7 @@ export async function createFipsLink(
   allowPeer: (peerKey: string) => boolean,
   onPacket: (fromAddr: string, data: Uint8Array) => void,
   signal: AbortSignal,
+  maxConnections = MAX_PEERS,
 ): Promise<RawLink & { peerFull: string }> {
   const [{ FipsNode, generateIdentity, toHex }, { WebSocketTransport }, { WebRtcTransport }] =
     await Promise.all([
@@ -337,7 +350,7 @@ export async function createFipsLink(
     autoConnect: false,
     acceptConnections: acceptIncoming,
     allowIncomingPeer: (key) => acceptIncoming && allowPeer(key.slice(-64)),
-    maxConnections: MAX_PEERS,
+    maxConnections,
     ordered: false,
     maxRetransmits: 0,
     ...(location.hostname === '127.0.0.1' ? { stunServers: [] } : {}),
@@ -345,7 +358,7 @@ export async function createFipsLink(
 
   const node = new FipsNode({
     identity,
-    transports: [new WebSocketTransport({ seedUrls: SEEDS }), direct],
+    transports: [new WebSocketTransport({ seedUrls: SEEDS, maxSendQueue: 1024 }), direct],
     strictClient: true,
   })
 
@@ -750,6 +763,7 @@ export class SandboxNet implements NetSession {
           (key) => this.addrToPeer.has(key),
           (from, data) => this.onPacket(from, data),
           this.abort.signal,
+          MAX_PEERS,
         )
     this.link = fips
     if (this.hostSigner) {
@@ -783,6 +797,7 @@ export class SandboxNet implements NetSession {
           () => false,
           (from, data) => this.onPacket(from, data),
           this.abort.signal,
+          2,
         )
 
     this.lastHostSeen = performance.now()
@@ -1063,12 +1078,15 @@ export class SandboxNet implements NetSession {
     } else if (type === TYPE_PING) {
       this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_PONG))
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
-      this.inbox.push({
-        peerId: peer.peerId,
-        kind: NET_DATA,
-        flags: body[0],
-        payload: body.slice(1),
-      })
+      this.pushInbox(
+        {
+          peerId: peer.peerId,
+          kind: NET_DATA,
+          flags: body[0],
+          payload: body.slice(1),
+        },
+        false,
+      )
     } else if (type === TYPE_REL_ACK) {
       this.codec.onAck(fromAddr, body)
     } else if (type === TYPE_REL_FRAG) {
@@ -1076,12 +1094,15 @@ export class SandboxNet implements NetSession {
       if (!res) return
       this.link?.send(fromAddr, res.ack)
       if (res.completed) {
-        this.inbox.push({
-          peerId: peer.peerId,
-          kind: NET_DATA,
-          flags: res.completed.channel,
-          payload: res.completed.payload,
-        })
+        this.pushInbox(
+          {
+            peerId: peer.peerId,
+            kind: NET_DATA,
+            flags: res.completed.channel,
+            payload: res.completed.payload,
+          },
+          true,
+        )
       }
     }
   }
@@ -1206,7 +1227,7 @@ export class SandboxNet implements NetSession {
     } else if (type === TYPE_PONG) {
       this.link?.tryDirect?.()
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
-      this.inbox.push({ peerId: 0, kind: NET_DATA, flags: body[0], payload: body.slice(1) })
+      this.pushInbox({ peerId: 0, kind: NET_DATA, flags: body[0], payload: body.slice(1) }, false)
     } else if (type === TYPE_REL_ACK) {
       this.codec.onAck(this.hostAddr, body)
     } else if (type === TYPE_REL_FRAG) {
@@ -1214,17 +1235,29 @@ export class SandboxNet implements NetSession {
       if (!res) return
       this.link?.send(this.hostAddr, res.ack)
       if (res.completed) {
-        this.inbox.push({
-          peerId: 0,
-          kind: NET_DATA,
-          flags: res.completed.channel,
-          payload: res.completed.payload,
-        })
+        this.pushInbox(
+          {
+            peerId: 0,
+            kind: NET_DATA,
+            flags: res.completed.channel,
+            payload: res.completed.payload,
+          },
+          true,
+        )
       }
     }
   }
 
-  drainInbox(maxBytes = 32_768): NetInMessage[] {
+  private pushInbox(msg: NetInMessage, reliable: boolean) {
+    if (this.inbox.length >= MAX_INBOX) {
+      if (!reliable) return
+      const dropIdx = this.inbox.findIndex((m) => m.kind === NET_DATA)
+      if (dropIdx >= 0) this.inbox.splice(dropIdx, 1)
+    }
+    this.inbox.push(msg)
+  }
+
+  drainInbox(maxBytes = 65_536): NetInMessage[] {
     if (!this.inbox.length) return []
     const out: NetInMessage[] = []
     let used = 0
@@ -1248,8 +1281,16 @@ export class SandboxNet implements NetSession {
     for (const msg of messages) {
       if (this.role === ROLE_HOST) {
         if (msg.target === NET_BROADCAST) {
-          for (const addr of this.addrToPeer.keys()) {
-            this.sendToAddr(addr, msg, now)
+          if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
+            if (this.addrToPeer.size === 0) continue
+            const pkt = this.wrapUnreliable(msg)
+            for (const addr of this.addrToPeer.keys()) {
+              this.link.send(addr, pkt)
+            }
+          } else {
+            for (const addr of this.addrToPeer.keys()) {
+              this.sendToAddr(addr, msg, now)
+            }
           }
         } else {
           const addr = this.peerToAddr.get(msg.target)
@@ -1261,12 +1302,18 @@ export class SandboxNet implements NetSession {
     }
   }
 
+  private wrapUnreliable(msg: NetOutMessage): Uint8Array {
+    const out = new Uint8Array(18 + msg.payload.byteLength)
+    out.set(this.tag, 0)
+    out[16] = TYPE_UNRELIABLE
+    out[17] = msg.channel & 0xff
+    out.set(msg.payload, 18)
+    return out
+  }
+
   private sendToAddr(addr: string, msg: NetOutMessage, now: number) {
     if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
-      const body = new Uint8Array(1 + msg.payload.byteLength)
-      body[0] = msg.channel & 0xff
-      body.set(msg.payload, 1)
-      this.link?.send(addr, wrapPacket(this.tag, TYPE_UNRELIABLE, body))
+      this.link?.send(addr, this.wrapUnreliable(msg))
     } else {
       const packets = this.codec.encode(this.tag, addr, msg.channel, msg.payload, now)
       for (const pkt of packets) this.link?.send(addr, pkt)
