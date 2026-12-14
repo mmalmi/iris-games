@@ -20,7 +20,14 @@
   } from './swipe-carousel'
   import type { Launch } from './game-import'
   import { discoverGames, downloadGame, isListingImage, type Listing, type LoadProgress } from './haps'
-  import { gameQuery, listingQuery, type ListingAddress } from './haps-address'
+  import {
+    gameQuery,
+    listingHash,
+    playHash,
+    profileHash,
+    type ListingAddress,
+  } from './haps-address'
+  import { pondPlayHash } from './router'
   import {
     ensureGraph,
     fetchPublisherContext,
@@ -130,9 +137,18 @@
   const listingUrl = $derived.by(() => {
     if (!resolvedGame) return ''
     try {
-      return new URL('./' + listingQuery({ author: resolvedGame.author, name: resolvedGame.packageName }), location.href).href
+      return new URL('./' + listingHash({ author: resolvedGame.author, name: resolvedGame.packageName }), location.href).href
     } catch {
       return location.href
+    }
+  })
+
+  const publisherHref = $derived.by(() => {
+    if (!resolvedGame) return ''
+    try {
+      return './' + profileHash({ author: resolvedGame.author })
+    } catch {
+      return ''
     }
   })
 
@@ -280,13 +296,14 @@
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === targetListing.version,
       )
       if (pinned) {
-        if (onNavigate) onNavigate('./' + pinned.query)
-        else location.assign(pinned.query)
+        const pondTarget = './' + pondPlayHash()
+        if (onNavigate) onNavigate(pondTarget)
+        else location.assign(pondTarget)
         return
       }
       const { files, nhash } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))
       signal.throwIfAborted()
-      await play(files, gameQuery({ ...targetListing, nhash }))
+      await play(files, playHash({ ...targetListing, nhash }))
       if (activeLaunch === request) launchModalOpen = false
     } catch {
       if (activeLaunch === request && !request.signal.aborted) {
@@ -426,11 +443,16 @@
       <div class="hero-body">
         <h2>{resolvedGame.name}</h2>
         <div class="pub-row">
-          {#if onOpenProfile}
-            <button
-              type="button"
+          {#if publisherHref}
+            <a
               class="pub-trigger"
-              onclick={() => onOpenProfile(resolvedGame.author, resolvedGame.publisher)}
+              href={publisherHref}
+              onclick={(e) => {
+                if (onOpenProfile && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                  e.preventDefault()
+                  onOpenProfile(resolvedGame.author, resolvedGame.publisher)
+                }
+              }}
             >
               <Publisher
                 pubkey={resolvedGame.author}
@@ -441,7 +463,7 @@
                 size={22}
                 suffix={resolvedGame.version ? 'v' + resolvedGame.version : ''}
               />
-            </button>
+            </a>
           {:else}
             <Publisher
               pubkey={resolvedGame.author}
@@ -887,6 +909,7 @@
     border-radius: 999px;
     background: transparent;
     color: inherit;
+    text-decoration: none;
     font: inherit;
     cursor: pointer;
     max-width: 100%;

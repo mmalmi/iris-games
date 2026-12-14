@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { fromHex } from '@hashtree/core'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { catalog, json, upload } from '../tests/haps-fixture'
-import { gameQuery, manifestHash } from '../src/haps-address'
+import { manifestHash, playHash } from '../src/haps-address'
 import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { playPath } from './fixtures/featured'
 
@@ -95,8 +95,8 @@ async function listingWithScreenshots(page: Page, shots: string[]) {
 
   return {
     requests,
-    playUrl: gameQuery(address),
-    pinUrl: gameQuery({ ...address, nhash: manifestHash(release.manifest) }),
+    playUrl: playHash(address),
+    pinUrl: playHash({ ...address, nhash: manifestHash(release.manifest) }),
   }
 }
 
@@ -221,7 +221,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
   await play.click()
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).search).toBe(pinUrl)
+  expect(new URL(page.url()).hash).toBe(pinUrl)
   await page.goBack()
   await expect(page.getByTestId('mini-player')).toContainText('Swipe Gallery')
 })
@@ -243,7 +243,7 @@ test('listing screenshots strip drags cleanly and lightbox supports mouse drag a
 
   await page.goto('/?games')
   await page.getByRole('link', { name: 'Swipe Gallery', exact: true }).click()
-  await expect(page).toHaveURL(/\?listing=npub1[a-z0-9]{58}\/game$/)
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
 
   const strip = page.getByTestId('screenshots-strip')
   await expect(strip).toBeVisible()

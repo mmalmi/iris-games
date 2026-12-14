@@ -335,7 +335,7 @@ test('wasm-v1 Haps package runs in worker sandbox and connects host and guest ov
     await expect(hostPage.getByRole('button', { name: /local tabs|local shared/i })).toHaveCount(0)
     await hostPage.getByRole('button', { name: 'Host online', exact: true }).click()
     const inviteInput = hostPage.getByLabel('Invite link')
-    await expect(inviteInput).toHaveValue(/#join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
+    await expect(inviteInput).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
     const inviteUrl = await inviteInput.inputValue()
     await mpDialog.getByRole('button', { name: 'Close' }).click()
 
@@ -530,7 +530,7 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
     await mp.getByRole('radio', { name: /Follows/ }).click()
     await mp.getByRole('button', { name: 'Host online', exact: true }).click()
     const inviteInput = mp.getByLabel('Invite link')
-    await expect(inviteInput).toHaveValue(/#join=0[23][0-9a-f]{64}\.[0-9a-f]{48}$/, { timeout: 15000 })
+    await expect(inviteInput).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]{48}$/, { timeout: 15000 })
     await expect(mp).toContainText('Listed in Open sessions')
     const inviteUrl = await inviteInput.inputValue()
     await mp.getByRole('button', { name: 'Close' }).click()
@@ -765,9 +765,9 @@ test('Option 1: hostless CRDT mesh shared world connects 3 peers over FIPS, surv
     await expect(mpA).not.toContainText(/FIPS|P2P|CRDT/i)
     await mpA.getByRole('button', { name: 'Create shared world', exact: true }).click()
     const worldInput = mpA.getByLabel('Shared world link')
-    await expect(worldInput).toHaveValue(/#world=[0-9a-f]{64}$/, { timeout: 15000 })
+    await expect(worldInput).toHaveValue(/[&#?]world=[0-9a-f]{64}$/, { timeout: 15000 })
     const worldUrl = await worldInput.inputValue()
-    const worldSecret = worldUrl.split('#world=')[1]
+    const worldSecret = worldUrl.match(/[&#?]world=([0-9a-f]{64})/)?.[1] ?? ''
     await mpA.getByRole('button', { name: 'Close' }).click()
 
     await expect(canvasA).toHaveAttribute('data-role', 'mesh')
@@ -876,7 +876,7 @@ test('Option 2: dynamic host election and seamless 3-peer live host failover ove
     await mpA.getByRole('tab', { name: 'Shared world' }).click()
     await mpA.getByRole('button', { name: 'Create shared world', exact: true }).click()
     const worldInput = mpA.getByLabel('Shared world link')
-    await expect(worldInput).toHaveValue(/#world=[0-9a-f]{64}$/, { timeout: 15000 })
+    await expect(worldInput).toHaveValue(/[&#?]world=[0-9a-f]{64}$/, { timeout: 15000 })
     const worldUrl = await worldInput.inputValue()
     await mpA.getByRole('button', { name: 'Close' }).click()
 
@@ -1165,7 +1165,7 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
     await mp.getByRole('button', { name: 'Host online', exact: true }).click()
     const inviteInput = mp.getByLabel('Invite link')
-    await expect(inviteInput).toHaveValue(/#join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
+    await expect(inviteInput).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
     const inviteUrl = await inviteInput.inputValue()
     await mp.getByRole('button', { name: 'Close' }).click()
     await expect(hostPage.getByRole('button', { name: /Host/ })).not.toBeVisible()

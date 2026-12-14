@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { fromHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
-import { gameQuery, manifestHash } from '../src/haps-address'
+import { gameQuery, manifestHash, playHash } from '../src/haps-address'
 
 // Valid 1x1 PNG bytes for mocked imgproxy artwork responses.
 const artworkPng = Buffer.from(
@@ -149,7 +149,7 @@ async function fixture(
   return {
     requests,
     link: gameQuery(address),
-    pin: gameQuery({ ...address, nhash: manifestHash(release.manifest) }),
+    pin: playHash({ ...address, nhash: manifestHash(release.manifest) }),
   }
 }
 
@@ -161,7 +161,7 @@ test('Haps Play link auto-launches, resolves only its publisher and pins the fil
   const pond = page.locator('canvas[data-pond]')
   await expect(pond).toHaveAttribute('data-state', 'ready')
   await expect(page).toHaveTitle('Moon Pond · Iris Games')
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
   await page.keyboard.press('Space')
   await expect(pond).toHaveAttribute('data-score', '7')
   expect(await page.evaluate(() => localStorage.getItem('iris-games.pond.best'))).toBeNull()
@@ -178,7 +178,7 @@ test('Haps Play link auto-launches, resolves only its publisher and pins the fil
   expect(requests.slice(before).every((r) => r.startsWith('wss:'))).toBe(true)
   await page.goto('/' + link + '&version=0.8.0')
   await expect(pond).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
   const beforeBad = requests.length
   await page.goto('/?game=bad')
   await expect(dialog.getByRole('status')).toContainText('invalid')
@@ -199,13 +199,13 @@ test('store automatically discovers Haps games without downloading payloads unti
   await page.goto('/?games')
   await expect(discoveredCard).toBeVisible()
   await discoveredCard.click()
-  await expect(page).toHaveURL(/\?listing=npub1[a-z0-9]{58}\/game$/)
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.locator('main')).toContainText('Hop under the stars.')
   await expect(page.locator('main')).not.toContainText(/community/i)
   await page.getByRole('button', { name: 'Play Game' }).click()
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
 })
 
 test('discovered Haps listings render icon and screenshots through imgproxy without calling external hosts or CDN payloads', async ({
@@ -225,7 +225,7 @@ test('discovered Haps listings render icon and screenshots through imgproxy with
   expect(requests.some((r) => r.includes('untrusted.example'))).toBe(false)
 
   await card.click()
-  await expect(page).toHaveURL(/\?listing=npub1[a-z0-9]{58}\/game$/)
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
   await expect(page.getByRole('button', { name: 'View Game screenshot 1' })).toBeVisible()
   await expect(page.getByRole('button', { name: /View Game screenshot/ })).toHaveCount(1)
   await expect(page.locator('main')).not.toContainText(/community/i)
@@ -259,7 +259,7 @@ test('gallery modal preloads only prev and next screenshots at lightbox size thr
 
   await page.goto('/?games')
   await page.getByRole('link', { name: 'Game', exact: true }).click()
-  await expect(page).toHaveURL(/\?listing=npub1[a-z0-9]{58}\/game$/)
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
   await expect(page.getByRole('button', { name: /View Game screenshot/ })).toHaveCount(4)
 
   // Before opening the gallery modal, no full-size lightbox images are requested.
@@ -323,7 +323,7 @@ test('a pinned manifest reads two direct objects with no relay or version lookup
   expect(requests.every((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
   await page.keyboard.press('j')
   await expect(page.getByLabel('Invite link')).toHaveValue(page.url())
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
 })
 test('a missing pin cannot silently play the latest available game', async ({ page }) => {
   const { link } = await fixture(page)
@@ -340,5 +340,5 @@ test('a cold pinned link can read the exact files from a catalog-only publisher'
   await page.goto('/' + pin)
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
   expect(requests.some((r) => r.startsWith('wss:'))).toBe(true)
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
 })

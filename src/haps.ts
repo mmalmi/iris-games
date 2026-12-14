@@ -204,6 +204,16 @@ export async function discoverGames(signal: AbortSignal, address?: GameAddress) 
   return release ? [{ ...head, version, release }] : []
 }
 
+export async function discoverAuthorGames(signal: AbortSignal, author: string) {
+  const events = await lookup(signal, {
+    kinds: [32267],
+    authors: [author],
+    '#t': ['iris-game'],
+    limit: 40,
+  })
+  return selectGames(events).filter((item) => item.author === author)
+}
+
 /**
  * Watch for newly discovered public game listings arriving over P2P nostr-pubsub
  * without opening duplicate relay subscriptions.
@@ -275,6 +285,29 @@ function remember(nhash: string, payload: string) {
   } catch {
     /* Optional cache. */
   }
+}
+
+export async function downloadNhash(
+  nhash: string,
+  signal: AbortSignal,
+  onProgress?: (progress: LoadProgress) => void,
+) {
+  onProgress?.({ phase: 'discover' })
+  const manifest = manifestCid(nhash)
+  try {
+    const last = JSON.parse(sessionStorage.getItem(recent) || 'null')
+    if (last?.nhash === nhash) {
+      return await readHapsManifest(
+        manifest,
+        hapsPayloadReader(last.payload, remoteBlock, signal),
+        signal,
+        onProgress,
+      )
+    }
+  } catch {
+    signal.throwIfAborted()
+  }
+  return await readHapsManifest(manifest, remoteBlock, signal, onProgress)
 }
 
 export async function downloadPin(

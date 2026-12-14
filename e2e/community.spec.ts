@@ -157,5 +157,5 @@ test('the narrow store keeps search and the featured game actions on one line', 
   })
   expect(space).toBeGreaterThan(15)
   await button(page, 'Invite to play').click()
-  await expect(page.getByLabel('Invite link')).toHaveValue(/pond-hop&nhash=nhash1/)
+  await expect(page.getByLabel('Invite link')).toHaveValue(/pond-hop\/play\?nhash=nhash1/)
 })

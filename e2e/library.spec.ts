@@ -1,4 +1,4 @@
-import { playPath, featuredBlock } from './fixtures/featured'
+import { playPath, legacyPlayPath, featuredBlock } from './fixtures/featured'
 import { expect, test, type WebSocketRoute } from '@playwright/test'
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -45,7 +45,7 @@ test('library, games and shared links stay on Games and load the player on deman
   await expect(page.getByRole('button', { name: 'Browse Haps' })).toHaveCount(0)
   await expect(page.getByRole('link', { name: 'Pond Hop', exact: true })).toHaveAttribute(
     'href',
-    /^\.\/\?listing=npub1[a-z0-9]{58}\/pond-hop$/,
+    /^\.\/#\/npub1[a-z0-9]{58}\/pond-hop$/,
   )
   await page.evaluate(async () => {
     await Promise.all([...document.images].map((image) => image.decode()))
@@ -53,7 +53,7 @@ test('library, games and shared links stay on Games and load the player on deman
   expect(requests.filter((path) => /\.wasm|\/blocks\/|\/accounts-/.test(path))).toEqual([])
   expect(downloads).toEqual([])
   await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
-  await expect(page).toHaveURL(/https:\/\/games\.iris\.to\/\?listing=npub1[a-z0-9]{58}\/pond-hop$/)
+  await expect(page).toHaveURL(/https:\/\/games\.iris\.to\/#\/npub1[a-z0-9]{58}\/pond-hop$/)
   expect(downloads).toEqual([])
   await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute(
     'href',
@@ -208,22 +208,23 @@ test('a remote failure falls back to the same pinned objects and refuses corrupt
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
   expect(blocks).toHaveLength(2)
   corrupt = true
-  await page.goto(link)
+  await page.reload()
   await expect(page.getByRole('status')).toContainText('Couldn’t load the game')
   await expect(page.locator('canvas')).toHaveCount(0)
 })
 
 test('old featured bookmarks and saved games migrate to the same content hash', async ({ page, baseURL }) => {
-  const pin = playPath('pond-hop')
-  const old = pin.split('&nhash=')[0] + '&version=1.0.0'
+  const legacyPin = legacyPlayPath('pond-hop')
+  const hashPin = playPath('pond-hop')
+  const old = legacyPin.split('&nhash=')[0] + '&version=1.0.0'
   await page.goto(old)
   await expect(page.locator('canvas[data-pond]')).toBeVisible()
-  await expect(page).toHaveURL(baseURL + pin)
+  await expect(page).toHaveURL(baseURL + legacyPin)
   await page.evaluate((link) => localStorage.setItem('iris-games.saved', JSON.stringify(['.' + link])), old)
   await page.goto('/')
   await page.getByRole('button', { name: 'Saved', exact: true }).click()
   await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
-  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute('href', '.' + pin)
+  await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute('href', '.' + hashPin)
 })
 
 test('the store streams open sessions live, keeps the count across listings, and expires stale sessions', async ({
@@ -232,7 +233,7 @@ test('the store streams open sessions live, keeps the count across listings, and
   const now = Math.floor(Date.now() / 1000)
   const key = generateSecretKey()
   await page.clock.install()
-  const gameQuery = playPath('pond-hop').slice(1)
+  const gameQuery = legacyPlayPath('pond-hop').slice(1)
   function announcement(id: string, players: number, nowSec = now, ended = false) {
     return finalizeEvent(
       buildSessionEvent({
@@ -320,7 +321,7 @@ test('the store streams open sessions live, keeps the count across listings, and
 
   // Navigating to a game listing keeps Open sessions, its live count, and zero overflow at 320px.
   await page.getByRole('link', { name: 'Pond Hop', exact: true }).click()
-  await expect(page).toHaveURL(/\?listing=npub1[a-z0-9]{58}\/pond-hop$/)
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/pond-hop$/)
   await expect(button).toContainText('1')
   expect(sessionSubCount).toBe(subsBeforeLive)
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)

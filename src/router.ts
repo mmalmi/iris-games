@@ -1,4 +1,10 @@
-import { parseAddress } from './haps-address.ts'
+import {
+  extractSessionHash,
+  manifestHash,
+  parseAddress,
+  parseHashRoute,
+  playHash,
+} from './haps-address.ts'
 import { previousPin, shelf } from './shelf.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
@@ -25,7 +31,7 @@ export type PlayerMatch = {
 export type ClassifiedRoute =
   | {
       kind: 'library'
-      view: 'store' | 'listing' | 'settings' | 'create' | 'package'
+      view: 'store' | 'profile' | 'listing' | 'settings' | 'create' | 'package' | 'invalid'
       url: string
       packageKey?: string
       author?: string
@@ -43,6 +49,22 @@ export type ClassifiedRoute =
       nhash?: string
       hash: string
     }
+
+export function pondPlayHash(): string {
+  if (shelf.pond.query === '?pond') return '?pond'
+  return playHash({
+    author: shelf.author,
+    name: 'pond-hop',
+    nhash: manifestHash(shelf.pond.manifest),
+  })
+}
+
+function isBundledPondPlay(author: string, name: string, nhash?: string, version?: string): boolean {
+  if (version) return false
+  if (author !== shelf.author || name !== 'pond-hop') return false
+  if (shelf.pond.query === '?pond') return !nhash
+  return nhash === manifestHash(shelf.pond.manifest)
+}
 
 export function normalizeSearch(search: string, hash: string): string {
   return hash ? search : previousPin(search)
@@ -62,25 +84,44 @@ export function isPackageSearch(search: string, hash: string): boolean {
   return isPackageHash(hash) && (params.has('game') || params.has(''))
 }
 
-export function packageIdentity(search: string, hash: string): {
+export function packageIdentity(target: string, hash: string): {
   key: string
   author?: string
   packageName?: string
   nhash?: string
 } {
+  const sessionPart = extractSessionHash(hash || (target.startsWith('#/') ? target : ''))
+  if (target.startsWith('#/')) {
+    const parsed = parseHashRoute(target)
+    if (parsed?.kind === 'play') {
+      const base = `pkg:${parsed.author}/${parsed.name}`
+      const pinPart = parsed.nhash ? `@${parsed.nhash}` : parsed.version ? `@v:${parsed.version}` : ''
+      return {
+        key: `${base}${pinPart}${sessionPart}`,
+        author: parsed.author,
+        packageName: parsed.name,
+        nhash: parsed.nhash,
+      }
+    }
+    if (parsed?.kind === 'nhash') {
+      return {
+        key: `nhash:${parsed.nhash}${sessionPart}`,
+        nhash: parsed.nhash,
+      }
+    }
+  }
   try {
-    const addr = parseAddress(search)
+    const addr = parseAddress(target)
     const base = `pkg:${addr.author}/${addr.name}`
     const pinPart = addr.nhash ? `@${addr.nhash}` : addr.version ? `@v:${addr.version}` : ''
-    const hashPart = hash ? hash : ''
     return {
-      key: `${base}${pinPart}${hashPart}`,
+      key: `${base}${pinPart}${sessionPart}`,
       author: addr.author,
       packageName: addr.name,
       nhash: addr.nhash,
     }
   } catch {
-    return { key: `raw:${search}${hash}` }
+    return { key: `raw:${target}${sessionPart}` }
   }
 }
 
@@ -97,6 +138,73 @@ export function classifyRoute(loc: LocationLike): ClassifiedRoute {
   if (hash.startsWith('#watch=')) {
     return { kind: 'watch', featured: false, key: 'watch:' + hash, url, hash }
   }
+
+  if (hash.startsWith('#/')) {
+    const parsed = parseHashRoute(hash)
+    const sessionHash = extractSessionHash(hash)
+    if (!parsed || parsed.kind === 'invalid') {
+      return { kind: 'library', view: 'invalid', url, hash }
+    }
+    if (parsed.kind === 'store') {
+      return { kind: 'library', view: 'store', url, hash }
+    }
+    if (parsed.kind === 'settings') {
+      return { kind: 'library', view: 'settings', url, hash }
+    }
+    if (parsed.kind === 'create') {
+      return { kind: 'library', view: 'create', url, hash }
+    }
+    if (parsed.kind === 'profile') {
+      return { kind: 'library', view: 'profile', url, author: parsed.author, hash }
+    }
+    if (parsed.kind === 'listing') {
+      return {
+        kind: 'library',
+        view: 'listing',
+        url,
+        author: parsed.author,
+        packageName: parsed.name,
+        hash,
+      }
+    }
+    if (parsed.kind === 'play') {
+      if (!sessionHash && isBundledPondPlay(parsed.author, parsed.name, parsed.nhash, parsed.version)) {
+        return {
+          kind: 'pond',
+          featured: true,
+          key: 'featured:pond',
+          url,
+          author: parsed.author,
+          packageName: parsed.name,
+          nhash: parsed.nhash,
+          hash: '',
+        }
+      }
+      const id = packageIdentity(hash, hash)
+      return {
+        kind: 'library',
+        view: 'package',
+        url,
+        packageKey: id.key,
+        author: parsed.author,
+        packageName: parsed.name,
+        nhash: parsed.nhash,
+        hash: sessionHash,
+      }
+    }
+    if (parsed.kind === 'nhash') {
+      const id = packageIdentity(hash, hash)
+      return {
+        kind: 'library',
+        view: 'package',
+        url,
+        packageKey: id.key,
+        nhash: parsed.nhash,
+        hash: sessionHash,
+      }
+    }
+  }
+
   if (!hash && (search === shelf.pond.query || search === '?pond')) {
     const id = packageIdentity(shelf.pond.query, '')
     return {
@@ -170,6 +278,14 @@ export function playerMatchesRoute(
     ) {
       return true
     }
+    if (
+      !route.author &&
+      route.nhash &&
+      route.nhash === player.nhash &&
+      (route.hash || '') === (player.hash || '')
+    ) {
+      return true
+    }
     return false
   }
   return route.key === player.key
@@ -190,6 +306,10 @@ export function playerMatchesGameAddress(
 }
 
 export function shouldReplaceHistoryForLaunch(currentSearch: string, currentHash: string): boolean {
+  if (currentHash.startsWith('#/')) {
+    const parsed = parseHashRoute(currentHash)
+    return parsed?.kind === 'play' || parsed?.kind === 'nhash'
+  }
   return isPackageSearch(currentSearch, currentHash)
 }
 

@@ -39,7 +39,9 @@ const [initialStore, initialSubView] =
             ? import('./Settings.svelte').then((m) => ({ view: 'settings' as const, component: m.default }))
             : initialRoute.view === 'listing'
               ? import('./GameListing.svelte').then((m) => ({ view: 'listing' as const, component: m.default }))
-              : Promise.resolve(null),
+              : initialRoute.view === 'profile'
+                ? import('./ProfilePage.svelte').then((m) => ({ view: 'profile' as const, component: m.default }))
+                : Promise.resolve(null),
       ])
     : [null, null]
 

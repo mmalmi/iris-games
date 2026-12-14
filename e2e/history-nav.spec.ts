@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { fromHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
-import { gameQuery, listingQuery, manifestHash } from '../src/haps-address'
+import { listingHash, manifestHash, playHash } from '../src/haps-address'
 import { playPath } from './fixtures/featured'
 
 function buildMinimalSandboxWasm(): Uint8Array {
@@ -132,8 +132,8 @@ async function hapsFixture(
 
   return {
     cdnRequests,
-    listing: listingQuery(address),
-    pin: gameQuery({ ...address, nhash: manifestHash(release.manifest) }),
+    listing: listingHash(address),
+    pin: playHash({ ...address, nhash: manifestHash(release.manifest) }),
   }
 }
 
@@ -162,7 +162,7 @@ test('browser back/forward preserves history from third-party Haps games and kee
   await page.getByRole('button', { name: 'Play Moon Pond' }).click()
   const pond = page.locator('canvas[data-pond]')
   await expect(pond).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
 
   // Score points so we can prove live state survives minimize & restore.
   await page.keyboard.press('Space')
@@ -201,7 +201,7 @@ test('browser back/forward preserves history from third-party Haps games and kee
   await expect(mini).toBeVisible()
 
   await page.goForward()
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
   await expect(mini).toHaveCount(0)
   await expect(page.getByTestId('game-player')).toBeVisible()
   await expect(pond).toHaveAttribute('data-score', '7')
@@ -214,7 +214,7 @@ test('browser back/forward preserves history from third-party Haps games and kee
   await mini.getByRole('button', { name: 'Mute Moon Pond' }).click()
   await expect(mini.getByRole('button', { name: 'Unmute Moon Pond' })).toBeVisible()
   await mini.getByRole('button', { name: 'Return to Moon Pond' }).click()
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
   await expect(mini).toHaveCount(0)
   await expect(pond).toHaveAttribute('data-score', '7')
 
@@ -255,7 +255,7 @@ test('back nav keeps wasm-v1 sandbox worker live in the corner and terminates cl
 
   const canvas = page.locator('canvas[data-sandbox]')
   await expect(canvas).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
   expect(page.workers()).toHaveLength(1)
 
   // Browser Back docks the live wasm-v1 sandbox in the corner while frames keep advancing.
@@ -304,7 +304,7 @@ test('switching games, local folder history, and mobile viewport layout work cle
   await page.getByRole('link', { name: 'Orbit Arena', exact: true }).click()
   await page.getByRole('button', { name: 'Play Orbit Arena' }).click()
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).search).toBe(pin)
+  expect(new URL(page.url()).hash).toBe(pin)
 
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
@@ -316,7 +316,7 @@ test('switching games, local folder history, and mobile viewport layout work cle
 
   // Settings navigation keeps mini-player alive; mobile 320px/360px has zero horizontal overflow.
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
-  await expect(page).toHaveURL(/\/\?settings$/)
+  await expect(page).toHaveURL(/\/#\/settings$/)
   await expect(mini).toBeVisible()
   for (const width of [320, 360]) {
     await page.setViewportSize({ width, height: 680 })

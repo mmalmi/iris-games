@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { decode, npubEncode } from 'nostr-tools/nip19'
-import { manifestHash } from '../src/haps-address.ts'
+import { listingHash, manifestHash, nhashHash, playHash, profileHash } from '../src/haps-address.ts'
 
 const lock = JSON.parse(readFileSync(new URL('../games.lock.json', import.meta.url), 'utf8')) as {
   publisher: string
@@ -233,4 +233,82 @@ test('same-origin check allows internal routes and rejects cross-origin targets'
   assert.notEqual(isSameOriginUrl('./?settings', GAMES_ORIGIN, GAMES_ORIGIN + '/?pond'), null)
   assert.equal(isSameOriginUrl('https://other.iris.to/', GAMES_ORIGIN, GAMES_ORIGIN + '/'), null)
   assert.equal(isSameOriginUrl('https://git.iris.to/#/foo', GAMES_ORIGIN, GAMES_ORIGIN + '/'), null)
+})
+
+test('classifies #/ profile, listing, play, nhash, settings, and invalid routes cleanly', () => {
+  const profHash = profileHash({ author: thirdPartyAuthor })
+  const listHash = listingHash({ author: thirdPartyAuthor, name: 'lanibombers' })
+  const playUnpinnedHash = playHash({ author: thirdPartyAuthor, name: 'lanibombers' })
+  const playPinnedHash = playHash({ author: thirdPartyAuthor, name: 'lanibombers', nhash: pondNhash })
+  const pondHash = playHash({ author: shelfAuthor, name: 'pond-hop', nhash: pondNhash })
+  const directNhash = nhashHash(pondNhash)
+
+  assert.deepEqual(
+    classifyRoute({ origin: GAMES_ORIGIN, pathname: '/', search: '', hash: profHash }),
+    { kind: 'library', view: 'profile', url: '/' + profHash, author: thirdPartyAuthor, hash: profHash },
+  )
+  assert.deepEqual(
+    classifyRoute({ origin: GAMES_ORIGIN, pathname: '/', search: '', hash: listHash }),
+    {
+      kind: 'library',
+      view: 'listing',
+      url: '/' + listHash,
+      author: thirdPartyAuthor,
+      packageName: 'lanibombers',
+      hash: listHash,
+    },
+  )
+  assert.equal(
+    classifyRoute({ origin: GAMES_ORIGIN, pathname: '/', search: '', hash: '#/settings' }).kind,
+    'library',
+  )
+  assert.equal(
+    classifyRoute({ origin: GAMES_ORIGIN, pathname: '/', search: '', hash: pondHash }).kind,
+    'pond',
+  )
+
+  const pkgHashRoute = classifyRoute({
+    origin: GAMES_ORIGIN,
+    pathname: '/',
+    search: '',
+    hash: playPinnedHash + '&join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48),
+  })
+  assert.equal(pkgHashRoute.kind, 'library')
+  if (pkgHashRoute.kind === 'library') {
+    assert.equal(pkgHashRoute.view, 'package')
+    assert.equal(pkgHashRoute.author, thirdPartyAuthor)
+    assert.equal(pkgHashRoute.packageName, 'lanibombers')
+    assert.equal(pkgHashRoute.nhash, pondNhash)
+    assert.equal(pkgHashRoute.hash, '#join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48))
+  }
+
+  const nhashRoute = classifyRoute({
+    origin: GAMES_ORIGIN,
+    pathname: '/',
+    search: '',
+    hash: directNhash,
+  })
+  assert.equal(nhashRoute.kind, 'library')
+  if (nhashRoute.kind === 'library') {
+    assert.equal(nhashRoute.view, 'package')
+    assert.equal(nhashRoute.nhash, pondNhash)
+    assert.equal(isDockableMenuRoute(nhashRoute), false)
+  }
+
+  const invalidRoute = classifyRoute({
+    origin: GAMES_ORIGIN,
+    pathname: '/',
+    search: '',
+    hash: '#/not-a-valid-route',
+  })
+  assert.equal(invalidRoute.kind, 'library')
+  if (invalidRoute.kind === 'library') {
+    assert.equal(invalidRoute.view, 'invalid')
+    assert.equal(isDockableMenuRoute(invalidRoute), true)
+  }
+
+  assert.equal(shouldReplaceHistoryForLaunch('', listHash), false)
+  assert.equal(shouldReplaceHistoryForLaunch('', profHash), false)
+  assert.equal(shouldReplaceHistoryForLaunch('', playUnpinnedHash), true)
+  assert.equal(shouldReplaceHistoryForLaunch('', directNhash), true)
 })

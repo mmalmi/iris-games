@@ -6,7 +6,7 @@ import { build } from 'vite'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { decode } from 'nostr-tools/nip19'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
-import { listingQuery } from '../src/haps-address'
+import { listingHash } from '../src/haps-address'
 import { PLAYTIME_STORAGE_KEY } from '../src/playtime'
 import { PRESENCE_KIND, buildPresenceEvent } from '../src/presence'
 import { featuredBlock, playPath } from './fixtures/featured'
@@ -125,7 +125,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
 
   await page.goto('/')
   await page.getByRole('link', { name: 'Settings', exact: true }).click()
-  await expect(page).toHaveURL(/\/\?settings$/)
+  await expect(page).toHaveURL(/\/#\/settings$/)
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible()
 
   // Playtime summary & per-game times are visible.
@@ -136,7 +136,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
 
   // Clicking a played game in Settings opens its dedicated listing page showing playtime.
   await page.locator('.game-row a', { hasText: 'Pond Hop' }).click()
-  await expect(page).toHaveURL(new RegExp(`\\${listingQuery({ author: shelfAuthor, name: 'pond-hop' }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
+  await expect(page).toHaveURL(new RegExp(`${listingHash({ author: shelfAuthor, name: 'pond-hop' }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('20m')
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('2')
   await expect(page.getByRole('link', { name: 'Play Pond Hop' })).toHaveAttribute(
@@ -146,7 +146,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
 
   // Return to Settings via the listing page's Playtime Settings link.
   await page.getByRole('region', { name: 'Your playtime' }).getByRole('link', { name: 'Settings' }).click()
-  await expect(page).toHaveURL(/\/\?settings$/)
+  await expect(page).toHaveURL(/\/#\/settings$/)
 
   // Turn Track active playtime OFF, reload, and verify Pond Hop records zero new time or sessions.
   const trackingSwitch = page.getByRole('switch', { name: 'Track active playtime' })
@@ -218,7 +218,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   for (const width of [320, 360]) {
     await page.setViewportSize({ width, height: 680 })
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
-    await page.goto('/' + listingQuery({ author: shelfAuthor, name: 'pond-hop' }))
+    await page.goto('/' + listingHash({ author: shelfAuthor, name: 'pond-hop' }))
     await expect(page.getByRole('heading', { name: 'Pond Hop' })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
     await page.goto('/?games')
@@ -342,7 +342,7 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   await page.getByRole('button', { name: 'Load friends', exact: true }).click()
   const playingLink = page.getByRole('link', { name: 'Playing Pond Hop' })
   await expect(playingLink).toBeVisible()
-  await expect(playingLink).toHaveAttribute('href', './' + listingQuery({ author: shelfAuthor, name: 'pond-hop' }))
+  await expect(playingLink).toHaveAttribute('href', './' + listingHash({ author: shelfAuthor, name: 'pond-hop' }))
   await page.keyboard.press('Escape')
 
   // Turning Show online presence OFF immediately publishes a clear NIP-38 status.
@@ -364,7 +364,7 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
           e.tags.some(
             (t) =>
               t[0] === 'r' &&
-              t[1] === 'https://games.iris.to/' + listingQuery({ author: shelfAuthor, name: 'pond-hop' }),
+              t[1] === 'https://games.iris.to/' + listingHash({ author: shelfAuthor, name: 'pond-hop' }),
           ),
       ),
     )
@@ -445,17 +445,17 @@ test('cold-loading a third-party Haps listing page loads metadata only until Pla
   })
 
   // Cold load the separate listing URL: renders details & playtime without fetching any game payload blocks.
-  const listing = listingQuery({ author: head.pubkey, name: pkg.name })
+  const listing = listingHash({ author: head.pubkey, name: pkg.name })
   await page.goto('/' + listing)
   await expect(page.getByRole('heading', { name: 'Starlight Pond' })).toBeVisible()
   await expect(page.locator('main')).toContainText('Leap across glowing starlight pads.')
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('Not played yet')
   expect(cdnRequests).toEqual([])
 
-  // Clicking Play downloads and launches into the separate pinned ?game= URL.
+  // Clicking Play downloads and launches into the separate pinned #/npub/game/play?nhash= URL.
   await page.getByRole('button', { name: 'Play Starlight Pond' }).click()
   await expect(page.locator('canvas[data-pond]')).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).search).toContain('?game=')
+  expect(new URL(page.url()).hash).toContain('/play?nhash=')
   expect(cdnRequests.length).toBeGreaterThan(0)
 
   // Invalid listing URL shows a clean error with Back to Store.

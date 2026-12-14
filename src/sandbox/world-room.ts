@@ -5,6 +5,7 @@ import * as nip44 from 'nostr-tools/nip44'
 import { SimplePool } from 'nostr-tools/pool'
 import { finalizeEvent, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
 import { directoryRelays, onlineRoom } from '../relays.ts'
+import { extractHashParam } from '../haps-address.ts'
 import {
   NET_BROADCAST,
   NET_DATA,
@@ -57,7 +58,8 @@ const WRITER_STORAGE_KEY = 'iris-games.world.writer.v1'
 const utf8Decoder = new TextDecoder()
 
 export function parseWorldHash(hash: string): WorldTarget | undefined {
-  const fips = /^#world=([0-9a-f]{32,64})$/.exec(hash)
+  const raw = extractHashParam(hash, 'world')
+  const fips = raw ? /^([0-9a-f]{32,64})$/.exec(raw) : null
   if (fips) return { kind: 'fips', secret: fips[1] }
   return undefined
 }

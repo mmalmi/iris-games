@@ -2,8 +2,24 @@
   import { onMount } from 'svelte'
   import { shelf } from './shelf'
   import type { Launch } from './game-import'
-  import { gameQuery, parseAddress, type GameAddress } from './haps-address'
-  import { discoverGames, downloadGame, downloadPin, type Listing, type LoadProgress } from './haps'
+  import {
+    extractHashParam,
+    gameQuery,
+    nhashHash,
+    parseAddress,
+    parseNhashAddress,
+    playHash,
+    type GameAddress,
+  } from './haps-address'
+  import {
+    discoverGames,
+    downloadGame,
+    downloadNhash,
+    downloadPin,
+    type Listing,
+    type LoadProgress,
+  } from './haps'
+  import { pondPlayHash } from './router'
   import { formatGameTitle } from './store-catalog'
   import { recordGameAction } from './playtime'
   import Icon from './Icon.svelte'
@@ -15,11 +31,16 @@
   export let listing: Listing | undefined = undefined
   let dialog: HTMLDialogElement
   let address: GameAddress | undefined
+  let nhashOnly: string | undefined
   let message = ''
   try {
-    address = parseAddress(location.search)
+    nhashOnly = parseNhashAddress(location.hash).nhash
   } catch {
-    message = 'This game link is invalid.'
+    try {
+      address = parseAddress(location.search, location.hash)
+    } catch {
+      message = 'This game link is invalid.'
+    }
   }
   const presetListing =
     address &&
@@ -73,15 +94,15 @@
   }
   onMount(() => {
     dialog.showModal()
-    if (address) void launch()
+    if (address || nhashOnly) void launch()
     return () => stop.abort()
   })
   async function launch() {
-    if (busy || !address) return
+    if (busy || (!address && !nhashOnly)) return
     busy = true
     message = ''
     progressLabel =
-      location.hash.startsWith('#join=') || location.hash.startsWith('#world=')
+      extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')
         ? 'Connecting…'
         : 'Loading…'
     progressValue = undefined
@@ -89,10 +110,16 @@
     const request = new AbortController()
     try {
       const signal = AbortSignal.any([request.signal, stop.signal, AbortSignal.timeout(30000)])
+      if (nhashOnly) {
+        const files = await downloadNhash(nhashOnly, signal, handleProgress)
+        signal.throwIfAborted()
+        return await play(files, nhashHash(nhashOnly))
+      }
+      if (!address) return
       if (address.nhash) {
         const files = await downloadPin(address, signal, handleProgress)
         signal.throwIfAborted()
-        return await play(files, gameQuery(address))
+        return await play(files, playHash(address))
       }
       const game = presetListing ?? (await discoverGames(signal, address))[0]
       if (!game) {
@@ -119,13 +146,14 @@
         (item) => item.query.startsWith(latest + '&nhash=') && item.version === game.version,
       )
       if (pinned) {
-        if (navigate) navigate('./' + pinned.query, { replace: true })
-        else location.replace(pinned.query)
+        const pondTarget = './' + pondPlayHash()
+        if (navigate) navigate(pondTarget, { replace: true })
+        else location.replace(pondTarget)
         return
       }
       const { files, nhash } = await downloadGame(game, signal, handleProgress)
       signal.throwIfAborted()
-      await play(files, gameQuery({ ...game, nhash }))
+      await play(files, playHash({ ...game, nhash }))
     } catch {
       if (!stop.signal.aborted) {
         message = 'Couldn’t open this game. Check the link or try again.'
@@ -153,7 +181,7 @@
     </div>
   {/if}
   {#if message}<p role="status">{message}</p>{/if}
-  {#if address && !busy && message}
+  {#if (address || nhashOnly) && !busy && message}
     <button class="primary" onclick={launch}>Try again</button>
   {/if}
 </dialog>

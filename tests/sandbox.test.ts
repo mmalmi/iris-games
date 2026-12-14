@@ -962,7 +962,11 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
       gameKey,
     )
     assert.equal(selected.length, 3)
-    assert.ok(selected.every((s) => s.joinUrl.startsWith('./?game=') && s.joinUrl.includes('#join=')))
+    assert.ok(
+      selected.every(
+        (s) => s.joinUrl.startsWith('./#/npub1') && s.joinUrl.includes('/play?') && s.joinUrl.includes('join='),
+      ),
+    )
 
     const ranked = rankOpenSessions(selected, (pk) => {
       const base = emptyRelationship(pk, pubPk, false)

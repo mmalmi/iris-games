@@ -25,7 +25,7 @@ import {
   writeGamesSettings,
   type HistoryStorage,
 } from '../src/playtime.ts'
-import { listingQuery, parseListingAddress } from '../src/haps-address.ts'
+import { listingHash, listingQuery, parseListingAddress } from '../src/haps-address.ts'
 import { GAMES_ORIGIN, PRESENCE_KIND, buildPresenceEvent, parsePresenceEvents } from '../src/presence.ts'
 import {
   GAME_LINEAR_FEATURE_COUNT,
@@ -552,7 +552,26 @@ test('NIP-38 presence builds and verifies online, playing and clear events safel
   assert.equal(parsed.get(pkB)?.status, 'playing')
   assert.equal(parsed.get(pkB)?.gameName, 'Pond Hop')
   assert.equal(parsed.get(pkB)?.gameKey, `${author}/pond-hop`)
-  assert.equal(parsed.get(pkB)?.listingPath, './' + listingQuery({ author, name: 'pond-hop' }))
+  assert.equal(parsed.get(pkB)?.listingPath, './' + listingHash({ author, name: 'pond-hop' }))
+
+  // Legacy ?listing= presence references still parse cleanly into canonical #/ paths.
+  const legacyEv = finalizeEvent(
+    {
+      kind: PRESENCE_KIND,
+      created_at: now + 1,
+      tags: [
+        ['d', 'iris-games'],
+        ['r', 'https://games.iris.to/' + listingQuery({ author, name: 'pond-hop' })],
+        ['expiration', String(now + 180)],
+      ],
+      content: 'Pond Hop',
+    },
+    skB,
+  )
+  assert.equal(
+    parsePresenceEvents([legacyEv], now + 10).get(pkB)?.listingPath,
+    './' + listingHash({ author, name: 'pond-hop' }),
+  )
 
   // Clearing presence removes the user from active presence map.
   const clearEv = finalizeEvent(buildPresenceEvent({ mode: 'clear', nowSec: now + 5 }), skB)

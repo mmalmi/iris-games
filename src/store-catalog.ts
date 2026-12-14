@@ -1,4 +1,4 @@
-import { gameQuery } from './haps-address.ts'
+import { playHash } from './haps-address.ts'
 import type { Listing } from './haps.ts'
 import type { PublisherRelationship } from './publisher-trust.ts'
 
@@ -131,7 +131,7 @@ export function mergeStoreGames(
       key,
       packageName: item.name,
       name: item.title || formatGameTitle(item.name),
-      url: './' + gameQuery({ author: item.author, name: item.name }),
+      url: './' + playHash({ author: item.author, name: item.name }),
       author: item.author,
       publisher: item.author === shelfAuthor ? 'Iris Games' : '',
       cover: item.icon ?? item.images[0],

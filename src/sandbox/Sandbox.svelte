@@ -17,6 +17,13 @@
   import type { PreparedSandbox } from '../game-import'
   import type { PlayerStatePatch } from '../player-host'
   import type { SessionAccess } from '../publisher-trust'
+  import { npubEncode } from 'nostr-tools/nip19'
+  import {
+    extractHashParam,
+    parseHashRoute,
+    withHashParam,
+    withoutHashSessionParams,
+  } from '../haps-address'
   import { friendChatStore } from '../friend-chat'
   import {
     isAppInForeground,
@@ -55,7 +62,6 @@
     AuthRejectedError,
     AuthRequiredError,
     SandboxNet,
-    formatJoin,
     parseJoin,
     type AuthSigner,
     type ConnectedPeer,
@@ -68,7 +74,6 @@
     SandboxMeshNet,
     WorldCheckpointStore,
     createWorldTarget,
-    formatWorldHash,
     parseWorldHash,
     type WorldCheckpointPayload,
     type WorldMode,
@@ -86,7 +91,6 @@
   } from './lobby'
   import {
     createBlossomAdapter,
-    formatSaveHash,
     hashtreeSaves,
     parseSaveHash,
     type SaveSigner,
@@ -295,9 +299,15 @@
   let rtsLongTimer: ReturnType<typeof setTimeout> | undefined
   let rtsTapRelease = false
 
-  const baseLink = new URLSearchParams(location.search).has('game')
-    ? location.origin + location.pathname + location.search
-    : location.origin + location.pathname + location.search
+  function cleanBaseUrl() {
+    return withoutHashSessionParams(location.origin + location.pathname + location.search + location.hash)
+  }
+
+  function cleanBaseRel() {
+    return withoutHashSessionParams(location.pathname + location.search + location.hash)
+  }
+
+  const baseLink = cleanBaseUrl()
 
   function flash(msg: string) {
     clearTimeout(noticeTimer)
@@ -306,13 +316,19 @@
   }
 
   function saveSlotId() {
-    const g = new URLSearchParams(location.search).get('game')
+    const parsedHash = parseHashRoute(location.hash)
+    const g =
+      parsedHash?.kind === 'play'
+        ? `${npubEncode(parsedHash.author)}/${parsedHash.name}`
+        : parsedHash?.kind === 'nhash'
+          ? parsedHash.nhash
+          : new URLSearchParams(location.search).get('game')
     const base = g ? 'pkg:' + g : 'id:' + bundle.gameId
     return worldStore ? `${base}:${worldStore.channel.slotId}` : base
   }
 
   function buildWorldLink(target: WorldTarget) {
-    return location.origin + location.pathname + location.search + formatWorldHash(target)
+    return withHashParam(cleanBaseUrl(), 'world', target.secret)
   }
 
   function preferredWorldMode(): WorldMode {
@@ -472,7 +488,7 @@
       }
       const signer = await saveSigner()
       const enc = await hashtreeSaves.pushToBlossom(saveSlotId(), data, signer)
-      snapshotLink = location.origin + location.pathname + location.search + formatSaveHash(enc.nhash)
+      snapshotLink = withHashParam(cleanBaseUrl(), 'save', enc.nhash)
       saveMessage = `Synced encrypted cloud save (${Math.max(1, Math.round(enc.size / 1024))} KB).`
     } catch (err) {
       saveMessage = err instanceof Error ? err.message : 'Cloud sync failed.'
@@ -513,7 +529,7 @@
   }
 
   function buildInvite(target: JoinTarget) {
-    return location.origin + location.pathname + location.search + formatJoin(target)
+    return withHashParam(cleanBaseUrl(), 'join', `${target.peer}.${target.secret}`)
   }
 
   async function updateKeyboardLock(): Promise<boolean> {
@@ -858,7 +874,7 @@
     void hydrateCached()
     void ensureGraph()
     try {
-      const gameKey = sessionGameKeyFromSearch(location.search)
+      const gameKey = sessionGameKeyFromSearch(location.search, location.hash)
       const found = await discoverOpenSessions(signal, gameKey)
       if (signal.aborted) return
       openSessionsList = found
@@ -955,7 +971,7 @@
     worldRev = 0
     worldSyncNote = ''
     if (updateHash) {
-      const nextUrl = location.pathname + location.search + formatWorldHash(target)
+      const nextUrl = withHashParam(cleanBaseRel(), 'world', target.secret)
       history.replaceState(null, '', nextUrl)
       onPlayerState?.({ url: nextUrl })
     }
@@ -1149,7 +1165,7 @@
   function joinOpenSession(session: OpenSession) {
     closeNetModal()
     const target: JoinTarget = { kind: 'fips', peer: session.peer, secret: session.secret }
-    const nextUrl = location.pathname + location.search + formatJoin(target)
+    const nextUrl = withHashParam(cleanBaseRel(), 'join', `${target.peer}.${target.secret}`)
     history.replaceState(null, '', nextUrl)
     onPlayerState?.({ url: nextUrl })
     void joinTargetNow(target)
@@ -1159,8 +1175,8 @@
     pendingJoinTarget = undefined
     joinAuthError = ''
     joinNeedsSignIn = false
-    if (location.hash.startsWith('#join=') || location.hash.startsWith('#world=')) {
-      const nextUrl = location.pathname + location.search
+    if (extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')) {
+      const nextUrl = cleanBaseRel()
       history.replaceState(null, '', nextUrl)
       onPlayerState?.({ url: nextUrl })
     }
@@ -1244,8 +1260,8 @@
       const target = await hostNet.host(currentSeed, { access: chosenAccess, signer, checkPeer })
       inviteUrl = buildInvite(target)
       if (chosenAccess !== 'link') {
-        const gameKey = sessionGameKeyFromSearch(location.search)
-        const canonicalQuery = canonicalGameQueryFromSearch(location.search)
+        const gameKey = sessionGameKeyFromSearch(location.search, location.hash)
+        const canonicalQuery = canonicalGameQueryFromSearch(location.search, location.hash)
         if (gameKey && canonicalQuery) {
           hostBusyNote = 'Listing open session…'
           try {
@@ -1316,8 +1332,8 @@
     if (wasClient || wasWorld) {
       // Restart locally in solo mode after leaving a remote host or shared world.
       netRole = ROLE_SOLO
-      if (location.hash.startsWith('#join=') || location.hash.startsWith('#world=')) {
-        const nextUrl = location.pathname + location.search
+      if (extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')) {
+        const nextUrl = cleanBaseRel()
         history.replaceState(null, '', nextUrl)
         onPlayerState?.({ url: nextUrl })
       }
@@ -1904,11 +1920,15 @@
 
         if (cancelled) return
 
-        const playMeta = resolveGameMetaFromSearch(location.search, {
-          name: bundle.spec.title,
-          mode: bundle.spec.multiplayer ? 'Multiplayer' : undefined,
-          description: bundle.spec.objective,
-        })
+        const playMeta = resolveGameMetaFromSearch(
+          location.search,
+          {
+            name: bundle.spec.title,
+            mode: bundle.spec.multiplayer ? 'Multiplayer' : undefined,
+            description: bundle.spec.objective,
+          },
+          location.hash,
+        )
         if (playMeta) {
           playSession = startPlaySession(playMeta, {
             viewer: () => account?.pubkey ?? readSavedViewer(),

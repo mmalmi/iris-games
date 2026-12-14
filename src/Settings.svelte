@@ -5,7 +5,7 @@
   import Icon from './Icon.svelte'
   import Publisher from './Publisher.svelte'
   import { gameLibrary } from './entries'
-  import { listingQuery } from './haps-address'
+  import { listingHash } from './haps-address'
   import { publisherDirectory, relationshipFor } from './publisher-directory'
   import { STORE_SORT_OPTIONS, type StoreGame, type StoreSort } from './store-catalog'
   import {
@@ -192,7 +192,7 @@
 
   function listingHref(author: string, packageName: string): string {
     try {
-      return './' + listingQuery({ author, name: packageName })
+      return './' + listingHash({ author, name: packageName })
     } catch {
       return gameLibrary
     }

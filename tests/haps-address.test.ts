@@ -3,7 +3,17 @@ import { test } from 'node:test'
 import type { Event } from 'nostr-tools/pure'
 import {
   gameQuery,
+  listingHash,
+  nhashHash,
   parseAddress,
+  parseHashRoute,
+  parseListingAddress,
+  parseNhashAddress,
+  parseProfileAddress,
+  playHash,
+  profileHash,
+  withHashParam,
+  withoutHashSessionParams,
   compareVersions,
   isVersion,
   manifestCid,
@@ -43,6 +53,48 @@ test('publisher paths, hash pins and compact links round trip without selectable
   ])
     assert.throws(() => parseAddress(path))
   assert.deepEqual(parseAddress(latest + '&relay=wss://example.invalid'), address)
+
+  // Canonical #/ routes round-trip strictly for profiles, listings, play links, and immutable nhash revisions.
+  const prof = profileHash({ author: address.author })
+  assert.deepEqual(parseHashRoute(prof), { kind: 'profile', author: address.author })
+  assert.deepEqual(parseProfileAddress(prof), { author: address.author })
+
+  const list = listingHash(address)
+  assert.deepEqual(parseHashRoute(list), { kind: 'listing', ...address })
+  assert.deepEqual(parseListingAddress('', list), address)
+
+  const playLatest = playHash(address)
+  assert.deepEqual(parseHashRoute(playLatest), { kind: 'play', ...address })
+  assert.deepEqual(parseAddress('', playLatest), address)
+
+  const playExact = playHash(exact)
+  assert.deepEqual(parseHashRoute(playExact), { kind: 'play', ...exact })
+  assert.deepEqual(parseAddress(playExact), exact)
+
+  const directNhash = nhashHash(exact.nhash)
+  assert.deepEqual(parseHashRoute(directNhash), { kind: 'nhash', nhash: exact.nhash })
+  assert.deepEqual(parseNhashAddress(directNhash), { nhash: exact.nhash })
+
+  const joined = withHashParam('https://games.iris.to/' + playExact, 'join', '02' + 'a'.repeat(64) + '.' + 'b'.repeat(48))
+  assert.ok(joined.includes('/play?nhash=' + exact.nhash + '&join='))
+  assert.equal(withoutHashSessionParams(joined), 'https://games.iris.to/' + playExact)
+
+  const nhashJoined = withHashParam('https://games.iris.to/' + directNhash, 'world', 'c'.repeat(48))
+  assert.equal(nhashJoined, 'https://games.iris.to/' + directNhash + '?world=' + 'c'.repeat(48))
+  assert.deepEqual(parseHashRoute(new URL(nhashJoined).hash), { kind: 'nhash', nhash: exact.nhash })
+  assert.equal(withoutHashSessionParams(nhashJoined), 'https://games.iris.to/' + directNhash)
+
+  for (const badHash of [
+    '#/npub1bad',
+    '#/nhash1bad',
+    prof + '?extra=1',
+    list + '?extra=1',
+    playLatest + '/extra',
+    playExact + '&version=1.0.0',
+    '#/unknown',
+  ]) {
+    assert.deepEqual(parseHashRoute(badHash), { kind: 'invalid' })
+  }
 })
 test('newest game is selected by SemVer, exact release links never upgrade', () => {
   const sorted = [

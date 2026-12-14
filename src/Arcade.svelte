@@ -13,6 +13,8 @@
   import Profile from './live/Profile.svelte'
   import { parsePond, type PondSpec } from './pond/spec'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from './playtime'
+  import { parseHashRoute } from './haps-address'
+  import { pondPlayHash } from './router'
   import { publisherLabel } from './profile-name'
   import { publisherDirectory, readSavedViewer, watchPublishers } from './publisher-directory'
   import { friendChatStore } from './friend-chat'
@@ -48,9 +50,12 @@
     alertsRef: OverlayAlerts,
     barEl: HTMLDivElement,
     unread = false
+  const parsedHash = parseHashRoute(location.hash)
   const link = playing
-    ? new URL(shelf.pond.query, location.href).href
-    : new URLSearchParams(location.search).has('game')
+    ? new URL('./' + pondPlayHash(), location.href).href
+    : new URLSearchParams(location.search).has('game') ||
+        parsedHash?.kind === 'play' ||
+        parsedHash?.kind === 'nhash'
       ? location.href
       : ''
   let overlayFocused = false,
@@ -68,14 +73,18 @@
   $: anyModalOpen = modalPaused || Boolean(profileCardPubkey)
   $: setRelationsViewer(account?.pubkey ?? null)
   $: if (spec && !playSession) {
-    const meta = resolveGameMetaFromSearch(location.search, {
-      key: `${shelf.author}/pond-hop`,
-      author: shelf.author,
-      name: spec.title,
-      genre: 'Arcade',
-      mode: 'Single player',
-      description: spec.objective,
-    })
+    const meta = resolveGameMetaFromSearch(
+      location.search,
+      {
+        key: `${shelf.author}/pond-hop`,
+        author: shelf.author,
+        name: spec.title,
+        genre: 'Arcade',
+        mode: 'Single player',
+        description: spec.objective,
+      },
+      location.hash,
+    )
     if (meta) {
       playSession = startPlaySession(meta, {
         viewer: () => account?.pubkey ?? readSavedViewer(),

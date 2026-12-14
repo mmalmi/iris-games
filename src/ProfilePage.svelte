@@ -1,0 +1,875 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte'
+  import { npubEncode } from 'nostr-tools/nip19'
+  import Avatar from '@iris/svelte-ui/Avatar.svelte'
+  import FavoriteStar from '@iris/svelte-ui/FavoriteStar.svelte'
+  import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
+  import SocialDistanceBadge from '@iris/svelte-ui/SocialDistanceBadge.svelte'
+  import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
+  import Icon from './Icon.svelte'
+  import { gameLibrary } from './entries'
+  import { chatAddress } from './friends'
+  import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
+  import { discoverAuthorGames, isListingImage, type Listing } from './haps'
+  import { listingHash } from './haps-address'
+  import { isPresenceEnabled } from './playtime'
+  import type { FriendPresence } from './presence'
+  import { hasExplicitPublisherName, publisherLabel } from './profile-name'
+  import {
+    ensureGraph,
+    fetchPublisherContext,
+    fetchSubjectFollowList,
+    hydrateCached,
+    isDirectlyFollowing,
+    publisherDirectory,
+    relationshipFor,
+    socialContextFor,
+    watchPublishers,
+  } from './publisher-directory'
+  import {
+    badgeDistance,
+    hasSocialBadge,
+    isHexPubkey,
+    socialBadgeTitle,
+  } from './publisher-trust'
+  import { shelf } from './shelf'
+  import { coverStyle, mergeStoreGames, type StoreGame } from './store-catalog'
+  import { setFavoriteUser, setRelationsViewer, togglePublicFollow, userRelations } from './user-relations'
+
+  interface Props {
+    pubkey: string | null
+    viewer: string | null
+    catalogGames: readonly StoreGame[]
+    saved: readonly string[]
+    onOpenStore: () => void
+    onOpenListing: (author: string, packageName: string) => void
+    onToggleSave: (game: StoreGame) => void
+    onSignIn: () => void
+    onMessage?: (pubkey: string) => void
+  }
+
+  let {
+    pubkey,
+    viewer,
+    catalogGames,
+    saved,
+    onOpenStore,
+    onOpenListing,
+    onToggleSave,
+    onSignIn,
+    onMessage,
+  }: Props = $props()
+
+  const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
+
+  let fetchedListings = $state<Listing[]>([])
+  let loadingGames = $state(false)
+  let livePresence = $state<FriendPresence | null>(null)
+  let editing = $state(false)
+  let actionError = $state('')
+  let actionNotice = $state('')
+  let copiedNpub = $state(false)
+  let copyTimer: ReturnType<typeof setTimeout> | undefined
+  let failedCovers = $state(new Set<string>())
+  let fetchAbort: AbortController | undefined
+
+  const validPubkey = $derived(pubkey && isHexPubkey(pubkey) ? pubkey : null)
+
+  function markCoverFailed(url: string) {
+    if (failedCovers.has(url)) return
+    failedCovers = new Set([...failedCovers, url])
+  }
+
+  $effect(() => {
+    setRelationsViewer(viewer)
+  })
+
+  $effect(() => {
+    const pk = validPubkey
+    actionError = ''
+    actionNotice = ''
+    editing = false
+    livePresence = null
+    fetchedListings = []
+    failedCovers = new Set()
+    fetchAbort?.abort()
+    if (!pk) {
+      loadingGames = false
+      return
+    }
+    const abort = new AbortController()
+    fetchAbort = abort
+    loadingGames = true
+    void hydrateCached()
+    watchPublishers([pk])
+    void ensureGraph().then(() => {
+      if (abort.signal.aborted) return
+      const ctx = socialContextFor(pk, 3)
+      const toFetch = [pk, ...ctx.followedBy.pubkeys]
+      watchPublishers(toFetch)
+      void fetchPublisherContext(toFetch, abort.signal).catch(() => {})
+      if (viewer && viewer !== pk) {
+        void fetchSubjectFollowList(pk, abort.signal).catch(() => {})
+      }
+    })
+    void discoverAuthorGames(abort.signal, pk)
+      .then((found) => {
+        if (!abort.signal.aborted) fetchedListings = found
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!abort.signal.aborted) loadingGames = false
+      })
+    if (isPresenceEnabled()) {
+      void import('./presence')
+        .then(({ fetchFriendsPresence }) => fetchFriendsPresence([pk], abort.signal))
+        .then((found) => {
+          if (abort.signal.aborted) return
+          const item = found.get(pk) ?? null
+          livePresence = item
+          if (item) ingestFriendChatPresence([item])
+        })
+        .catch(() => {})
+    }
+    return () => abort.abort()
+  })
+
+  onDestroy(() => {
+    fetchAbort?.abort()
+    clearTimeout(copyTimer)
+  })
+
+  const profile = $derived(validPubkey ? ($publisherDirectory.profiles.get(validPubkey) ?? null) : null)
+  const relationship = $derived(validPubkey ? relationshipFor($publisherDirectory, validPubkey) : null)
+  const fallbackPublisher = $derived(validPubkey === shelf.author ? 'Iris Games' : '')
+  const displayName = $derived(validPubkey ? publisherLabel(validPubkey, profile, fallbackPublisher) : '')
+  const isFallbackName = $derived(Boolean(validPubkey && !hasExplicitPublisherName(profile, fallbackPublisher)))
+  const npub = $derived(validPubkey ? npubEncode(validPubkey) : '')
+  const shortNpub = $derived(npub ? `${npub.slice(0, 14)}…${npub.slice(-6)}` : '')
+  const isSelf = $derived(Boolean(viewer && validPubkey && viewer === validPubkey))
+
+  const following = $derived.by(() => {
+    void $publisherDirectory.version
+    if (!viewer || !validPubkey || isSelf) return false
+    return isDirectlyFollowing(viewer, validPubkey)
+  })
+  const followPending = $derived(Boolean(validPubkey && $userRelations.followPending.has(validPubkey)))
+  const favorite = $derived(Boolean(viewer && validPubkey && !isSelf && $userRelations.favorites.has(validPubkey)))
+  const distance = $derived(relationship ? badgeDistance(relationship) : null)
+  const showBadge = $derived(relationship ? hasSocialBadge(relationship) : false)
+  const badgeTitle = $derived(relationship ? socialBadgeTitle(relationship) : '')
+
+  const socialContext = $derived.by(() => {
+    void $publisherDirectory.version
+    if (!validPubkey) return { followedBy: { pubkeys: [] as string[], total: 0 }, followsViewer: false }
+    return socialContextFor(validPubkey, 3)
+  })
+  const followedByNames = $derived(
+    socialContext.followedBy.pubkeys
+      .slice(0, 2)
+      .map((key) => publisherLabel(key, $publisherDirectory.profiles.get(key) ?? null)),
+  )
+
+  const effectivePresence = $derived.by((): FriendPresence | null => {
+    if (!validPubkey) return null
+    const fromStore = $friendChatStore.presence.get(validPubkey) ?? null
+    const candidates = [livePresence, fromStore].filter((p): p is FriendPresence => Boolean(p))
+    if (!candidates.length) return null
+    candidates.sort((a, b) => b.updatedAt - a.updatedAt)
+    return candidates[0]
+  })
+
+  const canDirectMessage = $derived(Boolean(viewer && validPubkey && !isSelf && effectivePresence?.fipsPeer && onMessage))
+  const socialUrl = $derived(npub ? `https://iris.to/#/${npub}` : '')
+
+  const authorGames = $derived.by((): StoreGame[] => {
+    if (!validPubkey) return []
+    const existing = catalogGames.filter((g) => g.author === validPubkey)
+    const merged = mergeStoreGames(existing, fetchedListings, shelf.author, (author) =>
+      relationshipFor($publisherDirectory, author),
+    )
+    return merged.filter((g) => g.author === validPubkey)
+  })
+
+  function handleBackToStore(e: MouseEvent) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+    e.preventDefault()
+    onOpenStore()
+  }
+
+  async function copyNpub() {
+    if (!npub) return
+    try {
+      await navigator.clipboard.writeText(npub)
+      copiedNpub = true
+      clearTimeout(copyTimer)
+      copyTimer = setTimeout(() => {
+        copiedNpub = false
+      }, 1800)
+    } catch {
+      /* Clipboard optional. */
+    }
+  }
+
+  function handleToggleFavorite() {
+    if (!viewer || !validPubkey || isSelf) return
+    actionError = ''
+    const next = !favorite
+    setFavoriteUser(viewer, validPubkey, next, displayName)
+    actionNotice = next ? 'Added to private favorites (only visible to you).' : 'Removed from favorites.'
+  }
+
+  async function handleToggleFollow() {
+    if (!validPubkey || isSelf) return
+    if (!viewer) {
+      onSignIn()
+      return
+    }
+    actionError = ''
+    actionNotice = ''
+    const next = !following
+    try {
+      await togglePublicFollow(viewer, validPubkey, next, { displayName })
+      actionNotice = next ? 'Followed publicly.' : 'Unfollowed.'
+    } catch (err) {
+      actionError = err instanceof Error ? err.message : 'Couldn’t update follow list.'
+    }
+  }
+</script>
+
+<svelte:head>
+  <title>{validPubkey ? `${displayName} · Iris Games` : 'Profile · Iris Games'}</title>
+</svelte:head>
+
+<div class="profile-page" data-testid="profile-page">
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <a href={gameLibrary} onclick={handleBackToStore}><Icon name="left" size={16} />Store</a>
+    <span aria-hidden="true">/</span>
+    <span aria-current="page">{validPubkey ? displayName : 'Profile'}</span>
+  </nav>
+
+  {#if !validPubkey}
+    <section class="state-card">
+      <h2>Profile unavailable</h2>
+      <p role="status">This profile link is invalid.</p>
+      <a class="secondary" href={gameLibrary} onclick={handleBackToStore}>Back to Store</a>
+    </section>
+  {:else}
+    <section class="profile-hero" aria-label="Profile">
+      <div class="hero-top">
+        <div class="avatar-wrap">
+          <Avatar
+            pubkey={validPubkey}
+            {profile}
+            name={displayName}
+            fallbackName={displayName}
+            size={84}
+            saturation={62}
+            lightness={58}
+            {imgProxy}
+            loadOriginalIfProxyFails={false}
+            class="page-avatar"
+          />
+          {#if showBadge && relationship && distance !== null}
+            <span class="badge-slot" title={badgeTitle}>
+              <SocialDistanceBadge
+                {distance}
+                followedByFriends={relationship.friendsCount}
+                muted={relationship.muted}
+                overmuted={relationship.overmuted}
+                size={22}
+                title={badgeTitle}
+              />
+            </span>
+          {/if}
+        </div>
+
+        <div class="hero-copy">
+          <div class="name-row">
+            <h2 class:fallback={isFallbackName}>{displayName}</h2>
+            {#if favorite}
+              <FavoriteStar favorite />
+            {/if}
+          </div>
+          <div class="meta-row">
+            <button type="button" class="npub-chip" onclick={copyNpub} title={npub}>
+              <Icon name={copiedNpub ? 'check' : 'copy'} size={14} />
+              <span>{copiedNpub ? 'Copied npub' : shortNpub}</span>
+            </button>
+            {#if socialContext.followsViewer}
+              <span class="pill">Follows you</span>
+            {/if}
+            {#if followedByNames.length}
+              <span class="social-line">
+                Followed by {followedByNames.join(', ')}{socialContext.followedBy.total > followedByNames.length
+                  ? ` and ${socialContext.followedBy.total - followedByNames.length} others`
+                  : ''}
+              </span>
+            {/if}
+          </div>
+          {#if profile?.about}
+            <p class="about" data-testid="profile-page-about">{profile.about}</p>
+          {/if}
+
+          {#if effectivePresence?.status === 'playing' && effectivePresence.gameName}
+            <div class="presence-row">
+              <span class="dot" aria-hidden="true"></span>
+              {#if effectivePresence.listingPath}
+                <a href={effectivePresence.listingPath}>Playing {effectivePresence.gameName}</a>
+              {:else}
+                <span>Playing {effectivePresence.gameName}</span>
+              {/if}
+            </div>
+          {/if}
+
+          <div class="actions">
+            {#if isSelf}
+              <button type="button" class="primary" onclick={() => (editing = !editing)}>
+                {editing ? 'Cancel edit' : 'Edit profile'}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class={following ? 'secondary' : 'primary'}
+                disabled={followPending}
+                onclick={handleToggleFollow}
+              >
+                {following ? 'Following' : 'Follow'}
+              </button>
+              {#if viewer}
+                <button
+                  type="button"
+                  class="secondary"
+                  aria-pressed={favorite}
+                  onclick={handleToggleFavorite}
+                >
+                  <FavoriteStar {favorite} />
+                  {favorite ? 'Favorited' : 'Favorite'}
+                </button>
+              {/if}
+              {#if canDirectMessage && onMessage}
+                <button type="button" class="secondary" onclick={() => onMessage(validPubkey)}>
+                  <Icon name="chat" size={16} />
+                  Message
+                </button>
+              {:else}
+                <a class="secondary" href={chatAddress(validPubkey)} target="_blank" rel="noopener noreferrer">
+                  <Icon name="chat" size={16} />
+                  Chat
+                </a>
+              {/if}
+            {/if}
+            {#if socialUrl}
+              <a class="secondary" href={socialUrl} target="_blank" rel="noopener noreferrer">
+                <Icon name="external" size={15} />
+                Iris
+              </a>
+            {/if}
+          </div>
+
+          {#if actionError}
+            <p class="status err" role="alert">{actionError}</p>
+          {:else if actionNotice}
+            <p class="status" role="status">{actionNotice}</p>
+          {/if}
+        </div>
+      </div>
+
+      {#if isSelf && editing}
+        <div class="editor-wrap">
+          {#await import('./ProfileEditor.svelte') then { default: ProfileEditor }}
+            <ProfileEditor
+              pubkey={validPubkey}
+              onSaved={() => {
+                editing = false
+                actionNotice = 'Profile updated.'
+              }}
+              onCancel={() => (editing = false)}
+            />
+          {/await}
+        </div>
+      {/if}
+    </section>
+
+    <section class="games-section" aria-label="Published games">
+      <div class="section-head">
+        <h3>Published games</h3>
+        {#if authorGames.length}
+          <span class="count">{authorGames.length}</span>
+        {/if}
+      </div>
+
+      {#if authorGames.length}
+        <div class="grid">
+          {#each authorGames as game (game.key)}
+            {@const listingHref = './' + listingHash({ author: game.author, name: game.packageName })}
+            {@const isSaved = saved.includes(game.url)}
+            <article>
+              <a
+                class="tile"
+                href={listingHref}
+                aria-label={game.name}
+                onclick={(e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                    e.preventDefault()
+                    onOpenListing(game.author, game.packageName)
+                  }
+                }}
+              >
+                {#if game.cover && !failedCovers.has(game.cover)}
+                  {#if isListingImage(game.cover)}
+                    <span class="cover-slot">
+                      <ProxyImg
+                        src={game.cover}
+                        alt=""
+                        ariaHidden={true}
+                        width={120}
+                        height={140}
+                        square={true}
+                        {imgProxy}
+                        loadOriginalIfProxyFails={false}
+                        class="cover-img"
+                        onError={() => markCoverFailed(game.cover!)}
+                      />
+                    </span>
+                  {:else}
+                    <img class="cover-local" alt="" src={game.cover} width="120" height="140" />
+                  {/if}
+                {:else}
+                  {@const art = coverStyle(game.key)}
+                  <span
+                    class="cover-art"
+                    aria-hidden="true"
+                    style="background: linear-gradient(145deg, {art.from}, {art.to})"
+                  >
+                    <svg viewBox="0 0 64 64" width="40" height="40" fill="none">
+                      <path
+                        d="M32 8 54 20v24L32 56 10 44V20L32 8Z"
+                        stroke={art.accent}
+                        stroke-width="2.5"
+                        fill="rgba(255,255,255,0.06)"
+                      />
+                      <path d="M10 20 32 32l22-12M32 32v24" stroke={art.accent} stroke-width="2" opacity="0.65" />
+                    </svg>
+                    <span style="color: {art.accent}">{art.initials}</span>
+                  </span>
+                {/if}
+
+                <div class="info">
+                  <h4>{game.name}</h4>
+                  {#if game.description}
+                    <p class="blurb">{game.description}</p>
+                  {/if}
+                  <div class="tags">
+                    <span>{game.genre}</span>
+                    <span>{game.mode}</span>
+                  </div>
+                </div>
+              </a>
+              <button
+                type="button"
+                class="save"
+                aria-pressed={isSaved}
+                aria-label={(isSaved ? 'Unsave ' : 'Save ') + game.name}
+                onclick={() => onToggleSave(game)}
+              >
+                <Icon name={isSaved ? 'saved' : 'heart'} />
+              </button>
+            </article>
+          {/each}
+        </div>
+      {:else if loadingGames}
+        <p class="empty" role="status">Finding published games…</p>
+      {:else}
+        <p class="empty" role="status">No published games yet.</p>
+      {/if}
+    </section>
+  {/if}
+</div>
+
+<style>
+  .profile-page {
+    max-width: 900px;
+    margin: 0 auto;
+    display: grid;
+    gap: 20px;
+  }
+
+  .crumbs {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    color: var(--soft);
+    min-width: 0;
+  }
+  .crumbs a {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--soft);
+    text-decoration: none;
+    padding: 4px 10px 4px 6px;
+    border-radius: 999px;
+    background: #ffffff0a;
+    border: 1px solid #ffffff12;
+    flex: none;
+  }
+  .crumbs a:hover {
+    color: #fff;
+    background: #ffffff16;
+  }
+  .crumbs [aria-current] {
+    color: #fff;
+    font-weight: 560;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .profile-hero,
+  .games-section,
+  .state-card {
+    background: #15172a;
+    border-radius: 22px;
+    box-shadow: inset 0 0 0 1px #ffffff12;
+    padding: 22px;
+  }
+  .state-card {
+    display: grid;
+    gap: 14px;
+    justify-items: start;
+    align-content: center;
+    min-height: 200px;
+  }
+
+  .hero-top {
+    display: flex;
+    align-items: flex-start;
+    gap: 20px;
+  }
+  .avatar-wrap {
+    position: relative;
+    flex: none;
+  }
+  .avatar-wrap :global(.page-avatar) {
+    border-radius: 50%;
+    display: block;
+    box-shadow: 0 0 0 2px #ffffff1c;
+  }
+  .badge-slot {
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    display: grid;
+    place-items: center;
+    background: #15172a;
+    border-radius: 50%;
+    padding: 2px;
+  }
+
+  .hero-copy {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 10px;
+  }
+  .name-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  h2 {
+    margin: 0;
+    font-size: clamp(26px, 4vw, 36px);
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    line-height: 1.08;
+    overflow-wrap: anywhere;
+  }
+  h2.fallback {
+    font-style: italic;
+    color: #dcdfef;
+  }
+  .meta-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .npub-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 0;
+    background: #ffffff0c;
+    color: #d6d8ed;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .npub-chip:hover {
+    background: #ffffff1a;
+    color: #fff;
+  }
+  .pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: #d5ff7816;
+    color: var(--lime);
+    font-size: 12px;
+    font-weight: 560;
+  }
+  .social-line {
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .about {
+    margin: 2px 0 0;
+    color: #d8daf0;
+    font-size: 15px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .presence-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    color: var(--lime);
+  }
+  .presence-row .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--lime);
+    flex: none;
+  }
+  .presence-row a {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 4px;
+  }
+  .primary,
+  .secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 40px;
+    padding: 0 18px;
+    border-radius: 999px;
+    border: 0;
+    text-decoration: none;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .primary {
+    background: var(--lime);
+    color: #101523;
+  }
+  .primary:hover:not(:disabled) {
+    background: #e5ffa8;
+  }
+  .secondary {
+    background: #ffffff10;
+    color: #eef0fb;
+    box-shadow: inset 0 0 0 1px #ffffff1a;
+  }
+  .secondary:hover:not(:disabled) {
+    background: #ffffff1f;
+  }
+  .primary:disabled,
+  .secondary:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+  .status {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .status.err {
+    color: #ff9cb5;
+  }
+  .editor-wrap {
+    margin-top: 18px;
+    padding-top: 18px;
+    border-top: 1px solid #ffffff14;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  h3 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 620;
+    letter-spacing: -0.02em;
+  }
+  .count {
+    font-size: 12px;
+    font-weight: 650;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #ffffff10;
+    color: var(--soft);
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  article {
+    position: relative;
+    background: #101225;
+    border-radius: 16px;
+    box-shadow: inset 0 0 0 1px #ffffff10;
+    transition: background 0.16s;
+  }
+  article:hover {
+    background: #1a1d34;
+  }
+  .tile {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 14px 12px 12px;
+    border-radius: inherit;
+    text-decoration: none;
+    color: inherit;
+    min-height: 100%;
+  }
+  .cover-slot,
+  .cover-local,
+  .cover-art {
+    width: 82px;
+    height: 96px;
+    border-radius: 10px;
+    flex: none;
+    object-fit: cover;
+    display: block;
+  }
+  .cover-slot {
+    overflow: hidden;
+    background: #0d0f20;
+    box-shadow: inset 0 0 0 1px #ffffff14;
+  }
+  .cover-slot :global(.cover-img) {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .cover-art {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    box-shadow: inset 0 0 0 1px #ffffff18;
+  }
+  .cover-art span {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+  }
+  .info {
+    min-width: 0;
+    flex: 1;
+  }
+  h4 {
+    margin: 0 36px 0 0;
+    font-size: 18px;
+    font-weight: 620;
+    letter-spacing: -0.025em;
+    color: #fff;
+  }
+  .blurb {
+    margin: 5px 0 0;
+    font-size: 13px;
+    color: #c2c5dc;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .tags {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 9px;
+  }
+  .tags span {
+    background: #ffffff0c;
+    padding: 3px 9px;
+    font-size: 12px;
+    border-radius: 999px;
+    color: #dadaee;
+  }
+  .save {
+    position: absolute;
+    right: 8px;
+    top: 8px;
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 0;
+    background: transparent;
+    color: #bbbfd8;
+    cursor: pointer;
+  }
+  .save:hover {
+    background: #ffffff14;
+  }
+  .save[aria-pressed='true'] {
+    color: #ff87a7;
+  }
+  .empty {
+    margin: 6px 0;
+    color: var(--soft);
+    font-size: 14px;
+  }
+
+  @media (max-width: 640px) {
+    .profile-hero,
+    .games-section,
+    .state-card {
+      padding: 16px;
+      border-radius: 18px;
+    }
+    .hero-top {
+      flex-direction: column;
+      gap: 14px;
+    }
+    .grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

@@ -6,6 +6,7 @@
   import SocialDistanceBadge from '@iris/svelte-ui/SocialDistanceBadge.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
+  import { profileHash } from './haps-address'
   import { chatAddress } from './friends'
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
   import { isPresenceEnabled } from './playtime'
@@ -184,6 +185,7 @@
   })
 
   const socialUrl = $derived(npub ? `https://iris.to/#/${npub}` : '')
+  const profilePageHref = $derived(validPubkey ? './' + profileHash({ author: validPubkey }) : '')
 
   function closeCard() {
     if (dialog?.open) dialog.close()
@@ -548,12 +550,19 @@
         {:else}
           <span class="privacy-note">{isSelf ? 'Your public Nostr profile' : 'Follow is public · Favorite is private'}</span>
         {/if}
-        {#if socialUrl}
-          <a href={socialUrl} target="_blank" rel="noopener noreferrer" class="social-link">
-            Iris Social
-            <Icon name="external" size={13} />
-          </a>
-        {/if}
+        <div class="foot-links">
+          {#if profilePageHref}
+            <a href={profilePageHref} onclick={closeCard} class="social-link" data-testid="profile-page-link">
+              Profile page
+            </a>
+          {/if}
+          {#if socialUrl}
+            <a href={socialUrl} target="_blank" rel="noopener noreferrer" class="social-link">
+              Iris Social
+              <Icon name="external" size={13} />
+            </a>
+          {/if}
+        </div>
       </footer>
     </div>
   {/if}
@@ -1016,6 +1025,12 @@
     border-top: 1px solid #ffffff14;
     font-size: 12px;
     color: #959ab9;
+  }
+  .foot-links {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-shrink: 0;
   }
   .social-link {
     display: inline-flex;

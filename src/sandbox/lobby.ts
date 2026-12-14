@@ -1,13 +1,13 @@
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays as relays } from '../relays.ts'
 import { publishPublicNostr, queryPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
-import { gameQuery, parseAddress } from '../haps-address.ts'
+import { gameQuery, parseAddress, playHash, withHashParam } from '../haps-address.ts'
 import {
   isHexPubkey,
   type PublisherRelationship,
   type SessionAccess,
 } from '../publisher-trust.ts'
-import { formatJoin, type AuthSigner } from './net.ts'
+import { type AuthSigner } from './net.ts'
 
 // NIP-78 application-specific replaceable data with NIP-40 expiration (avoids NIP-53 live-stream clients).
 export const SESSION_KIND = 30078
@@ -71,18 +71,18 @@ function cleanTitle(value: string): string {
     .slice(0, 80)
 }
 
-export function sessionGameKeyFromSearch(search: string): string | undefined {
+export function sessionGameKeyFromSearch(search: string, hash = ''): string | undefined {
   try {
-    const addr = parseAddress(search)
+    const addr = parseAddress(search, hash)
     return `${addr.author}/${addr.name}`
   } catch {
     return undefined
   }
 }
 
-export function canonicalGameQueryFromSearch(search: string): string | undefined {
+export function canonicalGameQueryFromSearch(search: string, hash = ''): string | undefined {
   try {
-    return gameQuery(parseAddress(search))
+    return gameQuery(parseAddress(search, hash))
   } catch {
     return undefined
   }
@@ -194,10 +194,12 @@ export function selectSessions(
     if (!rawGame) continue
 
     let canonicalQuery: string
+    let canonicalPlay: string
     let gameKey: string
     try {
       const addr = parseAddress(rawGame)
       canonicalQuery = gameQuery(addr)
+      canonicalPlay = playHash(addr)
       gameKey = `${addr.author}/${addr.name}`
     } catch {
       continue
@@ -225,7 +227,7 @@ export function selectSessions(
       maxPlayers,
       peer,
       secret,
-      joinUrl: './' + canonicalQuery + formatJoin({ kind: 'fips', peer, secret }),
+      joinUrl: './' + withHashParam(canonicalPlay, 'join', `${peer}.${secret}`),
       startedAt: Number.isFinite(starts) && starts > 0 ? starts : event.created_at,
       updatedAt: event.created_at,
     })

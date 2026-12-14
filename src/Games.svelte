@@ -28,7 +28,18 @@
   } from './publisher-directory'
   import { discoverGames, isListingImage, subscribePeerGames, type Listing } from './haps'
   import { p2pActivity } from './p2p-policy'
-  import { listingQuery, parseListingAddress, type ListingAddress } from './haps-address'
+  import {
+    listingHash,
+    parseAddress,
+    parseHashRoute,
+    parseListingAddress,
+    parseProfileAddress,
+    playHash,
+    profileHash,
+    settingsHash,
+    type ListingAddress,
+  } from './haps-address'
+  import { isCreatePath } from './router'
   import {
     STORE_SORT_OPTIONS,
     coverStyle,
@@ -53,8 +64,10 @@
     createRoute,
     gameLibrary,
     hasCreateLink,
+    hasInvalidHashLink,
     hasListingLink,
     hasPackageLink,
+    hasProfileLink,
     hasSettingsLink,
     onGames,
     settingsRoute,
@@ -70,7 +83,7 @@
   export let routeTick = 0
   export let hasBackgroundGame = false
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  export let initialSubView: { view: 'create' | 'settings' | 'listing'; component: Component<any> } | null = null
+  export let initialSubView: { view: 'create' | 'settings' | 'listing' | 'profile'; component: Component<any> } | null = null
   let lastRouteTick = routeTick
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let createComponent: Component<any> | null = initialSubView?.view === 'create' ? initialSubView.component : null
@@ -78,9 +91,12 @@
   let settingsComponent: Component<any> | null = initialSubView?.view === 'settings' ? initialSubView.component : null
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let listingComponent: Component<any> | null = initialSubView?.view === 'listing' ? initialSubView.component : null
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let profileComponent: Component<any> | null = initialSubView?.view === 'profile' ? initialSubView.component : null
   let createLoadError = false
   let settingsLoadError = false
   let listingLoadError = false
+  let profileLoadError = false
 
   function ensureSubViewLoaded(target: StoreView) {
     if (target === 'create' && !createComponent) {
@@ -98,27 +114,48 @@
       void import('./GameListing.svelte')
         .then((m) => (listingComponent = m.default))
         .catch(() => (listingLoadError = true))
+    } else if (target === 'profile' && !profileComponent) {
+      profileLoadError = false
+      void import('./ProfilePage.svelte')
+        .then((m) => (profileComponent = m.default))
+        .catch(() => (profileLoadError = true))
     }
   }
-  type StoreView = 'store' | 'listing' | 'settings' | 'create'
-  function tryParseListing(search: string): ListingAddress | null {
+  type StoreView = 'store' | 'profile' | 'listing' | 'settings' | 'create' | 'invalid'
+  function tryParseListing(search: string, hash: string): ListingAddress | null {
     try {
-      return parseListingAddress(search)
+      return parseListingAddress(search, hash)
     } catch {
       return null
     }
   }
+  function tryParseProfile(hash: string): string | null {
+    try {
+      return parseProfileAddress(hash).author
+    } catch {
+      return null
+    }
+  }
+  function currentHashBasePath(): string {
+    return isCreatePath(location.pathname) ? '/' : location.pathname
+  }
   let linked = hasPackageLink()
-  let linkedSearch = linked ? location.search : ''
+  let linkedKey = linked ? location.search + location.hash : ''
   let pendingPlayListing: Listing | undefined = undefined
   let view: StoreView = hasSettingsLink()
     ? 'settings'
-    : hasListingLink()
-      ? 'listing'
-      : hasCreateLink()
-        ? 'create'
-        : 'store'
-  let listingAddress: ListingAddress | null = view === 'listing' ? tryParseListing(location.search) : null
+    : hasProfileLink()
+      ? 'profile'
+      : hasListingLink()
+        ? 'listing'
+        : hasCreateLink()
+          ? 'create'
+          : hasInvalidHashLink()
+            ? 'invalid'
+            : 'store'
+  let listingAddress: ListingAddress | null =
+    view === 'listing' ? tryParseListing(location.search, location.hash) : null
+  let profileAuthor: string | null = view === 'profile' ? tryParseProfile(location.hash) : null
   let inviteOverride: { name: string; link: string } | undefined = undefined
 
   function syncRouteFromLocation() {
@@ -127,25 +164,38 @@
     openSessions?.hide?.()
     live = false
     linked = hasPackageLink()
-    linkedSearch = linked ? location.search : ''
+    linkedKey = linked ? location.search + location.hash : ''
     if (linked) {
       view = 'store'
       listingAddress = null
+      profileAuthor = null
       return
     }
     pendingPlayListing = undefined
     if (hasSettingsLink()) {
       view = 'settings'
       listingAddress = null
+      profileAuthor = null
+    } else if (hasProfileLink()) {
+      view = 'profile'
+      listingAddress = null
+      profileAuthor = tryParseProfile(location.hash)
     } else if (hasListingLink()) {
       view = 'listing'
-      listingAddress = tryParseListing(location.search)
+      listingAddress = tryParseListing(location.search, location.hash)
+      profileAuthor = null
     } else if (hasCreateLink()) {
       view = 'create'
       listingAddress = null
+      profileAuthor = null
+    } else if (hasInvalidHashLink()) {
+      view = 'invalid'
+      listingAddress = null
+      profileAuthor = null
     } else {
       view = 'store'
       listingAddress = null
+      profileAuthor = null
       ensureCatalogStarted()
     }
   }
@@ -159,7 +209,7 @@
     pendingPlayListing = undefined
     if (linked) {
       linked = false
-      linkedSearch = ''
+      linkedKey = ''
       try {
         if (new URL(gameLibrary, location.href).origin === location.origin) {
           history.replaceState(null, '', gameLibrary)
@@ -178,9 +228,19 @@
     inviteOverride = undefined
     view = 'store'
     listingAddress = null
-    if (hasListingLink() || hasSettingsLink() || hasCreateLink() || linked) {
+    profileAuthor = null
+    if (
+      hasListingLink() ||
+      hasProfileLink() ||
+      hasSettingsLink() ||
+      hasCreateLink() ||
+      hasInvalidHashLink() ||
+      linked ||
+      location.hash.startsWith('#/')
+    ) {
       history.pushState(null, '', gameLibrary)
       linked = false
+      linkedKey = ''
     }
     ensureCatalogStarted()
     window.scrollTo(0, 0)
@@ -189,28 +249,54 @@
     inviteOverride = undefined
     view = 'create'
     listingAddress = null
-    if (!hasCreateLink() || location.search) history.pushState(null, '', createRoute)
+    profileAuthor = null
+    if (!hasCreateLink() || location.search || location.hash) history.pushState(null, '', createRoute)
     window.scrollTo(0, 0)
   }
   function openSettings() {
     inviteOverride = undefined
     view = 'settings'
     listingAddress = null
-    if (!hasSettingsLink() || hasCreateLink()) history.pushState(null, '', settingsRoute)
+    profileAuthor = null
+    const nextUrl = currentHashBasePath() + settingsHash
+    if (location.pathname + location.search + location.hash !== nextUrl) {
+      history.pushState(null, '', nextUrl)
+    }
+    window.scrollTo(0, 0)
+  }
+  function openProfileByAddress(author: string) {
+    inviteOverride = undefined
+    let nextHash = ''
+    try {
+      nextHash = profileHash({ author })
+    } catch {
+      return
+    }
+    profileAuthor = author
+    listingAddress = null
+    view = 'profile'
+    const nextUrl = currentHashBasePath() + nextHash
+    if (location.pathname + location.search + location.hash !== nextUrl) {
+      history.pushState(null, '', nextUrl)
+    }
     window.scrollTo(0, 0)
   }
   function openListingByAddress(author: string, packageName: string) {
     inviteOverride = undefined
     const target: ListingAddress = { author, name: packageName }
-    let nextQuery = ''
+    let nextHash = ''
     try {
-      nextQuery = listingQuery(target)
+      nextHash = listingHash(target)
     } catch {
       return
     }
     listingAddress = target
+    profileAuthor = null
     view = 'listing'
-    if (location.pathname !== '/' || location.search !== nextQuery) history.pushState(null, '', '/' + nextQuery)
+    const nextUrl = currentHashBasePath() + nextHash
+    if (location.pathname + location.search + location.hash !== nextUrl) {
+      history.pushState(null, '', nextUrl)
+    }
     window.scrollTo(0, 0)
   }
   function openListingGame(game: StoreGame) {
@@ -484,17 +570,28 @@
     }
   }
   const savedKey = 'iris-games.saved'
+  function normalizeSavedUrl(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null
+    if (raw.startsWith('./#/') || raw.startsWith('#/')) {
+      const parsed = parseHashRoute(raw.startsWith('./') ? raw.slice(2) : raw)
+      if (parsed?.kind === 'play') return './' + playHash(parsed)
+      return null
+    }
+    if (raw.startsWith('./?game=') || raw.startsWith('?game=')) {
+      const q = previousPin(raw.startsWith('./') ? raw.slice(2) : raw)
+      try {
+        return './' + playHash(parseAddress(q))
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
   let saved: string[] = []
   try {
     const list: unknown = JSON.parse(localStorage.getItem(savedKey) || '[]')
     if (Array.isArray(list)) {
-      saved = [
-        ...new Set(
-          list
-            .filter((v): v is string => typeof v === 'string' && v.startsWith('./?game='))
-            .map((v) => './' + previousPin(v.slice(2))),
-        ),
-      ]
+      saved = [...new Set(list.map(normalizeSavedUrl).filter((v): v is string => Boolean(v)))]
     }
   } catch {
     /* Saving is optional. */
@@ -761,6 +858,25 @@
       {:else}
         <div class="view-loading" aria-busy="true"></div>
       {/if}
+    {:else if view === 'profile'}
+      {#if profileComponent}
+        <svelte:component
+          this={profileComponent}
+          pubkey={profileAuthor}
+          viewer={activeViewer}
+          catalogGames={allGames}
+          {saved}
+          onOpenStore={openStore}
+          onOpenListing={openListingByAddress}
+          onToggleSave={toggle}
+          onSignIn={() => social.show('login')}
+          onMessage={(pk: string) => social.openDirectMessage(pk)}
+        />
+      {:else if profileLoadError}
+        <p role="alert">Couldn’t load this profile. Refresh to try again.</p>
+      {:else}
+        <div class="view-loading" aria-busy="true"></div>
+      {/if}
     {:else if view === 'listing'}
       {#if listingComponent}
         <svelte:component
@@ -776,13 +892,19 @@
           onOpenSettings={openSettings}
           onToggleSave={toggle}
           onInvite={inviteForGame}
-          onOpenProfile={openProfileCard}
+          onOpenProfile={(pk: string) => openProfileByAddress(pk)}
         />
       {:else if listingLoadError}
         <p role="alert">Couldn’t load this game listing. Refresh to try again.</p>
       {:else}
         <div class="view-loading" aria-busy="true"></div>
       {/if}
+    {:else if view === 'invalid'}
+      <section class="invalid-card">
+        <h2>Page not found</h2>
+        <p role="status">This Iris Games link isn’t valid.</p>
+        <a class="primary" href={gameLibrary} onclick={handleStoreLink}>Back to Store</a>
+      </section>
     {:else}
     <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
       <SwipeCarousel
@@ -928,7 +1050,7 @@
       <div class="grid">
         {#each filtered as game (game.key)}
           {@const playedLabel = formatPlaytime($gamePersonal.history[game.key]?.playSeconds ?? 0)}
-          {@const listingHref = './' + listingQuery({ author: game.author, name: game.packageName })}
+          {@const listingHref = './' + listingHash({ author: game.author, name: game.packageName })}
           <article>
             <a
               class="tile"
@@ -1022,7 +1144,7 @@
 />
 {#if linked}
   {#await import('./Haps.svelte') then Haps}
-    {#key linkedSearch}
+    {#key linkedKey}
       <svelte:component
         this={Haps.default}
         play={playLocal}
@@ -1067,6 +1189,20 @@
   }
   .view-loading {
     min-height: 60svh;
+  }
+  .invalid-card {
+    max-width: 560px;
+    margin: 24px auto;
+    padding: 28px;
+    border-radius: 22px;
+    background: #15172a;
+    box-shadow: inset 0 0 0 1px #ffffff12;
+    display: grid;
+    gap: 14px;
+    justify-items: start;
+  }
+  .invalid-card p {
+    color: var(--soft);
   }
   main * {
     box-sizing: border-box;

@@ -4,6 +4,8 @@ import type { Route } from '@playwright/test'
 
 const lock = JSON.parse(readFileSync('games.lock.json', 'utf8'))
 export const playPath = (name: 'pond-hop') =>
+  '/#/' + lock.publisher + '/' + name + '/play?nhash=' + manifestHash(lock.releases[name].manifest)
+export const legacyPlayPath = (name: 'pond-hop') =>
   '/?game=' + lock.publisher + '/' + name + '&nhash=' + manifestHash(lock.releases[name].manifest)
 
 // Serve the published Hashtree blocks with the same cross-origin policy,

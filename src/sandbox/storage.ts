@@ -13,6 +13,7 @@ import {
 import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays } from '../relays.ts'
+import { extractHashParam } from '../haps-address.ts'
 import { createP2POnlyReadStore } from '../pack.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
 
@@ -47,7 +48,8 @@ export function saveRootKey(slot: string, pubkey?: string): string {
 }
 
 export function parseSaveHash(hash: string): string | undefined {
-  const m = /^#save=(nhash1[a-z0-9]{1,180})$/.exec(hash)
+  const raw = extractHashParam(hash, 'save')
+  const m = raw ? /^(nhash1[a-z0-9]{1,180})$/.exec(raw) : null
   if (!m) return undefined
   try {
     const cid = nhashDecode(m[1])

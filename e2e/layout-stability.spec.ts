@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { decode } from 'nostr-tools/nip19'
 import { buildSessionEvent, SESSION_TAG, sessionGameKeyFromSearch } from '../src/sandbox/lobby'
-import { playPath } from './fixtures/featured'
+import { legacyPlayPath } from './fixtures/featured'
 
 const lock = JSON.parse(readFileSync('games.lock.json', 'utf8')) as { publisher: string }
 const shelfAuthor = decode(lock.publisher).data as string
@@ -13,7 +13,7 @@ test('store header and modals stay anchored without layout shifts while async ch
 }) => {
   const now = Math.floor(Date.now() / 1000)
   const key = generateSecretKey()
-  const gameQuery = playPath('pond-hop').slice(1)
+  const gameQuery = legacyPlayPath('pond-hop').slice(1)
   const sessionEvent = finalizeEvent(
     buildSessionEvent({
       gameKey: sessionGameKeyFromSearch(gameQuery)!,

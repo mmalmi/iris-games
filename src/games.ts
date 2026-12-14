@@ -1,5 +1,6 @@
 import { shelf } from './shelf'
+import { pondPlayHash } from './router'
 
-export const featured = './' + shelf.pond.query
+export const featured = './' + pondPlayHash()
 export const featuredName = shelf.pond.title
 export const featuredObjective = shelf.pond.objective

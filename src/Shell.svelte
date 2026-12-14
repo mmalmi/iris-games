@@ -6,6 +6,7 @@
   import type { PlayerStatePatch } from './player-host'
   import {
     classifyRoute,
+    isCreatePath,
     isDockableMenuRoute,
     isSameOriginUrl,
     packageIdentity,
@@ -14,6 +15,7 @@
     shouldReplaceHistoryForLaunch,
     type ClassifiedRoute,
   } from './router'
+  import { extractHashParam, extractSessionHash, withHashParam } from './haps-address'
   import { previousPin, shelf } from './shelf'
   import { p2pActivity } from './p2p-policy'
 
@@ -37,7 +39,7 @@
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  type InitialSubView = { view: 'create' | 'settings' | 'listing'; component: Component<any> }
+  type InitialSubView = { view: 'create' | 'settings' | 'listing' | 'profile'; component: Component<any> }
   let {
     initialStore = null,
     initialSubView = null,
@@ -185,7 +187,7 @@
     ) {
       if (!activePlayer.local) {
         activePlayer.url = location.pathname + location.search + location.hash
-        activePlayer.hash = location.hash
+        activePlayer.hash = extractSessionHash(location.hash)
       }
       playerMinimized = false
       showStore = false
@@ -221,12 +223,10 @@
     const prepared = await (await import('./game-import')).prepare(input)
     if (id !== generation) return
 
-    const keepHash =
-      location.hash.startsWith('#join=') ||
-      location.hash.startsWith('#save=') ||
-      location.hash.startsWith('#world=')
-        ? location.hash
-        : ''
+    const sessionKey = extractSessionHash(location.hash)
+    const joinVal = extractHashParam(location.hash, 'join')
+    const worldVal = extractHashParam(location.hash, 'world')
+    const saveVal = extractHashParam(location.hash, 'save')
     const isLocal = !query
     const playerId = nextPlayerId++
 
@@ -252,22 +252,32 @@
       props = { pond: prepared.pond }
     }
 
-    let playerUrl = location.pathname + location.search + keepHash
+    let playerUrl = location.pathname + location.search + (sessionKey || '')
     if (query) {
       const replace = shouldReplaceHistoryForLaunch(location.search, location.hash)
-      const nextHref = './' + query + keepHash
+      let nextHref: string
+      if (query.startsWith('#/')) {
+        let nextHash = query
+        if (joinVal) nextHash = withHashParam(nextHash, 'join', joinVal)
+        else if (worldVal) nextHash = withHashParam(nextHash, 'world', worldVal)
+        else if (saveVal) nextHash = withHashParam(nextHash, 'save', saveVal)
+        const basePath = isCreatePath(location.pathname) ? '/' : location.pathname
+        nextHref = basePath + nextHash
+      } else {
+        nextHref = './' + query + sessionKey
+      }
       if (replace) history.replaceState(null, '', nextHref)
       else history.pushState(null, '', nextHref)
       playerUrl = location.pathname + location.search + location.hash
     } else {
-      const cleanUrl = keepHash
-        ? location.pathname + location.search + keepHash
+      const cleanUrl = sessionKey
+        ? location.pathname + location.search + sessionKey
         : location.pathname + location.search
       history.pushState({ irisLocalPlayer: playerId }, '', cleanUrl)
       playerUrl = cleanUrl
     }
 
-    const parsed = query ? packageIdentity(query, keepHash) : { key: `local:${playerId}` }
+    const parsed = query ? packageIdentity(query, sessionKey) : { key: `local:${playerId}` }
     lastPopKey = currentHistoryKey()
     activePlayer = {
       id: playerId,
@@ -278,7 +288,7 @@
       author: parsed.author,
       packageName: parsed.packageName,
       nhash: parsed.nhash,
-      hash: keepHash,
+      hash: sessionKey,
       title,
       dockable: true,
       muted: false,
@@ -297,7 +307,14 @@
       else location.assign(href)
       return
     }
-    const nextRel = resolved.pathname + resolved.search + resolved.hash
+    let nextPath = resolved.pathname
+    let nextSearch = resolved.search
+    const nextHash = resolved.hash
+    if (nextHash.startsWith('#/')) {
+      if (isCreatePath(nextPath)) nextPath = '/'
+      nextSearch = ''
+    }
+    const nextRel = nextPath + nextSearch + nextHash
     const currentRel = location.pathname + location.search + location.hash
     const hasLocalState = Boolean(
       history.state && typeof history.state === 'object' && 'irisLocalPlayer' in history.state,
@@ -355,7 +372,7 @@
     }
     if (activePlayer && !activePlayer.local && !playerMinimized) {
       activePlayer.url = location.pathname + location.search + location.hash
-      activePlayer.hash = location.hash
+      activePlayer.hash = extractSessionHash(location.hash)
     }
     navigate(gameLibrary)
   }
@@ -375,7 +392,7 @@
       const resolved = isSameOriginUrl(patch.url, location.origin, location.href)
       if (resolved) {
         activePlayer.url = resolved.pathname + resolved.search + resolved.hash
-        activePlayer.hash = resolved.hash
+        activePlayer.hash = extractSessionHash(resolved.hash)
         const classified = classifyRoute(resolved)
         if (classified.kind === 'library' && classified.view === 'package' && classified.packageKey) {
           activePlayer.key = classified.packageKey
@@ -410,10 +427,23 @@
     const link = (e.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null
     if (!link || link.target || link.hasAttribute('download')) return
     const rawHref = link.getAttribute('href')
-    if (!rawHref || rawHref.startsWith('#')) return
+    if (!rawHref) return
+    if (rawHref.startsWith('#') && !rawHref.startsWith('#/')) return
+    if (rawHref.startsWith('#/')) {
+      e.preventDefault()
+      const basePath = isCreatePath(location.pathname) ? '/' : location.pathname
+      navigate(basePath + rawHref)
+      return
+    }
     const resolved = isSameOriginUrl(rawHref, location.origin, location.href)
     if (!resolved || (!isSpaPath(resolved.pathname) && resolved.pathname !== location.pathname)) return
-    if (resolved.pathname === location.pathname && resolved.search === location.search && resolved.hash) return
+    if (
+      resolved.pathname === location.pathname &&
+      resolved.search === location.search &&
+      resolved.hash &&
+      !resolved.hash.startsWith('#/')
+    )
+      return
     e.preventDefault()
     navigate(resolved.pathname + resolved.search + resolved.hash)
   }
