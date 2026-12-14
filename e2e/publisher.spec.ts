@@ -161,6 +161,7 @@ test('store cards show publisher small avatars and update checkmarks from signed
 
   let followQueries = 0
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
       if (type !== 'REQ') return
@@ -255,6 +256,7 @@ test('store cards and publisher links render proxied avatars and follow-distance
     return route.abort()
   })
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     externalWs.push(ws.url())
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))

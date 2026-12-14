@@ -1,6 +1,6 @@
-import { SimplePool } from 'nostr-tools/pool'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays as relays } from '../relays.ts'
+import { publishPublicNostr, queryPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
 import { gameQuery, parseAddress } from '../haps-address.ts'
 import {
   isHexPubkey,
@@ -262,44 +262,27 @@ export async function discoverOpenSessions(
 ): Promise<OpenSession[]> {
   signal.throwIfAborted()
   const nowSec = Math.floor(Date.now() / 1000)
-  const pool = new SimplePool({ enableReconnect: false })
-  const events: Event[] = []
-  const abort = AbortSignal.any([signal, AbortSignal.timeout(4500)])
-  let sub: ReturnType<SimplePool['subscribe']> | undefined
-  try {
-    await new Promise<void>((resolve) => {
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        abort.removeEventListener('abort', finish)
-        resolve()
-      }
-      abort.addEventListener('abort', finish, { once: true })
-      sub = pool.subscribe(
-        relays,
-        {
-          kinds: [SESSION_KIND],
-          '#t': [filterGameKey ? `iris-game:${filterGameKey}` : SESSION_TAG],
-          since: nowSec - SESSION_TTL_SEC - 30,
-          limit: 60,
-        },
-        {
-          abort,
-          maxWait: 3500,
-          onevent(event) {
-            if (events.length < 120) events.push(event)
-            if (events.length === 120) finish()
-          },
-          oneose: finish,
-          onclose: finish,
-        },
-      )
-    })
-  } finally {
-    await sub?.close()
-    pool.destroy()
-  }
+  let budget = 240
+  const { events } = await queryPublicNostr(
+    [
+      {
+        kinds: [SESSION_KIND],
+        '#t': [filterGameKey ? `iris-game:${filterGameKey}` : SESSION_TAG],
+        since: nowSec - SESSION_TTL_SEC - 30,
+        limit: 60,
+      },
+    ],
+    {
+      signal,
+      timeoutMs: 4500,
+      maxEvents: 120,
+      includeIndex: false,
+      includeP2P: true,
+      beforeVerify(ev) {
+        return --budget >= 0 && Boolean(validSessionEventKey(ev as Event, Math.floor(Date.now() / 1000)))
+      },
+    },
+  )
   signal.throwIfAborted()
   return selectSessions(events, Math.floor(Date.now() / 1000), filterGameKey)
 }
@@ -335,7 +318,6 @@ export function subscribeOpenSessions(
   }
 
   const startSec = Math.floor(now() / 1000)
-  const pool = new SimplePool({ enableReconnect: true })
   const events = new Map<string, Event>()
   let loading = true
   let error = ''
@@ -357,24 +339,17 @@ export function subscribeOpenSessions(
     onUpdate(active, { loading, error })
   }
 
-  pool.verifyEvent = (event) => {
-    const nowSec = Math.floor(now() / 1000)
-    if (!validSessionEventKey(event, nowSec)) return false
-    if (event.created_at < nowSec - SESSION_TTL_SEC) return false
-    return verifyEvent(event)
-  }
-
-  const sub = pool.subscribe(
-    targetRelays,
+  const sub = subscribePublicNostr(
+    [
+      {
+        kinds: [SESSION_KIND],
+        '#t': [filterGameKey ? `iris-game:${filterGameKey}` : SESSION_TAG],
+        since: startSec - SESSION_TTL_SEC - 30,
+        limit: 60,
+      },
+    ],
     {
-      kinds: [SESSION_KIND],
-      '#t': [filterGameKey ? `iris-game:${filterGameKey}` : SESSION_TAG],
-      since: startSec - SESSION_TTL_SEC - 30,
-      limit: 60,
-    },
-    {
-      maxWait: 3500,
-      onevent(event) {
+      onEvent(event) {
         if (closed) return
         const nowSec = Math.floor(now() / 1000)
         const key = validSessionEventKey(event, nowSec)
@@ -402,21 +377,26 @@ export function subscribeOpenSessions(
         error = ''
         emit(selectSessions([...events.values()], nowSec, filterGameKey), true)
       },
-      oneose() {
-        if (closed) return
-        loading = false
-        const nowSec = Math.floor(now() / 1000)
-        pruneExpired(nowSec)
-        emit(selectSessions([...events.values()], nowSec, filterGameKey), true)
-      },
-      onclose() {
+      onEose({ anySourceCompleted }) {
         if (closed) return
         loading = false
         const nowSec = Math.floor(now() / 1000)
         pruneExpired(nowSec)
         const active = selectSessions([...events.values()], nowSec, filterGameKey)
-        error = active.length ? '' : 'Couldn’t load open sessions.'
+        error = active.length || anySourceCompleted ? '' : 'Couldn’t load open sessions.'
         emit(active, true)
+      },
+    },
+    {
+      relays: targetRelays,
+      includeIndex: false,
+      includeP2P: true,
+      deadline: Date.now() + 3500,
+      beforeVerify(event) {
+        const nowSec = Math.floor(now() / 1000)
+        if (!validSessionEventKey(event as Event, nowSec)) return false
+        if (event.created_at < nowSec - SESSION_TTL_SEC) return false
+        return true
       },
     },
   )
@@ -433,10 +413,7 @@ export function subscribeOpenSessions(
       if (closed) return
       closed = true
       clearInterval(pruneTimer)
-      void Promise.resolve(sub.close())
-        .catch(() => {})
-        .then(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
-        .finally(() => pool.destroy())
+      sub.close()
     },
   }
 }
@@ -509,18 +486,9 @@ export class SessionPublisher {
     })
     const signed = await this.signer.signEvent(draft)
     if (!verifyEvent(signed)) throw Error('Could not sign session announcement.')
-    const pool = new SimplePool({ enableReconnect: false })
-    try {
-      const results = await Promise.allSettled(
-        pool.publish(relays, signed).map((p) =>
-          Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(Error('Relay timeout')), 4500))]),
-        ),
-      )
-      if (!ended && !results.some((r) => r.status === 'fulfilled')) {
-        throw Error('Could not publish open session to relays.')
-      }
-    } finally {
-      pool.destroy()
+    const pub = await publishPublicNostr(signed, { relays, includeP2P: true })
+    if (!ended && !pub.accepted) {
+      throw Error('Could not publish open session to relays.')
     }
   }
 }

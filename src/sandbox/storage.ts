@@ -13,6 +13,7 @@ import {
 import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays } from '../relays.ts'
+import { createP2POnlyReadStore } from '../pack.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
 
 export type SaveSigner = {
@@ -244,12 +245,14 @@ export class HashtreeSaveStorage {
     return bytes ? { bytes, nhash: root.nhash } : undefined
   }
 
-  // Read an encrypted save by nhash from local store, optionally falling back to Blossom
-  // (which automatically caches verified blocks into local IDB).
+  // Read an encrypted save by nhash from local store, optionally falling back to
+  // P2P Hashtree sharing + Blossom (which automatically caches verified blocks into local IDB).
   async readByHash(nhash: string, remote?: Store): Promise<Uint8Array | undefined> {
     const cid = nhashDecode(nhash)
     if (!cid.key || nhashEncode(cid) !== nhash) throw Error('Invalid encrypted save hash.')
-    const store = remote ? new FallbackStore({ primary: this.local, fallbacks: [remote] }) : this.local
+    const store = remote
+      ? new FallbackStore({ primary: this.local, fallbacks: [createP2POnlyReadStore(), remote] })
+      : this.local
     const tree = new HashTree({ store })
     const plain = await tree.readFile(cid, { maxBytes: MAX_SAVE_BYTES })
     return plain && plain.byteLength ? plain : undefined

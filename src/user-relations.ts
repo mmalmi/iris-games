@@ -1,8 +1,8 @@
 import { writable } from 'svelte/store'
 import { createContactMemoryStore } from '@iris/svelte-ui/contactMemoryStore'
-import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays } from './relays.ts'
+import { publishPublicNostr, queryPublicNostr } from './nostr-bus.ts'
 import { resolveBrowserSigner, type PresenceSigner } from './presence.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 
@@ -270,55 +270,23 @@ export async function readLatestContactsEvent(
 ): Promise<{ event: Event | null; settled: boolean }> {
   signal.throwIfAborted()
   if (!isHexPubkey(owner)) throw new Error('Invalid profile.')
-  const pool = new SimplePool({ enableReconnect: false })
   let newest: Event | null = null
-  let settled = false
   let budget = Math.max(12, relays.length * 4)
-  pool.verifyEvent = (e) => {
-    if (--budget < 0 || e.pubkey !== owner || !isBoundedContactsEvent(e)) return false
-    return verifyEvent(e)
-  }
-  const abort = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-  const subs: ReturnType<InstanceType<typeof SimplePool>['subscribe']>[] = []
-  try {
-    await Promise.all(
-      relays.map(
-        (relay) =>
-          new Promise<void>((resolve) => {
-            let done = false
-            const finish = () => {
-              if (done) return
-              done = true
-              abort.removeEventListener('abort', finish)
-              resolve()
-            }
-            abort.addEventListener('abort', finish, { once: true })
-            const sub = pool.subscribe(
-              [relay],
-              { kinds: [3], authors: [owner], limit: 1 },
-              {
-                abort,
-                // Keep SimplePool's internal synthetic EOSE beyond our own timeout so stalled relays never fake EOSE.
-                maxWait: timeoutMs + 5000,
-                onevent(event) {
-                  settled = true
-                  if (isNewerReplaceable(event, newest)) newest = event
-                },
-                oneose() {
-                  if (!abort.aborted) settled = true
-                  finish()
-                },
-                onclose: finish,
-              },
-            )
-            subs.push(sub)
-          }),
-      ),
-    )
-  } finally {
-    await Promise.allSettled(subs.map((sub) => sub.close()))
-    await Promise.resolve()
-    pool.destroy()
+  const { events, settled } = await queryPublicNostr(
+    [{ kinds: [3], authors: [owner], limit: 1 }],
+    {
+      signal,
+      timeoutMs,
+      relays,
+      cache: 'network-only',
+      includeP2P: true,
+      beforeVerify(e) {
+        return --budget >= 0 && e.pubkey === owner && isBoundedContactsEvent(e as Event)
+      },
+    },
+  )
+  for (const event of events) {
+    if (isNewerReplaceable(event, newest)) newest = event
   }
   signal.throwIfAborted()
   if (newest) recordContactsEvent(newest)
@@ -447,15 +415,8 @@ export async function togglePublicFollow(
       throw new Error('Couldn’t sign the follow update.')
     }
 
-    const pool = new SimplePool({ enableReconnect: false })
-    let published = false
-    try {
-      const results = await Promise.allSettled(pool.publish([...relays], signed))
-      published = results.some((r) => r.status === 'fulfilled')
-    } finally {
-      pool.destroy()
-    }
-    if (!published) {
+    const pub = await publishPublicNostr(signed, { relays, includeP2P: true })
+    if (!pub.accepted) {
       throw new Error('Couldn’t publish your follow update to relays.')
     }
 

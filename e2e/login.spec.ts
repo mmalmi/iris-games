@@ -41,7 +41,13 @@ async function offlineOrigins(context: BrowserContext, baseURL: string) {
   if (!csp) throw new Error('Missing production content security policy')
   const kit = await kitBundle()
   const activity = { visits: 0, unexpected: [] as string[] }
-  const allowedRelays = new Set(['wss://vault.iris.to/', 'wss://relay.primal.net/', 'wss://relay.damus.io/'])
+  const allowedRelays = new Set([
+    'wss://vault.iris.to/',
+    'wss://relay.primal.net/',
+    'wss://relay.damus.io/',
+    'wss://fips1.iris.to/fips',
+    'wss://fips2.iris.to/fips',
+  ])
   await context.routeWebSocket('**/*', (socket) => {
     const href = new URL(socket.url()).href
     if (!allowedRelays.has(href)) activity.unexpected.push(socket.url())
@@ -212,7 +218,8 @@ test('the store can invite an Iris contact without publishing anything or puttin
     }
   }, list.pubkey)
   const sent: string[] = []
-  await page.routeWebSocket('**/*', (ws) =>
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
       if (type === 'REQ' && filter.kinds?.[0] === SESSION_KIND && filter['#t']?.[0] === SESSION_TAG) {
@@ -222,8 +229,16 @@ test('the store can invite an Iris contact without publishing anything or puttin
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }
-      if (type === 'REQ' && Array.isArray(filter?.kinds) && filter.kinds.every((k: number) => k === 32267)) {
+      if (
+        type === 'REQ' &&
+        Array.isArray(filter?.kinds) &&
+        filter.kinds.every((k: number) => k === 32267 || k === 30064 || k === 37195)
+      ) {
         ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
+      if (type === 'EVENT' && id?.kind === 37195 && id?.pubkey !== list.pubkey) {
+        ws.send(JSON.stringify(['OK', id.id, true, '']))
         return
       }
       if (type === 'CLOSE') return
@@ -233,8 +248,8 @@ test('the store can invite an Iris contact without publishing anything or puttin
         ws.send(JSON.stringify(['EVENT', id, list]))
         ws.send(JSON.stringify(['EOSE', id]))
       }
-    }),
-  )
+    })
+  })
   await context.route('https://chat.iris.to/**', (r) =>
     r.fulfill({ contentType: 'text/html', body: 'Chat fixture' }),
   )

@@ -3,6 +3,7 @@ import { expect, test, type BrowserContext, type Page, type WebSocketRoute } fro
 async function routeRelay(context: BrowserContext) {
   const subs = new Map<WebSocketRoute, { id: string; tag: string }>()
   await context.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const frame = JSON.parse(String(raw))
       if (frame[0] === 'REQ') {

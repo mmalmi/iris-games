@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import {
   FipsNode,
   generateIdentity,
+  toHex,
   type Transport,
   type TransportAddress,
   type TransportContext,
@@ -146,8 +147,9 @@ class InboundWebSocketTransport implements Transport {
 
 export async function startLocalFipsWebSocketSeed() {
   const transport = new InboundWebSocketTransport()
+  const identity = await generateIdentity()
   const node = new FipsNode({
-    identity: await generateIdentity(),
+    identity,
     transports: [transport],
     forwarding: true,
     routingMode: 'reply_learned',
@@ -161,6 +163,8 @@ export async function startLocalFipsWebSocketSeed() {
   await node.start()
   return {
     url: transport.url,
+    node,
+    localPeerId: toHex(identity.publicKey),
     close: () => node.stop(),
     connectedPeers: () => [...peers],
   }

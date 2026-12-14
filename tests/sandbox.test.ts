@@ -986,7 +986,7 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
     const peerA = '02' + 'a'.repeat(64)
     const peerB = '03' + 'b'.repeat(64)
     const secret = 'e'.repeat(48)
-    let fakeNowSec = 1797200000
+    let fakeNowSec = Math.floor(Date.now() / 1000)
 
     const openA = finalizeEvent(
       buildSessionEvent({

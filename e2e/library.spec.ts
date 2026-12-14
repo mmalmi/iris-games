@@ -78,6 +78,7 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   const pageErrors: string[] = []
   page.on('pageerror', (err) => pageErrors.push(err.message))
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id] = JSON.parse(String(raw))
       if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
@@ -159,6 +160,7 @@ test('open a plain game directory from the library, play it and reject oversized
       if (req.url().includes('/blocks/') || req.method() !== 'GET') fetched.push(req.url())
     })
     await page.routeWebSocket('**/*', (ws) => {
+      if (ws.url().includes('/fips')) return ws.close()
       ws.onMessage((raw) => {
         const [type, id] = JSON.parse(String(raw))
         if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
@@ -266,6 +268,7 @@ test('the store streams open sessions live, keeps the count across listings, and
     }
   }
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     const subs = new Map<string, { ws: WebSocketRoute; id: string }>()
     ws.onClose(() => {
       for (const entry of subs.values()) activeSubs.delete(entry)

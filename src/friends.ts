@@ -1,7 +1,6 @@
 import { npubEncode } from 'nostr-tools/nip19'
-import { directoryRelays as relays } from './relays.ts'
-import { SimplePool } from 'nostr-tools/pool'
-import { verifyEvent, type Event } from 'nostr-tools/pure'
+import type { Event } from 'nostr-tools/pure'
+import { queryPublicNostr } from './nostr-bus.ts'
 
 export type Friend = { pubkey: string; npub: string; name: string }
 export const nameBatch = 48
@@ -11,69 +10,55 @@ const key = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}
 // requests. This is a one-shot lookup of public follows or one page of names.
 async function lookup(kind: 0 | 3, authors: string[], signal: AbortSignal) {
   signal.throwIfAborted()
-  const pool = new SimplePool({ enableReconnect: false })
   const latest = new Map<string, Event>()
   const wanted = new Set(authors)
   let budget = authors.length * 6
-  pool.verifyEvent = (e) => {
-    let remaining = kind === 3 ? 1024 * 1024 : 8192
-    if (
-      --budget < 0 ||
-      !wanted.has(e.pubkey) ||
-      e.kind !== kind ||
-      !key(e.id) ||
-      typeof e.sig !== 'string' ||
-      e.sig.length !== 128 ||
-      typeof e.content !== 'string' ||
-      e.content.length > 16384 ||
-      !Number.isSafeInteger(e.created_at) ||
-      e.created_at < 0 ||
-      e.created_at > Date.now() / 1000 + 300 ||
-      !Array.isArray(e.tags) ||
-      e.tags.length > (kind === 3 ? 8192 : 32) ||
-      !e.tags.every(
-        (tag) =>
-          Array.isArray(tag) &&
-          tag.length <= 16 &&
-          tag.every(
-            (item) => typeof item === 'string' && item.length <= 1024 && (remaining -= item.length) >= 0,
-          ),
-      )
-    )
-      return false
-    return verifyEvent(e)
-  }
-  const abort = AbortSignal.any([signal, AbortSignal.timeout(4500)])
-  let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
-  try {
-    await new Promise<void>((resolve) => {
-      abort.addEventListener('abort', () => resolve(), { once: true })
-      sub = pool.subscribe(
-        relays,
-        { kinds: [kind], authors, limit: authors.length },
-        {
-          abort,
-          maxWait: 3200,
-          onevent(event) {
-            const old = latest.get(event.pubkey)
-            if (
-              !old ||
-              event.created_at > old.created_at ||
-              (event.created_at === old.created_at && event.id < old.id)
-            )
-              latest.set(event.pubkey, event)
-          },
-          oneose: resolve,
-          onclose: () => resolve(),
-        },
-      )
-    })
-  } finally {
-    await sub?.close()
-    await Promise.resolve()
-    pool.destroy()
-  }
+  const { events } = await queryPublicNostr(
+    [{ kinds: [kind], authors, limit: authors.length }],
+    {
+      signal,
+      timeoutMs: 4500,
+      includeIndex: true,
+      includeP2P: true,
+      cache: 'network-only',
+      beforeVerify(e) {
+        let remaining = kind === 3 ? 1024 * 1024 : 8192
+        return (
+          --budget >= 0 &&
+          wanted.has(e.pubkey) &&
+          e.kind === kind &&
+          key(e.id) &&
+          typeof e.sig === 'string' &&
+          e.sig.length === 128 &&
+          typeof e.content === 'string' &&
+          e.content.length <= 16384 &&
+          Number.isSafeInteger(e.created_at) &&
+          e.created_at >= 0 &&
+          e.created_at <= Date.now() / 1000 + 300 &&
+          Array.isArray(e.tags) &&
+          e.tags.length <= (kind === 3 ? 8192 : 32) &&
+          e.tags.every(
+            (tag) =>
+              Array.isArray(tag) &&
+              tag.length <= 16 &&
+              tag.every(
+                (item) => typeof item === 'string' && item.length <= 1024 && (remaining -= item.length) >= 0,
+              ),
+          )
+        )
+      },
+    },
+  )
   signal.throwIfAborted()
+  for (const event of events) {
+    const old = latest.get(event.pubkey)
+    if (
+      !old ||
+      event.created_at > old.created_at ||
+      (event.created_at === old.created_at && event.id < old.id)
+    )
+      latest.set(event.pubkey, event)
+  }
   return latest
 }
 

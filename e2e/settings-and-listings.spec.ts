@@ -106,6 +106,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
 
   const external: string[] = []
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id] = JSON.parse(String(raw))
       if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
@@ -423,6 +424,7 @@ test('cold-loading a third-party Haps listing page loads metadata only until Pla
 
   const cdnRequests: string[] = []
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
       if (type !== 'REQ') return

@@ -37,6 +37,7 @@ test('store header and modals stay anchored without layout shifts while async ch
     await route.continue()
   })
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
       if (type !== 'REQ') return
@@ -123,6 +124,7 @@ test('store header and modals stay anchored without layout shifts while async ch
 
 test('copy buttons retain their width and sibling alignment when clicked', async ({ page }) => {
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id] = JSON.parse(String(raw))
       if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))
@@ -224,6 +226,7 @@ test('/create mounts directly into the full guide without flashing static fallba
   baseURL,
 }) => {
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id] = JSON.parse(String(raw))
       if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))

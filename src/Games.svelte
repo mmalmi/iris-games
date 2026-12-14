@@ -26,7 +26,8 @@
     setViewer,
     watchPublishers,
   } from './publisher-directory'
-  import { discoverGames, isListingImage, type Listing } from './haps'
+  import { discoverGames, isListingImage, subscribePeerGames, type Listing } from './haps'
+  import { p2pActivity } from './p2p-policy'
   import { listingQuery, parseListingAddress, type ListingAddress } from './haps-address'
   import {
     STORE_SORT_OPTIONS,
@@ -312,23 +313,43 @@
       ...(initialViewer ? [initialViewer] : []),
     ]),
   ])
+  function mergeDiscoveredListings(incoming: Listing[], signal?: AbortSignal) {
+    if (!incoming.length) return
+    const byKey = new Map<string, Listing>()
+    for (const item of discovered) byKey.set(item.author + '/' + item.name, item)
+    let changed = false
+    for (const item of incoming) {
+      const key = item.author + '/' + item.name
+      const prev = byKey.get(key)
+      if (!prev || item.updatedAt > prev.updatedAt || (item.updatedAt === prev.updatedAt && item.payload !== prev.payload)) {
+        byKey.set(key, item)
+        changed = true
+      }
+    }
+    if (changed) {
+      const merged = [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40)
+      discovered = merged
+      try {
+        sessionStorage.setItem(discoveryCacheKey, JSON.stringify(merged))
+      } catch {
+        /* Cache optional. */
+      }
+    }
+    const authors = [...new Set(discovered.map((item) => item.author))]
+    watchPublishers(authors)
+    void ensureGraph()
+    const extra = authors.filter((a) => a !== shelf.author)
+    if (extra.length && signal && !signal.aborted) {
+      void fetchPublisherContext(extra, signal).catch(() => {})
+    }
+  }
   async function refreshCatalog(signal: AbortSignal) {
     discovering = true
     try {
       const found = await discoverGames(signal)
       if (signal.aborted) return
       if (found.length) {
-        discovered = found
-        try {
-          sessionStorage.setItem(discoveryCacheKey, JSON.stringify(found))
-        } catch {
-          /* Cache optional. */
-        }
-        const authors = [...new Set(found.map((item) => item.author))]
-        watchPublishers(authors)
-        void ensureGraph()
-        const extra = authors.filter((a) => a !== shelf.author)
-        if (extra.length) void fetchPublisherContext(extra, signal).catch(() => {})
+        mergeDiscoveredListings(found, signal)
       }
     } catch {
       /* Offline or relays unavailable; keep featured and cached listings. */
@@ -337,12 +358,27 @@
     }
   }
   let catalogAbort: AbortController | undefined
+  let peerGamesSub: { close: () => void } | undefined
   let catalogStarted = false
   function ensureCatalogStarted() {
     if (catalogStarted || linked) return
     catalogStarted = true
     catalogAbort = new AbortController()
     void refreshCatalog(catalogAbort.signal)
+    peerGamesSub = subscribePeerGames((incoming) => {
+      if (catalogAbort && !catalogAbort.signal.aborted) {
+        mergeDiscoveredListings(incoming, catalogAbort.signal)
+      }
+    })
+    if ($gamePersonal.settings.p2pSharing) {
+      void import('./p2p-mesh').then(({ ensureP2PMesh }) => ensureP2PMesh()).catch(() => {})
+    }
+  }
+  $: {
+    p2pActivity.setEnabled($gamePersonal.settings.p2pSharing)
+    if (catalogStarted && $gamePersonal.settings.p2pSharing) {
+      void import('./p2p-mesh').then(({ ensureP2PMesh }) => ensureP2PMesh()).catch(() => {})
+    }
   }
   let presenceActive = false
   function syncStorePresence(
@@ -418,6 +454,8 @@
     return () => {
       mountAbort.abort()
       catalogAbort?.abort()
+      peerGamesSub?.close()
+      peerGamesSub = undefined
       if (presenceActive && !hasBackgroundGame) {
         presenceActive = false
         void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})

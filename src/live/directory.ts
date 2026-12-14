@@ -1,7 +1,7 @@
 import { onlineRoom } from '../relays.ts'
-import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
 import { invite } from './links.ts'
+import { subscribePublicNostr } from '../nostr-bus.ts'
 
 export const relays = [onlineRoom, 'wss://relay.damus.io']
 const now = () => Math.floor(Date.now() / 1000)
@@ -62,31 +62,34 @@ export class Directory {
 }
 
 export function followDirectory(change: (streams: Listing[], status: string) => void) {
-  const pool = new SimplePool()
   const directory = new Directory()
   let closed = false
-  const refresh = () => {
-    if (!closed) change(directory.streams(), 'No public games are live right now.')
+  const refresh = (status = 'No public games are live right now.') => {
+    if (!closed) change(directory.streams(), status)
   }
-  const subscription = pool.subscribe(
-    relays,
-    { kinds: [30311], '#t': ['iris-games'], since: now() - lifetime, limit: 60 },
+  const subscription = subscribePublicNostr(
+    [{ kinds: [30311], '#t': ['iris-games'], since: now() - lifetime, limit: 60 }],
     {
-      onevent(event) {
+      onEvent(event) {
         directory.receive(event)
         refresh()
       },
-      oneose: refresh,
-      onclose() {
-        if (!closed) change([], 'Couldn’t reach the stream directory.')
+      onEose({ anySourceCompleted }) {
+        const current = directory.streams()
+        refresh(current.length || anySourceCompleted ? 'No public games are live right now.' : 'Couldn’t reach the stream directory.')
       },
-      maxWait: 5000,
+    },
+    {
+      relays,
+      includeIndex: false,
+      includeP2P: true,
+      deadline: Date.now() + 5000,
     },
   )
-  const timer = setInterval(refresh, 30000)
+  const timer = setInterval(() => refresh(), 30000)
   return () => {
     closed = true
     clearInterval(timer)
-    void Promise.resolve(subscription.close()).finally(() => pool.destroy())
+    subscription.close()
   }
 }

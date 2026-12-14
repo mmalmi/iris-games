@@ -15,6 +15,7 @@
     type ClassifiedRoute,
   } from './router'
   import { previousPin, shelf } from './shelf'
+  import { p2pActivity } from './p2p-policy'
 
   type PlayerSpec = {
     id: number
@@ -52,6 +53,11 @@
   let routeTick = $state(0)
   let activePlayer = $state<PlayerSpec | null>(null)
   let playerMinimized = $state(false)
+
+  $effect(() => {
+    p2pActivity.setForegroundGame(Boolean(activePlayer && !playerMinimized))
+    return () => p2pActivity.setForegroundGame(false)
+  })
 
   let generation = 0
   let nextPlayerId = 1

@@ -39,6 +39,7 @@ test('store filters locally, remembers favorites, and invites to the featured re
 }) => {
   const httpRequests: string[] = []
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id] = JSON.parse(String(raw))
       if (type === 'REQ') ws.send(JSON.stringify(['EOSE', id]))

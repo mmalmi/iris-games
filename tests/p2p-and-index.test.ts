@@ -1,0 +1,583 @@
+import assert from 'node:assert/strict'
+import { afterEach, test } from 'node:test'
+import { MemoryStore, sha256, toHex, type Hash } from '@hashtree/core'
+import { HASHTREE_ROOT_KIND, NostrEventStore } from '@hashtree/nostr'
+import type { FipsDatagramEndpoint, FipsServiceContext } from '@fips/tcp'
+import { generateIdentity, toHex as fipsToHex } from '@fips/core'
+import {
+  FipsNostrPubsubClient,
+  FipsNostrPubsubEventSource,
+  openPublicPeerFeedSource,
+  type NostrEvent,
+} from 'nostr-pubsub'
+import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from 'nostr-tools/pure'
+import { BoundedBlockStore, resetSharedBlockCacheForTests } from '../src/block-cache.ts'
+import {
+  ConcurrencyGate,
+  IDLE_UPLOAD_BYTES_PER_SEC,
+  PAUSED_UPLOAD_BYTES_PER_SEC,
+  PUBLIC_P2P_NOSTR_KINDS,
+  PeerRequestRateLimiter,
+  computeP2PBudget,
+  createP2PActivityController,
+  isIndexableNostrFilter,
+  isPublicP2PEvent,
+} from '../src/p2p-policy.ts'
+import { registerP2PBlockFetcher, remoteBlock } from '../src/pack.ts'
+import {
+  HASHTREE_INDEX_NAME,
+  attachP2PNostrSource,
+  configureNostrBusForTests,
+  publishPublicNostr,
+  queryPublicNostr,
+  resetNostrBusForTests,
+  useNostrWebSocketImplementation,
+} from '../src/nostr-bus.ts'
+import { discoverGames } from '../src/haps.ts'
+import { gameQuery } from '../src/haps-address.ts'
+import {
+  buildSessionEvent,
+  subscribeOpenSessions,
+  type OpenSession,
+} from '../src/sandbox/lobby.ts'
+import { catalog, json, upload } from './haps-fixture.ts'
+
+afterEach(async () => {
+  registerP2PBlockFetcher(null)
+  resetSharedBlockCacheForTests(undefined)
+  await resetNostrBusForTests()
+  useNostrWebSocketImplementation(undefined)
+})
+
+test('BoundedBlockStore verifies SHA-256, bounds block size, and evicts oldest RAM LRU blocks', async () => {
+  const store = new BoundedBlockStore({
+    useIndexedDb: false,
+    maxBlockBytes: 64,
+    maxRamBytes: 100,
+    maxIdbBytes: 0,
+  })
+  const a = new Uint8Array(40).fill(1)
+  const b = new Uint8Array(40).fill(2)
+  const c = new Uint8Array(40).fill(3)
+  const ha = await sha256(a)
+  const hb = await sha256(b)
+  const hc = await sha256(c)
+
+  // Rejects hash mismatch and oversized blocks.
+  assert.equal(await store.put(ha, b), false)
+  const tooBig = new Uint8Array(65).fill(9)
+  assert.equal(await store.put(await sha256(tooBig), tooBig), false)
+
+  // Stores verified blocks and refreshes LRU order on get().
+  assert.equal(await store.put(ha, a), true)
+  assert.equal(await store.put(hb, b), true)
+  assert.deepEqual(await store.get(ha), a) // ha is now most recent, hb is oldest
+
+  // Inserting hc evicts hb (oldest), keeping ha + hc within 100-byte RAM limit.
+  assert.equal(await store.put(hc, c), true)
+  assert.equal(await store.has(hb), false)
+  assert.equal(await store.has(ha), true)
+  assert.equal(await store.has(hc), true)
+
+  // Returned buffers are isolated copies.
+  const copy = await store.get(ha)
+  assert.ok(copy)
+  copy[0] = 99
+  assert.equal((await store.get(ha))?.[0], 1)
+
+  const stats = await store.stats()
+  assert.equal(stats.ramBytes, 80)
+  assert.equal(stats.ramCount, 2)
+  await store.clear()
+  assert.equal((await store.stats()).ramBytes, 0)
+})
+
+test('gameplay throttling, anti-spam rate limiter, concurrency gate, and privacy filters hold', () => {
+  // Idle store browsing enables serving with bounded 384 KiB/s upload cap.
+  const idle = computeP2PBudget({
+    enabled: true,
+    foregroundGame: false,
+    multiplayerActive: false,
+    streamActive: false,
+    pageHidden: false,
+  })
+  assert.equal(idle.canServeBlobs, true)
+  assert.equal(idle.pausedForGame, false)
+  assert.equal(idle.uploadLimitBytesPerSecond, IDLE_UPLOAD_BYTES_PER_SEC)
+
+  // Foreground game, multiplayer, live stream, and hidden tab each pause serving and use a positive clamp (never 0/unlimited).
+  for (const patch of [
+    { foregroundGame: true },
+    { multiplayerActive: true },
+    { streamActive: true },
+    { pageHidden: true },
+  ]) {
+    const b = computeP2PBudget({
+      enabled: true,
+      foregroundGame: false,
+      multiplayerActive: false,
+      streamActive: false,
+      pageHidden: false,
+      ...patch,
+    })
+    assert.equal(b.canServeBlobs, false)
+    assert.equal(b.uploadLimitBytesPerSecond, PAUSED_UPLOAD_BYTES_PER_SEC)
+    assert.ok(b.uploadLimitBytesPerSecond > 0)
+  }
+
+  // Controller emits reactive budget transitions cleanly.
+  const ctrl = createP2PActivityController({ enabled: true, pageHidden: false })
+  assert.equal(ctrl.getBudget().canServeBlobs, true)
+  ctrl.setForegroundGame(true)
+  assert.equal(ctrl.getBudget().canServeBlobs, false)
+  assert.equal(ctrl.getBudget().pausedForGame, true)
+  ctrl.setForegroundGame(false)
+  assert.equal(ctrl.getBudget().canServeBlobs, true)
+
+  // Per-peer + global token bucket + miss-storm cooldown.
+  let now = 1_000_000
+  const limiter = new PeerRequestRateLimiter({
+    perPeerBurst: 3,
+    perPeerRefillPerSec: 1,
+    globalBurst: 4,
+    globalRefillPerSec: 1,
+    maxConsecutiveMisses: 2,
+    missCooldownMs: 10_000,
+    now: () => now,
+  })
+  assert.equal(limiter.allow('peer-a'), true)
+  limiter.recordOutcome('peer-a', false)
+  assert.equal(limiter.allow('peer-a'), true)
+  limiter.recordOutcome('peer-a', false)
+  // 2 consecutive misses put peer-a on cooldown even with token remaining.
+  assert.equal(limiter.allow('peer-a'), false)
+  now += 10_001
+  assert.equal(limiter.allow('peer-a'), true)
+  limiter.recordOutcome('peer-a', true)
+
+  // Concurrency gate caps concurrent inbound reads.
+  const gate = new ConcurrencyGate(2)
+  assert.equal(gate.tryAcquire(), true)
+  assert.equal(gate.tryAcquire(), true)
+  assert.equal(gate.tryAcquire(), false)
+  gate.release()
+  assert.equal(gate.tryAcquire(), true)
+
+  // Public vs private event and durable index filter gating.
+  assert.equal(isPublicP2PEvent({ kind: 32267, tags: [['d', 'game']], content: '{}' }), true)
+  assert.equal(isPublicP2PEvent({ kind: 30064, tags: [['d', 'nostr-event-index']], content: '' }), true)
+  assert.equal(isPublicP2PEvent({ kind: 1059, tags: [], content: 'wrap' }), false)
+  assert.equal(isPublicP2PEvent({ kind: 21184, tags: [], content: '{}' }), false)
+  assert.equal(isPublicP2PEvent({ kind: 30078, tags: [['d', 'iris-games/save/v1/slot1']], content: 'enc' }), false)
+  assert.equal(isPublicP2PEvent({ kind: 30078, tags: [['d', 'crdt:abc']], content: 'enc' }), false)
+
+  assert.equal(isIndexableNostrFilter({ kinds: [32267], '#t': ['iris-game'] }), true)
+  assert.equal(isIndexableNostrFilter({ kinds: [0], authors: ['a'.repeat(64)] }), true)
+  assert.equal(isIndexableNostrFilter({ kinds: [30078], '#d': ['haps/release/g/1.0.0/iris-game-v1'] }), true)
+  assert.equal(isIndexableNostrFilter({ kinds: [30078], '#t': ['iris-game-session'] }), false)
+  assert.equal(isIndexableNostrFilter({ kinds: [30315], '#d': ['iris-games'] }), false)
+  assert.equal(isIndexableNostrFilter({ kinds: [1059], '#p': ['a'.repeat(64)] }), false)
+})
+
+test('remoteBlock tries local cache -> 1-hop P2P (htl=0) -> Blossom -> bounded htl=2 fallback', async () => {
+  const cache = new BoundedBlockStore({ useIndexedDb: false, maxRamBytes: 1024 * 1024, maxIdbBytes: 0 })
+  resetSharedBlockCacheForTests(cache)
+
+  const blockA = new TextEncoder().encode('block-from-direct-peer')
+  const hashA = await sha256(blockA)
+  const blockB = new TextEncoder().encode('block-from-blossom')
+  const hashB = await sha256(blockB)
+  const blockC = new TextEncoder().encode('block-from-htl2-fallback')
+  const hashC = await sha256(blockC)
+
+  const p2pCalls: Array<{ hex: string; htl: number | undefined }> = []
+  const httpCalls: string[] = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input)
+    httpCalls.push(url)
+    if (url.includes(toHex(hashB))) {
+      return new Response(blockB, { status: 200 })
+    }
+    return new Response(null, { status: 404 })
+  }) as typeof fetch
+
+  try {
+    registerP2PBlockFetcher(async (hash, _limit, _signal, opts) => {
+      const hex = toHex(hash)
+      p2pCalls.push({ hex, htl: opts?.htl })
+      if (hex === toHex(hashA) && opts?.htl === 0) return blockA
+      if (hex === toHex(hashC) && opts?.htl === 2) return blockC
+      return null
+    })
+
+    // 1. Direct 1-hop P2P hit (htl=0) skips Blossom completely.
+    const gotA = await remoteBlock(hashA, 1024, new AbortController().signal)
+    assert.deepEqual(gotA, blockA)
+    assert.deepEqual(p2pCalls, [{ hex: toHex(hashA), htl: 0 }])
+    assert.equal(httpCalls.length, 0)
+
+    // 2. P2P htl=0 miss falls back to Blossom, caches verified block, and never invokes htl=2.
+    p2pCalls.length = 0
+    const gotB = await remoteBlock(hashB, 1024, new AbortController().signal)
+    assert.deepEqual(gotB, blockB)
+    assert.deepEqual(p2pCalls, [{ hex: toHex(hashB), htl: 0 }])
+    assert.ok(httpCalls.some((u) => u.includes(toHex(hashB))))
+    assert.equal(await cache.has(hashB), true)
+
+    // 3. Cached hit serves straight from local cache with zero P2P or HTTP calls.
+    p2pCalls.length = 0
+    httpCalls.length = 0
+    const gotBCached = await remoteBlock(hashB, 1024, new AbortController().signal)
+    assert.deepEqual(gotBCached, blockB)
+    assert.equal(p2pCalls.length, 0)
+    assert.equal(httpCalls.length, 0)
+
+    // 4. Only when all Blossom mirrors fail does remoteBlock issue bounded htl=2 P2P fallback.
+    const gotC = await remoteBlock(hashC, 1024, new AbortController().signal)
+    assert.deepEqual(gotC, blockC)
+    assert.deepEqual(p2pCalls, [
+      { hex: toHex(hashC), htl: 0 },
+      { hex: toHex(hashC), htl: 2 },
+    ])
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('nostr-bus queries the signed Hashtree Nostr event index (@hashtree/nostr-pubsub) when relays lack events', async () => {
+  const indexAuthorSk = generateSecretKey()
+  const indexAuthor = getPublicKey(indexAuthorSk)
+  const gameAuthorSk = generateSecretKey()
+  const gameAuthor = getPublicKey(gameAuthorSk)
+  const nowSec = Math.floor(Date.now() / 1000)
+
+  const { blocks, release, put } = await catalog({
+    'game.json': json({
+      schema: 'pond-v1',
+      title: 'Archive Quest',
+      points: 1,
+      perfectPoints: 2,
+    }),
+  })
+  const releaseEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: nowSec,
+      tags: [['d', `haps/release/${release.package.name}/1.0.0/iris-game-v1`]],
+      content: JSON.stringify(release),
+    },
+    gameAuthorSk,
+  )
+  const cid = await put(json(releaseEvent))
+  const { payload } = await upload(blocks)
+  const headEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: nowSec,
+      tags: [
+        ['d', release.package.name],
+        ['name', 'Archive Quest'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: 'Discovered from signed Hashtree event index.',
+        card: cid,
+        releases: [{ id: releaseEvent.id, cid, target: release.package.target, version: release.package.version }],
+      }),
+    },
+    gameAuthorSk,
+  )
+  const profileEvent = finalizeEvent(
+    {
+      kind: 0,
+      created_at: nowSec,
+      tags: [],
+      content: JSON.stringify({ name: 'Archive Studio' }),
+    },
+    gameAuthorSk,
+  )
+
+  const indexBlocks = new MemoryStore()
+  const eventStore = new NostrEventStore(indexBlocks)
+  const rootCid = await eventStore.build(null, [headEvent, profileEvent])
+  assert.ok(rootCid)
+  const rootEvent = finalizeEvent(
+    {
+      kind: HASHTREE_ROOT_KIND,
+      created_at: nowSec,
+      tags: [
+        ['d', HASHTREE_INDEX_NAME],
+        ['l', 'hashtree'],
+        ['hash', toHex(rootCid.hash)],
+        ...(rootCid.key ? [['key', toHex(rootCid.key)]] : []),
+      ],
+      content: '',
+    },
+    indexAuthorSk,
+  )
+
+  // Mock relay serves ONLY the 30064 nostr-event-index root (zero kind-32267 or kind-0 events!).
+  useNostrWebSocketImplementation(
+    class {
+      static readonly OPEN = 1
+      readyState = 1
+      onopen?: () => void
+      onmessage?: (ev: { data: string }) => void
+      onerror?: () => void
+      onclose?: () => void
+      constructor(_url: string) {
+        queueMicrotask(() => this.onopen?.())
+      }
+      send(raw: string) {
+        const [verb, id, filter] = JSON.parse(raw)
+        if (verb !== 'REQ') return
+        queueMicrotask(() => {
+          if (filter?.kinds?.[0] === HASHTREE_ROOT_KIND && filter?.authors?.[0] === indexAuthor) {
+            this.onmessage?.({ data: JSON.stringify(['EVENT', id, rootEvent]) })
+          }
+          this.onmessage?.({ data: JSON.stringify(['EOSE', id]) })
+        })
+      }
+      close() {
+        this.readyState = 3
+      }
+    } as unknown as typeof WebSocket,
+  )
+
+  let indexBlockReads = 0
+  configureNostrBusForTests({
+    indexAuthor,
+    indexEnabled: true,
+    indexBlockReader: async (hash: Hash) => {
+      indexBlockReads++
+      const data = await indexBlocks.get(hash)
+      if (!data) throw Error('missing index block')
+      return data
+    },
+  })
+
+  const games = await discoverGames(new AbortController().signal)
+  assert.equal(games.length, 1)
+  assert.equal(games[0].title, 'Archive Quest')
+  assert.equal(games[0].author, gameAuthor)
+  assert.ok(indexBlockReads > 0)
+
+  const profiles = await queryPublicNostr([{ kinds: [0], authors: [gameAuthor], limit: 1 }])
+  assert.equal(profiles.events.length, 1)
+  assert.equal(JSON.parse(profiles.events[0].content).name, 'Archive Studio')
+})
+
+function createMemoryFipsPair() {
+  const handlers = new Map<string, Map<number, (ctx: FipsServiceContext) => void>>()
+  const makeEndpoint = (localPubkey: string): FipsDatagramEndpoint => {
+    const localXOnly = localPubkey.slice(2).toLowerCase()
+    const services = new Map<number, (ctx: FipsServiceContext) => void>()
+    handlers.set(localPubkey.toLowerCase(), services)
+    return {
+      registerService(port, handler) {
+        services.set(port, handler)
+        return () => {
+          if (services.get(port) === handler) services.delete(port)
+        }
+      },
+      async sendDatagram({ dst, srcPort, dstPort, payload }) {
+        const target = handlers.get(dst.toLowerCase())?.get(dstPort)
+        if (!target) return
+        const copy = new Uint8Array(payload)
+        queueMicrotask(() => {
+          target({
+            peerId: localXOnly,
+            src: localPubkey,
+            srcPort: srcPort ?? dstPort,
+            dstPort,
+            payload: copy,
+          })
+        })
+      },
+    }
+  }
+  return { makeEndpoint }
+}
+
+test('real P2P nostr-pubsub client supports query, live subscribe, and publish with zero working relays', async () => {
+  const idA = await generateIdentity()
+  const idB = await generateIdentity()
+  const peerA = fipsToHex(idA.publicKey)
+  const peerB = fipsToHex(idB.publicKey)
+  const { makeEndpoint } = createMemoryFipsPair()
+
+  const clientA = new FipsNostrPubsubClient({
+    node: makeEndpoint(peerA),
+    localPeerId: peerA,
+    peers: () => [peerB],
+    allowedKinds: [...PUBLIC_P2P_NOSTR_KINDS],
+    limits: { maxHops: 3, maxReplayEvents: 16, maxCachedEvents: 64 },
+  }).start()
+  const clientB = new FipsNostrPubsubClient({
+    node: makeEndpoint(peerB),
+    localPeerId: peerB,
+    peers: () => [peerA],
+    allowedKinds: [...PUBLIC_P2P_NOSTR_KINDS],
+    limits: { maxHops: 3, maxReplayEvents: 16, maxCachedEvents: 64 },
+  }).start()
+
+  const feedA = await openPublicPeerFeedSource(new FipsNostrPubsubEventSource(clientA), {
+    type: 'latest',
+    kinds: [...PUBLIC_P2P_NOSTR_KINDS],
+  })
+  const feedB = await openPublicPeerFeedSource(new FipsNostrPubsubEventSource(clientB), {
+    type: 'latest',
+    kinds: [...PUBLIC_P2P_NOSTR_KINDS],
+  })
+
+  try {
+    // All Nostr relays fail/close immediately: traffic MUST flow over P2P nostr-pubsub.
+    useNostrWebSocketImplementation(
+      class {
+        static readonly OPEN = 1
+        readyState = 3
+        onopen?: () => void
+        onmessage?: (ev: { data: string }) => void
+        onerror?: () => void
+        onclose?: () => void
+        constructor(_url: string) {
+          queueMicrotask(() => this.onclose?.())
+        }
+        send() {}
+        close() {}
+      } as unknown as typeof WebSocket,
+    )
+    configureNostrBusForTests({ indexEnabled: false })
+    attachP2PNostrSource(feedB)
+
+    // 1. Live P2P subscribe: Peer B subscribes to open sessions, Peer A publishes one -> Peer B receives it live.
+    const hostSk = generateSecretKey()
+    const hostPk = getPublicKey(hostSk)
+    const nowSec = Math.floor(Date.now() / 1000)
+    const liveUpdates: OpenSession[][] = []
+    const sessionSub = subscribeOpenSessions((sessions) => {
+      liveUpdates.push(sessions)
+    })
+
+    // 2. Peer A publishes a game listing (kind 32267) and an open session (kind 30078).
+    const { blocks, release, put } = await catalog({
+      'game.json': json({ schema: 'pond-v1', title: 'Mesh Hopper', points: 1, perfectPoints: 2 }),
+    })
+    const releaseEvent = finalizeEvent(
+      {
+        kind: 30078,
+        created_at: nowSec,
+        tags: [['d', `haps/release/${release.package.name}/1.0.0/iris-game-v1`]],
+        content: JSON.stringify(release),
+      },
+      hostSk,
+    )
+    const cid = await put(json(releaseEvent))
+    const { payload } = await upload(blocks)
+    const listingEvent = finalizeEvent(
+      {
+        kind: 32267,
+        created_at: nowSec,
+        tags: [
+          ['d', release.package.name],
+          ['name', 'Mesh Hopper'],
+          ['t', 'haps'],
+          ['t', 'iris-game'],
+          ['haps_head', '1'],
+        ],
+        content: JSON.stringify({
+          schema: 'haps.package-head.v1',
+          payload,
+          description: 'Shared over P2P nostr-pubsub.',
+          card: cid,
+          releases: [{ id: releaseEvent.id, cid, target: release.package.target, version: release.package.version }],
+        }),
+      },
+      hostSk,
+    )
+    const sessionEvent = finalizeEvent(
+      buildSessionEvent({
+        gameKey: `${hostPk}/${release.package.name}`,
+        gameQuery: gameQuery({ author: hostPk, name: release.package.name }),
+        title: 'P2P Mesh Lobby',
+        access: 'open',
+        players: 1,
+        peer: peerA,
+        secret: 'a'.repeat(48),
+        startedAt: nowSec,
+        nowSec,
+      }),
+      hostSk,
+    )
+
+    await feedA.publish!(listingEvent as NostrEvent, { id: 'peer-a', kind: 'local-index' })
+    await feedA.publish!(sessionEvent as NostrEvent, { id: 'peer-a', kind: 'local-index' })
+
+    // Wait for FIPS-TCP INV/WANT/EVENT delivery to Peer B.
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline && !liveUpdates.some((list) => list.some((s) => s.title === 'P2P Mesh Lobby'))) {
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    sessionSub.close()
+    assert.ok(
+      liveUpdates.some((list) => list.some((s) => s.title === 'P2P Mesh Lobby')),
+      'Expected live open session over P2P nostr-pubsub with zero relays',
+    )
+
+    // 3. Peer B queries discoverGames() purely from P2P nostr-pubsub feed.
+    const games = await discoverGames(new AbortController().signal)
+    assert.equal(games.length, 1)
+    assert.equal(games[0].title, 'Mesh Hopper')
+
+    // 4. Reverse publish: Peer B publishes a public NIP-38 presence event -> Peer A receives it over P2P.
+    const receivedByA: Event[] = []
+    const subA = await feedA.subscribe!([{ kinds: [30315] }], ({ event }) => {
+      receivedByA.push(event as Event)
+    })
+    const presenceEvent = finalizeEvent(
+      {
+        kind: 30315,
+        created_at: nowSec,
+        tags: [
+          ['d', 'iris-games'],
+          ['expiration', String(nowSec + 180)],
+        ],
+        content: 'Online',
+      },
+      hostSk,
+    )
+    const pub = await publishPublicNostr(presenceEvent)
+    assert.equal(pub.p2pAccepted, true)
+    assert.equal(pub.accepted, true)
+
+    const pubDeadline = Date.now() + 2000
+    while (Date.now() < pubDeadline && !receivedByA.some((e) => e.id === presenceEvent.id)) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    subA.close()
+    assert.ok(receivedByA.some((e) => e.id === presenceEvent.id))
+
+    // 5. Private events (kind 1059 & private save kind 30078) are NEVER sent to P2P pubsub.
+    const privateSave = finalizeEvent(
+      {
+        kind: 30078,
+        created_at: nowSec,
+        tags: [['d', 'iris-games/save/v1/slot1']],
+        content: 'ciphertext',
+      },
+      hostSk,
+    )
+    const privPub = await publishPublicNostr(privateSave)
+    assert.equal(privPub.p2pAccepted, false)
+  } finally {
+    feedA.close()
+    feedB.close()
+    await clientA.stop()
+    await clientB.stop()
+  }
+})

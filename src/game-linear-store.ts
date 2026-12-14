@@ -201,6 +201,11 @@ export function setDesktopNotifications(enabled: boolean): void {
   emit()
 }
 
+export function setP2PSharing(enabled: boolean): void {
+  settingsState = writeGamesSettings({ p2pSharing: enabled })
+  emit()
+}
+
 export function setPersonalizeForYou(enabled: boolean): void {
   settingsState = writeGamesSettings({ personalizeForYou: enabled })
   if (!enabled) {

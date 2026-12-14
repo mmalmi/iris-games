@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte'
   import SettingsGroup from '@iris/svelte-ui/SettingsGroup.svelte'
   import SettingsGroupItem from '@iris/svelte-ui/SettingsGroupItem.svelte'
   import Icon from './Icon.svelte'
@@ -19,6 +20,7 @@
     gamePersonal,
     removeGamePlaytime,
     setDesktopNotifications,
+    setP2PSharing,
     setPersonalizeForYou,
     setPlaytimeTracking,
     setShowPlaying,
@@ -29,6 +31,9 @@
     requestNotificationPermission,
     type BrowserNotificationPermission,
   } from './notifications'
+  import { getSharedBlockCache, type BlockCacheStats } from './block-cache'
+  import { p2pActivity } from './p2p-policy'
+  import type { P2PMeshStatus } from './p2p-mesh'
 
   interface Props {
     viewer: string | null
@@ -59,7 +64,45 @@
   const presenceEnabled = $derived($gamePersonal.settings.showPresence)
   const playingEnabled = $derived($gamePersonal.settings.showPlaying)
   const notificationsEnabled = $derived($gamePersonal.settings.desktopNotifications)
+  const p2pEnabled = $derived($gamePersonal.settings.p2pSharing)
   let notifPermission = $state<BrowserNotificationPermission>(getNotificationPermission())
+  let p2pStatus = $state<P2PMeshStatus | null>(null)
+  let cacheStats = $state<BlockCacheStats | null>(null)
+  let cacheCleared = $state(false)
+  let cacheTimer: ReturnType<typeof setTimeout> | undefined
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  }
+
+  async function refreshCacheStats() {
+    try {
+      cacheStats = await getSharedBlockCache().stats()
+    } catch {
+      cacheStats = null
+    }
+  }
+
+  onMount(() => {
+    void refreshCacheStats()
+    let unsub: (() => void) | undefined
+    let active = true
+    void import('./p2p-mesh')
+      .then(({ p2pMeshStatus }) => {
+        if (!active) return
+        unsub = p2pMeshStatus.subscribe((value) => {
+          p2pStatus = value
+        })
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+      unsub?.()
+      clearTimeout(cacheTimer)
+    }
+  })
 
   function handleBackToStore(e: MouseEvent) {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
@@ -103,6 +146,29 @@
 
   async function allowNotificationsNow() {
     notifPermission = await requestNotificationPermission()
+  }
+
+  function toggleP2P(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    const enabled = target.checked
+    setP2PSharing(enabled)
+    p2pActivity.setEnabled(enabled)
+    void import('./p2p-mesh')
+      .then(async ({ ensureP2PMesh, stopP2PMesh }) => {
+        if (enabled) await ensureP2PMesh()
+        else await stopP2PMesh()
+      })
+      .catch(() => {})
+  }
+
+  async function handleClearBlockCache() {
+    await getSharedBlockCache().clear()
+    await refreshCacheStats()
+    cacheCleared = true
+    clearTimeout(cacheTimer)
+    cacheTimer = setTimeout(() => {
+      cacheCleared = false
+    }, 2000)
   }
 
   function handleResetTaste() {
@@ -430,6 +496,62 @@
         </div>
       </SettingsGroupItem>
     </SettingsGroup>
+
+    <SettingsGroup title="Peer-to-peer">
+      <SettingsGroupItem>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>P2P discovery &amp; block sharing</strong>
+            <span class="sub">
+              Uses P2P Nostr pubsub, the Hashtree event index, and direct local-only block sharing. Pauses uploads while playing or streaming.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="P2P discovery and block sharing"
+              checked={p2pEnabled}
+              onchange={toggleP2P}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+        <p class="presence-status">
+          {#if !p2pEnabled}
+            Off · Using relays and CDN mirrors only.
+          {:else if p2pStatus?.pausedForGame}
+            Paused for active game · Uploads resume when returning to the store.
+          {:else if p2pStatus?.state === 'active'}
+            Active · {p2pStatus.connectedPeers} {p2pStatus.connectedPeers === 1 ? 'peer' : 'peers'} connected{#if p2pStatus.servedBlocks > 0} · {p2pStatus.servedBlocks} {p2pStatus.servedBlocks === 1 ? 'block' : 'blocks'} shared{/if}.
+          {:else if p2pStatus?.state === 'starting'}
+            Connecting to peers…
+          {:else if p2pStatus?.state === 'unsupported'}
+            Unavailable in this browser · Using relays and CDN mirrors.
+          {:else}
+            Ready · Starts automatically while browsing the store.
+          {/if}
+        </p>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem isLast={true}>
+        <div class="row">
+          <div class="row-copy">
+            <strong>Verified block cache</strong>
+            <span class="sub">
+              {#if cacheStats}
+                {formatBytes(Math.max(cacheStats.idbBytes, cacheStats.ramBytes))} of {formatBytes(cacheStats.maxIdbBytes)} used. Keeps verified game and index blocks for faster loads and direct sharing.
+              {:else}
+                Bounded local cache for verified game and index blocks (up to 48 MB).
+              {/if}
+            </span>
+          </div>
+          <button type="button" class="ghost-btn clear-cache-btn" onclick={handleClearBlockCache}>
+            {cacheCleared ? 'Cache cleared' : 'Clear cache'}
+          </button>
+        </div>
+      </SettingsGroupItem>
+    </SettingsGroup>
   </div>
 </div>
 
@@ -744,6 +866,9 @@
   }
   .reset-taste-btn {
     min-width: 108px;
+  }
+  .clear-cache-btn {
+    min-width: 118px;
   }
   .ghost-btn:hover {
     background: #ffffff1c;

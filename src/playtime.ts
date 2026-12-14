@@ -18,6 +18,8 @@ export interface GamesSettings {
   showPlaying: boolean
   /** On by default: browser notifications for incoming messages when not in foreground. */
   desktopNotifications: boolean
+  /** On by default: P2P Nostr pubsub & local-only Hashtree block sharing while browsing (paused during games). */
+  p2pSharing: boolean
 }
 
 export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
@@ -26,6 +28,7 @@ export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   showPresence: false,
   showPlaying: false,
   desktopNotifications: true,
+  p2pSharing: true,
 })
 
 const MAX_VIEWERS = 3
@@ -162,6 +165,10 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         typeof parsed?.desktopNotifications === 'boolean'
           ? parsed.desktopNotifications
           : DEFAULT_GAMES_SETTINGS.desktopNotifications,
+      p2pSharing:
+        typeof parsed?.p2pSharing === 'boolean'
+          ? parsed.p2pSharing
+          : DEFAULT_GAMES_SETTINGS.p2pSharing,
     }
   } catch {
     return { ...DEFAULT_GAMES_SETTINGS }
@@ -186,6 +193,8 @@ export function writeGamesSettings(
       typeof patch.desktopNotifications === 'boolean'
         ? patch.desktopNotifications
         : prev.desktopNotifications,
+    p2pSharing:
+      typeof patch.p2pSharing === 'boolean' ? patch.p2pSharing : prev.p2pSharing,
   }
   if (storage) {
     try {

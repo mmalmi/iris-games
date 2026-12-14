@@ -1,4 +1,23 @@
-import { sha256, hashEquals, toHex, type Hash } from '@hashtree/core'
+import { sha256, hashEquals, toHex, type Hash, type Store } from '@hashtree/core'
+import { getSharedBlockCache, MAX_CACHE_BLOCK_BYTES } from './block-cache.ts'
+import {
+  DEFAULT_P2P_DIRECT_TIMEOUT_MS,
+  DEFAULT_P2P_FALLBACK_HTL,
+  DEFAULT_P2P_FALLBACK_TIMEOUT_MS,
+} from './p2p-policy.ts'
+
+export type P2PBlockFetcher = (
+  hash: Hash,
+  limit: number,
+  signal: AbortSignal,
+  options?: { htl?: number; timeoutMs?: number },
+) => Promise<Uint8Array | null>
+
+let p2pBlockFetcher: P2PBlockFetcher | null = null
+
+export function registerP2PBlockFetcher(fetcher: P2PBlockFetcher | null): void {
+  p2pBlockFetcher = fetcher
+}
 
 // Game packages use bounded, hash-verified same-origin or mirror blocks.
 export async function block(hash: Hash, limit: number, signal: AbortSignal) {
@@ -42,12 +61,46 @@ export async function checkedBlock(
 }
 
 const servers = ['https://cdn.iris.to', 'https://blossom.primal.net']
+
+/**
+ * Fetch a hash-verified Hashtree block by hash:
+ * 1. Local bounded verified cache (RAM + IndexedDB LRU)
+ * 2. 1-hop direct P2P peers (htl=0, snappy timeout)
+ * 3. Fixed Blossom/CDN mirrors (caching verified blocks for future local-only P2P sharing)
+ * 4. Optional bounded P2P fallback (htl=2) strictly when all Blossom/CDN mirrors fail
+ */
 export async function remoteBlock(
   hash: Uint8Array,
   limit: number,
   signal: AbortSignal,
   onChunk?: (bytes: number) => void,
 ) {
+  signal.throwIfAborted()
+  const cache = getSharedBlockCache()
+  try {
+    const cached = await cache.get(hash)
+    if (cached && cached.byteLength > 0 && cached.byteLength <= limit) {
+      onChunk?.(cached.byteLength)
+      return cached
+    }
+  } catch {
+    /* Cache read is best-effort. */
+  }
+
+  signal.throwIfAborted()
+  const p2p = p2pBlockFetcher
+  if (p2p) {
+    const direct = await p2p(hash, limit, signal, {
+      htl: 0,
+      timeoutMs: DEFAULT_P2P_DIRECT_TIMEOUT_MS,
+    }).catch(() => null)
+    signal.throwIfAborted()
+    if (direct && direct.byteLength > 0 && direct.byteLength <= limit) {
+      onChunk?.(direct.byteLength)
+      return direct
+    }
+  }
+
   const hex = toHex(hash)
   for (const server of servers) {
     for (const suffix of ['.bin', '']) {
@@ -63,11 +116,65 @@ export async function remoteBlock(
           await response.body?.cancel()
           continue
         }
-        return await checkedBlock(response, hash, limit, onChunk)
+        const data = await checkedBlock(response, hash, limit, onChunk)
+        if (data.byteLength <= MAX_CACHE_BLOCK_BYTES) {
+          void cache.putVerified(hash, data).catch(() => {})
+        }
+        return data
       } catch {
         break
       }
     }
   }
+
+  // Last-resort bounded multihop query only when all Blossom mirrors failed,
+  // letting upstream htree daemons forward without browser tabs acting as transit relays.
+  signal.throwIfAborted()
+  if (p2p) {
+    const fallback = await p2p(hash, limit, signal, {
+      htl: DEFAULT_P2P_FALLBACK_HTL,
+      timeoutMs: DEFAULT_P2P_FALLBACK_TIMEOUT_MS,
+    }).catch(() => null)
+    signal.throwIfAborted()
+    if (fallback && fallback.byteLength > 0 && fallback.byteLength <= limit) {
+      onChunk?.(fallback.byteLength)
+      return fallback
+    }
+  }
+
   throw Error('Game download failed.')
+}
+
+/** Read-only Store adapter checking local cache and direct 1-hop P2P peers (without Blossom HTTP). */
+export function createP2POnlyReadStore(maxBlockBytes = MAX_CACHE_BLOCK_BYTES): Store {
+  const cache = getSharedBlockCache()
+  return {
+    async get(hash: Hash): Promise<Uint8Array | null> {
+      try {
+        const cached = await cache.get(hash)
+        if (cached && cached.byteLength > 0 && cached.byteLength <= maxBlockBytes) return cached
+      } catch {
+        /* Cache read is best-effort. */
+      }
+      const p2p = p2pBlockFetcher
+      if (!p2p) return null
+      try {
+        return await p2p(hash, maxBlockBytes, AbortSignal.timeout(DEFAULT_P2P_DIRECT_TIMEOUT_MS), {
+          htl: 0,
+          timeoutMs: DEFAULT_P2P_DIRECT_TIMEOUT_MS,
+        })
+      } catch {
+        return null
+      }
+    },
+    has(hash: Hash): Promise<boolean> {
+      return cache.has(hash)
+    },
+    async put(): Promise<boolean> {
+      return false
+    },
+    async delete(): Promise<boolean> {
+      return false
+    },
+  }
 }

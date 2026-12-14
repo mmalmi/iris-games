@@ -1,9 +1,9 @@
-import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { listingQuery, parseListingAddress } from './haps-address.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 import { directoryRelays } from './relays.ts'
 import { readGamesSettings, type HistoryStorage } from './playtime.ts'
+import { publishPublicNostr, queryPublicNostr } from './nostr-bus.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
 export const PRESENCE_KIND = 30315
@@ -216,13 +216,8 @@ export async function publishPresence(
   const signed = await signer.signEvent(draft)
   if (!signed || signed.pubkey !== signer.pubkey || !verifyEvent(signed)) return false
   onSigned?.(signed)
-  const pool = new SimplePool({ enableReconnect: false })
-  try {
-    const results = await Promise.allSettled(pool.publish([...relays], signed))
-    return results.some((r) => r.status === 'fulfilled')
-  } finally {
-    pool.destroy()
-  }
+  const res = await publishPublicNostr(signed, { relays, includeP2P: true })
+  return res.accepted
 }
 
 export async function fetchFriendsPresence(
@@ -233,48 +228,29 @@ export async function fetchFriendsPresence(
   signal.throwIfAborted()
   const authors = [...new Set(pubkeys.filter(isHexPubkey))].slice(0, 64)
   if (!authors.length) return new Map()
-  const pool = new SimplePool({ enableReconnect: false })
-  const events: Event[] = []
   const wanted = new Set(authors)
   let budget = authors.length * 4
-  pool.verifyEvent = (e) => {
-    if (
-      --budget < 0 ||
-      e.kind !== PRESENCE_KIND ||
-      !wanted.has(e.pubkey) ||
-      typeof e.content !== 'string' ||
-      e.content.length > 160 ||
-      !Array.isArray(e.tags) ||
-      e.tags.length > 16
-    )
-      return false
-    return verifyEvent(e)
-  }
-  const abort = AbortSignal.any([signal, AbortSignal.timeout(3500)])
-  let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
-  try {
-    await new Promise<void>((resolve) => {
-      const done = () => resolve()
-      abort.addEventListener('abort', done, { once: true })
-      sub = pool.subscribe(
-        [...relays],
-        { kinds: [PRESENCE_KIND], authors, '#d': [PRESENCE_D_TAG], limit: authors.length },
-        {
-          abort,
-          maxWait: 2500,
-          onevent(event) {
-            events.push(event)
-          },
-          oneose: done,
-          onclose: done,
-        },
-      )
-    })
-  } finally {
-    await sub?.close()
-    await Promise.resolve()
-    pool.destroy()
-  }
+  const { events } = await queryPublicNostr(
+    [{ kinds: [PRESENCE_KIND], authors, '#d': [PRESENCE_D_TAG], limit: authors.length }],
+    {
+      signal,
+      timeoutMs: 3500,
+      relays,
+      includeIndex: false,
+      includeP2P: true,
+      beforeVerify(e) {
+        return (
+          --budget >= 0 &&
+          e.kind === PRESENCE_KIND &&
+          wanted.has(e.pubkey) &&
+          typeof e.content === 'string' &&
+          e.content.length <= 160 &&
+          Array.isArray(e.tags) &&
+          e.tags.length <= 16
+        )
+      },
+    },
+  )
   signal.throwIfAborted()
   return parsePresenceEvents(events)
 }

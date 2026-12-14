@@ -1,6 +1,6 @@
-import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays } from './relays.ts'
+import { publishPublicNostr, queryPublicNostr } from './nostr-bus.ts'
 import { resolveBrowserSigner, type PresenceSigner } from './presence.ts'
 import { isHexPubkey, sanitizePictureUrl } from './publisher-trust.ts'
 
@@ -564,59 +564,25 @@ export async function fetchLatestProfileEvent(
   if (!isHexPubkey(pubkey)) return { event: null, settled: false }
   signal.throwIfAborted()
 
-  const pool = new SimplePool({ enableReconnect: false })
   let newest: Event | null = null
-  let settled = false
   let budget = 16
-  pool.verifyEvent = (ev) => {
-    if (--budget < 0 || ev.kind !== 0 || ev.pubkey !== pubkey) return false
-    return isBoundedProfileEvent(ev) && verifyEvent(ev)
+  const { events, settled } = await queryPublicNostr(
+    [{ kinds: [0], authors: [pubkey], limit: 2 }],
+    {
+      signal,
+      timeoutMs,
+      relays,
+      cache: 'network-only',
+      includeP2P: true,
+      beforeVerify(ev) {
+        if (--budget < 0 || ev.kind !== 0 || ev.pubkey !== pubkey) return false
+        return isBoundedProfileEvent(ev as Event)
+      },
+    },
+  )
+  for (const ev of events) {
+    if (isNewerEvent(ev, newest)) newest = ev
   }
-
-  const localAbort = new AbortController()
-  const onParentAbort = () => localAbort.abort(signal.reason)
-  signal.addEventListener('abort', onParentAbort, { once: true })
-  const timer = setTimeout(() => localAbort.abort(new DOMException('Profile read timed out', 'TimeoutError')), timeoutMs)
-  const abort = localAbort.signal
-  let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
-  try {
-    await new Promise<void>((resolve) => {
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        abort.removeEventListener('abort', finish)
-        resolve()
-      }
-      abort.addEventListener('abort', finish, { once: true })
-      sub = pool.subscribe(
-        [...relays],
-        { kinds: [0], authors: [pubkey], limit: 2 },
-        {
-          abort,
-          maxWait: Math.max(500, timeoutMs - 500),
-          onevent(ev) {
-            settled = true
-            if (isNewerEvent(ev, newest)) newest = ev
-          },
-          oneose() {
-            if ([...pool.listConnectionStatus().values()].some(Boolean)) {
-              settled = true
-            }
-            finish()
-          },
-          onclose: finish,
-        },
-      )
-    })
-  } finally {
-    clearTimeout(timer)
-    signal.removeEventListener('abort', onParentAbort)
-    await sub?.close()
-    await Promise.resolve()
-    pool.destroy()
-  }
-
   signal.throwIfAborted()
   return { event: newest, settled }
 }
@@ -686,15 +652,8 @@ export async function saveProfile(
       throw new Error('Couldn’t sign the profile update.')
     }
 
-    const pool = new SimplePool({ enableReconnect: false })
-    let published = false
-    try {
-      const results = await Promise.allSettled(pool.publish([...relays], signed))
-      published = results.some((r) => r.status === 'fulfilled')
-    } finally {
-      pool.destroy()
-    }
-    if (!published) {
+    const pub = await publishPublicNostr(signed, { relays, includeP2P: true })
+    if (!pub.accepted) {
       throw new Error('Couldn’t publish your profile to relays.')
     }
 

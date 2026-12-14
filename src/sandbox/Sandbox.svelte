@@ -1,6 +1,7 @@
 <script lang="ts">
   import '../styles.css'
   import { onDestroy, onMount, tick } from 'svelte'
+  import { p2pActivity } from '../p2p-policy'
   import Community from '../Community.svelte'
   import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from '../playtime'
   import { readSavedViewer } from '../publisher-directory'
@@ -702,7 +703,11 @@
     }
   }
   $: syncDmHandler(!minimized)
+  $: p2pActivity.setMultiplayerActive(
+    netStatus === 'connecting' || netStatus === 'hosting' || netStatus === 'connected',
+  )
   onDestroy(() => {
+    p2pActivity.setMultiplayerActive(false)
     unregisterDm?.()
     unregisterDm = undefined
   })

@@ -160,12 +160,17 @@ for (const [visibility, game] of [
           await expect(viewer).toHaveURL(link)
         } else await viewer.goto(link)
         await expect(button(viewer, 'Watch stream')).toBeVisible()
-        if (privateStream) expect(viewerNetwork.sockets).toEqual([])
-        expect(viewerNetwork.sockets.some((url) => url.includes('/fips'))).toBe(false)
+        const fipsBeforeWatch = viewerNetwork.sockets.filter((u) => u.includes('/fips')).length
+        const seedPeersBeforeWatch = seed.connectedPeers().length
+        if (privateStream) {
+          expect(viewerNetwork.sockets).toEqual([])
+          expect(fipsBeforeWatch).toBe(0)
+        }
         await button(viewer, 'Watch stream').click()
         await page.bringToFront()
         await expectPlayback(viewer)
-        expect(seed.connectedPeers()).toHaveLength(2)
+        expect(viewerNetwork.sockets.filter((u) => u.includes('/fips')).length).toBeGreaterThan(fipsBeforeWatch)
+        expect(seed.connectedPeers().length).toBeGreaterThanOrEqual(Math.max(2, seedPeersBeforeWatch + 1))
         await page.keyboard.press('Shift+t')
         const message = 'Greetings from the lily pads'
         const input = page.getByLabel('Stream message')

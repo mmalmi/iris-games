@@ -1,4 +1,6 @@
 import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
+import { HASHTREE_ROOT_KIND } from '@hashtree/nostr'
+import { HASHTREE_INDEX_ARCHIVE_AUTHOR, HASHTREE_INDEX_NAME } from '../src/nostr-bus'
 import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
@@ -71,10 +73,25 @@ async function fixture(
     throw err
   })
   await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) {
+      ws.close()
+      return
+    }
     requests.push(ws.url())
     ws.onMessage((message) => {
       const [type, id, filter] = JSON.parse(String(message))
       if (type !== 'REQ') return
+      if (filter.kinds?.[0] === 37195) {
+        expect(filter['#d']).toEqual(['fips-overlay-v1'])
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
+      if (filter.kinds?.[0] === HASHTREE_ROOT_KIND) {
+        expect(filter.authors).toEqual([HASHTREE_INDEX_ARCHIVE_AUTHOR])
+        expect(filter['#d']).toEqual([HASHTREE_INDEX_NAME])
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
       if (filter.kinds[0] === SESSION_KIND && filter['#t']?.[0] === SESSION_TAG) {
         expect(filter.kinds).toEqual([SESSION_KIND])
         expect(filter['#t']).toEqual([SESSION_TAG])

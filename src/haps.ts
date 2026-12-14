@@ -1,5 +1,3 @@
-import { directoryRelays as relays } from './relays.ts'
-import { SimplePool } from 'nostr-tools/pool'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
 import type { Filter } from 'nostr-tools/filter'
 import {
@@ -20,6 +18,12 @@ import {
 } from './haps-files.ts'
 export type { LoadProgress }
 import { remoteBlock } from './pack.ts'
+import {
+  P2P_NOSTR_SOURCE_ID,
+  queryPublicNostr,
+  seedPublicEventToP2P,
+  subscribePublicNostr,
+} from './nostr-bus.ts'
 
 type Pointer = { version: string; id: string; cid: string; target: string }
 export type Listing = GameAddress & {
@@ -145,32 +149,23 @@ export function selectGames(events: Event[], address?: GameAddress) {
 // third-party events, including any r tags meant for external clients.
 async function lookup(signal: AbortSignal, filter: Filter) {
   signal.throwIfAborted()
-  const pool = new SimplePool()
-  const events: Event[] = []
-  let sub: ReturnType<SimplePool['subscribe']> | undefined
-  let finish: () => void
-  const onAbort = () => finish()
-  try {
-    await new Promise<void>((resolve) => {
-      finish = resolve
-      signal.addEventListener('abort', onAbort, { once: true })
-      sub = pool.subscribe(relays, filter, {
-        abort: signal,
-        maxWait: 4500,
-        onevent(event) {
-          if (events.length < 120 && event.content.length <= 16384 && event.tags.length <= 100)
-            events.push(event)
-          if (events.length === 120) resolve()
-        },
-        oneose: resolve,
-        onclose: () => resolve(),
-      })
-    })
-  } finally {
-    signal.removeEventListener('abort', onAbort)
-    await sub?.close()
-    pool.destroy()
-  }
+  let budget = 240
+  const { events } = await queryPublicNostr([filter], {
+    signal,
+    timeoutMs: 4500,
+    maxEvents: 120,
+    includeIndex: true,
+    includeP2P: true,
+    beforeVerify(event) {
+      return (
+        --budget >= 0 &&
+        typeof event.content === 'string' &&
+        event.content.length <= 16384 &&
+        Array.isArray(event.tags) &&
+        event.tags.length <= 100
+      )
+    },
+  })
   signal.throwIfAborted()
   return events
 }
@@ -184,6 +179,14 @@ export async function discoverGames(signal: AbortSignal, address?: GameAddress) 
       : { '#t': ['iris-game'], limit: 40 }),
   })
   const matches = selectGames(events, address)
+  // Seed verified public listings into the P2P feed when idle so peers without relays can discover them.
+  if (!address && matches.length) {
+    const matchedKeys = new Set(matches.map((m) => m.author + '/' + m.name))
+    for (const ev of events) {
+      const name = ev.tags.find((t) => t[0] === 'd')?.[1]
+      if (name && matchedKeys.has(ev.pubkey + '/' + name)) seedPublicEventToP2P(ev)
+    }
+  }
   if (matches.length || !address?.version) return matches
 
   // Package heads retain a bounded set of recent releases. An older version
@@ -200,6 +203,42 @@ export async function discoverGames(signal: AbortSignal, address?: GameAddress) 
     .sort((a, b) => b.created_at - a.created_at)[0]
   return release ? [{ ...head, version, release }] : []
 }
+
+/**
+ * Watch for newly discovered public game listings arriving over P2P nostr-pubsub
+ * without opening duplicate relay subscriptions.
+ */
+export function subscribePeerGames(onListings: (listings: Listing[]) => void): { close: () => void } {
+  const seen = new Map<string, Event>()
+  let budget = 240
+  return subscribePublicNostr(
+    [{ kinds: [32267], '#t': ['iris-game'], limit: 40 }],
+    {
+      onEvent(event) {
+        if (seen.has(event.id) || seen.size >= 120) return
+        seen.set(event.id, event)
+        const listings = selectGames([...seen.values()])
+        if (listings.length) onListings(listings)
+      },
+    },
+    {
+      relays: [],
+      includeIndex: false,
+      includeP2P: true,
+      beforeVerify(event) {
+        return (
+          --budget >= 0 &&
+          event.kind === 32267 &&
+          typeof event.content === 'string' &&
+          event.content.length <= 16384 &&
+          Array.isArray(event.tags) &&
+          event.tags.length <= 100
+        )
+      },
+    },
+  )
+}
+export { P2P_NOSTR_SOURCE_ID }
 
 export async function downloadGame(
   game: Listing,

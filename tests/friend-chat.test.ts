@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { after, beforeEach, test } from 'node:test'
 import { SocialGraph } from 'nostr-social-graph'
-import { useWebSocketImplementation } from 'nostr-tools/pool'
 import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from 'nostr-tools/pure'
+import { resetNostrBusForTests, useNostrWebSocketImplementation } from '../src/nostr-bus.ts'
 import {
   FriendChatEngine,
   decodeWire,
@@ -277,20 +277,25 @@ let relayEvents: Event[] = []
 let published: Event[] = []
 let stallRelay = false
 
-useWebSocketImplementation(
+useNostrWebSocketImplementation(
   class {
+    static readonly OPEN = 1
     readyState = 1
     onopen?: () => void
     onmessage?: (event: { data: string }) => void
+    onerror?: () => void
+    onclose?: () => void
     constructor(_url: string) {
       queueMicrotask(() => this.onopen?.())
     }
     send(raw: string) {
-      const [verb, a] = JSON.parse(raw)
+      const [verb, a, filter] = JSON.parse(raw)
       if (verb === 'REQ') {
         if (stallRelay) return
         queueMicrotask(() => {
-          for (const ev of relayEvents) this.onmessage?.({ data: JSON.stringify(['EVENT', a, ev]) })
+          if (filter?.kinds?.includes(3)) {
+            for (const ev of relayEvents) this.onmessage?.({ data: JSON.stringify(['EVENT', a, ev]) })
+          }
           this.onmessage?.({ data: JSON.stringify(['EOSE', a]) })
         })
       } else if (verb === 'EVENT') {
@@ -298,16 +303,22 @@ useWebSocketImplementation(
         queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(['OK', a.id, true, '']) }))
       }
     }
-    close() {}
-  },
+    close() {
+      this.readyState = 3
+    }
+  } as unknown as typeof WebSocket,
 )
 
-beforeEach(() => {
+beforeEach(async () => {
+  await resetNostrBusForTests()
   relayEvents = []
   published = []
   stallRelay = false
 })
-after(() => useWebSocketImplementation(WebSocket))
+after(async () => {
+  await resetNostrBusForTests()
+  useNostrWebSocketImplementation(undefined)
+})
 
 test('public follow merges safely onto latest kind-3 list, preserves metadata and refuses blind overwrite', async () => {
   const viewerSk = generateSecretKey()

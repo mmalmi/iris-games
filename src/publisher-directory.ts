@@ -1,7 +1,6 @@
 import { writable } from 'svelte/store'
 import type { SocialGraph } from 'nostr-social-graph'
 import type { Event } from 'nostr-tools/pure'
-import { directoryRelays as relays } from './relays.ts'
 import {
   PUBLIC_SOCIAL_ROOT,
   computeRelationship,
@@ -465,19 +464,23 @@ export async function fetchPublisherContext(authors: readonly string[], signal: 
   const viewerToFetch = currentViewer && !fetchedViewerLists.has(currentViewer) ? currentViewer : null
   if (!uniqueAuthors.length && !viewerToFetch) return
 
-  const [{ SimplePool }, { verifyEvent }] = await Promise.all([
-    import('nostr-tools/pool'),
-    import('nostr-tools/pure'),
-  ])
+  const { queryPublicNostr } = await import('./nostr-bus.ts')
   signal.throwIfAborted()
 
-  const pool = new SimplePool({ enableReconnect: false })
   const wantedProfiles = new Set(uniqueAuthors)
   const latestProfiles = new Map<string, Event>()
   const latestGraph = new Map<string, Event>()
   let budget = uniqueAuthors.length * 6 + (viewerToFetch ? 12 : 0)
 
-  pool.verifyEvent = (event) => {
+  const beforeVerify = (event: {
+    id: string
+    sig: string
+    created_at: number
+    kind: number
+    pubkey: string
+    content: string
+    tags: string[][]
+  }) => {
     if (--budget < 0 || !isHexPubkey(event.id) || typeof event.sig !== 'string' || event.sig.length !== 128)
       return false
     if (!Number.isSafeInteger(event.created_at) || event.created_at < 0 || event.created_at > Date.now() / 1000 + 300)
@@ -496,82 +499,66 @@ export async function fetchPublisherContext(authors: readonly string[], signal: 
         )
       )
         return false
-      return verifyEvent(event)
+      return true
     }
     if ((event.kind === 3 || event.kind === 10000) && viewerToFetch && event.pubkey === viewerToFetch) {
-      return isBoundedGraphEvent(event) && verifyEvent(event)
+      return isBoundedGraphEvent(event as Event)
     }
     return false
   }
 
-  const abort = AbortSignal.any([signal, AbortSignal.timeout(4500)])
-  const subscriptions: Promise<boolean>[] = []
-  const subs: ReturnType<InstanceType<typeof SimplePool>['subscribe']>[] = []
-
-  const runSub = (filter: { kinds: number[]; authors: string[]; limit: number }) =>
-    new Promise<boolean>((resolve) => {
-      let done = false
-      const finish = (settled: boolean) => {
-        if (done) return
-        done = true
-        abort.removeEventListener('abort', onAbort)
-        resolve(settled)
+  const recordEvents = (events: readonly Event[]) => {
+    for (const event of events) {
+      if (event.kind === 0) {
+        const old = latestProfiles.get(event.pubkey)
+        if (
+          !old ||
+          event.created_at > old.created_at ||
+          (event.created_at === old.created_at && event.id < old.id)
+        ) {
+          latestProfiles.set(event.pubkey, event)
+        }
+      } else if (event.kind === 3 || event.kind === 10000) {
+        const key = `${event.pubkey}:${event.kind}`
+        const old = latestGraph.get(key)
+        if (
+          !old ||
+          event.created_at > old.created_at ||
+          (event.created_at === old.created_at && event.id < old.id)
+        ) {
+          latestGraph.set(key, event)
+        }
       }
-      const onAbort = () => finish(false)
-      abort.addEventListener('abort', onAbort, { once: true })
-      const sub = pool.subscribe(relays, filter, {
-        abort,
-        maxWait: 3200,
-        onevent(event) {
-          if (event.kind === 0) {
-            const old = latestProfiles.get(event.pubkey)
-            if (
-              !old ||
-              event.created_at > old.created_at ||
-              (event.created_at === old.created_at && event.id < old.id)
-            ) {
-              latestProfiles.set(event.pubkey, event)
-            }
-          } else if (event.kind === 3 || event.kind === 10000) {
-            const key = `${event.pubkey}:${event.kind}`
-            const old = latestGraph.get(key)
-            if (
-              !old ||
-              event.created_at > old.created_at ||
-              (event.created_at === old.created_at && event.id < old.id)
-            ) {
-              latestGraph.set(key, event)
-            }
-          }
-        },
-        oneose: () => finish(true),
-        onclose: () => finish(false),
-      })
-      subs.push(sub)
-    })
-
-  let profileSub: Promise<boolean> | undefined
-  let viewerSub: Promise<boolean> | undefined
-  if (uniqueAuthors.length) {
-    profileSub = runSub({ kinds: [0], authors: uniqueAuthors, limit: uniqueAuthors.length })
-    subscriptions.push(profileSub)
-  }
-  if (viewerToFetch) {
-    viewerSub = runSub({ kinds: [3, 10000], authors: [viewerToFetch], limit: 2 })
-    subscriptions.push(viewerSub)
+    }
   }
 
-  try {
-    await Promise.all(subscriptions)
-  } finally {
-    await Promise.allSettled(subs.map((sub) => sub.close()))
-    await Promise.resolve()
-    pool.destroy()
-  }
+  const [profileRes, viewerRes] = await Promise.all([
+    uniqueAuthors.length
+      ? queryPublicNostr([{ kinds: [0], authors: uniqueAuthors, limit: uniqueAuthors.length }], {
+          signal,
+          timeoutMs: 4500,
+          includeIndex: true,
+          includeP2P: true,
+          beforeVerify,
+        }).catch(() => ({ events: [] as Event[], settled: false, complete: false }))
+      : Promise.resolve(undefined),
+    viewerToFetch
+      ? queryPublicNostr([{ kinds: [3, 10000], authors: [viewerToFetch], limit: 2 }], {
+          signal,
+          timeoutMs: 4500,
+          includeIndex: true,
+          includeP2P: true,
+          beforeVerify,
+        }).catch(() => ({ events: [] as Event[], settled: false, complete: false }))
+      : Promise.resolve(undefined),
+  ])
+
+  if (profileRes) recordEvents(profileRes.events)
+  if (viewerRes) recordEvents(viewerRes.events)
 
   if (signal.aborted) return
 
-  const profilesSettled = profileSub ? await profileSub : false
+  const profilesSettled = profileRes ? profileRes.settled : false
   let profilesChanged = false
   if (profilesSettled) {
     for (const author of uniqueAuthors) fetchedProfiles.add(author)
@@ -588,7 +575,7 @@ export async function fetchPublisherContext(authors: readonly string[], signal: 
   }
   if (profilesChanged) emit()
 
-  const viewerSettled = viewerSub ? await viewerSub : false
+  const viewerSettled = viewerRes ? viewerRes.settled : false
   if (viewerToFetch && (viewerSettled || latestGraph.size > 0)) {
     fetchedViewerLists.add(viewerToFetch)
     if (latestGraph.size > 0) {
@@ -599,60 +586,32 @@ export async function fetchPublisherContext(authors: readonly string[], signal: 
 
 /**
  * Fetch one inspected user's latest kind-3 follow list on demand (e.g. when opening
- * their Profile Card) so "Follows you" reflects live relay data.
+ * their Profile Card) so "Follows you" reflects live relay/P2P/index data.
  */
 export async function fetchSubjectFollowList(subject: string, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted()
   if (!isHexPubkey(subject) || fetchedSubjectFollows.has(subject)) return
-  const [{ SimplePool }, { verifyEvent }] = await Promise.all([
-    import('nostr-tools/pool'),
-    import('nostr-tools/pure'),
-  ])
+  const { queryPublicNostr } = await import('./nostr-bus.ts')
   signal.throwIfAborted()
-  const pool = new SimplePool({ enableReconnect: false })
   let newest: Event | null = null
   let budget = 8
-  pool.verifyEvent = (ev) => {
-    if (--budget < 0 || ev.kind !== 3 || ev.pubkey !== subject) return false
-    return isBoundedGraphEvent(ev) && verifyEvent(ev)
-  }
-  const abort = AbortSignal.any([signal, AbortSignal.timeout(3500)])
-  let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
-  let settled = false
-  try {
-    await new Promise<void>((resolve) => {
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        abort.removeEventListener('abort', finish)
-        resolve()
-      }
-      abort.addEventListener('abort', finish, { once: true })
-      sub = pool.subscribe(
-        relays,
-        { kinds: [3], authors: [subject], limit: 1 },
-        {
-          abort,
-          maxWait: 2500,
-          onevent(ev) {
-            settled = true
-            if (!newest || ev.created_at > newest.created_at || (ev.created_at === newest.created_at && ev.id < newest.id)) {
-              newest = ev
-            }
-          },
-          oneose() {
-            settled = true
-            finish()
-          },
-          onclose: finish,
-        },
-      )
-    })
-  } finally {
-    await sub?.close()
-    await Promise.resolve()
-    pool.destroy()
+  const { events, settled } = await queryPublicNostr(
+    [{ kinds: [3], authors: [subject], limit: 1 }],
+    {
+      signal,
+      timeoutMs: 3500,
+      includeIndex: true,
+      includeP2P: true,
+      beforeVerify(ev) {
+        if (--budget < 0 || ev.kind !== 3 || ev.pubkey !== subject) return false
+        return isBoundedGraphEvent(ev as Event)
+      },
+    },
+  )
+  for (const ev of events) {
+    if (!newest || ev.created_at > newest.created_at || (ev.created_at === newest.created_at && ev.id < newest.id)) {
+      newest = ev
+    }
   }
   if (signal.aborted) return
   if (settled || newest) fetchedSubjectFollows.add(subject)
@@ -662,7 +621,8 @@ export async function fetchSubjectFollowList(subject: string, signal: AbortSigna
 /**
  * Prepare the host's personal `nostr-social-graph` before admitting peers under
  * `follows` or `fof` access policies. Fetches the host's latest kind-3/10000
- * lists (and missing direct follows' kind-3 lists for `fof`) from fixed relays.
+ * lists (and missing direct follows' kind-3 lists for `fof`) from fixed relays,
+ * P2P pubsub, and the Hashtree Nostr index.
  */
 export async function prepareHostSocialGraph(
   hostPubkey: string,
@@ -692,50 +652,28 @@ export async function prepareHostSocialGraph(
     const missing = direct.filter((pk) => loaded!.getFollowedByUser(pk).size === 0).slice(0, 48)
     if (missing.length) {
       try {
-        const [{ SimplePool }, { verifyEvent }] = await Promise.all([
-          import('nostr-tools/pool'),
-          import('nostr-tools/pure'),
-        ])
-        const pool = new SimplePool({ enableReconnect: false })
+        const { queryPublicNostr } = await import('./nostr-bus.ts')
         const latest = new Map<string, Event>()
         let budget = missing.length * 4
         const missingSet = new Set(missing)
-        pool.verifyEvent = (ev) => {
-          if (--budget < 0 || ev.kind !== 3 || !missingSet.has(ev.pubkey)) return false
-          return isBoundedGraphEvent(ev) && verifyEvent(ev)
-        }
-        const abort = AbortSignal.any([signal, AbortSignal.timeout(4000)])
-        let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
-        try {
-          await new Promise<void>((resolve) => {
-            const onAbort = () => resolve()
-            abort.addEventListener('abort', onAbort, { once: true })
-            sub = pool.subscribe(
-              relays,
-              { kinds: [3], authors: missing, limit: missing.length },
-              {
-                abort,
-                maxWait: 3000,
-                onevent(ev) {
-                  const prev = latest.get(ev.pubkey)
-                  if (!prev || ev.created_at > prev.created_at || (ev.created_at === prev.created_at && ev.id < prev.id)) {
-                    latest.set(ev.pubkey, ev)
-                  }
-                },
-                oneose: () => {
-                  abort.removeEventListener('abort', onAbort)
-                  resolve()
-                },
-                onclose: () => {
-                  abort.removeEventListener('abort', onAbort)
-                  resolve()
-                },
-              },
-            )
-          })
-        } finally {
-          await sub?.close()
-          pool.destroy()
+        const { events } = await queryPublicNostr(
+          [{ kinds: [3], authors: missing, limit: missing.length }],
+          {
+            signal,
+            timeoutMs: 4000,
+            includeIndex: true,
+            includeP2P: true,
+            beforeVerify(ev) {
+              if (--budget < 0 || ev.kind !== 3 || !missingSet.has(ev.pubkey)) return false
+              return isBoundedGraphEvent(ev as Event)
+            },
+          },
+        )
+        for (const ev of events) {
+          const prev = latest.get(ev.pubkey)
+          if (!prev || ev.created_at > prev.created_at || (ev.created_at === prev.created_at && ev.id < prev.id)) {
+            latest.set(ev.pubkey, ev)
+          }
         }
         if (latest.size > 0 && !signal.aborted) {
           await ingestGraphEvents([...latest.values()])
