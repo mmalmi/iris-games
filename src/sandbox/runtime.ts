@@ -1,5 +1,5 @@
 import { checkModule } from '../wasm-policy.ts'
-import type { FramePacket, InputPacket, NetInMessage } from './abi.ts'
+import { MAX_SAVE_BYTES, type FramePacket, type InputPacket, type NetInMessage } from './abi.ts'
 
 export type SandboxCallbacks = {
   frame(frame: FramePacket): void
@@ -10,8 +10,10 @@ export type SandboxBinaryAsset = { slot: number; bytes: Uint8Array }
 
 export class SandboxRuntime {
   private worker?: Worker
+  private cancelInit?: (error: Error) => void
   private pending = false
   private deadline?: ReturnType<typeof setTimeout>
+  private saving?: Promise<Uint8Array | null>
   private saveWaiter?: (bytes: Uint8Array | null) => void
   private loadWaiters: Array<(ok: boolean) => void> = []
   private callbacks: SandboxCallbacks
@@ -30,32 +32,27 @@ export class SandboxRuntime {
     memoryMiB?: number,
   ) {
     this.stop()
+    if (save && save.byteLength > MAX_SAVE_BYTES) throw Error('Save exceeds the 4 MiB limit.')
     this.disposed = false
     checkModule(wasm, 'game', memoryMiB)
     const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
     this.worker = worker
 
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.fail('Game failed to initialize in time.')
-        reject(Error('Game init timeout'))
-      }, 8000)
-
+      this.cancelInit = reject
+      this.deadline = setTimeout(() => this.fail('Game failed to initialize in time.'), 8000)
       worker.onerror = () => {
-        clearTimeout(timer)
-        this.fail('Game worker crashed.')
-        reject(Error('Game worker error'))
+        if (this.worker === worker) this.fail('Game worker crashed.')
       }
-
       worker.onmessage = ({ data }: MessageEvent) => {
+        if (this.worker !== worker) return
         if (data?.type === 'ready') {
-          clearTimeout(timer)
+          this.clearDeadline()
+          this.cancelInit = undefined
           this.attachHandlers(worker)
           resolve()
         } else if (data?.type === 'error') {
-          clearTimeout(timer)
-          this.stop()
-          reject(Error(data.message || 'Game init failed'))
+          this.fail(data.message || 'Game init failed')
         }
       }
 
@@ -76,7 +73,6 @@ export class SandboxRuntime {
   }
 
   private attachHandlers(worker: Worker) {
-    worker.onerror = () => this.fail('Game worker crashed.')
     worker.onmessage = ({ data }: MessageEvent) => {
       if (this.disposed || this.worker !== worker) return
       if (data?.type === 'frame') {
@@ -97,11 +93,11 @@ export class SandboxRuntime {
   }
 
   get busy() {
-    return this.pending
+    return this.pending || Boolean(this.cancelInit)
   }
 
   step(dtMs: number, input: InputPacket, netIn: NetInMessage[]) {
-    if (!this.worker || this.pending || this.disposed) return false
+    if (!this.worker || this.busy) return false
     this.pending = true
     this.deadline = setTimeout(() => this.fail('Game simulation timed out.'), 1000)
     const transfer: Transferable[] = []
@@ -116,32 +112,28 @@ export class SandboxRuntime {
   }
 
   async requestSave(): Promise<Uint8Array | null> {
-    if (!this.worker || this.disposed) return null
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.saveWaiter = undefined
-        resolve(null)
-      }, 1000)
+    if (!this.worker || this.cancelInit) return null
+    if (this.saving) return this.saving
+    this.saving = new Promise((resolve) => {
+      const timer = setTimeout(() => this.fail('Game save timed out.'), 1000)
       this.saveWaiter = (bytes) => {
         clearTimeout(timer)
+        this.saving = undefined
         resolve(bytes)
       }
       this.worker?.postMessage({ type: 'save' })
     })
+    return this.saving
   }
 
   async applySave(bytes: Uint8Array): Promise<boolean> {
-    if (!this.worker || this.disposed || !bytes.byteLength) return false
+    if (!this.worker || this.cancelInit || !bytes.byteLength || bytes.byteLength > MAX_SAVE_BYTES) return false
     return new Promise((resolve) => {
       const done = (ok: boolean) => {
         clearTimeout(timer)
         resolve(ok)
       }
-      const timer = setTimeout(() => {
-        const idx = this.loadWaiters.indexOf(done)
-        if (idx >= 0) this.loadWaiters.splice(idx, 1)
-        resolve(false)
-      }, 2000)
+      const timer = setTimeout(() => this.fail('Game load timed out.'), 2000)
       this.loadWaiters.push(done)
       const copy = new Uint8Array(bytes)
       this.worker?.postMessage({ type: 'loadSave', data: copy }, [copy.buffer])
@@ -157,11 +149,15 @@ export class SandboxRuntime {
 
   private fail(reason: string) {
     if (this.disposed) return
+    this.cancelInit?.(Error(reason))
+    this.cancelInit = undefined
     this.stop()
     this.callbacks.stopped(reason)
   }
 
   stop() {
+    this.cancelInit?.(Error('Game start cancelled.'))
+    this.cancelInit = undefined
     this.disposed = true
     this.pending = false
     this.clearDeadline()

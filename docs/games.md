@@ -23,6 +23,14 @@ Tap, click or press Space when the star crosses the gate. Test desktop and touch
 
 For a local preview, run `pnpm games dev /path/to/stage` from an Iris Games checkout with dependencies installed. The printed URL works on that device while the server runs. Create a ZIP only on request.
 
+### Check performance before release
+
+Play the same short scene on desktop and a touch device, then leave it idle and in the background. Record time to first playable frame, input delay, frame times, CPU and peak memory. Check that movement and audio stay in sync at lower frame rates. For multiplayer, measure bytes sent and received per player during play and idle.
+
+Count the download, installed files, cache growth and save writes. Reuse buffers, compress large assets, send changes instead of full worlds and avoid saving unchanged state. Compare each release with the previous build on the same device. Fix the largest avoidable costs first.
+
+Make a short performance test part of the release gate. Choose a representative scene and set pass limits from a known good build on your target device. For example, time a fixed sequence of warm frames, check that the audio covers the same elapsed time and cap the packaged bytes. Run the test on the staged build before every publish. If it fails, stop and investigate. Fix the regression or review and document the reason for changing a limit before releasing.
+
 ## 3. Publish with Haps
 
 To publish, follow [Publish a browser game with Haps](https://appstore.iris.to/publish/#browser-games) with your tested `stage` folder. Publish only with the creator’s approval.

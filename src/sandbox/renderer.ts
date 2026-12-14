@@ -33,6 +33,7 @@ type GpuMesh = {
   vbo: WebGLBuffer
   ibo?: WebGLBuffer
   vertexCount: number
+  screenQuad?: boolean
   indexCount: number
   texId: number
   flags: number
@@ -45,6 +46,22 @@ type GpuTex = {
   flags?: number
   rawRgba?: Uint8Array
   canvas?: HTMLCanvasElement | ImageBitmap
+}
+
+// Software-rendered games upload one picture on two triangles. Only use
+// source resolution when the picture maps exactly to the whole viewport.
+function isScreenQuad(vertices: ArrayBuffer) {
+  const values = new Float32Array(vertices)
+  const corners = [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]]
+  return corners.every(([x, y], i) => {
+    const off = i * (VERTEX_BYTES / 4)
+    return values[off] === x && values[off + 1] === y && values[off + 2] === 0 &&
+      values[off + 6] === (x + 1) / 2 && values[off + 7] === (1 - y) / 2
+  })
+}
+
+function isIdentity(matrix: Float32Array) {
+  return matrix.every((v, i) => v === (i % 5 === 0 ? 1 : 0))
 }
 
 const SKY_VS = `#version 300 es
@@ -305,7 +322,9 @@ export class SandboxAudio {
     }
     const now = ctx.currentTime
     if (this.pcmNextTime < now + 0.004 || this.pcmNextTime > now + 0.25) {
-      this.pcmNextTime = now + 0.035
+      // Leave room for one late frame on slow displays. Keep the existing
+      // low latency for steady 60 Hz play and never grow an unbounded queue.
+      this.pcmNextTime = now + Math.min(0.1, Math.max(0.035, frames / rate + 0.008))
     }
     const src = ctx.createBufferSource()
     src.buffer = audioBuf
@@ -480,6 +499,7 @@ export class SandboxRenderer {
         gl.bindVertexArray(m.vao)
         gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo)
         gl.bufferData(gl.ARRAY_BUFFER, op.vertices, gl.STATIC_DRAW)
+        m.screenQuad = op.vertexCount === 6 && !op.indexCount && isScreenQuad(op.vertices)
         m.vertexCount = op.vertexCount
         m.texId = op.texId
         m.flags = op.flags
@@ -496,14 +516,31 @@ export class SandboxRenderer {
     }
   }
 
+  private screenTexture(frame: FramePacket) {
+    if (frame.drawsCount !== 1 || !frame.draws || !frame.scene || frame.scene.flags !== 0) return
+    const draw = new DataView(frame.draws)
+    const mesh = this.meshes.get(draw.getUint32(0, true))
+    if (!mesh?.screenQuad || !(mesh.flags & MESH_UNLIT) || mesh.flags & MESH_LINES) return
+    if (draw.getUint32(4, true) & DRAW_LINES) return
+    const tex = this.textures.get(draw.getUint32(12, true) || mesh.texId)
+    if (tex?.flags !== TEX_NEAREST) return
+    if (isIdentity(frame.scene.viewProj) && isIdentity(new Float32Array(frame.draws, 16, 16))) return tex
+  }
+
   render(frame: FramePacket, width: number, height: number, dpr: number) {
     if (frame.texOps.length) this.applyTexOps(frame.texOps)
     if (frame.meshOps.length) this.applyMeshOps(frame.meshOps)
     if (!frame.scene) return
 
     const gl = this.gl
-    const pw = Math.max(1, Math.round(width * dpr))
-    const ph = Math.max(1, Math.round(height * dpr))
+    const picture = this.screenTexture(frame)
+    const upscale = picture && picture.width <= width * dpr && picture.height <= height * dpr
+    const pw = upscale ? picture.width : Math.max(1, Math.round(width * dpr))
+    const ph = upscale ? picture.height : Math.max(1, Math.round(height * dpr))
+    // Let the compositor scale pixel art once. Keep the HUD at device resolution.
+    const style = (gl.canvas as HTMLCanvasElement).style
+    const sampling = upscale ? 'pixelated' : ''
+    if (style.imageRendering !== sampling) style.imageRendering = sampling
     if (gl.canvas.width !== pw || gl.canvas.height !== ph) {
       gl.canvas.width = pw
       gl.canvas.height = ph

@@ -92,6 +92,7 @@
   } from './lobby'
   import {
     createBlossomAdapter,
+    checkSaveSize,
     hashtreeSaves,
     parseSaveHash,
     type SaveSigner,
@@ -280,6 +281,8 @@
   )
 
   let runtime: SandboxRuntime | undefined
+  let pendingRestore: SandboxRuntime | undefined
+  let cancelled = false
   let binaryAssets: SandboxBinaryAsset[] = []
   let renderer: SandboxRenderer | undefined
   let audio: SandboxAudio | undefined
@@ -483,9 +486,11 @@
     saveBusy = true
     saveMessage = ''
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer())
-      await hashtreeSaves.save(saveSlotId(), bytes, account?.pubkey)
-      await bootRuntime(currentSeed, netRole === ROLE_HOST ? ROLE_HOST : ROLE_SOLO, bytes)
+      checkSaveSize(file.size)
+      await restoreSave(async (slot, pubkey) => {
+        const bytes = new Uint8Array(await file.arrayBuffer())
+        return { bytes, commit: () => hashtreeSaves.save(slot, bytes, pubkey) }
+      })
       saveMessage = 'Imported save file.'
       closeSavesModal()
       flash('Loaded imported world save.')
@@ -523,13 +528,12 @@
     saveBusy = true
     saveMessage = ''
     try {
-      const signer = await saveSigner()
-      const res = await hashtreeSaves.pullFromBlossom(saveSlotId(), signer, AbortSignal.timeout(25_000))
-      if (!res) {
-        saveMessage = 'No encrypted cloud save found for this game.'
-        return
-      }
-      await bootRuntime(currentSeed, netRole === ROLE_HOST ? ROLE_HOST : ROLE_SOLO, res.bytes)
+      await restoreSave(async (slot) => {
+        const signer = await saveSigner()
+        const res = await hashtreeSaves.pullFromBlossom(slot, signer, AbortSignal.timeout(25_000))
+        if (!res) throw Error('No encrypted cloud save found for this game.')
+        return res
+      })
       closeSavesModal()
       flash('Restored encrypted cloud save.')
     } catch (err) {
@@ -951,13 +955,18 @@
   }
 
   async function persistWorldCheckpoint() {
-    if (!runtime || !worldStore || !worldTarget || worldSaveInFlight) return
-    const data = await runtime.requestSave()
-    if (!data || !data.byteLength) return
+    if (!runtime || !worldStore || !worldTarget || worldSaveInFlight || pendingRestore) return
+    const current = runtime
+    const store = worldStore
+    const pubkey = account?.pubkey
+    const stillCurrent = () => current === runtime && store === worldStore && pubkey === account?.pubkey
     worldSaveInFlight = true
     try {
+      const data = await current.requestSave()
+      if (!data?.byteLength || !stillCurrent()) return
       // Always persist personal local progress (position/inventory/hotbar) for this world.
-      await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
+      await hashtreeSaves.save(saveSlotId(), data, pubkey)
+      if (!stillCurrent()) return
       const shouldPublishShared =
         (worldMode === 'mesh' && netRole === ROLE_MESH) ||
         (worldMode === 'elected' && netRole === ROLE_HOST)
@@ -975,8 +984,10 @@
           /* Fall back to inline/local persistence. */
         }
       }
+      if (!stillCurrent()) return
       worldSyncNote = 'Syncing…'
-      const saved = await worldStore.saveCheckpoint(data, { dTag, rev: worldRev, signer })
+      const saved = await store.saveCheckpoint(data, { dTag, rev: worldRev, signer })
+      if (!stillCurrent()) return
       if (worldMode === 'mesh' && net instanceof SandboxMeshNet) {
         net.announceHead(saved)
       } else if (worldMode === 'elected' && net instanceof SandboxElectedNet) {
@@ -984,7 +995,7 @@
       }
       worldSyncNote = `Synced (${Math.max(1, Math.round(data.byteLength / 1024))} KB)`
     } catch {
-      worldSyncNote = 'Saved locally'
+      if (stillCurrent()) worldSyncNote = 'Saved locally'
     } finally {
       worldSaveInFlight = false
     }
@@ -995,10 +1006,11 @@
     const key = `${payload.dTag}:${payload.nhash}`
     if (seenRemoteCheckpoints.has(key)) return
     seenRemoteCheckpoints.add(key)
+    const current = runtime
     const bytes = await worldStore.resolvePayloadBytes(payload)
-    if (bytes && bytes.byteLength > 0 && runtime) {
-      await runtime.applySave(bytes)
-    }
+    if (!bytes?.byteLength || current !== runtime) return
+    const accepted = await current.applySave(bytes)
+    if (!accepted && current === runtime) worldSyncNote = 'Game rejected shared snapshot.'
   }
 
   async function joinWorldNow(target: WorldTarget, updateHash = false) {
@@ -1068,8 +1080,8 @@
 
         for (const cp of checkpoints) {
           seenRemoteCheckpoints.add(`${cp.dTag}:${cp.nhash}`)
+          if (!(await runtime?.applySave(cp.bytes))) throw Error('Game rejected shared snapshot.')
           if (cp.rev > worldRev) worldRev = cp.rev
-          await runtime?.applySave(cp.bytes)
         }
         if (checkpoints.length) {
           worldSyncNote = `Loaded ${checkpoints.length} encrypted ${checkpoints.length === 1 ? 'snapshot' : 'snapshots'}`
@@ -1111,11 +1123,11 @@
 
         const latest = checkpoints[0]
         if (latest) {
+          if (started.role === ROLE_HOST && !(await runtime?.applySave(latest.bytes))) {
+            throw Error('Game rejected shared snapshot.')
+          }
           worldRev = latest.rev
           electedNet.setCheckpointRev(worldRev)
-          if (started.role === ROLE_HOST) {
-            await runtime?.applySave(latest.bytes)
-          }
           worldSyncNote = 'Loaded encrypted snapshot'
         }
         flash(
@@ -1421,6 +1433,7 @@
     const delay = Math.max(0, interval - (now - lastSavedAt))
     saveTimer = setTimeout(async () => {
       saveTimer = undefined
+      if (pendingRestore) return
       lastSavedAt = performance.now()
       if (worldStore && worldTarget) {
         await persistWorldCheckpoint()
@@ -1431,15 +1444,8 @@
     }, delay)
   }
 
-  async function bootRuntime(seed: number, role: number, overrideSave?: Uint8Array) {
-    runtime?.stop()
-    wantsPointerLock = false
-    failure = ''
-    currentSeed = seed | 0
-    const save =
-      overrideSave ??
-      (role === ROLE_CLIENT ? undefined : (await hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey))?.bytes)
-    runtime = new SandboxRuntime({
+  function createRuntime() {
+    const game = new SandboxRuntime({
       frame(frame: FramePacket) {
         const w = glCanvas.clientWidth || window.innerWidth
         const h = glCanvas.clientHeight || window.innerHeight
@@ -1464,10 +1470,59 @@
         ) openNetModal()
       },
       stopped(reason: string) {
-        failure = reason
+        if (game === runtime) failure = reason
       },
     })
-    await runtime.start(bundle.wasm, currentSeed, role, save, binaryAssets, bundle.spec.memoryMiB)
+    return game
+  }
+
+  // A rejected restore must leave both the running game and its save slot intact.
+  async function restoreSave(
+    read: (slot: string, pubkey?: string) => Promise<{ bytes: Uint8Array; commit: () => Promise<unknown> }>,
+  ) {
+    const previous = runtime
+    const role = netRole
+    const slot = saveSlotId()
+    const pubkey = account?.pubkey
+    const assertCurrent = () => {
+      if (cancelled || previous !== runtime || role !== netRole || slot !== saveSlotId() || pubkey !== account?.pubkey)
+        throw Error('Game or profile changed during restore.')
+    }
+    const { bytes, commit } = await read(slot, pubkey)
+    assertCurrent()
+    const next = createRuntime()
+    pendingRestore = next
+    try {
+      await next.start(bundle.wasm, currentSeed, role, bytes, binaryAssets, bundle.spec.memoryMiB)
+      assertCurrent()
+      await commit()
+      assertCurrent()
+      clearTimeout(saveTimer)
+      saveTimer = undefined
+      previous?.stop()
+      runtime = next
+      wantsPointerLock = false
+    } finally {
+      if (runtime !== next) next.stop()
+      pendingRestore = undefined
+    }
+  }
+
+  async function bootRuntime(seed: number, role: number, overrideSave?: Uint8Array) {
+    pendingRestore?.stop()
+    runtime?.stop()
+    clearTimeout(saveTimer)
+    saveTimer = undefined
+    const next = createRuntime()
+    runtime = next
+    wantsPointerLock = false
+    failure = ''
+    currentSeed = seed | 0
+    const save =
+      overrideSave ??
+      (role === ROLE_CLIENT ? undefined : (await hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey))?.bytes)
+    if (cancelled || runtime !== next) return
+    await next.start(bundle.wasm, currentSeed, role, save, binaryAssets, bundle.spec.memoryMiB)
   }
 
   function bindingsKey() {
@@ -1942,9 +1997,7 @@
       return
     }
 
-    let cancelled = false
     const startTime = performance.now()
-    let lastTime = startTime
 
     void (async () => {
       try {
@@ -2007,13 +2060,16 @@
           })
         }
 
+        let lastTime = performance.now() - 1000 / 60
         const loop = (now: number) => {
           if (cancelled) return
           // A docked solo preview stays animated at about 20 fps. Keep the
           // normal cadence for broadcasts, multiplayer and foreground input.
           const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
           if (runtime && !runtime.busy && !failure && (!preview || now - lastTime >= 49)) {
-            const dt = Math.min(50, Math.max(1, now - lastTime))
+            // Match the worker's 100 ms ceiling. Shorter caps slow simulation
+            // and starve PCM on slow displays and after missed refreshes.
+            const dt = Math.min(100, Math.max(1, now - lastTime))
             lastTime = now
             const w = glCanvas.clientWidth || window.innerWidth
             const h = glCanvas.clientHeight || window.innerHeight
@@ -2077,7 +2133,7 @@
       escapePulseFrames = 0
     }
     const onHide = () => {
-      if (document.visibilityState === 'hidden') {
+      if (document.visibilityState === 'hidden' && !pendingRestore) {
         if (worldStore && worldTarget) {
           void persistWorldCheckpoint()
         } else if (netRole !== ROLE_CLIENT) {
@@ -2123,6 +2179,7 @@
       document.removeEventListener('fullscreenchange', onFullscreenChange)
       document.removeEventListener('visibilitychange', onHide)
       net?.close()
+      pendingRestore?.stop()
       runtime?.stop()
       renderer?.dispose()
       audio?.dispose()

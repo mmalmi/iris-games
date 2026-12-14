@@ -63,7 +63,8 @@ function handleInit(req: InitRequest) {
   const instance = new WebAssembly.Instance(module, {})
   exportsObj = instance.exports as unknown as GameExports
   const start = performance.now()
-  if (req.assets?.length && exportsObj.alloc_asset && exportsObj.load_asset) {
+  if (req.assets?.length) {
+    if (!exportsObj.alloc_asset || !exportsObj.load_asset) throw Error('Missing binary asset exports')
     for (const asset of req.assets) {
       const len = asset.bytes.byteLength
       if (!len) continue
@@ -79,10 +80,11 @@ function handleInit(req: InitRequest) {
   if (performance.now() - start > 6000) throw Error('Game init exceeded deadline')
   const { view, bytes } = memView()
   const header = readHeader(view, headerBase)
-  if (req.save && req.save.byteLength > 0 && exportsObj.load_save && header.saveCap > 0) {
-    const len = Math.min(req.save.byteLength, header.saveCap)
-    bytes.set(req.save.subarray(0, len), header.savePtr)
-    exportsObj.load_save(len)
+  if (req.save?.byteLength) {
+    if (!exportsObj.load_save) throw Error('Game does not support loading saves.')
+    if (req.save.byteLength > header.saveCap) throw Error('Save exceeds game capacity.')
+    bytes.set(req.save, header.savePtr)
+    if (!exportsObj.load_save(req.save.byteLength)) throw Error('Game rejected save.')
   }
   post({ type: 'ready' })
 }
@@ -177,7 +179,7 @@ function handleSave() {
   const len = exportsObj.write_save() >>> 0
   const { view, bytes } = memView()
   const header = readHeader(view, headerBase)
-  if (len === 0 || header.saveCap === 0) {
+  if (len === 0) {
     post({ type: 'saved', data: null })
     return
   }
@@ -194,17 +196,16 @@ function handleLoadSave(req: LoadSaveRequest) {
   }
   const { view, bytes } = memView()
   const header = readHeader(view, headerBase)
-  if (header.saveCap === 0) {
+  if (req.data.byteLength > header.saveCap) {
     post({ type: 'loaded', ok: false })
     return
   }
-  const len = Math.min(req.data.byteLength, header.saveCap)
-  bytes.set(req.data.subarray(0, len), header.savePtr)
+  bytes.set(req.data, header.savePtr)
   const prevFlags = view.getUint32(header.inputPtr + 12, true)
   view.setUint32(header.inputPtr + 12, (prevFlags | INPUT_WORLD_ONLY_LOAD) >>> 0, true)
   let ok = false
   try {
-    ok = (exportsObj.load_save(len) | 0) !== 0
+    ok = (exportsObj.load_save(req.data.byteLength) | 0) !== 0
   } finally {
     const cur = memView().view
     cur.setUint32(header.inputPtr + 12, prevFlags >>> 0, true)

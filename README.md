@@ -62,6 +62,8 @@ pnpm exec playwright install chromium
 pnpm e2e
 ```
 
+The browser release checks include sandbox policy, worker shutdown, save rejection, and a short performance check. After warm-up, ten frames of the test game must finish within a second. Slowing the display to 60–100 ms per frame must still produce a full interval of PCM audio.
+
 The test server binds to loopback. Browser tests use full Chromium, an isolated loopback relay, a local FIPS WebSocket seed, and disposable browser contexts. The sign-in test serves both origins locally with a temporary Iris Kit vault. Release archives for Iris Kit, the social graph and Hashtree are pinned by URL and SHA-512 in `pnpm-lock.yaml`.
 
 The static site is built in `dist/`. Set `IRIS_NATIVE_RELEASE_GATE` to the approved Iris Apps `scripts/native-release-gate.mjs` and `IRIS_DRIVE_BIN` to the pinned Iris Drive CLI. Run `pnpm release:site` from a clean, published master commit. The gate checks the store and `/create.html` through a fresh Drive profile, promotes that build to the `games` tree, then the script deploys the same files to Pages. Third-party notices ship in `THIRD_PARTY.txt`.

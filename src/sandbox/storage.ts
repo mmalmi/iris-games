@@ -17,6 +17,10 @@ import { extractHashParam } from '../haps-address.ts'
 import { createP2POnlyReadStore } from '../pack.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
 
+export function checkSaveSize(size: number) {
+  if (!size || size > MAX_SAVE_BYTES) throw Error('Save size must be between 1 byte and 4 MiB.')
+}
+
 export type SaveSigner = {
   pubkey: string
   signEvent(draft: EventTemplate): Promise<Event>
@@ -228,9 +232,7 @@ export class HashtreeSaveStorage {
 
   // Write encrypted CHK Hashtree blocks into local IDB store and update local root pointer.
   async save(slot: string, bytes: Uint8Array, pubkey?: string): Promise<SaveRecord> {
-    if (!bytes.byteLength || bytes.byteLength > MAX_SAVE_BYTES) {
-      throw Error('Save size must be between 1 byte and 4 MiB.')
-    }
+    checkSaveSize(bytes.byteLength)
     const tree = new HashTree({ store: this.local })
     const { cid } = await tree.putFile(bytes)
     const nhash = nhashEncode(cid)
@@ -300,7 +302,7 @@ export class HashtreeSaveStorage {
     signer: SaveSigner,
     signal: AbortSignal,
     remote: Store = createBlossomAdapter(),
-  ): Promise<{ bytes: Uint8Array; nhash: string; updatedAt: number } | undefined> {
+  ) {
     const pool = new SimplePool()
     const events: Event[] = []
     try {
@@ -335,8 +337,9 @@ export class HashtreeSaveStorage {
     const bytes = await this.readByHash(parsed.nhash, remote)
     if (!bytes) throw Error('Could not fetch encrypted save blocks from Blossom.')
     const updatedAt = parsed.updatedAt ?? latest.created_at
-    await this.writeRoot(slot, parsed.nhash, updatedAt, signer.pubkey)
-    return { bytes, nhash: parsed.nhash, updatedAt }
+    const nhash = parsed.nhash
+    // Keep the existing root until the game accepts the complete snapshot.
+    return { bytes, commit: () => this.writeRoot(slot, nhash, updatedAt, signer.pubkey) }
   }
 }
 

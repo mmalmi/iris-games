@@ -180,3 +180,39 @@ test('bounds module size and section reads and preserves native type checks', ()
   const invalid = fixture([...gameFns, ['missing_result', [], i32, [0]]])
   assert.throws(() => checkModule(invalid, 'game'), /invalid module/)
 })
+
+test('worker deadlines belong to one game and settle pending requests on shutdown', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const workers: TestWorker[] = []
+  class TestWorker {
+    onmessage?: (event: { data: { type: string } }) => void
+    terminated = false
+    constructor() { workers.push(this) }
+    postMessage() {}
+    terminate() { this.terminated = true }
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
+  Object.defineProperty(globalThis, 'Worker', { configurable: true, value: TestWorker })
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'Worker', original)
+    else Reflect.deleteProperty(globalThis, 'Worker')
+  })
+  const stops: string[] = []
+  const game = new SandboxRuntime({ frame() {}, stopped: reason => stops.push(reason) })
+  const cancelled = assert.rejects(game.start(fixture(), 1, 0), /cancelled/)
+  const started = game.start(fixture(), 2, 0)
+  workers[1].onmessage!({ data: { type: 'ready' } })
+  await started
+  t.mock.timers.tick(8100)
+  assert.deepEqual(stops, [])
+  await cancelled
+  assert.ok(workers[0].terminated && !workers[1].terminated)
+
+  const save = game.requestSave()
+  const load = game.applySave(new Uint8Array([1]))
+  t.mock.timers.tick(2100)
+  assert.equal(await save, null)
+  assert.equal(await load, false)
+  assert.deepEqual(stops, ['Game save timed out.'])
+  assert.ok(workers[1].terminated)
+})

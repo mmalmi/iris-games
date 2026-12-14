@@ -13,7 +13,7 @@ import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 // - exports memory (min 2, max 4 pages), init(seed, role) -> 64, step(dt) -> 1
 // - populates AbiHeader at byte 64, sky gradient in SceneState at byte 512,
 //   and emits a HUD rect + network ping frame when connected.
-function buildSandboxTestWasm(requestMenu = false): Uint8Array {
+function buildSandboxTestWasm(requestMenu = false, pcm = false): Uint8Array {
   const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
   const uleb = (n: number) => {
     const out: number[] = []
@@ -181,6 +181,12 @@ function buildSandboxTestWasm(requestMenu = false): Uint8Array {
     ...i32Const(64),
     ...i32Const(48),
     ...i32Store(44), // header.hud_len = 48
+    // Optional stereo silence. Write exactly dt_ms * 16 frames at 16 kHz.
+    ...(pcm ? [
+      ...i32Const(64), ...i32Const(16384), ...i32Store(88),
+      ...i32Const(64), ...i32Const(16000), ...i32Store(96),
+      ...i32Const(64), 0x20, 0, ...i32Const(16), 0xb3, 0x94, 0xa9, ...i32Store(92),
+    ] : []),
     // A game requesting the menu every frame must still need a fresh input edge.
     ...i32Const(requestMenu ? 9 : 1),
     // Odd Escape counts request pointer capture, even counts display a menu.
@@ -203,8 +209,8 @@ function buildSandboxTestWasm(requestMenu = false): Uint8Array {
     ...i32Const(4),
     0x0b,
   ]
-  // load_save(len): return 1
-  const loadSaveCode: number[] = [0, ...i32Const(1), 0x0b]
+  // A valid save needs at least the four-byte fixture header (len >= 4).
+  const loadSaveCode: number[] = [0, 0x20, 0, ...i32Const(4), 0x4f, 0x0b]
 
   section(10, [
     4,
@@ -216,7 +222,7 @@ function buildSandboxTestWasm(requestMenu = false): Uint8Array {
   return new Uint8Array(bytes)
 }
 
-async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu = false) {
+async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu = false, pcm = false) {
   const key = generateSecretKey()
   const manifest = {
     engine: 'wasm-v1',
@@ -230,7 +236,7 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu
   }
   const files = {
     'game.json': json(manifest),
-    'game.wasm': buildSandboxTestWasm(requestMenu),
+    'game.wasm': buildSandboxTestWasm(requestMenu, pcm),
   }
   const { blocks, release, put } = await catalog(files)
   const pkg = release.package
@@ -299,6 +305,77 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu
     pin: gameQuery({ ...address, nhash: manifestHash(release.manifest) }),
   }
 }
+
+test('warm frames stay within budget and slow displays keep the PCM clock', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page], undefined, false, true)
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await page.keyboard.press('w')
+  const result = await canvas.evaluate(async (el) => {
+    const frames = () => Number(el.getAttribute('data-frames'))
+    const wait = (ready: () => boolean) => new Promise<void>((resolve) => {
+      const check = () => ready() ? resolve() : requestAnimationFrame(check)
+      check()
+    })
+    const warm = frames() + 5
+    await wait(() => frames() >= warm)
+    const start = performance.now()
+    await wait(() => frames() >= warm + 10)
+    const elapsed = performance.now() - start
+    // Slow the real renderer and worker to one refresh per 60 ms or more.
+    const packets: number[] = []
+    const play = AudioBufferSourceNode.prototype.start
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      if (this.buffer?.numberOfChannels === 2) packets.push(this.buffer.duration)
+      play.apply(this, args)
+    }
+    const raf = window.requestAnimationFrame.bind(window)
+    window.requestAnimationFrame = (cb) => {
+      const begin = performance.now()
+      const tick = (now: number) => now - begin < 60 ? raf(tick) : cb(now)
+      return raf(tick)
+    }
+    await wait(() => packets.length >= 10)
+    return { elapsed, durations: packets.slice(-7) }
+  })
+  expect(result.elapsed).toBeLessThan(1000)
+  for (const duration of result.durations) {
+    expect(duration).toBeGreaterThanOrEqual(0.059)
+    expect(duration).toBeLessThanOrEqual(0.101)
+  }
+})
+
+test('save imports must fit both limits and be accepted before replacing a game', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  const saves = page.getByRole('dialog', { name: 'Saves' })
+  const load = (size: number) => saves.locator('input[type=file]').setInputFiles({
+    name: 'world.iris-save', mimeType: 'application/octet-stream', buffer: Buffer.alloc(size),
+  })
+  const openSaves = async () => {
+    await page.keyboard.press('Shift+Tab')
+    await page.getByRole('button', { name: 'Saves', exact: true }).click()
+  }
+  await openSaves()
+  await load(1024)
+  await expect(saves).toBeHidden()
+  await openSaves()
+  const original = page.workers()
+  await load(4 * 1024 * 1024 + 1)
+  await expect(saves).toContainText('Save size must be between 1 byte and 4 MiB')
+  await load(1025)
+  await expect(saves).toContainText('Save exceeds game capacity')
+  await load(3)
+  await expect(saves).toContainText('Game rejected save')
+  await expect.poll(() => page.workers().length).toBe(original.length)
+  expect(page.workers().every(worker => original.includes(worker))).toBe(true)
+  // Reload before another valid import can mask a corrupted local root.
+  await page.reload()
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+})
 
 test('menus release pointer capture and in-game key swaps persist', async ({ page }) => {
   const { pin } = await setupHapsSandbox([page])

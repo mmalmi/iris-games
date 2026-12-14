@@ -29,7 +29,7 @@ Run `pnpm games check <folder>` before staging a game. Haps packages the staged 
 
 - `memory` holds the header and all buffers. Offsets and lengths are in bytes unless marked as counts. Use little-endian data and 4-byte alignment for word buffers.
 - `init(seed: i32, role: i32) -> i32` returns the 8-byte-aligned offset of a 128-byte `AbiHeader`. Reserve separate 128-byte input and scene buffers. Zero unused fields.
-- `step(dt_ms: f32) -> i32` reads input, advances the game and fills output buffers. Iris clears output lengths and counts before each step. Combine return flags with bitwise OR. Use 1 to render, 4 to save and 8 to open Multiplayer. For pointer lock, enable `pointerLock` in the manifest and let the player click the canvas.
+- `step(dt_ms: f32) -> i32` reads input, advances the game and fills output buffers. Use elapsed time for simulation and audio. Steps can span up to 100 ms. Keep fractional sample counts between steps. Iris clears output lengths and counts before each step. Combine return flags with bitwise OR. Use 1 to render, 4 to save and 8 to open Multiplayer. For pointer lock, enable `pointerLock` in the manifest and let the player click the canvas.
 
 ## AbiHeader
 
@@ -82,6 +82,6 @@ Upload meshes once, then write draw calls each frame. Use column-major matrices.
 ## Optional exports and multiplayer
 
 - **Assets** use `alloc_asset(len: i32) -> i32` to reserve bytes for a `.pak` before init. Return the destination offset. Iris copies the bytes and calls `load_asset(slot: i32, ptr: i32, len: i32) -> i32`. Return nonzero on success. Iris loads images as textures.
-- **Saves** use `write_save() -> i32` to write bytes at `save_ptr` and return the length. Iris restores them there before calling `load_save(len: i32) -> i32`. Return nonzero on success.
+- **Saves** use `write_save() -> i32` to write bytes at `save_ptr` and return the length. Iris restores them there before calling `load_save(len: i32) -> i32`. Return nonzero on success. The player rejects saves larger than the declared capacity. Validate the entire save before changing the world.
 - **Multiplayer** roles are 0 solo, 1 host, 2 client and 3 mesh. Read the current role each step. When `flags & 16` is set, return `STEP_OPEN_MULTIPLAYER` (8) on a fresh press to let the player choose a connection.
 - **Network frames** start with a `u16` peer ID (65535 broadcasts), two `u8` fields (incoming kind and flags, outgoing reliable and channel), `u16` payload length and two zero bytes. Append up to 65000 payload bytes and pad to a multiple of four. Incoming kinds are 0 data, 1 join and 2 leave.
