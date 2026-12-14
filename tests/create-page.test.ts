@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { npubEncode } from 'nostr-tools/nip19'
+import { listingHash, manifestHash, playHash } from '../src/haps-address.ts'
 import {
   buildCreateOutputs,
   createGuideData,
@@ -47,8 +49,7 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
     HAPS_GUIDE,
     'htree://self/my-game',
     'https://git.iris.to/',
-    'https://games.iris.to/?listing=',
-    'https://games.iris.to/?game=',
+    'pinned play URL',
     'wasm-v1',
     'AbiHeader',
     'keys_pressed_lo',
@@ -129,6 +130,28 @@ test('the guide ships both playable starters and keeps publishing opt-in', () =>
   const { agentPrompt } = createGuideData()
   assert.match(agentPrompt, /https:\/\/games.iris.to\/create.md/)
   assert.match(agentPrompt, /only if I ask/i)
+})
+
+test('the guide gives players the tested release first and matches the current game routes', () => {
+  const { agentPrompt, combinedMarkdown, guideHtml } = createGuideData()
+  const game = { author: 'ab'.repeat(32), name: 'my-game' }
+  const nhash = manifestHash('cd'.repeat(32))
+  const routes = [playHash({ ...game, nhash }), playHash(game), listingHash(game)]
+  for (const guide of [combinedMarkdown, guideHtml]) {
+    const examples = guide
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('<npub>', npubEncode(game.author))
+      .replaceAll('<name>', game.name)
+      .replaceAll('<nhash>', nhash)
+    assert.deepEqual(
+      examples.match(/https:\/\/games\.iris\.to\/#\/[^<`\s]+/g),
+      routes.map((route) => 'https://games.iris.to/' + route),
+    )
+    assert.doesNotMatch(guide, /\?game=|\?listing=/)
+  }
+  assert.match(agentPrompt, /pinned play URL/)
+  assert.match(agentPrompt, /ZIP only on request/)
 })
 
 test('Drive and Hashtree use published files and fixed publisher links', () => {

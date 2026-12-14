@@ -192,7 +192,7 @@ export function createGuideData(
     '\n\n---\n\n' +
     normalizeMarkdownLinks(wasmAbiMd.trimEnd()) +
     '\n'
-  const agentPrompt = `Use ${CREATE_URL}.md to build my game for Iris Games. Deliver the source and a playable stage folder. Test keyboard and touch controls and tell me how to play. Publish the game or share its source only if I ask, then verify and return the live links. My game idea is `
+  const agentPrompt = `Use ${CREATE_URL}.md to build my game for Iris Games. Test keyboard and touch controls and explain how to play. Publish the game or share its source only if I ask. After publishing, test the pinned play URL and give me that link first. Otherwise, give me a working local preview URL or show me how to open the stage folder. Create a ZIP only on request. My game idea is `
   return {
     guideHtml,
     abiHtml,
