@@ -1,6 +1,6 @@
 # Desktop preview security review
 
-Scope is the 0.1.0 Apple Silicon build in the root Haps recipe. This is a focused maintainer review. It does not certify third-party code or grant a Haps reader's approval.
+Scope is the 0.1.1 Apple Silicon build in the root Haps recipe. This is a focused maintainer review. It does not certify third-party code or grant a Haps reader's approval.
 
 ## Boundaries and checks
 
@@ -10,6 +10,10 @@ Scope is the 0.1.0 Apple Silicon build in the root Haps recipe. This is a focuse
 - Store and activity reads create a short-lived network client. They can reveal interest in a game or public profile to peers, relays and mirrors. Public data uses a scoped nostr-pubsub FileEventBus with at most 192 signed events. Expiry and freshness apply on read and relay replay. The disk file can retain stale bytes until later writes. Public game announcements, presence, session listings, livestreams, stream chat and reactions are eligible. Private rooms, messages and save events are excluded. Only verified blocks from public listings can enter the rate-limited same-machine sharing window. No forwarding.
 - The Mac bridge accepts host-owned pointers only. Audio has its own lifetime, bounded buffers and a nonblocking mixer lock. Release pointer capture on focus loss or exit. Stop display callbacks before destroying the view. Multiplayer never loads the solo save.
 - Regression checks cover malformed replies, wrong origins and checksums, content substitution, imported functions, memory growth, guest traps, expired events, invitation handling, encrypted presence and browser interoperability. Manual testing covered the Mac library, real public game discovery, offline and 3D play, full screen and the game menu.
+
+## Local rebuild
+
+Two offline builds of 0.1.1 in separate directories on the same Mac with the reference toolchain matched byte for byte across all seven signed bundle files, including executable permissions. The 0.1.0 build could vary in its executable UUID and signature. This comparison does not establish reproducibility on an independent machine.
 
 ## Dependencies and remaining limits
 

@@ -22,8 +22,18 @@ rustc ../examples/star-catch/game.rs --crate-type cdylib --target wasm32-unknown
   -O -C strip=symbols -C link-arg=--max-memory=67108864 -o "$resources/star-catch/game.wasm"
 chmod 644 "$resources/star-catch/game.wasm"
 cargo build --release --locked -p iris-games
-xcrun swiftc -O -file-prefix-map "$PWD=/iris-games/native" -swift-version 5 -target "$(uname -m)-apple-macosx14.0" -import-objc-header macos/Bridge.h \
-  macos/*.swift -Ltarget/release -liris_games -lc++ -lz -framework Metal -framework QuartzCore \
+# Use a stable object name instead of Swift's randomly named intermediates.
+# Generate the Mach-O UUID from reproducible link inputs, retaining the UUID
+# and verifying the complete signed bundle without altering it after signing.
+# Xcode 27 can order generated Objective-C selector stubs differently on
+# otherwise identical links. Emit ordinary Objective-C calls in the Swift UI.
+mkdir -p target/macos
+xcrun swiftc -O -whole-module-optimization -file-prefix-map "$PWD=/iris-games/native" \
+  -Xfrontend -disable-objc-msgsend-selector-stubs -Xfrontend -disable-objc-msgsend-class-selector-stubs \
+  -swift-version 5 -target arm64-apple-macosx14.0 -import-objc-header macos/Bridge.h \
+  -module-name IrisGames -emit-object macos/*.swift -o "$PWD/target/macos/IrisGames.o"
+xcrun swiftc -O -target arm64-apple-macosx14.0 -Xlinker -reproducible \
+  -Xlinker -oso_prefix -Xlinker "$PWD/" "$PWD/target/macos/IrisGames.o" -Ltarget/release -liris_games -lc++ -lz -framework Metal -framework QuartzCore \
   -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CoreGraphics -framework IOKit \
   -o "$app/Contents/MacOS/IrisGames"
 strip -x "$app/Contents/MacOS/IrisGames"
