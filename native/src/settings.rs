@@ -11,6 +11,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+#[cfg(not(target_os = "android"))]
 use zeroize::Zeroizing;
 
 const MAX_PROFILES: usize = 32;
@@ -80,6 +81,7 @@ enum Vault {
     Temporary(HashMap<String, Keys>),
 }
 
+#[cfg(not(target_os = "android"))]
 fn entry(npub: &str) -> Result<keyring::Entry> {
     keyring::Entry::new("to.iris.games", npub).context("Could not open your system keychain")
 }
@@ -90,11 +92,17 @@ impl Vault {
             Self::Temporary(map) => {
                 map.insert(npub.into(), keys);
             }
+            #[cfg(not(target_os = "android"))]
             Self::System => {
                 let password = Zeroizing::new(keys.secret_key().to_bech32()?);
                 entry(npub)?
                     .set_password(&password)
                     .context("Unlock your system keychain to save a profile")?;
+            }
+            #[cfg(target_os = "android")]
+            Self::System => {
+                let _ = (npub, keys);
+                bail!("System keychain is unavailable on this platform");
             }
         }
         Ok(())
@@ -103,6 +111,7 @@ impl Vault {
     fn get(&self, npub: &str) -> Result<Keys> {
         let keys = match self {
             Self::Temporary(map) => map.get(npub).cloned().context("Missing profile")?,
+            #[cfg(not(target_os = "android"))]
             Self::System => {
                 let raw = Zeroizing::new(
                     entry(npub)?
@@ -110,6 +119,11 @@ impl Vault {
                         .context("Unlock your keychain or sign in again")?,
                 );
                 Keys::new(SecretKey::from_bech32(&raw).context("Invalid saved key")?)
+            }
+            #[cfg(target_os = "android")]
+            Self::System => {
+                let _ = npub;
+                bail!("System keychain is unavailable on this platform");
             }
         };
         ensure!(

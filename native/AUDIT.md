@@ -1,6 +1,6 @@
 # Native preview security review
 
-Scope covers the 0.1.2 desktop recipes and Android ARM64 preview. This is a focused maintainer review. It does not certify third-party code or grant a Haps reader's approval.
+Scope covers the 0.1.3 desktop recipes and 0.1.4 Android ARM64 preview. This is a focused maintainer review. It does not certify third-party code or grant a Haps reader's approval.
 
 ## Boundaries and checks
 

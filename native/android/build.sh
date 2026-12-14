@@ -16,19 +16,21 @@ mkdir -p "$out"
 tmp="$(mktemp -d "$out/tmp.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 # Android updates ship independently of desktop packages.
-version=0.1.3
-version_code=4
+version=0.1.4
+version_code=5
 mkdir -p "$tmp"/{classes,assets/star-catch,dex}
-cargo ndk -t arm64-v8a -P 26 build --release --locked -p iris-games --lib
+cargo ndk -t arm64-v8a -P 26 rustc --release --locked -p iris-games --lib --crate-type staticlib
+printf 'SECTIONS { /DISCARD/ : { *(.eh_frame) *(.eh_frame_hdr) } } INSERT AFTER .text;\n' > "$tmp/strip-eh.lds"
 "$llvm"/aarch64-linux-android26-clang -std=c17 -Wall -Werror -fPIC -fvisibility=hidden -Os -shared \
-  -Wl,--exclude-libs,ALL,--gc-sections,--icf=safe,--build-id=sha1,-z,defs,-z,max-page-size=16384,-z,relro,-z,now,-z,noexecstack \
-  -Wl,-soname,libiris_games.so -o "$tmp/libiris_games.so" android/bridge.c \
+  -fno-asynchronous-unwind-tables -fno-unwind-tables \
+  -Wl,--exclude-libs,ALL,--gc-sections,--icf=safe,--pack-dyn-relocs=android,--no-eh-frame-hdr,--build-id=sha1,-z,defs,-z,max-page-size=16384,-z,relro,-z,now,-z,noexecstack \
+  -Wl,-T,"$tmp/strip-eh.lds" -Wl,-soname,libiris_games.so -o "$tmp/libiris_games.so" android/bridge.c \
   "$CARGO_TARGET_DIR/aarch64-linux-android/release/libiris_games.a" -landroid -llog -ldl -lm
-"$llvm"/llvm-strip -s "$tmp/libiris_games.so"
+"$llvm"/llvm-strip --strip-all -R .comment "$tmp/libiris_games.so"
 python3 macos/tools/notices.py "$tmp/assets/THIRD_PARTY.txt" aarch64-linux-android
 cp ../examples/star-catch/game.json "$tmp/assets/star-catch/"
 rustc ../examples/star-catch/game.rs --crate-type cdylib --target wasm32-unknown-unknown \
-  -O -C strip=symbols -C link-arg=--max-memory=67108864 -o "$tmp/assets/star-catch/game.wasm"
+  -C opt-level=z -C lto=yes -C codegen-units=1 -C panic=abort -C strip=symbols -C link-arg=--max-memory=67108864 -o "$tmp/assets/star-catch/game.wasm"
 aapt2 compile --dir android/res -o "$tmp/res.zip"
 aapt2 link -I "$sdk" --manifest android/AndroidManifest.xml --version-code "$version_code" --version-name "$version" \
   -A "$tmp/assets" -o "$tmp/resources.apk" "$tmp/res.zip"

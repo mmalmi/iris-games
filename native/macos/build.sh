@@ -25,9 +25,9 @@ xcrun swift macos/tools/icon.swift "$stage/AppIcon.iconset"
 iconutil -c icns "$stage/AppIcon.iconset" -o "$resources/AppIcon.icns"
 python3 macos/tools/notices.py "$resources/THIRD_PARTY.txt" "$target"
 rustc ../examples/star-catch/game.rs --crate-type cdylib --target wasm32-unknown-unknown \
-  -O -C strip=symbols -C link-arg=--max-memory=67108864 -o "$resources/star-catch/game.wasm"
+  -C opt-level=z -C lto=yes -C codegen-units=1 -C panic=abort -C strip=symbols -C link-arg=--max-memory=67108864 -o "$resources/star-catch/game.wasm"
 chmod 644 "$resources/star-catch/game.wasm"
-cargo build --release --locked -p iris-games --target "$target" --target-dir target
+cargo rustc --release --locked -p iris-games --lib --crate-type staticlib --target "$target" --target-dir target
 # Use a stable object name instead of Swift's randomly named intermediates.
 # Generate the Mach-O UUID from reproducible link inputs, retaining the UUID
 # and verifying the complete signed bundle without altering it after signing.
@@ -38,7 +38,7 @@ xcrun swiftc -Osize -whole-module-optimization -file-prefix-map "$PWD=/iris-game
   -swift-version 5 -target "${arch}-apple-macosx14.0" -import-objc-header macos/Bridge.h \
   -module-name IrisGames -emit-object macos/*.swift -o "$out/IrisGames.o"
 xcrun swiftc -Osize -target "${arch}-apple-macosx14.0" -Xlinker -reproducible \
-  -Xlinker -oso_prefix -Xlinker "$PWD/" "$out/IrisGames.o" -Xlinker -dead_strip -Xlinker -no_exported_symbols -L"$out/release" -liris_games -lc++ -lz -framework Metal -framework QuartzCore \
+  -Xlinker -oso_prefix -Xlinker "$PWD/" "$out/IrisGames.o" -Xlinker -dead_strip -Xlinker -dead_strip_dylibs -Xlinker -no_exported_symbols -L"$out/release" -liris_games -lc++ -lz -framework Metal -framework QuartzCore \
   -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CoreGraphics -framework IOKit \
   -o "$app/Contents/MacOS/IrisGames"
 xcrun lipo -verify_arch "$arch" "$app/Contents/MacOS/IrisGames"

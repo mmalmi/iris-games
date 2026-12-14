@@ -9,8 +9,10 @@ test "$(zig version)" = "0.17.1"
 export CARGO_TARGET_DIR="$PWD/../.work/linux-target"
 sysroot="$CARGO_TARGET_DIR/link/$arch"
 bash linux/inputs.sh "$arch" "$sysroot"
+lds="$sysroot/strip-eh.lds"
+printf 'SECTIONS { /DISCARD/ : { *(.eh_frame) *(.eh_frame_hdr) *(.comment) } } INSERT AFTER .text;\n' > "$lds"
 export CARGO_BUILD_JOBS=3
-export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/home/build"$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"$'\x1f'"--remap-path-prefix=$PWD=/iris-games/native"$'\x1f'"--remap-path-prefix=$CARGO_TARGET_DIR=/target"
+export CARGO_ENCODED_RUSTFLAGS="-Cforce-unwind-tables=no"$'\x1f'"-Clink-arg=-Wl,--no-eh-frame-hdr"$'\x1f'"-Clink-arg=-Wl,-T,$lds"$'\x1f'"--remap-path-prefix=$HOME=/home/build"$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"$'\x1f'"--remap-path-prefix=$PWD=/iris-games/native"$'\x1f'"--remap-path-prefix=$CARGO_TARGET_DIR=/target"
 export CFLAGS="-ffile-prefix-map=$HOME=/home/build -ffile-prefix-map=$PWD=/iris-games/native"
 export CXXFLAGS="$CFLAGS"
 export PKG_CONFIG_ALLOW_CROSS=1

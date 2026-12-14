@@ -30,6 +30,9 @@ $cargoHome = if ($env:CARGO_HOME) { [IO.Path]::GetFullPath($env:CARGO_HOME) } el
 $env:CARGO_ENCODED_RUSTFLAGS = @(
     '-Ctarget-feature=+crt-static'
     '-Clink-arg=/Brepro'
+    '-Clink-arg=/DEBUG:NONE'
+    '-Clink-arg=/OPT:REF'
+    '-Clink-arg=/OPT:ICF'
     "-Lnative=$sdl"
     "--remap-path-prefix=$native=/iris-games/native"
     "--remap-path-prefix=$cargoHome=/cargo"
