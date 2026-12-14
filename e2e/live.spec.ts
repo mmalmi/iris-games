@@ -135,8 +135,10 @@ for (const [visibility, game] of [
         writeFileSync(join(dir, 'game.wasm'), files['game.wasm'])
         const hostNetwork = await isolate(page.context(), baseURL!, seed.url, relay)
         const viewerNetwork = await isolate(guest, baseURL!, seed.url, relay)
-        await page.goto('/')
-        await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+        // Load the local picker without starting the store's relay discovery.
+        // Its background reconnects would mask sockets from the stream dialog.
+        await page.goto('/#/settings')
+        await expect(page.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page')
         await page.locator('input[webkitdirectory]').setInputFiles(dir)
         await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
         hostNetwork.sockets.length = 0
