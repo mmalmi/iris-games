@@ -6,15 +6,16 @@ settings:
 
 overrides:
   '@fips/core': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz
-  '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.9/fips-tcp-0.2.9.tgz
+  '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
   '@fips/transport-webrtc': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz
   '@fips/transport-websocket': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-websocket-0.0.26.tgz
   '@hashtree/collection': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz
   '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz
+  '@hashtree/fips-transport': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-fips-transport-0.5.13.tgz
   '@hashtree/index': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz
-  '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-nostr-0.2.17.tgz
-  '@hashtree/nostr-pubsub': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.75/hashtree-nostr-pubsub-0.1.22.tgz
-  nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.53/nostr-pubsub-0.5.53.tgz
+  '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz
+  '@hashtree/nostr-pubsub': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz
+  nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz
   nostr-pubsub-reconcile: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-reconcile-ts-v0.1.3/nostr-pubsub-reconcile-0.1.3.tgz
 
 importers:
@@ -25,8 +26,8 @@ importers:
         specifier: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz
         version: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz
       '@fips/tcp':
-        specifier: https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.9/fips-tcp-0.2.9.tgz
-        version: https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.9/fips-tcp-0.2.9.tgz
+        specifier: https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
+        version: https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
       '@fips/transport-webrtc':
         specifier: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz
         version: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz
@@ -40,14 +41,14 @@ importers:
         specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz
         version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz
       '@hashtree/fips-transport':
-        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-fips-transport-0.5.12.tgz
-        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-fips-transport-0.5.12.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz)(nostr-tools@2.26.1(typescript@5.9.3))
+        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-fips-transport-0.5.13.tgz
+        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-fips-transport-0.5.13.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz)(nostr-tools@2.26.1(typescript@5.9.3))
       '@hashtree/nostr':
-        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-nostr-0.2.17.tgz
-        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-nostr-0.2.17.tgz(typescript@5.9.3)
+        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz
+        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz(typescript@5.9.3)
       '@hashtree/nostr-pubsub':
-        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.75/hashtree-nostr-pubsub-0.1.22.tgz
-        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.75/hashtree-nostr-pubsub-0.1.22.tgz(nostr-tools@2.26.1(typescript@5.9.3))(typescript@5.9.3)
+        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz
+        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz(nostr-tools@2.26.1(typescript@5.9.3))(typescript@5.9.3)
       '@iris/calls':
         specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.38/iris-calls-0.1.3.tgz
         version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.38/iris-calls-0.1.3.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@noble/hashes@2.0.1)(nostr-tools@2.26.1(typescript@5.9.3))
@@ -61,8 +62,8 @@ importers:
         specifier: 2.0.1
         version: 2.0.1
       nostr-pubsub:
-        specifier: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.53/nostr-pubsub-0.5.53.tgz
-        version: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.53/nostr-pubsub-0.5.53.tgz(nostr-tools@2.26.1(typescript@5.9.3))
+        specifier: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz
+        version: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(typescript@5.9.3))
       nostr-social-graph:
         specifier: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz
         version: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(typescript@5.9.3)
@@ -260,9 +261,9 @@ packages:
     resolution: {integrity: sha512-jJYhFLNAUEGuz6mgsgQ+NiRdw2hKRcHfsjLSTVDC8TB3y8t4tM/VNeCkurE+C51fVQ/ggGW3UxVgbmImJ9x1jw==, tarball: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz}
     version: 0.0.68
 
-  '@fips/tcp@https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.9/fips-tcp-0.2.9.tgz':
-    resolution: {tarball: https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.9/fips-tcp-0.2.9.tgz}
-    version: 0.2.9
+  '@fips/tcp@https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz':
+    resolution: {integrity: sha512-wO58RlNYQJLPWAAiOiVsRut9snWgH5BtViONazcz2rCkjH4KktWDp1AQKlT6IQ3e5CKU8ev1MGpNfbbdgQo5fA==, tarball: https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz}
+    version: 0.2.10
 
   '@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz':
     resolution: {integrity: sha512-eRMJEh0syUEu7iR5xz5nVbiE1kQPTJuwjGyEOBA6sL1C78KbiBFvhcY/17bB6YQP8adi1Uv9gXfge3sZMBkjxA==, tarball: https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz}
@@ -283,9 +284,9 @@ packages:
     resolution: {integrity: sha512-TEj6L70hZrOkymftVo08UQSd0HQHz+R7BFYel1XrL/RJTnq2hAmbRYMVSHhCzyh2HPK489hO4GlYwP7Jubqlvg==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz}
     version: 0.4.6
 
-  '@hashtree/fips-transport@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-fips-transport-0.5.12.tgz':
-    resolution: {tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-fips-transport-0.5.12.tgz}
-    version: 0.5.12
+  '@hashtree/fips-transport@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-fips-transport-0.5.13.tgz':
+    resolution: {integrity: sha512-cHMFvqpiPqRIvZFydQlje7W0UNgD2JcSKyeYkZjZ7xY12pmHzQEtEZg1BNco8clIE1/lERUl0etL/X3AqE/CVg==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-fips-transport-0.5.13.tgz}
+    version: 0.5.13
     peerDependencies:
       '@fips/core': '>=0.0.62'
       '@fips/transport-webrtc': '>=0.0.66'
@@ -294,15 +295,15 @@ packages:
     resolution: {tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz}
     version: 0.1.23
 
-  '@hashtree/nostr-pubsub@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.75/hashtree-nostr-pubsub-0.1.22.tgz':
-    resolution: {integrity: sha512-IrnhcDe1FsrU7pTn1HR8TnyeE26cd1SRjRY7lcMhCSZgrnrw9f/Dn8C9qiHuJODYZumEy3F3fT0AZW4bDjf4zA==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.75/hashtree-nostr-pubsub-0.1.22.tgz}
-    version: 0.1.22
+  '@hashtree/nostr-pubsub@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz':
+    resolution: {integrity: sha512-5gttW8xxOU8s+i0VzimeeoBBkFTrnEeLdBLXEy0jKO1aixK8Gx+SIZjMH5uLILcd2/u7eQGt81A5yEOdOOwT/g==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz}
+    version: 0.1.23
     peerDependencies:
       nostr-tools: '>=2.18.2 <3'
 
-  '@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-nostr-0.2.17.tgz':
-    resolution: {tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-nostr-0.2.17.tgz}
-    version: 0.2.17
+  '@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz':
+    resolution: {integrity: sha512-VGorBYNsLBZp4arOzaq1rycd4yFp5JLwxdkVTNZg1HV8o/5PiSpLZR1tQd6iLayRyDPVeIbphZzn/cLqRkoftw==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz}
+    version: 0.2.18
 
   '@iris/calls@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.38/iris-calls-0.1.3.tgz':
     resolution: {integrity: sha512-gVLA7HHWuXOWGxNyIEmXOz5G4k27o1G90PG20y6XiA1iZ8oUMa8nSEW8YkIjMnZsgo+Gkq/QCehJQR8myn/JrQ==, tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.38/iris-calls-0.1.3.tgz}
@@ -665,9 +666,9 @@ packages:
     resolution: {tarball: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-reconcile-ts-v0.1.3/nostr-pubsub-reconcile-0.1.3.tgz}
     version: 0.1.3
 
-  nostr-pubsub@https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.53/nostr-pubsub-0.5.53.tgz:
-    resolution: {integrity: sha512-coenCG4rJtwZXc7nODi30yxB/Xz3Phr/kheO6Z/PBAuXFuES/qitjwfvaJYRRjyExSL+fWUjf4S+Eo6IrCs2BA==, tarball: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.53/nostr-pubsub-0.5.53.tgz}
-    version: 0.5.53
+  nostr-pubsub@https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz:
+    resolution: {integrity: sha512-o1zMXzETK6z3EEwMCv70EVN99X9U+l5jp0Kwd0rVtJejQM/4eauluHUePyLqsRyy1Hyz2TwQC3e6kK3Qj3nJTg==, tarball: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz}
+    version: 0.5.55
     peerDependencies:
       nostr-tools: '>=2.23.3 <3'
 
@@ -909,7 +910,7 @@ snapshots:
       '@noble/curves': 1.9.7
       '@noble/hashes': 1.8.2
 
-  '@fips/tcp@https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.9/fips-tcp-0.2.9.tgz': {}
+  '@fips/tcp@https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz': {}
 
   '@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz':
     dependencies:
@@ -932,14 +933,14 @@ snapshots:
       '@noble/hashes': 2.0.1
       '@scure/base': 2.5.1
 
-  '@hashtree/fips-transport@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-fips-transport-0.5.12.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz)(nostr-tools@2.26.1(typescript@5.9.3))':
+  '@hashtree/fips-transport@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-fips-transport-0.5.13.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz)(nostr-tools@2.26.1(typescript@5.9.3))':
     dependencies:
       '@fips/core': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz
-      '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.9/fips-tcp-0.2.9.tgz
+      '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
       '@fips/transport-webrtc': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz
       '@fips/transport-websocket': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-websocket-0.0.26.tgz
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz
-      nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.53/nostr-pubsub-0.5.53.tgz(nostr-tools@2.26.1(typescript@5.9.3))
+      nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(typescript@5.9.3))
     transitivePeerDependencies:
       - nostr-tools
 
@@ -947,17 +948,17 @@ snapshots:
     dependencies:
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz
 
-  '@hashtree/nostr-pubsub@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.75/hashtree-nostr-pubsub-0.1.22.tgz(nostr-tools@2.26.1(typescript@5.9.3))(typescript@5.9.3)':
+  '@hashtree/nostr-pubsub@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz(nostr-tools@2.26.1(typescript@5.9.3))(typescript@5.9.3)':
     dependencies:
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz
-      '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-nostr-0.2.17.tgz(typescript@5.9.3)
-      nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.53/nostr-pubsub-0.5.53.tgz(nostr-tools@2.26.1(typescript@5.9.3))
+      '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz(typescript@5.9.3)
+      nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(typescript@5.9.3))
       nostr-tools: 2.26.1(typescript@5.9.3)
     transitivePeerDependencies:
       - nostr-wasm
       - typescript
 
-  '@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.76/hashtree-nostr-0.2.17.tgz(typescript@5.9.3)':
+  '@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz(typescript@5.9.3)':
     dependencies:
       '@hashtree/collection': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.71/hashtree-core-0.4.6.tgz
@@ -1246,9 +1247,9 @@ snapshots:
 
   nostr-pubsub-reconcile@https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-reconcile-ts-v0.1.3/nostr-pubsub-reconcile-0.1.3.tgz: {}
 
-  nostr-pubsub@https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.53/nostr-pubsub-0.5.53.tgz(nostr-tools@2.26.1(typescript@5.9.3)):
+  nostr-pubsub@https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(typescript@5.9.3)):
     dependencies:
-      '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.9/fips-tcp-0.2.9.tgz
+      '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
       nostr-pubsub-reconcile: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-reconcile-ts-v0.1.3/nostr-pubsub-reconcile-0.1.3.tgz
       nostr-tools: 2.26.1(typescript@5.9.3)
 

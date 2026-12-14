@@ -124,7 +124,7 @@ function createProviderFetcher(
       (htl > 0 ? DEFAULT_P2P_FALLBACK_TIMEOUT_MS : DEFAULT_P2P_DIRECT_TIMEOUT_MS)
     const boundedSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
     try {
-      const data = await provider.fetch(toHex(hash), undefined, htl, boundedSignal)
+      const data = await provider.router.fetch(toHex(hash), undefined, htl, boundedSignal)
       if (!data || data.byteLength <= 0 || data.byteLength > limit) return null
       if (!hashEquals(await sha256(data), hash)) return null
       if (data.byteLength <= MAX_CACHE_BLOCK_BYTES) {
@@ -260,7 +260,9 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
 
     activeProvider = provider
     registerP2PBlockFetcher(createProviderFetcher(provider, blockStore))
-    attachP2PNostrSource(provider.nostrSource)
+    attachP2PNostrSource(provider.nostrSource, {
+      observePeerHint: (peerId) => provider.observePeerHint(peerId),
+    })
 
     unsubPeerEvents = provider.node.on('peer', (_event) => {
       const event = _event as PeerEvent

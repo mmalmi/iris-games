@@ -50,7 +50,54 @@ export async function checkedBlock(
   return data
 }
 
-const servers = ['https://cdn.iris.to', 'https://blossom.primal.net']
+export const DEFAULT_BLOSSOM_SERVERS = ['https://cdn.iris.to', 'https://blossom.primal.net'] as const
+
+let blossomServersOverride: readonly string[] | undefined
+
+function normalizeBlossomUrls(values: readonly string[]): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of values) {
+    const trimmed = raw.trim().replace(/\/+$/, '')
+    if (!trimmed) continue
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue
+      const normalized = parsed.toString().replace(/\/+$/, '')
+      if (!seen.has(normalized)) {
+        seen.add(normalized)
+        out.push(normalized)
+      }
+    } catch {
+      /* Ignore malformed server entries. */
+    }
+  }
+  return out
+}
+
+/**
+ * Resolve configured Blossom mirrors:
+ * - Unset (`undefined` / `null`): use public defaults (`cdn.iris.to`, `blossom.primal.net`).
+ * - Explicitly empty (`""` or whitespace): return `[]` (Blossom-free P2P mode).
+ * - Comma-separated URLs: return normalized HTTP(S) mirror URLs.
+ */
+export function resolveBlossomServers(raw?: string | null): string[] {
+  if (raw === undefined || raw === null) return [...DEFAULT_BLOSSOM_SERVERS]
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  return normalizeBlossomUrls(trimmed.split(','))
+}
+
+/** Explicitly override Blossom mirror URLs (pass `[]` for Blossom-free mode, `undefined` to restore defaults/env). */
+export function setBlossomServersOverride(servers: readonly string[] | undefined): void {
+  blossomServersOverride = servers === undefined ? undefined : normalizeBlossomUrls(servers)
+}
+
+export function getBlossomServers(): string[] {
+  if (blossomServersOverride !== undefined) return [...blossomServersOverride]
+  const envRaw = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_BLOSSOM_SERVERS
+  return resolveBlossomServers(envRaw)
+}
 
 /**
  * Fetch a hash-verified Hashtree block by hash:
@@ -92,7 +139,7 @@ export async function remoteBlock(
   }
 
   const hex = toHex(hash)
-  for (const server of servers) {
+  for (const server of getBlossomServers()) {
     for (const suffix of ['.bin', '']) {
       signal.throwIfAborted()
       try {

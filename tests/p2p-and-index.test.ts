@@ -23,7 +23,14 @@ import {
   isIndexableNostrFilter,
   isPublicP2PEvent,
 } from '../src/p2p-policy.ts'
-import { registerP2PBlockFetcher, remoteBlock } from '../src/pack.ts'
+import {
+  DEFAULT_BLOSSOM_SERVERS,
+  getBlossomServers,
+  registerP2PBlockFetcher,
+  remoteBlock,
+  resolveBlossomServers,
+  setBlossomServersOverride,
+} from '../src/pack.ts'
 import {
   HASHTREE_INDEX_NAME,
   attachP2PNostrSource,
@@ -44,6 +51,7 @@ import { catalog, json, upload } from './haps-fixture.ts'
 
 afterEach(async () => {
   registerP2PBlockFetcher(null)
+  setBlossomServersOverride(undefined)
   resetSharedBlockCacheForTests(undefined)
   await resetNostrBusForTests()
   useNostrWebSocketImplementation(undefined)
@@ -575,6 +583,176 @@ test('real P2P nostr-pubsub client supports query, live subscribe, and publish w
     )
     const privPub = await publishPublicNostr(privateSave)
     assert.equal(privPub.p2pAccepted, false)
+  } finally {
+    feedA.close()
+    feedB.close()
+    await clientA.stop()
+    await clientB.stop()
+  }
+})
+
+test('pack.ts keeps public Blossom defaults intact and allows explicit Blossom-free mode', async () => {
+  assert.deepEqual(resolveBlossomServers(undefined), [...DEFAULT_BLOSSOM_SERVERS])
+  assert.deepEqual(resolveBlossomServers(null), [...DEFAULT_BLOSSOM_SERVERS])
+  assert.deepEqual(resolveBlossomServers(''), [])
+  assert.deepEqual(resolveBlossomServers('   '), [])
+  assert.deepEqual(resolveBlossomServers('https://mirror.example/'), ['https://mirror.example'])
+  assert.deepEqual(getBlossomServers(), [...DEFAULT_BLOSSOM_SERVERS])
+
+  const cache = new BoundedBlockStore({ useIndexedDb: false, maxRamBytes: 1024 * 1024, maxIdbBytes: 0 })
+  resetSharedBlockCacheForTests(cache)
+  setBlossomServersOverride([])
+  assert.deepEqual(getBlossomServers(), [])
+
+  const block = new TextEncoder().encode('pure-p2p-htl2-block')
+  const hash = await sha256(block)
+  const httpCalls: string[] = []
+  const p2pHtls: Array<number | undefined> = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    httpCalls.push(String(input))
+    return new Response(null, { status: 500 })
+  }) as typeof fetch
+
+  try {
+    registerP2PBlockFetcher(async (_hash, _limit, _signal, opts) => {
+      p2pHtls.push(opts?.htl)
+      return opts?.htl === 2 ? block : null
+    })
+    const got = await remoteBlock(hash, 1024, new AbortController().signal)
+    assert.deepEqual(got, block)
+    assert.deepEqual(httpCalls, [])
+    assert.deepEqual(p2pHtls, [0, 2])
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('nostr-bus invokes observePeerHint when IndexRootResolver receives kind 30064/30078 roots over P2P', async () => {
+  const idA = await generateIdentity()
+  const idB = await generateIdentity()
+  const peerA = fipsToHex(idA.publicKey)
+  const peerB = fipsToHex(idB.publicKey)
+  const { makeEndpoint } = createMemoryFipsPair()
+
+  const clientA = new FipsNostrPubsubClient({
+    node: makeEndpoint(peerA),
+    localPeerId: peerA,
+    peers: () => [peerB],
+    allowedKinds: [...PUBLIC_P2P_NOSTR_KINDS],
+    limits: { maxHops: 3, maxReplayEvents: 16, maxCachedEvents: 64 },
+  }).start()
+  const clientB = new FipsNostrPubsubClient({
+    node: makeEndpoint(peerB),
+    localPeerId: peerB,
+    peers: () => [peerA],
+    allowedKinds: [...PUBLIC_P2P_NOSTR_KINDS],
+    limits: { maxHops: 3, maxReplayEvents: 16, maxCachedEvents: 64 },
+  }).start()
+
+  const feedA = await openPublicPeerFeedSource(new FipsNostrPubsubEventSource(clientA), {
+    type: 'latest',
+    kinds: [...PUBLIC_P2P_NOSTR_KINDS],
+  })
+  const feedB = await openPublicPeerFeedSource(new FipsNostrPubsubEventSource(clientB), {
+    type: 'latest',
+    kinds: [...PUBLIC_P2P_NOSTR_KINDS],
+  })
+
+  try {
+    const indexAuthorSk = generateSecretKey()
+    const indexAuthor = getPublicKey(indexAuthorSk)
+    const authorSk = generateSecretKey()
+    const authorPk = getPublicKey(authorSk)
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    const profileEvent = finalizeEvent(
+      {
+        kind: 0,
+        created_at: nowSec,
+        tags: [],
+        content: JSON.stringify({ name: 'Peer Root Studio' }),
+      },
+      authorSk,
+    )
+    const indexBlocks = new MemoryStore()
+    const eventStore = new NostrEventStore(indexBlocks)
+    const rootCid = await eventStore.build(null, [profileEvent])
+    assert.ok(rootCid)
+
+    // Test both kind 30078 (legacy) and newer kind 30064 root announcements over P2P.
+    const root30078 = finalizeEvent(
+      {
+        kind: 30078,
+        created_at: nowSec - 10,
+        tags: [
+          ['d', HASHTREE_INDEX_NAME],
+          ['l', 'hashtree'],
+          ['hash', toHex(rootCid.hash)],
+          ...(rootCid.key ? [['key', toHex(rootCid.key)]] : []),
+        ],
+        content: '',
+      },
+      indexAuthorSk,
+    )
+    const root30064 = finalizeEvent(
+      {
+        kind: HASHTREE_ROOT_KIND,
+        created_at: nowSec,
+        tags: [
+          ['d', HASHTREE_INDEX_NAME],
+          ['l', 'hashtree'],
+          ['hash', toHex(rootCid.hash)],
+          ...(rootCid.key ? [['key', toHex(rootCid.key)]] : []),
+        ],
+        content: '',
+      },
+      indexAuthorSk,
+    )
+
+    useNostrWebSocketImplementation(
+      class {
+        static readonly OPEN = 1
+        readyState = 3
+        onclose?: () => void
+        constructor(_url: string) {
+          queueMicrotask(() => this.onclose?.())
+        }
+        send() {}
+        close() {}
+      } as unknown as typeof WebSocket,
+    )
+    const hints: Array<string | undefined> = []
+    configureNostrBusForTests({
+      indexAuthor,
+      indexEnabled: true,
+      indexBlockReader: async (hash: Hash) => {
+        const data = await indexBlocks.get(hash)
+        if (!data) throw Error('missing index block')
+        return data
+      },
+    })
+    attachP2PNostrSource(feedB, {
+      observePeerHint: (peerId) => {
+        hints.push(peerId)
+      },
+    })
+    // Initialize runtime so rootResolver is created and listening.
+    await queryPublicNostr([{ kinds: [0], authors: [authorPk], limit: 1 }], { timeoutMs: 150 })
+
+    await feedA.publish!(root30078 as NostrEvent, { id: 'peer-a', kind: 'local-index' })
+    await feedA.publish!(root30064 as NostrEvent, { id: 'peer-a', kind: 'local-index' })
+
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline && hints.length < 2) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.ok(hints.length >= 2, `Expected peer hints for both 30078 and 30064 roots, got ${hints.length}`)
+    assert.ok(hints.every((h) => h === peerA), `Expected hints to match peerA (${peerA}), got ${JSON.stringify(hints)}`)
+
+    const profiles = await queryPublicNostr([{ kinds: [0], authors: [authorPk], limit: 1 }])
+    assert.equal(profiles.events.length, 1)
+    assert.equal(JSON.parse(profiles.events[0].content).name, 'Peer Root Studio')
   } finally {
     feedA.close()
     feedB.close()

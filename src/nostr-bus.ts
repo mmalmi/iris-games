@@ -25,6 +25,7 @@ import {
 } from './p2p-policy.ts'
 
 export const HASHTREE_INDEX_ROOT_KIND = 30064
+export const HASHTREE_INDEX_ROOT_KINDS = [30064, 30078] as const
 export const HASHTREE_INDEX_ARCHIVE_AUTHOR =
   '2431b9cfad1ed9d0e5fb6204931784fab5eb7e77110e29c07a243e772cd34041'
 export const HASHTREE_INDEX_NAME = 'nostr-event-index'
@@ -41,6 +42,7 @@ const MAX_SEEDED_EVENTS = 32
 let runtime: NostrRuntime | null = null
 const scopedRuntimes = new Set<NostrRuntime>()
 let p2pSource: RuntimeSource | null = null
+let p2pPeerHintObserver: ((peerId: string | undefined) => void) | null = null
 let customWebSocket: typeof WebSocket | undefined
 let indexAuthorOverride: string | undefined
 let indexEnabledOverride: boolean | undefined
@@ -63,8 +65,25 @@ function isDefaultRelays(list?: readonly string[]): boolean {
   return a.length === b.length && a.every((url, idx) => url === b[idx])
 }
 
+function isIndexRootCandidate(event: NostrEvent, author: string): boolean {
+  if (!HASHTREE_INDEX_ROOT_KINDS.includes(event.kind as (typeof HASHTREE_INDEX_ROOT_KINDS)[number])) {
+    return false
+  }
+  if (event.pubkey !== author) return false
+  const dTags = event.tags.filter((t) => t[0] === 'd')
+  return dTags.length === 1 && dTags[0][1] === HASHTREE_INDEX_NAME
+}
+
+function extractFipsPeerHint(source?: { kind?: string; id?: string } | string): string | undefined {
+  if (!source) return undefined
+  if (typeof source === 'object') {
+    return source.kind === 'fips-endpoint' && source.id ? source.id : undefined
+  }
+  return /^(02|03)?[0-9a-f]{64}$/i.test(source) ? source : undefined
+}
+
 /**
- * Watches signed kind-30078 `nostr-event-index` roots from both fixed relays AND P2P nostr-pubsub peers
+ * Watches signed kind-30064/30078 `nostr-event-index` roots from both fixed relays AND P2P nostr-pubsub peers
  * (without recursing into the hashtree-index source itself).
  */
 class IndexRootResolver {
@@ -82,11 +101,10 @@ class IndexRootResolver {
     this.partitionId = `${author}/${HASHTREE_INDEX_NAME}`
   }
 
-  ingest(event: NostrEvent): void {
+  ingest(event: NostrEvent, peerHint?: string): void {
     if (this.closed) return
-    if (event.kind !== HASHTREE_INDEX_ROOT_KIND || event.pubkey !== this.author) return
-    const dTags = event.tags.filter((t) => t[0] === 'd')
-    if (dTags.length !== 1 || dTags[0][1] !== HASHTREE_INDEX_NAME) return
+    if (!isIndexRootCandidate(event, this.author)) return
+    if (peerHint) p2pPeerHintObserver?.(peerHint)
     if (
       this.latest &&
       (this.latest.created_at > event.created_at ||
@@ -127,7 +145,7 @@ class IndexRootResolver {
 
     if (!this.ready) {
       const filters: NostrFilter[] = [
-        { kinds: [HASHTREE_INDEX_ROOT_KIND], authors: [this.author], '#d': [HASHTREE_INDEX_NAME], limit: 1 },
+        { kinds: [...HASHTREE_INDEX_ROOT_KINDS], authors: [this.author], '#d': [HASHTREE_INDEX_NAME], limit: 1 },
       ]
       this.ready = new Promise<void>((resolve) => {
         let settled = false
@@ -140,8 +158,8 @@ class IndexRootResolver {
         this.sub = rt.subscribe(
           filters,
           {
-            onEvent: (event) => {
-              this.ingest(event)
+            onEvent: (event, info) => {
+              this.ingest(event, extractFipsPeerHint(info.source))
               if (this.latest) done()
             },
             onEose: done,
@@ -309,9 +327,15 @@ function attachP2PRootListener(source: RuntimeSource): void {
   let handle: { close(): void } | undefined
   void Promise.resolve(
     source.subscribe(
-      [{ kinds: [HASHTREE_INDEX_ROOT_KIND], authors: [author], '#d': [HASHTREE_INDEX_NAME] }],
-      ({ event }) => {
-        if (!closed) rootResolver?.ingest(event)
+      [{ kinds: [...HASHTREE_INDEX_ROOT_KINDS], authors: [author], '#d': [HASHTREE_INDEX_NAME] }],
+      (record) => {
+        if (closed) return
+        const peerHint = extractFipsPeerHint(record.source)
+        if (rootResolver) {
+          rootResolver.ingest(record.event, peerHint)
+        } else if (peerHint && isIndexRootCandidate(record.event, author)) {
+          p2pPeerHintObserver?.(peerHint)
+        }
       },
     ),
   )
@@ -358,8 +382,16 @@ function closeScopedRuntime(scoped: NostrRuntime): void {
   void scoped.close().catch(() => {})
 }
 
-export function attachP2PNostrSource(source: RuntimeSource): void {
+export interface AttachP2PNostrSourceOptions {
+  observePeerHint?: (peerId: string | undefined) => void
+}
+
+export function attachP2PNostrSource(
+  source: RuntimeSource,
+  options?: AttachP2PNostrSourceOptions,
+): void {
   p2pSource = source
+  p2pPeerHintObserver = options?.observePeerHint ?? null
   attachP2PRootListener(source)
   if (runtime) {
     runtime.addSource(source)
@@ -372,6 +404,7 @@ export function attachP2PNostrSource(source: RuntimeSource): void {
 export function detachP2PNostrSource(): void {
   p2pRootSubCleanup?.()
   p2pRootSubCleanup = null
+  p2pPeerHintObserver = null
   const prevId = p2pSource?.id ?? P2P_NOSTR_SOURCE_ID
   p2pSource = null
   if (runtime) {
@@ -662,6 +695,7 @@ export async function resetNostrBusForTests(): Promise<void> {
   const prevScoped = [...scopedRuntimes]
   scopedRuntimes.clear()
   p2pSource = null
+  p2pPeerHintObserver = null
   indexAuthorOverride = undefined
   indexEnabledOverride = undefined
   indexBlockReaderOverride = undefined
