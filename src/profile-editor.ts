@@ -573,7 +573,11 @@ export async function fetchLatestProfileEvent(
     return isBoundedProfileEvent(ev) && verifyEvent(ev)
   }
 
-  const abort = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+  const localAbort = new AbortController()
+  const onParentAbort = () => localAbort.abort(signal.reason)
+  signal.addEventListener('abort', onParentAbort, { once: true })
+  const timer = setTimeout(() => localAbort.abort(new DOMException('Profile read timed out', 'TimeoutError')), timeoutMs)
+  const abort = localAbort.signal
   let sub: ReturnType<InstanceType<typeof SimplePool>['subscribe']> | undefined
   try {
     await new Promise<void>((resolve) => {
@@ -596,7 +600,9 @@ export async function fetchLatestProfileEvent(
             if (isNewerEvent(ev, newest)) newest = ev
           },
           oneose() {
-            settled = true
+            if ([...pool.listConnectionStatus().values()].some(Boolean)) {
+              settled = true
+            }
             finish()
           },
           onclose: finish,
@@ -604,6 +610,8 @@ export async function fetchLatestProfileEvent(
       )
     })
   } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', onParentAbort)
     await sub?.close()
     await Promise.resolve()
     pool.destroy()
@@ -643,59 +651,67 @@ export async function saveProfile(
     throw new Error('Sign in to edit your profile.')
   }
   const relays = options?.relays ?? directoryRelays
-  const signal = options?.signal ?? AbortSignal.timeout(12_000)
+  const ownedAbort = options?.signal ? null : new AbortController()
+  const ownedTimer = ownedAbort
+    ? setTimeout(() => ownedAbort.abort(new DOMException('Profile save timed out', 'TimeoutError')), 12_000)
+    : null
+  const signal = options?.signal ?? ownedAbort!.signal
 
-  const { event: remote, settled } = await fetchLatestProfileEvent(
-    viewer,
-    signal,
-    relays,
-    options?.readTimeoutMs ?? 4000,
-  )
-  const provided =
-    options?.baseEvent && options.baseEvent.kind === 0 && options.baseEvent.pubkey === viewer && verifyEvent(options.baseEvent)
-      ? options.baseEvent
-      : null
-  const base = remote && isNewerEvent(remote, provided) ? remote : provided
-
-  // Refuse to fabricate a blank profile if relays never answered and we have no verified base event.
-  if (!base && !settled) {
-    throw new Error('Couldn’t load your current profile. Try again when relays are reachable.')
-  }
-
-  const draft = buildSimpleProfileDraft(base, edits)
-  const signer = options?.signer ?? (await resolveBrowserSigner(viewer))
-  if (!signer || signer.pubkey !== viewer) {
-    throw new Error('Sign in to save your profile.')
-  }
-  const signed = await signer.signEvent(draft)
-  signal.throwIfAborted()
-  if (!signed || signed.kind !== 0 || signed.pubkey !== viewer || !verifyEvent(signed)) {
-    throw new Error('Couldn’t sign the profile update.')
-  }
-
-  const pool = new SimplePool({ enableReconnect: false })
-  let published = false
   try {
-    const results = await Promise.allSettled(pool.publish([...relays], signed))
-    published = results.some((r) => r.status === 'fulfilled')
+    const { event: remote, settled } = await fetchLatestProfileEvent(
+      viewer,
+      signal,
+      relays,
+      options?.readTimeoutMs ?? 4000,
+    )
+    const provided =
+      options?.baseEvent && options.baseEvent.kind === 0 && options.baseEvent.pubkey === viewer && verifyEvent(options.baseEvent)
+        ? options.baseEvent
+        : null
+    const base = remote && isNewerEvent(remote, provided) ? remote : provided
+
+    // Refuse to fabricate a blank profile if relays never answered and we have no verified base event.
+    if (!base && !settled) {
+      throw new Error('Couldn’t load your current profile. Try again when relays are reachable.')
+    }
+
+    const draft = buildSimpleProfileDraft(base, edits)
+    const signer = options?.signer ?? (await resolveBrowserSigner(viewer))
+    if (!signer || signer.pubkey !== viewer) {
+      throw new Error('Sign in to save your profile.')
+    }
+    const signed = await signer.signEvent(draft)
+    signal.throwIfAborted()
+    if (!signed || signed.kind !== 0 || signed.pubkey !== viewer || !verifyEvent(signed)) {
+      throw new Error('Couldn’t sign the profile update.')
+    }
+
+    const pool = new SimplePool({ enableReconnect: false })
+    let published = false
+    try {
+      const results = await Promise.allSettled(pool.publish([...relays], signed))
+      published = results.some((r) => r.status === 'fulfilled')
+    } finally {
+      pool.destroy()
+    }
+    if (!published) {
+      throw new Error('Couldn’t publish your profile to relays.')
+    }
+
+    if (options?.ingest) {
+      await options.ingest(signed)
+    } else {
+      const { ingestProfileEvent } = await import('./publisher-directory.ts')
+      await ingestProfileEvent(signed)
+    }
+
+    const parsedFields = parseSimpleProfileFields(signed)
+    if (parsedFields?.name) {
+      void syncSharedAccountName(viewer, parsedFields.name)
+    }
+
+    return signed
   } finally {
-    pool.destroy()
+    if (ownedTimer) clearTimeout(ownedTimer)
   }
-  if (!published) {
-    throw new Error('Couldn’t publish your profile to relays.')
-  }
-
-  if (options?.ingest) {
-    await options.ingest(signed)
-  } else {
-    const { ingestProfileEvent } = await import('./publisher-directory.ts')
-    await ingestProfileEvent(signed)
-  }
-
-  const parsedFields = parseSimpleProfileFields(signed)
-  if (parsedFields?.name) {
-    void syncSharedAccountName(viewer, parsedFields.name)
-  }
-
-  return signed
 }

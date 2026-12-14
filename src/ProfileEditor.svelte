@@ -17,7 +17,7 @@
     uploadProfilePicture,
     type SimpleProfileFields,
   } from './profile-editor'
-  import { publisherDirectory } from './publisher-directory'
+  import { ingestProfileEvent, publisherDirectory } from './publisher-directory'
   import { sanitizePictureUrl } from './publisher-trust'
 
   interface Props {
@@ -116,6 +116,7 @@
       .then(({ event }) => {
         if (controller.signal.aborted || pubkey !== targetPubkey) return
         baseEvent = event
+        if (event) void ingestProfileEvent(event)
         const parsed = parseSimpleProfileFields(event)
         if (!parsed) {
           malformed = true
@@ -432,6 +433,7 @@
     flex: 0 0 auto;
     width: 56px;
     height: 56px;
+    margin-top: 8px;
     border-radius: 50%;
     overflow: hidden;
     background: #0e1020;
@@ -602,6 +604,7 @@
     }
     .avatar-preview {
       align-self: flex-start;
+      margin-top: 0;
     }
     .url-row {
       flex-wrap: wrap;
