@@ -58,7 +58,6 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
         `export const abiHtml = ${JSON.stringify(guideData.abiHtml)}`,
         `export const createUrl = ${JSON.stringify(guideData.createUrl)}`,
         `export const agentPrompt = ${JSON.stringify(guideData.agentPrompt)}`,
-        `export const repoUrl = ${JSON.stringify(guideData.repoUrl)}`,
       ].join('\n')
     },
     config: () => ({

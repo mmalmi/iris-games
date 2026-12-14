@@ -1,81 +1,82 @@
-# Generic `wasm-v1` Sandbox & P2P Multiplayer ABI
+# wasm-v1 reference
 
-`wasm-v1` lets any 2D or 3D game ship as a self-contained Haps package (`target = "iris-game-v1"`) with **zero host imports**, **no JavaScript**, and **browser-hosted P2P multiplayer** over FIPS.
+Iris runs your module in a worker. Your game reads input and writes commands in its own memory. Iris handles rendering, sound, storage and connections. Games cannot choose network endpoints.
 
-## Package layout
+## Files and limits
 
-```text
-my-game/
-  haps.toml
-  game.json             # <= 4 KiB
-  game.wasm             # <= 4 MiB, zero imports, bounded unshared 32-bit memory (<= 128 MiB / 2048 pages)
-  assets/*.png|webp|pak # optional, <= 32 MiB each, <= 48 MiB total (up to 32 assets)
-```
-
-Example `game.json`:
+- `game.json` (≤ 4 KiB) requires `engine`, `title` (1–48 characters) and `objective` (1–120). Unknown fields fail validation.
+- `game.wasm` (≤ 4 MiB) uses numeric WebAssembly with zero imports, no start function, one bounded unshared 32-bit memory (≤ 128 MiB) and at most one bounded funcref table (≤ 4096 entries). See [module checks](../src/wasm-policy.ts).
+- `assets` lists up to 32 unique relative paths such as `assets/tiles.png`. Use lowercase letters, digits, underscores and hyphens, with `.png`, `.webp` or `.pak` extensions. Each file is ≤ 32 MiB and the whole game ≤ 48 MiB. Slots start at 1 in list order.
+- All payload files must be non-executable. Keep source, JavaScript and `haps.toml` outside the payload.
 
 ```json
 {
   "engine": "wasm-v1",
-  "title": "Classic Blocks",
-  "objective": "Explore, build, and host friends directly from your browser.",
-  "multiplayer": true,
-  "netMode": "host",
-  "pointerLock": true,
-  "touchControls": "fps",
-  "assets": [],
-  "controls": [
-    { "action": "Fly", "key": "KeyF" },
-    { "action": "Blocks", "key": "KeyE" }
-  ]
+  "title": "Star Catch",
+  "objective": "Catch five stars in a row.",
+  "controls": [{ "action": "Catch", "key": "Space" }]
 }
 ```
 
-- `netMode`: `"host"` (default host-authoritative `#join=` lobbies), `"mesh"` (hostless CRDT shared worlds `#world=`), or `"elected"` (dynamic host election with live failover).
-- `touchControls`: `"fps"`, `"dpad"`, or `"none"`.
-- Games read physical key bits directly from `InputState.keys_lo`/`keys_hi` (55+ keys including all A–Z, 0–9, arrows, Space, Shift, Ctrl, Tab, Enter, punctuation) and can declare `controls` in `game.json` so Iris Games renders a per-game Controls & Rebinding dialog automatically (stored per game in `localStorage`). During gameplay the Iris Games overlay stays hidden (showing only passive corner notifications for livestreams, chat, invites, and friend requests without stealing focus). `Shift+Tab` toggles focus between the game canvas and the Iris overlay; `Esc` releases pointer lock or closes any open Iris Games dialog first. Plain single-letter shortcuts (`T`, `P`, `J`) are freed for the game during `wasm-v1` play.
+Optional [manifest fields](../src/sandbox/spec.ts) include `controls` for rebinding, `assets`, `pointerLock` and `multiplayer` (both default to false), `touchControls` (`none`, `dpad`, `fps`) and `netMode` (`host`, `mesh`, `elected`). The first mode in each list is the default.
 
-## Required and optional WASM exports
+## Required exports
 
-Compile with Rust (`--target wasm32-unknown-unknown`, `-C link-arg=--max-memory=67108864` or up to `134217728`) or freestanding C. Modules are verified by [src/wasm-policy.ts](../src/wasm-policy.ts) and run in a killable Web Worker ([src/sandbox/worker.ts](../src/sandbox/worker.ts)).
+- `memory` holds the header and all buffers. Offsets and lengths are in bytes unless marked as counts. Use little-endian data and 4-byte alignment for word buffers.
+- `init(seed: i32, role: i32) -> i32` returns the 8-byte-aligned offset of a 128-byte `AbiHeader`. Reserve separate 128-byte input and scene buffers. Zero unused fields.
+- `step(dt_ms: f32) -> i32` reads input, advances the game and fills output buffers. Iris clears output lengths and counts before each step. Combine return flags with bitwise OR. Use 1 to render, 4 to save and 8 to open Multiplayer. For pointer lock, enable `pointerLock` in the manifest and let the player click the canvas.
 
-- `memory` *(required)*: bounded unshared linear memory (<= 2048 pages = 128 MiB).
-- `init(seed: i32, role: i32) -> i32` *(required)*: `role` is `0` (solo), `1` (host), `2` (client), or `3` (mesh). Returns the 8-byte-aligned byte offset of `AbiHeader` in linear memory.
-- `step(dt_ms: f32) -> i32` *(required)*: advances simulation and fills output buffers. Return bitflags: `1` = render frame (`STEP_RENDER`), `2` = pointer lock requested (`STEP_POINTER_LOCK`), `4` = save dirty (`STEP_SAVE_DIRTY`), `8` = open the Multiplayer dialog (`STEP_OPEN_MULTIPLAYER`).
-- `load_save(len: i32) -> i32` and `write_save() -> i32` *(optional)*: save/restore opaque state via `save_ptr`/`save_cap`.
-- `alloc_asset(len: i32) -> i32` and `load_asset(index: i32, ptr: i32, len: i32) -> i32` *(optional)*: receive declared `.pak` binary assets directly into linear memory before `init`.
+## AbiHeader
 
-## `AbiHeader` (128 bytes, little-endian, 8-byte aligned)
+All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 
-| Offset | Field | Meaning |
+| Byte offsets | Fields | Value or limit |
 | --- | --- | --- |
-| 0 | `magic: u32` | `0x5741534D` (`"WASM"`) |
-| 4 | `version: u32` | `1` |
-| 8 | `input_ptr: u32` | 128-byte `InputState` (host writes before `step`) |
-| 12 | `scene_ptr: u32` | 128-byte `SceneState` (WASM writes during `step`) |
-| 16, 20 | `mesh_ops_ptr, mesh_ops_len` | Retained mesh uploads/deletions (`UPLOAD_MESH=1`, `DELETE_MESH=2`) |
-| 24, 28 | `tex_ops_ptr, tex_ops_len` | Procedural RGBA texture uploads (`UPLOAD_TEXTURE=1`, slots `1..63`) |
-| 32, 36 | `draws_ptr, draws_count` | Array of 80-byte `DrawCall` records (up to 8192) |
-| 40, 44 | `hud_ptr, hud_len` | 2D HUD stream (`RECT=1`, `SPRITE=2`, `TEXT=3`, up to 256 KiB) |
-| 48, 52 | `audio_ptr, audio_count` | Array of 20-byte procedural `AudioCue` records (up to 32) |
-| 56, 60, 64 | `net_in_ptr, net_in_cap, net_in_len` | Incoming P2P frames written by host before `step` |
-| 68, 72, 76 | `net_out_ptr, net_out_cap, net_out_len` | Outgoing P2P frames written by WASM during `step` |
-| 80, 84 | `save_ptr, save_cap` | Optional save buffer (<= 4 MiB) |
-| 88, 92, 96 | `pcm_ptr, pcm_frames, pcm_rate` | Optional stereo float32 PCM audio stream (<= 8192 frames/step) |
+| 0, 4 | magic, version | `0x5741534D`, `1` |
+| 8, 12 | input_ptr, scene_ptr | InputState, SceneState |
+| 16, 20 | mesh_ops_ptr, mesh_ops_len | 256 KiB |
+| 24, 28 | tex_ops_ptr, tex_ops_len | 4096 bytes |
+| 32, 36 | draws_ptr, draws_count | 8192 draws, 80 bytes each |
+| 40, 44 | hud_ptr, hud_len | 256 KiB, 2048 commands |
+| 48, 52 | audio_ptr, audio_count | 32 cues, 20 bytes each |
+| 56, 60, 64 | net_in_ptr, net_in_cap, net_in_len | 256 KiB |
+| 68, 72, 76 | net_out_ptr, net_out_cap, net_out_len | 256 KiB |
+| 80, 84 | save_ptr, save_cap | 4 MiB |
+| 88, 92, 96 | pcm_ptr, pcm_frames, pcm_rate | 8192 stereo i16 frames, 8000–48000 Hz |
 
-See [src/sandbox/abi.ts](../src/sandbox/abi.ts) for every struct layout, key bitmask, and constant.
+## InputState
 
-## Vertex & draw format
+| Byte offsets | Fields | Type and meaning |
+| --- | --- | --- |
+| 0, 4, 8 | width, height, dpr | Two u32 CSS pixel counts, then f32 pixel ratio |
+| 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu |
+| 16, 20 | keys_lo, keys_hi | u32 held keys |
+| 24, 28 | keys_pressed_lo, keys_pressed_hi | u32 new presses. Space is mask 16 in the low word |
+| 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | f32 mouse input |
+| 52 | mouse_buttons | u32 held masks 1 left, 2 right, 4 middle. Shift masks left 8 bits for new presses. A tap sets mask 256 with default controls |
+| 56, 60 | touch_move_x, touch_move_y | f32 movement |
+| 64, 68, 72, 76 | role, peer_id, peer_count, connected | u32 session state |
+| 80 | time_ms | f64 elapsed milliseconds |
 
-- Vertex (36 bytes): `pos: [f32; 3]`, `normal: [f32; 3]`, `uv: [f32; 2]`, `rgba: u32` (`0xAABBGGRR`).
-- `DrawCall` (80 bytes): `mesh_id: u32`, `flags: u32` (`bit0=translucent`, `bit1=unlit`, `bit2=double_sided`, `bit3=overlay`, `bit4=alpha_cutout`, `bit5=lines`), `tint_rgba: u32`, `tex_override: u32`, `model: [f32; 16]`.
+## Drawing in 2D
 
-## Browser-hosted P2P multiplayer
+Use CSS pixels from the top left. Leave the scene zeroed for a black background. Append these records at `hud_ptr`, set `hud_len` and return 1. Colors are `u32` in `0xAABBGGRR` order.
 
-When `InputState.flags & 16` is set, a game can offer a Multiplayer menu item. Return `STEP_OPEN_MULTIPLAYER` (8) from `step` on the same frame as the player's key or mouse button press, including a touch action. The player opens its existing dialog only for multiplayer games with focus and no active overlay. Hosting, joining, and sharing still require the player's choices. Older players leave the capability bit clear.
+- **Rectangle** (24 bytes) starts with `u16 op = 1` (HUD_RECT), `u16 reserved = 0`, then four `f32` values (x, y, width, height) and color.
+- **Text** (28 bytes) starts with `u16 op = 3`, `u8 align` (0 left, 1 center, 2 right), `u8 flags` (1 bold, 2 shadow), then three `f32` values (x, y, size), color, `u32` UTF-8 pointer and `u32` byte length (≤ 256).
 
-Games never pick relays, URLs, or peer addresses. When a player hosts from the **Multiplayer** menu, Iris Games starts a FIPS P2P session (`#join=<host-fips-peer>.<secret>` or `#world=<secret>`), sets `InputState.net_role` on the live worker, and forwards framed inbox/outbox packets (supporting both unreliable datagrams and reliable fragmented messages up to 65000 bytes). Joining peers receive the host's `seed` in the handshake and boot the exact same verified `game.wasm` with `role = 2` (or `role = 3` in mesh mode).
+See [Star Catch source](https://games.iris.to/examples/star-catch/game.rs) for a working frame. The [ABI source](https://games.iris.to/docs/wasm-abi.txt) defines key masks and layouts for sprites, scenes, mesh uploads, textures and audio.
 
-## Encrypted Hashtree persistence
+## Drawing in 3D
 
-Games expose opaque save bytes via `write_save()` / `load_save(len)` without storage or network access. Iris Games stores every save as CHK-encrypted Hashtree blocks in IndexedDB (`IdbStore`), and signed-in Iris accounts can optionally push/pull the same encrypted blocks through the `BlossomStore` adapter with a NIP-44 self-encrypted `kind 30078` root pointer or share `#save=nhash1…` snapshots.
+Upload meshes once, then write draw calls each frame. Use column-major matrices.
+
+- **Vertex** (36 bytes) contains eight `f32` values (position xyz, normal xyz, texture uv) and a `u32` color. Indices are `u32`.
+- **DrawCall** (80 bytes) contains four `u32` values (mesh ID, flags, tint, texture override) and a 16-element `f32` model matrix. Flag masks are 1 translucent, 2 unlit, 4 double-sided, 8 overlay, 16 alpha cutout and 32 lines.
+
+## Optional exports and multiplayer
+
+- **Assets** use `alloc_asset(len: i32) -> i32` to reserve bytes for a `.pak` before init. Return the destination offset. Iris copies the bytes and calls `load_asset(slot: i32, ptr: i32, len: i32) -> i32`. Return nonzero on success. Iris loads images as textures.
+- **Saves** use `write_save() -> i32` to write bytes at `save_ptr` and return the length. Iris restores them there before calling `load_save(len: i32) -> i32`. Return nonzero on success.
+- **Multiplayer** roles are 0 solo, 1 host, 2 client and 3 mesh. Read the current role each step. When `flags & 16` is set, return `STEP_OPEN_MULTIPLAYER` (8) on a fresh press to let the player choose a connection.
+- **Network frames** start with a `u16` peer ID (65535 broadcasts), two `u8` fields (incoming kind and flags, outgoing reliable and channel), `u16` payload length and two zero bytes. Append up to 65000 payload bytes and pad to a multiple of four. Incoming kinds are 0 data, 1 join and 2 leave.

@@ -37,7 +37,7 @@ Public chat uses the same address as Iris Video, with kind 30311 live activities
 
 ## Data and trust
 
-[Haps game packages](docs/games.md#publish-with-haps) use `?game=<publisher-npub>/<package-name>` for the latest game. Play links and invitations add `&nhash=…` for the exact files. The store discovers recent listings in the main grid without downloading game payloads until you play, while direct `?game=` play and invite links load and connect automatically. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes, WASM module policy (`wasm-v1` zero-import worker sandbox), and execution limits. A local Haps catalog can contain one game release.
+[Haps game packages](docs/games.md#3-pack-with-haps) use `?game=<publisher-npub>/<package-name>` for the latest game. Play links and invitations add `&nhash=…` for the exact files. The store discovers recent listings in the main grid without downloading game payloads until you play, while direct `?game=` play and invite links load and connect automatically. Games uses its fixed relay list for that lookup and fetches the selected package from public Hashtree mirrors. It requires no sign-in, publisher approval or audit. The host checks file layouts, content hashes, WASM module policy (`wasm-v1` zero-import worker sandbox), and execution limits. A local Haps catalog can contain one game release.
 
 The [library lock](games.lock.json) pins the public package address and Haps file manifest for Pond Hop. The static build reproduces its exact Hashtree objects and serves a checked mirror so Pond Hop can start offline or during mirror outages.
 

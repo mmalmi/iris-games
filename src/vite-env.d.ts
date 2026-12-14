@@ -3,5 +3,4 @@ declare module 'virtual:create-guide' {
   export const abiHtml: string
   export const createUrl: string
   export const agentPrompt: string
-  export const repoUrl: string
 }

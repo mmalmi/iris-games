@@ -1,11 +1,24 @@
 <script lang="ts">
-  import { abiHtml, agentPrompt, createUrl, guideHtml, repoUrl } from 'virtual:create-guide'
+  import { onMount } from 'svelte'
+  import { abiHtml, agentPrompt, createUrl, guideHtml } from 'virtual:create-guide'
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
 
   export let opening = false
   export let error = ''
   export let onOpenFolder: () => void
+
+  let reference: HTMLDetailsElement
+
+  function followAnchor() {
+    const target = document.getElementById(location.hash.slice(1))
+    if (target && reference.contains(target)) {
+      reference.open = true
+      target.scrollIntoView()
+    }
+  }
+
+  onMount(followAnchor)
 
   let copied: '' | 'url' | 'prompt' = ''
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -24,6 +37,8 @@
   }
 </script>
 
+<svelte:window onhashchange={followAnchor} />
+
 <svelte:head>
   <title>Add game · Iris Games</title>
 </svelte:head>
@@ -31,18 +46,10 @@
 <section class="create-root" aria-label="Add game">
   <div class="action-grid">
     <div class="card agent-card">
-      <div class="card-kicker">Humans &amp; coding agents</div>
-      <h2>Give this page to an agent</h2>
-      <p>
-        Point any coding agent at this URL. It contains the full build, Iris Git (<code>htree://</code>), Haps
-        publishing, and <code>wasm-v1</code> ABI spec — same page for humans and agents.
-      </p>
+      <h2>Build with a coding agent</h2>
+      <p>Paste the prompt into your agent and add your game idea.</p>
       <div class="url-row">
-        <code class="url-chip">{createUrl}</code>
-        <button type="button" class="primary" onclick={() => copy('url', createUrl)}>
-          <CopyLabel copied={copied === 'url'} icon="copy" iconSize={16} label="Copy URL" />
-        </button>
-        <button type="button" class="secondary" onclick={() => copy('prompt', agentPrompt)}>
+        <button type="button" class="primary" onclick={() => copy('prompt', agentPrompt)}>
           <CopyLabel
             copied={copied === 'prompt'}
             icon="spark"
@@ -51,23 +58,16 @@
             copiedLabel="Prompt copied"
           />
         </button>
-      </div>
-      <div class="meta-links">
+        <button type="button" class="secondary" onclick={() => copy('url', createUrl)}>
+          <CopyLabel copied={copied === 'url'} icon="copy" iconSize={16} label="Copy URL" />
+        </button>
         <a href="/create.md">Raw Markdown</a>
-        <span aria-hidden="true">·</span>
-        <a href="/llms.txt">llms.txt</a>
-        <span aria-hidden="true">·</span>
-        <a href={repoUrl} rel="noopener noreferrer">Source on Iris Git</a>
       </div>
     </div>
 
-    <div class="card folder-card">
-      <div class="card-kicker">Local preview</div>
-      <h2>Open a game folder</h2>
-      <p>
-        Play a local <code>wasm-v1</code> build, <code>pond-v1</code> folder, or signed Haps catalog directly in this
-        tab. Files stay on your device.
-      </p>
+    <div class="card">
+      <h2>Play locally</h2>
+      <p>Choose a game folder or a single-release Haps catalog. Your files stay on this device.</p>
       <button
         type="button"
         class="secondary folder-btn"
@@ -82,19 +82,12 @@
     </div>
   </div>
 
-  <nav class="toc" aria-label="Guide sections">
-    <a class="pill" href="#1-install-the-cli-tools">1. Install CLI</a>
-    <a class="pill" href="#2-build-and-test-your-game-locally">2. Build &amp; test</a>
-    <a class="pill" href="#3-share-source-code-on-iris-git-htree">3. Push to Iris Git</a>
-    <a class="pill" href="#4-pack-and-publish-to-the-iris-games-store">4. Publish with Haps</a>
-    <a class="pill" href="#5-return-the-live-links-to-the-player">5. Share store links</a>
-    <a class="pill" href="#wasm-v1-abi">wasm-v1 ABI</a>
-  </nav>
-
   <article class="guide">
     {@html guideHtml}
-    <hr class="abi-divider" />
-    {@html abiHtml}
+    <details bind:this={reference}>
+      <summary>Technical reference for wasm-v1</summary>
+      {@html abiHtml}
+    </details>
   </article>
 </section>
 
@@ -125,13 +118,6 @@
     background: linear-gradient(135deg, #d5ff781c, #161a36 58%);
     border-color: #d5ff784d;
   }
-  .card-kicker {
-    font-size: 12px;
-    font-weight: 650;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: #d5ff78;
-  }
   .card h2 {
     margin: 0;
     font-size: 21px;
@@ -145,28 +131,12 @@
     line-height: 1.55;
     color: #c8cde8;
   }
-  .card code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 0.9em;
-    background: #ffffff12;
-    padding: 1px 5px;
-    border-radius: 5px;
-  }
   .url-row {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-    margin-top: 4px;
-  }
-  .url-chip {
-    background: #070921c7 !important;
-    border: 1px solid #ffffff1f;
-    color: #d5ff78;
-    padding: 8px 11px !important;
-    border-radius: 10px !important;
-    font-size: 13.5px !important;
-    overflow-wrap: anywhere;
+    margin-top: auto;
   }
   .card button {
     display: inline-flex;
@@ -196,48 +166,17 @@
   }
   .folder-btn {
     align-self: flex-start;
-    margin-top: 4px;
+    margin-top: auto;
   }
   .folder-error {
     color: #ff99ac !important;
     font-weight: 500;
   }
-  .meta-links {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-top: 2px;
-    font-size: 13.5px;
-    color: #9ba1c6;
-  }
-  .meta-links a {
+  .url-row a {
+    padding: 8px;
     color: #d5ff78;
-    text-decoration: none;
-  }
-  .meta-links a:hover {
-    text-decoration: underline;
-  }
-  .toc {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 7px 13px;
-    border-radius: 999px;
-    border: 1px solid #ffffff1c;
-    background: #141730;
-    color: #e6e9ff;
-    font-size: 13.5px;
-    font-weight: 500;
-    text-decoration: none;
-  }
-  .pill:hover {
-    background: #1f2447;
-    color: #fff;
+    font-size: 14px;
+    text-underline-offset: 3px;
   }
   .guide {
     background: #101329;
@@ -261,6 +200,10 @@
     padding-top: 14px;
     border-top: 1px solid #ffffff18;
     color: #fff;
+  }
+  .guide :global(h1 + h2) {
+    border-top: 0;
+    margin-top: 6px;
   }
   .guide :global(h3) {
     font-size: 17px;
@@ -345,14 +288,29 @@
   .guide :global(tr:last-child td) {
     border-bottom: 0;
   }
-  .abi-divider {
-    margin: 40px 0 18px;
-    border: 0;
-    border-top: 1px solid #d5ff7840;
+  details {
+    margin-top: 30px;
+    border-top: 1px solid #ffffff20;
+  }
+  summary {
+    padding-top: 22px;
+    color: #d5ff78;
+    font-size: 18px;
+    font-weight: 600;
+    cursor: pointer;
   }
   @media (max-width: 820px) {
     .action-grid {
       grid-template-columns: 1fr;
+    }
+    .card {
+      padding: 16px;
+    }
+    .card button {
+      padding: 12px;
+    }
+    .guide {
+      padding: 20px 16px;
     }
   }
 </style>

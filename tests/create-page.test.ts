@@ -2,11 +2,14 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   buildCreateOutputs,
+  createGuideData,
   extractBundleHeadTags,
   extractCreatePreloadTags,
   renderMarkdown,
   rewriteDocHref,
 } from '../scripts/create-page.ts'
+import { parsePond } from '../src/pond/spec.ts'
+import { parseSandbox } from '../src/sandbox/spec.ts'
 
 test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sitemap.xml and /docs/* from docs/', () => {
   const sampleIndex = `<!doctype html><html><head><script type="module" crossorigin src="./assets/index-12345678.js"></script><link rel="stylesheet" crossorigin href="./assets/index-abcdefgh.css"></head></html>`
@@ -17,7 +20,11 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   const outputs = buildCreateOutputs(undefined, undefined, headTags)
   assert.deepEqual(
     [...outputs.keys()].sort(),
-    ['create.html', 'create.md', 'docs/games.md', 'docs/wasm-v1.md', 'llms.txt', 'og-image.webp', 'robots.txt', 'sitemap.xml'],
+    [
+      'create.html', 'create.md', 'docs/games.md', 'docs/pond-spec.txt', 'docs/wasm-abi.txt', 'docs/wasm-v1.md',
+      'examples/pond-hop/game.json', 'examples/star-catch/game.json', 'examples/star-catch/game.rs',
+      'llms.txt', 'og-image.webp', 'robots.txt', 'sitemap.xml',
+    ],
   )
 
   const dec = new TextDecoder('utf-8', { fatal: true })
@@ -39,12 +46,16 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
     'https://appstore.iris.to/install.sh',
     'htree://self/my-game',
     'https://git.iris.to/',
+    'git config haps.publisher',
     'haps pack',
     'haps publish',
     'https://games.iris.to/?listing=',
     'https://games.iris.to/?game=',
     'wasm-v1',
     'AbiHeader',
+    'keys_pressed_lo',
+    'mouse_buttons',
+    'HUD_RECT',
     'STEP_OPEN_MULTIPLAYER',
   ]) {
     assert.ok(html.includes(token), `create.html missing ${token}`)
@@ -100,4 +111,22 @@ test('renderMarkdown escapes raw HTML and rewrites relative repo links to git.ir
   )
   assert.equal(rewriteDocHref('wasm-v1.md', 'html'), '#wasm-v1-abi')
   assert.equal(rewriteDocHref('wasm-v1.md', 'markdown'), 'https://games.iris.to/docs/wasm-v1.md')
+})
+
+test('the guide ships both playable starters and keeps publishing opt-in', () => {
+  const outputs = buildCreateOutputs()
+  const read = (file: string) => new TextDecoder().decode(outputs.get(file))
+  const guide = read('create.md')
+  for (const path of ['pond-hop/game.json', 'star-catch/game.json', 'star-catch/game.rs']) {
+    const url = '/examples/' + path
+    assert.ok(guide.includes('https://games.iris.to' + url) && read('create.html').includes(url), url)
+  }
+  parsePond(read('examples/pond-hop/game.json'))
+  parseSandbox(read('examples/star-catch/game.json'))
+  assert.match(read('examples/star-catch/game.rs'), /fn step\(/)
+  assert.match(guide, /Open game folder[\s\S]+install\.sh/)
+  assert.doesNotMatch(guide, /git add \.|haps identity init/)
+  const { agentPrompt } = createGuideData()
+  assert.match(agentPrompt, /https:\/\/games.iris.to\/create.md/)
+  assert.match(agentPrompt, /only if I ask/i)
 })

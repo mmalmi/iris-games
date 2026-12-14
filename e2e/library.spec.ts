@@ -122,15 +122,23 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   await expect(page.getByRole('button', { name: 'Open game folder' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Copy URL' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Raw Markdown' })).toHaveAttribute('href', '/create.md')
+  const download = page.waitForEvent('download')
+  await page.getByRole('link', { name: 'game.json', exact: true }).click()
+  const pondStarter = await download
+  expect(readFileSync(await pondStarter.path())).toEqual(readFileSync('examples/pond-hop/game.json'))
+  await expect(page.locator('#wasm-v1-abi')).toBeHidden()
+  await page.getByRole('link', { name: 'wasm-v1 reference' }).click()
+  await expect(page.locator('#wasm-v1-abi')).toBeInViewport()
 
-  // Cold-loading /create hydrates cleanly into the Add game tab and supports mobile 360px with zero overflow.
+  // A direct link still opens the reference after hydration on a 360px screen.
+  await page.setViewportSize({ width: 360, height: 740 })
   await page.reload()
   await expect(page.getByRole('navigation').getByRole('link', { name: 'Add game' })).toHaveAttribute(
     'aria-current',
     'page',
   )
   await expect(page.getByRole('button', { name: 'Open game folder' })).toBeVisible()
-  await page.setViewportSize({ width: 360, height: 740 })
+  await expect(page.locator('#wasm-v1-abi')).toBeInViewport()
   await expect(page.getByRole('navigation').getByRole('link', { name: 'Add game' })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
   await page.getByRole('heading', { name: 'Iris Games', exact: true }).getByRole('link').click()

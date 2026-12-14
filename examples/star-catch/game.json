@@ -1,0 +1,6 @@
+{
+  "engine": "wasm-v1",
+  "title": "Star Catch",
+  "objective": "Tap, click or press Space when the star crosses the gate. Catch five in a row.",
+  "controls": [{ "action": "Catch", "key": "Space" }]
+}

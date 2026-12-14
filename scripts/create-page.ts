@@ -24,6 +24,7 @@ function slugify(text: string): string {
 
 export function rewriteDocHref(href: string, mode: 'html' | 'markdown'): string {
   const trimmed = href.trim()
+  if (mode === 'html' && trimmed.startsWith(GAMES_ORIGIN + '/examples/')) return trimmed.slice(GAMES_ORIGIN.length)
   if (trimmed === 'wasm-v1.md') {
     return mode === 'html' ? '#wasm-v1-abi' : `${GAMES_ORIGIN}/docs/wasm-v1.md`
   }
@@ -50,7 +51,8 @@ function renderInline(raw: string): string {
     const resolved = rewriteDocHref(href, 'html')
     const external = /^https?:\/\//.test(resolved) && !resolved.startsWith(GAMES_ORIGIN)
     const rel = external ? ' rel="noopener noreferrer"' : ''
-    return `<a href="${escapeHtml(resolved)}"${rel}>${label}</a>`
+    const download = resolved === '/examples/pond-hop/game.json' ? ' download="game.json"' : ''
+    return `<a href="${escapeHtml(resolved)}"${rel}${download}>${label}</a>`
   })
   text = text.replaceAll(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   text = text.replaceAll(/\*([^*]+)\*/g, '<em>$1</em>')
@@ -190,14 +192,13 @@ export function createGuideData(
     '\n\n---\n\n' +
     normalizeMarkdownLinks(wasmAbiMd.trimEnd()) +
     '\n'
-  const agentPrompt = `Read ${CREATE_URL} and build a game for Iris Games, push the source repo to Iris Git (htree://), publish the package to Iris Games with Haps, and reply with the live store listing URL, play URL, and Iris Git source URL.`
+  const agentPrompt = `Use ${CREATE_URL}.md to build my game for Iris Games. Deliver the source and a playable stage folder. Test keyboard and touch controls and tell me how to play. Publish the game or share its source only if I ask, then verify and return the live links. My game idea is `
   return {
     guideHtml,
     abiHtml,
     combinedMarkdown,
     createUrl: CREATE_URL,
     agentPrompt,
-    repoUrl: IRIS_GAMES_REPO,
     gamesMd,
     wasmAbiMd,
   }
@@ -228,7 +229,7 @@ export function renderCreatePageHtml(
   bundleHeadTags = '',
 ): string {
   const description =
-    'Build a wasm-v1 or pond-v1 game, push source code to Iris Git without a GitHub account, and publish to Iris Games with Haps. Same guide for humans and coding agents.'
+    'Start with a working Rust or no-code game, test it locally, then publish to Iris Games with Haps and share source on Iris Git.'
   const schema = {
     '@context': 'https://schema.org',
     '@type': 'TechArticle',
@@ -279,7 +280,7 @@ export function renderCreatePageHtml(
         border: 1px solid rgba(255, 255, 255, 0.13);
         overflow-x: auto;
       }
-      .static-create code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .static-create code { overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
       .static-create .table-wrap { overflow-x: auto; }
       .static-create table { width: 100%; border-collapse: collapse; }
       .static-create th, .static-create td { padding: 8px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.13); text-align: left; }
@@ -339,8 +340,8 @@ export function buildCreateOutputs(
 
 ## Create and publish a game
 
-- [Add game / Create guide (same page for humans and agents)](${CREATE_URL}): Complete step-by-step instructions to build a wasm-v1 or pond-v1 game, push source code to Iris Git (htree://), publish to the Iris Games store with Haps, and return live store/play URLs.
-- [Plain-text Markdown guide](${GAMES_ORIGIN}/create.md): Full combined Markdown of docs/games.md and docs/wasm-v1.md.
+- [Create a game](${CREATE_URL}): Build a wasm-v1 or pond-v1 game, test it locally and optionally publish with Haps and share source on Iris Git.
+- [Markdown guide](${GAMES_ORIGIN}/create.md): The same steps and wasm-v1 reference, with links to both starters.
 - [Generic wasm-v1 Sandbox ABI](${GAMES_ORIGIN}/docs/wasm-v1.md): Binary ABI header, memory/asset limits, WebGL draw calls, HUD, audio, FIPS P2P networking, and encrypted Hashtree saves.
 
 ## Related Iris tools (no GitHub account required)
@@ -357,7 +358,12 @@ export function buildCreateOutputs(
     ['robots.txt', enc.encode(robotsTxt)],
     ['sitemap.xml', enc.encode(sitemapXml)],
     ['og-image.webp', ogImage],
-    ['docs/games.md', enc.encode(gamesMd)],
-    ['docs/wasm-v1.md', enc.encode(wasmAbiMd)],
+    ['examples/star-catch/game.rs', readFileSync('examples/star-catch/game.rs')],
+    ['examples/star-catch/game.json', readFileSync('examples/star-catch/game.json')],
+    ['examples/pond-hop/game.json', readFileSync('examples/pond-hop/game.json')],
+    ['docs/pond-spec.txt', readFileSync('src/pond/spec.ts')],
+    ['docs/wasm-abi.txt', readFileSync('src/sandbox/abi.ts')],
+    ['docs/games.md', enc.encode(normalizeMarkdownLinks(gamesMd))],
+    ['docs/wasm-v1.md', enc.encode(normalizeMarkdownLinks(wasmAbiMd))],
   ])
 }
