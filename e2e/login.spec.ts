@@ -60,7 +60,7 @@ async function offlineOrigins(context: BrowserContext, baseURL: string) {
       const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
     }
-    if (url.href === login + '/bridge') {
+    if (url.href === login + '/bridge.html') {
       activity.visits++
       return route.fulfill({ contentType: 'text/html', body: bridge })
     }

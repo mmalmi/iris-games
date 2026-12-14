@@ -1,11 +1,9 @@
 import { createSharedLoginAppHelper, type SharedLoginAccount } from '@iris/identity/sharedLogin'
-import { gamesOrigin } from './entries'
 
 export type Account = SharedLoginAccount
 // Preview domains and local development must never request the player's Iris accounts.
-const allowedOrigins = [gamesOrigin]
-export const iris = createSharedLoginAppHelper({ allowedOrigins, extensionWaitMs: 350 })
-export const supported = allowedOrigins.includes(location.origin) && iris.isEnabled()
+export const iris = createSharedLoginAppHelper({ extensionWaitMs: 350 })
+export const supported = typeof location !== 'undefined' && iris.isEnabled()
 
 export async function restore(signal: AbortSignal) {
   const selected = iris.readSelection()

@@ -55,7 +55,7 @@ async function offlineGamesOrigin(context: BrowserContext, baseURL: string, game
       const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
     }
-    if (url.href === loginOrigin + '/bridge') {
+    if (url.href === loginOrigin + '/bridge.html') {
       return route.fulfill({ contentType: 'text/html', body: bridge })
     }
     if (url.href === loginOrigin + '/identity.js') {
