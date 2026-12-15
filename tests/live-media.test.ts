@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert'
 import { test, type TestContext } from 'node:test'
 import type { MediaFrame } from '@iris/calls/protocolV3'
-import { startCapture, startPlayback } from '../src/live/media.ts'
+import { computePipLayout, startCapture, startPlayback } from '../src/live/media.ts'
 
 function browser(t: TestContext, globals: Record<string, unknown>) {
   for (const [key, value] of Object.entries(globals)) {
@@ -154,4 +154,126 @@ test('playback paces reordered frames across rollover, rejects unsafe headers an
   assert.equal(ready, 1)
   assert.equal(closed, 5)
   assert.deepEqual([canvas.width, canvas.height], [640, 360])
+})
+
+test('computePipLayout keeps overlay inside bounds and center-crops camera aspect ratio', () => {
+  const wide = computePipLayout(640, 360, 1280, 720)
+  assert.ok(wide)
+  assert.ok(wide.dx >= 0 && wide.dy >= 0)
+  assert.ok(wide.dx + wide.dw <= 640)
+  assert.ok(wide.dy + wide.dh <= 360)
+  // 16:9 camera center-cropped to 4:3 (960x720 centered at sx=160)
+  assert.equal(Math.round(wide.sw), 960)
+  assert.equal(Math.round(wide.sx), 160)
+  assert.equal(wide.sh, 720)
+
+  const tall = computePipLayout(640, 360, 240, 320)
+  assert.ok(tall)
+  assert.equal(Math.round(tall.sh), 180)
+  assert.equal(Math.round(tall.sy), 70)
+  assert.equal(computePipLayout(0, 360, 320, 240), null)
+})
+
+test('capture skips composite canvas when camera is off and composites PiP without stopping caller camera', async (t) => {
+  let paint: (now: number) => void = () => assert.fail('No paint handler')
+  let createdCanvases = 0
+  let drawImageCalls = 0
+  const frameSources: unknown[] = []
+  const gameVideo = {
+    videoWidth: 1280,
+    videoHeight: 720,
+    requestVideoFrameCallback(callback: typeof paint) {
+      paint = callback
+    },
+    async play() {},
+    pause() {},
+  }
+  const camVideo = {
+    readyState: 4,
+    videoWidth: 320,
+    videoHeight: 240,
+    srcObject: null as unknown,
+    async play() {},
+    pause() {},
+  }
+  let videoCount = 0
+  const compositeCanvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      drawImage() {
+        drawImageCalls++
+      },
+      save() {},
+      restore() {},
+      beginPath() {},
+      rect() {},
+      clip() {},
+      translate() {},
+      scale() {},
+      stroke() {},
+      strokeStyle: '',
+      lineWidth: 0,
+    }),
+  }
+  const canvas = {
+    width: 1280,
+    height: 720,
+    captureStream: () => ({ getTracks: () => [{ stop() {} }] }),
+  } as unknown as HTMLCanvasElement
+  const cameraStream = {
+    getVideoTracks: () => [{ stop: () => assert.fail('Stopped caller camera') }],
+  } as unknown as MediaStream
+
+  browser(t, {
+    AudioEncoder: undefined,
+    Path2D: undefined,
+    document: {
+      createElement(tag: string) {
+        if (tag === 'canvas') {
+          createdCanvases++
+          return compositeCanvas
+        }
+        return videoCount++ === 0 ? gameVideo : camVideo
+      },
+    },
+    VideoEncoder: class {
+      static async isConfigSupported() {
+        return { supported: true }
+      }
+      encodeQueueSize = 0
+      configure() {}
+      encode() {}
+      close() {}
+    },
+    VideoFrame: class {
+      constructor(src: unknown) {
+        frameSources.push(src)
+      }
+      close() {}
+    },
+  })
+
+  const capture = await startCapture(canvas, undefined, () => {}, assert.fail)
+  capture.setActive(true)
+  // Fast path: camera off creates zero composite canvas and passes game video directly.
+  paint(0)
+  assert.equal(createdCanvases, 0)
+  assert.equal(drawImageCalls, 0)
+  assert.equal(frameSources[0], gameVideo)
+
+  // Enabling camera lazily allocates one composite canvas and draws game + camera PiP.
+  capture.setCamera(cameraStream)
+  paint(50)
+  assert.equal(createdCanvases, 1)
+  assert.equal(drawImageCalls, 2)
+  assert.equal(frameSources[1], compositeCanvas)
+  assert.deepEqual([compositeCanvas.width, compositeCanvas.height], [640, 360])
+
+  // Disabling camera returns immediately to direct zero-overhead video path.
+  capture.setCamera(undefined)
+  paint(100)
+  assert.equal(drawImageCalls, 2)
+  assert.equal(frameSources[2], gameVideo)
+  capture.close()
 })

@@ -17,6 +17,9 @@ export type Session = Awaited<ReturnType<typeof startSession>>
 type Options = {
   canvas: HTMLCanvasElement
   audio?: MediaStream
+  mic?: MediaStream
+  micLive?: boolean
+  camera?: MediaStream
   signal: AbortSignal
   watch?: Broadcast
   game?: string
@@ -106,7 +109,14 @@ export async function startSession(options: Options) {
     signal.throwIfAborted()
     signal.addEventListener('abort', close, { once: true })
     if (watch) sink = await startPlayback(canvas, options.ready, options.ended)
-    else source = await startCapture(canvas, options.audio, (frame) => sendFrame?.(frame), options.ended)
+    else
+      source = await startCapture(
+        canvas,
+        options.audio,
+        (frame) => sendFrame?.(frame),
+        options.ended,
+        { mic: options.mic, micLive: options.micLive, camera: options.camera },
+      )
     if (signal.aborted) {
       source?.close()
       sink?.close()
@@ -147,5 +157,8 @@ export async function startSession(options: Options) {
     react: (id: string, emoji: string) => submit(chat.react(id, emoji, signer)),
     setMuted: (muted: boolean) => sink?.setMuted(muted),
     setAudio: (audio?: MediaStream) => source?.setAudio(audio),
+    setMic: (mic?: MediaStream, live?: boolean) => source?.setMic(mic, live),
+    setMicLive: (live: boolean) => source?.setMicLive(live),
+    setCamera: (camera?: MediaStream) => source?.setCamera(camera),
   }
 }

@@ -1,0 +1,419 @@
+import type { MicMode } from '../playtime.ts'
+import {
+  acquireMic,
+  formatMediaError,
+  releaseMic,
+  setMicConsumerMuted,
+  syncIndicatorMicMode,
+} from '../media-devices.ts'
+import { MAX_VOICE_BYTES, type SessionVoicePacket } from './session-voice.ts'
+
+const OPUS_CONFIG = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1 } as const
+const VOICE_BITRATE = 24000
+const MAX_ACTIVE_SPEAKERS = 8
+const SPEAKER_IDLE_MS = 5000
+const SPEAKING_BADGE_MS = 380
+const PTT_HANGOVER_MS = 160
+const VAD_THRESHOLD = 0.008
+const VAD_HANGOVER_MS = 320
+
+export interface SessionVoiceEngineOptions {
+  send: (opusBytes: Uint8Array, seq: number, timestampMs: number) => void
+  onSpeakingChange?: (peerIds: ReadonlySet<number>) => void
+  onLocalTalkingChange?: (talking: boolean) => void
+  onMicEnded?: () => void
+  onError?: (message: string) => void
+}
+
+export interface SessionVoiceEngine {
+  setListenEnabled(enabled: boolean): void
+  setSpeakEnabled(enabled: boolean): Promise<boolean>
+  setMicMode(mode: MicMode): void
+  setPttHeld(held: boolean): void
+  receive(packet: SessionVoicePacket): void
+  unlock(): void
+  close(): void
+}
+
+interface PeerDecoderState {
+  decoder?: AudioDecoder
+  lastSeq?: number
+  nextPlayTime: number
+  lastPacketMs: number
+}
+
+/**
+ * Lazy-loaded Opus voice engine for multiplayer FIPS sessions.
+ * - Zero audio contexts or decoders created until actually speaking or receiving audio.
+ * - PTT and lightweight RMS VAD skip encoding & sending silent frames.
+ * - Bounds simultaneous remote peer decoders and reclaims idle decoders automatically.
+ */
+export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): SessionVoiceEngine {
+  let closed = false
+  let listenEnabled = true
+  let speakEnabled = false
+  let micMode: MicMode = 'ptt'
+  let pttHeld = false
+  let pttReleasedAt = 0
+  let lastVoiceDetectedAt = 0
+  let localTalking = false
+
+  // Outbound state
+  let micCtx: AudioContext | undefined
+  let micSource: MediaStreamAudioSourceNode | undefined
+  let micWorklet: AudioWorkletNode | undefined
+  let encoder: AudioEncoder | undefined
+  let outboundStarting = false
+  let outSeq = 0
+
+  // Inbound state
+  let playCtx: AudioContext | undefined
+  const peers = new Map<number, PeerDecoderState>()
+  const activeSpeakers = new Set<number>()
+  let pruneTimer: ReturnType<typeof setInterval> | undefined
+
+  function setLocalTalking(next: boolean) {
+    if (localTalking === next) return
+    localTalking = next
+    options.onLocalTalkingChange?.(next)
+  }
+
+  function emitSpeakersIfChanged(prevSize: number, changed: boolean) {
+    if (changed || activeSpeakers.size !== prevSize) {
+      options.onSpeakingChange?.(new Set(activeSpeakers))
+    }
+  }
+
+  function ensurePruneTimer() {
+    if (pruneTimer || closed) return
+    pruneTimer = setInterval(() => {
+      const now = performance.now()
+      let speakersChanged = false
+      const prevSize = activeSpeakers.size
+      for (const [peerId, state] of peers) {
+        if (now - state.lastPacketMs > SPEAKING_BADGE_MS) {
+          if (activeSpeakers.delete(peerId)) speakersChanged = true
+        }
+        if (now - state.lastPacketMs > SPEAKER_IDLE_MS) {
+          if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
+          peers.delete(peerId)
+        }
+      }
+      if (localTalking && (!speakEnabled || (micMode === 'ptt' && !pttHeld && now - pttReleasedAt > PTT_HANGOVER_MS) || (micMode === 'open' && now - lastVoiceDetectedAt > VAD_HANGOVER_MS))) {
+        setLocalTalking(false)
+      }
+      emitSpeakersIfChanged(prevSize, speakersChanged)
+      if (peers.size === 0 && !speakEnabled) {
+        clearInterval(pruneTimer)
+        pruneTimer = undefined
+      }
+    }, 220)
+  }
+
+  function teardownOutbound(releaseHardware: boolean) {
+    outboundStarting = false
+    setLocalTalking(false)
+    try {
+      micSource?.disconnect()
+    } catch {
+      /* ignore */
+    }
+    micSource = undefined
+    try {
+      micWorklet?.port.postMessage('close')
+    } catch {
+      /* ignore */
+    }
+    micWorklet?.port.close()
+    micWorklet?.disconnect()
+    micWorklet = undefined
+    if (encoder && encoder.state !== 'closed') encoder.close()
+    encoder = undefined
+    const ctx = micCtx
+    micCtx = undefined
+    void ctx?.close()
+    if (releaseHardware) {
+      releaseMic('voice')
+    }
+  }
+
+  function teardownInbound() {
+    for (const state of peers.values()) {
+      if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
+    }
+    peers.clear()
+    if (activeSpeakers.size > 0) {
+      activeSpeakers.clear()
+      options.onSpeakingChange?.(new Set())
+    }
+    const ctx = playCtx
+    playCtx = undefined
+    void ctx?.close()
+  }
+
+  function playDecoded(state: PeerDecoderState, frame: AudioData) {
+    try {
+      if (closed || !listenEnabled || !playCtx || playCtx.state !== 'running' || frame.numberOfFrames > 5760) {
+        return
+      }
+      const now = playCtx.currentTime
+      if (state.nextPlayTime > now + 0.18) return
+      const buffer = playCtx.createBuffer(1, frame.numberOfFrames, frame.sampleRate)
+      frame.copyTo(buffer.getChannelData(0), { planeIndex: 0, format: 'f32-planar' })
+      const source = playCtx.createBufferSource()
+      source.buffer = buffer
+      source.connect(playCtx.destination)
+      state.nextPlayTime = state.nextPlayTime < now ? now + 0.03 : state.nextPlayTime
+      source.start(state.nextPlayTime)
+      state.nextPlayTime += buffer.duration
+    } finally {
+      frame.close()
+    }
+  }
+
+  function ensurePlayContext(): AudioContext | undefined {
+    if (closed || !listenEnabled) return undefined
+    if (!globalThis.AudioDecoder || !globalThis.AudioContext) return undefined
+    if (!playCtx) {
+      try {
+        playCtx = new AudioContext({ sampleRate: OPUS_CONFIG.sampleRate })
+      } catch {
+        return undefined
+      }
+    }
+    if (playCtx.state === 'suspended') {
+      void playCtx.resume().catch(() => {})
+    }
+    return playCtx
+  }
+
+  async function startOutbound(): Promise<boolean> {
+    if (closed) return false
+    if (micCtx && encoder) return true
+    if (outboundStarting) return true
+    outboundStarting = true
+    try {
+      const encConfig = { ...OPUS_CONFIG, bitrate: VOICE_BITRATE }
+      if (!globalThis.AudioEncoder || !(await AudioEncoder.isConfigSupported(encConfig)).supported) {
+        throw new Error('Voice chat needs a browser with Opus encoding.')
+      }
+      const stream = await acquireMic('voice', {
+        muted: false,
+        onEnded: () => {
+          speakEnabled = false
+          teardownOutbound(false)
+          options.onMicEnded?.()
+        },
+      })
+      if (closed || !speakEnabled) {
+        releaseMic('voice')
+        return false
+      }
+      const { default: workletUrl } = await import('../live/media-pcm.js?worker&url')
+      if (closed || !speakEnabled) {
+        releaseMic('voice')
+        return false
+      }
+      const ctx = (micCtx = new AudioContext({ sampleRate: OPUS_CONFIG.sampleRate }))
+      await ctx.audioWorklet.addModule(workletUrl)
+      if (closed || !speakEnabled) {
+        teardownOutbound(true)
+        return false
+      }
+      encoder = new AudioEncoder({
+        output(chunk) {
+          if (closed || !speakEnabled) return
+          if (chunk.byteLength === 0 || chunk.byteLength > MAX_VOICE_BYTES) return
+          const bytes = new Uint8Array(chunk.byteLength)
+          chunk.copyTo(bytes)
+          const seq = outSeq++ >>> 0
+          const tsMs = Math.max(0, Math.round(chunk.timestamp / 1000)) >>> 0
+          options.send(bytes, seq, tsMs)
+        },
+        error() {
+          if (!closed) {
+            speakEnabled = false
+            teardownOutbound(true)
+            options.onError?.('Voice encoder stopped.')
+          }
+        },
+      })
+      encoder.configure(encConfig)
+      const tap = (micWorklet = new AudioWorkletNode(ctx, 'game-samples', {
+        channelCount: 1,
+        channelCountMode: 'explicit',
+        numberOfOutputs: 0,
+      }))
+      tap.port.onmessage = ({ data: { pcm, at, rms } }) => {
+        if (closed || !encoder || !micCtx) return
+        tap.port.postMessage(null)
+        if (!speakEnabled) return
+        const nowMs = performance.now()
+        let shouldSend = false
+        if (micMode === 'ptt') {
+          shouldSend = pttHeld || nowMs - pttReleasedAt <= PTT_HANGOVER_MS
+        } else {
+          if (rms >= VAD_THRESHOLD) lastVoiceDetectedAt = nowMs
+          shouldSend = nowMs - lastVoiceDetectedAt <= VAD_HANGOVER_MS
+        }
+        if (!shouldSend) {
+          setLocalTalking(false)
+          return
+        }
+        setLocalTalking(true)
+        const age = micCtx.currentTime - at
+        if (age > 0.1 || encoder.encodeQueueSize >= 4) return
+        const samples = new AudioData({
+          format: 'f32',
+          sampleRate: OPUS_CONFIG.sampleRate,
+          numberOfChannels: 1,
+          numberOfFrames: pcm.length,
+          data: pcm,
+          timestamp: Math.round((nowMs - age * 1000 - 20) * 1000),
+        })
+        try {
+          encoder.encode(samples)
+        } catch {
+          speakEnabled = false
+          teardownOutbound(true)
+        } finally {
+          samples.close()
+        }
+      }
+      micSource = ctx.createMediaStreamSource(stream)
+      micSource.connect(tap)
+      await ctx.resume()
+      ensurePruneTimer()
+      return true
+    } catch (error) {
+      speakEnabled = false
+      teardownOutbound(true)
+      const msg =
+        error instanceof Error && error.message.includes('Opus')
+          ? error.message
+          : formatMediaError(error, 'microphone')
+      options.onError?.(msg)
+      return false
+    } finally {
+      outboundStarting = false
+    }
+  }
+
+  return {
+    setListenEnabled(enabled: boolean) {
+      if (closed || listenEnabled === enabled) return
+      listenEnabled = enabled
+      if (!enabled) teardownInbound()
+    },
+
+    async setSpeakEnabled(enabled: boolean): Promise<boolean> {
+      if (closed) return false
+      if (!enabled) {
+        speakEnabled = false
+        teardownOutbound(true)
+        return false
+      }
+      speakEnabled = true
+      setMicConsumerMuted('voice', false)
+      return await startOutbound()
+    },
+
+    setMicMode(mode: MicMode) {
+      micMode = mode
+      syncIndicatorMicMode(mode)
+      if (mode === 'ptt' && !pttHeld) {
+        pttReleasedAt = 0
+        setLocalTalking(false)
+      }
+    },
+
+    setPttHeld(held: boolean) {
+      if (pttHeld === held) return
+      pttHeld = held
+      if (!held) pttReleasedAt = performance.now()
+    },
+
+    receive(packet: SessionVoicePacket) {
+      if (closed || !listenEnabled || packet.bytes.byteLength === 0 || packet.bytes.byteLength > MAX_VOICE_BYTES) {
+        return
+      }
+      const ctx = ensurePlayContext()
+      if (!ctx) return
+      const now = performance.now()
+      let state = peers.get(packet.peerId)
+      if (!state) {
+        if (peers.size >= MAX_ACTIVE_SPEAKERS) {
+          // Evict least-recently-active peer decoder.
+          let oldestId: number | undefined
+          let oldestMs = Infinity
+          for (const [id, entry] of peers) {
+            if (entry.lastPacketMs < oldestMs) {
+              oldestMs = entry.lastPacketMs
+              oldestId = id
+            }
+          }
+          if (oldestId !== undefined) {
+            const dropped = peers.get(oldestId)
+            if (dropped?.decoder && dropped.decoder.state !== 'closed') dropped.decoder.close()
+            peers.delete(oldestId)
+            activeSpeakers.delete(oldestId)
+          }
+        }
+        state = { nextPlayTime: 0, lastPacketMs: now }
+        peers.set(packet.peerId, state)
+      }
+      if (state.lastSeq !== undefined && ((packet.seq - state.lastSeq) | 0) <= 0) return
+      state.lastSeq = packet.seq
+      state.lastPacketMs = now
+      const prevSize = activeSpeakers.size
+      const added = !activeSpeakers.has(packet.peerId)
+      activeSpeakers.add(packet.peerId)
+      emitSpeakersIfChanged(prevSize, added)
+      ensurePruneTimer()
+
+      try {
+        if (!state.decoder || state.decoder.state === 'closed') {
+          const peerState = state
+          state.decoder = new AudioDecoder({
+            output: (frame) => playDecoded(peerState, frame),
+            error: () => {
+              peerState.decoder = undefined
+            },
+          })
+          state.decoder.configure(OPUS_CONFIG)
+        }
+        if (state.decoder.decodeQueueSize < 6) {
+          state.decoder.decode(
+            new EncodedAudioChunk({
+              type: 'key',
+              timestamp: packet.timestampMs * 1000,
+              data: packet.bytes,
+            }),
+          )
+        }
+      } catch {
+        if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
+        state.decoder = undefined
+      }
+    },
+
+    unlock() {
+      if (playCtx && playCtx.state === 'suspended') {
+        void playCtx.resume().catch(() => {})
+      }
+      if (micCtx && micCtx.state === 'suspended') {
+        void micCtx.resume().catch(() => {})
+      }
+    },
+
+    close() {
+      if (closed) return
+      closed = true
+      speakEnabled = false
+      clearInterval(pruneTimer)
+      pruneTimer = undefined
+      teardownOutbound(true)
+      teardownInbound()
+    },
+  }
+}

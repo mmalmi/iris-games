@@ -178,7 +178,7 @@
     return candidates[0]
   })
 
-  const canDirectMessage = $derived(Boolean(viewer && validPubkey && !isSelf && effectivePresence?.fipsPeer && onMessage))
+  const canDirectMessage = $derived(Boolean(viewer && validPubkey && !isSelf && onMessage))
 
   const publishedGames = $derived.by(() => {
     if (!validPubkey || !games.length) return []

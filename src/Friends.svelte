@@ -359,6 +359,18 @@
     }
   }
 
+  async function placeCall(friend: Friend, video: boolean) {
+    sendError = ''
+    try {
+      const fipsPeer = presence.get(friend.pubkey)?.fipsPeer
+      const { startFriendCall } = await import('./friend-call')
+      const started = startFriendCall(friend.pubkey, video, fipsPeer)
+      if (!started) sendError = 'Already in another call or friend is offline.'
+    } catch (err) {
+      sendError = err instanceof Error ? err.message : 'Couldn’t start call.'
+    }
+  }
+
   function toggleFav(person: Friend) {
     if (!owner) return
     const next = !$userRelations.favorites.has(person.pubkey)
@@ -480,9 +492,29 @@
           Message
         </button>
       {:else if link}
+        {#if presenceEnabled}
+          <button
+            type="button"
+            class="icon-cta"
+            title={`Message ${label} (sends when online)`}
+            aria-label={`Message ${label}`}
+            onclick={() => openDm(person)}
+          >
+            <Icon name="chat" size={15} />
+          </button>
+        {/if}
         <button type="button" class="row-cta" aria-label={'Invite ' + label} onclick={() => choose(person)}
           >Invite</button
         >
+      {:else if presenceEnabled}
+        <button
+          type="button"
+          class="row-cta"
+          aria-label={`Message ${label}`}
+          onclick={() => openDm(person)}
+        >
+          Message
+        </button>
       {:else}
         <a
           class="row-cta"
@@ -531,17 +563,41 @@
           {/if}
         </small>
       </button>
-      {#if link && canSendLive}
-        <button
-          type="button"
-          class="invite-pill"
-          title={`Send ${game} invite`}
-          aria-label={`Send ${game} invite to ${friendLabel}`}
-          onclick={sendLiveInvite}
-        >
-          <Icon name="share" size={15} />
-          Invite
-        </button>
+      {#if canSendLive}
+        <div class="dm-head-actions">
+          <button
+            type="button"
+            class="call-btn"
+            data-testid="dm-audio-call"
+            title={`Voice call ${friendLabel}`}
+            aria-label={`Voice call ${friendLabel}`}
+            onclick={() => void placeCall(friend, false)}
+          >
+            <Icon name="phone" size={16} />
+          </button>
+          <button
+            type="button"
+            class="call-btn"
+            data-testid="dm-video-call"
+            title={`Video call ${friendLabel}`}
+            aria-label={`Video call ${friendLabel}`}
+            onclick={() => void placeCall(friend, true)}
+          >
+            <Icon name="camera" size={16} />
+          </button>
+          {#if link}
+            <button
+              type="button"
+              class="invite-pill"
+              title={`Send ${game} invite`}
+              aria-label={`Send ${game} invite to ${friendLabel}`}
+              onclick={sendLiveInvite}
+            >
+              <Icon name="share" size={15} />
+              Invite
+            </button>
+          {/if}
+        </div>
       {/if}
     </div>
 
@@ -561,8 +617,16 @@
             {/if}
           </div>
           {#if msg.mine && msg.status}
-            <small class="dm-meta" class:failed={msg.status === 'failed'}>
-              {#if msg.status === 'sending'}
+            <small
+              class="dm-meta"
+              class:queued={msg.status === 'queued'}
+              class:failed={msg.status === 'failed'}
+              data-status={msg.status}
+            >
+              {#if msg.status === 'queued'}
+                <Icon name="clock" size={12} />
+                Queued · sends when online
+              {:else if msg.status === 'sending'}
                 Sending…
               {:else if msg.status === 'delivered'}
                 Delivered
@@ -579,7 +643,9 @@
         </div>
       {:else}
         <p class="dm-empty">
-          Encrypted direct chat. Messages stay live while both of you are online.
+          {friendStatus?.fipsPeer
+            ? 'Encrypted direct chat. Messages stay live while both of you are online.'
+            : `${friendLabel} is offline. Messages sent here stay queued on this device until they come online.`}
         </p>
       {/each}
     </div>
@@ -589,19 +655,18 @@
     <div class="dm-footer">
       {#if !presenceEnabled}
         <div class="dm-gate">
-          <p>Go online to send live direct messages.</p>
+          <p>Go online to send direct messages.</p>
           <button type="button" class="action" onclick={goOnline}>Go online</button>
         </div>
-      {:else if !$friendChatStore.connected}
-        <p class="dm-note" role="status">Connecting…</p>
-      {:else if !friendStatus?.fipsPeer}
-        <div class="dm-gate">
-          <p>{friendLabel} isn’t reachable live right now.</p>
-          <a class="action" href={chatAddress(friend.pubkey)} target="_blank" rel="noopener noreferrer"
-            >Open Iris Chat {@render external()}</a
-          >
-        </div>
       {:else}
+        {#if !friendStatus?.fipsPeer}
+          <div class="dm-offline-bar">
+            <span>{!$friendChatStore.connected ? 'Connecting…' : 'Offline · Messages queue until online'}</span>
+            <a class="iris-chat-link" href={chatAddress(friend.pubkey)} target="_blank" rel="noopener noreferrer"
+              >Iris Chat {@render external()}</a
+            >
+          </div>
+        {/if}
         <form
           class="dm-form"
           onsubmit={(e) => {
@@ -612,7 +677,9 @@
           <input
             type="text"
             aria-label="Direct message"
-            placeholder={`Message ${friendLabel}`}
+            placeholder={friendStatus?.fipsPeer
+              ? `Message ${friendLabel}`
+              : `Queue message for ${friendLabel}`}
             maxlength="500"
             autocomplete="off"
             bind:this={dmInput}
@@ -1117,6 +1184,55 @@
   .invite-pill:hover {
     background: #d5ff7832;
   }
+  .dm-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .call-btn,
+  .icon-cta {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border-radius: 50%;
+    background: #ffffff14;
+    color: #eef2ff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .call-btn:hover,
+  .icon-cta:hover {
+    background: #d5ff7828;
+    color: #d5ff78;
+  }
+  .dm-offline-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12.5px;
+    color: #f4d38b;
+    padding: 4px 2px 6px;
+  }
+  .iris-chat-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: #cdd2ef;
+    text-decoration: none;
+    font-weight: 560;
+    flex: none;
+    height: auto;
+    padding: 0;
+    background: transparent;
+  }
+  .iris-chat-link:hover {
+    color: white;
+    background: transparent;
+  }
 
   .dm-log {
     display: flex;
@@ -1213,8 +1329,15 @@
     align-items: center;
     gap: 6px;
   }
+  .dm-meta.queued {
+    color: #f4d38b;
+  }
   .dm-meta.failed {
     color: #ff9eb0;
+  }
+  .dm-msg.mine .bubble:has(+ .dm-meta.queued) {
+    background: #f4d38b18;
+    box-shadow: inset 0 0 0 1px #f4d38b40;
   }
   .retry-link {
     height: auto;
@@ -1231,10 +1354,6 @@
   .dm-error {
     font-size: 13px;
     color: #ff9eb0;
-  }
-  .dm-note {
-    font-size: 13.5px;
-    color: #c3c6df;
   }
   .dm-footer {
     min-height: 44px;

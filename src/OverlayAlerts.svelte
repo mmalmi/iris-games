@@ -19,6 +19,8 @@
   import { onDestroy, onMount } from 'svelte'
   import Icon from './Icon.svelte'
   import { friendChatStore } from './friend-chat'
+  import { gamePersonal } from './game-linear-store'
+  import { mediaIndicator, setPttHeld } from './media-devices'
   import { publisherLabel } from './profile-name'
   import { publisherDirectory, watchPublishers } from './publisher-directory'
 
@@ -48,6 +50,7 @@
   export let onOpenChat: () => void = () => {}
   export let onOpenFriends: (pubkey?: string) => void = () => {}
   export let onOpenFriendRequest: (pubkey?: string) => void = () => {}
+  export let onMicClick: (() => void) | undefined = undefined
 
   let toasts: ToastItem[] = []
   let nextToastId = 1
@@ -172,6 +175,23 @@
   $: totalUnread = $friendChatStore.totalUnread + pendingFriendRequests + (chatUnread ? 1 : 0)
   $: hasActionableToast = toasts.some((t) => t.kind !== 'info')
   $: showAmbient = !overlayOpen && !modalOpen
+  $: micMode = $gamePersonal.settings.micMode
+
+  function handlePttDown(e: PointerEvent) {
+    if (micMode !== 'ptt') return
+    e.preventDefault()
+    try {
+      ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+    } catch {
+      /* ignore */
+    }
+    setPttHeld(true)
+  }
+
+  function handlePttUp() {
+    if (micMode !== 'ptt') return
+    setPttHeld(false)
+  }
 </script>
 
 {#if showAmbient}
@@ -211,6 +231,58 @@
           {#if viewers > 0}<span class="meta">· {viewers}</span>{/if}
           {#if streamUnread}<span class="unread-dot" aria-hidden="true"></span>{/if}
           {#if !touchMode}<kbd>Shift+Tab</kbd>{/if}
+        </button>
+      {/if}
+
+      {#if $mediaIndicator.micActive}
+        {#if micMode === 'ptt'}
+          <button
+            type="button"
+            class="pill mic-pill"
+            class:transmitting={$mediaIndicator.transmitting}
+            tabindex="-1"
+            data-testid="mic-indicator-pill"
+            data-transmitting={$mediaIndicator.transmitting}
+            aria-label={$mediaIndicator.transmitting ? 'Microphone transmitting' : 'Hold to talk'}
+            onpointerdown={handlePttDown}
+            onpointerup={handlePttUp}
+            onpointercancel={handlePttUp}
+            onlostpointercapture={handlePttUp}
+          >
+            <span class="mic-dot" class:hot={$mediaIndicator.transmitting} aria-hidden="true"></span>
+            <Icon name={$mediaIndicator.transmitting ? 'mic' : 'micOff'} size={15} />
+            <span>{$mediaIndicator.transmitting ? 'TALKING' : touchMode ? 'Hold to talk' : 'Mic ready'}</span>
+            {#if !touchMode}<kbd>V</kbd>{/if}
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="pill mic-pill transmitting"
+            tabindex="-1"
+            data-testid="mic-indicator-pill"
+            data-transmitting={$mediaIndicator.transmitting}
+            aria-label="Microphone is on"
+            onclick={() => (onMicClick ? onMicClick() : onOpenOverlay())}
+          >
+            <span class="mic-dot hot" aria-hidden="true"></span>
+            <Icon name="mic" size={15} />
+            <span>MIC ON</span>
+          </button>
+        {/if}
+      {/if}
+
+      {#if $mediaIndicator.camActive}
+        <button
+          type="button"
+          class="pill cam-pill"
+          tabindex="-1"
+          data-testid="cam-indicator-pill"
+          aria-label="Camera is on"
+          onclick={() => (streaming ? onOpenLive() : onOpenOverlay())}
+        >
+          <span class="live-dot" aria-hidden="true"></span>
+          <Icon name="camera" size={15} />
+          <span>CAM</span>
         </button>
       {/if}
 
@@ -340,6 +412,42 @@
     border-radius: 50%;
     background: #ff4f5e;
     box-shadow: 0 0 0 3px #ff4f5e38;
+  }
+  .mic-pill {
+    border-color: #d5ff7866;
+    background: #131a29eb;
+    user-select: none;
+    touch-action: none;
+  }
+  .mic-pill.transmitting {
+    border-color: #ff5c6c;
+    background: #31111ef0;
+    color: #fff;
+  }
+  .mic-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #d5ff78;
+    flex: none;
+  }
+  .mic-dot.hot {
+    background: #ff4f5e;
+    box-shadow: 0 0 0 3px #ff4f5e52;
+    animation: mic-pulse 1.2s ease-in-out infinite;
+  }
+  .cam-pill {
+    border-color: #ff4f5e70;
+    background: #24101de6;
+  }
+  @keyframes mic-pulse {
+    0%,
+    100% {
+      box-shadow: 0 0 0 2px #ff4f5e40;
+    }
+    50% {
+      box-shadow: 0 0 0 6px #ff4f5e24;
+    }
   }
   .unread-pill {
     border-color: #d5ff7866;

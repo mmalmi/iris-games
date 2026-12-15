@@ -1,9 +1,80 @@
 import { MAX_AUDIO_BYTES, MAX_VIDEO_BYTES, type MediaFrame } from '@iris/calls/protocolV3'
-import { audioTap, gameAudio } from './media-audio.ts'
+import { createAudioMixerTap, gameAudio, type AudioMixerTap } from './media-audio.ts'
 
 const limit = 640
 const fps = 20
 const codec = 'vp8'
+
+export interface PipLayout {
+  dx: number
+  dy: number
+  dw: number
+  dh: number
+  radius: number
+  sx: number
+  sy: number
+  sw: number
+  sh: number
+}
+
+/**
+ * Pure geometry helper for the bottom-right camera Picture-in-Picture overlay.
+ * Center-crops the camera to a clean 4:3 frame inside the encoder output bounds.
+ */
+export function computePipLayout(
+  outWidth: number,
+  outHeight: number,
+  camWidth: number,
+  camHeight: number,
+): PipLayout | null {
+  if (outWidth <= 0 || outHeight <= 0 || camWidth <= 0 || camHeight <= 0) return null
+  const margin = Math.max(6, Math.round(Math.min(outWidth, outHeight) * 0.028))
+  const targetRatio = 4 / 3
+  const maxW = Math.max(48, Math.min(Math.round(outWidth * 0.26), outWidth - margin * 2))
+  const maxH = Math.max(36, Math.min(Math.round(outHeight * 0.34), outHeight - margin * 2))
+  let dw = Math.min(maxW, Math.round(maxH * targetRatio))
+  let dh = Math.round(dw / targetRatio)
+  if (dh > maxH) {
+    dh = maxH
+    dw = Math.round(dh * targetRatio)
+  }
+  dw = Math.max(48, dw)
+  dh = Math.max(36, dh)
+  const dx = Math.max(0, outWidth - dw - margin)
+  const dy = Math.max(0, outHeight - dh - margin)
+  const radius = Math.max(4, Math.min(12, Math.round(Math.min(dw, dh) * 0.1)))
+
+  const camRatio = camWidth / camHeight
+  let sx = 0
+  let sy = 0
+  let sw = camWidth
+  let sh = camHeight
+  if (camRatio > targetRatio) {
+    sw = camHeight * targetRatio
+    sx = (camWidth - sw) / 2
+  } else if (camRatio < targetRatio) {
+    sh = camWidth / targetRatio
+    sy = (camHeight - sh) / 2
+  }
+  return { dx, dy, dw, dh, radius, sx, sy, sw, sh }
+}
+
+function buildRoundedRectPath(x: number, y: number, w: number, h: number, r: number): Path2D | undefined {
+  if (typeof Path2D === 'undefined') return undefined
+  const path = new Path2D()
+  const rad = Math.min(r, w / 2, h / 2)
+  path.moveTo(x + rad, y)
+  path.lineTo(x + w - rad, y)
+  path.quadraticCurveTo(x + w, y, x + w, y + rad)
+  path.lineTo(x + w, y + h - rad)
+  path.quadraticCurveTo(x + w, y + h, x + w - rad, y + h)
+  path.lineTo(x + rad, y + h)
+  path.quadraticCurveTo(x, y + h, x, y + h - rad)
+  path.lineTo(x, y + rad)
+  path.quadraticCurveTo(x, y, x + rad, y)
+  path.closePath()
+  return path
+}
 
 function profile(width: number, height: number): VideoEncoderConfig {
   const scale = Math.min(1, limit / Math.max(width, height))
@@ -19,11 +90,18 @@ function profile(width: number, height: number): VideoEncoderConfig {
   }
 }
 
+export interface CaptureMediaOptions {
+  mic?: MediaStream
+  micLive?: boolean
+  camera?: MediaStream
+}
+
 export async function startCapture(
   canvas: HTMLCanvasElement,
   audio: MediaStream | undefined,
   send: (frame: MediaFrame) => void,
   failed: (message: string) => void,
+  initial?: CaptureMediaOptions,
 ) {
   if (
     !globalThis.VideoEncoder ||
@@ -35,7 +113,16 @@ export async function startCapture(
   let closed = false
   let source: HTMLVideoElement | undefined
   let encoder: VideoEncoder | undefined
-  let detach: (() => void) | undefined
+  let mixer: AudioMixerTap | undefined
+  let micStream: MediaStream | undefined = initial?.mic
+  let micLive: boolean = initial?.micLive ?? true
+  let cameraStream: MediaStream | undefined = initial?.camera
+  let camVideo: HTMLVideoElement | undefined
+  let compositeCanvas: HTMLCanvasElement | undefined
+  let compositeCtx: CanvasRenderingContext2D | null = null
+  let pipCacheKey = ''
+  let pipLayout: PipLayout | null = null
+  let pipPath: Path2D | undefined
   let forceKey = true
   const sequence = [0, 0, 0]
 
@@ -51,10 +138,105 @@ export async function startCapture(
     send({ kind, seq, key: chunk.type === 'key', timestamp: Math.max(0, chunk.timestamp), bytes })
   }
 
-  function sound() {
-    detach?.()
-    detach =
-      source && audio?.getAudioTracks().length ? audioTap(audio, (chunk) => publish(1, chunk)) : undefined
+  function syncAudio() {
+    const needsMixer = Boolean(
+      source &&
+        ((audio && audio.getAudioTracks().length > 0) || (micStream && micStream.getAudioTracks().length > 0)),
+    )
+    if (!needsMixer) {
+      mixer?.close()
+      mixer = undefined
+      return
+    }
+    if (!mixer) {
+      mixer = createAudioMixerTap((chunk) => publish(1, chunk))
+    }
+    mixer.setGame(audio)
+    mixer.setMic(micStream, micLive)
+  }
+
+  function detachCameraVideo() {
+    if (!camVideo) return
+    camVideo.pause()
+    camVideo.srcObject = null
+    camVideo = undefined
+    pipCacheKey = ''
+    pipLayout = null
+    pipPath = undefined
+  }
+
+  function attachCameraVideo() {
+    detachCameraVideo()
+    if (!source || !cameraStream || !cameraStream.getVideoTracks().length) return
+    const cam = (camVideo = document.createElement('video'))
+    cam.muted = true
+    cam.playsInline = true
+    cam.srcObject = cameraStream
+    void cam.play().catch(() => {})
+  }
+
+  function ensureComposite(outW: number, outH: number): CanvasRenderingContext2D | null {
+    if (!compositeCanvas) {
+      compositeCanvas = document.createElement('canvas')
+      compositeCanvas.width = outW
+      compositeCanvas.height = outH
+      compositeCtx = compositeCanvas.getContext('2d', { alpha: false, desynchronized: true })
+    } else if (compositeCanvas.width !== outW || compositeCanvas.height !== outH) {
+      compositeCanvas.width = outW
+      compositeCanvas.height = outH
+      pipCacheKey = ''
+    }
+    return compositeCtx
+  }
+
+  function drawCompositeFrame(
+    gameVideo: HTMLVideoElement,
+    cam: HTMLVideoElement,
+    outW: number,
+    outH: number,
+  ): HTMLCanvasElement | null {
+    const ctx = ensureComposite(outW, outH)
+    if (!ctx || !compositeCanvas) return null
+    const key = `${outW}x${outH}:${cam.videoWidth}x${cam.videoHeight}`
+    if (key !== pipCacheKey) {
+      pipCacheKey = key
+      pipLayout = computePipLayout(outW, outH, cam.videoWidth, cam.videoHeight)
+      pipPath = pipLayout
+        ? buildRoundedRectPath(pipLayout.dx, pipLayout.dy, pipLayout.dw, pipLayout.dh, pipLayout.radius)
+        : undefined
+    }
+    ctx.drawImage(gameVideo, 0, 0, outW, outH)
+    if (pipLayout) {
+      ctx.save()
+      if (pipPath) {
+        ctx.clip(pipPath)
+      } else {
+        ctx.beginPath()
+        ctx.rect(pipLayout.dx, pipLayout.dy, pipLayout.dw, pipLayout.dh)
+        ctx.clip()
+      }
+      // Mirror horizontally like a selfie preview; GPU-accelerated single drawImage.
+      ctx.translate(pipLayout.dx + pipLayout.dw, pipLayout.dy)
+      ctx.scale(-1, 1)
+      ctx.drawImage(
+        cam,
+        pipLayout.sx,
+        pipLayout.sy,
+        pipLayout.sw,
+        pipLayout.sh,
+        0,
+        0,
+        pipLayout.dw,
+        pipLayout.dh,
+      )
+      ctx.restore()
+      if (pipPath) {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)'
+        ctx.lineWidth = 1.5
+        ctx.stroke(pipPath)
+      }
+    }
+    return compositeCanvas
   }
 
   function stop() {
@@ -65,9 +247,13 @@ export async function startCapture(
       source = undefined
     }
     stream?.getTracks().forEach((track) => track.stop())
+    detachCameraVideo()
+    compositeCanvas = undefined
+    compositeCtx = null
     if (encoder && encoder.state !== 'closed') encoder.close()
     encoder = undefined
-    sound()
+    mixer?.close()
+    mixer = undefined
   }
 
   function start() {
@@ -95,7 +281,15 @@ export async function startCapture(
           height = config.height
           forceKey = true
         }
-        const frame = new VideoFrame(video, { timestamp: Math.round(now * 1000) })
+        // Fast zero-overhead path when camera overlay is off: wrap game video directly.
+        const camReady =
+          camVideo &&
+          camVideo.readyState >= 2 &&
+          camVideo.videoWidth > 0 &&
+          camVideo.videoHeight > 0
+        const frameSource =
+          camReady ? (drawCompositeFrame(video, camVideo!, config.width, config.height) ?? video) : video
+        const frame = new VideoFrame(frameSource, { timestamp: Math.round(now * 1000) })
         const keyFrame = forceKey || now - lastKey >= 1000
         try {
           encoder.encode(frame, { keyFrame })
@@ -113,7 +307,8 @@ export async function startCapture(
       video.srcObject = canvas.captureStream(fps)
       video.requestVideoFrameCallback(capture)
       void video.play().catch(fail)
-      sound()
+      attachCameraVideo()
+      syncAudio()
     } catch {
       fail()
     }
@@ -131,11 +326,36 @@ export async function startCapture(
     setAudio(stream: MediaStream | undefined) {
       if (closed || audio === stream) return
       audio = stream
-      sound()
+      syncAudio()
+    },
+    setMic(stream: MediaStream | undefined, live?: boolean) {
+      if (closed) return
+      if (typeof live === 'boolean') micLive = live
+      micStream = stream
+      syncAudio()
+    },
+    setMicLive(live: boolean) {
+      if (closed || micLive === live) return
+      micLive = live
+      mixer?.setMicLive(live)
+    },
+    setCamera(stream: MediaStream | undefined) {
+      if (closed || cameraStream === stream) return
+      cameraStream = stream
+      if (source) {
+        attachCameraVideo()
+        if (!stream) {
+          compositeCanvas = undefined
+          compositeCtx = null
+        }
+        forceKey = true
+      }
     },
     close() {
       closed = true
       audio = undefined
+      micStream = undefined
+      cameraStream = undefined
       stop()
     },
   }

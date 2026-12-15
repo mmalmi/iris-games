@@ -16,6 +16,15 @@
   import Chat from './Chat.svelte'
   import Profile from './Profile.svelte'
   import { gameLibrary } from '../entries'
+  import { gamePersonal, setMicMode } from '../game-linear-store'
+  import {
+    acquireCamera,
+    acquireMic,
+    formatMediaError,
+    mediaIndicator,
+    releaseMic,
+    syncIndicatorMicMode,
+  } from '../media-devices'
   import type { Session, Row } from './session'
   import type { Broadcast } from './links'
   export let game = ''
@@ -45,9 +54,32 @@
     opened = false
   let issue = '',
     note = '',
+    mediaIssue = '',
     lastNotifiedRowId = ''
+  let micEnabled = false,
+    camEnabled = false,
+    micBusy = false,
+    camBusy = false
+  let micStream: MediaStream | undefined
+  let camStream: MediaStream | undefined
+  let stopCameraHandle: (() => void) | undefined
+  let camPreviewEl: HTMLVideoElement | undefined
+  $: micMode = $gamePersonal.settings.micMode
+  $: syncIndicatorMicMode(micMode)
+  $: micLive = micEnabled && (micMode === 'open' || $mediaIndicator.pttHeld)
   $: streaming = !!session || busy
   $: session?.setAudio(audio)
+  $: session?.setMic(micStream, micLive)
+  $: session?.setMicLive(micLive)
+  $: session?.setCamera(camStream)
+  $: if (camPreviewEl) {
+    if (camStream && camPreviewEl.srcObject !== camStream) {
+      camPreviewEl.srcObject = camStream
+      void camPreviewEl.play().catch(() => {})
+    } else if (!camStream && camPreviewEl.srcObject) {
+      camPreviewEl.srcObject = null
+    }
+  }
   function shortcut(e: KeyboardEvent) {
     if (disabled || !session || e.code !== 'KeyT' || (!watch && !e.shiftKey) || !canShortcut(e)) return
     e.preventDefault()
@@ -64,10 +96,86 @@
     pause(true)
     if (!modal.open) modal.showModal()
   }
+  function disableMic() {
+    micEnabled = false
+    micStream = undefined
+    releaseMic('stream')
+    session?.setMic(undefined, false)
+  }
+
+  function disableCamera() {
+    camEnabled = false
+    camStream = undefined
+    const stopCam = stopCameraHandle
+    stopCameraHandle = undefined
+    stopCam?.()
+    session?.setCamera(undefined)
+  }
+
+  async function toggleMic() {
+    if (micBusy) return
+    mediaIssue = ''
+    if (micEnabled) {
+      disableMic()
+      return
+    }
+    micBusy = true
+    try {
+      const stream = await acquireMic('stream', {
+        onEnded: () => {
+          micEnabled = false
+          micStream = undefined
+          session?.setMic(undefined, false)
+        },
+      })
+      micStream = stream
+      micEnabled = true
+      session?.setMic(stream, micMode === 'open' || $mediaIndicator.pttHeld)
+    } catch (error) {
+      mediaIssue = formatMediaError(error, 'microphone')
+      disableMic()
+    } finally {
+      micBusy = false
+    }
+  }
+
+  async function toggleCamera() {
+    if (camBusy) return
+    mediaIssue = ''
+    if (camEnabled) {
+      disableCamera()
+      return
+    }
+    camBusy = true
+    try {
+      const acquired = await acquireCamera('stream', 'pip', () => {
+        camEnabled = false
+        camStream = undefined
+        stopCameraHandle = undefined
+        session?.setCamera(undefined)
+      })
+      camStream = acquired.stream
+      stopCameraHandle = acquired.stop
+      camEnabled = true
+      session?.setCamera(acquired.stream)
+    } catch (error) {
+      mediaIssue = formatMediaError(error, 'camera')
+      disableCamera()
+    } finally {
+      camBusy = false
+    }
+  }
+
   function hide() {
     if (!opened && !modal?.open) return
     opened = false
     modal?.close()
+    // Release previewed mic/camera immediately if the user closes before going live.
+    if (!streaming) {
+      disableMic()
+      disableCamera()
+      mediaIssue = ''
+    }
     onOpenChange?.(false)
     pause(false)
   }
@@ -89,7 +197,10 @@
     controller = undefined
     active?.abort()
     session = undefined
+    disableMic()
+    disableCamera()
     issue = message
+    mediaIssue = ''
     busy = playing = false
     rows = []
     note = ''
@@ -116,6 +227,9 @@
         watch,
         signal,
         audio,
+        mic: micStream,
+        micLive,
+        camera: camStream,
         publicStream: listed,
         profile: identify ? account?.pubkey : undefined,
         update(value) {
@@ -264,6 +378,51 @@
         >
       </div>
       <p>{session.room.secret ? 'Link only' : 'Public'} · Close this panel to play.</p>
+      <div class="media-bar" role="group" aria-label="Stream media">
+        <button
+          type="button"
+          class="media-toggle"
+          class:on={micEnabled}
+          class:live={micLive}
+          aria-pressed={micEnabled}
+          disabled={micBusy}
+          onclick={toggleMic}
+        >
+          <Icon name={micEnabled ? 'mic' : 'micOff'} size={17} />
+          <span>{micEnabled ? (micLive ? 'Mic live' : 'Mic (hold V)') : 'Mic off'}</span>
+        </button>
+        <button
+          type="button"
+          class="media-toggle"
+          class:on={camEnabled}
+          aria-pressed={camEnabled}
+          disabled={camBusy}
+          onclick={toggleCamera}
+        >
+          <Icon name={camEnabled ? 'camera' : 'cameraOff'} size={17} />
+          <span>{camEnabled ? 'Cam on' : 'Cam off'}</span>
+        </button>
+      </div>
+      {#if micEnabled}
+        <div class="mic-mode-row" role="group" aria-label="Stream mic mode">
+          <span>Mic mode</span>
+          <div class="mode-pills">
+            <button type="button" aria-pressed={micMode === 'ptt'} onclick={() => setMicMode('ptt')}
+              >Push to talk (V)</button
+            >
+            <button type="button" aria-pressed={micMode === 'open'} onclick={() => setMicMode('open')}
+              >Always on</button
+            >
+          </div>
+        </div>
+      {/if}
+      {#if camEnabled}
+        <div class="cam-preview-wrap">
+          <video bind:this={camPreviewEl} muted playsinline class="cam-preview" aria-label="Camera preview"></video>
+          <span>PiP camera active</span>
+        </div>
+      {/if}
+      {#if mediaIssue}<p class="media-err" role="alert">{mediaIssue}</p>{/if}
       {#if note}<p role="status">{note}</p>{/if}
       <div class="thread"><Chat bind:this={chat} {session} {rows} /></div>
       <button class="wide end" onclick={() => stop()}>End stream</button>
@@ -299,9 +458,54 @@
             'my Iris profile'} for {listed ? 'the listing and chat' : 'stream chat'}</label
         >
       {/if}
+      <div class="media-bar" role="group" aria-label="Optional mic and camera">
+        <button
+          type="button"
+          class="media-toggle"
+          class:on={micEnabled}
+          class:live={micLive}
+          aria-pressed={micEnabled}
+          disabled={busy || micBusy}
+          onclick={toggleMic}
+        >
+          <Icon name={micEnabled ? 'mic' : 'micOff'} size={17} />
+          <span>{micEnabled ? (micLive ? 'Mic live' : 'Mic (hold V)') : 'Add mic'}</span>
+        </button>
+        <button
+          type="button"
+          class="media-toggle"
+          class:on={camEnabled}
+          aria-pressed={camEnabled}
+          disabled={busy || camBusy}
+          onclick={toggleCamera}
+        >
+          <Icon name={camEnabled ? 'camera' : 'cameraOff'} size={17} />
+          <span>{camEnabled ? 'Cam on' : 'Add cam'}</span>
+        </button>
+      </div>
+      {#if micEnabled}
+        <div class="mic-mode-row" role="group" aria-label="Stream mic mode">
+          <span>Mic mode</span>
+          <div class="mode-pills">
+            <button type="button" aria-pressed={micMode === 'ptt'} onclick={() => setMicMode('ptt')}
+              >Push to talk (V)</button
+            >
+            <button type="button" aria-pressed={micMode === 'open'} onclick={() => setMicMode('open')}
+              >Always on</button
+            >
+          </div>
+        </div>
+      {/if}
+      {#if camEnabled}
+        <div class="cam-preview-wrap">
+          <video bind:this={camPreviewEl} muted playsinline class="cam-preview" aria-label="Camera preview"></video>
+          <span>Shown in bottom-right corner</span>
+        </div>
+      {/if}
+      {#if mediaIssue}<p class="media-err" role="alert">{mediaIssue}</p>{/if}
       <p>
-        Share gameplay and game sound with up to six viewers. Your mic, camera, menus and other tabs stay
-        private. Direct connections may reveal your IP address.
+        Share gameplay and game sound with up to six viewers. Mic and camera stay off unless you turn them on.
+        Direct connections may reveal your IP address.
       </p>
       {#if issue}<p role="alert">{issue}</p>{/if}
       {#if busy}<button class="wide secondary" onclick={() => stop()}>Cancel connection</button>
@@ -406,6 +610,99 @@
   }
   .end:hover {
     background: #fa426333;
+  }
+  .media-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin: 12px 0 8px;
+  }
+  .media-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 12px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: #ffffff0a;
+    color: #e4e8fa;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 560;
+    cursor: pointer;
+  }
+  .media-toggle:hover:not(:disabled) {
+    background: #ffffff14;
+  }
+  .media-toggle.on {
+    border-color: #d5ff7878;
+    background: #d5ff7816;
+    color: var(--green);
+  }
+  .media-toggle.live {
+    border-color: #ff4f5e90;
+    background: #ff4f5e24;
+    color: #ffb8c2;
+  }
+  .mic-mode-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 4px 0 10px;
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .mode-pills {
+    display: inline-flex;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 999px;
+    background: #0004;
+    border: 1px solid var(--line);
+  }
+  .mode-pills button {
+    border: 0;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: transparent;
+    color: #cfd5ec;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 560;
+    cursor: pointer;
+  }
+  .mode-pills button[aria-pressed='true'] {
+    background: var(--green);
+    color: #101123;
+  }
+  .cam-preview-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 6px 0 10px;
+    padding: 6px 10px 6px 6px;
+    border-radius: 12px;
+    background: #0004;
+    border: 1px solid var(--line);
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .cam-preview {
+    width: 72px;
+    height: 54px;
+    object-fit: cover;
+    border-radius: 8px;
+    transform: scaleX(-1);
+    background: #080916;
+  }
+  .media-err {
+    color: #ffb8c5;
+    font-size: 13.5px;
+    margin: 4px 0 8px;
   }
   .theater {
     height: 100dvh;

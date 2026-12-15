@@ -15,6 +15,11 @@
     peers: number
     send: (text: string) => boolean
     onClearUnread?: () => void
+    voiceListen?: boolean
+    voiceSpeak?: boolean
+    micMode?: 'ptt' | 'open'
+    onToggleVoiceListen?: () => void
+    onToggleVoiceSpeak?: () => void
   }
 </script>
 
@@ -31,6 +36,11 @@
   export let onInvite: (() => void) | undefined = undefined
   export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   export let onClearUnread: (() => void) | undefined = undefined
+  export let voiceListen = true
+  export let voiceSpeak = false
+  export let micMode: 'ptt' | 'open' = 'ptt'
+  export let onToggleVoiceListen: (() => void) | undefined = undefined
+  export let onToggleVoiceSpeak: (() => void) | undefined = undefined
 
   let input: HTMLInputElement | undefined
   let log: HTMLDivElement | undefined
@@ -105,6 +115,35 @@
     {/if}
   </span>
 </div>
+
+{#if inSession && (onToggleVoiceSpeak || onToggleVoiceListen)}
+  <div class="voice-strip" role="group" aria-label="Session voice">
+    {#if onToggleVoiceSpeak}
+      <button
+        type="button"
+        class="voice-btn"
+        class:on={voiceSpeak}
+        aria-pressed={voiceSpeak}
+        onclick={onToggleVoiceSpeak}
+      >
+        <Icon name={voiceSpeak ? 'mic' : 'micOff'} size={15} />
+        <span>{voiceSpeak ? (micMode === 'ptt' ? 'Mic (hold V)' : 'Mic on') : 'Mic off'}</span>
+      </button>
+    {/if}
+    {#if onToggleVoiceListen}
+      <button
+        type="button"
+        class="voice-btn"
+        class:on={voiceListen}
+        aria-pressed={voiceListen}
+        onclick={onToggleVoiceListen}
+      >
+        <Icon name={voiceListen ? 'headphones' : 'headphonesOff'} size={15} />
+        <span>{voiceListen ? 'Listening' : 'Voice muted'}</span>
+      </button>
+    {/if}
+  </div>
+{/if}
 
 <div class="log" role="log" bind:this={log}>
   {#each messages as line (line.id)}
@@ -190,6 +229,36 @@
   .meta {
     color: var(--muted);
     font-size: 14px;
+  }
+  .voice-strip {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .voice-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 12px;
+    border: 1px solid #ffffff20;
+    background: #ffffff0e;
+    color: #d6dcf5;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 560;
+    cursor: pointer;
+  }
+  .voice-btn:hover {
+    background: #ffffff18;
+  }
+  .voice-btn.on {
+    border-color: #d5ff7878;
+    background: #d5ff7816;
+    color: var(--green);
   }
   .log {
     height: clamp(110px, 26dvh, 230px);

@@ -14,6 +14,7 @@ import {
   type GameHistoryEntry,
   type GameMeta,
   type GamesSettings,
+  type MicMode,
 } from './playtime.ts'
 import type { PublisherRelationship } from './publisher-trust.ts'
 
@@ -203,6 +204,21 @@ export function setDesktopNotifications(enabled: boolean): void {
 
 export function setP2PSharing(enabled: boolean): void {
   settingsState = writeGamesSettings({ p2pSharing: enabled })
+  emit()
+}
+
+export function setVoiceListen(enabled: boolean): void {
+  settingsState = writeGamesSettings({ voiceListen: enabled })
+  emit()
+}
+
+export function setVoiceSpeak(enabled: boolean): void {
+  settingsState = writeGamesSettings({ voiceSpeak: enabled })
+  emit()
+}
+
+export function setMicMode(mode: MicMode): void {
+  settingsState = writeGamesSettings({ micMode: mode })
   emit()
 }
 

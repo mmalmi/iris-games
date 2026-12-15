@@ -242,6 +242,106 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
   freshBob.close()
 })
 
+test('FriendChatEngine queues messages for offline friends, persists across restarts, and delivers on live presence', () => {
+  const aliceSk = generateSecretKey()
+  const alicePk = getPublicKey(aliceSk)
+  const samSk = generateSecretKey()
+  const samPk = getPublicKey(samSk)
+  const alicePeer = makePeerFull('02')
+  const samPeer = makePeerFull('03')
+  const storage = makeStorage()
+
+  let nowMs = 1_760_000_000_000
+  const nowSec = () => Math.floor(nowMs / 1000)
+
+  const aliceProof = finalizeEvent(buildPresenceEvent({ mode: 'online', fipsPeer: alicePeer, nowSec: nowSec() }), aliceSk)
+  const samProof = finalizeEvent(buildPresenceEvent({ mode: 'online', fipsPeer: samPeer, nowSec: nowSec() }), samSk)
+
+  const inbox: Array<{ from: string; to: string; payload: Uint8Array }> = []
+  const route = (fromPeerFull: string) => (dstPeerFull: string, payload: Uint8Array) => {
+    inbox.push({ from: fromPeerFull, to: dstPeerFull, payload })
+  }
+
+  let queueUpdates: string[][] = []
+  const alice1 = new FriendChatEngine({
+    ownerPubkey: alicePk,
+    localPeerFull: alicePeer,
+    sendDatagram: route(alicePeer),
+    nowMs: () => nowMs,
+    storage,
+    onQueueChanged: (r) => queueUpdates.push([...r]),
+    retryDelaysMs: [],
+    deliveryTimeoutMs: 60_000,
+  })
+  alice1.setLocalProof(aliceProof)
+  alice1.setAllowedFriends([samPk])
+
+  // Sam is offline -> message is queued locally with distinct status and zero datagrams sent.
+  const queued = alice1.sendMessage(samPk, { text: 'Catch you when you are back!' })
+  assert.equal(queued.status, 'queued')
+  assert.equal(inbox.length, 0)
+  assert.deepEqual(alice1.getQueuedRecipients(), [samPk])
+  assert.deepEqual(queueUpdates.at(-1), [samPk])
+  alice1.close()
+
+  // Simulate reload: new FriendChatEngine hydrates the persisted queued message.
+  const alice2 = new FriendChatEngine({
+    ownerPubkey: alicePk,
+    localPeerFull: alicePeer,
+    sendDatagram: route(alicePeer),
+    nowMs: () => nowMs,
+    storage,
+    onQueueChanged: (r) => queueUpdates.push([...r]),
+    retryDelaysMs: [],
+    deliveryTimeoutMs: 60_000,
+  })
+  const sam = new FriendChatEngine({
+    ownerPubkey: samPk,
+    localPeerFull: samPeer,
+    sendDatagram: route(samPeer),
+    nowMs: () => nowMs,
+    retryDelaysMs: [],
+    deliveryTimeoutMs: 60_000,
+  })
+  alice2.setLocalProof(aliceProof)
+  alice2.setAllowedFriends([samPk])
+  sam.setLocalProof(samProof)
+  sam.setAllowedFriends([alicePk])
+
+  assert.equal(alice2.getThreads().get(samPk)?.[0].status, 'queued')
+  assert.equal(alice2.getThreads().get(samPk)?.[0].text, 'Catch you when you are back!')
+
+  // Sam comes online -> Alice ingests Sam's NIP-38 presence -> queue flushes automatically and transitions to delivered on ack!
+  alice2.ingestPresence(parsePresenceEvents([samProof], nowSec()).values())
+  assert.equal(alice2.getThreads().get(samPk)?.[0].status, 'sending')
+  assert.ok(inbox.length > 0)
+
+  while (inbox.length) {
+    const next = inbox.shift()!
+    const target = next.to.slice(2) === samPeer.slice(2) ? sam : next.to.slice(2) === alicePeer.slice(2) ? alice2 : null
+    target?.handleDatagram(next.from.slice(2), next.payload)
+  }
+
+  assert.equal(sam.getThreads().get(alicePk)?.[0].text, 'Catch you when you are back!')
+  assert.equal(alice2.getThreads().get(samPk)?.[0].status, 'delivered')
+  assert.deepEqual(alice2.getQueuedRecipients(), [])
+
+  // Verify delivered message was cleared from persisted queue storage.
+  const alice3 = new FriendChatEngine({
+    ownerPubkey: alicePk,
+    localPeerFull: alicePeer,
+    sendDatagram: route(alicePeer),
+    nowMs: () => nowMs,
+    storage,
+  })
+  assert.deepEqual(alice3.getQueuedRecipients(), [])
+  assert.equal(alice3.getThreads().has(samPk), false)
+
+  alice2.close()
+  alice3.close()
+  sam.close()
+})
+
 test('private favorites stay account-scoped and local without touching other accounts or self', () => {
   const storage = makeStorage()
   const viewerA = getPublicKey(generateSecretKey())

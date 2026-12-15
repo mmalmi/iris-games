@@ -7,6 +7,8 @@ export const IDLE_TIMEOUT_MS = 60_000
 export const FLUSH_INTERVAL_MS = 15_000
 export const SESSION_GAP_SECONDS = 300
 
+export type MicMode = 'ptt' | 'open'
+
 export interface GamesSettings {
   /** Record strictly active, non-idle gameplay time locally in this browser. */
   playtimeTracking: boolean
@@ -20,6 +22,12 @@ export interface GamesSettings {
   desktopNotifications: boolean
   /** On by default: P2P Nostr pubsub & local-only Hashtree block sharing while browsing (paused during games). */
   p2pSharing: boolean
+  /** On by default: hear other players' voice chat in multiplayer sessions. */
+  voiceListen: boolean
+  /** Opt-in: transmit your microphone in multiplayer voice chat sessions. */
+  voiceSpeak: boolean
+  /** Microphone activation mode across in-game voice, streams, and calls: push to talk or always on. */
+  micMode: MicMode
 }
 
 export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
@@ -29,6 +37,9 @@ export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   showPlaying: false,
   desktopNotifications: true,
   p2pSharing: true,
+  voiceListen: true,
+  voiceSpeak: false,
+  micMode: 'ptt',
 })
 
 const MAX_VIEWERS = 3
@@ -169,6 +180,18 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         typeof parsed?.p2pSharing === 'boolean'
           ? parsed.p2pSharing
           : DEFAULT_GAMES_SETTINGS.p2pSharing,
+      voiceListen:
+        typeof parsed?.voiceListen === 'boolean'
+          ? parsed.voiceListen
+          : DEFAULT_GAMES_SETTINGS.voiceListen,
+      voiceSpeak:
+        typeof parsed?.voiceSpeak === 'boolean'
+          ? parsed.voiceSpeak
+          : DEFAULT_GAMES_SETTINGS.voiceSpeak,
+      micMode:
+        parsed?.micMode === 'open' || parsed?.micMode === 'ptt'
+          ? parsed.micMode
+          : DEFAULT_GAMES_SETTINGS.micMode,
     }
   } catch {
     return { ...DEFAULT_GAMES_SETTINGS }
@@ -195,6 +218,12 @@ export function writeGamesSettings(
         : prev.desktopNotifications,
     p2pSharing:
       typeof patch.p2pSharing === 'boolean' ? patch.p2pSharing : prev.p2pSharing,
+    voiceListen:
+      typeof patch.voiceListen === 'boolean' ? patch.voiceListen : prev.voiceListen,
+    voiceSpeak:
+      typeof patch.voiceSpeak === 'boolean' ? patch.voiceSpeak : prev.voiceSpeak,
+    micMode:
+      patch.micMode === 'open' || patch.micMode === 'ptt' ? patch.micMode : prev.micMode,
   }
   if (storage) {
     try {

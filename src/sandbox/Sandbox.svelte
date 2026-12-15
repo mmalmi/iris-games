@@ -29,6 +29,15 @@
   } from '../haps-address'
   import { friendChatStore } from '../friend-chat'
   import {
+    gamePersonal,
+    setMicMode,
+    setVoiceListen,
+    setVoiceSpeak,
+  } from '../game-linear-store'
+  import { mediaIndicator, setPttHeld, syncIndicatorMicMode } from '../media-devices'
+  import type { SessionVoicePacket } from './session-voice'
+  import type { SessionVoiceEngine } from './voice-engine'
+  import {
     closeNotificationsByTag,
     isAppInForeground,
     maybeRequestNotificationPermission,
@@ -161,6 +170,28 @@
   let barEl: HTMLDivElement
   let unread = false
   let chatMessages: SessionChatMessage[] = []
+  let voiceEngine: SessionVoiceEngine | undefined
+  let voiceEngineLoading: Promise<SessionVoiceEngine | undefined> | undefined
+  let speakingPeers = new Set<number>()
+  $: voiceListen = $gamePersonal.settings.voiceListen
+  $: voiceSpeakSetting = $gamePersonal.settings.voiceSpeak
+  $: micMode = $gamePersonal.settings.micMode
+  $: syncIndicatorMicMode(micMode)
+  $: inMultiplayer = Boolean(bundle.spec.multiplayer && net && (netStatus === 'hosting' || netStatus === 'connected'))
+  $: voiceMicWanted = Boolean(inMultiplayer && voiceSpeakSetting)
+  $: if (voiceEngine) {
+    voiceEngine.setListenEnabled(voiceListen)
+    voiceEngine.setMicMode(micMode)
+    voiceEngine.setPttHeld($mediaIndicator.pttHeld)
+  }
+  $: if (voiceMicWanted) {
+    void syncSessionVoiceSpeak(true)
+  } else if (voiceEngine) {
+    void voiceEngine.setSpeakEnabled(false)
+  }
+  $: if (!inMultiplayer && voiceEngine) {
+    closeSessionVoice()
+  }
   let chatNotifSeq = 0
   const chatNotificationTag = 'iris-games:chat:' + bundle.gameId
   let account: Account | undefined
@@ -875,10 +906,83 @@
   onDestroy(() => {
     p2pActivity.setMultiplayerActive(false)
     peerNotifier.stop()
+    closeSessionVoice()
+    setPttHeld(false)
     clearSessionChat()
     unregisterDm?.()
     unregisterDm = undefined
   })
+
+  function closeSessionVoice() {
+    voiceEngineLoading = undefined
+    voiceEngine?.close()
+    voiceEngine = undefined
+    if (speakingPeers.size > 0) speakingPeers = new Set()
+  }
+
+  async function ensureSessionVoice(): Promise<SessionVoiceEngine | undefined> {
+    if (!net || !inMultiplayer) return undefined
+    if (voiceEngine) return voiceEngine
+    if (voiceEngineLoading) return voiceEngineLoading
+    const ownerNet = net
+    voiceEngineLoading = import('./voice-engine')
+      .then(({ createSessionVoiceEngine }) => {
+        if (net !== ownerNet || !inMultiplayer) return undefined
+        const engine = createSessionVoiceEngine({
+          send: (opusBytes, seq, timestampMs) => {
+            if (net === ownerNet) ownerNet.sendVoice?.(opusBytes, seq, timestampMs)
+          },
+          onSpeakingChange: (next) => {
+            speakingPeers = new Set(next)
+          },
+          onMicEnded: () => {
+            setVoiceSpeak(false)
+          },
+          onError: (msg) => {
+            setVoiceSpeak(false)
+            flash(msg)
+          },
+        })
+        engine.setListenEnabled(voiceListen)
+        engine.setMicMode(micMode)
+        engine.setPttHeld($mediaIndicator.pttHeld)
+        voiceEngine = engine
+        return engine
+      })
+      .finally(() => {
+        voiceEngineLoading = undefined
+      })
+    return voiceEngineLoading
+  }
+
+  async function syncSessionVoiceSpeak(enabled: boolean) {
+    if (!enabled) {
+      await voiceEngine?.setSpeakEnabled(false)
+      return
+    }
+    const engine = await ensureSessionVoice()
+    if (!engine || !voiceMicWanted) return
+    await engine.setSpeakEnabled(true)
+  }
+
+  function handleIncomingSessionVoice(packet: SessionVoicePacket) {
+    if (!voiceListen || !inMultiplayer) return
+    if (voiceEngine) {
+      voiceEngine.receive(packet)
+      return
+    }
+    void ensureSessionVoice().then((engine) => {
+      if (engine && voiceListen) engine.receive(packet)
+    })
+  }
+
+  function toggleSessionVoiceSpeak() {
+    setVoiceSpeak(!voiceSpeakSetting)
+  }
+
+  function toggleSessionVoiceListen() {
+    setVoiceListen(!voiceListen)
+  }
 
   function clearChatUnread() {
     unread = false
@@ -968,6 +1072,11 @@
         peers: netPeers,
         send: sendSessionChat,
         onClearUnread: clearChatUnread,
+        voiceListen,
+        voiceSpeak: voiceSpeakSetting,
+        micMode,
+        onToggleVoiceListen: toggleSessionVoiceListen,
+        onToggleVoiceSpeak: toggleSessionVoiceSpeak,
       } satisfies SessionChatBinding)
     : undefined
 
@@ -1261,6 +1370,7 @@
     loadPercent = undefined
 
     peerNotifier.stop()
+    closeSessionVoice()
     clearSessionChat()
     net?.close()
     void publisher?.stop()
@@ -1297,6 +1407,7 @@
             void applyRemoteMeshCheckpoint(payload)
           },
           onChat: handleIncomingSessionChat,
+          onVoice: handleIncomingSessionVoice,
         })
         const store = new WorldCheckpointStore(target, meshNet.channel, 'mesh')
         worldStore = store
@@ -1347,6 +1458,7 @@
             peerNotifier.updateWorldPeerCount(count, netStatus)
           },
           onChat: handleIncomingSessionChat,
+          onVoice: handleIncomingSessionVoice,
         })
         const store = new WorldCheckpointStore(target, electedNet.channel, 'elected')
         worldStore = store
@@ -1384,6 +1496,8 @@
     } catch (err) {
       if (signal.aborted) return
       peerNotifier.stop()
+      closeSessionVoice()
+      setPttHeld(false)
       net?.close()
       net = undefined
       worldTarget = undefined
@@ -1427,6 +1541,7 @@
     loadLabel = 'Connecting to host…'
     loadPercent = undefined
     peerNotifier.stop()
+    closeSessionVoice()
     clearSessionChat()
     net?.close()
     void publisher?.stop()
@@ -1450,6 +1565,7 @@
       onFriendRequest: handleIncomingFriendRequest,
       onFriendAccepted: handleFriendAccepted,
       onChat: handleIncomingSessionChat,
+      onVoice: handleIncomingSessionVoice,
     })
     net = clientNet
     try {
@@ -1466,6 +1582,8 @@
       flash('Connected to host.')
     } catch (err) {
       peerNotifier.stop()
+      closeSessionVoice()
+      setPttHeld(false)
       net?.close()
       net = undefined
       netRole = ROLE_SOLO
@@ -1551,6 +1669,7 @@
     }
 
     peerNotifier.stop()
+    closeSessionVoice()
     clearSessionChat()
     net?.close()
     await publisher?.stop()
@@ -1576,6 +1695,7 @@
       onFriendRequest: handleIncomingFriendRequest,
       onFriendAccepted: handleFriendAccepted,
       onChat: handleIncomingSessionChat,
+      onVoice: handleIncomingSessionVoice,
     })
     net = hostNet
     try {
@@ -1623,6 +1743,8 @@
       )
     } catch (err) {
       peerNotifier.stop()
+      closeSessionVoice()
+      setPttHeld(false)
       net?.close()
       net = undefined
       netRole = ROLE_SOLO
@@ -1642,6 +1764,7 @@
     publisher = undefined
     hostListed = false
     peerNotifier.stop()
+    closeSessionVoice()
     clearSessionChat()
     net?.close()
     net = undefined
@@ -2032,6 +2155,22 @@
       }
       return
     }
+    if (
+      e.code === 'KeyV' &&
+      !e.repeat &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      $mediaIndicator.micActive &&
+      micMode === 'ptt' &&
+      !keyOverrides.KeyV &&
+      escapeAlias !== e.code &&
+      !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable], [role="textbox"]'))
+    ) {
+      e.preventDefault()
+      setPttHeld(true)
+      return
+    }
     if (paused || netModalOpen || controlsModalOpen || savesModalOpen) return
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
     // Leave game bindings and text input in pointer-lock games' menus alone.
@@ -2045,6 +2184,7 @@
       return
     }
     audio?.unlock()
+    voiceEngine?.unlock()
     if (setKey(e.code, true)) {
       if (
         e.code === 'Escape' ||
@@ -2059,6 +2199,7 @@
   }
 
   function onKeyUp(e: KeyboardEvent) {
+    if (e.code === 'KeyV') setPttHeld(false)
     if (minimized) return
     setKey(e.code, false)
   }
@@ -2066,6 +2207,7 @@
   function onMouseDown(e: MouseEvent) {
     if (paused || minimized || netModalOpen) return
     audio?.unlock()
+    voiceEngine?.unlock()
     const bit = e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : 0
     if (!pointerLocked) {
       const rect = glCanvas.getBoundingClientRect()
@@ -2445,6 +2587,7 @@
       keysLo = keysHi = mouseHeld = 0
       heldEscapeCodes.clear()
       escapePulseFrames = 0
+      setPttHeld(false)
     }
     const onFocus = () => {
       peerNotifier.dismissNotifications()
@@ -2457,6 +2600,7 @@
         return
       }
       if (document.visibilityState === 'hidden' && !pendingRestore) {
+        setPttHeld(false)
         if (worldStore && worldTarget) {
           void persistWorldCheckpoint()
         } else if (netRole !== ROLE_CLIENT) {
@@ -2471,6 +2615,8 @@
         void persistWorldCheckpoint()
       }
       peerNotifier.stop()
+      closeSessionVoice()
+      setPttHeld(false)
       net?.close()
       void publisher?.stop()
     }
@@ -2505,6 +2651,8 @@
       document.removeEventListener('fullscreenchange', onFullscreenChange)
       document.removeEventListener('visibilitychange', onHide)
       peerNotifier.stop()
+      closeSessionVoice()
+      setPttHeld(false)
       net?.close()
       pendingRestore?.stop()
       runtime?.stop()
@@ -2522,7 +2670,12 @@
       sentFriendRequests,
       incomingFriendRequests,
     )}
-    <div class="overlay-player-row" class:requested={reqState === 'incoming'} data-testid="overlay-player-row">
+    <div
+      class="overlay-player-row"
+      class:requested={reqState === 'incoming'}
+      class:speaking={speakingPeers.has(p.peerId)}
+      data-testid="overlay-player-row"
+    >
       <button
         type="button"
         class="peer-profile-btn"
@@ -2539,6 +2692,9 @@
           size={28}
           suffix={p.isHost ? 'Host' : ''}
         />
+        {#if speakingPeers.has(p.peerId)}
+          <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={14} /></span>
+        {/if}
         {#if reqState === 'incoming'}<span class="request-label">Friend request</span>{/if}
       </button>
       {#if reqState === 'incoming'}
@@ -2573,8 +2729,11 @@
     </div>
   {/each}
   {#each connectedPeers.filter((p) => !p.pubkey) as p (p.peerId)}
-    <div class="overlay-player-row anonymous">
+    <div class="overlay-player-row anonymous" class:speaking={speakingPeers.has(p.peerId)}>
       <Icon name="user" size={18} /><bdi>{guestLabel(p, guestNames)}</bdi>
+      {#if speakingPeers.has(p.peerId)}
+        <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={13} /></span>
+      {/if}
       <span>Guest profile</span>
     </div>
   {/each}
@@ -2721,6 +2880,48 @@
       <button class="utility" aria-label={muted ? 'Unmute' : 'Mute'} onclick={toggleMute}>
         <Icon name={muted ? 'muted' : 'sound'} size={18} /><span>{muted ? 'Unmute' : 'Mute'}</span>
       </button>
+      {#if inMultiplayer}
+        <button
+          class="utility"
+          class:voice-on={voiceSpeakSetting}
+          class:voice-hot={voiceSpeakSetting && (micMode === 'open' || $mediaIndicator.pttHeld)}
+          data-testid="overlay-voice-mic"
+          aria-label={voiceSpeakSetting ? 'Turn off in-game mic' : 'Turn on in-game mic'}
+          aria-pressed={voiceSpeakSetting}
+          title={voiceSpeakSetting
+            ? micMode === 'ptt'
+              ? 'Mic armed (hold V to talk) — click to disable'
+              : 'Mic live — click to mute'
+            : 'Enable in-game voice mic'}
+          onclick={toggleSessionVoiceSpeak}
+        >
+          <Icon name={voiceSpeakSetting ? 'mic' : 'micOff'} size={18} />
+          <span>{voiceSpeakSetting ? (micMode === 'ptt' ? 'Mic (V)' : 'Mic on') : 'Mic'}</span>
+        </button>
+        <button
+          class="utility"
+          class:voice-off={!voiceListen}
+          data-testid="overlay-voice-listen"
+          aria-label={voiceListen ? 'Mute incoming voice chat' : 'Listen to voice chat'}
+          aria-pressed={voiceListen}
+          title={voiceListen ? 'Listening to players — click to mute voice chat' : 'Voice chat muted — click to listen'}
+          onclick={toggleSessionVoiceListen}
+        >
+          <Icon name={voiceListen ? 'headphones' : 'headphonesOff'} size={18} />
+          <span>{voiceListen ? 'Voice' : 'Deafened'}</span>
+        </button>
+        {#if voiceSpeakSetting}
+          <button
+            class="utility"
+            data-testid="overlay-voice-mode"
+            aria-label="Switch microphone mode"
+            title={micMode === 'ptt' ? 'Push to talk (hold V) — click for Always on' : 'Always on — click for Push to talk'}
+            onclick={() => setMicMode(micMode === 'ptt' ? 'open' : 'ptt')}
+          >
+            <span>{micMode === 'ptt' ? 'PTT' : 'Open'}</span>
+          </button>
+        {/if}
+      {/if}
       <button
         class="utility fps-toggle"
         aria-label="Show FPS"
@@ -2800,6 +3001,7 @@
       onOpenChat={() => social?.show('chat')}
       onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
       onOpenFriendRequest={() => openOverlay()}
+      onMicClick={openOverlay}
     >
       {#if ready && !paused && showPlayers && netPeers > 0}
         <aside class="session-roster" aria-label="Other players" data-testid="session-roster">
@@ -2808,6 +3010,7 @@
               {#if p.pubkey}
                 <button
                   class="roster-player"
+                  class:speaking={speakingPeers.has(p.peerId)}
                   tabindex="-1"
                   disabled={pointerLocked}
                   onclick={() => p.pubkey && openPlayerProfile(p.pubkey)}
@@ -2818,9 +3021,17 @@
                     relationship={relationshipFor($publisherDirectory, p.pubkey)}
                     size={20}
                   />
+                  {#if speakingPeers.has(p.peerId)}
+                    <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={12} /></span>
+                  {/if}
                 </button>
               {:else}
-                <span class="roster-player"><Icon name="user" size={20} /><bdi>{guestLabel(p, guestNames)}</bdi></span>
+                <span class="roster-player" class:speaking={speakingPeers.has(p.peerId)}
+                  ><Icon name="user" size={20} /><bdi>{guestLabel(p, guestNames)}</bdi>{#if speakingPeers.has(p.peerId)}<span
+                      class="speaking-tag"
+                      aria-label="Speaking"><Icon name="mic" size={12} /></span
+                    >{/if}</span
+                >
               {/if}
               {#if i === 0}
                 <button
@@ -3622,6 +3833,31 @@
   .utilities .utility:hover,
   .utilities :global(button.glass:hover) {
     background: #ffffff1a;
+  }
+  .utilities .utility.voice-on {
+    border-color: #d5ff7878;
+    background: #d5ff7816;
+    color: var(--green);
+  }
+  .utilities .utility.voice-hot {
+    border-color: #ff4f5e90;
+    background: #ff4f5e24;
+    color: #ffb8c2;
+  }
+  .utilities .utility.voice-off {
+    color: #ffb8c5;
+    border-color: #ff4f5e44;
+  }
+  .roster-player.speaking,
+  .overlay-player-row.speaking {
+    border-color: #d5ff7888;
+    box-shadow: 0 0 0 1px #d5ff7855;
+  }
+  .speaking-tag {
+    display: inline-flex;
+    align-items: center;
+    color: var(--green);
+    flex: none;
   }
   .utilities a:focus-visible {
     outline: 2px solid var(--green);

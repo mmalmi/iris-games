@@ -196,6 +196,11 @@
           onInvite={() => show('invite')}
           {onOpenProfile}
           onClearUnread={sessionChat.onClearUnread}
+          voiceListen={sessionChat.voiceListen}
+          voiceSpeak={sessionChat.voiceSpeak}
+          micMode={sessionChat.micMode}
+          onToggleVoiceListen={sessionChat.onToggleVoiceListen}
+          onToggleVoiceSpeak={sessionChat.onToggleVoiceSpeak}
         />
       {:catch}<p role="alert">Chat unavailable.</p>{/await}
     </div>

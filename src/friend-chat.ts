@@ -1,8 +1,11 @@
 import { writable } from 'svelte/store'
 import type { Event } from 'nostr-tools/pure'
-import { fipsSeeds } from './relays.ts'
+import { directoryRelays, fipsSeeds } from './relays.ts'
+import { subscribePublicNostr } from './nostr-bus.ts'
 import {
   GAMES_ORIGIN,
+  PRESENCE_D_TAG,
+  PRESENCE_KIND,
   createPresenceController,
   isFipsPeer,
   parsePresenceEvents,
@@ -19,14 +22,20 @@ import {
 } from './notifications.ts'
 
 export const FRIEND_CHAT_PORT = 39521
+export const DM_QUEUE_STORAGE_KEY = 'iris-games.dm-queue.v1'
 export const MAX_DM_TEXT = 500
 export const MAX_DM_PACKET_BYTES = 1280
 export const MAX_MESSAGES_PER_THREAD = 80
 export const MAX_THREADS = 64
+const MAX_QUEUED_TOTAL = 40
+const MAX_QUEUED_PER_FRIEND = 12
+const QUEUE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_SEEN_IDS = 256
 const RETRY_DELAYS_MS = [1200, 3000]
 const DELIVERY_TIMEOUT_MS = 6500
 const MSG_ID_RE = /^[0-9a-f]{12,32}$/
+
+export type QueueStorageLike = Pick<Storage, 'getItem' | 'setItem'>
 
 export interface FriendInvite {
   game: string
@@ -41,7 +50,7 @@ export interface DirectMessage {
   text: string
   invite?: FriendInvite
   createdAt: number
-  status?: 'sending' | 'delivered' | 'failed'
+  status?: 'queued' | 'sending' | 'delivered' | 'failed'
 }
 
 export type FriendChatWire =
@@ -207,8 +216,32 @@ export interface FriendChatEngineOptions {
   allowedOrigins?: readonly string[]
   nowMs?: () => number
   onUpdate?: () => void
+  onQueueChanged?: (recipients: readonly string[]) => void
+  storage?: QueueStorageLike | null
+  canSendLive?: () => boolean
   retryDelaysMs?: readonly number[]
   deliveryTimeoutMs?: number
+}
+
+interface StoredQueueEntry {
+  id: string
+  to: string
+  text?: string
+  invite?: FriendInvite
+  createdAt: number
+}
+
+interface StoredQueueDoc {
+  v: 1
+  owners: Record<string, StoredQueueEntry[]>
+}
+
+function defaultQueueStorage(): QueueStorageLike | null {
+  try {
+    return globalThis.localStorage ?? null
+  } catch {
+    return null
+  }
 }
 
 interface PendingOutbound {
@@ -231,6 +264,9 @@ export class FriendChatEngine {
   private readonly allowedOrigins: readonly string[]
   private readonly nowMs: () => number
   private readonly onUpdate?: () => void
+  private readonly onQueueChanged?: (recipients: readonly string[]) => void
+  private readonly storage: QueueStorageLike | null
+  private readonly canSendLive: () => boolean
   private readonly retryDelaysMs: readonly number[]
   private readonly deliveryTimeoutMs: number
 
@@ -242,6 +278,7 @@ export class FriendChatEngine {
   private readonly unread = new Map<string, number>()
   private readonly seenInbound = new Set<string>()
   private readonly pending = new Map<string, PendingOutbound>()
+  private readonly queued = new Map<string, DirectMessage[]>()
   private readonly helloSentTo = new Set<string>()
   private readonly dialAfter = new Map<string, number>()
   private activeThread: string | null = null
@@ -256,8 +293,174 @@ export class FriendChatEngine {
     this.allowedOrigins = options.allowedOrigins ?? []
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.onUpdate = options.onUpdate
+    this.onQueueChanged = options.onQueueChanged
+    this.storage = options.storage === undefined ? null : options.storage
+    this.canSendLive = options.canSendLive ?? (() => true)
     this.retryDelaysMs = options.retryDelaysMs ?? RETRY_DELAYS_MS
     this.deliveryTimeoutMs = options.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS
+    this.loadQueuedFromStorage()
+  }
+
+  private loadQueuedFromStorage() {
+    if (!this.storage) return
+    try {
+      const raw = this.storage.getItem(DM_QUEUE_STORAGE_KEY)
+      if (!raw || raw.length > 65_536) return
+      const doc = JSON.parse(raw) as Partial<StoredQueueDoc>
+      if (doc?.v !== 1 || !doc.owners || typeof doc.owners !== 'object') return
+      const entries = doc.owners[this.ownerPubkey]
+      if (!Array.isArray(entries)) return
+      const cutoff = this.nowMs() - QUEUE_TTL_MS
+      let loaded = 0
+      for (const item of entries) {
+        if (loaded >= MAX_QUEUED_TOTAL) break
+        if (!item || typeof item !== 'object') continue
+        if (typeof item.id !== 'string' || !MSG_ID_RE.test(item.id)) continue
+        if (typeof item.to !== 'string' || !isHexPubkey(item.to) || item.to === this.ownerPubkey) continue
+        if (typeof item.createdAt !== 'number' || !Number.isFinite(item.createdAt) || item.createdAt < cutoff) {
+          continue
+        }
+        const text = item.text ? sanitizeDmText(item.text) : ''
+        const invite = item.invite ? sanitizeInvite(item.invite, this.allowedOrigins) : undefined
+        if (!text && !invite) continue
+        const list = this.queued.get(item.to) ?? []
+        if (list.length >= MAX_QUEUED_PER_FRIEND) continue
+        const msg: DirectMessage = {
+          id: item.id,
+          from: this.ownerPubkey,
+          to: item.to,
+          mine: true,
+          text,
+          ...(invite ? { invite } : {}),
+          createdAt: item.createdAt,
+          status: 'queued',
+        }
+        list.push(msg)
+        this.queued.set(item.to, list)
+        this.pushMessage(item.to, msg)
+        loaded++
+      }
+    } catch {
+      /* Ignore corrupted local queue storage. */
+    }
+  }
+
+  private persistQueue() {
+    if (!this.storage) return
+    try {
+      let owners: Record<string, StoredQueueEntry[]> = {}
+      const raw = this.storage.getItem(DM_QUEUE_STORAGE_KEY)
+      if (raw && raw.length <= 65_536) {
+        const parsed = JSON.parse(raw) as Partial<StoredQueueDoc>
+        if (parsed?.v === 1 && parsed.owners && typeof parsed.owners === 'object') {
+          owners = { ...parsed.owners }
+        }
+      }
+      const entries: StoredQueueEntry[] = []
+      for (const [to, list] of this.queued) {
+        for (const m of list) {
+          if (entries.length >= MAX_QUEUED_TOTAL) break
+          entries.push({
+            id: m.id,
+            to,
+            ...(m.text ? { text: m.text } : {}),
+            ...(m.invite ? { invite: m.invite } : {}),
+            createdAt: m.createdAt,
+          })
+        }
+      }
+      if (entries.length > 0) owners[this.ownerPubkey] = entries
+      else delete owners[this.ownerPubkey]
+      const doc: StoredQueueDoc = { v: 1, owners }
+      this.storage.setItem(DM_QUEUE_STORAGE_KEY, JSON.stringify(doc))
+    } catch {
+      /* Local queue persistence is optional. */
+    }
+  }
+
+  private notifyQueue() {
+    this.persistQueue()
+    if (!this.closed) this.onQueueChanged?.(this.getQueuedRecipients())
+  }
+
+  getQueuedRecipients(): string[] {
+    const out: string[] = []
+    for (const [pk, list] of this.queued) {
+      if (list.length > 0) out.push(pk)
+    }
+    return out
+  }
+
+  private enqueueMessage(friendPubkey: string, msg: DirectMessage) {
+    msg.status = 'queued'
+    let list = this.queued.get(friendPubkey)
+    if (!list) {
+      list = []
+      this.queued.set(friendPubkey, list)
+    }
+    if (!list.some((m) => m.id === msg.id)) {
+      list.push(msg)
+      if (list.length > MAX_QUEUED_PER_FRIEND) {
+        list.splice(0, list.length - MAX_QUEUED_PER_FRIEND)
+      }
+    }
+    this.notifyQueue()
+  }
+
+  private removeFromQueue(friendPubkey: string, messageId: string) {
+    const list = this.queued.get(friendPubkey)
+    if (!list) return
+    const idx = list.findIndex((m) => m.id === messageId)
+    if (idx === -1) return
+    list.splice(idx, 1)
+    if (list.length === 0) this.queued.delete(friendPubkey)
+    this.notifyQueue()
+  }
+
+  flushQueued(friendPubkey?: string): number {
+    if (this.closed || !this.canSendLive()) return 0
+    const targets = friendPubkey ? [friendPubkey] : [...this.queued.keys()]
+    let flushed = 0
+    for (const pk of targets) {
+      const list = this.queued.get(pk)
+      if (!list || list.length === 0) continue
+      const dstPeerFull = this.getPresence(pk)?.fipsPeer
+      if (!dstPeerFull) continue
+      this.peerToPubkey.set(dstPeerFull.slice(2), {
+        pubkey: pk,
+        peerFull: dstPeerFull,
+        expiresAt: this.getPresence(pk)?.expiresAt ?? this.nowSec() + 180,
+      })
+      for (const msg of list) {
+        if (this.pending.has(msg.id)) continue
+        msg.status = 'sending'
+        this.scheduleDelivery(pk, dstPeerFull, msg)
+        this.dispatchMessage(dstPeerFull, msg)
+        flushed++
+      }
+    }
+    if (flushed > 0) this.notify()
+    return flushed
+  }
+
+  getFriendForFipsPeer(fipsPeerKey: string): { pubkey: string; peerFull: string } | null {
+    const peerId = fipsPeerKey.slice(-64).toLowerCase()
+    const entry = this.peerToPubkey.get(peerId)
+    if (!entry) return null
+    if (entry.expiresAt <= this.nowSec()) return null
+    if (!this.allowedFriends.has(entry.pubkey)) return null
+    return { pubkey: entry.pubkey, peerFull: entry.peerFull }
+  }
+
+  sendHelloTo(dstPeerFull: string) {
+    if (this.closed || !this.localProof) return
+    try {
+      const hello = encodeWire({ v: 1, type: 'hello', proof: this.localProof })
+      this.helloSentTo.add(dstPeerFull)
+      void Promise.resolve(this.sendDatagram(dstPeerFull, hello)).catch(() => {})
+    } catch {
+      /* Ignore oversized proof. */
+    }
   }
 
   private nowSec(): number {
@@ -305,6 +508,7 @@ export class FriendChatEngine {
   ingestPresence(entries: Iterable<FriendPresence>) {
     let changed = false
     const now = this.nowSec()
+    const newlyReachable: string[] = []
     for (const item of entries) {
       if (!isHexPubkey(item.pubkey) || item.pubkey === this.ownerPubkey) continue
       if (item.expiresAt <= now) continue
@@ -317,11 +521,16 @@ export class FriendChatEngine {
             peerFull: item.fipsPeer,
             expiresAt: item.expiresAt,
           })
+          if (this.queued.has(item.pubkey)) newlyReachable.push(item.pubkey)
         }
         changed = true
       }
     }
-    if (changed) this.notify()
+    let flushed = 0
+    for (const pk of newlyReachable) {
+      flushed += this.flushQueued(pk)
+    }
+    if (changed && flushed === 0) this.notify()
   }
 
   getPresence(friendPubkey: string): FriendPresence | undefined {
@@ -452,7 +661,23 @@ export class FriendChatEngine {
     const dstPeerFull =
       (overrideFipsPeer && isFipsPeer(overrideFipsPeer) ? overrideFipsPeer : undefined) ??
       this.getPresence(friendPubkey)?.fipsPeer
-    if (!dstPeerFull) throw new Error('Friend is not reachable online.')
+
+    if (!dstPeerFull || !this.canSendLive()) {
+      const msg: DirectMessage = {
+        id: randomMessageId(),
+        from: this.ownerPubkey,
+        to: friendPubkey,
+        mine: true,
+        text,
+        ...(invite ? { invite } : {}),
+        createdAt: this.nowMs(),
+        status: 'queued',
+      }
+      this.pushMessage(friendPubkey, msg)
+      this.enqueueMessage(friendPubkey, msg)
+      this.notify()
+      return msg
+    }
 
     this.peerToPubkey.set(dstPeerFull.slice(2), {
       pubkey: friendPubkey,
@@ -483,7 +708,12 @@ export class FriendChatEngine {
     const msg = list?.find((m) => m.id === messageId && m.mine)
     if (!msg) return false
     const dstPeerFull = this.getPresence(friendPubkey)?.fipsPeer
-    if (!dstPeerFull) return false
+    if (!dstPeerFull || !this.canSendLive()) {
+      this.clearPending(messageId)
+      this.enqueueMessage(friendPubkey, msg)
+      this.notify()
+      return true
+    }
     msg.status = 'sending'
     this.clearPending(messageId)
     this.scheduleDelivery(friendPubkey, dstPeerFull, msg)
@@ -507,7 +737,12 @@ export class FriendChatEngine {
         if (this.closed || !this.pending.has(msg.id)) return
         this.clearPending(msg.id)
         if (msg.status === 'sending') {
-          msg.status = 'failed'
+          // If this message came from the offline queue, keep it queued for the next live presence.
+          if (this.queued.get(friendPubkey)?.some((m) => m.id === msg.id)) {
+            msg.status = 'queued'
+          } else {
+            msg.status = 'failed'
+          }
           this.notify()
         }
       }, this.deliveryTimeoutMs),
@@ -541,6 +776,7 @@ export class FriendChatEngine {
       const item = this.pending.get(packet.id)
       if (!item || item.dstPeerFull.slice(2) !== fromPeerId) return false
       this.clearPending(packet.id)
+      this.removeFromQueue(item.friendPubkey, packet.id)
       if (item.msg.status !== 'delivered') {
         item.msg.status = 'delivered'
         this.notify()
@@ -660,10 +896,50 @@ interface ActiveSession {
   presence: PresenceController
   getGame: () => PresenceGame | null
   stopFips: () => void
+  sendCallDatagram: (dstPeerFull: string, payload: Uint8Array) => Promise<void>
+  dialPeer: (dstPeerFull: string) => void
+  stopQueueWatch: () => void
+  syncQueueWatch: (recipients: readonly string[]) => void
   connected: boolean
   localFipsPeer: string | null
   stopped: boolean
   allowedSeeded: boolean
+}
+
+export interface FriendCallBridge {
+  viewer: string
+  connected: boolean
+  sendDatagram: (dstPeerFull: string, payload: Uint8Array) => Promise<void>
+  dialDirect: (dstPeerFull: string) => void
+  sendHelloTo: (dstPeerFull: string) => void
+  getFriendForFipsPeer: (fromPeerId: string) => { pubkey: string; peerFull: string } | null
+  getFriendFipsPeer: (friendPubkey: string) => string | undefined
+}
+
+const CALL_PORT = 39511
+let callPacketHandler: ((fromPeerId: string, payload: Uint8Array) => void) | null = null
+let callSessionStopHook: (() => void) | null = null
+
+export function setFriendCallHooks(hooks: {
+  onPacket: (fromPeerId: string, payload: Uint8Array) => void
+  onSessionStop: () => void
+}) {
+  callPacketHandler = hooks.onPacket
+  callSessionStopHook = hooks.onSessionStop
+}
+
+export function getFriendCallBridge(): FriendCallBridge | null {
+  if (!session || session.stopped) return null
+  const current = session
+  return {
+    viewer: current.viewer,
+    connected: current.connected,
+    sendDatagram: (dst, payload) => current.sendCallDatagram(dst, payload),
+    dialDirect: (dst) => current.dialPeer(dst),
+    sendHelloTo: (dst) => current.engine.sendHelloTo(dst),
+    getFriendForFipsPeer: (fromPeerId) => current.engine.getFriendForFipsPeer(fromPeerId),
+    getFriendFipsPeer: (friendPubkey) => current.engine.getPresence(friendPubkey)?.fipsPeer,
+  }
 }
 
 let session: ActiveSession | null = null
@@ -793,14 +1069,14 @@ export function sendFriendMessage(
   input: { text?: string; invite?: FriendInvite },
   overrideFipsPeer?: string,
 ): DirectMessage {
-  if (!session || session.stopped || !session.connected) {
+  if (!session || session.stopped) {
     throw new Error('Go online to send direct messages.')
   }
   return session.engine.sendMessage(friendPubkey, input, overrideFipsPeer)
 }
 
 export function retryFriendMessage(friendPubkey: string, messageId: string): boolean {
-  if (!session || session.stopped || !session.connected) return false
+  if (!session || session.stopped) return false
   return session.engine.retryMessage(friendPubkey, messageId)
 }
 
@@ -809,8 +1085,10 @@ export function stopFriendChat() {
   startingViewer = null
   const prev = session
   session = null
+  callSessionStopHook?.()
   if (prev && !prev.stopped) {
     prev.stopped = true
+    prev.stopQueueWatch()
     prev.presence.stop()
     prev.engine.close()
     prev.stopFips()
@@ -864,6 +1142,41 @@ export async function startFriendChat(
 
     let engine!: FriendChatEngine
     let node!: InstanceType<typeof FipsNode>
+    let currentRef: ActiveSession | null = null
+
+    let queueSub: { close(): void } | undefined
+    let queueWatchKey = ''
+
+    const stopQueueWatch = () => {
+      queueWatchKey = ''
+      queueSub?.close()
+      queueSub = undefined
+    }
+
+    const syncQueueWatch = (recipients: readonly string[]) => {
+      if (!currentRef || currentRef.stopped) {
+        stopQueueWatch()
+        return
+      }
+      const unique = [...new Set(recipients.filter(isHexPubkey))].sort().slice(0, 32)
+      const nextKey = unique.join(',')
+      if (nextKey === queueWatchKey) return
+      stopQueueWatch()
+      if (!unique.length) return
+      queueWatchKey = nextKey
+      const since = Math.floor(Date.now() / 1000) - 600
+      queueSub = subscribePublicNostr(
+        [{ kinds: [PRESENCE_KIND], authors: unique, '#d': [PRESENCE_D_TAG], since, limit: unique.length * 2 }],
+        {
+          onEvent(ev) {
+            if (!currentRef || currentRef.stopped) return
+            const parsed = parsePresenceEvents([ev])
+            if (parsed.size > 0) currentRef.engine.ingestPresence(parsed.values())
+          },
+        },
+        { relays: directoryRelays, includeIndex: false, includeP2P: false },
+      )
+    }
 
     const direct = new WebRtcTransport({
       rtcPeerConnection: class extends RTCPeerConnection {
@@ -897,6 +1210,8 @@ export async function startFriendChat(
       ownerPubkey: viewer,
       localPeerFull,
       allowedOrigins: extraOrigins,
+      storage: defaultQueueStorage(),
+      canSendLive: () => Boolean(currentRef && !currentRef.stopped && currentRef.connected),
       sendDatagram: (dst, payload) =>
         node
           .sendDatagram({ dst, srcPort: FRIEND_CHAT_PORT, dstPort: FRIEND_CHAT_PORT, payload })
@@ -905,6 +1220,7 @@ export async function startFriendChat(
         void node.connect({ transport: 'webrtc', addr: dst }).catch(() => {})
       },
       onUpdate: () => emitStore(),
+      onQueueChanged: (recipients) => syncQueueWatch(recipients),
     })
 
     const unregister = node.registerService(FRIEND_CHAT_PORT, ({ peerId, srcPort, payload }) => {
@@ -912,11 +1228,27 @@ export async function startFriendChat(
       engine.handleDatagram(peerId, payload)
     })
 
+    const unregisterCall = node.registerService(CALL_PORT, ({ peerId, srcPort, payload }) => {
+      if (srcPort !== CALL_PORT) return
+      if (!engine.getFriendForFipsPeer(peerId)) return
+      if (callPacketHandler) {
+        callPacketHandler(peerId, payload)
+        return
+      }
+      // Lazy-load call engine only when an authenticated friend actually calls.
+      void import('./friend-call.ts')
+        .then(({ handleIncomingFriendCallPacket }) => {
+          handleIncomingFriendCallPacket(peerId, payload)
+        })
+        .catch(() => {})
+    })
+
     let fipsClosed = false
     const stopFips = () => {
       if (fipsClosed) return
       fipsClosed = true
       unregister()
+      unregisterCall()
       void node
         .stop()
         .catch(() => {})
@@ -932,18 +1264,31 @@ export async function startFriendChat(
       presence: null as unknown as PresenceController,
       getGame: activeGameGetter,
       stopFips,
+      sendCallDatagram: (dst, payload) =>
+        node
+          .sendDatagram({ dst, srcPort: CALL_PORT, dstPort: CALL_PORT, payload })
+          .catch(() => {}),
+      dialPeer: (dst) => {
+        void node.connect({ transport: 'webrtc', addr: dst }).catch(() => {})
+      },
+      stopQueueWatch,
+      syncQueueWatch,
       connected: false,
       localFipsPeer: null,
       stopped: false,
       allowedSeeded: false,
     }
+    currentRef = current
 
     const presence = createPresenceController({
       resolveSigner: () => resolveBrowserSigner(viewer),
       game: () => current.getGame(),
       fipsPeer: () => (current.connected ? current.localFipsPeer : null),
       onSigned: (event) => {
-        if (!current.stopped) current.engine.setLocalProof(event)
+        if (!current.stopped) {
+          current.engine.setLocalProof(event)
+          if (current.connected) current.engine.flushQueued()
+        }
       },
     })
     current.presence = presence
@@ -959,13 +1304,17 @@ export async function startFriendChat(
           current.connected = nowConnected
           current.localFipsPeer = nowConnected ? localPeerFull : null
           emitStore()
-          if (nowConnected) void current.presence.sync()
+          if (nowConnected) {
+            void current.presence.sync()
+            current.engine.flushQueued()
+          }
         }
       }
     })
 
     session = current
     startingViewer = null
+    syncQueueWatch(current.engine.getQueuedRecipients())
     emitStore()
 
     // Start presence immediately (does not block on FIPS seeds) and seed allowed friends.

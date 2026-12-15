@@ -443,7 +443,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
   }
   const now = 1_750_000_000
 
-  // Safe defaults: tracking, local personalization, background message notifications & P2P sharing ON; presence & playing strictly OFF.
+  // Safe defaults: tracking, local personalization, background message notifications, P2P sharing & voice listening ON; presence, playing & mic speaking strictly OFF, micMode PTT.
   assert.deepEqual(readGamesSettings(storage), {
     playtimeTracking: true,
     personalizeForYou: true,
@@ -451,7 +451,15 @@ test('local settings toggle playtime tracking, personalization, presence and cle
     showPlaying: false,
     desktopNotifications: true,
     p2pSharing: true,
+    voiceListen: true,
+    voiceSpeak: false,
+    micMode: 'ptt',
   })
+  writeGamesSettings({ voiceListen: false, voiceSpeak: true, micMode: 'open' }, storage)
+  assert.equal(readGamesSettings(storage).voiceListen, false)
+  assert.equal(readGamesSettings(storage).voiceSpeak, true)
+  assert.equal(readGamesSettings(storage).micMode, 'open')
+  writeGamesSettings({ voiceListen: true, voiceSpeak: false, micMode: 'ptt' }, storage)
   assert.equal(isPlaytimeTrackingEnabled(storage), true)
   assert.equal(isPersonalizationEnabled(storage), true)
   assert.equal(isPresenceEnabled(storage), false)

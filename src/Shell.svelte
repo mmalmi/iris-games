@@ -17,6 +17,7 @@
   } from './router'
   import { extractHashParam, extractSessionHash, withHashParam } from './haps-address'
   import { p2pActivity } from './p2p-policy'
+  import { friendChatStore } from './friend-chat'
 
   type PlayerSpec = {
     id: number
@@ -54,6 +55,18 @@
   let routeTick = $state(0)
   let activePlayer = $state<PlayerSpec | null>(null)
   let playerMinimized = $state(false)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let callDockComponent = $state.raw<Component<any> | null>(null)
+
+  $effect(() => {
+    if ($friendChatStore.active && !callDockComponent) {
+      void import('./FriendCallDock.svelte')
+        .then((m) => {
+          callDockComponent = m.default
+        })
+        .catch(() => {})
+    }
+  })
 
   $effect(() => {
     p2pActivity.setForegroundGame(Boolean(activePlayer && !playerMinimized))
@@ -545,6 +558,11 @@
       </div>
     {/if}
   </div>
+{/if}
+
+{#if callDockComponent}
+  {@const CallDock = callDockComponent}
+  <CallDock />
 {/if}
 
 <style>

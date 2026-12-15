@@ -26,8 +26,15 @@ import {
   sanitizeChatText,
   type SessionChatMessage,
 } from './session-chat.ts'
+import {
+  TYPE_VOICE,
+  VoiceRateLimiter,
+  decodeVoicePacket,
+  encodeVoicePacket,
+  type SessionVoicePacket,
+} from './session-voice.ts'
 
-export { TYPE_CHAT, TYPE_CHAT_ACK, type SessionChatMessage }
+export { TYPE_CHAT, TYPE_CHAT_ACK, TYPE_VOICE, type SessionChatMessage, type SessionVoicePacket }
 
 export type JoinTarget = { kind: 'fips'; peer: string; secret: string }
 
@@ -86,6 +93,7 @@ export type NetSession = {
   drainInbox(maxBytes?: number): NetInMessage[]
   sendOutbox(messages: NetOutMessage[]): void
   sendChat?(text: string, displayName?: string): SessionChatMessage | null
+  sendVoice?(opusBytes: Uint8Array, seq: number, timestampMs: number): void
   close(): void
 }
 
@@ -96,6 +104,7 @@ export type NetCallbacks = {
   onFriendRequest?(fromPubkey: string): void
   onFriendAccepted?(fromPubkey: string): void
   onChat?(msg: SessionChatMessage): void
+  onVoice?(packet: SessionVoicePacket): void
 }
 
 const PORT = 39514
@@ -484,6 +493,7 @@ export class SandboxNet implements NetSession {
   private callbacks: NetCallbacks
   private codec = new ReliableCodec()
   private chatQueue = new SessionChatQueue()
+  private voiceLimiter = new VoiceRateLimiter()
   private inbox: NetInMessage[] = []
   private link?: RawLink & { peerFull?: string; tryDirect?: () => void }
   private tag: Uint8Array = new Uint8Array(16)
@@ -960,6 +970,24 @@ export class SandboxNet implements NetSession {
     return null
   }
 
+  sendVoice(opusBytes: Uint8Array, seq: number, timestampMs: number): void {
+    if (this.closed || !this.link) return
+    if (this.role === ROLE_HOST) {
+      if (this.addrToPeer.size === 0) return
+      const pkt = encodeVoicePacket(this.tag, 0, seq, timestampMs, opusBytes)
+      if (!pkt) return
+      for (const addr of this.addrToPeer.keys()) {
+        this.link.send(addr, pkt)
+      }
+      return
+    }
+    if (this.role === ROLE_CLIENT && this.connected && this.hostAddr) {
+      const pkt = encodeVoicePacket(this.tag, this.assignedPeerId, seq, timestampMs, opusBytes)
+      if (!pkt) return
+      this.link.send(this.hostAddr, pkt)
+    }
+  }
+
   private tick() {
     if (this.closed || !this.link) return
     const now = performance.now()
@@ -977,6 +1005,7 @@ export class SandboxNet implements NetSession {
           this.peerToAddr.delete(peer.peerId)
           this.codec.dropPeer(addr)
           this.chatQueue.dropPeer(addr)
+          this.voiceLimiter.drop(addr)
           this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
           this.broadcastPeerLeft(peer.peerId)
           removed = true
@@ -1154,6 +1183,7 @@ export class SandboxNet implements NetSession {
       this.peerToAddr.delete(peer.peerId)
       this.codec.dropPeer(fromAddr)
       this.chatQueue.dropPeer(fromAddr)
+      this.voiceLimiter.drop(fromAddr)
       this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
       this.broadcastPeerLeft(peer.peerId)
       this.emitPeersChanged()
@@ -1190,6 +1220,31 @@ export class SandboxNet implements NetSession {
       if (relayPkt) {
         for (const addr of this.addrToPeer.keys()) {
           if (addr !== fromAddr) this.sendChatPacket(addr, decoded.id, relayPkt, now)
+        }
+      }
+    } else if (type === TYPE_VOICE) {
+      if (!this.voiceLimiter.allow(fromAddr, now)) return
+      const decoded = decodeVoicePacket(body)
+      if (!decoded) return
+      const authPkt: SessionVoicePacket = {
+        peerId: peer.peerId,
+        seq: decoded.seq,
+        timestampMs: decoded.timestampMs,
+        bytes: decoded.bytes,
+      }
+      this.callbacks.onVoice?.(authPkt)
+      if (this.addrToPeer.size > 1) {
+        const relay = encodeVoicePacket(
+          this.tag,
+          peer.peerId,
+          decoded.seq,
+          decoded.timestampMs,
+          decoded.bytes,
+        )
+        if (relay) {
+          for (const addr of this.addrToPeer.keys()) {
+            if (addr !== fromAddr) this.link?.send(addr, relay)
+          }
         }
       }
     } else if (type === TYPE_PEER_PROOF) {
@@ -1405,6 +1460,12 @@ export class SandboxNet implements NetSession {
         mine: false,
         createdAt: Date.now(),
       })
+    } else if (type === TYPE_VOICE) {
+      if (!this.connected) return
+      const decoded = decodeVoicePacket(body)
+      if (!decoded || decoded.peerId === this.assignedPeerId) return
+      if (!this.voiceLimiter.allow(`${this.hostAddr}:${decoded.peerId}`, now)) return
+      this.callbacks.onVoice?.(decoded)
     } else if (type === TYPE_LEAVE) {
       this.close()
       this.callbacks.onStatus('closed', 'Host ended the session.')
@@ -1524,6 +1585,7 @@ export class SandboxNet implements NetSession {
     this.peerToAddr.clear()
     this.clientRoster.clear()
     this.chatQueue.clear()
+    this.voiceLimiter.clear()
     this.emitPeersChanged()
     this.pendingAuth.clear()
     this.lastAuthProof = undefined

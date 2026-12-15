@@ -51,6 +51,13 @@ import {
   sanitizeChatText,
   type SessionChatMessage,
 } from './session-chat.ts'
+import {
+  TYPE_VOICE,
+  VoiceRateLimiter,
+  decodeVoicePacket,
+  encodeVoicePacket,
+  type SessionVoicePacket,
+} from './session-voice.ts'
 import { createBlossomAdapter, hashtreeSaves, type SaveSigner } from './storage.ts'
 
 export type WorldMode = 'mesh' | 'elected'
@@ -695,6 +702,7 @@ export type MeshCallbacks = {
   onPeersChanged?(count: number, peers: ConnectedPeer[]): void
   onRemoteCheckpoint?(payload: WorldCheckpointPayload): void
   onChat?(msg: SessionChatMessage): void
+  onVoice?(packet: SessionVoicePacket): void
 }
 
 /**
@@ -713,6 +721,7 @@ export class SandboxMeshNet implements NetSession {
   private callbacks: MeshCallbacks
   private codec = new ReliableCodec()
   private chatQueue = new SessionChatQueue()
+  private voiceLimiter = new VoiceRateLimiter()
   private inbox: NetInMessage[] = []
   private link?: RawLink
   private bus?: PresenceBusLike
@@ -803,6 +812,15 @@ export class SandboxMeshNet implements NetSession {
       text: cleanText,
       mine: true,
       createdAt: Date.now(),
+    }
+  }
+
+  sendVoice(opusBytes: Uint8Array, seq: number, timestampMs: number): void {
+    if (this.closed || !this.link || this.addrToPeer.size === 0) return
+    const pkt = encodeVoicePacket(this.channel.fipsTag, this.writerId & 0xffff, seq, timestampMs, opusBytes)
+    if (!pkt) return
+    for (const addr of this.addrToPeer.keys()) {
+      this.link.send(addr, pkt)
     }
   }
 
@@ -928,6 +946,7 @@ export class SandboxMeshNet implements NetSession {
     this.peerToAddr.delete(peer.peerId)
     this.codec.dropPeer(fromAddr)
     this.chatQueue.dropPeer(fromAddr)
+    this.voiceLimiter.drop(fromAddr)
     this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
     this.emitPeers()
   }
@@ -979,6 +998,16 @@ export class SandboxMeshNet implements NetSession {
         text: decoded.text,
         mine: false,
         createdAt: Date.now(),
+      })
+    } else if (type === TYPE_VOICE) {
+      if (!this.voiceLimiter.allow(fromAddr, now)) return
+      const decoded = decodeVoicePacket(body)
+      if (!decoded) return
+      this.callbacks.onVoice?.({
+        peerId,
+        seq: decoded.seq,
+        timestampMs: decoded.timestampMs,
+        bytes: decoded.bytes,
       })
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
       this.inbox.push({ peerId, kind: NET_DATA, flags: body[0], payload: body.slice(1) })
@@ -1113,6 +1142,7 @@ export class SandboxMeshNet implements NetSession {
     this.peerToAddr.clear()
     this.presencePeers.clear()
     this.chatQueue.clear()
+    this.voiceLimiter.clear()
   }
 }
 
@@ -1121,6 +1151,7 @@ export type ElectedCallbacks = {
   onRoleChanged(role: number, detail?: string): void
   onPeersChanged?(count: number, peers: ConnectedPeer[]): void
   onChat?(msg: SessionChatMessage): void
+  onVoice?(packet: SessionVoicePacket): void
 }
 
 type PresencePeer = {
@@ -1144,6 +1175,7 @@ export class SandboxElectedNet implements NetSession {
   private callbacks: ElectedCallbacks
   private codec = new ReliableCodec()
   private chatQueue = new SessionChatQueue()
+  private voiceLimiter = new VoiceRateLimiter()
   private inbox: NetInMessage[] = []
   private link?: RawLink
   private bus?: PresenceBusLike
@@ -1449,6 +1481,24 @@ export class SandboxElectedNet implements NetSession {
     return null
   }
 
+  sendVoice(opusBytes: Uint8Array, seq: number, timestampMs: number): void {
+    if (this.closed || !this.link) return
+    if (this.phase === 'host') {
+      if (this.addrToPeer.size === 0) return
+      const pkt = encodeVoicePacket(this.channel.fipsTag, 0, seq, timestampMs, opusBytes)
+      if (!pkt) return
+      for (const addr of this.addrToPeer.keys()) {
+        this.link.send(addr, pkt)
+      }
+      return
+    }
+    if (this.phase === 'client' && this.connected && this.hostAddr) {
+      const pkt = encodeVoicePacket(this.channel.fipsTag, this.assignedPeerId, seq, timestampMs, opusBytes)
+      if (!pkt) return
+      this.link.send(this.hostAddr, pkt)
+    }
+  }
+
   private becomeHost(liveTransition: boolean) {
     const wasRole = this.currentRole
     const oldHostAddr = this.hostAddr
@@ -1636,6 +1686,30 @@ export class SandboxElectedNet implements NetSession {
           if (addr !== fromAddr) this.sendChatPacket(addr, decoded.id, relayPkt, now)
         }
       }
+    } else if (type === TYPE_VOICE) {
+      if (!this.voiceLimiter.allow(fromAddr, now)) return
+      const decoded = decodeVoicePacket(body)
+      if (!decoded) return
+      this.callbacks.onVoice?.({
+        peerId: peer.peerId,
+        seq: decoded.seq,
+        timestampMs: decoded.timestampMs,
+        bytes: decoded.bytes,
+      })
+      if (this.addrToPeer.size > 1) {
+        const relay = encodeVoicePacket(
+          this.channel.fipsTag,
+          peer.peerId,
+          decoded.seq,
+          decoded.timestampMs,
+          decoded.bytes,
+        )
+        if (relay) {
+          for (const addr of this.addrToPeer.keys()) {
+            if (addr !== fromAddr) this.link?.send(addr, relay)
+          }
+        }
+      }
     } else if (type === TYPE_PING) {
       this.link?.send(fromAddr, wrapPacket(this.channel.fipsTag, TYPE_PONG))
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
@@ -1702,6 +1776,12 @@ export class SandboxElectedNet implements NetSession {
         mine: false,
         createdAt: Date.now(),
       })
+    } else if (type === TYPE_VOICE) {
+      if (!this.connected) return
+      const decoded = decodeVoicePacket(body)
+      if (!decoded || decoded.peerId === this.assignedPeerId) return
+      if (!this.voiceLimiter.allow(`${this.hostAddr}:${decoded.peerId}`, now)) return
+      this.callbacks.onVoice?.(decoded)
     } else if (type === TYPE_LEAVE) {
       this.handleHostLost()
     } else if (type === TYPE_PONG) {
@@ -1865,5 +1945,6 @@ export class SandboxElectedNet implements NetSession {
     this.presence.clear()
     this.deadPeers.clear()
     this.chatQueue.clear()
+    this.voiceLimiter.clear()
   }
 }

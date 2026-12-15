@@ -21,12 +21,17 @@
     gamePersonal,
     removeGamePlaytime,
     setDesktopNotifications,
+    setMicMode,
     setP2PSharing,
     setPersonalizeForYou,
     setPlaytimeTracking,
     setShowPlaying,
     setShowPresence,
+    setVoiceListen,
+    setVoiceSpeak,
   } from './game-linear-store'
+  import type { MicMode } from './playtime'
+  import { queryMediaPermission, type MediaPermissionState } from './media-devices'
   import {
     getNotificationPermission,
     requestNotificationPermission,
@@ -66,7 +71,11 @@
   const playingEnabled = $derived($gamePersonal.settings.showPlaying)
   const notificationsEnabled = $derived($gamePersonal.settings.desktopNotifications)
   const p2pEnabled = $derived($gamePersonal.settings.p2pSharing)
+  const voiceListenEnabled = $derived($gamePersonal.settings.voiceListen)
+  const voiceSpeakEnabled = $derived($gamePersonal.settings.voiceSpeak)
+  const micMode = $derived($gamePersonal.settings.micMode)
   let notifPermission = $state<BrowserNotificationPermission>(getNotificationPermission())
+  let micPermission = $state<MediaPermissionState>('prompt')
   let p2pStatus = $state<P2PMeshStatus | null>(null)
   let cacheStats = $state<BlockCacheStats | null>(null)
   let cacheCleared = $state(false)
@@ -89,6 +98,9 @@
 
   onMount(() => {
     void refreshCacheStats()
+    void queryMediaPermission('microphone').then((state) => {
+      micPermission = state
+    })
     let unsub: (() => void) | undefined
     let active = true
     void import('./p2p-mesh')
@@ -161,6 +173,20 @@
         else await stopP2PMesh()
       })
       .catch(() => {})
+  }
+
+  function toggleVoiceListen(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setVoiceListen(target.checked)
+  }
+
+  function toggleVoiceSpeak(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setVoiceSpeak(target.checked)
+  }
+
+  function changeMicMode(next: MicMode) {
+    setMicMode(next)
   }
 
   async function handleClearBlockCache() {
@@ -400,6 +426,90 @@
             Visible to friends · Shares online status and current game.
           {:else}
             Visible to friends · Shares online status only (hides current game).
+          {/if}
+        </p>
+      </SettingsGroupItem>
+    </SettingsGroup>
+
+    <SettingsGroup title="Voice &amp; mic">
+      <SettingsGroupItem>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Listen to in-game voice</strong>
+            <span class="sub">
+              Hear other players talking in multiplayer sessions over encrypted peer-to-peer audio.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Listen to in-game voice"
+              checked={voiceListenEnabled}
+              onchange={toggleVoiceListen}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Speak in-game</strong>
+            <span class="sub">
+              Use your microphone to talk with players in multiplayer games. Requests mic permission only when active.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Speak in-game"
+              checked={voiceSpeakEnabled}
+              onchange={toggleVoiceSpeak}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem isLast={true}>
+        <div class="row stack-mobile">
+          <div class="row-copy">
+            <strong>Microphone mode</strong>
+            <span class="sub">
+              {micMode === 'ptt'
+                ? 'Hold V (or hold the on-screen mic pill on touch) to transmit. Applies to voice chat, streams, and calls.'
+                : 'Transmits automatically whenever your mic is enabled in voice chat, streams, or calls.'}
+            </span>
+          </div>
+          <div class="sort-control" role="group" aria-label="Microphone mode">
+            <button
+              type="button"
+              aria-pressed={micMode === 'ptt'}
+              onclick={() => changeMicMode('ptt')}>Push to talk</button
+            >
+            <button
+              type="button"
+              aria-pressed={micMode === 'open'}
+              onclick={() => changeMicMode('open')}>Always on</button
+            >
+          </div>
+        </div>
+        <p class="presence-status">
+          {#if micPermission === 'unsupported'}
+            Unavailable · This browser doesn’t support microphone capture.
+          {:else if micPermission === 'denied'}
+            Blocked · Allow microphone access for this site in your browser settings.
+          {:else if !voiceListenEnabled && !voiceSpeakEnabled}
+            Off · In-game listening and speaking are both disabled.
+          {:else if voiceSpeakEnabled}
+            {voiceListenEnabled ? 'Listen & speak on' : 'Speak only (listening off)'} · {micMode === 'ptt'
+              ? 'Push to talk (hold V)'
+              : 'Always on'}
+          {:else}
+            Listen only · Speaking is off until you turn it on.
           {/if}
         </p>
       </SettingsGroupItem>
