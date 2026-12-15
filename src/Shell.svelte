@@ -1,9 +1,17 @@
 <script lang="ts">
   import { onMount, untrack, type Component } from 'svelte'
   import Icon from './Icon.svelte'
+  import {
+    ACTIVE_SESSION_STORAGE_KEY,
+    activeSessionLabel,
+    clearActiveSession,
+    readActiveSession,
+    saveActiveSession,
+    type ActiveSessionRecord,
+  } from './active-session'
   import { gameLibrary } from './entries'
   import type { GameInput, PreparedSandbox } from './game-import'
-  import type { PlayerStatePatch } from './player-host'
+  import type { PlayerSessionState, PlayerStatePatch } from './player-host'
   import {
     classifyRoute,
     isCreatePath,
@@ -33,6 +41,7 @@
     dockable: boolean
     muted: boolean
     toggleMute: (() => void) | null
+    sessionState: PlayerSessionState
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     component: Component<any>
     props: Record<string, unknown>
@@ -53,10 +62,62 @@
   let storeComponent = $state.raw<Component<any> | null>(untrack(() => initialStore))
   let showStore = $state(untrack(() => Boolean(initialStore)))
   let routeTick = $state(0)
+  let currentRoute = $state.raw<ClassifiedRoute>(classifyRoute(location))
   let activePlayer = $state.raw<PlayerSpec | null>(null)
   let playerMinimized = $state(false)
+  let savedSession = $state.raw<ActiveSessionRecord | null>(readActiveSession())
+  const showResumeDock = $derived(
+    Boolean(!activePlayer && savedSession && isDockableMenuRoute(currentRoute)),
+  )
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let callDockComponent = $state.raw<Component<any> | null>(null)
+
+  function persistActivePlayer(player: PlayerSpec | null) {
+    if (!player || player.local || player.kind !== 'sandbox' || player.sessionState !== 'active') return
+    const saved = saveActiveSession({ url: player.url, title: player.title })
+    if (saved) savedSession = saved
+  }
+
+  function clearSavedSession() {
+    clearActiveSession()
+    savedSession = null
+  }
+
+  function resumeSavedSession() {
+    const session = readActiveSession()
+    if (!session) {
+      savedSession = null
+      return
+    }
+    navigate(session.url)
+  }
+
+  function dismissSavedSession() {
+    clearSavedSession()
+  }
+
+  $effect(() => {
+    const player = activePlayer
+    if (!player || player.local || player.kind !== 'sandbox' || player.sessionState !== 'active') return
+    const timer = setInterval(() => {
+      persistActivePlayer(activePlayer)
+    }, 60_000)
+    return () => clearInterval(timer)
+  })
+
+  $effect(() => {
+    const session = savedSession
+    if (!session || activePlayer) return
+    const remaining = session.expiresAt - Date.now()
+    if (remaining <= 0) {
+      clearSavedSession()
+      return
+    }
+    const timer = setTimeout(() => {
+      savedSession = readActiveSession()
+    }, Math.min(remaining, 2_147_483_647))
+    return () => clearTimeout(timer)
+  })
 
   $effect(() => {
     if ($friendChatStore.active && !callDockComponent) {
@@ -137,6 +198,7 @@
         dockable: true,
         muted: false,
         toggleMute: null,
+        sessionState: 'loading',
         component: Sandbox,
         props: { bundle, onQuit: () => quitPlayer(playerId, gameLibrary) },
       }
@@ -157,6 +219,7 @@
         dockable: false,
         muted: false,
         toggleMute: null,
+        sessionState: 'loading',
         component: Watch,
         props: {},
       }
@@ -170,6 +233,7 @@
   async function syncLocation() {
     const id = ++generation
     const route = classifyRoute(location)
+    currentRoute = route
     const state = history.state
 
     if (
@@ -195,6 +259,7 @@
         const nextHash = extractSessionHash(location.hash)
         if (activePlayer.url !== nextUrl || activePlayer.hash !== nextHash) {
           activePlayer = { ...activePlayer, url: nextUrl, hash: nextHash }
+          persistActivePlayer(activePlayer)
         }
       }
       playerMinimized = false
@@ -272,7 +337,9 @@
     }
 
     const parsed = query ? packageIdentity(query, sessionKey) : { key: `local:${playerId}` }
+    if (isLocal) clearSavedSession()
     lastPopKey = currentHistoryKey()
+    currentRoute = classifyRoute(location)
     activePlayer = {
       id: playerId,
       kind,
@@ -287,6 +354,7 @@
       dockable: true,
       muted: false,
       toggleMute: null,
+      sessionState: 'loading',
       component,
       props,
     }
@@ -333,6 +401,7 @@
       }
     }
     lastPopKey = currentHistoryKey()
+    currentRoute = classifyRoute(location)
     playerMinimized = false
     showStore = false
   }
@@ -369,6 +438,7 @@
       const nextHash = extractSessionHash(location.hash)
       if (activePlayer.url !== nextUrl || activePlayer.hash !== nextHash) {
         activePlayer = { ...activePlayer, url: nextUrl, hash: nextHash }
+        persistActivePlayer(activePlayer)
       }
     }
     navigate(gameLibrary)
@@ -383,18 +453,27 @@
   function closePlayer() {
     activePlayer = null
     playerMinimized = false
+    clearSavedSession()
   }
 
   function handlePlayerState(playerId: number, patch: PlayerStatePatch) {
     if (!activePlayer || activePlayer.id !== playerId) return
     let next = activePlayer
+    let sessionChanged = false
     const update = (fields: Partial<PlayerSpec>) => {
       next = next === activePlayer ? { ...activePlayer, ...fields } : { ...next, ...fields }
     }
-    if (patch.title !== undefined && patch.title !== next.title) update({ title: patch.title })
+    if (patch.title !== undefined && patch.title !== next.title) {
+      update({ title: patch.title })
+      sessionChanged = true
+    }
     if (patch.dockable !== undefined && patch.dockable !== next.dockable) update({ dockable: patch.dockable })
     if (patch.muted !== undefined && patch.muted !== next.muted) update({ muted: patch.muted })
     if (patch.toggleMute !== undefined && patch.toggleMute !== next.toggleMute) update({ toggleMute: patch.toggleMute })
+    if (patch.sessionState !== undefined && patch.sessionState !== next.sessionState) {
+      update({ sessionState: patch.sessionState })
+      sessionChanged = true
+    }
     if (patch.url !== undefined && !next.local) {
       const resolved = isSameOriginUrl(patch.url, location.origin, location.href)
       if (resolved) {
@@ -410,10 +489,20 @@
           if (classified.packageName !== next.packageName) patchUrl.packageName = classified.packageName
           if (classified.nhash !== next.nhash) patchUrl.nhash = classified.nhash
         }
-        if (Object.keys(patchUrl).length) update(patchUrl)
+        if (Object.keys(patchUrl).length) {
+          update(patchUrl)
+          sessionChanged = true
+        }
       }
     }
-    if (next !== activePlayer) activePlayer = next
+    if (next !== activePlayer) {
+      activePlayer = next
+      if (next.sessionState === 'ended') {
+        clearSavedSession()
+      } else if (sessionChanged && next.sessionState === 'active') {
+        persistActivePlayer(next)
+      }
+    }
   }
 
   function onPopstate() {
@@ -460,15 +549,37 @@
 
   onMount(() => {
     lastPopKey = currentHistoryKey()
-    if (!showStore || classifyRoute(location).kind !== 'library') {
+    currentRoute = classifyRoute(location)
+    if (!showStore || currentRoute.kind !== 'library') {
       void syncLocation().catch(() => {})
+    }
+    const onPageHide = () => {
+      persistActivePlayer(activePlayer)
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        persistActivePlayer(activePlayer)
+      } else if (!activePlayer) {
+        savedSession = readActiveSession()
+      }
+    }
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === ACTIVE_SESSION_STORAGE_KEY) {
+        savedSession = readActiveSession()
+      }
     }
     window.addEventListener('popstate', onPopstate)
     window.addEventListener('hashchange', onHashchange)
+    window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('storage', onStorage)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     document.addEventListener('click', onDocumentClick)
     return () => {
       window.removeEventListener('popstate', onPopstate)
       window.removeEventListener('hashchange', onHashchange)
+      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('storage', onStorage)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       document.removeEventListener('click', onDocumentClick)
     }
   })
@@ -476,7 +587,11 @@
 
 {#if showStore && storeComponent}
   {@const GamesView = storeComponent}
-  <div class="iris-store-host" class:has-mini={Boolean(activePlayer && playerMinimized)}>
+  <div
+    class="iris-store-host"
+    class:has-mini={Boolean(activePlayer && playerMinimized)}
+    class:has-resume={showResumeDock}
+  >
     <GamesView
       openRoute={navigate}
       playLocal={openPlayer}
@@ -575,6 +690,40 @@
   </div>
 {/if}
 
+{#if showResumeDock && savedSession}
+  <div
+    class="resume-dock"
+    role="region"
+    aria-label="Resume session"
+    data-testid="resume-session-dock"
+    data-session-kind={savedSession.kind}
+  >
+    <button
+      type="button"
+      class="resume-main"
+      aria-label={`Resume ${savedSession.title}`}
+      onclick={resumeSavedSession}
+    >
+      <span class="resume-play" aria-hidden="true">
+        <Icon name="play" size={14} />
+      </span>
+      <span class="resume-copy">
+        <strong dir="auto">{savedSession.title}</strong>
+        <span>{activeSessionLabel(savedSession.kind)}</span>
+      </span>
+    </button>
+    <button
+      type="button"
+      class="resume-dismiss"
+      aria-label={`Dismiss ${savedSession.title}`}
+      title="Dismiss"
+      onclick={dismissSavedSession}
+    >
+      <Icon name="close" size={14} />
+    </button>
+  </div>
+{/if}
+
 {#if callDockComponent}
   {@const CallDock = callDockComponent}
   <CallDock />
@@ -586,6 +735,126 @@
   }
   .iris-store-host.has-mini :global(main.store-root) {
     padding-bottom: 196px;
+  }
+  .iris-store-host.has-resume :global(main.store-root) {
+    padding-bottom: 92px;
+  }
+
+  .resume-dock {
+    position: fixed;
+    right: max(16px, env(safe-area-inset-right));
+    bottom: max(16px, env(safe-area-inset-bottom));
+    z-index: 45;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    max-width: min(304px, calc(100vw - 24px));
+    padding: 6px 8px 6px 6px;
+    border-radius: 16px;
+    background: #12162cf2;
+    box-shadow:
+      0 18px 46px #0000009e,
+      0 0 0 1px #ffffff24;
+    backdrop-filter: blur(14px);
+    color: #f8f9ff;
+    font-family: var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
+    transition:
+      transform 160ms ease,
+      box-shadow 160ms ease;
+  }
+  .resume-dock:hover,
+  .resume-dock:focus-within {
+    transform: translateY(-2px);
+    box-shadow:
+      0 22px 54px #000000b8,
+      0 0 0 1.5px #d5ff7878;
+  }
+  .resume-main {
+    appearance: none;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+    flex: 1;
+    padding: 4px 6px;
+    border: 0;
+    border-radius: 11px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .resume-main:focus-visible,
+  .resume-dismiss:focus-visible {
+    outline: 2px solid #d5ff78;
+    outline-offset: 2px;
+  }
+  .resume-play {
+    width: 34px;
+    height: 34px;
+    flex: none;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: #d5ff7822;
+    color: #d5ff78;
+    transition:
+      background 140ms ease,
+      color 140ms ease;
+  }
+  .resume-main:hover .resume-play {
+    background: #d5ff78;
+    color: #141629;
+  }
+  .resume-copy {
+    display: grid;
+    min-width: 0;
+    gap: 1px;
+  }
+  .resume-copy strong {
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .resume-copy span {
+    font-size: 12.5px;
+    color: #adb0c8;
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .resume-dismiss {
+    appearance: none;
+    width: 30px;
+    height: 30px;
+    flex: none;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: #ffffff10;
+    color: #cfd3eb;
+    cursor: pointer;
+    transition:
+      background 140ms ease,
+      color 140ms ease,
+      transform 120ms ease;
+  }
+  .resume-dismiss:hover {
+    background: #ff5b77d9;
+    color: #fff;
+  }
+  .resume-dismiss:active {
+    transform: scale(0.94);
   }
 
   .iris-player-host.is-fullscreen {
@@ -754,6 +1023,11 @@
     .iris-store-host.has-mini :global(main.store-root) {
       padding-bottom: 148px;
     }
+    .resume-dock {
+      right: max(12px, env(safe-area-inset-right));
+      bottom: max(12px, env(safe-area-inset-bottom));
+      border-radius: 14px;
+    }
     .mini-top-bar {
       padding: 6px 6px 14px;
     }
@@ -768,7 +1042,10 @@
   }
   @media (prefers-reduced-motion: reduce) {
     .iris-player-host.is-minimized,
-    .mini-icon-btn {
+    .mini-icon-btn,
+    .resume-dock,
+    .resume-play,
+    .resume-dismiss {
       transition: none;
     }
   }

@@ -75,7 +75,7 @@
   } from './entries'
 
   export let playLocal: Launch
-  export let openRoute: (href: string) => void
+  export let openRoute: (href: string, options?: { replace?: boolean }) => void
   export let resumeGame:
     | ((match: { author: string; packageName: string; nhash?: string; hash?: string }) => boolean)
     | undefined = undefined
@@ -209,17 +209,8 @@
     if (linked) {
       linked = false
       linkedKey = ''
-      try {
-        if (new URL(gameLibrary, location.href).origin === location.origin) {
-          history.replaceState(null, '', gameLibrary)
-        } else {
-          location.assign(gameLibrary)
-          return
-        }
-      } catch {
-        location.assign(gameLibrary)
-        return
-      }
+      openRoute(gameLibrary, { replace: true })
+      return
     }
     ensureCatalogStarted()
   }

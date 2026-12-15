@@ -225,11 +225,18 @@
   $: playSession?.setPaused(
     paused || minimized || netModalOpen || controlsModalOpen || savesModalOpen || Boolean(failure) || !ready,
   )
+  $: sessionState =
+    failure || joinAuthError || (netRole === ROLE_CLIENT && netStatus === 'closed')
+      ? ('ended' as const)
+      : ready
+        ? ('active' as const)
+        : ('loading' as const)
   $: onPlayerState?.({
     title: bundle.spec.title,
     dockable: !failure,
     muted,
     toggleMute: !failure ? toggleMute : null,
+    sessionState,
   })
   $: if (minimized !== prevMinimized) {
     prevMinimized = minimized
@@ -1400,7 +1407,7 @@
     if (updateHash) {
       const nextUrl = withHashParam(cleanBaseRel(), 'world', target.secret)
       history.replaceState(null, '', nextUrl)
-      onPlayerState?.({ url: nextUrl })
+      onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
     }
 
     try {
@@ -1618,7 +1625,7 @@
     const target: JoinTarget = { kind: 'fips', peer: session.peer, secret: session.secret }
     const nextUrl = withHashParam(cleanBaseRel(), 'join', `${target.peer}.${target.secret}`)
     history.replaceState(null, '', nextUrl)
-    onPlayerState?.({ url: nextUrl })
+    onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
     void joinTargetNow(target)
   }
 
@@ -2634,8 +2641,14 @@
       }
     }
     const onPageHide = () => {
-      if (worldStore && worldTarget) {
-        void persistWorldCheckpoint()
+      if (!pendingRestore) {
+        if (worldStore && worldTarget) {
+          void persistWorldCheckpoint()
+        } else if (netRole !== ROLE_CLIENT) {
+          void runtime?.requestSave().then((d) => {
+            if (d && d.byteLength > 0) return hashtreeSaves.save(saveSlotId(), d, account?.pubkey)
+          })
+        }
       }
       peerNotifier.stop()
       closeSessionVoice()
