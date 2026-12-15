@@ -7,8 +7,9 @@ import { SocialGraph } from 'nostr-social-graph'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
-import { listingQuery } from '../src/haps-address'
+import { listingHash, listingQuery } from '../src/haps-address'
 import { PUBLIC_SOCIAL_ROOT, computeRelationship } from '../src/publisher-trust'
+import { shelf } from '../src/shelf'
 
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
@@ -341,4 +342,79 @@ test('store cards and publisher links render proxied avatars and follow-distance
   // Narrow touch viewport has no horizontal overflow.
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)
   expect(overflow).toBe(false)
+})
+
+test('official Iris Games publisher fetches kind-0 avatar on store cards and cold game listings', async ({ page }) => {
+  const officialProfile = {
+    kind: 0,
+    id: '8f66fffd561a21639ef51c2749a3d0cb0987629c1f8c4c982e6cf577cbf7f723',
+    pubkey: 'a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235',
+    created_at: 1797251079,
+    tags: [],
+    content:
+      '{"name":"Iris Games","display_name":"Iris Games","about":"Browser games on Nostr and Hashtree.","website":"https://games.iris.to","picture":"https://cdn.iris.to/7098c03645e88a0cde282d5f81199ce8115bdcd2125ba9d7df342bd18a26e5ca.png"}',
+    sig: '9c292cb5cff2f5cc9dd07f152ac87edb3a70c86721fafaf6badeb0edf31cc25762c551829274ab80984dca665f6f368be97fb82bdd2b7dafde4b36e443afef24',
+  }
+  const officialListing = {
+    kind: 32267,
+    id: '077b2572362178187940938c62643ee65d8bf7f5edbb0c07db16e5d006864e4b',
+    pubkey: 'a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235',
+    created_at: 1797153200,
+    tags: [
+      ['d', 'iris-worlds'],
+      ['t', 'haps'],
+      ['haps_head', '1'],
+      ['t', 'iris-game'],
+      [
+        'r',
+        'https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds&nhash=nhash1qqsq9cv84436ps3xed7qeutgg0nfgzxt3hkdm9rls088rpnm7td9qkq9yyqu78j9hu0j96r0lctjpkzjndgsh3e6n83dlpdnx0vzag0mgctjzls80a7ek',
+      ],
+      ['name', 'Iris Worlds'],
+      ['icon', 'https://cdn.iris.to/7c018aa72e4df837b7b93f1b960b8ae4ae5f48b0599edf8f3c0d2ad45f769f36.png'],
+      ['image', 'https://cdn.iris.to/cc578d54ea4b3db2ad547802d14c40b51854faa14a36c27ed345d0be0ac97c66.png'],
+    ],
+    content:
+      '{"schema":"haps.package-head.v1","description":"Build your own planet and explore it with friends.","payload":"htree://nhash1qqsv5v3f34tymhs5jm9hpsqt8sujve8kzd807kp7rt0f7mptn8mw7es9yyqhhms89h4elud3hq77wz4eyq9qn0wsh35wkccmfeyy8lvmmpkc4uq5c287x","card":"92c53f10f171926695546b658224ab27222fbacb62955398a940bb0af471f054:010931825c41a6040cd454d559e519b0d7c4e32c375c799e34e099a313ed043c69","releases":[{"id":"353dae4f48defe13d3e99c313e7b988d4cc899627ae6656204a1cab306c2cb1a","cid":"60f8d5b369d6cfa911decae126b08c1367487a055a2bf34b19e7e1bc0c30ee50:01fd39e61078fe5b12c17f5b8376172c1c0fa831ce60b22a6388a8351d42695c7b","version":"1.0.0","target":"iris-game-v1"},{"id":"b2389e5b2480b2ae5b3a78f3e95bfccbfcbfc2f9e4bda07d1cf7874815cb6b30","cid":"ca5467ccb6412f4d5ef11fe556407520be58a41013cd97931087fd33287fc281:017b91b1d61fd707216415fbd7937b30977edb7149c309dfec746c71943a0efaa1","version":"1.0.1","target":"iris-game-v1"}]}',
+    sig: '53eb427ed6fdf3e29ea81d76654fc123fbfacd37645ae16d90697721cbf009cc12d8be10279ed63822d89498c1d7d009c61cedcefee81fc24824e8c3ea75684f',
+  }
+
+  await page.route(/^https:/, async (route) => {
+    const url = route.request().url()
+    if (url.startsWith('https://imgproxy.iris.to/')) {
+      return route.fulfill({ contentType: 'image/png', body: avatarPng })
+    }
+    return route.abort()
+  })
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter.kinds?.includes(32267)) {
+        ws.send(JSON.stringify(['EVENT', id, officialListing]))
+      } else if (filter.kinds?.includes(0) && filter.authors?.includes(shelf.author)) {
+        ws.send(JSON.stringify(['EVENT', id, officialProfile]))
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+
+  // 1. Store grid fetches kind-0 for shelf.author and displays proxied Iris Games avatar.
+  await page.goto('/?games')
+  const gridRow = page.locator(`.grid [data-publisher="${shelf.author}"]`).first()
+  await expect(gridRow).toContainText('Iris Games')
+  await expect(gridRow.locator('img.iris-avatar-image')).toHaveAttribute('src', /^https:\/\/imgproxy\.iris\.to\//)
+  await expect(gridRow.locator('.iris-minidenticon')).toHaveCount(0)
+
+  // 2. Cold game listing page for shelf.author also fetches kind-0 and displays proxied avatar.
+  await page.goto('about:blank')
+  await page.goto('/' + listingHash({ author: shelf.author, name: 'iris-worlds' }))
+  await expect(page.getByRole('heading', { name: 'Iris Worlds' })).toBeVisible()
+  const listingPublisher = page.locator(`[data-publisher="${shelf.author}"]`).first()
+  await expect(listingPublisher).toContainText('Iris Games')
+  await expect(listingPublisher.locator('img.iris-avatar-image')).toHaveAttribute(
+    'src',
+    /^https:\/\/imgproxy\.iris\.to\//,
+  )
+  await expect(listingPublisher.locator('.iris-minidenticon')).toHaveCount(0)
 })

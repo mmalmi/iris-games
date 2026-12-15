@@ -179,9 +179,7 @@
     try {
       watchPublishers([target.author])
       void ensureGraph()
-      if (target.author !== shelf.author) {
-        void fetchPublisherContext([target.author], signal).catch(() => {})
-      }
+      void fetchPublisherContext([target.author], signal).catch(() => {})
       const found = await discoverGames(signal, target)
       if (signal.aborted) return
       if (found[0]) {
@@ -209,11 +207,13 @@
     if (!target) return
     void hydrateCached()
     watchPublishers([target.author])
+    const controller = new AbortController()
     if (game) {
       loadingListing = false
-      return
+      void ensureGraph()
+      void fetchPublisherContext([target.author], controller.signal).catch(() => {})
+      return () => controller.abort()
     }
-    const controller = new AbortController()
     void loadColdListing(target, controller.signal)
     return () => controller.abort()
   })

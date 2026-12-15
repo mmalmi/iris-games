@@ -373,6 +373,18 @@
       ...(initialViewer ? [initialViewer] : []),
     ]),
   ])
+  const inFlightCatalogAuthors = new Set<string>()
+  function requestCatalogProfiles(authors: readonly string[], signal?: AbortSignal) {
+    if (!authors.length || !signal || signal.aborted) return
+    const pending = authors.filter((author) => !inFlightCatalogAuthors.has(author))
+    if (!pending.length) return
+    for (const author of pending) inFlightCatalogAuthors.add(author)
+    void fetchPublisherContext(pending, signal)
+      .catch(() => {})
+      .finally(() => {
+        for (const author of pending) inFlightCatalogAuthors.delete(author)
+      })
+  }
   function mergeDiscoveredListings(incoming: Listing[], signal?: AbortSignal) {
     if (!incoming.length) return
     const byKey = new Map<string, Listing>()
@@ -398,10 +410,7 @@
     const authors = [...new Set(discovered.map((item) => item.author))]
     watchPublishers(authors)
     void ensureGraph()
-    const extra = authors.filter((a) => a !== shelf.author)
-    if (extra.length && signal && !signal.aborted) {
-      void fetchPublisherContext(extra, signal).catch(() => {})
-    }
+    requestCatalogProfiles(authors, signal)
   }
   async function refreshCatalog(signal: AbortSignal) {
     discovering = true
@@ -424,6 +433,12 @@
     if (catalogStarted || linked) return
     catalogStarted = true
     catalogAbort = new AbortController()
+    const cachedAuthors = [...new Set(discovered.map((item) => item.author))]
+    if (cachedAuthors.length) {
+      watchPublishers(cachedAuthors)
+      void ensureGraph()
+      requestCatalogProfiles(cachedAuthors, catalogAbort.signal)
+    }
     void refreshCatalog(catalogAbort.signal)
     peerGamesSub = subscribePeerGames((incoming) => {
       if (catalogAbort && !catalogAbort.signal.aborted) {
