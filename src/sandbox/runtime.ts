@@ -94,7 +94,7 @@ export class SandboxRuntime {
   step(dtMs: number, input: InputPacket, netIn: NetInMessage[]) {
     if (!this.worker || this.busy) return false
     this.pending = true
-    this.deadline = setTimeout(() => this.fail('Game simulation timed out.'), 1000)
+    this.deadline = setTimeout(() => this.fail('Game simulation timed out.'), 3000)
     const transfer: Transferable[] = []
     let totalBytes = 0
     for (const msg of netIn) {

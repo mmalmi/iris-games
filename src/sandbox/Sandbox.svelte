@@ -1883,11 +1883,13 @@
         const h = glCanvas.clientHeight || window.innerHeight
         const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
         // The manifest allows capture. The game decides when it needs it.
-        wantsPointerLock = bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
+        const nextPointerLock = bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
+        if (nextPointerLock !== wantsPointerLock) wantsPointerLock = nextPointerLock
         if (!wantsPointerLock && document.pointerLockElement === glCanvas) document.exitPointerLock()
         renderer?.render(frame, w, h, dpr, hudNames)
         if (!ready) ready = true
         frameCount++
+        if (glCanvas) glCanvas.dataset.frames = String(frameCount)
         if (showFps && frame.scene && !minimized) sampleFps(performance.now())
         if (frame.audioCues.length) audio?.play(frame.audioCues)
         if (frame.pcm && frame.pcmRate) audio?.playPcm(frame.pcm, frame.pcmRate)
@@ -2785,7 +2787,7 @@
     data-world={worldMode}
     data-net={netStatus}
     data-peers={netPeers}
-    data-frames={frameCount}
+    data-frames="0"
     data-fullscreen={fullscreen ? '1' : '0'}
     data-keyboard-lock={keyboardLocked ? '1' : '0'}
     data-escape-alias={escapeAlias}

@@ -53,7 +53,7 @@
   let storeComponent = $state.raw<Component<any> | null>(untrack(() => initialStore))
   let showStore = $state(untrack(() => Boolean(initialStore)))
   let routeTick = $state(0)
-  let activePlayer = $state<PlayerSpec | null>(null)
+  let activePlayer = $state.raw<PlayerSpec | null>(null)
   let playerMinimized = $state(false)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let callDockComponent = $state.raw<Component<any> | null>(null)
@@ -191,8 +191,11 @@
       )
     ) {
       if (!activePlayer.local) {
-        activePlayer.url = location.pathname + location.search + location.hash
-        activePlayer.hash = extractSessionHash(location.hash)
+        const nextUrl = location.pathname + location.search + location.hash
+        const nextHash = extractSessionHash(location.hash)
+        if (activePlayer.url !== nextUrl || activePlayer.hash !== nextHash) {
+          activePlayer = { ...activePlayer, url: nextUrl, hash: nextHash }
+        }
       }
       playerMinimized = false
       showStore = false
@@ -362,8 +365,11 @@
       return
     }
     if (activePlayer && !activePlayer.local && !playerMinimized) {
-      activePlayer.url = location.pathname + location.search + location.hash
-      activePlayer.hash = extractSessionHash(location.hash)
+      const nextUrl = location.pathname + location.search + location.hash
+      const nextHash = extractSessionHash(location.hash)
+      if (activePlayer.url !== nextUrl || activePlayer.hash !== nextHash) {
+        activePlayer = { ...activePlayer, url: nextUrl, hash: nextHash }
+      }
     }
     navigate(gameLibrary)
   }
@@ -381,24 +387,33 @@
 
   function handlePlayerState(playerId: number, patch: PlayerStatePatch) {
     if (!activePlayer || activePlayer.id !== playerId) return
-    if (patch.title !== undefined) activePlayer.title = patch.title
-    if (patch.dockable !== undefined) activePlayer.dockable = patch.dockable
-    if (patch.muted !== undefined) activePlayer.muted = patch.muted
-    if (patch.toggleMute !== undefined) activePlayer.toggleMute = patch.toggleMute
-    if (patch.url !== undefined && !activePlayer.local) {
+    let next = activePlayer
+    const update = (fields: Partial<PlayerSpec>) => {
+      next = next === activePlayer ? { ...activePlayer, ...fields } : { ...next, ...fields }
+    }
+    if (patch.title !== undefined && patch.title !== next.title) update({ title: patch.title })
+    if (patch.dockable !== undefined && patch.dockable !== next.dockable) update({ dockable: patch.dockable })
+    if (patch.muted !== undefined && patch.muted !== next.muted) update({ muted: patch.muted })
+    if (patch.toggleMute !== undefined && patch.toggleMute !== next.toggleMute) update({ toggleMute: patch.toggleMute })
+    if (patch.url !== undefined && !next.local) {
       const resolved = isSameOriginUrl(patch.url, location.origin, location.href)
       if (resolved) {
-        activePlayer.url = resolved.pathname + resolved.search + resolved.hash
-        activePlayer.hash = extractSessionHash(resolved.hash)
+        const nextUrl = resolved.pathname + resolved.search + resolved.hash
+        const nextHash = extractSessionHash(resolved.hash)
         const classified = classifyRoute(resolved)
+        const patchUrl: Partial<PlayerSpec> = {}
+        if (nextUrl !== next.url) patchUrl.url = nextUrl
+        if (nextHash !== next.hash) patchUrl.hash = nextHash
         if (classified.kind === 'library' && classified.view === 'package' && classified.packageKey) {
-          activePlayer.key = classified.packageKey
-          activePlayer.author = classified.author
-          activePlayer.packageName = classified.packageName
-          activePlayer.nhash = classified.nhash
+          if (classified.packageKey !== next.key) patchUrl.key = classified.packageKey
+          if (classified.author !== next.author) patchUrl.author = classified.author
+          if (classified.packageName !== next.packageName) patchUrl.packageName = classified.packageName
+          if (classified.nhash !== next.nhash) patchUrl.nhash = classified.nhash
         }
+        if (Object.keys(patchUrl).length) update(patchUrl)
       }
     }
+    if (next !== activePlayer) activePlayer = next
   }
 
   function onPopstate() {

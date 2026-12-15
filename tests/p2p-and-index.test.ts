@@ -760,3 +760,40 @@ test('nostr-bus invokes observePeerHint when IndexRootResolver receives kind 300
     await clientB.stop()
   }
 })
+
+test('remoteBlock hedges Blossom in parallel when 1-hop P2P stalls instead of blocking for full timeout', async () => {
+  const cache = new BoundedBlockStore({ useIndexedDb: false, maxRamBytes: 1024 * 1024, maxIdbBytes: 0 })
+  resetSharedBlockCacheForTests(cache)
+
+  const block = new TextEncoder().encode('fast-blossom-winner')
+  const hash = await sha256(block)
+  let p2pAborted = false
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response(block, { status: 200 })) as typeof fetch
+
+  try {
+    registerP2PBlockFetcher((_h, _limit, signal) => {
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 5000)
+        signal.addEventListener(
+          'abort',
+          () => {
+            p2pAborted = true
+            clearTimeout(timer)
+            resolve(null)
+          },
+          { once: true },
+        )
+      })
+    })
+
+    const t0 = Date.now()
+    const got = await remoteBlock(hash, 1024, new AbortController().signal)
+    const elapsed = Date.now() - t0
+    assert.deepEqual(got, block)
+    assert.equal(p2pAborted, true, 'expected slow P2P request to be aborted once Blossom won')
+    assert.ok(elapsed < 700, `expected hedged Blossom win well below 1200ms P2P timeout, took ${elapsed}ms`)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

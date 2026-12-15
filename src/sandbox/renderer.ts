@@ -196,9 +196,38 @@ export class SandboxAudio {
   private master?: GainNode
   private tap?: MediaStreamAudioDestinationNode
   private noiseBuf?: AudioBuffer
+  private pcmNode?: AudioWorkletNode
+  private pcmWorkletState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle'
   private lastCue = 0
   private pcmNextTime = 0
   enabled = true
+
+  private initPcmWorklet(ctx: AudioContext, master: GainNode) {
+    if (this.pcmWorkletState !== 'idle') return
+    if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+      this.pcmWorkletState = 'failed'
+      return
+    }
+    this.pcmWorkletState = 'loading'
+    const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : location.href
+    const url = new URL('./pcm-worklet.js', base).href
+    void ctx.audioWorklet
+      .addModule(url)
+      .then(() => {
+        if (this.ctx !== ctx || this.master !== master) return
+        const node = new AudioWorkletNode(ctx, 'sandbox-pcm-processor', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        })
+        node.connect(master)
+        this.pcmNode = node
+        this.pcmWorkletState = 'ready'
+      })
+      .catch(() => {
+        if (this.ctx === ctx) this.pcmWorkletState = 'failed'
+      })
+  }
 
   private ensure() {
     if (!this.enabled) return
@@ -207,6 +236,7 @@ export class SandboxAudio {
       this.master = this.ctx.createGain()
       this.master.gain.value = 0.95
       this.master.connect(this.ctx.destination)
+      this.pcmWorkletState = 'idle'
     }
     if (this.ctx.state === 'suspended') void this.ctx.resume()
     return this.ctx
@@ -219,6 +249,7 @@ export class SandboxAudio {
   setEnabled(on: boolean) {
     this.enabled = on
     this.pcmNextTime = 0
+    this.pcmNode?.port.postMessage({ reset: true })
     if (on) {
       this.ensure()
       return
@@ -308,10 +339,17 @@ export class SandboxAudio {
       return
     }
     if (ctx.state !== 'running') return
+    const rate = Math.max(8000, Math.min(48000, sampleRate | 0))
+    if (this.pcmWorkletState === 'idle') {
+      this.initPcmWorklet(ctx, this.master)
+    }
+    if (this.pcmNode && this.pcmWorkletState === 'ready') {
+      this.pcmNode.port.postMessage({ buf, rate }, [buf])
+      return
+    }
     const pcm = new Int16Array(buf)
     const frames = pcm.length >> 1
     if (frames <= 0) return
-    const rate = Math.max(8000, Math.min(48000, sampleRate | 0))
     const audioBuf = ctx.createBuffer(2, frames, rate)
     const left = audioBuf.getChannelData(0)
     const right = audioBuf.getChannelData(1)
@@ -336,6 +374,9 @@ export class SandboxAudio {
   dispose() {
     this.stopCapture()
     this.pcmNextTime = 0
+    this.pcmNode?.disconnect()
+    this.pcmNode = undefined
+    this.pcmWorkletState = 'idle'
     void this.ctx?.close()
     this.ctx = this.master = this.noiseBuf = undefined
   }
@@ -344,6 +385,7 @@ export class SandboxAudio {
 export class SandboxRenderer {
   private gl: WebGL2RenderingContext
   private hud: CanvasRenderingContext2D
+  private hudDirty = false
   private skyProg: WebGLProgram
   private meshProg: WebGLProgram
   private skyVao: WebGLVertexArrayObject
@@ -679,13 +721,23 @@ export class SandboxRenderer {
     const ctx = this.hud
     const pw = Math.max(1, Math.round(width * dpr))
     const ph = Math.max(1, Math.round(height * dpr))
-    if (ctx.canvas.width !== pw || ctx.canvas.height !== ph) {
+    const resized = ctx.canvas.width !== pw || ctx.canvas.height !== ph
+    if (resized) {
       ctx.canvas.width = pw
       ctx.canvas.height = ph
+      this.hudDirty = false
+    }
+    if (!ops.length) {
+      if (this.hudDirty) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx.clearRect(0, 0, width, height)
+        this.hudDirty = false
+      }
+      return
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, width, height)
-    if (!ops.length) return
+    this.hudDirty = true
 
     ctx.imageSmoothingEnabled = false
     for (const op of ops) {

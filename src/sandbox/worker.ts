@@ -51,7 +51,8 @@ const post = self.postMessage.bind(self) as (message: unknown, transfer?: Transf
 
 let exportsObj: GameExports | undefined
 let headerBase = 0
-let credit = 500 // ms burst allowance for world generation & initial meshing
+const MAX_STEP_CREDIT_MS = 2500 // ms burst allowance for world/level generation on mobile
+let credit = MAX_STEP_CREDIT_MS
 
 function memView() {
   const buf = exportsObj!.memory.buffer
@@ -99,7 +100,7 @@ async function handleInit(req: InitRequest) {
 function handleStep(req: StepRequest) {
   if (!exportsObj) throw Error('Not initialized')
   const dt = Math.max(0, Math.min(100, Number.isFinite(req.dtMs) ? req.dtMs : 16.67))
-  credit = Math.min(500, credit + 16)
+  credit = Math.min(MAX_STEP_CREDIT_MS, credit + 16)
 
   let { view, bytes } = memView()
   let header = readHeader(view, headerBase)

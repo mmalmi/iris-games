@@ -346,6 +346,16 @@ test('warm frames stay within budget and slow displays keep the PCM clock', asyn
       if (this.buffer?.numberOfChannels === 2) packets.push(this.buffer.duration)
       play.apply(this, args)
     }
+    const postPort = MessagePort.prototype.postMessage
+    MessagePort.prototype.postMessage = function (data: unknown, ...rest: unknown[]) {
+      if (data && typeof data === 'object' && 'buf' in data && 'rate' in data) {
+        const { buf, rate } = data as { buf?: ArrayBuffer; rate?: number }
+        if (buf instanceof ArrayBuffer && typeof rate === 'number' && rate > 0) {
+          packets.push((buf.byteLength / 4) / rate)
+        }
+      }
+      return (postPort as (...a: unknown[]) => void).call(this, data, ...rest)
+    }
     const raf = window.requestAnimationFrame.bind(window)
     window.requestAnimationFrame = (cb) => {
       const begin = performance.now()

@@ -178,36 +178,63 @@ export function selectGames(events: Event[], address?: GameAddress) {
 
 // A lookup is always initiated by the player. Ignore relay hints and URLs in
 // third-party events, including any r tags meant for external clients.
-async function lookup(signal: AbortSignal, filter: Filter) {
+async function lookup(signal: AbortSignal, filter: Filter, settleOnLiveMatchMs?: number) {
   signal.throwIfAborted()
   let budget = 240
-  const { events } = await queryPublicNostr([filter], {
-    signal,
-    timeoutMs: 4500,
-    maxEvents: 120,
-    includeIndex: true,
-    includeP2P: true,
-    beforeVerify(event) {
-      return (
-        --budget >= 0 &&
-        typeof event.content === 'string' &&
-        event.content.length <= 16384 &&
-        Array.isArray(event.tags) &&
-        event.tags.length <= 100
-      )
-    },
-  })
-  signal.throwIfAborted()
-  return events
+  const inner = settleOnLiveMatchMs ? new AbortController() : undefined
+  const collected = inner ? new Map<string, Event>() : undefined
+  let graceTimer: ReturnType<typeof setTimeout> | undefined
+  const querySignal = inner ? AbortSignal.any([signal, inner.signal]) : signal
+  try {
+    const { events } = await queryPublicNostr([filter], {
+      signal: querySignal,
+      timeoutMs: 4500,
+      maxEvents: 120,
+      includeIndex: true,
+      includeP2P: true,
+      beforeVerify(event) {
+        return (
+          --budget >= 0 &&
+          typeof event.content === 'string' &&
+          event.content.length <= 16384 &&
+          Array.isArray(event.tags) &&
+          event.tags.length <= 100
+        )
+      },
+      onEvent: inner
+        ? (event, info) => {
+            collected!.set(event.id, event)
+            if (!info.cached && graceTimer === undefined) {
+              graceTimer = setTimeout(() => {
+                if (!inner.signal.aborted) inner.abort('fast-settle')
+              }, settleOnLiveMatchMs)
+            }
+          }
+        : undefined,
+    })
+    signal.throwIfAborted()
+    return events
+  } catch (err) {
+    if (inner?.signal.reason === 'fast-settle' && !signal.aborted) {
+      return [...collected!.values()]
+    }
+    throw err
+  } finally {
+    if (graceTimer !== undefined) clearTimeout(graceTimer)
+  }
 }
 
 export async function discoverGames(signal: AbortSignal, address?: GameAddress) {
-  const events = await lookup(signal, {
-    kinds: [32267],
-    ...(address
-      ? { authors: [address.author], '#d': [address.name], limit: 1 }
-      : { '#t': ['iris-game'], limit: 40 }),
-  })
+  const events = await lookup(
+    signal,
+    {
+      kinds: [32267],
+      ...(address
+        ? { authors: [address.author], '#d': [address.name], limit: 1 }
+        : { '#t': ['iris-game'], limit: 40 }),
+    },
+    address ? 300 : undefined,
+  )
   const matches = selectGames(events, address)
   // Seed verified public listings into the P2P feed when idle so peers without relays can discover them.
   if (!address && matches.length) {
@@ -225,7 +252,7 @@ export async function discoverGames(signal: AbortSignal, address?: GameAddress) 
   const head = selectGames(events, { author, name })[0]
   if (!head) return []
   const tag = 'haps/release/' + name + '/' + version + '/' + gameTarget
-  const releases = await lookup(signal, { kinds: [30078], authors: [author], '#d': [tag], limit: 1 })
+  const releases = await lookup(signal, { kinds: [30078], authors: [author], '#d': [tag], limit: 1 }, 300)
   const release = releases
     .filter(
       (e) => e.kind === 30078 && e.pubkey === author && e.tags.some((t) => t[0] === 'd' && t[1] === tag),
