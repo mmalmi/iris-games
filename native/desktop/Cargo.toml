@@ -4,6 +4,9 @@ version = "0.1.3"
 edition = "2024"
 publish = false
 
+[features]
+static-sdl = ["sdl3/static-link"]
+
 [dependencies]
 anyhow = "1"
 fontdue = "0.9"

@@ -3,7 +3,15 @@ param([string]$Directory = (Join-Path $PSScriptRoot 'dist'))
 
 $ErrorActionPreference = 'Stop'
 $env:SDL_AUDIO_DRIVER = 'dummy'
-$exe = Join-Path (Resolve-Path -LiteralPath $Directory).Path 'iris-games-desktop.exe'
+$dir = (Resolve-Path -LiteralPath $Directory).Path
+$exe = Join-Path $dir 'iris-games-desktop.exe'
+foreach ($required in @('iris-games-desktop.exe', 'SDL3.dll', 'IrisGames.ico', 'SDL-LICENSE.txt', 'THIRD_PARTY.txt')) {
+    $path = Join-Path $dir $required
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Missing packaged file: $path"
+    }
+}
+Write-Output "PASS Windows package layout ($dir)"
 
 function Test-Player([string]$Arguments, [int]$Expected) {
     $player = New-Object System.Diagnostics.Process

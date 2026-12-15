@@ -23,6 +23,47 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_font(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FONT_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    fontdue::Font::from_bytes(bytes.as_slice(), Default::default()).ok()?;
+    Some(bytes)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn fontconfig_font() -> Option<Vec<u8>> {
+    for query in [
+        "sans-serif:fontformat=TrueType",
+        "sans-serif:fontformat=CFF",
+        "sans-serif",
+        "monospace:fontformat=TrueType",
+        "monospace",
+    ] {
+        let output = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}\n", query])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(&output.stdout) else {
+            continue;
+        };
+        let path = path.trim();
+        if !path.is_empty()
+            && let Some(bytes) = read_font(Path::new(path))
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 fn font() -> Result<Vec<u8>> {
     #[cfg(target_os = "windows")]
     let paths = ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"];
@@ -33,13 +74,20 @@ fn font() -> Result<Vec<u8>> {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
     ];
-    paths
-        .into_iter()
-        .find_map(|p| std::fs::read(p).ok())
-        .context("Install a system sans serif font")
+    let loaded = paths.into_iter().find_map(|p| read_font(Path::new(p)));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let loaded = loaded.or_else(fontconfig_font);
+    loaded.context("Install a system sans serif font")
 }
 
 const BACKGROUND_STEP_INTERVAL: Duration = Duration::from_millis(33);
@@ -478,12 +526,16 @@ fn scheme(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1).peekable();
+fn parse_args<I>(args: I) -> Result<(bool, bool, Option<std::ffi::OsString>)>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut args = args.into_iter().peekable();
     let smoke = args.next_if(|s| s == "--smoke").is_some();
     let url = !smoke && args.next_if(|s| s == "--url").is_some();
     let argument = args.next();
-    // Haps on Windows passes a single URI. The standalone handler uses --url.
+    // Haps on Windows passes a single URI. The standalone handler uses --url %u,
+    // which expands to no argument when launched from an application menu.
     let url = url
         || argument
             .as_deref()
@@ -492,15 +544,22 @@ fn main() -> Result<()> {
                 s.get(..11)
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("iris-games:"))
             });
-    if url {
-        let arg = argument
-            .as_deref()
-            .and_then(|a| a.to_str())
-            .context("Missing Iris Games link")?;
+    if url && let Some(arg) = argument.as_deref() {
+        let arg = arg.to_str().context("Expected an Iris Games app link")?;
         scheme(arg)?;
     }
     ensure!(args.next().is_none(), "Expected one game folder or link");
+    Ok((smoke, url, argument))
+}
 
+fn main() -> Result<()> {
+    let (smoke, url, argument) = parse_args(std::env::args_os().skip(1))?;
+
+    let _ = sdl3::set_app_metadata(
+        Some("Iris Games"),
+        Some(env!("CARGO_PKG_VERSION")),
+        Some("to.iris.games"),
+    );
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
     let mut builder = video.window("Iris Games", 1024, 680);
@@ -964,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn handler_only_accepts_games_addresses() {
+    fn handler_only_accepts_games_addresses() -> Result<()> {
         let url = format!("iris-games://open/#/{PIN}");
         assert!(scheme(&url).is_ok());
         for v in [
@@ -983,6 +1042,35 @@ mod tests {
         }
         assert!(scheme(&format!("iris-games://open//{PIN}")).is_err());
         assert!(scheme(&format!("{url}?relay=wss://example.org")).is_err());
+
+        let os = |items: &[&str]| {
+            items
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parse_args(os(&[]))?, (false, false, None));
+        assert_eq!(parse_args(os(&["--url"]))?, (false, true, None));
+        assert!(parse_args(os(&["--url", ""])).is_err());
+        assert!(parse_args(os(&["--url", "/tmp"])).is_err());
+        assert_eq!(
+            parse_args(os(&["--url", &url]))?,
+            (false, true, Some(url.into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_font_rejects_invalid_and_empty_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let empty = dir.path().join("empty.ttf");
+        std::fs::write(&empty, b"")?;
+        assert!(read_font(&empty).is_none());
+        let invalid = dir.path().join("invalid.ttf");
+        std::fs::write(&invalid, b"not a font")?;
+        assert!(read_font(&invalid).is_none());
+        assert!(!font()?.is_empty());
+        Ok(())
     }
 
     #[test]

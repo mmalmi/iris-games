@@ -18,9 +18,11 @@ export CXXFLAGS="$CFLAGS"
 export PKG_CONFIG_ALLOW_CROSS=1
 export PKG_CONFIG_LIBDIR="$sysroot"
 export PKG_CONFIG_PATH="$sysroot"
-cargo zigbuild --target "$target.2.38" --release --locked -p iris-games-desktop
+cargo zigbuild --target "$target.2.38" --release --locked -p iris-games-desktop --features static-sdl
 dir="$PWD/target/linux-$arch"
 mkdir -p "$dir"
 install -m 755 "$CARGO_TARGET_DIR/$target/release/iris-games-desktop" "$dir/"
 python3 macos/tools/notices.py "$dir/THIRD_PARTY.txt" "$target" iris-games-desktop
+printf '\nSDL3 3.4.22 Zlib\n  https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22\n\n' >> "$dir/THIRD_PARTY.txt"
+cat "$sysroot/SDL-LICENSE.txt" >> "$dir/THIRD_PARTY.txt"
 chmod 644 "$dir/THIRD_PARTY.txt"
