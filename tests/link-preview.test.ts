@@ -4,16 +4,14 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure
 import { npubEncode } from 'nostr-tools/nip19'
 import {
   DEFAULT_OG_IMAGE,
-  isInSocialGraphAllowlist,
+  NOSTR_API_ORIGIN,
   isInteractiveBrowserNavigation,
   parsePreviewRequest,
   previewCacheKey,
-  resetPreviewCachesForTests,
   resolveLinkPreview,
   signImgProxyUrl,
 } from '../src/link-preview.ts'
 import { INDEX_ROBOTS, NOINDEX_ROBOTS, STORE_TITLE, STORE_URL } from '../src/seo.ts'
-import { shelf } from '../src/shelf.ts'
 
 function makeGameEvent(
   sk: Uint8Array,
@@ -103,7 +101,6 @@ test('parsePreviewRequest parses clean npub paths and ignores non-npub or malfor
     version: '1.2.3',
   })
 
-  // Malformed npub or disallowed server-visible query parameters become invalid (404).
   assert.deepEqual(parsePreviewRequest(new URL('https://games.iris.to/npub1bad')), { kind: 'invalid' })
   assert.deepEqual(
     parsePreviewRequest(new URL(`https://games.iris.to/${npub}/star-catch/play?join=secret`)),
@@ -147,7 +144,7 @@ test('signImgProxyUrl signs HTTPS URLs via imgproxy.iris.to and rejects unsafe U
   assert.equal(await signImgProxyUrl('https://user:pass@example.com/a.png', { width: 512 }), '')
 })
 
-test('resolveLinkPreview trusts events found in the social-graph-filtered hashtree-nostr index without querying relays', async () => {
+test('resolveLinkPreview queries api.iris.to/v1/* in a single request and verifies signatures', async () => {
   const sk = generateSecretKey()
   const pk = getPublicKey(sk)
   const npub = npubEncode(pk)
@@ -164,25 +161,27 @@ test('resolveLinkPreview trusts events found in the social-graph-filtered hashtr
     picture: 'https://example.com/avatar.png',
   })
 
-  let allowlistCalls = 0
-  let relayCalls = 0
-  const meta = await resolveLinkPreview(
-    { kind: 'listing', author: pk, name: 'aurora-star' },
-    {
-      queryIndex: async () => [gameEv, profileEv],
-      isAllowedAuthor: async () => {
-        allowlistCalls++
-        return false
-      },
-      queryRelays: async () => {
-        relayCalls++
-        return []
-      },
-    },
-  )
+  const requestedUrls: string[] = []
+  const fakeFetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    requestedUrls.push(url)
+    if (url.startsWith(`${NOSTR_API_ORIGIN}/v1/addr/32267/`)) {
+      return new Response(JSON.stringify({ allowed: true, event: gameEv, profile: profileEv }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    if (url.startsWith(`${NOSTR_API_ORIGIN}/v1/author/`)) {
+      return new Response(JSON.stringify({ allowed: true, profile: profileEv, events: [gameEv] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }) as unknown as typeof globalThis.fetch
 
-  assert.equal(allowlistCalls, 0)
-  assert.equal(relayCalls, 0)
+  const meta = await resolveLinkPreview({ kind: 'listing', author: pk, name: 'aurora-star' }, { fetch: fakeFetch })
+  assert.deepEqual(requestedUrls, [`${NOSTR_API_ORIGIN}/v1/addr/32267/${pk}/aurora-star`])
   assert.equal(meta.status, 200)
   assert.equal(meta.title, 'Aurora Star · Iris Games')
   assert.equal(meta.description, 'Catch northern lights with friends.')
@@ -194,24 +193,15 @@ test('resolveLinkPreview trusts events found in the social-graph-filtered hashtr
   assert.ok(meta.image.startsWith('https://imgproxy.iris.to/'))
 
   // Play route keeps rich preview card, points canonical to listing, and sets robots=noindex.
-  const playMeta = await resolveLinkPreview(
-    { kind: 'play', author: pk, name: 'aurora-star' },
-    {
-      queryIndex: async () => [gameEv, profileEv],
-    },
-  )
+  const playMeta = await resolveLinkPreview({ kind: 'play', author: pk, name: 'aurora-star' }, { fetch: fakeFetch })
   assert.equal(playMeta.title, 'Aurora Star · Iris Games')
   assert.equal(playMeta.canonical, `https://games.iris.to/${npub}/aurora-star`)
   assert.equal(playMeta.ogUrl, `https://games.iris.to/${npub}/aurora-star/play`)
   assert.equal(playMeta.robots, NOINDEX_ROBOTS)
 
-  // Profile route renders profile metadata with proxied avatar and summary card.
-  const profMeta = await resolveLinkPreview(
-    { kind: 'profile', author: pk },
-    {
-      queryIndex: async () => [profileEv, gameEv],
-    },
-  )
+  // Profile route uses single /v1/author/:pk/events call.
+  const profMeta = await resolveLinkPreview({ kind: 'profile', author: pk }, { fetch: fakeFetch })
+  assert.equal(requestedUrls.at(-1), `${NOSTR_API_ORIGIN}/v1/author/${pk}/events?kind=32267&limit=24`)
   assert.equal(profMeta.title, 'Aurora Studio · Iris Games')
   assert.equal(profMeta.description, 'Indie browser games.')
   assert.equal(profMeta.ogType, 'profile')
@@ -220,89 +210,37 @@ test('resolveLinkPreview trusts events found in the social-graph-filtered hashtr
   assert.ok(profMeta.image.startsWith('https://imgproxy.iris.to/'))
 })
 
-test('resolveLinkPreview blocks non-social-graph / overmuted authors without opening relays', async () => {
+test('resolveLinkPreview rejects non-social-graph responses, forged signatures, and API errors', async () => {
   const sk = generateSecretKey()
   const pk = getPublicKey(sk)
-  let relayCalls = 0
-  let allowlistCalls = 0
+  const gameEv = makeGameEvent(sk, { name: 'spam-game', title: 'Spam Game' })
 
-  const meta = await resolveLinkPreview(
-    { kind: 'listing', author: pk, name: 'spam-game' },
-    {
-      queryIndex: async () => [],
-      isAllowedAuthor: async () => {
-        allowlistCalls++
-        return false
-      },
-      queryRelays: async () => {
-        relayCalls++
-        return [makeGameEvent(sk, { name: 'spam-game', title: 'Spam Game' })]
-      },
-    },
-  )
+  const deniedFetch = (async () =>
+    new Response(JSON.stringify({ allowed: false, event: null, profile: null }), {
+      status: 200,
+    })) as unknown as typeof globalThis.fetch
+  const denied = await resolveLinkPreview({ kind: 'listing', author: pk, name: 'spam-game' }, { fetch: deniedFetch })
+  assert.equal(denied.title, STORE_TITLE)
+  assert.equal(denied.canonical, STORE_URL)
+  assert.equal(denied.robots, NOINDEX_ROBOTS)
+  assert.equal(denied.image, DEFAULT_OG_IMAGE)
 
-  assert.equal(allowlistCalls, 1)
-  assert.equal(relayCalls, 0)
-  assert.equal(meta.status, 200)
-  assert.equal(meta.title, STORE_TITLE)
-  assert.equal(meta.canonical, STORE_URL)
-  assert.equal(meta.robots, NOINDEX_ROBOTS)
-  assert.equal(meta.image, DEFAULT_OG_IMAGE)
-})
+  // Tampered signature must be rejected even if API says allowed: true.
+  const tamperedFetch = (async () =>
+    new Response(JSON.stringify({ allowed: true, event: { ...gameEv, sig: '0'.repeat(128) }, profile: null }), {
+      status: 200,
+    })) as unknown as typeof globalThis.fetch
+  const tampered = await resolveLinkPreview({ kind: 'listing', author: pk, name: 'spam-game' }, { fetch: tamperedFetch })
+  assert.equal(tampered.title, STORE_TITLE)
+  assert.equal(tampered.robots, NOINDEX_ROBOTS)
 
-test('resolveLinkPreview falls back to relays when an allowlisted publisher is not yet in nostr-event-index', async () => {
-  const sk = generateSecretKey()
-  const pk = getPublicKey(sk)
-  const npub = npubEncode(pk)
-  const icon = `https://cdn.iris.to/${'f'.repeat(64)}.png`
-  const relayGame = makeGameEvent(sk, {
-    name: 'sky-hop',
-    title: 'Sky Hop',
-    description: 'Bounce across floating islands.',
-    icon,
-  })
-  let relayCalls = 0
-
-  const meta = await resolveLinkPreview(
-    { kind: 'listing', author: pk, name: 'sky-hop' },
-    {
-      queryIndex: async () => [],
-      isAllowedAuthor: async (author) => author === pk,
-      queryRelays: async () => {
-        relayCalls++
-        return [relayGame]
-      },
-    },
-  )
-
-  assert.equal(relayCalls, 1)
-  assert.equal(meta.title, 'Sky Hop · Iris Games')
-  assert.equal(meta.description, 'Bounce across floating islands.')
-  assert.equal(meta.canonical, `https://games.iris.to/${npub}/sky-hop`)
-  assert.equal(meta.twitterCard, 'summary')
-  assert.equal(meta.robots, INDEX_ROBOTS)
-})
-
-test('isInSocialGraphAllowlist always admits official publisher and matches exact newline boundaries', async () => {
-  resetPreviewCachesForTests()
-  const allowedPk = '1'.repeat(64)
-  const deniedPk = '2'.repeat(64)
-  let fetches = 0
-
-  const fakeFetch = (async () => {
-    fetches++
-    return new Response(`${allowedPk}\n${'3'.repeat(64)}\n`, { status: 200 })
+  // Network error degrades safely to default metadata.
+  const failingFetch = (async () => {
+    throw new Error('network down')
   }) as unknown as typeof globalThis.fetch
-
-  // Official publisher short-circuits without hitting the network.
-  assert.equal(await isInSocialGraphAllowlist(shelf.author, { fetch: fakeFetch }, AbortSignal.timeout(1000)), true)
-  assert.equal(fetches, 0)
-
-  assert.equal(await isInSocialGraphAllowlist(allowedPk, { fetch: fakeFetch }, AbortSignal.timeout(1000)), true)
-  assert.equal(await isInSocialGraphAllowlist(deniedPk, { fetch: fakeFetch }, AbortSignal.timeout(1000)), false)
-  // Cached in isolate memory across lookups.
-  assert.equal(fetches, 1)
-  resetPreviewCachesForTests()
+  const failed = await resolveLinkPreview({ kind: 'profile', author: pk }, { fetch: failingFetch })
+  assert.equal(failed.title, STORE_TITLE)
+  assert.equal(failed.robots, NOINDEX_ROBOTS)
 })
 
 test('previewCacheKey canonicalizes trailing slashes and ignores irrelevant query noise', () => {

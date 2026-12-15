@@ -1,6 +1,3 @@
-import { fromHex, hashEquals, sha256, toHex, type CID, type Hash, type Store } from '@hashtree/core'
-import { HashtreeNostrEventReader } from '@hashtree/nostr-pubsub'
-import type { Filter } from 'nostr-tools/filter'
 import { npubEncode } from 'nostr-tools/nip19'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
 import {
@@ -12,14 +9,12 @@ import {
 } from './haps-address.ts'
 import { formatGameTitle, isListingImage, selectGames, type Listing } from './haps-listing.ts'
 import {
-  PUBLIC_SOCIAL_ROOT,
   explicitPublisherName,
   isHexPubkey,
   parseProfileEvent,
   sanitizePictureUrl,
   type PublisherProfile,
 } from './publisher-trust.ts'
-import { directoryRelays } from './relays.ts'
 import {
   GAMES_ORIGIN,
   INDEX_ROBOTS,
@@ -32,30 +27,15 @@ import { shelf } from './shelf.ts'
 
 export const DEFAULT_OG_IMAGE = `${GAMES_ORIGIN}/og-image.png`
 export const DEFAULT_OG_IMAGE_ALT = 'Iris Games — Play, hang out, and stream games with friends in your browser'
-export const HASHTREE_INDEX_ARCHIVE_AUTHOR =
-  '2431b9cfad1ed9d0e5fb6204931784fab5eb7e77110e29c07a243e772cd34041'
-export const HASHTREE_INDEX_NAME = 'nostr-event-index'
-export const HASHTREE_CDN_ORIGIN = 'https://cdn.iris.to'
-export const SOCIAL_GRAPH_ALLOWLIST_URL = 'https://graph-api.iris.to/allowlist?maxDistance=2'
+export const NOSTR_API_ORIGIN = 'https://api.iris.to'
 
 const IMGPROXY_URL = 'https://imgproxy.iris.to'
 const IMGPROXY_KEY_HEX = 'f66233cb160ea07078ff28099bfa3e3e654bc10aa4a745e12176c433d79b8996'
 const IMGPROXY_SALT_HEX = '5e608e60945dcd2a787e8465d76ba34149894765061d39287609fb9d776caa0c'
 
-const INDEX_ROOT_TTL_MS = 60_000
-const ALLOWLIST_TTL_MS = 10 * 60_000
-const MAX_ALLOWLIST_BYTES = 6 * 1024 * 1024
-const MAX_INDEX_BLOCKS = 32
-const MAX_INDEX_BYTES = 2 * 1024 * 1024
-const MAX_BLOCK_BYTES = 512 * 1024
 const MAX_EVENT_CONTENT_BYTES = 16_384
 const MAX_EVENT_TAGS = 100
-const DEFAULT_INDEX_TIMEOUT_MS = 1500
-const DEFAULT_RELAY_TIMEOUT_MS = 1600
-const RELAY_GRACE_MS = 200
-const ALLOWLIST_TIMEOUT_MS = 1200
-
-const CACHE_ORIGIN = 'https://games.iris.to/__preview-cache'
+const DEFAULT_API_TIMEOUT_MS = 2500
 
 const BOT_UA_RE =
   /bot|crawl|spider|slurp|facebookexternalhit|facebot|twitterbot|discordbot|telegrambot|slackbot|whatsapp|signal|linkedinbot|embedly|vkshare|pinterest|applebot|googlebot|bingbot|duckduckbot|yandex|baiduspider|mastodon|misskey|pleroma|nostr|curl|wget|httpie|undici|node-fetch|python-requests|go-http-client|cfnetwork|preview|unfurl|meta-externalagent|oai-searchbot|claudebot|gptbot/i
@@ -84,17 +64,9 @@ export interface PreviewCache {
 
 export interface PreviewDeps {
   fetch?: typeof globalThis.fetch
-  cache?: PreviewCache
-  waitUntil?: (promise: Promise<unknown>) => void
+  apiOrigin?: string
+  timeoutMs?: number
   now?: () => number
-  relays?: readonly string[]
-  cdnOrigin?: string
-  allowlistUrl?: string
-  indexTimeoutMs?: number
-  relayTimeoutMs?: number
-  queryIndex?: (filters: readonly Filter[], signal: AbortSignal) => Promise<Event[]>
-  queryRelays?: (filters: readonly Filter[], signal: AbortSignal) => Promise<Event[]>
-  isAllowedAuthor?: (pubkey: string, signal: AbortSignal) => Promise<boolean>
   signImage?: (src: string, options: { width: number; height?: number; square?: boolean }) => Promise<string>
 }
 
@@ -103,16 +75,6 @@ const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 
 let cachedImgProxyKey: Promise<CryptoKey> | undefined
 let cachedImgProxySalt: Uint8Array<ArrayBuffer> | undefined
-
-let cachedIndexRoot: { cid: CID; expiresAt: number } | null = null
-let cachedAllowlist: { text: string; expiresAt: number } | null = null
-let inflightAllowlist: Promise<string | null> | null = null
-
-export function resetPreviewCachesForTests(): void {
-  cachedIndexRoot = null
-  cachedAllowlist = null
-  inflightAllowlist = null
-}
 
 function cleanSingleLine(value: string, limit: number): string {
   return Array.from(
@@ -368,497 +330,73 @@ export async function buildProfilePreviewMeta(input: {
   }
 }
 
-function isSafeCandidateEvent(raw: unknown, nowSec: number): raw is Event {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+function verifyCandidateEvent(raw: unknown, expectedKind: number, expectedPubkey: string, nowSec: number): Event | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const ev = raw as Record<string, unknown>
-  if (ev.kind !== 0 && ev.kind !== 32267) return false
-  if (!isHexPubkey(ev.id) || !isHexPubkey(ev.pubkey)) return false
-  if (typeof ev.sig !== 'string' || !/^[0-9a-f]{128}$/.test(ev.sig)) return false
-  if (typeof ev.content !== 'string' || ev.content.length > MAX_EVENT_CONTENT_BYTES) return false
-  if (!Number.isSafeInteger(ev.created_at) || (ev.created_at as number) < 0 || (ev.created_at as number) > nowSec + 300) {
-    return false
+  if (ev.kind !== expectedKind) return null
+  if (!isHexPubkey(ev.id) || ev.pubkey !== expectedPubkey) return null
+  if (typeof ev.sig !== 'string' || !/^[0-9a-f]{128}$/.test(ev.sig)) return null
+  if (typeof ev.content !== 'string' || ev.content.length > MAX_EVENT_CONTENT_BYTES) return null
+  if (!Number.isSafeInteger(ev.created_at) || (ev.created_at as number) < 0 || (ev.created_at as number) > nowSec + 900) {
+    return null
   }
-  if (!Array.isArray(ev.tags) || ev.tags.length > MAX_EVENT_TAGS) return false
+  if (!Array.isArray(ev.tags) || ev.tags.length > MAX_EVENT_TAGS) return null
   for (const tag of ev.tags) {
-    if (!Array.isArray(tag) || tag.length > 16) return false
+    if (!Array.isArray(tag) || tag.length > 16) return null
     for (const item of tag) {
-      if (typeof item !== 'string' || item.length > 2048) return false
+      if (typeof item !== 'string' || item.length > 2048) return null
     }
   }
-  return true
-}
-
-function parseCidString(raw: unknown): CID | null {
-  if (typeof raw !== 'string') return null
-  if (!/^[0-9a-f]{64}(?::[0-9a-f]{64})?$/.test(raw)) return null
-  const [hashHex, keyHex] = raw.split(':')
-  return {
-    hash: fromHex(hashHex!),
-    ...(keyHex ? { key: fromHex(keyHex) } : {}),
+  const event: Event = {
+    id: ev.id as string,
+    pubkey: ev.pubkey as string,
+    created_at: ev.created_at as number,
+    kind: ev.kind as number,
+    tags: ev.tags as string[][],
+    content: ev.content as string,
+    sig: ev.sig as string,
   }
-}
-
-async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array | null> {
-  if (!response.ok) return null
-  const contentLen = Number(response.headers.get('content-length') || '0')
-  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
-    await response.body?.cancel().catch(() => {})
+  try {
+    return verifyEvent(event) ? event : null
+  } catch {
     return null
   }
-  if (!response.body) {
-    const buf = new Uint8Array(await response.arrayBuffer())
-    return buf.byteLength <= maxBytes ? buf : null
-  }
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {})
-        return null
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  const out = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    out.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return out
 }
 
-async function resolveIndexRootCid(deps: PreviewDeps, signal: AbortSignal): Promise<CID | null> {
-  const now = (deps.now ?? Date.now)()
-  if (cachedIndexRoot && cachedIndexRoot.expiresAt > now) {
-    return cachedIndexRoot.cid
-  }
-  const cacheUrl = `${CACHE_ORIGIN}/index-root`
-  if (deps.cache) {
-    try {
-      const hit = await deps.cache.match(cacheUrl)
-      if (hit?.ok) {
-        const json = (await hit.json()) as { cid?: unknown }
-        const cid = parseCidString(json?.cid)
-        if (cid) {
-          cachedIndexRoot = { cid, expiresAt: now + INDEX_ROOT_TTL_MS }
-          return cid
-        }
-      }
-    } catch {
-      /* Cache read is best-effort. */
-    }
-  }
-
+async function fetchNostrApiJson<T>(
+  path: string,
+  deps: PreviewDeps,
+  signal?: AbortSignal,
+): Promise<T | null> {
   const fetchImpl = deps.fetch ?? globalThis.fetch
-  const cdn = (deps.cdnOrigin ?? HASHTREE_CDN_ORIGIN).replace(/\/+$/, '')
-  const resolveUrl = `${cdn}/api/nostr/resolve/${HASHTREE_INDEX_ARCHIVE_AUTHOR}/${HASHTREE_INDEX_NAME}`
+  const origin = (deps.apiOrigin ?? NOSTR_API_ORIGIN).replace(/\/+$/, '')
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_API_TIMEOUT_MS
+  const reqSignal = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+    : AbortSignal.timeout(timeoutMs)
+
   try {
-    const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(900)])
-    const res = await fetchImpl(resolveUrl, { signal: reqSignal })
+    const res = await fetchImpl(`${origin}${path}`, {
+      headers: { Accept: 'application/json' },
+      signal: reqSignal,
+    })
     if (!res.ok) return null
-    const json = (await res.json()) as { cid?: unknown }
-    const cid = parseCidString(json?.cid)
-    if (!cid) return null
-    cachedIndexRoot = { cid, expiresAt: now + INDEX_ROOT_TTL_MS }
-    if (deps.cache) {
-      const cacheRes = new Response(JSON.stringify({ cid: `${toHex(cid.hash)}${cid.key ? ':' + toHex(cid.key) : ''}` }), {
-        headers: {
-          'Content-Type': 'application/json',
-          'Cache-Control': 'public, max-age=60',
-        },
-      })
-      const putPromise = deps.cache.put(cacheUrl, cacheRes).catch(() => {})
-      deps.waitUntil?.(putPromise)
-    }
-    return cid
+    return (await res.json()) as T
   } catch {
     return null
   }
 }
 
-function createHttpBlockStore(deps: PreviewDeps, signal: AbortSignal): Store {
-  const fetchImpl = deps.fetch ?? globalThis.fetch
-  const cdn = (deps.cdnOrigin ?? HASHTREE_CDN_ORIGIN).replace(/\/+$/, '')
-  let blocksLeft = MAX_INDEX_BLOCKS
-  let bytesLeft = MAX_INDEX_BYTES
-  const inflight = new Map<string, Promise<Uint8Array | null>>()
-
-  return {
-    async get(hash: Hash): Promise<Uint8Array | null> {
-      if (signal.aborted) return null
-      const hex = toHex(hash)
-      let pending = inflight.get(hex)
-      if (pending) return pending
-      if (--blocksLeft < 0 || bytesLeft <= 0) return null
-
-      pending = (async () => {
-        const cacheUrl = `${CACHE_ORIGIN}/block/${hex}`
-        if (deps.cache) {
-          try {
-            const hit = await deps.cache.match(cacheUrl)
-            if (hit?.ok) {
-              const bytes = await readBoundedBytes(hit, Math.min(MAX_BLOCK_BYTES, bytesLeft))
-              if (bytes && hashEquals(await sha256(bytes), hash)) {
-                bytesLeft = Math.max(0, bytesLeft - bytes.byteLength)
-                return bytes
-              }
-            }
-          } catch {
-            /* Cache read is best-effort. */
-          }
-        }
-        try {
-          const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(900)])
-          const res = await fetchImpl(`${cdn}/${hex}`, { signal: reqSignal })
-          const bytes = await readBoundedBytes(res, Math.min(MAX_BLOCK_BYTES, bytesLeft))
-          if (!bytes || bytes.byteLength === 0) return null
-          if (!hashEquals(await sha256(bytes), hash)) return null
-          bytesLeft = Math.max(0, bytesLeft - bytes.byteLength)
-          if (deps.cache) {
-            const copy = new Uint8Array(bytes.byteLength)
-            copy.set(bytes)
-            const cacheRes = new Response(copy, {
-              headers: {
-                'Content-Type': 'application/octet-stream',
-                'Cache-Control': 'public, max-age=31536000, immutable',
-              },
-            })
-            const putPromise = deps.cache.put(cacheUrl, cacheRes).catch(() => {})
-            deps.waitUntil?.(putPromise)
-          }
-          return bytes
-        } catch {
-          return null
-        }
-      })()
-
-      inflight.set(hex, pending)
-      return pending
-    },
-    async has(): Promise<boolean> {
-      return false
-    },
-    async put(): Promise<boolean> {
-      return false
-    },
-    async delete(): Promise<boolean> {
-      return false
-    },
-  }
+interface AddrApiResponse {
+  allowed?: unknown
+  event?: unknown
+  profile?: unknown
 }
 
-export async function queryHashtreeNostrIndex(
-  filters: readonly Filter[],
-  deps: PreviewDeps,
-  signal: AbortSignal,
-): Promise<Event[]> {
-  if (!filters.length || signal.aborted) return []
-  const root = await resolveIndexRootCid(deps, signal)
-  if (!root || signal.aborted) return []
-  const store = createHttpBlockStore(deps, signal)
-  const reader = new HashtreeNostrEventReader({
-    sourceId: 'preview-hashtree-index',
-    roots: [{ partitionId: `${HASHTREE_INDEX_ARCHIVE_AUTHOR}/${HASHTREE_INDEX_NAME}`, root }],
-    store,
-    maxConcurrentPartitions: 1,
-  })
-  try {
-    const report = await reader.query([...filters], { signal, limit: 24 })
-    const nowSec = Math.floor((deps.now ?? Date.now)() / 1000)
-    const events: Event[] = []
-    for (const item of report.events) {
-      const candidate = (item && typeof item === 'object' && 'event' in item ? item.event : item) as unknown
-      if (isSafeCandidateEvent(candidate, nowSec)) {
-        events.push(candidate)
-      }
-    }
-    return events
-  } catch {
-    return []
-  }
-}
-
-async function loadAllowlistText(deps: PreviewDeps, signal: AbortSignal): Promise<string | null> {
-  const now = (deps.now ?? Date.now)()
-  if (cachedAllowlist && cachedAllowlist.expiresAt > now) {
-    return cachedAllowlist.text
-  }
-  if (inflightAllowlist) return inflightAllowlist
-
-  const fetchImpl = deps.fetch ?? globalThis.fetch
-  const cacheUrl = `${CACHE_ORIGIN}/social-allowlist-d2`
-  const allowlistUrl = deps.allowlistUrl ?? SOCIAL_GRAPH_ALLOWLIST_URL
-
-  const task = (async () => {
-    if (deps.cache) {
-      try {
-        const hit = await deps.cache.match(cacheUrl)
-        if (hit?.ok) {
-          const bytes = await readBoundedBytes(hit, MAX_ALLOWLIST_BYTES)
-          if (bytes) {
-            const text = `\n${new TextDecoder().decode(bytes).toLowerCase()}\n`
-            cachedAllowlist = { text, expiresAt: now + ALLOWLIST_TTL_MS }
-            return text
-          }
-        }
-      } catch {
-        /* Best-effort cache read. */
-      }
-    }
-    try {
-      const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(ALLOWLIST_TIMEOUT_MS)])
-      const res = await fetchImpl(allowlistUrl, { signal: reqSignal })
-      const bytes = await readBoundedBytes(res, MAX_ALLOWLIST_BYTES)
-      if (!bytes || bytes.byteLength === 0) return null
-      const raw = new TextDecoder().decode(bytes)
-      const text = `\n${raw.toLowerCase()}\n`
-      cachedAllowlist = { text, expiresAt: now + ALLOWLIST_TTL_MS }
-      if (deps.cache) {
-        const cacheRes = new Response(raw, {
-          headers: {
-            'Content-Type': 'text/plain; charset=utf-8',
-            'Cache-Control': 'public, max-age=600',
-          },
-        })
-        const putPromise = deps.cache.put(cacheUrl, cacheRes).catch(() => {})
-        deps.waitUntil?.(putPromise)
-      }
-      return text
-    } catch {
-      return null
-    }
-  })().finally(() => {
-    inflightAllowlist = null
-  })
-
-  inflightAllowlist = task
-  return task
-}
-
-export async function isInSocialGraphAllowlist(
-  pubkey: string,
-  deps: PreviewDeps,
-  signal: AbortSignal,
-): Promise<boolean> {
-  if (!isHexPubkey(pubkey)) return false
-  if (pubkey === shelf.author || pubkey === PUBLIC_SOCIAL_ROOT) return true
-  const text = await loadAllowlistText(deps, signal)
-  if (!text) return false
-  return text.includes(`\n${pubkey}\n`)
-}
-
-interface RelaySocketLike {
-  send(data: string): void
-  close(code?: number, reason?: string): void
-  addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (ev: unknown) => void): void
-}
-
-async function openRelaySocket(
-  relayUrl: string,
-  fetchImpl: typeof globalThis.fetch,
-  signal: AbortSignal,
-): Promise<{ socket: RelaySocketLike; alreadyOpen: boolean } | null> {
-  if (signal.aborted) return null
-  const isWorkersRuntime = typeof (globalThis as { WebSocketPair?: unknown }).WebSocketPair !== 'undefined'
-  if (isWorkersRuntime) {
-    try {
-      const httpUrl = relayUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://')
-      const res = await fetchImpl(httpUrl, {
-        headers: { Upgrade: 'websocket' },
-        signal,
-      })
-      const ws = (res as unknown as { webSocket?: RelaySocketLike & { accept?: () => void } }).webSocket
-      if (!ws) return null
-      ws.accept?.()
-      return { socket: ws, alreadyOpen: true }
-    } catch {
-      return null
-    }
-  }
-  try {
-    const ws = new WebSocket(relayUrl) as unknown as RelaySocketLike
-    return { socket: ws, alreadyOpen: false }
-  } catch {
-    return null
-  }
-}
-
-function eventMatchesAnyFilter(event: Event, filters: readonly Filter[]): boolean {
-  for (const filter of filters) {
-    if (filter.kinds && !filter.kinds.includes(event.kind)) continue
-    if (filter.authors && !filter.authors.includes(event.pubkey)) continue
-    let tagsMatch = true
-    for (const [key, allowed] of Object.entries(filter)) {
-      if (!key.startsWith('#') || !Array.isArray(allowed)) continue
-      const tagName = key.slice(1)
-      const values = allowed as readonly string[]
-      if (!event.tags.some((t) => t[0] === tagName && typeof t[1] === 'string' && values.includes(t[1]))) {
-        tagsMatch = false
-        break
-      }
-    }
-    if (tagsMatch) return true
-  }
-  return false
-}
-
-export async function queryRelaysDirect(
-  filters: readonly Filter[],
-  deps: PreviewDeps,
-  signal: AbortSignal,
-): Promise<Event[]> {
-  const relays = deps.relays ?? directoryRelays
-  if (!filters.length || !relays.length || signal.aborted) return []
-
-  const fetchImpl = deps.fetch ?? globalThis.fetch
-  const nowSec = Math.floor((deps.now ?? Date.now)() / 1000)
-  const timeoutMs = deps.relayTimeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS
-  const collected = new Map<string, Event>()
-  const sockets = new Set<RelaySocketLike>()
-  let remainingBudget = 64
-
-  return new Promise<Event[]>((resolve) => {
-    let settled = false
-    let pendingRelays = relays.length
-    let graceTimer: ReturnType<typeof setTimeout> | undefined
-    const deadlineTimer = setTimeout(() => finish(), timeoutMs)
-
-    const onAbort = () => finish()
-    signal.addEventListener('abort', onAbort, { once: true })
-
-    function finish() {
-      if (settled) return
-      settled = true
-      clearTimeout(deadlineTimer)
-      if (graceTimer !== undefined) clearTimeout(graceTimer)
-      signal.removeEventListener('abort', onAbort)
-      for (const ws of sockets) {
-        try {
-          ws.close(1000, 'done')
-        } catch {
-          /* Ignore close errors. */
-        }
-      }
-      sockets.clear()
-      resolve([...collected.values()])
-    }
-
-    function scheduleGrace() {
-      if (settled || graceTimer !== undefined) return
-      graceTimer = setTimeout(() => finish(), RELAY_GRACE_MS)
-    }
-
-    const reqMessage = JSON.stringify(['REQ', 'preview', ...filters])
-
-    for (const relayUrl of relays) {
-      let relayDone = false
-      const doneRelay = (ws?: RelaySocketLike) => {
-        if (relayDone) return
-        relayDone = true
-        if (ws) {
-          sockets.delete(ws)
-          try {
-            ws.close(1000, 'eose')
-          } catch {
-            /* Ignore close errors. */
-          }
-        }
-        if (--pendingRelays <= 0) finish()
-      }
-
-      void openRelaySocket(relayUrl, fetchImpl, signal).then((opened) => {
-        if (!opened || settled) {
-          if (opened) {
-            try {
-              opened.socket.close(1000, 'late')
-            } catch {
-              /* Ignore. */
-            }
-          }
-          doneRelay()
-          return
-        }
-        const { socket, alreadyOpen } = opened
-        sockets.add(socket)
-
-        const sendReq = () => {
-          if (settled || relayDone) return
-          try {
-            socket.send(reqMessage)
-          } catch {
-            doneRelay(socket)
-          }
-        }
-
-        socket.addEventListener('message', (msgEvent) => {
-          if (settled || relayDone) return
-          try {
-            const raw = (msgEvent as { data?: unknown }).data
-            if (typeof raw !== 'string' || raw.length > 32_768) return
-            const frame = JSON.parse(raw) as unknown
-            if (!Array.isArray(frame) || frame.length < 2) return
-            if (frame[0] === 'EOSE' && frame[1] === 'preview') {
-              if (collected.size > 0) scheduleGrace()
-              doneRelay(socket)
-              return
-            }
-            if (frame[0] === 'EVENT' && frame[1] === 'preview' && frame.length >= 3) {
-              if (--remainingBudget < 0) {
-                doneRelay(socket)
-                return
-              }
-              const candidate = frame[2]
-              if (
-                isSafeCandidateEvent(candidate, nowSec) &&
-                eventMatchesAnyFilter(candidate, filters) &&
-                !collected.has(candidate.id) &&
-                verifyEvent(candidate)
-              ) {
-                collected.set(candidate.id, candidate)
-                if (filters.length === 1 && (filters[0]?.limit ?? 2) === 1) {
-                  scheduleGrace()
-                }
-              }
-            }
-          } catch {
-            /* Ignore malformed relay frames. */
-          }
-        })
-
-        socket.addEventListener('error', () => doneRelay(socket))
-        socket.addEventListener('close', () => doneRelay(socket))
-
-        if (alreadyOpen) {
-          sendReq()
-        } else {
-          socket.addEventListener('open', sendReq)
-        }
-      })
-    }
-  })
-}
-
-function newestProfileEvent(events: readonly Event[], author: string): Event | undefined {
-  let newest: Event | undefined
-  for (const event of events) {
-    if (event.kind !== 0 || event.pubkey !== author) continue
-    if (
-      !newest ||
-      event.created_at > newest.created_at ||
-      (event.created_at === newest.created_at && event.id < newest.id)
-    ) {
-      newest = event
-    }
-  }
-  return newest
+interface AuthorEventsApiResponse {
+  allowed?: unknown
+  profile?: unknown
+  events?: unknown
 }
 
 export async function resolveLinkPreview(
@@ -875,123 +413,65 @@ export async function resolveLinkPreview(
     })
   }
 
-  const indexTimeoutMs = deps.indexTimeoutMs ?? DEFAULT_INDEX_TIMEOUT_MS
-  const relayTimeoutMs = deps.relayTimeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS
-  const runIndex =
-    deps.queryIndex ?? ((filters, s) => queryHashtreeNostrIndex(filters, deps, s))
-  const runRelays =
-    deps.queryRelays ?? ((filters, s) => queryRelaysDirect(filters, deps, s))
-  const checkAllowlist =
-    deps.isAllowedAuthor ?? ((pubkey, s) => isInSocialGraphAllowlist(pubkey, deps, s))
-
-  const indexSignal = signal
-    ? AbortSignal.any([signal, AbortSignal.timeout(indexTimeoutMs)])
-    : AbortSignal.timeout(indexTimeoutMs)
+  const nowSec = Math.floor((deps.now ?? Date.now)() / 1000)
 
   if (route.kind === 'listing' || route.kind === 'play') {
-    const gameFilter: Filter = { kinds: [32267], authors: [route.author], '#d': [route.name], limit: 1 }
-    const profileFilter: Filter = { kinds: [0], authors: [route.author], limit: 1 }
-
-    const indexEvents = await runIndex([gameFilter, profileFilter], indexSignal).catch(() => [] as Event[])
-    const inIndex = indexEvents.some((ev) => ev.pubkey === route.author)
-
-    let mergedEvents = [...indexEvents]
-    let matchedListing = selectGames(mergedEvents, {
-      author: route.author,
-      name: route.name,
-      ...(route.kind === 'play' && route.version ? { version: route.version } : {}),
-    })[0]
-    let profileEv = newestProfileEvent(mergedEvents, route.author)
-
-    const needsRelay = !matchedListing || !profileEv
-    let allowed = inIndex
-
-    if (needsRelay) {
-      if (!allowed) {
-        const allowSignal = signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(ALLOWLIST_TIMEOUT_MS)])
-          : AbortSignal.timeout(ALLOWLIST_TIMEOUT_MS)
-        allowed = await checkAllowlist(route.author, allowSignal).catch(() => false)
-      }
-      if (allowed) {
-        const relayFilters: Filter[] = []
-        if (!matchedListing) relayFilters.push(gameFilter)
-        if (!profileEv) relayFilters.push(profileFilter)
-        const relaySignal = signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(relayTimeoutMs)])
-          : AbortSignal.timeout(relayTimeoutMs)
-        const relayEvents = await runRelays(relayFilters, relaySignal).catch(() => [] as Event[])
-        if (relayEvents.length) {
-          const byId = new Map<string, Event>()
-          for (const ev of mergedEvents) byId.set(ev.id, ev)
-          for (const ev of relayEvents) byId.set(ev.id, ev)
-          mergedEvents = [...byId.values()]
-          matchedListing = selectGames(mergedEvents, {
-            author: route.author,
-            name: route.name,
-            ...(route.kind === 'play' && route.version ? { version: route.version } : {}),
-          })[0]
-          profileEv = newestProfileEvent(mergedEvents, route.author)
-        }
-      }
+    const data = await fetchNostrApiJson<AddrApiResponse>(
+      `/v1/addr/32267/${route.author}/${encodeURIComponent(route.name)}`,
+      deps,
+      signal,
+    )
+    if (!data || data.allowed !== true) {
+      return buildDefaultPreviewMeta({ robots: NOINDEX_ROBOTS, cacheMaxAge: 120 })
     }
-
+    const gameEv = verifyCandidateEvent(data.event, 32267, route.author, nowSec)
+    const profileEv = verifyCandidateEvent(data.profile, 0, route.author, nowSec)
+    const matchedListing = gameEv
+      ? selectGames([gameEv], {
+          author: route.author,
+          name: route.name,
+          ...(route.kind === 'play' && route.version ? { version: route.version } : {}),
+        })[0]
+      : undefined
     const publisherProfile = profileEv ? parseProfileEvent(profileEv) : null
+
     return buildGamePreviewMeta({
       author: route.author,
       name: route.name,
       isPlay: route.kind === 'play',
       listing: matchedListing,
       publisherProfile,
-      allowed,
+      allowed: true,
       signImage: deps.signImage,
     })
   }
 
   // Profile route: /<npub>
-  const profileFilter: Filter = { kinds: [0], authors: [route.author], limit: 1 }
-  const authorGamesFilter: Filter = { kinds: [32267], authors: [route.author], '#t': ['iris-game'], limit: 12 }
-
-  const indexEvents = await runIndex([profileFilter, authorGamesFilter], indexSignal).catch(() => [] as Event[])
-  const inIndex = indexEvents.some((ev) => ev.pubkey === route.author)
-
-  let mergedEvents = [...indexEvents]
-  let profileEv = newestProfileEvent(mergedEvents, route.author)
-  let games = selectGames(mergedEvents).filter((g) => g.author === route.author)
-  let allowed = inIndex
-
-  if (!profileEv || games.length === 0) {
-    if (!allowed) {
-      const allowSignal = signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(ALLOWLIST_TIMEOUT_MS)])
-        : AbortSignal.timeout(ALLOWLIST_TIMEOUT_MS)
-      allowed = await checkAllowlist(route.author, allowSignal).catch(() => false)
-    }
-    if (allowed) {
-      const relayFilters: Filter[] = []
-      if (!profileEv) relayFilters.push(profileFilter)
-      if (games.length === 0) relayFilters.push(authorGamesFilter)
-      const relaySignal = signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(relayTimeoutMs)])
-        : AbortSignal.timeout(relayTimeoutMs)
-      const relayEvents = await runRelays(relayFilters, relaySignal).catch(() => [] as Event[])
-      if (relayEvents.length) {
-        const byId = new Map<string, Event>()
-        for (const ev of mergedEvents) byId.set(ev.id, ev)
-        for (const ev of relayEvents) byId.set(ev.id, ev)
-        mergedEvents = [...byId.values()]
-        profileEv = newestProfileEvent(mergedEvents, route.author)
-        games = selectGames(mergedEvents).filter((g) => g.author === route.author)
-      }
-    }
+  const data = await fetchNostrApiJson<AuthorEventsApiResponse>(
+    `/v1/author/${route.author}/events?kind=32267&limit=24`,
+    deps,
+    signal,
+  )
+  if (!data || data.allowed !== true) {
+    return buildDefaultPreviewMeta({ robots: NOINDEX_ROBOTS, cacheMaxAge: 120 })
   }
 
+  const profileEv = verifyCandidateEvent(data.profile, 0, route.author, nowSec)
+  const gameEvents: Event[] = []
+  if (Array.isArray(data.events)) {
+    for (const raw of data.events) {
+      const verified = verifyCandidateEvent(raw, 32267, route.author, nowSec)
+      if (verified) gameEvents.push(verified)
+    }
+  }
+  const games = selectGames(gameEvents).filter((g) => g.author === route.author)
   const profile = profileEv ? parseProfileEvent(profileEv) : null
+
   return buildProfilePreviewMeta({
     author: route.author,
     profile,
     gamesCount: games.length,
-    allowed,
+    allowed: true,
     signImage: deps.signImage,
   })
 }

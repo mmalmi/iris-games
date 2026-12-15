@@ -151,7 +151,6 @@ async function handlePreviewRequest(context: PagesContext): Promise<Response> {
     return context.next()
   }
 
-  const cache = getDefaultCache()
   if (route.kind === 'invalid') {
     const shell = await fetchIndexShell(env, url.origin)
     const meta = buildDefaultPreviewMeta({
@@ -162,6 +161,15 @@ async function handlePreviewRequest(context: PagesContext): Promise<Response> {
     return finalizeMethod(await renderPreviewHtml(shell, meta, 'public, max-age=60'), request.method)
   }
 
+  // Real browser navigations skip api.iris.to completely: serve the rewritten SPA shell
+  // immediately with zero lookup latency or server-visible API forwarding.
+  if (isInteractiveBrowserNavigation(request.headers)) {
+    const shell = await fetchIndexShell(env, url.origin)
+    const fastMeta = buildDefaultPreviewMeta({ status: 200, cacheMaxAge: 0 })
+    return finalizeMethod(await renderPreviewHtml(shell, fastMeta, 'public, max-age=0, must-revalidate'), request.method)
+  }
+
+  const cache = getDefaultCache()
   const cacheKey = new Request(previewCacheKey(url, route), { method: 'GET' })
   if (cache) {
     try {
@@ -174,33 +182,16 @@ async function handlePreviewRequest(context: PagesContext): Promise<Response> {
     }
   }
 
-  const buildAndCache = async (): Promise<Response> => {
-    const [shell, meta] = await Promise.all([
-      fetchIndexShell(env, url.origin),
-      resolveLinkPreview(route, {
-        cache,
-        waitUntil: (p) => context.waitUntil(p),
-      }),
-    ])
-    const cacheControl = `public, max-age=${meta.cacheMaxAge}, stale-while-revalidate=600`
-    const rendered = await renderPreviewHtml(shell, meta, cacheControl)
-    if (cache) {
-      context.waitUntil(cache.put(cacheKey, rendered.clone()).catch(() => {}))
-    }
-    return rendered
+  const [shell, meta] = await Promise.all([
+    fetchIndexShell(env, url.origin),
+    resolveLinkPreview(route),
+  ])
+  const cacheControl = `public, max-age=${meta.cacheMaxAge}, stale-while-revalidate=600`
+  const rendered = await renderPreviewHtml(shell, meta, cacheControl)
+  if (cache) {
+    context.waitUntil(cache.put(cacheKey, rendered.clone()).catch(() => {}))
   }
-
-  // Never add network lookup latency to cold interactive browser navigations;
-  // serve the rewritten SPA shell immediately and warm the edge preview cache in the background.
-  if (isInteractiveBrowserNavigation(request.headers)) {
-    const shell = await fetchIndexShell(env, url.origin)
-    const fastMeta = buildDefaultPreviewMeta({ status: 200, cacheMaxAge: 0 })
-    context.waitUntil(buildAndCache().catch(() => {}))
-    return finalizeMethod(await renderPreviewHtml(shell, fastMeta, 'no-store'), request.method)
-  }
-
-  const response = await buildAndCache()
-  return finalizeMethod(response, request.method)
+  return finalizeMethod(rendered, request.method)
 }
 
 export async function onRequestGet(context: PagesContext): Promise<Response> {
