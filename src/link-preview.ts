@@ -315,7 +315,7 @@ export async function buildProfilePreviewMeta(input: {
   }
 
   return {
-    title: `${displayName} · Iris Games`,
+    title: displayName === 'Iris Games' ? 'Iris Games' : `${displayName} · Iris Games`,
     description,
     canonical,
     ogUrl: canonical,
