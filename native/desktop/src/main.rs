@@ -3,6 +3,7 @@
 mod input;
 mod library;
 mod menu;
+mod power;
 mod sound;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -41,9 +42,12 @@ fn font() -> Result<Vec<u8>> {
         .context("Install a system sans serif font")
 }
 
+const BACKGROUND_STEP_INTERVAL: Duration = Duration::from_millis(33);
+
 struct Game {
     player: Player,
     audio: Option<sound::Playback>,
+    _sleep_guard: Option<power::SleepGuard>,
     start_audio: bool,
     title: String,
     capture: bool,
@@ -65,6 +69,7 @@ impl Game {
         let title = launch.package.manifest.title.clone();
         let capture = launch.package.manifest.pointer_lock;
         let player = Player::new(launch.package, saved, &launch.mode)?;
+        let sleep_guard = (!smoke && player.status().is_some()).then(power::SleepGuard::acquire);
         let audio = if muted {
             None
         } else if smoke {
@@ -83,6 +88,7 @@ impl Game {
             capture,
             player,
             audio,
+            _sleep_guard: sleep_guard,
             start_audio: !muted && !smoke,
             link: launch.link,
             input: Input::default(),
@@ -555,6 +561,9 @@ fn main() -> Result<()> {
     };
     let mut pad = first_pad();
     let mut focused = true;
+    let mut visible = true;
+    let mut last_size = (1024, 680);
+    let mut last_dpr = 1.0_f32;
     let mut game: Option<Game> = None;
     let mut redraw = true;
     let mut smoke_frames = 0;
@@ -567,7 +576,7 @@ fn main() -> Result<()> {
     let mut tooltip = None;
     'main: loop {
         // Block while idle. Catalog work happens off the window thread.
-        let first = if game.is_none() && launch.is_none() && !redraw {
+        let first = if game.is_none() && launch.is_none() && (!redraw || (!visible && !smoke)) {
             if lib.busy() {
                 events.wait_event_timeout_ms(40)
             } else if lib.lobby.as_ref().is_some_and(|room| room.active()) {
@@ -575,11 +584,19 @@ fn main() -> Result<()> {
             } else {
                 Some(events.wait_event())
             }
-        } else if !focused && !smoke && game.is_some() {
-            if game.as_ref().is_some_and(|g| g.player.status().is_none()) {
+        } else if !smoke
+            && let Some(active) = game.as_ref()
+            && (!focused || !visible)
+        {
+            if active.player.status().is_none() {
                 Some(events.wait_event())
             } else {
-                events.wait_event_timeout_ms(50)
+                let wait = background_wait_ms(active.last.elapsed());
+                if wait > 0 {
+                    events.wait_event_timeout_ms(wait)
+                } else {
+                    None
+                }
             }
         } else {
             None
@@ -605,7 +622,32 @@ fn main() -> Result<()> {
                 Event::Window {
                     win_event: WindowEvent::FocusGained,
                     ..
-                } => focused = true,
+                } => {
+                    focused = true;
+                    visible = true;
+                    redraw = true;
+                }
+                Event::Window {
+                    win_event: WindowEvent::Minimized | WindowEvent::Hidden | WindowEvent::Occluded,
+                    ..
+                } => {
+                    visible = false;
+                    mouse.set_relative_mouse_mode(&window, false);
+                    if let Some(g) = &mut game {
+                        g.input = Input::default();
+                    }
+                }
+                Event::Window {
+                    win_event:
+                        WindowEvent::Shown
+                        | WindowEvent::Exposed
+                        | WindowEvent::Restored
+                        | WindowEvent::Maximized,
+                    ..
+                } => {
+                    visible = true;
+                    redraw = true;
+                }
                 Event::GamepadAdded { .. } | Event::GamepadRemoved { .. } => pad = first_pad(),
                 Event::KeyDown {
                     scancode: Some(Key::F11),
@@ -632,7 +674,7 @@ fn main() -> Result<()> {
                         tooltip = Some(Instant::now());
                     }
                 }
-                _ if game.is_some() && focused => {
+                _ if game.is_some() && focused && visible => {
                     let g = game.as_mut().unwrap();
                     if g.capture
                         && matches!(
@@ -720,27 +762,41 @@ fn main() -> Result<()> {
         }
         let size = window.size();
         let (w, h) = window.size_in_pixels();
-        if size.0 == 0 || size.1 == 0 || w == 0 || h == 0 {
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
+        if size.0 > 0 && size.1 > 0 && w > 0 && h > 0 {
+            last_size = size;
+            last_dpr = w as f32 / size.0 as f32;
         }
-        let dpr = w as f32 / size.0 as f32;
         let mut quit_game = false;
         if let Some(active) = game.as_mut() {
-            if !focused && !smoke && active.player.status().is_none() {
+            let online = active.player.status().is_some();
+            if !should_step_game(focused, visible, online, smoke) {
                 continue;
             }
+            if !smoke && (!focused || !visible) && background_wait_ms(active.last.elapsed()) > 0 {
+                continue;
+            }
+            let (render_w, render_h) = render_extent(visible, (w, h), smoke);
+            let step_size = if size.0 > 0 && size.1 > 0 {
+                size
+            } else {
+                last_size
+            };
+            let step_dpr = if size.0 > 0 && w > 0 {
+                w as f32 / size.0 as f32
+            } else {
+                last_dpr
+            };
             let start = Instant::now();
             let step = active.step(
-                size,
-                dpr,
-                mouse.relative_mouse_mode(&window),
+                step_size,
+                step_dpr,
+                focused && visible && mouse.relative_mouse_mode(&window),
                 lib.settings.prefs.mouse_sensitivity,
-                pad.as_ref().filter(|_| focused),
+                pad.as_ref().filter(|_| focused && visible),
             );
             let mut waiting = false;
             let result = step.and_then(|()| {
-                if focused && !smoke && active.frame.flags & 16 != 0 {
+                if focused && visible && !smoke && active.frame.flags & 16 != 0 {
                     quit_game = true;
                     return Ok(());
                 }
@@ -757,10 +813,13 @@ fn main() -> Result<()> {
                     && !status.connected
                 {
                     waiting = true;
-                    let message = menu::waiting(size, &font, &active.title, &status.detail);
-                    return renderer.render(&message, w, h, dpr);
+                    if render_w == 0 || render_h == 0 {
+                        return renderer.render(&active.frame, 0, 0, step_dpr);
+                    }
+                    let message = menu::waiting(step_size, &font, &active.title, &status.detail);
+                    return renderer.render(&message, render_w, render_h, step_dpr);
                 }
-                renderer.render(&active.frame, w, h, dpr)
+                renderer.render(&active.frame, render_w, render_h, step_dpr)
             });
             if let Err(err) = result {
                 if smoke {
@@ -811,12 +870,23 @@ fn main() -> Result<()> {
                         break;
                     }
                 }
-                let interval = if waiting { 80_000 } else { 16_667 };
-                std::thread::sleep(Duration::from_micros(interval).saturating_sub(start.elapsed()));
+                if (focused && visible) || smoke {
+                    let interval = if waiting { 80_000 } else { 16_667 };
+                    std::thread::sleep(
+                        Duration::from_micros(interval).saturating_sub(start.elapsed()),
+                    );
+                }
             }
         } else if redraw {
+            let (render_w, render_h) = render_extent(visible, (w, h), smoke);
+            if size.0 == 0 || size.1 == 0 || render_w == 0 || render_h == 0 {
+                if visible {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            }
             let frame = Layout::new(size, &lib).frame(&lib, &font);
-            renderer.render(&frame, w, h, dpr)?;
+            renderer.render(&frame, render_w, render_h, last_dpr)?;
             redraw = false;
             if smoke {
                 launch = lib.play(0, "")?;
@@ -847,10 +917,51 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn should_step_game(focused: bool, visible: bool, online: bool, smoke: bool) -> bool {
+    smoke || online || (focused && visible)
+}
+
+fn background_wait_ms(elapsed: Duration) -> u32 {
+    let remaining = BACKGROUND_STEP_INTERVAL.saturating_sub(elapsed);
+    if remaining.is_zero() {
+        0
+    } else {
+        remaining.as_millis().clamp(1, 33) as u32
+    }
+}
+
+fn render_extent(visible: bool, pixels: (u32, u32), smoke: bool) -> (u32, u32) {
+    if smoke || (visible && pixels.0 > 0 && pixels.1 > 0) {
+        pixels
+    } else {
+        (0, 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const PIN: &str = "nhash1qqs2n2qtfmv9rm9qr389pnthsn4xmwajw6y56hd8zmg5sf3zll4vt3g9yyqngfg9t0ytv5z6ttz9tznq8grp4v487tvhn3l3lkc45ehu7y398pgtaekvn";
+
+    #[test]
+    fn minimized_online_sessions_keep_stepping_without_rendering() {
+        assert!(!should_step_game(false, true, false, false));
+        assert!(!should_step_game(true, false, false, false));
+        assert!(should_step_game(true, true, false, false));
+        assert!(should_step_game(false, false, true, false));
+        assert!(should_step_game(false, false, false, true));
+
+        assert_eq!(background_wait_ms(Duration::ZERO), 33);
+        assert_eq!(background_wait_ms(Duration::from_millis(32)), 1);
+        assert_eq!(background_wait_ms(Duration::from_micros(32_900)), 1);
+        assert_eq!(background_wait_ms(Duration::from_millis(33)), 0);
+        assert_eq!(background_wait_ms(Duration::from_millis(50)), 0);
+
+        assert_eq!(render_extent(false, (1024, 680), false), (0, 0));
+        assert_eq!(render_extent(true, (0, 0), false), (0, 0));
+        assert_eq!(render_extent(true, (1024, 680), false), (1024, 680));
+        assert_eq!(render_extent(false, (1024, 680), true), (1024, 680));
+    }
 
     #[test]
     fn handler_only_accepts_games_addresses() {
