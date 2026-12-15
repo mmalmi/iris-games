@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { checkModule } from '../src/wasm-policy.ts'
-import { effectiveMaxPlayers, parseSandbox, isSandboxAsset } from '../src/sandbox/spec.ts'
+import {
+  effectiveMaxPlayers,
+  parseSandbox,
+  isSandboxAsset,
+  resolveShooterTouchButtons,
+} from '../src/sandbox/spec.ts'
 import {
   ABI_HEADER_BYTES,
   ABI_MAGIC,
@@ -1530,5 +1535,50 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       () => readNetOut(bigView, bigBytes, 0, tooMany * 8, tooMany * 8),
       /Too many outgoing network frames/,
     )
+  })
+
+  it('derives mobile shooter touch button labels and keys from game.json controls', () => {
+    const doom = resolveShooterTouchButtons([
+      { action: 'Use / Open Door', key: 'KeyE' },
+      { action: 'Fire Weapon', key: 'KeyF' },
+      { action: 'Automap', key: 'Tab' },
+      { action: 'Match & Map Menu', key: 'KeyM' },
+    ])
+    assert.deepEqual(doom, {
+      secondaryLabel: 'Use',
+      secondaryAria: 'Use / Open Door',
+      secondaryKey: 'KeyE',
+      mapsLabel: 'Menu',
+      mapsAria: 'Match & Map Menu',
+      tabLabel: 'Map',
+      tabAria: 'Automap',
+    })
+
+    const wolfenberg = resolveShooterTouchButtons([
+      { action: 'Jump', key: 'Space' },
+      { action: 'Fire', key: 'KeyF' },
+      { action: 'Map', key: 'KeyM' },
+      { action: 'Score', key: 'Tab' },
+    ])
+    assert.deepEqual(wolfenberg, {
+      secondaryLabel: 'Jump',
+      secondaryAria: 'Jump',
+      secondaryKey: 'Space',
+      mapsLabel: 'Map',
+      mapsAria: 'Map',
+      tabLabel: 'Score',
+      tabAria: 'Score',
+    })
+
+    const defaultShooter = resolveShooterTouchButtons([{ action: 'Fire', key: 'KeyF' }])
+    assert.deepEqual(defaultShooter, {
+      secondaryLabel: 'Jump',
+      secondaryAria: 'Jump',
+      secondaryKey: 'Space',
+      mapsLabel: 'Maps',
+      mapsAria: 'Maps',
+      tabLabel: 'Score',
+      tabAria: 'Scoreboard',
+    })
   })
 })

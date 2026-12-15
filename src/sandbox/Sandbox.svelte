@@ -55,6 +55,7 @@
     registerDmFocusHandler,
   } from '../notifications'
   import { createSessionPeerNotifier } from './peer-notifications'
+  import { resolveShooterTouchButtons } from './spec'
   import { MAX_CHAT_HISTORY, type SessionChatMessage } from './session-chat'
   import type { SessionChatBinding, SessionChatLine } from '../SessionChat.svelte'
   import { publisherLabel } from '../profile-name'
@@ -2443,10 +2444,11 @@
   }
 
   $: isShooterTouch = bundle.spec.controls.some((c) => /fire|shoot|weapon/i.test(c.action))
+  $: shooterTouch = resolveShooterTouchButtons(bundle.spec.controls)
 
   function touchAction(action: 'jump' | 'mine' | 'place' | 'bag' | 'next' | 'maps' | 'scores', down: boolean) {
     audio?.unlock()
-    if (action === 'jump') setKey('Space', down)
+    if (action === 'jump') setKey(isShooterTouch ? shooterTouch.secondaryKey : 'Space', down)
     else if (action === 'bag') setKey('KeyE', down)
     else if (action === 'maps') setKey('KeyM', down)
     else if (action === 'scores') setKey('Tab', down)
@@ -3145,16 +3147,18 @@
             e.preventDefault()
             touchAction('mine', true)
           }}
-          ontouchend={() => touchAction('mine', false)}>Fire</button
+          ontouchend={() => touchAction('mine', false)}
+          ontouchcancel={() => touchAction('mine', false)}>Fire</button
         >
         <button
           class="pad"
-          aria-label="Jump"
+          aria-label={shooterTouch.secondaryAria}
           ontouchstart={(e) => {
             e.preventDefault()
             touchAction('jump', true)
           }}
-          ontouchend={() => touchAction('jump', false)}>Jump</button
+          ontouchend={() => touchAction('jump', false)}
+          ontouchcancel={() => touchAction('jump', false)}>{shooterTouch.secondaryLabel}</button
         >
         <button
           class="pad small"
@@ -3166,21 +3170,23 @@
         >
         <button
           class="pad small"
-          aria-label="Maps"
+          aria-label={shooterTouch.mapsAria}
           ontouchstart={(e) => {
             e.preventDefault()
             touchAction('maps', true)
           }}
-          ontouchend={() => touchAction('maps', false)}>Maps</button
+          ontouchend={() => touchAction('maps', false)}
+          ontouchcancel={() => touchAction('maps', false)}>{shooterTouch.mapsLabel}</button
         >
         <button
           class="pad small"
-          aria-label="Scoreboard"
+          aria-label={shooterTouch.tabAria}
           ontouchstart={(e) => {
             e.preventDefault()
             touchAction('scores', true)
           }}
-          ontouchend={() => touchAction('scores', false)}>Score</button
+          ontouchend={() => touchAction('scores', false)}
+          ontouchcancel={() => touchAction('scores', false)}>{shooterTouch.tabLabel}</button
         >
       {:else}
         <button

@@ -34,6 +34,86 @@ export type TouchMode = 'fps' | 'dpad' | 'none'
 export type NetMode = 'host' | 'mesh' | 'elected'
 export type ControlBinding = { action: string; key: string }
 
+export interface ShooterTouchButtons {
+  secondaryLabel: string
+  secondaryAria: string
+  secondaryKey: 'Space' | 'KeyE'
+  mapsLabel: string
+  mapsAria: string
+  tabLabel: string
+  tabAria: string
+}
+
+function shortTouchLabel(action: string, fallback: string): string {
+  const token = action
+    .trim()
+    .split(/[\s/&,+()-]+/)
+    .find((part) => part.length > 0)
+  if (!token) return fallback
+  const clean = token.slice(0, 6)
+  return clean[0].toUpperCase() + clean.slice(1)
+}
+
+/**
+ * Derive mobile shooter touch button labels and key bindings from `game.json` controls:
+ * - Games with a `Space` Jump binding keep `Jump` (`Space`); classic shooters without Jump
+ *   that bind `Use / Open Door` on `KeyE` (e.g. Doom) show `Use` (`KeyE`).
+ * - `KeyM` and `Tab` labels adapt so Doom shows `Menu` / `Map` while Quake/Wolfenberg keep `Maps` / `Map` / `Score`.
+ */
+export function resolveShooterTouchButtons(controls: readonly ControlBinding[]): ShooterTouchButtons {
+  const spaceAction = controls.find((c) => c.key === 'Space')?.action
+  const useAction = controls.find((c) => c.key === 'KeyE' && /\b(use|open|interact|door)\b/i.test(c.action))?.action
+
+  let secondaryLabel = 'Jump'
+  let secondaryAria = 'Jump'
+  let secondaryKey: 'Space' | 'KeyE' = 'Space'
+  if (spaceAction && /\bjump\b/i.test(spaceAction)) {
+    secondaryLabel = 'Jump'
+    secondaryAria = spaceAction
+    secondaryKey = 'Space'
+  } else if (spaceAction) {
+    secondaryLabel = shortTouchLabel(spaceAction, 'Use')
+    secondaryAria = spaceAction
+    secondaryKey = 'Space'
+  } else if (useAction) {
+    secondaryLabel = shortTouchLabel(useAction, 'Use')
+    secondaryAria = useAction
+    secondaryKey = 'KeyE'
+  }
+
+  const mAction = controls.find((c) => c.key === 'KeyM')?.action
+  let mapsLabel = 'Maps'
+  let mapsAria = 'Maps'
+  if (mAction) {
+    mapsAria = mAction
+    if (/\bmenu\b/i.test(mAction)) {
+      mapsLabel = 'Menu'
+    } else if (/\bmaps\b/i.test(mAction)) {
+      mapsLabel = 'Maps'
+    } else if (/\bmap\b/i.test(mAction)) {
+      mapsLabel = 'Map'
+    } else {
+      mapsLabel = shortTouchLabel(mAction, 'Maps')
+    }
+  }
+
+  const tabAction = controls.find((c) => c.key === 'Tab')?.action
+  let tabLabel = 'Score'
+  let tabAria = 'Scoreboard'
+  if (tabAction) {
+    tabAria = tabAction
+    if (/\b(auto)?map\b/i.test(tabAction) && !/\bscore/i.test(tabAction)) {
+      tabLabel = 'Map'
+    } else if (/\bscore/i.test(tabAction)) {
+      tabLabel = 'Score'
+    } else {
+      tabLabel = shortTouchLabel(tabAction, 'Score')
+    }
+  }
+
+  return { secondaryLabel, secondaryAria, secondaryKey, mapsLabel, mapsAria, tabLabel, tabAria }
+}
+
 export type SandboxSpec = {
   engine: 'wasm-v1'
   title: string
