@@ -86,7 +86,7 @@ test('refreshing while minimized or reopening the store shows a compact expiring
     description: 'Active session resume fixture.',
   })
   const { cdnRequests } = await mountRelayGames(page, [starCatch])
-  const playHashPath = starCatch.playPath.slice(1)
+  const playUrlPath = starCatch.playPath
 
   await page.goto('/')
   await expect(page.getByTestId('resume-session-dock')).toHaveCount(0)
@@ -95,7 +95,7 @@ test('refreshing while minimized or reopening the store shows a compact expiring
   await page.getByRole('link', { name: 'Star Catch', exact: true }).click()
   await page.getByRole('button', { name: 'Play Star Catch' }).click()
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toBe(playHashPath)
+  expect(new URL(page.url()).pathname).toBe(playUrlPath)
 
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
@@ -119,7 +119,7 @@ test('refreshing while minimized or reopening the store shows a compact expiring
   // Clicking Resume relaunches the game cleanly.
   await dock.getByRole('button', { name: 'Resume Star Catch' }).click()
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toBe(playHashPath)
+  expect(new URL(page.url()).pathname).toBe(playUrlPath)
   await expect(dock).toHaveCount(0)
 
   // Closing the tab and reopening / in a new page keeps the Resume dock (and fits 360px touch screens cleanly).
@@ -213,7 +213,7 @@ test('Resume dock preserves shared world links, can be dismissed, and clears aut
           }),
         )
       },
-      { key: ACTIVE_SESSION_STORAGE_KEY, url: '/' + worldHash, ttl: ACTIVE_SESSION_TTL_MS.world },
+      { key: ACTIVE_SESSION_STORAGE_KEY, url: voxelWorld.playPath + worldHash, ttl: ACTIVE_SESSION_TTL_MS.world },
     )
     await page.reload()
     await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
@@ -237,7 +237,7 @@ test('Resume dock preserves shared world links, can be dismissed, and clears aut
           }),
         )
       },
-      { key: ACTIVE_SESSION_STORAGE_KEY, url: '/' + worldHash },
+      { key: ACTIVE_SESSION_STORAGE_KEY, url: voxelWorld.playPath + worldHash },
     )
     await page.reload()
     await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()

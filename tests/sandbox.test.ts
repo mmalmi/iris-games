@@ -992,7 +992,7 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
     assert.equal(selected.length, 3)
     assert.ok(
       selected.every(
-        (s) => s.joinUrl.startsWith('./#/npub1') && s.joinUrl.includes('/play?') && s.joinUrl.includes('join='),
+        (s) => s.joinUrl.startsWith('/npub1') && s.joinUrl.includes('/play#join='),
       ),
     )
 

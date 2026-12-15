@@ -4,6 +4,30 @@ export const NATIVE_DESKTOP_APP_URL =
   'https://appstore.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-games'
 export const NATIVE_ANDROID_APP_URL = 'https://zapstore.dev/apps/to.iris.games'
 
+export function isPortableOrigin(url: Pick<URL, 'hostname' | 'protocol'>): boolean {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return true
+  return url.hostname.endsWith('.iris.localhost') || url.hostname.endsWith('.hashtree.cc')
+}
+
+export function usesPathRoutes(url?: Pick<URL, 'hostname' | 'protocol'>): boolean {
+  const target = url ?? (typeof location !== 'undefined' ? location : undefined)
+  if (!target) return true
+  return !isPortableOrigin(target)
+}
+
+export function appAssetPath(
+  name: string,
+  loc?: Pick<URL, 'hostname' | 'pathname'>,
+): string {
+  const clean = name.replace(/^\.?\//, '')
+  const target = loc ?? (typeof location !== 'undefined' ? location : undefined)
+  if (target && target.hostname.endsWith('.hashtree.cc')) {
+    const match = /^(\/htree\/[^/]+\/[^/]+\/)/.exec(target.pathname)
+    if (match) return match[1] + clean
+  }
+  return '/' + clean
+}
+
 export function guideLinks(url: URL) {
   const drive = url.hostname.endsWith('.iris.localhost')
   const hosted = url.hostname.endsWith('.hashtree.cc')

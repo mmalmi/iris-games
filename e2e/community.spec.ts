@@ -73,7 +73,7 @@ test('store filters locally, remembers favorites, has no public store chat, and 
   await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Play featured game' })).toHaveAttribute(
     'href',
-    '.' + starCatch.unpinnedPlayPath,
+    starCatch.unpinnedPlayPath,
   )
   await page.keyboard.press('j')
   await expect(page.getByLabel('Invite link')).toHaveValue(baseURL + starCatch.unpinnedPlayPath)

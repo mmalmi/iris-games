@@ -37,8 +37,8 @@ To publish, follow [Publish a browser game with Haps](https://appstore.iris.to/p
 
 Use the publisher and package name from Haps. Test the **play URL** in a fresh browser session and give the player that link first.
 
-- **Play** `https://games.iris.to/#/<npub>/<name>/play`
-- **Store page** `https://games.iris.to/#/<npub>/<name>`
+- **Play** `https://games.iris.to/<npub>/<name>/play`
+- **Store page** `https://games.iris.to/<npub>/<name>`
 
 ### Share source on Iris Git (optional)
 

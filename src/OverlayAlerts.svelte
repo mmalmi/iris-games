@@ -18,6 +18,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
   import Icon from './Icon.svelte'
+  import { appAssetPath } from './site-links'
   import { friendChatStore } from './friend-chat'
   import { gamePersonal } from './game-linear-store'
   import { mediaIndicator, setPttHeld } from './media-devices'
@@ -207,7 +208,7 @@
           data-testid="touch-overlay-trigger"
           onclick={onOpenOverlay}
         >
-          <img alt="" src="./games.svg" width="20" height="20" />
+          <img alt="" src={appAssetPath('games.svg')} width="20" height="20" />
           {#if totalUnread > 0 || streamUnread}
             <span class="trigger-dot" aria-hidden="true"></span>
           {:else if streaming}

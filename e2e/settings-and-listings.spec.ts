@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
-import { listingHash } from '../src/haps-address'
+import { listingPath } from '../src/haps-address'
 import { PLAYTIME_STORAGE_KEY } from '../src/playtime'
 import { PRESENCE_KIND, buildPresenceEvent } from '../src/presence'
 import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
@@ -170,7 +170,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   // Clicking a played game in Settings opens its dedicated listing page showing playtime.
   await page.locator('.game-row a', { hasText: 'Star Catch' }).click()
   await expect(page).toHaveURL(
-    new RegExp(`${listingHash({ author: starCatch.author, name: starCatch.name }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`),
+    new RegExp(`${listingPath({ author: starCatch.author, name: starCatch.name }).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`),
   )
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('20m')
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('2')
@@ -383,7 +383,7 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   await expect(playingLink).toBeVisible()
   await expect(playingLink).toHaveAttribute(
     'href',
-    './' + listingHash({ author: starCatch.author, name: starCatch.name }),
+    listingPath({ author: starCatch.author, name: starCatch.name }),
   )
   await page.keyboard.press('Escape')
 
@@ -406,7 +406,7 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
           e.tags.some(
             (t) =>
               t[0] === 'r' &&
-              t[1] === 'https://games.iris.to/' + listingHash({ author: starCatch.author, name: starCatch.name }),
+              t[1] === 'https://games.iris.to' + listingPath({ author: starCatch.author, name: starCatch.name }),
           ),
       ),
     )
@@ -456,10 +456,10 @@ test('cold-loading a third-party Haps listing page loads metadata only until Pla
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('Not played yet')
   expect(cdnRequests).toEqual([])
 
-  // Clicking Play downloads and launches into the clean #/npub/game/play URL without pinning ?nhash=.
+  // Clicking Play downloads and launches into the clean /npub/game/play URL without pinning ?nhash=.
   await page.getByRole('button', { name: 'Play Starlight Arena' }).click()
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toBe(starlight.playPath.slice(1))
+  expect(new URL(page.url()).pathname).toBe(starlight.playPath)
   expect(cdnRequests.length).toBeGreaterThan(0)
 
   // Invalid listing URL shows a clean error with Back to Store.

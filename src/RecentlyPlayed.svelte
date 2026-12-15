@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte'
   import Icon from './Icon.svelte'
-  import { playHash } from './haps-address'
+  import { playHref } from './entries'
   import { formatLastPlayed, type GameHistoryEntry } from './playtime'
   import { formatGameTitle, type StoreGame } from './store-catalog'
 
@@ -20,7 +20,7 @@
         key: entry.key,
         packageName,
         name: entry.name || formatGameTitle(packageName),
-        url: './' + playHash({ author: entry.author, name: packageName }),
+        url: playHref({ author: entry.author, name: packageName }),
         author: entry.author,
         publisher: '',
         images: [],

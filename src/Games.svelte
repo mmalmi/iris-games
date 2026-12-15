@@ -30,13 +30,11 @@
   import { hapsFileLimit } from './haps-files'
   import { p2pActivity } from './p2p-policy'
   import {
-    listingHash,
     parseAddress,
     parseHashRoute,
     parseListingAddress,
+    parsePathRoute,
     parseProfileAddress,
-    playHash,
-    profileHash,
     settingsHash,
     type ListingAddress,
   } from './haps-address'
@@ -70,7 +68,10 @@
     hasPackageLink,
     hasProfileLink,
     hasSettingsLink,
+    listingHref,
     onGames,
+    playHref,
+    profileHref,
     settingsRoute,
   } from './entries'
   import {
@@ -129,25 +130,25 @@
     }
   }
   type StoreView = 'store' | 'profile' | 'listing' | 'settings' | 'create' | 'invalid'
-  function tryParseListing(search: string, hash: string): ListingAddress | null {
+  function tryParseListing(search: string, hash: string, pathname = ''): ListingAddress | null {
     try {
-      return parseListingAddress(search, hash)
+      return parseListingAddress(search, hash, pathname)
     } catch {
       return null
     }
   }
-  function tryParseProfile(hash: string): string | null {
+  function tryParseProfile(hash: string, pathname = ''): string | null {
     try {
-      return parseProfileAddress(hash).author
+      return parseProfileAddress(hash, pathname).author
     } catch {
       return null
     }
   }
   function currentHashBasePath(): string {
-    return isCreatePath(location.pathname) ? '/' : location.pathname
+    return isCreatePath(location.pathname) || parsePathRoute(location.pathname) !== null ? '/' : location.pathname
   }
   let linked = hasPackageLink()
-  let linkedKey = linked ? location.search + location.hash : ''
+  let linkedKey = linked ? location.pathname + location.search + location.hash : ''
   let pendingPlayListing: Listing | undefined = undefined
   let view: StoreView = hasSettingsLink()
     ? 'settings'
@@ -161,8 +162,8 @@
             ? 'invalid'
             : 'store'
   let listingAddress: ListingAddress | null =
-    view === 'listing' ? tryParseListing(location.search, location.hash) : null
-  let profileAuthor: string | null = view === 'profile' ? tryParseProfile(location.hash) : null
+    view === 'listing' ? tryParseListing(location.search, location.hash, location.pathname) : null
+  let profileAuthor: string | null = view === 'profile' ? tryParseProfile(location.hash, location.pathname) : null
   let inviteOverride: { name: string; link: string } | undefined = undefined
 
   function syncRouteFromLocation() {
@@ -171,7 +172,7 @@
     openSessions?.hide?.()
     live = false
     linked = hasPackageLink()
-    linkedKey = linked ? location.search + location.hash : ''
+    linkedKey = linked ? location.pathname + location.search + location.hash : ''
     if (linked) {
       view = 'store'
       listingAddress = null
@@ -186,10 +187,10 @@
     } else if (hasProfileLink()) {
       view = 'profile'
       listingAddress = null
-      profileAuthor = tryParseProfile(location.hash)
+      profileAuthor = tryParseProfile(location.hash, location.pathname)
     } else if (hasListingLink()) {
       view = 'listing'
-      listingAddress = tryParseListing(location.search, location.hash)
+      listingAddress = tryParseListing(location.search, location.hash, location.pathname)
       profileAuthor = null
     } else if (hasCreateLink()) {
       view = 'create'
@@ -276,16 +277,16 @@
   }
   function openProfileByAddress(author: string) {
     inviteOverride = undefined
-    let nextHash = ''
+    let nextUrl = ''
     try {
-      nextHash = profileHash({ author })
+      const target = profileHref({ author })
+      nextUrl = target.startsWith('/') ? target : currentHashBasePath() + target.slice(2)
     } catch {
       return
     }
     profileAuthor = author
     listingAddress = null
     view = 'profile'
-    const nextUrl = currentHashBasePath() + nextHash
     if (location.pathname + location.search + location.hash !== nextUrl) {
       history.pushState(null, '', nextUrl)
     }
@@ -294,16 +295,16 @@
   function openListingByAddress(author: string, packageName: string) {
     inviteOverride = undefined
     const target: ListingAddress = { author, name: packageName }
-    let nextHash = ''
+    let nextUrl = ''
     try {
-      nextHash = listingHash(target)
+      const href = listingHref(target)
+      nextUrl = href.startsWith('/') ? href : currentHashBasePath() + href.slice(2)
     } catch {
       return
     }
     listingAddress = target
     profileAuthor = null
     view = 'listing'
-    const nextUrl = currentHashBasePath() + nextHash
     if (location.pathname + location.search + location.hash !== nextUrl) {
       history.pushState(null, '', nextUrl)
     }
@@ -581,15 +582,20 @@
   const savedKey = 'iris-games.saved'
   function normalizeSavedUrl(raw: unknown): string | null {
     if (typeof raw !== 'string') return null
+    if (raw.startsWith('/npub1')) {
+      const parsed = parsePathRoute(raw)
+      if (parsed?.kind === 'play') return playHref(parsed)
+      return null
+    }
     if (raw.startsWith('./#/') || raw.startsWith('#/')) {
       const parsed = parseHashRoute(raw.startsWith('./') ? raw.slice(2) : raw)
-      if (parsed?.kind === 'play') return './' + playHash(parsed)
+      if (parsed?.kind === 'play') return playHref(parsed)
       return null
     }
     if (raw.startsWith('./?game=') || raw.startsWith('?game=')) {
       const q = raw.startsWith('./') ? raw.slice(2) : raw
       try {
-        return './' + playHash(parseAddress(q))
+        return playHref(parseAddress(q))
       } catch {
         return null
       }
@@ -935,7 +941,7 @@
       >
         {#snippet slide(entry)}
           {@const item = entry.item}
-          {@const listingHref = './' + listingHash({ author: item.author, name: item.packageName })}
+          {@const itemListingHref = listingHref({ author: item.author, name: item.packageName })}
           {#if isListingImage(item.hero)}
             <ProxyImg
               src={item.hero}
@@ -961,7 +967,7 @@
           {/if}
           <a
             class="hero-link"
-            href={listingHref}
+            href={itemListingHref}
             aria-label={'View ' + item.name}
             draggable="false"
             onclick={(e) => {
@@ -1075,7 +1081,7 @@
                   e.preventDefault()
                   query = ''
                   search.blur()
-                  openRoute(currentHashBasePath() + route)
+                  openRoute(route.startsWith('/') ? route : currentHashBasePath() + route)
                 } else if (!/[#?]|:\/\//.test(query)) {
                   noteGameSearch(activeViewer, query)
                 }
@@ -1095,11 +1101,11 @@
       <div class="grid">
         {#each filtered as game (game.key)}
           {@const playedLabel = formatPlaytime($gamePersonal.history[game.key]?.playSeconds ?? 0)}
-          {@const listingHref = './' + listingHash({ author: game.author, name: game.packageName })}
+          {@const gameListingHref = listingHref({ author: game.author, name: game.packageName })}
           <article>
             <a
               class="tile"
-              href={listingHref}
+              href={gameListingHref}
               aria-label={game.name}
               onclick={(e) => {
                 if (e.target instanceof Element && e.target.closest('[data-publisher]')) {

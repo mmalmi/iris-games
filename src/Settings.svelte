@@ -4,9 +4,8 @@
   import SettingsGroupItem from '@iris/svelte-ui/SettingsGroupItem.svelte'
   import Icon from './Icon.svelte'
   import Publisher from './Publisher.svelte'
-  import { gameLibrary } from './entries'
+  import { gameLibrary, listingHref as buildListingHref } from './entries'
   import { NATIVE_ANDROID_APP_URL, NATIVE_DESKTOP_APP_URL } from './site-links'
-  import { listingHash } from './haps-address'
   import { publisherDirectory, relationshipFor } from './publisher-directory'
   import { STORE_SORT_OPTIONS, type StoreGame, type StoreSort } from './store-catalog'
   import {
@@ -245,7 +244,7 @@
 
   function listingHref(author: string, packageName: string): string {
     try {
-      return './' + listingHash({ author, name: packageName })
+      return buildListingHref({ author, name: packageName })
     } catch {
       return gameLibrary
     }

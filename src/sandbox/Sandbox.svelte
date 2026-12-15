@@ -24,8 +24,8 @@
   import Live from '../live/Live.svelte'
   import Profile from '../live/Profile.svelte'
   import { gameLibrary } from '../entries'
-  import { INDEX_ROBOTS, STORE_DESCRIPTION, STORE_URL, applyPageMeta } from '../seo'
-  import { NATIVE_DESKTOP_APP_URL } from '../site-links'
+  import { GAMES_ORIGIN, NOINDEX_ROBOTS, STORE_DESCRIPTION, STORE_URL, applyPageMeta } from '../seo'
+  import { NATIVE_DESKTOP_APP_URL, appAssetPath } from '../site-links'
   import type { Account } from '../accounts'
   import type { PreparedSandbox } from '../game-import'
   import type { PlayerStatePatch } from '../player-host'
@@ -33,7 +33,10 @@
   import { npubEncode } from 'nostr-tools/nip19'
   import {
     extractHashParam,
+    listingPath,
     parseHashRoute,
+    parsePathRoute,
+    playPath,
     withHashParam,
     withoutHashSessionParams,
   } from '../haps-address'
@@ -154,13 +157,22 @@
   let prevMinimized = minimized
   $: if (!minimized) {
     const desc = bundle.spec.objective || STORE_DESCRIPTION
+    const parsedRoute = parseHashRoute(location.hash) ?? parsePathRoute(location.pathname, location.search)
+    const canonical =
+      parsedRoute?.kind === 'play'
+        ? GAMES_ORIGIN + listingPath({ author: parsedRoute.author, name: parsedRoute.name })
+        : STORE_URL
+    const ogUrl =
+      parsedRoute?.kind === 'play'
+        ? GAMES_ORIGIN + playPath({ author: parsedRoute.author, name: parsedRoute.name })
+        : STORE_URL
     applyPageMeta({
-      canonical: STORE_URL,
+      canonical,
       description: desc,
-      robots: INDEX_ROBOTS,
+      robots: NOINDEX_ROBOTS,
       ogTitle: `${bundle.spec.title} · Iris Games`,
       ogDescription: desc,
-      ogUrl: STORE_URL,
+      ogUrl,
     })
   }
 
@@ -510,7 +522,7 @@
   }
 
   function saveSlotId() {
-    const parsedHash = parseHashRoute(location.hash)
+    const parsedHash = parseHashRoute(location.hash) ?? parsePathRoute(location.pathname, location.search)
     const g =
       parsedHash?.kind === 'play'
         ? `${npubEncode(parsedHash.author)}/${parsedHash.name}`
@@ -1309,7 +1321,7 @@
     void hydrateCached()
     void ensureGraph()
     try {
-      const gameKey = sessionGameKeyFromSearch(location.search, location.hash)
+      const gameKey = sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
       const found = await discoverOpenSessions(signal, gameKey)
       if (signal.aborted) return
       openSessionsList = found
@@ -1739,8 +1751,8 @@
       })
       inviteUrl = buildInvite(target)
       if (chosenAccess !== 'link') {
-        const gameKey = sessionGameKeyFromSearch(location.search, location.hash)
-        const canonicalQuery = canonicalGameQueryFromSearch(location.search, location.hash)
+        const gameKey = sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
+        const canonicalQuery = canonicalGameQueryFromSearch(location.search, location.hash, location.pathname)
         if (gameKey && canonicalQuery) {
           hostBusyNote = 'Listing open session…'
           try {
@@ -2550,6 +2562,7 @@
             description: bundle.spec.objective,
           },
           location.hash,
+          location.pathname,
         )
         if (playMeta) {
           playSession = startPlaySession(playMeta, {
@@ -2849,7 +2862,7 @@
     bind:this={barEl}
   >
     <div class="bar-head">
-      <img src="./games.svg" width="36" height="36" alt="" />
+      <img src={appAssetPath('games.svg')} width="36" height="36" alt="" />
       <div class="playing">
         <h2>{bundle.spec.title}</h2>
         <span>

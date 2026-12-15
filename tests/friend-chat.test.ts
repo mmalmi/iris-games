@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { after, beforeEach, test } from 'node:test'
 import { SocialGraph } from 'nostr-social-graph'
 import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from 'nostr-tools/pure'
+import { npubEncode } from 'nostr-tools/nip19'
 import { resetNostrBusForTests, useNostrWebSocketImplementation } from '../src/nostr-bus.ts'
 import {
   FriendChatEngine,
@@ -236,6 +237,12 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
     game: 'Pond Hop',
     url: 'https://games.iris.to/?pond',
   })
+  const cleanInvite = `https://games.iris.to/${npubEncode(alicePk)}/pond-hop/play#join=${alicePeer}.${'a'.repeat(48)}`
+  assert.deepEqual(sanitizeInvite({ game: 'Pond Hop', url: cleanInvite }), {
+    game: 'Pond Hop',
+    url: cleanInvite,
+  })
+  assert.equal(sanitizeInvite({ game: 'Bad', url: 'https://games.iris.to/arbitrary/path' }), undefined)
 
   alice.close()
   bob.close()

@@ -9,7 +9,7 @@ import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { fromHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
-import { gameQuery, manifestHash, nhashHash, playHash } from '../src/haps-address'
+import { gameQuery, manifestHash, nhashHash, playPath } from '../src/haps-address'
 
 // Valid 1x1 PNG bytes for mocked imgproxy artwork responses.
 const artworkPng = Buffer.from(
@@ -149,13 +149,13 @@ async function fixture(
   return {
     requests,
     link: gameQuery(address),
-    play: playHash(address),
+    play: playPath(address),
     nhash,
     direct: nhashHash(nhash),
   }
 }
 
-test('Haps Play link auto-launches, resolves only its publisher and stays on clean #/npub/game/play', async ({
+test('Haps Play link auto-launches, resolves only its publisher and stays on clean /npub/game/play', async ({
   page,
 }) => {
   const { requests, link, play } = await fixture(page)
@@ -163,7 +163,7 @@ test('Haps Play link auto-launches, resolves only its publisher and stays on cle
   const sandbox = page.locator('canvas[data-sandbox]')
   await expect(sandbox).toHaveAttribute('data-state', 'ready')
   await expect(page).toHaveTitle('Moon Star · Iris Games')
-  expect(new URL(page.url()).hash).toBe(play)
+  expect(new URL(page.url()).pathname).toBe(play)
   expect(requests.some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
   expect(requests.some((r) => r.includes('invalid.example'))).toBe(false)
   const first = requests.length
@@ -177,7 +177,7 @@ test('Haps Play link auto-launches, resolves only its publisher and stays on cle
   expect(requests.slice(before).every((r) => r.startsWith('wss:'))).toBe(true)
   await page.goto('/' + link + '&version=0.8.0')
   await expect(sandbox).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toBe(play)
+  expect(new URL(page.url()).pathname).toBe(play)
   const beforeBad = requests.length
   await page.goto('/?game=bad')
   await expect(dialog.getByRole('status')).toContainText('invalid')
@@ -203,13 +203,13 @@ test('store automatically discovers Haps games without downloading payloads unti
     await page.goto('/?games')
     await expect(discoveredCard).toBeVisible()
     await discoveredCard.click()
-    await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
+    await expect(page).toHaveURL(/\/npub1[a-z0-9]{58}\/game$/)
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await expect(page.locator('main')).toContainText('Hop under the stars.')
     await expect(page.locator('main')).not.toContainText(/community/i)
     await page.getByRole('button', { name: 'Play Game' }).click()
     await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-    expect(new URL(page.url()).hash).toBe(play)
+    expect(new URL(page.url()).pathname).toBe(play)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -232,7 +232,7 @@ test('discovered Haps listings render icon and screenshots through imgproxy with
   expect(requests.some((r) => r.includes('untrusted.example'))).toBe(false)
 
   await card.click()
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
+  await expect(page).toHaveURL(/\/npub1[a-z0-9]{58}\/game$/)
   await expect(page.getByRole('button', { name: 'View Game screenshot 1' })).toBeVisible()
   await expect(page.getByRole('button', { name: /View Game screenshot/ })).toHaveCount(1)
   await expect(page.locator('main')).not.toContainText(/community/i)
@@ -266,7 +266,7 @@ test('gallery modal preloads only prev and next screenshots at lightbox size thr
 
   await page.goto('/?games')
   await page.getByRole('link', { name: 'Game', exact: true }).click()
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/game$/)
+  await expect(page).toHaveURL(/\/npub1[a-z0-9]{58}\/game$/)
   await expect(page.getByRole('button', { name: /View Game screenshot/ })).toHaveCount(4)
 
   // Before opening the gallery modal, no full-size lightbox images are requested.
@@ -340,8 +340,11 @@ test('unverified ?nhash= overrides on author play routes are rejected and missin
   const { link, play, nhash } = await fixture(page)
   const bad = manifestHash('cc'.repeat(32))
 
-  // #/npub/game/play?nhash=... is rejected as invalid so an attacker cannot spoof a publisher build/save slot.
-  await page.goto('/' + play + '?nhash=' + nhash)
+  // /npub/game/play?nhash=... and #/npub/game/play?nhash=... are rejected as invalid so an attacker cannot spoof a publisher build/save slot.
+  await page.goto(play + '?nhash=' + nhash)
+  await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible()
+  await expect(page.locator('canvas')).toHaveCount(0)
+  await page.goto('/#' + play + '?nhash=' + nhash)
   await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible()
   await expect(page.locator('canvas')).toHaveCount(0)
 

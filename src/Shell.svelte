@@ -23,7 +23,7 @@
     shouldReplaceHistoryForLaunch,
     type ClassifiedRoute,
   } from './router'
-  import { extractHashParam, extractSessionHash, withHashParam } from './haps-address'
+  import { extractHashParam, extractSessionHash, parsePathRoute, withHashParam } from './haps-address'
   import { p2pActivity } from './p2p-policy'
   import { friendChatStore } from './friend-chat'
 
@@ -313,15 +313,18 @@
 
     let playerUrl = location.pathname + location.search + (sessionKey || '')
     if (query) {
-      const replace = shouldReplaceHistoryForLaunch(location.search, location.hash)
+      const replace = shouldReplaceHistoryForLaunch(location.search, location.hash, location.pathname)
       let nextHref: string
       if (query.startsWith('#/')) {
         let nextHash = query
         if (joinVal) nextHash = withHashParam(nextHash, 'join', joinVal)
         else if (worldVal) nextHash = withHashParam(nextHash, 'world', worldVal)
         else if (saveVal) nextHash = withHashParam(nextHash, 'save', saveVal)
-        const basePath = isCreatePath(location.pathname) ? '/' : location.pathname
+        const basePath =
+          isCreatePath(location.pathname) || parsePathRoute(location.pathname) !== null ? '/' : location.pathname
         nextHref = basePath + nextHash
+      } else if (query.startsWith('/')) {
+        nextHref = query + sessionKey
       } else {
         nextHref = './' + query + sessionKey
       }
@@ -373,7 +376,7 @@
     let nextSearch = resolved.search
     const nextHash = resolved.hash
     if (nextHash.startsWith('#/')) {
-      if (isCreatePath(nextPath)) nextPath = '/'
+      if (isCreatePath(nextPath) || parsePathRoute(nextPath) !== null) nextPath = '/'
       nextSearch = ''
     }
     const nextRel = nextPath + nextSearch + nextHash
@@ -518,7 +521,13 @@
   }
 
   function isSpaPath(pathname: string): boolean {
-    return pathname === '/' || pathname === '/create' || pathname === '/create/' || pathname === '/create.html'
+    return (
+      pathname === '/' ||
+      pathname === '/create' ||
+      pathname === '/create/' ||
+      pathname === '/create.html' ||
+      parsePathRoute(pathname) !== null
+    )
   }
 
   function onDocumentClick(e: MouseEvent) {
@@ -530,7 +539,8 @@
     if (rawHref.startsWith('#') && !rawHref.startsWith('#/')) return
     if (rawHref.startsWith('#/')) {
       e.preventDefault()
-      const basePath = isCreatePath(location.pathname) ? '/' : location.pathname
+      const basePath =
+        isCreatePath(location.pathname) || parsePathRoute(location.pathname) !== null ? '/' : location.pathname
       navigate(basePath + rawHref)
       return
     }

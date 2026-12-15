@@ -1,10 +1,39 @@
-import { guideLinks } from './site-links'
-import { parseHashRoute, settingsHash } from './haps-address'
+import { guideLinks, usesPathRoutes } from './site-links'
+import {
+  listingHash,
+  listingPath,
+  parseHashRoute,
+  parsePathRoute,
+  playHash,
+  playPath,
+  profileHash,
+  profilePath,
+  settingsHash,
+  type GameAddress,
+  type ListingAddress,
+  type ProfileAddress,
+} from './haps-address'
 export const gamesOrigin = 'https://games.iris.to'
 export const onGames = location.origin === gamesOrigin
 export const gameLibrary = onGames ? gamesOrigin + '/' : '/'
-export const settingsRoute = './' + settingsHash
+export const settingsRoute = usesPathRoutes() ? '/' + settingsHash : './' + settingsHash
 export const createRoute = guideLinks(new URL(location.href)).create
+
+export function profileHref(address: ProfileAddress): string {
+  return usesPathRoutes() ? profilePath(address) : './' + profileHash(address)
+}
+
+export function listingHref(address: ListingAddress): string {
+  return usesPathRoutes() ? listingPath(address) : './' + listingHash(address)
+}
+
+export function playHref(address: Omit<GameAddress, 'version'>): string {
+  return usesPathRoutes() ? playPath(address) : './' + playHash(address)
+}
+
+function isSessionOrEmptyHash(hash: string): boolean {
+  return !hash || hash.startsWith('#join=') || hash.startsWith('#save=') || hash.startsWith('#world=')
+}
 
 export function arcade() {
   if (location.hash.startsWith('#watch=')) return 'watch'
@@ -17,23 +46,26 @@ export function hasPackageLink() {
     const parsed = parseHashRoute(location.hash)
     return parsed?.kind === 'play' || parsed?.kind === 'nhash'
   }
+  if (isSessionOrEmptyHash(location.hash) && parsePathRoute(location.pathname, location.search)?.kind === 'play') {
+    return true
+  }
   const params = new URLSearchParams(location.search)
-  return (
-    (!location.hash ||
-      location.hash.startsWith('#join=') ||
-      location.hash.startsWith('#save=') ||
-      location.hash.startsWith('#world=')) &&
-    (params.has('game') || params.has(''))
-  )
+  return isSessionOrEmptyHash(location.hash) && (params.has('game') || params.has(''))
 }
 
 export function hasProfileLink() {
-  return parseHashRoute(location.hash)?.kind === 'profile'
+  if (location.hash.startsWith('#/')) {
+    return parseHashRoute(location.hash)?.kind === 'profile'
+  }
+  return !location.hash && parsePathRoute(location.pathname, location.search)?.kind === 'profile'
 }
 
 export function hasListingLink() {
   if (location.hash.startsWith('#/')) {
     return parseHashRoute(location.hash)?.kind === 'listing'
+  }
+  if (!location.hash && parsePathRoute(location.pathname, location.search)?.kind === 'listing') {
+    return true
   }
   return !location.hash && new URLSearchParams(location.search).has('listing')
 }
@@ -54,7 +86,14 @@ export function hasCreateLink() {
 }
 
 export function hasInvalidHashLink() {
-  return location.hash.startsWith('#/') && parseHashRoute(location.hash)?.kind === 'invalid'
+  if (location.hash.startsWith('#/')) {
+    return parseHashRoute(location.hash)?.kind === 'invalid'
+  }
+  const parsedPath = parsePathRoute(location.pathname, location.search)
+  if (!parsedPath) return false
+  if (parsedPath.kind === 'invalid') return true
+  if (parsedPath.kind === 'play') return !isSessionOrEmptyHash(location.hash)
+  return Boolean(location.hash)
 }
 
 export function showLibrary() {

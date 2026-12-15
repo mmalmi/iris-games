@@ -4,14 +4,22 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure
 import { npubEncode } from 'nostr-tools/nip19'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
-import { listingHash, manifestHash, nhashHash, playHash, profileHash } from '../src/haps-address'
+import {
+  listingHash,
+  listingPath,
+  manifestHash,
+  nhashHash,
+  playHash,
+  playPath,
+  profileHash,
+  profilePath,
+} from '../src/haps-address'
 
-test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted #/nhash revision all work client-side', async ({
+test('clean path routes (/npub, /npub/game, /npub/game/play), legacy #/ routes, and encrypted #/nhash revisions all work', async ({
   page,
 }) => {
   const authorSk = generateSecretKey()
   const authorPk = getPublicKey(authorSk)
-  const authorNpub = npubEncode(authorPk)
 
   const { blocks, release, put } = await catalog(
     makeWasmFiles({ title: 'Aurora Star', objective: 'Catch northern lights.' }),
@@ -89,14 +97,17 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
     return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
   })
 
+  const profPath = profilePath({ author: authorPk })
+  const listPath = listingPath({ author: authorPk, name: pkg.name })
+  const playUrlPath = playPath({ author: authorPk, name: pkg.name })
   const profHash = profileHash({ author: authorPk })
   const listHash = listingHash({ author: authorPk, name: pkg.name })
-  const playUrl = playHash({ author: authorPk, name: pkg.name })
+  const playUrlHash = playHash({ author: authorPk, name: pkg.name })
   const pinNhash = manifestHash(release.manifest)
   const directNhash = nhashHash(pinNhash)
 
-  // 1. Cold-load #/npub1... renders the full publisher profile page and published games without sending npub to HTTP server.
-  await page.goto('/' + profHash)
+  // 1. Cold-load clean /npub1... renders the full publisher profile page and published games.
+  await page.goto(profPath)
   const profilePage = page.getByTestId('profile-page')
   await expect(profilePage).toBeVisible()
   await expect(profilePage.getByRole('heading', { name: 'Aurora Studio' })).toBeVisible()
@@ -105,31 +116,36 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   await expect(profilePage.getByRole('button', { name: 'Copy profile link' })).toBeVisible()
   const gameTile = profilePage.getByRole('link', { name: 'Aurora Star', exact: true })
   await expect(gameTile).toBeVisible()
-  await expect(gameTile).toHaveAttribute('href', './' + listHash)
-  expect(httpPaths.some((p) => p.includes(authorNpub) || p.includes('aurora-star'))).toBe(false)
+  await expect(gameTile).toHaveAttribute('href', listPath)
 
-  // 2. Narrow mobile viewport (375px) on #/npub keeps zero horizontal overflow.
+  // 2. Narrow mobile viewport (375px) on /npub keeps zero horizontal overflow.
   await page.setViewportSize({ width: 375, height: 667 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
   await page.setViewportSize({ width: 1170, height: 760 })
 
-  // 3. Clicking a game on the profile page opens #/npub/game; clicking publisher navigates back to #/npub.
+  // 3. Clicking a game on the profile page opens /npub/game; clicking publisher navigates back to /npub.
   await gameTile.click()
-  await expect(page).toHaveURL(new RegExp(listHash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
+  await expect(page).toHaveURL(new RegExp(listPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
   await expect(page.getByRole('heading', { name: 'Aurora Star' })).toBeVisible()
-  await expect(page.getByRole('link', { name: 'Open in app' })).toHaveAttribute('href', 'iris-games://open/' + playUrl)
+  await expect(page.getByRole('link', { name: 'Open in app' })).toHaveAttribute('href', 'iris-games://open/' + playUrlHash)
   await page.locator('.pub-trigger').click()
-  await expect(page).toHaveURL(new RegExp(profHash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
+  await expect(page).toHaveURL(new RegExp(profPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
   await expect(profilePage).toBeVisible()
 
-  // 4. Direct #/npub/game/play launches and stays on clean #/npub/game/play (never pinning ?nhash=).
-  await page.goto('/' + playUrl)
+  // 4. Direct /npub/game/play launches and stays on clean /npub/game/play (never pinning ?nhash=).
+  await page.goto(playUrlPath)
   const sandbox = page.locator('canvas[data-sandbox]')
   await expect(sandbox).toHaveAttribute('data-state', 'ready')
   await expect(page).toHaveTitle('Aurora Star · Iris Games')
-  expect(new URL(page.url()).hash).toBe(playUrl)
+  expect(new URL(page.url()).pathname).toBe(playUrlPath)
 
-  // 5. Cold-loading direct #/nhash1... immutable (CHK-encrypted) revision launches with ZERO Nostr relay queries and ZERO nhash in HTTP requests.
+  // 5. Legacy #/npub, #/npub/game, and #/npub/game/play routes remain backward-compatible.
+  await page.goto('/' + profHash)
+  await expect(profilePage.getByRole('heading', { name: 'Aurora Studio' })).toBeVisible()
+  await page.goto('/' + listHash)
+  await expect(page.getByRole('heading', { name: 'Aurora Star' })).toBeVisible()
+
+  // 6. Cold-loading direct #/nhash1... immutable (CHK-encrypted) revision launches with ZERO Nostr relay queries and ZERO nhash in HTTP requests.
   await page.goto('about:blank')
   const relayCountBeforeNhash = relayReqs.length
   const httpCountBeforeNhash = httpPaths.length
@@ -140,8 +156,10 @@ test('#/npub profile page, #/npub/game listing, #/npub/game/play, and encrypted 
   expect(relayReqs.slice(relayCountBeforeNhash)).toEqual([])
   expect(httpPaths.slice(httpCountBeforeNhash).some((p) => p.includes(pinNhash))).toBe(false)
 
-  // 6. Invalid #/ route renders a friendly Page not found card with Back to Store.
+  // 7. Invalid #/ and /npub1bad routes render a friendly Page not found card with Back to Store.
   await page.goto('/#/not-a-valid-route')
+  await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible()
+  await page.goto('/npub1bad')
   await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible()
   await page.getByRole('link', { name: 'Back to Store' }).click()
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
@@ -151,16 +169,24 @@ test('search opens a publisher, a game, a play link and a standalone nhash on de
   const publisher = npubEncode('12'.repeat(32))
   const name = publisher + '/star-catch'
   const pin = manifestHash('ab'.repeat(32))
-  const route = '#/' + name + '/play'
+  const route = '/' + name + '/play'
   for (const hasTouch of [false, true]) {
     const page = await browser.newPage({ baseURL, hasTouch, viewport: { width: hasTouch ? 390 : 1120, height: 800 } })
-    for (const [query, expected] of [[publisher, '#/' + publisher], [name, '#/' + name],
-        ['https://games.iris.to/' + route, route], [pin, '#/' + pin]]) {
+    for (const [query, expectedPath, expectedHash] of [
+      [publisher, '/' + publisher, ''],
+      [name, '/' + name, ''],
+      ['https://games.iris.to' + route, route, ''],
+      ['https://games.iris.to/#' + route, route, ''],
+      [pin, '/', '#/' + pin],
+    ] as const) {
       await page.goto('/')
       const search = page.getByRole('searchbox', { name: 'Search games' })
       await search.fill(query)
       await search.press('Enter')
-      await expect.poll(() => new URL(page.url()).hash).toBe(expected)
+      await expect.poll(() => {
+        const u = new URL(page.url())
+        return `${u.pathname}${u.hash}`
+      }).toBe(`${expectedPath}${expectedHash}`)
     }
     await page.close()
   }

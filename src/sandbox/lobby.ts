@@ -1,7 +1,8 @@
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays as relays } from '../relays.ts'
 import { publishPublicNostr, queryPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
-import { gameQuery, parseAddress, playHash, withHashParam } from '../haps-address.ts'
+import { gameQuery, parseAddress, playHash, playPath, withHashParam } from '../haps-address.ts'
+import { usesPathRoutes } from '../site-links.ts'
 import {
   isHexPubkey,
   type PublisherRelationship,
@@ -71,18 +72,18 @@ function cleanTitle(value: string): string {
     .slice(0, 80)
 }
 
-export function sessionGameKeyFromSearch(search: string, hash = ''): string | undefined {
+export function sessionGameKeyFromSearch(search: string, hash = '', pathname = ''): string | undefined {
   try {
-    const addr = parseAddress(search, hash)
+    const addr = parseAddress(search, hash, pathname)
     return `${addr.author}/${addr.name}`
   } catch {
     return undefined
   }
 }
 
-export function canonicalGameQueryFromSearch(search: string, hash = ''): string | undefined {
+export function canonicalGameQueryFromSearch(search: string, hash = '', pathname = ''): string | undefined {
   try {
-    return gameQuery(parseAddress(search, hash))
+    return gameQuery(parseAddress(search, hash, pathname))
   } catch {
     return undefined
   }
@@ -199,7 +200,7 @@ export function selectSessions(
     try {
       const addr = parseAddress(rawGame)
       canonicalQuery = gameQuery(addr)
-      canonicalPlay = playHash(addr)
+      canonicalPlay = usesPathRoutes() ? playPath(addr) : './' + playHash(addr)
       gameKey = `${addr.author}/${addr.name}`
     } catch {
       continue
@@ -227,7 +228,7 @@ export function selectSessions(
       maxPlayers,
       peer,
       secret,
-      joinUrl: './' + withHashParam(canonicalPlay, 'join', `${peer}.${secret}`),
+      joinUrl: withHashParam(canonicalPlay, 'join', `${peer}.${secret}`),
       startedAt: Number.isFinite(starts) && starts > 0 ? starts : event.created_at,
       updatedAt: event.created_at,
     })

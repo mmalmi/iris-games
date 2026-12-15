@@ -2,6 +2,7 @@ import {
   extractSessionHash,
   parseAddress,
   parseHashRoute,
+  parsePathRoute,
 } from './haps-address.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
@@ -85,6 +86,21 @@ export function packageIdentity(target: string, hash: string): {
       }
     }
   }
+  if (target.startsWith('/npub1')) {
+    const qIdx = target.indexOf('?')
+    const rawPath = qIdx >= 0 ? target.slice(0, qIdx) : target
+    const rawSearch = qIdx >= 0 ? target.slice(qIdx) : ''
+    const parsed = parsePathRoute(rawPath, rawSearch)
+    if (parsed?.kind === 'play') {
+      const base = `pkg:${parsed.author}/${parsed.name}`
+      const versionPart = parsed.version ? `@v:${parsed.version}` : ''
+      return {
+        key: `${base}${versionPart}${sessionPart}`,
+        author: parsed.author,
+        packageName: parsed.name,
+      }
+    }
+  }
   try {
     const addr = parseAddress(target)
     const base = `pkg:${addr.author}/${addr.name}`
@@ -162,6 +178,41 @@ export function classifyRoute(loc: LocationLike): ClassifiedRoute {
         packageKey: id.key,
         nhash: parsed.nhash,
         hash: sessionHash,
+      }
+    }
+  }
+
+  const pathParsed = parsePathRoute(pathname, search)
+  if (pathParsed) {
+    if (pathParsed.kind === 'invalid') {
+      return { kind: 'library', view: 'invalid', url, hash }
+    }
+    if (pathParsed.kind === 'profile') {
+      if (hash) return { kind: 'library', view: 'invalid', url, hash }
+      return { kind: 'library', view: 'profile', url, author: pathParsed.author, hash }
+    }
+    if (pathParsed.kind === 'listing') {
+      if (hash) return { kind: 'library', view: 'invalid', url, hash }
+      return {
+        kind: 'library',
+        view: 'listing',
+        url,
+        author: pathParsed.author,
+        packageName: pathParsed.name,
+        hash,
+      }
+    }
+    if (pathParsed.kind === 'play') {
+      if (!isPackageHash(hash)) return { kind: 'library', view: 'invalid', url, hash }
+      const id = packageIdentity(pathname + search, hash)
+      return {
+        kind: 'library',
+        view: 'package',
+        url,
+        packageKey: id.key,
+        author: pathParsed.author,
+        packageName: pathParsed.name,
+        hash: extractSessionHash(hash),
       }
     }
   }
@@ -253,10 +304,17 @@ export function playerMatchesGameAddress(
   return true
 }
 
-export function shouldReplaceHistoryForLaunch(currentSearch: string, currentHash: string): boolean {
+export function shouldReplaceHistoryForLaunch(
+  currentSearch: string,
+  currentHash: string,
+  currentPathname = '/',
+): boolean {
   if (currentHash.startsWith('#/')) {
     const parsed = parseHashRoute(currentHash)
     return parsed?.kind === 'play' || parsed?.kind === 'nhash'
+  }
+  if (parsePathRoute(currentPathname, currentSearch)?.kind === 'play') {
+    return true
   }
   return isPackageSearch(currentSearch, currentHash)
 }

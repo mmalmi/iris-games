@@ -9,14 +9,19 @@ const game = npub + '/star-catch'
 const hash = manifestHash('ab'.repeat(32))
 const join = 'join=02' + '1'.repeat(64) + '.' + '2'.repeat(48)
 
-test('both current and legacy Games addresses navigate locally with invites and standalone nhash links', () => {
-  for (const path of [npub, game, hash, game + '/play?' + join]) {
-    for (const prefix of ['', '#/', 'games.iris.to/', 'https://games.iris.to/#/']) {
-      assert.equal(searchAddress('  ' + prefix + path + ' '), '#/' + path)
-    }
+test('both current path and legacy Games addresses navigate locally with invites and standalone nhash links', () => {
+  for (const prefix of ['', '#/', 'games.iris.to/', 'https://games.iris.to/', 'https://games.iris.to/#/']) {
+    assert.equal(searchAddress('  ' + prefix + npub + ' '), '/' + npub)
+    assert.equal(searchAddress('  ' + prefix + game + ' '), '/' + game)
+    assert.equal(searchAddress('  ' + prefix + hash + ' '), '#/' + hash)
+    assert.equal(searchAddress('  ' + prefix + game + '/play?' + join + ' '), '/' + game + '/play#' + join)
+    assert.equal(searchAddress('  ' + prefix + npub + ' ', false), '#/' + npub)
+    assert.equal(searchAddress('  ' + prefix + game + ' ', false), '#/' + game)
   }
-  assert.equal(searchAddress('https://games.iris.to/?listing=' + game), '#/' + game)
-  assert.equal(searchAddress('https://games.iris.to/?game=' + game + '#' + join), '#/' + game + '/play?' + join)
+  assert.equal(searchAddress('https://games.iris.to/' + game + '/play#' + join), '/' + game + '/play#' + join)
+  assert.equal(searchAddress('https://games.iris.to/' + game + '/play#' + join, false), '#/' + game + '/play?' + join)
+  assert.equal(searchAddress('https://games.iris.to/?listing=' + game), '/' + game)
+  assert.equal(searchAddress('https://games.iris.to/?game=' + game + '#' + join), '/' + game + '/play#' + join)
 })
 
 test('normal searches, unverified play nhash pins, bad checksums, foreign sites and endpoint hints never navigate', () => {

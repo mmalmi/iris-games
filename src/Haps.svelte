@@ -6,9 +6,9 @@
     nhashHash,
     parseAddress,
     parseNhashAddress,
-    playHash,
     type GameAddress,
   } from './haps-address'
+  import { playHref } from './entries'
   import {
     GAME_DOWNLOAD_MS,
     discoverGames,
@@ -33,7 +33,7 @@
     nhashOnly = parseNhashAddress(location.hash).nhash
   } catch {
     try {
-      address = parseAddress(location.search, location.hash)
+      address = parseAddress(location.search, location.hash, location.pathname)
     } catch {
       message = 'This game link is invalid.'
     }
@@ -133,7 +133,7 @@
       }
       const { files } = await downloadGame(game, signal, handleProgress)
       signal.throwIfAborted()
-      await play(files, playHash(game))
+      await play(files, playHref(game))
     } catch {
       if (!stop.signal.aborted) {
         message = 'Couldn’t open this game. Check the link or try again.'

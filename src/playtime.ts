@@ -660,14 +660,15 @@ export function formatLastPlayed(unixSec: number, nowSec = Math.floor(Date.now()
   })
 }
 
-/** Resolve canonical `<authorHex>/<packageName>` metadata from a `?game=` query or `#/npub/game/play` hash. */
+/** Resolve canonical `<authorHex>/<packageName>` metadata from a `?game=` query, `/npub/game/play` path, or `#/npub/game/play` hash. */
 export function resolveGameMetaFromSearch(
   search: string,
   fallback?: { key?: string; author?: string; name?: string; genre?: string; mode?: string; description?: string },
   hash = '',
+  pathname = '',
 ): GameMeta | null {
   try {
-    const address = parseAddress(search, hash)
+    const address = parseAddress(search, hash, pathname)
     return {
       key: `${address.author}/${address.name}`,
       author: address.author,

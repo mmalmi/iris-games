@@ -1,5 +1,6 @@
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
-import { listingHash, parseListingAddress } from './haps-address.ts'
+import { listingHash, listingPath as buildListingPath, parseListingAddress } from './haps-address.ts'
+import { usesPathRoutes } from './site-links.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 import { directoryRelays } from './relays.ts'
 import { readGamesSettings, type HistoryStorage } from './playtime.ts'
@@ -79,7 +80,7 @@ export function buildPresenceEvent(input: {
     const title = cleanLabel(input.game.name, 80)
     let listingUrl = ''
     try {
-      listingUrl = GAMES_ORIGIN + '/' + listingHash({ author: input.game.author, name: input.game.packageName })
+      listingUrl = GAMES_ORIGIN + buildListingPath({ author: input.game.author, name: input.game.packageName })
     } catch {
       listingUrl = ''
     }
@@ -171,11 +172,16 @@ export function parsePresenceEvents(
     const ref = singleTag(event.tags, 'r')
     let listingPath: string | undefined
     let gameKey: string | undefined
-    if (ref && (ref.startsWith(GAMES_ORIGIN + '/#/') || ref.startsWith(GAMES_ORIGIN + '/?listing='))) {
+    if (
+      ref &&
+      (ref.startsWith(GAMES_ORIGIN + '/#/') ||
+        ref.startsWith(GAMES_ORIGIN + '/?listing=') ||
+        ref.startsWith(GAMES_ORIGIN + '/npub1'))
+    ) {
       try {
         const parsedUrl = new URL(ref)
-        const parsed = parseListingAddress(parsedUrl.search, parsedUrl.hash)
-        listingPath = './' + listingHash(parsed)
+        const parsed = parseListingAddress(parsedUrl.search, parsedUrl.hash, parsedUrl.pathname)
+        listingPath = usesPathRoutes() ? buildListingPath(parsed) : './' + listingHash(parsed)
         gameKey = `${parsed.author}/${parsed.name}`
       } catch {
         listingPath = undefined

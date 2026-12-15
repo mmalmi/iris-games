@@ -125,9 +125,9 @@ Avoid linking game.rs or relay.primal.net; link https://games.iris.to/create
   const nodes = flatten(tree)
   const hrefs = nodes.filter((node) => node.type === 'link').map((node) => node.link.href)
   assert.deepEqual(hrefs, [
-    `./#/${npub}`,
-    `./#/${npub}`,
-    `./#/${npubEncode(pubB)}`,
+    `/${npub}`,
+    `/${npub}`,
+    `/${npubEncode(pubB)}`,
     `https://iris.to/#/${note}`,
     'https://games.iris.to/create',
   ])

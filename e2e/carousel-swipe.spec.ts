@@ -105,7 +105,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   const play = page.getByRole('link', { name: 'Play featured game' })
 
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
-  await expect(play).toHaveAttribute('href', '.' + firstGame.unpinnedPlayPath)
+  await expect(play).toHaveAttribute('href', firstGame.unpinnedPlayPath)
   await expect(page.getByRole('button', { name: 'Feature Swipe Gallery' })).toBeVisible()
 
   // Ensure all 3 slides (active, prev, next) are decoded before dragging.
@@ -127,7 +127,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   })
   await mouseDrag(page, carousel, -180)
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
-  await expect(play).toHaveAttribute('href', '.' + secondGame.unpinnedPlayPath)
+  await expect(play).toHaveAttribute('href', secondGame.unpinnedPlayPath)
   await expect(page.getByRole('button', { name: 'Feature Swipe Gallery' })).toHaveAttribute('aria-pressed', 'true')
   expect(
     await active
@@ -140,7 +140,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   const urlBefore = page.url()
   await mouseDrag(page, play, 180)
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
-  await expect(play).toHaveAttribute('href', '.' + firstGame.unpinnedPlayPath)
+  await expect(play).toHaveAttribute('href', firstGame.unpinnedPlayPath)
   expect(page.url()).toBe(urlBefore)
 
   // Short slow drag below threshold snaps back to the current card without switching or navigating.
@@ -181,7 +181,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
 
   const activeBox = (await active.boundingBox())!
   await page.mouse.click(activeBox.x + activeBox.width * 0.72, activeBox.y + activeBox.height * 0.4)
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/alpha-orbit$/)
+  await expect(page).toHaveURL(/\/npub1[a-z0-9]{58}\/alpha-orbit$/)
   await expect(page.locator('canvas[data-sandbox]')).toHaveCount(0)
   await page.goBack()
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
@@ -189,7 +189,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   // Clicking directly on the featured heading coordinates also opens the game's listing page.
   const headingBox = (await active.getByRole('heading', { level: 2 }).boundingBox())!
   await page.mouse.click(headingBox.x + headingBox.width / 2, headingBox.y + headingBox.height / 2)
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/alpha-orbit$/)
+  await expect(page).toHaveURL(/\/npub1[a-z0-9]{58}\/alpha-orbit$/)
   await page.goBack()
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
 
@@ -207,7 +207,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   // Tapping the featured card on mobile also opens the game's listing page.
   const mobileBox = (await active.boundingBox())!
   await page.mouse.click(mobileBox.x + mobileBox.width * 0.5, mobileBox.y + mobileBox.height * 0.25)
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/alpha-orbit$/)
+  await expect(page).toHaveURL(/\/npub1[a-z0-9]{58}\/alpha-orbit$/)
   await page.goBack()
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
 
@@ -216,7 +216,7 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Swipe Gallery')
   await play.click()
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toBe(secondGame.playPath.slice(1))
+  expect(new URL(page.url()).pathname).toBe(secondGame.playPath)
   await page.goBack()
   await expect(page.getByTestId('mini-player')).toContainText('Swipe Gallery')
 })
@@ -244,7 +244,7 @@ test('listing screenshots strip drags cleanly and lightbox supports mouse drag a
 
   await page.goto('/?games')
   await page.getByRole('link', { name: 'Swipe Gallery', exact: true }).click()
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/swipe-gallery$/)
+  await expect(page).toHaveURL(/\/npub1[a-z0-9]{58}\/swipe-gallery$/)
 
   const strip = page.getByTestId('screenshots-strip')
   await expect(strip).toBeVisible()

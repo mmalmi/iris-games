@@ -41,20 +41,20 @@ test('browser back/forward preserves history from third-party Haps games and kee
     description: 'History navigation fixture game.',
   })
   const { cdnRequests } = await mountRelayGames(page, [moonStar])
-  const listing = moonStar.listingPath.slice(1)
-  const pin = moonStar.playPath.slice(1)
+  const listing = moonStar.listingPath
+  const pin = moonStar.playPath
 
   await page.goto('/?games')
   const card = page.getByRole('link', { name: 'Moon Star', exact: true })
   await expect(card).toBeVisible()
 
-  // Store -> Listing -> Play (pushes #/npub/game/play without erasing listing history)
+  // Store -> Listing -> Play (pushes /npub/game/play without erasing listing history)
   await card.click()
   await expect(page).toHaveURL(new RegExp(listing.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
   await page.getByRole('button', { name: 'Play Moon Star' }).click()
   const canvas = page.locator('canvas[data-sandbox]')
   await expect(canvas).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toBe(pin)
+  expect(new URL(page.url()).pathname).toBe(pin)
 
   await expect.poll(async () => Number((await canvas.getAttribute('data-frames')) || '0')).toBeGreaterThan(2)
   const cdnAfterLaunch = cdnRequests.length
@@ -87,7 +87,7 @@ test('browser back/forward preserves history from third-party Haps games and kee
   await expect(mini).toBeVisible()
 
   await page.goForward()
-  expect(new URL(page.url()).hash).toBe(pin)
+  expect(new URL(page.url()).pathname).toBe(pin)
   await expect(mini).toHaveCount(0)
   await expect(page.getByTestId('game-player')).toBeVisible()
   await expect(page).toHaveTitle('Moon Star · Iris Games')
@@ -99,7 +99,7 @@ test('browser back/forward preserves history from third-party Haps games and kee
   await mini.getByRole('button', { name: 'Mute Moon Star' }).click()
   await expect(mini.getByRole('button', { name: 'Unmute Moon Star' })).toBeVisible()
   await mini.getByRole('button', { name: 'Return to Moon Star' }).click()
-  expect(new URL(page.url()).hash).toBe(pin)
+  expect(new URL(page.url()).pathname).toBe(pin)
   await expect(mini).toHaveCount(0)
 
   // Back again -> Close mini-player completely unmounts the game and terminates its worker.
@@ -121,8 +121,8 @@ test('back nav keeps wasm-v1 sandbox worker live in the corner and terminates cl
     memoryMiB: 512,
   })
   await mountRelayGames(page, [orbit])
-  const listing = orbit.listingPath.slice(1)
-  const pin = orbit.playPath.slice(1)
+  const listing = orbit.listingPath
+  const pin = orbit.playPath
 
   await page.goto('/?games')
   await page.getByRole('link', { name: 'Orbit Arena', exact: true }).click()
@@ -131,7 +131,7 @@ test('back nav keeps wasm-v1 sandbox worker live in the corner and terminates cl
 
   const canvas = page.locator('canvas[data-sandbox]')
   await expect(canvas).toHaveAttribute('data-state', 'ready')
-  expect(new URL(page.url()).hash).toBe(pin)
+  expect(new URL(page.url()).pathname).toBe(pin)
   expect(page.workers()).toHaveLength(1)
 
   // Browser Back docks the live wasm-v1 sandbox in the corner while frames keep advancing.
@@ -194,7 +194,7 @@ test('switching games, local folder history, and mobile viewport layout work cle
     await page.getByRole('link', { name: 'Orbit Arena', exact: true }).click()
     await page.getByRole('button', { name: 'Play Orbit Arena' }).click()
     await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-    expect(new URL(page.url()).hash).toBe(orbit.playPath.slice(1))
+    expect(new URL(page.url()).pathname).toBe(orbit.playPath)
 
     await page.keyboard.press('Shift+Tab')
     await page.getByRole('link', { name: 'Games', exact: true }).click()
@@ -222,7 +222,7 @@ test('switching games, local folder history, and mobile viewport layout work cle
     await page.getByRole('button', { name: 'Play Star Dash' }).click()
     await expect(page).toHaveTitle('Star Dash · Iris Games')
     await expect(page.getByTestId('game-player').locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-    expect(new URL(page.url()).hash).toBe(starDash.playPath.slice(1))
+    expect(new URL(page.url()).pathname).toBe(starDash.playPath)
     await expect(mini).toHaveCount(0)
 
     // Shift+Tab -> Games docks Star Dash; closing preview unmounts cleanly.

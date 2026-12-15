@@ -12,7 +12,7 @@
   import ProgressBar from './ProgressBar.svelte'
   import Publisher from './Publisher.svelte'
   import SwipeCarousel from './SwipeCarousel.svelte'
-  import { gameLibrary, settingsRoute } from './entries'
+  import { gameLibrary, listingHref, playHref, profileHref, settingsRoute } from './entries'
   import { createGalleryPreloader } from './gallery-preload'
   import {
     horizontalDragScroll,
@@ -22,9 +22,8 @@
   import type { Launch } from './game-import'
   import { GAME_DOWNLOAD_MS, discoverGames, downloadGame, isListingImage, plainSummary, type Listing, type LoadProgress } from './haps'
   import {
-    listingHash,
+    listingPath,
     playHash,
-    profileHash,
     type ListingAddress,
   } from './haps-address'
   import {
@@ -41,6 +40,7 @@
   import { gamePersonal, noteGameAction } from './game-linear-store'
   import { userRelations } from './user-relations'
   import {
+    GAMES_ORIGIN,
     INDEX_ROBOTS,
     NOINDEX_ROBOTS,
     STORE_DESCRIPTION,
@@ -141,7 +141,7 @@
   const listingUrl = $derived.by(() => {
     if (!resolvedGame) return ''
     try {
-      return new URL('./' + listingHash({ author: resolvedGame.author, name: resolvedGame.packageName }), location.href).href
+      return new URL(listingHref({ author: resolvedGame.author, name: resolvedGame.packageName }), location.href).href
     } catch {
       return location.href
     }
@@ -150,7 +150,7 @@
   const publisherHref = $derived.by(() => {
     if (!resolvedGame) return ''
     try {
-      return './' + profileHash({ author: resolvedGame.author })
+      return profileHref({ author: resolvedGame.author })
     } catch {
       return ''
     }
@@ -158,9 +158,11 @@
 
   const nativePlayUrl = $derived.by(() => {
     if (!resolvedGame) return ''
-    const link = new URL(resolvedGame.url, location.href)
-    if (!link.hash.startsWith('#/')) return ''
-    return 'iris-games://open/' + link.hash
+    try {
+      return 'iris-games://open/' + playHash({ author: resolvedGame.author, name: resolvedGame.packageName })
+    } catch {
+      return ''
+    }
   })
 
   const directPlayUrl = $derived.by(() => {
@@ -243,13 +245,15 @@
   $effect(() => {
     if (resolvedGame) {
       const desc = resolvedGame.description || 'Play directly in your browser on Iris Games.'
+      const canonical =
+        GAMES_ORIGIN + listingPath({ author: resolvedGame.author, name: resolvedGame.packageName })
       applyPageMeta({
-        canonical: STORE_URL,
+        canonical,
         description: desc,
         robots: INDEX_ROBOTS,
         ogTitle: `${resolvedGame.name} · Iris Games`,
         ogDescription: desc,
-        ogUrl: STORE_URL,
+        ogUrl: canonical,
       })
     } else if (!address || !loadingListing) {
       applyPageMeta({
@@ -339,7 +343,7 @@
       noteGameAction(viewer, active, 'open')
       const { files } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))
       signal.throwIfAborted()
-      await play(files, playHash(targetListing))
+      await play(files, playHref(targetListing))
       if (activeLaunch === request) launchModalOpen = false
     } catch {
       if (activeLaunch === request && !request.signal.aborted) {

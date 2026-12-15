@@ -1551,7 +1551,7 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     expect(await hostPage.getByTestId('session-roster').boundingBox()).toEqual(bounds)
     await roster.getByRole('button', { name: /Alice/ }).click()
     const preview = guestPage.getByTestId('profile-card')
-    await expect(preview.getByTestId('profile-page-link')).toHaveAttribute('href', /^\.\/#\/npub1/)
+    await expect(preview.getByTestId('profile-page-link')).toHaveAttribute('href', /^\/npub1/)
     await preview.getByRole('button', { name: '1 follow', exact: true }).click()
     await expect(preview.getByRole('region', { name: 'Follows' }).getByRole('link', { name: /Carla/ })).toBeVisible()
     await preview.getByRole('button', { name: '1 known follower', exact: true }).click()

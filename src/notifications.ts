@@ -1,4 +1,5 @@
 import { isDesktopNotificationsEnabled, type HistoryStorage } from './playtime.ts'
+import { appAssetPath } from './site-links.ts'
 
 export const NOTIFICATION_PROMPTED_KEY = 'iris-games.notif-prompted.v1'
 const MAX_SEEN_IDS = 128
@@ -184,7 +185,7 @@ export function notifyBackgroundMessage(
     notif = new Ctor(title, {
       body,
       tag: input.tag,
-      icon: input.icon ?? './games.svg',
+      icon: input.icon ?? appAssetPath('games.svg'),
     })
   } catch {
     return null

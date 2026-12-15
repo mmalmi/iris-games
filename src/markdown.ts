@@ -1,7 +1,8 @@
 import MarkdownIt from 'markdown-it'
 import { decode } from 'nostr-tools/nip19'
 import { isListingImage } from './haps.ts'
-import { profileHash } from './haps-address.ts'
+import { profileHash, profilePath } from './haps-address.ts'
+import { usesPathRoutes } from './site-links.ts'
 
 const SOCIAL_ORIGIN = 'https://iris.to'
 const markdown = new MarkdownIt({ html: false, linkify: true, maxNesting: 32 })
@@ -53,7 +54,7 @@ function parseNostrLink(raw: string): (MarkdownLink & { label: string; mention: 
     const decoded = decode(bech32)
     if (decoded.type === 'npub') {
       return {
-        href: './' + profileHash({ author: decoded.data }),
+        href: usesPathRoutes() ? profilePath({ author: decoded.data }) : './' + profileHash({ author: decoded.data }),
         external: false,
         pubkey: decoded.data,
         label: `@${bech32.slice(0, 10)}…${bech32.slice(-6)}`,
@@ -62,7 +63,9 @@ function parseNostrLink(raw: string): (MarkdownLink & { label: string; mention: 
     }
     if (decoded.type === 'nprofile') {
       return {
-        href: './' + profileHash({ author: decoded.data.pubkey }),
+        href: usesPathRoutes()
+          ? profilePath({ author: decoded.data.pubkey })
+          : './' + profileHash({ author: decoded.data.pubkey }),
         external: false,
         pubkey: decoded.data.pubkey,
         label: `@${bech32.slice(0, 12)}…${bech32.slice(-6)}`,

@@ -77,7 +77,7 @@ test('library, games and shared links stay on Games and load the player on deman
   await expect(page.getByRole('button', { name: 'Browse Haps' })).toHaveCount(0)
   await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toHaveAttribute(
     'href',
-    '.' + starCatch.listingPath,
+    starCatch.listingPath,
   )
   await page.evaluate(async () => {
     await Promise.all([...document.images].map((image) => image.decode()))
@@ -478,7 +478,7 @@ test('the store streams open sessions live, keeps the count across listings, and
 
   // Navigating to a game listing keeps Open sessions, its live count, and zero overflow at 320px.
   await page.getByRole('link', { name: 'Star Catch', exact: true }).click()
-  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/star-catch$/)
+  await expect(page).toHaveURL(/\/npub1[a-z0-9]{58}\/star-catch$/)
   await expect(button).toContainText('1')
   expect(sessionSubCount).toBe(subsBeforeLive)
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)

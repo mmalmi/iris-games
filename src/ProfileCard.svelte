@@ -7,7 +7,7 @@
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
   import ProfileConnections from './ProfileConnections.svelte'
-  import { profileHash } from './haps-address'
+  import { profileHref } from './entries'
   import { chatAddress } from './friends'
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
   import { isPresenceEnabled } from './playtime'
@@ -186,7 +186,7 @@
   })
 
   const socialUrl = $derived(npub ? `https://iris.to/#/${npub}` : '')
-  const profilePageHref = $derived(validPubkey ? './' + profileHash({ author: validPubkey }) : '')
+  const profilePageHref = $derived(validPubkey ? profileHref({ author: validPubkey }) : '')
 
   function closeCard() {
     if (dialog?.open) dialog.close()

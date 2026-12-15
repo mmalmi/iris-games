@@ -86,14 +86,29 @@ export function profileHash({ author }: ProfileAddress): string {
   return '#/' + npubEncode(author)
 }
 
+export function profilePath({ author }: ProfileAddress): string {
+  if (!/^[0-9a-f]{64}$/.test(author)) throw Error('Invalid profile address.')
+  return '/' + npubEncode(author)
+}
+
 export function listingHash({ author, name }: ListingAddress): string {
   if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game listing address.')
   return '#/' + npubEncode(author) + '/' + name
 }
 
+export function listingPath({ author, name }: ListingAddress): string {
+  if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game listing address.')
+  return '/' + npubEncode(author) + '/' + name
+}
+
 export function playHash({ author, name }: Omit<GameAddress, 'version'>): string {
   if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game address.')
   return '#/' + npubEncode(author) + '/' + name + '/play'
+}
+
+export function playPath({ author, name }: Omit<GameAddress, 'version'>): string {
+  if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game address.')
+  return '/' + npubEncode(author) + '/' + name + '/play'
 }
 
 export function nhashHash(nhash: string): string {
@@ -239,16 +254,92 @@ export function parseHashRoute(hash: string): ParsedHashRoute | null {
   return { kind: 'invalid' }
 }
 
+export type ParsedPathRoute =
+  | { kind: 'profile'; author: string }
+  | { kind: 'listing'; author: string; name: string }
+  | { kind: 'play'; author: string; name: string; version?: string }
+  | { kind: 'invalid' }
+
+/**
+ * Parse public path-based web routes:
+ * - `/<npub>` (publisher profile)
+ * - `/<npub>/<name>` (game listing)
+ * - `/<npub>/<name>/play[?version=X.Y.Z]` (direct game play; session secrets stay in `#fragment`)
+ *
+ * Returns `null` for non-npub paths (`/`, `/create`, assets, etc.) and `{ kind: 'invalid' }`
+ * for malformed `/npub1...` paths or disallowed query parameters.
+ */
+export function parsePathRoute(pathname: string, search = ''): ParsedPathRoute | null {
+  if (!pathname.startsWith('/npub1')) return null
+  if (pathname.length + search.length > 512) return { kind: 'invalid' }
+  let rawPath = pathname
+  if (rawPath.length > 1 && rawPath.endsWith('/')) rawPath = rawPath.slice(0, -1)
+  const rawQuery = search.startsWith('?') ? search.slice(1) : search
+  const segments = rawPath.slice(1).split('/')
+  if (segments.some((s) => !s || s === '.' || s === '..')) return { kind: 'invalid' }
+
+  if (segments.length === 1) {
+    if (rawQuery) return { kind: 'invalid' }
+    try {
+      return { kind: 'profile', author: decodeStrictNpub(segments[0]) }
+    } catch {
+      return { kind: 'invalid' }
+    }
+  }
+
+  if (segments.length === 2) {
+    if (rawQuery) return { kind: 'invalid' }
+    const [npub, name] = segments
+    if (!namePattern.test(name)) return { kind: 'invalid' }
+    try {
+      return { kind: 'listing', author: decodeStrictNpub(npub), name }
+    } catch {
+      return { kind: 'invalid' }
+    }
+  }
+
+  if (segments.length === 3 && segments[2] === 'play') {
+    const [npub, name] = segments
+    if (!namePattern.test(name)) return { kind: 'invalid' }
+    let author: string
+    try {
+      author = decodeStrictNpub(npub)
+    } catch {
+      return { kind: 'invalid' }
+    }
+    const params = new URLSearchParams(rawQuery)
+    for (const key of params.keys()) {
+      if (key !== 'version') return { kind: 'invalid' }
+    }
+    const versions = params.getAll('version')
+    if (versions.length > 1) return { kind: 'invalid' }
+    if (versions.length && !isVersion(versions[0])) return { kind: 'invalid' }
+    return {
+      kind: 'play',
+      author,
+      name,
+      ...(versions.length ? { version: versions[0] } : {}),
+    }
+  }
+
+  return { kind: 'invalid' }
+}
+
 export function listingQuery({ author, name }: ListingAddress) {
   if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game listing address.')
   return '?listing=' + npubEncode(author) + '/' + name
 }
 
-export function parseListingAddress(search: string, hash = ''): ListingAddress {
+export function parseListingAddress(search: string, hash = '', pathname = ''): ListingAddress {
   if (hash.startsWith('#/')) {
     const parsed = parseHashRoute(hash)
     if (parsed?.kind === 'listing') return { author: parsed.author, name: parsed.name }
     throw Error('Invalid game listing link.')
+  }
+  if (!hash && pathname) {
+    const pathRoute = parsePathRoute(pathname, search)
+    if (pathRoute?.kind === 'listing') return { author: pathRoute.author, name: pathRoute.name }
+    if (pathRoute) throw Error('Invalid game listing link.')
   }
   if (search.length > 512) throw Error('Invalid game listing link.')
   const params = new URLSearchParams(search)
@@ -260,9 +351,16 @@ export function parseListingAddress(search: string, hash = ''): ListingAddress {
   return { author: decodeStrictNpub(npub), name }
 }
 
-export function parseProfileAddress(hash: string): ProfileAddress {
-  const parsed = parseHashRoute(hash)
-  if (parsed?.kind === 'profile') return { author: parsed.author }
+export function parseProfileAddress(hash: string, pathname = ''): ProfileAddress {
+  if (hash.startsWith('#/')) {
+    const parsed = parseHashRoute(hash)
+    if (parsed?.kind === 'profile') return { author: parsed.author }
+    throw Error('Invalid profile link.')
+  }
+  if (!hash && pathname) {
+    const pathRoute = parsePathRoute(pathname)
+    if (pathRoute?.kind === 'profile') return { author: pathRoute.author }
+  }
   throw Error('Invalid profile link.')
 }
 
@@ -272,10 +370,35 @@ export function parseNhashAddress(hash: string): NhashAddress {
   throw Error('Invalid game hash link.')
 }
 
-export function parseAddress(input: string, hash = ''): GameAddress {
+export function parseAddress(input: string, hash = '', pathname = ''): GameAddress {
   const hashInput = input.startsWith('#/') ? input : hash.startsWith('#/') ? hash : ''
   if (hashInput) {
     const parsed = parseHashRoute(hashInput)
+    if (parsed?.kind === 'play') {
+      return {
+        author: parsed.author,
+        name: parsed.name,
+        ...(parsed.version ? { version: parsed.version } : {}),
+      }
+    }
+    throw Error('Invalid game link.')
+  }
+  if (input.startsWith('/npub1')) {
+    const qIdx = input.indexOf('?')
+    const rawPath = qIdx >= 0 ? input.slice(0, qIdx) : input
+    const rawSearch = qIdx >= 0 ? input.slice(qIdx) : ''
+    const parsed = parsePathRoute(rawPath, rawSearch)
+    if (parsed?.kind === 'play') {
+      return {
+        author: parsed.author,
+        name: parsed.name,
+        ...(parsed.version ? { version: parsed.version } : {}),
+      }
+    }
+    throw Error('Invalid game link.')
+  }
+  if (pathname && pathname.startsWith('/npub1')) {
+    const parsed = parsePathRoute(pathname, input)
     if (parsed?.kind === 'play') {
       return {
         author: parsed.author,

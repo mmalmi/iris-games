@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { npubEncode } from 'nostr-tools/nip19'
-import { listingHash, manifestHash, nhashHash, playHash, profileHash } from '../src/haps-address.ts'
+import {
+  listingHash,
+  listingPath,
+  manifestHash,
+  nhashHash,
+  playHash,
+  playPath,
+  profileHash,
+  profilePath,
+} from '../src/haps-address.ts'
 import {
   GAMES_ORIGIN,
   classifyRoute,
@@ -260,4 +269,59 @@ test('classifies #/ profile, listing, play, nhash, settings, and invalid routes 
   assert.equal(shouldReplaceHistoryForLaunch('', profHash), false)
   assert.equal(shouldReplaceHistoryForLaunch('', playRouteHash), true)
   assert.equal(shouldReplaceHistoryForLaunch('', directNhash), true)
+})
+
+test('classifies clean path routes (/npub, /npub/game, /npub/game/play) and rejects query secrets or nhash pins', () => {
+  const profPath = profilePath({ author: thirdPartyAuthor })
+  const listPath = listingPath({ author: thirdPartyAuthor, name: 'lanibombers' })
+  const playRoutePath = playPath({ author: thirdPartyAuthor, name: 'lanibombers' })
+  const joinHash = '#join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48)
+
+  assert.deepEqual(
+    classifyRoute({ origin: GAMES_ORIGIN, pathname: profPath, search: '', hash: '' }),
+    { kind: 'library', view: 'profile', url: profPath, author: thirdPartyAuthor, hash: '' },
+  )
+  assert.deepEqual(
+    classifyRoute({ origin: GAMES_ORIGIN, pathname: listPath, search: '', hash: '' }),
+    {
+      kind: 'library',
+      view: 'listing',
+      url: listPath,
+      author: thirdPartyAuthor,
+      packageName: 'lanibombers',
+      hash: '',
+    },
+  )
+
+  const playRoute = classifyRoute({
+    origin: GAMES_ORIGIN,
+    pathname: playRoutePath,
+    search: '',
+    hash: joinHash,
+  })
+  assert.equal(playRoute.kind, 'library')
+  if (playRoute.kind === 'library') {
+    assert.equal(playRoute.view, 'package')
+    assert.equal(playRoute.author, thirdPartyAuthor)
+    assert.equal(playRoute.packageName, 'lanibombers')
+    assert.equal(playRoute.hash, joinHash)
+    assert.equal(isDockableMenuRoute(playRoute), false)
+  }
+
+  // Server-visible query secrets (?join=) and unverified ?nhash= pins on path routes are rejected.
+  for (const bad of [
+    { pathname: playRoutePath, search: '?nhash=' + sampleNhash, hash: '' },
+    { pathname: playRoutePath, search: '?join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48), hash: '' },
+    { pathname: '/npub1bad', search: '', hash: '' },
+    { pathname: listPath + '/extra', search: '', hash: '' },
+  ]) {
+    const res = classifyRoute({ origin: GAMES_ORIGIN, ...bad })
+    assert.equal(res.kind, 'library')
+    if (res.kind === 'library') assert.equal(res.view, 'invalid')
+  }
+
+  assert.equal(shouldReplaceHistoryForLaunch('', '', listPath), false)
+  assert.equal(shouldReplaceHistoryForLaunch('', '', profPath), false)
+  assert.equal(shouldReplaceHistoryForLaunch('', '', playRoutePath), true)
+  assert.equal(shouldReplaceHistoryForLaunch('', joinHash, playRoutePath), true)
 })

@@ -1,5 +1,6 @@
 import { writable } from 'svelte/store'
 import type { Event } from 'nostr-tools/pure'
+import { parsePathRoute } from './haps-address.ts'
 import { directoryRelays, fipsSeeds } from './relays.ts'
 import { subscribePublicNostr } from './nostr-bus.ts'
 import {
@@ -121,7 +122,10 @@ export function sanitizeInvite(
     parsed.protocol === 'http:' &&
     (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
   if (parsed.protocol !== 'https:' && !isLoopbackHttp) return undefined
-  if (parsed.pathname !== '/' && parsed.pathname !== '/index.html') return undefined
+  if (parsed.pathname !== '/' && parsed.pathname !== '/index.html') {
+    const pathRoute = parsePathRoute(parsed.pathname, parsed.search)
+    if (!pathRoute || pathRoute.kind === 'invalid') return undefined
+  }
   return { game, url: parsed.href }
 }
 

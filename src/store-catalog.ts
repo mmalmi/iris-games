@@ -1,6 +1,7 @@
-import { playHash } from './haps-address.ts'
+import { playHash, playPath } from './haps-address.ts'
 import type { Listing } from './haps.ts'
 import type { PublisherRelationship } from './publisher-trust.ts'
+import { usesPathRoutes } from './site-links.ts'
 
 export type StoreSort = 'for-you' | 'hot' | 'latest' | 'played'
 
@@ -133,7 +134,9 @@ export function mergeStoreGames(
       key,
       packageName: item.name,
       name: item.title || formatGameTitle(item.name),
-      url: './' + playHash({ author: item.author, name: item.name }),
+      url: usesPathRoutes()
+        ? playPath({ author: item.author, name: item.name })
+        : './' + playHash({ author: item.author, name: item.name }),
       author: item.author,
       publisher: item.author === shelfAuthor ? 'Iris Games' : '',
       cover: item.icon ?? item.images[0],

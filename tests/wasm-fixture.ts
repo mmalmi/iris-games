@@ -1,7 +1,7 @@
 import { fromHex } from '@hashtree/core'
 import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from 'nostr-tools/pure'
 import { npubEncode } from 'nostr-tools/nip19'
-import { gameQuery, listingHash, manifestHash, playHash } from '../src/haps-address.ts'
+import { gameQuery, listingPath, manifestHash, playPath } from '../src/haps-address.ts'
 import { catalog, json, upload } from './haps-fixture.ts'
 
 // Hand-assembled zero-import wasm-v1 module:
@@ -265,9 +265,9 @@ export async function buildPublishedWasmGame(options?: {
     manifest: release.manifest,
     nhash,
     payload,
-    listingPath: '/' + listingHash({ author, name }),
-    unpinnedPlayPath: '/' + playHash({ author, name }),
-    playPath: '/' + playHash({ author, name }),
+    listingPath: listingPath({ author, name }),
+    unpinnedPlayPath: playPath({ author, name }),
+    playPath: playPath({ author, name }),
     legacyPlayPath: '/' + gameQuery({ author, name }),
     releaseEvent,
     listingEvent,

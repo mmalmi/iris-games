@@ -8,11 +8,11 @@
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
   import ProfileConnections from './ProfileConnections.svelte'
-  import { gameLibrary } from './entries'
+  import { gameLibrary, listingHref as buildListingHref, profileHref } from './entries'
   import { chatAddress } from './friends'
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
   import { discoverAuthorGames, isListingImage, type Listing } from './haps'
-  import { listingHash } from './haps-address'
+  import { profilePath } from './haps-address'
   import { followAuthorStreams, type LiveStreamListing } from './live/directory'
   import { isPresenceEnabled } from './playtime'
   import type { FriendPresence } from './presence'
@@ -38,6 +38,7 @@
   import { coverStyle, mergeStoreGames, type StoreGame } from './store-catalog'
   import { setFavoriteUser, setRelationsViewer, togglePublicFollow, userRelations } from './user-relations'
   import {
+    GAMES_ORIGIN,
     INDEX_ROBOTS,
     NOINDEX_ROBOTS,
     STORE_DESCRIPTION,
@@ -210,13 +211,14 @@
   $effect(() => {
     if (validPubkey) {
       const desc = profile?.about?.trim() || `${displayName} on Iris Games.`
+      const canonical = GAMES_ORIGIN + profilePath({ author: validPubkey })
       applyPageMeta({
-        canonical: STORE_URL,
+        canonical,
         description: desc,
         robots: INDEX_ROBOTS,
         ogTitle: `${displayName} · Iris Games`,
         ogDescription: desc,
-        ogUrl: STORE_URL,
+        ogUrl: canonical,
       })
     } else {
       applyPageMeta({
@@ -237,9 +239,9 @@
   }
 
   async function copyProfileLink() {
-    if (!npub) return
+    if (!validPubkey) return
     try {
-      await navigator.clipboard.writeText(new URL('#/' + npub, location.href).href)
+      await navigator.clipboard.writeText(new URL(profileHref({ author: validPubkey }), location.href).href)
       copiedProfileLink = true
       clearTimeout(copyTimer)
       copyTimer = setTimeout(() => {
@@ -451,7 +453,7 @@
       {#if authorGames.length}
         <div class="grid">
           {#each authorGames as game (game.key)}
-            {@const listingHref = './' + listingHash({ author: game.author, name: game.packageName })}
+            {@const listingHref = buildListingHref({ author: game.author, name: game.packageName })}
             {@const isSaved = saved.includes(game.url)}
             <article>
               <a

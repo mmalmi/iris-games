@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { npubEncode } from 'nostr-tools/nip19'
-import { listingHash, playHash } from '../src/haps-address.ts'
+import { listingPath, playPath } from '../src/haps-address.ts'
 import {
   buildCreateOutputs,
   createGuideData,
@@ -155,7 +155,7 @@ test('the guide ships the Star Catch starter and keeps publishing opt-in', () =>
 test('the guide gives players the play URL first and matches the current game routes', () => {
   const { agentPrompt, combinedMarkdown, guideHtml } = createGuideData()
   const game = { author: 'ab'.repeat(32), name: 'my-game' }
-  const routes = [playHash(game), listingHash(game)]
+  const routes = [playPath(game), listingPath(game)]
   for (const guide of [combinedMarkdown, guideHtml]) {
     const examples = guide
       .replaceAll('&lt;', '<')
@@ -163,8 +163,8 @@ test('the guide gives players the play URL first and matches the current game ro
       .replaceAll('<npub>', npubEncode(game.author))
       .replaceAll('<name>', game.name)
     assert.deepEqual(
-      examples.match(/https:\/\/games\.iris\.to\/#\/[^<`\s]+/g),
-      routes.map((route) => 'https://games.iris.to/' + route),
+      examples.match(/https:\/\/games\.iris\.to\/npub1[^<`\s]+/g),
+      routes.map((route) => 'https://games.iris.to' + route),
     )
     assert.doesNotMatch(guide, /\?game=|\?listing=|\?nhash=/)
   }

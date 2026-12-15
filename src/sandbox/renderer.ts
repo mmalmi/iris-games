@@ -1,3 +1,4 @@
+import { appAssetPath } from '../site-links'
 import {
   DRAW_ALPHA_CUTOUT,
   DRAW_BYTES,
@@ -210,7 +211,7 @@ export class SandboxAudio {
     }
     this.pcmWorkletState = 'loading'
     const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : location.href
-    const url = new URL('./pcm-worklet.js', base).href
+    const url = new URL(appAssetPath('pcm-worklet.js'), base).href
     void ctx.audioWorklet
       .addModule(url)
       .then(() => {

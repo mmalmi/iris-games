@@ -1,6 +1,6 @@
 <script lang="ts">
   import Publisher from './Publisher.svelte'
-  import { profileHash } from './haps-address'
+  import { profileHref } from './entries'
   import {
     fetchPublisherContext,
     loadKnownFollowers,
@@ -69,7 +69,7 @@
   {#if active}
     <section aria-label={active === 'followers' ? 'Known followers' : 'Follows'}>
       {#each visible as key (key)}
-        <a href={'./' + profileHash({ author: key })} onclick={onNavigate}>
+        <a href={profileHref({ author: key })} onclick={onNavigate}>
           <Publisher pubkey={key} profile={$publisherDirectory.profiles.get(key)}
             relationship={relationshipFor($publisherDirectory, key)} size={24} />
         </a>
