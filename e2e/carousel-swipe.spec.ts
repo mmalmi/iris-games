@@ -171,6 +171,28 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   await page.keyboard.press('ArrowLeft')
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
 
+  // Clicking the featured card (background or title) opens the game's listing page,
+  // while Invite stays on the store and opens the invite dialog.
+  await page.getByRole('button', { name: 'Invite to play' }).click()
+  await expect(page.getByLabel('Invite link')).toBeVisible()
+  expect(new URL(page.url()).hash).toBe('')
+  await page.keyboard.press('Escape')
+  await expect(page.getByLabel('Invite link')).toHaveCount(0)
+
+  const activeBox = (await active.boundingBox())!
+  await page.mouse.click(activeBox.x + activeBox.width * 0.72, activeBox.y + activeBox.height * 0.4)
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/alpha-orbit$/)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveCount(0)
+  await page.goBack()
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
+
+  // Clicking directly on the featured heading coordinates also opens the game's listing page.
+  const headingBox = (await active.getByRole('heading', { level: 2 }).boundingBox())!
+  await page.mouse.click(headingBox.x + headingBox.width / 2, headingBox.y + headingBox.height / 2)
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/alpha-orbit$/)
+  await page.goBack()
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
+
   // Mobile touch viewport: horizontal touch swipe advances, vertical touch gesture does not, zero overflow.
   await page.setViewportSize({ width: 375, height: 667 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
@@ -181,6 +203,13 @@ test('featured hero cards support mouse drag, touch swipe, click suppression, an
   await dispatchTouchSwipe(carousel, 130, -4)
   await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+
+  // Tapping the featured card on mobile also opens the game's listing page.
+  const mobileBox = (await active.boundingBox())!
+  await page.mouse.click(mobileBox.x + mobileBox.width * 0.5, mobileBox.y + mobileBox.height * 0.25)
+  await expect(page).toHaveURL(/#\/npub1[a-z0-9]{58}\/alpha-orbit$/)
+  await page.goBack()
+  await expect(active.getByRole('heading', { level: 2 })).toHaveText('Alpha Orbit')
 
   // Clicking Play now on a discovered featured card launches the game directly (not its listing page).
   await page.getByRole('button', { name: 'Feature Swipe Gallery' }).click()

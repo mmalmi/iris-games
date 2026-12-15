@@ -891,6 +891,7 @@
       >
         {#snippet slide(entry)}
           {@const item = entry.item}
+          {@const listingHref = './' + listingHash({ author: item.author, name: item.packageName })}
           {#if isListingImage(item.hero)}
             <ProxyImg
               src={item.hero}
@@ -914,6 +915,20 @@
               fetchpriority={entry.position === 0 ? 'high' : undefined}
             />
           {/if}
+          <a
+            class="hero-link"
+            href={listingHref}
+            aria-label={'View ' + item.name}
+            draggable="false"
+            onclick={(e) => {
+              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                e.preventDefault()
+                openListingGame(item)
+              } else {
+                noteGameAction(activeViewer, item, 'open')
+              }
+            }}
+          ></a>
           <div class="copy" aria-live={entry.position === 0 ? 'polite' : undefined}>
             <span class="feature"><Icon name="star" size={15} />Featured game</span>
             <h2>{item.name}</h2>
@@ -1448,18 +1463,37 @@
       linear-gradient(0deg, #07091b5c, transparent 25%),
       linear-gradient(90deg, #090b21eb, #0c102598 34%, transparent 65%);
   }
+  .hero-link {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    cursor: pointer;
+    border-radius: inherit;
+    -webkit-user-drag: none;
+  }
+  :global(.hero-carousel[data-dragging='true']) .hero-link {
+    cursor: grabbing;
+  }
+  .hero-link:focus-visible {
+    outline: 2px solid var(--lime);
+    outline-offset: -3px;
+  }
   .hero:after {
     content: '';
-    z-index: 3;
+    z-index: 4;
     pointer-events: none;
     border-radius: inherit;
     box-shadow: inset 0 0 0 1px #ffffff18;
   }
   .copy {
     position: relative;
-    z-index: 2;
+    z-index: 3;
     margin-left: 5.5%;
     width: 40%;
+    pointer-events: none;
+  }
+  .cta > * {
+    pointer-events: auto;
   }
   .feature {
     gap: 8px;
@@ -1519,7 +1553,7 @@
     position: absolute;
     right: 24px;
     bottom: 22px;
-    z-index: 4;
+    z-index: 5;
   }
   .arrow {
     border-radius: 50%;
