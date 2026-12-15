@@ -76,6 +76,15 @@ impl Renderer {
         self.gpu.resident = 0;
     }
 
+    pub fn set_vsync(&mut self, enabled: bool) {
+        self.config.present_mode = if enabled {
+            gpu::PresentMode::AutoVsync
+        } else {
+            gpu::PresentMode::AutoNoVsync
+        };
+        self.configured = false;
+    }
+
     pub fn render(&mut self, frame: &Frame, width: u32, height: u32, dpr: f32) -> Result<()> {
         self.gpu.upload(frame)?;
         if frame.flags & 1 == 0 || width == 0 || height == 0 {

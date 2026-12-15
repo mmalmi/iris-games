@@ -498,6 +498,9 @@ fn main() -> Result<()> {
     };
     let bytes = font()?;
     let mut renderer = Renderer::new(surface, &instance, &bytes)?;
+    if smoke {
+        renderer.set_vsync(false);
+    }
     let font = fontdue::Font::from_bytes(bytes, Default::default()).map_err(anyhow::Error::msg)?;
     let test_dir = if smoke {
         Some(tempfile::tempdir()?)
