@@ -9,6 +9,7 @@ import {
   createActiveClock,
   formatDuration,
   formatLastPlayed,
+  formatMouseSensitivity,
   formatPlaytime,
   isPersonalizationEnabled,
   isPlaytimeTrackingEnabled,
@@ -21,6 +22,7 @@ import {
   recordGamePlaytime,
   recordGameSearch,
   resetTasteHistory,
+  sanitizeMouseSensitivity,
   summarizePlaytime,
   writeGamesSettings,
   type HistoryStorage,
@@ -454,12 +456,18 @@ test('local settings toggle playtime tracking, personalization, presence and cle
     voiceListen: true,
     voiceSpeak: false,
     micMode: 'ptt',
+    mouseSensitivity: 1,
   })
-  writeGamesSettings({ voiceListen: false, voiceSpeak: true, micMode: 'open' }, storage)
+  writeGamesSettings({ voiceListen: false, voiceSpeak: true, micMode: 'open', mouseSensitivity: 0.65 }, storage)
   assert.equal(readGamesSettings(storage).voiceListen, false)
   assert.equal(readGamesSettings(storage).voiceSpeak, true)
   assert.equal(readGamesSettings(storage).micMode, 'open')
-  writeGamesSettings({ voiceListen: true, voiceSpeak: false, micMode: 'ptt' }, storage)
+  assert.equal(readGamesSettings(storage).mouseSensitivity, 0.65)
+  assert.equal(formatMouseSensitivity(0.65), '0.65×')
+  assert.equal(sanitizeMouseSensitivity(0.01), 0.1)
+  assert.equal(sanitizeMouseSensitivity(99), 3)
+  assert.equal(sanitizeMouseSensitivity(Number.NaN), 1)
+  writeGamesSettings({ voiceListen: true, voiceSpeak: false, micMode: 'ptt', mouseSensitivity: 1 }, storage)
   assert.equal(isPlaytimeTrackingEnabled(storage), true)
   assert.equal(isPersonalizationEnabled(storage), true)
   assert.equal(isPresenceEnabled(storage), false)

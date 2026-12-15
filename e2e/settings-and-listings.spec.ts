@@ -154,6 +154,19 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await expect(page.locator('.game-row', { hasText: 'Orbit Arena' })).toContainText('4 sessions')
   await expect(page.locator('.game-row', { hasText: 'Star Catch' })).toContainText('20m')
 
+  // Mouse sensitivity slider adjusts, persists across reload, and resets cleanly.
+  const sensSlider = page.getByRole('slider', { name: 'Mouse sensitivity' })
+  await expect(sensSlider).toHaveValue('1')
+  await expect(page.locator('.sens-value')).toHaveText('1.00×')
+  await sensSlider.fill('0.65')
+  await expect(page.locator('.sens-value')).toHaveText('0.65×')
+  await page.reload()
+  await expect(page.getByRole('slider', { name: 'Mouse sensitivity' })).toHaveValue('0.65')
+  await expect(page.locator('.sens-value')).toHaveText('0.65×')
+  await page.locator('.sens-control button', { hasText: 'Reset' }).click()
+  await expect(page.getByRole('slider', { name: 'Mouse sensitivity' })).toHaveValue('1')
+  await expect(page.locator('.sens-value')).toHaveText('1.00×')
+
   // Clicking a played game in Settings opens its dedicated listing page showing playtime.
   await page.locator('.game-row a', { hasText: 'Star Catch' }).click()
   await expect(page).toHaveURL(

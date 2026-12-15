@@ -420,11 +420,21 @@ test('menus release pointer capture and in-game key swaps persist', async ({ pag
     await page.keyboard.press('Shift+Tab')
     await page.keyboard.press('c')
     await expect(controls).toBeVisible()
+    const sens = controls.getByRole('slider', { name: 'Mouse sensitivity' })
     const up = controls.getByRole('button', { name: /Move up/ })
     const down = controls.getByRole('button', { name: /Move down/ })
     if (!reload) {
+      await expect(sens).toHaveValue('1')
+      await sens.fill('0.5')
+      await expect(controls).toContainText('0.50×')
       await up.click()
       await page.keyboard.press('s')
+    } else {
+      await expect(sens).toHaveValue('0.5')
+      await expect(controls).toContainText('0.50×')
+      await controls.locator('.sens-reset').click()
+      await expect(sens).toHaveValue('1')
+      await expect(controls).toContainText('1.00×')
     }
     await expect(up.locator('kbd')).toHaveText('S')
     await expect(down.locator('kbd')).toHaveText('W')

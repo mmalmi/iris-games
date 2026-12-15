@@ -121,6 +121,7 @@ final class PlayerView: NSView {
   }
   var online = false
   var muted = false { didSet { audio?.mainMixerNode.outputVolume = muted ? 0 : 0.4 } }
+  var mouseSensitivity: Float = 1
   struct Multiplayer: Decodable {
     let detail, invite: String
     let connected: Bool
@@ -129,6 +130,7 @@ final class PlayerView: NSView {
   }
   func start(_ item: Game, mode: String, prefs: Preferences) {
     muted = prefs.muted
+    mouseSensitivity = prefs.mouse_sensitivity
     var saves = Library.store.appendingPathComponent("Saves")
     if let account = prefs.account { saves.appendPathComponent(account.npub) }
     game = item
@@ -322,8 +324,9 @@ final class PlayerView: NSView {
       inputWords[5] = UInt32(keys >> 32)
       inputWords[6] = UInt32(truncatingIfNeeded: edges)
       inputWords[7] = UInt32(edges >> 32)
-      inputWords[8] = (dx + pad.dx * Float(dt) * 0.8).bitPattern
-      inputWords[9] = (dy + pad.dy * Float(dt) * 0.8).bitPattern
+      let lookScale: Float = game.manifest.pointerLock ? mouseSensitivity : 1
+      inputWords[8] = (dx * lookScale + pad.dx * Float(dt) * 0.8).bitPattern
+      inputWords[9] = (dy * lookScale + pad.dy * Float(dt) * 0.8).bitPattern
       inputWords[10] = Float(point.x).bitPattern
       inputWords[11] = Float(point.y).bitPattern
       inputWords[12] = wheel.bitPattern

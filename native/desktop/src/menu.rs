@@ -21,6 +21,8 @@ pub enum Hit {
     SignOut,
     Sound,
     Peers,
+    SensitivityDown,
+    SensitivityUp,
     Join,
     Explore,
     Home,
@@ -110,6 +112,8 @@ fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
             [0., 297., width, 50.],
             "Use peers for store downloads",
         ),
+        (Hit::SensitivityDown, [width - 182., 361., 44., 38.], "-"),
+        (Hit::SensitivityUp, [width - 48., 361., 44., 38.], "+"),
     ];
     if prefs.profiles.len() > 1 || (prefs.account().is_none() && !prefs.profiles.is_empty()) {
         rows.push((
@@ -337,20 +341,35 @@ impl Layout {
             };
             p.text(x, 89., 22., WHITE, name, w);
             p.text(x, 124., 15., MUTED, detail, w);
+            p.rect([x, 355., w, 50.], PANEL);
+            p.text(x + 18., 370., 16., WHITE, "Mouse sensitivity", w - 220.);
+            p.text(
+                right - 126.,
+                370.,
+                16.,
+                MINT,
+                &format!("{:.2}×", prefs.mouse_sensitivity),
+                74.,
+            );
             for (hit, [l, t, width, height], label) in actions(lib, w) {
                 let primary =
                     hit == Hit::Switch || (hit == Hit::Create && prefs.account().is_none());
-                p.rect(
-                    [x + l, t, width, height],
-                    if primary { MINT } else { PANEL },
-                );
+                let is_step = matches!(hit, Hit::SensitivityDown | Hit::SensitivityUp);
+                let bg = if primary {
+                    MINT
+                } else if is_step {
+                    INK
+                } else {
+                    PANEL
+                };
+                p.rect([x + l, t, width, height], bg);
                 p.text(
-                    x + l + 18.,
+                    x + l + if is_step { 16. } else { 18. },
                     t + (height - 20.) / 2.,
                     16.,
                     if primary { INK } else { WHITE },
                     label,
-                    width - 22.,
+                    if is_step { 48. } else { width - 22. },
                 );
                 let on = match hit {
                     Hit::Sound => !prefs.muted,
@@ -368,10 +387,10 @@ impl Layout {
             }
             p.text(
                 x,
-                359.,
+                417.,
                 15.,
                 MUTED,
-                "With peers off, the store uses only relays and mirrors.",
+                "With peers off, the store uses only relays and mirrors. Use - / + to tune sensitivity.",
                 w,
             );
             let hint = if lib.notice.is_empty() {

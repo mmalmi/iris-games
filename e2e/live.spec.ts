@@ -8,6 +8,7 @@ import { verifyEvent, type Event } from 'nostr-tools/pure'
 import { WebSocket } from 'ws'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed.ts'
 import { makeWasmFiles } from '../tests/wasm-fixture.ts'
+import { GAMES_SITE_URL } from '../src/live/links.ts'
 
 // Disable LAN candidates so the loopback FIPS route carries the media.
 test.use({
@@ -205,7 +206,7 @@ for (const [visibility, game] of [
           const live = status('live')!
           expect(live.pubkey).toBe(host)
           expect(live.tags).toContainEqual(['d', peer])
-          expect(live.tags).toContainEqual(['r', link])
+          expect(live.tags).toContainEqual(['r', `${GAMES_SITE_URL}/${new URL(link).hash}`])
           expect(status('ended')!.created_at).toBeGreaterThan(live.created_at)
           const post = events().find((e) => e.kind === 1311)!
           expect(post.content).toBe(message)

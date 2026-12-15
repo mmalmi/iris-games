@@ -222,6 +222,11 @@ export function setMicMode(mode: MicMode): void {
   emit()
 }
 
+export function setMouseSensitivity(value: number): void {
+  settingsState = writeGamesSettings({ mouseSensitivity: value })
+  emit()
+}
+
 export function setPersonalizeForYou(enabled: boolean): void {
   settingsState = writeGamesSettings({ personalizeForYou: enabled })
   if (!enabled) {

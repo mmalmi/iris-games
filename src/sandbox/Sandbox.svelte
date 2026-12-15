@@ -5,7 +5,16 @@
   import { p2pActivity } from '../p2p-policy'
   import { canShortcut } from '../shortcuts'
   import Community from '../Community.svelte'
-  import { resolveGameMetaFromSearch, startPlaySession, type PlaySessionController } from '../playtime'
+  import {
+    DEFAULT_MOUSE_SENSITIVITY,
+    MOUSE_SENSITIVITY_MAX,
+    MOUSE_SENSITIVITY_MIN,
+    MOUSE_SENSITIVITY_STEP,
+    formatMouseSensitivity,
+    resolveGameMetaFromSearch,
+    startPlaySession,
+    type PlaySessionController,
+  } from '../playtime'
   import { readSavedViewer } from '../publisher-directory'
   import CopyLabel from '../CopyLabel.svelte'
   import Icon from '../Icon.svelte'
@@ -31,6 +40,7 @@
   import {
     gamePersonal,
     setMicMode,
+    setMouseSensitivity,
     setVoiceListen,
     setVoiceSpeak,
   } from '../game-linear-store'
@@ -176,6 +186,7 @@
   $: voiceListen = $gamePersonal.settings.voiceListen
   $: voiceSpeakSetting = $gamePersonal.settings.voiceSpeak
   $: micMode = $gamePersonal.settings.micMode
+  $: mouseSensitivity = $gamePersonal.settings.mouseSensitivity
   $: syncIndicatorMicMode(micMode)
   $: inMultiplayer = Boolean(bundle.spec.multiplayer && net && (netStatus === 'hosting' || netStatus === 'connected'))
   $: voiceMicWanted = Boolean(inMultiplayer && voiceSpeakSetting)
@@ -2002,6 +2013,15 @@
     rebuildKeyMap()
   }
 
+  function onMouseSensitivityInput(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setMouseSensitivity(Number(target.value))
+  }
+
+  function resetMouseSensitivity() {
+    setMouseSensitivity(DEFAULT_MOUSE_SENSITIVITY)
+  }
+
   function resetKeyBindings() {
     try {
       localStorage.removeItem(bindingsKey())
@@ -2530,6 +2550,7 @@
             const h = glCanvas.clientHeight || window.innerHeight
             const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
             const blocked = paused || minimized || netModalOpen
+            const lookScale = bundle.spec.pointerLock ? mouseSensitivity : 1
             const input: InputPacket = {
               width: Math.round(w),
               height: Math.round(h),
@@ -2544,8 +2565,8 @@
               keysHi: blocked ? 0 : keysHi,
               keysPressedLo: blocked ? 0 : pressedLo,
               keysPressedHi: blocked ? 0 : pressedHi,
-              mouseDx: blocked ? 0 : mouseDx,
-              mouseDy: blocked ? 0 : mouseDy,
+              mouseDx: blocked ? 0 : mouseDx * lookScale,
+              mouseDy: blocked ? 0 : mouseDy * lookScale,
               mouseX,
               mouseY,
               wheelY: blocked ? 0 : wheelY,
@@ -3493,6 +3514,30 @@
       Shift+Tab opens Iris Games. Use the Esc alias or Send Esc when the browser captures Esc.
     {/if}
   </p>
+  {#if bundle.spec.pointerLock}
+    <div class="sens-card">
+      <div class="sens-head">
+        <label for="sandbox-mouse-sensitivity">Mouse sensitivity</label>
+        <div class="sens-meta">
+          <span class="sens-val">{formatMouseSensitivity(mouseSensitivity)}</span>
+          {#if mouseSensitivity !== DEFAULT_MOUSE_SENSITIVITY}
+            <button type="button" class="sens-reset" onclick={resetMouseSensitivity}>Reset</button>
+          {/if}
+        </div>
+      </div>
+      <input
+        id="sandbox-mouse-sensitivity"
+        class="sens-range"
+        type="range"
+        aria-label="Mouse sensitivity"
+        min={MOUSE_SENSITIVITY_MIN}
+        max={MOUSE_SENSITIVITY_MAX}
+        step={MOUSE_SENSITIVITY_STEP}
+        value={mouseSensitivity}
+        oninput={onMouseSensitivityInput}
+      />
+    </div>
+  {/if}
   <div class="binds">
     <button
       class="bind-row"
@@ -4557,12 +4602,57 @@
     font-size: 13px;
     margin: 0 0 10px;
   }
+  .sens-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 14px;
+    margin: 10px 0 0;
+    border-radius: 12px;
+    border: 1px solid #ffffff1c;
+    background: #ffffff0a;
+  }
+  .sens-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 14px;
+  }
+  .sens-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sens-val {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: var(--green);
+  }
+  .sens-reset {
+    height: auto;
+    min-height: 0;
+    padding: 3px 9px;
+    border-radius: 8px;
+    border: 1px solid #ffffff28;
+    background: #080a16;
+    color: #d6daf0;
+    font: inherit;
+    font-size: 12px;
+    line-height: 1.25;
+    cursor: pointer;
+  }
+  .sens-range {
+    width: 100%;
+    accent-color: var(--green);
+    cursor: pointer;
+  }
   .binds {
     display: flex;
     flex-direction: column;
     gap: 8px;
     margin: 12px 0;
-    max-height: 46dvh;
+    max-height: 36dvh;
     overflow: auto;
   }
   .bind-row {

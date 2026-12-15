@@ -113,13 +113,17 @@ impl Game {
         size: (u32, u32),
         dpr: f32,
         locked: bool,
+        mouse_sensitivity: f32,
         pad: Option<&sdl3::gamepad::Gamepad>,
     ) -> Result<()> {
         let now = Instant::now();
         let dt = (now.duration_since(self.last).as_secs_f32() * 1000.).clamp(1., 100.);
         self.last = now;
         self.elapsed += f64::from(dt);
-        let packet = self.input.packet(size, dpr, self.elapsed, dt, locked, pad);
+        let scale = if self.capture { mouse_sensitivity } else { 1.0 };
+        let packet = self
+            .input
+            .packet(size, dpr, (self.elapsed, dt), locked, scale, pad);
         self.player.step_into(&packet, dt, &mut self.frame)
     }
 }
@@ -166,6 +170,14 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         }
         Hit::Sound => lib.settings.apply("sound")?,
         Hit::Peers => lib.settings.apply("peers")?,
+        Hit::SensitivityDown => {
+            let next = (lib.settings.prefs.mouse_sensitivity - 0.1).max(0.1);
+            lib.settings.apply(&format!("sensitivity:{next:.2}"))?;
+        }
+        Hit::SensitivityUp => {
+            let next = (lib.settings.prefs.mouse_sensitivity + 0.1).min(3.0);
+            lib.settings.apply(&format!("sensitivity:{next:.2}"))?;
+        }
         Hit::SignOut => lib.settings.apply("signout")?,
         Hit::Paste => bail!("Use Paste secret key in Settings"),
         Hit::Join => return Ok(lib.join()),
@@ -260,6 +272,8 @@ fn menu_event(
                 Key::Return | Key::KpEnter => Some(Hit::Switch),
                 Key::S => Some(Hit::Sound),
                 Key::P => Some(Hit::Peers),
+                Key::Minus | Key::Left => Some(Hit::SensitivityDown),
+                Key::Equals | Key::Right => Some(Hit::SensitivityUp),
                 Key::V
                     if keymod.intersects(
                         Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD,
@@ -721,6 +735,7 @@ fn main() -> Result<()> {
                 size,
                 dpr,
                 mouse.relative_mouse_mode(&window),
+                lib.settings.prefs.mouse_sensitivity,
                 pad.as_ref().filter(|_| focused),
             );
             let mut waiting = false;

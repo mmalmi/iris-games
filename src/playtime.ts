@@ -9,6 +9,21 @@ export const SESSION_GAP_SECONDS = 300
 
 export type MicMode = 'ptt' | 'open'
 
+export const MOUSE_SENSITIVITY_MIN = 0.1
+export const MOUSE_SENSITIVITY_MAX = 3.0
+export const MOUSE_SENSITIVITY_STEP = 0.05
+export const DEFAULT_MOUSE_SENSITIVITY = 1.0
+
+export function sanitizeMouseSensitivity(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_MOUSE_SENSITIVITY
+  const clamped = Math.min(MOUSE_SENSITIVITY_MAX, Math.max(MOUSE_SENSITIVITY_MIN, value))
+  return Math.round(clamped * 100) / 100
+}
+
+export function formatMouseSensitivity(value: number): string {
+  return `${sanitizeMouseSensitivity(value).toFixed(2)}×`
+}
+
 export interface GamesSettings {
   /** Record strictly active, non-idle gameplay time locally in this browser. */
   playtimeTracking: boolean
@@ -28,6 +43,8 @@ export interface GamesSettings {
   voiceSpeak: boolean
   /** Microphone activation mode across in-game voice, streams, and calls: push to talk or always on. */
   micMode: MicMode
+  /** Host multiplier applied to relative mouse look deltas for pointer-lock games on this device. */
+  mouseSensitivity: number
 }
 
 export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
@@ -40,6 +57,7 @@ export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   voiceListen: true,
   voiceSpeak: false,
   micMode: 'ptt',
+  mouseSensitivity: DEFAULT_MOUSE_SENSITIVITY,
 })
 
 const MAX_VIEWERS = 3
@@ -192,6 +210,7 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         parsed?.micMode === 'open' || parsed?.micMode === 'ptt'
           ? parsed.micMode
           : DEFAULT_GAMES_SETTINGS.micMode,
+      mouseSensitivity: sanitizeMouseSensitivity(parsed?.mouseSensitivity),
     }
   } catch {
     return { ...DEFAULT_GAMES_SETTINGS }
@@ -224,6 +243,10 @@ export function writeGamesSettings(
       typeof patch.voiceSpeak === 'boolean' ? patch.voiceSpeak : prev.voiceSpeak,
     micMode:
       patch.micMode === 'open' || patch.micMode === 'ptt' ? patch.micMode : prev.micMode,
+    mouseSensitivity:
+      patch.mouseSensitivity !== undefined
+        ? sanitizeMouseSensitivity(patch.mouseSensitivity)
+        : prev.mouseSensitivity,
   }
   if (storage) {
     try {

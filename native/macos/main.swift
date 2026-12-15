@@ -13,6 +13,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var status: PlayerView.Multiplayer?
   private var padTimer: Timer?
   private var lastButtons: UInt64 = 0
+  private weak var sensitivityLabel: NSTextField?
+  private var sensitivityDraft: Float?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
@@ -178,6 +180,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     NSPasteboard.general.setString(link, forType: .string)
     window.title = "Invite copied"
   }
+  @objc private func sensitivityChanged(_ sender: NSSlider) {
+    let stepped = (Float(sender.doubleValue) * 20).rounded() / 20
+    let clamped = min(3.0, max(0.1, stepped))
+    player?.mouseSensitivity = clamped
+    sensitivityDraft = clamped
+    sensitivityLabel?.stringValue = String(format: "%.2f×", clamped)
+  }
   @objc private func gameMenu() {
     guard let player, player.playing, let game = model.active else { return }
     player.playing = false
@@ -193,6 +202,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       "Shift+Tab   Game menu\n⌃⌘F   Full screen"
         + (game.manifest.pointerLock ? "\nEsc   Release mouse" : ""))
     alert.informativeText = info.filter { !$0.isEmpty }.joined(separator: "\n\n")
+    sensitivityDraft = nil
+    sensitivityLabel = nil
+    if game.manifest.pointerLock {
+      let box = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 42))
+      let heading = NSTextField(labelWithString: "Mouse sensitivity")
+      heading.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+      heading.frame = NSRect(x: 0, y: 24, width: 200, height: 16)
+      let readout = NSTextField(labelWithString: String(format: "%.2f×", player.mouseSensitivity))
+      readout.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+      readout.alignment = .right
+      readout.frame = NSRect(x: 200, y: 24, width: 80, height: 16)
+      let slider = NSSlider(
+        value: Double(player.mouseSensitivity), minValue: 0.1, maxValue: 3.0,
+        target: self, action: #selector(sensitivityChanged(_:)))
+      slider.frame = NSRect(x: 0, y: 0, width: 280, height: 20)
+      box.addSubview(heading)
+      box.addSubview(readout)
+      box.addSubview(slider)
+      alert.accessoryView = box
+      sensitivityLabel = readout
+    }
     var commands: [() -> Void] = []
     func button(_ title: String, action: @escaping () -> Void) {
       alert.addButton(withTitle: title)
@@ -207,6 +237,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     button("Return to library") { self.finish() }
     alert.beginSheetModal(for: window) { answer in
+      if let next = self.sensitivityDraft {
+        self.settings.update(String(format: "sensitivity:%.2f", next))
+      }
+      self.sensitivityDraft = nil
+      self.sensitivityLabel = nil
       let i = answer.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
       if commands.indices.contains(i) { commands[i]() }
       if self.player === player {

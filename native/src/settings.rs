@@ -15,6 +15,20 @@ use std::{
 use zeroize::Zeroizing;
 
 const MAX_PROFILES: usize = 32;
+pub const MOUSE_SENSITIVITY_MIN: f32 = 0.1;
+pub const MOUSE_SENSITIVITY_MAX: f32 = 3.0;
+pub const DEFAULT_MOUSE_SENSITIVITY: f32 = 1.0;
+
+pub fn sanitize_mouse_sensitivity(value: f32) -> f32 {
+    if !value.is_finite() {
+        return DEFAULT_MOUSE_SENSITIVITY;
+    }
+    (value.clamp(MOUSE_SENSITIVITY_MIN, MOUSE_SENSITIVITY_MAX) * 100.0).round() / 100.0
+}
+
+fn default_mouse_sensitivity() -> f32 {
+    DEFAULT_MOUSE_SENSITIVITY
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Profile {
@@ -31,13 +45,27 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
     pub profiles: Vec<Profile>,
     pub selected: Option<String>,
     pub muted: bool,
     pub disable_peers: bool,
+    #[serde(default = "default_mouse_sensitivity")]
+    pub mouse_sensitivity: f32,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            selected: None,
+            muted: false,
+            disable_peers: false,
+            mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
+        }
+    }
 }
 
 impl Preferences {
@@ -58,6 +86,7 @@ impl Preferences {
             prefs.selected.is_none() || prefs.account().is_some(),
             "Invalid selection"
         );
+        prefs.mouse_sensitivity = sanitize_mouse_sensitivity(prefs.mouse_sensitivity);
         Ok(prefs)
     }
 
@@ -168,6 +197,15 @@ impl Settings {
             "sound" => next.muted = !next.muted,
             "peers" => next.disable_peers = !next.disable_peers,
             "signout" => next.selected = None,
+            _ if command.starts_with("sensitivity:") => {
+                let value: f32 = command[12..]
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|v: &f32| v.is_finite())
+                    .context("Invalid mouse sensitivity")?;
+                next.mouse_sensitivity = sanitize_mouse_sensitivity(value);
+            }
             _ if command.starts_with("select:") => {
                 let npub = &command[7..];
                 ensure!(
@@ -267,6 +305,28 @@ mod tests {
         assert!(!text.contains("nsec") && !text.contains(&keys.secret_key().to_secret_hex()));
         let mut locked = Settings::open(dir.path(), true)?;
         assert!(locked.apply(&format!("select:{npub}")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mouse_sensitivity_defaults_clamps_persists_and_rejects_invalid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = Settings::open(dir.path(), true)?;
+        assert_eq!(s.prefs.mouse_sensitivity, DEFAULT_MOUSE_SENSITIVITY);
+        assert!(s.apply("sensitivity:nope").is_err());
+        assert!(s.apply("sensitivity:NaN").is_err());
+        s.apply("sensitivity:0.65")?;
+        assert!((s.prefs.mouse_sensitivity - 0.65).abs() < 1e-6);
+        let reloaded = Settings::open(dir.path(), true)?;
+        assert!((reloaded.prefs.mouse_sensitivity - 0.65).abs() < 1e-6);
+        s.apply("sensitivity:0.01")?;
+        assert!((s.prefs.mouse_sensitivity - MOUSE_SENSITIVITY_MIN).abs() < 1e-6);
+        s.apply("sensitivity:99")?;
+        assert!((s.prefs.mouse_sensitivity - MOUSE_SENSITIVITY_MAX).abs() < 1e-6);
+        std::fs::write(dir.path().join("settings.json"), r#"{"muted":true}"#)?;
+        let legacy = Settings::open(dir.path(), true)?;
+        assert!(legacy.prefs.muted);
+        assert_eq!(legacy.prefs.mouse_sensitivity, DEFAULT_MOUSE_SENSITIVITY);
         Ok(())
     }
 }

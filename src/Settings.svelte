@@ -10,8 +10,13 @@
   import { publisherDirectory, relationshipFor } from './publisher-directory'
   import { STORE_SORT_OPTIONS, type StoreGame, type StoreSort } from './store-catalog'
   import {
+    DEFAULT_MOUSE_SENSITIVITY,
+    MOUSE_SENSITIVITY_MAX,
+    MOUSE_SENSITIVITY_MIN,
+    MOUSE_SENSITIVITY_STEP,
     formatDuration,
     formatLastPlayed,
+    formatMouseSensitivity,
     listPlayedGames,
     summarizePlaytime,
   } from './playtime'
@@ -22,6 +27,7 @@
     removeGamePlaytime,
     setDesktopNotifications,
     setMicMode,
+    setMouseSensitivity,
     setP2PSharing,
     setPersonalizeForYou,
     setPlaytimeTracking,
@@ -74,6 +80,7 @@
   const voiceListenEnabled = $derived($gamePersonal.settings.voiceListen)
   const voiceSpeakEnabled = $derived($gamePersonal.settings.voiceSpeak)
   const micMode = $derived($gamePersonal.settings.micMode)
+  const mouseSensitivity = $derived($gamePersonal.settings.mouseSensitivity)
   let notifPermission = $state<BrowserNotificationPermission>(getNotificationPermission())
   let micPermission = $state<MediaPermissionState>('prompt')
   let p2pStatus = $state<P2PMeshStatus | null>(null)
@@ -187,6 +194,15 @@
 
   function changeMicMode(next: MicMode) {
     setMicMode(next)
+  }
+
+  function changeMouseSensitivity(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setMouseSensitivity(Number(target.value))
+  }
+
+  function resetMouseSensitivity() {
+    setMouseSensitivity(DEFAULT_MOUSE_SENSITIVITY)
   }
 
   async function handleClearBlockCache() {
@@ -428,6 +444,36 @@
             Visible to friends · Shares online status only (hides current game).
           {/if}
         </p>
+      </SettingsGroupItem>
+    </SettingsGroup>
+
+    <SettingsGroup title="Controls">
+      <SettingsGroupItem isLast={true}>
+        <div class="row stack-mobile">
+          <div class="row-copy">
+            <label for="settings-mouse-sensitivity"><strong>Mouse sensitivity</strong></label>
+            <span class="sub">
+              Scales look speed for pointer-lock 3D games on this device. Also available in the in-game Controls menu.
+            </span>
+          </div>
+          <div class="sens-control">
+            <input
+              id="settings-mouse-sensitivity"
+              class="sens-range"
+              type="range"
+              aria-label="Mouse sensitivity"
+              min={MOUSE_SENSITIVITY_MIN}
+              max={MOUSE_SENSITIVITY_MAX}
+              step={MOUSE_SENSITIVITY_STEP}
+              value={mouseSensitivity}
+              oninput={changeMouseSensitivity}
+            />
+            <span class="sens-value">{formatMouseSensitivity(mouseSensitivity)}</span>
+            {#if mouseSensitivity !== DEFAULT_MOUSE_SENSITIVITY}
+              <button type="button" class="ghost-btn" onclick={resetMouseSensitivity}>Reset</button>
+            {/if}
+          </div>
+        </div>
       </SettingsGroupItem>
     </SettingsGroup>
 
@@ -982,6 +1028,26 @@
     font-size: 13px;
     font-weight: 600;
     white-space: nowrap;
+  }
+
+  .sens-control {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 auto;
+  }
+  .sens-range {
+    width: 148px;
+    accent-color: var(--lime);
+    cursor: pointer;
+  }
+  .sens-value {
+    min-width: 44px;
+    text-align: right;
+    font-size: 13px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--lime);
   }
 
   .ghost-btn,

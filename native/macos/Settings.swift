@@ -11,6 +11,7 @@ struct Preferences: Decodable {
   var account: GameProfile? { profiles.first { $0.npub == selected } }
   var muted = false
   var disable_peers = false
+  var mouse_sensitivity: Float = 1
 }
 
 final class GameSettings: ObservableObject {
@@ -116,6 +117,29 @@ struct SettingsView: View {
           Toggle(
             "Game sound",
             isOn: Binding(get: { !settings.prefs.muted }, set: { _ in settings.update("sound") }))
+          VStack(alignment: .leading, spacing: 6) {
+            HStack {
+              Text("Mouse sensitivity")
+              Spacer()
+              Text(String(format: "%.2f×", settings.prefs.mouse_sensitivity))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+              if abs(settings.prefs.mouse_sensitivity - 1) > 0.001 {
+                Button("Reset") { settings.update("sensitivity:1.00") }
+                  .buttonStyle(.borderless)
+              }
+            }
+            Slider(
+              value: Binding(
+                get: { Double(settings.prefs.mouse_sensitivity) },
+                set: { next in
+                  if abs(Float(next) - settings.prefs.mouse_sensitivity) >= 0.005 {
+                    settings.update(String(format: "sensitivity:%.2f", next))
+                  }
+                }),
+              in: 0.1...3.0,
+              step: 0.05)
+          }
           Toggle(
             "Use peers for store downloads",
             isOn: Binding(
@@ -129,7 +153,7 @@ struct SettingsView: View {
         }
       }.formStyle(.grouped).toggleStyle(.switch)
     }
-    .frame(width: 460, height: 465)
+    .frame(width: 460, height: 525)
     .onDisappear { key = "" }
   }
 }

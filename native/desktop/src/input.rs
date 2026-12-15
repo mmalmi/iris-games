@@ -141,11 +141,15 @@ impl Input {
         &mut self,
         size: (u32, u32),
         dpr: f32,
-        ms: f64,
-        dt: f32,
+        (ms, dt): (f64, f32),
         locked: bool,
+        mouse_sensitivity: f32,
         pad: Option<&Gamepad>,
     ) -> [u8; 128] {
+        let mut delta = [
+            self.delta[0] * mouse_sensitivity,
+            self.delta[1] * mouse_sensitivity,
+        ];
         let (mut keys, mut buttons) = (0, 0);
         if let Some(pad) = pad {
             use Button::*;
@@ -177,8 +181,8 @@ impl Input {
                     keys |= bit(if value < 0. { negative } else { positive })
                 }
             }
-            self.delta[0] += axis(Axis::RightX) * dt;
-            self.delta[1] += axis(Axis::RightY) * dt;
+            delta[0] += axis(Axis::RightX) * dt;
+            delta[1] += axis(Axis::RightY) * dt;
             buttons = u32::from(axis(Axis::TriggerRight) > 0.25)
                 | (u32::from(axis(Axis::TriggerLeft) > 0.25) << 1);
         }
@@ -189,8 +193,7 @@ impl Input {
         }
         bytes[16..24].copy_from_slice(&(self.held | keys).to_le_bytes());
         bytes[24..32].copy_from_slice(&(self.pressed | (keys & !self.pad_keys)).to_le_bytes());
-        for (i, val) in self
-            .delta
+        for (i, val) in delta
             .into_iter()
             .chain(self.cursor)
             .chain([self.wheel])
@@ -222,12 +225,21 @@ fn short_taps_survive_one_frame_and_high_mask_is_aligned() {
         buttons: 1 << 8,
         ..Default::default()
     };
-    let mut next = || input.packet((320, 240), 1., 0., 16., true, None);
+    let mut next = || input.packet((320, 240), 1., (0., 16.), true, 1.0, None);
     let first = next();
     assert_eq!((first[12], first[24], first[53]), (37, 16, 1));
     let second = next();
     assert_eq!((second[24], second[53]), (0, 0));
     input.touch = true;
-    let touch = input.packet((320, 240), 1., 0., 16., false, None);
+    let touch = input.packet((320, 240), 1., (0., 16.), false, 1.0, None);
     assert_eq!(touch[12], 38);
+    input.delta = [20., -10.];
+    input.cursor = [100., 50.];
+    let scaled = input.packet((320, 240), 1., (0., 16.), true, 0.5, None);
+    let dx = f32::from_le_bytes(scaled[32..36].try_into().unwrap());
+    let dy = f32::from_le_bytes(scaled[36..40].try_into().unwrap());
+    let mx = f32::from_le_bytes(scaled[40..44].try_into().unwrap());
+    let my = f32::from_le_bytes(scaled[44..48].try_into().unwrap());
+    assert!((dx - 10.).abs() < 1e-6 && (dy + 5.).abs() < 1e-6);
+    assert!((mx - 100.).abs() < 1e-6 && (my - 50.).abs() < 1e-6);
 }
