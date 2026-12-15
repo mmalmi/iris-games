@@ -7,9 +7,14 @@
 char *iris_request(const char *action, const char *input, const char *library);
 void iris_string_free(char *);
 void *iris_open(void *view, const char *path, const char *saves, const char *mode,
-                const char *font, const char *expected_id, char **error);
+                const char *font, const char *expected_id, const void *settings, char **error);
 char *iris_frame(void *player, const uint8_t input[128], float dt, uint32_t width, uint32_t height, float scale, bool *has_audio, uint32_t *step_flags);
 char *iris_status(void *player);
+char *iris_host(void *player, const void *settings, const char *access, uint16_t max_players,
+                const char *title, const char *game_link);
+char *iris_set_max_players(void *player, uint16_t max_players);
+char *iris_disconnect(void *player);
+char *iris_parse_invite(const char *input, const char *current_link);
 char *iris_close(void *player);
 
 // The audio thread owns its own reference, independent of the window lifetime.

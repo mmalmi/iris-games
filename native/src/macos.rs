@@ -5,6 +5,7 @@ use crate::{
     app::{Player, resolve},
     audio::Mixer,
     frame::Frame,
+    net::{Access, HostOptions, JoinOptions},
     package::Package,
     renderer::Renderer,
 };
@@ -87,6 +88,7 @@ unsafe extern "C" fn iris_open(
     mode: *const c_char,
     font: *const c_char,
     expected: *const c_char,
+    settings: *const Settings,
     err: *mut Text,
 ) -> *mut Window {
     let result = guard(|| {
@@ -104,7 +106,14 @@ unsafe extern "C" fn iris_open(
             pkg.id == expected,
             "Game files changed. Import the folder again."
         );
-        let player = Player::new(pkg, Path::new(saves), mode)?;
+        let keys = if !mode.is_empty()
+            && let Some(s) = unsafe { settings.as_ref() }
+        {
+            s.signing_keys().ok().flatten()
+        } else {
+            None
+        };
+        let player = Player::new_with(pkg, Path::new(saves), mode, JoinOptions { keys })?;
         let font = std::fs::read(font).context("Could not load the game font")?;
         let instance = wgpu::Instance::default();
         let surface = unsafe {
@@ -158,10 +167,86 @@ unsafe extern "C" fn iris_frame(
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_status(window: *const Window) -> Text {
-    let status=unsafe{&*window}.player.status().map_or(Value::Null,|s|json!({
-        "connected":s.connected,"peers":s.peer_count,"invite":s.invite,"detail":s.detail,"role":s.role
-    }));
+    let status = unsafe { &*window }
+        .player
+        .status()
+        .map_or(Value::Null, |s| {
+            json!({
+                "connected": s.connected,
+                "peers": s.peer_count,
+                "maxPlayers": s.max_players,
+                "access": s.access,
+                "listed": s.listed,
+                "world": s.world,
+                "worldMode": s.world_mode,
+                "invite": s.invite,
+                "detail": s.detail,
+                "role": s.role,
+                "roster": s.peers,
+            })
+        });
     owned(status.to_string())
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_host(
+    window: *mut Window,
+    settings: *const Settings,
+    access: *const c_char,
+    max_players: u16,
+    title: *const c_char,
+    game_link: *const c_char,
+) -> Text {
+    error(guard(|| {
+        let win = unsafe { &mut *window };
+        let access = Access::parse(unsafe { string(access)? })?;
+        let title = unsafe { string(title)? }.to_owned();
+        let game_link = if game_link.is_null() {
+            None
+        } else {
+            let s = unsafe { string(game_link)? };
+            (!s.is_empty()).then(|| s.to_owned())
+        };
+        let keys = match unsafe { settings.as_ref() } {
+            Some(s) if access.requires_auth() => s.signing_keys()?,
+            Some(s) => s.signing_keys().ok().flatten(),
+            None => None,
+        };
+        win.player.host_live_with(HostOptions {
+            access,
+            max_players,
+            title,
+            game_link,
+            keys,
+        })
+    }))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_set_max_players(window: *mut Window, max_players: u16) -> Text {
+    error(guard(|| {
+        unsafe { &mut *window }.player.set_max_players(max_players)
+    }))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_disconnect(window: *mut Window) -> Text {
+    error(guard(|| unsafe { &mut *window }.player.stop_host()))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_parse_invite(input: *const c_char, current_link: *const c_char) -> Text {
+    let response = guard(|| {
+        let input = unsafe { string(input)? };
+        let current = if current_link.is_null() {
+            None
+        } else {
+            Some(unsafe { string(current_link)? })
+        };
+        let parsed = crate::address::parse_invite(input, current)?;
+        Ok(json!({ "token": parsed.token, "sameGame": parsed.same_game }))
+    });
+    owned(
+        response
+            .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+            .to_string(),
+    )
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_close(window: *mut Window) -> Text {

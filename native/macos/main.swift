@@ -104,6 +104,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     command("Search Games", #selector(find), "f")
     command("Add Game Folder…", #selector(addFolder), "o")
     command("Game Menu", #selector(gameMenu), "i")
+    command("Multiplayer…", #selector(openMultiplayer), "")
     command("Copy Invite", #selector(copyInvite), "k")
     command("Open in Browser", #selector(openBrowser), "b")
     command("Return to Library", #selector(back), "w")
@@ -167,18 +168,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if let link = model.active?.webLink { NSWorkspace.shared.open(link) }
   }
   @objc private func copyInvite() {
-    guard let status, status.canInvite else { return }
-    let link: String
-    if let url = model.active?.webLink {
-      link =
-        url.absoluteString + (url.absoluteString.contains("?") ? "&" : "?")
-        + status.invite.dropFirst()
-    } else {
-      link = status.invite
-    }
+    _ = copyCurrentInvite()
+  }
+  @discardableResult private func copyCurrentInvite() -> Bool {
+    guard let status = status ?? player?.currentStatus(), let game = model.active, status.canInvite
+    else { return false }
+    let link = formatShareInvite(game: game, invite: status.invite)
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(link, forType: .string)
     window.title = "Invite copied"
+    return true
   }
   @objc private func sensitivityChanged(_ sender: NSSlider) {
     let stepped = (Float(sender.doubleValue) * 20).rounded() / 20
@@ -229,7 +228,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       commands.append(action)
     }
     button("Resume") {}
-    if status?.canInvite == true { button("Copy invite") { self.copyInvite() } }
+    if game.manifest.multiplayer {
+      if status?.canInvite == true { button("Copy invite") { self.copyInvite() } }
+      button("Multiplayer…") { DispatchQueue.main.async { self.multiplayerMenu() } }
+    }
     if game.webLink != nil { button("Open in browser") { self.openBrowser() } }
     button(player.muted ? "Sound on" : "Mute") {
       self.settings.update("sound")
@@ -244,7 +246,92 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       self.sensitivityLabel = nil
       let i = answer.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
       if commands.indices.contains(i) { commands[i]() }
-      if self.player === player {
+      if self.player === player && self.window.attachedSheet == nil {
+        player.playing = true
+        self.window.makeFirstResponder(player)
+      }
+    }
+  }
+  private func switchMode(_ game: Game, mode: String) {
+    let saveError = player?.stop()
+    player = nil
+    status = nil
+    model.active = game
+    launch(game, mode)
+    if let saveError { model.error = saveError }
+  }
+  @objc private func openMultiplayer() { multiplayerMenu() }
+  private func multiplayerMenu() {
+    guard let player, let game = model.active, game.manifest.multiplayer,
+      window.attachedSheet == nil
+    else { return }
+    player.playing = false
+    let sheet = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 470, height: 340),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    sheet.appearance = NSAppearance(named: .darkAqua)
+    sheet.isReleasedWhenClosed = false
+    var afterClose: (() -> Void)?
+    let closeSheet = { [weak self, weak sheet] in
+      guard let self, let sheet else { return }
+      self.window.endSheet(sheet)
+    }
+    let root = MultiplayerView(
+      game: game,
+      settings: settings,
+      online: player.online,
+      statusProvider: { [weak player] in player?.currentStatus() },
+      onHost: { [weak self, weak player] access, maxPlayers in
+        guard let self, let player else { return "Game is not running." }
+        if game.manifest.netMode == "host" {
+          return player.hostLive(settings: self.settings, access: access, maxPlayers: maxPlayers)
+        }
+        afterClose = { self.switchMode(game, mode: "host") }
+        closeSheet()
+        return nil
+      },
+      onCreateWorld: { [weak self] in
+        afterClose = { self?.switchMode(game, mode: "world") }
+        closeSheet()
+      },
+      onSetMaxPlayers: { [weak player] limit in
+        player?.setMaxPlayers(limit)
+      },
+      onJoinToken: { [weak self] token in
+        afterClose = { self?.switchMode(game, mode: token) }
+        closeSheet()
+      },
+      onJoinLink: { [weak self] link in
+        afterClose = {
+          self?.finish()
+          self?.model.load(link)
+        }
+        closeSheet()
+      },
+      onCopyInvite: { [weak self] in self?.copyCurrentInvite() ?? false },
+      onDisconnect: { [weak self, weak player] in
+        guard let self, let player else { return nil }
+        let current = self.status ?? player.currentStatus()
+        if current?.world == false && current?.role == 1 {
+          if let failure = player.stopHosting() { return failure }
+          self.status = nil
+          self.window.title = game.manifest.title + "    ·    Shift+Tab for menu"
+          return nil
+        }
+        afterClose = { self.switchMode(game, mode: "") }
+        closeSheet()
+        return nil
+      },
+      onClose: closeSheet
+    )
+    let controller = NSHostingController(rootView: root)
+    controller.sizingOptions = [.preferredContentSize]
+    sheet.contentViewController = controller
+    sheet.setContentSize(controller.view.fittingSize)
+    window.beginSheet(sheet) { _ in
+      if let next = afterClose {
+        next()
+      } else if self.player === player {
         player.playing = true
         self.window.makeFirstResponder(player)
       }
@@ -255,6 +342,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     player = view
     view.onExit = { [weak self] error in self?.finish(error) }
     view.onMenu = { [weak self] in self?.gameMenu() }
+    view.onMultiplayer = { [weak self] in self?.multiplayerMenu() }
     view.onStatus = { [weak self] status in
       self?.status = status
       self?.window.title =
@@ -265,7 +353,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.titleVisibility = .visible
     window.contentView = view
     window.title = game.manifest.title + "    ·    Shift+Tab for menu"
-    view.start(game, mode: mode, prefs: settings.prefs)
+    view.start(game, mode: mode, settings: settings)
   }
   private func finish(_ message: String? = nil) {
     let saveError = player?.stop()

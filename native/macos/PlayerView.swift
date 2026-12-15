@@ -112,6 +112,7 @@ final class PlayerView: NSView {
   var game: Game!
   var onExit: ((String?) -> Void)?
   var onMenu: (() -> Void)?
+  var onMultiplayer: (() -> Void)?
   var onStatus: ((Multiplayer) -> Void)?
   var playing = true {
     didSet {
@@ -122,13 +123,22 @@ final class PlayerView: NSView {
   var online = false
   var muted = false { didSet { audio?.mainMixerNode.outputVolume = muted ? 0 : 0.4 } }
   var mouseSensitivity: Float = 1
-  struct Multiplayer: Decodable {
-    let detail, invite: String
-    let connected: Bool
-    let peers, role: Int
-    var canInvite: Bool { connected && (role == 1 || invite.hasPrefix("#world=")) }
+  struct Peer: Decodable, Identifiable {
+    let peerId: Int
+    let name: String
+    let pubkey: String?
+    let isHost: Bool
+    var id: Int { peerId }
   }
-  func start(_ item: Game, mode: String, prefs: Preferences) {
+  struct Multiplayer: Decodable {
+    let detail, invite, access, worldMode: String
+    let connected, listed, world: Bool
+    let peers, maxPlayers, role: Int
+    let roster: [Peer]
+    var canInvite: Bool { connected && (role == 1 || world || invite.hasPrefix("#world=")) }
+  }
+  func start(_ item: Game, mode: String, settings: GameSettings) {
+    let prefs = settings.prefs
     muted = prefs.muted
     mouseSensitivity = prefs.mouse_sensitivity
     var saves = Library.store.appendingPathComponent("Saves")
@@ -141,7 +151,7 @@ final class PlayerView: NSView {
     guard
       let p = iris_open(
         Unmanaged.passUnretained(self).toOpaque(), item.path,
-        saves.path, mode, font, item.id, &error)
+        saves.path, mode, font, item.id, settings.rawHandle, &error)
     else {
       onExit?(error.map(takeString) ?? "Could not open game")
       return
@@ -151,13 +161,20 @@ final class PlayerView: NSView {
     display = clock
     clock.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
     clock.add(to: .main, forMode: .common)
-    if online {
+    if online { enableBackgroundStepping() }
+    audioAttempted = false
+    window?.makeFirstResponder(self)
+  }
+  private func enableBackgroundStepping() {
+    if backgroundActivity == nil {
       // Prevent macOS App Nap, timer coalescing, and idle system sleep while hosting/connected,
       // and keep stepping if CADisplayLink stops while minimized or hidden.
       backgroundActivity = ProcessInfo.processInfo.beginActivity(
         options: [.userInitiated, .latencyCritical],
         reason: "Keeping Iris Games multiplayer session active"
       )
+    }
+    if backgroundTimer == nil {
       lastStepWall = CACurrentMediaTime()
       let fallback = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
         guard let self, self.online, self.player != nil else { return }
@@ -170,30 +187,59 @@ final class PlayerView: NSView {
       RunLoop.main.add(fallback, forMode: .common)
       backgroundTimer = fallback
     }
-    audioAttempted = false
-    window?.makeFirstResponder(self)
   }
-  func updateFocus(_ focused: Bool) {
-    last = nil
-    if !focused { clearInput() }
-    // A connected player must keep stepping for other participants.
-    if !online { display?.isPaused = !focused || !playing }
-  }
-  deinit {
-    backgroundTimer?.invalidate()
-    if let activity = backgroundActivity {
-      ProcessInfo.processInfo.endActivity(activity)
-    }
-  }
-  @discardableResult func stop() -> String? {
-    display?.invalidate()
-    display = nil
+  private func disableBackgroundStepping() {
     backgroundTimer?.invalidate()
     backgroundTimer = nil
     if let activity = backgroundActivity {
       ProcessInfo.processInfo.endActivity(activity)
       backgroundActivity = nil
     }
+  }
+  func currentStatus() -> Multiplayer? {
+    guard let player else { return nil }
+    let data = Data(takeString(iris_status(player)).utf8)
+    return try? JSONDecoder().decode(Multiplayer.self, from: data)
+  }
+  func hostLive(settings: GameSettings, access: String, maxPlayers: Int) -> String? {
+    guard let player, let game else { return "Game is not running." }
+    let limit = UInt16(max(2, min(64, maxPlayers)))
+    if let failure = iris_host(
+      player, settings.rawHandle, access, limit, game.manifest.title, game.link)
+    {
+      return takeString(failure)
+    }
+    online = true
+    enableBackgroundStepping()
+    nextStatus = 0
+    display?.isPaused = false
+    if let status = currentStatus() { onStatus?(status) }
+    return nil
+  }
+  func setMaxPlayers(_ maxPlayers: Int) -> String? {
+    guard let player else { return nil }
+    let limit = UInt16(max(2, min(64, maxPlayers)))
+    return iris_set_max_players(player, limit).map(takeString)
+  }
+  func stopHosting() -> String? {
+    guard let player else { return nil }
+    if let failure = iris_disconnect(player) { return takeString(failure) }
+    online = false
+    disableBackgroundStepping()
+    updateFocus(window?.isKeyWindow == true)
+    return nil
+  }
+  func updateFocus(_ focused: Bool) {
+    last = nil
+    if !focused { clearInput() }
+    // A connected player must keep stepping for other participants.
+    display?.isPaused = !online && (!focused || !playing)
+  }
+  deinit { disableBackgroundStepping() }
+  @discardableResult func stop() -> String? {
+    display?.invalidate()
+    display = nil
+    disableBackgroundStepping()
     clearInput()
     audio?.stop()
     audio = nil
@@ -316,8 +362,9 @@ final class PlayerView: NSView {
     inputWords[0] = UInt32(bounds.width)
     inputWords[1] = UInt32(bounds.height)
     inputWords[2] = Float(scale).bitPattern
+    let mpFlag: UInt32 = game.manifest.multiplayer ? 16 : 0
     if active {
-      inputWords[3] = 4 | (captured ? 1 : 0) | 32
+      inputWords[3] = 4 | (captured ? 1 : 0) | mpFlag | 32
       let keys = held | pad.keys
       let edges = pressed | (pad.keys & ~previousPad)
       inputWords[4] = UInt32(truncatingIfNeeded: keys)
@@ -333,6 +380,8 @@ final class PlayerView: NSView {
       inputWords[13] = buttons | pad.buttons | ((clicked | (pad.buttons & ~previousTriggers)) << 8)
       inputWords[14] = pad.x.bitPattern
       inputWords[15] = pad.y.bitPattern
+    } else {
+      inputWords[3] = mpFlag
     }
     previousPad = pad.keys
     previousTriggers = pad.buttons
@@ -354,6 +403,7 @@ final class PlayerView: NSView {
     }
     if let failure { onExit?(takeString(failure)); return }
     if active && (stepFlags & 16) != 0 { onExit?(nil); return }
+    if active && (stepFlags & 8) != 0 && game.manifest.multiplayer { onMultiplayer?() }
     if hasAudio && !audioAttempted {
       audioAttempted = true
       audio = startAudio(player, muted: muted)

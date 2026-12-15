@@ -38,7 +38,11 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         SurfaceView surface = new SurfaceView(this);
         surface.getHolder().addCallback(this);
         root.addView(surface,MATCH,MATCH);
-        controls = new Controls(this, getIntent().getStringExtra("touch"), ui.density);
+        controls = new Controls(
+            this,
+            getIntent().getStringExtra("touch"),
+            getIntent().getBooleanExtra("multiplayer", false),
+            ui.density);
         root.addView(controls,MATCH,MATCH);
         status = ui.label("Starting " + title + "…",16,WHITE,true);
         status.setGravity(Gravity.CENTER);

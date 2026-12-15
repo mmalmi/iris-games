@@ -137,12 +137,14 @@ impl Input {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn packet(
         &mut self,
         size: (u32, u32),
         dpr: f32,
         (ms, dt): (f64, f32),
         locked: bool,
+        multiplayer: bool,
         mouse_sensitivity: f32,
         pad: Option<&Gamepad>,
     ) -> [u8; 128] {
@@ -187,7 +189,11 @@ impl Input {
                 | (u32::from(axis(Axis::TriggerLeft) > 0.25) << 1);
         }
         let mut bytes = [0; 128];
-        let flags = 4 | 32 | (u32::from(self.touch) << 1) | u32::from(locked);
+        let flags = 4
+            | 32
+            | (u32::from(multiplayer) << 4)
+            | (u32::from(self.touch) << 1)
+            | u32::from(locked);
         for (i, num) in [size.0, size.1, dpr.to_bits(), flags].iter().enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&num.to_le_bytes());
         }
@@ -225,17 +231,17 @@ fn short_taps_survive_one_frame_and_high_mask_is_aligned() {
         buttons: 1 << 8,
         ..Default::default()
     };
-    let mut next = || input.packet((320, 240), 1., (0., 16.), true, 1.0, None);
+    let mut next = || input.packet((320, 240), 1., (0., 16.), true, false, 1.0, None);
     let first = next();
     assert_eq!((first[12], first[24], first[53]), (37, 16, 1));
     let second = next();
     assert_eq!((second[24], second[53]), (0, 0));
     input.touch = true;
-    let touch = input.packet((320, 240), 1., (0., 16.), false, 1.0, None);
-    assert_eq!(touch[12], 38);
+    let touch = input.packet((320, 240), 1., (0., 16.), false, true, 1.0, None);
+    assert_eq!(touch[12], 38 | 16);
     input.delta = [20., -10.];
     input.cursor = [100., 50.];
-    let scaled = input.packet((320, 240), 1., (0., 16.), true, 0.5, None);
+    let scaled = input.packet((320, 240), 1., (0., 16.), true, false, 0.5, None);
     let dx = f32::from_le_bytes(scaled[32..36].try_into().unwrap());
     let dy = f32::from_le_bytes(scaled[36..40].try_into().unwrap());
     let mx = f32::from_le_bytes(scaled[40..44].try_into().unwrap());

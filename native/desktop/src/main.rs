@@ -99,6 +99,7 @@ struct Game {
     start_audio: bool,
     title: String,
     capture: bool,
+    multiplayer: bool,
     link: String,
     input: Input,
     frame: Frame,
@@ -110,13 +111,15 @@ impl Game {
     fn new(
         launch: Launch,
         saved: &Path,
+        join: iris_games::net::JoinOptions,
         sdl: &sdl3::Sdl,
         smoke: bool,
         muted: bool,
     ) -> Result<Self> {
         let title = launch.package.manifest.title.clone();
         let capture = launch.package.manifest.pointer_lock;
-        let player = Player::new(launch.package, saved, &launch.mode)?;
+        let multiplayer = launch.package.manifest.multiplayer;
+        let player = Player::new_with(launch.package, saved, &launch.mode, join)?;
         let sleep_guard = (!smoke && player.status().is_some()).then(power::SleepGuard::acquire);
         let audio = if muted {
             None
@@ -134,6 +137,7 @@ impl Game {
         Ok(Self {
             title,
             capture,
+            multiplayer,
             player,
             audio,
             _sleep_guard: sleep_guard,
@@ -175,9 +179,15 @@ impl Game {
         self.last = now;
         self.elapsed += f64::from(dt);
         let scale = if self.capture { mouse_sensitivity } else { 1.0 };
-        let packet = self
-            .input
-            .packet(size, dpr, (self.elapsed, dt), locked, scale, pad);
+        let packet = self.input.packet(
+            size,
+            dpr,
+            (self.elapsed, dt),
+            locked,
+            self.multiplayer,
+            scale,
+            pad,
+        );
         self.player.step_into(&packet, dt, &mut self.frame)
     }
 }
@@ -796,9 +806,15 @@ fn main() -> Result<()> {
             redraw |= !lib.busy();
         }
         if let Some(next) = launch.take() {
+            let join = if !next.mode.is_empty() {
+                iris_games::net::JoinOptions::for_settings(&lib.settings)
+            } else {
+                Default::default()
+            };
             match Game::new(
                 next,
                 &lib.settings.prefs.saves(&saves),
+                join,
                 &sdl,
                 smoke,
                 lib.settings.prefs.muted,
@@ -826,6 +842,7 @@ fn main() -> Result<()> {
             last_dpr = w as f32 / size.0 as f32;
         }
         let mut quit_game = false;
+        let mut open_multiplayer = false;
         if let Some(active) = game.as_mut() {
             let online = active.player.status().is_some();
             if !should_step_game(focused, visible, online, smoke) {
@@ -858,6 +875,15 @@ fn main() -> Result<()> {
                 if focused && visible && !smoke && active.frame.flags & 16 != 0 {
                     quit_game = true;
                     return Ok(());
+                }
+                if focused && visible && !smoke && active.multiplayer && active.frame.flags & 8 != 0
+                {
+                    if let Some(link) = active.invite() {
+                        let _ = video.clipboard().set_clipboard_text(&link);
+                        tooltip = Some(Instant::now());
+                    } else if active.player.status().is_none() {
+                        open_multiplayer = true;
+                    }
                 }
                 if active.start_audio
                     && (!active.frame.cues.is_empty() || !active.frame.pcm.is_empty())
@@ -951,12 +977,26 @@ fn main() -> Result<()> {
                 launch = lib.play(0, "")?;
             }
         }
-        if quit_game {
+        if quit_game || open_multiplayer {
+            let mut mp_title = None;
             if let Some(mut g) = game.take() {
+                if open_multiplayer {
+                    mp_title = Some(g.title.clone());
+                }
                 let result = g.player.save();
                 lib.home()?;
                 if let Err(e) = result {
                     lib.notice = e.to_string()
+                }
+            }
+            if let Some(title) = mp_title {
+                if let Some(i) = lib.games.iter().position(|g| g.title == title) {
+                    lib.selected = i;
+                }
+                if lib.notice.is_empty() {
+                    lib.notice =
+                        "Select Host to start a session, or paste an invite link or #join= code and press Enter."
+                            .into();
                 }
             }
             tooltip = None;

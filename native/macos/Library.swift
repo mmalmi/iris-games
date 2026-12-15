@@ -12,7 +12,13 @@ struct Manifest: Codable {
   let pointerLock: Bool
   let multiplayer: Bool
   let netMode: String
+  let maxPlayers: Int?
   let controls: [Control]
+
+  var effectiveMaxPlayers: Int {
+    let ceiling = netMode == "mesh" ? 9 : 64
+    return min(ceiling, maxPlayers ?? ceiling)
+  }
 }
 struct Game: Identifiable, Codable {
   let id: String
@@ -48,6 +54,10 @@ struct Activity: Decodable {
   let title, kind, detail: String
   let url: String?
   let expires: UInt64
+  let host: String?
+  let access: String?
+  let players: Int?
+  let maxPlayers: Int?
 }
 struct Response: Decodable {
   let activity: [Activity]?
@@ -173,21 +183,25 @@ final class Library: ObservableObject {
   func localInvite(_ game: Game) {
     let prompt = NSAlert()
     prompt.messageText = "Join " + game.manifest.title
-    prompt.informativeText = "Paste the room code from a player with the same game files."
-    let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-    field.placeholderString = game.manifest.netMode == "host" ? "#join=…" : "#world=…"
+    prompt.informativeText = "Paste an invite link or room code from another player."
+    let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+    field.placeholderString = game.manifest.netMode == "host" ? "Invite link or #join=…" : "World link or #world=…"
     prompt.accessoryView = field
     prompt.window.initialFirstResponder = field
     prompt.addButton(withTitle: "Continue")
     prompt.addButton(withTitle: "Cancel")
     guard prompt.runModal() == .alertFirstButtonReturn else { return }
-    let token = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    let prefix = game.manifest.netMode == "host" ? "#join=" : "#world="
-    guard token.hasPrefix(prefix), token.utf8.count <= 160 else {
-      error = "Expected a room code starting with " + prefix
-      return
+    let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    switch parseInvite(raw, currentLink: game.link) {
+    case .token(let token, let sameGame):
+      if sameGame {
+        join = (game, token)
+      } else {
+        load(raw)
+      }
+    case .failure(let message):
+      error = message
     }
-    join = (game, token)
   }
   private static func executableAvailable() -> Bool {
     var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)

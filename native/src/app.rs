@@ -4,7 +4,7 @@ use crate::{
     audio::Mixer,
     catalog,
     frame::{Frame, Texture},
-    net::{Session, Status},
+    net::{HostOptions, JoinOptions, Session, Status},
     package::Package,
     runtime::Runtime,
     store::Reader,
@@ -56,6 +56,10 @@ pub struct Player {
     engine: Option<Runtime>,
     save_path: PathBuf,
     network: Option<Session>,
+    seed: u32,
+    multiplayer: bool,
+    net_mode: String,
+    max_players: u16,
     pending: Vec<Texture>,
     last_save: Instant,
     dirty: bool,
@@ -63,18 +67,44 @@ pub struct Player {
 }
 impl Player {
     pub fn new(package: Package, saves: &Path, mode: &str) -> Result<Self> {
+        Self::new_with(package, saves, mode, JoinOptions::default())
+    }
+    pub fn new_with(package: Package, saves: &Path, mode: &str, join: JoinOptions) -> Result<Self> {
         let seed = rand::random();
         let info = &package.manifest;
+        let multiplayer = info.multiplayer;
+        let net_mode = info.net_mode.clone();
+        let ceiling = if net_mode == "mesh" { 9 } else { 64 };
+        let max_players = info
+            .max_players
+            .unwrap_or(ceiling)
+            .min(ceiling)
+            .clamp(2, 64);
         let network = if mode.is_empty() {
             None
         } else {
-            ensure!(info.multiplayer, "This game is single player");
-            Some(if info.net_mode != "host" {
-                Session::world((mode != "host").then_some(mode), info.net_mode == "elected")?
+            ensure!(multiplayer, "This game is single player");
+            let elected = net_mode != "mesh";
+            Some(if mode == "world" {
+                Session::world(None, elected)?
+            } else if mode.starts_with("#world=") {
+                Session::world(Some(mode), elected)?
+            } else if mode.starts_with("#join=") {
+                Session::join_with(mode, join)?
+            } else if net_mode != "host" {
+                Session::world((mode != "host").then_some(mode), elected)?
             } else if mode == "host" {
-                Session::host(seed)?
+                Session::host_with(
+                    seed,
+                    HostOptions {
+                        max_players,
+                        title: info.title.clone(),
+                        keys: join.keys,
+                        ..HostOptions::default()
+                    },
+                )?
             } else {
-                Session::join(mode)?
+                Session::join_with(mode, join)?
             })
         };
         let save_path = saves.join(&package.id);
@@ -83,6 +113,10 @@ impl Player {
             engine: None,
             save_path,
             network,
+            seed,
+            multiplayer,
+            net_mode,
+            max_players,
             pending: vec![],
             last_save: Instant::now(),
             dirty: false,
@@ -92,6 +126,40 @@ impl Player {
             player.start(seed, 0)?
         }
         Ok(player)
+    }
+    pub fn host_live(&mut self) -> Result<()> {
+        self.host_live_with(HostOptions {
+            max_players: self.max_players,
+            ..HostOptions::default()
+        })
+    }
+    pub fn host_live_with(&mut self, mut options: HostOptions) -> Result<()> {
+        ensure!(self.multiplayer, "This game is single player");
+        ensure!(
+            self.net_mode == "host",
+            "Shared worlds restart in multiplayer mode"
+        );
+        ensure!(self.network.is_none(), "Multiplayer is already active");
+        options.max_players = options.max_players.clamp(2, self.max_players);
+        self.save()?;
+        self.network = Some(Session::host_with(self.seed, options)?);
+        Ok(())
+    }
+    pub fn set_max_players(&self, limit: u16) -> Result<()> {
+        let net = self.network.as_ref().context("Multiplayer is not active")?;
+        net.set_max_players(limit.clamp(2, self.max_players));
+        Ok(())
+    }
+    pub fn stop_host(&mut self) -> Result<()> {
+        let Some(status) = self.status() else {
+            return Ok(());
+        };
+        ensure!(
+            !status.world && status.role == 1,
+            "Only a host session can return to solo directly"
+        );
+        self.network = None;
+        Ok(())
     }
     fn start(&mut self, seed: u32, role: u32) -> Result<()> {
         // A shared room must not receive the player's local single-player save.
@@ -134,22 +202,29 @@ impl Player {
     }
     pub fn step_into(&mut self, input: &[u8; 128], dt: f32, frame: &mut Frame) -> Result<()> {
         let mut bytes = *input;
+        if !self.multiplayer {
+            let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) & !(1 << 4);
+            bytes[12..16].copy_from_slice(&flags.to_le_bytes());
+        }
         if let Some(status) = self.status() {
             if let Some(error) = status.error {
                 bail!("{error}")
             }
             if !status.connected {
-                frame.clear();
-                return Ok(());
-            }
-            if self.engine.is_none() {
-                self.start(status.seed, status.role)?
-            }
-            for (slot, value) in [status.role, status.peer_id, status.peer_count, 1]
-                .into_iter()
-                .enumerate()
-            {
-                bytes[64 + 4 * slot..68 + 4 * slot].copy_from_slice(&value.to_le_bytes());
+                if self.engine.is_none() {
+                    frame.clear();
+                    return Ok(());
+                }
+            } else {
+                if self.engine.is_none() {
+                    self.start(status.seed, status.role)?
+                }
+                for (slot, value) in [status.role, status.peer_id, status.peer_count, 1]
+                    .into_iter()
+                    .enumerate()
+                {
+                    bytes[64 + 4 * slot..68 + 4 * slot].copy_from_slice(&value.to_le_bytes());
+                }
             }
         }
         let dt = if dt.is_finite() {
@@ -243,6 +318,104 @@ mod tests {
             assert_eq!(read(&mut player)?.unwrap(), [0; 4]);
         }
         assert_eq!(std::fs::read(file)?, b"solo");
+        Ok(())
+    }
+
+    #[test]
+    fn multiplayer_menu_flag_is_scoped_to_multiplayer_games() -> Result<()> {
+        // Mirror input flags bit 4 (16) into STEP_OPEN_MULTIPLAYER (8) when present.
+        let module = guest(
+            "",
+            r#"(if (i32.and (i32.load (i32.const 140)) (i32.const 16))
+                   (then (return (i32.const 9))))"#,
+            "",
+        );
+        let saves = tempfile::tempdir()?;
+        let mut input = [0u8; 128];
+        input[12..16].copy_from_slice(&(4u32 | 16).to_le_bytes());
+        input[24..28].copy_from_slice(&1u32.to_le_bytes());
+
+        let solo_pkg = Package::from_files(BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"Solo","objective":"B"}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module.clone()),
+        ]))?;
+        let mut solo = Player::new(solo_pkg, saves.path(), "")?;
+        assert_eq!(solo.step(&input, 16.0)?.flags, 1);
+        assert!(solo.host_live().is_err());
+
+        let mp_pkg = Package::from_files(BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"MP","objective":"B","multiplayer":true}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module),
+        ]))?;
+        let mut mp = Player::new(mp_pkg, saves.path(), "")?;
+        assert_eq!(mp.step(&input, 16.0)?.flags, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn live_host_upgrade_preserves_running_wasm_and_transitions_role() -> Result<()> {
+        // Track step count in guest memory at 1024; write (step_count << 8) | net_role
+        // into scene word 0 (offset 256) so we can verify state survives solo -> host -> solo.
+        let module = guest(
+            "",
+            r#"(local $n i32)
+               (local.set $n (i32.add (i32.load (i32.const 1024)) (i32.const 1)))
+               (i32.store (i32.const 1024) (local.get $n))
+               (i32.store (i32.const 256)
+                 (i32.or (i32.shl (local.get $n) (i32.const 8))
+                         (i32.load (i32.const 192))))"#,
+            "",
+        );
+        let saves = tempfile::tempdir()?;
+        let pkg = Package::from_files(BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"Quake","objective":"Arena","multiplayer":true,"maxPlayers":16}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module),
+        ]))?;
+        let mut player = Player::new(pkg, saves.path(), "")?;
+        let mut input = [0u8; 128];
+        input[12..16].copy_from_slice(&(4u32 | 16).to_le_bytes());
+
+        let f1 = player.step(&input, 16.0)?;
+        assert_eq!(f1.scene[0], 1 << 8); // step 1, ROLE_SOLO
+
+        player.host_live()?;
+        assert_eq!(player.status().unwrap().max_players, 16);
+        player.set_max_players(8)?;
+        assert_eq!(player.status().unwrap().max_players, 8);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut hosted_word = 0u32;
+        while Instant::now() < deadline {
+            let f = player.step(&input, 16.0)?;
+            if (f.scene[0] & 0xff) == 1 {
+                hosted_word = f.scene[0];
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(hosted_word & 0xff, 1, "expected live ROLE_HOST transition");
+        assert!(
+            (hosted_word >> 8) >= 2,
+            "expected running WASM instance state to be preserved"
+        );
+
+        player.stop_host()?;
+        let after = player.step(&input, 16.0)?;
+        assert_eq!(
+            after.scene[0] & 0xff,
+            0,
+            "expected live return to ROLE_SOLO"
+        );
+        assert_eq!(after.scene[0] >> 8, (hosted_word >> 8) + 1);
         Ok(())
     }
 }

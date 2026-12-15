@@ -15,12 +15,21 @@ const CHAT: u16 = 1311;
 const REACTION: u16 = 7;
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Row {
     kind: &'static str,
     title: String,
     detail: String,
     url: String,
     expires: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    players: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_players: Option<u8>,
 }
 
 fn named<'a>(e: &'a Event, key: &'a str) -> impl Iterator<Item = &'a [String]> {
@@ -109,6 +118,10 @@ fn presence(e: &Event, now: u64) -> Option<Row> {
         detail: crate::names::fallback(e.pubkey),
         url: format!("{ORIGIN}#/{npub}"),
         expires: expires(e, now, 180)?,
+        host: None,
+        access: None,
+        players: None,
+        max_players: None,
     })
 }
 
@@ -138,7 +151,7 @@ fn session(e: &Event, now: u64) -> Option<Row> {
     let slots = one(e, "players")?;
     let players = slots.get(1)?.parse::<u8>().ok()?;
     let capacity = slots.get(2)?.parse::<u8>().ok()?;
-    if !(2..=9).contains(&capacity) || !(1..capacity).contains(&players) {
+    if !(2..=64).contains(&capacity) || !(1..capacity).contains(&players) {
         return None;
     }
     let raw = tag(e, "game")?;
@@ -163,12 +176,21 @@ fn session(e: &Event, now: u64) -> Option<Row> {
         "{ORIGIN}#/{}/play?{params}join={host}.{secret}",
         game.path()
     );
+    let host_label = if anonymous {
+        "Anonymous host".into()
+    } else {
+        crate::names::fallback(e.pubkey)
+    };
     Some(Row {
         kind: "session",
         title: title.into(),
         detail: format!("{access} · {players}/{capacity} players"),
         url,
         expires: expires(e, now, 150)?,
+        host: Some(host_label),
+        access: Some(access),
+        players: Some(players),
+        max_players: Some(capacity),
     })
 }
 
@@ -198,6 +220,10 @@ fn stream(e: &Event, now: u64) -> Option<(String, Row)> {
             detail: "Live now".into(),
             url: format!("{ORIGIN}#watch={host}.{id}"),
             expires: expires(e, now, LIVE_TTL)?,
+            host: None,
+            access: None,
+            players: None,
+            max_players: None,
         },
     ))
 }
@@ -291,6 +317,10 @@ fn chat(streams: &BTreeMap<String, Row>, events: &[Event], now: u64) -> Vec<Row>
                 detail,
                 url: stream.url.clone(),
                 expires: end.min(stream.expires),
+                host: None,
+                access: None,
+                players: None,
+                max_players: None,
             });
             if rows.len() == 40 {
                 return rows;

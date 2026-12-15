@@ -191,6 +191,13 @@ impl Settings {
         })
     }
 
+    pub fn signing_keys(&self) -> Result<Option<Keys>> {
+        let Some(selected) = self.prefs.selected.as_deref() else {
+            return Ok(None);
+        };
+        Ok(Some(self.vault.get(selected)?))
+    }
+
     pub fn apply(&mut self, command: &str) -> Result<()> {
         let mut next = self.prefs.clone();
         match command {

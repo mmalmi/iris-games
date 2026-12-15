@@ -10,12 +10,17 @@ use fips_core::{
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU16, Ordering},
+};
 use tokio::sync::{mpsc, watch};
 
+pub mod announce;
 mod codec;
 mod room;
 mod world;
+pub use announce::{Access, HostOptions, JoinOptions};
 use world::World;
 #[cfg(test)]
 mod tests;
@@ -32,22 +37,40 @@ const MAX_MESSAGE: usize = 65_000;
 const MAX_INBOX_PACKETS: usize = 4096;
 const SEEDS: [&str; 2] = ["wss://fips2.iris.to/fips", "wss://fips1.iris.to/fips"];
 
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerInfo {
+    pub peer_id: u16,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
+    pub is_host: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Status {
     pub role: u32,
     pub peer_id: u32,
     pub peer_count: u32,
+    pub max_players: u16,
+    pub access: String,
+    pub listed: bool,
+    pub world: bool,
+    pub world_mode: String,
     pub connected: bool,
     pub seed: u32,
     pub invite: String,
     pub detail: String,
+    pub peers: Vec<PeerInfo>,
     pub error: Option<String>,
 }
 
 pub struct Session {
     status: watch::Receiver<Status>,
+    status_tx: watch::Sender<Status>,
     inbox: Arc<Mutex<Inbox>>,
     outbox: mpsc::Sender<Vec<u8>>,
+    max_players: Arc<AtomicU16>,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
 
@@ -129,11 +152,19 @@ fn parse_invite(fragment: &str) -> Result<(PeerIdentity, &str)> {
 
 impl Session {
     pub fn host(seed: u32) -> Result<Self> {
-        Self::start(seed, None, game_config())
+        Self::host_with(seed, HostOptions::default())
+    }
+
+    pub fn host_with(seed: u32, options: HostOptions) -> Result<Self> {
+        Self::start_host(seed, options, game_config())
     }
 
     pub fn join(fragment: &str) -> Result<Self> {
-        Self::start(0, Some(fragment), game_config())
+        Self::join_with(fragment, JoinOptions::default())
+    }
+
+    pub fn join_with(fragment: &str, options: JoinOptions) -> Result<Self> {
+        Self::start_join(fragment, options, game_config())
     }
 
     pub fn world(fragment: Option<&str>, elected: bool) -> Result<Self> {
@@ -142,50 +173,140 @@ impl Session {
         Self::start_world(identity, world, game_config())
     }
 
+    pub fn set_max_players(&self, limit: u16) {
+        let clamped = limit.clamp(2, 64);
+        self.max_players.store(clamped, Ordering::Relaxed);
+        self.status_tx.send_modify(|s| s.max_players = clamped);
+    }
+
     fn start_world(identity: Identity, world: World, config: Config) -> Result<Self> {
+        let max_players = if world.elected { 64 } else { 9 };
         let status = Status {
             role: if world.elected { 0 } else { 3 },
             peer_id: if world.elected { 0 } else { world.writer },
             peer_count: 0,
+            max_players,
+            access: "link".into(),
+            listed: false,
+            world: true,
+            world_mode: if world.elected {
+                "elected".into()
+            } else {
+                "mesh".into()
+            },
             seed: world.seed,
             invite: world.invite.clone(),
             connected: false,
             detail: "Finding world peers…".into(),
+            peers: Vec::new(),
             error: None,
         };
-        Self::launch(identity, status, None, world.tag, Some(world), config)
+        let room_opts = room::RoomOptions {
+            access: Access::Link,
+            max_players: Arc::new(AtomicU16::new(max_players)),
+            keys: None,
+            publisher: None,
+        };
+        Self::launch(
+            identity,
+            status,
+            None,
+            world.tag,
+            Some(world),
+            room_opts,
+            config,
+        )
     }
 
+    #[cfg(test)]
     fn start(seed: u32, fragment: Option<&str>, config: Config) -> Result<Self> {
+        match fragment {
+            Some(link) => Self::start_join(link, JoinOptions::default(), config),
+            None => Self::start_host(seed, HostOptions::default(), config),
+        }
+    }
+
+    fn start_host(seed: u32, options: HostOptions, config: Config) -> Result<Self> {
+        if options.access.requires_auth() && options.keys.is_none() {
+            bail!("Sign in in Settings to host a follows or friends-of-friends session.");
+        }
         let identity = Identity::generate();
-        let host;
-        let invite = match fragment {
-            Some(link) => {
-                host = Some(parse_invite(link)?.0);
-                link.to_owned()
-            }
-            None => {
-                host = None;
-                let mut secret = [0; 24];
-                rand::rngs::OsRng.fill_bytes(&mut secret);
-                format!("#join={}.{}", identity.pubkey_full(), hex::encode(secret))
-            }
+        let mut secret_bytes = [0; 24];
+        rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
+        let secret = hex::encode(secret_bytes);
+        let peer_full = identity.pubkey_full().to_string();
+        let invite = format!("#join={peer_full}.{secret}");
+        let publisher = announce::Publisher::new(&options, peer_full, secret.clone())?;
+        let digest = Sha256::digest(format!("iris-games/p2p/v1/{secret}"));
+        let mut tag = [0; 16];
+        tag.copy_from_slice(&digest[..16]);
+        let max_players = options.max_players.clamp(2, 64);
+        let status = Status {
+            role: 1,
+            peer_id: 0,
+            peer_count: 0,
+            max_players,
+            access: options.access.as_str().into(),
+            listed: false,
+            world: false,
+            world_mode: String::new(),
+            seed,
+            invite,
+            connected: false,
+            detail: if options.access.requires_auth() {
+                "Checking follows…".into()
+            } else {
+                "Connecting…".into()
+            },
+            peers: Vec::new(),
+            error: None,
         };
-        let secret = parse_invite(&invite)?.1;
+        let room_opts = room::RoomOptions {
+            access: options.access,
+            max_players: Arc::new(AtomicU16::new(max_players)),
+            keys: options.keys,
+            publisher,
+        };
+        Self::launch(identity, status, None, tag, None, room_opts, config)
+    }
+
+    fn start_join(fragment: &str, options: JoinOptions, config: Config) -> Result<Self> {
+        let identity = Identity::generate();
+        let (host_peer, secret) = parse_invite(fragment)?;
         let digest = Sha256::digest(format!("iris-games/p2p/v1/{secret}"));
         let mut tag = [0; 16];
         tag.copy_from_slice(&digest[..16]);
         let status = Status {
-            role: if host.is_some() { 2 } else { 1 },
+            role: 2,
             peer_id: 0,
             peer_count: 0,
-            seed,
-            invite,
+            max_players: 64,
+            access: "link".into(),
+            listed: false,
+            world: false,
+            world_mode: String::new(),
+            seed: 0,
+            invite: fragment.to_owned(),
             connected: false,
             detail: "Connecting…".to_string(),
+            peers: Vec::new(),
             error: None,
         };
-        Self::launch(identity, status, host, tag, None, config)
+        let room_opts = room::RoomOptions {
+            access: Access::Link,
+            max_players: Arc::new(AtomicU16::new(64)),
+            keys: options.keys,
+            publisher: None,
+        };
+        Self::launch(
+            identity,
+            status,
+            Some(host_peer),
+            tag,
+            None,
+            room_opts,
+            config,
+        )
     }
 
     fn launch(
@@ -194,9 +315,14 @@ impl Session {
         host: Option<PeerIdentity>,
         tag: [u8; 16],
         world: Option<World>,
+        room_opts: room::RoomOptions,
         config: Config,
     ) -> Result<Self> {
+        let max_players = room_opts.max_players.clone();
+        let local_full = identity.pubkey_full().to_string();
+        let local_addr = local_full.get(2..).unwrap_or(&local_full).to_owned();
         let (sender, status) = watch::channel(initial);
+        let status_tx = sender.clone();
         let (outbox, outgoing) = mpsc::channel(64);
         let (stop, closed) = tokio::sync::oneshot::channel();
         let inbox = Arc::new(Mutex::new(Inbox::default()));
@@ -209,10 +335,24 @@ impl Session {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let result = runtime.block_on(async {
+                    let allowed = if host.is_none() && room_opts.access.requires_auth() {
+                        let keys = room_opts.keys.as_ref().context(
+                            "Sign in in Settings to host a follows or friends-of-friends session.",
+                        )?;
+                        let set =
+                            announce::AllowedPeers::load(keys.public_key(), room_opts.access).await;
+                        sender.send_modify(|s| s.detail = "Connecting…".into());
+                        Some(set)
+                    } else {
+                        None
+                    };
                     let endpoint = bind(identity, config)
                         .await
                         .context("Could not start multiplayer.")?;
-                    let mut room = room::Room::new(&endpoint, &sender, received, host, tag, world);
+                    let mut room = room::Room::new(
+                        &endpoint, &sender, received, host, tag, local_addr, world, room_opts,
+                        allowed,
+                    );
                     let result = room.run(outgoing, closed).await;
                     room.close().await;
                     let _ = endpoint.shutdown().await;
@@ -222,14 +362,17 @@ impl Session {
                     sender.send_modify(|s| {
                         s.connected = false;
                         s.peer_count = 0;
+                        s.listed = false;
                         s.error = Some(error.to_string());
                     });
                 }
             })?;
         Ok(Self {
             status,
+            status_tx,
             inbox,
             outbox,
+            max_players,
             _stop: stop,
         })
     }

@@ -18,7 +18,7 @@ final class Controls extends View {
         KEYCODE_J,KEYCODE_P,KEYCODE_T,KEYCODE_SLASH,KEYCODE_PERIOD,KEYCODE_COMMA,KEYCODE_GRAVE
     };
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final boolean pad;
+    private final boolean pad, multiplayer;
     private final float scale;
     private int stick = -1, pointer = -1, jump = -1;
     private long held, pressed, direction;
@@ -26,9 +26,10 @@ final class Controls extends View {
     private float dx,dy,x,y,moveX,moveY;
     final ByteBuffer packet = ByteBuffer.allocateDirect(128).order(ByteOrder.LITTLE_ENDIAN);
 
-    Controls(Context app, String touch, float scale) {
+    Controls(Context app, String touch, boolean multiplayer, float scale) {
         super(app);
         this.scale = scale;
+        this.multiplayer = multiplayer;
         pad = "dpad".equals(touch) || "fps".equals(touch);
         setWillNotDraw(!pad);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
@@ -126,7 +127,7 @@ final class Controls extends View {
     }
     synchronized void snapshot(int width, int height, long nanos) {
         packet.putInt(0,Math.round(width/scale)).putInt(4,Math.round(height/scale))
-              .putFloat(8,scale).putInt(12,6 | 32).putLong(16,held|direction).putLong(24,pressed)
+              .putFloat(8,scale).putInt(12,6 | (multiplayer ? 16 : 0) | 32).putLong(16,held|direction).putLong(24,pressed)
               .putFloat(32,dx).putFloat(36,dy).putFloat(40,x).putFloat(44,y)
               .putInt(52,buttons | (clicks << 8)).putFloat(56,moveX).putFloat(60,moveY)
               .putDouble(80,nanos/1e6);

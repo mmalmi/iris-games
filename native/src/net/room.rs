@@ -1,6 +1,10 @@
+use super::announce::{
+    Access, AllowedPeers, Publisher, decode_peer_proof, encode_peer_proof, sign_auth_proof,
+    sign_identity_proof, verify_auth_proof,
+};
 use super::codec::{self, Codec, half, packet};
 use super::{
-    Inbox, MAX_MESH_PEERS, MAX_MESSAGE, MAX_PEERS, PORT, Status,
+    Inbox, MAX_MESH_PEERS, MAX_MESSAGE, MAX_PEERS, PORT, PeerInfo, Status,
     world::{World, parse_peer},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -8,7 +12,13 @@ use fips_core::{
     FipsEndpoint, PeerIdentity,
     config::{ConnectPolicy, PeerConfig},
 };
-use std::sync::{Arc, Mutex};
+use nostr::{Event, Keys, PublicKey};
+use rand::RngCore;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU16, Ordering},
+};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -18,14 +28,74 @@ const LEAVE: u8 = 3;
 const PING: u8 = 4;
 const PONG: u8 = 5;
 const AUTH_CHALLENGE: u8 = 9;
+const AUTH_PROOF: u8 = 10;
 const AUTH_REJECT: u8 = 11;
+const PEER_PROOF: u8 = 12;
 const PEER_LEFT: u8 = 15;
+const ROSTER: u8 = 16;
+
+const AUTH_NONCE_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING_AUTH: usize = 64;
+const ANNOUNCE_HEARTBEAT: Duration = Duration::from_secs(45);
+const ANNOUNCE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+pub(super) struct RoomOptions {
+    pub access: Access,
+    pub max_players: Arc<AtomicU16>,
+    pub keys: Option<Keys>,
+    pub publisher: Option<Publisher>,
+}
 
 struct Peer {
     key: PeerIdentity,
     id: u16,
     seen: Instant,
     codec: Codec,
+    pubkey: Option<String>,
+    proof: Option<Event>,
+}
+
+fn xonly_addr(key: PeerIdentity) -> String {
+    let full = key.pubkey_full().to_string();
+    full.get(2..).unwrap_or(&full).to_owned()
+}
+
+fn peer_display_name(peer_id: u16, pubkey: Option<&str>, is_host: bool) -> String {
+    if let Some(hex) = pubkey
+        && let Ok(pk) = PublicKey::from_hex(hex)
+    {
+        return crate::names::fallback(pk);
+    }
+    if is_host {
+        "Host".into()
+    } else {
+        format!("Guest {peer_id}")
+    }
+}
+
+fn clean_reason(body: &[u8]) -> String {
+    let raw = std::str::from_utf8(&body[..body.len().min(160)]).unwrap_or("");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "The host declined this session.".into()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 pub(super) struct Room<'a> {
@@ -33,6 +103,8 @@ pub(super) struct Room<'a> {
     status: &'a watch::Sender<Status>,
     inbox: Arc<Mutex<Inbox>>,
     tag: [u8; 16],
+    tag_hex: String,
+    local_addr: String,
     host: Option<PeerIdentity>,
     peers: Vec<Peer>,
     next_id: u16,
@@ -41,23 +113,51 @@ pub(super) struct Room<'a> {
     last_snapshot: Option<Instant>,
     world: Option<World>,
     last_dial: Option<Instant>,
+    access: Access,
+    max_players: Arc<AtomicU16>,
+    last_max_players: u16,
+    keys: Option<Keys>,
+    host_proof: Option<Event>,
+    allowed: Option<AllowedPeers>,
+    pending_auth: HashMap<[u8; 32], (String, Instant)>,
+    last_auth_proof: Option<Vec<u8>>,
+    client_roster: BTreeMap<u16, PeerInfo>,
+    publisher: Option<Publisher>,
+    last_announce: Option<Instant>,
+    announce_dirty: Option<Instant>,
 }
 
 impl<'a> Room<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         endpoint: &'a FipsEndpoint,
         status: &'a watch::Sender<Status>,
         inbox: Arc<Mutex<Inbox>>,
         host: Option<PeerIdentity>,
         tag: [u8; 16],
+        local_addr: String,
         world: Option<World>,
+        options: RoomOptions,
+        allowed: Option<AllowedPeers>,
     ) -> Self {
+        let tag_hex = hex::encode(tag);
+        let host_proof = if host.is_none() && world.is_none() {
+            options
+                .keys
+                .as_ref()
+                .and_then(|k| sign_identity_proof(k, &tag_hex, "host", &local_addr, None).ok())
+        } else {
+            None
+        };
+        let last_max_players = options.max_players.load(Ordering::Relaxed).clamp(2, 64);
         Self {
             endpoint,
             status,
             inbox,
-            host,
             tag,
+            tag_hex,
+            local_addr,
+            host,
             peers: Vec::new(),
             next_id: 1,
             started: Instant::now(),
@@ -65,7 +165,125 @@ impl<'a> Room<'a> {
             last_snapshot: None,
             world,
             last_dial: None,
+            access: options.access,
+            max_players: options.max_players,
+            last_max_players,
+            keys: options.keys,
+            host_proof,
+            allowed,
+            pending_auth: HashMap::new(),
+            last_auth_proof: None,
+            client_roster: BTreeMap::new(),
+            publisher: options.publisher,
+            last_announce: None,
+            announce_dirty: None,
         }
+    }
+
+    fn max_peers(&self) -> usize {
+        usize::from(self.max_players.load(Ordering::Relaxed).clamp(2, 64) - 1).min(MAX_PEERS)
+    }
+
+    fn spawn_announce(&mut self, ended: bool) {
+        let Some(publisher) = self.publisher.clone() else {
+            return;
+        };
+        let players = (self.peers.len() + 1).min(64) as u16;
+        let max_players = self.max_players.load(Ordering::Relaxed).clamp(2, 64);
+        let status = self.status.clone();
+        self.last_announce = Some(Instant::now());
+        self.announce_dirty = None;
+        tokio::spawn(async move {
+            let ok = publisher.publish(players, max_players, ended).await;
+            if !ended && ok {
+                status.send_modify(|s| s.listed = true);
+            }
+        });
+    }
+
+    fn sync_roster(&self) {
+        let peers = if self.host.is_some() && self.world.is_none() {
+            self.client_roster.values().cloned().collect()
+        } else {
+            self.peers
+                .iter()
+                .map(|p| PeerInfo {
+                    peer_id: p.id,
+                    name: peer_display_name(p.id, p.pubkey.as_deref(), false),
+                    pubkey: p.pubkey.clone(),
+                    is_host: false,
+                })
+                .collect()
+        };
+        let count = self.peers.len() as u32;
+        self.status.send_modify(|s| {
+            s.peer_count = count;
+            s.peers = peers;
+        });
+    }
+
+    async fn send_roster_to(&self, to: PeerIdentity) {
+        if let Some(proof) = &self.host_proof
+            && let Ok(pkt) = encode_peer_proof(0, proof)
+        {
+            self.control(to, PEER_PROOF, &pkt).await;
+        }
+        for other in &self.peers {
+            if other.key.pubkey_bytes() != to.pubkey_bytes()
+                && let Some(proof) = &other.proof
+                && let Ok(pkt) = encode_peer_proof(other.id, proof)
+            {
+                self.control(to, PEER_PROOF, &pkt).await;
+            }
+        }
+    }
+
+    async fn broadcast_roster(&self) {
+        let mut ids = Vec::with_capacity(self.peers.len() * 2);
+        for p in &self.peers {
+            ids.extend_from_slice(&p.id.to_le_bytes());
+        }
+        for p in &self.peers {
+            self.control(p.key, ROSTER, &ids).await;
+        }
+    }
+
+    async fn admit_host_peer(&mut self, key: PeerIdentity, pubkey: Option<String>) -> Result<()> {
+        let existing = self
+            .peers
+            .iter()
+            .position(|p| p.key.pubkey_bytes() == key.pubkey_bytes());
+        let idx = if let Some(i) = existing {
+            let peer = &mut self.peers[i];
+            peer.seen = Instant::now();
+            if peer.pubkey.is_none() && pubkey.is_some() {
+                peer.pubkey = pubkey;
+                self.sync_roster();
+            }
+            i
+        } else {
+            if self.peers.len() >= self.max_peers() || self.next_id == u16::MAX {
+                self.control(key, AUTH_REJECT, b"This session is full.")
+                    .await;
+                return Ok(());
+            }
+            let i = self.peers.len();
+            self.add(key, self.next_id, pubkey)?;
+            self.next_id += 1;
+            self.try_direct().await;
+            self.announce_dirty = Some(Instant::now());
+            i
+        };
+        let peer_id = self.peers[idx].id;
+        let mut welcome = [0; 6];
+        welcome[..2].copy_from_slice(&peer_id.to_le_bytes());
+        welcome[2..].copy_from_slice(&self.status.borrow().seed.to_le_bytes());
+        self.control(key, WELCOME, &welcome).await;
+        if self.world.is_none() {
+            self.send_roster_to(key).await;
+            self.broadcast_roster().await;
+        }
+        Ok(())
     }
 
     pub async fn run(
@@ -89,6 +307,7 @@ impl<'a> Room<'a> {
                 s.connected = true;
                 s.detail = "Hosting".into();
             });
+            self.spawn_announce(false);
         }
         let mut batch = Vec::new();
         let mut timer = tokio::time::interval(Duration::from_millis(100));
@@ -120,7 +339,7 @@ impl<'a> Room<'a> {
         }
         let kind = data[16];
         let body = &data[17..];
-        let mut index = self
+        let index = self
             .peers
             .iter()
             .position(|p| p.key.pubkey_bytes() == key.pubkey_bytes());
@@ -143,7 +362,7 @@ impl<'a> Room<'a> {
                     if self.peers.len() >= MAX_MESH_PEERS || self.next_id == u16::MAX {
                         return Ok(());
                     }
-                    self.add(from.unwrap(), self.next_id)?;
+                    self.add(from.unwrap(), self.next_id, None)?;
                     self.next_id += 1;
                     self.try_direct().await;
                 }
@@ -157,24 +376,75 @@ impl<'a> Room<'a> {
             if key.pubkey_bytes() != host.pubkey_bytes() {
                 return Ok(());
             }
+            let host_addr = xonly_addr(host);
             if index.is_none() {
                 match kind {
-                    AUTH_CHALLENGE => {
-                        bail!("This host requires sign-in. Choose a link-only session.")
+                    AUTH_CHALLENGE if body.len() == 65 => {
+                        if self.last_auth_proof.is_some() {
+                            return Ok(());
+                        }
+                        let access_label = if body[0] == 1 {
+                            "follows-only"
+                        } else {
+                            "friends-of-friends"
+                        };
+                        let Ok(nonce) = std::str::from_utf8(&body[1..]) else {
+                            return Ok(());
+                        };
+                        if !nonce
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        {
+                            return Ok(());
+                        }
+                        let Some(keys) = &self.keys else {
+                            bail!(
+                                "Sign in with Nostr in Settings to join this {access_label} session."
+                            );
+                        };
+                        let proof = sign_auth_proof(keys, nonce, &host_addr, &self.local_addr)?;
+                        self.control(host, AUTH_PROOF, &proof).await;
+                        self.last_auth_proof = Some(proof);
+                        self.last_hello = Some(Instant::now());
                     }
-                    AUTH_REJECT => bail!("The host declined this session."),
+                    AUTH_REJECT => bail!("{}", clean_reason(body)),
                     WELCOME if body.len() == 6 && !matches!(half(body), 0 | u16::MAX) => {
                         let seed = u32::from_le_bytes(body[2..6].try_into().unwrap());
                         if self.world.as_ref().is_some_and(|w| w.seed != seed) {
                             return Ok(());
                         }
-                        self.add(host, 0)?;
+                        let assigned = half(body);
+                        self.last_auth_proof = None;
+                        self.client_roster.clear();
+                        self.client_roster.insert(
+                            0,
+                            PeerInfo {
+                                peer_id: 0,
+                                name: "Host".into(),
+                                pubkey: None,
+                                is_host: true,
+                            },
+                        );
+                        self.add(host, 0, None)?;
                         self.status.send_modify(|s| {
-                            s.peer_id = half(body) as u32;
+                            s.peer_id = assigned as u32;
                             s.seed = seed;
                             s.connected = true;
                             s.detail = "Connected".into();
                         });
+                        if let Some(keys) = &self.keys
+                            && self.world.is_none()
+                            && let Ok(ev) = sign_identity_proof(
+                                keys,
+                                &self.tag_hex,
+                                "peer",
+                                &self.local_addr,
+                                Some(&host_addr),
+                            )
+                            && let Ok(pkt) = encode_peer_proof(assigned, &ev)
+                        {
+                            self.control(host, PEER_PROOF, &pkt).await;
+                        }
                         // Offer a direct path only to an authenticated host, after admission.
                         self.try_direct().await;
                     }
@@ -183,45 +453,196 @@ impl<'a> Room<'a> {
                 return Ok(());
             }
         } else if kind == HELLO && (body.is_empty() || self.world.is_some()) {
-            if index.is_none() {
-                if self.peers.len() >= MAX_PEERS || self.next_id == u16::MAX {
+            if index.is_some() {
+                return self.admit_host_peer(key, None).await;
+            }
+            if self.world.is_none() && self.access.requires_auth() {
+                if self.peers.len() >= self.max_peers() || self.next_id == u16::MAX {
                     self.control(key, AUTH_REJECT, b"This session is full.")
                         .await;
                     return Ok(());
                 }
-                index = Some(self.peers.len());
-                self.add(key, self.next_id)?;
-                self.next_id += 1;
-                self.try_direct().await;
+                let raw_key = key.pubkey_bytes();
+                let nonce = match self.pending_auth.get(&raw_key) {
+                    Some((n, at)) if at.elapsed() < AUTH_NONCE_TTL - Duration::from_secs(5) => {
+                        n.clone()
+                    }
+                    _ => {
+                        if self.pending_auth.len() >= MAX_PENDING_AUTH {
+                            self.pending_auth
+                                .retain(|_, (_, at)| at.elapsed() <= AUTH_NONCE_TTL);
+                            if self.pending_auth.len() >= MAX_PENDING_AUTH
+                                && let Some(&oldest) = self
+                                    .pending_auth
+                                    .iter()
+                                    .min_by_key(|(_, (_, at))| *at)
+                                    .map(|(k, _)| k)
+                            {
+                                self.pending_auth.remove(&oldest);
+                            }
+                        }
+                        let mut bytes = [0u8; 32];
+                        rand::rngs::OsRng.fill_bytes(&mut bytes);
+                        let n = hex::encode(bytes);
+                        self.pending_auth
+                            .insert(raw_key, (n.clone(), Instant::now()));
+                        n
+                    }
+                };
+                let mut payload = Vec::with_capacity(65);
+                payload.push(self.access.challenge_byte());
+                payload.extend_from_slice(nonce.as_bytes());
+                self.control(key, AUTH_CHALLENGE, &payload).await;
+                return Ok(());
             }
-            let peer = &mut self.peers[index.unwrap()];
-            peer.seen = Instant::now();
-            let mut welcome = [0; 6];
-            welcome[..2].copy_from_slice(&peer.id.to_le_bytes());
-            welcome[2..].copy_from_slice(&self.status.borrow().seed.to_le_bytes());
-            self.control(key, WELCOME, &welcome).await;
-            return Ok(());
+            return self.admit_host_peer(key, None).await;
+        } else if kind == AUTH_PROOF && self.world.is_none() {
+            if index.is_some() {
+                return self.admit_host_peer(key, None).await;
+            }
+            let raw_key = key.pubkey_bytes();
+            let Some((nonce, created)) = self.pending_auth.remove(&raw_key) else {
+                self.control(
+                    key,
+                    AUTH_REJECT,
+                    b"Authentication expired. Try joining again.",
+                )
+                .await;
+                return Ok(());
+            };
+            if created.elapsed() > AUTH_NONCE_TTL {
+                self.control(
+                    key,
+                    AUTH_REJECT,
+                    b"Authentication expired. Try joining again.",
+                )
+                .await;
+                return Ok(());
+            }
+            let peer_addr = xonly_addr(key);
+            let pubkey = match verify_auth_proof(body, &nonce, &self.local_addr, &peer_addr) {
+                Ok(pk) => pk,
+                Err(e) => {
+                    self.control(key, AUTH_REJECT, e.to_string().as_bytes())
+                        .await;
+                    return Ok(());
+                }
+            };
+            let allowed = match &self.allowed {
+                Some(set) => set.check(&pubkey),
+                None => Err("Host social graph unavailable."),
+            };
+            if let Err(reason) = allowed {
+                self.control(key, AUTH_REJECT, reason.as_bytes()).await;
+                return Ok(());
+            }
+            return self.admit_host_peer(key, Some(pubkey)).await;
         }
         let Some(index) = index else { return Ok(()) };
-        let peer = &mut self.peers[index];
-        peer.seen = Instant::now();
+        self.peers[index].seen = Instant::now();
         match kind {
             LEAVE => self.remove(index).await?,
             PING if self.host.is_none() => self.control(key, PONG, &[]).await,
+            ROSTER
+                if self.host.is_some()
+                    && self.world.is_none()
+                    && body.len() <= MAX_PEERS * 2
+                    && body.len().is_multiple_of(2) =>
+            {
+                let my_id = self.status.borrow().peer_id as u16;
+                for &chunk in body.as_chunks::<2>().0 {
+                    let pid = u16::from_le_bytes(chunk);
+                    if pid != 0 && pid != my_id && self.client_roster.len() < MAX_PEERS {
+                        self.client_roster.entry(pid).or_insert_with(|| PeerInfo {
+                            peer_id: pid,
+                            name: format!("Guest {pid}"),
+                            pubkey: None,
+                            is_host: false,
+                        });
+                    }
+                }
+                self.sync_roster();
+            }
+            PEER_LEFT if self.host.is_some() && self.world.is_none() && body.len() >= 2 => {
+                let pid = half(body);
+                if self.client_roster.remove(&pid).is_some() {
+                    self.sync_roster();
+                }
+            }
+            PEER_PROOF if self.world.is_none() => {
+                if let Some(host) = self.host {
+                    let host_addr = xonly_addr(host);
+                    let pid = if body.len() >= 2 {
+                        half(body)
+                    } else {
+                        return Ok(());
+                    };
+                    let is_host = pid == 0;
+                    if let Some((_, pk, _)) = decode_peer_proof(
+                        body,
+                        &self.tag_hex,
+                        if is_host { "host" } else { "peer" },
+                        is_host.then_some(host_addr.as_str()),
+                        (!is_host).then_some(host_addr.as_str()),
+                    ) {
+                        self.client_roster.insert(
+                            pid,
+                            PeerInfo {
+                                peer_id: pid,
+                                name: peer_display_name(pid, Some(&pk), is_host),
+                                pubkey: Some(pk),
+                                is_host,
+                            },
+                        );
+                        self.sync_roster();
+                    }
+                } else {
+                    let peer_addr = xonly_addr(key);
+                    if let Some((_, pk, ev)) = decode_peer_proof(
+                        body,
+                        &self.tag_hex,
+                        "peer",
+                        Some(&peer_addr),
+                        Some(&self.local_addr),
+                    ) {
+                        let peer = &mut self.peers[index];
+                        if peer
+                            .pubkey
+                            .as_deref()
+                            .is_some_and(|existing| existing != pk)
+                        {
+                            return Ok(());
+                        }
+                        let pid = peer.id;
+                        peer.pubkey = Some(pk);
+                        peer.proof = Some(ev.clone());
+                        self.sync_roster();
+                        if let Ok(pkt) = encode_peer_proof(pid, &ev) {
+                            for other in &self.peers {
+                                if other.key.pubkey_bytes() != key.pubkey_bytes() {
+                                    self.control(other.key, PEER_PROOF, &pkt).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             codec::DATA if (1..=901).contains(&body.len()) => {
+                let peer_id = self.peers[index].id;
                 self.inbox
                     .lock()
                     .unwrap()
-                    .push_unreliable(peer.id, 0, body[0], &body[1..]);
+                    .push_unreliable(peer_id, 0, body[0], &body[1..]);
             }
-            codec::ACK => peer.codec.ack(body),
+            codec::ACK => self.peers[index].codec.ack(body),
             codec::FRAGMENT => {
-                if let Some((ack, message)) = peer.codec.accept(body) {
+                let peer_id = self.peers[index].id;
+                if let Some((ack, message)) = self.peers[index].codec.accept(body) {
                     if let Some((channel, payload)) = message {
                         self.inbox
                             .lock()
                             .unwrap()
-                            .push(peer.id, 0, channel, &payload)?;
+                            .push(peer_id, 0, channel, &payload)?;
                     }
                     self.control(key, codec::ACK, &ack).await;
                 }
@@ -231,24 +652,24 @@ impl<'a> Room<'a> {
         Ok(())
     }
 
-    fn add(&mut self, key: PeerIdentity, id: u16) -> Result<()> {
+    fn add(&mut self, key: PeerIdentity, id: u16, pubkey: Option<String>) -> Result<()> {
         self.inbox.lock().unwrap().push(id, 1, 0, &[])?;
         self.peers.push(Peer {
             key,
             id,
             seen: Instant::now(),
             codec: Codec::default(),
+            pubkey,
+            proof: None,
         });
-        self.status
-            .send_modify(|s| s.peer_count = self.peers.len() as u32);
+        self.sync_roster();
         Ok(())
     }
 
     async fn remove(&mut self, index: usize) -> Result<()> {
         let peer = self.peers.swap_remove(index);
         self.inbox.lock().unwrap().push(peer.id, 2, 0, &[])?;
-        self.status
-            .send_modify(|s| s.peer_count = self.peers.len() as u32);
+        self.sync_roster();
         self.try_direct().await;
         if let Some(world) = &mut self.world {
             world.lost(peer.key);
@@ -263,6 +684,7 @@ impl<'a> Room<'a> {
             return Ok(());
         }
         ensure!(self.host.is_none(), "Disconnected from host.");
+        self.announce_dirty = Some(Instant::now());
         for other in &self.peers {
             self.control(other.key, PEER_LEFT, &peer.id.to_le_bytes())
                 .await;
@@ -432,6 +854,23 @@ impl<'a> Room<'a> {
 
     async fn tick(&mut self) -> Result<()> {
         self.tick_world().await?;
+        let current_max = self.max_players.load(Ordering::Relaxed).clamp(2, 64);
+        if current_max != self.last_max_players {
+            self.last_max_players = current_max;
+            self.status.send_modify(|s| s.max_players = current_max);
+            self.announce_dirty = Some(Instant::now());
+        }
+        if self.host.is_none() && self.world.is_none() && self.publisher.is_some() {
+            let dirty_ready = self
+                .announce_dirty
+                .is_some_and(|t| t.elapsed() >= ANNOUNCE_DEBOUNCE);
+            let heartbeat_due = self
+                .last_announce
+                .is_some_and(|t| t.elapsed() >= ANNOUNCE_HEARTBEAT);
+            if dirty_ready || heartbeat_due {
+                self.spawn_announce(false);
+            }
+        }
         if let Some(host) = self.host {
             let waiting = self.peers.is_empty();
             ensure!(
@@ -441,16 +880,20 @@ impl<'a> Room<'a> {
             let interval = Duration::from_millis(if waiting { 500 } else { 2000 });
             if self.last_hello.is_none_or(|t| t.elapsed() >= interval) {
                 self.last_hello = Some(Instant::now());
-                let body = if waiting {
-                    self.world
-                        .as_ref()
-                        .map(|w| w.local.as_bytes())
-                        .unwrap_or_default()
+                if waiting && let Some(proof) = self.last_auth_proof.clone() {
+                    self.control(host, AUTH_PROOF, &proof).await;
                 } else {
-                    &[]
-                };
-                self.control(host, if waiting { HELLO } else { PING }, body)
-                    .await;
+                    let body = if waiting {
+                        self.world
+                            .as_ref()
+                            .map(|w| w.local.as_bytes())
+                            .unwrap_or_default()
+                    } else {
+                        &[]
+                    };
+                    self.control(host, if waiting { HELLO } else { PING }, body)
+                        .await;
+                }
             }
         }
         for i in (0..self.peers.len()).rev() {
@@ -509,6 +952,14 @@ impl<'a> Room<'a> {
     pub async fn close(&mut self) {
         if let Some(world) = self.world.as_mut() {
             let _ = world.publish(false, true);
+        }
+        if let Some(publisher) = self.publisher.take() {
+            let max_p = self.max_players.load(Ordering::Relaxed).clamp(2, 64);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1800),
+                publisher.publish(1, max_p, true),
+            )
+            .await;
         }
         for peer in &self.peers {
             self.control(peer.key, LEAVE, &[]).await;

@@ -289,30 +289,35 @@ fn quit_and_menu_flags_require_fresh_host_input() -> Result<()> {
 
     // Held keys without a fresh press edge cannot quit or open the menu.
     let mut held_only = [0u8; 128];
-    held_only[12..16].copy_from_slice(&(4u32 | INPUT_QUIT).to_le_bytes());
+    held_only[12..16].copy_from_slice(&(4u32 | INPUT_MULTIPLAYER_MENU | INPUT_QUIT).to_le_bytes());
     held_only[20..24].copy_from_slice(&(1u32 << 10).to_le_bytes());
     assert_eq!(game.step(&held_only, 16.0, |_| vec![])?.flags, 1);
 
-    // Fresh key press without INPUT_QUIT allows menu (8) but blocks quit (16).
-    let mut no_quit_cap = [0u8; 128];
-    no_quit_cap[12..16].copy_from_slice(&4u32.to_le_bytes());
-    no_quit_cap[28..32].copy_from_slice(&(1u32 << 10).to_le_bytes());
+    // Fresh key press without capability flags blocks both menu (8) and quit (16).
+    let mut no_caps = [0u8; 128];
+    no_caps[12..16].copy_from_slice(&4u32.to_le_bytes());
+    no_caps[28..32].copy_from_slice(&(1u32 << 10).to_le_bytes());
+    assert_eq!(game.step(&no_caps, 16.0, |_| vec![])?.flags, 1);
+
+    // Fresh key press with INPUT_MULTIPLAYER_MENU allows menu (8) but blocks quit (16).
+    let mut mp_only = no_caps;
+    mp_only[12..16].copy_from_slice(&(4u32 | INPUT_MULTIPLAYER_MENU).to_le_bytes());
     assert_eq!(
-        game.step(&no_quit_cap, 16.0, |_| vec![])?.flags,
+        game.step(&mp_only, 16.0, |_| vec![])?.flags,
         1 | STEP_OPEN_MULTIPLAYER
     );
 
-    // Fresh key press with INPUT_QUIT allows STEP_QUIT.
-    let mut press_y = no_quit_cap;
-    press_y[12..16].copy_from_slice(&(4u32 | INPUT_QUIT).to_le_bytes());
+    // Fresh key press with both capability flags allows menu (8) and quit (16).
+    let mut press_y = no_caps;
+    press_y[12..16].copy_from_slice(&(4u32 | INPUT_MULTIPLAYER_MENU | INPUT_QUIT).to_le_bytes());
     assert_eq!(
         game.step(&press_y, 16.0, |_| vec![])?.flags,
         1 | STEP_OPEN_MULTIPLAYER | STEP_QUIT
     );
 
-    // Fresh mouse click (bit 8) with INPUT_QUIT also allows STEP_QUIT.
+    // Fresh mouse click (bit 8) with both capability flags also allows menu and quit.
     let mut click = [0u8; 128];
-    click[12..16].copy_from_slice(&(4u32 | INPUT_QUIT).to_le_bytes());
+    click[12..16].copy_from_slice(&(4u32 | INPUT_MULTIPLAYER_MENU | INPUT_QUIT).to_le_bytes());
     click[52..56].copy_from_slice(&(1u32 << 8).to_le_bytes());
     assert_eq!(
         game.step(&click, 16.0, |_| vec![])?.flags,

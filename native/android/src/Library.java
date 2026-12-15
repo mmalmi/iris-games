@@ -341,6 +341,7 @@ public final class Library extends Activity {
         if (spec == null) return;
         startActivity(new Intent(this, Game.class).putExtra("id", item.optString("id"))
             .putExtra("title", Ui.visible(item.optString("title"),"Iris Game")).putExtra("mode",mode)
+            .putExtra("multiplayer", spec.optBoolean("multiplayer"))
             .putExtra("touch",spec.optString("touchControls")));
     }
 }

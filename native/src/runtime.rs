@@ -28,6 +28,7 @@ const PER_FRAME: Duration = Duration::from_millis(50);
 
 const STEP_OPEN_MULTIPLAYER: u32 = 1 << 3;
 const STEP_QUIT: u32 = 1 << 4;
+const INPUT_MULTIPLAYER_MENU: u32 = 1 << 4;
 const INPUT_QUIT: u32 = 1 << 5;
 
 fn step_action_mask(input: &[u8; 128]) -> u32 {
@@ -39,12 +40,15 @@ fn step_action_mask(input: &[u8; 128]) -> u32 {
     if !fresh {
         return 0;
     }
-    STEP_OPEN_MULTIPLAYER
-        | if flags & INPUT_QUIT != 0 {
-            STEP_QUIT
-        } else {
-            0
-        }
+    (if flags & INPUT_MULTIPLAYER_MENU != 0 {
+        STEP_OPEN_MULTIPLAYER
+    } else {
+        0
+    }) | (if flags & INPUT_QUIT != 0 {
+        STEP_QUIT
+    } else {
+        0
+    })
 }
 
 // Games can unpack data in load_asset or defer the work to init. Charge

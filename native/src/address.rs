@@ -18,10 +18,74 @@ pub struct Address {
     pub play: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ParsedInvite {
+    pub token: String,
+    pub same_game: bool,
+}
+
 fn check_hex(s: &str, lo: usize, hi: usize) -> bool {
     (lo..=hi).contains(&s.len())
         && s.bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn check_join(v: &str) -> Result<()> {
+    let (key, secret) = v.split_once('.').context("Invalid invite")?;
+    ensure!(
+        (key.starts_with("02") || key.starts_with("03"))
+            && check_hex(key, 66, 66)
+            && check_hex(secret, 32, 64),
+        "Invalid invite"
+    );
+    Ok(())
+}
+
+pub fn parse_invite(input: &str, current_link: Option<&str>) -> Result<ParsedInvite> {
+    let trimmed = input.trim();
+    ensure!(!trimmed.is_empty(), "Paste an invite link or room code");
+    if trimmed.starts_with('#') {
+        ensure!(trimmed.len() <= 160, "Invite code is too long");
+        if let Some(value) = trimmed.strip_prefix("#join=") {
+            check_join(value)?;
+        } else if let Some(value) = trimmed.strip_prefix("#world=") {
+            ensure!(check_hex(value, 32, 64), "Invalid world invite");
+        } else if trimmed.starts_with("#save=") {
+            bail!("Open shared saves in the browser.");
+        } else {
+            bail!("Expected an invite starting with #join= or #world=");
+        }
+        return Ok(ParsedInvite {
+            token: trimmed.to_owned(),
+            same_game: true,
+        });
+    }
+    let parsed = Address::parse(trimmed)?;
+    let token = parsed
+        .session
+        .clone()
+        .context("Expected an invite link or room code")?;
+    if token.starts_with("#save=") {
+        bail!("Open shared saves in the browser.");
+    }
+    ensure!(
+        token.starts_with("#join=") || token.starts_with("#world="),
+        "Expected an invite link or room code"
+    );
+    let same_game = match current_link
+        .filter(|s| !s.is_empty())
+        .and_then(|link| Address::parse(link).ok())
+    {
+        Some(current) => {
+            parsed.path() == current.path()
+                && match (&parsed.pin, &current.pin) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+        }
+        None => true,
+    };
+    Ok(ParsedInvite { token, same_game })
 }
 pub fn pin(value: &str) -> Result<String> {
     ensure!(
@@ -81,13 +145,7 @@ impl Address {
                     a.version = Some(v.into_owned());
                 }
                 "join" if a.session.is_none() => {
-                    let (key, secret) = v.split_once('.').context("Invalid invite")?;
-                    ensure!(
-                        (key.starts_with("02") || key.starts_with("03"))
-                            && check_hex(key, 66, 66)
-                            && check_hex(secret, 32, 64),
-                        "Invalid invite"
-                    );
+                    check_join(&v)?;
                     a.session = Some(format!("#join={v}"));
                 }
                 "world" if a.session.is_none() && check_hex(&v, 32, 64) => {
@@ -154,5 +212,63 @@ mod tests {
         ] {
             assert!(Address::parse(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn parses_raw_and_full_invites_for_current_game() {
+        let p = nostr::Keys::generate().public_key().to_bech32().unwrap();
+        let path = format!("{p}/quake");
+        let other = format!("{p}/other");
+        let join_val = format!("02{}.{}", "a".repeat(64), "b".repeat(48));
+        let raw_join = format!("#join={join_val}");
+        let raw_world = format!("#world={}", "c".repeat(48));
+        let current = format!("https://games.iris.to/#/{path}/play");
+
+        assert_eq!(
+            parse_invite(&raw_join, Some(&current)).unwrap(),
+            ParsedInvite {
+                token: raw_join.clone(),
+                same_game: true,
+            }
+        );
+        assert_eq!(
+            parse_invite(
+                &format!("https://games.iris.to/#/{path}/play?join={join_val}"),
+                Some(&current)
+            )
+            .unwrap(),
+            ParsedInvite {
+                token: raw_join.clone(),
+                same_game: true,
+            }
+        );
+        assert_eq!(
+            parse_invite(
+                &format!("https://games.iris.to/#/{other}/play?join={join_val}"),
+                Some(&current)
+            )
+            .unwrap(),
+            ParsedInvite {
+                token: raw_join.clone(),
+                same_game: false,
+            }
+        );
+        assert_eq!(
+            parse_invite(&raw_world, Some(&current)).unwrap(),
+            ParsedInvite {
+                token: raw_world.clone(),
+                same_game: true,
+            }
+        );
+        assert_eq!(
+            parse_invite(&raw_world, None).unwrap(),
+            ParsedInvite {
+                token: raw_world.clone(),
+                same_game: true,
+            }
+        );
+        assert!(parse_invite("#save=nhash1abc", Some(&current)).is_err());
+        assert!(parse_invite("", Some(&current)).is_err());
+        assert!(parse_invite(&current, Some(&current)).is_err());
     }
 }

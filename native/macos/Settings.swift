@@ -31,6 +31,8 @@ final class GameSettings: ObservableObject {
   }
   deinit { if let handle { iris_settings_close(handle) } }
 
+  var rawHandle: UnsafeMutableRawPointer? { handle }
+
   func lobby() -> UnsafeMutableRawPointer? { iris_lobby_open(handle) }
 
   func update(_ action: String) {

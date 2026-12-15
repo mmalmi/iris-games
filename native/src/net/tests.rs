@@ -139,6 +139,92 @@ fn native_udp_round_trip() {
 }
 
 #[test]
+fn host_enforces_max_players_and_exchanges_peer_proofs() {
+    fn loopback_udp(addr: &str) -> Config {
+        let mut config = base_config();
+        config.transports.udp = TransportInstances::Single(UdpConfig {
+            bind_addr: Some(addr.to_owned()),
+            public: Some(false),
+            accept_connections: Some(true),
+            advertise_on_nostr: Some(false),
+            ..Default::default()
+        });
+        config
+    }
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let host_keys = nostr::Keys::generate();
+    let guest1_keys = nostr::Keys::generate();
+    let host = Session::start_host(
+        SEED,
+        HostOptions {
+            access: Access::Link,
+            max_players: 2,
+            title: "Test".into(),
+            game_link: None,
+            keys: Some(host_keys.clone()),
+        },
+        loopback_udp(&addr),
+    )
+    .unwrap();
+    wait(|| host.status().connected || host.status().error.is_some());
+    assert_eq!(host.status().max_players, 2);
+    let link = host.status().invite;
+    let key = parse_invite(&link).unwrap().0;
+
+    let mut cfg1 = loopback_udp("127.0.0.1:0");
+    cfg1.peers
+        .push(PeerConfig::for_peer_with_address(key, "udp", addr.clone()));
+    let client1 = Session::start_join(
+        &link,
+        JoinOptions {
+            keys: Some(guest1_keys.clone()),
+        },
+        cfg1,
+    )
+    .unwrap();
+    wait(|| joined(&client1) && joined(&host));
+    wait(|| {
+        host.status()
+            .peers
+            .iter()
+            .any(|p| p.pubkey.as_deref() == Some(guest1_keys.public_key().to_hex().as_str()))
+            && client1.status().peers.iter().any(|p| {
+                p.is_host && p.pubkey.as_deref() == Some(host_keys.public_key().to_hex().as_str())
+            })
+    });
+
+    // Second guest is rejected when max_players is 2.
+    let mut cfg2 = loopback_udp("127.0.0.1:0");
+    cfg2.peers
+        .push(PeerConfig::for_peer_with_address(key, "udp", addr.clone()));
+    let client2 = Session::start_join(&link, JoinOptions::default(), cfg2).unwrap();
+    wait(|| client2.status().error.is_some());
+    assert!(
+        client2
+            .status()
+            .error
+            .unwrap()
+            .to_lowercase()
+            .contains("full")
+    );
+
+    // Raising max_players live allows a second guest to join.
+    host.set_max_players(3);
+    wait(|| host.status().max_players == 3);
+    let mut cfg3 = loopback_udp("127.0.0.1:0");
+    cfg3.peers
+        .push(PeerConfig::for_peer_with_address(key, "udp", addr));
+    let client3 = Session::start_join(&link, JoinOptions::default(), cfg3).unwrap();
+    wait(|| client3.status().connected && host.status().peer_count == 2);
+    drop(client3);
+    drop(client1);
+}
+
+#[test]
 #[ignore = "Requires frozen web dependencies and Playwright Chromium"]
 fn browser_interop() {
     for mode in ["host", "guest", "mesh", "elected"] {

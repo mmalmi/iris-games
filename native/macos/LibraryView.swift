@@ -91,9 +91,7 @@ struct LibraryView: View {
                     action: { model.play(game) }
                   ) {
                     if game.manifest.multiplayer {
-                      if game.webLink == nil {
-                        Button("Join") { model.localInvite(game) }
-                      }
+                      Button("Join") { model.localInvite(game) }
                       Button(game.manifest.netMode == "host" ? "Host" : "Start world") {
                         model.play(game, mode: "host")
                       }
