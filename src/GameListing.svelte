@@ -40,6 +40,13 @@
   import { formatDuration, formatLastPlayed } from './playtime'
   import { gamePersonal, noteGameAction } from './game-linear-store'
   import { userRelations } from './user-relations'
+  import {
+    INDEX_ROBOTS,
+    NOINDEX_ROBOTS,
+    STORE_DESCRIPTION,
+    STORE_URL,
+    applyPageMeta,
+  } from './seo'
 
   interface Props {
     address: ListingAddress | null
@@ -233,6 +240,29 @@
     }
   })
 
+  $effect(() => {
+    if (resolvedGame) {
+      const desc = resolvedGame.description || 'Play directly in your browser on Iris Games.'
+      applyPageMeta({
+        canonical: STORE_URL,
+        description: desc,
+        robots: INDEX_ROBOTS,
+        ogTitle: `${resolvedGame.name} · Iris Games`,
+        ogDescription: desc,
+        ogUrl: STORE_URL,
+      })
+    } else if (!address || !loadingListing) {
+      applyPageMeta({
+        canonical: STORE_URL,
+        description: STORE_DESCRIPTION,
+        robots: NOINDEX_ROBOTS,
+        ogTitle: 'Game listing · Iris Games',
+        ogDescription: STORE_DESCRIPTION,
+        ogUrl: STORE_URL,
+      })
+    }
+  })
+
   onDestroy(() => {
     activeLaunch?.abort()
     activeLaunch = null
@@ -385,18 +415,18 @@
 
   {#if !address}
     <section class="state-card">
-      <h2>Game listing unavailable</h2>
+      <h1>Game listing unavailable</h1>
       <p role="status">This game listing link is invalid.</p>
       <a class="secondary" href={gameLibrary} onclick={handleBackToStore}>Back to Store</a>
     </section>
   {:else if loadingListing && !resolvedGame}
     <section class="state-card">
-      <h2>{formatGameTitle(address.name)}</h2>
+      <h1>{formatGameTitle(address.name)}</h1>
       <ProgressBar label="Finding game listing…" />
     </section>
   {:else if !resolvedGame}
     <section class="state-card">
-      <h2>{formatGameTitle(address.name)}</h2>
+      <h1>{formatGameTitle(address.name)}</h1>
       <p role="status">{loadError || 'This game couldn’t be found.'}</p>
       <div class="state-actions">
         <button type="button" class="secondary" onclick={() => retryTick++}>Try again</button>
@@ -447,7 +477,7 @@
       </div>
 
       <div class="hero-body">
-        <h2>{resolvedGame.name}</h2>
+        <h1>{resolvedGame.name}</h1>
         <div class="pub-row">
           {#if publisherHref}
             <a
@@ -539,7 +569,7 @@
 
     <section class="playtime-card" aria-label="Your playtime">
       <div class="card-head">
-        <h3><Icon name="clock" size={17} />Your playtime</h3>
+        <h2><Icon name="clock" size={17} />Your playtime</h2>
         <a class="manage-link" href={settingsRoute} onclick={handleOpenSettings}>
           <Icon name="settings" size={15} />
           Settings
@@ -573,7 +603,7 @@
     {#if gallery.length}
       <section class="panel" aria-label="Screenshots">
         <div class="shots-head">
-          <h3>Screenshots</h3>
+          <h2>Screenshots</h2>
           {#if shotsScroll.scrollable}
             <div class="shots-nav">
               <button
@@ -646,7 +676,7 @@
     {/if}
 
     <section class="panel about-panel" aria-label="About this game">
-      <h3>About</h3>
+      <h2>About</h2>
       {#if showSummaryLead && resolvedGame.description}
         <p class="desc-lead">{resolvedGame.description}</p>
       {/if}
@@ -897,7 +927,7 @@
     display: grid;
     gap: 12px;
   }
-  h2 {
+  h1 {
     margin: 0;
     font-size: clamp(28px, 4.2vw, 40px);
     font-weight: 700;
@@ -1078,7 +1108,9 @@
     justify-content: space-between;
     gap: 12px;
   }
-  h3 {
+  .panel > h2,
+  .shots-head h2,
+  .card-head h2 {
     margin: 0;
     display: inline-flex;
     align-items: center;

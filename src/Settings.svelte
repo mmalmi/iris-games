@@ -46,6 +46,7 @@
   import { getSharedBlockCache, type BlockCacheStats } from './block-cache'
   import { p2pActivity } from './p2p-policy'
   import type { P2PMeshStatus } from './p2p-mesh'
+  import { NOINDEX_ROBOTS, STORE_DESCRIPTION, STORE_URL, applyPageMeta } from './seo'
 
   interface Props {
     viewer: string | null
@@ -104,6 +105,14 @@
   }
 
   onMount(() => {
+    applyPageMeta({
+      canonical: STORE_URL,
+      description: STORE_DESCRIPTION,
+      robots: NOINDEX_ROBOTS,
+      ogTitle: 'Settings · Iris Games',
+      ogDescription: STORE_DESCRIPTION,
+      ogUrl: STORE_URL,
+    })
     void refreshCacheStats()
     void queryMediaPermission('microphone').then((state) => {
       micPermission = state
@@ -256,7 +265,7 @@
 
   <header class="page-head">
     <div>
-      <h2>Settings</h2>
+      <h1>Settings</h1>
       <p class="lead">Stored only in this browser. Changes take effect immediately.</p>
     </div>
     <button
@@ -791,7 +800,7 @@
     gap: 16px;
     flex-wrap: wrap;
   }
-  h2 {
+  h1 {
     margin: 0;
     font-size: clamp(28px, 4vw, 36px);
     letter-spacing: -0.04em;

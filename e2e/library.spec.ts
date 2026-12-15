@@ -125,7 +125,7 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   expect(rawHtml).not.toContain('github.com')
   expect(rawHtml).not.toContain('pond-v1')
 
-  // Plain-text Markdown, llms.txt, robots.txt, sitemap.xml, and OG image all resolve cleanly.
+  // Plain-text Markdown, llms.txt, robots.txt, sitemap.xml, OG images, icons, manifest, and 404 all resolve cleanly.
   const mdRes = await page.request.get(baseURL + '/create.md')
   expect(mdRes.status()).toBe(200)
   expect(await mdRes.text()).toContain('htree://self/my-game')
@@ -140,16 +140,55 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   const sitemapRes = await page.request.get(baseURL + '/sitemap.xml')
   expect(sitemapRes.status()).toBe(200)
   expect(await sitemapRes.text()).toContain('https://games.iris.to/create')
-  const ogRes = await page.request.get(baseURL + '/og-image.webp')
-  expect(ogRes.status()).toBe(200)
+  for (const asset of [
+    '/og-image.png',
+    '/og-image.webp',
+    '/games.svg',
+    '/favicon.ico',
+    '/icon-192.png',
+    '/icon-512.png',
+    '/apple-touch-icon.png',
+    '/site.webmanifest',
+  ]) {
+    const res = await page.request.get(baseURL + asset)
+    expect(res.status(), asset).toBe(200)
+  }
+  const notFoundRes = await page.request.get(baseURL + '/404.html')
+  expect(notFoundRes.status()).toBe(200)
+  const notFoundHtml = await notFoundRes.text()
+  expect(notFoundHtml).toContain('src="/games.svg"')
+  expect(notFoundHtml).not.toContain('orbit.svg')
+  expect(notFoundHtml).toContain('name="robots" content="noindex"')
 
   // Clicking the Add game tab (not a dropdown) opens /create inside the app with Open game folder & zero overflow.
   await page.goto('/')
+  await expect(page).toHaveTitle('Iris Games — Play browser games with friends')
+  expect(await page.evaluate(() => ({
+    h1s: document.querySelectorAll('h1').length,
+    canonicals: [...document.querySelectorAll('link[rel="canonical"]')].map((el) => el.getAttribute('href')),
+    descriptions: document.querySelectorAll('meta[name="description"]').length,
+    robots: document.querySelector('meta[name="robots"]')?.getAttribute('content'),
+  }))).toEqual({
+    h1s: 1,
+    canonicals: ['https://games.iris.to/'],
+    descriptions: 1,
+    robots: 'index, follow, max-image-preview:large',
+  })
   const addTab = page.getByRole('navigation').getByRole('link', { name: 'Add game' })
   await addTab.click()
   await expect(page).toHaveURL(/\/create$/)
+  await expect(page).toHaveTitle('Create and publish a browser game · Iris Games')
   await expect(addTab).toHaveAttribute('aria-current', 'page')
   await expect(page.getByRole('heading', { level: 1, name: 'Create and publish a game on Iris Games' })).toBeVisible()
+  expect(await page.evaluate(() => ({
+    h1s: document.querySelectorAll('h1').length,
+    canonicals: [...document.querySelectorAll('link[rel="canonical"]')].map((el) => el.getAttribute('href')),
+    robots: document.querySelector('meta[name="robots"]')?.getAttribute('content'),
+  }))).toEqual({
+    h1s: 1,
+    canonicals: ['https://games.iris.to/create'],
+    robots: 'index, follow, max-image-preview:large',
+  })
   await expect(page.getByRole('button', { name: 'Open game folder' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Copy URL' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Raw Markdown' })).toHaveAttribute('href', '/create.md')
@@ -190,7 +229,30 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
   await page.getByRole('heading', { name: 'Iris Games', exact: true }).getByRole('link').click()
   await expect(page).toHaveURL(/\/$/)
+  await expect(page).toHaveTitle('Iris Games — Play browser games with friends')
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+  expect(await page.evaluate(() => ({
+    h1s: document.querySelectorAll('h1').length,
+    canonicals: [...document.querySelectorAll('link[rel="canonical"]')].map((el) => el.getAttribute('href')),
+    robots: document.querySelector('meta[name="robots"]')?.getAttribute('content'),
+  }))).toEqual({
+    h1s: 1,
+    canonicals: ['https://games.iris.to/'],
+    robots: 'index, follow, max-image-preview:large',
+  })
+
+  // Utility/invalid hash routes set noindex and restore indexable metadata when returning to Store.
+  await page.goto('/#/not-a-valid-route')
+  await expect(page).toHaveTitle('Page not found · Iris Games')
+  expect(await page.evaluate(() => ({
+    h1s: document.querySelectorAll('h1').length,
+    robots: document.querySelector('meta[name="robots"]')?.getAttribute('content'),
+  }))).toEqual({ h1s: 1, robots: 'noindex' })
+  await page.getByRole('link', { name: 'Back to Store' }).click()
+  await expect(page).toHaveTitle('Iris Games — Play browser games with friends')
+  expect(await page.evaluate(() => document.querySelector('meta[name="robots"]')?.getAttribute('content'))).toBe(
+    'index, follow, max-image-preview:large',
+  )
   expect(pageErrors).toEqual([])
 })
 

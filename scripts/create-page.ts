@@ -4,7 +4,9 @@ import { HAPS_GUIDE, IRIS_GIT_OWNER } from '../src/site-links.ts'
 export const GAMES_ORIGIN = 'https://games.iris.to'
 export const IRIS_GAMES_REPO = `https://git.iris.to/#/${IRIS_GIT_OWNER}/iris-games`
 export const CREATE_URL = `${GAMES_ORIGIN}/create`
-export const OG_IMAGE_URL = `${GAMES_ORIGIN}/og-image.webp`
+export const OG_IMAGE_URL = `${GAMES_ORIGIN}/og-image.png`
+export const OG_IMAGE_ALT = 'Iris Games — Play, hang out, and stream games with friends in your browser'
+export const ICON_512_URL = `${GAMES_ORIGIN}/icon-512.png`
 
 function escapeHtml(value: string): string {
   return value
@@ -231,13 +233,32 @@ export function renderCreatePageHtml(
     'Build a game from a working starter, playtest it locally, and publish it on Iris Games for friends to play right in the browser — no store account needed.'
   const schema = {
     '@context': 'https://schema.org',
-    '@type': 'TechArticle',
-    headline: 'Create and publish a game on Iris Games',
-    description,
-    url: CREATE_URL,
-    inLanguage: 'en',
-    author: { '@type': 'Organization', name: 'Iris Games', url: `${GAMES_ORIGIN}/` },
-    about: { '@type': 'SoftwareSourceCode', name: 'Iris Games', codeRepository: IRIS_GAMES_REPO },
+    '@graph': [
+      {
+        '@type': 'TechArticle',
+        headline: 'Create and publish a game on Iris Games',
+        description,
+        url: CREATE_URL,
+        mainEntityOfPage: { '@type': 'WebPage', '@id': CREATE_URL },
+        image: OG_IMAGE_URL,
+        inLanguage: 'en',
+        author: { '@type': 'Organization', name: 'Iris Games', url: `${GAMES_ORIGIN}/` },
+        publisher: {
+          '@type': 'Organization',
+          name: 'Iris Games',
+          url: `${GAMES_ORIGIN}/`,
+          logo: { '@type': 'ImageObject', url: ICON_512_URL, width: 512, height: 512 },
+        },
+        about: { '@type': 'SoftwareSourceCode', name: 'Iris Games', codeRepository: IRIS_GAMES_REPO },
+      },
+      {
+        '@type': 'BreadcrumbList',
+        itemListElement: [
+          { '@type': 'ListItem', position: 1, name: 'Iris Games', item: `${GAMES_ORIGIN}/` },
+          { '@type': 'ListItem', position: 2, name: 'Create a game', item: CREATE_URL },
+        ],
+      },
+    ],
   }
   const headAssets = bundleHeadTags ? `\n    ${bundleHeadTags}` : ''
   return `<!doctype html>
@@ -246,22 +267,34 @@ export function renderCreatePageHtml(
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#070921" />
-    <title>Add game · Iris Games</title>
+    <meta name="application-name" content="Iris Games" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <title>Create and publish a browser game · Iris Games</title>
     <meta name="description" content="${escapeHtml(description)}" />
     <link rel="canonical" href="${CREATE_URL}" />
-    <link rel="icon" href="/games.svg" />
+    <link rel="icon" href="/games.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
+    <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
+    <link rel="manifest" href="/site.webmanifest" />
     <link rel="alternate" type="text/markdown" href="/create.md" title="Create a game for Iris Games (Markdown)" />
     <link rel="alternate" type="text/plain" href="/llms.txt" title="Iris Games agent documentation index" />
     <meta property="og:type" content="article" />
     <meta property="og:site_name" content="Iris Games" />
+    <meta property="og:locale" content="en_US" />
     <meta property="og:title" content="Create and publish a game on Iris Games" />
     <meta property="og:description" content="${escapeHtml(description)}" />
     <meta property="og:url" content="${CREATE_URL}" />
     <meta property="og:image" content="${OG_IMAGE_URL}" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="${escapeHtml(OG_IMAGE_ALT)}" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Create and publish a game on Iris Games" />
     <meta name="twitter:description" content="${escapeHtml(description)}" />
     <meta name="twitter:image" content="${OG_IMAGE_URL}" />
+    <meta name="twitter:image:alt" content="${escapeHtml(OG_IMAGE_ALT)}" />
     <script type="application/ld+json">${JSON.stringify(schema).replaceAll('<', '\\u003c')}</script>${headAssets}
     <style>
       .static-create {
@@ -307,7 +340,7 @@ export function renderCreatePageHtml(
   <body style="margin: 0; background: #070921; color: #fff">
     <div id="app">
       <main class="static-create">
-        <p><a href="/">← Back to Iris Games Store</a> · <a href="/create.md">Raw Markdown</a> · <a href="${IRIS_GAMES_REPO}" rel="noopener noreferrer">Source on Iris Git</a></p>
+        <nav aria-label="Breadcrumb"><a href="/">← Back to Iris Games Store</a> · <a href="/create.md">Raw Markdown</a> · <a href="${IRIS_GAMES_REPO}" rel="noopener noreferrer">Source on Iris Git</a></nav>
         <article>
           ${data.guideHtml}
           <hr />
@@ -325,6 +358,7 @@ export function buildCreateOutputs(
   wasmAbiMd = readFileSync('docs/wasm-v1.md', 'utf8'),
   bundleHeadTags = '',
   ogImage: Uint8Array = readFileSync('src/og-image.webp'),
+  ogImagePng: Uint8Array = readFileSync('src/og-image.png'),
 ): Map<string, Uint8Array> {
   const enc = new TextEncoder()
   const data = createGuideData(gamesMd, wasmAbiMd)
@@ -336,6 +370,10 @@ export function buildCreateOutputs(
   const llmsTxt = `# Iris Games
 
 > Browser game store and zero-import WebAssembly sandbox for Haps game packages, with FIPS P2P multiplayer and live streaming. No store account or GitHub account required.
+
+## Play
+
+- [Iris Games store](${GAMES_ORIGIN}/): Browse and play community games in your browser, join open multiplayer lobbies, or watch live streams.
 
 ## Create and publish a game
 
@@ -356,6 +394,7 @@ export function buildCreateOutputs(
     ['llms.txt', enc.encode(llmsTxt)],
     ['robots.txt', enc.encode(robotsTxt)],
     ['sitemap.xml', enc.encode(sitemapXml)],
+    ['og-image.png', ogImagePng],
     ['og-image.webp', ogImage],
     ['examples/star-catch/game.rs', readFileSync('examples/star-catch/game.rs')],
     ['examples/star-catch/game.json', readFileSync('examples/star-catch/game.json')],

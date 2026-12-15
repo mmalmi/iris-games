@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { npubEncode } from 'nostr-tools/nip19'
 import { listingHash, playHash } from '../src/haps-address.ts'
@@ -26,7 +26,7 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
     [
       'create.html', 'create.md', 'docs/games.md', 'docs/wasm-abi.txt', 'docs/wasm-v1.md',
       'examples/star-catch/game.json', 'examples/star-catch/game.rs',
-      'llms.txt', 'og-image.webp', 'robots.txt', 'sitemap.xml',
+      'llms.txt', 'og-image.png', 'og-image.webp', 'robots.txt', 'sitemap.xml',
     ],
   )
 
@@ -39,7 +39,7 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
 
   // Zero github.com links anywhere in generated text outputs.
   for (const [name, bytes] of outputs) {
-    if (name.endsWith('.webp')) continue
+    if (name.endsWith('.webp') || name.endsWith('.png')) continue
     assert.equal(dec.decode(bytes).includes('github.com'), false, `${name} must not link to github.com`)
   }
 
@@ -61,12 +61,20 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
     assert.ok(md.includes(token), `create.md missing ${token}`)
   }
 
-  // SEO metadata: canonical, Open Graph, Twitter Card, JSON-LD TechArticle, and alternate markdown/llms links.
+  // SEO metadata: canonical, Open Graph, Twitter Card, JSON-LD TechArticle + BreadcrumbList, and alternate markdown/llms links.
   assert.ok(html.includes('<link rel="canonical" href="https://games.iris.to/create" />'))
   assert.ok(html.includes('<link rel="alternate" type="text/markdown" href="/create.md"'))
   assert.ok(html.includes('<link rel="alternate" type="text/plain" href="/llms.txt"'))
-  assert.ok(html.includes('property="og:image" content="https://games.iris.to/og-image.webp"'))
+  assert.ok(html.includes('property="og:image" content="https://games.iris.to/og-image.png"'))
+  assert.ok(html.includes('property="og:image:type" content="image/png"'))
+  assert.ok(html.includes('property="og:image:width" content="1200"'))
+  assert.ok(html.includes('property="og:image:height" content="630"'))
+  assert.ok(html.includes('property="og:image:alt"'))
+  assert.ok(html.includes('name="twitter:image" content="https://games.iris.to/og-image.png"'))
+  assert.ok(html.includes('name="twitter:image:alt"'))
+  assert.ok(html.includes('name="robots" content="index, follow, max-image-preview:large"'))
   assert.ok(html.includes('"@type":"TechArticle"'))
+  assert.ok(html.includes('"@type":"BreadcrumbList"'))
   assert.ok(html.includes('src="/assets/index-12345678.js"'))
   assert.ok(html.includes('@media (scripting: enabled)'))
 
@@ -96,6 +104,12 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   assert.ok(llms.includes('https://games.iris.to/create.md'))
   assert.ok(llms.includes('https://games.iris.to/docs/wasm-v1.md'))
   assert.ok(llms.includes('https://git.iris.to/agents.html'))
+  const ogPng = outputs.get('og-image.png')!
+  assert.ok(ogPng.byteLength > 1000 && ogPng.byteLength < 300_000, `og-image.png size ${ogPng.byteLength}`)
+  assert.deepEqual([...ogPng.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const ogPngView = new DataView(ogPng.buffer, ogPng.byteOffset, ogPng.byteLength)
+  assert.equal(ogPngView.getUint32(16), 1200)
+  assert.equal(ogPngView.getUint32(20), 630)
   assert.ok((outputs.get('og-image.webp')?.byteLength ?? 0) > 1000)
 })
 
@@ -197,4 +211,61 @@ test('link preview descriptions stay player-facing without technical jargon', ()
     assert.doesNotMatch(desc, jargon)
     assert.ok(desc.length >= 60 && desc.length <= 165, `create.html preview description length ${desc.length}`)
   }
+})
+
+test('index.html, create.html, 404.html, manifest, and _headers satisfy technical SEO invariants', () => {
+  const indexHtml = readFileSync('index.html', 'utf8')
+  const createHtml = new TextDecoder().decode(buildCreateOutputs().get('create.html')!)
+  const notFoundHtml = readFileSync('public/404.html', 'utf8')
+  const headers = readFileSync('public/_headers', 'utf8')
+  const manifest = JSON.parse(readFileSync('public/site.webmanifest', 'utf8')) as {
+    name: string
+    icons: { src: string; sizes: string; type: string }[]
+  }
+
+  // Index JSON-LD includes WebSite, Organization with logo, and free WebApplication.
+  const indexLdMatch = indexHtml.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)
+  assert.ok(indexLdMatch)
+  const indexLd = JSON.parse(indexLdMatch[1]) as { '@graph': Record<string, unknown>[] }
+  const indexTypes = indexLd['@graph'].map((node) => node['@type'])
+  assert.deepEqual(indexTypes, ['WebSite', 'Organization', 'WebApplication'])
+  assert.equal((indexLd['@graph'][2].offers as { price: string }).price, '0')
+
+  // Create JSON-LD includes TechArticle + BreadcrumbList.
+  const createLdMatch = createHtml.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)
+  assert.ok(createLdMatch)
+  const createLd = JSON.parse(createLdMatch[1]) as { '@graph': Record<string, unknown>[] }
+  assert.deepEqual(
+    createLd['@graph'].map((node) => node['@type']),
+    ['TechArticle', 'BreadcrumbList'],
+  )
+
+  // Every icon and manifest asset referenced by index.html, create.html, and 404.html exists in public/.
+  for (const [name, doc] of [
+    ['index.html', indexHtml],
+    ['create.html', createHtml],
+    ['404.html', notFoundHtml],
+  ]) {
+    for (const match of doc.matchAll(/<link\s+rel="(?:icon|apple-touch-icon|manifest)"[^>]*href="\/([^"]+)"/g)) {
+      assert.ok(existsSync('public/' + match[1]), `${name} references missing public/${match[1]}`)
+    }
+  }
+
+  // Manifest icons exist in public/.
+  assert.equal(manifest.name, 'Iris Games')
+  assert.ok(manifest.icons.length >= 2)
+  for (const icon of manifest.icons) {
+    const file = icon.src.replace(/^\.\//, '').replace(/^\//, '')
+    assert.ok(existsSync('public/' + file), `site.webmanifest references missing public/${file}`)
+  }
+
+  // 404.html has no broken /orbit.svg asset and carries noindex.
+  assert.equal(notFoundHtml.includes('orbit.svg'), false)
+  assert.ok(notFoundHtml.includes('src="/games.svg"'))
+  assert.ok(notFoundHtml.includes('name="robots" content="noindex"'))
+
+  // _headers marks utility files noindex and canonicalizes /create.md to /create.
+  assert.match(headers, /\/THIRD_PARTY\.txt\n\s+X-Robots-Tag: noindex/)
+  assert.match(headers, /\/404\.html\n\s+X-Robots-Tag: noindex/)
+  assert.match(headers, /\/create\.md\n\s+Link: <https:\/\/games\.iris\.to\/create>; rel="canonical"/)
 })

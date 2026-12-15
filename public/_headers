@@ -3,3 +3,15 @@
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(self), microphone=(self), geolocation=()
   X-Content-Type-Options: nosniff
+
+/THIRD_PARTY.txt
+  X-Robots-Tag: noindex
+
+/pcm-worklet.js
+  X-Robots-Tag: noindex
+
+/404.html
+  X-Robots-Tag: noindex
+
+/create.md
+  Link: <https://games.iris.to/create>; rel="canonical"

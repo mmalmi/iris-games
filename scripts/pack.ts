@@ -14,7 +14,10 @@ function contentType(file: string): string {
   if (file.endsWith('.md')) return 'text/markdown; charset=utf-8'
   if (file.endsWith('.txt')) return 'text/plain; charset=utf-8'
   if (file.endsWith('.xml')) return 'application/xml; charset=utf-8'
+  if (file.endsWith('.png')) return 'image/png'
   if (file.endsWith('.webp')) return 'image/webp'
+  if (file.endsWith('.ico')) return 'image/x-icon'
+  if (file.endsWith('.webmanifest')) return 'application/manifest+json; charset=utf-8'
   if (file.endsWith('.json')) return 'application/json'
   return 'application/octet-stream'
 }

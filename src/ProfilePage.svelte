@@ -37,6 +37,13 @@
   import { shelf } from './shelf'
   import { coverStyle, mergeStoreGames, type StoreGame } from './store-catalog'
   import { setFavoriteUser, setRelationsViewer, togglePublicFollow, userRelations } from './user-relations'
+  import {
+    INDEX_ROBOTS,
+    NOINDEX_ROBOTS,
+    STORE_DESCRIPTION,
+    STORE_URL,
+    applyPageMeta,
+  } from './seo'
 
   interface Props {
     pubkey: string | null
@@ -200,6 +207,29 @@
     return merged.filter((g) => g.author === validPubkey)
   })
 
+  $effect(() => {
+    if (validPubkey) {
+      const desc = profile?.about?.trim() || `${displayName} on Iris Games.`
+      applyPageMeta({
+        canonical: STORE_URL,
+        description: desc,
+        robots: INDEX_ROBOTS,
+        ogTitle: `${displayName} · Iris Games`,
+        ogDescription: desc,
+        ogUrl: STORE_URL,
+      })
+    } else {
+      applyPageMeta({
+        canonical: STORE_URL,
+        description: STORE_DESCRIPTION,
+        robots: NOINDEX_ROBOTS,
+        ogTitle: 'Profile · Iris Games',
+        ogDescription: STORE_DESCRIPTION,
+        ogUrl: STORE_URL,
+      })
+    }
+  })
+
   function handleBackToStore(e: MouseEvent) {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
     e.preventDefault()
@@ -259,7 +289,7 @@
 
   {#if !validPubkey}
     <section class="state-card">
-      <h2>Profile unavailable</h2>
+      <h1>Profile unavailable</h1>
       <p role="status">This profile link is invalid.</p>
       <a class="secondary" href={gameLibrary} onclick={handleBackToStore}>Back to Store</a>
     </section>
@@ -295,7 +325,7 @@
 
         <div class="hero-copy">
           <div class="name-row">
-            <h2 class:fallback={isFallbackName}>{displayName}</h2>
+            <h1 class:fallback={isFallbackName}>{displayName}</h1>
             {#if favorite}
               <FavoriteStar favorite />
             {/if}
@@ -412,7 +442,7 @@
 
     <section class="games-section" aria-label="Published games">
       <div class="section-head">
-        <h3>Published games</h3>
+        <h2>Published games</h2>
         {#if authorGames.length}
           <span class="count">{authorGames.length}</span>
         {/if}
@@ -475,7 +505,7 @@
                 {/if}
 
                 <div class="info">
-                  <h4>{game.name}</h4>
+                  <h3>{game.name}</h3>
                   {#if game.description}
                     <p class="blurb">{game.description}</p>
                   {/if}
@@ -599,7 +629,7 @@
     gap: 8px;
     flex-wrap: wrap;
   }
-  h2 {
+  h1 {
     margin: 0;
     font-size: clamp(26px, 4vw, 36px);
     font-weight: 700;
@@ -607,7 +637,7 @@
     line-height: 1.08;
     overflow-wrap: anywhere;
   }
-  h2.fallback {
+  h1.fallback {
     font-style: italic;
     color: #dcdfef;
   }
@@ -760,7 +790,7 @@
     gap: 8px;
     margin-bottom: 14px;
   }
-  h3 {
+  .section-head h2 {
     margin: 0;
     font-size: 17px;
     font-weight: 620;
@@ -839,7 +869,7 @@
     min-width: 0;
     flex: 1;
   }
-  h4 {
+  .info h3 {
     margin: 0 36px 0 0;
     font-size: 18px;
     font-weight: 620;

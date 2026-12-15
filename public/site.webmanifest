@@ -1,0 +1,26 @@
+{
+  "name": "Iris Games",
+  "short_name": "Iris Games",
+  "description": "Play community games solo or with friends right in your browser. Build worlds together, jump into open lobbies, invite friends, or watch and stream live.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#070921",
+  "theme_color": "#070921",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "./games.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

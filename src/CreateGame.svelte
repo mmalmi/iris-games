@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { abiHtml, agentPrompt, createUrl, guideHtml } from 'virtual:create-guide'
   import { guideLinks, HAPS_GUIDE } from './site-links'
+  import { CREATE_META, CREATE_TITLE, applyPageMeta } from './seo'
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
 
@@ -23,6 +24,7 @@
   }
 
   onMount(() => {
+    applyPageMeta(CREATE_META)
     for (const link of guide.querySelectorAll('a')) {
       if (link.href === createUrl) link.href = links.create
       if (link.href === HAPS_GUIDE) {
@@ -53,7 +55,7 @@
 <svelte:window onhashchange={followAnchor} />
 
 <svelte:head>
-  <title>Add game · Iris Games</title>
+  <title>{CREATE_TITLE}</title>
 </svelte:head>
 
 <section class="create-root" aria-label="Add game">

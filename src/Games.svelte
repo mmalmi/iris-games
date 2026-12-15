@@ -73,6 +73,14 @@
     onGames,
     settingsRoute,
   } from './entries'
+  import {
+    NOINDEX_ROBOTS,
+    STORE_DESCRIPTION,
+    STORE_META,
+    STORE_TITLE,
+    STORE_URL,
+    applyPageMeta,
+  } from './seo'
 
   export let playLocal: Launch
   export let openRoute: (href: string, options?: { replace?: boolean }) => void
@@ -197,6 +205,18 @@
       profileAuthor = null
       ensureCatalogStarted()
     }
+  }
+  $: if (view === 'store') {
+    applyPageMeta(STORE_META)
+  } else if (view === 'invalid') {
+    applyPageMeta({
+      canonical: STORE_URL,
+      description: STORE_DESCRIPTION,
+      robots: NOINDEX_ROBOTS,
+      ogTitle: 'Page not found · Iris Games',
+      ogDescription: STORE_DESCRIPTION,
+      ogUrl: STORE_URL,
+    })
   }
   $: ensureSubViewLoaded(view)
   $: if (routeTick !== lastRouteTick) {
@@ -719,20 +739,29 @@
 
 <svelte:head>
   {#if view === 'store'}
-    <title>Iris Games</title>
+    <title>{STORE_TITLE}</title>
+  {:else if view === 'invalid'}
+    <title>Page not found · Iris Games</title>
   {/if}
-  <link rel="icon" href="/games.svg" />
 </svelte:head>
 
 <svelte:window onkeydown={shortcut} />
 <main class="store-root" inert={socialOpen} aria-hidden={socialOpen ? 'true' : undefined}>
   <header>
     <div class="rail">
-      <h1>
-        <a class="brand-link" href={gameLibrary} onclick={handleStoreLink}
-          ><img alt="" src="/games.svg" width="38" height="38" />Iris Games</a
-        >
-      </h1>
+      {#if view === 'store'}
+        <h1 class="brand">
+          <a class="brand-link" href={gameLibrary} onclick={handleStoreLink}
+            ><img alt="" src="/games.svg" width="38" height="38" />Iris Games</a
+          >
+        </h1>
+      {:else}
+        <div class="brand" role="heading" aria-level="2">
+          <a class="brand-link" href={gameLibrary} onclick={handleStoreLink}
+            ><img alt="" src="/games.svg" width="38" height="38" />Iris Games</a
+          >
+        </div>
+      {/if}
       <nav>
         <a aria-current={view === 'store' ? 'page' : undefined} href={gameLibrary} onclick={handleStoreLink}
           >Store</a
@@ -887,7 +916,7 @@
       {/if}
     {:else if view === 'invalid'}
       <section class="invalid-card">
-        <h2>Page not found</h2>
+        <h1>Page not found</h1>
         <p role="status">This Iris Games link isn’t valid.</p>
         <a class="primary" href={gameLibrary} onclick={handleStoreLink}>Back to Store</a>
       </section>
@@ -1004,6 +1033,7 @@
     </section>
     {/if}
     <section aria-label="Game library">
+      <h2 class="sr-only">Game library</h2>
       <div class="filter">
         <div class="tabs">
           <button aria-pressed={!savedOnly} onclick={() => (savedOnly = false)}>All games</button>
@@ -1215,8 +1245,26 @@
     gap: 14px;
     justify-items: start;
   }
+  .invalid-card h1 {
+    font-size: clamp(32px, 4.5vw, 48px);
+    font-weight: 710;
+    line-height: 1.06;
+    letter-spacing: -0.045em;
+    margin: 0;
+  }
   .invalid-card p {
     color: var(--soft);
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
   main * {
     box-sizing: border-box;
@@ -1230,7 +1278,7 @@
     background: #0d0e1bee;
   }
   header .rail,
-  h1,
+  .brand,
   nav,
   .tools,
   .cta,
@@ -1250,13 +1298,14 @@
     height: 76px;
     gap: 50px;
   }
+  .brand,
   h1,
   h2,
   h3,
   p {
     margin: 0;
   }
-  h1 {
+  .brand {
     font-size: 25px;
     letter-spacing: -0.045em;
     font-weight: 650;
@@ -1964,13 +2013,13 @@
       font-size: 15px;
       gap: 5px;
     }
-    h1 {
+    .brand {
       font-size: 20px;
     }
     .brand-link {
       gap: 7px;
     }
-    h1 img {
+    .brand img {
       width: 30px;
       height: 30px;
     }
@@ -2105,13 +2154,13 @@
     .rail {
       width: min(1150px, 94%);
     }
-    h1 {
+    .brand {
       font-size: 17px;
     }
     .brand-link {
       gap: 5px;
     }
-    h1 img {
+    .brand img {
       width: 24px;
       height: 24px;
     }

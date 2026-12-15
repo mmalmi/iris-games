@@ -4,30 +4,83 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#070921" />
+    <meta name="application-name" content="Iris Games" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
     <title>Iris Games — Play browser games with friends</title>
     <meta name="description" content="Play community games solo or with friends right in your browser. Build worlds together, jump into open lobbies, invite friends, or watch and stream live." />
     <link rel="canonical" href="https://games.iris.to/" />
-    <link rel="icon" href="/games.svg" />
+    <link rel="icon" href="/games.svg" type="image/svg+xml" />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
+    <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
+    <link rel="manifest" href="/site.webmanifest" />
     <link rel="alternate" type="text/plain" href="/llms.txt" title="Create and publish a game on Iris Games" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Iris Games" />
-    <meta property="og:title" content="Iris Games" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:title" content="Iris Games — Play browser games with friends" />
     <meta property="og:description" content="Play community games solo or with friends right in your browser. Build worlds together, jump into open lobbies, invite friends, or watch and stream live." />
     <meta property="og:url" content="https://games.iris.to/" />
-    <meta property="og:image" content="https://games.iris.to/og-image.webp" />
+    <meta property="og:image" content="https://games.iris.to/og-image.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Iris Games — Play, hang out, and stream games with friends in your browser" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Iris Games" />
+    <meta name="twitter:title" content="Iris Games — Play browser games with friends" />
     <meta name="twitter:description" content="Play community games solo or with friends right in your browser. Build worlds together, jump into open lobbies, invite friends, or watch and stream live." />
-    <meta name="twitter:image" content="https://games.iris.to/og-image.webp" />
+    <meta name="twitter:image" content="https://games.iris.to/og-image.png" />
+    <meta name="twitter:image:alt" content="Iris Games — Play, hang out, and stream games with friends in your browser" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "WebApplication",
-        "name": "Iris Games",
-        "url": "https://games.iris.to/",
-        "applicationCategory": "GameApplication",
-        "operatingSystem": "Web",
-        "description": "Play community games solo or with friends right in your browser. Build worlds together, jump into open lobbies, invite friends, or watch and stream live."
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://games.iris.to/#website",
+            "name": "Iris Games",
+            "alternateName": "games.iris.to",
+            "url": "https://games.iris.to/",
+            "inLanguage": "en",
+            "description": "Play community games solo or with friends right in your browser. Build worlds together, jump into open lobbies, invite friends, or watch and stream live.",
+            "publisher": { "@id": "https://games.iris.to/#organization" }
+          },
+          {
+            "@type": "Organization",
+            "@id": "https://games.iris.to/#organization",
+            "name": "Iris Games",
+            "url": "https://games.iris.to/",
+            "logo": {
+              "@type": "ImageObject",
+              "url": "https://games.iris.to/icon-512.png",
+              "width": 512,
+              "height": 512
+            },
+            "sameAs": [
+              "https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games",
+              "https://appstore.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-games",
+              "https://zapstore.dev/apps/to.iris.games"
+            ]
+          },
+          {
+            "@type": "WebApplication",
+            "@id": "https://games.iris.to/#app",
+            "name": "Iris Games",
+            "url": "https://games.iris.to/",
+            "applicationCategory": "GameApplication",
+            "operatingSystem": "Web",
+            "browserRequirements": "Requires a modern web browser",
+            "inLanguage": "en",
+            "image": "https://games.iris.to/og-image.png",
+            "description": "Play community games solo or with friends right in your browser. Build worlds together, jump into open lobbies, invite friends, or watch and stream live.",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "publisher": { "@id": "https://games.iris.to/#organization" }
+          }
+        ]
       }
     </script>
   </head>
@@ -36,7 +89,14 @@
       <main style="max-width: 46rem; margin: 4rem auto; padding: 1.5rem; font-family: system-ui, sans-serif; line-height: 1.6">
         <h1>Iris Games</h1>
         <p>Play community games solo or with friends right in your browser. Build worlds together, jump into open lobbies, invite friends, or watch and stream live.</p>
-        <p>Want to make your own game? Read the <a href="/create" style="color: #d5ff78">Add game / Create guide</a> (or plain-text <a href="/create.md" style="color: #d5ff78">create.md</a> / <a href="/llms.txt" style="color: #d5ff78">llms.txt</a>).</p>
+        <ul>
+          <li>Play browser games instantly with no store account or downloads required.</li>
+          <li>Join open multiplayer lobbies, share invite links, and chat with friends in-game.</li>
+          <li>Watch live gameplay streams or broadcast your own game straight from your browser.</li>
+          <li>Also available as a <a href="https://appstore.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-games" style="color: #d5ff78">desktop app</a> and <a href="https://zapstore.dev/apps/to.iris.games" style="color: #d5ff78">Android app</a>.</li>
+        </ul>
+        <p>Want to make your own game? Read the <a href="/create" style="color: #d5ff78">Create and publish a game guide</a> (or plain-text <a href="/create.md" style="color: #d5ff78">create.md</a> / <a href="/llms.txt" style="color: #d5ff78">llms.txt</a>).</p>
+        <p>Enable JavaScript to browse and play games in this browser.</p>
       </main>
     </noscript>
     <div id="app"></div>

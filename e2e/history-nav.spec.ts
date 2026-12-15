@@ -74,7 +74,7 @@ test('browser back/forward preserves history from third-party Haps games and kee
   await expect(page).toHaveURL(/\/\?games$/)
   await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
   await expect(mini).toBeVisible()
-  await expect(page).toHaveTitle('Iris Games')
+  await expect(page).toHaveTitle('Iris Games — Play browser games with friends')
 
   // Store keyboard shortcut '/' still works cleanly while a game is docked in the corner.
   await page.keyboard.press('/')

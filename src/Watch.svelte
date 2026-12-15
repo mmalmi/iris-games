@@ -4,6 +4,7 @@
   import { parseWatch } from './live/links'
   import Live from './live/Live.svelte'
   import type { PlayerStatePatch } from './player-host'
+  import { NOINDEX_ROBOTS, STORE_URL, applyPageMeta } from './seo'
 
   let {
     onReturnToStore = undefined,
@@ -15,6 +16,17 @@
   } = $props()
 
   const watch = parseWatch(location.hash)
+
+  $effect(() => {
+    applyPageMeta({
+      canonical: STORE_URL,
+      description: 'Watch a live gameplay stream on Iris Games.',
+      robots: NOINDEX_ROBOTS,
+      ogTitle: 'Watch live · Iris Games',
+      ogDescription: 'Watch a live gameplay stream on Iris Games.',
+      ogUrl: STORE_URL,
+    })
+  })
 
   function handleBackToGames(e: MouseEvent) {
     if (!onReturnToStore || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
@@ -30,7 +42,6 @@
 
 <svelte:head>
   <title>Watch live · Iris Games</title>
-  <link rel="icon" href="./games.svg" />
 </svelte:head>
 
 {#if watch}

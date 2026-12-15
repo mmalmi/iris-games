@@ -24,6 +24,7 @@
   import Live from '../live/Live.svelte'
   import Profile from '../live/Profile.svelte'
   import { gameLibrary } from '../entries'
+  import { INDEX_ROBOTS, STORE_DESCRIPTION, STORE_URL, applyPageMeta } from '../seo'
   import { NATIVE_DESKTOP_APP_URL } from '../site-links'
   import type { Account } from '../accounts'
   import type { PreparedSandbox } from '../game-import'
@@ -151,6 +152,17 @@
   export let onExpandPlayer: (() => void) | undefined = undefined
   export let onPlayerState: ((patch: PlayerStatePatch) => void) | undefined = undefined
   let prevMinimized = minimized
+  $: if (!minimized) {
+    const desc = bundle.spec.objective || STORE_DESCRIPTION
+    applyPageMeta({
+      canonical: STORE_URL,
+      description: desc,
+      robots: INDEX_ROBOTS,
+      ogTitle: `${bundle.spec.title} · Iris Games`,
+      ogDescription: desc,
+      ogUrl: STORE_URL,
+    })
+  }
 
   let glCanvas: HTMLCanvasElement
   let hudCanvas: HTMLCanvasElement
@@ -2789,7 +2801,6 @@
 <svelte:head>
   {#if !minimized}
     <title>{bundle.spec.title} · Iris Games</title>
-    <link rel="icon" href="./games.svg" />
   {/if}
 </svelte:head>
 
