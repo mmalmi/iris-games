@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { npubEncode } from 'nostr-tools/nip19'
 import { listingHash, playHash } from '../src/haps-address.ts'
@@ -171,4 +172,29 @@ test('Drive and Hashtree use published files and fixed publisher links', () => {
   const web = new URL('https://games.iris.localhost.example/create.html#play')
   assert.equal(guideLinks(web).publish, HAPS_GUIDE)
   assert.equal(entryRoute(web), '/create#play')
+})
+
+test('link preview descriptions stay player-facing without technical jargon', () => {
+  const indexHtml = readFileSync('index.html', 'utf8')
+  const createHtml = new TextDecoder().decode(buildCreateOutputs().get('create.html')!)
+  const jargon = /\b(haps|fips|p2p|wasm-v1|webassembly|zero-import|sandbox|rust)\b/i
+
+  const extractPreviewDescriptions = (html: string) => {
+    const matches = [
+      ...html.matchAll(/<meta\s+(?:name|property)="(?:description|og:description|twitter:description)"\s+content="([^"]+)"/g),
+    ].map((m) => m[1])
+    assert.equal(matches.length, 3)
+    return matches
+  }
+
+  for (const desc of extractPreviewDescriptions(indexHtml)) {
+    assert.doesNotMatch(desc, jargon)
+    assert.ok(desc.length >= 60 && desc.length <= 165, `index.html preview description length ${desc.length}`)
+  }
+  assert.doesNotMatch(indexHtml, jargon)
+
+  for (const desc of extractPreviewDescriptions(createHtml)) {
+    assert.doesNotMatch(desc, jargon)
+    assert.ok(desc.length >= 60 && desc.length <= 165, `create.html preview description length ${desc.length}`)
+  }
 })

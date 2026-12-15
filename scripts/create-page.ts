@@ -228,7 +228,7 @@ export function renderCreatePageHtml(
   bundleHeadTags = '',
 ): string {
   const description =
-    'Start with a working Rust WebAssembly game, test it locally, then publish to Iris Games with Haps and share source on Iris Git.'
+    'Build a game from a working starter, playtest it locally, and publish it on Iris Games for friends to play right in the browser — no store account needed.'
   const schema = {
     '@context': 'https://schema.org',
     '@type': 'TechArticle',
