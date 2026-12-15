@@ -1,4 +1,14 @@
-import { sha256, hashEquals, toHex, type Hash, type Store } from '@hashtree/core'
+import {
+  BLOB_NO_RESULT,
+  BlossomBlobRoute,
+  blobData,
+  hashEquals,
+  sha256,
+  type BlobRoute,
+  type Hash,
+  type Store,
+} from '@hashtree/core'
+import { BlobRouter } from '@hashtree/mesh'
 import { getSharedBlockCache, MAX_CACHE_BLOCK_BYTES } from './block-cache.ts'
 import {
   DEFAULT_P2P_DIRECT_TIMEOUT_MS,
@@ -13,50 +23,7 @@ export type P2PBlockFetcher = (
   options?: { htl?: number; timeoutMs?: number },
 ) => Promise<Uint8Array | null>
 
-const P2P_HEDGE_DELAY_MS = 120
-const P2P_MISS_STREAK_HEDGE_MS = 25
-const P2P_MISS_STREAK_RESET_MS = 15_000
-
 let p2pBlockFetcher: P2PBlockFetcher | null = null
-let p2pConsecutiveMisses = 0
-let p2pLastMissAt = 0
-
-export function registerP2PBlockFetcher(fetcher: P2PBlockFetcher | null): void {
-  p2pBlockFetcher = fetcher
-  p2pConsecutiveMisses = 0
-  p2pLastMissAt = 0
-}
-
-// Game packages use bounded, hash-verified remote blocks.
-export async function checkedBlock(
-  response: Response,
-  hash: Hash,
-  limit: number,
-  onChunk?: (bytes: number) => void,
-) {
-  if (!response.ok || !response.body) {
-    await response.body?.cancel()
-    throw Error('Missing block')
-  }
-  const reader = response.body.getReader()
-  const buffer = new Uint8Array(limit)
-  let length = 0
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      if (value.length > limit - length) throw Error('Oversized block')
-      buffer.set(value, length)
-      length += value.length
-      onChunk?.(value.length)
-    }
-  } finally {
-    await reader.cancel()
-  }
-  const data = buffer.subarray(0, length)
-  if (!hashEquals(await sha256(data), hash)) throw Error('Block failed verification')
-  return data
-}
 
 export const DEFAULT_BLOSSOM_SERVERS = ['https://cdn.iris.to', 'https://blossom.primal.net'] as const
 
@@ -96,78 +63,142 @@ export function resolveBlossomServers(raw?: string | null): string[] {
   return normalizeBlossomUrls(trimmed.split(','))
 }
 
-/** Explicitly override Blossom mirror URLs (pass `[]` for Blossom-free mode, `undefined` to restore defaults/env). */
-export function setBlossomServersOverride(servers: readonly string[] | undefined): void {
-  blossomServersOverride = servers === undefined ? undefined : normalizeBlossomUrls(servers)
-}
-
 export function getBlossomServers(): string[] {
   if (blossomServersOverride !== undefined) return [...blossomServersOverride]
   const envRaw = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_BLOSSOM_SERVERS
   return resolveBlossomServers(envRaw)
 }
 
-async function fetchFromBlossom(
-  hash: Uint8Array,
-  hex: string,
-  limit: number,
-  servers: readonly string[],
-  cache: ReturnType<typeof getSharedBlockCache>,
-  signal: AbortSignal,
-  onChunk?: (bytes: number) => void,
-): Promise<Uint8Array | null> {
-  const perReqTimeoutMs = limit <= 64 * 1024 ? 3500 : 8000
-  for (const server of servers) {
-    for (const suffix of ['.bin', '']) {
-      if (signal.aborted) return null
-      try {
-        const response = await fetch(server + '/' + hex + suffix, {
-          redirect: 'error',
-          credentials: 'omit',
-          referrerPolicy: 'no-referrer',
-          signal: AbortSignal.any([signal, AbortSignal.timeout(perReqTimeoutMs)]),
-        })
-        if (response.status === 404 && suffix) {
-          await response.body?.cancel()
-          continue
-        }
-        const data = await checkedBlock(response, hash, limit, onChunk)
-        if (data.byteLength <= MAX_CACHE_BLOCK_BYTES) {
-          void cache.putVerified(hash, data).catch(() => {})
-        }
-        return data
-      } catch {
-        break
+const REMOTE_ROUTER_TIMEOUT_MS = 12_000
+const BLOSSOM_ROUTE_TIMEOUT_MS = 8_000
+
+const remoteRouter = new BlobRouter([], {
+  id: 'iris-games-remote',
+  requestTimeoutMs: REMOTE_ROUTER_TIMEOUT_MS,
+  maxRoutes: 16,
+  maxRouteAttempts: 16,
+  maxInFlight: 2,
+  hedgeDelayMs: 75,
+  initialCooldownMs: 500,
+  maxCooldownMs: 10_000,
+})
+
+let routerConfigured = false
+let configuredServerKey = ''
+let configuredFetcher: P2PBlockFetcher | null = null
+let cachedBlossomRoutes = new Map<string, BlossomBlobRoute>()
+
+function makeP2PRoute(
+  id: string,
+  fetcher: P2PBlockFetcher,
+  htl: number,
+  timeoutMs: number,
+  tier: number,
+): BlobRoute {
+  return {
+    id,
+    groupId: tier === 0 ? 'p2p' : 'p2p-fallback',
+    tier,
+    async read(request, context) {
+      const limit = context?.maxBytes ?? MAX_CACHE_BLOCK_BYTES
+      const signal = context?.signal ?? new AbortController().signal
+      const data = await fetcher(request.hash, limit, signal, { htl, timeoutMs })
+      if (!data || data.byteLength <= 0 || data.byteLength > limit) {
+        return BLOB_NO_RESULT
       }
+      return blobData(data)
+    },
+  }
+}
+
+function syncRemoteRouter(resetLearned = false): void {
+  const servers = getBlossomServers()
+  const serverKey = servers.join('\0')
+  if (!resetLearned && routerConfigured && serverKey === configuredServerKey && p2pBlockFetcher === configuredFetcher) {
+    return
+  }
+  if (resetLearned) {
+    cachedBlossomRoutes = new Map()
+  }
+
+  const routes: BlobRoute[] = []
+  const fetcher = p2pBlockFetcher
+  if (fetcher) {
+    routes.push(makeP2PRoute('p2p-direct', fetcher, 0, DEFAULT_P2P_DIRECT_TIMEOUT_MS, 0))
+  }
+
+  const nextBlossom = new Map<string, BlossomBlobRoute>()
+  for (const server of servers) {
+    const existing = cachedBlossomRoutes.get(server)
+    const route = existing ?? new BlossomBlobRoute(server, {
+      tier: 0,
+      timeoutMs: BLOSSOM_ROUTE_TIMEOUT_MS,
+    })
+    nextBlossom.set(server, route)
+    routes.push(route)
+  }
+  cachedBlossomRoutes = nextBlossom
+
+  if (fetcher) {
+    routes.push(
+      makeP2PRoute('p2p-fallback', fetcher, DEFAULT_P2P_FALLBACK_HTL, DEFAULT_P2P_FALLBACK_TIMEOUT_MS, 1),
+    )
+  }
+
+  remoteRouter.setRoutes(routes)
+  routerConfigured = true
+  configuredServerKey = serverKey
+  configuredFetcher = fetcher
+}
+
+export function registerP2PBlockFetcher(fetcher: P2PBlockFetcher | null): void {
+  p2pBlockFetcher = fetcher
+  syncRemoteRouter(true)
+}
+
+/** Explicitly override Blossom mirror URLs (pass `[]` for Blossom-free mode, `undefined` to restore defaults/env). */
+export function setBlossomServersOverride(servers: readonly string[] | undefined): void {
+  blossomServersOverride = servers === undefined ? undefined : normalizeBlossomUrls(servers)
+  syncRemoteRouter(true)
+}
+
+// Game packages use bounded, hash-verified remote blocks.
+export async function checkedBlock(
+  response: Response,
+  hash: Hash,
+  limit: number,
+  onChunk?: (bytes: number) => void,
+) {
+  if (!response.ok || !response.body) {
+    await response.body?.cancel()
+    throw Error('Missing block')
+  }
+  const reader = response.body.getReader()
+  const buffer = new Uint8Array(limit)
+  let length = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (value.length > limit - length) throw Error('Oversized block')
+      buffer.set(value, length)
+      length += value.length
+      onChunk?.(value.length)
     }
+  } finally {
+    await reader.cancel()
   }
-  return null
-}
-
-function recordP2PMiss() {
-  const now = Date.now()
-  if (now - p2pLastMissAt > P2P_MISS_STREAK_RESET_MS) {
-    p2pConsecutiveMisses = 1
-  } else {
-    p2pConsecutiveMisses++
-  }
-  p2pLastMissAt = now
-}
-
-function p2pHedgeDelayMs(): number {
-  if (p2pConsecutiveMisses >= 2 && Date.now() - p2pLastMissAt <= P2P_MISS_STREAK_RESET_MS) {
-    return P2P_MISS_STREAK_HEDGE_MS
-  }
-  return P2P_HEDGE_DELAY_MS
+  const data = buffer.subarray(0, length)
+  if (!hashEquals(await sha256(data), hash)) throw Error('Block failed verification')
+  return data
 }
 
 /**
  * Fetch a hash-verified Hashtree block by hash:
  * 1. Local bounded verified cache (RAM + IndexedDB LRU)
- * 2. 1-hop direct P2P peers (htl=0), hedged in parallel with Blossom/CDN mirrors after a brief head-start
- *    so slow/cold P2P peers never stall multi-hop tree discovery
- * 3. Fixed Blossom/CDN mirrors (caching verified blocks for future local-only P2P sharing)
- * 4. Optional bounded P2P fallback (htl=2) strictly when all Blossom/CDN mirrors fail
+ * 2. Adaptive `@hashtree/mesh` `BlobRouter` over tier-0 sources (1-hop P2P + Blossom mirrors via
+ *    `@hashtree/core` `BlossomBlobRoute`) with ETB-v3 source ranking and adaptive hedging
+ * 3. Tier-1 bounded P2P fallback (`htl=2`) strictly after all tier-0 sources finish without data
  */
 export async function remoteBlock(
   hash: Uint8Array,
@@ -188,130 +219,31 @@ export async function remoteBlock(
   }
 
   signal.throwIfAborted()
-  const p2p = p2pBlockFetcher
-  const servers = getBlossomServers()
-  const hex = toHex(hash)
+  syncRemoteRouter()
 
-  if (p2p && servers.length > 0) {
-    const p2pAbort = new AbortController()
-    const httpAbort = new AbortController()
-    const onAbort = () => {
-      if (!p2pAbort.signal.aborted) p2pAbort.abort(signal.reason)
-      if (!httpAbort.signal.aborted) httpAbort.abort(signal.reason)
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-
-    let hedgeTimer: ReturnType<typeof setTimeout> | undefined
-    try {
-      const p2pPromise = p2p(hash, limit, p2pAbort.signal, {
-        htl: 0,
-        timeoutMs: DEFAULT_P2P_DIRECT_TIMEOUT_MS,
-      })
-        .then((d) => (d && d.byteLength > 0 && d.byteLength <= limit ? d : null))
-        .catch(() => null)
-
-      const HEDGE = Symbol('hedge')
-      const headStart = await Promise.race([
-        p2pPromise,
-        new Promise<typeof HEDGE>((resolve) => {
-          hedgeTimer = setTimeout(() => resolve(HEDGE), p2pHedgeDelayMs())
-        }),
-      ])
-      if (hedgeTimer !== undefined) {
-        clearTimeout(hedgeTimer)
-        hedgeTimer = undefined
-      }
-      signal.throwIfAborted()
-
-      if (headStart !== HEDGE) {
-        if (headStart) {
-          p2pConsecutiveMisses = 0
-          onChunk?.(headStart.byteLength)
-          return headStart
-        }
-        recordP2PMiss()
-        const httpData = await fetchFromBlossom(hash, hex, limit, servers, cache, httpAbort.signal, onChunk)
-        signal.throwIfAborted()
-        if (httpData) return httpData
-      } else {
-        let httpReported = 0
-        const httpOnChunk = onChunk
-          ? (delta: number) => {
-              httpReported += delta
-              onChunk(delta)
-            }
-          : undefined
-        const httpPromise = fetchFromBlossom(hash, hex, limit, servers, cache, httpAbort.signal, httpOnChunk)
-        const winner = await new Promise<{ source: 'p2p' | 'http'; data: Uint8Array } | null>((resolve) => {
-          let settled = false
-          let remaining = 2
-          const finish = (res: { source: 'p2p' | 'http'; data: Uint8Array } | null) => {
-            if (settled) return
-            settled = true
-            resolve(res)
-          }
-          void p2pPromise.then((data) => {
-            if (data) finish({ source: 'p2p', data })
-            else if (--remaining === 0) finish(null)
-          })
-          void httpPromise.then((data) => {
-            if (data) finish({ source: 'http', data })
-            else if (--remaining === 0) finish(null)
-          })
-        })
-        signal.throwIfAborted()
-        if (winner) {
-          if (winner.source === 'p2p') {
-            if (!httpAbort.signal.aborted) httpAbort.abort('p2p-won')
-            p2pConsecutiveMisses = 0
-            const rem = winner.data.byteLength - httpReported
-            if (rem > 0) onChunk?.(rem)
-          } else {
-            if (!p2pAbort.signal.aborted) p2pAbort.abort('http-won')
-            recordP2PMiss()
-          }
-          return winner.data
-        }
-        recordP2PMiss()
-      }
-    } finally {
-      if (hedgeTimer !== undefined) clearTimeout(hedgeTimer)
-      signal.removeEventListener('abort', onAbort)
-    }
-  } else {
-    if (p2p) {
-      const direct = await p2p(hash, limit, signal, {
-        htl: 0,
-        timeoutMs: DEFAULT_P2P_DIRECT_TIMEOUT_MS,
-      }).catch(() => null)
-      signal.throwIfAborted()
-      if (direct && direct.byteLength > 0 && direct.byteLength <= limit) {
-        p2pConsecutiveMisses = 0
-        onChunk?.(direct.byteLength)
-        return direct
-      }
-      recordP2PMiss()
-    }
-    if (servers.length > 0) {
-      const httpData = await fetchFromBlossom(hash, hex, limit, servers, cache, signal, onChunk)
-      signal.throwIfAborted()
-      if (httpData) return httpData
-    }
+  let result: { data: Uint8Array; routeId: string } | null = null
+  try {
+    result = await remoteRouter.getDetailed(hash as Hash, {
+      maxBytes: limit,
+      expectedBytes: Math.min(limit, MAX_CACHE_BLOCK_BYTES),
+      onChunk,
+      context: {
+        signal,
+        deadlineMs: Date.now() + REMOTE_ROUTER_TIMEOUT_MS,
+        attemptBudget: 16,
+      },
+    })
+  } catch {
+    signal.throwIfAborted()
+    throw Error('Game download failed.')
   }
 
-  // Last-resort bounded multihop query only when all Blossom mirrors failed,
-  // letting upstream htree daemons forward without browser tabs acting as transit relays.
   signal.throwIfAborted()
-  if (p2p) {
-    const fallback = await p2p(hash, limit, signal, {
-      htl: DEFAULT_P2P_FALLBACK_HTL,
-      timeoutMs: DEFAULT_P2P_FALLBACK_TIMEOUT_MS,
-    }).catch(() => null)
-    signal.throwIfAborted()
-    if (fallback && fallback.byteLength > 0 && fallback.byteLength <= limit) {
-      onChunk?.(fallback.byteLength)
-      return fallback
+  if (result && result.data.byteLength > 0 && result.data.byteLength <= limit) {
+    if (result.data.byteLength <= MAX_CACHE_BLOCK_BYTES) {
+      void cache.putVerified(hash, result.data).catch(() => {})
     }
+    return result.data
   }
 
   throw Error('Game download failed.')
