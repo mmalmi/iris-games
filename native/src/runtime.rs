@@ -23,7 +23,7 @@ pub(crate) fn check_memory_mib(mib: u16) -> Result<()> {
 // A level transition may take longer than one refresh. Yield between slices
 // and charge all resumptions to the same step. No extra credit while paused.
 const SLICE: u64 = 16_000_000;
-const BURST: Duration = Duration::from_secs(1);
+const BURST: Duration = Duration::from_secs(4);
 const PER_FRAME: Duration = Duration::from_millis(50);
 
 const STEP_OPEN_MULTIPLAYER: u32 = 1 << 3;
@@ -58,7 +58,7 @@ const BASE_FUEL: u64 = 500_000_000;
 // independent of unused pack fuel and shares the original startup deadline.
 const RESTORE_FUEL: u64 = 2_000_000_000;
 const MAX_PACK_FUEL: u64 = 16_000_000_000;
-const STARTUP_TIME: Duration = Duration::from_secs(4);
+const STARTUP_TIME: Duration = Duration::from_secs(10);
 
 fn pack_fuel(bytes: u64) -> u64 {
     bytes.saturating_mul(1400).min(MAX_PACK_FUEL)

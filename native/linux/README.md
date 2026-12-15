@@ -18,6 +18,7 @@ Verify binary portability (from macOS or Linux) and run X11/Wayland smoke checks
 ```sh
 bash native/linux/smoke.sh --check-binary native/target/linux-x86_64
 bash native/linux/smoke.sh native/target/linux-x86_64
+bash native/linux/smoke.sh native/target/linux-x86_64 --game /path/to/quake
 ```
 
-On a Linux desktop or minimal container with Xvfb or headless Weston, `smoke.sh` verifies `DT_NEEDED` dependencies, rejects invalid `iris-games:` app links, and runs Star Catch for 15 frames with temporary storage and SDL's silent audio driver (`SDL_AUDIO_DRIVER=dummy`).
+On a Linux desktop or minimal container with Xvfb or headless Weston, `smoke.sh` verifies `DT_NEEDED` dependencies, rejects invalid `iris-games:` app links, and runs Star Catch for 15 frames with temporary storage and SDL's silent audio driver (`SDL_AUDIO_DRIVER=dummy`). Passing `--game <folder>` also tests loading that package solo and, when `multiplayer: true`, hosting and joining a 2-player FIPS session.

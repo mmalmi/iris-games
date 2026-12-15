@@ -536,12 +536,39 @@ fn scheme(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_args<I>(args: I) -> Result<(bool, bool, Option<std::ffi::OsString>)>
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    smoke: bool,
+    smoke_mode: String,
+    smoke_wait_peer: bool,
+    url: bool,
+    argument: Option<std::ffi::OsString>,
+}
+
+fn parse_args<I>(args: I) -> Result<Args>
 where
     I: IntoIterator<Item = std::ffi::OsString>,
 {
     let mut args = args.into_iter().peekable();
     let smoke = args.next_if(|s| s == "--smoke").is_some();
+    let mut smoke_mode = String::new();
+    let mut smoke_wait_peer = false;
+    if smoke {
+        if args.next_if(|s| s == "--host").is_some() {
+            smoke_mode = "host".into();
+            smoke_wait_peer = args.next_if(|s| s == "--wait-peer").is_some();
+        } else if args.next_if(|s| s == "--join").is_some() {
+            let invite = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .context("Missing multiplayer invite after --join")?;
+            ensure!(
+                invite.starts_with("#join=") || invite.starts_with("#world="),
+                "Expected a #join= or #world= invite after --join"
+            );
+            smoke_mode = invite;
+        }
+    }
     let url = !smoke && args.next_if(|s| s == "--url").is_some();
     let argument = args.next();
     // Haps on Windows passes a single URI. The standalone handler uses --url %u,
@@ -559,11 +586,29 @@ where
         scheme(arg)?;
     }
     ensure!(args.next().is_none(), "Expected one game folder or link");
-    Ok((smoke, url, argument))
+    if !smoke_mode.is_empty() {
+        ensure!(
+            argument.is_some(),
+            "Smoke multiplayer mode requires a local game folder"
+        );
+    }
+    Ok(Args {
+        smoke,
+        smoke_mode,
+        smoke_wait_peer,
+        url,
+        argument,
+    })
 }
 
 fn main() -> Result<()> {
-    let (smoke, url, argument) = parse_args(std::env::args_os().skip(1))?;
+    let Args {
+        smoke,
+        smoke_mode,
+        smoke_wait_peer,
+        url,
+        argument,
+    } = parse_args(std::env::args_os().skip(1))?;
 
     let _ = sdl3::set_app_metadata(
         Some("Iris Games"),
@@ -606,7 +651,11 @@ fn main() -> Result<()> {
         let path = Path::new(&arg);
         let uri = arg.to_str().is_some_and(|s| s.contains("://"));
         if !url && !uri && path.is_dir() {
-            Some(lib.import(path)?)
+            let mut imported = lib.import(path)?;
+            if smoke && !smoke_mode.is_empty() {
+                imported.mode = smoke_mode.clone();
+            }
+            Some(imported)
         } else {
             ensure!(!smoke, "Smoke mode accepts only a local game folder");
             lib.resolve(
@@ -637,6 +686,9 @@ fn main() -> Result<()> {
     let mut redraw = true;
     let mut smoke_frames = 0;
     let mut smoke_time = Duration::ZERO;
+    let smoke_started = Instant::now();
+    let mut smoke_announced = false;
+    let mut smoke_budget_checked = false;
     let text = video.text_input();
     if !smoke {
         text.start(&window)
@@ -738,8 +790,9 @@ fn main() -> Result<()> {
                     repeat: false,
                     ..
                 } if game.is_some() => {
-                    if let Some(link) = game.as_ref().and_then(Game::invite) {
-                        video.clipboard().set_clipboard_text(&link)?;
+                    if let Some(link) = game.as_ref().and_then(Game::invite)
+                        && video.clipboard().set_clipboard_text(&link).is_ok()
+                    {
                         tooltip = Some(Instant::now());
                     }
                 }
@@ -939,20 +992,64 @@ fn main() -> Result<()> {
                     }
                 }
                 if smoke {
+                    let net_status = active.player.status();
+                    if let Some(status) = net_status.as_ref() {
+                        if !status.connected {
+                            if smoke_started.elapsed() > Duration::from_secs(30) {
+                                bail!("Multiplayer smoke timed out: {}", status.detail);
+                            }
+                            std::thread::sleep(Duration::from_millis(40));
+                            continue;
+                        }
+                        if !smoke_announced {
+                            smoke_announced = true;
+                            if !status.invite.is_empty() {
+                                println!("SMOKE_INVITE={}", status.invite);
+                            }
+                            println!(
+                                "Multiplayer connected (role={}, peer_id={}, detail={})",
+                                status.role, status.peer_id, status.detail
+                            );
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                        }
+                        if smoke_wait_peer && !smoke_budget_checked && status.peer_count == 0 {
+                            if smoke_started.elapsed() > Duration::from_secs(30) {
+                                bail!("Timed out waiting for multiplayer peer to join");
+                            }
+                            std::thread::sleep(
+                                Duration::from_micros(16_667).saturating_sub(start.elapsed()),
+                            );
+                            continue;
+                        }
+                    }
                     // Exclude the first five complete frames for pipeline setup.
                     // Count time spent on a suspended frame until it finishes.
-                    if smoke_frames >= 5 {
+                    if (5..15).contains(&smoke_frames) {
                         smoke_time += start.elapsed();
                     }
-                    if !active.player.is_stepping() {
+                    if !active.player.is_stepping() && smoke_frames < 15 {
                         smoke_frames += 1;
                     }
                     if smoke_frames == 15 {
-                        println!("10 warm frames (step + render): {smoke_time:?}");
-                        if smoke_time > Duration::from_secs(1) {
-                            bail!("Smoke test exceeded the 100 ms average frame budget")
+                        if !smoke_budget_checked {
+                            smoke_budget_checked = true;
+                            if let Some(status) = net_status.as_ref() {
+                                println!(
+                                    "Multiplayer smoke frames complete (role={}, peers={})",
+                                    status.role, status.peer_count
+                                );
+                            }
+                            println!("10 warm frames (step + render): {smoke_time:?}");
+                            if smoke_time > Duration::from_secs(1) {
+                                bail!("Smoke test exceeded the 100 ms average frame budget")
+                            }
                         }
-                        break;
+                        if !smoke_wait_peer
+                            || net_status.as_ref().is_none_or(|s| s.peer_count == 0)
+                            || smoke_started.elapsed() > Duration::from_secs(30)
+                        {
+                            break;
+                        }
                     }
                 }
                 if (focused && visible) || smoke {
@@ -1089,14 +1186,61 @@ mod tests {
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(parse_args(os(&[]))?, (false, false, None));
-        assert_eq!(parse_args(os(&["--url"]))?, (false, true, None));
+        assert_eq!(
+            parse_args(os(&[]))?,
+            Args {
+                smoke: false,
+                smoke_mode: String::new(),
+                smoke_wait_peer: false,
+                url: false,
+                argument: None,
+            }
+        );
+        assert_eq!(
+            parse_args(os(&["--url"]))?,
+            Args {
+                smoke: false,
+                smoke_mode: String::new(),
+                smoke_wait_peer: false,
+                url: true,
+                argument: None,
+            }
+        );
         assert!(parse_args(os(&["--url", ""])).is_err());
         assert!(parse_args(os(&["--url", "/tmp"])).is_err());
         assert_eq!(
             parse_args(os(&["--url", &url]))?,
-            (false, true, Some(url.into()))
+            Args {
+                smoke: false,
+                smoke_mode: String::new(),
+                smoke_wait_peer: false,
+                url: true,
+                argument: Some(url.into()),
+            }
         );
+        assert!(parse_args(os(&["--smoke", "--host"])).is_err());
+        assert_eq!(
+            parse_args(os(&["--smoke", "--host", "--wait-peer", "/tmp/quake"]))?,
+            Args {
+                smoke: true,
+                smoke_mode: "host".into(),
+                smoke_wait_peer: true,
+                url: false,
+                argument: Some("/tmp/quake".into()),
+            }
+        );
+        let invite = format!("#join=02{}.{}", "ab".repeat(32), "cd".repeat(24));
+        assert_eq!(
+            parse_args(os(&["--smoke", "--join", &invite, "/tmp/quake"]))?,
+            Args {
+                smoke: true,
+                smoke_mode: invite,
+                smoke_wait_peer: false,
+                url: false,
+                argument: Some("/tmp/quake".into()),
+            }
+        );
+        assert!(parse_args(os(&["--smoke", "--join", "bad", "/tmp/quake"])).is_err());
         Ok(())
     }
 

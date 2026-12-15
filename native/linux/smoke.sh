@@ -3,18 +3,32 @@
 set -euo pipefail
 
 mode="all"
-if [[ "${1:-}" == "--check-binary" ]]; then
-    mode="binary"
-    shift
-fi
+game_dir=""
+target_arg=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check-binary)
+            mode="binary"
+            shift
+            ;;
+        --game)
+            game_dir="${2:?Expected game folder after --game}"
+            shift 2
+            ;;
+        *)
+            target_arg="$1"
+            shift
+            ;;
+    esac
+done
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 default_dir="$root/target/linux-$(uname -m)"
-if [[ -d "${1:-}" ]]; then
-    dir="$(cd "$1" && pwd)"
+if [[ -d "$target_arg" ]]; then
+    dir="$(cd "$target_arg" && pwd)"
     bin="$dir/iris-games-desktop"
-elif [[ -f "${1:-}" ]]; then
-    bin="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+elif [[ -f "$target_arg" ]]; then
+    bin="$(cd "$(dirname "$target_arg")" && pwd)/$(basename "$target_arg")"
     dir="$(dirname "$bin")"
 else
     dir="$default_dir"
@@ -91,12 +105,61 @@ run_expect 1 "$bin" iris-games://open/../../games
 echo "PASS invalid URL rejection"
 
 # X11 smoke test (with xvfb-run when no X11 display is active).
-if [[ -n "${DISPLAY:-}" ]]; then
-    SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy "$bin" --smoke
+run_x11() {
+    if [[ -n "${DISPLAY:-}" ]]; then
+        SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy "$bin" "$@"
+    else
+        SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy xvfb-run -a "$bin" "$@"
+    fi
+}
+
+if [[ -n "${DISPLAY:-}" ]] || command -v xvfb-run >/dev/null 2>&1; then
+    run_x11 --smoke
     echo "PASS x11 smoke"
-elif command -v xvfb-run >/dev/null 2>&1; then
-    SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy xvfb-run -a "$bin" --smoke
-    echo "PASS x11 smoke (xvfb-run)"
+    if [[ -n "$game_dir" ]]; then
+        run_x11 --smoke "$game_dir"
+        echo "PASS x11 game solo smoke ($game_dir)"
+        if grep -Eq '"multiplayer"[[:space:]]*:[[:space:]]*true' "$game_dir/game.json" 2>/dev/null; then
+            run_x11 --smoke --host "$game_dir"
+            echo "PASS x11 game multiplayer host smoke ($game_dir)"
+            host_log="$(mktemp)"
+            host_pid=""
+            cleanup_host() {
+                if [[ -n "${host_pid:-}" ]]; then
+                    kill "$host_pid" 2>/dev/null || true
+                    wait "$host_pid" 2>/dev/null || true
+                fi
+                rm -f "${host_log:-}"
+            }
+            trap cleanup_host EXIT
+            run_x11 --smoke --host --wait-peer "$game_dir" >"$host_log" 2>&1 &
+            host_pid=$!
+            invite=""
+            for _ in $(seq 1 150); do
+                if grep -q '^SMOKE_INVITE=' "$host_log" 2>/dev/null; then
+                    invite="$(grep '^SMOKE_INVITE=' "$host_log" | head -n 1 | cut -d= -f2-)"
+                    break
+                fi
+                if ! kill -0 "$host_pid" 2>/dev/null; then
+                    cat "$host_log" >&2
+                    echo "Multiplayer host exited early" >&2
+                    exit 1
+                fi
+                sleep 0.2
+            done
+            if [[ -z "$invite" ]]; then
+                cat "$host_log" >&2
+                echo "Multiplayer host did not emit invite" >&2
+                exit 1
+            fi
+            run_x11 --smoke --join "$invite" "$game_dir"
+            wait "$host_pid"
+            host_pid=""
+            rm -f "$host_log"
+            trap - EXIT
+            echo "PASS x11 game 2-player multiplayer smoke ($game_dir)"
+        fi
+    fi
 else
     echo "SKIP x11 smoke (no DISPLAY and no xvfb-run)"
 fi
