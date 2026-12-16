@@ -23,7 +23,7 @@ wasmi = {version="2", default-features=false, features=["std", "stable", "valida
 wasmparser = {version="0.228", default-features=false, features=["std"]}
 
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
-nvpn-fips-core = { version = "=0.4.134", features = ["webrtc-transport"] }
+nvpn-fips-core = { version = "=0.4.135", features = ["webrtc-transport"] }
 hashtree-fips-transport = {version = "=0.5.8", features = ["webrtc-endpoint"]}
 hex = "0.4"
 hmac = "0.12.1"
@@ -34,7 +34,7 @@ nostr = { version = "0.44", features = ["nip44"] }
 nostr-social-graph = "=0.2.9"
 async-trait = "0.1"
 nostr-pubsub = { version = "=0.1.26", features = ["file-store"] }
-nostr-pubsub-fips = "=0.7.5"
+nostr-pubsub-fips = "=0.7.6"
 hashtree-core = "=0.3.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 secp256k1 = { version = "0.29", default-features = false, features = ["lowmemory"] }
