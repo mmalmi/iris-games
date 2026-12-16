@@ -8,7 +8,7 @@ function peer(prefix: '02' | '03' = '02'): string {
   return prefix + getPublicKey(generateSecretKey())
 }
 
-test('FriendCallEngine handles offer, answer, media frames, media_state, keyframe, and hangup between authenticated friends', () => {
+test('FriendCallEngine handles offer, answer, media frames, media_state, keyframe, and hangup between authenticated friends', (t) => {
   const alicePk = getPublicKey(generateSecretKey())
   const bobPk = getPublicKey(generateSecretKey())
   const strangerPk = getPublicKey(generateSecretKey())
@@ -49,6 +49,11 @@ test('FriendCallEngine handles offer, answer, media frames, media_state, keyfram
       wire.push({ from: strangerPeer, to: dst, payload })
     },
     resolveFriend: () => ({ pubkey: bobPk, peerFull: bobPeer }),
+  })
+  t.after(() => {
+    alice.close()
+    bob.close()
+    stranger.close()
   })
 
   const flush = () => {
@@ -124,7 +129,7 @@ test('FriendCallEngine handles offer, answer, media frames, media_state, keyfram
   void strangerPk
 })
 
-test('FriendCallEngine replies busy when already in a call and times out unanswered calls', () => {
+test('FriendCallEngine replies busy when already in a call and times out unanswered calls', (t) => {
   const alicePk = getPublicKey(generateSecretKey())
   const bobPk = getPublicKey(generateSecretKey())
   const carolPk = getPublicKey(generateSecretKey())
@@ -162,6 +167,11 @@ test('FriendCallEngine replies busy when already in a call and times out unanswe
     },
     resolveFriend: (id) =>
       id === bobPeer.slice(2) ? { pubkey: bobPk, peerFull: bobPeer } : null,
+  })
+  t.after(() => {
+    alice.close()
+    bob.close()
+    carol.close()
   })
 
   const flush = () => {
