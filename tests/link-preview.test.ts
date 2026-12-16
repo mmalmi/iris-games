@@ -138,7 +138,7 @@ test('isInteractiveBrowserNavigation distinguishes browsers from unfurlers and c
 
 test('signImgProxyUrl signs HTTPS URLs via imgproxy.iris.to and rejects unsafe URLs', async () => {
   const signed = await signImgProxyUrl(`https://cdn.iris.to/${'c'.repeat(64)}.png`, { width: 1200 })
-  assert.match(signed, /^https:\/\/imgproxy\.iris\.to\/[A-Za-z0-9_-]+\/rs:fit:1200:0\/[A-Za-z0-9_-]+$/)
+  assert.match(signed, /^https:\/\/imgproxy\.iris\.to\/[A-Za-z0-9_-]+\/rs:fit:1200:0\/[A-Za-z0-9_-]+\.jpg$/)
   assert.equal(await signImgProxyUrl('http://insecure.example/a.png', { width: 512 }), '')
   assert.equal(await signImgProxyUrl('javascript:alert(1)', { width: 512 }), '')
   assert.equal(await signImgProxyUrl('https://user:pass@example.com/a.png', { width: 512 }), '')

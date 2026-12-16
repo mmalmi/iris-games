@@ -114,9 +114,13 @@ async function renderPreviewHtml(assetResponse: Response, meta: PreviewMeta, cac
         else if (prop === 'og:url') el.setAttribute('content', meta.ogUrl)
         else if (prop === 'og:image') el.setAttribute('content', meta.image)
         else if (prop === 'og:image:alt') el.setAttribute('content', meta.imageAlt)
+        else if (!meta.isDefaultImage && prop === 'og:image:type') {
+          if (meta.image.endsWith('.jpg')) el.setAttribute('content', 'image/jpeg')
+          else el.remove()
+        }
         else if (
           !meta.isDefaultImage &&
-          (prop === 'og:image:type' || prop === 'og:image:width' || prop === 'og:image:height')
+          (prop === 'og:image:width' || prop === 'og:image:height')
         ) {
           el.remove()
         }
