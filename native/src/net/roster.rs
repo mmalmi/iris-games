@@ -1,0 +1,391 @@
+//! Presentation-only session identities. Keep the authenticated peer roster used
+//! by messaging separate from these rows, which also include the local player.
+use super::{Status, announce::query_social_lists};
+use crate::names;
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use futures_util::{StreamExt, stream};
+use hmac::{Hmac, Mac};
+use image::{ImageFormat, ImageReader};
+use nostr::{EventId, PublicKey, Timestamp};
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+pub const SIDE: u32 = 48;
+pub struct Avatar {
+    pub rgba: Vec<u8>,
+    png: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerRow {
+    pub name: String,
+    pub is_self: bool,
+    pub is_host: bool,
+    pub checked: bool,
+    #[serde(serialize_with = "picture")]
+    pub avatar: Option<Arc<Avatar>>,
+}
+
+fn picture<S: serde::Serializer>(
+    avatar: &Option<Arc<Avatar>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    avatar
+        .as_ref()
+        .map(|a| a.png.as_str())
+        .serialize(serializer)
+}
+
+struct Profile {
+    version: (Timestamp, std::cmp::Reverse<EventId>),
+    name: Option<String>,
+    source: Option<String>,
+    avatar: Option<Arc<Avatar>>,
+}
+
+#[derive(Default)]
+struct Cache {
+    profiles: HashMap<PublicKey, Profile>,
+    authors: Vec<PublicKey>,
+    last: Option<Instant>,
+    fetching: bool,
+}
+
+impl Cache {
+    // Events here were verified against the requested kinds and authors by query_social_lists.
+    fn update(&mut self, events: Vec<nostr::Event>) {
+        for event in events {
+            let version = (event.created_at, std::cmp::Reverse(event.id));
+            if event.tags.len() > 32
+                || event.content.len() > 16384
+                || event.created_at.as_secs() > Timestamp::now().as_secs() + 300
+                || self
+                    .profiles
+                    .get(&event.pubkey)
+                    .is_some_and(|p| p.version >= version)
+            {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.content) else {
+                continue;
+            };
+            let source = value["picture"].as_str().and_then(proxy_url);
+            let avatar = self
+                .profiles
+                .get(&event.pubkey)
+                .filter(|p| p.source == source)
+                .and_then(|p| p.avatar.clone());
+            self.profiles.insert(
+                event.pubkey,
+                Profile {
+                    version,
+                    name: names::display(&value),
+                    source,
+                    avatar,
+                },
+            );
+        }
+    }
+}
+
+pub(crate) struct Roster {
+    own: Option<PublicKey>,
+    runtime: tokio::runtime::Handle,
+    cache: Arc<Mutex<Cache>>,
+}
+
+impl Roster {
+    pub(super) fn new(own: Option<PublicKey>, runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            own,
+            runtime,
+            cache: Default::default(),
+        }
+    }
+
+    // Called only while the host's session list is visible. No relay or image
+    // request for anonymous players. Session shutdown drops the runtime.
+    pub(crate) fn rows(&self, status: &Status) -> Vec<PlayerRow> {
+        if !status.connected {
+            return Vec::new();
+        }
+        let mut authors = Vec::new();
+        let mut cache = self.cache.lock().unwrap();
+        let mut row = |key: Option<PublicKey>, name: String, is_self, is_host| {
+            if let Some(key) = key {
+                authors.push(key);
+            }
+            let profile = key.and_then(|k| cache.profiles.get(&k));
+            PlayerRow {
+                name: profile.and_then(|p| p.name.clone()).unwrap_or(name),
+                is_self,
+                is_host,
+                checked: is_self && key.is_some(),
+                avatar: profile.and_then(|p| p.avatar.clone()),
+            }
+        };
+        let mut rows = vec![row(
+            self.own,
+            self.own
+                .map(names::fallback)
+                .unwrap_or_else(|| "You".into()),
+            true,
+            status.role == 1,
+        )];
+        for peer in status.peers.iter().take(super::MAX_PEERS) {
+            let key = peer
+                .pubkey
+                .as_deref()
+                .and_then(|s| PublicKey::from_hex(s).ok());
+            rows.push(row(key, peer.name.clone(), false, peer.is_host));
+        }
+        authors.sort_unstable();
+        authors.dedup();
+        let delay = if cache.authors == authors { 45 } else { 4 };
+        if !authors.is_empty()
+            && !cache.fetching
+            && cache
+                .last
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(delay))
+        {
+            cache.fetching = true;
+            cache.last = Some(Instant::now());
+            cache.authors.clone_from(&authors);
+            cache.profiles.retain(|k, _| authors.contains(k));
+            let shared = self.cache.clone();
+            self.runtime.spawn(async move {
+                refresh(&shared, &authors).await;
+                shared.lock().unwrap().fetching = false;
+            });
+        }
+        rows
+    }
+}
+
+async fn refresh(shared: &Mutex<Cache>, authors: &[PublicKey]) {
+    let events = query_social_lists(authors, &[0]).await;
+    let pending = {
+        let mut cache = shared.lock().unwrap();
+        cache.update(events);
+        cache
+            .profiles
+            .iter()
+            .filter(|(_, p)| p.avatar.is_none())
+            .filter_map(|(k, p)| Some((*k, p.source.clone()?)))
+            .collect::<Vec<_>>()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent(concat!("Iris Games/", env!("CARGO_PKG_VERSION")))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return;
+    };
+    let work = stream::iter(pending).for_each_concurrent(4, |(key, url)| {
+        let client = &client;
+        async move {
+            if let Some(avatar) = download(client, &url).await
+                && let Some(p) = shared.lock().unwrap().profiles.get_mut(&key)
+            {
+                p.avatar = Some(Arc::new(avatar));
+            }
+        }
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(12), work).await;
+}
+
+// Same public client defaults as @iris/svelte-ui/src/imgproxy.ts. A profile
+// supplies only the encoded image source, never our HTTP destination.
+fn proxy_url(source: &str) -> Option<String> {
+    if source.len() > 2048 || source.chars().any(char::is_control) {
+        return None;
+    }
+    let url = url::Url::parse(source).ok()?;
+    let domain = url.domain()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !domain.contains('.')
+        || domain.ends_with(".localhost")
+        || domain == "imgproxy.iris.to"
+    {
+        return None;
+    }
+    let path = format!(
+        "/rs:fill:{SIDE}:{SIDE}/dpr:1/{}.png",
+        URL_SAFE_NO_PAD.encode(url.as_str())
+    );
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(
+        &hex::decode("f66233cb160ea07078ff28099bfa3e3e654bc10aa4a745e12176c433d79b8996").ok()?,
+    )
+    .ok()?;
+    mac.update(
+        &hex::decode("5e608e60945dcd2a787e8465d76ba34149894765061d39287609fb9d776caa0c").ok()?,
+    );
+    mac.update(path.as_bytes());
+    let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    Some(format!("https://imgproxy.iris.to/{signature}{path}"))
+}
+
+async fn download(client: &reqwest::Client, url: &str) -> Option<Avatar> {
+    let mut response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if data.len() + chunk.len() > 65536 {
+            return None;
+        }
+        data.extend_from_slice(&chunk);
+    }
+    decode(&data)
+}
+
+fn decode(data: &[u8]) -> Option<Avatar> {
+    let mut reader = ImageReader::with_format(Cursor::new(data), ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(SIDE);
+    limits.max_image_height = Some(SIDE);
+    limits.max_alloc = Some(1024 * 1024);
+    reader.limits(limits);
+    let mut image = reader
+        .decode()
+        .ok()?
+        .resize_to_fill(SIDE, SIDE, image::imageops::FilterType::Triangle)
+        .into_rgba8();
+    for (x, y, p) in image.enumerate_pixels_mut() {
+        let d = (x as f32 + 0.5 - SIDE as f32 / 2.).hypot(y as f32 + 0.5 - SIDE as f32 / 2.);
+        p[3] = (p[3] as f32 * (SIDE as f32 / 2. - d).clamp(0., 1.)) as u8;
+    }
+    let mut png = Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).ok()?;
+    Some(Avatar {
+        rgba: image.into_raw(),
+        png: STANDARD.encode(png.into_inner()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind};
+    use sha2::Digest;
+
+    #[test]
+    fn only_small_proxy_images_become_avatars() {
+        for url in [
+            "http://example.org/a.png",
+            "https://127.0.0.1/a",
+            "https://[::1]/a",
+            "https://user:pass@example.org/a",
+            "file:///a",
+            "https://imgproxy.iris.to/a",
+        ] {
+            assert!(proxy_url(url).is_none());
+        }
+        let url = proxy_url("https://games.iris.to/icon-192.png").unwrap();
+        // Vector generated with Iris Kit's public client configuration.
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(url)),
+            "48bfc9d6350bd1c6b19adc01046a4131d76aec9a7b2f8c08aa935721e298338d"
+        );
+        assert!(decode(b"bad png").is_none());
+        for width in [SIDE, SIDE + 1] {
+            let frame = image::RgbaImage::from_pixel(width, SIDE, image::Rgba([255; 4]));
+            let mut png = Cursor::new(Vec::new());
+            frame.write_to(&mut png, ImageFormat::Png).unwrap();
+            let avatar = decode(png.get_ref());
+            if width > SIDE {
+                assert!(avatar.is_none());
+                continue;
+            }
+            let avatar = avatar.unwrap();
+            assert_eq!(avatar.rgba[3], 0);
+            assert_eq!(avatar.rgba[(SIDE * SIDE * 2 + SIDE * 2 + 3) as usize], 255);
+        }
+    }
+
+    #[tokio::test]
+    async fn players_include_self_refresh_names_and_do_not_change_permissions() {
+        let own = Keys::generate();
+        let other = Keys::generate();
+        let mut status = Status {
+            role: 1,
+            connected: true,
+            peer_id: 0,
+            peer_count: 1,
+            max_players: 4,
+            peers: vec![crate::net::PeerInfo {
+                peer_id: 1,
+                name: "Guest 1".into(),
+                pubkey: None,
+                is_host: false,
+            }],
+            access: "link".into(),
+            listed: false,
+            world: false,
+            world_mode: String::new(),
+            seed: 0,
+            invite: String::new(),
+            detail: String::new(),
+            error: None,
+        };
+        let guest = Roster::new(None, tokio::runtime::Handle::current());
+        let rows = guest.rows(&status);
+        assert!(rows[0].is_self && rows[0].is_host && !rows[0].checked);
+        assert_eq!(rows[1].name, "Guest 1");
+        assert!(guest.cache.lock().unwrap().last.is_none());
+
+        status.peers[0].pubkey = Some(other.public_key().to_hex());
+        let roster = Roster::new(Some(own.public_key()), tokio::runtime::Handle::current());
+        let event = |keys: &Keys, name: &str, time: u64| {
+            EventBuilder::new(
+                Kind::Metadata,
+                serde_json::json!({"display_name":name}).to_string(),
+            )
+            .custom_created_at(Timestamp::from(time))
+            .sign_with_keys(keys)
+            .unwrap()
+        };
+        {
+            let mut cache = roster.cache.lock().unwrap();
+            cache.fetching = true; // exercise these signed snapshots without contacting relays
+            cache.update(vec![event(&own, "Sam", 1), event(&other, "Mira", 1)]);
+        }
+        let rows = roster.rows(&status);
+        assert_eq!(rows[0].name, "Sam");
+        assert!(rows[0].checked);
+        assert_eq!(rows[1].name, "Mira");
+        assert!(!rows[1].checked && !rows[1].is_self);
+        roster
+            .cache
+            .lock()
+            .unwrap()
+            .update(vec![event(&other, "Fox", 2), event(&other, "stale", 1)]);
+        let rows = roster.rows(&status);
+        assert_eq!(rows[1].name, "Fox");
+        assert_eq!(status.peers.len(), 1);
+        assert!(
+            !serde_json::to_string(&rows)
+                .unwrap()
+                .contains(&other.public_key().to_hex())
+        );
+        status.connected = false;
+        assert!(roster.rows(&status).is_empty());
+    }
+}

@@ -39,6 +39,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     private int width, height;
     private long pending;
     private volatile boolean menu, foreground;
+    volatile boolean showingPlayers;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -140,6 +141,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         root.removeView(overlay);
         overlay = null;
         clearBanner();
+        showingPlayers = false;
         menu = false;
         controls.reset();
         controls.setVisibility(pinned ? View.GONE : View.VISIBLE);
@@ -252,9 +254,21 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     }
     private void refresh(JSONObject info) {
         if (isDestroyed() || isFinishing() || !running) return;
+        // An avatar arriving mid-drag must not rebuild the max-player slider.
+        boolean profilesOnly = session.optBoolean("connected") && info.optBoolean("connected") &&
+            session.optInt("maxPlayers") == info.optInt("maxPlayers") &&
+            session.optInt("players") == info.optInt("players") &&
+            session.optBoolean("listed") == info.optBoolean("listed") &&
+            session.optBoolean("hosting") == info.optBoolean("hosting") &&
+            session.optString("invite").equals(info.optString("invite")) &&
+            session.optString("roster").equals(info.optString("roster"));
         int previous = session.optInt("players", 1);
         boolean connected = session.optBoolean("connected");
         session = info;
+        if (profilesOnly) {
+            if (overlay != null) overlay.updatePlayers(info);
+            return;
+        }
         if (info.optBoolean("connected")) {
             Friends.playedWith(info.optJSONArray("roster"));
             long now = SystemClock.elapsedRealtime();
@@ -516,7 +530,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                     runOnUiThread(() -> showOverlay(GameOverlay.Page.MULTIPLAYER));
                 if (!mode.isEmpty() && time-lastStatus >= 500000000L) {
                     lastStatus = time;
-                    String next = new String(Native.status(handle),StandardCharsets.UTF_8);
+                    String next = new String(Native.status(handle, foreground && showingPlayers && !pinned),StandardCharsets.UTF_8);
                     if (!next.equals(previousStatus)) {
                         previousStatus = next;
                         JSONObject info = new JSONObject(next);

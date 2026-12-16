@@ -3501,7 +3501,9 @@
           closeAllOverlayModals(false)
         }}
       />
-      {#if !streaming}<Profile bind:this={profileRef} bind:account {pause} />{/if}
+      {#if !streaming}
+        <Profile bind:this={profileRef} bind:account sessionViewer={sessionViewerPubkey} {pause} />
+      {/if}
     </div>
   </div>
 

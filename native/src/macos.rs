@@ -174,25 +174,24 @@ unsafe extern "C" fn iris_frame(
     }))
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn iris_status(window: *const Window) -> Text {
-    let status = unsafe { &*window }
-        .player
-        .status()
-        .map_or(Value::Null, |s| {
-            json!({
-                "connected": s.connected,
-                "peers": s.peer_count,
-                "maxPlayers": s.max_players,
-                "access": s.access,
-                "listed": s.listed,
-                "world": s.world,
-                "worldMode": s.world_mode,
-                "invite": s.invite,
-                "detail": s.detail,
-                "role": s.role,
-                "roster": s.peers,
-            })
-        });
+unsafe extern "C" fn iris_status(window: *const Window, players: bool) -> Text {
+    let player = &unsafe { &*window }.player;
+    let status = player.status().map_or(Value::Null, |s| {
+        json!({
+            "connected": s.connected,
+            "peers": s.peer_count,
+            "maxPlayers": s.max_players,
+            "access": s.access,
+            "listed": s.listed,
+            "world": s.world,
+            "worldMode": s.world_mode,
+            "invite": s.invite,
+            "detail": s.detail,
+            "role": s.role,
+            "roster": s.peers,
+            "playerRows": players.then(|| player.players()),
+        })
+    });
     owned(status.to_string())
 }
 #[unsafe(no_mangle)]

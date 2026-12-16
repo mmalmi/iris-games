@@ -206,7 +206,7 @@ pub fn fallback(key: PublicKey) -> String {
     )
 }
 
-fn display(value: &serde_json::Value) -> Option<String> {
+pub(crate) fn display(value: &serde_json::Value) -> Option<String> {
     ["display_name", "name"]
         .into_iter()
         .filter_map(|field| value[field].as_str().map(str::trim))

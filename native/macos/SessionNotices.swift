@@ -8,7 +8,7 @@ private struct Notice: View {
   var activate: (() -> Void)?
   var unpin: (() -> Void)?
 
-  var body: some View {
+  private var content: some View {
     HStack(spacing: 12) {
       Image(systemName: icon).font(.system(size: 17, weight: .semibold))
         .foregroundStyle(overlayAccent)
@@ -17,23 +17,31 @@ private struct Notice: View {
         if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(.secondary) }
       }
       .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-      if activate != nil && unpin == nil {
-        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+    }
+    .padding(.leading, 16)
+    .padding(.trailing, unpin == nil ? 16 : 0)
+    .frame(maxHeight: .infinity)
+    .contentShape(Rectangle())
+  }
+
+  var body: some View {
+    HStack(spacing: 0) {
+      if let activate {
+        Button(action: activate) { content }
+          .help(unpin == nil ? "Open in Iris Games" : "Return to game")
+      } else {
+        content
       }
-      if let activate, let unpin {
-        Button(action: activate) {
-          Image(systemName: "arrow.up.forward.app.fill").frame(width: 26, height: 32)
+      if let unpin {
+        Button(action: unpin) {
+          Image(systemName: "xmark").frame(width: 46).frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
         }
-        .help("Return to game").accessibilityLabel("Return to game")
-        Button(action: unpin) { Image(systemName: "xmark").frame(width: 26, height: 32) }
-          .help("Unpin").accessibilityLabel("Unpin")
+        .help("Unpin this card and keep playing").accessibilityLabel("Unpin game card")
       }
     }
-    .contentShape(Rectangle())
-    .onTapGesture { if unpin == nil { activate?() } }
     .buttonStyle(.plain)
     .foregroundStyle(.white)
-    .padding(.horizontal, 16)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Color(red: 0.092, green: 0.098, blue: 0.17), in: RoundedRectangle(cornerRadius: 15))
     .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.white.opacity(0.13)))
@@ -155,7 +163,6 @@ final class SessionNotices {
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.hidesOnDeactivate = false
-    panel.isMovableByWindowBackground = pinned
     panel.ignoresMouseEvents = notice.activate == nil
     let view = NoticeView(rootView: notice)
     view.sizingOptions = []

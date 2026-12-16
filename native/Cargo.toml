@@ -26,6 +26,7 @@ tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-
 nvpn-fips-core = { version = "=0.4.134", features = ["webrtc-transport"] }
 hashtree-fips-transport = {version = "=0.5.8", features = ["webrtc-endpoint"]}
 hex = "0.4"
+hmac = "0.12.1"
 rand = "0.8"
 zeroize = "1"
 log = { version = "0.4", features = ["release_max_level_off"] }

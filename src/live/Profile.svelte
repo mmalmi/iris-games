@@ -6,6 +6,7 @@
   import { publisherDirectory, readSavedSelection } from '../publisher-directory'
   import Icon from '../Icon.svelte'
   export let account: Account | undefined = undefined
+  export let sessionViewer: string | null = null
   export let pause: (value: boolean) => void = () => {}
   export let onOpenChange: ((open: boolean) => void) | undefined = undefined
   const request = new AbortController()
@@ -14,6 +15,7 @@
   let modal: HTMLDialogElement
   let open = false
   $: if (account) pendingSelection = null
+  $: viewer = account?.pubkey ?? sessionViewer
   onMount(() => {
     try {
       if (localStorage.getItem('iris:shared-login:selection')) {
@@ -63,10 +65,17 @@
 
 <button
   class="glass profile"
+  title={viewer && !account ? 'Playing with your session profile. Sign in to Iris Games' : undefined}
   onclick={openModal}
 >
-  {#if account}
-    <Publisher own pubkey={account.pubkey} profile={$publisherDirectory.profiles.get(account.pubkey)} fallback={account.name} size={23} />
+  {#if viewer}
+    <Publisher
+      own
+      pubkey={viewer}
+      profile={$publisherDirectory.profiles.get(viewer)}
+      fallback={account?.name}
+      size={23}
+    />
   {:else}
     {pendingSelection ? 'Profile' : 'Sign in'}
   {/if}

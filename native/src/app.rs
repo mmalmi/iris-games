@@ -201,6 +201,12 @@ impl Player {
     pub fn is_stepping(&self) -> bool {
         self.engine.as_ref().is_some_and(Runtime::is_stepping)
     }
+    pub fn players(&self) -> Vec<crate::net::roster::PlayerRow> {
+        self.network
+            .as_ref()
+            .map(|net| net.roster.rows(&net.status()))
+            .unwrap_or_default()
+    }
     pub fn status(&self) -> Option<Status> {
         self.network.as_ref().map(Session::status)
     }

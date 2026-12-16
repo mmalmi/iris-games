@@ -286,7 +286,7 @@ unsafe extern "C" fn ig_mix(game: *mut Game, samples: *mut f32, frames: usize) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ig_status(game: *mut Game) -> Text {
+unsafe extern "C" fn ig_status(game: *mut Game, players: bool) -> Text {
     let status = guard(|| {
         let game = unsafe { &*game };
         Ok(game.player.status().map_or(Value::Null, |s| {
@@ -294,6 +294,7 @@ unsafe extern "C" fn ig_status(game: *mut Game) -> Text {
                 .then(|| format_share_invite(game.link.as_deref().unwrap_or_default(), &s.invite));
             json!({
                 "connected":s.connected, "players":1 + s.peer_count.max(s.peers.len() as u32),
+                "playerRows":players.then(|| game.player.players()),
                 "roster":s.peers, "invite":invite, "maxPlayers":s.max_players,
                 "world":s.world, "hosting":s.role == 1 && !s.world, "listed":s.listed
             })

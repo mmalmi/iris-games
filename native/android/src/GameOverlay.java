@@ -108,7 +108,9 @@ final class GameOverlay extends FrameLayout {
     }
 
     void render() {
+        game.showingPlayers = page == Page.MULTIPLAYER;
         removeAllViews();
+        roster = null;
         resume = null;
         code = null;
         boolean wide = getResources().getConfiguration().screenWidthDp >= 600;
@@ -177,7 +179,7 @@ final class GameOverlay extends FrameLayout {
         }
         if (spec.optBoolean("multiplayer")) {
             ui.gap(box, 6);
-            box.addView(action("Multiplayer",android.R.drawable.ic_menu_myplaces,false,
+            box.addView(action(game.online() ? "Players & session" : "Multiplayer",android.R.drawable.ic_menu_myplaces,false,
                 () -> go(Page.MULTIPLAYER)), MATCH, WRAP);
         }
         ui.gap(box, 6);
@@ -281,6 +283,51 @@ final class GameOverlay extends FrameLayout {
         current.setText(scale ? String.format(Locale.ROOT,"%.2f×",value/20f) : Integer.toString(value));
         box.addView(slider,MATCH,ui.dp(46));
     }
+    private LinearLayout roster;
+
+    void updatePlayers(JSONObject session) {
+        if (roster == null) return;
+        roster.removeAllViews();
+        JSONArray rows = session.optJSONArray("playerRows");
+        if (rows == null || rows.length() == 0) return;
+        ui.gap(roster,12);
+        roster.addView(ui.label("Players",14,DIM,true));
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject player = rows.optJSONObject(i);
+            if (player == null) continue;
+            LinearLayout row = ui.box(true);
+            row.setMinimumHeight(ui.dp(42));
+            FrameLayout avatar = new FrameLayout(game);
+            ImageView photo = new ImageView(game);
+            if (!player.isNull("avatar")) {
+                // Supplied by the host as a decoded, bounded and re-encoded PNG.
+                byte[] png = android.util.Base64.decode(player.optString("avatar"),android.util.Base64.DEFAULT);
+                photo.setImageBitmap(android.graphics.BitmapFactory.decodeByteArray(png,0,png.length));
+            } else {
+                photo.setImageResource(android.R.drawable.ic_menu_myplaces);
+                photo.setColorFilter(DIM);
+            }
+            avatar.addView(photo,ui.dp(30),ui.dp(30));
+            if (player.optBoolean("checked")) {
+                TextView check = ui.label("✓",10,WHITE,true);
+                check.setGravity(Gravity.CENTER);
+                check.setContentDescription("Your profile");
+                check.setBackground(ui.background(0xff2677ec,8));
+                avatar.addView(check,new FrameLayout.LayoutParams(ui.dp(14),ui.dp(14),Gravity.BOTTOM|Gravity.END));
+            }
+            row.addView(avatar,ui.dp(32),ui.dp(32));
+            String name = visible(player.optString("name"),"Player");
+            TextView label = ui.label(name,15,WHITE,false);
+            label.setPadding(ui.dp(10),0,ui.dp(8),0);
+            label.setSingleLine();
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(label,stretch());
+            if (player.optBoolean("isSelf") && !name.equals("You")) row.addView(ui.label("You  ",13,MINT,true));
+            if (player.optBoolean("isHost")) row.addView(ui.label("Host",13,DIM,true));
+            roster.addView(row,MATCH,WRAP);
+        }
+    }
+
     private void multiplayer(LinearLayout box) {
         if (game.online()) {
             JSONObject session = game.session;
@@ -308,17 +355,9 @@ final class GameOverlay extends FrameLayout {
                 game.world() ? "Leave world" : "Disconnect",false,game::disconnect);
             stop.setTextColor(0xffffa4a4);
             box.addView(stop,MATCH,WRAP);
-            JSONArray peers = session.optJSONArray("roster");
-            if (peers != null && peers.length() > 0) {
-                ui.gap(box, 12);
-                box.addView(ui.label("Other players",14,DIM,true));
-                for (int i=0; i<peers.length(); i++) {
-                    JSONObject peer = peers.optJSONObject(i);
-                    if (peer == null) continue;
-                    ui.gap(box, 6);
-                    box.addView(ui.label(visible(peer.optString("name"),"Player"),15,WHITE,false));
-                }
-            }
+            roster = ui.box(false);
+            box.addView(roster,MATCH,WRAP);
+            updatePlayers(session);
         } else {
             box.addView(ui.label("Direct connections can reveal your IP address to other players.",14,DIM,false));
             ui.gap(box, 12);

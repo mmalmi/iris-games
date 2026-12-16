@@ -119,6 +119,7 @@ final class PlayerView: NSView {
   var onExit: ((String?) -> Void)?
   var onMenu: (() -> Void)?
   var onMultiplayer: (() -> Void)?
+  var showingPlayers: (() -> Bool)?
   var onStatus: ((Multiplayer) -> Void)?
   var onFps: ((Int) -> Void)?
   var playing = true {
@@ -147,11 +148,17 @@ final class PlayerView: NSView {
     let isHost: Bool
     var id: Int { peerId }
   }
+  struct SessionPlayer: Decodable, Equatable {
+    let name: String
+    let isSelf, isHost, checked: Bool
+    let avatar: String?
+  }
   struct Multiplayer: Decodable, Equatable {
     let detail, invite, access, worldMode: String
     let connected, listed, world: Bool
     let peers, maxPlayers, role: Int
     let roster: [Peer]
+    let playerRows: [SessionPlayer]?
     var canInvite: Bool { connected && (role == 1 || world || invite.hasPrefix("#world=")) }
   }
   func start(_ item: Game, mode: String, settings: GameSettings) {
@@ -219,7 +226,7 @@ final class PlayerView: NSView {
   }
   func currentStatus() -> Multiplayer? {
     guard let player else { return nil }
-    let data = Data(takeString(iris_status(player)).utf8)
+    let data = Data(takeString(iris_status(player, false)).utf8)
     return try? JSONDecoder().decode(Multiplayer.self, from: data)
   }
   func hostLive(settings: GameSettings, access: String, maxPlayers: Int) -> String? {
@@ -382,7 +389,7 @@ final class PlayerView: NSView {
     elapsed += dt
     if online && elapsed >= nextStatus {
       nextStatus = elapsed + 300
-      let data = Data(takeString(iris_status(player)).utf8)
+      let data = Data(takeString(iris_status(player, !playing && showingPlayers?() == true)).utf8)
       if let status = try? JSONDecoder().decode(Multiplayer.self, from: data) { onStatus?(status) }
     }
     var pad = Gamepad(fps: game.manifest.pointerLock)

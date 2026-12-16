@@ -922,6 +922,9 @@ fn main() -> Result<()> {
                         window.restore();
                     }
                     window.raise();
+                    if action == notices::Action::ReturnToGame {
+                        continue;
+                    }
                     if let Some(g) = &mut game {
                         g.overlay(if action == notices::Action::Multiplayer {
                             Page::Multiplayer
@@ -1368,6 +1371,7 @@ fn main() -> Result<()> {
                         active.frame.flags |= 1;
                     }
                 }
+                renderer.set_players(&active.ui.players);
                 let result = renderer.render(&active.frame, render_w, render_h, step_dpr);
                 active.frame.hud.truncate(base);
                 active.frame.flags = flags;
@@ -1543,7 +1547,7 @@ fn background_wait_ms(elapsed: Duration) -> u32 {
     if remaining.is_zero() {
         0
     } else {
-        remaining.as_millis().clamp(1, 33) as u32
+        remaining.as_millis().max(1) as u32
     }
 }
 
@@ -1568,10 +1572,10 @@ mod tests {
         assert!(should_step_game(false, false, true, false));
         assert!(should_step_game(false, false, false, true));
 
-        assert_eq!(background_wait_ms(Duration::ZERO), 33);
-        assert_eq!(background_wait_ms(Duration::from_millis(32)), 1);
-        assert_eq!(background_wait_ms(Duration::from_micros(32_900)), 1);
-        assert_eq!(background_wait_ms(Duration::from_millis(33)), 0);
+        assert_eq!(background_wait_ms(Duration::ZERO), 16);
+        assert_eq!(background_wait_ms(Duration::from_millis(15)), 1);
+        assert_eq!(background_wait_ms(Duration::from_micros(15_900)), 1);
+        assert_eq!(background_wait_ms(Duration::from_millis(16)), 0);
         assert_eq!(background_wait_ms(Duration::from_millis(50)), 0);
 
         assert_eq!(render_extent(false, (1024, 680), false), (0, 0));

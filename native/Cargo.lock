@@ -2270,6 +2270,7 @@ dependencies = [
  "hashtree-core",
  "hashtree-fips-transport",
  "hex",
+ "hmac 0.12.1",
  "image",
  "keyring",
  "log",

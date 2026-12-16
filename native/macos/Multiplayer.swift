@@ -157,24 +157,40 @@ struct MultiplayerView: View {
       )
   }
 
-  private func rosterView(_ title: String, peers: [PlayerView.Peer]) -> some View {
+  private func rosterView(_ players: [PlayerView.SessionPlayer]) -> some View {
     VStack(alignment: .leading, spacing: 6) {
-      Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-      VStack(alignment: .leading, spacing: 4) {
-        ForEach(peers) { peer in
-          HStack(spacing: 6) {
-            Image(systemName: peer.isHost ? "crown.fill" : "person.fill")
-              .font(.caption).foregroundStyle(peer.isHost ? overlayAccent : .secondary)
-            Text(peer.name).font(.callout).lineLimit(1)
-            if peer.isHost {
-              Text("Host").font(.caption2).foregroundStyle(.secondary)
+      Text("Players").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+      LazyVStack(alignment: .leading, spacing: 9) {
+        ForEach(players.indices, id: \.self) { i in
+          let player = players[i]
+          HStack(spacing: 10) {
+            Group {
+              if let encoded = player.avatar, let data = Data(base64Encoded: encoded),
+                let image = NSImage(data: data)
+              {
+                Image(nsImage: image).resizable()
+              } else {
+                Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.secondary)
+              }
             }
+            .frame(width: 26, height: 26)
+            .overlay(alignment: .bottomTrailing) {
+              if player.checked {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 12, weight: .bold))
+                  .symbolRenderingMode(.palette).foregroundStyle(.white, Color.blue)
+                  .background(.blue, in: Circle()).offset(x: 2, y: 1)
+                  .accessibilityLabel("Your profile")
+              }
+            }
+            Text(player.name).font(.callout).lineLimit(1)
+            if player.isSelf && player.name != "You" { pill("You", accent: true) }
+            Spacer(minLength: 0)
+            if player.isHost { pill("Host") }
           }
         }
       }
-      .padding(8)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+      .padding(10)
+      .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
     }
   }
 
@@ -283,8 +299,8 @@ struct MultiplayerView: View {
       } else {
         Text("The game continues while the overlay is open.")
           .font(.callout).foregroundStyle(.secondary)
-        if !current.roster.isEmpty {
-          rosterView("Other players", peers: current.roster)
+        if let rows = current.playerRows, !rows.isEmpty {
+          rosterView(rows)
         }
       }
     }

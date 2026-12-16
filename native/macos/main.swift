@@ -394,11 +394,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     view.onMenu = { [weak self] in self?.gameMenu() }
     view.onMultiplayer = { [weak self] in self?.openMultiplayer() }
     view.onFps = { [weak session] fps in session?.fps = fps }
+    view.showingPlayers = { [weak session] in session?.page == .multiplayer }
     view.onStatus = { [weak self] status in
       guard let self, status != session.status else { return }
       let previous = session.status
       session.status = status
-      if status.connected { self.settings.playedWith(status.roster) }
+      if status.connected && (previous?.connected != true || previous?.roster != status.roster) {
+        self.settings.playedWith(status.roster)
+      }
       if !session.actions.contains(session.selected ?? .resume) { session.selected = nil }
       self.window.title = game.manifest.title + "    ·    " + status.label
       self.notices.update(

@@ -2,6 +2,7 @@
 // never sees a JNI environment, an address, or a reference to the Android view.
 #include <android/native_window_jni.h>
 #include <jni.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,7 @@ extern void *ig_open(void *, const char *, const char *, const char *, char **);
 extern char *ig_host(void *, const char *, uint16_t);
 extern char *ig_frame(void *, const uint8_t *, float, uint32_t, uint32_t, float, uint32_t *);
 extern void ig_mix(void *, float *, size_t);
-extern char *ig_status(void *);
+extern char *ig_status(void *, bool);
 extern char *ig_close(void *);
 
 typedef struct {
@@ -124,9 +125,9 @@ void API(mix)(JNIEnv *env, jclass cls, jlong handle, jobject pcm, jint frames) {
     ig_mix(p->game, out, (size_t)frames);
 }
 
-jbyteArray API(status)(JNIEnv *env, jclass cls, jlong handle) {
+jbyteArray API(status)(JNIEnv *env, jclass cls, jlong handle, jboolean players) {
     Player *p = (Player *)(intptr_t)handle;
-    return p ? result(env, ig_status(p->game)) : NULL;
+    return p ? result(env, ig_status(p->game, players != 0)) : NULL;
 }
 
 void API(close)(JNIEnv *env, jclass cls, jlong handle) {

@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, watch};
 pub mod announce;
 mod codec;
 mod room;
+pub mod roster;
 mod world;
 pub use announce::{Access, HostOptions, JoinOptions};
 use world::World;
@@ -66,6 +67,7 @@ pub struct Status {
 }
 
 pub struct Session {
+    pub(crate) roster: roster::Roster,
     status: watch::Receiver<Status>,
     status_tx: watch::Sender<Status>,
     inbox: Arc<Mutex<Inbox>>,
@@ -323,6 +325,10 @@ impl Session {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let roster = roster::Roster::new(
+            room_opts.keys.as_ref().map(|k| k.public_key()),
+            runtime.handle().clone(),
+        );
         std::thread::Builder::new()
             .name("iris-session".into())
             .stack_size(8 * 1024 * 1024)
@@ -361,6 +367,7 @@ impl Session {
                 }
             })?;
         Ok(Self {
+            roster,
             status,
             status_tx,
             inbox,

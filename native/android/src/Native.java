@@ -10,6 +10,6 @@ final class Native {
     static native void host(long handle, String action, int limit);
     static native int frame(long handle, ByteBuffer input, float dt, int width, int height, float scale);
     static native void mix(long handle, ByteBuffer pcm, int frames);
-    static native byte[] status(long handle);
+    static native byte[] status(long handle, boolean players);
     static native void close(long handle);
 }

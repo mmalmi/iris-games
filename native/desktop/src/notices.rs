@@ -19,6 +19,7 @@ const H: u32 = 72;
 pub enum Action {
     OpenChat,
     Multiplayer,
+    ReturnToGame,
     Unpin,
 }
 
@@ -138,7 +139,7 @@ impl Panel {
         let pinned = if !focused && self.temporary.is_none() {
             game.filter(|g| g.ui.pinned).and_then(|g| {
                 g.player.status().map(|s| Notice {
-                    action: Action::Multiplayer,
+                    action: Action::ReturnToGame,
                     heading: g.title.clone(),
                     detail: overlay::label(&s),
                     pinned: true,

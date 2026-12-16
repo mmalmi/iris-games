@@ -198,7 +198,7 @@ struct GameOverlay: View {
       case .resume: return ("Resume", "play.fill", "Esc")
       case .invite:
         return (session.status?.world == true ? "Copy world link" : "Copy invite", "link", "⌘K")
-      case .multiplayer: return ("Multiplayer", "person.2.fill", "")
+      case .multiplayer: return (session.status == nil ? "Multiplayer" : "Players & session", "person.2.fill", "")
       case .controls: return ("Controls", "keyboard.fill", "")
       case .browser: return ("Open in browser", "safari.fill", "⌘B")
       case .library: return ("Return to library", "square.stack.fill", "⌘W")

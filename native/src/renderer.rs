@@ -6,7 +6,9 @@ mod pipelines;
 
 use self::{hud::Atlas, image::Image, pipelines::Pipelines};
 use crate::frame::{Frame, Mesh};
+use crate::net::roster::{Avatar, PlayerRow, SIDE};
 use anyhow::{Context, Result, ensure};
+use std::sync::Arc;
 use wgpu::{self as gpu, util::DeviceExt};
 
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth24Plus;
@@ -15,6 +17,8 @@ const MAX_RESIDENT: u64 = 192 * 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
 const MAX_ELEMENTS: u64 = 8 * 1024 * 1024;
 const MAX_TEXTURES: usize = 64;
+// Guest sprite IDs are checked by runtime::abi and must be below this range.
+pub const PLAYER_FACE_BASE: u32 = MAX_TEXTURES as u32;
 const MAX_MESHES: usize = 4096;
 const OVERLAY: u32 = 8;
 const TRANSLUCENT: u32 = 1;
@@ -73,7 +77,30 @@ impl Renderer {
         for slot in &mut self.gpu.textures[1..] {
             *slot = None;
         }
+        self.gpu.portraits.clear();
         self.gpu.resident = 0;
+    }
+
+    /// Reuse unchanged portraits while the list is visible. At most 64 small
+    /// textures, released when the session panel closes or the game ends.
+    pub fn set_players(&mut self, players: &[PlayerRow]) {
+        let gpu = &mut self.gpu;
+        gpu.portraits.resize_with(players.len().min(64), || None);
+        for (slot, player) in gpu.portraits.iter_mut().zip(players) {
+            let Some(avatar) = &player.avatar else {
+                *slot = None;
+                continue;
+            };
+            if slot
+                .as_ref()
+                .is_some_and(|(old, _)| Arc::ptr_eq(avatar, old))
+            {
+                continue;
+            }
+            let image = Image::new(&gpu.device, &gpu.image_layout, SIDE, SIDE, 0);
+            image.write(&gpu.queue, &avatar.rgba);
+            *slot = Some((avatar.clone(), image));
+        }
     }
 
     pub fn set_vsync(&mut self, enabled: bool) {
@@ -173,6 +200,7 @@ struct Graphics {
     quads: gpu::Buffer,
     meshes: Vec<Option<Geometry>>,
     textures: Box<[Option<Image>; MAX_TEXTURES]>,
+    portraits: Vec<Option<(Arc<Avatar>, Image)>>,
     atlas: Atlas,
     resident: u64,
 }
@@ -263,6 +291,7 @@ impl Graphics {
             quads,
             meshes: (0..=MAX_MESHES).map(|_| None).collect(),
             textures,
+            portraits: Vec::new(),
             atlas,
             resident: 0,
         })
@@ -604,8 +633,14 @@ impl Graphics {
                     let is_text = *id == TEXT_ATLAS;
                     let image = if is_text {
                         &self.atlas.sheet
-                    } else if let Some(image) =
-                        self.textures.get(*id as usize).and_then(Option::as_ref)
+                    } else if let Some(image) = self
+                        .textures
+                        .get(*id as usize)
+                        .and_then(Option::as_ref)
+                        .or_else(|| {
+                            let index = id.checked_sub(PLAYER_FACE_BASE)? as usize;
+                            self.portraits.get(index)?.as_ref().map(|(_, image)| image)
+                        })
                     {
                         image
                     } else {

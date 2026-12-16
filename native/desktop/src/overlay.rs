@@ -4,8 +4,9 @@ use crate::{Game, library::Library, menu::Line};
 use fontdue::Font;
 use iris_games::{
     frame::Hud,
-    net::{Access, Status},
+    net::{Access, Status, roster::PlayerRow},
     package::Control,
+    renderer::PLAYER_FACE_BASE,
 };
 use sdl3::{event::Event, gamepad::Button, keyboard::Scancode as Key, mouse::MouseButton};
 use std::time::{Duration, Instant};
@@ -54,6 +55,8 @@ pub enum Action {
 pub struct Overlay {
     pub page: Page,
     pub pinned: bool,
+    pub players: Vec<PlayerRow>,
+    players_updated: Option<Instant>,
     pub access: Access,
     pub limit: u16,
     pub max: u16,
@@ -120,6 +123,8 @@ impl Overlay {
         Self {
             page: Page::Hidden,
             pinned: false,
+            players: Vec::new(),
+            players_updated: None,
             access: Access::Link,
             limit: max,
             max,
@@ -138,6 +143,8 @@ impl Overlay {
 
     pub fn show(&mut self, page: Page) {
         self.page = page;
+        self.players.clear();
+        self.players_updated = None;
         self.offset = 0;
         self.hits.clear();
         self.selected = Action::Resume;
@@ -472,19 +479,49 @@ impl Painter<'_, '_> {
                 self.button(Limit(1), [right - 38., top, 38., 34.], "+", "", false);
                 top += 50.;
             }
-            let rows = ((y + h - top - 60.) / 28.).floor().max(1.) as usize;
-            let end = status.peers.len().saturating_sub(rows);
+            let rows = ((y + h - top - 48.) / 32.).floor().max(1.) as usize;
+            let end = self.ui.players.len().saturating_sub(rows);
             self.ui.offset = self.ui.offset.min(end);
-            for (i, peer) in status
-                .peers
+            for (i, player) in self
+                .ui
+                .players
                 .iter()
                 .skip(self.ui.offset)
                 .take(rows)
                 .enumerate()
             {
-                let t = top + i as f32 * 28.;
-                self.p.card([x, t + 4., 9., 9.], LIME, 4);
-                self.p.text(x + 22., t, 15., WHITE, &peer.name, w - 60.);
+                let t = top + i as f32 * 32.;
+                if player.avatar.is_some() {
+                    self.p.hud.push(Hud::Sprite {
+                        texture: PLAYER_FACE_BASE + (self.ui.offset + i) as u32,
+                        xywh: [x, t, 24., 24.],
+                        uv: [0., 0., 1., 1.],
+                        color: WHITE,
+                    });
+                } else {
+                    self.p.card([x, t, 24., 24.], 0xff51443d, 12);
+                    self.p.card([x + 9., t + 5., 6., 6.], MUTED, 3);
+                    self.p.card([x + 5., t + 13., 14., 6.], MUTED, 3);
+                }
+                if player.checked {
+                    self.p.card([x + 13., t + 13., 13., 13.], 0xffed7629, 6);
+                    for j in 0..6 {
+                        let dy = if j < 2 { j } else { 4 - j };
+                        self.p
+                            .rect([x + 16. + j as f32, t + 18. + dy as f32, 2., 2.], WHITE);
+                    }
+                }
+                let mut end_x = right - if end > 0 { 44. } else { 0. };
+                if player.is_host {
+                    end_x -= 38.;
+                    self.p.text(end_x, t + 5., 13., MUTED, "Host", 38.);
+                }
+                if player.is_self && player.name != "You" {
+                    end_x -= 34.;
+                    self.p.text(end_x, t + 5., 13., LIME, "You", 34.);
+                }
+                self.p
+                    .text(x + 33., t + 4., 15., WHITE, &player.name, end_x - x - 38.);
             }
             if end > 0 {
                 self.button(Scroll(-1), [right - 38., top, 38., 32.], "↑", "", false);
@@ -610,6 +647,18 @@ pub fn draw(
         hud: std::mem::take(&mut game.frame.hud),
     };
     let ui = &mut game.ui;
+    if ui.page == Page::Multiplayer && status.is_some_and(|s| s.connected) {
+        if ui
+            .players_updated
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
+        {
+            ui.players = game.player.players();
+            ui.players_updated = Some(Instant::now());
+        }
+    } else {
+        ui.players.clear();
+        ui.players_updated = None;
+    }
     if ui.open() {
         let compact = h < 595.;
         let margin = if w < 860. || compact { 18. } else { 40. };
@@ -643,7 +692,15 @@ pub fn draw(
             actions.push((Action::Copy, "Copy invite", "F3"));
         }
         if game.multiplayer {
-            actions.push((Action::Page(Page::Multiplayer), "Multiplayer", ">"));
+            actions.push((
+                Action::Page(Page::Multiplayer),
+                if status.is_some() {
+                    "Players & session"
+                } else {
+                    "Multiplayer"
+                },
+                ">",
+            ));
         }
         actions.push((Action::Page(Page::Controls), "Controls", ">"));
         actions.push((Action::Messages, "Messages", "F7"));
@@ -746,7 +803,7 @@ pub fn draw(
                 }
                 Page::Sessions => 300.,
                 _ => match status {
-                    Some(s) => (220. + s.peers.len() as f32 * 28.).max(250.),
+                    Some(s) => (228. + count(s) as f32 * 32.).max(260.),
                     None if painter.ui.host => 382.,
                     _ => 270.,
                 },
@@ -1029,6 +1086,9 @@ mod tests {
             last_count: None,
             last: Instant::now(),
             elapsed: 0.,
+            fps_start: None,
+            fps_frames: 0,
+            fps: 0,
         };
         let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
         for size in [(680, 460), (950, 510), (1024, 680), (1920, 1080)] {

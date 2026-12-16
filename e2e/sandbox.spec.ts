@@ -1730,6 +1730,7 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     await expect(self).toContainText('Bob')
     await expect(self).toContainText('You')
     await expect(self.locator('.pub-badge.self svg')).toBeVisible()
+    await expect(guestPage.locator('button.profile')).toContainText('Bob')
     await expect(self.getByRole('button')).toHaveCount(0)
     relay.broadcast(finalizeEvent({
       kind: 0, created_at: now + 1, tags: [],
