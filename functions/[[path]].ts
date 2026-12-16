@@ -1,3 +1,4 @@
+import { NOINDEX_ROBOTS } from '../src/seo'
 import {
   buildDefaultPreviewMeta,
   isInteractiveBrowserNavigation,
@@ -70,7 +71,8 @@ async function renderPreviewHtml(assetResponse: Response, meta: PreviewMeta, cac
       element(el) {
         rewriteAssetHref(el, 'href')
         if (el.getAttribute('rel') === 'canonical') {
-          el.setAttribute('href', meta.canonical)
+          if (meta.canonical) el.setAttribute('href', meta.canonical)
+          else el.remove()
         }
       },
     })
@@ -93,7 +95,9 @@ async function renderPreviewHtml(assetResponse: Response, meta: PreviewMeta, cac
       element(el) {
         const name = el.getAttribute('name')
         if (name === 'description') el.setAttribute('content', meta.description)
-        else if (name === 'robots') el.setAttribute('content', meta.robots)
+        else if (name === 'robots') {
+          if (meta.robots) el.setAttribute('content', meta.robots)
+        }
         else if (name === 'twitter:card') el.setAttribute('content', meta.twitterCard)
         else if (name === 'twitter:title') el.setAttribute('content', meta.title)
         else if (name === 'twitter:description') el.setAttribute('content', meta.description)
@@ -155,6 +159,7 @@ async function handlePreviewRequest(context: PagesContext): Promise<Response> {
     const shell = await fetchIndexShell(env, url.origin)
     const meta = buildDefaultPreviewMeta({
       status: 404,
+      robots: NOINDEX_ROBOTS,
       title: 'Page not found · Iris Games',
       cacheMaxAge: 60,
     })

@@ -11,7 +11,7 @@ import {
   resolveLinkPreview,
   signImgProxyUrl,
 } from '../src/link-preview.ts'
-import { INDEX_ROBOTS, NOINDEX_ROBOTS, STORE_TITLE, STORE_URL } from '../src/seo.ts'
+import { INDEX_ROBOTS, NOINDEX_ROBOTS, STORE_TITLE } from '../src/seo.ts'
 
 function makeGameEvent(
   sk: Uint8Array,
@@ -221,8 +221,8 @@ test('resolveLinkPreview rejects non-social-graph responses, forged signatures, 
     })) as unknown as typeof globalThis.fetch
   const denied = await resolveLinkPreview({ kind: 'listing', author: pk, name: 'spam-game' }, { fetch: deniedFetch })
   assert.equal(denied.title, STORE_TITLE)
-  assert.equal(denied.canonical, STORE_URL)
-  assert.equal(denied.robots, NOINDEX_ROBOTS)
+  assert.equal(denied.canonical, '')
+  assert.equal(denied.robots, '')
   assert.equal(denied.image, DEFAULT_OG_IMAGE)
 
   // Tampered signature must be rejected even if API says allowed: true.
@@ -232,15 +232,18 @@ test('resolveLinkPreview rejects non-social-graph responses, forged signatures, 
     })) as unknown as typeof globalThis.fetch
   const tampered = await resolveLinkPreview({ kind: 'listing', author: pk, name: 'spam-game' }, { fetch: tamperedFetch })
   assert.equal(tampered.title, STORE_TITLE)
-  assert.equal(tampered.robots, NOINDEX_ROBOTS)
+  assert.equal(tampered.canonical, '')
+  assert.equal(tampered.robots, '')
 
-  // Network error degrades safely to default metadata.
+  // Network error degrades safely to default metadata without blocking search indexing.
   const failingFetch = (async () => {
     throw new Error('network down')
   }) as unknown as typeof globalThis.fetch
   const failed = await resolveLinkPreview({ kind: 'profile', author: pk }, { fetch: failingFetch })
   assert.equal(failed.title, STORE_TITLE)
-  assert.equal(failed.robots, NOINDEX_ROBOTS)
+  assert.equal(failed.canonical, '')
+  assert.equal(failed.robots, '')
+  assert.equal(failed.cacheMaxAge, 15)
 })
 
 test('previewCacheKey canonicalizes trailing slashes and ignores irrelevant query noise', () => {

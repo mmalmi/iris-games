@@ -197,13 +197,14 @@ export function buildDefaultPreviewMeta(options?: {
   title?: string
   cacheMaxAge?: number
 }): PreviewMeta {
+  const canonical = options?.canonical ?? ''
   return {
     title: options?.title ?? STORE_TITLE,
     description: STORE_DESCRIPTION,
-    canonical: options?.canonical ?? STORE_URL,
-    ogUrl: options?.ogUrl ?? STORE_URL,
+    canonical,
+    ogUrl: options?.ogUrl ?? (canonical || STORE_URL),
     ogType: 'website',
-    robots: options?.robots ?? NOINDEX_ROBOTS,
+    robots: options?.robots ?? '',
     image: DEFAULT_OG_IMAGE,
     imageAlt: DEFAULT_OG_IMAGE_ALT,
     twitterCard: 'summary_large_image',
@@ -223,7 +224,7 @@ export async function buildGamePreviewMeta(input: {
   signImage?: PreviewDeps['signImage']
 }): Promise<PreviewMeta> {
   if (!input.allowed || !input.listing) {
-    return buildDefaultPreviewMeta({ robots: NOINDEX_ROBOTS, cacheMaxAge: 120 })
+    return buildDefaultPreviewMeta({ cacheMaxAge: 120 })
   }
   const listingCanonical = GAMES_ORIGIN + listingPath({ author: input.author, name: input.name })
   const ogUrl = input.isPlay
@@ -283,7 +284,7 @@ export async function buildProfilePreviewMeta(input: {
   signImage?: PreviewDeps['signImage']
 }): Promise<PreviewMeta> {
   if (!input.allowed || (!input.profile && input.gamesCount <= 0)) {
-    return buildDefaultPreviewMeta({ robots: NOINDEX_ROBOTS, cacheMaxAge: 120 })
+    return buildDefaultPreviewMeta({ cacheMaxAge: 120 })
   }
   const canonical = GAMES_ORIGIN + profilePath({ author: input.author })
   const displayName =
@@ -421,8 +422,11 @@ export async function resolveLinkPreview(
       deps,
       signal,
     )
-    if (!data || data.allowed !== true) {
-      return buildDefaultPreviewMeta({ robots: NOINDEX_ROBOTS, cacheMaxAge: 120 })
+    if (!data) {
+      return buildDefaultPreviewMeta({ cacheMaxAge: 15 })
+    }
+    if (data.allowed !== true) {
+      return buildDefaultPreviewMeta({ cacheMaxAge: 120 })
     }
     const gameEv = verifyCandidateEvent(data.event, 32267, route.author, nowSec)
     const profileEv = verifyCandidateEvent(data.profile, 0, route.author, nowSec)
@@ -452,8 +456,11 @@ export async function resolveLinkPreview(
     deps,
     signal,
   )
-  if (!data || data.allowed !== true) {
-    return buildDefaultPreviewMeta({ robots: NOINDEX_ROBOTS, cacheMaxAge: 120 })
+  if (!data) {
+    return buildDefaultPreviewMeta({ cacheMaxAge: 15 })
+  }
+  if (data.allowed !== true) {
+    return buildDefaultPreviewMeta({ cacheMaxAge: 120 })
   }
 
   const profileEv = verifyCandidateEvent(data.profile, 0, route.author, nowSec)
