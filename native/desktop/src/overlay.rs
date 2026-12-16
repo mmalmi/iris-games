@@ -1321,14 +1321,32 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             } else {
                 ("Mic ready (V)", 0xcc190b08, WHITE)
             };
+            let show_bars = !ctx.voice.mic_no_signal;
+            let bar_w = if show_bars { 18. } else { 0. };
             let lw = label
                 .chars()
                 .map(|ch| font.metrics(ch, 12.).advance_width)
                 .sum::<f32>()
-                + 24.;
+                + 24.
+                + bar_w;
             let rect = [w - lw - 10., 10., lw, 26.];
             p.pill(rect, bg);
-            p.strong(rect[0] + 12., 16., 12., fg, label, lw - 16.);
+            p.strong(rect[0] + 12., 16., 12., fg, label, lw - 16. - bar_w);
+            if show_bars {
+                let lv = ctx.voice.mic_level.clamp(0.0, 1.0);
+                let bar_color = if ctx.voice.local_talking {
+                    INK
+                } else if lv > 0.02 {
+                    LIME
+                } else {
+                    0x8878ffd5
+                };
+                let bx = rect[0] + rect[2] - 22.;
+                for (i, scale) in [1.15_f32, 1.45, 0.95].iter().enumerate() {
+                    let bh = (3. + (lv * *scale).min(1.0) * 9.).clamp(3., 12.);
+                    p.rect([bx + i as f32 * 5., rect[1] + 19. - bh, 3., bh], bar_color);
+                }
+            }
             if !ctx.locked {
                 ui.hud_hits.push((Action::Page(Page::Chat), rect));
             }

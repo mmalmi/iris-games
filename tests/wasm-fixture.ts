@@ -134,6 +134,8 @@ export function makeWasmFiles(options?: {
   title?: string
   objective?: string
   multiplayer?: boolean
+  netMode?: 'host' | 'mesh' | 'elected'
+  maxPlayers?: number
   memoryMiB?: number
   touchControls?: 'none' | 'dpad' | 'fps'
   controls?: { action: string; key: string }[]
@@ -149,6 +151,8 @@ export function makeWasmFiles(options?: {
   }
   if (options?.memoryMiB) manifest.memoryMiB = options.memoryMiB
   if (options?.multiplayer) manifest.multiplayer = true
+  if (options?.netMode) manifest.netMode = options.netMode
+  if (options?.maxPlayers) manifest.maxPlayers = options.maxPlayers
   if (options?.touchControls) manifest.touchControls = options.touchControls
   if (options?.controls) manifest.controls = options.controls
   if (assetPaths.length) manifest.assets = assetPaths
@@ -188,6 +192,9 @@ export async function buildPublishedWasmGame(options?: {
   objective?: string
   version?: string
   multiplayer?: boolean
+  netMode?: 'host' | 'mesh' | 'elected'
+  maxPlayers?: number
+  touchControls?: 'none' | 'dpad' | 'fps'
   memoryMiB?: number
   icon?: string
   images?: string[]
@@ -207,6 +214,9 @@ export async function buildPublishedWasmGame(options?: {
     title,
     objective: options?.objective ?? description,
     multiplayer: options?.multiplayer,
+    netMode: options?.netMode,
+    maxPlayers: options?.maxPlayers,
+    touchControls: options?.touchControls,
     memoryMiB: options?.memoryMiB,
   })
   const { blocks, release, put } = await catalog(files, { name, version })

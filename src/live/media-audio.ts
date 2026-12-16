@@ -21,7 +21,7 @@ function hasAudioTrack(stream: MediaStream | undefined): stream is MediaStream {
  */
 export function createAudioMixerTap(
   output: (chunk: EncodedAudioChunk) => void,
-  options?: { bitrate?: number },
+  options?: { bitrate?: number; onRms?: (rms: number) => void },
 ): AudioMixerTap {
   const bitrate = options?.bitrate ?? 48000
   let context: AudioContext | undefined
@@ -171,9 +171,10 @@ export function createAudioMixerTap(
         channelCountMode: 'explicit',
         numberOfOutputs: 0,
       }))
-      tap.port.onmessage = ({ data: { pcm, at } }) => {
+      tap.port.onmessage = ({ data: { pcm, at, rms } }) => {
         if (closed || !encoder || !context) return
         tap.port.postMessage(null)
+        if (typeof rms === 'number') options?.onRms?.(rms)
         if (!gameSource && (!micSource || !micLive)) return
         const age = context.currentTime - at
         if (age > 0.1 || encoder.encodeQueueSize >= 4) return

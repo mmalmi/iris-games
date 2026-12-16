@@ -24,6 +24,7 @@
     onSelectMicDevice?: (deviceId: string) => void
     onToggleVoiceListen?: () => void
     onToggleVoiceSpeak?: () => void
+    voiceError?: string
   }
 </script>
 
@@ -57,6 +58,7 @@
   export let onSelectMicDevice: ((deviceId: string) => void) | undefined = undefined
   export let onToggleVoiceListen: (() => void) | undefined = undefined
   export let onToggleVoiceSpeak: (() => void) | undefined = undefined
+  export let voiceError = ''
 
   let input: HTMLInputElement | undefined
   let log: HTMLDivElement | undefined
@@ -215,6 +217,9 @@
         <span class="mic-warn" role="status">No mic signal — check input or mute</span>
       {/if}
     </div>
+  {/if}
+  {#if voiceError}
+    <p class="err voice-err" role="alert" data-testid="session-voice-error">{voiceError}</p>
   {/if}
 {/if}
 

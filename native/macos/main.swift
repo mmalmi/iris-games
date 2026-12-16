@@ -445,10 +445,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     container.addSubview(view)
     overlay = view
     window.makeFirstResponder(view)
-    overlayKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+    overlayKeys = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
       guard let self, self.overlay != nil, event.window === self.window,
         self.window.attachedSheet == nil
       else { return event }
+      if event.type == .keyUp {
+        if event.keyCode == 9 {
+          session.pttHeld = false
+          session.voice.setPttHeld(false)
+        }
+        return event
+      }
       if event.keyCode == 53 || (event.keyCode == 48 && event.modifierFlags.contains(.shift)) {
         if !event.isARepeat { self.resume() }
         return nil
@@ -456,6 +463,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       guard !(self.window.firstResponder is NSTextView),
         event.modifierFlags.intersection([.command, .control, .option]).isEmpty
       else { return event }
+      if event.keyCode == 9 && session.status != nil && session.voice.speaking
+        && self.settings.prefs.mic_mode == "ptt"
+      {
+        if !event.isARepeat {
+          session.pttHeld = true
+          session.voice.setPttHeld(true)
+        }
+        return nil
+      }
       guard session.page == .menu else { return event }
       switch event.keyCode {
       case 126, 125:
@@ -472,6 +488,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard let overlay else { return }
     if let overlayKeys { NSEvent.removeMonitor(overlayKeys) }
     overlayKeys = nil
+    session?.pttHeld = false
+    session?.voice.setPttHeld(false)
     overlay.removeFromSuperview()
     self.overlay = nil
     session?.overlayOpen = false

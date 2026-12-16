@@ -247,6 +247,7 @@
   let speakingPeers = new Set<number>()
   let localTalking = false
   let voicePlaybackBlocked = false
+  let voiceError = ''
   let windowFocused = typeof document === 'undefined' ? true : document.hasFocus()
   $: voiceListen = $gamePersonal.settings.voiceListen
   $: voiceSpeakSetting = $gamePersonal.settings.voiceSpeak
@@ -1204,6 +1205,7 @@
     voiceEngine = undefined
     localTalking = false
     voicePlaybackBlocked = false
+    voiceError = ''
     if (speakingPeers.size > 0) speakingPeers = new Set()
   }
 
@@ -1235,6 +1237,7 @@
             setVoiceSpeak(false)
           },
           onError: (msg) => {
+            voiceError = msg
             setVoiceSpeak(false)
             flash(msg)
           },
@@ -1258,7 +1261,8 @@
     }
     const engine = await ensureSessionVoice()
     if (!engine || !voiceMicWanted) return
-    await engine.setSpeakEnabled(true)
+    const ok = await engine.setSpeakEnabled(true)
+    if (ok) voiceError = ''
   }
 
   function handleIncomingSessionVoice(packet: SessionVoicePacket) {
@@ -1273,6 +1277,7 @@
   }
 
   function toggleSessionVoiceSpeak() {
+    voiceError = ''
     setVoiceSpeak(!voiceSpeakSetting)
   }
 
@@ -1377,6 +1382,7 @@
         onSelectMicDevice: setMicDeviceId,
         onToggleVoiceListen: toggleSessionVoiceListen,
         onToggleVoiceSpeak: toggleSessionVoiceSpeak,
+        voiceError,
       } satisfies SessionChatBinding)
     : undefined
 
@@ -2652,6 +2658,22 @@
       toggleOverlayFocus()
       return
     }
+    if (
+      e.code === 'KeyV' &&
+      !e.repeat &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      $mediaIndicator.micActive &&
+      micMode === 'ptt' &&
+      !keyOverrides.KeyV &&
+      escapeAlias !== e.code &&
+      !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable], [role="textbox"]'))
+    ) {
+      e.preventDefault()
+      setPttHeld(true)
+      return
+    }
     if (overlayFocused && !anyModalOpen) {
       if (e.repeat && (e.key === 'Enter' || e.code === 'Space')) {
         e.preventDefault()
@@ -2708,22 +2730,6 @@
           return
         }
       }
-      return
-    }
-    if (
-      e.code === 'KeyV' &&
-      !e.repeat &&
-      !e.ctrlKey &&
-      !e.altKey &&
-      !e.metaKey &&
-      $mediaIndicator.micActive &&
-      micMode === 'ptt' &&
-      !keyOverrides.KeyV &&
-      escapeAlias !== e.code &&
-      !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable], [role="textbox"]'))
-    ) {
-      e.preventDefault()
-      setPttHeld(true)
       return
     }
     if (paused || netModalOpen || controlsModalOpen || savesModalOpen || showSessionIssue) return
@@ -3687,6 +3693,20 @@
               states={overlayMicStates}
             />
           </span>
+          {#if voiceSpeakSetting}
+            <span
+              class="overlay-mic-bars"
+              class:hot={$mediaIndicator.transmitting}
+              class:active={$mediaIndicator.micLevel > 0.02}
+              data-testid="overlay-mic-meter"
+              data-mic-level={Math.round($mediaIndicator.micLevel * 100)}
+              aria-hidden="true"
+            >
+              <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 1.15) * 0.78).toFixed(2)})`}></i>
+              <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 1.45) * 0.78).toFixed(2)})`}></i>
+              <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 0.95) * 0.78).toFixed(2)})`}></i>
+            </span>
+          {/if}
         </button>
         <button
           class="utility"
@@ -3710,6 +3730,9 @@
           >
             <span class="util-label"><CopyLabel copied={micMode !== 'ptt'} label="PTT" copiedLabel="Open" /></span>
           </button>
+        {/if}
+        {#if voiceError}
+          <span class="overlay-voice-err" role="alert" data-testid="overlay-voice-error">{voiceError}</span>
         {/if}
       {/if}
       <button
@@ -4860,6 +4883,36 @@
   .utilities .utility.voice-off {
     color: #ffb8c5;
     border-color: #ff4f5e44;
+  }
+  .overlay-mic-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 13px;
+    flex: none;
+    opacity: 0.48;
+    transition: opacity 90ms ease;
+  }
+  .overlay-mic-bars.active,
+  .overlay-mic-bars.hot {
+    opacity: 1;
+  }
+  .overlay-mic-bars i {
+    display: block;
+    width: 2.5px;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--green);
+    transform-origin: bottom;
+    transition: transform 70ms linear, background-color 90ms ease;
+  }
+  .overlay-mic-bars.hot i {
+    background: #ff7a86;
+  }
+  .overlay-voice-err {
+    font-size: 13px;
+    color: #ffb8c5;
+    padding: 0 6px;
   }
   .overlay-update-bar {
     display: flex;

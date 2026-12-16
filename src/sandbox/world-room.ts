@@ -1298,6 +1298,7 @@ export class SandboxElectedNet implements NetSession {
   private lastHelloAt = 0
   private hostPing = createPingTracker()
   private hostDirect?: boolean
+  private clientPeerIds = new Set<number>()
 
   // Presence & election state
   private presence = new Map<string, PresencePeer>()
@@ -1321,7 +1322,7 @@ export class SandboxElectedNet implements NetSession {
 
   get peerCount() {
     if (this.currentRole === ROLE_HOST) return this.addrToPeer.size
-    return Math.max(this.connected ? 1 : 0, this.presence.size)
+    return Math.max(this.connected ? 1 + this.clientPeerIds.size : 0, this.presence.size)
   }
 
   get isConnected() {
@@ -1690,6 +1691,7 @@ export class SandboxElectedNet implements NetSession {
     this.hostAddr = ''
     this.connected = false
     this.assignedPeerId = 0
+    this.clientPeerIds.clear()
     this.addrToPeer.clear()
     this.peerToAddr.clear()
     this.nextPeerId = 1
@@ -1732,6 +1734,7 @@ export class SandboxElectedNet implements NetSession {
     this.voiceMesh?.admitPeer(0, this.hostAddr)
     this.connected = false
     this.assignedPeerId = 0
+    this.clientPeerIds.clear()
     this.hostPing = createPingTracker()
     this.hostDirect = undefined
     this.lastHostSeen = performance.now()
@@ -1764,6 +1767,7 @@ export class SandboxElectedNet implements NetSession {
     }
     const wasConnected = this.connected
     this.connected = false
+    this.clientPeerIds.clear()
     this.hostFull = undefined
     this.hostAddr = ''
     this.hostPing = createPingTracker()
@@ -1813,8 +1817,6 @@ export class SandboxElectedNet implements NetSession {
   }
 
   private emitPeerCount() {
-    // A client knows only the current host's peer ID. Presence also
-    // includes other clients, whose IDs we must not guess.
     const peers: ConnectedPeer[] =
       this.currentRole === ROLE_HOST
         ? [...this.addrToPeer.values()].map(({ peerId, ping, direct }) => ({
@@ -1830,6 +1832,10 @@ export class SandboxElectedNet implements NetSession {
                 ...(this.hostPing.rttMs !== undefined ? { rttMs: this.hostPing.rttMs } : {}),
                 ...(this.hostDirect !== undefined ? { direct: this.hostDirect } : {}),
               },
+              ...[...this.clientPeerIds]
+                .filter((peerId) => peerId !== 0 && peerId !== this.assignedPeerId)
+                .sort((a, b) => a - b)
+                .map((peerId) => ({ peerId })),
             ]
           : []
     this.callbacks.onPeersChanged?.(this.peerCount, peers)
@@ -1976,17 +1982,24 @@ export class SandboxElectedNet implements NetSession {
       const dir = decodePeerDirectory(body)
       if (!dir) return
       const localAddr = this.link?.localAddr ?? ''
+      let rosterChanged = false
       for (const entry of dir.entries) {
         if (!entry.addr || entry.addr === localAddr) continue
         if (dir.remove) {
           this.voicePeerAddrs.delete(entry.addr)
           this.voiceMesh?.removePeer(entry.addr)
           if (entry.addr !== this.hostAddr) this.link?.closeDirect?.(entry.addr)
+          if (this.clientPeerIds.delete(entry.peerId)) rosterChanged = true
         } else {
           this.voicePeerAddrs.add(entry.addr)
           this.voiceMesh?.admitPeer(entry.peerId, entry.addr)
+          if (entry.peerId !== 0 && entry.peerId !== this.assignedPeerId && !this.clientPeerIds.has(entry.peerId)) {
+            this.clientPeerIds.add(entry.peerId)
+            rosterChanged = true
+          }
         }
       }
+      if (rosterChanged) this.emitPeerCount()
     } else if (type === TYPE_CHAT_ACK) {
       const ackId = decodeChatAck(body)
       if (ackId) this.chatQueue.onAck(this.hostAddr, ackId)
@@ -2211,6 +2224,7 @@ export class SandboxElectedNet implements NetSession {
     this.peerToAddr.clear()
     this.presence.clear()
     this.deadPeers.clear()
+    this.clientPeerIds.clear()
     this.chatQueue.clear()
   }
 }

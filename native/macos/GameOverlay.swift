@@ -867,6 +867,17 @@ struct HudMicPillView: View {
             .font(.system(size: 11, weight: .bold))
           Text(label)
             .font(.system(size: 11.5, weight: .bold))
+          if !warn {
+            HStack(alignment: .bottom, spacing: 2) {
+              ForEach([1.15, 1.45, 0.95], id: \.self) { scale in
+                let h = max(3, min(11, CGFloat(3 + min(1, Double(voice.micLevel) * scale) * 8)))
+                Capsule()
+                  .fill(active ? ink : overlayAccent.opacity(voice.micLevel > 0.02 ? 0.95 : 0.45))
+                  .frame(width: 2.5, height: h)
+              }
+            }
+            .frame(height: 11, alignment: .bottom)
+          }
         }
         .foregroundStyle(warn ? Color.orange : (active ? ink : .white.opacity(0.92)))
         .padding(.horizontal, 10)

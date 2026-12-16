@@ -399,4 +399,105 @@ describe('unsigned FIPS session chat', () => {
       peerA.close()
     }
   })
+
+  it('keeps client roster and bidirectional chat working when host and guest share the same Nostr profile', async () => {
+    const sharedSk = generateSecretKey()
+    const sharedPk = getPublicKey(sharedSk)
+    const signer = {
+      pubkey: sharedPk,
+      signEvent: (d: Parameters<typeof finalizeEvent>[0]) => finalizeEvent(d, sharedSk),
+    }
+
+    const { makeLink } = createInMemoryFipsHub()
+    const hostChats: SessionChatMessage[] = []
+    const clientChats: SessionChatMessage[] = []
+    let clientPeerCount = 0
+
+    const host = new SandboxNet(ROLE_HOST, { onStatus() {}, onChat: (m) => hostChats.push(m) })
+    const client = new SandboxNet(ROLE_CLIENT, {
+      onStatus() {},
+      onPeersChanged(count) {
+        clientPeerCount = count
+      },
+      onChat: (m) => clientChats.push(m),
+    })
+
+    try {
+      const target = await host.host(2026, {
+        access: 'link',
+        signer,
+        createLink: makeLink('02' + 'd'.repeat(64)),
+      })
+      await client.join(target, {
+        signer,
+        createLink: makeLink('02' + 'e'.repeat(64)),
+      })
+
+      // Wait until both sides have exchanged and verified each other's signed identity proofs.
+      await waitUntil(() => host.getConnectedPeers().some((p) => p.pubkey === sharedPk))
+      await waitUntil(() => client.getConnectedPeers().some((p) => p.pubkey === sharedPk && p.isHost))
+      assert.equal(clientPeerCount, 1)
+      assert.equal(client.getConnectedPeers().length, 1)
+
+      assert.ok(client.sendChat('hello from second tab', 'Sirius'))
+      await waitUntil(() => hostChats.length === 1)
+      assert.equal(hostChats[0].text, 'hello from second tab')
+      assert.equal(hostChats[0].pubkey, sharedPk)
+
+      assert.ok(host.sendChat('reply from host tab', 'Sirius'))
+      await waitUntil(() => clientChats.length === 1)
+      assert.equal(clientChats[0].text, 'reply from host tab')
+      assert.equal(clientChats[0].pubkey, sharedPk)
+    } finally {
+      client.close()
+      host.close()
+    }
+  })
+
+  it('tracks peer roster and keeps elected-host shared-world chat working after host failover', async () => {
+    const { makeLink } = createInMemoryFipsHub()
+    const makeBus = createInMemoryPresenceBus()
+    const target = createWorldTarget()
+
+    const chatsB: SessionChatMessage[] = []
+    const chatsC: SessionChatMessage[] = []
+    let peersB: number[] = []
+    const peerA = new SandboxElectedNet(target, { onStatus() {}, onRoleChanged() {} })
+    const peerB = new SandboxElectedNet(target, {
+      onStatus() {},
+      onRoleChanged() {},
+      onPeersChanged(_count, peers) {
+        peersB = peers.map((p) => p.peerId)
+      },
+      onChat: (m) => chatsB.push(m),
+    })
+    const peerC = new SandboxElectedNet(target, {
+      onStatus() {},
+      onRoleChanged() {},
+      onChat: (m) => chatsC.push(m),
+    })
+
+    try {
+      await peerA.start({ createLink: makeLink('02' + '6'.repeat(64)), createBus: makeBus, discoveryWaitMs: 30 })
+      await peerB.start({ createLink: makeLink('02' + '7'.repeat(64)), createBus: makeBus, discoveryWaitMs: 30 })
+      await peerC.start({ createLink: makeLink('02' + '8'.repeat(64)), createBus: makeBus, discoveryWaitMs: 30 })
+
+      await waitUntil(() => peerA.peerCount === 2 && peerB.isConnected && peerC.isConnected)
+      // Client B sees both Host (0) and Client C in its peer roster via peer directory.
+      await waitUntil(() => peersB.includes(0) && peersB.length >= 2)
+
+      // Host leaves -> Peer B takes over as host and Peer C migrates cleanly.
+      peerA.close()
+      await waitUntil(() => peerB.role === ROLE_HOST && peerB.peerCount === 1 && peerC.isConnected, 4000)
+
+      assert.ok(peerC.sendChat('still chatting after failover'))
+      await waitUntil(() => chatsB.some((m) => m.text === 'still chatting after failover'), 2000)
+      assert.ok(peerB.sendChat('new host confirms'))
+      await waitUntil(() => chatsC.some((m) => m.text === 'new host confirms'), 2000)
+    } finally {
+      peerC.close()
+      peerB.close()
+      peerA.close()
+    }
+  })
 })

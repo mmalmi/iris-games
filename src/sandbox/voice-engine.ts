@@ -17,12 +17,29 @@ const MAX_ACTIVE_SPEAKERS = 8
 const SPEAKER_IDLE_MS = 5000
 const SPEAKING_BADGE_MS = 380
 const PTT_HANGOVER_MS = 160
-const VAD_THRESHOLD = 0.0045
+const VAD_THRESHOLD = 0.002
 const VAD_HANGOVER_MS = 340
 const SIGNAL_DETECT_RMS = 0.001
 const PTT_SILENCE_WARN_MS = 1200
 const OPEN_SILENCE_WARN_MS = 3000
 const LEVEL_EMIT_INTERVAL_MS = 65
+
+function resampleMono(input: Float32Array, fromRate: number, toRate: number): Float32Array {
+  if (!Number.isFinite(fromRate) || fromRate <= 0 || fromRate === toRate) return input
+  const outLen = Math.max(1, Math.round((input.length * toRate) / fromRate))
+  const out = new Float32Array(outLen)
+  const ratio = fromRate / toRate
+  const last = input.length - 1
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio
+    const idx = Math.floor(pos)
+    const frac = pos - idx
+    const a = input[idx < last ? idx : last]
+    const b = input[idx + 1 < last ? idx + 1 : last]
+    out[i] = a + (b - a) * frac
+  }
+  return out
+}
 
 export interface SessionVoiceEngineOptions {
   send: (opusBytes: Uint8Array, seq: number, timestampMs: number) => void
@@ -362,7 +379,17 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         releaseMic('voice')
         return false
       }
-      const ctx = (micCtx = new AudioContext({ sampleRate: OPUS_CONFIG.sampleRate }))
+      let ctx: AudioContext
+      let src: MediaStreamAudioSourceNode
+      try {
+        ctx = new AudioContext({ sampleRate: OPUS_CONFIG.sampleRate })
+        src = ctx.createMediaStreamSource(stream)
+      } catch {
+        ctx = new AudioContext()
+        src = ctx.createMediaStreamSource(stream)
+      }
+      micCtx = ctx
+      micSource = src
       await ctx.audioWorklet.addModule(workletUrl)
       if (closed || !speakEnabled) {
         teardownOutbound(true)
@@ -414,7 +441,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         } else if (!everHeardSignal && micStartedAt > 0 && nowMs - micStartedAt >= OPEN_SILENCE_WARN_MS) {
           noSignalWarn = true
         }
-        if (nowMs - lastLevelEmitAt >= LEVEL_EMIT_INTERVAL_MS || (rawLevel > 0.05 && smoothLevel < 0.05)) {
+        if (nowMs - lastLevelEmitAt >= LEVEL_EMIT_INTERVAL_MS || (rawLevel > 0.02 && smoothLevel < 0.02)) {
           lastLevelEmitAt = nowMs
           setMicConsumerSignal('voice', smoothLevel < 0.01 ? 0 : smoothLevel, noSignalWarn)
         }
@@ -432,12 +459,16 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         setLocalTalking(true)
         const age = micCtx.currentTime - at
         if (age > 0.1 || encoder.encodeQueueSize >= 4) return
+        const pcm48 =
+          micCtx.sampleRate === OPUS_CONFIG.sampleRate
+            ? pcm
+            : resampleMono(pcm, micCtx.sampleRate, OPUS_CONFIG.sampleRate)
         const samples = new AudioData({
           format: 'f32',
           sampleRate: OPUS_CONFIG.sampleRate,
           numberOfChannels: 1,
-          numberOfFrames: pcm.length,
-          data: pcm,
+          numberOfFrames: pcm48.length,
+          data: pcm48,
           timestamp: Math.round((nowMs - age * 1000 - 20) * 1000),
         })
         try {
@@ -449,11 +480,11 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
           samples.close()
         }
       }
-      micSource = ctx.createMediaStreamSource(stream)
       micSource.connect(tap)
       resetSignalMonitor()
-      await ctx.resume()
       ensurePruneTimer()
+      // Never block outbound startup on autoplay-suspended AudioContext; unlock() resumes on next gesture.
+      void ctx.resume().catch(() => {})
       return true
     } catch (error) {
       speakEnabled = false

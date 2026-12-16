@@ -29,7 +29,7 @@ final class Voice implements AutoCloseable {
     static final int FRAME_SAMPLES = 960; // 20 ms mono
     static final int MAX_VOICE_BYTES = 600;
     private static final int VOICE_BITRATE = 24000;
-    private static final float VAD_THRESHOLD = 0.0045f;
+    private static final float VAD_THRESHOLD = 0.002f;
     private static final long VAD_HANGOVER_MS = 340L;
     private static final long PTT_HANGOVER_MS = 160L;
     private static final float SIGNAL_DETECT_RMS = 0.001f;

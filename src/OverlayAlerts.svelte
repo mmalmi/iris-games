@@ -358,6 +358,7 @@
             data-testid="mic-indicator-pill"
             data-transmitting={$mediaIndicator.transmitting}
             data-no-signal={$mediaIndicator.micNoSignal}
+            data-mic-level={Math.round($mediaIndicator.micLevel * 100)}
             aria-label={$mediaIndicator.micNoSignal
               ? 'No microphone signal detected'
               : $mediaIndicator.transmitting
@@ -386,6 +387,17 @@
                 label={touchMode ? 'Hold to talk' : 'Mic ready'}
                 copiedLabel="TALKING"
               />
+              <span
+                class="mic-bars"
+                class:hot={$mediaIndicator.transmitting}
+                class:active={$mediaIndicator.micLevel > 0.02}
+                data-testid="hud-mic-bars"
+                aria-hidden="true"
+              >
+                <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 1.15) * 0.78).toFixed(2)})`}></i>
+                <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 1.45) * 0.78).toFixed(2)})`}></i>
+                <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 0.95) * 0.78).toFixed(2)})`}></i>
+              </span>
             {/if}
             {#if !touchMode}<kbd>V</kbd>{/if}
           </button>
@@ -399,6 +411,7 @@
             data-testid="mic-indicator-pill"
             data-transmitting={$mediaIndicator.transmitting}
             data-no-signal={$mediaIndicator.micNoSignal}
+            data-mic-level={Math.round($mediaIndicator.micLevel * 100)}
             aria-label={$mediaIndicator.micNoSignal
               ? 'No microphone signal detected'
               : $mediaIndicator.transmitting
@@ -420,6 +433,17 @@
               <span>No mic signal</span>
             {:else}
               <CopyLabel copied={$mediaIndicator.transmitting} label="Mic on" copiedLabel="TALKING" />
+              <span
+                class="mic-bars"
+                class:hot={$mediaIndicator.transmitting}
+                class:active={$mediaIndicator.micLevel > 0.02}
+                data-testid="hud-mic-bars"
+                aria-hidden="true"
+              >
+                <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 1.15) * 0.78).toFixed(2)})`}></i>
+                <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 1.45) * 0.78).toFixed(2)})`}></i>
+                <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 0.95) * 0.78).toFixed(2)})`}></i>
+              </span>
             {/if}
           </button>
         {/if}
@@ -610,7 +634,11 @@
     bottom: auto;
     top: max(env(safe-area-inset-top), 12px);
     left: max(env(safe-area-inset-left), 12px);
-    max-width: min(215px, calc(100vw - 144px));
+    max-width: min(200px, calc(100vw - 224px));
+  }
+  .hud-chat.touch.has-messages {
+    min-width: 0;
+    padding: 8px 10px 6px;
   }
   .hud-chat.touch.below-fps {
     top: calc(max(env(safe-area-inset-top), 12px) + 32px);
@@ -750,6 +778,31 @@
   .mic-dot.warn {
     background: #fbbf24;
     box-shadow: 0 0 0 3px #fbbf2440;
+  }
+  .mic-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 13px;
+    flex: none;
+    opacity: 0.48;
+    transition: opacity 90ms ease;
+  }
+  .mic-bars.active,
+  .mic-bars.hot {
+    opacity: 1;
+  }
+  .mic-bars i {
+    display: block;
+    width: 2.5px;
+    height: 100%;
+    border-radius: 999px;
+    background: #d5ff78;
+    transform-origin: bottom;
+    transition: transform 70ms linear, background-color 90ms ease;
+  }
+  .mic-bars.hot i {
+    background: #ff7a86;
   }
   .cam-pill {
     border-color: #ff4f5e70;

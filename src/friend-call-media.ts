@@ -4,8 +4,11 @@ import {
   acquireCamera,
   acquireMic,
   formatMediaError,
+  normalizeMicRms,
   releaseMic,
   setMicConsumerMuted,
+  setMicConsumerSignal,
+  setMicConsumerTalking,
 } from './media-devices.ts'
 
 const CALL_VIDEO_LIMIT = 480
@@ -68,6 +71,39 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
   let mixer: AudioMixerTap | undefined
   let micAcquired = false
   let micLive = true
+  let micMuted = false
+  let smoothLevel = 0
+  let lastLevelEmitAt = 0
+  let lastVoiceAt = 0
+  let localTalking = false
+
+  function resetMicSignal() {
+    smoothLevel = 0
+    lastLevelEmitAt = 0
+    lastVoiceAt = 0
+    if (localTalking) {
+      localTalking = false
+      setMicConsumerTalking('call', false)
+    }
+    setMicConsumerSignal('call', 0, false)
+  }
+
+  function handleMicRms(rms: number) {
+    if (closed || !micAcquired || micMuted) return
+    const nowMs = performance.now()
+    const rawLevel = normalizeMicRms(rms)
+    smoothLevel = rawLevel >= smoothLevel ? rawLevel : smoothLevel * 0.72 + rawLevel * 0.28
+    if (nowMs - lastLevelEmitAt >= 65 || (rawLevel > 0.02 && smoothLevel < 0.02)) {
+      lastLevelEmitAt = nowMs
+      setMicConsumerSignal('call', smoothLevel < 0.01 ? 0 : smoothLevel, false)
+    }
+    if (rms >= 0.002) lastVoiceAt = nowMs
+    const nextTalking = micLive && nowMs - lastVoiceAt <= 340
+    if (nextTalking !== localTalking) {
+      localTalking = nextTalking
+      setMicConsumerTalking('call', nextTalking)
+    }
+  }
 
   // Outbound video
   let camStop: (() => void) | undefined
@@ -171,14 +207,17 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
       try {
         const stream = await acquireMic('call', {
           muted: false,
+          talking: false,
           onEnded: () => {
             micAcquired = false
+            resetMicSignal()
             mixer?.close()
             mixer = undefined
             options.onMicEnded?.()
           },
           onStreamChanged: (next) => {
             if (closed || !micAcquired) return
+            resetMicSignal()
             mixer?.setMic(next, micLive)
           },
         })
@@ -187,8 +226,12 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
           return false
         }
         micAcquired = true
+        micMuted = false
         if (!mixer) {
-          mixer = createAudioMixerTap((chunk) => publish(1, chunk), { bitrate: CALL_AUDIO_BITRATE })
+          mixer = createAudioMixerTap((chunk) => publish(1, chunk), {
+            bitrate: CALL_AUDIO_BITRATE,
+            onRms: handleMicRms,
+          })
         }
         mixer.setMic(stream, micLive)
         return true
@@ -201,7 +244,11 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
     setAudioLive(live: boolean, muted: boolean) {
       if (closed) return
       micLive = live
-      if (micAcquired) setMicConsumerMuted('call', muted)
+      micMuted = muted
+      if (micAcquired) {
+        setMicConsumerMuted('call', muted)
+        if (muted || !live) resetMicSignal()
+      }
       mixer?.setMicLive(live)
     },
 
@@ -333,6 +380,7 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
       mixer?.close()
       mixer = undefined
       if (micAcquired) {
+        resetMicSignal()
         micAcquired = false
         releaseMic('call')
       }

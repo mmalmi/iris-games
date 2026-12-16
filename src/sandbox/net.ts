@@ -792,9 +792,8 @@ export class SandboxNet implements NetSession {
       }))
     }
     if (!this.connected) return []
-    const selfPubkey = this.joinSigner?.pubkey
     return [...this.clientRoster.values()]
-      .filter((entry) => entry.peerId !== this.assignedPeerId && (!selfPubkey || entry.pubkey !== selfPubkey))
+      .filter((entry) => entry.peerId !== this.assignedPeerId)
       .map(({ peerId, pubkey, isHost }) => ({
         peerId,
         pubkey,

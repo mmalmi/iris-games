@@ -14,7 +14,7 @@ use std::{
 const SAMPLE_RATE: i32 = 48_000;
 const FRAME_SAMPLES: usize = 960; // 20 ms at 48 kHz mono
 const VOICE_BITRATE: i32 = 24_000;
-const VAD_THRESHOLD: f32 = 0.0045;
+const VAD_THRESHOLD: f32 = 0.002;
 const VAD_HANGOVER: Duration = Duration::from_millis(340);
 const PTT_HANGOVER: Duration = Duration::from_millis(160);
 const SIGNAL_DETECT_RMS: f32 = 0.001;

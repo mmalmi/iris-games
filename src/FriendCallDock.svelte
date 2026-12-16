@@ -17,7 +17,7 @@
     toggleFriendCallSpeaker,
   } from './friend-call'
   import { gamePersonal, setMicMode } from './game-linear-store'
-  import { mediaIndicator, setPttHeld } from './media-devices'
+  import { mediaIndicator, setPttHeld, syncIndicatorMicMode } from './media-devices'
   import { publisherLabel } from './profile-name'
   import { publisherDirectory, watchPublishers } from './publisher-directory'
 
@@ -30,6 +30,7 @@
 
   $: state = $friendCallStore
   $: micMode = $gamePersonal.settings.micMode
+  $: syncIndicatorMicMode(micMode)
   $: peerPubkey = state.peerPubkey
   $: if (peerPubkey) watchPublishers([peerPubkey])
   $: profile = peerPubkey ? ($publisherDirectory.profiles.get(peerPubkey) ?? null) : null
@@ -37,6 +38,10 @@
   $: hasVideoStage = state.phase === 'active' && !state.minimized && (state.remoteVideo || state.localVideo)
   $: micTransmitting =
     state.phase === 'active' && !state.localMuted && (micMode === 'open' || $mediaIndicator.pttHeld)
+  $: micTalking =
+    state.phase === 'active' &&
+    !state.localMuted &&
+    (micMode === 'ptt' ? $mediaIndicator.pttHeld : $mediaIndicator.transmitting || $mediaIndicator.micLevel > 0.02)
 
   $: attachFriendCallCanvas(hasVideoStage && state.remoteVideo ? remoteCanvas : null)
 
@@ -150,12 +155,24 @@
             {:else if state.phase === 'outgoing'}
               {state.localVideo ? 'Calling with video…' : 'Calling…'}
             {:else}
-              <span class="live-dot" class:hot={micTransmitting} aria-hidden="true"></span>
+              <span class="live-dot" class:hot={micTalking} aria-hidden="true"></span>
               {formatClock(elapsedSec)}
               {#if state.localMuted}
                 · Mic muted
               {:else if micTransmitting}
-                · Mic live
+                · {micTalking ? 'Talking' : 'Mic live'}
+                <span
+                  class="call-mic-bars"
+                  class:hot={micTalking}
+                  class:active={$mediaIndicator.micLevel > 0.02}
+                  data-testid="call-mic-bars"
+                  data-mic-level={Math.round($mediaIndicator.micLevel * 100)}
+                  aria-hidden="true"
+                >
+                  <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 1.15) * 0.78).toFixed(2)})`}></i>
+                  <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 1.45) * 0.78).toFixed(2)})`}></i>
+                  <i style:transform={`scaleY(${(0.22 + Math.min(1, $mediaIndicator.micLevel * 0.95) * 0.78).toFixed(2)})`}></i>
+                </span>
               {:else}
                 · Hold V to talk
               {/if}
@@ -401,6 +418,31 @@
   .live-dot.hot {
     background: #ff4f5e;
     box-shadow: 0 0 0 3px #ff4f5e42;
+  }
+  .call-mic-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 11px;
+    flex: none;
+    opacity: 0.48;
+    transition: opacity 90ms ease;
+  }
+  .call-mic-bars.active,
+  .call-mic-bars.hot {
+    opacity: 1;
+  }
+  .call-mic-bars i {
+    display: block;
+    width: 2.5px;
+    height: 100%;
+    border-radius: 999px;
+    background: #d5ff78;
+    transform-origin: bottom;
+    transition: transform 70ms linear, background-color 90ms ease;
+  }
+  .call-mic-bars.hot i {
+    background: #ff7a86;
   }
   .mini-btn {
     border: 0;

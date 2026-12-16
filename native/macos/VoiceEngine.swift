@@ -147,7 +147,7 @@ final class MicDeviceMonitor: ObservableObject {
 private let voiceSampleRate: Double = 48_000
 private let voiceFrameSamples = 960
 private let voiceBitrate = 24_000
-private let vadThreshold: Float = 0.0045
+private let vadThreshold: Float = 0.002
 private let vadHangoverSec: CFTimeInterval = 0.34
 private let pttHangoverSec: CFTimeInterval = 0.16
 private let signalDetectRms: Float = 0.001
