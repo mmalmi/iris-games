@@ -35,7 +35,7 @@ const MAX_WEBRTC_CONNECTIONS: usize = 8;
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_MESSAGE: usize = 65_000;
 const MAX_INBOX_PACKETS: usize = 4096;
-const SEEDS: [&str; 2] = ["wss://fips2.iris.to/fips", "wss://fips1.iris.to/fips"];
+pub(crate) const SEEDS: [&str; 2] = ["wss://fips2.iris.to/fips", "wss://fips1.iris.to/fips"];
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -132,20 +132,12 @@ impl Inbox {
     }
 }
 
-fn parse_invite(fragment: &str) -> Result<(PeerIdentity, &str)> {
-    let (key, secret) = fragment
+fn parse_invite(fragment: &str) -> Result<(PeerIdentity, String)> {
+    let raw = fragment
         .strip_prefix("#join=")
-        .and_then(|s| s.split_once('.'))
         .context("Expected an Iris Games multiplayer invite.")?;
-    ensure!(
-        key.len() == 66
-            && (32..=64).contains(&secret.len())
-            && key
-                .bytes()
-                .chain(secret.bytes())
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "Invalid multiplayer invite."
-    );
+    let (key, secret) =
+        crate::address::decode_join_token(raw).context("Invalid multiplayer invite.")?;
     let peer = PeerIdentity::from_pubkey_full(key.parse().context("Invalid host key.")?);
     Ok((peer, secret))
 }
@@ -235,7 +227,8 @@ impl Session {
         rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
         let secret = hex::encode(secret_bytes);
         let peer_full = identity.pubkey_full().to_string();
-        let invite = format!("#join={peer_full}.{secret}");
+        let token = crate::address::encode_join_token(&peer_full, &secret)?;
+        let invite = format!("#join={token}");
         let publisher = announce::Publisher::new(&options, peer_full, secret.clone())?;
         let digest = Sha256::digest(format!("iris-games/p2p/v1/{secret}"));
         let mut tag = [0; 16];
@@ -397,7 +390,7 @@ impl Session {
     }
 }
 
-fn base_config() -> Config {
+pub(crate) fn base_config() -> Config {
     let mut config = Config::new();
     config.node.control.enabled = false;
     config.node.strict_client_only = true;
@@ -451,7 +444,7 @@ fn game_config() -> Config {
     config
 }
 
-async fn bind(identity: Identity, config: Config) -> Result<FipsEndpoint> {
+pub(crate) async fn bind(identity: Identity, config: Config) -> Result<FipsEndpoint> {
     Ok(FipsEndpoint::builder()
         .config(config)
         .identity_nsec(encode_nsec(&identity.keypair().secret_key()))

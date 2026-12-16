@@ -11,6 +11,7 @@ import {
   sanitizeInvite,
   verifyPresenceProof,
 } from '../src/friend-chat.ts'
+import { encodeJoinToken } from '../src/haps-address.ts'
 import { buildPresenceEvent, parsePresenceEvents } from '../src/presence.ts'
 import { computeSocialContext, parseProfileEvent } from '../src/publisher-trust.ts'
 import {
@@ -237,7 +238,7 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
     game: 'Pond Hop',
     url: 'https://games.iris.to/?pond',
   })
-  const cleanInvite = `https://games.iris.to/${npubEncode(alicePk)}/pond-hop/play#join=${alicePeer}.${'a'.repeat(48)}`
+  const cleanInvite = `https://games.iris.to/${npubEncode(alicePk)}/pond-hop/play#join=${encodeJoinToken(alicePeer, 'a'.repeat(48))}`
   assert.deepEqual(sanitizeInvite({ game: 'Pond Hop', url: cleanInvite }), {
     game: 'Pond Hop',
     url: cleanInvite,

@@ -2,7 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { isHexPubkey, type SessionAccess, type SessionAdmission } from '../publisher-trust.ts'
-import { extractHashParam } from '../haps-address.ts'
+import { decodeJoinToken, encodeJoinToken, extractHashParam } from '../haps-address.ts'
 import {
   NET_BROADCAST,
   NET_DATA,
@@ -154,13 +154,13 @@ function tagVal(tags: string[][], key: string): string | undefined {
 
 export function parseJoin(hash: string): JoinTarget | undefined {
   const raw = extractHashParam(hash, 'join')
-  const fips = raw ? /^(0[23][0-9a-f]{64})\.([0-9a-f]{32,64})$/.exec(raw) : null
-  if (fips) return { kind: 'fips', peer: fips[1], secret: fips[2] }
+  const fips = raw ? decodeJoinToken(raw) : undefined
+  if (fips) return { kind: 'fips', peer: fips.peer, secret: fips.secret }
   return undefined
 }
 
 export function formatJoin(target: JoinTarget): string {
-  return `#join=${target.peer}.${target.secret}`
+  return `#join=${encodeJoinToken(target.peer, target.secret)}`
 }
 
 export function roomTag(secret: string): Uint8Array {

@@ -1,7 +1,7 @@
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays as relays } from '../relays.ts'
 import { publishPublicNostr, queryPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
-import { gameQuery, parseAddress, playHash, playPath, withHashParam } from '../haps-address.ts'
+import { encodeJoinToken, gameQuery, parseAddress, playHash, playPath, withHashParam } from '../haps-address.ts'
 import { usesPathRoutes } from '../site-links.ts'
 import {
   isHexPubkey,
@@ -57,7 +57,7 @@ export type SessionAnnouncementInput = {
 }
 
 const FIPS_PEER_RE = /^0[23][0-9a-f]{64}$/
-const SECRET_RE = /^[0-9a-f]{32,64}$/
+const SECRET_RE = /^(?:[0-9a-f]{2}){16,32}$/
 const GAME_KEY_RE = /^(?:[0-9a-f]{64}\/[a-z0-9][a-z0-9._-]{0,63}|nhash1[a-z0-9]{16,180})$/
 
 function singleTag(tags: string[][], key: string): string | undefined {
@@ -229,7 +229,7 @@ export function selectSessions(
       maxPlayers,
       peer,
       secret,
-      joinUrl: withHashParam(canonicalPlay, 'join', `${peer}.${secret}`),
+      joinUrl: withHashParam(canonicalPlay, 'join', encodeJoinToken(peer, secret)),
       startedAt: Number.isFinite(starts) && starts > 0 ? starts : event.created_at,
       updatedAt: event.created_at,
     })

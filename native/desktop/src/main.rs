@@ -1340,7 +1340,14 @@ mod tests {
                 argument: Some("/tmp/quake".into()),
             }
         );
-        let invite = format!("#join=02{}.{}", "ab".repeat(32), "cd".repeat(24));
+        let invite = format!(
+            "#join={}",
+            iris_games::address::encode_join_token(
+                &format!("02{}", "ab".repeat(32)),
+                &"cd".repeat(24),
+            )
+            .unwrap()
+        );
         assert_eq!(
             parse_args(os(&["--smoke", "--join", &invite, "/tmp/quake"]))?,
             Args {

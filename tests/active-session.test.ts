@@ -11,7 +11,7 @@ import {
   saveActiveSession,
   type StorageLike,
 } from '../src/active-session.ts'
-import { listingHash, manifestHash, nhashHash, playHash } from '../src/haps-address.ts'
+import { encodeJoinToken, listingHash, manifestHash, nhashHash, playHash } from '../src/haps-address.ts'
 
 function memoryStorage(): StorageLike & { data: Map<string, string> } {
   const data = new Map<string, string>()
@@ -36,7 +36,7 @@ const sampleManifest =
   'a9a80b4ed851eca01c4e50cd7784ea6dbbb276894d5da716d1482622ffeac5c5:013425055bc8b6505a5ac4558a603a061ab2a7f2d979c7f1fdb15a66fcf1225385'
 const sampleNhash = '/' + nhashHash(manifestHash(sampleManifest))
 const sampleWorld = `${samplePlay}?world=${'b'.repeat(64)}`
-const sampleJoin = `${samplePlay}?join=02${'1'.repeat(64)}.${'c'.repeat(48)}`
+const sampleJoin = `${samplePlay}?join=${encodeJoinToken('02' + '1'.repeat(64), 'c'.repeat(48))}`
 
 test('normalizes valid solo, nhash, world, join, and legacy play URLs and rejects invalid targets', () => {
   assert.deepEqual(normalizeActiveSessionTarget(samplePlay), { url: samplePlay, kind: 'solo' })

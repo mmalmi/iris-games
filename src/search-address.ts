@@ -1,4 +1,5 @@
 import {
+  isValidJoinToken,
   listingHash,
   listingPath,
   parseAddress,
@@ -24,7 +25,7 @@ export function searchAddress(input: string, preferPathRoutes = usesPathRoutes()
     const [search, session, extra] = rest.replace(/^\//, '').split('#')
     if (extra !== undefined) return
     if (search === '?settings' && !session) return '#/settings'
-    if (session && !/^(?:join|world|save)=[a-z0-9.]+$/.test(session)) return
+    if (session && !/^(?:join|world|save)=[A-Za-z0-9_-]+$/.test(session)) return
     try {
       if (search.startsWith('?listing=') && !session) {
         const addr = parseListingAddress(search)
@@ -45,7 +46,7 @@ export function searchAddress(input: string, preferPathRoutes = usesPathRoutes()
     const hashIdx = rest.indexOf('#')
     if (hashIdx >= 0) {
       pathSession = rest.slice(hashIdx + 1)
-      if (!/^(?:join|world|save)=[a-z0-9.]+$/.test(pathSession)) return
+      if (!/^(?:join|world|save)=[A-Za-z0-9_-]+$/.test(pathSession)) return
       rest = rest.slice(0, hashIdx)
     }
   }
@@ -69,7 +70,7 @@ export function searchAddress(input: string, preferPathRoutes = usesPathRoutes()
   if (sessions.filter((key) => params.has(key)).length > 1) return
   for (const [key, val] of params) {
     if (params.getAll(key).length !== 1 || !val || ![...allowed, ...sessions].includes(key)) return
-    if (key === 'join' && !/^0[23][a-f0-9]{64}\.[a-f0-9]{32,64}$/.test(val)) return
+    if (key === 'join' && !isValidJoinToken(val)) return
     if (key === 'world' && !/^[a-f0-9]{32,64}$/.test(val)) return
     if (key === 'save' && !/^nhash1[a-z0-9]{1,128}$/.test(val)) return
   }

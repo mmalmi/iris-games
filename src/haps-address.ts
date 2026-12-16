@@ -5,8 +5,57 @@ export const gameTarget = 'iris-game-v1'
 // version is accepted only when opening an old link.
 export type GameAddress = { author: string; name: string; version?: string }
 const namePattern = /^[a-z0-9_-]{1,100}$/
+const fipsPeerHexPattern = /^0[23][0-9a-f]{64}$/
+const joinSecretHexPattern = /^[0-9a-f]{32,64}$/
 const versionPattern =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\w-]+(?:\.[\w-]+)*))?(?:\+[\w-]+(?:\.[\w-]+)*)?$/
+
+function encodeBase64Url(bytes: Uint8Array): string {
+  let bin = ''
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function decodeBase64Url(token: string): Uint8Array | undefined {
+  if (!/^[A-Za-z0-9_-]+$/.test(token) || token.length % 4 === 1) return undefined
+  const padded = token.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (token.length % 4)) % 4)
+  try {
+    const bin = atob(padded)
+    const out = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+    return encodeBase64Url(out) === token ? out : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Pack compressed 33-byte FIPS peer key + 16..32-byte room secret into unpadded base64url. */
+export function encodeJoinToken(peerHex: string, secretHex: string): string {
+  if (!fipsPeerHexPattern.test(peerHex) || !joinSecretHexPattern.test(secretHex) || secretHex.length % 2 !== 0) {
+    throw Error('Invalid join invite.')
+  }
+  const peerBytes = fromHex(peerHex)
+  const secretBytes = fromHex(secretHex)
+  const packed = new Uint8Array(peerBytes.length + secretBytes.length)
+  packed.set(peerBytes, 0)
+  packed.set(secretBytes, peerBytes.length)
+  return encodeBase64Url(packed)
+}
+
+export function decodeJoinToken(token: string): { peer: string; secret: string } | undefined {
+  if (token.length < 66 || token.length > 87) return undefined
+  const bytes = decodeBase64Url(token)
+  if (!bytes || bytes.length < 49 || bytes.length > 65) return undefined
+  if (bytes[0] !== 0x02 && bytes[0] !== 0x03) return undefined
+  return {
+    peer: toHex(bytes.subarray(0, 33)),
+    secret: toHex(bytes.subarray(33)),
+  }
+}
+
+export function isValidJoinToken(token: string): boolean {
+  return decodeJoinToken(token) !== undefined
+}
 
 export function isVersion(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > 256 || value.includes('_')) return false

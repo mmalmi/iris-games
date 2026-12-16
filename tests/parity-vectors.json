@@ -46,25 +46,25 @@
       "play": true
     },
     {
-      "input": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
-      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "input": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
       "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
       "play": true,
-      "session": "#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+      "session": "#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi"
     },
     {
-      "input": "https://games.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
-      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "input": "https://games.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
       "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
       "play": true,
-      "session": "#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+      "session": "#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi"
     },
     {
-      "input": "https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
-      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "input": "https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
       "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
       "play": true,
-      "session": "#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+      "session": "#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi"
     },
     {
       "input": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds/play#world=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -81,17 +81,18 @@
       "pin": "nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn"
     },
     {
-      "input": "https://games.iris.to/#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn?join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
-      "canonicalWeb": "#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn?join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "input": "https://games.iris.to/#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn?join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
+      "canonicalWeb": "#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn?join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
       "path": "nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
       "play": true,
       "pin": "nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
-      "session": "#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+      "session": "#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi"
     }
   ],
   "invalidLinks": [
     "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?nhash=nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
-    "https://games.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?nhash=nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn&join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+    "https://games.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?nhash=nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn&join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
+    "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
     "https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake&nhash=nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
     "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?relay=wss://example.org",
     "https://games.iris.to.evil/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
@@ -102,8 +103,8 @@
     {
       "base": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play",
       "key": "join",
-      "value": "021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
-      "expected": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+      "value": "AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
+      "expected": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi"
     },
     {
       "base": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds/play",
@@ -114,8 +115,8 @@
     {
       "base": "https://games.iris.to/#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
       "key": "join",
-      "value": "021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
-      "expected": "https://games.iris.to/#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn?join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+      "value": "AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi",
+      "expected": "https://games.iris.to/#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn?join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi"
     }
   ],
   "sessionWire": {
@@ -125,7 +126,7 @@
     "title": "Quake",
     "peer": "021111111111111111111111111111111111111111111111111111111111111111",
     "secret": "222222222222222222222222222222222222222222222222",
-    "expectedJoinUrl": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+    "expectedJoinUrl": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi"
   },
   "diversity": {
     "items": [

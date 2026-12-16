@@ -184,8 +184,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     private static String failedPeer(String value) {
         if (value == null || !value.startsWith("#join=")) return null;
         String body = value.substring(6);
-        int dot = body.indexOf('.');
-        return dot > 0 ? body.substring(0, dot) : null;
+        return body.length() >= 66 ? body.substring(0, 44) : null;
     }
     private static String extractJoinToken(String url) {
         if (url == null) return null;
@@ -253,7 +252,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                                 if (title == null || !itemTitle.equalsIgnoreCase(title)) continue;
                                 String url = item.optString("url", "");
                                 if (!url.startsWith("https://games.iris.to/")) continue;
-                                if (excluded != null && (url.contains("#join=" + excluded + ".") || url.contains("join=" + excluded + "."))) continue;
+                                if (excluded != null && (url.contains("#join=" + excluded) || url.contains("join=" + excluded))) continue;
                                 if (extractJoinToken(url) != null) found.add(item);
                             }
                         }

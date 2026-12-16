@@ -6,6 +6,7 @@ import { catalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
 import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 import {
+  encodeJoinToken,
   listingHash,
   listingPath,
   manifestHash,
@@ -197,7 +198,7 @@ test('pasting a games.iris.to invite or profile URL into search navigates immedi
   page,
 }) => {
   const publisher = npubEncode('12'.repeat(32))
-  const joinHash = `#join=${'02' + 'ab'.repeat(32)}.${'cd'.repeat(24)}`
+  const joinHash = `#join=${encodeJoinToken('02' + 'ab'.repeat(32), 'cd'.repeat(24))}`
   const inviteUrl = `https://games.iris.to/${publisher}/star-catch/play${joinHash}`
   const profileUrl = `https://games.iris.to/${publisher}`
 

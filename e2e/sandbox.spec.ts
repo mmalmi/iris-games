@@ -5,7 +5,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event
 import { fromHex } from '@hashtree/core'
 import { WebSocket } from 'ws'
 import { catalog, json, upload } from '../tests/haps-fixture'
-import { gameQuery, listingPath, playPath } from '../src/haps-address'
+import { encodeJoinToken, gameQuery, listingPath, playPath } from '../src/haps-address'
 import type { InputPacket } from '../src/sandbox/abi'
 import { SESSION_KIND } from '../src/sandbox/lobby'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
@@ -751,7 +751,7 @@ test('wasm-v1 Haps package runs in worker sandbox and connects host and guest ov
     await liveMaxInput.press('Enter')
     await expect(mpDialog).toContainText('1 / 32 players')
     const inviteInput = hostPage.getByLabel('Invite link')
-    await expect(inviteInput).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
+    await expect(inviteInput).toHaveValue(/[&#?]join=[A-Za-z0-9_-]{76}$/, { timeout: 15000 })
     const inviteUrl = await inviteInput.inputValue()
     await mpDialog.getByRole('button', { name: 'Close' }).click()
 
@@ -968,7 +968,7 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
     await mp.getByRole('radio', { name: /Follows/ }).click()
     await mp.getByRole('button', { name: 'Host online', exact: true }).click()
     const inviteInput = mp.getByLabel('Invite link')
-    await expect(inviteInput).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]{48}$/, { timeout: 15000 })
+    await expect(inviteInput).toHaveValue(/[&#?]join=[A-Za-z0-9_-]{76}$/, { timeout: 15000 })
     await expect(mp).toContainText('Listed in Open sessions')
     const inviteUrl = await inviteInput.inputValue()
     await mp.getByRole('button', { name: 'Close' }).click()
@@ -1617,7 +1617,7 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
     await mp.getByRole('button', { name: 'Host online', exact: true }).click()
     const inviteInput = mp.getByLabel('Invite link')
-    await expect(inviteInput).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
+    await expect(inviteInput).toHaveValue(/[&#?]join=[A-Za-z0-9_-]{76}$/, { timeout: 15000 })
     const inviteUrl = await inviteInput.inputValue()
     await mp.getByRole('button', { name: 'Close' }).click()
     await expect(hostPage.getByRole('button', { name: /Host/ })).not.toBeVisible()
@@ -1783,7 +1783,7 @@ test('unreachable invite host lets players play solo, open the game page, or go 
     const guestPage = await guestCtx.newPage()
     const mobilePage = await mobileCtx.newPage()
     const { pin, listing, play } = await setupHapsSandbox([hostPage, guestPage, mobilePage], seed.url)
-    const deadInvite = `${baseURL}${play}#join=02${'de'.repeat(32)}.${'ef'.repeat(24)}`
+    const deadInvite = `${baseURL}${play}#join=${encodeJoinToken('02' + 'de'.repeat(32), 'ef'.repeat(24))}`
 
     // 1. While connecting to an unreachable invite, Play solo cancels immediately and boots solo cleanly.
     await guestPage.goto(deadInvite)
@@ -1830,7 +1830,7 @@ test('unreachable invite host lets players play solo, open the game page, or go 
     const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
     await mp.getByRole('button', { name: 'Host online', exact: true }).click()
     const inviteInput = mp.getByLabel('Invite link')
-    await expect(inviteInput).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
+    await expect(inviteInput).toHaveValue(/[&#?]join=[A-Za-z0-9_-]{76}$/, { timeout: 15000 })
     const liveInvite = await inviteInput.inputValue()
 
     await guestPage.goto(liveInvite)
@@ -2015,7 +2015,7 @@ test('full or unreachable session offers live open sessions and 1-click Host ope
     await mp1.getByRole('button', { name: '2', exact: true }).click()
     await mp1.getByRole('button', { name: 'Host online', exact: true }).click()
     const invite1Input = mp1.getByLabel('Invite link')
-    await expect(invite1Input).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]{48}$/, { timeout: 15000 })
+    await expect(invite1Input).toHaveValue(/[&#?]join=[A-Za-z0-9_-]{76}$/, { timeout: 15000 })
     const fullInvite = await invite1Input.inputValue()
 
     await player1Page.goto(fullInvite)

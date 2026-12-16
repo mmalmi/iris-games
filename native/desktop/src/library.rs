@@ -227,8 +227,8 @@ impl Library {
         let excluded_peer = issue
             .mode
             .strip_prefix("#join=")
-            .and_then(|s| s.split('.').next())
-            .filter(|s| !s.is_empty());
+            .and_then(|s| iris_games::address::decode_join_token(s).ok())
+            .map(|(peer, _)| peer);
         let link_base = issue
             .link
             .split(['?', '#'])
@@ -258,12 +258,6 @@ impl Library {
                 if !title_match && !link_match {
                     continue;
                 }
-                if let Some(peer) = excluded_peer
-                    && (url.contains(&format!("#join={peer}."))
-                        || url.contains(&format!("join={peer}.")))
-                {
-                    continue;
-                }
                 let Ok(parsed) = iris_games::address::parse_invite(
                     url,
                     (!issue.link.is_empty()).then_some(issue.link.as_str()),
@@ -271,6 +265,15 @@ impl Library {
                     continue;
                 };
                 if !parsed.same_game {
+                    continue;
+                }
+                if let Some(peer) = excluded_peer.as_deref()
+                    && parsed
+                        .token
+                        .strip_prefix("#join=")
+                        .and_then(|s| iris_games::address::decode_join_token(s).ok())
+                        .is_some_and(|(candidate, _)| candidate == peer)
+                {
                     continue;
                 }
                 let host = item["host"]
@@ -521,7 +524,11 @@ fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
     package.install(&lib.root)?;
     let link = "https://games.iris.to/#/nhash1qqs2n2qtfmv9rm9qr389pnthsn4xmwajw6y56hd8zmg5sf3zll4vt3g9yyqngfg9t0ytv5z6ttz9tznq8grp4v487tvhn3l3lkc45ehu7y398pgtaekvn";
     let clean_link = "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play";
-    let session = format!("#join=02{}.{}", "ab".repeat(32), "cd".repeat(24));
+    let session = format!(
+        "#join={}",
+        iris_games::address::encode_join_token(&format!("02{}", "ab".repeat(32)), &"cd".repeat(24))
+            .unwrap()
+    );
     assert!(shareable(clean_link));
     assert!(!shareable(&format!("{clean_link}{session}")));
     let (tx, request) = mpsc::channel();

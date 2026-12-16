@@ -1,4 +1,4 @@
-import { extractHashParam } from './haps-address.ts'
+import { extractHashParam, isValidJoinToken } from './haps-address.ts'
 import { GAMES_ORIGIN, classifyRoute, isCreatePath } from './router.ts'
 
 export const ACTIVE_SESSION_STORAGE_KEY = 'iris-games.activeSession.v1'
@@ -22,7 +22,6 @@ export type ActiveSessionRecord = {
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
 const WORLD_SECRET_RE = /^[0-9a-f]{32,64}$/
-const JOIN_PARAM_RE = /^0[23][0-9a-f]{64}\.[0-9a-f]{32,64}$/
 const MAX_URL_LEN = 1024
 const MAX_TITLE_LEN = 80
 
@@ -87,7 +86,7 @@ export function normalizeActiveSessionTarget(
   const worldParam = extractHashParam(hash, 'world')
   const joinParam = extractHashParam(hash, 'join')
   if (worldParam !== undefined && !WORLD_SECRET_RE.test(worldParam)) return null
-  if (joinParam !== undefined && !JOIN_PARAM_RE.test(joinParam)) return null
+  if (joinParam !== undefined && !isValidJoinToken(joinParam)) return null
   const kind: ActiveSessionKind = worldParam ? 'world' : joinParam ? 'join' : 'solo'
 
   return {

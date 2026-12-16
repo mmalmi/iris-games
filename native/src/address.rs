@@ -2,6 +2,7 @@
 //! A link never supplies a relay, file path, seed, or mirror.
 use crate::package::valid_name;
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hashtree_core::{nhash_decode, nhash_encode_full};
 use nostr::{
     PublicKey,
@@ -30,14 +31,34 @@ fn check_hex(s: &str, lo: usize, hi: usize) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
-fn check_join(v: &str) -> Result<()> {
-    let (key, secret) = v.split_once('.').context("Invalid invite")?;
+/// Pack compressed 33-byte FIPS peer key + 16..32-byte room secret into unpadded base64url.
+pub fn encode_join_token(peer_hex: &str, secret_hex: &str) -> Result<String> {
     ensure!(
-        (key.starts_with("02") || key.starts_with("03"))
-            && check_hex(key, 66, 66)
-            && check_hex(secret, 32, 64),
+        (peer_hex.starts_with("02") || peer_hex.starts_with("03"))
+            && check_hex(peer_hex, 66, 66)
+            && check_hex(secret_hex, 32, 64)
+            && secret_hex.len().is_multiple_of(2),
         "Invalid invite"
     );
+    let mut bytes = hex::decode(peer_hex).context("Invalid invite")?;
+    bytes.extend_from_slice(&hex::decode(secret_hex).context("Invalid invite")?);
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+pub fn decode_join_token(v: &str) -> Result<(String, String)> {
+    ensure!((66..=87).contains(&v.len()), "Invalid invite");
+    let bytes = URL_SAFE_NO_PAD.decode(v).context("Invalid invite")?;
+    ensure!(
+        (49..=65).contains(&bytes.len())
+            && matches!(bytes[0], 0x02 | 0x03)
+            && URL_SAFE_NO_PAD.encode(&bytes) == v,
+        "Invalid invite"
+    );
+    Ok((hex::encode(&bytes[..33]), hex::encode(&bytes[33..])))
+}
+
+fn check_join(v: &str) -> Result<()> {
+    decode_join_token(v)?;
     Ok(())
 }
 
@@ -264,7 +285,8 @@ mod tests {
                 .canonical_play_url(),
             format!("https://games.iris.to/{path}/play")
         );
-        let secret = format!("02{}.{}", "a".repeat(64), "b".repeat(48));
+        let secret = encode_join_token(&format!("02{}", "a".repeat(64)), &"b".repeat(48)).unwrap();
+        assert_eq!(secret.len(), 76);
         for url in [
             format!("https://games.iris.to/{path}/play#join={secret}"),
             format!("https://games.iris.to/#/{path}/play?join={secret}"),
@@ -328,7 +350,8 @@ mod tests {
         let path = format!("{p}/quake");
         let other = format!("{p}/other");
         let valid_pin = crate::haps::manifest_hash(&"ab".repeat(32)).unwrap();
-        let join_val = format!("02{}.{}", "a".repeat(64), "b".repeat(48));
+        let join_val =
+            encode_join_token(&format!("02{}", "a".repeat(64)), &"b".repeat(48)).unwrap();
         let raw_join = format!("#join={join_val}");
         let raw_world = format!("#world={}", "c".repeat(48));
         let current = format!("https://games.iris.to/{path}/play");

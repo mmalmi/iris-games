@@ -1,13 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { npubEncode } from 'nostr-tools/nip19'
-import { manifestHash } from '../src/haps-address.ts'
+import { encodeJoinToken, manifestHash } from '../src/haps-address.ts'
 import { searchAddress } from '../src/search-address.ts'
 
 const npub = npubEncode('12'.repeat(32))
 const game = npub + '/star-catch'
 const hash = manifestHash('ab'.repeat(32))
-const join = 'join=02' + '1'.repeat(64) + '.' + '2'.repeat(48)
+const join = 'join=' + encodeJoinToken('02' + '1'.repeat(64), '2'.repeat(48))
 
 test('both current path and legacy Games addresses navigate locally with invites and standalone nhash links', () => {
   for (const prefix of ['', '#/', 'games.iris.to/', 'https://games.iris.to/', 'https://games.iris.to/#/']) {

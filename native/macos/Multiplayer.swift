@@ -43,9 +43,8 @@ private func accessLabel(_ access: String) -> String {
 private func joinPeerKey(from mode: String) -> String? {
   guard mode.hasPrefix("#join=") else { return nil }
   let body = mode.dropFirst("#join=".count)
-  guard let dot = body.firstIndex(of: ".") else { return nil }
-  let peer = String(body[..<dot])
-  return peer.isEmpty ? nil : peer
+  guard body.count >= 66 else { return nil }
+  return String(body.prefix(44))
 }
 
 private func activityMatchesGame(_ item: Activity, game: Game) -> Bool {
@@ -537,7 +536,7 @@ struct SessionIssueView: View {
             activityMatchesGame(item, game: game)
           else { return false }
           if let excludedPeer,
-            url.contains("#join=\(excludedPeer).") || url.contains("join=\(excludedPeer).")
+            url.contains("#join=\(excludedPeer)") || url.contains("join=\(excludedPeer)")
           {
             return false
           }

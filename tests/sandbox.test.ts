@@ -412,7 +412,9 @@ describe('wasm-v1 P2P join links and reliable fragmentation', () => {
     const peer = '02' + 'a'.repeat(64)
     const secret = 'b'.repeat(48)
     const fipsHash = formatJoin({ kind: 'fips', peer, secret })
+    assert.match(fipsHash, /^#join=[A-Za-z0-9_-]{76}$/)
     assert.deepEqual(parseJoin(fipsHash), { kind: 'fips', peer, secret })
+    assert.equal(parseJoin(`#join=${peer}.${secret}`), undefined)
     assert.equal(parseJoin('#join=wss://evil.example/room'), undefined)
   })
 

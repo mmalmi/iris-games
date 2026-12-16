@@ -32,6 +32,7 @@
   import { explicitPublisherName, type SessionAccess } from '../publisher-trust'
   import { npubEncode } from 'nostr-tools/nip19'
   import {
+    encodeJoinToken,
     extractHashParam,
     listingPath,
     parseAddress,
@@ -815,7 +816,7 @@
   }
 
   function buildInvite(target: JoinTarget) {
-    return withHashParam(cleanBaseUrl(), 'join', `${target.peer}.${target.secret}`)
+    return withHashParam(cleanBaseUrl(), 'join', encodeJoinToken(target.peer, target.secret))
   }
 
   async function updateKeyboardLock(): Promise<boolean> {
@@ -1807,7 +1808,7 @@
     void maybeRequestNotificationPermission()
     if (netModalOpen) closeNetModal()
     const target: JoinTarget = { kind: 'fips', peer: session.peer, secret: session.secret }
-    const nextUrl = withHashParam(cleanBaseRel(), 'join', `${target.peer}.${target.secret}`)
+    const nextUrl = withHashParam(cleanBaseRel(), 'join', encodeJoinToken(target.peer, target.secret))
     history.replaceState(null, '', nextUrl)
     onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
     void joinTargetNow(target)

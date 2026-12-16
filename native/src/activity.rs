@@ -141,7 +141,7 @@ fn session(e: &Event, now: u64) -> Option<Row> {
         return None;
     }
     let secret = tag(e, "secret")?;
-    if !(32..=64).contains(&secret.len()) || !lower_hex(secret) {
+    if !(32..=64).contains(&secret.len()) || !secret.len().is_multiple_of(2) || !lower_hex(secret) {
         return None;
     }
     let anonymous = named(e, "anon").next().is_some();
@@ -171,7 +171,8 @@ fn session(e: &Event, now: u64) -> Option<Row> {
         .unwrap_or("Iris Game");
     // The secret is public only for explicitly advertised sessions. Put it
     // exclusively in the fragment, never in the query sent to the server.
-    let url = format!("{ORIGIN}{}/play#join={host}.{secret}", game.path());
+    let token = crate::address::encode_join_token(host, secret).ok()?;
+    let url = format!("{ORIGIN}{}/play#join={token}", game.path());
     let host_label = if anonymous {
         "Anonymous host".into()
     } else {
@@ -641,11 +642,12 @@ mod tests {
         };
         let open = announce("open", "open", "1", &query, &secret);
         let row = session(&open, NOW).unwrap();
-        assert_eq!(row.url, format!("{ORIGIN}{path}/play#join={host}.{secret}"));
+        let token = crate::address::encode_join_token(&host, &secret).unwrap();
+        assert_eq!(row.url, format!("{ORIGIN}{path}/play#join={token}"));
         let parsed = Address::parse(&row.url).unwrap();
         assert_eq!(parsed.path(), path);
         assert_eq!(parsed.pin, None);
-        assert_eq!(parsed.session, Some(format!("#join={host}.{secret}")));
+        assert_eq!(parsed.session, Some(format!("#join={token}")));
         assert!(session(&open, NOW + 150).is_none());
         for invalid in [
             announce("ended", "open", "1", &query, &secret),

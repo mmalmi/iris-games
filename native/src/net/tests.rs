@@ -75,20 +75,20 @@ fn unreliable_inbox_overflow_drops_gracefully_without_failing_session() {
 
 #[test]
 fn rejects_malformed_invites_without_connecting() {
-    let link = format!(
-        "#join={}.{}",
-        Identity::generate().pubkey_full(),
-        "aa".repeat(24)
-    );
+    let peer = Identity::generate().pubkey_full().to_string();
+    let token = crate::address::encode_join_token(&peer, &"aa".repeat(24)).unwrap();
+    assert_eq!(token.len(), 76);
+    let link = format!("#join={token}");
     assert!(parse_invite(&link).is_ok());
     assert!(Session::world(Some("#world=abc"), false).is_err());
     assert!(Session::world(Some(&format!("#world={}&relay=abc", "aa".repeat(32))), true).is_err());
     for malformed in [
         link.replace("#join=", "#launch="),
         format!("{link}&relay=abc"),
-        link.replace('.', ".!"),
-        link[..80].to_owned(),
-        format!("#join={}.{}", "01".repeat(33), "22".repeat(28)),
+        format!("{link}!"),
+        link[..60].to_owned(),
+        format!("#join={peer}.{}", "aa".repeat(24)),
+        format!("#join={}", "A".repeat(76)),
     ] {
         assert!(Session::join(&malformed).is_err());
     }

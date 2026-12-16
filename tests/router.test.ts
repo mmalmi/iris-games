@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { npubEncode } from 'nostr-tools/nip19'
 import {
+  encodeJoinToken,
   listingHash,
   listingPath,
   manifestHash,
@@ -213,11 +214,12 @@ test('classifies #/ profile, listing, play, nhash, settings, and invalid routes 
     'library',
   )
 
+  const sampleJoin = encodeJoinToken('02' + '1'.repeat(64), 'a'.repeat(48))
   const pkgHashRoute = classifyRoute({
     origin: GAMES_ORIGIN,
     pathname: '/',
     search: '',
-    hash: playRouteHash + '?join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48),
+    hash: playRouteHash + '?join=' + sampleJoin,
   })
   assert.equal(pkgHashRoute.kind, 'library')
   if (pkgHashRoute.kind === 'library') {
@@ -225,7 +227,7 @@ test('classifies #/ profile, listing, play, nhash, settings, and invalid routes 
     assert.equal(pkgHashRoute.author, thirdPartyAuthor)
     assert.equal(pkgHashRoute.packageName, 'lanibombers')
     assert.equal(pkgHashRoute.nhash, undefined)
-    assert.equal(pkgHashRoute.hash, '#join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48))
+    assert.equal(pkgHashRoute.hash, '#join=' + sampleJoin)
   }
 
   // Unverified ?nhash= pins on #/npub/game/play are rejected as invalid routes.
@@ -275,7 +277,8 @@ test('classifies clean path routes (/npub, /npub/game, /npub/game/play) and reje
   const profPath = profilePath({ author: thirdPartyAuthor })
   const listPath = listingPath({ author: thirdPartyAuthor, name: 'lanibombers' })
   const playRoutePath = playPath({ author: thirdPartyAuthor, name: 'lanibombers' })
-  const joinHash = '#join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48)
+  const sampleJoin = encodeJoinToken('02' + '1'.repeat(64), 'a'.repeat(48))
+  const joinHash = '#join=' + sampleJoin
 
   assert.deepEqual(
     classifyRoute({ origin: GAMES_ORIGIN, pathname: profPath, search: '', hash: '' }),
@@ -311,7 +314,7 @@ test('classifies clean path routes (/npub, /npub/game, /npub/game/play) and reje
   // Server-visible query secrets (?join=) and unverified ?nhash= pins on path routes are rejected.
   for (const bad of [
     { pathname: playRoutePath, search: '?nhash=' + sampleNhash, hash: '' },
-    { pathname: playRoutePath, search: '?join=02' + '1'.repeat(64) + '.' + 'a'.repeat(48), hash: '' },
+    { pathname: playRoutePath, search: '?join=' + sampleJoin, hash: '' },
     { pathname: '/npub1bad', search: '', hash: '' },
     { pathname: listPath + '/extra', search: '', hash: '' },
   ]) {
