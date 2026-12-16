@@ -1622,7 +1622,7 @@
     worldSyncNote = ''
     if (updateHash) {
       const nextUrl = withHashParam(cleanBaseRel(), 'world', target.secret)
-      history.replaceState(null, '', nextUrl)
+      history.replaceState(history.state, '', nextUrl)
       onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
     }
 
@@ -1874,7 +1874,7 @@
     if (netModalOpen) closeNetModal()
     const target: JoinTarget = { kind: 'fips', peer: session.peer, secret: session.secret }
     const nextUrl = withHashParam(cleanBaseRel(), 'join', encodeJoinToken(target.peer, target.secret))
-    history.replaceState(null, '', nextUrl)
+    history.replaceState(history.state, '', nextUrl)
     onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
     void joinTargetNow(target)
   }
@@ -1922,7 +1922,7 @@
     netStatus = 'idle'
     if (extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')) {
       const nextUrl = cleanBaseRel()
-      history.replaceState(null, '', nextUrl)
+      history.replaceState(history.state, '', nextUrl)
       onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
     }
     try {
@@ -1990,7 +1990,7 @@
     ready = false
     if (extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')) {
       const nextUrl = cleanBaseRel()
-      history.replaceState(null, '', nextUrl)
+      history.replaceState(history.state, '', nextUrl)
       onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
     }
     loadLabel = 'Generating world…'
@@ -2188,7 +2188,7 @@
       netRole = ROLE_SOLO
       if (extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')) {
         const nextUrl = cleanBaseRel()
-        history.replaceState(null, '', nextUrl)
+        history.replaceState(history.state, '', nextUrl)
         onPlayerState?.({ url: nextUrl })
       }
       void bootRuntime(1337, ROLE_SOLO).catch((err) => {

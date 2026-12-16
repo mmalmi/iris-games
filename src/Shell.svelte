@@ -1,6 +1,12 @@
 <script lang="ts">
-  import { onMount, untrack, type Component } from 'svelte'
+  import { onMount, tick, untrack, type Component } from 'svelte'
   import Icon from './Icon.svelte'
+  import {
+    initNavScroll,
+    pushHistoryEntry,
+    replaceHistoryEntry,
+    restorePoppedScroll,
+  } from './nav-scroll'
   import {
     ACTIVE_SESSION_STORAGE_KEY,
     activeSessionLabel,
@@ -402,7 +408,11 @@
     showStore = false
   }
 
-  async function syncLocation() {
+  function isInPageAnchorHash(hash: string): boolean {
+    return Boolean(hash && hash.startsWith('#') && !hash.startsWith('#/') && !extractSessionHash(hash))
+  }
+
+  async function syncLocation(fromPop = false) {
     const id = ++generation
     const route = classifyRoute(location)
     currentRoute = route
@@ -457,6 +467,15 @@
       if (id !== generation) return
       showStore = true
       routeTick++
+      if (!isInPageAnchorHash(location.hash)) {
+        if (fromPop) {
+          await tick()
+          if (id === generation && showStore) restorePoppedScroll()
+        } else {
+          await tick()
+          if (id === generation && showStore) window.scrollTo(0, 0)
+        }
+      }
       return
     }
 
@@ -500,14 +519,14 @@
       } else {
         nextHref = './' + query + sessionKey
       }
-      if (replace) history.replaceState(null, '', nextHref)
-      else history.pushState(null, '', nextHref)
+      if (replace) replaceHistoryEntry(nextHref)
+      else pushHistoryEntry(nextHref, undefined, showStore)
       playerUrl = location.pathname + location.search + location.hash
     } else {
       const cleanUrl = sessionKey
         ? location.pathname + location.search + sessionKey
         : location.pathname + location.search
-      history.pushState({ irisLocalPlayer: playerId }, '', cleanUrl)
+      pushHistoryEntry(cleanUrl, { irisLocalPlayer: playerId }, showStore)
       playerUrl = cleanUrl
     }
 
@@ -566,9 +585,9 @@
       history.state && typeof history.state === 'object' && 'irisLocalPlayer' in history.state,
     )
     if (options?.replace) {
-      history.replaceState(null, '', nextRel)
+      replaceHistoryEntry(nextRel)
     } else if (nextRel !== currentRel || hasLocalState) {
-      history.pushState(null, '', nextRel)
+      pushHistoryEntry(nextRel, undefined, showStore)
     }
     lastPopKey = currentHistoryKey()
     void syncLocation().catch(() => location.reload())
@@ -577,11 +596,11 @@
   function expandPlayer() {
     if (!activePlayer) return
     if (activePlayer.local) {
-      history.pushState({ irisLocalPlayer: activePlayer.id }, '', location.pathname + location.search)
+      pushHistoryEntry(location.pathname + location.search, { irisLocalPlayer: activePlayer.id }, showStore)
     } else {
       const currentRel = location.pathname + location.search + location.hash
       if (currentRel !== activePlayer.url) {
-        history.pushState(null, '', activePlayer.url)
+        pushHistoryEntry(activePlayer.url, undefined, showStore)
       }
     }
     lastPopKey = currentHistoryKey()
@@ -700,14 +719,15 @@
 
   function onPopstate() {
     lastPopKey = currentHistoryKey()
-    void syncLocation().catch(() => location.reload())
+    void syncLocation(true).catch(() => location.reload())
   }
 
   function onHashchange() {
     const key = currentHistoryKey()
     if (key === lastPopKey) return
     lastPopKey = key
-    void syncLocation().catch(() => location.reload())
+    if (isInPageAnchorHash(location.hash) && currentRoute.kind === 'library') return
+    void syncLocation(true).catch(() => location.reload())
   }
 
   function isSpaPath(pathname: string): boolean {
@@ -748,6 +768,7 @@
   }
 
   onMount(() => {
+    const stopNavScroll = initNavScroll(() => showStore)
     lastPopKey = currentHistoryKey()
     currentRoute = classifyRoute(location)
     if (!showStore || currentRoute.kind !== 'library') {
@@ -775,6 +796,7 @@
     document.addEventListener('visibilitychange', onVisibilityChange)
     document.addEventListener('click', onDocumentClick)
     return () => {
+      stopNavScroll()
       window.removeEventListener('popstate', onPopstate)
       window.removeEventListener('hashchange', onHashchange)
       window.removeEventListener('pagehide', onPageHide)
@@ -785,12 +807,15 @@
   })
 </script>
 
-{#if showStore && storeComponent}
+{#if storeComponent}
   {@const GamesView = storeComponent}
   <div
     class="iris-store-host"
     class:has-mini={Boolean(activePlayer && playerMinimized)}
     class:has-resume={showResumeDock}
+    hidden={!showStore}
+    inert={!showStore ? true : undefined}
+    aria-hidden={!showStore ? 'true' : undefined}
   >
     <GamesView
       openRoute={navigate}
@@ -799,7 +824,8 @@
       {routeTick}
       {initialSubView}
       {latestListing}
-      hasBackgroundGame={Boolean(activePlayer && playerMinimized)}
+      hidden={!showStore}
+      hasBackgroundGame={Boolean(activePlayer)}
     />
   </div>
 {/if}
@@ -943,6 +969,9 @@
 <style>
   .iris-store-host {
     min-height: 100svh;
+  }
+  .iris-store-host[hidden] {
+    display: none;
   }
   .iris-store-host.has-mini :global(main.store-root) {
     padding-bottom: 196px;

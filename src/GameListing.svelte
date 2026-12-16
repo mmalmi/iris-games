@@ -1,3 +1,27 @@
+<script module lang="ts">
+  import type { Listing } from './haps'
+
+  const MAX_LISTING_CACHE = 60
+  const listingCache = new Map<string, Listing>()
+
+  function readCachedListing(key: string): Listing | undefined {
+    const cached = listingCache.get(key)
+    if (!cached) return undefined
+    listingCache.delete(key)
+    listingCache.set(key, cached)
+    return cached
+  }
+
+  function writeCachedListing(key: string, listing: Listing) {
+    listingCache.delete(key)
+    listingCache.set(key, listing)
+    if (listingCache.size > MAX_LISTING_CACHE) {
+      const oldest = listingCache.keys().next().value
+      if (oldest !== undefined) listingCache.delete(oldest)
+    }
+  }
+</script>
+
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte'
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
@@ -44,7 +68,6 @@
     isNewerListing,
     plainSummary,
     subscribeGameListing,
-    type Listing,
     type LoadProgress,
   } from './haps'
   import {
@@ -136,7 +159,9 @@
     },
   })
 
-  let fetchedListing = $state<Listing | undefined>(undefined)
+  let fetchedListing = $state<Listing | undefined>(
+    untrack(() => (address ? readCachedListing(`${address.author}/${address.name}`) : undefined)),
+  )
   let loadingListing = $state(false)
   let listingSynced = $state(false)
   let loadError = $state('')
@@ -323,13 +348,16 @@
     galleryPreloader.clear()
     closeLaunchModal()
     loadError = ''
-    fetchedListing = undefined
     listingSynced = false
     if (!target) {
+      fetchedListing = undefined
       loadingListing = false
       return
     }
-    const hasInitial = Boolean(untrack(() => game))
+    const cacheKey = `${target.author}/${target.name}`
+    const cached = readCachedListing(cacheKey)
+    fetchedListing = cached
+    const hasInitial = Boolean(untrack(() => game) || cached)
     loadingListing = !hasInitial
     void hydrateCached()
     watchPublishers([target.author])
@@ -356,6 +384,7 @@
             const current = untrack(() => fetchedListing ?? game?.listing)
             if (!current || isNewerListing(found, current)) {
               fetchedListing = found
+              writeCachedListing(cacheKey, found)
               if (isStoreAuthorAllowed(found.author)) {
                 cacheDiscoveredListings([found])
                 onListingUpdate?.(found)
@@ -601,6 +630,7 @@
         if (found[0] && (!targetListing || isNewerListing(found[0], targetListing))) {
           targetListing = found[0]
           fetchedListing = found[0]
+          writeCachedListing(`${found[0].author}/${found[0].name}`, found[0])
           if (isStoreAuthorAllowed(found[0].author)) {
             cacheDiscoveredListings([found[0]])
             onListingUpdate?.(found[0])

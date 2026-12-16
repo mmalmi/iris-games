@@ -1,5 +1,43 @@
+<script module lang="ts">
+  import type { Listing } from './haps'
+  import type { LiveStreamListing } from './live/directory'
+  import type { FriendPresence } from './presence'
+
+  type ProfilePageSnapshot = {
+    listings: Listing[]
+    livePresence: FriendPresence | null
+    streams: LiveStreamListing[]
+  }
+
+  const MAX_PROFILE_CACHE = 60
+  const profilePageCache = new Map<string, ProfilePageSnapshot>()
+
+  function readProfileCache(pk: string): ProfilePageSnapshot | undefined {
+    const entry = profilePageCache.get(pk)
+    if (!entry) return undefined
+    profilePageCache.delete(pk)
+    profilePageCache.set(pk, entry)
+    return entry
+  }
+
+  function updateProfileCache(pk: string, patch: Partial<ProfilePageSnapshot>) {
+    const prev = profilePageCache.get(pk) ?? { listings: [], livePresence: null, streams: [] }
+    const next: ProfilePageSnapshot = {
+      listings: patch.listings ?? prev.listings,
+      livePresence: patch.livePresence !== undefined ? patch.livePresence : prev.livePresence,
+      streams: patch.streams ?? prev.streams,
+    }
+    profilePageCache.delete(pk)
+    profilePageCache.set(pk, next)
+    if (profilePageCache.size > MAX_PROFILE_CACHE) {
+      const oldest = profilePageCache.keys().next().value
+      if (oldest !== undefined) profilePageCache.delete(oldest)
+    }
+  }
+</script>
+
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { onDestroy, untrack } from 'svelte'
   import { npubEncode } from 'nostr-tools/nip19'
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import FavoriteStar from '@iris/svelte-ui/FavoriteStar.svelte'
@@ -25,11 +63,10 @@
   import { gameLibrary, listingHref as buildListingHref, profileHref } from './entries'
   import { chatAddress } from './friends'
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
-  import { discoverAuthorGames, isListingImage, type Listing } from './haps'
+  import { discoverAuthorGames, isListingImage } from './haps'
   import { profilePath } from './haps-address'
-  import { followAuthorStreams, type LiveStreamListing } from './live/directory'
+  import { followAuthorStreams } from './live/directory'
   import { isPresenceEnabled } from './playtime'
-  import type { FriendPresence } from './presence'
   import { hasExplicitPublisherName, publisherLabel } from './profile-name'
   import {
     ensureGraph,
@@ -87,10 +124,12 @@
 
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
 
-  let fetchedListings = $state<Listing[]>([])
+  const initialPk = untrack(() => (pubkey && isHexPubkey(pubkey) ? pubkey : null))
+  const initialProfileCache = initialPk ? readProfileCache(initialPk) : undefined
+  let fetchedListings = $state<Listing[]>(initialProfileCache?.listings ?? [])
   let loadingGames = $state(false)
-  let livePresence = $state<FriendPresence | null>(null)
-  let authorLiveStreams = $state<LiveStreamListing[]>([])
+  let livePresence = $state<FriendPresence | null>(initialProfileCache?.livePresence ?? null)
+  let authorLiveStreams = $state<LiveStreamListing[]>(initialProfileCache?.streams ?? [])
   let editing = $state(false)
   let tipModalOpen = $state(false)
   let tipRates = $state<ExchangeRateSnapshot | null>(null)
@@ -119,21 +158,27 @@
     actionError = ''
     actionNotice = ''
     editing = false
-    livePresence = null
-    authorLiveStreams = []
-    fetchedListings = []
     failedCovers = new Set()
     fetchAbort?.abort()
     if (!pk) {
+      livePresence = null
+      authorLiveStreams = []
+      fetchedListings = []
       loadingGames = false
       return
     }
+    const cached = readProfileCache(pk)
+    livePresence = cached?.livePresence ?? null
+    authorLiveStreams = cached?.streams ?? []
+    fetchedListings = cached?.listings ?? []
+    loadingGames = !cached
     const abort = new AbortController()
     fetchAbort = abort
     const stopStreams = followAuthorStreams(pk, (streams) => {
-      if (!abort.signal.aborted) authorLiveStreams = streams
+      if (abort.signal.aborted) return
+      authorLiveStreams = streams
+      updateProfileCache(pk, { streams })
     })
-    loadingGames = true
     void hydrateCached()
     watchPublishers([pk])
     void ensureGraph().then(() => {
@@ -148,7 +193,9 @@
     })
     void discoverAuthorGames(abort.signal, pk)
       .then((found) => {
-        if (!abort.signal.aborted) fetchedListings = found
+        if (abort.signal.aborted) return
+        fetchedListings = found
+        updateProfileCache(pk, { listings: found })
       })
       .catch(() => {})
       .finally(() => {
@@ -161,6 +208,7 @@
           if (abort.signal.aborted) return
           const item = found.get(pk) ?? null
           livePresence = item
+          updateProfileCache(pk, { livePresence: item })
           if (item) ingestFriendChatPresence([item])
         })
         .catch(() => {})

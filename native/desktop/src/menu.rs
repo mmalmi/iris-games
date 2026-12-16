@@ -239,6 +239,9 @@ impl Layout {
                 _ => None,
             };
         }
+        if (24.0..69.).contains(&y) && xx < 200. {
+            return Some(Hit::Home);
+        }
         if (24.0..69.).contains(&y) && (204.0..240.).contains(&xx) && lib.can_go_back() {
             return Some(Hit::Back);
         }

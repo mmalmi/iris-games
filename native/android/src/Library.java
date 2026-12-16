@@ -164,11 +164,16 @@ public final class Library extends Activity {
         noMatch = null;
         list.removeAllViews();
         LinearLayout row = ui.box(true);
+        LinearLayout brand = ui.box(true);
+        brand.setClickable(true);
+        brand.setContentDescription("Iris Games — Home");
+        brand.setOnClickListener(v -> openLibrary());
         ImageView mark = new ImageView(this);
         mark.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
-        row.addView(mark, ui.dp(46), ui.dp(46));
-        ui.gap(row, 6);
-        row.addView(ui.label("Iris Games", 25, WHITE, true), new LinearLayout.LayoutParams(0, WRAP, 1));
+        brand.addView(mark, ui.dp(46), ui.dp(46));
+        ui.gap(brand, 6);
+        brand.addView(ui.label("Iris Games", 25, WHITE, true), new LinearLayout.LayoutParams(WRAP, WRAP));
+        row.addView(brand, new LinearLayout.LayoutParams(0, WRAP, 1));
         if (canGoBack() || canGoForward()) {
             Button backBtn = ui.button("‹", false, this::goBack);
             backBtn.setEnabled(canGoBack());
@@ -275,6 +280,10 @@ public final class Library extends Activity {
         }
     }
     private void openLibrary() {
+        if (!store && historyIndex >= 0 && historyIndex < history.size() && !history.get(historyIndex).browse) {
+            if (scroll != null) scroll.scrollTo(0, 0);
+            return;
+        }
         if (cachedLibrary != null) {
             pushNav(false, cachedLibrary);
             return;

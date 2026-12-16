@@ -249,3 +249,81 @@ test('switching games, local folder history, and mobile viewport layout work cle
     rmSync(localDir, { recursive: true, force: true })
   }
 })
+
+test('back/forward preserves store content without reloading and restores exact scroll positions both ways', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 960, height: 520 })
+  const games: PublishedWasmGame[] = []
+  for (let i = 1; i <= 12; i++) {
+    games.push(
+      await buildPublishedWasmGame({
+        name: `scroll-game-${i}`,
+        title: `Scroll Game ${i}`,
+        description: `Long catalog item ${i} with enough copy to make the listing and store pages cleanly scrollable across desktop viewports.`,
+      }),
+    )
+  }
+  await seedPublicGraphAuthors(page, games.map((g) => g.author))
+  let catalogReqs = 0
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter.kinds?.includes(32267)) {
+        if (!filter['#d']) catalogReqs++
+        for (const g of games) {
+          if (filter['#d'] && !filter['#d'].includes(g.name)) continue
+          if (filter.authors && !filter.authors.includes(g.author)) continue
+          ws.send(JSON.stringify(['EVENT', id, g.listingEvent]))
+        }
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+
+  await page.goto('/')
+  await expect(page.locator('article a.tile')).toHaveCount(12)
+  const targetCard = page.locator('article a.tile').last()
+  const targetTitle = (await targetCard.getAttribute('aria-label')) || ''
+  expect(targetTitle).toBeTruthy()
+  const reqsAfterLoad = catalogReqs
+
+  // Scroll down to the bottom Store card and record exact position right before clicking it.
+  await targetCard.scrollIntoViewIfNeeded()
+  await page.waitForTimeout(80)
+  const storeScroll = await page.evaluate(() => Math.round(window.scrollY))
+  expect(storeScroll).toBeGreaterThan(200)
+
+  // Open listing -> starts at top (0).
+  await targetCard.click()
+  await expect(page.getByRole('heading', { name: targetTitle })).toBeVisible()
+  await expect.poll(() => page.evaluate(() => Math.round(window.scrollY))).toBe(0)
+
+  // Scroll down on Listing page too (naturally > 520px tall at this viewport).
+  await page.evaluate(() => window.scrollTo(0, 220))
+  await page.waitForTimeout(80)
+  const listingScroll = await page.evaluate(() => Math.round(window.scrollY))
+  expect(listingScroll).toBeGreaterThan(80)
+
+  // Browser Back -> Store restores exact scrollY WITHOUT reloading catalog from relays.
+  await page.goBack()
+  await expect(targetCard).toBeVisible()
+  await expect
+    .poll(() => page.evaluate((expected) => Math.abs(window.scrollY - expected), storeScroll))
+    .toBeLessThan(8)
+  expect(catalogReqs).toBe(reqsAfterLoad)
+
+  // Browser Forward -> Listing renders immediately from cache and restores its scrollY too!
+  await page.goForward()
+  await expect(page.getByRole('heading', { name: targetTitle })).toBeVisible()
+  await expect
+    .poll(() => page.evaluate((expected) => Math.abs(window.scrollY - expected), listingScroll))
+    .toBeLessThan(8)
+
+  // Clicking the Iris Games logo returns home to Store at scroll 0.
+  await page.getByRole('link', { name: 'Iris Games', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+  await expect.poll(() => page.evaluate(() => Math.round(window.scrollY))).toBe(0)
+})

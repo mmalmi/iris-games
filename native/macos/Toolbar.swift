@@ -140,14 +140,18 @@ final class LibraryToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegate {
     item.target = self
     switch id {
     case brand:
-      item.label = "Iris Games"
+      item.label = "Iris Games — Home"
       let logo = NSHostingView(
-        rootView: HStack(spacing: 7) {
-          Image(systemName: "gamecontroller.fill").foregroundStyle(
-            Color(red: 0.84, green: 1, blue: 0.47))
-          Text("Iris Games").foregroundStyle(.white)
-        }.font(.system(size: 18, weight: .heavy, design: .rounded)).padding(.horizontal, 12)
-          .fixedSize())
+        rootView: Button(action: { [weak model] in model?.openStore(scrollToTop: true) }) {
+          HStack(spacing: 7) {
+            Image(systemName: "gamecontroller.fill").foregroundStyle(
+              Color(red: 0.84, green: 1, blue: 0.47))
+            Text("Iris Games").foregroundStyle(.white)
+          }.font(.system(size: 18, weight: .heavy, design: .rounded)).padding(.horizontal, 12)
+            .contentShape(Rectangle())
+            .fixedSize()
+        }.buttonStyle(.plain)
+          .accessibilityLabel("Iris Games — Home"))
       logo.sizingOptions = [.intrinsicContentSize]
       item.view = logo
       item.visibilityPriority = .low

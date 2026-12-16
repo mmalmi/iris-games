@@ -190,7 +190,8 @@ final class Library: ObservableObject {
   }
 
   private func pushEntry(
-    showingStore: Bool, section: String, page: Response?, query: String = "", selected: Int = 0
+    showingStore: Bool, section: String, page: Response?, query: String = "", selected: Int = 0,
+    scrollToTop: Bool = false
   ) {
     saveCurrentEntry()
     if historyIndex >= 0 && historyIndex < history.count,
@@ -205,6 +206,10 @@ final class Library: ObservableObject {
       history[historyIndex].page = page
       history[historyIndex].query = query
       history[historyIndex].selected = selected
+      if scrollToTop {
+        history[historyIndex].scrollY = 0
+        self.currentEntryID = UUID()
+      }
       syncHistoryFlags()
       return
     }
@@ -276,11 +281,11 @@ final class Library: ObservableObject {
     load("#/activity", replaceCurrent: refresh && page?.activity != nil)
   }
 
-  func openStore(refresh: Bool = false) {
+  func openStore(refresh: Bool = false, scrollToTop: Bool = false) {
     guard active == nil else { return }
     if showingStore && busy != nil && !refresh { return }
     if !refresh, let cached = cachedStore {
-      pushEntry(showingStore: true, section: "", page: cached)
+      pushEntry(showingStore: true, section: "", page: cached, scrollToTop: scrollToTop)
       return
     }
     saveCurrentEntry()

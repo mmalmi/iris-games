@@ -66,6 +66,7 @@
     syncGamePersonal,
   } from './game-linear-store'
   import { canShortcut } from './shortcuts'
+  import { pushHistoryEntry } from './nav-scroll'
   import type { Launch } from './game-import'
   import { shelf } from './shelf'
   import {
@@ -105,6 +106,7 @@
       }) => boolean)
     | undefined = undefined
   export let routeTick = 0
+  export let hidden = false
   export let hasBackgroundGame = false
   export let latestListing: Listing | null = null
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -223,24 +225,14 @@
       profileAuthor = null
       ensureCatalogStarted()
     }
-    const savedY = typeof history.state?.scrollY === 'number' ? history.state.scrollY : null
-    if (savedY !== null) {
-      requestAnimationFrame(() => window.scrollTo(0, savedY))
-    }
   }
 
   function pushNavHistory(url: string) {
-    try {
-      const prev = history.state && typeof history.state === 'object' ? history.state : {}
-      history.replaceState({ ...prev, scrollY: window.scrollY }, '')
-    } catch {
-      /* ignore state serialization failures */
-    }
-    history.pushState({ scrollY: 0 }, '', url)
+    pushHistoryEntry(url, undefined, !hidden)
   }
-  $: if (view === 'store') {
+  $: if (!hidden && view === 'store') {
     applyPageMeta(STORE_META)
-  } else if (view === 'invalid') {
+  } else if (!hidden && view === 'invalid') {
     applyPageMeta({
       canonical: STORE_URL,
       description: STORE_DESCRIPTION,
@@ -598,6 +590,7 @@
       ensureCatalogStarted()
     }
     const onReturn = () => {
+      if (hidden) return
       syncGamePersonal(activeViewer, allGames, (author) => relationshipFor($publisherDirectory, author))
     }
     window.addEventListener('focus', onReturn)
@@ -686,7 +679,10 @@
   $: allGames = mergeStoreGames(bundledGames, visibleDiscovered, shelf.author, (author) =>
     relationshipFor($publisherDirectory, author),
   )
-  $: syncGamePersonal(activeViewer, allGames, (author) => relationshipFor($publisherDirectory, author))
+  $: if (!hidden) {
+    void hasBackgroundGame
+    syncGamePersonal(activeViewer, allGames, (author) => relationshipFor($publisherDirectory, author))
+  }
   $: activeListingGame = listingAddress
     ? allGames.find((g) => g.author === listingAddress!.author && g.packageName === listingAddress!.name)
     : undefined
@@ -731,7 +727,7 @@
       ].some((s) => s.toLowerCase().includes(query.trim().toLowerCase())),
   )
   function shortcut(e: KeyboardEvent) {
-    if (view !== 'store' || !search || !canShortcut(e) || e.key !== '/') return
+    if (hidden || view !== 'store' || !search || !canShortcut(e) || e.key !== '/') return
     e.preventDefault()
     search.focus()
   }
@@ -756,9 +752,10 @@
     try {
       await playLocal(Array.from(files))
     } catch {
+      message = 'Choose a game export or a Haps catalog with one game release.'
+    } finally {
       opening = false
       picker.value = ''
-      message = 'Choose a game export or a Haps catalog with one game release.'
     }
   }
 </script>
@@ -805,10 +802,12 @@
 {/snippet}
 
 <svelte:head>
-  {#if view === 'store'}
-    <title>{STORE_TITLE}</title>
-  {:else if view === 'invalid'}
-    <title>Page not found · Iris Games</title>
+  {#if !hidden}
+    {#if view === 'store'}
+      <title>{STORE_TITLE}</title>
+    {:else if view === 'invalid'}
+      <title>Page not found · Iris Games</title>
+    {/if}
   {/if}
 </svelte:head>
 
@@ -911,7 +910,7 @@
     </div>
   </header>
   <div class="rail page">
-    {#if view === 'settings'}
+    {#if !hidden && view === 'settings'}
       {#if settingsComponent}
         <svelte:component
           this={settingsComponent}
@@ -929,7 +928,7 @@
       {:else}
         <div class="view-loading" aria-busy="true"></div>
       {/if}
-    {:else if view === 'create'}
+    {:else if !hidden && view === 'create'}
       {#if createComponent}
         <svelte:component
           this={createComponent}
@@ -942,7 +941,7 @@
       {:else}
         <div class="view-loading" aria-busy="true"></div>
       {/if}
-    {:else if view === 'profile'}
+    {:else if !hidden && view === 'profile'}
       {#if profileComponent}
         <svelte:component
           this={profileComponent}
@@ -961,7 +960,7 @@
       {:else}
         <div class="view-loading" aria-busy="true"></div>
       {/if}
-    {:else if view === 'listing'}
+    {:else if !hidden && view === 'listing'}
       {#if listingComponent}
         <svelte:component
           this={listingComponent}
@@ -983,13 +982,19 @@
       {:else}
         <div class="view-loading" aria-busy="true"></div>
       {/if}
-    {:else if view === 'invalid'}
+    {:else if !hidden && view === 'invalid'}
       <section class="invalid-card">
         <h1>Page not found</h1>
         <p role="status">This Iris Games link isn’t valid.</p>
         <a class="primary" href={gameLibrary} onclick={handleStoreLink}>Back to Store</a>
       </section>
-    {:else}
+    {/if}
+    <div
+      class="store-view"
+      hidden={view !== 'store'}
+      inert={view !== 'store' ? true : undefined}
+      aria-hidden={view !== 'store' ? 'true' : undefined}
+    >
     {#if heroGames.length}
     <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
       <SwipeCarousel
@@ -1241,7 +1246,7 @@
       </div>
     </section>
     {#if message}<p role="alert">{message}</p>{/if}
-    {/if}
+    </div>
     <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
   </div>
 </main>
@@ -1269,7 +1274,7 @@
   }}
   onOpenGame={openListingByAddress}
 />
-{#if linked}
+{#if linked && !hidden}
   {#await import('./Haps.svelte') then Haps}
     {#key linkedKey}
       <svelte:component
@@ -1284,14 +1289,14 @@
     <p role="alert">Couldn’t load this game. Refresh to try again.</p>
   {/await}
 {/if}
-{#if live}
+{#if live && !hidden}
   {#await import('./live/Directory.svelte') then Directory}
     <svelte:component this={Directory.default} close={() => (live = false)} />
   {:catch}
     <p role="alert">Couldn’t load live streams. Refresh to try again.</p>
   {/await}
 {/if}
-{#if !linked}
+{#if !linked && !hidden}
   <OpenSessions
     bind:this={openSessions}
     bind:count={sessionCount}
@@ -1300,8 +1305,11 @@
 {/if}
 
 <style>
-  :global(html:has(main.store-root)) {
+  :global(html:has(.iris-store-host:not([hidden]) main.store-root)) {
     scrollbar-gutter: stable;
+  }
+  .store-view[hidden] {
+    display: none;
   }
   main {
     background: radial-gradient(ellipse at 42% 14%, #181a34, transparent 65%), #0a0b15;
