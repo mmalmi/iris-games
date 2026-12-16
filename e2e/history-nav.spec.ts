@@ -290,10 +290,25 @@ test('back/forward preserves store content without reloading and restores exact 
   expect(targetTitle).toBeTruthy()
   const reqsAfterLoad = catalogReqs
 
-  // Scroll down to the bottom Store card and record exact position right before clicking it.
+  // Install a LayoutShift PerformanceObserver to detect any unexpected CLS on Back/Forward.
+  await page.evaluate(() => {
+    const w = window as unknown as { __cls: number; __clsObs?: PerformanceObserver }
+    w.__cls = 0
+    w.__clsObs = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries() as Array<{ value?: number; hadRecentInput?: boolean }>) {
+        if (!entry.hadRecentInput && typeof entry.value === 'number') {
+          w.__cls += entry.value
+        }
+      }
+    })
+    w.__clsObs.observe({ type: 'layout-shift', buffered: false })
+  })
+
+  // Scroll down to the bottom Store card and record exact position + element screen Y right before clicking.
   await targetCard.scrollIntoViewIfNeeded()
   await page.waitForTimeout(80)
   const storeScroll = await page.evaluate(() => Math.round(window.scrollY))
+  const cardTopBefore = await targetCard.evaluate((el) => el.getBoundingClientRect().top)
   expect(storeScroll).toBeGreaterThan(200)
 
   // Open listing -> starts at top (0).
@@ -307,20 +322,35 @@ test('back/forward preserves store content without reloading and restores exact 
   const listingScroll = await page.evaluate(() => Math.round(window.scrollY))
   expect(listingScroll).toBeGreaterThan(80)
 
-  // Browser Back -> Store restores exact scrollY WITHOUT reloading catalog from relays.
+  // Reset CLS right before Back navigation so we measure shift strictly during Back/Forward.
+  await page.evaluate(() => {
+    ;(window as unknown as { __cls: number }).__cls = 0
+  })
+
+  // Browser Back -> Store restores exact scrollY & card viewport Y with ZERO reload and ZERO layout shift.
   await page.goBack()
   await expect(targetCard).toBeVisible()
   await expect
     .poll(() => page.evaluate((expected) => Math.abs(window.scrollY - expected), storeScroll))
-    .toBeLessThan(8)
+    .toBeLessThan(2)
+  const cardTopAfterBack = await targetCard.evaluate((el) => el.getBoundingClientRect().top)
+  expect(Math.abs(cardTopAfterBack - cardTopBefore)).toBeLessThan(2)
+  await page.waitForTimeout(220)
+  const cardTopSettled = await targetCard.evaluate((el) => el.getBoundingClientRect().top)
+  expect(Math.abs(cardTopSettled - cardTopBefore)).toBeLessThan(2)
+  expect(await page.evaluate(() => (window as unknown as { __cls: number }).__cls)).toBeLessThan(0.001)
   expect(catalogReqs).toBe(reqsAfterLoad)
 
-  // Browser Forward -> Listing renders immediately from cache and restores its scrollY too!
+  // Browser Forward -> Listing renders immediately from cache and restores its scrollY with ZERO layout shift.
   await page.goForward()
   await expect(page.getByRole('heading', { name: targetTitle })).toBeVisible()
   await expect
     .poll(() => page.evaluate((expected) => Math.abs(window.scrollY - expected), listingScroll))
-    .toBeLessThan(8)
+    .toBeLessThan(2)
+  await page.waitForTimeout(220)
+  const listingScrollSettled = await page.evaluate(() => Math.round(window.scrollY))
+  expect(Math.abs(listingScrollSettled - listingScroll)).toBeLessThan(2)
+  expect(await page.evaluate(() => (window as unknown as { __cls: number }).__cls)).toBeLessThan(0.001)
 
   // Clicking the Iris Games logo returns home to Store at scroll 0.
   await page.getByRole('link', { name: 'Iris Games', exact: true }).click()

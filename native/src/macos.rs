@@ -174,6 +174,21 @@ unsafe extern "C" fn iris_frame(
     }))
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn iris_redraw(
+    window: *mut Window,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Text {
+    error(guard(|| {
+        let win = unsafe { &mut *window };
+        if win.frame.flags & 1 == 0 {
+            return Ok(());
+        }
+        win.renderer.render(&win.frame, width, height, scale)
+    }))
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn iris_status(window: *const Window, players: bool) -> Text {
     let player = &unsafe { &*window }.player;
     let status = player.status().map_or(Value::Null, |s| {

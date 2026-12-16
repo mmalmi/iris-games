@@ -9,6 +9,7 @@ void iris_string_free(char *);
 void *iris_open(void *view, const char *path, const char *saves, const char *mode,
                 const char *font, const char *expected_id, const void *settings, char **error);
 char *iris_frame(void *player, const uint8_t input[128], float dt, uint32_t width, uint32_t height, float scale, bool *has_audio, uint32_t *step_flags);
+char *iris_redraw(void *player, uint32_t width, uint32_t height, float scale);
 char *iris_status(void *player, bool players);
 char *iris_host(void *player, const void *settings, const char *access, uint16_t max_players,
                 const char *title, const char *game_link);

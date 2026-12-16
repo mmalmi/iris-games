@@ -262,7 +262,9 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
                 room.join()?;
             }
         }
-        Hit::Messages => unreachable!("messages handled by window"),
+        Hit::Messages | Hit::MiniExpand | Hit::MiniMute | Hit::MiniClose => {
+            unreachable!("window hit handled before menu_event")
+        }
         Hit::Privacy => {
             lib.privacy = !lib.privacy;
             lib.notice.clear();
@@ -887,6 +889,7 @@ fn main() -> Result<()> {
     let mut last_size = (1024, 680);
     let mut last_dpr = 1.0_f32;
     let mut game: Option<Game> = None;
+    let mut docked = false;
     let mut redraw = true;
     let mut smoke_frames = 0;
     let mut smoke_time = Duration::ZERO;
@@ -908,8 +911,16 @@ fn main() -> Result<()> {
         panel.sync(&window, &events, &font, game.as_ref(), focused && visible);
         let poll_social = lib.settings.friends.enabled() || panel.pending();
         // Block while idle. Catalog work happens off the window thread.
-        let first = if game.is_none() && launch.is_none() && (!redraw || (!visible && !smoke)) {
-            if lib.busy() {
+        let fullscreen_game = game.is_some() && !docked;
+        let first = if !fullscreen_game && launch.is_none() && (!redraw || (!visible && !smoke)) {
+            if let Some(active) = game.as_ref().filter(|g| g.player.status().is_some()) {
+                let wait = background_wait_ms(active.last.elapsed());
+                if wait > 0 {
+                    events.wait_event_timeout_ms(wait)
+                } else {
+                    None
+                }
+            } else if lib.busy() {
                 events.wait_event_timeout_ms(40)
             } else if lib.issue.as_ref().is_some_and(|i| i.loading) {
                 events.wait_event_timeout_ms(80)
@@ -919,6 +930,7 @@ fn main() -> Result<()> {
                 Some(events.wait_event())
             }
         } else if !smoke
+            && fullscreen_game
             && let Some(active) = game.as_ref()
             && (!focused
                 || !visible
@@ -949,6 +961,7 @@ fn main() -> Result<()> {
             None
         };
         let mut leave = false;
+        let mut dock_game = false;
         for e in first.into_iter().chain(events.poll_iter().take(256)) {
             if e.get_window_id()
                 .is_some_and(|id| id != 0 && id != window.id())
@@ -965,9 +978,18 @@ fn main() -> Result<()> {
                     }
                     window.raise();
                     if action == notices::Action::ReturnToGame {
+                        if docked && game.is_some() {
+                            docked = false;
+                            text.stop(&window);
+                            redraw = true;
+                        }
                         continue;
                     }
                     if let Some(g) = &mut game {
+                        if docked {
+                            docked = false;
+                            text.stop(&window);
+                        }
                         g.overlay(if action == notices::Action::Multiplayer {
                             Page::Multiplayer
                         } else {
@@ -1092,7 +1114,7 @@ fn main() -> Result<()> {
                     chat.open();
                     redraw = true;
                 }
-                _ if game.is_some() && focused && visible => {
+                _ if game.is_some() && !docked && focused && visible => {
                     let g = game.as_mut().unwrap();
                     let command = match &e {
                         Event::KeyDown {
@@ -1138,7 +1160,8 @@ fn main() -> Result<()> {
                             g.overlay(Page::Menu);
                         }
                         match action {
-                            Action::Library => leave = true,
+                            Action::Library => dock_game = true,
+                            Action::Quit => leave = true,
                             Action::Messages => {
                                 chat.open();
                                 text.start(&window);
@@ -1161,7 +1184,7 @@ fn main() -> Result<()> {
                             lib.issue = None;
                         }
                         redraw = true;
-                        if leave {
+                        if leave || dock_game {
                             break;
                         }
                         continue;
@@ -1187,7 +1210,7 @@ fn main() -> Result<()> {
                     }
                 }
                 Event::MouseMotion { .. } | Event::GamepadAxisMotion { .. } => {}
-                _ if game.is_none() && launch.is_none() && focused => {
+                _ if (game.is_none() || docked) && launch.is_none() && focused => {
                     redraw = true;
                     let layout = Layout::new(window.size(), &lib);
                     if let Event::MouseButtonDown {
@@ -1196,10 +1219,40 @@ fn main() -> Result<()> {
                         y,
                         ..
                     } = e
-                        && layout.hit(x, y, &lib) == Some(Hit::Messages)
                     {
-                        chat.open();
-                        continue;
+                        match layout.hit_with_mini(x, y, &lib, docked && game.is_some()) {
+                            Some(Hit::Messages) => {
+                                chat.open();
+                                continue;
+                            }
+                            Some(Hit::MiniExpand) => {
+                                if let Some(g) = game.as_ref() {
+                                    docked = false;
+                                    text.stop(&window);
+                                    window.set_title(&format!(
+                                        "{}   ·   Shift+Tab   Game menu",
+                                        g.title
+                                    ))?;
+                                }
+                                continue;
+                            }
+                            Some(Hit::MiniMute) => {
+                                if let Err(err) = lib.settings.apply("sound") {
+                                    lib.notice = err.to_string();
+                                } else if let Some(g) = game.as_mut() {
+                                    if lib.settings.prefs.muted {
+                                        g.audio = None;
+                                    }
+                                    g.start_audio = !lib.settings.prefs.muted;
+                                }
+                                continue;
+                            }
+                            Some(Hit::MiniClose) => {
+                                leave = true;
+                                break;
+                            }
+                            _ => {}
+                        }
                     }
                     match menu_event(&mut lib, &layout, &e, &video) {
                         Ok(next) => launch = next,
@@ -1209,10 +1262,21 @@ fn main() -> Result<()> {
                 _ => {}
             }
         }
+        if dock_game && let Some(g) = game.as_mut() {
+            docked = true;
+            g.overlay(Page::Hidden);
+            g.input = Input::default();
+            chat.close();
+            lib.settings.friends.focus(None);
+            window.set_title("Iris Games")?;
+            mouse.set_relative_mouse_mode(&window, false);
+            text.start(&window);
+            redraw = true;
+        }
         if leave {
+            docked = false;
             if let Some(mut g) = game.take() {
                 let result = g.player.save();
-                lib.home()?;
                 if let Err(e) = result {
                     lib.notice = e.to_string()
                 }
@@ -1252,6 +1316,25 @@ fn main() -> Result<()> {
             redraw |= !lib.busy();
         }
         if let Some(next) = launch.take() {
+            if docked
+                && let Some(existing) = game.as_ref()
+                && existing.id == next.package.id
+                && next.mode.is_empty()
+            {
+                docked = false;
+                chat.close();
+                lib.settings.friends.focus(None);
+                text.stop(&window);
+                window.set_title(&format!(
+                    "{}   ·   Shift+Tab   Game menu",
+                    existing.title
+                ))?;
+                redraw = true;
+            } else {
+                if docked && let Some(mut prev) = game.take() {
+                    let _ = prev.player.save();
+                    docked = false;
+                }
             let mut join = if !next.mode.is_empty() {
                 iris_games::net::JoinOptions::for_settings(&lib.settings)
             } else {
@@ -1279,6 +1362,7 @@ fn main() -> Result<()> {
                     text.stop(&window);
                     window.set_title(&format!("{}   ·   Shift+Tab   Game menu", started.title))?;
                     renderer.clear_game();
+                    docked = false;
                     game = Some(started);
                 }
                 Err(err) if !smoke => {
@@ -1300,6 +1384,7 @@ fn main() -> Result<()> {
                 }
                 Err(err) => return Err(err),
             }
+            }
         }
         let size = window.size();
         let (w, h) = window.size_in_pixels();
@@ -1309,7 +1394,9 @@ fn main() -> Result<()> {
         }
         let mut quit_game = false;
 
-        if let Some(active) = game.as_mut() {
+        if let Some(active) = game.as_mut()
+            && !docked
+        {
             let status = active.player.status();
             let online = status.is_some();
             if let Some(s) = status.as_ref() {
@@ -1537,23 +1624,75 @@ fn main() -> Result<()> {
                     );
                 }
             }
-        } else if redraw {
-            let (render_w, render_h) = render_extent(visible, (w, h), smoke);
-            if size.0 == 0 || size.1 == 0 || render_w == 0 || render_h == 0 {
-                if visible {
-                    std::thread::sleep(Duration::from_millis(100));
+        } else {
+            if let Some(active) = game.as_mut()
+                && docked
+            {
+                let status = active.player.status();
+                if let Some(s) = status.as_ref() {
+                    active.observe(s, &mut lib, focused && visible, &mut panel);
+                    if background_wait_ms(active.last.elapsed()) == 0 {
+                        let step_size = if size.0 > 0 && size.1 > 0 {
+                            size
+                        } else {
+                            last_size
+                        };
+                        let step_dpr = if size.0 > 0 && w > 0 {
+                            w as f32 / size.0 as f32
+                        } else {
+                            last_dpr
+                        };
+                        if let Err(err) = active.step(
+                            step_size,
+                            step_dpr,
+                            false,
+                            lib.settings.prefs.mouse_sensitivity,
+                            None,
+                        ) {
+                            let _ = game.take();
+                            docked = false;
+                            lib.notice = format!("Game stopped. {err}");
+                        }
+                        redraw = true;
+                    }
                 }
-                continue;
             }
-            let frame = if chat.opened() {
-                chat.frame(&lib, size, &font)
-            } else {
-                Layout::new(size, &lib).frame(&lib, &font)
-            };
-            renderer.render(&frame, render_w, render_h, last_dpr)?;
-            redraw = false;
-            if smoke {
-                launch = lib.play(0, "")?;
+            if redraw {
+                let (render_w, render_h) = render_extent(visible, (w, h), smoke);
+                if size.0 == 0 || size.1 == 0 || render_w == 0 || render_h == 0 {
+                    if visible {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
+                }
+                let frame = if chat.opened() {
+                    chat.frame(&lib, size, &font)
+                } else {
+                    let mini_sub;
+                    let mini = if docked
+                        && let Some(active) = game.as_ref()
+                    {
+                        let st = active.player.status();
+                        mini_sub = match st.as_ref() {
+                            Some(s) => overlay::label(s),
+                            None => "Paused  ·  Click to resume".into(),
+                        };
+                        Some(menu::MiniPlayerInfo {
+                            title: &active.title,
+                            subtitle: &mini_sub,
+                            online: st.as_ref().is_some_and(|s| s.connected),
+                            muted: lib.settings.prefs.muted,
+                        })
+                    } else {
+                        None
+                    };
+                    Layout::new(size, &lib).frame_with_mini(&lib, &font, mini.as_ref())
+                };
+                renderer.render(&frame, render_w, render_h, last_dpr)?;
+                redraw = false;
+                if smoke {
+                    launch = lib.play(0, "")?;
+                }
             }
         }
         if quit_game {
@@ -1624,6 +1763,36 @@ mod tests {
         assert_eq!(render_extent(true, (0, 0), false), (0, 0));
         assert_eq!(render_extent(true, (1024, 680), false), (1024, 680));
         assert_eq!(render_extent(false, (1024, 680), true), (1024, 680));
+    }
+
+    #[test]
+    fn docked_mini_player_card_handles_expand_mute_and_close_hits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let lib = Library::new(temp.path().join("library"), true)?;
+        let layout = Layout::new((1024, 680), &lib);
+        let [mx, my, mw, mh] = layout.mini_rect();
+        assert_eq!(layout.hit_with_mini(mx + 20., my + mh / 2., &lib, false), None);
+        assert_eq!(
+            layout.hit_with_mini(mx + 20., my + mh / 2., &lib, true),
+            Some(Hit::MiniExpand)
+        );
+        let bx = mx + mw - 102.;
+        let by = my + 10.;
+        assert_eq!(
+            layout.hit_with_mini(bx + 10., by + 10., &lib, true),
+            Some(Hit::MiniMute)
+        );
+        assert_eq!(
+            layout.hit_with_mini(bx + 42., by + 10., &lib, true),
+            Some(Hit::MiniExpand)
+        );
+        assert_eq!(
+            layout.hit_with_mini(bx + 74., by + 10., &lib, true),
+            Some(Hit::MiniClose)
+        );
+        // Logo click navigates home cleanly.
+        assert_eq!(layout.hit(80., 40., &lib), Some(Hit::Home));
+        Ok(())
     }
 
     #[test]

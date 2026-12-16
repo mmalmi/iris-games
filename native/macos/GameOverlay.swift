@@ -53,7 +53,7 @@ extension PlayerView.Multiplayer {
 final class GameSession: ObservableObject {
   enum Page { case menu, controls, multiplayer }
   enum Action: CaseIterable {
-    case resume, invite, multiplayer, controls, browser, library
+    case resume, invite, multiplayer, controls, browser, library, quit
   }
   @Published var page = Page.menu
   @Published var selected: Action?
@@ -235,7 +235,8 @@ struct GameOverlay: View {
       case .multiplayer: return (session.status == nil ? "Multiplayer" : "Players & session", "person.2.fill", "")
       case .controls: return ("Controls", "keyboard.fill", "")
       case .browser: return ("Open in browser", "safari.fill", "⌘B")
-      case .library: return ("Return to library", "square.stack.fill", "⌘W")
+      case .library: return ("Back to library", "square.stack.fill", "⌘W")
+      case .quit: return ("Quit game", "rectangle.portrait.and.arrow.right", "")
       }
     }()
     let primary = action == .resume
@@ -390,6 +391,103 @@ struct GameOverlay: View {
 
 final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+struct MiniPlayerChrome: View {
+  @ObservedObject var session: GameSession
+  @ObservedObject var settings: GameSettings
+  let onExpand: () -> Void
+  let onToggleMute: () -> Void
+  let onClose: () -> Void
+  @State private var hovered = false
+
+  private func miniButton(_ label: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(.white)
+        .frame(width: 28, height: 28)
+        .background(.black.opacity(0.62), in: Circle())
+        .overlay(Circle().strokeBorder(.white.opacity(0.18)))
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(label)
+    .help(label)
+  }
+
+  var body: some View {
+    ZStack {
+      Color.clear
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onExpand)
+      VStack(spacing: 0) {
+        HStack(spacing: 6) {
+          Spacer()
+          miniButton(
+            settings.prefs.muted ? "Unmute \(session.game.manifest.title)" : "Mute \(session.game.manifest.title)",
+            settings.prefs.muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+            action: onToggleMute
+          )
+          miniButton(
+            "Expand \(session.game.manifest.title)",
+            "arrow.up.left.and.arrow.down.right",
+            action: onExpand
+          )
+          miniButton(
+            "Close \(session.game.manifest.title)",
+            "xmark",
+            action: onClose
+          )
+        }
+        .padding(8)
+        Spacer()
+        HStack(spacing: 6) {
+          Circle()
+            .fill(session.status?.connected == true ? overlayAccent : Color.white.opacity(0.55))
+            .frame(width: 7, height: 7)
+          Text(session.game.manifest.title)
+            .font(.system(size: 12, weight: .bold, design: .rounded))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          if let status = session.status, status.connected {
+            if let rtt = status.rttMs {
+              Text("\(rtt) ms")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(latencyColor(rtt))
+            } else {
+              Text("\(status.players)p")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white.opacity(0.75))
+            }
+          }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+          LinearGradient(
+            colors: [.clear, ink.opacity(0.9)],
+            startPoint: .top, endPoint: .bottom
+          )
+        )
+        .allowsHitTesting(false)
+      }
+    }
+    .overlay(
+      RoundedRectangle(cornerRadius: 14, style: .continuous)
+        .strokeBorder(hovered ? overlayAccent.opacity(0.65) : .white.opacity(0.18), lineWidth: hovered ? 1.5 : 1)
+    )
+    .onHover { over in
+      hovered = over
+      if over { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+    }
+    .onDisappear {
+      if hovered {
+        hovered = false
+        NSCursor.pop()
+      }
+    }
+  }
 }
 
 struct FpsBadgeView: View {

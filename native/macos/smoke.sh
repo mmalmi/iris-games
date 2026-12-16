@@ -67,3 +67,5 @@ fi
 kill "$app_pid" 2>/dev/null || true
 wait "$app_pid" 2>/dev/null || true
 echo "PASS macOS launch smoke (--play star-catch)"
+
+IRIS_GAMES_TEST_HOME="$tmp/selftest" "$bin" --self-test

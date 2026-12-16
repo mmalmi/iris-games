@@ -89,9 +89,18 @@ struct Gamepad {
 }
 
 final class PlayerView: NSView {
-  override var acceptsFirstResponder: Bool { true }
+  override var acceptsFirstResponder: Bool { !docked }
   override var isFlipped: Bool { true }
   override func makeBackingLayer() -> CALayer { CAMetalLayer() }
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    docked ? nil : super.hitTest(point)
+  }
+  override func setFrameSize(_ newSize: NSSize) {
+    super.setFrameSize(newSize)
+    if docked && !online {
+      redrawCurrentFrame()
+    }
+  }
   private var player: UnsafeMutableRawPointer?
   private var display: CADisplayLink?
   private var backgroundTimer: Timer?
@@ -134,6 +143,15 @@ final class PlayerView: NSView {
         ignoredTriggers = pad.buttons
         previousPad = 0
         previousTriggers = 0
+      }
+      updateFocus(window?.isKeyWindow == true)
+    }
+  }
+  var docked = false {
+    didSet {
+      if docked {
+        clearInput()
+        if !online { redrawCurrentFrame() }
       }
       updateFocus(window?.isKeyWindow == true)
     }
@@ -264,11 +282,21 @@ final class PlayerView: NSView {
     updateFocus(window?.isKeyWindow == true)
     return nil
   }
+  func redrawCurrentFrame() {
+    guard let player, let window, bounds.width > 1, bounds.height > 1 else { return }
+    let scale = min(2, window.backingScaleFactor)
+    let w = UInt32(bounds.width * scale)
+    let h = UInt32(bounds.height * scale)
+    guard w > 0, h > 0 else { return }
+    if let failure = iris_redraw(player, w, h, Float(scale)) {
+      _ = takeString(failure)
+    }
+  }
   func updateFocus(_ focused: Bool) {
     last = nil
-    if !focused { clearInput() }
+    if !focused || docked { clearInput() }
     // A connected player must keep stepping for other participants.
-    display?.isPaused = !online && (!focused || !playing)
+    display?.isPaused = !online && (!focused || !playing || docked)
   }
   deinit { disableBackgroundStepping() }
   @discardableResult func stop() -> String? {
@@ -384,7 +412,7 @@ final class PlayerView: NSView {
   private func step(at now: CFTimeInterval) {
     guard let player, let window, bounds.width > 1, bounds.height > 1 else { return }
     let visible = window.occlusionState.contains(.visible) && !window.isMiniaturized
-    let active = playing && window.isKeyWindow && visible
+    let active = playing && !docked && window.isKeyWindow && visible
     if !active && !online {
       last = nil
       return

@@ -70,6 +70,7 @@ pub enum Action {
     Fullscreen,
     Browser,
     Library,
+    Quit,
     Sensitivity(i8),
     Scroll(i8),
     Access,
@@ -321,6 +322,7 @@ impl Painter<'_, '_> {
             Action::Messages => Some([0, 127, 127, 127, 127, 48, 32]),
             Action::Browser => Some([28, 34, 73, 93, 73, 34, 28]),
             Action::Library => Some([0, 28, 62, 127, 0, 127, 127]),
+            Action::Quit => Some([120, 68, 68, 79, 68, 68, 120]),
             _ => None,
         };
         if primary || selected || active || icon.is_none() {
@@ -754,7 +756,8 @@ pub fn draw(
         if !game.link.is_empty() {
             actions.push((Action::Browser, "Open in browser", ""));
         }
-        actions.push((Action::Library, "Return to library", "F1"));
+        actions.push((Action::Library, "Back to library", "F1"));
+        actions.push((Action::Quit, "Quit game", ""));
         let stride = if compact { 39. } else { 51. };
         let mut top = ((h - stride * actions.len() as f32 - 86.) * 0.5).max(header + 47.);
         painter.p.strong(
@@ -1110,7 +1113,7 @@ impl Game {
                 };
                 return lib.relaunch(&self.id, mode).map(Some);
             }
-            Action::Messages | Action::Library | Action::Fullscreen => {
+            Action::Messages | Action::Library | Action::Quit | Action::Fullscreen => {
                 unreachable!("window command")
             }
         }

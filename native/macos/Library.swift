@@ -137,23 +137,26 @@ final class Library: ObservableObject {
   @Published var section = ""
   @Published var showingStore = false
   @Published private(set) var currentEntryID = UUID()
+  @Published private(set) var scrollToTopTick = 0
   @Published private(set) var canGoBack = false
   @Published private(set) var canGoForward = false
   @Published var games: [Game] = []
   @Published var page: Response?
+  @Published private(set) var cachedStore: Response?
   @Published var busy: String?
   @Published var error: String?
   @Published var join: (Game, String)?
   @Published var active: Game?
+  @Published var hasDockedGame = false
   @Published var selected = 0
   @Published private(set) var selectionScrollTick = 0
   var onPlay: ((Game, String) -> Void)?
+  var readScrollY: (() -> CGFloat)?
   private var requestID = UUID()
   private var openingFolder = false
   private var importing = false
   private var history: [NavEntry] = []
   private var historyIndex = -1
-  private var cachedStore: Response?
   private(set) var cachedActivity: Response?
   private var cachedPages: [String: Response] = [:]
   private var cachedListingSessions: [String: [Activity]] = [:]
@@ -225,6 +228,9 @@ final class Library: ObservableObject {
     history[historyIndex].page = page
     history[historyIndex].query = query
     history[historyIndex].selected = selected
+    if let liveY = readScrollY?() {
+      history[historyIndex].scrollY = max(0, liveY)
+    }
   }
 
   private func isSameDestination(
@@ -234,6 +240,24 @@ final class Library: ObservableObject {
     if (entry.page?.activity != nil) != (page?.activity != nil) { return false }
     return (entry.page?.path ?? "") == (page?.path ?? "")
       && (entry.page?.title ?? "") == (page?.title ?? "")
+  }
+
+  var isStoreRoot: Bool {
+    showingStore && busy == nil && page != nil && page?.activity == nil
+      && (page?.path ?? "").isEmpty
+  }
+
+  var storeListings: [Listing] {
+    let all = cachedStore?.games ?? []
+    let term = isStoreRoot ? query : (history.last(where: {
+      $0.showingStore && $0.page?.activity == nil && ($0.page?.path ?? "").isEmpty
+    })?.query ?? "")
+    return term.isEmpty
+      ? all
+      : all.filter {
+        $0.title.localizedCaseInsensitiveContains(term)
+          || $0.publisher.localizedCaseInsensitiveContains(term)
+      }
   }
 
   private func pushEntry(
@@ -256,6 +280,7 @@ final class Library: ObservableObject {
       if scrollToTop {
         history[historyIndex].scrollY = 0
         self.currentEntryID = UUID()
+        self.scrollToTopTick &+= 1
       }
       syncHistoryFlags()
       return
@@ -327,6 +352,11 @@ final class Library: ObservableObject {
     showingStore = false
     section = filter
     load("#/activity", replaceCurrent: refresh && page?.activity != nil)
+  }
+
+  func seedStoreForSelfTest(_ store: Response) {
+    cachedStore = store
+    pushEntry(showingStore: true, section: "", page: store)
   }
 
   func openStore(refresh: Bool = false, scrollToTop: Bool = false) {

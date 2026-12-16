@@ -4,64 +4,140 @@ import SwiftUI
 private let lime = Color(red: 0.84, green: 1.0, blue: 0.47)
 private let night = Color(red: 0.045, green: 0.049, blue: 0.104)
 
+private struct StoreScrollResetBridge: NSViewRepresentable {
+  let resetTick: Int
+
+  final class Coordinator {
+    var lastTick: Int
+    weak var scrollView: NSScrollView?
+    init(tick: Int) { self.lastTick = tick }
+
+    func locateScrollView(from view: NSView) -> NSScrollView? {
+      if let sv = view.enclosingScrollView { return sv }
+      var cur: NSView? = view
+      while let parent = cur?.superview {
+        if let sv = parent as? NSScrollView { return sv }
+        cur = parent
+      }
+      return nil
+    }
+
+    func scrollToTop(from view: NSView) {
+      if scrollView == nil { scrollView = locateScrollView(from: view) }
+      guard let sv = scrollView else { return }
+      sv.contentView.scroll(to: .zero)
+      sv.reflectScrolledClipView(sv.contentView)
+    }
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator(tick: resetTick) }
+  func makeNSView(context: Context) -> NSView { NSView(frame: .zero) }
+  func updateNSView(_ nsView: NSView, context: Context) {
+    if context.coordinator.lastTick != resetTick {
+      context.coordinator.lastTick = resetTick
+      DispatchQueue.main.async {
+        context.coordinator.scrollToTop(from: nsView)
+      }
+    }
+  }
+}
+
 private struct ScrollPositionBridge: NSViewRepresentable {
   let entryID: UUID
   let targetY: () -> CGFloat
-  let onScroll: (CGFloat) -> Void
+  let bindReader: ((() -> CGFloat)?) -> Void
+
+  final class ProbeView: NSView {
+    var onAttach: ((NSView) -> Void)?
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if window != nil { onAttach?(self) }
+    }
+  }
 
   final class Coordinator: NSObject {
     var entryID: UUID
-    var onScroll: (CGFloat) -> Void
     weak var scrollView: NSScrollView?
-    var restoring = false
+    weak var observedDoc: NSView?
+    private var pendingTarget: CGFloat?
 
-    init(entryID: UUID, onScroll: @escaping (CGFloat) -> Void) {
+    init(entryID: UUID) {
       self.entryID = entryID
-      self.onScroll = onScroll
+    }
+
+    private func locateScrollView(from view: NSView) -> NSScrollView? {
+      if let sv = view.enclosingScrollView { return sv }
+      var cur: NSView? = view
+      while let parent = cur?.superview {
+        if let sv = parent as? NSScrollView { return sv }
+        cur = parent
+      }
+      return nil
+    }
+
+    func currentY() -> CGFloat {
+      guard let sv = scrollView else { return 0 }
+      return max(0, sv.contentView.bounds.origin.y)
+    }
+
+    private func observeDocument(of sv: NSScrollView) {
+      guard let doc = sv.documentView, doc !== observedDoc else { return }
+      if let prev = observedDoc {
+        NotificationCenter.default.removeObserver(
+          self, name: NSView.frameDidChangeNotification, object: prev)
+      }
+      observedDoc = doc
+      doc.postsFrameChangedNotifications = true
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(documentFrameDidChange),
+        name: NSView.frameDidChangeNotification, object: doc)
+    }
+
+    @objc private func documentFrameDidChange() {
+      guard let target = pendingTarget, let sv = scrollView else { return }
+      let maxY = max(0, (sv.documentView?.bounds.height ?? 0) - sv.contentView.bounds.height)
+      if maxY + 2 >= target {
+        pendingTarget = nil
+        apply(target, to: sv)
+      }
     }
 
     func attach(to view: NSView) {
-      guard let sv = view.enclosingScrollView, sv !== scrollView else { return }
-      if let prev = scrollView {
-        NotificationCenter.default.removeObserver(
-          self, name: NSView.boundsDidChangeNotification, object: prev.contentView)
+      guard let sv = locateScrollView(from: view) else { return }
+      if sv !== scrollView {
+        scrollView = sv
       }
-      scrollView = sv
-      sv.contentView.postsBoundsChangedNotifications = true
-      NotificationCenter.default.addObserver(
-        self, selector: #selector(boundsDidChange(_:)),
-        name: NSView.boundsDidChangeNotification, object: sv.contentView)
+      observeDocument(of: sv)
+      if let pending = pendingTarget {
+        restore(pending)
+      }
     }
 
-    @objc private func boundsDidChange(_ note: Notification) {
-      guard !restoring, let clip = note.object as? NSClipView else { return }
-      onScroll(max(0, clip.bounds.origin.y))
+    private func apply(_ target: CGFloat, to sv: NSScrollView) {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      let maxY = max(0, (sv.documentView?.bounds.height ?? 0) - sv.contentView.bounds.height)
+      let clamped = min(max(0, target), maxY)
+      sv.contentView.scroll(to: NSPoint(x: 0, y: clamped))
+      sv.reflectScrolledClipView(sv.contentView)
+      CATransaction.commit()
     }
 
     func restore(_ y: CGFloat) {
-      guard let sv = scrollView else { return }
-      restoring = true
       let target = max(0, y)
-      let apply: (NSScrollView) -> CGFloat = { scrollView in
-        scrollView.documentView?.layoutSubtreeIfNeeded()
-        scrollView.contentView.layoutSubtreeIfNeeded()
-        let maxY = max(0, (scrollView.documentView?.bounds.height ?? 0) - scrollView.contentView.bounds.height)
-        let clamped = min(target, maxY)
-        scrollView.contentView.scroll(to: NSPoint(x: 0, y: clamped))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
-        return maxY
+      guard let sv = scrollView else {
+        pendingTarget = target
+        return
       }
+      observeDocument(of: sv)
+      pendingTarget = target
       DispatchQueue.main.async { [weak self, weak sv] in
         guard let self, let sv else { return }
-        let maxY = apply(sv)
-        if target > 0 && maxY + 2 < target {
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self, weak sv] in
-            guard let self, let sv else { return }
-            _ = apply(sv)
-            self.restoring = false
-          }
-        } else {
-          self.restoring = false
+        sv.documentView?.layoutSubtreeIfNeeded()
+        let maxY = max(0, (sv.documentView?.bounds.height ?? 0) - sv.contentView.bounds.height)
+        self.apply(target, to: sv)
+        if target == 0 || maxY + 2 >= target {
+          self.pendingTarget = nil
         }
       }
     }
@@ -72,24 +148,31 @@ private struct ScrollPositionBridge: NSViewRepresentable {
   }
 
   func makeCoordinator() -> Coordinator {
-    Coordinator(entryID: entryID, onScroll: onScroll)
+    Coordinator(entryID: entryID)
   }
 
   func makeNSView(context: Context) -> NSView {
-    let v = NSView(frame: .zero)
-    DispatchQueue.main.async {
-      context.coordinator.attach(to: v)
-      context.coordinator.restore(targetY())
+    let v = ProbeView(frame: .zero)
+    let coord = context.coordinator
+    bindReader { [weak coord] in coord?.currentY() ?? 0 }
+    v.onAttach = { [weak coord] view in
+      coord?.attach(to: view)
+    }
+    DispatchQueue.main.async { [weak coord, weak v] in
+      guard let coord, let v else { return }
+      coord.attach(to: v)
+      coord.restore(targetY())
     }
     return v
   }
 
   func updateNSView(_ nsView: NSView, context: Context) {
-    context.coordinator.onScroll = onScroll
-    context.coordinator.attach(to: nsView)
-    if context.coordinator.entryID != entryID {
-      context.coordinator.entryID = entryID
-      context.coordinator.restore(targetY())
+    let coord = context.coordinator
+    bindReader { [weak coord] in coord?.currentY() ?? 0 }
+    coord.attach(to: nsView)
+    if coord.entryID != entryID {
+      coord.entryID = entryID
+      coord.restore(targetY())
     }
   }
 }
@@ -193,71 +276,100 @@ struct LibraryView: View {
         }
       }
       .padding(.horizontal, 28).padding(.top, 14)
-      ScrollViewReader { reader in
-        ScrollView {
-          VStack(alignment: .leading, spacing: 16) {
-            if let loading = model.busy {
-              HStack {
-                ProgressView().controlSize(.small)
-                Text(loading)
-                Spacer()
-                Button("Cancel") { model.home() }
-              }
-            } else if let page = model.page {
-              if let items = page.activity {
-                activity(items)
-              } else if model.listings.isEmpty {
-                Text("No games found. Check the address or try again.").foregroundStyle(.secondary)
-              }
-              ForEach(Array(model.listings.enumerated()), id: \.element.id) { index, game in
-                storeCard(game, number: index, expanded: page.path == game.path).id(index)
-                if page.path == game.path && !listingSessions.isEmpty {
-                  listingOpenSessions(listingSessions)
+      ZStack {
+        if model.cachedStore != nil {
+          ScrollViewReader { reader in
+            ScrollView {
+              VStack(alignment: .leading, spacing: 16) {
+                if model.storeListings.isEmpty {
+                  Text("No games found. Check the address or try again.")
+                    .foregroundStyle(.secondary)
+                }
+                ForEach(Array(model.storeListings.enumerated()), id: \.element.id) { index, game in
+                  storeCard(game, number: index, expanded: false).id(index)
                 }
               }
-            } else {
-              if !model.query.isEmpty && model.filtered.isEmpty {
-                Text(
-                  model.query.contains("npub1") || model.query.contains("nhash1")
-                    ? "Press Return to open this address." : "No matching games in your library."
-                )
-                .foregroundStyle(.secondary)
-              }
-              ForEach(Array(model.filtered.enumerated()), id: \.element.id) { index, game in
-                if game.builtin == "star-catch" && model.query.isEmpty {
-                  banner(game, index: index).id(index)
-                } else {
-                  row(
-                    game.manifest.title, game.manifest.objective, number: index,
-                    symbol: "gamecontroller.fill",
-                    action: { model.play(game) }
-                  ) {
-                    if game.manifest.multiplayer {
-                      Button("Join") { model.localInvite(game) }
-                      Button(game.manifest.netMode == "host" ? "Host" : "Start world") {
-                        model.play(game, mode: "host")
-                      }
-                    }
-                    if let url = game.webLink {
-                      Link(destination: url) {
-                        Image(systemName: "safari.fill")
-                      }.help("Open in browser")
-                    }
-                  }.id(index)
-                }
-              }
+              .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 28)
+              .padding(.top, 18).padding(.bottom, model.hasDockedGame ? 196 : 18)
+              .background(StoreScrollResetBridge(resetTick: model.scrollToTopTick))
+            }
+            .onChange(of: model.selectionScrollTick) { _, _ in
+              if model.isStoreRoot { reader.scrollTo(model.selected) }
             }
           }
-          .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 28).padding(
-            .vertical, 18)
-          .background(
-            ScrollPositionBridge(
-              entryID: model.currentEntryID,
-              targetY: { model.currentScrollY },
-              onScroll: { model.updateScrollY($0) }
-            )
-          )
-        }.onChange(of: model.selectionScrollTick) { _, _ in reader.scrollTo(model.selected) }
+          .opacity(model.isStoreRoot ? 1 : 0)
+          .allowsHitTesting(model.isStoreRoot)
+          .accessibilityHidden(!model.isStoreRoot)
+        }
+        if !model.isStoreRoot {
+          ScrollViewReader { reader in
+            ScrollView {
+              VStack(alignment: .leading, spacing: 16) {
+                if let loading = model.busy {
+                  HStack {
+                    ProgressView().controlSize(.small)
+                    Text(loading)
+                    Spacer()
+                    Button("Cancel") { model.home() }
+                  }
+                } else if let page = model.page {
+                  if let items = page.activity {
+                    activity(items)
+                  } else if model.listings.isEmpty {
+                    Text("No games found. Check the address or try again.")
+                      .foregroundStyle(.secondary)
+                  }
+                  ForEach(Array(model.listings.enumerated()), id: \.element.id) { index, game in
+                    storeCard(game, number: index, expanded: page.path == game.path).id(index)
+                    if page.path == game.path && !listingSessions.isEmpty {
+                      listingOpenSessions(listingSessions)
+                    }
+                  }
+                } else {
+                  if !model.query.isEmpty && model.filtered.isEmpty {
+                    Text(
+                      model.query.contains("npub1") || model.query.contains("nhash1")
+                        ? "Press Return to open this address." : "No matching games in your library."
+                    )
+                    .foregroundStyle(.secondary)
+                  }
+                  ForEach(Array(model.filtered.enumerated()), id: \.element.id) { index, game in
+                    if game.builtin == "star-catch" && model.query.isEmpty {
+                      banner(game, index: index).id(index)
+                    } else {
+                      row(
+                        game.manifest.title, game.manifest.objective, number: index,
+                        symbol: "gamecontroller.fill",
+                        action: { model.play(game) }
+                      ) {
+                        if game.manifest.multiplayer {
+                          Button("Join") { model.localInvite(game) }
+                          Button(game.manifest.netMode == "host" ? "Host" : "Start world") {
+                            model.play(game, mode: "host")
+                          }
+                        }
+                        if let url = game.webLink {
+                          Link(destination: url) {
+                            Image(systemName: "safari.fill")
+                          }.help("Open in browser")
+                        }
+                      }.id(index)
+                    }
+                  }
+                }
+              }
+              .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 28)
+              .padding(.top, 18).padding(.bottom, model.hasDockedGame ? 196 : 18)
+              .background(
+                ScrollPositionBridge(
+                  entryID: model.currentEntryID,
+                  targetY: { model.currentScrollY },
+                  bindReader: { model.readScrollY = $0 }
+                )
+              )
+            }.onChange(of: model.selectionScrollTick) { _, _ in reader.scrollTo(model.selected) }
+          }
+        }
       }
     }
     .background(night.ignoresSafeArea()).foregroundStyle(.white).preferredColorScheme(.dark)

@@ -6,9 +6,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private let model = Library()
   private let settings = GameSettings()
   private var window: NSWindow!
+  private var libraryRoot: NSView!
   private var library: NSView!
+  private var miniHost: NSView?
   private lazy var toolbar = LibraryToolbar(model) { [weak self] in self?.addFolder() }
   private var player: PlayerView?
+  private var docked = false
+  private var isFullscreenPlaying: Bool { player != nil && !docked }
   private var activeMode = ""
   private var pendingURL: String?
   private var session: GameSession?
@@ -40,6 +44,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       NSApp.activate()
       if self.window.isMiniaturized { self.window.deminiaturize(nil) }
       self.window.makeKeyAndOrderFront(nil)
+      if self.docked { self.expandDocked() }
       self.openMultiplayer()
     }
     buildMenu()
@@ -53,11 +58,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.collectionBehavior = .fullScreenPrimary
     window.acceptsMouseMovedEvents = true
     window.delegate = self
+    libraryRoot = NSView(frame: NSRect(x: 0, y: 0, width: 1060, height: 670))
     library = NSHostingView(rootView: LibraryView(model: model, settings: settings))
+    library.frame = libraryRoot.bounds
+    library.autoresizingMask = [.width, .height]
+    libraryRoot.addSubview(library)
     window.toolbarStyle = .unified
     window.backgroundColor = NSColor(srgbRed: 0.045, green: 0.049, blue: 0.104, alpha: 1)
     showLibrary()
     window.center()
+    if CommandLine.arguments.contains("--self-test") {
+      model.onPlay = { [weak self] item, mode in self?.launch(item, mode) }
+      window.orderBack(nil)
+      DispatchQueue.main.async { [weak self] in
+        self?.runSelfTest()
+      }
+      return
+    }
     window.makeKeyAndOrderFront(nil)
     NSApp.activate()
     model.onPlay = { [weak self] item, mode in self?.launch(item, mode) }
@@ -68,7 +85,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     refreshController()
     navMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .swipe]) {
       [weak self] event in
-      guard let self, event.window === self.window, self.player == nil,
+      guard let self, event.window === self.window, !self.isFullscreenPlaying,
         self.window.attachedSheet == nil, !self.settings.presented
       else { return event }
       switch event.type {
@@ -113,21 +130,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
     window.toolbar = toolbar.bar
-    window.contentView = library
+    window.contentView = libraryRoot
     window.title = "Iris Games"
   }
   @objc private func showSettings() {
-    guard window.attachedSheet == nil, player == nil, model.busy == nil, model.join == nil else {
+    guard window.attachedSheet == nil, !isFullscreenPlaying, model.busy == nil, model.join == nil
+    else {
       return
     }
     settings.presented = true
   }
-  @objc private func find() { if player == nil { toolbar.focus() } }
+  @objc private func find() { if !isFullscreenPlaying { toolbar.focus() } }
   @objc private func navigateBack() {
-    if player == nil && window.attachedSheet == nil && !settings.presented { model.goBack() }
+    if !isFullscreenPlaying && window.attachedSheet == nil && !settings.presented { model.goBack() }
   }
   @objc private func navigateForward() {
-    if player == nil && window.attachedSheet == nil && !settings.presented { model.goForward() }
+    if !isFullscreenPlaying && window.attachedSheet == nil && !settings.presented {
+      model.goForward()
+    }
   }
   private func argument(_ key: String) -> String? {
     let args = CommandLine.arguments
@@ -199,7 +219,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
   private func libraryController() {
     guard window.isKeyWindow, window.attachedSheet == nil, !settings.presented,
-      player == nil || overlay != nil, model.busy == nil, model.join == nil, let pad = Gamepad.pad
+      !isFullscreenPlaying || overlay != nil, model.busy == nil, model.join == nil,
+      let pad = Gamepad.pad
     else { return }
     let input = Gamepad()
     let buttons = input.keys & ~lastButtons
@@ -235,7 +256,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   @objc private func addFolder() {
-    guard player == nil, window.attachedSheet == nil, !settings.presented, model.join == nil,
+    guard !isFullscreenPlaying, window.attachedSheet == nil, !settings.presented, model.join == nil,
       model.error == nil
     else { return }
     model.openFolder(in: window)
@@ -247,22 +268,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return
     }
     guard window.attachedSheet == nil else { return }
-    if player != nil { finish() } else { window.performClose(nil) }
+    if isFullscreenPlaying { dockPlayer() } else { window.performClose(nil) }
   }
   @objc private func openBrowser() {
-    if let link = model.active?.webLink { NSWorkspace.shared.open(link) }
+    if let link = (model.active ?? session?.game)?.webLink { NSWorkspace.shared.open(link) }
   }
   @objc private func copyInvite() {
-    guard let status = player?.currentStatus(), let game = model.active, status.canInvite else {
+    guard let status = player?.currentStatus(), let game = model.active ?? session?.game,
+      status.canInvite
+    else {
       return
     }
-    let link = formatShareInvite(game: game, invite: status.invite)
     NSPasteboard.general.clearContents()
+    let link = formatShareInvite(game: game, invite: status.invite)
     let copied = NSPasteboard.general.setString(link, forType: .string)
     let success = status.world ? "World link copied" : "Invite copied"
     notices.show(
       copied ? success : "Couldn’t copy invite",
       icon: copied ? "checkmark" : "exclamationmark.triangle.fill", in: window)
+  }
+
+  private func toggleSound() {
+    settings.update("sound")
+    player?.muted = settings.prefs.muted
   }
 
   private func perform(_ action: GameSession.Action) {
@@ -274,16 +302,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     case .multiplayer: session.page = session.page == .multiplayer ? .menu : .multiplayer
     case .controls: session.page = session.page == .controls ? .menu : .controls
     case .browser: openBrowser()
-    case .library: finish()
+    case .library: dockPlayer()
+    case .quit: finish()
     }
   }
 
   @objc private func gameMenu() {
-    guard window.attachedSheet == nil else { return }
+    guard window.attachedSheet == nil, isFullscreenPlaying else { return }
     if overlay != nil { resume() } else { showOverlay(.menu) }
   }
   @objc private func openMultiplayer() {
-    guard model.active?.manifest.multiplayer == true else { return }
+    guard isFullscreenPlaying, model.active?.manifest.multiplayer == true else { return }
     showOverlay(.multiplayer)
   }
 
@@ -338,9 +367,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       perform: { [weak self] action in self?.perform(action) },
       toggleFullscreen: { [weak self] in self?.window.toggleFullScreen(nil) },
       toggleSound: { [weak self] in
-        guard let self else { return }
-        self.settings.update("sound")
-        self.player?.muted = self.settings.prefs.muted
+        self?.toggleSound()
       },
       toggleFps: { [weak self] in
         self?.settings.update("fps")
@@ -417,21 +444,132 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if let saveError { model.error = saveError }
   }
 
-  private func launch(_ game: Game, _ mode: String) {
-    let container = NSView(frame: window.contentView?.bounds ?? library.bounds)
-    let view = PlayerView(frame: container.bounds)
+  private func attachFullscreenPlayer(_ view: PlayerView, session: GameSession) {
+    let container = NSView(frame: window.contentView?.bounds ?? libraryRoot.bounds)
+    view.removeFromSuperview()
+    view.frame = container.bounds
     view.autoresizingMask = [.width, .height]
     container.addSubview(view)
-    let session = GameSession(game)
-    self.session = session
-    player = view
-    activeMode = mode
     let fpsBadge = PassthroughHostingView(
       rootView: FpsBadgeView(session: session, settings: settings))
     fpsBadge.sizingOptions = []
     fpsBadge.frame = container.bounds
     fpsBadge.autoresizingMask = [.width, .height]
     container.addSubview(fpsBadge)
+    window.toolbar = nil
+    window.titleVisibility = .visible
+    window.contentView = container
+    if let status = session.status {
+      window.title = session.game.manifest.title + "    ·    " + status.label
+    } else {
+      window.title = session.game.manifest.title
+    }
+    if menuAccessory == nil {
+      let menu = NSTitlebarAccessoryViewController()
+      menu.layoutAttribute = .right
+      let button = NSButton(title: "Game menu   ⇧ Tab", target: self, action: #selector(gameMenu))
+      button.isBordered = false
+      button.font = .systemFont(ofSize: 12, weight: .medium)
+      button.frame = NSRect(x: 0, y: 0, width: 138, height: 27)
+      menu.view = button
+      window.addTitlebarAccessoryViewController(menu)
+      menuAccessory = menu
+    }
+  }
+
+  private func dockPlayer() {
+    guard let player, let session, !docked else { return }
+    closeOverlay()
+    if let menuAccessory,
+      let i = window.titlebarAccessoryViewControllers.firstIndex(of: menuAccessory)
+    {
+      window.removeTitlebarAccessoryViewController(at: i)
+    }
+    menuAccessory = nil
+    docked = true
+    player.docked = true
+    player.playing = false
+    model.active = nil
+    model.hasDockedGame = true
+    showLibrary()
+    miniHost?.removeFromSuperview()
+    let width: CGFloat = 280
+    let height: CGFloat = 158
+    let margin: CGFloat = 18
+    let rootBounds = libraryRoot.bounds
+    let host = NSView(
+      frame: NSRect(
+        x: max(margin, rootBounds.width - width - margin),
+        y: margin, width: width, height: height))
+    host.autoresizingMask = [.minXMargin, .maxYMargin]
+    host.wantsLayer = true
+    host.shadow = NSShadow()
+    host.layer?.shadowColor = NSColor.black.cgColor
+    host.layer?.shadowOpacity = 0.55
+    host.layer?.shadowRadius = 18
+    host.layer?.shadowOffset = CGSize(width: 0, height: -6)
+    let clip = NSView(frame: host.bounds)
+    clip.autoresizingMask = [.width, .height]
+    clip.wantsLayer = true
+    clip.layer?.cornerRadius = 14
+    clip.layer?.masksToBounds = true
+    clip.layer?.backgroundColor = NSColor(srgbRed: 0.045, green: 0.049, blue: 0.104, alpha: 1).cgColor
+    player.removeFromSuperview()
+    player.frame = clip.bounds
+    player.autoresizingMask = [.width, .height]
+    clip.addSubview(player)
+    let chrome = NSHostingView(
+      rootView: MiniPlayerChrome(
+        session: session, settings: settings,
+        onExpand: { [weak self] in self?.expandDocked() },
+        onToggleMute: { [weak self] in self?.toggleSound() },
+        onClose: { [weak self] in self?.finish() }))
+    chrome.sizingOptions = []
+    chrome.frame = clip.bounds
+    chrome.autoresizingMask = [.width, .height]
+    chrome.wantsLayer = true
+    chrome.layer?.backgroundColor = NSColor.clear.cgColor
+    clip.addSubview(chrome)
+    host.addSubview(clip)
+    libraryRoot.addSubview(host)
+    miniHost = host
+    DispatchQueue.main.async { [weak player] in
+      player?.redrawCurrentFrame()
+    }
+  }
+
+  private func expandDocked() {
+    guard let player, let session, docked else { return }
+    miniHost?.removeFromSuperview()
+    miniHost = nil
+    docked = false
+    model.hasDockedGame = false
+    model.active = session.game
+    attachFullscreenPlayer(player, session: session)
+    player.docked = false
+    player.playing = true
+    window.makeFirstResponder(player)
+  }
+
+  private func launch(_ game: Game, _ mode: String) {
+    if docked, let existing = player {
+      if existing.game.id == game.id && mode.isEmpty {
+        expandDocked()
+        return
+      }
+      miniHost?.removeFromSuperview()
+      miniHost = nil
+      docked = false
+      model.hasDockedGame = false
+      endSession()
+      _ = existing.stop()
+      player = nil
+    }
+    let view = PlayerView(frame: window.contentView?.bounds ?? libraryRoot.bounds)
+    let session = GameSession(game)
+    self.session = session
+    player = view
+    activeMode = mode
     view.onExit = { [weak self] error in self?.handleExit(error) }
     view.onMenu = { [weak self] in self?.gameMenu() }
     view.onMultiplayer = { [weak self] in self?.openMultiplayer() }
@@ -450,23 +588,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.settings.playedWith(status.roster)
       }
       if !session.actions.contains(session.selected ?? .resume) { session.selected = nil }
-      self.window.title = game.manifest.title + "    ·    " + status.label
+      if !self.docked {
+        self.window.title = game.manifest.title + "    ·    " + status.label
+      }
       self.notices.update(
         session, previous: previous, in: self.window, notify: self.settings.joinNotices)
     }
-    window.toolbar = nil
-    window.titleVisibility = .visible
-    window.contentView = container
-    window.title = game.manifest.title
-    let menu = NSTitlebarAccessoryViewController()
-    menu.layoutAttribute = .right
-    let button = NSButton(title: "Game menu   ⇧ Tab", target: self, action: #selector(gameMenu))
-    button.isBordered = false
-    button.font = .systemFont(ofSize: 12, weight: .medium)
-    button.frame = NSRect(x: 0, y: 0, width: 138, height: 27)
-    menu.view = button
-    window.addTitlebarAccessoryViewController(menu)
-    menuAccessory = menu
+    attachFullscreenPlayer(view, session: session)
     view.start(game, mode: mode, settings: settings)
     if view.online, let status = view.currentStatus() { view.onStatus?(status) }
   }
@@ -546,6 +674,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   private func finish(_ message: String? = nil) {
+    miniHost?.removeFromSuperview()
+    miniHost = nil
+    docked = false
+    model.hasDockedGame = false
     endSession()
     let saveError = player?.stop()
     player = nil
@@ -583,7 +715,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       pendingURL = link
       return
     }
-    guard player == nil, model.busy == nil, window.attachedSheet == nil, link.utf8.count <= 1024
+    guard !isFullscreenPlaying, model.busy == nil, window.attachedSheet == nil,
+      link.utf8.count <= 1024
     else { return }
     let prompt = NSAlert()
     prompt.messageText = "Open this link in Iris Games?"
@@ -597,6 +730,140 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
   func application(_ application: NSApplication, open urls: [URL]) {
     if let url = urls.first { openAddress(url.absoluteString) }
+  }
+
+  private func findScrollViews(in view: NSView) -> [NSScrollView] {
+    var out: [NSScrollView] = []
+    if let sv = view as? NSScrollView { out.append(sv) }
+    for child in view.subviews {
+      out.append(contentsOf: findScrollViews(in: child))
+    }
+    return out
+  }
+
+  private func pumpRunLoop(_ seconds: TimeInterval) {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+      RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+  }
+
+  private func runSelfTest() {
+    func fail(_ message: String) -> Never {
+      fputs("FAIL macOS self-test: \(message)\n", stderr)
+      exit(1)
+    }
+    // 1. Seed 25 synthetic store listings to verify scroll retention & zero layout shift on Back/Forward.
+    let itemsJson = (1...25).map { i in
+      """
+      {"title":"Scroll Test \(i)","objective":"Synthetic catalog item \(i) for scroll and layout shift verification.","publisher":"Test Pub","path":"npub1testpub/game-\(i)","version":"1.0.0"}
+      """
+    }.joined(separator: ",")
+    let payload = Data("{\"title\":\"Store\",\"path\":\"\",\"games\":[\(itemsJson)]}".utf8)
+    guard let store = try? JSONDecoder().decode(Response.self, from: payload),
+      let listings = store.games, listings.count == 25
+    else { fail("could not decode synthetic store listings") }
+    model.seedStoreForSelfTest(store)
+    pumpRunLoop(0.25)
+    guard let storeSV = findScrollViews(in: library).first else {
+      fail("Store NSScrollView not found in LibraryView")
+    }
+    storeSV.documentView?.layoutSubtreeIfNeeded()
+    let storeHeight = storeSV.documentView?.bounds.height ?? 0
+    let maxScroll = max(0, storeHeight - storeSV.contentView.bounds.height)
+    guard maxScroll > 250 else {
+      fail("expected scrollable store height > viewport+250, got maxScroll=\(maxScroll)")
+    }
+    let targetY: CGFloat = min(340, maxScroll - 20)
+    storeSV.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+    storeSV.reflectScrolledClipView(storeSV.contentView)
+    pumpRunLoop(0.1)
+    let beforeY = storeSV.contentView.bounds.origin.y
+    guard abs(beforeY - targetY) <= 2 else {
+      fail("failed to scroll store to \(targetY), got \(beforeY)")
+    }
+
+    // Open a listing -> detail view mounts at scroll 0 while Store ScrollView stays alive underneath.
+    model.openListing(listings[12])
+    pumpRunLoop(0.15)
+    guard model.busy == nil, !model.isStoreRoot, model.page?.path == listings[12].path else {
+      fail("openListing did not open synchronously from memory")
+    }
+    let scrollViewsOnDetail = findScrollViews(in: library)
+    guard let detailSV = scrollViewsOnDetail.first(where: { $0 !== storeSV }) else {
+      fail("detail NSScrollView not found while listing is open")
+    }
+    guard detailSV.contentView.bounds.origin.y <= 2 else {
+      fail("listing did not start at scroll 0, got \(detailSV.contentView.bounds.origin.y)")
+    }
+
+    // Back -> Store is immediately at exact beforeY with zero reload and 0.0 pt layout shift across 150ms.
+    model.goBack()
+    pumpRunLoop(0.05)
+    guard model.busy == nil, model.isStoreRoot, (model.page?.games?.count ?? 0) == 25 else {
+      fail("goBack reloaded or lost store games")
+    }
+    let restoredY = storeSV.contentView.bounds.origin.y
+    let restoredHeight = storeSV.documentView?.bounds.height ?? 0
+    guard abs(restoredY - beforeY) <= 1 else {
+      fail("Back scroll mismatch: expected \(beforeY), got \(restoredY)")
+    }
+    guard abs(restoredHeight - storeHeight) <= 1 else {
+      fail("Back store height shifted: expected \(storeHeight), got \(restoredHeight)")
+    }
+    pumpRunLoop(0.15)
+    let settledY = storeSV.contentView.bounds.origin.y
+    let settledHeight = storeSV.documentView?.bounds.height ?? 0
+    guard abs(settledY - restoredY) <= 0.5 && abs(settledHeight - restoredHeight) <= 0.5 else {
+      fail("post-Back layout shift detected: y \(restoredY)->\(settledY), h \(restoredHeight)->\(settledHeight)")
+    }
+
+    // Forward -> listing restored immediately without reload.
+    model.goForward()
+    pumpRunLoop(0.1)
+    guard model.busy == nil, model.page?.path == listings[12].path else {
+      fail("goForward did not restore listing immediately")
+    }
+
+    // 2. Corner mini-player dock -> browse Library -> expand -> quit.
+    guard let starter = model.games.first(where: { $0.builtin == "star-catch" }) else {
+      fail("missing builtin star-catch")
+    }
+    model.play(starter)
+    pumpRunLoop(0.3)
+    guard isFullscreenPlaying, player != nil, player?.docked == false else {
+      fail("star-catch did not start fullscreen")
+    }
+    dockPlayer()
+    pumpRunLoop(0.15)
+    guard docked, !isFullscreenPlaying, model.hasDockedGame,
+      player?.docked == true, player?.playing == false,
+      miniHost?.superview === libraryRoot
+    else {
+      fail("dockPlayer did not dock live game into Library corner")
+    }
+    // Navigating Library Back while docked works and preserves Store scroll!
+    model.goBack()
+    pumpRunLoop(0.1)
+    guard model.isStoreRoot, abs(storeSV.contentView.bounds.origin.y - beforeY) <= 1 else {
+      fail("Back while docked lost Store scroll position: got \(storeSV.contentView.bounds.origin.y)")
+    }
+    // Re-clicking Play on the same docked game expands instead of restarting.
+    let samePlayer = player
+    model.play(starter)
+    pumpRunLoop(0.1)
+    guard !docked, isFullscreenPlaying, player === samePlayer,
+      player?.docked == false, player?.playing == true, miniHost == nil, !model.hasDockedGame
+    else {
+      fail("Play on docked game did not expand existing player")
+    }
+    finish()
+    pumpRunLoop(0.1)
+    guard player == nil, !docked, !model.hasDockedGame, miniHost == nil else {
+      fail("finish did not cleanly unload player")
+    }
+    print("PASS macOS self-test (scroll retention, 0 layout shift, corner mini-player)")
+    exit(0)
   }
 }
 

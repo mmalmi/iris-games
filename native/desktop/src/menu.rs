@@ -38,6 +38,16 @@ pub enum Hit {
     Submit,
     Play(usize),
     Host(usize),
+    MiniExpand,
+    MiniMute,
+    MiniClose,
+}
+
+pub struct MiniPlayerInfo<'a> {
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub online: bool,
+    pub muted: bool,
 }
 
 pub(crate) struct Line<'a> {
@@ -187,6 +197,29 @@ impl Layout {
     }
 
     pub fn hit(&self, x: f32, y: f32, lib: &Library) -> Option<Hit> {
+        self.hit_with_mini(x, y, lib, false)
+    }
+
+    pub fn hit_with_mini(&self, x: f32, y: f32, lib: &Library, has_mini: bool) -> Option<Hit> {
+        if has_mini {
+            let [mx, my, mw, mh] = self.mini_rect();
+            if (mx..mx + mw).contains(&x) && (my..my + mh).contains(&y) {
+                let bx = mx + mw - 102.;
+                let by = my + 10.;
+                if (by..by + 28.).contains(&y) {
+                    if (bx..bx + 28.).contains(&x) {
+                        return Some(Hit::MiniMute);
+                    }
+                    if (bx + 32. ..bx + 60.).contains(&x) {
+                        return Some(Hit::MiniExpand);
+                    }
+                    if (bx + 64. ..bx + 92.).contains(&x) {
+                        return Some(Hit::MiniClose);
+                    }
+                }
+                return Some(Hit::MiniExpand);
+            }
+        }
         let xx = x - self.left;
         if xx < 0. || xx >= self.width {
             return None;
@@ -275,7 +308,24 @@ impl Layout {
         None
     }
 
-    pub fn frame(&self, lib: &Library, font: &Font) -> Frame {
+    pub fn mini_rect(&self) -> [f32; 4] {
+        let w = 296.0_f32.min(self.width);
+        let h = 76.0;
+        let total_w = self.left * 2. + self.width;
+        [
+            (total_w - w - 18.).max(18.),
+            (self.bottom - h - 18.).max(18.),
+            w,
+            h,
+        ]
+    }
+
+    pub fn frame_with_mini(
+        &self,
+        lib: &Library,
+        font: &Font,
+        mini: Option<&MiniPlayerInfo<'_>>,
+    ) -> Frame {
         let mut p = Line {
             font,
             hud: Vec::new(),
@@ -717,7 +767,30 @@ impl Layout {
         } else {
             (lib.notice.as_str(), 0xff9ca6ff)
         };
-        p.text(x, self.bottom - 45., 15., color, hint, w);
+        let hint_width = if mini.is_some() { (w - 316.).max(120.) } else { w };
+        p.text(x, self.bottom - 45., 15., color, hint, hint_width);
+        if let Some(m) = mini {
+            let [mx, my, mw, mh] = self.mini_rect();
+            p.rect([mx - 1., my - 1., mw + 2., mh + 2.], MINT);
+            p.rect([mx, my, mw, mh], 0xff2b1812);
+            p.rect([mx + 14., my + 20., 8., 8.], if m.online { MINT } else { MUTED });
+            p.text(mx + 28., my + 14., 16., WHITE, m.title, mw - 140.);
+            p.text(mx + 14., my + 44., 13., MUTED, m.subtitle, mw - 28.);
+            let bx = mx + mw - 102.;
+            let by = my + 10.;
+            for (i, label) in [
+                if m.muted { "U" } else { "M" },
+                "^",
+                "x",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rx = bx + i as f32 * 32.;
+                p.rect([rx, by, 28., 28.], PANEL);
+                p.text(rx + 9., by + 6., 14., WHITE, label, 16.);
+            }
+        }
         Frame {
             flags: 1,
             hud: p.hud,
