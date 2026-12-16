@@ -9,6 +9,7 @@ mod overlay;
 mod power;
 mod privacy;
 mod sound;
+mod voice;
 
 use anyhow::{Context, Result, bail, ensure};
 use input::Input;
@@ -291,6 +292,12 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         }
         Hit::Sound => lib.settings.apply("sound")?,
         Hit::Peers => lib.settings.apply("peers")?,
+        Hit::HudChat => lib.settings.apply("hud_chat")?,
+        Hit::OverlayHint => lib.settings.apply("overlay_hint")?,
+        Hit::VoiceListen => lib.settings.apply("voice_listen")?,
+        Hit::VoiceSpeak => lib.settings.apply("voice_speak")?,
+        Hit::MicMode => lib.settings.apply("mic_mode")?,
+        Hit::CycleMic | Hit::TestMic => unreachable!("mic handled by window"),
         Hit::SensitivityDown => {
             let next = (lib.settings.prefs.mouse_sensitivity - 0.1).max(0.1);
             lib.settings.apply(&format!("sensitivity:{next:.2}"))?;
@@ -904,9 +911,30 @@ fn main() -> Result<()> {
     let mut panel = notices::Panel::default();
     let mut message_sender = None::<String>;
     let mut chat = chat::Chat::default();
+    let mut voice = voice::VoiceEngine::new();
+    let cycle_mic =
+        |sdl: &sdl3::Sdl, lib: &mut Library, voice: &mut voice::VoiceEngine| -> Result<()> {
+            let mut choices = vec![String::new()];
+            choices.extend(voice::list_mic_devices(sdl));
+            let idx = choices
+                .iter()
+                .position(|d| d == &lib.settings.prefs.mic_device_id)
+                .map_or(0, |i| (i + 1) % choices.len());
+            let next = choices[idx].clone();
+            lib.settings.apply(&format!("mic_device:{next}"))?;
+            voice.update_test_device(sdl, &lib.settings.prefs.mic_device_id);
+            Ok(())
+        };
     'main: loop {
         if let Some(game) = &mut game {
             redraw |= game.ui.expire_toast();
+        }
+        if voice.is_testing() {
+            if !lib.options || (game.is_some() && !docked) {
+                voice.stop_test();
+            } else {
+                redraw = true;
+            }
         }
         panel.sync(&window, &events, &font, game.as_ref(), focused && visible);
         let poll_social = lib.settings.friends.enabled() || panel.pending();
@@ -922,6 +950,8 @@ fn main() -> Result<()> {
                 }
             } else if lib.busy() {
                 events.wait_event_timeout_ms(40)
+            } else if voice.is_testing() {
+                events.wait_event_timeout_ms(50)
             } else if lib.issue.as_ref().is_some_and(|i| i.loading) {
                 events.wait_event_timeout_ms(80)
             } else if poll_social || lib.lobby.as_ref().is_some_and(|room| room.active()) {
@@ -1020,11 +1050,13 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     focused = false;
+                    voice.set_ptt_held(false);
                     lib.settings.friends.focus(None);
                     mouse.set_relative_mouse_mode(&window, false);
                     if let Some(g) = &mut game {
                         g.input = Input::default();
                     }
+                    redraw = true;
                 }
                 Event::Window {
                     win_event: WindowEvent::FocusGained,
@@ -1042,6 +1074,7 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     visible = false;
+                    voice.set_ptt_held(false);
                     lib.settings.friends.focus(None);
                     mouse.set_relative_mouse_mode(&window, false);
                     if let Some(g) = &mut game {
@@ -1116,6 +1149,92 @@ fn main() -> Result<()> {
                 }
                 _ if game.is_some() && !docked && focused && visible => {
                     let g = game.as_mut().unwrap();
+                    let in_session = g.player.status().is_some();
+                    if let Event::KeyUp {
+                        scancode: Some(Key::V),
+                        ..
+                    } = e
+                    {
+                        voice.set_ptt_held(false);
+                    }
+                    if !g.ui.open() {
+                        if let Event::KeyDown {
+                            scancode: Some(Key::V),
+                            keymod,
+                            repeat: false,
+                            ..
+                        } = e
+                            && in_session
+                            && voice.is_capturing()
+                            && lib.settings.prefs.mic_mode != "open"
+                            && !keymod.intersects(
+                                Mod::LCTRLMOD
+                                    | Mod::RCTRLMOD
+                                    | Mod::LALTMOD
+                                    | Mod::RALTMOD
+                                    | Mod::LGUIMOD
+                                    | Mod::RGUIMOD,
+                            )
+                        {
+                            voice.set_ptt_held(true);
+                            redraw = true;
+                            continue;
+                        }
+                        if let Event::KeyDown {
+                            scancode: Some(Key::T),
+                            keymod,
+                            repeat: false,
+                            ..
+                        } = e
+                            && in_session
+                            && (!g.capture || g.wants_pointer_lock())
+                            && !keymod.intersects(
+                                Mod::LSHIFTMOD
+                                    | Mod::RSHIFTMOD
+                                    | Mod::LCTRLMOD
+                                    | Mod::RCTRLMOD
+                                    | Mod::LALTMOD
+                                    | Mod::RALTMOD
+                                    | Mod::LGUIMOD
+                                    | Mod::RGUIMOD,
+                            )
+                        {
+                            voice.set_ptt_held(false);
+                            g.overlay(Page::Chat);
+                            mouse.set_relative_mouse_mode(&window, false);
+                            text.start(&window);
+                            redraw = true;
+                            continue;
+                        }
+                        if let Event::MouseButtonDown {
+                            mouse_btn: MouseButton::Left,
+                            x,
+                            y,
+                            ..
+                        } = e
+                            && !mouse.relative_mouse_mode(&window)
+                            && let Some(hud_action) = g.ui.hud_hit(x, y)
+                        {
+                            match hud_action {
+                                Action::ClickToPlay => {
+                                    if g.wants_pointer_lock() {
+                                        mouse.set_relative_mouse_mode(&window, true);
+                                    }
+                                }
+                                Action::Page(page) => {
+                                    voice.set_ptt_held(false);
+                                    g.overlay(page);
+                                    mouse.set_relative_mouse_mode(&window, false);
+                                    if page == Page::Chat {
+                                        text.start(&window);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            redraw = true;
+                            continue;
+                        }
+                    }
                     let command = match &e {
                         Event::KeyDown {
                             scancode: Some(Key::F1),
@@ -1168,6 +1287,16 @@ fn main() -> Result<()> {
                             }
                             Action::Fullscreen => window
                                 .set_fullscreen(window.fullscreen_state() == FullscreenType::Off)?,
+                            Action::CycleMic => {
+                                if let Err(err) = cycle_mic(&sdl, &mut lib, &mut voice) {
+                                    g.ui.toast(err.to_string());
+                                }
+                            }
+                            Action::ClickToPlay => {
+                                if g.wants_pointer_lock() {
+                                    mouse.set_relative_mouse_mode(&window, true);
+                                }
+                            }
                             _ => match g.perform(action, &mut lib, &video) {
                                 Ok(Some(next)) => {
                                     launch = Some(next);
@@ -1178,10 +1307,18 @@ fn main() -> Result<()> {
                             },
                         }
                         if g.ui.open() {
+                            voice.set_ptt_held(false);
                             mouse.set_relative_mouse_mode(&window, false);
-                        }
-                        if !g.ui.open() {
+                            if g.ui.page == Page::Chat {
+                                text.start(&window);
+                            } else if !chat.opened() {
+                                text.stop(&window);
+                            }
+                        } else {
                             lib.issue = None;
+                            if !chat.opened() {
+                                text.stop(&window);
+                            }
                         }
                         redraw = true;
                         if leave || dock_game {
@@ -1251,6 +1388,16 @@ fn main() -> Result<()> {
                                 leave = true;
                                 break;
                             }
+                            Some(Hit::CycleMic) => {
+                                if let Err(err) = cycle_mic(&sdl, &mut lib, &mut voice) {
+                                    lib.notice = err.to_string();
+                                }
+                                continue;
+                            }
+                            Some(Hit::TestMic) => {
+                                voice.toggle_test(&sdl, smoke, &lib.settings.prefs.mic_device_id);
+                                continue;
+                            }
                             _ => {}
                         }
                     }
@@ -1264,6 +1411,7 @@ fn main() -> Result<()> {
         }
         if dock_game && let Some(g) = game.as_mut() {
             docked = true;
+            voice.set_ptt_held(false);
             g.overlay(Page::Hidden);
             g.input = Input::default();
             chat.close();
@@ -1275,6 +1423,7 @@ fn main() -> Result<()> {
         }
         if leave {
             docked = false;
+            voice.stop_all();
             if let Some(mut g) = game.take() {
                 let result = g.player.save();
                 if let Err(e) = result {
@@ -1325,65 +1474,64 @@ fn main() -> Result<()> {
                 chat.close();
                 lib.settings.friends.focus(None);
                 text.stop(&window);
-                window.set_title(&format!(
-                    "{}   ·   Shift+Tab   Game menu",
-                    existing.title
-                ))?;
+                window.set_title(&format!("{}   ·   Shift+Tab   Game menu", existing.title))?;
                 redraw = true;
             } else {
+                voice.stop_all();
                 if docked && let Some(mut prev) = game.take() {
                     let _ = prev.player.save();
                     docked = false;
                 }
-            let mut join = if !next.mode.is_empty() {
-                iris_games::net::JoinOptions::for_settings(&lib.settings)
-            } else {
-                Default::default()
-            };
-            if !next.link.is_empty() {
-                join.game_link = Some(next.link.clone());
-            }
-            let fallback_id = next.package.id.clone();
-            let fallback_title = next.package.manifest.title.clone();
-            let fallback_mp = next.package.manifest.multiplayer;
-            let fallback_link = next.link.clone();
-            let fallback_mode = next.mode.clone();
-            match Game::new(
-                next,
-                &lib.settings.prefs.saves(&saves),
-                join,
-                &sdl,
-                smoke,
-                lib.settings.prefs.muted,
-            ) {
-                Ok(started) => {
-                    chat.close();
-                    lib.settings.friends.focus(None);
-                    text.stop(&window);
-                    window.set_title(&format!("{}   ·   Shift+Tab   Game menu", started.title))?;
-                    renderer.clear_game();
-                    docked = false;
-                    game = Some(started);
+                let mut join = if !next.mode.is_empty() {
+                    iris_games::net::JoinOptions::for_settings(&lib.settings)
+                } else {
+                    Default::default()
+                };
+                if !next.link.is_empty() {
+                    join.game_link = Some(next.link.clone());
                 }
-                Err(err) if !smoke => {
-                    if fallback_mp
-                        && (fallback_mode.starts_with("#join=")
-                            || fallback_mode.starts_with("#world="))
-                    {
-                        lib.report_session_issue(
-                            fallback_id,
-                            fallback_title,
-                            fallback_link,
-                            fallback_mode,
-                            err.to_string(),
-                        );
-                    } else {
-                        lib.notice = err.to_string();
+                let fallback_id = next.package.id.clone();
+                let fallback_title = next.package.manifest.title.clone();
+                let fallback_mp = next.package.manifest.multiplayer;
+                let fallback_link = next.link.clone();
+                let fallback_mode = next.mode.clone();
+                match Game::new(
+                    next,
+                    &lib.settings.prefs.saves(&saves),
+                    join,
+                    &sdl,
+                    smoke,
+                    lib.settings.prefs.muted,
+                ) {
+                    Ok(started) => {
+                        chat.close();
+                        lib.settings.friends.focus(None);
+                        text.stop(&window);
+                        window
+                            .set_title(&format!("{}   ·   Shift+Tab   Game menu", started.title))?;
+                        renderer.clear_game();
+                        docked = false;
+                        game = Some(started);
                     }
-                    redraw = true
+                    Err(err) if !smoke => {
+                        if fallback_mp
+                            && (fallback_mode.starts_with("#join=")
+                                || fallback_mode.starts_with("#world="))
+                        {
+                            lib.report_session_issue(
+                                fallback_id,
+                                fallback_title,
+                                fallback_link,
+                                fallback_mode,
+                                err.to_string(),
+                            );
+                        } else {
+                            lib.notice = err.to_string();
+                        }
+                        redraw = true
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
-            }
             }
         }
         let size = window.size();
@@ -1399,6 +1547,16 @@ fn main() -> Result<()> {
         {
             let status = active.player.status();
             let online = status.is_some();
+            voice.sync_session(&sdl, smoke, online, &lib.settings.prefs);
+            if online && !smoke {
+                for (bytes, seq, ts_ms) in voice.drain_outbound() {
+                    active.player.send_voice(&bytes, seq, ts_ms);
+                }
+                let incoming = active.player.drain_voice();
+                if !incoming.is_empty() {
+                    voice.receive_packets(incoming);
+                }
+            }
             if let Some(s) = status.as_ref() {
                 active.observe(s, &mut lib, focused && visible, &mut panel);
             }
@@ -1488,14 +1646,27 @@ fn main() -> Result<()> {
                     } else if active.ui.open()
                         || active.ui.timeout().is_some()
                         || (lib.settings.prefs.show_fps && active.fps > 0)
+                        || lib.settings.prefs.show_overlay_hint
+                        || (online && (lib.settings.prefs.hud_chat || voice.is_capturing()))
                     {
                         overlay::draw(
                             active,
                             &lib,
                             step_size,
                             &font,
-                            status.as_ref(),
-                            window.fullscreen_state() != FullscreenType::Off,
+                            overlay::HudContext {
+                                status: status.as_ref(),
+                                fullscreen: window.fullscreen_state() != FullscreenType::Off,
+                                focused: focused && visible,
+                                locked: focused && visible && mouse.relative_mouse_mode(&window),
+                                voice: overlay::VoiceSnapshot {
+                                    capturing: voice.is_capturing(),
+                                    local_talking: voice.local_talking(),
+                                    mic_level: voice.mic_level(),
+                                    mic_no_signal: voice.mic_no_signal(),
+                                },
+                                voice_error: voice.error.as_deref(),
+                            },
                         );
                         active.frame.flags |= 1;
                     }
@@ -1516,6 +1687,7 @@ fn main() -> Result<()> {
                     return Err(err);
                 }
                 chat.close();
+                voice.stop_all();
                 lib.settings.friends.focus(None);
                 lib.issue = None;
                 let failed = game.take();
@@ -1669,9 +1841,7 @@ fn main() -> Result<()> {
                     chat.frame(&lib, size, &font)
                 } else {
                     let mini_sub;
-                    let mini = if docked
-                        && let Some(active) = game.as_ref()
-                    {
+                    let mini = if docked && let Some(active) = game.as_ref() {
                         let st = active.player.status();
                         mini_sub = match st.as_ref() {
                             Some(s) => overlay::label(s),
@@ -1686,7 +1856,17 @@ fn main() -> Result<()> {
                     } else {
                         None
                     };
-                    Layout::new(size, &lib).frame_with_mini(&lib, &font, mini.as_ref())
+                    Layout::new(size, &lib).frame_with_mini(
+                        &lib,
+                        &font,
+                        mini.as_ref(),
+                        menu::MicTestInfo {
+                            active: voice.is_testing(),
+                            level: voice.mic_level(),
+                            no_signal: voice.mic_no_signal(),
+                            error: voice.error.as_deref(),
+                        },
+                    )
                 };
                 renderer.render(&frame, render_w, render_h, last_dpr)?;
                 redraw = false;
@@ -1696,6 +1876,7 @@ fn main() -> Result<()> {
             }
         }
         if quit_game {
+            voice.stop_all();
             if let Some(mut g) = game.take() {
                 let result = g.player.save();
                 lib.home()?;
@@ -1771,7 +1952,10 @@ mod tests {
         let lib = Library::new(temp.path().join("library"), true)?;
         let layout = Layout::new((1024, 680), &lib);
         let [mx, my, mw, mh] = layout.mini_rect();
-        assert_eq!(layout.hit_with_mini(mx + 20., my + mh / 2., &lib, false), None);
+        assert_eq!(
+            layout.hit_with_mini(mx + 20., my + mh / 2., &lib, false),
+            None
+        );
         assert_eq!(
             layout.hit_with_mini(mx + 20., my + mh / 2., &lib, true),
             Some(Hit::MiniExpand)

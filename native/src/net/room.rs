@@ -2,9 +2,17 @@ use super::announce::{
     Access, AllowedPeers, Publisher, decode_peer_proof, encode_peer_proof, sign_auth_proof,
     sign_identity_proof, verify_auth_proof,
 };
+use super::chat::{
+    ChatLog, ChatMessage, ChatWireMessage, SessionChatQueue, TYPE_CHAT, TYPE_CHAT_ACK,
+    decode_chat_ack, decode_chat_packet, encode_chat_ack, encode_chat_packet,
+};
 use super::codec::{self, Codec, half, packet};
+use super::voice::{
+    MAX_VOICE_INBOX, TYPE_VOICE, VoicePacket, VoiceRateLimiter, decode_voice_packet,
+    encode_voice_packet,
+};
 use super::{
-    Inbox, MAX_MESH_PEERS, MAX_MESSAGE, MAX_PEERS, PORT, PeerInfo, Status,
+    ControlOut, Inbox, MAX_MESH_PEERS, MAX_MESSAGE, MAX_PEERS, PORT, PeerInfo, Status,
     world::{World, parse_peer},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +22,7 @@ use fips_core::{
 };
 use nostr::{Event, Keys, PublicKey};
 use rand::RngCore;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU16, Ordering},
@@ -38,6 +46,7 @@ const AUTH_NONCE_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING_AUTH: usize = 64;
 const ANNOUNCE_HEARTBEAT: Duration = Duration::from_secs(45);
 const ANNOUNCE_DEBOUNCE: Duration = Duration::from_millis(500);
+const SPEAKING_BADGE_TTL: Duration = Duration::from_millis(380);
 
 pub(super) struct RoomOptions {
     pub access: Access,
@@ -107,6 +116,12 @@ pub(super) struct Room<'a> {
     endpoint: &'a FipsEndpoint,
     status: &'a watch::Sender<Status>,
     inbox: Arc<Mutex<Inbox>>,
+    chat_log: Arc<Mutex<ChatLog>>,
+    voice_inbox: Arc<Mutex<VecDeque<VoicePacket>>>,
+    chat_queue: SessionChatQueue,
+    voice_limiter: VoiceRateLimiter,
+    speaking_peers: HashMap<u16, Instant>,
+    epoch_start: Instant,
     tag: [u8; 16],
     tag_hex: String,
     local_addr: String,
@@ -138,6 +153,8 @@ impl<'a> Room<'a> {
         endpoint: &'a FipsEndpoint,
         status: &'a watch::Sender<Status>,
         inbox: Arc<Mutex<Inbox>>,
+        chat_log: Arc<Mutex<ChatLog>>,
+        voice_inbox: Arc<Mutex<VecDeque<VoicePacket>>>,
         host: Option<PeerIdentity>,
         tag: [u8; 16],
         local_addr: String,
@@ -159,6 +176,12 @@ impl<'a> Room<'a> {
             endpoint,
             status,
             inbox,
+            chat_log,
+            voice_inbox,
+            chat_queue: SessionChatQueue::default(),
+            voice_limiter: VoiceRateLimiter::default(),
+            speaking_peers: HashMap::new(),
+            epoch_start: Instant::now(),
             tag,
             tag_hex,
             local_addr,
@@ -358,6 +381,7 @@ impl<'a> Room<'a> {
     pub async fn run(
         &mut self,
         mut outgoing: mpsc::Receiver<Vec<u8>>,
+        mut control_rx: mpsc::Receiver<ControlOut>,
         mut stop: oneshot::Receiver<()>,
     ) -> Result<()> {
         let receiver = self.endpoint.register_service_receiver(PORT).await?;
@@ -389,6 +413,10 @@ impl<'a> Room<'a> {
                     None => break,
                     Some(bytes) => self.send(&bytes).await?,
                 },
+                cmd = control_rx.recv() => match cmd {
+                    None => {}
+                    Some(cmd) => self.handle_control_out(cmd).await,
+                },
                 n = receiver.recv_batch_into(&mut batch, 32) => {
                     n.context("Multiplayer service stopped.")?;
                     for message in batch.drain(..) {
@@ -400,6 +428,107 @@ impl<'a> Room<'a> {
             }
         }
         Ok(())
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch_start.elapsed().as_millis() as u64
+    }
+
+    fn sync_speaking(&self) {
+        let mut ids: Vec<u16> = self.speaking_peers.keys().copied().collect();
+        ids.sort_unstable();
+        if self.status.borrow().speaking_peers != ids {
+            self.status.send_modify(|s| s.speaking_peers = ids);
+        }
+    }
+
+    fn record_speaking(&mut self, peer_id: u16) {
+        let inserted = self
+            .speaking_peers
+            .insert(peer_id, Instant::now())
+            .is_none();
+        if inserted {
+            self.sync_speaking();
+        }
+    }
+
+    fn push_voice_packet(&self, pkt: VoicePacket) {
+        let mut inbox = self.voice_inbox.lock().unwrap();
+        while inbox.len() >= MAX_VOICE_INBOX {
+            inbox.pop_front();
+        }
+        inbox.push_back(pkt);
+    }
+
+    async fn send_chat_tracked(&mut self, to: PeerIdentity, id: &str, pkt: Vec<u8>) {
+        let target_key = xonly_addr(to);
+        let now_ms = self.now_ms();
+        self.chat_queue
+            .track_send(&target_key, id, pkt.clone(), now_ms);
+        let _ = self.endpoint.send_datagram(to, PORT, PORT, pkt).await;
+    }
+
+    async fn handle_control_out(&mut self, cmd: ControlOut) {
+        if self.peers.is_empty() {
+            return;
+        }
+        let status = self.status.borrow().clone();
+        if !status.connected {
+            return;
+        }
+        match cmd {
+            ControlOut::Chat { id, text, name } => {
+                let peer_id = if status.role == 1 {
+                    Some(0)
+                } else {
+                    Some((status.peer_id & 0xffff) as u16)
+                };
+                let Some(pkt) = encode_chat_packet(
+                    &self.tag,
+                    &ChatWireMessage {
+                        id: id.clone(),
+                        text,
+                        peer_id,
+                        name,
+                    },
+                ) else {
+                    return;
+                };
+                if let Some(host) = self.host {
+                    self.send_chat_tracked(host, &id, pkt).await;
+                } else {
+                    let targets: Vec<PeerIdentity> = self.peers.iter().map(|p| p.key).collect();
+                    for target in targets {
+                        self.send_chat_tracked(target, &id, pkt.clone()).await;
+                    }
+                }
+            }
+            ControlOut::Voice {
+                bytes,
+                seq,
+                timestamp_ms,
+            } => {
+                let peer_id = if status.role == 1 {
+                    0
+                } else {
+                    (status.peer_id & 0xffff) as u16
+                };
+                let Some(pkt) = encode_voice_packet(&self.tag, peer_id, seq, timestamp_ms, &bytes)
+                else {
+                    return;
+                };
+                if let Some(host) = self.host {
+                    let _ = self.endpoint.send_datagram(host, PORT, PORT, pkt).await;
+                } else {
+                    for peer in &self.peers {
+                        let _ = self
+                            .endpoint
+                            .send_datagram(peer.key, PORT, PORT, pkt.clone())
+                            .await;
+                    }
+                }
+            }
+        }
     }
 
     async fn dispatch(&mut self, key: PeerIdentity, data: &[u8]) -> Result<()> {
@@ -713,6 +842,161 @@ impl<'a> Room<'a> {
                     }
                 }
             }
+            TYPE_CHAT_ACK => {
+                if let Some(id) = decode_chat_ack(body) {
+                    self.chat_queue.ack(&xonly_addr(key), &id);
+                }
+            }
+            TYPE_CHAT => {
+                let Some(decoded) = decode_chat_packet(body) else {
+                    return Ok(());
+                };
+                let from_addr = xonly_addr(key);
+                let now_ms = self.now_ms();
+                if let Some(ack) = encode_chat_ack(&self.tag, &decoded.id) {
+                    let _ = self.endpoint.send_datagram(key, PORT, PORT, ack).await;
+                }
+                let created_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                if self.host.is_some() {
+                    let my_id = (self.status.borrow().peer_id & 0xffff) as u16;
+                    let sender_id = decoded.peer_id.unwrap_or(0);
+                    if sender_id == my_id {
+                        return Ok(());
+                    }
+                    let dedup_key = format!("{from_addr}:{sender_id}");
+                    if self.chat_queue.is_duplicate(&dedup_key, &decoded.id) {
+                        return Ok(());
+                    }
+                    if !self.chat_queue.allow_inbound(&dedup_key, now_ms) {
+                        return Ok(());
+                    }
+                    self.chat_queue.mark_seen(&dedup_key, &decoded.id);
+                    let is_host = sender_id == 0;
+                    let roster_entry = self.client_roster.get(&sender_id);
+                    let pubkey = roster_entry.and_then(|r| r.pubkey.clone());
+                    let fallback = roster_entry.map(|r| r.name.clone()).unwrap_or_else(|| {
+                        peer_display_name(sender_id, pubkey.as_deref(), is_host)
+                    });
+                    let msg = ChatMessage {
+                        id: decoded.id,
+                        peer_id: sender_id,
+                        pubkey,
+                        is_host,
+                        name: decoded.name.unwrap_or(fallback),
+                        text: decoded.text,
+                        mine: false,
+                        created_at,
+                    };
+                    let seq = self.chat_log.lock().unwrap().push(msg);
+                    self.status.send_modify(|s| s.chat_seq = seq);
+                } else {
+                    if self.chat_queue.is_duplicate(&from_addr, &decoded.id) {
+                        return Ok(());
+                    }
+                    if !self.chat_queue.allow_inbound(&from_addr, now_ms) {
+                        return Ok(());
+                    }
+                    self.chat_queue.mark_seen(&from_addr, &decoded.id);
+                    let peer_id = self.peers[index].id;
+                    let pubkey = self.peers[index].pubkey.clone();
+                    let is_mesh = self.world.as_ref().is_some_and(|w| !w.elected);
+                    let fallback = if is_mesh {
+                        format!("Player {peer_id}")
+                    } else {
+                        peer_display_name(peer_id, pubkey.as_deref(), false)
+                    };
+                    let msg = ChatMessage {
+                        id: decoded.id.clone(),
+                        peer_id,
+                        pubkey,
+                        is_host: false,
+                        name: decoded.name.clone().unwrap_or(fallback),
+                        text: decoded.text.clone(),
+                        mine: false,
+                        created_at,
+                    };
+                    let seq = self.chat_log.lock().unwrap().push(msg);
+                    self.status.send_modify(|s| s.chat_seq = seq);
+                    if !is_mesh
+                        && self.peers.len() > 1
+                        && let Some(relay_pkt) = encode_chat_packet(
+                            &self.tag,
+                            &ChatWireMessage {
+                                id: decoded.id.clone(),
+                                text: decoded.text,
+                                peer_id: Some(peer_id),
+                                name: decoded.name,
+                            },
+                        )
+                    {
+                        let targets: Vec<PeerIdentity> = self
+                            .peers
+                            .iter()
+                            .filter(|p| p.key.pubkey_bytes() != key.pubkey_bytes())
+                            .map(|p| p.key)
+                            .collect();
+                        for target in targets {
+                            self.send_chat_tracked(target, &decoded.id, relay_pkt.clone())
+                                .await;
+                        }
+                    }
+                }
+            }
+            TYPE_VOICE => {
+                let Some(decoded) = decode_voice_packet(body) else {
+                    return Ok(());
+                };
+                let from_addr = xonly_addr(key);
+                let now_ms = self.now_ms();
+                if self.host.is_some() {
+                    let my_id = (self.status.borrow().peer_id & 0xffff) as u16;
+                    if decoded.peer_id == my_id {
+                        return Ok(());
+                    }
+                    let rate_key = format!("{from_addr}:{}", decoded.peer_id);
+                    if !self.voice_limiter.allow(&rate_key, now_ms) {
+                        return Ok(());
+                    }
+                    self.record_speaking(decoded.peer_id);
+                    self.push_voice_packet(decoded);
+                } else {
+                    if !self.voice_limiter.allow(&from_addr, now_ms) {
+                        return Ok(());
+                    }
+                    let peer_id = self.peers[index].id;
+                    let is_mesh = self.world.as_ref().is_some_and(|w| !w.elected);
+                    let auth_pkt = VoicePacket {
+                        peer_id,
+                        seq: decoded.seq,
+                        timestamp_ms: decoded.timestamp_ms,
+                        bytes: decoded.bytes,
+                    };
+                    self.record_speaking(peer_id);
+                    self.push_voice_packet(auth_pkt.clone());
+                    if !is_mesh
+                        && self.peers.len() > 1
+                        && let Some(relay) = encode_voice_packet(
+                            &self.tag,
+                            peer_id,
+                            auth_pkt.seq,
+                            auth_pkt.timestamp_ms,
+                            &auth_pkt.bytes,
+                        )
+                    {
+                        for other in &self.peers {
+                            if other.key.pubkey_bytes() != key.pubkey_bytes() {
+                                let _ = self
+                                    .endpoint
+                                    .send_datagram(other.key, PORT, PORT, relay.clone())
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
             codec::DATA if (1..=901).contains(&body.len()) => {
                 let peer_id = self.peers[index].id;
                 self.inbox
@@ -759,6 +1043,12 @@ impl<'a> Room<'a> {
 
     async fn remove(&mut self, index: usize) -> Result<()> {
         let peer = self.peers.swap_remove(index);
+        let addr = xonly_addr(peer.key);
+        self.chat_queue.drop_peer(&addr);
+        self.voice_limiter.drop_peer(&addr);
+        if self.speaking_peers.remove(&peer.id).is_some() {
+            self.sync_speaking();
+        }
         self.inbox.lock().unwrap().push(peer.id, 2, 0, &[])?;
         self.sync_roster();
         self.try_direct().await;
@@ -944,6 +1234,19 @@ impl<'a> Room<'a> {
 
     async fn tick(&mut self) -> Result<()> {
         self.tick_world().await?;
+        let now_ms = self.now_ms();
+        let chat_retries = self.chat_queue.poll_retransmits(now_ms);
+        for (target_addr, pkt) in chat_retries {
+            if let Some(peer) = self.peers.iter().find(|p| xonly_addr(p.key) == target_addr) {
+                let _ = self.endpoint.send_datagram(peer.key, PORT, PORT, pkt).await;
+            }
+        }
+        let before_speaking = self.speaking_peers.len();
+        self.speaking_peers
+            .retain(|_, seen| seen.elapsed() <= SPEAKING_BADGE_TTL);
+        if self.speaking_peers.len() != before_speaking {
+            self.sync_speaking();
+        }
         let current_max = self.max_players.load(Ordering::Relaxed).clamp(2, 64);
         if current_max != self.last_max_players {
             self.last_max_players = current_max;

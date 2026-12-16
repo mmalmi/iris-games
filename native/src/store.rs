@@ -131,14 +131,14 @@ pub(crate) fn select_latest_blossom_servers(events: &[Event], author: PublicKey)
     let mut out = Vec::new();
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
-        if slice.len() >= 2 && slice[0] == "server" {
-            if let Some(url) = sanitize_blossom_server_url(&slice[1]) {
-                if seen.insert(url.clone()) {
-                    out.push(url);
-                    if out.len() >= MAX_AUTHOR_BLOSSOM_SERVERS {
-                        break;
-                    }
-                }
+        if slice.len() >= 2
+            && slice[0] == "server"
+            && let Some(url) = sanitize_blossom_server_url(&slice[1])
+            && seen.insert(url.clone())
+        {
+            out.push(url);
+            if out.len() >= MAX_AUTHOR_BLOSSOM_SERVERS {
+                break;
             }
         }
     }

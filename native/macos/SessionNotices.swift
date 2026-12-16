@@ -95,6 +95,16 @@ final class SessionNotices {
       activate: open, interactive: !playing)
   }
 
+  func sessionChat(in window: NSWindow, playing: Bool, open: @escaping () -> Void) {
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now - lastMessage >= 5 else { return }
+    lastMessage = now
+    show(
+      "New chat message", icon: "bubble.left.fill", in: window,
+      detail: playing && window.isKeyWindow ? "Session chat  ·  Press T" : "Iris Games  ·  Open chat",
+      activate: open, interactive: !playing)
+  }
+
   func show(
     _ text: String, icon: String, in window: NSWindow, detail: String? = nil,
     activate: (() -> Void)? = nil, interactive: Bool = false

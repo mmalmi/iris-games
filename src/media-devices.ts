@@ -17,11 +17,17 @@ export interface MediaIndicatorState {
   camSources: ReadonlySet<MediaConsumer>
   /** True when at least one active mic consumer is currently unmuted / transmitting. */
   transmitting: boolean
+  /** Normalized 0..1 live microphone input level reported by active voice capture. */
+  micLevel: number
+  /** True when active microphone capture detects persistent dead-zero signal. */
+  micNoSignal: boolean
 }
 
 interface MicOwnerEntry {
   muted: boolean
   talking?: boolean
+  level?: number
+  noSignal?: boolean
   onEnded?: () => void
   onStreamChanged?: (stream: MediaStream) => void
 }
@@ -41,12 +47,18 @@ function makeIndicator(): MediaIndicatorState {
   const camSources = new Set(camOwners)
   const micActive = micSources.size > 0
   let transmitting = false
+  let micLevel = 0
+  let micNoSignal = false
   if (micActive) {
     const unmuted = [...micOwners.values()].filter((o) => !o.muted)
     if (currentMicMode === 'ptt') {
       transmitting = unmuted.length > 0 && pttHeld
     } else {
       transmitting = unmuted.some((o) => o.talking !== false)
+    }
+    for (const o of unmuted) {
+      if (typeof o.level === 'number' && o.level > micLevel) micLevel = o.level
+      if (o.noSignal) micNoSignal = true
     }
   }
   return {
@@ -56,6 +68,8 @@ function makeIndicator(): MediaIndicatorState {
     micSources,
     camSources,
     transmitting,
+    micLevel,
+    micNoSignal,
   }
 }
 
@@ -102,6 +116,21 @@ export function setMicConsumerTalking(consumer: MediaConsumer, talking: boolean)
   if (!entry || entry.talking === talking) return
   entry.talking = talking
   emitIndicator()
+}
+
+export function setMicConsumerSignal(consumer: MediaConsumer, level: number, noSignal: boolean) {
+  const entry = micOwners.get(consumer)
+  if (!entry) return
+  const clamped = Math.round(Math.max(0, Math.min(1, level)) * 100) / 100
+  if (entry.level === clamped && Boolean(entry.noSignal) === noSignal) return
+  entry.level = clamped
+  entry.noSignal = noSignal
+  emitIndicator()
+}
+
+export function normalizeMicRms(rms: number): number {
+  if (!Number.isFinite(rms) || rms <= 0.0002) return 0
+  return Math.min(1, Math.sqrt(rms / 0.12))
 }
 
 export async function listAudioInputDevices(): Promise<{

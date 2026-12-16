@@ -4,7 +4,10 @@ use crate::{
     address::{format_share_invite, normalize_stored_link, parse_invite},
     app::{Player, resolve},
     frame::Frame,
-    net::{Access, HostOptions, JoinOptions},
+    net::{
+        Access, HostOptions, JoinOptions,
+        voice::{MAX_VOICE_BYTES, VoicePacket},
+    },
     package::{MAX_IMAGE, MAX_MODULE, MAX_PACK, MAX_TOTAL, Package, manifest},
     renderer::Renderer,
 };
@@ -12,6 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_char, c_void},
     io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -25,6 +29,7 @@ struct Game {
     title: String,
     renderer: Renderer,
     frame: Frame,
+    voice_queue: VecDeque<VoicePacket>,
 }
 type Text = *mut c_char;
 
@@ -204,6 +209,7 @@ unsafe extern "C" fn ig_open(
             link,
             renderer: Renderer::new(surface, &instance, &font)?,
             frame: Frame::default(),
+            voice_queue: VecDeque::new(),
         })))
     });
     match result {
@@ -297,11 +303,102 @@ unsafe extern "C" fn ig_status(game: *mut Game, players: bool) -> Text {
                 "playerRows":players.then(|| game.player.players()),
                 "roster":s.peers, "invite":invite, "maxPlayers":s.max_players,
                 "world":s.world, "hosting":s.role == 1 && !s.world, "listed":s.listed,
-                "rttMs":s.rtt_ms, "direct":s.direct
+                "rttMs":s.rtt_ms, "direct":s.direct,
+                "speakingPeers":s.speaking_peers, "chatSeq":s.chat_seq
             })
         }))
     });
     text(status.unwrap_or(Value::Null).to_string())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ig_chat_messages(game: *const Game) -> Text {
+    let result = guard(|| {
+        let game = unsafe { &*game };
+        let (seq, messages) = game.player.chat_messages();
+        Ok(json!({ "seq": seq, "messages": messages }))
+    });
+    text(
+        result
+            .unwrap_or_else(|e| json!({ "error": e.to_string(), "seq": 0, "messages": [] }))
+            .to_string(),
+    )
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ig_send_chat(
+    game: *const Game,
+    body: *const c_char,
+    name: *const c_char,
+) -> Text {
+    let result = guard(|| {
+        let game = unsafe { &*game };
+        let body = unsafe { string(body)? };
+        let display = if name.is_null() {
+            None
+        } else {
+            let s = unsafe { string(name)? };
+            (!s.is_empty()).then_some(s)
+        };
+        match game.player.send_chat(body, display) {
+            Some(msg) => Ok(json!({ "message": msg })),
+            None => Ok(json!({ "error": "Could not send message." })),
+        }
+    });
+    text(
+        result
+            .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+            .to_string(),
+    )
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ig_send_voice(
+    game: *const Game,
+    opus: *const u8,
+    len: u32,
+    seq: u32,
+    ts_ms: u32,
+) {
+    let _ = guard(|| {
+        if game.is_null() || opus.is_null() || len == 0 || len as usize > MAX_VOICE_BYTES {
+            return Ok(());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(opus, len as usize) };
+        unsafe { &*game }.player.send_voice(bytes, seq, ts_ms);
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ig_pop_voice(game: *mut Game, meta: *mut i32, buf: *mut u8, cap: u32) -> i32 {
+    guard(|| {
+        if game.is_null() || meta.is_null() || buf.is_null() || cap == 0 {
+            return Ok(0);
+        }
+        let game = unsafe { &mut *game };
+        if game.voice_queue.is_empty() {
+            for pkt in game.player.drain_voice() {
+                game.voice_queue.push_back(pkt);
+            }
+        }
+        let Some(pkt) = game.voice_queue.pop_front() else {
+            return Ok(0);
+        };
+        let len = pkt.bytes.len();
+        if len == 0 || len > cap as usize {
+            return Ok(0);
+        }
+        unsafe {
+            let header = std::slice::from_raw_parts_mut(meta, 3);
+            header[0] = i32::from(pkt.peer_id);
+            header[1] = pkt.seq as i32;
+            header[2] = pkt.timestamp_ms as i32;
+            ptr::copy_nonoverlapping(pkt.bytes.as_ptr(), buf, len);
+        }
+        Ok(len as i32)
+    })
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]

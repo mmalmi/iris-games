@@ -72,18 +72,22 @@ try {
   console.log(localRelay)
   const invite = host ? null : (await createInterface({ input: process.stdin })[Symbol.asyncIterator]().next()).value
   const created = await page.evaluate(async ({invite, mode}) => {
+    window.chats = []
+    window.voices = []
+    const onChat = (msg) => window.chats.push(msg)
+    const onVoice = (pkt) => window.voices.push(Array.from(pkt.bytes))
     if (mode === 'mesh' || mode === 'elected') {
       const { SandboxMeshNet, SandboxElectedNet, createWorldTarget, formatWorldHash } =
         await import('/src/sandbox/world-room.ts')
       const World = mode === 'mesh' ? SandboxMeshNet : SandboxElectedNet
       const target = createWorldTarget()
-      const net = window.session = new World(target, { onStatus() {}, onRoleChanged() {} })
+      const net = window.session = new World(target, { onStatus() {}, onRoleChanged() {}, onChat, onVoice })
       const { seed } = await net.start()
       return [formatWorldHash(target), String(seed >>> 0)].join(' ')
     }
 
     const { SandboxNet, parseJoin, formatJoin } = await import('/src/sandbox/net.ts')
-    const net = window.session = new SandboxNet(invite ? 2 : 1, { onStatus() {} })
+    const net = window.session = new SandboxNet(invite ? 2 : 1, { onStatus() {}, onChat, onVoice })
     if (!invite) return formatJoin(await net.host(0xfabc1234))
     const { seed } = await net.join(parseJoin(invite))
     if ((seed >>> 0) !== 0xfabc1234) throw Error('Wrong seed')
@@ -94,6 +98,13 @@ try {
   await page.evaluate(() => window.session.sendOutbox([
     { target: 65535, reliable: false, channel: 37, payload: new Uint8Array(5).fill(41) },
   ]))
+  await page.waitForFunction(() =>
+    window.chats.some(c => c.text === 'native-chat-ping') &&
+    window.voices.some(v => v.length === 4 && v[0] === 0xf8 && v[1] === 0xaa && v[2] === 0xbb && v[3] === 0xcc))
+  await page.evaluate(() => {
+    window.session.sendChat('web-chat-pong', 'Browser')
+    window.session.sendVoice(new Uint8Array([0xf8, 0x11, 0x22, 0x33]), 1, 1020)
+  })
   // Wait for the native side to confirm delivery before stopping the test seed.
   await page.waitForFunction(() => window.session.drainInbox().some(m => m.kind === 0 && m.flags === 37 && m.payload[0] === 42))
   await page.evaluate(() => window.session.close())

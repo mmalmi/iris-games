@@ -9,6 +9,19 @@ import {
   PUBLIC_SOCIAL_ROOT,
 } from '../src/publisher-trust.ts'
 import { buildSessionEvent, selectSessions } from '../src/sandbox/lobby.ts'
+import {
+  TYPE_CHAT,
+  TYPE_CHAT_ACK,
+  decodeChatAck,
+  decodeChatPacket,
+  encodeChatAck,
+  encodeChatPacket,
+} from '../src/sandbox/session-chat.ts'
+import {
+  TYPE_VOICE,
+  decodeVoicePacket,
+  encodeVoicePacket,
+} from '../src/sandbox/session-voice.ts'
 import { searchAddress } from '../src/search-address.ts'
 import { OFFICIAL_PUBLISHER, shelf } from '../src/shelf.ts'
 import {
@@ -54,6 +67,25 @@ interface ParityVectors {
   diversity: {
     items: { id: string; author: string; title: string; score: number; updatedAt: number }[]
     expectedOrder: string[]
+  }
+  sessionChat: {
+    tagHex: string
+    id: string
+    peerId: number
+    rawName: string
+    expectedName: string
+    rawText: string
+    expectedText: string
+    expectedType: number
+    expectedAckType: number
+  }
+  sessionVoice: {
+    tagHex: string
+    peerId: number
+    seq: number
+    timestampMs: number
+    opusHex: string
+    expectedPacketHex: string
   }
 }
 
@@ -120,4 +152,43 @@ test('web publisher/title diversity ordering matches shared web/native parity ve
     })),
   )
   assert.deepEqual(ordered, vectors.diversity.expectedOrder)
+})
+
+test('web session chat and voice wire formats match shared web/native parity vectors', () => {
+  const c = vectors.sessionChat
+  const chatTag = Uint8Array.from(Buffer.from(c.tagHex, 'hex'))
+  const pkt = encodeChatPacket(chatTag, {
+    id: c.id,
+    peerId: c.peerId,
+    name: c.rawName,
+    text: c.rawText,
+  })
+  assert.ok(pkt)
+  assert.equal(pkt[16], TYPE_CHAT)
+  assert.equal(TYPE_CHAT, c.expectedType)
+  const decoded = decodeChatPacket(pkt.subarray(17))
+  assert.ok(decoded)
+  assert.equal(decoded.id, c.id)
+  assert.equal(decoded.peerId, c.peerId)
+  assert.equal(decoded.name, c.expectedName)
+  assert.equal(decoded.text, c.expectedText)
+  const ack = encodeChatAck(chatTag, c.id)
+  assert.ok(ack)
+  assert.equal(ack[16], TYPE_CHAT_ACK)
+  assert.equal(TYPE_CHAT_ACK, c.expectedAckType)
+  assert.equal(decodeChatAck(ack.subarray(17)), c.id)
+
+  const v = vectors.sessionVoice
+  const voiceTag = Uint8Array.from(Buffer.from(v.tagHex, 'hex'))
+  const opus = Uint8Array.from(Buffer.from(v.opusHex, 'hex'))
+  const vpkt = encodeVoicePacket(voiceTag, v.peerId, v.seq, v.timestampMs, opus)
+  assert.ok(vpkt)
+  assert.equal(vpkt[16], TYPE_VOICE)
+  assert.equal(Buffer.from(vpkt).toString('hex'), v.expectedPacketHex)
+  const vdec = decodeVoicePacket(vpkt.subarray(17))
+  assert.ok(vdec)
+  assert.equal(vdec.peerId, v.peerId)
+  assert.equal(vdec.seq, v.seq)
+  assert.equal(vdec.timestampMs, v.timestampMs)
+  assert.equal(Buffer.from(vdec.bytes).toString('hex'), v.opusHex)
 })

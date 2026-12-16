@@ -183,9 +183,9 @@ test('prompts notification permission once on first chat open, notifies in backg
     await second.goto(inviteHref)
     await expect(second.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
     await page.keyboard.press('t')
-    await expect(page.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('dialog', { name: 'Chat' }).getByText('2 players', { exact: true })).toBeVisible({ timeout: 10_000 })
     await second.keyboard.press('t')
-    await expect(second.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
+    await expect(second.getByRole('dialog', { name: 'Chat' }).getByText('2 players', { exact: true })).toBeVisible({ timeout: 10_000 })
 
     // While in foreground, incoming messages do NOT trigger OS notifications.
     await second.getByLabel('Chat message').fill('foreground message')
@@ -301,7 +301,7 @@ test('clicking a background chat notification from a docked game expands the gam
     await second.goto(inviteHref)
     await expect(second.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
     await second.keyboard.press('t')
-    await expect(second.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
+    await expect(second.getByRole('dialog', { name: 'Chat' }).getByText('2 players', { exact: true })).toBeVisible({ timeout: 10_000 })
 
     // Return to Store so Star Catch stays alive docked in the corner mini-player.
     await page.keyboard.press('Shift+Tab')

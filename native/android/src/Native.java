@@ -11,5 +11,9 @@ final class Native {
     static native int frame(long handle, ByteBuffer input, float dt, int width, int height, float scale);
     static native void mix(long handle, ByteBuffer pcm, int frames);
     static native byte[] status(long handle, boolean players);
+    static native byte[] chatMessages(long handle);
+    static native byte[] sendChat(long handle, String text, String name);
+    static native void sendVoice(long handle, byte[] opus, int len, int seq, int tsMs);
+    static native int popVoice(long handle, int[] meta, byte[] buf);
     static native void close(long handle);
 }

@@ -6,7 +6,9 @@ import {
   acquireMic,
   listAudioInputDevices,
   mediaIndicator,
+  normalizeMicRms,
   releaseMic,
+  setMicConsumerSignal,
   setMicConsumerTalking,
   setPreferredMicDeviceId,
   setPttHeld,
@@ -322,6 +324,16 @@ describe('unsigned FIPS multiplayer voice chat', () => {
       assert.equal(get(mediaIndicator).transmitting, true)
       setMicConsumerTalking('voice', false)
       assert.equal(get(mediaIndicator).transmitting, false)
+
+      // Signal level & zero-signal warning propagate cleanly and reset on release.
+      assert.equal(normalizeMicRms(0), 0)
+      assert.ok(normalizeMicRms(0.03) > 0.45 && normalizeMicRms(0.03) < 0.55)
+      setMicConsumerSignal('voice', 0, true)
+      assert.equal(get(mediaIndicator).micLevel, 0)
+      assert.equal(get(mediaIndicator).micNoSignal, true)
+      setMicConsumerSignal('voice', 0.62, false)
+      assert.equal(get(mediaIndicator).micLevel, 0.62)
+      assert.equal(get(mediaIndicator).micNoSignal, false)
 
       // Live device switch acquires the new device, notifies consumer, stops old stream, never triggers onEnded.
       await setPreferredMicDeviceId('mic-usb')

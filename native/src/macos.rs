@@ -5,7 +5,10 @@ use crate::{
     app::{Player, resolve},
     audio::Mixer,
     frame::Frame,
-    net::{Access, HostOptions, JoinOptions},
+    net::{
+        Access, HostOptions, JoinOptions,
+        voice::{MAX_VOICE_BYTES, VoicePacket},
+    },
     package::Package,
     renderer::Renderer,
 };
@@ -13,6 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -24,6 +28,7 @@ struct Window {
     player: Player,
     renderer: Renderer,
     frame: Frame,
+    voice_queue: VecDeque<VoicePacket>,
 }
 type Audio = Arc<Mutex<Mixer>>;
 type Text = *mut c_char;
@@ -138,6 +143,7 @@ unsafe extern "C" fn iris_open(
             player,
             renderer,
             frame: Frame::default(),
+            voice_queue: VecDeque::new(),
         })))
     });
     match result {
@@ -174,12 +180,7 @@ unsafe extern "C" fn iris_frame(
     }))
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn iris_redraw(
-    window: *mut Window,
-    width: u32,
-    height: u32,
-    scale: f32,
-) -> Text {
+unsafe extern "C" fn iris_redraw(window: *mut Window, width: u32, height: u32, scale: f32) -> Text {
     error(guard(|| {
         let win = unsafe { &mut *window };
         if win.frame.flags & 1 == 0 {
@@ -206,10 +207,110 @@ unsafe extern "C" fn iris_status(window: *const Window, players: bool) -> Text {
             "direct": s.direct,
             "role": s.role,
             "roster": s.peers,
+            "speakingPeers": s.speaking_peers,
+            "chatSeq": s.chat_seq,
             "playerRows": players.then(|| player.players()),
         })
     });
     owned(status.to_string())
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_chat_messages(window: *const Window) -> Text {
+    let result = guard(|| {
+        let win = unsafe { &*window };
+        let (seq, messages) = win.player.chat_messages();
+        Ok(json!({ "seq": seq, "messages": messages }))
+    });
+    owned(
+        result
+            .unwrap_or_else(|e| json!({ "error": e.to_string(), "seq": 0, "messages": [] }))
+            .to_string(),
+    )
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_send_chat(
+    window: *const Window,
+    text: *const c_char,
+    name: *const c_char,
+) -> Text {
+    let result = guard(|| {
+        let win = unsafe { &*window };
+        let text = unsafe { string(text)? };
+        let display_name = if name.is_null() {
+            None
+        } else {
+            let s = unsafe { string(name)? };
+            (!s.is_empty()).then_some(s)
+        };
+        match win.player.send_chat(text, display_name) {
+            Some(msg) => Ok(json!({ "message": msg })),
+            None => Ok(json!({ "error": "Could not send message." })),
+        }
+    });
+    owned(
+        result
+            .unwrap_or_else(|e| json!({ "error": e.to_string() }))
+            .to_string(),
+    )
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_send_voice(
+    window: *const Window,
+    opus: *const u8,
+    len: u32,
+    seq: u32,
+    ts_ms: u32,
+) {
+    let _ = guard(|| {
+        if window.is_null() || opus.is_null() || len == 0 || len as usize > MAX_VOICE_BYTES {
+            return Ok(());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(opus, len as usize) };
+        unsafe { &*window }.player.send_voice(bytes, seq, ts_ms);
+        Ok(())
+    });
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_pop_voice(
+    window: *mut Window,
+    peer_id: *mut u16,
+    seq: *mut u32,
+    ts_ms: *mut u32,
+    buf: *mut u8,
+    cap: u32,
+) -> i32 {
+    guard(|| {
+        if window.is_null() || buf.is_null() || cap == 0 {
+            return Ok(0);
+        }
+        let win = unsafe { &mut *window };
+        if win.voice_queue.is_empty() {
+            for pkt in win.player.drain_voice() {
+                win.voice_queue.push_back(pkt);
+            }
+        }
+        let Some(pkt) = win.voice_queue.pop_front() else {
+            return Ok(0);
+        };
+        let len = pkt.bytes.len();
+        if len == 0 || len > cap as usize {
+            return Ok(0);
+        }
+        unsafe {
+            if !peer_id.is_null() {
+                *peer_id = pkt.peer_id;
+            }
+            if !seq.is_null() {
+                *seq = pkt.seq;
+            }
+            if !ts_ms.is_null() {
+                *ts_ms = pkt.timestamp_ms;
+            }
+            ptr::copy_nonoverlapping(pkt.bytes.as_ptr(), buf, len);
+        }
+        Ok(len as i32)
+    })
+    .unwrap_or(0)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_host(

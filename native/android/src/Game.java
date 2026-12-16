@@ -1,18 +1,25 @@
 package to.iris.games;
 
+import android.Manifest;
 import android.app.*;
 import android.content.*;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Typeface;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.view.inputmethod.InputMethodManager;
 import android.os.*;
 import android.view.*;
 import android.widget.*;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import org.json.*;
 import static to.iris.games.Ui.*;
 
 public final class Game extends Activity implements SurfaceHolder.Callback, Choreographer.FrameCallback {
+    private static final int REQ_MIC = 11;
     private Ui ui;
     private Controls controls;
     private TextView status;
@@ -20,14 +27,22 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     private volatile String mode;
     private FrameLayout root;
     private Button menuButton;
+    private LinearLayout hudChatBox;
+    private TextView hudMicPill;
     private GameOverlay overlay;
     private TextView banner;
     private Runnable pendingMessage;
     private long lastJoin;
+    private long lastChatNotice;
     private String hostCommand;
     private int hostLimit;
+    private volatile String pendingChatText;
     private boolean changingSession;
     JSONObject session = new JSONObject();
+    JSONArray chatMessages = new JSONArray();
+    private long chatSeq = 0;
+    int chatUnread = 0;
+    Voice voice;
     volatile float sensitivity;
     volatile boolean muted;
     // ART’s default Java thread stack is too small for the native interpreter
@@ -71,6 +86,45 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(ui.dp(48),ui.dp(46),Gravity.END|Gravity.TOP);
         position.topMargin = position.rightMargin = ui.dp(14);
         root.addView(menuButton,position);
+
+        hudChatBox = ui.box(false);
+        hudChatBox.setClickable(true);
+        hudChatBox.setOnClickListener(v -> showOverlay(GameOverlay.Page.CHAT));
+        FrameLayout.LayoutParams chatPos = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.START | Gravity.TOP);
+        chatPos.topMargin = chatPos.leftMargin = ui.dp(14);
+        hudChatBox.setVisibility(View.GONE);
+        root.addView(hudChatBox, chatPos);
+
+        hudMicPill = ui.label("", 12, WHITE, true);
+        hudMicPill.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8));
+        hudMicPill.setClickable(true);
+        hudMicPill.setOnTouchListener((v, ev) -> {
+            boolean open = "open".equals(GameOverlay.prefs(this).getString("micMode", "ptt"));
+            if (!open) {
+                int act = ev.getActionMasked();
+                if (act == MotionEvent.ACTION_DOWN) {
+                    voice.setPttHeld(true);
+                    return true;
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                    voice.setPttHeld(false);
+                    return true;
+                }
+                return true;
+            }
+            if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
+                showOverlay(GameOverlay.Page.CHAT);
+            }
+            return true;
+        });
+        FrameLayout.LayoutParams micPos = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.END | Gravity.TOP);
+        micPos.topMargin = ui.dp(14);
+        micPos.rightMargin = ui.dp(70);
+        hudMicPill.setVisibility(View.GONE);
+        root.addView(hudMicPill, micPos);
+
+        voice = new Voice(this, this::onVoiceState);
+        syncVoice();
+        updateHudOverlays();
         setContentView(root);
         if (Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0,this::back);
@@ -104,7 +158,174 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         foreground = false;
         updatePacing();
         controls.reset();
+        if (voice != null) voice.setPttHeld(false);
         super.onPause();
+    }
+    @Override protected void onDestroy() {
+        if (voice != null) voice.close();
+        super.onDestroy();
+    }
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_MIC) {
+            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                GameOverlay.prefs(this).edit().putBoolean("voiceSpeak", true).apply();
+                syncVoice();
+                updateHudOverlays();
+                if (overlay != null) overlay.render();
+            } else {
+                GameOverlay.prefs(this).edit().putBoolean("voiceSpeak", false).apply();
+                notice("Microphone permission denied.", null);
+            }
+        }
+    }
+    void clearChatUnread() {
+        chatUnread = 0;
+        updateHudOverlays();
+    }
+    void toggleVoiceSpeak() {
+        SharedPreferences p = GameOverlay.prefs(this);
+        boolean next = !p.getBoolean("voiceSpeak", false);
+        if (!next) {
+            p.edit().putBoolean("voiceSpeak", false).apply();
+            syncVoice();
+            updateHudOverlays();
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            p.edit().putBoolean("voiceSpeak", true).apply();
+            syncVoice();
+            updateHudOverlays();
+        } else {
+            requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, REQ_MIC);
+        }
+    }
+    void toggleVoiceListen() {
+        SharedPreferences p = GameOverlay.prefs(this);
+        p.edit().putBoolean("voiceListen", !p.getBoolean("voiceListen", true)).apply();
+        syncVoice();
+    }
+    void toggleMicMode() {
+        SharedPreferences p = GameOverlay.prefs(this);
+        boolean open = "open".equals(p.getString("micMode", "ptt"));
+        p.edit().putString("micMode", open ? "ptt" : "open").apply();
+        syncVoice();
+        updateHudOverlays();
+    }
+    void selectMicDevice(int deviceId) {
+        GameOverlay.prefs(this).edit().putInt("micDeviceId", deviceId).apply();
+        syncVoice();
+    }
+    void sendSessionChat(String text) {
+        if (!online() || text == null || text.trim().isEmpty()) return;
+        synchronized (clock) {
+            pendingChatText = text.trim();
+            clock.notifyAll();
+        }
+    }
+    private void syncVoice() {
+        if (voice == null) return;
+        SharedPreferences p = GameOverlay.prefs(this);
+        boolean listen = p.getBoolean("voiceListen", true);
+        boolean speak = p.getBoolean("voiceSpeak", false)
+            && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        boolean open = "open".equals(p.getString("micMode", "ptt"));
+        int devId = p.getInt("micDeviceId", 0);
+        voice.configure(online(), listen, speak, open, devId);
+    }
+    private void onVoiceState(float level, boolean noSignal, boolean talking, String error) {
+        runOnUiThread(() -> {
+            if (isDestroyed() || isFinishing()) return;
+            if (overlay != null) overlay.updateVoiceUi(level, noSignal, talking, error);
+            updateHudOverlays();
+        });
+    }
+    void updateHudOverlays() {
+        if (hudChatBox == null || hudMicPill == null) return;
+        SharedPreferences p = GameOverlay.prefs(this);
+        boolean showHud = online() && !menu && !pinned;
+        boolean showChat = showHud && p.getBoolean("hudChat", true);
+        if (!showChat) {
+            hudChatBox.setVisibility(View.GONE);
+        } else {
+            hudChatBox.removeAllViews();
+            int count = chatMessages.length();
+            int start = Math.max(0, count - 3);
+            boolean hasLines = count > 0;
+            hudChatBox.setBackground(ui.background(0xcc10152a, hasLines ? 18 : 999));
+            hudChatBox.setPadding(ui.dp(12), ui.dp(hasLines ? 8 : 6), ui.dp(12), ui.dp(hasLines ? 8 : 6));
+            int maxW = Math.min(ui.dp(240), Math.max(ui.dp(150), getResources().getDisplayMetrics().widthPixels - ui.dp(160)));
+            for (int i = start; i < count; i++) {
+                JSONObject m = chatMessages.optJSONObject(i);
+                if (m == null) continue;
+                String name = visible(m.optString("name"), "Player");
+                String text = m.optString("text");
+                SpannableStringBuilder line = new SpannableStringBuilder();
+                line.append(name).append(": ");
+                line.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), 0, line.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                line.setSpan(new android.text.style.ForegroundColorSpan(m.optBoolean("mine") ? MINT : WHITE), 0, line.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                int s = line.length();
+                line.append(text);
+                line.setSpan(new android.text.style.ForegroundColorSpan(0xffe6ecff), s, line.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                TextView tv = ui.label("", 12, WHITE, false);
+                tv.setMaxLines(2);
+                tv.setMaxWidth(maxW);
+                tv.setText(line);
+                hudChatBox.addView(tv, WRAP, WRAP);
+            }
+            String chip = (hasLines ? "Reply" : "Chat") + (chatUnread > 0 ? "  •" : "");
+            hudChatBox.addView(ui.label(chip, 11, MINT, true), WRAP, WRAP);
+            hudChatBox.setVisibility(View.VISIBLE);
+        }
+        boolean showMic = showHud && voice != null && voice.isCapturing();
+        if (!showMic) {
+            hudMicPill.setVisibility(View.GONE);
+        } else {
+            boolean open = "open".equals(p.getString("micMode", "ptt"));
+            if (voice.micNoSignal()) {
+                hudMicPill.setText("No mic signal");
+                hudMicPill.setTextColor(0xfffde68a);
+                hudMicPill.setBackground(ui.background(0xee3b2810, 999));
+            } else if (voice.isLocalTalking()) {
+                hudMicPill.setText("TALKING");
+                hudMicPill.setTextColor(BG);
+                hudMicPill.setBackground(ui.background(MINT, 999));
+            } else {
+                hudMicPill.setText(open ? "Mic on" : "Hold to talk");
+                hudMicPill.setTextColor(WHITE);
+                hudMicPill.setBackground(ui.background(0xcc10152a, 999));
+            }
+            hudMicPill.setVisibility(View.VISIBLE);
+        }
+    }
+    private void refreshChat(long nextSeq, JSONArray messages) {
+        if (isDestroyed() || isFinishing()) return;
+        HashSet<String> oldIds = new HashSet<>();
+        for (int i = 0; i < chatMessages.length(); i++) {
+            JSONObject old = chatMessages.optJSONObject(i);
+            if (old != null) oldIds.add(old.optString("id"));
+        }
+        int remoteNew = 0;
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && !m.optBoolean("mine") && !oldIds.contains(m.optString("id"))) {
+                remoteNew++;
+            }
+        }
+        chatSeq = nextSeq;
+        chatMessages = messages;
+        boolean chatOpen = overlay != null && overlay.isChatOpen();
+        if (remoteNew > 0 && !chatOpen) {
+            chatUnread += remoteNew;
+            long now = SystemClock.elapsedRealtime();
+            if (!GameOverlay.prefs(this).getBoolean("hudChat", true) && now - lastChatNotice >= 5000L) {
+                lastChatNotice = now;
+                notice("New chat message", () -> showOverlay(GameOverlay.Page.CHAT));
+            }
+        }
+        if (overlay != null) overlay.updateChat(chatMessages);
+        updateHudOverlays();
     }
     String gameTitle() { return title; }
     boolean online() { return !mode.isEmpty(); }
@@ -130,6 +351,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         controls.reset();
         controls.setVisibility(View.GONE);
         menuButton.setVisibility(View.GONE);
+        updateHudOverlays();
         clearBanner();
         overlay = new GameOverlay(this,ui,page);
         root.addView(overlay,MATCH,MATCH);
@@ -146,6 +368,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         controls.reset();
         controls.setVisibility(pinned ? View.GONE : View.VISIBLE);
         menuButton.setVisibility(pinned ? View.GONE : View.VISIBLE);
+        updateHudOverlays();
         updatePacing();
         if (foreground && !isFinishing() && !pinned) fullscreen();
     }
@@ -172,6 +395,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         controls.reset();
         controls.setVisibility(active || menu ? View.GONE : View.VISIBLE);
         menuButton.setVisibility(active || menu ? View.GONE : View.VISIBLE);
+        updateHudOverlays();
         updatePacing();
     }
     @Override public void onConfigurationChanged(Configuration config) {
@@ -294,9 +518,19 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     }
     @Override public boolean onKeyDown(int key, KeyEvent event) {
         if (menu || pinned || event.getRepeatCount() != 0) return super.onKeyDown(key,event);
+        if (online() && key == KeyEvent.KEYCODE_T && !event.isShiftPressed() && !event.isCtrlPressed() && !event.isAltPressed()) {
+            showOverlay(GameOverlay.Page.CHAT);
+            return true;
+        }
+        if (online() && key == KeyEvent.KEYCODE_V && voice != null && voice.isCapturing()
+                && !"open".equals(GameOverlay.prefs(this).getString("micMode", "ptt"))) {
+            voice.setPttHeld(true);
+            return true;
+        }
         return controls.key(key,true) || super.onKeyDown(key,event);
     }
     @Override public boolean onKeyUp(int key, KeyEvent event) {
+        if (key == KeyEvent.KEYCODE_V && voice != null) voice.setPttHeld(false);
         if (menu || pinned) return super.onKeyUp(key,event);
         return controls.key(key,false) || super.onKeyUp(key,event);
     }
@@ -470,32 +704,61 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         try (Sound sound = new Sound()) {
             handle = Native.open(surface,getFilesDir().getAbsolutePath(),id,mode);
             long previous = 0, lastStatus = 0;
+            long lastChatSeq = 0;
+            int[] voiceMeta = new int[3];
+            byte[] voiceBuf = new byte[Voice.MAX_VOICE_BYTES];
             boolean ready = false;
             String previousStatus = null;
             while (running) {
                 long time;
                 int w,h,limit;
                 String command;
+                String chatToSend;
                 synchronized (clock) {
-                    while (running && hostCommand == null && (pending == 0 || paused || width < 1 || height < 1)) clock.wait();
+                    while (running && hostCommand == null && pendingChatText == null
+                            && (pending == 0 || paused || width < 1 || height < 1)) clock.wait();
                     if (!running) break;
                     command = hostCommand;
                     hostCommand = null;
+                    chatToSend = pendingChatText;
+                    pendingChatText = null;
                     limit = hostLimit;
                     time = pending;
                     pending = 0;
                     w = width;
                     h = height;
                 }
+                if (chatToSend != null && !mode.isEmpty()) {
+                    Native.sendChat(handle, chatToSend, "");
+                    byte[] rawChat = Native.chatMessages(handle);
+                    if (rawChat != null) {
+                        JSONObject snap = new JSONObject(new String(rawChat, StandardCharsets.UTF_8));
+                        long seq = snap.optLong("seq", lastChatSeq);
+                        JSONArray msgs = snap.optJSONArray("messages");
+                        if (msgs != null) {
+                            lastChatSeq = seq;
+                            runOnUiThread(() -> refreshChat(seq, msgs));
+                        }
+                    }
+                    if (time == 0) continue;
+                }
                 if (command != null) {
                     try {
                         Native.host(handle,command,limit);
                         mode = "stop".equals(command) ? "" : "host";
                         lastStatus = 0;
+                        lastChatSeq = 0;
                         previousStatus = null;
                         runOnUiThread(() -> {
                             changingSession = false;
-                            if (!online()) refresh(new JSONObject());
+                            if (!online()) {
+                                chatMessages = new JSONArray();
+                                chatSeq = 0;
+                                chatUnread = 0;
+                                refresh(new JSONObject());
+                            }
+                            syncVoice();
+                            updateHudOverlays();
                             updatePacing();
                         });
                     } catch (RuntimeException e) {
@@ -511,11 +774,29 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 controls.snapshot(w,h,time,menu || pinned,sensitivity);
                 int flags = Native.frame(handle,controls.packet,dt,w,h,ui.density);
                 sound.fill(handle,(flags & 2) != 0,muted || pinned);
+                if (!mode.isEmpty() && voice != null) {
+                    Voice.OutPacket outPkt;
+                    int sent = 0;
+                    while (sent < 8 && (outPkt = voice.pollOutbound()) != null) {
+                        Native.sendVoice(handle, outPkt.opus, outPkt.opus.length, outPkt.seq, outPkt.tsMs);
+                        sent++;
+                    }
+                    int popped = 0;
+                    while (popped < 16) {
+                        int n = Native.popVoice(handle, voiceMeta, voiceBuf);
+                        if (n <= 0) break;
+                        byte[] copy = new byte[n];
+                        System.arraycopy(voiceBuf, 0, copy, 0, n);
+                        voice.receivePacket(voiceMeta[0], voiceMeta[1], copy);
+                        popped++;
+                    }
+                }
                 if (!ready && (flags & 1) != 0) {
                     ready = true;
                     runOnUiThread(() -> {
                         status.setVisibility(View.GONE);
                         controls.setContentDescription("Playing " + title);
+                        updateHudOverlays();
                     });
                 }
                 if ((flags & 16) != 0 && foreground && !menu) {
@@ -528,12 +809,25 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 if ((flags & 8) != 0 && !menu && foreground &&
                         getIntent().getBooleanExtra("multiplayer",false))
                     runOnUiThread(() -> showOverlay(GameOverlay.Page.MULTIPLAYER));
-                if (!mode.isEmpty() && time-lastStatus >= 500000000L) {
+                if (!mode.isEmpty() && time-lastStatus >= 300000000L) {
                     lastStatus = time;
                     String next = new String(Native.status(handle, foreground && showingPlayers && !pinned),StandardCharsets.UTF_8);
                     if (!next.equals(previousStatus)) {
                         previousStatus = next;
                         JSONObject info = new JSONObject(next);
+                        long remoteChatSeq = info.optLong("chatSeq", 0);
+                        if (remoteChatSeq != lastChatSeq) {
+                            byte[] rawChat = Native.chatMessages(handle);
+                            if (rawChat != null) {
+                                JSONObject snap = new JSONObject(new String(rawChat, StandardCharsets.UTF_8));
+                                long seq = snap.optLong("seq", remoteChatSeq);
+                                JSONArray msgs = snap.optJSONArray("messages");
+                                if (msgs != null) {
+                                    lastChatSeq = seq;
+                                    runOnUiThread(() -> refreshChat(seq, msgs));
+                                }
+                            }
+                        }
                         runOnUiThread(() -> refresh(info));
                     }
                     if (!ready) runOnUiThread(() -> status.setText("Connecting to players…"));

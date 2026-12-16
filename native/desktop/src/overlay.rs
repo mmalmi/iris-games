@@ -4,12 +4,29 @@ use crate::{Game, library::Library, menu::Line};
 use fontdue::Font;
 use iris_games::{
     frame::Hud,
-    net::{Access, Status, roster::PlayerRow},
+    net::{Access, Status, chat::ChatMessage, roster::PlayerRow},
     package::Control,
     renderer::PLAYER_FACE_BASE,
 };
 use sdl3::{event::Event, gamepad::Button, keyboard::Scancode as Key, mouse::MouseButton};
 use std::time::{Duration, Instant};
+
+#[derive(Default, Clone, Copy)]
+pub struct VoiceSnapshot {
+    pub capturing: bool,
+    pub local_talking: bool,
+    pub mic_level: f32,
+    pub mic_no_signal: bool,
+}
+
+pub struct HudContext<'a> {
+    pub status: Option<&'a Status>,
+    pub fullscreen: bool,
+    pub focused: bool,
+    pub locked: bool,
+    pub voice: VoiceSnapshot,
+    pub voice_error: Option<&'a str>,
+}
 
 // HUD colors are ABGR.
 const LIME: u32 = 0xff78ffd5;
@@ -39,9 +56,10 @@ fn latency_color(rtt_ms: Option<u32>, direct: Option<bool>) -> u32 {
 
 fn format_link_stat(rtt_ms: Option<u32>, direct: Option<bool>) -> Option<String> {
     match (rtt_ms, direct) {
-        (Some(ms), Some(is_direct)) => {
-            Some(format!("{ms} ms · {}", if is_direct { "Direct" } else { "Relay" }))
-        }
+        (Some(ms), Some(is_direct)) => Some(format!(
+            "{ms} ms · {}",
+            if is_direct { "Direct" } else { "Relay" }
+        )),
         (Some(ms), None) => Some(format!("{ms} ms")),
         (None, Some(is_direct)) => Some(if is_direct { "Direct" } else { "Relay" }.into()),
         (None, None) => None,
@@ -53,6 +71,7 @@ pub enum Page {
     #[default]
     Hidden,
     Menu,
+    Chat,
     Controls,
     Multiplayer,
     Sessions,
@@ -81,6 +100,14 @@ pub enum Action {
     Session(usize),
     Pin,
     Leave,
+    HudChat,
+    OverlayHint,
+    VoiceListen,
+    VoiceSpeak,
+    MicMode,
+    CycleMic,
+    ChatSend,
+    ClickToPlay,
 }
 
 pub struct Overlay {
@@ -88,6 +115,10 @@ pub struct Overlay {
     pub pinned: bool,
     pub players: Vec<PlayerRow>,
     players_updated: Option<Instant>,
+    pub chat_messages: Vec<ChatMessage>,
+    pub chat_seq: u64,
+    pub chat_unread: usize,
+    pub chat_draft: String,
     pub access: Access,
     pub limit: u16,
     pub max: u16,
@@ -95,6 +126,7 @@ pub struct Overlay {
     controls: Vec<Control>,
     selected: Action,
     hits: Vec<(Action, [f32; 4])>,
+    hud_hits: Vec<(Action, [f32; 4])>,
     offset: usize,
     toast: Option<(String, Instant)>,
 }
@@ -156,6 +188,10 @@ impl Overlay {
             pinned: false,
             players: Vec::new(),
             players_updated: None,
+            chat_messages: Vec::new(),
+            chat_seq: 0,
+            chat_unread: 0,
+            chat_draft: String::new(),
             access: Access::Link,
             limit: max,
             max,
@@ -163,6 +199,7 @@ impl Overlay {
             controls: manifest.controls.clone(),
             selected: Action::Resume,
             hits: Vec::new(),
+            hud_hits: Vec::new(),
             offset: 0,
             toast: None,
         }
@@ -174,11 +211,20 @@ impl Overlay {
 
     pub fn show(&mut self, page: Page) {
         self.page = page;
+        if page == Page::Chat {
+            self.chat_unread = 0;
+        }
         self.players.clear();
         self.players_updated = None;
         self.offset = 0;
         self.hits.clear();
         self.selected = Action::Resume;
+    }
+
+    pub fn hud_hit(&self, x: f32, y: f32) -> Option<Action> {
+        self.hud_hits.iter().find_map(|&(id, [l, t, w, h])| {
+            (x >= l && x < l + w && y >= t && y < t + h).then_some(id)
+        })
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -207,9 +253,9 @@ impl Overlay {
                 (x >= l && x < l + w && y >= t && y < t + h).then_some(id)
             })
         };
-        let next = match *e {
+        let next = match e {
             Event::MouseMotion { x, y, .. } => {
-                if let Some(action) = hit(x, y) {
+                if let Some(action) = hit(*x, *y) {
                     self.selected = action;
                 }
                 return None;
@@ -219,9 +265,9 @@ impl Overlay {
                 y,
                 mouse_btn: MouseButton::Left,
                 ..
-            } => return hit(x, y),
+            } => return hit(*x, *y),
             Event::MouseWheel { y, .. } if y.abs() > 0. => {
-                return Some(Scroll(if y > 0. { -1 } else { 1 }));
+                return Some(Scroll(if *y > 0. { -1 } else { 1 }));
             }
             Event::KeyDown {
                 scancode: Some(Key::Escape),
@@ -232,6 +278,30 @@ impl Overlay {
                 button: Button::East,
                 ..
             } => return Some(Resume),
+            Event::KeyDown {
+                scancode: Some(Key::Backspace),
+                ..
+            } if self.page == self::Page::Chat => {
+                self.chat_draft.pop();
+                return None;
+            }
+            Event::KeyDown {
+                scancode: Some(Key::Return | Key::KpEnter),
+                repeat: false,
+                ..
+            } if self.page == self::Page::Chat => return Some(ChatSend),
+            Event::TextInput { text, .. } if self.page == self::Page::Chat => {
+                for ch in text.chars() {
+                    if !ch.is_control() && self.chat_draft.chars().count() < 240 {
+                        self.chat_draft.push(ch);
+                    }
+                }
+                return None;
+            }
+            Event::KeyDown {
+                scancode: Some(Key::Space),
+                ..
+            } if self.page == self::Page::Chat => return None,
             Event::KeyDown {
                 scancode: Some(Key::Return | Key::KpEnter | Key::Space),
                 repeat: false,
@@ -250,16 +320,16 @@ impl Overlay {
             Event::KeyDown {
                 scancode: Some(Key::Up | Key::Left),
                 ..
-            }
-            | Event::GamepadButtonDown {
+            } if self.page != self::Page::Chat => -1,
+            Event::GamepadButtonDown {
                 button: Button::DPadUp | Button::DPadLeft,
                 ..
             } => -1,
             Event::KeyDown {
                 scancode: Some(Key::Down | Key::Right | Key::Tab),
                 ..
-            }
-            | Event::GamepadButtonDown {
+            } if self.page != self::Page::Chat => 1,
+            Event::GamepadButtonDown {
                 button: Button::DPadDown | Button::DPadRight,
                 ..
             } => 1,
@@ -289,15 +359,23 @@ struct Painter<'a, 'b> {
 
 impl Line<'_> {
     // Rounded corners use a bounded number of spans, with no image assets.
-    fn card(&mut self, [x, y, w, h]: [f32; 4], color: u32, r: usize) {
+    pub(crate) fn card(&mut self, [x, y, w, h]: [f32; 4], color: u32, r: usize) {
+        let r = r.min(((w.min(h) * 0.5).floor() as usize).max(1));
         let radius = r as f32;
-        self.rect([x, y + radius, w, h - 2. * radius], color);
+        if h > 2. * radius {
+            self.rect([x, y + radius, w, h - 2. * radius], color);
+        }
         for i in 0..r {
             let inset = radius - (radius.powi(2) - (radius - i as f32 - 0.5).powi(2)).sqrt();
             for yy in [y + i as f32, y + h - 1. - i as f32] {
-                self.rect([x + inset, yy, w - inset * 2., 1.], color);
+                self.rect([x + inset, yy, (w - inset * 2.).max(0.), 1.], color);
             }
         }
+    }
+
+    pub(crate) fn pill(&mut self, rect: [f32; 4], color: u32) {
+        let r = ((rect[3] * 0.5).floor() as usize).max(1);
+        self.card(rect, color, r);
     }
 
     fn strong(&mut self, x: f32, y: f32, size: f32, color: u32, s: &str, width: f32) {
@@ -316,6 +394,7 @@ impl Painter<'_, '_> {
         let active = id == Action::Page(self.ui.page);
         let icon = match id {
             Action::Resume => Some([32, 48, 56, 60, 56, 48, 32]),
+            Action::Page(Page::Chat) => Some([0, 62, 127, 127, 127, 62, 16]),
             Action::Copy => Some([14, 17, 21, 42, 84, 68, 56]),
             Action::Page(Page::Multiplayer) => Some([0, 36, 36, 0, 54, 127, 127]),
             Action::Page(Page::Controls) => Some([0, 127, 85, 127, 65, 127, 0]),
@@ -335,10 +414,10 @@ impl Painter<'_, '_> {
             } else {
                 0x19ffffff
             };
-            self.p.card(rect, bg, 8);
+            self.p.pill(rect, bg);
         }
         if selected && !primary {
-            self.p.rect([x + 1., y + 9., 3., h - 18.], LIME);
+            self.p.pill([x + 4., y + 8., 4., h - 16.], LIME);
         }
         let xpad = if icon.is_some() {
             42.
@@ -434,8 +513,8 @@ impl Painter<'_, '_> {
                 .sum::<f32>()
                 + 15.)
                 .clamp(28., 100.);
-            self.p.card([x, y, kw, 24.], 0x19ffffff, 5);
-            self.p.strong(x + 7., y + 4., 13., WHITE, key, kw - 4.);
+            self.p.pill([x, y, kw, 24.], 0x19ffffff);
+            self.p.strong(x + 8., y + 4., 13., WHITE, key, kw - 6.);
             let gap = (kw + 8.).max(63.);
             self.p
                 .text(x + gap, y + 4., 14., WHITE, &c.action, per_col - gap);
@@ -446,7 +525,7 @@ impl Painter<'_, '_> {
             bottom + 15.,
             13.,
             MUTED,
-            "Shift+Tab   Menu    ·    F11   Fullscreen",
+            "Shift+Tab Menu  ·  T Chat  ·  V PTT  ·  F11 Fullscreen",
             w - if end > 0 { 86. } else { 0. },
         );
         if end > 0 {
@@ -467,7 +546,198 @@ impl Painter<'_, '_> {
         }
     }
 
-    fn multiplayer(&mut self, [x, y, w, h]: [f32; 4], status: Option<&Status>, lib: &Library) {
+    fn session_chat(
+        &mut self,
+        [x, y, w, h]: [f32; 4],
+        lib: &Library,
+        voice: VoiceSnapshot,
+        voice_error: Option<&str>,
+    ) {
+        let prefs = &lib.settings.prefs;
+        self.p.strong(x, y, 21., WHITE, "Session chat", w - 114.);
+        self.button(
+            Action::HudChat,
+            [x + w - 108., y - 3., 108., 28.],
+            if prefs.hud_chat {
+                "HUD: On"
+            } else {
+                "HUD: Off"
+            },
+            "",
+            prefs.hud_chat,
+        );
+        let mut top = y + 34.;
+        let gap = 6.;
+        let bw = ((w - gap * 2.) / 3.).floor();
+        let mic_label = if !prefs.voice_speak {
+            "Mic off"
+        } else if prefs.mic_mode == "open" {
+            "Mic on"
+        } else {
+            "Mic (V)"
+        };
+        self.button(
+            Action::VoiceSpeak,
+            [x, top, bw, 30.],
+            mic_label,
+            "",
+            prefs.voice_speak,
+        );
+        self.button(
+            Action::VoiceListen,
+            [x + bw + gap, top, bw, 30.],
+            if prefs.voice_listen {
+                "Listening"
+            } else {
+                "Voice muted"
+            },
+            "",
+            false,
+        );
+        self.button(
+            Action::MicMode,
+            [x + (bw + gap) * 2., top, w - (bw + gap) * 2., 30.],
+            if prefs.mic_mode == "open" {
+                "Always on"
+            } else {
+                "Hold V"
+            },
+            "",
+            false,
+        );
+        top += 36.;
+        let mic_name = if prefs.mic_device_id.is_empty() {
+            "System default"
+        } else {
+            prefs.mic_device_id.as_str()
+        };
+        self.button(
+            Action::CycleMic,
+            [x, top, w, 28.],
+            &format!("Mic: {mic_name}"),
+            "Change",
+            false,
+        );
+        top += 34.;
+        if voice.capturing {
+            let level = voice.mic_level.clamp(0.0, 1.0);
+            self.p.pill([x, top, w, 6.], 0x26ffffff);
+            if level > 0.01 {
+                let fill_color = if voice.mic_no_signal {
+                    WARN
+                } else if voice.local_talking {
+                    LIME
+                } else {
+                    GOOD
+                };
+                self.p.pill([x, top, (w * level).max(6.), 6.], fill_color);
+            }
+            top += 10.;
+            if voice.mic_no_signal {
+                self.p.text(
+                    x,
+                    top,
+                    12.,
+                    WARN,
+                    "No mic signal — check input device or mute",
+                    w,
+                );
+                top += 16.;
+            }
+        }
+        if let Some(err) = voice_error {
+            self.p.text(x, top, 12., BAD, err, w);
+            top += 16.;
+        }
+        let footer_h = 62.;
+        let log_h = (y + h - top - footer_h).max(52.);
+        self.p.card([x, top, w, log_h], 0x55000000, 14);
+        let max_lines = ((log_h - 14.) / 20.).floor().max(1.) as usize;
+        if self.ui.chat_messages.is_empty() {
+            self.p.text(
+                x + 12.,
+                top + 12.,
+                13.,
+                MUTED,
+                "Say hello to players in this game.",
+                w - 24.,
+            );
+        } else {
+            let total = self.ui.chat_messages.len();
+            let start = total.saturating_sub(max_lines);
+            for (i, msg) in self.ui.chat_messages[start..].iter().enumerate() {
+                let ly = top + 9. + i as f32 * 20.;
+                let prefix = if msg.is_host {
+                    format!("{} (Host): ", msg.name)
+                } else {
+                    format!("{}: ", msg.name)
+                };
+                let pw = prefix
+                    .chars()
+                    .map(|ch| self.p.font.metrics(ch, 13.).advance_width)
+                    .sum::<f32>()
+                    .min((w - 24.) * 0.45);
+                self.p.strong(
+                    x + 12.,
+                    ly,
+                    13.,
+                    if msg.mine { LIME } else { WHITE },
+                    &prefix,
+                    pw + 2.,
+                );
+                self.p.text(
+                    x + 12. + pw,
+                    ly,
+                    13.,
+                    0xffeef2ff,
+                    &msg.text,
+                    (w - 24. - pw).max(20.),
+                );
+            }
+        }
+        let input_y = top + log_h + 8.;
+        self.p.pill([x, input_y, w - 88., 34.], 0x44000000);
+        let placeholder = if self.ui.chat_draft.is_empty() {
+            "Message players in this game…"
+        } else {
+            &self.ui.chat_draft
+        };
+        self.p.text(
+            x + 14.,
+            input_y + 9.,
+            13.5,
+            if self.ui.chat_draft.is_empty() {
+                MUTED
+            } else {
+                WHITE
+            },
+            placeholder,
+            w - 114.,
+        );
+        self.button(
+            Action::ChatSend,
+            [x + w - 80., input_y, 80., 34.],
+            "Send",
+            "",
+            !self.ui.chat_draft.trim().is_empty(),
+        );
+        self.p.text(
+            x + 2.,
+            input_y + 40.,
+            12.,
+            MUTED,
+            "Private to current players in this game. Clears when the session ends.",
+            w - 4.,
+        );
+    }
+
+    fn multiplayer(
+        &mut self,
+        [x, y, w, h]: [f32; 4],
+        status: Option<&Status>,
+        lib: &Library,
+        local_talking: bool,
+    ) {
         use Action::*;
         let left = x;
         let right = x + w;
@@ -568,6 +838,10 @@ impl Painter<'_, '_> {
                 if player.is_self && player.name != "You" {
                     end_x -= 34.;
                     self.p.text(end_x, t + 5., 13., LIME, "You", 34.);
+                }
+                if player.speaking || (player.is_self && local_talking) {
+                    end_x -= 40.;
+                    self.p.strong(end_x, t + 5., 12., LIME, "MIC", 38.);
                 }
                 self.p
                     .text(x + 33., t + 4., 15., WHITE, &player.name, end_x - x - 38.);
@@ -682,20 +956,17 @@ impl Painter<'_, '_> {
 }
 
 /// Append host-only commands after guest commands, then remove them after presentation.
-pub fn draw(
-    game: &mut Game,
-    lib: &Library,
-    size: (u32, u32),
-    font: &Font,
-    status: Option<&Status>,
-    fullscreen: bool,
-) {
+pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: HudContext<'_>) {
+    let status = ctx.status;
+    let fullscreen = ctx.fullscreen;
+    let wants_lock = game.wants_pointer_lock();
     let (w, h) = (size.0 as f32, size.1 as f32);
     let mut p = Line {
         font,
         hud: std::mem::take(&mut game.frame.hud),
     };
     let ui = &mut game.ui;
+    ui.hud_hits.clear();
     if ui.page == Page::Multiplayer && status.is_some_and(|s| s.connected) {
         if ui
             .players_updated
@@ -737,6 +1008,17 @@ pub fn draw(
         ui.hits.clear();
         let mut painter = Painter { p, ui };
         let mut actions = vec![(Action::Resume, "Resume", "Esc")];
+        if status.is_some() {
+            actions.push((
+                Action::Page(Page::Chat),
+                if painter.ui.chat_unread > 0 {
+                    "Session chat •"
+                } else {
+                    "Session chat"
+                },
+                "T",
+            ));
+        }
         if status.is_some_and(|s| s.connected && (s.world || s.role == 1)) {
             actions.push((Action::Copy, "Copy invite", "F3"));
         }
@@ -758,7 +1040,7 @@ pub fn draw(
         }
         actions.push((Action::Library, "Back to library", "F1"));
         actions.push((Action::Quit, "Quit game", ""));
-        let stride = if compact { 39. } else { 51. };
+        let stride = if compact { 33. } else { 48. };
         let mut top = ((h - stride * actions.len() as f32 - 86.) * 0.5).max(header + 47.);
         painter.p.strong(
             margin + 4.,
@@ -787,7 +1069,9 @@ pub fn draw(
             }
             None => "Paused".into(),
         };
-        painter.p.text(margin + 21., top, 14., WHITE, &subtitle, side - 13.);
+        painter
+            .p
+            .text(margin + 21., top, 14., WHITE, &subtitle, side - 13.);
         top += 29.;
         for (action, title, hint) in actions {
             if action == Action::Library {
@@ -806,11 +1090,22 @@ pub fn draw(
         if !compact {
             painter.p.text(
                 margin,
-                h - 43.,
+                h - 42.,
                 14.,
                 MUTED,
                 "Shift + Tab    Toggle overlay",
                 side,
+            );
+            painter.button(
+                Action::OverlayHint,
+                [margin + side + 16., h - 48., 162., 30.],
+                if lib.settings.prefs.show_overlay_hint {
+                    "Hint in game: On"
+                } else {
+                    "Hint in game: Off"
+                },
+                "",
+                false,
             );
         }
         let right = w - margin;
@@ -852,6 +1147,7 @@ pub fn draw(
             let width = (w - 3. * margin - side).min(580.);
             let left = right - width;
             let height = match page {
+                Page::Chat => 400.,
                 Page::Controls => {
                     let columns = if width - 32. >= 475. { 2 } else { 1 };
                     125. + (painter.ui.controls.len().div_ceil(columns) as f32) * 30.
@@ -866,43 +1162,176 @@ pub fn draw(
             }
             .min(h - if compact { 76. } else { 142. });
             let y = ((h - height) * 0.5).max(header + 47.);
-            painter.p.card([left, y, width, height], PANEL, 16);
+            painter.p.card([left, y, width, height], PANEL, 18);
             let area = [left + 16., y + 16., width - 32., height - 32.];
             if page == Page::Controls {
                 painter.controls(
                     area,
                     game.capture.then_some(lib.settings.prefs.mouse_sensitivity),
                 );
+            } else if page == Page::Chat {
+                painter.session_chat(area, lib, ctx.voice, ctx.voice_error);
             } else {
-                painter.multiplayer(area, status, lib);
+                painter.multiplayer(area, status, lib, ctx.voice.local_talking);
             }
         }
         p = painter.p;
-    } else if lib.settings.prefs.show_fps && game.fps > 0 {
-        let fps_label = format!("{} FPS", game.fps);
-        let net_stat = status
-            .filter(|s| s.connected)
-            .and_then(|s| format_link_stat(s.rtt_ms, s.direct).map(|text| (text, latency_color(s.rtt_ms, s.direct))));
-        let fps_w = fps_label
-            .chars()
-            .map(|ch| font.metrics(ch, 12.).advance_width)
-            .sum::<f32>()
-            .max(46.);
-        let sep_w = if net_stat.is_some() { 14. } else { 0. };
-        let stat_w = net_stat
-            .as_ref()
-            .map(|(text, _)| {
-                text.chars()
-                    .map(|ch| font.metrics(ch, 12.).advance_width)
+    } else {
+        let mut top_left_y = 10.;
+        if lib.settings.prefs.show_fps && game.fps > 0 {
+            let fps_label = format!("{} FPS", game.fps);
+            let net_stat = status.filter(|s| s.connected).and_then(|s| {
+                format_link_stat(s.rtt_ms, s.direct)
+                    .map(|text| (text, latency_color(s.rtt_ms, s.direct)))
+            });
+            let fps_w = fps_label
+                .chars()
+                .map(|ch| font.metrics(ch, 12.).advance_width)
+                .sum::<f32>()
+                .max(46.);
+            let sep_w = if net_stat.is_some() { 14. } else { 0. };
+            let stat_w = net_stat
+                .as_ref()
+                .map(|(text, _)| {
+                    text.chars()
+                        .map(|ch| font.metrics(ch, 12.).advance_width)
+                        .sum::<f32>()
+                })
+                .unwrap_or(0.);
+            let width = fps_w + sep_w + stat_w + 18.;
+            p.pill([10., top_left_y, width, 24.], 0xc9190b08);
+            p.strong(19., top_left_y + 5., 12., WHITE, &fps_label, fps_w + 4.);
+            if let Some((text, color)) = net_stat {
+                p.text(19. + fps_w + 4., top_left_y + 5., 12., MUTED, "·", 10.);
+                p.strong(
+                    19. + fps_w + sep_w,
+                    top_left_y + 5.,
+                    12.,
+                    color,
+                    &text,
+                    stat_w + 4.,
+                );
+            }
+            top_left_y += 30.;
+        }
+        if lib.settings.prefs.show_overlay_hint {
+            let prompt = (wants_lock && !ctx.locked) || !ctx.focused;
+            let text = if prompt {
+                "Click to play  ·  Shift+Tab Overlay"
+            } else {
+                "Shift+Tab Overlay"
+            };
+            let tw = text
+                .chars()
+                .map(|ch| font.metrics(ch, 12.).advance_width)
+                .sum::<f32>();
+            let rect = [10., top_left_y, tw + 22., 26.];
+            p.pill(rect, if prompt { 0xe6190b08 } else { 0xa0190b08 });
+            p.strong(
+                21.,
+                top_left_y + 6.,
+                12.,
+                if prompt { LIME } else { MUTED },
+                text,
+                tw + 4.,
+            );
+            if !ctx.locked {
+                ui.hud_hits.push((
+                    if prompt {
+                        Action::ClickToPlay
+                    } else {
+                        Action::Page(Page::Menu)
+                    },
+                    rect,
+                ));
+            }
+        }
+        if status.is_some() && lib.settings.prefs.hud_chat {
+            let recent: &[ChatMessage] = if ui.chat_messages.len() > 3 {
+                &ui.chat_messages[ui.chat_messages.len() - 3..]
+            } else {
+                &ui.chat_messages
+            };
+            if recent.is_empty() {
+                let chip = if ui.chat_unread > 0 {
+                    "T  Chat •"
+                } else {
+                    "T  Chat"
+                };
+                let cw = chip
+                    .chars()
+                    .map(|ch| font.metrics(ch, 12.5).advance_width)
                     .sum::<f32>()
-            })
-            .unwrap_or(0.);
-        let width = fps_w + sep_w + stat_w + 14.;
-        p.card([8., 8., width, 22.], 0xc9190b08, 6);
-        p.strong(15., 12., 12., WHITE, &fps_label, fps_w + 4.);
-        if let Some((text, color)) = net_stat {
-            p.text(15. + fps_w + 4., 12., 12., MUTED, "·", 10.);
-            p.strong(15. + fps_w + sep_w, 12., 12., color, &text, stat_w + 4.);
+                    + 24.;
+                let rect = [10., h - 38., cw, 28.];
+                p.pill(rect, 0xb8190b08);
+                p.strong(22., h - 31., 12.5, WHITE, chip, cw - 16.);
+                if !ctx.locked {
+                    ui.hud_hits.push((Action::Page(Page::Chat), rect));
+                }
+            } else {
+                let box_w = (w * 0.34).clamp(210., 310.);
+                let box_h = 28. + recent.len() as f32 * 19. + 10.;
+                let rect = [10., h - box_h - 10., box_w, box_h];
+                p.card(rect, 0xc4190b08, 16);
+                for (i, msg) in recent.iter().enumerate() {
+                    let ly = rect[1] + 9. + i as f32 * 19.;
+                    let prefix = format!("{}: ", msg.name);
+                    let pw = prefix
+                        .chars()
+                        .map(|ch| font.metrics(ch, 12.).advance_width)
+                        .sum::<f32>()
+                        .min((box_w - 22.) * 0.45);
+                    p.strong(
+                        rect[0] + 11.,
+                        ly,
+                        12.,
+                        if msg.mine { LIME } else { WHITE },
+                        &prefix,
+                        pw + 2.,
+                    );
+                    p.text(
+                        rect[0] + 11. + pw,
+                        ly,
+                        12.,
+                        0xffe6ecff,
+                        &msg.text,
+                        (box_w - 22. - pw).max(20.),
+                    );
+                }
+                let foot_y = rect[1] + box_h - 22.;
+                let foot = if ui.chat_unread > 0 {
+                    "T  Reply •"
+                } else {
+                    "T  Reply"
+                };
+                p.strong(rect[0] + 11., foot_y, 11.5, LIME, foot, box_w - 22.);
+                if !ctx.locked {
+                    ui.hud_hits.push((Action::Page(Page::Chat), rect));
+                }
+            }
+        }
+        if status.is_some() && ctx.voice.capturing {
+            let (label, bg, fg) = if ctx.voice.mic_no_signal {
+                ("No mic signal", 0xee1c2b3d, WARN)
+            } else if ctx.voice.local_talking {
+                ("TALKING", LIME, INK)
+            } else if lib.settings.prefs.mic_mode == "open" {
+                ("Mic on", 0xcc190b08, WHITE)
+            } else {
+                ("Mic ready (V)", 0xcc190b08, WHITE)
+            };
+            let lw = label
+                .chars()
+                .map(|ch| font.metrics(ch, 12.).advance_width)
+                .sum::<f32>()
+                + 24.;
+            let rect = [w - lw - 10., 10., lw, 26.];
+            p.pill(rect, bg);
+            p.strong(rect[0] + 12., 16., 12., fg, label, lw - 16.);
+            if !ctx.locked {
+                ui.hud_hits.push((Action::Page(Page::Chat), rect));
+            }
         }
     }
     if let Some((text, end)) = &ui.toast {
@@ -949,6 +1378,23 @@ impl Game {
         focused: bool,
         panel: &mut crate::notices::Panel,
     ) {
+        if status.chat_seq != self.ui.chat_seq {
+            let old_ids: std::collections::HashSet<String> =
+                self.ui.chat_messages.iter().map(|m| m.id.clone()).collect();
+            let (seq, msgs) = self.player.chat_messages();
+            let remote_new = msgs
+                .iter()
+                .filter(|m| !m.mine && !old_ids.contains(&m.id))
+                .count();
+            self.ui.chat_seq = seq;
+            self.ui.chat_messages = msgs;
+            if remote_new > 0 && self.ui.page != Page::Chat {
+                self.ui.chat_unread = self.ui.chat_unread.saturating_add(remote_new);
+                if focused && !lib.settings.prefs.hud_chat {
+                    self.ui.toast("New chat message   ·   Press T");
+                }
+            }
+        }
         if !status.connected
             || self
                 .observed_at
@@ -1020,6 +1466,38 @@ impl Game {
             Action::Fps => {
                 lib.settings.apply("fps")?;
             }
+            Action::HudChat => {
+                lib.settings.apply("hud_chat")?;
+            }
+            Action::OverlayHint => {
+                lib.settings.apply("overlay_hint")?;
+            }
+            Action::VoiceListen => {
+                lib.settings.apply("voice_listen")?;
+            }
+            Action::VoiceSpeak => {
+                lib.settings.apply("voice_speak")?;
+            }
+            Action::MicMode => {
+                lib.settings.apply("mic_mode")?;
+            }
+            Action::ChatSend => {
+                let text = self.ui.chat_draft.trim().to_owned();
+                if !text.is_empty() {
+                    let display = lib.settings.prefs.account().map(|a| a.name.as_str());
+                    if self.player.send_chat(&text, display).is_some() {
+                        let (seq, msgs) = self.player.chat_messages();
+                        self.ui.chat_seq = seq;
+                        self.ui.chat_messages = msgs;
+                        self.ui.chat_draft.clear();
+                    } else {
+                        self.ui.toast("Could not send message.");
+                    }
+                }
+            }
+            Action::CycleMic | Action::ClickToPlay => {
+                unreachable!("window command")
+            }
             Action::Scroll(delta) => self.ui.scroll(delta),
             Action::Sensitivity(delta) => {
                 let value = if delta == 0 {
@@ -1084,6 +1562,9 @@ impl Game {
                 self.player.stop_host()?;
                 self._sleep_guard = None;
                 self.ui.pinned = false;
+                self.ui.chat_messages.clear();
+                self.ui.chat_unread = 0;
+                self.ui.chat_seq = 0;
                 self.last_count = None;
                 self.ui.show(Page::Multiplayer);
             }
@@ -1164,13 +1645,30 @@ mod tests {
         };
         let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
         for size in [(680, 460), (950, 510), (1024, 680), (1920, 1080)] {
-            for page in [Page::Menu, Page::Multiplayer, Page::Controls] {
+            for page in [Page::Menu, Page::Chat, Page::Multiplayer, Page::Controls] {
                 game.overlay(page);
                 game.frame.clear();
-                draw(&mut game, &lib, size, &font, None, false);
+                draw(
+                    &mut game,
+                    &lib,
+                    size,
+                    &font,
+                    HudContext {
+                        status: None,
+                        fullscreen: false,
+                        focused: true,
+                        locked: false,
+                        voice: VoiceSnapshot::default(),
+                        voice_error: None,
+                    },
+                );
                 assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Resume));
                 if page == Page::Multiplayer {
                     assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Host));
+                }
+                if page == Page::Chat {
+                    assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::HudChat));
+                    assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::VoiceSpeak));
                 }
                 for (i, &(id, [x, y, w, h])) in game.ui.hits.iter().enumerate() {
                     assert!(
@@ -1193,7 +1691,20 @@ mod tests {
             }
             game.ui.scroll(24);
             game.frame.clear();
-            draw(&mut game, &lib, size, &font, None, false);
+            draw(
+                &mut game,
+                &lib,
+                size,
+                &font,
+                HudContext {
+                    status: None,
+                    fullscreen: false,
+                    focused: true,
+                    locked: false,
+                    voice: VoiceSnapshot::default(),
+                    voice_error: None,
+                },
+            );
             assert!(
                 game.frame
                     .hud

@@ -2,8 +2,10 @@ import type { MicMode } from '../playtime.ts'
 import {
   acquireMic,
   formatMediaError,
+  normalizeMicRms,
   releaseMic,
   setMicConsumerMuted,
+  setMicConsumerSignal,
   setMicConsumerTalking,
   syncIndicatorMicMode,
 } from '../media-devices.ts'
@@ -17,6 +19,10 @@ const SPEAKING_BADGE_MS = 380
 const PTT_HANGOVER_MS = 160
 const VAD_THRESHOLD = 0.0045
 const VAD_HANGOVER_MS = 340
+const SIGNAL_DETECT_RMS = 0.001
+const PTT_SILENCE_WARN_MS = 1200
+const OPEN_SILENCE_WARN_MS = 3000
+const LEVEL_EMIT_INTERVAL_MS = 65
 
 export interface SessionVoiceEngineOptions {
   send: (opusBytes: Uint8Array, seq: number, timestampMs: number) => void
@@ -57,8 +63,15 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
   let speakEnabled = false
   let micMode: MicMode = 'ptt'
   let pttHeld = false
+  let pttPressedAt = 0
+  let pttPeakRms = 0
   let pttReleasedAt = 0
   let lastVoiceDetectedAt = 0
+  let micStartedAt = 0
+  let everHeardSignal = false
+  let noSignalWarn = false
+  let smoothLevel = 0
+  let lastLevelEmitAt = 0
   let localTalking = false
 
   // Outbound state
@@ -122,9 +135,21 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     }, 220)
   }
 
+  function resetSignalMonitor(nowMs = performance.now()) {
+    micStartedAt = nowMs
+    pttPressedAt = pttHeld ? nowMs : 0
+    pttPeakRms = 0
+    everHeardSignal = false
+    noSignalWarn = false
+    smoothLevel = 0
+    lastLevelEmitAt = 0
+    setMicConsumerSignal('voice', 0, false)
+  }
+
   function teardownOutbound(releaseHardware: boolean) {
     outboundStarting = false
     setLocalTalking(false)
+    resetSignalMonitor(0)
     try {
       micSource?.disconnect()
     } catch {
@@ -234,6 +259,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     try {
       micSource = micCtx.createMediaStreamSource(stream)
       micSource.connect(micWorklet)
+      resetSignalMonitor()
       if (micCtx.state === 'suspended') void micCtx.resume().catch(() => {})
     } catch {
       speakEnabled = false
@@ -306,6 +332,26 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         tap.port.postMessage(null)
         if (!speakEnabled) return
         const nowMs = performance.now()
+        const rawLevel = normalizeMicRms(rms)
+        smoothLevel = rawLevel >= smoothLevel ? rawLevel : smoothLevel * 0.72 + rawLevel * 0.28
+        if (rms >= SIGNAL_DETECT_RMS) {
+          everHeardSignal = true
+          noSignalWarn = false
+        }
+        if (micMode === 'ptt') {
+          if (pttHeld) {
+            if (rms > pttPeakRms) pttPeakRms = rms
+            if (pttPressedAt > 0 && nowMs - pttPressedAt >= PTT_SILENCE_WARN_MS && pttPeakRms < SIGNAL_DETECT_RMS) {
+              noSignalWarn = true
+            }
+          }
+        } else if (!everHeardSignal && micStartedAt > 0 && nowMs - micStartedAt >= OPEN_SILENCE_WARN_MS) {
+          noSignalWarn = true
+        }
+        if (nowMs - lastLevelEmitAt >= LEVEL_EMIT_INTERVAL_MS || (rawLevel > 0.05 && smoothLevel < 0.05)) {
+          lastLevelEmitAt = nowMs
+          setMicConsumerSignal('voice', smoothLevel < 0.01 ? 0 : smoothLevel, noSignalWarn)
+        }
         let shouldSend = false
         if (micMode === 'ptt') {
           shouldSend = pttHeld || nowMs - pttReleasedAt <= PTT_HANGOVER_MS
@@ -339,6 +385,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
       }
       micSource = ctx.createMediaStreamSource(stream)
       micSource.connect(tap)
+      resetSignalMonitor()
       await ctx.resume()
       ensurePruneTimer()
       return true
@@ -385,12 +432,22 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         pttReleasedAt = 0
         setLocalTalking(false)
       }
+      if (speakEnabled && !everHeardSignal) {
+        micStartedAt = performance.now()
+        noSignalWarn = false
+        setMicConsumerSignal('voice', smoothLevel < 0.01 ? 0 : smoothLevel, false)
+      }
     },
 
     setPttHeld(held: boolean) {
       if (pttHeld === held) return
       pttHeld = held
-      if (!held) pttReleasedAt = performance.now()
+      if (held) {
+        pttPressedAt = performance.now()
+        pttPeakRms = 0
+      } else {
+        pttReleasedAt = performance.now()
+      }
     },
 
     receive(packet: SessionVoicePacket) {

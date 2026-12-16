@@ -18,7 +18,7 @@ import static to.iris.games.Ui.*;
 
 // Owned by the Activity. Only mounted while the overlay is open.
 final class GameOverlay extends FrameLayout {
-    enum Page { MENU, CONTROLS, MULTIPLAYER }
+    enum Page { MENU, CHAT, CONTROLS, MULTIPLAYER }
     private final Game game;
     private final Ui ui;
     private final JSONObject spec;
@@ -28,6 +28,11 @@ final class GameOverlay extends FrameLayout {
     private String access = "link";
     private Button resume;
     private EditText code;
+    private LinearLayout chatLog;
+    private ScrollView chatScroll;
+    private ProgressBar micMeter;
+    private TextView micWarn;
+    private TextView micErr;
 
     static SharedPreferences prefs(Context app) {
         return app.getSharedPreferences("Game", Context.MODE_PRIVATE);
@@ -79,7 +84,7 @@ final class GameOverlay extends FrameLayout {
             b.setCompoundDrawablesRelative(glyph, null, null, null);
         }
         if (!primary) b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x55ffffff),
-            ui.background(0x18ffffff, 12), null));
+            ui.background(0x18ffffff, 999), null));
         return b;
     }
     private void icon(LinearLayout row, int glyph, String label, Runnable click) {
@@ -109,10 +114,16 @@ final class GameOverlay extends FrameLayout {
 
     void render() {
         game.showingPlayers = page == Page.MULTIPLAYER;
+        if (page == Page.CHAT) game.clearChatUnread();
         removeAllViews();
         roster = null;
         resume = null;
         code = null;
+        chatLog = null;
+        chatScroll = null;
+        micMeter = null;
+        micWarn = null;
+        micErr = null;
         boolean wide = getResources().getConfiguration().screenWidthDp >= 600;
         setBackground(new GradientDrawable(wide ? GradientDrawable.Orientation.LEFT_RIGHT :
             GradientDrawable.Orientation.TOP_BOTTOM, wide ?
@@ -148,11 +159,14 @@ final class GameOverlay extends FrameLayout {
             panel.setGravity(Gravity.TOP);
             panel.setPadding(ui.dp(16),ui.dp(14),ui.dp(16),ui.dp(14));
             LinearLayout bar = ui.box(true);
-            bar.addView(ui.label(page == Page.CONTROLS ? "Controls" : "Multiplayer",21,WHITE,true),stretch());
+            String heading = page == Page.CONTROLS ? "Controls" : (page == Page.CHAT ? "Session chat" : "Multiplayer");
+            bar.addView(ui.label(heading,21,WHITE,true),stretch());
             if (!wide) bar.addView(ui.button("Back",false,this::back));
             panel.addView(bar,MATCH,WRAP);
             ui.gap(panel, 12);
-            if (page == Page.CONTROLS) controls(panel); else multiplayer(panel);
+            if (page == Page.CONTROLS) controls(panel);
+            else if (page == Page.CHAT) chat(panel);
+            else multiplayer(panel);
             ScrollView detail = scroll(panel);
             detail.setBackground(ui.background(0xf618192d,20));
             detail.setClipToOutline(true);
@@ -172,6 +186,12 @@ final class GameOverlay extends FrameLayout {
         ui.gap(box, 18);
         resume = action("Resume",android.R.drawable.ic_media_play,true,game::resumeGame);
         box.addView(resume, MATCH, WRAP);
+        if (game.online()) {
+            ui.gap(box, 6);
+            String chatTitle = game.chatUnread > 0 ? "Session chat  •" : "Session chat";
+            box.addView(action(chatTitle, android.R.drawable.stat_notify_chat, false,
+                () -> go(Page.CHAT)), MATCH, WRAP);
+        }
         if (game.invite() != null) {
             ui.gap(box, 6);
             box.addView(action(game.world() ? "Copy world link" : "Copy invite",
@@ -219,8 +239,8 @@ final class GameOverlay extends FrameLayout {
         LinearLayout row = ui.box(true);
         TextView cap = ui.label(code, 13, WHITE, true);
         cap.setGravity(Gravity.CENTER);
-        cap.setPadding(ui.dp(6),ui.dp(7),ui.dp(6),ui.dp(7));
-        cap.setBackground(ui.background(0x22ffffff,7));
+        cap.setPadding(ui.dp(8),ui.dp(7),ui.dp(8),ui.dp(7));
+        cap.setBackground(ui.background(0x22ffffff,999));
         row.addView(cap,ui.dp(94),WRAP);
         ui.gap(row,12);
         row.addView(ui.label(label,14,WHITE,false),stretch());
@@ -256,7 +276,181 @@ final class GameOverlay extends FrameLayout {
         }
         ui.gap(box, 8);
         binding(box, "Shift + Tab", "Toggle overlay");
+        if (spec.optBoolean("multiplayer")) {
+            binding(box, "T", "Session chat");
+            binding(box, "V", "Push to talk");
+        }
         binding(box, "Start", "Controller menu");
+    }
+
+    boolean isChatOpen() { return page == Page.CHAT; }
+
+    private void chat(LinearLayout box) {
+        SharedPreferences p = prefs(game);
+        Switch hudToggle = new Switch(game);
+        hudToggle.setText("Show latest messages in game HUD");
+        hudToggle.setTextColor(WHITE);
+        hudToggle.setTextSize(14);
+        hudToggle.setMinHeight(ui.dp(42));
+        hudToggle.setChecked(p.getBoolean("hudChat", true));
+        hudToggle.setOnCheckedChangeListener((v, checked) -> {
+            p.edit().putBoolean("hudChat", checked).apply();
+            game.updateHudOverlays();
+        });
+        box.addView(hudToggle, MATCH, WRAP);
+        ui.gap(box, 8);
+
+        boolean speak = p.getBoolean("voiceSpeak", false);
+        boolean listen = p.getBoolean("voiceListen", true);
+        boolean open = "open".equals(p.getString("micMode", "ptt"));
+        LinearLayout voiceRow = ui.box(true);
+        Button micBtn = ui.button(speak ? (open ? "Mic on" : "Mic (hold)") : "Mic off", speak, () -> {
+            game.toggleVoiceSpeak();
+            render();
+        });
+        voiceRow.addView(micBtn, stretch());
+        ui.gap(voiceRow, 6);
+        Button listenBtn = ui.button(listen ? "Listening" : "Muted", false, () -> {
+            game.toggleVoiceListen();
+            render();
+        });
+        voiceRow.addView(listenBtn, stretch());
+        ui.gap(voiceRow, 6);
+        Button modeBtn = ui.button(open ? "Always on" : "Push to talk", false, () -> {
+            game.toggleMicMode();
+            render();
+        });
+        voiceRow.addView(modeBtn, stretch());
+        box.addView(voiceRow, MATCH, WRAP);
+        ui.gap(box, 8);
+
+        java.util.List<Voice.MicDevice> devices = Voice.listInputs(game);
+        int savedDev = p.getInt("micDeviceId", 0);
+        int selectedIdx = 0;
+        for (int i = 0; i < devices.size(); i++) {
+            if (devices.get(i).id == savedDev) { selectedIdx = i; break; }
+        }
+        Spinner micSpinner = new Spinner(game);
+        micSpinner.setAdapter(new ArrayAdapter<>(game, android.R.layout.simple_spinner_dropdown_item, devices));
+        micSpinner.setContentDescription("Microphone");
+        micSpinner.setSelection(selectedIdx);
+        micSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                if (pos >= 0 && pos < devices.size()) game.selectMicDevice(devices.get(pos).id);
+            }
+            public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        box.addView(micSpinner, MATCH, ui.dp(44));
+
+        if (speak) {
+            ui.gap(box, 6);
+            micMeter = new ProgressBar(game, null, android.R.attr.progressBarStyleHorizontal);
+            micMeter.setMax(100);
+            micMeter.setProgress(Math.round(game.voice.micLevel() * 100f));
+            micMeter.setProgressTintList(ColorStateList.valueOf(game.voice.micNoSignal() ? 0xfffbbf24 : MINT));
+            box.addView(micMeter, MATCH, ui.dp(10));
+
+            micWarn = ui.label("No mic signal — check microphone or mute", 12, 0xfffde68a, false);
+            micWarn.setVisibility(game.voice.micNoSignal() ? View.VISIBLE : View.GONE);
+            box.addView(micWarn, MATCH, WRAP);
+        }
+        micErr = ui.label("", 12, 0xffffa4a4, false);
+        String err = game.voice.error();
+        if (err != null && !err.isEmpty()) {
+            micErr.setText(err);
+            micErr.setVisibility(View.VISIBLE);
+        } else {
+            micErr.setVisibility(View.GONE);
+        }
+        box.addView(micErr, MATCH, WRAP);
+        ui.gap(box, 8);
+
+        chatLog = ui.box(false);
+        chatLog.setPadding(ui.dp(10), ui.dp(10), ui.dp(10), ui.dp(10));
+        chatScroll = new ScrollView(game);
+        chatScroll.setBackground(ui.background(0x55000000, 14));
+        chatScroll.addView(chatLog, MATCH, WRAP);
+        box.addView(chatScroll, MATCH, ui.dp(165));
+        updateChat(game.chatMessages);
+        ui.gap(box, 8);
+
+        LinearLayout sendRow = ui.box(true);
+        EditText input = new EditText(game);
+        input.setSingleLine(true);
+        input.setHint("Message players in this game…");
+        input.setTextColor(WHITE);
+        input.setHintTextColor(DIM);
+        input.setTextSize(14);
+        input.setPadding(ui.dp(14), 0, ui.dp(14), 0);
+        input.setBackground(ui.background(0x44000000, 999));
+        input.setFilters(new InputFilter[] { new InputFilter.LengthFilter(240) });
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        Runnable submit = () -> {
+            String msg = input.getText().toString().trim();
+            if (msg.isEmpty()) return;
+            input.setText("");
+            game.sendSessionChat(msg);
+        };
+        input.setOnEditorActionListener((v, act, ev) -> {
+            if (act != EditorInfo.IME_ACTION_SEND) return false;
+            submit.run();
+            return true;
+        });
+        sendRow.addView(input, new LinearLayout.LayoutParams(0, ui.dp(44), 1));
+        ui.gap(sendRow, 6);
+        sendRow.addView(ui.button("Send", true, submit));
+        box.addView(sendRow, MATCH, WRAP);
+        ui.gap(box, 8);
+        box.addView(ui.label("Private to current players in this game. Clears when the session ends.", 12, DIM, false), MATCH, WRAP);
+    }
+
+    void updateVoiceUi(float level, boolean noSignal, boolean talking, String error) {
+        if (micMeter != null) {
+            micMeter.setProgress(Math.round(Math.max(0f, Math.min(1f, level)) * 100f));
+            micMeter.setProgressTintList(ColorStateList.valueOf(noSignal ? 0xfffbbf24 : (talking ? 0xffff5c6c : MINT)));
+        }
+        if (micWarn != null) {
+            micWarn.setVisibility(noSignal ? View.VISIBLE : View.GONE);
+        }
+        if (micErr != null) {
+            if (error != null && !error.isEmpty()) {
+                micErr.setText(error);
+                micErr.setVisibility(View.VISIBLE);
+            } else {
+                micErr.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    void updateChat(JSONArray messages) {
+        if (chatLog == null) return;
+        chatLog.removeAllViews();
+        if (messages == null || messages.length() == 0) {
+            chatLog.addView(ui.label("Say hello to players in this game.", 13, DIM, false), MATCH, WRAP);
+            return;
+        }
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null) continue;
+            boolean mine = m.optBoolean("mine");
+            String sender = visible(m.optString("name"), "Player");
+            if (m.optBoolean("isHost")) sender = sender + " (Host)";
+            String text = m.optString("text");
+            SpannableStringBuilder line = new SpannableStringBuilder();
+            line.append(sender).append(": ");
+            line.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), 0, line.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            line.setSpan(new android.text.style.ForegroundColorSpan(mine ? MINT : WHITE), 0, line.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            int start = line.length();
+            line.append(text);
+            line.setSpan(new android.text.style.ForegroundColorSpan(0xffe6ecff), start, line.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            TextView tv = ui.label("", 13, WHITE, false);
+            tv.setText(line);
+            tv.setPadding(0, ui.dp(2), 0, ui.dp(2));
+            chatLog.addView(tv, MATCH, WRAP);
+        }
+        if (chatScroll != null) {
+            chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
+        }
     }
     private void slider(LinearLayout box, String label, int value, int min, int max,
                         boolean scale, java.util.function.IntConsumer change) {
@@ -347,6 +541,9 @@ final class GameOverlay extends FrameLayout {
             label.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(label,stretch());
             if (player.optBoolean("isSelf") && !name.equals("You")) row.addView(ui.label("You  ",13,MINT,true));
+            if (player.optBoolean("speaking") || (player.optBoolean("isSelf") && game.voice.isLocalTalking())) {
+                row.addView(ui.label("MIC  ", 12, MINT, true));
+            }
             String stat = linkStat(player);
             if (stat != null) row.addView(ui.label(stat + (player.optBoolean("isHost") ? "  " : ""),12,linkColor(player),true));
             if (player.optBoolean("isHost")) row.addView(ui.label("Host",13,DIM,true));

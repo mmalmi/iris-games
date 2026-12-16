@@ -153,5 +153,24 @@
       "spam-5",
       "spam-6"
     ]
+  },
+  "sessionChat": {
+    "tagHex": "42424242424242424242424242424242",
+    "id": "0123456789abcdef",
+    "peerId": 3,
+    "rawName": "  Alice\u200e\tBob  ",
+    "expectedName": "Alice Bob",
+    "rawText": "  hello\u202e\nworld!  ",
+    "expectedText": "hello world!",
+    "expectedType": 17,
+    "expectedAckType": 18
+  },
+  "sessionVoice": {
+    "tagHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "peerId": 7,
+    "seq": 42,
+    "timestampMs": 123456,
+    "opusHex": "f8fffe01020304",
+    "expectedPacketHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a1307002a00000040e20100f8fffe01020304"
   }
 }

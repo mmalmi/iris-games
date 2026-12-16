@@ -16,6 +16,12 @@ struct Preferences: Decodable {
   var show_fps = false
   var disable_peers = false
   var mouse_sensitivity: Float = 1
+  var hud_chat = true
+  var show_overlay_hint = true
+  var voice_listen = true
+  var voice_speak = false
+  var mic_mode = "ptt"
+  var mic_device_id = ""
 }
 
 final class GameSettings: ObservableObject {
@@ -112,11 +118,49 @@ final class GameSettings: ObservableObject {
   }
 }
 
+struct MicLevelBar: View {
+  let level: Float
+  let noSignal: Bool
+  var active: Bool = true
+  var compact: Bool = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      GeometryReader { geo in
+        let clamped = max(0, min(1, CGFloat(level)))
+        ZStack(alignment: .leading) {
+          Capsule()
+            .fill(Color.white.opacity(0.12))
+          Capsule()
+            .fill(
+              noSignal
+                ? Color.orange
+                : (clamped > 0.75 ? Color.yellow : Color(red: 0.48, green: 0.94, blue: 0.56))
+            )
+            .frame(width: active ? max(0, geo.size.width * clamped) : 0)
+            .animation(.linear(duration: 0.06), value: clamped)
+        }
+      }
+      .frame(height: compact ? 5 : 6)
+      if noSignal {
+        Label(
+          "No mic signal — check input device or macOS microphone permission",
+          systemImage: "exclamationmark.triangle.fill"
+        )
+        .font(.caption)
+        .foregroundStyle(Color.orange)
+      }
+    }
+  }
+}
+
 struct SettingsView: View {
   @ObservedObject var settings: GameSettings
   var onDone: (() -> Void)?
   @State private var key = ""
   @State private var adding = false
+  @StateObject private var micMonitor = MicDeviceMonitor()
+  @StateObject private var micTester = MicTester()
 
   private func signIn() {
     settings.update("import:" + key)
@@ -238,6 +282,15 @@ struct SettingsView: View {
           }
           Toggle("Show player join notifications", isOn: $settings.joinNotices)
           Toggle(
+            "Show in-game chat HUD",
+            isOn: Binding(
+              get: { settings.prefs.hud_chat }, set: { _ in settings.update("hud_chat") }))
+          Toggle(
+            "Show Shift+Tab overlay hint",
+            isOn: Binding(
+              get: { settings.prefs.show_overlay_hint },
+              set: { _ in settings.update("overlay_hint") }))
+          Toggle(
             "Use peers for store downloads",
             isOn: Binding(
               get: { !settings.prefs.disable_peers }, set: { _ in settings.update("peers") }))
@@ -248,9 +301,67 @@ struct SettingsView: View {
             "Turn off peer connections to use only relays and mirrors for the store. Multiplayer uses a temporary identity."
           )
         }
+        Section {
+          Toggle(
+            "Listen to in-game voice",
+            isOn: Binding(
+              get: { settings.prefs.voice_listen }, set: { _ in settings.update("voice_listen") }))
+          Toggle(
+            "Enable microphone in multiplayer",
+            isOn: Binding(
+              get: { settings.prefs.voice_speak }, set: { _ in settings.update("voice_speak") }))
+          Picker(
+            "Microphone mode",
+            selection: Binding(
+              get: { settings.prefs.mic_mode }, set: { settings.update("mic_mode:" + $0) })
+          ) {
+            Text("Push to talk (hold V)").tag("ptt")
+            Text("Always on").tag("open")
+          }
+          Picker(
+            "Microphone",
+            selection: Binding(
+              get: { settings.prefs.mic_device_id },
+              set: { next in
+                settings.update("mic_device:" + next)
+                micTester.setDevice(next)
+              })
+          ) {
+            Text("System default").tag("")
+            ForEach(micMonitor.devices) { dev in
+              Text(dev.name).tag(dev.uid)
+            }
+          }
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+              Button(micTester.active ? "Stop test" : "Test mic") {
+                micTester.toggle(deviceUID: settings.prefs.mic_device_id)
+              }
+              .controlSize(.small)
+              MicLevelBar(
+                level: micTester.level,
+                noSignal: micTester.noSignal,
+                active: micTester.active
+              )
+            }
+            if let micErr = micTester.error {
+              Text(micErr).font(.caption).foregroundStyle(.red)
+            }
+          }
+        } header: {
+          Text("Voice & mic")
+        } footer: {
+          Text(
+            "Private to current players in your game. Press T in-game for chat and voice."
+          )
+        }
       }.formStyle(.grouped).toggleStyle(.switch)
     }
-    .frame(width: 460, height: 525)
-    .onDisappear { key = "" }
+    .frame(width: 470, height: 610)
+    .onAppear { micMonitor.refresh() }
+    .onDisappear {
+      key = ""
+      micTester.stop()
+    }
   }
 }

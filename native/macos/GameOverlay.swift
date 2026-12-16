@@ -50,10 +50,25 @@ extension PlayerView.Multiplayer {
   }
 }
 
+struct SpeakingBadge: View {
+  @ObservedObject var voice: VoiceEngine
+  let isSelf: Bool
+  let peerSpeaking: Bool
+
+  var body: some View {
+    if peerSpeaking || (isSelf && voice.localTalking) {
+      Image(systemName: "mic.fill")
+        .font(.system(size: 11, weight: .bold))
+        .foregroundStyle(overlayAccent)
+        .help("Speaking")
+    }
+  }
+}
+
 final class GameSession: ObservableObject {
-  enum Page { case menu, controls, multiplayer }
+  enum Page { case menu, controls, multiplayer, chat }
   enum Action: CaseIterable {
-    case resume, invite, multiplayer, controls, browser, library, quit
+    case resume, chat, invite, multiplayer, controls, browser, library, quit
   }
   @Published var page = Page.menu
   @Published var selected: Action?
@@ -62,13 +77,25 @@ final class GameSession: ObservableObject {
   @Published var fullscreen = false
   @Published var sensitivity: Float = 1
   @Published var fps = 0
+  @Published var chatMessages: [PlayerView.ChatMessage] = []
+  @Published var chatUnread = 0
+  @Published var chatSeq: UInt64 = 0
+  @Published var wantsPointerLock = false
+  @Published var pointerCaptured = false
+  @Published var windowFocused = true
+  @Published var overlayOpen = false
+  @Published var pttHeld = false
+  let voice = VoiceEngine()
 
   let game: Game
   init(_ game: Game) { self.game = game }
 
+  var needsClickToPlay: Bool { (wantsPointerLock && !pointerCaptured) || !windowFocused }
+
   var actions: [Action] {
     Action.allCases.filter {
       switch $0 {
+      case .chat: return status != nil
       case .invite: return status?.canInvite == true
       case .multiplayer: return game.manifest.multiplayer
       case .browser: return game.webLink != nil
@@ -93,9 +120,9 @@ private struct Keycap: View {
       .font(.system(size: 12, weight: .semibold, design: .rounded))
       .foregroundStyle(.white.opacity(0.9))
       .lineLimit(1)
-      .padding(.horizontal, 7).frame(minWidth: 25, minHeight: 23)
-      .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
-      .overlay(RoundedRectangle(cornerRadius: 6).stroke(.white.opacity(0.13)))
+      .padding(.horizontal, 9).frame(minWidth: 26, minHeight: 23)
+      .background(.white.opacity(0.09), in: Capsule())
+      .overlay(Capsule().stroke(.white.opacity(0.13)))
   }
 }
 
@@ -178,9 +205,196 @@ private struct ControlsView: View {
         [
           Control(action: "Game menu", key: "⇧ Tab"),
           Control(action: "Full screen", key: "⌃⌘F"),
-        ] + (manifest.pointerLock ? [Control(action: "Release mouse", key: "Esc")] : []))
+        ]
+          + (manifest.multiplayer
+            ? [
+              Control(action: "Session chat", key: "T"),
+              Control(action: "Push to talk", key: "V"),
+            ] : [])
+          + (manifest.pointerLock ? [Control(action: "Release mouse", key: "Esc")] : []))
     }
     .padding(20)
+  }
+}
+
+struct SessionChatView: View {
+  @ObservedObject var session: GameSession
+  @ObservedObject var settings: GameSettings
+  @ObservedObject var voice: VoiceEngine
+  let onSend: (String) -> String?
+  @StateObject private var micMonitor = MicDeviceMonitor()
+  @State private var draft = ""
+  @State private var sendError: String?
+  @FocusState private var inputFocused: Bool
+
+  private func submit() {
+    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return }
+    if let err = onSend(text) {
+      sendError = err
+    } else {
+      draft = ""
+      sendError = nil
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 10) {
+        Text("Session chat").font(.system(size: 20, weight: .bold, design: .rounded))
+        Spacer()
+        Toggle(
+          "Show in HUD",
+          isOn: Binding(
+            get: { settings.prefs.hud_chat },
+            set: { _ in settings.update("hud_chat") })
+        )
+        .toggleStyle(.switch)
+        .controlSize(.small)
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 8) {
+          Button {
+            settings.update("voice_speak")
+          } label: {
+            Label(
+              settings.prefs.voice_speak
+                ? (settings.prefs.mic_mode == "ptt" ? "Mic (hold V)" : "Mic on")
+                : "Mic off",
+              systemImage: settings.prefs.voice_speak ? "mic.fill" : "mic.slash.fill"
+            )
+            .font(.system(size: 12, weight: .semibold))
+            .padding(.horizontal, 10).padding(.vertical, 6)
+          }
+          .buttonStyle(OverlayButton(emphasized: settings.prefs.voice_speak, round: true))
+
+          Button {
+            settings.update("voice_listen")
+          } label: {
+            Label(
+              settings.prefs.voice_listen ? "Listening" : "Voice muted",
+              systemImage: settings.prefs.voice_listen ? "speaker.wave.2.fill" : "speaker.slash.fill"
+            )
+            .font(.system(size: 12, weight: .semibold))
+            .padding(.horizontal, 10).padding(.vertical, 6)
+          }
+          .buttonStyle(OverlayButton(selected: settings.prefs.voice_listen, round: true))
+
+          Button {
+            settings.update("mic_mode")
+          } label: {
+            Text(settings.prefs.mic_mode == "ptt" ? "Push to talk" : "Always on")
+              .font(.system(size: 12, weight: .semibold))
+              .padding(.horizontal, 10).padding(.vertical, 6)
+          }
+          .buttonStyle(OverlayButton(round: true))
+          .help("Switch between push-to-talk (hold V) and always-on voice activation")
+        }
+
+        HStack(spacing: 8) {
+          Text("Mic")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+          Picker(
+            "Microphone",
+            selection: Binding(
+              get: { settings.prefs.mic_device_id },
+              set: { settings.update("mic_device:" + $0) })
+          ) {
+            Text("System default").tag("")
+            ForEach(micMonitor.devices) { dev in
+              Text(dev.name).tag(dev.uid)
+            }
+          }
+          .labelsHidden()
+          .controlSize(.small)
+        }
+
+        if voice.speaking {
+          MicLevelBar(
+            level: voice.micLevel,
+            noSignal: voice.micNoSignal,
+            active: true,
+            compact: true
+          )
+        }
+
+        if let err = voice.error {
+          Text(err).font(.caption).foregroundStyle(.red)
+        }
+      }
+      .padding(10)
+      .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 7) {
+            if session.chatMessages.isEmpty {
+              Text("No messages yet. Say hello to players in this session.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity, alignment: .center)
+            } else {
+              ForEach(session.chatMessages) { msg in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                  Text(msg.name)
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(msg.mine ? overlayAccent : .white.opacity(0.92))
+                  if msg.isHost {
+                    Text("Host")
+                      .font(.system(size: 10, weight: .semibold))
+                      .padding(.horizontal, 5).padding(.vertical, 1)
+                      .background(.white.opacity(0.12), in: Capsule())
+                      .foregroundStyle(.white.opacity(0.75))
+                  }
+                  Text(msg.text)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .id(msg.id)
+              }
+            }
+          }
+          .padding(10)
+        }
+        .frame(height: 190)
+        .background(.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 12))
+        .onChange(of: session.chatMessages.count) { _, _ in
+          if let last = session.chatMessages.last {
+            proxy.scrollTo(last.id, anchor: .bottom)
+          }
+        }
+      }
+
+      HStack(spacing: 8) {
+        TextField("Message players in this room…", text: $draft)
+          .textFieldStyle(.roundedBorder)
+          .focused($inputFocused)
+          .onSubmit(submit)
+        Button("Send", action: submit)
+          .buttonStyle(.borderedProminent)
+          .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      }
+
+      if let sendError {
+        Text(sendError).font(.caption).foregroundStyle(.red)
+      }
+
+      Text("Private to current players in this game. Clears when the session ends.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+    .padding(18)
+    .onAppear {
+      micMonitor.refresh()
+      session.chatUnread = 0
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+        inputFocused = true
+      }
+    }
   }
 }
 
@@ -192,7 +406,7 @@ struct OverlayButton: ButtonStyle {
   @State private var hovered = false
 
   func makeBody(configuration: Configuration) -> some View {
-    let shape = RoundedRectangle(cornerRadius: round ? 24 : 12, style: .continuous)
+    let shape = Capsule()
     let active = hovered || selected
     configuration.label
       .foregroundStyle(emphasized ? ink : Color.white.opacity(active ? 1 : 0.89))
@@ -211,6 +425,7 @@ struct GameOverlay: View {
   @ObservedObject var settings: GameSettings
   let multiplayer: MultiplayerView
   let perform: (GameSession.Action) -> Void
+  let sendChat: (String) -> String?
   let toggleFullscreen: () -> Void
   let toggleSound: () -> Void
   let toggleFps: () -> Void
@@ -230,6 +445,7 @@ struct GameOverlay: View {
     let item: (title: String, symbol: String, hint: String) = {
       switch action {
       case .resume: return ("Resume", "play.fill", "Esc")
+      case .chat: return ("Session chat", "bubble.left.and.text.bubble.right.fill", "T")
       case .invite:
         return (session.status?.world == true ? "Copy world link" : "Copy invite", "link", "⌘K")
       case .multiplayer: return (session.status == nil ? "Multiplayer" : "Players & session", "person.2.fill", "")
@@ -243,12 +459,16 @@ struct GameOverlay: View {
     let open =
       (action == .controls && session.page == .controls)
       || (action == .multiplayer && session.page == .multiplayer)
+      || (action == .chat && session.page == .chat)
     return Button {
       perform(action)
     } label: {
       HStack(spacing: 13) {
         Image(systemName: item.symbol).frame(width: 21)
         Text(item.title).fontWeight(.semibold)
+        if action == .chat && session.chatUnread > 0 {
+          Circle().fill(overlayAccent).frame(width: 7, height: 7)
+        }
         Spacer()
         if item.hint.isEmpty {
           Image(systemName: "chevron.right").font(.system(size: 12, weight: .bold))
@@ -352,6 +572,12 @@ struct GameOverlay: View {
                     ControlsView(
                       manifest: session.game.manifest, sensitivity: $session.sensitivity,
                       wide: width >= 480)
+                  } else if session.page == .chat {
+                    SessionChatView(
+                      session: session,
+                      settings: settings,
+                      voice: session.voice,
+                      onSend: sendChat)
                   } else {
                     multiplayer.controlSize(height < 420 ? .small : .regular)
                   }
@@ -380,6 +606,15 @@ struct GameOverlay: View {
               Keycap("Tab")
               Text("Toggle overlay").foregroundStyle(.white.opacity(0.7)).padding(.leading, 3)
               Spacer()
+              Toggle(
+                "Show hint in game",
+                isOn: Binding(
+                  get: { settings.prefs.show_overlay_hint },
+                  set: { _ in settings.update("overlay_hint") })
+              )
+              .toggleStyle(.checkbox)
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(.white.opacity(0.72))
             }
           }
         }
@@ -490,13 +725,21 @@ struct MiniPlayerChrome: View {
   }
 }
 
-struct FpsBadgeView: View {
+final class InteractiveHudHostingView<Content: View>: NSHostingView<Content> {
+  var isInteractive: () -> Bool = { false }
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    isInteractive() ? super.hitTest(point) : nil
+  }
+}
+
+struct HudTopLeftView: View {
   @ObservedObject var session: GameSession
   @ObservedObject var settings: GameSettings
+  let onOpenOverlay: () -> Void
+  let onClickToPlay: () -> Void
 
   var body: some View {
-    ZStack(alignment: .topLeading) {
-      Color.clear
+    VStack(alignment: .leading, spacing: 6) {
       if settings.prefs.show_fps && session.fps > 0 {
         HStack(spacing: 5) {
           Text("\(session.fps) FPS")
@@ -509,12 +752,139 @@ struct FpsBadgeView: View {
           }
         }
         .font(.system(size: 12, weight: .semibold, design: .monospaced))
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(ink.opacity(0.8), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .padding(8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(ink.opacity(0.82), in: Capsule())
+      }
+
+      if settings.prefs.show_overlay_hint && !session.overlayOpen {
+        let prompt = session.needsClickToPlay
+        HStack(spacing: 6) {
+          if prompt {
+            Button(action: onClickToPlay) {
+              Text("Click to play")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(overlayAccent)
+            }
+            .buttonStyle(.plain)
+            Text("·").foregroundStyle(.white.opacity(0.45))
+          }
+          Button(action: onOpenOverlay) {
+            HStack(spacing: 4) {
+              Text("⇧ Tab")
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .padding(.horizontal, 6).padding(.vertical, 1)
+                .background(.white.opacity(0.14), in: Capsule())
+              Text("Overlay")
+                .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(.white.opacity(prompt ? 0.94 : 0.72))
+          }
+          .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(ink.opacity(prompt ? 0.88 : 0.62), in: Capsule())
+        .overlay(Capsule().stroke(.white.opacity(prompt ? 0.24 : 0.1), lineWidth: 1))
       }
     }
-    .allowsHitTesting(false)
+    .padding(10)
+    .fixedSize()
+  }
+}
+
+struct HudChatFeedView: View {
+  @ObservedObject var session: GameSession
+  @ObservedObject var settings: GameSettings
+  let onOpenChat: () -> Void
+
+  var body: some View {
+    if session.status != nil && settings.prefs.hud_chat && !session.overlayOpen {
+      let recent = Array(session.chatMessages.suffix(3))
+      Button(action: onOpenChat) {
+        VStack(alignment: .leading, spacing: 4) {
+          ForEach(recent) { msg in
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+              Text(msg.name)
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundStyle(msg.mine ? overlayAccent : .white.opacity(0.92))
+                .lineLimit(1)
+              Text(msg.text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.white.opacity(0.88))
+                .lineLimit(2)
+            }
+          }
+          HStack(spacing: 5) {
+            Text("T")
+              .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+              .padding(.horizontal, 6).padding(.vertical, 1)
+              .background(.white.opacity(0.14), in: Capsule())
+            Text(recent.isEmpty ? "Chat" : "Reply")
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(.white.opacity(0.78))
+            if session.chatUnread > 0 {
+              Circle().fill(overlayAccent).frame(width: 6, height: 6)
+            }
+          }
+        }
+        .padding(.horizontal, recent.isEmpty ? 12 : 12)
+        .padding(.vertical, recent.isEmpty ? 6 : 8)
+        .frame(maxWidth: 320, alignment: .leading)
+        .background(
+          ink.opacity(0.74),
+          in: RoundedRectangle(cornerRadius: recent.isEmpty ? 999 : 18)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: recent.isEmpty ? 999 : 18)
+            .stroke(.white.opacity(0.12), lineWidth: 1)
+        )
+      }
+      .buttonStyle(.plain)
+      .padding(10)
+      .fixedSize()
+    }
+  }
+}
+
+struct HudMicPillView: View {
+  @ObservedObject var session: GameSession
+  @ObservedObject var settings: GameSettings
+  @ObservedObject var voice: VoiceEngine
+  let onOpenChat: () -> Void
+
+  var body: some View {
+    if session.status != nil && voice.speaking && !session.overlayOpen {
+      let warn = voice.micNoSignal
+      let active = voice.localTalking
+      let label: String =
+        warn
+        ? "No mic signal"
+        : (active ? "TALKING" : (settings.prefs.mic_mode == "ptt" ? "Mic ready (V)" : "Mic on"))
+      Button(action: onOpenChat) {
+        HStack(spacing: 6) {
+          Image(systemName: warn ? "exclamationmark.triangle.fill" : "mic.fill")
+            .font(.system(size: 11, weight: .bold))
+          Text(label)
+            .font(.system(size: 11.5, weight: .bold))
+        }
+        .foregroundStyle(warn ? Color.orange : (active ? ink : .white.opacity(0.92)))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+          warn ? Color.orange.opacity(0.22) : (active ? overlayAccent : ink.opacity(0.8)),
+          in: Capsule()
+        )
+        .overlay(
+          Capsule()
+            .stroke(
+              warn ? Color.orange.opacity(0.65) : .white.opacity(active ? 0 : 0.16),
+              lineWidth: 1)
+        )
+      }
+      .buttonStyle(.plain)
+      .padding(10)
+      .fixedSize()
+    }
   }
 }
