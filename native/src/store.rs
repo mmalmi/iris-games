@@ -7,21 +7,25 @@ use fips_core::FipsEndpoint;
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use hashtree_core::MemoryStore;
 use hashtree_fips_transport::TcpBlobTransport;
-use nostr::{Event, Filter};
+use nostr::{Event, Filter, Kind, PublicKey};
 use nostr_pubsub::FileEventBus;
 use nostr_pubsub_fips::{FipsPubsubClient, FipsPubsubClientOptions};
 use sha2::{Digest, Sha256};
 use sharing::SharedBlocks;
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use tokio::sync::RwLock;
 use tokio::time::{Duration, timeout};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::protocol::{Message, WebSocketConfig},
 };
+use url::Url;
 
 pub(crate) const RELAYS: [&str; 3] = [
     "wss://vault.iris.to",
@@ -29,6 +33,117 @@ pub(crate) const RELAYS: [&str; 3] = [
     "wss://relay.damus.io",
 ];
 const MIRRORS: [&str; 2] = ["https://cdn.iris.to", "https://blossom.primal.net"];
+const BLOSSOM_SERVER_LIST_KIND: u16 = 10063;
+const MAX_AUTHOR_BLOSSOM_SERVERS: usize = 6;
+const MIRROR_HEDGE_DELAY: Duration = Duration::from_millis(150);
+
+fn is_private_or_reserved_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
+}
+
+fn is_public_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    let first = segs[0];
+    if !(0x2000..=0x3fff).contains(&first) {
+        return false;
+    }
+    if first == 0x2001 && segs[1] == 0x0db8 {
+        return false;
+    }
+    true
+}
+
+/// Sanitize an untrusted BUD-03 kind 10063 Blossom server URL (public HTTPS only).
+pub(crate) fn sanitize_blossom_server_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "local"
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+    {
+        return None;
+    }
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        if is_private_or_reserved_ipv4(v4) {
+            return None;
+        }
+    } else if let Ok(v6) = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<Ipv6Addr>()
+    {
+        if !is_public_global_unicast_ipv6(v6) {
+            return None;
+        }
+    } else if !host.contains('.') || host.starts_with('.') || host.contains("..") {
+        return None;
+    }
+    Some(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+pub(crate) fn select_latest_blossom_servers(events: &[Event], author: PublicKey) -> Vec<String> {
+    let mut latest: Option<&Event> = None;
+    for ev in events {
+        if ev.kind.as_u16() != BLOSSOM_SERVER_LIST_KIND || ev.pubkey != author {
+            continue;
+        }
+        let newer = latest.is_none_or(|prev| {
+            ev.created_at > prev.created_at || (ev.created_at == prev.created_at && ev.id < prev.id)
+        });
+        if newer && ev.verify().is_ok() {
+            latest = Some(ev);
+        }
+    }
+    let Some(event) = latest else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.len() >= 2 && slice[0] == "server" {
+            if let Some(url) = sanitize_blossom_server_url(&slice[1]) {
+                if seen.insert(url.clone()) {
+                    out.push(url);
+                    if out.len() >= MAX_AUTHOR_BLOSSOM_SERVERS {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 struct Peers {
     endpoint: Arc<FipsEndpoint>,
@@ -121,6 +236,7 @@ pub struct Reader {
     cache: Option<Arc<FileEventBus>>,
     blocks_dir: Option<PathBuf>,
     http: reqwest::Client,
+    author_mirrors: RwLock<Vec<String>>,
     budget: AtomicUsize,
     pub hits: AtomicUsize,
 }
@@ -158,6 +274,7 @@ impl Reader {
             cache,
             blocks_dir,
             http,
+            author_mirrors: RwLock::new(Vec::new()),
             // One pinned read plus its catalog retry, including tree overhead.
             budget: AtomicUsize::new(2 * (crate::package::MAX_TOTAL + 32 * 1024 * 1024)),
             hits: AtomicUsize::new(0),
@@ -262,24 +379,75 @@ impl Reader {
             peers.shared.enable();
         }
     }
-    async fn mirror(&self, hash: [u8; 32], limit: usize) -> Result<Vec<u8>> {
-        for host in MIRRORS {
-            for suffix in [".bin", ""] {
-                let link = format!("{host}/{}{suffix}", hex::encode(hash));
-                let Ok(mut response) = self.http.get(link).send().await else {
+    /// Resolve and attach the opened game author's BUD-03 kind 10063 read-only Blossom servers
+    /// for this reader session (reusing the FileEventBus cache, relays, and P2P).
+    pub async fn load_author_blossom_servers(&self, author: PublicKey) {
+        let filter = Filter::new()
+            .kind(Kind::from(BLOSSOM_SERVER_LIST_KIND))
+            .author(author)
+            .limit(1);
+        let events = timeout(Duration::from_millis(1200), self.query(filter))
+            .await
+            .unwrap_or_default();
+        let servers = select_latest_blossom_servers(&events, author);
+        let mut guard = self.author_mirrors.write().await;
+        *guard = servers;
+    }
+
+    async fn fetch_from_host(&self, host: &str, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {
+        let hash_hex = hex::encode(hash);
+        for suffix in [".bin", ""] {
+            let link = format!("{host}/{hash_hex}{suffix}");
+            let Ok(mut response) = self.http.get(link).send().await else {
+                break;
+            };
+            if !response.status().is_success() {
+                continue;
+            }
+            let mut out = Vec::new();
+            let mut failed = false;
+            while let Ok(Some(part)) = response.chunk().await {
+                if out.len() + part.len() > limit {
+                    failed = true;
                     break;
-                };
-                if !response.status().is_success() {
-                    continue;
                 }
-                let mut out = Vec::new();
-                while let Some(part) = response.chunk().await? {
-                    ensure!(out.len() + part.len() <= limit, "Oversized block");
-                    out.extend_from_slice(&part);
+                out.extend_from_slice(&part);
+            }
+            if !failed && !out.is_empty() && Sha256::digest(&out)[..] == hash {
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    /// Fetch from configured + author BUD-03 Blossom mirrors with staggered hedged concurrency
+    /// so a slow or hung Blossom server never blocks block downloads.
+    async fn mirror(&self, hash: [u8; 32], limit: usize) -> Result<Vec<u8>> {
+        let mut hosts: Vec<String> = MIRRORS.iter().map(|s| (*s).to_string()).collect();
+        let mut seen: HashSet<String> = hosts.iter().cloned().collect();
+        {
+            let extra = self.author_mirrors.read().await;
+            for server in extra.iter() {
+                if seen.insert(server.clone()) {
+                    hosts.push(server.clone());
                 }
-                if !out.is_empty() && Sha256::digest(&out)[..] == hash {
-                    return Ok(out);
+            }
+        }
+
+        let mut in_flight = FuturesUnordered::new();
+        for (idx, host) in hosts.into_iter().enumerate() {
+            let delay = MIRROR_HEDGE_DELAY.saturating_mul(idx as u32);
+            in_flight.push(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
                 }
+                self.fetch_from_host(&host, hash, limit).await
+            });
+        }
+
+        while let Some(result) = in_flight.next().await {
+            if let Some(bytes) = result {
+                return Ok(bytes);
             }
         }
         bail!("Game block unavailable")
@@ -515,5 +683,64 @@ mod tests {
         assert!(reader.read_cached_block(hash, 1024).is_none());
         assert!(!path.exists());
         reader.close().await;
+    }
+
+    #[test]
+    fn bud03_blossom_sanitizer_and_latest_selection() {
+        use nostr::{EventBuilder, Keys, Kind, Tag, TagKind, Timestamp};
+
+        assert_eq!(
+            super::sanitize_blossom_server_url("https://blossom.example.com///"),
+            Some("https://blossom.example.com".to_string())
+        );
+        for unsafe_url in [
+            "http://blossom.example.com",
+            "https://127.0.0.1:8080",
+            "https://192.168.1.5",
+            "https://localhost",
+            "https://user:pass@blossom.example.com",
+            "https://blossom.example.com?q=1",
+            "https://intranet",
+        ] {
+            assert!(
+                super::sanitize_blossom_server_url(unsafe_url).is_none(),
+                "expected {unsafe_url} to be rejected"
+            );
+        }
+
+        let author = Keys::generate();
+        let other = Keys::generate();
+        let older = EventBuilder::new(Kind::Custom(10063), "")
+            .tags([Tag::custom(
+                TagKind::Custom("server".into()),
+                ["https://old.example.com"],
+            )])
+            .custom_created_at(Timestamp::from(100))
+            .sign_with_keys(&author)
+            .unwrap();
+        let newer = EventBuilder::new(Kind::Custom(10063), "")
+            .tags([
+                Tag::custom(
+                    TagKind::Custom("server".into()),
+                    ["https://new.example.com/"],
+                ),
+                Tag::custom(TagKind::Custom("server".into()), ["http://127.0.0.1:8080"]),
+            ])
+            .custom_created_at(Timestamp::from(200))
+            .sign_with_keys(&author)
+            .unwrap();
+        let stranger = EventBuilder::new(Kind::Custom(10063), "")
+            .tags([Tag::custom(
+                TagKind::Custom("server".into()),
+                ["https://stranger.example.com"],
+            )])
+            .custom_created_at(Timestamp::from(300))
+            .sign_with_keys(&other)
+            .unwrap();
+
+        assert_eq!(
+            super::select_latest_blossom_servers(&[older, stranger, newer], author.public_key()),
+            vec!["https://new.example.com".to_string()]
+        );
     }
 }

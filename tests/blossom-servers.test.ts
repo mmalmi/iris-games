@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import http from 'node:http'
+import { sha256 } from '@hashtree/core'
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import {
+  getDiscoverNostrBlossomServers,
+  ingestBlossomServerListEvent,
+  lookupBlossomServersSWR,
+  mergeOwnBlossomServers,
+  resetBlossomServerDiscoveryForTest,
+  resolveAuthorBlossomReadServers,
+  resolveOwnBlossomServers,
+  setDiscoverNostrBlossomServers,
+} from '../src/blossom-servers.ts'
+import { remoteBlock, setBlossomServersOverride } from '../src/pack.ts'
+import { uploadProfilePicture } from '../src/profile-editor.ts'
+
+test('BUD-03 kind 10063 discovery merges own write servers, handles replaceable removal, opt-out, and trust filter', async () => {
+  const sk = generateSecretKey()
+  const pubkey = getPublicKey(sk)
+  const otherSk = generateSecretKey()
+  const otherPubkey = getPublicKey(otherSk)
+
+  const v1 = finalizeEvent(
+    {
+      kind: 10063,
+      created_at: 1000,
+      tags: [
+        ['server', 'https://blossom.primal.net/'],
+        ['server', 'https://my-blossom.example.com/'],
+        ['server', 'http://127.0.0.1:8080/'],
+        ['server', 'https://192.168.1.5/'],
+      ],
+      content: '',
+    },
+    sk,
+  )
+
+  let activeEvents = [v1]
+  let queryCalls = 0
+  resetBlossomServerDiscoveryForTest({
+    queryFn: async (target) => {
+      queryCalls += 1
+      return activeEvents.filter((e) => e.pubkey === target)
+    },
+  })
+
+  try {
+    assert.equal(getDiscoverNostrBlossomServers(), true)
+    const defaults = [
+      { url: 'https://cdn.iris.to', read: true, write: false },
+      { url: 'https://blossom.primal.net', read: true, write: false },
+      { url: 'https://upload.iris.to', read: false, write: true },
+    ]
+    const resolved = await resolveOwnBlossomServers(pubkey, defaults)
+    assert.deepEqual(resolved, [
+      { url: 'https://cdn.iris.to', read: true, write: false },
+      { url: 'https://blossom.primal.net', read: true, write: true },
+      { url: 'https://upload.iris.to', read: false, write: true },
+      { url: 'https://my-blossom.example.com', read: true, write: true },
+    ])
+    assert.equal(queryCalls, 1)
+
+    // Repeat call hits fresh SWR cache with zero relay query.
+    const cached = await resolveOwnBlossomServers(pubkey, defaults)
+    assert.deepEqual(cached, resolved)
+    assert.equal(queryCalls, 1)
+
+    // Newer replaceable event removing a server immediately drops it from the cache.
+    const v2 = finalizeEvent(
+      {
+        kind: 10063,
+        created_at: 2000,
+        tags: [['server', 'https://kept.example.com/']],
+        content: '',
+      },
+      sk,
+    )
+    ingestBlossomServerListEvent(v2)
+    const afterRemoval = await lookupBlossomServersSWR(pubkey)
+    assert.deepEqual(afterRemoval.initial, ['https://kept.example.com'])
+
+    // Older replaceable event cannot regress the cached list.
+    ingestBlossomServerListEvent(v1)
+    assert.deepEqual((await lookupBlossomServersSWR(pubkey)).initial, ['https://kept.example.com'])
+
+    // Empty newer replaceable event clears all discovered servers.
+    const v3 = finalizeEvent({ kind: 10063, created_at: 3000, tags: [], content: '' }, sk)
+    ingestBlossomServerListEvent(v3)
+    assert.deepEqual((await lookupBlossomServersSWR(pubkey)).initial, [])
+
+    // Trust-gated author read discovery blocks untrusted authors and allows trusted ones.
+    const otherEvent = finalizeEvent(
+      {
+        kind: 10063,
+        created_at: 1000,
+        tags: [['server', 'https://trusted-author.example.com']],
+        content: '',
+      },
+      otherSk,
+    )
+    activeEvents = [otherEvent]
+    const untrusted = await resolveAuthorBlossomReadServers(otherPubkey, {
+      isAuthorTrusted: () => false,
+    })
+    assert.deepEqual(untrusted.initial, [])
+    const trusted = await resolveAuthorBlossomReadServers(otherPubkey, {
+      isAuthorTrusted: (pk) => pk === otherPubkey,
+    })
+    assert.deepEqual(trusted.initial, ['https://trusted-author.example.com'])
+
+    // Opt-out disables discovery cleanly.
+    setDiscoverNostrBlossomServers(false)
+    assert.equal(getDiscoverNostrBlossomServers(), false)
+    const optedOut = await resolveOwnBlossomServers(otherPubkey, defaults)
+    assert.deepEqual(optedOut, defaults)
+  } finally {
+    resetBlossomServerDiscoveryForTest()
+  }
+})
+
+test('remoteBlock uses scoped author Blossom servers without leaking them globally', async () => {
+  const payload = new TextEncoder().encode('block hosted only on author blossom mirror')
+  const hash = await sha256(payload)
+  const hashHex = Buffer.from(hash).toString('hex')
+
+  const server = http.createServer((req, res) => {
+    if (req.url === `/${hashHex}.bin` || req.url === `/${hashHex}`) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.end(payload)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  const authorUrl = `http://127.0.0.1:${addr.port}`
+
+  // Disable global default mirrors so only the scoped author server can answer.
+  setBlossomServersOverride([])
+  try {
+    const controller = new AbortController()
+    // Without scoped server, block is unavailable.
+    await assert.rejects(() => remoteBlock(hash, 1024, controller.signal), /Game download failed/)
+
+    // With scoped extraBlossomServers, block downloads and verifies.
+    const fetched = await remoteBlock(hash, 1024, controller.signal, undefined, {
+      extraBlossomServers: [authorUrl],
+    })
+    assert.deepEqual(Buffer.from(fetched), Buffer.from(payload))
+  } finally {
+    setBlossomServersOverride(undefined)
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('uploadProfilePicture fans out non-blockingly across multiple Blossom servers and reports accepted server', async () => {
+  const sk = generateSecretKey()
+  const pubkey = getPublicKey(sk)
+  const payload = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
+  const expectedHash = Buffer.from(await sha256(payload)).toString('hex')
+  const file = Object.assign(new Blob([payload], { type: 'image/png' }), { name: 'avatar.png' })
+
+  const seenUrls: string[] = []
+  let signCalls = 0
+  let resolveSlow: ((res: Response) => void) | undefined
+
+  const started = Date.now()
+  const result = await uploadProfilePicture(file, {
+    pubkey,
+    signer: {
+      pubkey,
+      signEvent: (draft) => {
+        signCalls += 1
+        return finalizeEvent(draft, sk)
+      },
+    },
+    serverUrls: ['https://hung.example.com', 'https://upload.iris.to'],
+    fetchImpl: (input) => {
+      const url = String(input)
+      seenUrls.push(url)
+      if (url === 'https://hung.example.com/upload') {
+        return new Promise<Response>((resolve) => {
+          resolveSlow = resolve
+        })
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            url: `https://upload.iris.to/${expectedHash}.png`,
+            sha256: expectedHash,
+            type: 'image/png',
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+    },
+  })
+
+  assert.ok(Date.now() - started < 1000, 'must not block on hung secondary Blossom server')
+  assert.equal(signCalls, 1)
+  assert.deepEqual(seenUrls.sort(), [
+    'https://hung.example.com/upload',
+    'https://upload.iris.to/upload',
+  ])
+  assert.equal(result.url, `https://cdn.iris.to/${expectedHash}.png`)
+  assert.deepEqual(result.servers, ['https://upload.iris.to'])
+
+  // Cleanly settle the slow promise so Node exits promptly.
+  resolveSlow?.(new Response(JSON.stringify({ sha256: expectedHash }), { status: 201 }))
+  assert.deepEqual(mergeOwnBlossomServers([], ['https://a.example']), [
+    { url: 'https://a.example', read: true, write: true },
+  ])
+})

@@ -25,6 +25,7 @@ export const PUBLIC_P2P_NOSTR_KINDS = [
   7, // Public live stream reactions
   1311, // Public live stream chat messages
   10000, // Public mute lists
+  10063, // Public BUD-03 Blossom server lists
   30064, // Public Hashtree root announcements (nostr-event-index)
   30078, // Haps releases, open game sessions
   30311, // Public live game broadcasts
@@ -33,7 +34,7 @@ export const PUBLIC_P2P_NOSTR_KINDS = [
 ] as const
 
 const PUBLIC_P2P_KIND_SET: ReadonlySet<number> = new Set(PUBLIC_P2P_NOSTR_KINDS)
-const DURABLE_INDEX_KIND_SET: ReadonlySet<number> = new Set([0, 3, 10000, 32267])
+const DURABLE_INDEX_KIND_SET: ReadonlySet<number> = new Set([0, 3, 10000, 10063, 32267])
 
 /** Max serialized event size accepted on P2P pubsub (stays below FIPS_NOSTR_PUBSUB_MAX_FRAME_BYTES = 65525). */
 export const MAX_P2P_NOSTR_FRAME_BYTES = 48 * 1024

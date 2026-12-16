@@ -226,6 +226,7 @@ pub async fn resolve(
         let Some(game) = games.pop() else {
             bail!("Game release unavailable")
         };
+        r.load_author_blossom_servers(game.event.pubkey).await;
         let pin = game.pin(r).await?;
         if game.event.tags.iter().any(|t| {
             t.as_slice().first().is_some_and(|k| k == "t") && t.content() == Some("iris-game")

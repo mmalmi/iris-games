@@ -87,6 +87,36 @@ let routerConfigured = false
 let configuredServerKey = ''
 let configuredFetcher: P2PBlockFetcher | null = null
 let cachedBlossomRoutes = new Map<string, BlossomBlobRoute>()
+const MAX_SCOPED_ROUTERS = 8
+const scopedRouters = new Map<string, BlobRouter>()
+
+function buildRoutesForServers(servers: readonly string[]): BlobRoute[] {
+  const routes: BlobRoute[] = []
+  const fetcher = p2pBlockFetcher
+  if (fetcher) {
+    routes.push(makeP2PRoute('p2p-direct', fetcher, 0, DEFAULT_P2P_DIRECT_TIMEOUT_MS, 0))
+  }
+
+  for (const server of servers) {
+    let route = cachedBlossomRoutes.get(server)
+    if (!route) {
+      route = new BlossomBlobRoute(server, {
+        tier: 0,
+        timeoutMs: BLOSSOM_ROUTE_TIMEOUT_MS,
+      })
+      cachedBlossomRoutes.set(server, route)
+    }
+    routes.push(route)
+  }
+
+  if (fetcher) {
+    routes.push(
+      makeP2PRoute('p2p-fallback', fetcher, DEFAULT_P2P_FALLBACK_HTL, DEFAULT_P2P_FALLBACK_TIMEOUT_MS, 1),
+    )
+  }
+
+  return routes
+}
 
 function makeP2PRoute(
   id: string,
@@ -119,12 +149,7 @@ function syncRemoteRouter(resetLearned = false): void {
   }
   if (resetLearned) {
     cachedBlossomRoutes = new Map()
-  }
-
-  const routes: BlobRoute[] = []
-  const fetcher = p2pBlockFetcher
-  if (fetcher) {
-    routes.push(makeP2PRoute('p2p-direct', fetcher, 0, DEFAULT_P2P_DIRECT_TIMEOUT_MS, 0))
+    scopedRouters.clear()
   }
 
   const nextBlossom = new Map<string, BlossomBlobRoute>()
@@ -135,20 +160,49 @@ function syncRemoteRouter(resetLearned = false): void {
       timeoutMs: BLOSSOM_ROUTE_TIMEOUT_MS,
     })
     nextBlossom.set(server, route)
-    routes.push(route)
   }
   cachedBlossomRoutes = nextBlossom
 
-  if (fetcher) {
-    routes.push(
-      makeP2PRoute('p2p-fallback', fetcher, DEFAULT_P2P_FALLBACK_HTL, DEFAULT_P2P_FALLBACK_TIMEOUT_MS, 1),
-    )
-  }
-
-  remoteRouter.setRoutes(routes)
+  remoteRouter.setRoutes(buildRoutesForServers(servers))
+  scopedRouters.clear()
   routerConfigured = true
   configuredServerKey = serverKey
-  configuredFetcher = fetcher
+  configuredFetcher = p2pBlockFetcher
+}
+
+function getScopedRouter(extraBlossomServers?: readonly string[]): BlobRouter {
+  syncRemoteRouter()
+  if (!extraBlossomServers || extraBlossomServers.length === 0) {
+    return remoteRouter
+  }
+  const baseServers = getBlossomServers()
+  const merged = normalizeBlossomUrls([...baseServers, ...extraBlossomServers])
+  if (merged.length === baseServers.length) {
+    return remoteRouter
+  }
+  const key = merged.join('\0')
+  const existing = scopedRouters.get(key)
+  if (existing) {
+    scopedRouters.delete(key)
+    scopedRouters.set(key, existing)
+    return existing
+  }
+  const router = new BlobRouter(buildRoutesForServers(merged), {
+    id: 'iris-games-scoped',
+    requestTimeoutMs: REMOTE_ROUTER_TIMEOUT_MS,
+    maxRoutes: 20,
+    maxRouteAttempts: 20,
+    maxInFlight: 2,
+    hedgeDelayMs: 75,
+    initialCooldownMs: 500,
+    maxCooldownMs: 10_000,
+  })
+  if (scopedRouters.size >= MAX_SCOPED_ROUTERS) {
+    const oldest = scopedRouters.keys().next().value
+    if (oldest !== undefined) scopedRouters.delete(oldest)
+  }
+  scopedRouters.set(key, router)
+  return router
 }
 
 export function registerP2PBlockFetcher(fetcher: P2PBlockFetcher | null): void {
@@ -200,11 +254,17 @@ export async function checkedBlock(
  *    `@hashtree/core` `BlossomBlobRoute`) with ETB-v3 source ranking and adaptive hedging
  * 3. Tier-1 bounded P2P fallback (`htl=2`) strictly after all tier-0 sources finish without data
  */
+export interface RemoteBlockOptions {
+  /** Scoped read-only author BUD-03 Blossom servers for this fetch only (never persisted globally). */
+  extraBlossomServers?: readonly string[]
+}
+
 export async function remoteBlock(
   hash: Uint8Array,
   limit: number,
   signal: AbortSignal,
   onChunk?: (bytes: number) => void,
+  options?: RemoteBlockOptions,
 ) {
   signal.throwIfAborted()
   const cache = getSharedBlockCache()
@@ -219,18 +279,18 @@ export async function remoteBlock(
   }
 
   signal.throwIfAborted()
-  syncRemoteRouter()
+  const router = getScopedRouter(options?.extraBlossomServers)
 
   let result: { data: Uint8Array; routeId: string } | null = null
   try {
-    result = await remoteRouter.getDetailed(hash as Hash, {
+    result = await router.getDetailed(hash as Hash, {
       maxBytes: limit,
       expectedBytes: Math.min(limit, MAX_CACHE_BLOCK_BYTES),
       onChunk,
       context: {
         signal,
         deadlineMs: Date.now() + REMOTE_ROUTER_TIMEOUT_MS,
-        attemptBudget: 16,
+        attemptBudget: 20,
       },
     })
   } catch {

@@ -3,6 +3,7 @@ import { directoryRelays } from './relays.ts'
 import { publishPublicNostr, queryPublicNostr } from './nostr-bus.ts'
 import { resolveBrowserSigner, type PresenceSigner } from './presence.ts'
 import { isHexPubkey, sanitizePictureUrl } from './publisher-trust.ts'
+import { resolveOwnBlossomWriteUrls } from './blossom-servers.ts'
 
 export const BLOSSOM_UPLOAD_URL = 'https://upload.iris.to'
 export const BLOSSOM_READ_HOST = 'cdn.iris.to'
@@ -23,6 +24,8 @@ export interface UploadedPicture {
   hashHex: string
   mimeType: string
   size: number
+  /** Blossom servers that accepted the upload. */
+  servers?: string[]
 }
 
 export type ProfileEditorSigner = PresenceSigner
@@ -465,6 +468,8 @@ export async function uploadProfilePicture(
     pubkey: string
     signer?: ProfileEditorSigner
     serverUrl?: string
+    serverUrls?: readonly string[]
+    discoverOwnServers?: boolean
     signal?: AbortSignal
     onProgress?: (progress: number) => void
     fetchImpl?: typeof fetch
@@ -505,53 +510,103 @@ export async function uploadProfilePicture(
   }
 
   const authHeader = `Nostr ${utf8ToBase64(JSON.stringify(signedAuth))}`
-  const serverBase = (options.serverUrl ?? BLOSSOM_UPLOAD_URL).trim().replace(/\/+$/, '')
-  const uploadUrl = `${serverBase}/upload`
 
-  const uploaded =
-    !options.fetchImpl && typeof XMLHttpRequest === 'function'
-      ? await uploadWithXhr(
-          uploadUrl,
-          bytes,
-          mimeType,
-          fileName,
-          hashHex,
-          authHeader,
-          options.signal,
-          options.onProgress,
-        )
-      : await (async () => {
-          const fetcher = options.fetchImpl ?? fetch
-          const timeoutSignal = AbortSignal.timeout(45_000)
-          const reqSignal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal
-          const response = await fetcher(uploadUrl, {
-            method: 'PUT',
-            credentials: 'omit',
-            headers: {
-              Accept: 'application/json',
-              Authorization: authHeader,
-              'Content-Type': mimeType,
-              'X-SHA-256': hashHex,
-            },
-            body: bytes,
-            signal: reqSignal,
-          })
-          const text = await response.text()
-          return parseBlossomResponse(
-            response.status,
-            text,
-            response.headers.get('x-reason'),
-            hashHex,
+  let targetServers: string[]
+  if (options.serverUrls && options.serverUrls.length > 0) {
+    targetServers = [...new Set(options.serverUrls.map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean))]
+  } else if (options.serverUrl) {
+    targetServers = [options.serverUrl.trim().replace(/\/+$/, '')]
+  } else if (options.discoverOwnServers === false || (options.fetchImpl && options.discoverOwnServers !== true)) {
+    targetServers = [BLOSSOM_UPLOAD_URL]
+  } else {
+    targetServers = await resolveOwnBlossomWriteUrls(options.pubkey, BLOSSOM_UPLOAD_URL, {
+      signal: options.signal,
+    })
+  }
+  if (targetServers.length === 0) targetServers = [BLOSSOM_UPLOAD_URL]
+
+  const uploadToOne = (serverBase: string, reportProgress: boolean): Promise<{ server: string; url: string; mimeType: string }> => {
+    const uploadUrl = `${serverBase}/upload`
+    const run =
+      !options.fetchImpl && typeof XMLHttpRequest === 'function'
+        ? uploadWithXhr(
+            uploadUrl,
+            bytes,
             mimeType,
             fileName,
+            hashHex,
+            authHeader,
+            options.signal,
+            reportProgress ? options.onProgress : undefined,
           )
-        })()
+        : (async () => {
+            const fetcher = options.fetchImpl ?? fetch
+            const timeoutSignal = AbortSignal.timeout(45_000)
+            const reqSignal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal
+            const response = await fetcher(uploadUrl, {
+              method: 'PUT',
+              credentials: 'omit',
+              headers: {
+                Accept: 'application/json',
+                Authorization: authHeader,
+                'Content-Type': mimeType,
+                'X-SHA-256': hashHex,
+              },
+              body: bytes,
+              signal: reqSignal,
+            })
+            const text = await response.text()
+            return parseBlossomResponse(
+              response.status,
+              text,
+              response.headers.get('x-reason'),
+              hashHex,
+              mimeType,
+              fileName,
+            )
+          })()
+    return run.then((res) => ({ server: serverBase, ...res }))
+  }
+
+  // Fan out the single signed upload to all write servers in parallel and resolve as soon as
+  // any server confirms so a slow or hung Blossom server never blocks the user.
+  const acceptedServers: string[] = []
+  const uploaded = await new Promise<{ server: string; url: string; mimeType: string }>((resolve, reject) => {
+    let settled = false
+    let remaining = targetServers.length
+    let firstError: unknown
+    let hasError = false
+
+    targetServers.forEach((serverBase, idx) => {
+      uploadToOne(serverBase, idx === 0).then(
+        (res) => {
+          acceptedServers.push(res.server)
+          if (!settled) {
+            settled = true
+            resolve(res)
+          }
+        },
+        (err) => {
+          if (!hasError) {
+            hasError = true
+            firstError = err
+          }
+          remaining -= 1
+          if (!settled && remaining === 0) {
+            settled = true
+            reject(firstError)
+          }
+        },
+      )
+    })
+  })
 
   return {
     url: uploaded.url,
     hashHex,
     mimeType: uploaded.mimeType,
     size: bytes.byteLength,
+    servers: [...acceptedServers],
   }
 }
 

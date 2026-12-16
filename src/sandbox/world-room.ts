@@ -66,7 +66,7 @@ import {
   encodeVoicePacket,
   type SessionVoicePacket,
 } from './session-voice.ts'
-import { createBlossomAdapter, hashtreeSaves, type SaveSigner } from './storage.ts'
+import { createBlossomAdapter, createBlossomAdapterForUser, hashtreeSaves, type SaveSigner } from './storage.ts'
 
 export type WorldMode = 'mesh' | 'elected'
 
@@ -500,7 +500,7 @@ export class WorldCheckpointStore {
       if (opts.signer || !inline) {
         try {
           const tree = new HashTree({ store: hashtreeSaves.local })
-          await tree.push(record.cid, createBlossomAdapter(opts.signer))
+          await tree.push(record.cid, await createBlossomAdapterForUser(opts.signer))
         } catch {
           // Best-effort Blossom mirror when inline payload is already present.
         }

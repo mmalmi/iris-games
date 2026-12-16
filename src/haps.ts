@@ -38,6 +38,7 @@ import {
 } from './haps-files.ts'
 export type { LoadProgress }
 import { remoteBlock } from './pack.ts'
+import { resolveAuthorBlossomReadServers } from './blossom-servers.ts'
 import {
   HASHTREE_INDEX_SOURCE_ID,
   P2P_NOSTR_SOURCE_ID,
@@ -363,7 +364,37 @@ export async function downloadGame(
   onProgress?: (progress: LoadProgress) => void,
 ) {
   onProgress?.({ phase: 'discover' })
-  const read = hapsPayloadReader(game.payload, remoteBlock, signal)
+  // Stale-while-revalidate lookup of the game author's BUD-03 kind 10063 read servers:
+  // 0ms when cached, <= 350ms head-start when cold, and late-arriving servers still rescue misses.
+  const authorLookup = await resolveAuthorBlossomReadServers(game.author, { signal })
+  let currentAuthorServers = authorLookup.initial
+  void authorLookup.settled.then((servers) => {
+    if (servers.length > 0) currentAuthorServers = servers
+  })
+  const scopedRemoteBlock = async (
+    hash: Uint8Array,
+    limit: number,
+    reqSignal: AbortSignal,
+    onChunk?: (bytes: number) => void,
+  ): Promise<Uint8Array> => {
+    const tried = currentAuthorServers
+    try {
+      return await remoteBlock(hash, limit, reqSignal, onChunk, {
+        extraBlossomServers: tried,
+      })
+    } catch (err) {
+      reqSignal.throwIfAborted()
+      const settled = await authorLookup.settled
+      if (settled.length > 0 && settled.join('\0') !== tried.join('\0')) {
+        currentAuthorServers = settled
+        return await remoteBlock(hash, limit, reqSignal, onChunk, {
+          extraBlossomServers: settled,
+        })
+      }
+      throw err
+    }
+  }
+  const read = hapsPayloadReader(game.payload, scopedRemoteBlock, signal)
   const event =
     'cid' in game.release ? ((await readHapsJson(game.release.cid, read, signal)) as Event) : game.release
   const data = JSON.parse(event.content)

@@ -15,6 +15,7 @@ import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays } from '../relays.ts'
 import { extractHashParam } from '../haps-address.ts'
 import { createP2POnlyReadStore } from '../pack.ts'
+import { resolveOwnBlossomServers, type BlossomServerEntry } from '../blossom-servers.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
 
 export function checkSaveSize(size: number) {
@@ -33,6 +34,8 @@ export type SaveRecord = {
   cid: CID
   size: number
   updatedAt: number
+  /** Blossom servers that accepted/confirmed this save push. */
+  blossomServers?: string[]
 }
 
 const SAVE_EVENT_KIND = 30078
@@ -41,7 +44,7 @@ const DB_NAME = 'iris-games-hashtree'
 const BLOCKS_STORE = 'blocks'
 const ROOTS_STORE = 'roots'
 
-const BLOSSOM_SERVERS = [
+const BLOSSOM_SERVERS: readonly BlossomServerEntry[] = [
   { url: 'https://cdn.iris.to', read: true, write: false },
   { url: 'https://blossom.primal.net', read: true, write: false },
   { url: 'https://upload.iris.to', read: false, write: true },
@@ -177,9 +180,14 @@ export class IdbStore implements Store {
   }
 }
 
-export function createBlossomAdapter(signer?: SaveSigner): BlossomStore {
+export function createBlossomAdapter(
+  signer?: SaveSigner,
+  servers: readonly BlossomServerEntry[] = BLOSSOM_SERVERS,
+  onUploadProgress?: (serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void,
+): BlossomStore {
   return new BlossomStore({
-    servers: BLOSSOM_SERVERS,
+    servers: servers.map((s) => ({ ...s })),
+    ...(onUploadProgress ? { onUploadProgress } : {}),
     ...(signer
       ? {
           signer: async (draft) => {
@@ -199,6 +207,74 @@ export function createBlossomAdapter(signer?: SaveSigner): BlossomStore {
     getTimeoutMs: 12_000,
     putTimeoutMs: 20_000,
   })
+}
+
+/**
+ * Create a Store that fans out writes to every write server in parallel and resolves as soon as
+ * the first server confirms (never blocking on a slow or hung secondary Blossom server), while
+ * secondary servers finish in the background and reads delegate to the combined BlossomStore.
+ */
+function createNonBlockingMultiWriteStore(
+  signer: SaveSigner | undefined,
+  servers: readonly BlossomServerEntry[],
+  onUploadProgress?: (serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void,
+): Store {
+  const combined = createBlossomAdapter(signer, servers, onUploadProgress)
+  const writeServers = servers.filter((s) => s.write)
+  if (!signer || writeServers.length <= 1) return combined
+
+  const perServerWriters = writeServers.map((server) =>
+    createBlossomAdapter(signer, [server], onUploadProgress),
+  )
+
+  return {
+    get: (hash: Hash) => combined.get(hash),
+    has: (hash: Hash) => combined.has(hash),
+    delete: (hash: Hash) => combined.delete(hash),
+    put: (hash: Hash, data: Uint8Array): Promise<boolean> =>
+      new Promise<boolean>((resolve, reject) => {
+        let settled = false
+        let remaining = perServerWriters.length
+        let firstError: unknown
+        let hasError = false
+        for (const writer of perServerWriters) {
+          writer.put(hash, data).then(
+            (stored) => {
+              if (!settled) {
+                settled = true
+                resolve(stored)
+              }
+            },
+            (err) => {
+              if (!hasError) {
+                hasError = true
+                firstError = err
+              }
+              remaining -= 1
+              if (!settled && remaining === 0) {
+                settled = true
+                reject(firstError)
+              }
+            },
+          )
+        }
+      }),
+  }
+}
+
+export async function createBlossomAdapterForUser(
+  signer?: SaveSigner,
+  options?: {
+    pubkey?: string
+    signal?: AbortSignal
+    onUploadProgress?: (serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void
+  },
+): Promise<Store> {
+  const pubkey = options?.pubkey ?? signer?.pubkey
+  const servers = pubkey
+    ? await resolveOwnBlossomServers(pubkey, BLOSSOM_SERVERS, { signal: options?.signal })
+    : BLOSSOM_SERVERS
+  return createNonBlockingMultiWriteStore(signer, servers, options?.onUploadProgress)
 }
 
 export class HashtreeSaveStorage {
@@ -262,17 +338,31 @@ export class HashtreeSaveStorage {
     return plain && plain.byteLength ? plain : undefined
   }
 
-  // Save locally into IDB Hashtree, push encrypted blocks via Blossom adapter,
+  // Save locally into IDB Hashtree, push encrypted blocks via Blossom adapter
+  // (configured defaults + user's own BUD-03 kind 10063 write servers),
   // and publish NIP-44 self-encrypted root pointer (kind 30078).
   async pushToBlossom(
     slot: string,
     bytes: Uint8Array,
     signer: SaveSigner,
-    remote: Store = createBlossomAdapter(signer),
+    remote?: Store,
   ): Promise<SaveRecord> {
     const record = await this.save(slot, bytes, signer.pubkey)
+    const confirmedServers = new Set<string>()
+    const targetRemote =
+      remote ??
+      (await createBlossomAdapterForUser(signer, {
+        onUploadProgress: (serverUrl, status) => {
+          if (status === 'uploaded' || status === 'skipped') {
+            confirmedServers.add(serverUrl)
+          }
+        },
+      }))
     const tree = new HashTree({ store: this.local })
-    await tree.push(record.cid, remote)
+    await tree.push(record.cid, targetRemote)
+    if (confirmedServers.size > 0) {
+      record.blossomServers = [...confirmedServers]
+    }
 
     const payload = JSON.stringify({
       v: 1,
@@ -296,13 +386,17 @@ export class HashtreeSaveStorage {
     return record
   }
 
-  // Fetch NIP-44 self-encrypted root pointer and read via IDB + Blossom fallback store.
+  // Fetch NIP-44 self-encrypted root pointer and read via IDB + Blossom fallback store
+  // (including the user's own BUD-03 kind 10063 servers).
   async pullFromBlossom(
     slot: string,
     signer: SaveSigner,
     signal: AbortSignal,
-    remote: Store = createBlossomAdapter(),
+    remote?: Store,
   ) {
+    const targetRemote =
+      remote ??
+      (await createBlossomAdapterForUser(undefined, { pubkey: signer.pubkey, signal }))
     const pool = new SimplePool()
     const events: Event[] = []
     try {
@@ -334,7 +428,7 @@ export class HashtreeSaveStorage {
     const plain = await signer.nip44Decrypt(signer.pubkey, latest.content)
     const parsed = JSON.parse(plain) as { v?: number; nhash?: string; updatedAt?: number }
     if (parsed?.v !== 1 || typeof parsed.nhash !== 'string') throw Error('Invalid cloud save pointer.')
-    const bytes = await this.readByHash(parsed.nhash, remote)
+    const bytes = await this.readByHash(parsed.nhash, targetRemote)
     if (!bytes) throw Error('Could not fetch encrypted save blocks from Blossom.')
     const updatedAt = parsed.updatedAt ?? latest.created_at
     const nhash = parsed.nhash

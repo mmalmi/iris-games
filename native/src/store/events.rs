@@ -28,7 +28,7 @@ pub(super) async fn open(root: &Path) -> nostr_pubsub::Result<Arc<FileEventBus>>
         Filter::new()
             .kind(Kind::from(30064))
             .identifier("nostr-event-index"),
-        Filter::new().kinds([0, 3, 7, 1311, 10000].map(Kind::from)),
+        Filter::new().kinds([0, 3, 7, 1311, 10000, 10063].map(Kind::from)),
     ];
     let policy = EventRetentionPolicy::new(MAX_RETAINED, filters);
     FileEventBus::open(root.join("public-v1.json"), policy)
@@ -86,7 +86,7 @@ pub(super) fn allowed_filter(filter: &Filter) -> bool {
         && filter.kinds.as_ref().is_some_and(|kinds| {
             !kinds.is_empty()
                 && kinds.iter().all(|kind| match kind.as_u16() {
-                    0 | 3 | 10000 => authored,
+                    0 | 3 | 10000 | 10063 => authored,
                     7 | 1311 => values(Alphabet::A).is_some_and(|a| {
                         !a.is_empty() && a.len() <= 80 && a.iter().all(|addr| stream_address(addr))
                     }),
@@ -123,7 +123,7 @@ fn admissible(event: &Event, now: u64) -> bool {
     let d = tag(event, "d");
     let expires = tag(event, "expiration").and_then(|t| t.parse::<u64>().ok());
     match event.kind.as_u16() {
-        0 | 3 => true,
+        0 | 3 | 10063 => true,
         10000 => event.content.is_empty(),
         7 | 1311 => {
             age <= 12 * 60
