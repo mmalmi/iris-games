@@ -11,6 +11,7 @@
   import { gameLibrary, listingHref, playHref } from './entries'
   import {
     GAME_DOWNLOAD_MS,
+    cacheDiscoveredListings,
     discoverGames,
     downloadGame,
     downloadNhash,
@@ -25,6 +26,7 @@
   export let play: Launch
   export let close: () => void
   export let listing: Listing | undefined = undefined
+  export let onListingUpdate: ((listing: Listing) => void) | undefined = undefined
   let dialog: HTMLDialogElement
   let address: GameAddress | undefined
   let nhashOnly: string | undefined
@@ -119,6 +121,10 @@
           : 'This game couldn’t be found.'
         return
       }
+      if (!address.version) {
+        cacheDiscoveredListings([game])
+        onListingUpdate?.(game)
+      }
       progressLabel = 'Opening ' + (game.title || formatGameTitle(game.name)) + '…'
       if (!presetListing) {
         recordGameAction(
@@ -134,7 +140,7 @@
       }
       const { files } = await downloadGame(game, signal, handleProgress)
       signal.throwIfAborted()
-      await play(files, playHref(game))
+      await play(files, playHref(game), { listing: game, pinnedVersion: Boolean(address.version) })
     } catch {
       if (!stop.signal.aborted) {
         message = 'Couldn’t open this game. Check the link or try again.'

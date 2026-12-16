@@ -135,6 +135,7 @@ export function makeWasmFiles(options?: {
   objective?: string
   multiplayer?: boolean
   memoryMiB?: number
+  touchControls?: 'none' | 'dpad' | 'fps'
   controls?: { action: string; key: string }[]
   assets?: Record<string, Uint8Array>
   requestMenu?: boolean
@@ -148,6 +149,7 @@ export function makeWasmFiles(options?: {
   }
   if (options?.memoryMiB) manifest.memoryMiB = options.memoryMiB
   if (options?.multiplayer) manifest.multiplayer = true
+  if (options?.touchControls) manifest.touchControls = options.touchControls
   if (options?.controls) manifest.controls = options.controls
   if (assetPaths.length) manifest.assets = assetPaths
   return {

@@ -380,6 +380,152 @@ test('nostr-bus queries the signed Hashtree Nostr event index (@hashtree/nostr-p
   assert.equal(JSON.parse(profiles.events[0].content).name, 'Archive Studio')
 })
 
+test('discoverGames targeted lookup does not let a fast stale hashtree-index hit cut off a slower live relay update', async (t) => {
+  t.after(async () => {
+    await resetNostrBusForTests()
+    useNostrWebSocketImplementation(undefined)
+  })
+
+  const indexAuthorSk = generateSecretKey()
+  const indexAuthor = getPublicKey(indexAuthorSk)
+  const gameAuthorSk = generateSecretKey()
+  const gameAuthor = getPublicKey(gameAuthorSk)
+  const nowSec = Math.floor(Date.now() / 1000)
+
+  const staleEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: nowSec - 120,
+      tags: [
+        ['d', 'stale-race'],
+        ['name', 'Stale Race v1'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload: 'htree://nhash1oldpayload',
+        description: 'Old archived build.',
+        releases: [
+          {
+            id: '11'.repeat(32),
+            cid: '22'.repeat(32),
+            target: 'iris-game-v1',
+            version: '1.0.0',
+          },
+        ],
+      }),
+    },
+    gameAuthorSk,
+  )
+
+  const freshEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: nowSec,
+      tags: [
+        ['d', 'stale-race'],
+        ['name', 'Stale Race v2'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload: 'htree://nhash1newpayload',
+        description: 'Fresh live build.',
+        releases: [
+          {
+            id: '33'.repeat(32),
+            cid: '44'.repeat(32),
+            target: 'iris-game-v1',
+            version: '2.0.0',
+          },
+        ],
+      }),
+    },
+    gameAuthorSk,
+  )
+
+  const indexBlocks = new MemoryStore()
+  const eventStore = new NostrEventStore(indexBlocks)
+  const rootCid = await eventStore.build(null, [staleEvent])
+  assert.ok(rootCid)
+  const rootEvent = finalizeEvent(
+    {
+      kind: HASHTREE_ROOT_KIND,
+      created_at: nowSec,
+      tags: [
+        ['d', HASHTREE_INDEX_NAME],
+        ['l', 'hashtree'],
+        ['hash', toHex(rootCid.hash)],
+        ...(rootCid.key ? [['key', toHex(rootCid.key)]] : []),
+      ],
+      content: '',
+    },
+    indexAuthorSk,
+  )
+
+  // Relays deliver the archive root immediately so hashtree-index resolves v1.0.0 quickly,
+  // while one live relay delivers v2.0.0 after 450ms (past the old 300ms fast-settle cutoff).
+  let relayIndex = 0
+  useNostrWebSocketImplementation(
+    class {
+      static readonly OPEN = 1
+      readyState = 1
+      onopen?: () => void
+      onmessage?: (ev: { data: string }) => void
+      onerror?: () => void
+      onclose?: () => void
+      private readonly id = relayIndex++
+      private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+      constructor(_url: string) {
+        queueMicrotask(() => this.onopen?.())
+      }
+      send(raw: string) {
+        const [verb, subId, filter] = JSON.parse(raw)
+        if (verb !== 'REQ') return
+        if (filter?.kinds?.[0] === HASHTREE_ROOT_KIND && filter?.authors?.[0] === indexAuthor) {
+          queueMicrotask(() => {
+            this.onmessage?.({ data: JSON.stringify(['EVENT', subId, rootEvent]) })
+            this.onmessage?.({ data: JSON.stringify(['EOSE', subId]) })
+          })
+          return
+        }
+        const delayMs = this.id === 0 ? 450 : 600
+        const timer = setTimeout(() => {
+          this.timers.delete(timer)
+          if (this.readyState !== 1) return
+          if (this.id === 0) {
+            this.onmessage?.({ data: JSON.stringify(['EVENT', subId, freshEvent]) })
+          }
+          this.onmessage?.({ data: JSON.stringify(['EOSE', subId]) })
+        }, delayMs)
+        this.timers.add(timer)
+      }
+      close() {
+        this.readyState = 3
+        for (const timer of this.timers) clearTimeout(timer)
+        this.timers.clear()
+      }
+    } as unknown as typeof WebSocket,
+  )
+
+  configureNostrBusForTests({
+    indexAuthor,
+    indexEnabled: true,
+    indexBlockReader: async (hash: Hash) => {
+      const data = await indexBlocks.get(hash)
+      if (!data) throw Error('missing index block')
+      return data
+    },
+  })
+
+  const games = await discoverGames(new AbortController().signal, { author: gameAuthor, name: 'stale-race' })
+  assert.equal(games.length, 1)
+  assert.equal(games[0].version, '2.0.0')
+  assert.equal(games[0].title, 'Stale Race v2')
+})
+
 function createMemoryFipsPair() {
   const handlers = new Map<string, Map<number, (ctx: FipsServiceContext) => void>>()
   const makeEndpoint = (localPubkey: string): FipsDatagramEndpoint => {

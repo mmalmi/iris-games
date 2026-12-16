@@ -46,12 +46,17 @@
   export let chatUnread = false
   export let pendingFriendRequests = 0
   export let notice = ''
+  export let updateLabel = ''
+  export let updatingVersion = false
+  export let pointerLocked = false
   export let onOpenOverlay: () => void = () => {}
   export let onOpenLive: () => void = () => {}
   export let onOpenChat: () => void = () => {}
   export let onOpenFriends: (pubkey?: string) => void = () => {}
   export let onOpenFriendRequest: (pubkey?: string) => void = () => {}
   export let onMicClick: (() => void) | undefined = undefined
+  export let onApplyUpdate: (() => void) | undefined = undefined
+  export let onDismissUpdate: (() => void) | undefined = undefined
 
   let toasts: ToastItem[] = []
   let nextToastId = 1
@@ -218,6 +223,36 @@
       {/if}
     </div>
     <div class="ambient-row">
+      {#if updateLabel && onApplyUpdate}
+        <div class="update-pill-group" data-testid="overlay-update-pill">
+          <button
+            type="button"
+            class="pill update-pill"
+            class:has-dismiss={Boolean(onDismissUpdate && !updatingVersion)}
+            tabindex="-1"
+            disabled={updatingVersion}
+            aria-label={updatingVersion ? 'Updating game' : updateLabel}
+            onclick={onApplyUpdate}
+          >
+            <Icon name="reset" size={14} />
+            <span>{updatingVersion ? 'Updating…' : updateLabel}</span>
+            {#if pointerLocked && !touchMode && !updatingVersion}<kbd>Shift+Tab</kbd>{/if}
+          </button>
+          {#if onDismissUpdate && !updatingVersion}
+            <button
+              type="button"
+              class="pill update-dismiss"
+              tabindex="-1"
+              aria-label="Dismiss update"
+              title="Dismiss"
+              onclick={onDismissUpdate}
+            >
+              <Icon name="close" size={13} />
+            </button>
+          {/if}
+        </div>
+      {/if}
+
       {#if streaming}
         <button
           type="button"
@@ -306,7 +341,7 @@
       {/if}
     </div>
 
-    {#if startupHintVisible && !streaming && totalUnread === 0 && toasts.length === 0 && !notice}
+    {#if startupHintVisible && !streaming && totalUnread === 0 && toasts.length === 0 && !notice && !updateLabel}
       <div class="hint-pill" role="status" data-testid="overlay-hint">
         <kbd>Shift+Tab</kbd>
         <span>Iris overlay</span>
@@ -368,6 +403,8 @@
   }
   .ambient-row {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     align-items: center;
     gap: 8px;
   }
@@ -452,6 +489,46 @@
   }
   .unread-pill {
     border-color: #d5ff7866;
+  }
+  .update-pill-group {
+    display: inline-flex;
+    align-items: center;
+    pointer-events: auto;
+    animation: fade-in 160ms ease-out;
+  }
+  .update-pill {
+    border-color: #d5ff7878;
+    background: #121c22eb;
+    color: #eef8dc;
+  }
+  .update-pill :global(svg) {
+    color: #d5ff78;
+    flex: none;
+  }
+  .update-pill.has-dismiss {
+    border-radius: 999px 0 0 999px;
+    border-right: 0;
+    padding-right: 10px;
+  }
+  .update-pill:hover:not(:disabled) {
+    background: #1a2925f2;
+    border-color: #d5ff78b3;
+  }
+  .update-pill:disabled {
+    opacity: 0.78;
+    cursor: wait;
+  }
+  .update-dismiss {
+    border-color: #d5ff7878;
+    border-left: 1px solid #ffffff1a;
+    border-radius: 0 999px 999px 0;
+    background: #121c22eb;
+    color: #c7d1dc;
+    padding: 0 9px 0 7px;
+  }
+  .update-dismiss:hover {
+    background: #1c282cf2;
+    color: white;
   }
   .unread-dot {
     width: 7px;

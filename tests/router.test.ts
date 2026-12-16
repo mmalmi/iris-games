@@ -325,3 +325,33 @@ test('classifies clean path routes (/npub, /npub/game, /npub/game/play) and reje
   assert.equal(shouldReplaceHistoryForLaunch('', '', playRoutePath), true)
   assert.equal(shouldReplaceHistoryForLaunch('', joinHash, playRoutePath), true)
 })
+
+test('playerMatchesGameAddress refuses to resume an older minimized build when a newer release is requested', () => {
+  const active = {
+    kind: 'sandbox' as const,
+    key: `pkg:${thirdPartyAuthor}/lanibombers`,
+    url: playPath({ author: thirdPartyAuthor, name: 'lanibombers' }),
+    author: thirdPartyAuthor,
+    packageName: 'lanibombers',
+    releaseId: '11'.repeat(32),
+    payload: 'htree://nhash1old',
+  }
+  assert.equal(
+    playerMatchesGameAddress(active, {
+      author: thirdPartyAuthor,
+      packageName: 'lanibombers',
+      releaseId: '11'.repeat(32),
+      payload: 'htree://nhash1old',
+    }),
+    true,
+  )
+  assert.equal(
+    playerMatchesGameAddress(active, {
+      author: thirdPartyAuthor,
+      packageName: 'lanibombers',
+      releaseId: '22'.repeat(32),
+      payload: 'htree://nhash1new',
+    }),
+    false,
+  )
+})

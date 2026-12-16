@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte'
+  import { onDestroy, untrack } from 'svelte'
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
   import {
     DEFAULT_IMGPROXY_SETTINGS,
@@ -20,7 +20,18 @@
     type HorizontalDragState,
   } from './swipe-carousel'
   import type { Launch } from './game-import'
-  import { GAME_DOWNLOAD_MS, discoverGames, downloadGame, isListingImage, plainSummary, type Listing, type LoadProgress } from './haps'
+  import {
+    GAME_DOWNLOAD_MS,
+    cacheDiscoveredListings,
+    discoverGames,
+    downloadGame,
+    isListingImage,
+    isNewerListing,
+    plainSummary,
+    subscribeGameListing,
+    type Listing,
+    type LoadProgress,
+  } from './haps'
   import {
     listingPath,
     playHash,
@@ -54,12 +65,19 @@
     viewer: string | null
     saved: readonly string[]
     play: Launch
-    onResumeGame?: (match: { author: string; packageName: string; nhash?: string }) => boolean
+    onResumeGame?: (match: {
+      author: string
+      packageName: string
+      nhash?: string
+      releaseId?: string
+      payload?: string
+    }) => boolean
     onOpenStore: () => void
     onOpenSettings: () => void
     onToggleSave: (game: StoreGame) => void
     onInvite: (game: StoreGame) => void
     onOpenProfile?: (pubkey: string, fallbackName?: string) => void
+    onListingUpdate?: (listing: Listing) => void
   }
 
   let {
@@ -74,6 +92,7 @@
     onToggleSave,
     onInvite,
     onOpenProfile,
+    onListingUpdate,
   }: Props = $props()
 
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
@@ -95,6 +114,7 @@
 
   let fetchedListing = $state<Listing | undefined>(undefined)
   let loadingListing = $state(false)
+  let listingSynced = $state(false)
   let loadError = $state('')
   let busy = $state(false)
   let launchModalOpen = $state(false)
@@ -118,9 +138,16 @@
   let copyTimer: ReturnType<typeof setTimeout> | undefined
 
   const resolvedGame = $derived.by((): StoreGame | undefined => {
+    const propListing = game?.listing
+    const liveListing = fetchedListing
+    if (liveListing && (!propListing || isNewerListing(liveListing, propListing))) {
+      return mergeStoreGames([], [liveListing], shelf.author, (author) =>
+        relationshipFor($publisherDirectory, author),
+      )[0]
+    }
     if (game) return game
-    if (!fetchedListing) return undefined
-    return mergeStoreGames([], [fetchedListing], shelf.author, (author) =>
+    if (!liveListing) return undefined
+    return mergeStoreGames([], [liveListing], shelf.author, (author) =>
       relationshipFor($publisherDirectory, author),
     )[0]
   })
@@ -182,27 +209,6 @@
     return !plainAbout.startsWith(summary.slice(0, 60))
   })
 
-  async function loadColdListing(target: ListingAddress, signal: AbortSignal) {
-    loadingListing = true
-    loadError = ''
-    try {
-      watchPublishers([target.author])
-      void ensureGraph()
-      void fetchPublisherContext([target.author], signal).catch(() => {})
-      const found = await discoverGames(signal, target)
-      if (signal.aborted) return
-      if (found[0]) {
-        fetchedListing = found[0]
-      } else {
-        loadError = 'This game couldn’t be found.'
-      }
-    } catch {
-      if (!signal.aborted) loadError = 'Couldn’t load this game listing.'
-    } finally {
-      if (!signal.aborted) loadingListing = false
-    }
-  }
-
   let retryTick = $state(0)
   $effect(() => {
     void retryTick
@@ -213,18 +219,104 @@
     closeLaunchModal()
     loadError = ''
     fetchedListing = undefined
-    if (!target) return
+    listingSynced = false
+    if (!target) {
+      loadingListing = false
+      return
+    }
+    const hasInitial = Boolean(untrack(() => game))
+    loadingListing = !hasInitial
     void hydrateCached()
     watchPublishers([target.author])
     const controller = new AbortController()
-    if (game) {
-      loadingListing = false
-      void ensureGraph()
-      void fetchPublisherContext([target.author], controller.signal).catch(() => {})
-      return () => controller.abort()
+    void ensureGraph()
+    void fetchPublisherContext([target.author], controller.signal).catch(() => {})
+
+    let sub: { close: () => void } | undefined
+    const stopSub = () => {
+      sub?.close()
+      sub = undefined
     }
-    void loadColdListing(target, controller.signal)
-    return () => controller.abort()
+    const startSub = () => {
+      stopSub()
+      if (controller.signal.aborted || document.hidden) return
+      sub = subscribeGameListing(
+        target,
+        {
+          onListing(found, info) {
+            if (controller.signal.aborted) return
+            if (info.live) listingSynced = true
+            loadError = ''
+            loadingListing = false
+            const current = untrack(() => fetchedListing ?? game?.listing)
+            if (!current || isNewerListing(found, current)) {
+              fetchedListing = found
+              cacheDiscoveredListings([found])
+              onListingUpdate?.(found)
+            }
+          },
+          onEose() {
+            if (controller.signal.aborted) return
+            listingSynced = true
+            loadingListing = false
+            if (!untrack(() => fetchedListing || game)) {
+              loadError = 'This game couldn’t be found.'
+            }
+          },
+        },
+        {
+          includeIndex: true,
+          cache: hasInitial ? 'network-only' : 'cache-first',
+        },
+      )
+    }
+    const onVisibility = () => {
+      if (document.hidden) stopSub()
+      else if (!sub) startSub()
+    }
+    const onOnline = () => {
+      if (!document.hidden) startSub()
+    }
+    startSub()
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', onOnline)
+    return () => {
+      controller.abort()
+      stopSub()
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('online', onOnline)
+    }
+  })
+
+  let lastCoverUrl = ''
+  $effect(() => {
+    const nextCover = resolvedGame?.cover ?? ''
+    if (nextCover !== lastCoverUrl) {
+      lastCoverUrl = nextCover
+      failedCover = false
+    }
+  })
+
+  let lastGalleryKey = ''
+  let activePreviewSrc = ''
+  $effect(() => {
+    const nextKey = gallery.join('\0')
+    const idx = untrack(() => previewIndex)
+    if (nextKey !== lastGalleryKey) {
+      lastGalleryKey = nextKey
+      if (idx !== null) {
+        if (!gallery.length) {
+          previewIndex = null
+        } else {
+          const relocated = activePreviewSrc ? gallery.indexOf(activePreviewSrc) : -1
+          if (relocated >= 0) previewIndex = relocated
+          else if (idx >= gallery.length) previewIndex = gallery.length - 1
+        }
+      }
+    }
+  })
+  $effect(() => {
+    activePreviewSrc = previewIndex !== null ? (gallery[previewIndex] ?? '') : ''
   })
 
   $effect(() => {
@@ -321,7 +413,17 @@
   async function launchHaps() {
     const active = resolvedGame
     if (!active || busy) return
-    if (onResumeGame?.({ author: active.author, packageName: active.packageName })) return
+    if (
+      listingSynced &&
+      onResumeGame?.({
+        author: active.author,
+        packageName: active.packageName,
+        releaseId: active.listing?.release.id,
+        payload: active.listing?.payload,
+      })
+    ) {
+      return
+    }
     busy = true
     launchModalOpen = true
     launchMessage = ''
@@ -332,18 +434,38 @@
     activeLaunch = request
     try {
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(GAME_DOWNLOAD_MS)])
-      const targetListing =
-        active.listing ?? (await discoverGames(signal, { author: active.author, name: active.packageName }))[0]
-      if (activeLaunch !== request || request.signal.aborted) return
+      let targetListing = active.listing
+      if (!listingSynced || !targetListing) {
+        const found = await discoverGames(signal, { author: active.author, name: active.packageName }).catch(() => [])
+        if (activeLaunch !== request || request.signal.aborted) return
+        if (found[0] && (!targetListing || isNewerListing(found[0], targetListing))) {
+          targetListing = found[0]
+          fetchedListing = found[0]
+          cacheDiscoveredListings([found[0]])
+          onListingUpdate?.(found[0])
+        }
+        listingSynced = true
+      }
       if (!targetListing) {
         launchMessage = 'This game couldn’t be found.'
+        return
+      }
+      if (
+        onResumeGame?.({
+          author: targetListing.author,
+          packageName: targetListing.name,
+          releaseId: targetListing.release.id,
+          payload: targetListing.payload,
+        })
+      ) {
+        if (activeLaunch === request) launchModalOpen = false
         return
       }
       progressLabel = 'Opening ' + (targetListing.title || formatGameTitle(targetListing.name)) + '…'
       noteGameAction(viewer, active, 'open')
       const { files } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))
       signal.throwIfAborted()
-      await play(files, playHref(targetListing))
+      await play(files, playHref(targetListing), { listing: targetListing })
       if (activeLaunch === request) launchModalOpen = false
     } catch {
       if (activeLaunch === request && !request.signal.aborted) {

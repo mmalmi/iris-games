@@ -26,7 +26,15 @@
     setViewer,
     watchPublishers,
   } from './publisher-directory'
-  import { discoverGames, isListingImage, subscribePeerGames, type Listing } from './haps'
+  import {
+    discoverGames,
+    isListingImage,
+    mergeListings,
+    readCachedListings,
+    subscribePeerGames,
+    writeCachedListings,
+    type Listing,
+  } from './haps'
   import { hapsFileLimit } from './haps-files'
   import { p2pActivity } from './p2p-policy'
   import {
@@ -86,10 +94,18 @@
   export let playLocal: Launch
   export let openRoute: (href: string, options?: { replace?: boolean }) => void
   export let resumeGame:
-    | ((match: { author: string; packageName: string; nhash?: string; hash?: string }) => boolean)
+    | ((match: {
+        author: string
+        packageName: string
+        nhash?: string
+        hash?: string
+        releaseId?: string
+        payload?: string
+      }) => boolean)
     | undefined = undefined
   export let routeTick = 0
   export let hasBackgroundGame = false
+  export let latestListing: Listing | null = null
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   export let initialSubView: { view: 'create' | 'settings' | 'listing' | 'profile'; component: Component<any> } | null = null
   let lastRouteTick = routeTick
@@ -340,8 +356,9 @@
     failedCovers = new Set([...failedCovers, url])
   }
   const bundledGames: StoreGame[] = []
-  let discovered: Listing[] = []
+  let discovered: Listing[] = readCachedListings()
   let discovering = false
+  let catalogSynced = false
   let social: Community,
     search: HTMLInputElement,
     account: Account | undefined = undefined,
@@ -367,26 +384,6 @@
     setViewer(null)
     setRelationsViewer(null)
   }
-  const discoveryCacheKey = 'iris-games.discovered.v2'
-  function loadCachedListings() {
-    try {
-      const raw = JSON.parse(sessionStorage.getItem(discoveryCacheKey) || 'null')
-      if (Array.isArray(raw) && raw.length) {
-        discovered = raw.filter(
-          (item): item is Listing =>
-            !!item &&
-            typeof item.author === 'string' &&
-            typeof item.name === 'string' &&
-            typeof item.version === 'string' &&
-            typeof item.payload === 'string' &&
-            Array.isArray(item.images),
-        )
-      }
-    } catch {
-      /* Cache optional. */
-    }
-  }
-  loadCachedListings()
   watchPublishers([
     ...new Set([
       ...bundledGames.map((g) => g.author),
@@ -408,36 +405,25 @@
   }
   function mergeDiscoveredListings(incoming: Listing[], signal?: AbortSignal) {
     if (!incoming.length) return
-    const byKey = new Map<string, Listing>()
-    for (const item of discovered) byKey.set(item.author + '/' + item.name, item)
-    let changed = false
-    for (const item of incoming) {
-      const key = item.author + '/' + item.name
-      const prev = byKey.get(key)
-      if (!prev || item.updatedAt > prev.updatedAt || (item.updatedAt === prev.updatedAt && item.payload !== prev.payload)) {
-        byKey.set(key, item)
-        changed = true
-      }
-    }
+    const { listings: merged, changed } = mergeListings(discovered, incoming)
     if (changed) {
-      const merged = [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40)
       discovered = merged
-      try {
-        sessionStorage.setItem(discoveryCacheKey, JSON.stringify(merged))
-      } catch {
-        /* Cache optional. */
-      }
+      writeCachedListings(merged)
     }
     const authors = [...new Set(discovered.map((item) => item.author))]
     watchPublishers(authors)
     void ensureGraph()
     requestCatalogProfiles(authors, signal)
   }
+  $: if (latestListing) {
+    mergeDiscoveredListings([latestListing], catalogAbort?.signal)
+  }
   async function refreshCatalog(signal: AbortSignal) {
     discovering = true
     try {
       const found = await discoverGames(signal)
       if (signal.aborted) return
+      catalogSynced = true
       if (found.length) {
         mergeDiscoveredListings(found, signal)
       }
@@ -914,6 +900,7 @@
           onToggleSave={toggle}
           onInvite={inviteForGame}
           onOpenProfile={(pk: string) => openProfileByAddress(pk)}
+          onListingUpdate={(listing: Listing) => mergeDiscoveredListings([listing], catalogAbort?.signal)}
         />
       {:else if listingLoadError}
         <p role="alert">Couldn’t load this game listing. Refresh to try again.</p>
@@ -992,7 +979,7 @@
                 onclick={(e) => {
                   noteGameAction(activeViewer, item, 'open')
                   if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
-                    pendingPlayListing = item.listing
+                    pendingPlayListing = catalogSynced ? item.listing : undefined
                   }
                 }}><Icon name="play" size={16} /> Play now</a
               >
@@ -1201,6 +1188,7 @@
         play={playLocal}
         close={closeHaps}
         listing={pendingPlayListing}
+        onListingUpdate={(listing: Listing) => mergeDiscoveredListings([listing], catalogAbort?.signal)}
       />
     {/key}
   {:catch}

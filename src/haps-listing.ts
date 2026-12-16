@@ -10,6 +10,7 @@ import {
 export type Pointer = { version: string; id: string; cid: string; target: string }
 export type Listing = GameAddress & {
   version: string
+  headId?: string
   title?: string
   description: string
   about?: string
@@ -18,6 +19,66 @@ export type Listing = GameAddress & {
   payload: string
   release: Pointer | Event
   updatedAt: number
+}
+
+export function listingReleaseKey(listing: Pick<Listing, 'version' | 'payload' | 'release'>): string {
+  return `${listing.version}:${listing.release.id}:${listing.payload}`
+}
+
+export function isNewerListing(candidate: Listing, current: Listing | undefined): boolean {
+  if (!current) return true
+  if (candidate.updatedAt !== current.updatedAt) return candidate.updatedAt > current.updatedAt
+  const versionDiff = compareVersions(candidate.version, current.version)
+  if (versionDiff !== 0) return versionDiff > 0
+  if (candidate.headId && current.headId && candidate.headId !== current.headId) {
+    return candidate.headId < current.headId
+  }
+  if (candidate.headId && !current.headId) {
+    return (
+      candidate.release.id !== current.release.id ||
+      candidate.payload !== current.payload ||
+      candidate.title !== current.title ||
+      candidate.description !== current.description ||
+      candidate.about !== current.about ||
+      candidate.icon !== current.icon ||
+      candidate.images.length !== current.images.length ||
+      candidate.images.some((img, i) => img !== current.images[i])
+    )
+  }
+  return false
+}
+
+export function isNewerPlayableRelease(candidate: Listing, current: Listing): boolean {
+  if (!isNewerListing(candidate, current)) return false
+  return (
+    candidate.release.id !== current.release.id ||
+    candidate.payload !== current.payload ||
+    compareVersions(candidate.version, current.version) > 0
+  )
+}
+
+export function mergeListings(
+  existing: readonly Listing[],
+  incoming: readonly Listing[],
+  limit = 40,
+): { listings: Listing[]; changed: boolean } {
+  if (!incoming.length) return { listings: [...existing], changed: false }
+  const byKey = new Map<string, Listing>()
+  for (const item of existing) byKey.set(`${item.author}/${item.name}`, item)
+  let changed = false
+  for (const item of incoming) {
+    const key = `${item.author}/${item.name}`
+    const prev = byKey.get(key)
+    if (isNewerListing(item, prev)) {
+      byKey.set(key, item)
+      changed = true
+    }
+  }
+  if (!changed) return { listings: [...existing], changed: false }
+  return {
+    listings: [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit),
+    changed: true,
+  }
 }
 
 // Match Haps content-addressed artwork rules: only SHA-256 blobs on known CDNs.
@@ -115,6 +176,7 @@ function listing(event: Event, version?: string): Listing | undefined {
   ].slice(0, 8)
   return {
     ...address,
+    headId: event.id,
     title,
     description,
     about,

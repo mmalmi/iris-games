@@ -24,6 +24,8 @@ export type PlayerMatch = {
   packageName?: string
   nhash?: string
   hash?: string
+  releaseId?: string
+  payload?: string
 }
 
 export type ClassifiedRoute =
@@ -292,12 +294,14 @@ export function playerMatchesRoute(
 
 export function playerMatchesGameAddress(
   player: PlayerMatch,
-  match: { author: string; packageName: string; nhash?: string; hash?: string },
+  match: { author: string; packageName: string; nhash?: string; hash?: string; releaseId?: string; payload?: string },
 ): boolean {
   if (player.local || player.kind === 'watch') return false
   if (!player.author || !player.packageName) return false
   if (player.author !== match.author || player.packageName !== match.packageName) return false
   if (match.nhash && player.nhash && match.nhash !== player.nhash) return false
+  if (match.releaseId && player.releaseId && match.releaseId !== player.releaseId) return false
+  if (match.payload && player.payload && match.payload !== player.payload) return false
   const wantedHash = match.hash || ''
   const activeHash = player.hash || ''
   if (wantedHash && wantedHash !== activeHash) return false

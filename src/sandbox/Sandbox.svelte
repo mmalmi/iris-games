@@ -151,10 +151,23 @@
 
   export let bundle: PreparedSandbox
   export let minimized = false
+  export let updateLabel = ''
+  export let showFloatingUpdate = false
+  export let updatingVersion = false
+  export let updateError = ''
+  export let onApplyUpdate: (() => void) | undefined = undefined
+  export let onDismissUpdate: (() => void) | undefined = undefined
   export let onQuit: (() => void) | undefined = undefined
   export let onReturnToStore: (() => void) | undefined = undefined
   export let onExpandPlayer: (() => void) | undefined = undefined
   export let onPlayerState: ((patch: PlayerStatePatch) => void) | undefined = undefined
+  let lastUpdateError = ''
+  $: if (updateError && updateError !== lastUpdateError) {
+    lastUpdateError = updateError
+    flash(updateError)
+  } else if (!updateError) {
+    lastUpdateError = ''
+  }
   let prevMinimized = minimized
   $: if (!minimized) {
     const desc = bundle.spec.objective || STORE_DESCRIPTION
@@ -3048,6 +3061,25 @@
       </button>
     </div>
 
+    {#if !minimized && overlayFocused && updateLabel && onApplyUpdate}
+      <div class="overlay-update-bar">
+        <span class="overlay-update-copy">
+          <Icon name="reset" size={16} />
+          <span>New version available</span>
+        </span>
+        <button
+          type="button"
+          class="overlay-update-action"
+          data-testid="overlay-bar-update"
+          disabled={updatingVersion}
+          aria-label={updatingVersion ? 'Updating game' : updateLabel}
+          onclick={onApplyUpdate}
+        >
+          {updatingVersion ? 'Updating…' : updateLabel}
+        </button>
+      </div>
+    {/if}
+
     {#if !minimized && overlayFocused && (netPeers > 0 || incomingFriendRequests.size > 0)}
       <aside class="overlay-players" aria-label="Players in session" data-testid="overlay-players-card">
         <div class="overlay-players-head">
@@ -3224,12 +3256,17 @@
       chatUnread={unread}
       pendingFriendRequests={incomingFriendRequests.size}
       notice={noticeText}
+      updateLabel={ready && showFloatingUpdate ? updateLabel : ''}
+      {updatingVersion}
+      {pointerLocked}
       onOpenOverlay={openOverlay}
       onOpenLive={() => liveRef?.open()}
       onOpenChat={() => social?.show('chat')}
       onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
       onOpenFriendRequest={() => openOverlay()}
       onMicClick={openOverlay}
+      {onApplyUpdate}
+      {onDismissUpdate}
     >
       {#if ready && !paused && showPlayers && netPeers > 0}
         <aside class="session-roster" aria-label="Other players" data-testid="session-roster">
@@ -4132,6 +4169,49 @@
   .utilities .utility.voice-off {
     color: #ffb8c5;
     border-color: #ff4f5e44;
+  }
+  .overlay-update-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 14px var(--gutter) 0;
+    padding: 10px 12px 10px 14px;
+    border-radius: 14px;
+    border: 1px solid #d5ff7852;
+    background: #d5ff7812;
+  }
+  .overlay-update-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    font-size: 14px;
+    font-weight: 550;
+    color: #eaf7d2;
+  }
+  .overlay-update-copy :global(svg) {
+    color: var(--green);
+    flex: none;
+  }
+  .overlay-update-action {
+    flex: none;
+    height: 34px;
+    padding: 0 13px;
+    border-radius: 999px;
+    border: 0;
+    background: var(--green);
+    color: #131c09;
+    font-size: 13.5px;
+    font-weight: 650;
+    cursor: pointer;
+  }
+  .overlay-update-action:hover:not(:disabled) {
+    background: white;
+  }
+  .overlay-update-action:disabled {
+    opacity: 0.7;
+    cursor: wait;
   }
   .roster-player.speaking,
   .overlay-player-row.speaking {

@@ -19,7 +19,13 @@ import {
   manifestCid,
   manifestHash,
 } from '../src/haps-address.ts'
-import { selectGames } from '../src/haps.ts'
+import {
+  isNewerListing,
+  isNewerPlayableRelease,
+  listingReleaseKey,
+  mergeListings,
+  selectGames,
+} from '../src/haps.ts'
 
 const address = { author: 'ac'.repeat(32), name: 'pond-hop_2' }
 test('publisher paths, standalone nhash links and compact links round trip without selectable hosts or unverified play pins', () => {
@@ -138,4 +144,106 @@ test('newest game is selected by SemVer, exact release links never upgrade', () 
     selectGames([{ ...ev, content: JSON.stringify({ ...head, payload: 'https://example.invalid' }) }]),
     [],
   )
+})
+
+test('isNewerListing and isNewerPlayableRelease distinguish metadata edits from new playable builds', () => {
+  const makeHead = (opts: {
+    id: string
+    created_at: number
+    version: string
+    releaseId: string
+    payload: string
+    summary?: string
+  }): Event => ({
+    pubkey: address.author,
+    id: opts.id,
+    kind: 32267,
+    created_at: opts.created_at,
+    tags: [
+      ['d', address.name],
+      ['haps_head', '1'],
+      ...(opts.summary ? [['summary', opts.summary]] : []),
+    ],
+    content: JSON.stringify({
+      schema: 'haps.package-head.v1',
+      payload: opts.payload,
+      releases: [
+        {
+          version: opts.version,
+          id: opts.releaseId,
+          cid: 'cc'.repeat(32),
+          target: 'iris-game-v1',
+        },
+      ],
+    }),
+    sig: '',
+  })
+
+  const v1 = selectGames([
+    makeHead({
+      id: 'b1'.repeat(32),
+      created_at: 100,
+      version: '1.0.0',
+      releaseId: '11'.repeat(32),
+      payload: 'htree://nhash1aaa',
+      summary: 'Old summary',
+    }),
+  ])[0]
+  const metadataEdit = selectGames([
+    makeHead({
+      id: 'b2'.repeat(32),
+      created_at: 110,
+      version: '1.0.0',
+      releaseId: '11'.repeat(32),
+      payload: 'htree://nhash1aaa',
+      summary: 'Updated summary',
+    }),
+  ])[0]
+  const sameVersionRebuild = selectGames([
+    makeHead({
+      id: 'b3'.repeat(32),
+      created_at: 120,
+      version: '1.0.0',
+      releaseId: '22'.repeat(32),
+      payload: 'htree://nhash1bbb',
+    }),
+  ])[0]
+  const v2 = selectGames([
+    makeHead({
+      id: 'b4'.repeat(32),
+      created_at: 130,
+      version: '1.1.0',
+      releaseId: '33'.repeat(32),
+      payload: 'htree://nhash1ccc',
+    }),
+  ])[0]
+  const sameTimeTieWinner = selectGames([
+    makeHead({
+      id: 'a0'.repeat(32),
+      created_at: 130,
+      version: '1.1.0',
+      releaseId: '44'.repeat(32),
+      payload: 'htree://nhash1ddd',
+    }),
+  ])[0]
+
+  assert.equal(isNewerListing(metadataEdit, v1), true)
+  assert.equal(isNewerPlayableRelease(metadataEdit, v1), false)
+  assert.equal(isNewerListing(v1, metadataEdit), false)
+
+  assert.equal(isNewerListing(sameVersionRebuild, metadataEdit), true)
+  assert.equal(isNewerPlayableRelease(sameVersionRebuild, metadataEdit), true)
+  assert.notEqual(listingReleaseKey(sameVersionRebuild), listingReleaseKey(v1))
+
+  assert.equal(isNewerListing(v2, sameVersionRebuild), true)
+  assert.equal(isNewerPlayableRelease(v2, sameVersionRebuild), true)
+
+  assert.equal(isNewerListing(sameTimeTieWinner, v2), true)
+  assert.equal(isNewerListing(v2, sameTimeTieWinner), false)
+
+  const merged = mergeListings([v1], [v2, metadataEdit])
+  assert.equal(merged.changed, true)
+  assert.equal(merged.listings.length, 1)
+  assert.equal(merged.listings[0].version, '1.1.0')
+  assert.equal(mergeListings(merged.listings, [v1]).changed, false)
 })

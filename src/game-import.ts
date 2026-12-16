@@ -1,9 +1,14 @@
 import { sandboxFileLimit, parseSandbox, sandboxLimits, type SandboxSpec } from './sandbox/spec.ts'
+import type { Listing } from './haps-listing.ts'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { sha256 } from '@noble/hashes/sha2.js'
 
 export type GameInput = File[] | Map<string, Uint8Array>
-export type Launch = (input: GameInput, query?: string) => Promise<void>
+export type LaunchMeta = {
+  listing?: Listing
+  pinnedVersion?: boolean
+}
+export type Launch = (input: GameInput, query?: string, meta?: LaunchMeta) => Promise<void>
 export type PreparedSandbox = {
   spec: SandboxSpec
   wasm: Uint8Array

@@ -10,7 +10,17 @@
     type ActiveSessionRecord,
   } from './active-session'
   import { gameLibrary } from './entries'
-  import type { GameInput, PreparedSandbox } from './game-import'
+  import type { GameInput, LaunchMeta, PreparedSandbox } from './game-import'
+  import {
+    GAME_DOWNLOAD_MS,
+    cacheDiscoveredListings,
+    downloadGame,
+    isNewerListing,
+    isNewerPlayableRelease,
+    listingReleaseKey,
+    subscribeGameListing,
+    type Listing,
+  } from './haps'
   import type { PlayerSessionState, PlayerStatePatch } from './player-host'
   import {
     classifyRoute,
@@ -32,12 +42,15 @@
     kind: 'sandbox' | 'watch'
     key: string
     url: string
+    returnUrl?: string
     local: boolean
     author?: string
     packageName?: string
     nhash?: string
     hash: string
     title: string
+    listing?: Listing
+    pinnedVersion?: boolean
     dockable: boolean
     muted: boolean
     toggleMute: (() => void) | null
@@ -65,9 +78,35 @@
   let currentRoute = $state.raw<ClassifiedRoute>(classifyRoute(location))
   let activePlayer = $state.raw<PlayerSpec | null>(null)
   let playerMinimized = $state(false)
+  let availableUpdate = $state.raw<Listing | null>(null)
+  let dismissedUpdateKey = $state('')
+  let updatingPlayer = $state(false)
+  let updateError = $state('')
+  let latestListing = $state.raw<Listing | null>(null)
+  let updateAbort: AbortController | null = null
   let savedSession = $state.raw<ActiveSessionRecord | null>(readActiveSession())
   const showResumeDock = $derived(
     Boolean(!activePlayer && savedSession && isDockableMenuRoute(currentRoute)),
+  )
+  const updateWatchKey = $derived(
+    activePlayer &&
+      !activePlayer.local &&
+      !activePlayer.pinnedVersion &&
+      activePlayer.kind === 'sandbox' &&
+      activePlayer.listing
+      ? `${activePlayer.id}:${activePlayer.listing.author}/${activePlayer.listing.name}`
+      : '',
+  )
+  const updateLabel = $derived.by(() => {
+    if (!availableUpdate) return ''
+    const currentVersion = activePlayer?.listing?.version
+    if (availableUpdate.version && availableUpdate.version !== currentVersion) {
+      return `Update v${availableUpdate.version}`
+    }
+    return 'New update'
+  })
+  const showFloatingUpdate = $derived(
+    Boolean(availableUpdate && listingReleaseKey(availableUpdate) !== dismissedUpdateKey),
   )
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let callDockComponent = $state.raw<Component<any> | null>(null)
@@ -133,6 +172,136 @@
     p2pActivity.setForegroundGame(Boolean(activePlayer && !playerMinimized))
     return () => p2pActivity.setForegroundGame(false)
   })
+
+  $effect(() => {
+    const watchKey = updateWatchKey
+    updateAbort?.abort()
+    updateAbort = null
+    availableUpdate = null
+    dismissedUpdateKey = ''
+    updatingPlayer = false
+    updateError = ''
+    if (!watchKey) return
+    const currentListing = untrack(() => activePlayer?.listing)
+    const playerId = untrack(() => activePlayer?.id)
+    if (!currentListing || playerId === undefined) return
+    let closed = false
+    let sub: { close: () => void } | undefined
+    const stopSub = () => {
+      sub?.close()
+      sub = undefined
+    }
+    const startSub = () => {
+      stopSub()
+      if (closed || document.hidden) return
+      sub = subscribeGameListing(
+        { author: currentListing.author, name: currentListing.name },
+        {
+          onListing(found) {
+            if (closed || untrack(() => activePlayer?.id) !== playerId) return
+            cacheDiscoveredListings([found])
+            latestListing = found
+            if (isNewerPlayableRelease(found, currentListing)) {
+              const existing = untrack(() => availableUpdate)
+              if (!existing || isNewerListing(found, existing)) {
+                availableUpdate = found
+                updateError = ''
+                if (untrack(() => dismissedUpdateKey) && dismissedUpdateKey !== listingReleaseKey(found)) {
+                  dismissedUpdateKey = ''
+                }
+              }
+            }
+          },
+        },
+        {
+          includeIndex: false,
+          cache: 'network-only',
+        },
+      )
+    }
+    const onVisibility = () => {
+      if (document.hidden) stopSub()
+      else if (!sub) startSub()
+    }
+    const onOnline = () => {
+      if (!document.hidden) startSub()
+    }
+    startSub()
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', onOnline)
+    return () => {
+      closed = true
+      stopSub()
+      updateAbort?.abort()
+      updateAbort = null
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('online', onOnline)
+    }
+  })
+
+  async function applyPlayerUpdate() {
+    const current = activePlayer
+    const nextListing = availableUpdate
+    if (!current || !nextListing || updatingPlayer) return
+    const playerId = current.id
+    const controller = new AbortController()
+    updateAbort?.abort()
+    updateAbort = controller
+    updatingPlayer = true
+    updateError = ''
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(GAME_DOWNLOAD_MS)])
+      const { files } = await downloadGame(nextListing, signal)
+      signal.throwIfAborted()
+      const prepared = await (await import('./game-import')).prepare(files)
+      signal.throwIfAborted()
+      if (activePlayer?.id !== playerId) return
+      const nextId = nextPlayerId++
+      const returnUrl = current.returnUrl ?? gameLibrary
+      const nextUrl =
+        current.local || playerMinimized ? current.url : location.pathname + location.search + location.hash
+      const nextHash = playerMinimized ? current.hash : extractSessionHash(location.hash)
+      const nextSpec: PlayerSpec = {
+        ...current,
+        id: nextId,
+        url: nextUrl,
+        returnUrl,
+        hash: nextHash,
+        title: prepared.sandbox.spec.title,
+        listing: nextListing,
+        dockable: false,
+        muted: false,
+        toggleMute: null,
+        sessionState: 'loading',
+        props: {
+          bundle: prepared.sandbox,
+          onQuit: () => quitPlayer(nextId, returnUrl),
+        },
+      }
+      availableUpdate = null
+      dismissedUpdateKey = ''
+      updatingPlayer = false
+      updateError = ''
+      activePlayer = nextSpec
+      playerMinimized = false
+      showStore = false
+    } catch {
+      if (updateAbort === controller && !controller.signal.aborted && activePlayer?.id === playerId) {
+        updateError = 'Couldn’t load update. Try again.'
+      }
+    } finally {
+      if (updateAbort === controller) {
+        updateAbort = null
+        updatingPlayer = false
+      }
+    }
+  }
+
+  function dismissPlayerUpdate() {
+    if (availableUpdate) {
+      dismissedUpdateKey = listingReleaseKey(availableUpdate)
+    }
+  }
 
   let generation = 0
   let nextPlayerId = 1
@@ -291,7 +460,7 @@
     await mountRoutePlayer(route, id)
   }
 
-  async function openPlayer(input: GameInput, query?: string) {
+  async function openPlayer(input: GameInput, query?: string, meta?: LaunchMeta) {
     const id = ++generation
     const prepared = await (await import('./game-import')).prepare(input)
     if (id !== generation) return
@@ -348,12 +517,15 @@
       kind,
       key: parsed.key,
       url: playerUrl,
+      returnUrl,
       local: isLocal,
       author: parsed.author,
       packageName: parsed.packageName,
       nhash: parsed.nhash,
       hash: sessionKey,
       title,
+      listing: meta?.listing,
+      pinnedVersion: meta?.pinnedVersion,
       dockable: false,
       muted: false,
       toggleMute: null,
@@ -409,7 +581,14 @@
     showStore = false
   }
 
-  function resumeGame(match: { author: string; packageName: string; nhash?: string; hash?: string }): boolean {
+  function resumeGame(match: {
+    author: string
+    packageName: string
+    nhash?: string
+    hash?: string
+    releaseId?: string
+    payload?: string
+  }): boolean {
     if (!activePlayer || !playerMinimized || !activePlayer.dockable) return false
     const matched = playerMatchesGameAddress(
       {
@@ -422,6 +601,8 @@
         packageName: activePlayer.packageName,
         nhash: activePlayer.nhash,
         hash: activePlayer.hash,
+        releaseId: activePlayer.listing?.release.id,
+        payload: activePlayer.listing?.payload,
       },
       match,
     )
@@ -608,6 +789,7 @@
       {resumeGame}
       {routeTick}
       {initialSubView}
+      {latestListing}
       hasBackgroundGame={Boolean(activePlayer && playerMinimized)}
     />
   </div>
@@ -634,6 +816,16 @@
       {#key currentId}
         <PlayerComponent
           {...activePlayer.props}
+          {...(activePlayer.kind === 'sandbox'
+            ? {
+                updateLabel,
+                showFloatingUpdate,
+                updatingVersion: updatingPlayer,
+                updateError,
+                onApplyUpdate: applyPlayerUpdate,
+                onDismissUpdate: dismissPlayerUpdate,
+              }
+            : {})}
           minimized={playerMinimized}
           onReturnToStore={returnToStore}
           onExpandPlayer={expandPlayer}

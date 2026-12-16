@@ -9,7 +9,7 @@ import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { fromHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
-import { gameQuery, manifestHash, nhashHash, playPath } from '../src/haps-address'
+import { gameQuery, listingPath, manifestHash, nhashHash, playPath } from '../src/haps-address'
 
 // Valid 1x1 PNG bytes for mocked imgproxy artwork responses.
 const artworkPng = Buffer.from(
@@ -362,4 +362,362 @@ test('unverified ?nhash= overrides on author play routes are rejected and missin
   await expect(modal.getByRole('status')).toContainText('Couldn’t open')
   await expect(modal.getByRole('button', { name: 'Try again' })).toBeVisible()
   await expect(page.locator('canvas')).toHaveCount(0)
+})
+
+async function buildVersionedRelease(
+  key: Uint8Array,
+  opts: {
+    name?: string
+    version: string
+    title: string
+    description: string
+    createdAt: number
+    objective?: string
+  },
+) {
+  const pkgName = opts.name ?? 'game'
+  const { blocks, release, put } = await catalog(
+    makeWasmFiles({
+      title: opts.title,
+      objective: opts.objective ?? opts.description,
+      touchControls: 'dpad',
+    }),
+  )
+  const pkg = { ...release.package, name: pkgName, version: opts.version }
+  const fullRelease = { ...release, package: pkg }
+  const releaseEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: opts.createdAt,
+      tags: [['d', `haps/release/${pkgName}/${opts.version}/${pkg.target}`]],
+      content: JSON.stringify(fullRelease),
+    },
+    key,
+  )
+  const cid = await put(json(releaseEvent))
+  const { payload, store } = await upload(blocks)
+  const head = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: opts.createdAt,
+      tags: [
+        ['d', pkgName],
+        ['name', opts.title],
+        ['summary', opts.description],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: opts.description,
+        card: cid,
+        releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: opts.version }],
+      }),
+    },
+    key,
+  )
+  return {
+    author: head.pubkey,
+    name: pkgName,
+    head,
+    releaseEvent,
+    payload,
+    cid,
+    store,
+  }
+}
+
+test('game listing page refreshes stale session cache on reload and auto-updates live when a newer version arrives', async ({
+  page,
+}) => {
+  const key = generateSecretKey()
+  const now = Math.floor(Date.now() / 1000)
+  const v1 = await buildVersionedRelease(key, {
+    name: 'star-hop',
+    version: '1.0.0',
+    title: 'Star Hop',
+    description: 'First release.',
+    createdAt: now - 60,
+  })
+  const v2 = await buildVersionedRelease(key, {
+    name: 'star-hop',
+    version: '1.1.0',
+    title: 'Star Hop',
+    description: 'Second release after reload.',
+    createdAt: now - 20,
+  })
+  const v3 = await buildVersionedRelease(key, {
+    name: 'star-hop',
+    version: '1.2.0',
+    title: 'Star Hop',
+    description: 'Third release pushed live.',
+    createdAt: now,
+  })
+  const stores = [v1.store, v2.store, v3.store]
+  let currentHead = v1.head
+  const liveSubs = new Set<{ send: (ev: typeof v1.head) => void }>()
+
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    const subIds = new Map<string, { send: (ev: typeof v1.head) => void }>()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type === 'CLOSE') {
+        const entry = subIds.get(id)
+        if (entry) {
+          liveSubs.delete(entry)
+          subIds.delete(id)
+        }
+        return
+      }
+      if (type !== 'REQ') return
+      if (filter?.kinds?.includes(32267)) {
+        const entry = {
+          send: (ev: typeof v1.head) => {
+            try {
+              ws.send(JSON.stringify(['EVENT', id, ev]))
+            } catch {
+              /* Closed socket. */
+            }
+          },
+        }
+        subIds.set(id, entry)
+        liveSubs.add(entry)
+        entry.send(currentHead)
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+    ws.onClose(() => {
+      for (const entry of subIds.values()) liveSubs.delete(entry)
+      subIds.clear()
+    })
+  })
+  await page.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (!hex) return r.abort()
+    for (const store of stores) {
+      const bytes = await store.get(fromHex(hex))
+      if (bytes) {
+        return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+      }
+    }
+    return r.abort()
+  })
+
+  // 1. Browse Store so v1.0.0 is cached in sessionStorage, then open the listing page.
+  await page.goto('/?games')
+  const card = page.getByRole('link', { name: 'Star Hop', exact: true })
+  await expect(card).toBeVisible()
+  await card.click()
+  const expectedListingPath = listingPath({ author: v1.author, name: v1.name })
+  await expect(page).toHaveURL(new RegExp(`${expectedListingPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
+  await expect(page.locator('main')).toContainText('v1.0.0')
+  await expect(page.locator('main')).toContainText('First release.')
+
+  // 2. Publish v1.1.0 and reload the listing page — stale sessionStorage must refresh to v1.1.0.
+  currentHead = v2.head
+  await page.reload()
+  await expect(page.locator('main')).toContainText('v1.1.0')
+  await expect(page.locator('main')).toContainText('Second release after reload.')
+
+  // 3. Push v1.2.0 live while the listing page stays open — it auto-updates in place without manual refresh.
+  currentHead = v3.head
+  for (const sub of liveSubs) sub.send(v3.head)
+  await expect(page.locator('main')).toContainText('v1.2.0')
+  await expect(page.locator('main')).toContainText('Third release pushed live.')
+
+  // 4. Clicking Play launches the latest v1.2.0 build.
+  await page.getByRole('button', { name: 'Play Star Hop' }).click()
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+  await expect(page).toHaveTitle('Star Hop · Iris Games')
+  expect(new URL(page.url()).pathname).toBe(playPath({ author: v1.author, name: v1.name }))
+})
+
+test('active game shows a floating update pill when a newer playable build arrives and reloads cleanly on desktop and touch', async ({
+  browser,
+  baseURL,
+}) => {
+  const key = generateSecretKey()
+  const now = Math.floor(Date.now() / 1000)
+  const v1 = await buildVersionedRelease(key, {
+    name: 'moon-star',
+    version: '1.0.0',
+    title: 'Moon Star v1',
+    description: 'Initial build.',
+    createdAt: now - 60,
+  })
+  // Metadata-only head update pointing at the exact same release id + payload.
+  const metadataOnlyHead = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: now - 40,
+      tags: [
+        ['d', v1.name],
+        ['name', 'Moon Star v1'],
+        ['summary', 'Edited store copy only.'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload: v1.payload,
+        description: 'Edited store copy only.',
+        card: v1.cid,
+        releases: [{ id: v1.releaseEvent.id, cid: v1.cid, target: 'iris-game-v1', version: '1.0.0' }],
+      }),
+    },
+    key,
+  )
+  const v2 = await buildVersionedRelease(key, {
+    name: 'moon-star',
+    version: '1.1.0',
+    title: 'Moon Star v2',
+    description: 'Playable update 1.1.',
+    createdAt: now - 20,
+  })
+  const v3 = await buildVersionedRelease(key, {
+    name: 'moon-star',
+    version: '1.2.0',
+    title: 'Moon Star v3',
+    description: 'Playable update 1.2.',
+    createdAt: now,
+  })
+  const stores = [v1.store, v2.store, v3.store]
+
+  async function mountContext(opts: { viewport: { width: number; height: number }; hasTouch: boolean }) {
+    const context = await browser.newContext({
+      baseURL,
+      viewport: opts.viewport,
+      hasTouch: opts.hasTouch,
+      isMobile: opts.hasTouch,
+    })
+    const page = await context.newPage()
+    let currentHead = v1.head
+    const liveSubs = new Set<{ send: (ev: typeof v1.head) => void }>()
+
+    await page.routeWebSocket('**/*', (ws) => {
+      if (ws.url().includes('/fips')) return ws.close()
+      const subIds = new Map<string, { send: (ev: typeof v1.head) => void }>()
+      ws.onMessage((raw) => {
+        const [type, id, filter] = JSON.parse(String(raw))
+        if (type === 'CLOSE') {
+          const entry = subIds.get(id)
+          if (entry) {
+            liveSubs.delete(entry)
+            subIds.delete(id)
+          }
+          return
+        }
+        if (type !== 'REQ') return
+        if (filter?.kinds?.includes(32267)) {
+          const entry = {
+            send: (ev: typeof v1.head) => {
+              try {
+                ws.send(JSON.stringify(['EVENT', id, ev]))
+              } catch {
+                /* Closed socket. */
+              }
+            },
+          }
+          subIds.set(id, entry)
+          liveSubs.add(entry)
+          entry.send(currentHead)
+        }
+        ws.send(JSON.stringify(['EOSE', id]))
+      })
+      ws.onClose(() => {
+        for (const entry of subIds.values()) liveSubs.delete(entry)
+        subIds.clear()
+      })
+    })
+    await page.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
+      const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+      if (!hex) return r.abort()
+      for (const store of stores) {
+        const bytes = await store.get(fromHex(hex))
+        if (bytes) {
+          return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+        }
+      }
+      return r.abort()
+    })
+
+    const pushHead = (ev: typeof v1.head) => {
+      currentHead = ev
+      for (const sub of liveSubs) sub.send(ev)
+    }
+    return { context, page, pushHead }
+  }
+
+  // Desktop flow: metadata-only edit stays silent, playable update shows floating pill without auto-reloading,
+  // dismiss hides the pill while keeping the Shift+Tab overlay update button, and clicking updates cleanly in place.
+  const desktop = await mountContext({ viewport: { width: 1280, height: 720 }, hasTouch: false })
+  try {
+    const { page, pushHead } = desktop
+    const playRoute = playPath({ author: v1.author, name: v1.name })
+    await page.goto(playRoute)
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await expect(page).toHaveTitle('Moon Star v1 · Iris Games')
+
+    pushHead(metadataOnlyHead)
+    await page.waitForTimeout(250)
+    await expect(page.getByTestId('overlay-update-pill')).toHaveCount(0)
+
+    pushHead(v2.head)
+    const pill = page.getByTestId('overlay-update-pill')
+    await expect(pill).toBeVisible()
+    await expect(pill).toContainText('Update v1.1.0')
+    // Running game is never auto-reloaded mid-session.
+    await expect(page).toHaveTitle('Moon Star v1 · Iris Games')
+
+    // Dismissing hides the floating pill while keeping the update button inside Shift+Tab overlay.
+    await pill.getByRole('button', { name: 'Dismiss update' }).click()
+    await expect(pill).toHaveCount(0)
+    await page.keyboard.press('Shift+Tab')
+    await expect(page.getByTestId('overlay-bar-update')).toContainText('Update v1.1.0')
+    await page.keyboard.press('Escape')
+
+    // A newer release (v1.2.0) re-surfaces the floating pill and clicking reloads cleanly into v1.2.0.
+    pushHead(v3.head)
+    await expect(pill).toBeVisible()
+    await expect(pill).toContainText('Update v1.2.0')
+    await pill.getByRole('button', { name: 'Update v1.2.0' }).click()
+    await expect(page).toHaveTitle('Moon Star v3 · Iris Games')
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await expect(pill).toHaveCount(0)
+    expect(new URL(page.url()).pathname).toBe(playRoute)
+  } finally {
+    await desktop.context.close()
+  }
+
+  // Touch mobile flow (375x667): floating update pill and overlay bar update button fit cleanly with no overflow.
+  const mobile = await mountContext({ viewport: { width: 375, height: 667 }, hasTouch: true })
+  try {
+    const { page, pushHead } = mobile
+    const playRoute = playPath({ author: v1.author, name: v1.name })
+    await page.goto(playRoute)
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await expect(page).toHaveTitle('Moon Star v1 · Iris Games')
+
+    pushHead(v2.head)
+    const pill = page.getByTestId('overlay-update-pill')
+    await expect(pill).toBeVisible()
+    await expect(pill).toContainText('Update v1.1.0')
+    expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+
+    // Open touch overlay and confirm the update button keeps its readable label without clipping.
+    await page.getByTestId('touch-overlay-trigger').click()
+    const overlayUpdate = page.getByTestId('overlay-bar-update')
+    await expect(overlayUpdate).toBeVisible()
+    await expect(overlayUpdate).toContainText('Update v1.1.0')
+    await overlayUpdate.click()
+    await expect(page).toHaveTitle('Moon Star v2 · Iris Games')
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await expect(pill).toHaveCount(0)
+  } finally {
+    await mobile.context.close()
+  }
 })

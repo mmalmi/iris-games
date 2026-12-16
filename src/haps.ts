@@ -8,12 +8,26 @@ import {
 } from './haps-address.ts'
 import {
   isListingImage,
+  isNewerListing,
+  isNewerPlayableRelease,
+  listingReleaseKey,
+  mergeListings,
   plainSummary,
   selectGames,
   type Listing,
   type Pointer,
 } from './haps-listing.ts'
-export { isListingImage, plainSummary, selectGames, type Listing, type Pointer }
+export {
+  isListingImage,
+  isNewerListing,
+  isNewerPlayableRelease,
+  listingReleaseKey,
+  mergeListings,
+  plainSummary,
+  selectGames,
+  type Listing,
+  type Pointer,
+}
 import {
   hapsPayloadReader,
   readHapsFiles,
@@ -24,6 +38,7 @@ import {
 export type { LoadProgress }
 import { remoteBlock } from './pack.ts'
 import {
+  HASHTREE_INDEX_SOURCE_ID,
   P2P_NOSTR_SOURCE_ID,
   queryPublicNostr,
   seedPublicEventToP2P,
@@ -34,6 +49,12 @@ import {
 // requests still have short deadlines and the player can cancel at any time.
 export const GAME_DOWNLOAD_MS = 10 * 60 * 1000
 
+const LIVE_RELAY_MULTI_SETTLE_MS = 250
+
+function isLiveRelaySource(info: { cached: boolean; source: string }): boolean {
+  return !info.cached && info.source !== HASHTREE_INDEX_SOURCE_ID && info.source !== P2P_NOSTR_SOURCE_ID
+}
+
 // A lookup is always initiated by the player. Ignore relay hints and URLs in
 // third-party events, including any r tags meant for external clients.
 async function lookup(signal: AbortSignal, filter: Filter, settleOnLiveMatchMs?: number) {
@@ -41,7 +62,19 @@ async function lookup(signal: AbortSignal, filter: Filter, settleOnLiveMatchMs?:
   let budget = 240
   const inner = settleOnLiveMatchMs ? new AbortController() : undefined
   const collected = inner ? new Map<string, Event>() : undefined
+  const liveRelaySources = inner ? new Set<string>() : undefined
   let graceTimer: ReturnType<typeof setTimeout> | undefined
+  let graceDeadline = 0
+  const scheduleGrace = (ms: number) => {
+    if (!inner || inner.signal.aborted) return
+    const nextDeadline = Date.now() + ms
+    if (graceTimer !== undefined && nextDeadline >= graceDeadline) return
+    if (graceTimer !== undefined) clearTimeout(graceTimer)
+    graceDeadline = nextDeadline
+    graceTimer = setTimeout(() => {
+      if (!inner.signal.aborted) inner.abort('fast-settle')
+    }, ms)
+  }
   const querySignal = inner ? AbortSignal.any([signal, inner.signal]) : signal
   try {
     const { events } = await queryPublicNostr([filter], {
@@ -62,10 +95,13 @@ async function lookup(signal: AbortSignal, filter: Filter, settleOnLiveMatchMs?:
       onEvent: inner
         ? (event, info) => {
             collected!.set(event.id, event)
-            if (!info.cached && graceTimer === undefined) {
-              graceTimer = setTimeout(() => {
-                if (!inner.signal.aborted) inner.abort('fast-settle')
-              }, settleOnLiveMatchMs)
+            if (isLiveRelaySource(info)) {
+              liveRelaySources!.add(info.source)
+              const waitMs =
+                liveRelaySources!.size >= 2
+                  ? Math.min(settleOnLiveMatchMs!, LIVE_RELAY_MULTI_SETTLE_MS)
+                  : settleOnLiveMatchMs!
+              scheduleGrace(waitMs)
             }
           }
         : undefined,
@@ -91,7 +127,7 @@ export async function discoverGames(signal: AbortSignal, address?: GameAddress) 
         ? { authors: [address.author], '#d': [address.name], limit: 1 }
         : { '#t': ['iris-game'], limit: 40 }),
     },
-    address ? 300 : undefined,
+    address ? 750 : undefined,
   )
   const matches = selectGames(events, address)
   // Seed verified public listings into the P2P feed when idle so peers without relays can discover them.
@@ -163,6 +199,120 @@ export function subscribePeerGames(onListings: (listings: Listing[]) => void): {
     },
   )
 }
+export interface SubscribeGameListingHandlers {
+  onListing: (listing: Listing, info: { live: boolean }) => void
+  onRemoved?: () => void
+  onEose?: (status: { complete: boolean; anySourceCompleted: boolean }) => void
+}
+
+export interface SubscribeGameListingOptions {
+  includeIndex?: boolean
+  cache?: 'cache-first' | 'network-only' | 'cache-only'
+  deadlineMs?: number
+}
+
+/**
+ * Watch a single game's kind-32267 package head across relays and P2P pubsub so
+ * listing pages and active games learn about newly published releases in real time.
+ */
+export function subscribeGameListing(
+  address: Pick<GameAddress, 'author' | 'name'>,
+  handlers: SubscribeGameListingHandlers,
+  options: SubscribeGameListingOptions = {},
+): { close: () => void } {
+  let latestEvent: Event | undefined
+  let hadListing = false
+  let budget = 240
+  return subscribePublicNostr(
+    [{ kinds: [32267], authors: [address.author], '#d': [address.name], limit: 1 }],
+    {
+      onEvent(event, info) {
+        if (event.kind !== 32267 || event.pubkey !== address.author) return
+        const dTags = event.tags.filter((t) => t[0] === 'd')
+        if (dTags.length !== 1 || dTags[0][1] !== address.name) return
+        if (
+          latestEvent &&
+          (event.created_at < latestEvent.created_at ||
+            (event.created_at === latestEvent.created_at && event.id >= latestEvent.id))
+        ) {
+          return
+        }
+        latestEvent = event
+        const matched = selectGames([event], address)[0]
+        if (matched) {
+          hadListing = true
+          handlers.onListing(matched, {
+            live: !info.cached && info.source !== HASHTREE_INDEX_SOURCE_ID,
+          })
+        } else if (hadListing) {
+          hadListing = false
+          handlers.onRemoved?.()
+        }
+      },
+      onEose: handlers.onEose,
+    },
+    {
+      includeIndex: options.includeIndex ?? false,
+      includeP2P: true,
+      cache: options.cache ?? 'cache-first',
+      deadline: Date.now() + (options.deadlineMs ?? 4500),
+      beforeVerify(event) {
+        return (
+          --budget >= 0 &&
+          event.kind === 32267 &&
+          event.pubkey === address.author &&
+          typeof event.content === 'string' &&
+          event.content.length <= 16384 &&
+          Array.isArray(event.tags) &&
+          event.tags.length <= 100
+        )
+      },
+    },
+  )
+}
+
+export const DISCOVERY_CACHE_KEY = 'iris-games.discovered.v2'
+
+function isStoredListing(item: unknown): item is Listing {
+  if (!item || typeof item !== 'object') return false
+  const row = item as Partial<Listing>
+  return (
+    typeof row.author === 'string' &&
+    typeof row.name === 'string' &&
+    typeof row.version === 'string' &&
+    typeof row.payload === 'string' &&
+    typeof row.updatedAt === 'number' &&
+    Number.isFinite(row.updatedAt) &&
+    Array.isArray(row.images) &&
+    Boolean(row.release && typeof row.release === 'object' && typeof row.release.id === 'string')
+  )
+}
+
+export function readCachedListings(): Listing[] {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(DISCOVERY_CACHE_KEY) || 'null')
+    if (Array.isArray(raw)) return raw.filter(isStoredListing)
+  } catch {
+    /* Cache optional. */
+  }
+  return []
+}
+
+export function writeCachedListings(listings: readonly Listing[]): void {
+  try {
+    sessionStorage.setItem(DISCOVERY_CACHE_KEY, JSON.stringify(listings))
+  } catch {
+    /* Cache optional. */
+  }
+}
+
+export function cacheDiscoveredListings(incoming: readonly Listing[]): Listing[] {
+  const existing = readCachedListings()
+  const { listings, changed } = mergeListings(existing, incoming)
+  if (changed) writeCachedListings(listings)
+  return listings
+}
+
 export { P2P_NOSTR_SOURCE_ID }
 
 export async function downloadGame(
