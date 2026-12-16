@@ -111,12 +111,16 @@ final class PlayerView: NSView {
   private var ignoredPadKeys: UInt64 = 0
   private var ignoredTriggers: UInt32 = 0
   private var nextStatus = 0.0
+  private var fpsStart: CFTimeInterval = 0
+  private var sampledFrames = 0
+  private var lastFps = 0
   private var inputWords = [UInt32](repeating: 0, count: 32)
   var game: Game!
   var onExit: ((String?) -> Void)?
   var onMenu: (() -> Void)?
   var onMultiplayer: (() -> Void)?
   var onStatus: ((Multiplayer) -> Void)?
+  var onFps: ((Int) -> Void)?
   var playing = true {
     didSet {
       if !playing {
@@ -176,6 +180,9 @@ final class PlayerView: NSView {
     clock.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
     clock.add(to: .main, forMode: .common)
     if online { enableBackgroundStepping() }
+    fpsStart = 0
+    sampledFrames = 0
+    lastFps = 0
     audioAttempted = false
     window?.makeFirstResponder(self)
   }
@@ -190,14 +197,14 @@ final class PlayerView: NSView {
     }
     if backgroundTimer == nil {
       lastStepWall = CACurrentMediaTime()
-      let fallback = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+      let fallback = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
         guard let self, self.online, self.player != nil else { return }
         let now = CACurrentMediaTime()
-        if now - self.lastStepWall >= 0.045 {
+        if now - self.lastStepWall >= 0.015 {
           self.step(at: now)
         }
       }
-      fallback.tolerance = 0.005
+      fallback.tolerance = 0.002
       RunLoop.main.add(fallback, forMode: .common)
       backgroundTimer = fallback
     }
@@ -434,6 +441,9 @@ final class PlayerView: NSView {
         renderWidth, renderHeight, Float(scale), &hasAudio, &stepFlags)
     }
     if let failure { onExit?(takeString(failure)); return }
+    if visible && (stepFlags & 1) != 0 {
+      sampleFps(at: now)
+    }
     wantsPointerLock = game.manifest.pointerLock && (stepFlags & 2) != 0
     if !wantsPointerLock { unlock() }
     if active && (stepFlags & 16) != 0 { onExit?(nil); return }
@@ -441,6 +451,24 @@ final class PlayerView: NSView {
     if hasAudio && !audioAttempted {
       audioAttempted = true
       audio = startAudio(player, muted: muted)
+    }
+  }
+  private func sampleFps(at now: CFTimeInterval) {
+    if fpsStart == 0 || now - fpsStart > 2.5 {
+      fpsStart = now
+      sampledFrames = 0
+      return
+    }
+    sampledFrames += 1
+    let span = now - fpsStart
+    if span >= 1.0 {
+      let measured = Int((Double(sampledFrames) / span).rounded())
+      fpsStart = now
+      sampledFrames = 0
+      if measured != lastFps {
+        lastFps = measured
+        onFps?(measured)
+      }
     }
   }
 }

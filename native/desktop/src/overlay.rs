@@ -35,6 +35,7 @@ pub enum Action {
     Copy,
     Messages,
     Sound,
+    Fps,
     Fullscreen,
     Browser,
     Library,
@@ -701,6 +702,13 @@ pub fn draw(
         }
         let right = w - margin;
         painter.button(
+            Action::Fps,
+            [right - 344., header, 62., 35.],
+            "FPS",
+            "",
+            lib.settings.prefs.show_fps,
+        );
+        painter.button(
             Action::Sound,
             [right - 274., header, 86., 35.],
             if lib.settings.prefs.muted {
@@ -757,6 +765,16 @@ pub fn draw(
             }
         }
         p = painter.p;
+    } else if lib.settings.prefs.show_fps && game.fps > 0 {
+        let label = format!("{} FPS", game.fps);
+        let width = label
+            .chars()
+            .map(|ch| font.metrics(ch, 12.).advance_width)
+            .sum::<f32>()
+            .max(46.)
+            + 14.;
+        p.card([8., 8., width, 22.], 0xc9190b08, 6);
+        p.strong(15., 12., 12., WHITE, &label, width - 10.);
     }
     if let Some((text, end)) = &ui.toast {
         if *end > Instant::now() {
@@ -869,6 +887,9 @@ impl Game {
                     self.audio = None;
                 }
                 self.start_audio = !lib.settings.prefs.muted;
+            }
+            Action::Fps => {
+                lib.settings.apply("fps")?;
             }
             Action::Scroll(delta) => self.ui.scroll(delta),
             Action::Sensitivity(delta) => {

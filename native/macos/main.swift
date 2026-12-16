@@ -299,6 +299,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let self else { return }
         self.settings.update("sound")
         self.player?.muted = self.settings.prefs.muted
+      },
+      toggleFps: { [weak self] in
+        self?.settings.update("fps")
       }
     )
     let view = NSHostingView(rootView: menu)
@@ -381,9 +384,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     self.session = session
     player = view
     activeMode = mode
+    let fpsBadge = PassthroughHostingView(
+      rootView: FpsBadgeView(session: session, settings: settings))
+    fpsBadge.sizingOptions = []
+    fpsBadge.frame = container.bounds
+    fpsBadge.autoresizingMask = [.width, .height]
+    container.addSubview(fpsBadge)
     view.onExit = { [weak self] error in self?.handleExit(error) }
     view.onMenu = { [weak self] in self?.gameMenu() }
     view.onMultiplayer = { [weak self] in self?.openMultiplayer() }
+    view.onFps = { [weak session] fps in session?.fps = fps }
     view.onStatus = { [weak self] status in
       guard let self, status != session.status else { return }
       let previous = session.status

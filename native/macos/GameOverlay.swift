@@ -27,6 +27,7 @@ final class GameSession: ObservableObject {
   @Published var pinned = false
   @Published var fullscreen = false
   @Published var sensitivity: Float = 1
+  @Published var fps = 0
 
   let game: Game
   init(_ game: Game) { self.game = game }
@@ -178,6 +179,7 @@ struct GameOverlay: View {
   let perform: (GameSession.Action) -> Void
   let toggleFullscreen: () -> Void
   let toggleSound: () -> Void
+  let toggleFps: () -> Void
   @State private var contentHeight: CGFloat = 600
 
   private func tool(_ label: String, _ symbol: String, _ action: @escaping () -> Void) -> some View
@@ -259,6 +261,14 @@ struct GameOverlay: View {
             tool(
               muted ? "Turn sound on" : "Mute",
               muted ? "speaker.slash.fill" : "speaker.wave.2.fill", toggleSound)
+            Button(action: toggleFps) {
+              Text("FPS")
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .padding(.horizontal, 10)
+                .frame(height: 36)
+            }
+            .buttonStyle(OverlayButton(emphasized: settings.prefs.show_fps, round: true))
+            .accessibilityLabel("Show FPS").help("Show frames per second")
             tool(
               session.fullscreen ? "Exit full screen" : "Full screen",
               session.fullscreen
@@ -335,5 +345,30 @@ struct GameOverlay: View {
         .padding(.horizontal, margin).padding(.vertical, compact ? 12 : 26)
       }
     }
+  }
+}
+
+final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+struct FpsBadgeView: View {
+  @ObservedObject var session: GameSession
+  @ObservedObject var settings: GameSettings
+
+  var body: some View {
+    ZStack(alignment: .topLeading) {
+      Color.clear
+      if settings.prefs.show_fps && session.fps > 0 {
+        Text("\(session.fps) FPS")
+          .font(.system(size: 12, weight: .semibold, design: .monospaced))
+          .foregroundStyle(.white)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 3)
+          .background(ink.opacity(0.8), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+          .padding(8)
+      }
+    }
+    .allowsHitTesting(false)
   }
 }

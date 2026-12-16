@@ -13,6 +13,7 @@ struct Preferences: Decodable {
   var disable_message_notices = false
   var requests = "recent"
   var muted = false
+  var show_fps = false
   var disable_peers = false
   var mouse_sensitivity: Float = 1
 }

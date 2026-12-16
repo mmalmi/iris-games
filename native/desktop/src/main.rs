@@ -95,7 +95,7 @@ fn font() -> Result<Vec<u8>> {
     loaded.context("Install a system sans serif font")
 }
 
-const BACKGROUND_STEP_INTERVAL: Duration = Duration::from_millis(33);
+const BACKGROUND_STEP_INTERVAL: Duration = Duration::from_millis(16);
 
 struct Game {
     player: Player,
@@ -116,6 +116,9 @@ struct Game {
     last_count: Option<usize>,
     last: Instant,
     elapsed: f64,
+    fps_start: Option<Instant>,
+    fps_frames: u32,
+    fps: u32,
 }
 
 impl Game {
@@ -171,7 +174,30 @@ impl Game {
             last_count: None,
             last: Instant::now(),
             elapsed: 0.,
+            fps_start: None,
+            fps_frames: 0,
+            fps: 0,
         })
+    }
+
+    fn sample_fps(&mut self, now: Instant) {
+        let Some(start) = self.fps_start else {
+            self.fps_start = Some(now);
+            self.fps_frames = 0;
+            return;
+        };
+        let elapsed = now.saturating_duration_since(start).as_secs_f64();
+        if elapsed > 2.5 {
+            self.fps_start = Some(now);
+            self.fps_frames = 0;
+            return;
+        }
+        self.fps_frames = self.fps_frames.saturating_add(1);
+        if elapsed >= 1.0 {
+            self.fps = ((f64::from(self.fps_frames)) / elapsed).round() as u32;
+            self.fps_start = Some(now);
+            self.fps_frames = 0;
+        }
     }
 
     fn invite(&self) -> Option<String> {
@@ -1318,13 +1344,19 @@ fn main() -> Result<()> {
                     active.frame.flags |= 1;
                 }
                 if render_w > 0 && render_h > 0 {
+                    if !paused && flags & 1 != 0 {
+                        active.sample_fps(start);
+                    }
                     if chat.opened() {
                         active
                             .frame
                             .hud
                             .extend(chat.frame(&lib, step_size, &font).hud);
                         active.frame.flags |= 1;
-                    } else if active.ui.open() || active.ui.timeout().is_some() {
+                    } else if active.ui.open()
+                        || active.ui.timeout().is_some()
+                        || (lib.settings.prefs.show_fps && active.fps > 0)
+                    {
                         overlay::draw(
                             active,
                             &lib,

@@ -52,6 +52,7 @@ pub struct Preferences {
     pub profiles: Vec<Profile>,
     pub selected: Option<String>,
     pub muted: bool,
+    pub show_fps: bool,
     pub disable_peers: bool,
     pub disable_join_notices: bool,
     pub disable_message_notices: bool,
@@ -67,6 +68,7 @@ impl Default for Preferences {
             profiles: Vec::new(),
             selected: None,
             muted: false,
+            show_fps: false,
             disable_peers: false,
             disable_join_notices: false,
             disable_message_notices: false,
@@ -258,6 +260,7 @@ impl Settings {
                 next.show_presence = !next.show_presence;
             }
             "sound" => next.muted = !next.muted,
+            "fps" => next.show_fps = !next.show_fps,
             "peers" => next.disable_peers = !next.disable_peers,
             "signout" => next.selected = None,
             _ if command.starts_with("sensitivity:") => {
@@ -412,7 +415,12 @@ mod tests {
         std::fs::write(dir.path().join("settings.json"), r#"{"muted":true}"#)?;
         let legacy = Settings::open(dir.path(), true)?;
         assert!(legacy.prefs.muted);
+        assert!(!legacy.prefs.show_fps);
         assert_eq!(legacy.prefs.mouse_sensitivity, DEFAULT_MOUSE_SENSITIVITY);
+        s.apply("fps")?;
+        assert!(s.prefs.show_fps);
+        let reloaded_fps = Settings::open(dir.path(), true)?;
+        assert!(reloaded_fps.prefs.show_fps);
         Ok(())
     }
 }
