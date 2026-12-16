@@ -32,15 +32,25 @@ cargo rustc --release --locked -p iris-games --lib --crate-type staticlib --targ
 # and verifying the complete signed bundle without altering it after signing.
 # Xcode 27 can order generated Objective-C selector stubs differently on
 # otherwise identical links. Emit ordinary Objective-C calls in the Swift UI.
-xcrun swiftc -Osize -whole-module-optimization -file-prefix-map "$PWD=/iris-games/native" \
+# Keep Clang and Swift intermediates inside the writable build tree.
+export CLANG_MODULE_CACHE_PATH="$out/ModuleCache"
+compile_flags=(-Osize -whole-module-optimization)
+# macOS refuses nested sandboxes. Only when already confined, run Xcode's
+# built-in SwiftUI macros under the inherited sandbox. No third-party plugins.
+if /usr/bin/python3 -c 'import ctypes, os, sys
+sys.exit(ctypes.CDLL(None).sandbox_check(os.getpid(), None, 0) != 1)'; then
+  compile_flags+=(-Xfrontend -disable-sandbox)
+fi
+xcrun --no-cache swiftc -module-cache-path "$CLANG_MODULE_CACHE_PATH" "${compile_flags[@]}" -file-prefix-map "$PWD=/iris-games/native" \
   -Xfrontend -disable-objc-msgsend-selector-stubs -Xfrontend -disable-objc-msgsend-class-selector-stubs \
   -swift-version 5 -target "${arch}-apple-macosx14.0" -import-objc-header macos/Bridge.h \
   -module-name IrisGames -emit-object macos/*.swift -o "$out/IrisGames.o"
-xcrun swiftc -Osize -target "${arch}-apple-macosx14.0" -Xlinker -reproducible \
-  -Xlinker -oso_prefix -Xlinker "$PWD/" "$out/IrisGames.o" -Xlinker -dead_strip -Xlinker -dead_strip_dylibs -Xlinker -no_exported_symbols -L"$out/release" -liris_games -lc++ -lz -framework Metal -framework QuartzCore \
+# Omit the debug map before the linker hashes temporary Cargo paths into the UUID.
+xcrun --no-cache swiftc -module-cache-path "$CLANG_MODULE_CACHE_PATH" -Osize -target "${arch}-apple-macosx14.0" -Xlinker -reproducible -Xlinker -S \
+  "$out/IrisGames.o" -Xlinker -dead_strip -Xlinker -dead_strip_dylibs -Xlinker -no_exported_symbols -L"$out/release" -liris_games -lc++ -lz -framework Metal -framework QuartzCore \
   -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CoreGraphics -framework IOKit \
   -o "$app/Contents/MacOS/IrisGames"
-xcrun lipo -verify_arch "$arch" "$app/Contents/MacOS/IrisGames"
+xcrun --no-cache lipo -verify_arch "$arch" "$app/Contents/MacOS/IrisGames"
 strip "$app/Contents/MacOS/IrisGames"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
