@@ -160,6 +160,7 @@
     supportsKeyboardLock,
     syncEscapeKeyboardLock,
   } from './escape'
+  import { GamepadPoller } from './gamepad'
 
   export let bundle: PreparedSandbox
   const overlayAcceptFriendStates = ['Accept', 'Accepting…'] as const
@@ -646,6 +647,68 @@
   let capsLockOn: boolean | undefined
   let releaseCapsLock = false
 
+  // Event-gated gamepad poller (zero getGamepads calls / timers until connected)
+  const gamepad = new GamepadPoller()
+  let gamepadConnected = false
+  let overlayPadTimer: ReturnType<typeof setInterval> | undefined
+
+  function stopOverlayGamepadPoll() {
+    if (overlayPadTimer !== undefined) {
+      clearInterval(overlayPadTimer)
+      overlayPadTimer = undefined
+    }
+  }
+
+  function stepOverlayGamepad() {
+    if (!overlayFocused || anyModalOpen || minimized || !gamepad.active) {
+      stopOverlayGamepadPoll()
+      return
+    }
+    if (!windowFocused || document.visibilityState === 'hidden') return
+    if (!gamepad.pollOverlay()) {
+      gamepadConnected = gamepad.active
+      stopOverlayGamepadPoll()
+      return
+    }
+    const pressed = gamepad.overlayPressedLo
+    if (gamepad.menuPressed || (pressed & (1 << KEY_LO.Escape))) {
+      if (confirmQuit) {
+        confirmQuit = false
+        return
+      }
+      closeOverlay(true)
+      return
+    }
+    const up = (pressed & (1 << KEY_LO.ArrowUp)) !== 0
+    const down = (pressed & (1 << KEY_LO.ArrowDown)) !== 0
+    if (up || down) {
+      const actions = Array.from(barEl?.querySelectorAll<HTMLElement>('.overlay-actions :is(button:enabled, a[href])') ?? [])
+      if (actions.length) {
+        const i = actions.indexOf(document.activeElement as HTMLElement)
+        const next = i >= 0 ? (i + (down ? 1 : -1) + actions.length) % actions.length : 0
+        actions[next].focus()
+      }
+      return
+    }
+    if (pressed & ((1 << KEY_LO.Space) | (1 << KEY_LO.Enter))) {
+      const active = document.activeElement
+      if (active instanceof HTMLElement && barEl?.contains(active)) {
+        active.click()
+      } else {
+        barEl?.querySelector<HTMLElement>('.resume')?.click()
+      }
+    }
+  }
+
+  $: if (overlayFocused && !anyModalOpen && !minimized && gamepadConnected) {
+    if (overlayPadTimer === undefined) {
+      gamepad.seedOverlay()
+      overlayPadTimer = setInterval(stepOverlayGamepad, 50)
+    }
+  } else {
+    stopOverlayGamepadPoll()
+  }
+
   // Touch tracking
   let moveTouchId = -1
   let moveOriginX = 0
@@ -958,9 +1021,13 @@
       mouseDx = mouseDy = wheelY = 0
       heldEscapeCodes.clear()
       escapePulseFrames = 0
+      gamepad.clear()
       if (document.pointerLockElement === glCanvas) document.exitPointerLock()
-    } else if (refocus && !minimized) {
-      glCanvas?.focus({ preventScroll: true })
+    } else {
+      gamepad.suppressUntilRelease()
+      if (refocus && !minimized) {
+        glCanvas?.focus({ preventScroll: true })
+      }
     }
     void updateKeyboardLock()
   }
@@ -2950,6 +3017,7 @@
     touchMode =
       bundle.spec.touchControls !== 'none' &&
       (window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window)
+    gamepadConnected = gamepad.probe()
 
     try {
       renderer = new SandboxRenderer(glCanvas, hudCanvas)
@@ -3021,8 +3089,23 @@
             const w = glCanvas.clientWidth || window.innerWidth
             const h = glCanvas.clientHeight || window.innerHeight
             const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
-            const blocked = paused || minimized || netModalOpen || showSessionIssue
+            let blocked = paused || minimized || netModalOpen || showSessionIssue
+            let padActive = false
+            if (!blocked && gamepad.active && document.visibilityState !== 'hidden') {
+              padActive = gamepad.poll(dt)
+              if (!gamepad.active) gamepadConnected = false
+              if (padActive && gamepad.menuPressed) {
+                toggleOverlayFocus()
+                blocked = true
+              } else if (padActive && (gamepad.keysPressedLo || gamepad.mousePressed)) {
+                audio?.unlock()
+                voiceEngine?.unlock()
+              }
+            }
+            const usePad = padActive && !blocked
             const lookScale = bundle.spec.pointerLock ? mouseSensitivity : 1
+            const outTouchX = blocked ? 0 : moveTouchId !== -1 ? touchMoveX : usePad ? gamepad.moveX : touchMoveX
+            const outTouchY = blocked ? 0 : moveTouchId !== -1 ? touchMoveY : usePad ? gamepad.moveY : touchMoveY
             const input: InputPacket = {
               width: Math.round(w),
               height: Math.round(h),
@@ -3033,18 +3116,20 @@
                 (!blocked ? 4 : 0) |
                 (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0) |
                 (onQuit && !blocked ? INPUT_QUIT : 0),
-              keysLo: blocked ? 0 : keysLo,
+              keysLo: blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0,
               keysHi: blocked ? 0 : keysHi,
-              keysPressedLo: blocked ? 0 : pressedLo,
+              keysPressedLo: blocked ? 0 : (pressedLo | (usePad ? gamepad.keysPressedLo : 0)) >>> 0,
               keysPressedHi: blocked ? 0 : pressedHi,
-              mouseDx: blocked ? 0 : mouseDx * lookScale,
-              mouseDy: blocked ? 0 : mouseDy * lookScale,
+              mouseDx: blocked ? 0 : mouseDx * lookScale + (usePad ? gamepad.lookDx : 0),
+              mouseDy: blocked ? 0 : mouseDy * lookScale + (usePad ? gamepad.lookDy : 0),
               mouseX,
               mouseY,
               wheelY: blocked ? 0 : wheelY,
-              mouseButtons: blocked ? 0 : mouseHeld | mousePressed,
-              touchMoveX: blocked ? 0 : touchMoveX,
-              touchMoveY: blocked ? 0 : touchMoveY,
+              mouseButtons: blocked
+                ? 0
+                : (mouseHeld | mousePressed | (usePad ? gamepad.mouseHeld | gamepad.mousePressed : 0)) >>> 0,
+              touchMoveX: outTouchX,
+              touchMoveY: outTouchY,
               netRole,
               netPeerId: net?.peerId ?? 0,
               netPeerCount: net?.peerCount ?? 0,
@@ -3118,16 +3203,27 @@
       mouseDx = mouseDy = wheelY = 0
       heldEscapeCodes.clear()
       escapePulseFrames = 0
+      gamepad.clear()
       setPttHeld(false)
     }
     const onFocus = () => {
       windowFocused = true
+      gamepadConnected = gamepad.probe()
+      if (overlayFocused && !anyModalOpen && gamepadConnected) gamepad.seedOverlay()
       peerNotifier.dismissNotifications()
       if (!minimized && social?.isChatOpen()) clearChatUnread()
+    }
+    const onGamepadConnected = () => {
+      gamepad.markConnected()
+      gamepadConnected = true
+    }
+    const onGamepadDisconnected = () => {
+      gamepadConnected = gamepad.probe()
     }
     const onHide = () => {
       net?.setVoiceBackground?.(document.visibilityState !== 'visible')
       if (document.visibilityState === 'visible' && isAppInForeground()) {
+        gamepadConnected = gamepad.probe()
         peerNotifier.dismissNotifications()
         if (!minimized && social?.isChatOpen()) clearChatUnread()
         return
@@ -3165,6 +3261,8 @@
     window.addEventListener('touchstart', onGestureUnlock, { capture: true, passive: true })
     window.addEventListener('blur', onBlur)
     window.addEventListener('focus', onFocus)
+    window.addEventListener('gamepadconnected', onGamepadConnected)
+    window.addEventListener('gamepaddisconnected', onGamepadDisconnected)
     window.addEventListener('pagehide', onPageHide)
     document.addEventListener('pointerlockchange', onPointerLockChange)
     document.addEventListener('fullscreenchange', onFullscreenChange)
@@ -3172,6 +3270,8 @@
 
     return () => {
       cancelled = true
+      stopOverlayGamepadPoll()
+      gamepad.disconnect()
       playSession?.stop()
       playSession = undefined
       cancelAnimationFrame(raf)
@@ -3191,6 +3291,8 @@
       window.removeEventListener('touchstart', onGestureUnlock, { capture: true })
       window.removeEventListener('blur', onBlur)
       window.removeEventListener('focus', onFocus)
+      window.removeEventListener('gamepadconnected', onGamepadConnected)
+      window.removeEventListener('gamepaddisconnected', onGamepadDisconnected)
       window.removeEventListener('pagehide', onPageHide)
       document.removeEventListener('pointerlockchange', onPointerLockChange)
       document.removeEventListener('fullscreenchange', onFullscreenChange)

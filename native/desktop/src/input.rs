@@ -79,6 +79,32 @@ fn bit(key: Key) -> u64 {
     KEYS.iter().position(|k| *k == code).map_or(0, |i| 1 << i)
 }
 
+fn deadzone_axis(raw: i16) -> f32 {
+    let v = (f32::from(raw) / 32768.).clamp(-1., 1.);
+    let mag = v.abs();
+    if mag <= 0.18 {
+        0.
+    } else {
+        ((mag - 0.18) / 0.82).copysign(v)
+    }
+}
+
+fn left_stick_move(raw_x: i16, raw_y: i16) -> [f32; 2] {
+    let mut lx = deadzone_axis(raw_x);
+    // SDL Axis::LeftY is -32768 up / +32767 down; wasm-v1 touch_move_y is +1 up / -1 down.
+    let mut ly = -deadzone_axis(raw_y);
+    if ly == 0. {
+        ly = 0.;
+    }
+    let sq = lx * lx + ly * ly;
+    if sq > 1. {
+        let inv = sq.sqrt().recip();
+        lx *= inv;
+        ly *= inv;
+    }
+    [lx, ly]
+}
+
 fn button(b: MouseButton) -> u32 {
     match b {
         MouseButton::Left => 1,
@@ -173,6 +199,7 @@ impl Input {
             self.delta[0] * mouse_sensitivity,
             self.delta[1] * mouse_sensitivity,
         ];
+        let mut touch_move = [0.0f32; 2];
         let (mut keys, mut buttons) = (0, 0);
         if let Some(pad) = pad {
             use Button::*;
@@ -187,15 +214,16 @@ impl Input {
                 (DPadRight, Key::Right),
                 (LeftShoulder, Key::LShift),
                 (RightShoulder, Key::Return),
+                (Back, Key::Tab),
+                (LeftStick, Key::LCtrl),
+                (RightStick, Key::R),
             ] {
                 if pad.button(b) {
                     keys |= bit(key)
                 }
             }
-            let axis = |a| {
-                let v = f32::from(pad.axis(a)) / 32768.;
-                ((v.abs() - 0.18) / 0.82).max(0.) * v.signum()
-            };
+            let axis = |a| deadzone_axis(pad.axis(a));
+            touch_move = left_stick_move(pad.axis(Axis::LeftX), pad.axis(Axis::LeftY));
             for (value, negative, positive) in [
                 (axis(Axis::LeftX), Key::A, Key::D),
                 (axis(Axis::LeftY), Key::W, Key::S),
@@ -241,6 +269,8 @@ impl Input {
         }
         let mouse = self.buttons | buttons | ((buttons & !self.pad_buttons) << 8);
         bytes[52..56].copy_from_slice(&mouse.to_le_bytes());
+        bytes[56..60].copy_from_slice(&touch_move[0].to_le_bytes());
+        bytes[60..64].copy_from_slice(&touch_move[1].to_le_bytes());
         bytes[80..88].copy_from_slice(&ms.to_le_bytes());
         self.pad_keys = keys;
         self.pad_buttons = buttons;
@@ -309,4 +339,16 @@ fn capture_click_never_enters_the_game_packet() {
     let mut input = Input::default();
     assert!(!input.event(&press(SDL_TOUCH_MOUSEID.0, MouseButton::Left), true));
     assert_eq!(input.buttons, 257);
+}
+
+#[test]
+fn gamepad_left_stick_maps_to_touch_move_with_deadzone_and_y_up() {
+    assert_eq!(left_stick_move(5000, -5000), [0.0, 0.0]);
+    let [x, y] = left_stick_move(19333, -19333);
+    assert!((x - 0.5).abs() < 0.01, "expected x ~0.5, got {x}");
+    assert!((y - 0.5).abs() < 0.01, "expected y ~0.5 (+up), got {y}");
+    let [cx, cy] = left_stick_move(i16::MAX, i16::MIN);
+    let norm = (cx * cx + cy * cy).sqrt();
+    assert!((norm - 1.0).abs() < 1e-4, "expected unit clamp, got {norm}");
+    assert!(cx > 0.0 && cy > 0.0);
 }

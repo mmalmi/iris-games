@@ -59,7 +59,7 @@ All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | u32 new presses. Space is mask 16 in the low word. Caps Lock uses bit 23 in the high word on each toggle |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | f32 mouse input |
 | 52 | mouse_buttons | u32 held masks 1 left, 2 right, 4 middle. Shift masks left 8 bits for new presses. A tap sets mask 256 with default controls |
-| 56, 60 | touch_move_x, touch_move_y | f32 movement |
+| 56, 60 | touch_move_x, touch_move_y | f32 movement (-1..1 left/right and down/up from the touch stick or gamepad left stick) |
 | 64, 68, 72, 76 | role, peer_id, peer_count, connected | u32 session state |
 | 80 | time_ms | f64 elapsed milliseconds |
 

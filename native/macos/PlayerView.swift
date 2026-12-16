@@ -61,16 +61,31 @@ struct Gamepad {
   var menu = false
   init(fps: Bool = false) {
     guard let g = Self.pad else { return }
-    func axis(_ a: Float) -> Float { abs(a) < 0.18 ? 0 : a }
-    x = axis(g.leftThumbstick.xAxis.value)
-    y = -axis(g.leftThumbstick.yAxis.value)
+    func axis(_ a: Float) -> Float {
+      let c = max(-1, min(1, a))
+      let mag = abs(c)
+      guard mag > 0.18 else { return 0 }
+      let s = (mag - 0.18) / 0.82
+      return c < 0 ? -s : s
+    }
+    var lx = axis(g.leftThumbstick.xAxis.value)
+    // GCExtendedGamepad yAxis is +1 up / -1 down, matching wasm-v1 touch_move_y directly.
+    var ly = axis(g.leftThumbstick.yAxis.value)
+    let sq = lx * lx + ly * ly
+    if sq > 1 {
+      let inv = 1 / sqrt(sq)
+      lx *= inv
+      ly *= inv
+    }
+    x = lx
+    y = ly
     dx = axis(g.rightThumbstick.xAxis.value)
     dy = -axis(g.rightThumbstick.yAxis.value)
     func key(_ active: Bool, _ bit: Int) { if active { keys |= 1 << bit } }
     let base = fps ? 0 : 16
-    key(y < -0.3, base)
+    key(y > 0.3, base)
     key(x < -0.3, fps ? 1 : 18)
-    key(y > 0.3, fps ? 2 : 17)
+    key(y < -0.3, fps ? 2 : 17)
     key(x > 0.3, fps ? 3 : 19)
     key(g.dpad.up.isPressed, 16)
     key(g.dpad.down.isPressed, 17)
@@ -78,12 +93,15 @@ struct Gamepad {
     key(g.dpad.right.isPressed, 19)
     key(g.buttonA.isPressed, 4)
     key(g.buttonB.isPressed, 21)
-    key(g.buttonX.isPressed, 20)
-    key(g.buttonY.isPressed, 7)
+    key(g.buttonX.isPressed, 7)
+    key(g.buttonY.isPressed, 9)
     key(g.leftShoulder.isPressed, 5)
-    key(g.rightShoulder.isPressed, 15)
-    if g.rightTrigger.isPressed { buttons |= 1 }
-    if g.leftTrigger.isPressed { buttons |= 2 }
+    key(g.rightShoulder.isPressed, 20)
+    key(g.buttonOptions?.isPressed == true, 15)
+    key(g.leftThumbstickButton?.isPressed == true, 6)
+    key(g.rightThumbstickButton?.isPressed == true, 10)
+    if g.rightTrigger.isPressed || g.rightTrigger.value > 0.25 { buttons |= 1 }
+    if g.leftTrigger.isPressed || g.leftTrigger.value > 0.25 { buttons |= 2 }
     menu = g.buttonMenu.isPressed
   }
 }

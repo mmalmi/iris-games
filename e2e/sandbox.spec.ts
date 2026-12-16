@@ -2163,3 +2163,343 @@ test('full or unreachable session offers live open sessions and 1-click Host ope
     await seed.close()
   }
 })
+
+test('gamepad input has zero idle polling overhead and maps left stick + buttons to wasm-v1 InputState', async ({ page, baseURL }) => {
+  // Build a minimal zero-import wasm-v1 module that encodes live touchMoveX/Y,
+  // keysLo, and Space/Escape rising edges into two HUD rectangles.
+  const uleb = (n: number) => {
+    const out: number[] = []
+    do {
+      let b = n & 0x7f
+      n >>>= 7
+      if (n !== 0) b |= 0x80
+      out.push(b)
+    } while (n !== 0)
+    return out
+  }
+  const sleb = (n: number) => {
+    const out: number[] = []
+    for (;;) {
+      let b = n & 0x7f
+      n >>= 7
+      const done = (n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)
+      if (!done) b |= 0x80
+      out.push(b)
+      if (done) break
+    }
+    return out
+  }
+  const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  const section = (id: number, body: number[]) => bytes.push(id, ...uleb(body.length), ...body)
+  const str = (s: string) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))]
+  const i32Const = (v: number) => [0x41, ...sleb(v)]
+  const i32Load = (offset: number) => [0x28, 2, ...uleb(offset)]
+  const i32Store = (offset: number) => [0x36, 2, ...uleb(offset)]
+  const f32Load = (offset: number) => [0x2a, 2, ...uleb(offset)]
+  const f32ToByte = (offset: number) => [
+    ...i32Const(256),
+    ...f32Load(offset),
+    0x43, 0x00, 0x00, 0x80, 0x3f, // f32.const 1.0
+    0x92, // f32.add
+    0x43, 0x00, 0x00, 0xc8, 0x42, // f32.const 100.0
+    0x94, // f32.mul
+    0xa8, // i32.trunc_f32_s
+    ...i32Const(0xff),
+    0x71, // i32.and
+  ]
+
+  section(1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7d, 1, 0x7f])
+  section(3, [2, 0, 1])
+  section(5, [1, 1, 2, 4])
+  section(7, [3, ...str('memory'), 2, 0, ...str('init'), 0, 0, ...str('step'), 0, 1])
+
+  const initCode: number[] = [
+    0,
+    ...i32Const(64), ...i32Const(0x5741534d), ...i32Store(0),
+    ...i32Const(64), ...i32Const(1), ...i32Store(4),
+    ...i32Const(64), ...i32Const(256), ...i32Store(8),
+    ...i32Const(64), ...i32Const(512), ...i32Store(12),
+    ...i32Const(64), ...i32Const(1024), ...i32Store(40),
+    ...i32Const(64),
+    0x0b,
+  ]
+  const stepCode: number[] = [
+    0,
+    // Count Space rising edges at mem[16000]
+    ...i32Const(256), ...i32Load(24), ...i32Const(1 << 4), 0x71,
+    0x04, 0x40,
+    ...i32Const(16000), ...i32Const(16000), ...i32Load(0), ...i32Const(1), 0x6a, ...i32Store(0),
+    0x0b,
+    // Count Escape rising edges at mem[16004]
+    ...i32Const(256), ...i32Load(24), ...i32Const(1 << 21), 0x71,
+    0x04, 0x40,
+    ...i32Const(16004), ...i32Const(16004), ...i32Load(0), ...i32Const(1), 0x6a, ...i32Store(0),
+    0x0b,
+    // HUD_RECT #1 at (20, 64, 24, 24): R = touchMoveX, G = touchMoveY, B = keysLo & 0xff
+    ...i32Const(1024), ...i32Const(1), ...i32Store(0),
+    ...i32Const(1024), ...i32Const(0x41a00000), ...i32Store(4), // 20.0
+    ...i32Const(1024), ...i32Const(0x42800000), ...i32Store(8), // 64.0
+    ...i32Const(1024), ...i32Const(0x41c00000), ...i32Store(12), // 24.0
+    ...i32Const(1024), ...i32Const(0x41c00000), ...i32Store(16), // 24.0
+    ...i32Const(1024),
+    ...i32Const(0xff000000 | 0),
+    ...f32ToByte(56), 0x72, // R = (touchMoveX + 1) * 100
+    ...f32ToByte(60), ...i32Const(8), 0x74, 0x72, // G = (touchMoveY + 1) * 100
+    ...i32Const(256), ...i32Load(16), ...i32Const(0xff), 0x71, ...i32Const(16), 0x74, 0x72, // B = keysLo & 0xff
+    ...i32Store(20),
+    // HUD_RECT #2 at (60, 64, 24, 24): R = (keysLo >>> 16) & 0xff, G = spaceCount, B = escCount
+    ...i32Const(1048), ...i32Const(1), ...i32Store(0),
+    ...i32Const(1048), ...i32Const(0x42700000), ...i32Store(4), // 60.0
+    ...i32Const(1048), ...i32Const(0x42800000), ...i32Store(8), // 64.0
+    ...i32Const(1048), ...i32Const(0x41c00000), ...i32Store(12), // 24.0
+    ...i32Const(1048), ...i32Const(0x41c00000), ...i32Store(16), // 24.0
+    ...i32Const(1048),
+    ...i32Const(0xff000000 | 0),
+    ...i32Const(256), ...i32Load(16), ...i32Const(16), 0x76, ...i32Const(0xff), 0x71, 0x72, // R = keysLo[16..23]
+    ...i32Const(16000), ...i32Load(0), ...i32Const(0xff), 0x71, ...i32Const(8), 0x74, 0x72, // G = spaceCount
+    ...i32Const(16004), ...i32Load(0), ...i32Const(0xff), 0x71, ...i32Const(16), 0x74, 0x72, // B = escCount
+    ...i32Store(20),
+    ...i32Const(64), ...i32Const(48), ...i32Store(44),
+    ...i32Const(1),
+    0x0b,
+  ]
+  section(10, [2, ...uleb(initCode.length), ...initCode, ...uleb(stepCode.length), ...stepCode])
+
+  const key = generateSecretKey()
+  const manifest = {
+    engine: 'wasm-v1',
+    title: 'Snowboard Pad Test',
+    objective: 'Verify gamepad input.',
+    touchControls: 'none',
+    assets: [],
+  }
+  const { blocks, release, put } = await catalog({
+    'game.json': json(manifest),
+    'game.wasm': new Uint8Array(bytes),
+  })
+  const pkg = release.package
+  const created_at = Math.floor(Date.now() / 1000)
+  const event = finalizeEvent(
+    {
+      kind: 30078,
+      created_at,
+      tags: [['d', `haps/release/${pkg.name}/1.0.0/iris-game-v1`]],
+      content: JSON.stringify(release),
+    },
+    key,
+  )
+  const address = { author: event.pubkey, name: pkg.name }
+  const cid = await put(json(event))
+  const { payload, store } = await upload(blocks)
+  const head = finalizeEvent(
+    {
+      kind: 32267,
+      created_at,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Snowboard Pad Test'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: 'Gamepad test.',
+        card: cid,
+        releases: [{ id: event.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    key,
+  )
+
+  await page.addInitScript(() => {
+    const state = {
+      calls: 0,
+      pad: null as {
+        connected: boolean
+        index: number
+        id: string
+        mapping: string
+        axes: number[]
+        buttons: { pressed: boolean; value: number }[]
+      } | null,
+    }
+    ;(window as unknown as { __padTest: typeof state }).__padTest = state
+    Object.defineProperty(navigator, 'getGamepads', {
+      configurable: true,
+      value: () => {
+        state.calls++
+        return state.pad ? [state.pad] : [null, null, null, null]
+      },
+    })
+  })
+
+  page.on('pageerror', (err) => {
+    throw err
+  })
+  await page.routeWebSocket('**/*', (ws) => {
+    if (new URL(ws.url()).pathname === '/fips') return void ws.close()
+    ws.onMessage((message) => {
+      const [type, id] = JSON.parse(String(message))
+      if (type !== 'REQ') return
+      ws.send(JSON.stringify(['EVENT', id, head]))
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.route(/^https:/, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (!hex) return r.abort()
+    const blob =
+      blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+      (await store.get(fromHex(hex)))
+    if (!blob) return r.abort()
+    return r.fulfill({ body: Buffer.from(blob), headers: { 'access-control-allow-origin': '*' } })
+  })
+
+  await page.goto(baseURL! + '/' + gameQuery(address))
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+
+  // 1. With no gamepad connected, verify ZERO getGamepads() calls during active gameplay frames.
+  const idleCalls = await canvas.evaluate(async (el) => {
+    const testState = (window as unknown as { __padTest: { calls: number } }).__padTest
+    const frames = () => Number(el.getAttribute('data-frames'))
+    const startFrames = frames()
+    const before = testState.calls
+    await new Promise<void>((resolve) => {
+      const check = () => (frames() >= startFrames + 12 ? resolve() : requestAnimationFrame(check))
+      check()
+    })
+    return testState.calls - before
+  })
+  expect(idleCalls).toBe(0)
+
+  const readHud = () =>
+    page.evaluate(() => {
+      const hud = document.querySelector('canvas.hud') as HTMLCanvasElement | null
+      const ctx = hud?.getContext('2d')
+      if (!hud || !ctx) return null
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const p1 = ctx.getImageData(Math.round(32 * dpr), Math.round(74 * dpr), 1, 1).data
+      const p2 = ctx.getImageData(Math.round(72 * dpr), Math.round(74 * dpr), 1, 1).data
+      return {
+        moveX: p1[0],
+        moveY: p1[1],
+        keysByte0: p1[2],
+        keysByte2: p2[0],
+        spaceCount: p2[1],
+        escCount: p2[2],
+      }
+    })
+
+  // Neutral stick = (100, 100), no keys held.
+  await expect.poll(readHud).toEqual({
+    moveX: 100,
+    moveY: 100,
+    keysByte0: 0,
+    keysByte2: 0,
+    spaceCount: 0,
+    escCount: 0,
+  })
+
+  // 2. Connect a standard gamepad with left stick right+up and A (Space) + L1 (Shift) + D-pad Right held.
+  await page.evaluate(() => {
+    const testState = (window as unknown as {
+      __padTest: {
+        pad: {
+          connected: boolean
+          index: number
+          id: string
+          mapping: string
+          axes: number[]
+          buttons: { pressed: boolean; value: number }[]
+        } | null
+      }
+    }).__padTest
+    const buttons = Array.from({ length: 16 }, () => ({ pressed: false, value: 0 }))
+    buttons[0] = { pressed: true, value: 1 } // South -> Space (1 << 4 = 16)
+    buttons[4] = { pressed: true, value: 1 } // L1 -> ShiftLeft (1 << 5 = 32)
+    buttons[15] = { pressed: true, value: 1 } // D-pad Right -> ArrowRight (1 << 19 -> byte2 = 8)
+    testState.pad = {
+      connected: true,
+      index: 0,
+      id: 'Mock Controller',
+      mapping: 'standard',
+      axes: [0.59, -0.59, 0, 0], // +0.5 right, +0.5 up -> (150, 150)
+      buttons,
+    }
+    window.dispatchEvent(new Event('gamepadconnected'))
+  })
+
+  await expect
+    .poll(readHud)
+    .toEqual({
+      moveX: 150,
+      moveY: 150,
+      keysByte0: (1 << 4) | (1 << 5),
+      keysByte2: 1 << 3,
+      spaceCount: 1,
+      escCount: 0,
+    })
+
+  // 3. Press Start (button 9) to open overlay, then press B (button 1) to close overlay without leaking Escape to WASM.
+  await page.evaluate(() => {
+    const pad = (window as unknown as { __padTest: { pad: { axes: number[]; buttons: { pressed: boolean; value: number }[] } } }).__padTest.pad
+    pad.axes = [0, 0, 0, 0]
+    for (const b of pad.buttons) {
+      b.pressed = false
+      b.value = 0
+    }
+    pad.buttons[9] = { pressed: true, value: 1 }
+  })
+  const resumeBtn = page.getByRole('button', { name: /Resume/ })
+  await expect(resumeBtn).toBeVisible({ timeout: 5000 })
+
+  // Release Start and press B (button 1) while overlay is open.
+  await page.evaluate(() => {
+    const pad = (window as unknown as { __padTest: { pad: { buttons: { pressed: boolean; value: number }[] } } }).__padTest.pad
+    pad.buttons[9] = { pressed: false, value: 0 }
+    pad.buttons[1] = { pressed: true, value: 1 }
+  })
+  await expect(resumeBtn).not.toBeVisible({ timeout: 5000 })
+
+  // Wait several frames with B still held -> Escape count in WASM must stay 0 (suppressed until release).
+  await canvas.evaluate(async (el) => {
+    const frames = () => Number(el.getAttribute('data-frames'))
+    const start = frames()
+    await new Promise<void>((resolve) => {
+      const check = () => (frames() >= start + 6 ? resolve() : requestAnimationFrame(check))
+      check()
+    })
+  })
+  const afterClose = await readHud()
+  expect(afterClose?.escCount).toBe(0)
+
+  // 4. Disconnect gamepad -> polling drops back to 0 calls/frame and stick resets to neutral.
+  await page.evaluate(() => {
+    const testState = (window as unknown as { __padTest: { pad: null } }).__padTest
+    testState.pad = null
+    window.dispatchEvent(new Event('gamepaddisconnected'))
+  })
+  const postDisconnectCalls = await canvas.evaluate(async (el) => {
+    const testState = (window as unknown as { __padTest: { calls: number } }).__padTest
+    const frames = () => Number(el.getAttribute('data-frames'))
+    const startFrames = frames()
+    const before = testState.calls
+    await new Promise<void>((resolve) => {
+      const check = () => (frames() >= startFrames + 12 ? resolve() : requestAnimationFrame(check))
+      check()
+    })
+    return testState.calls - before
+  })
+  expect(postDisconnectCalls).toBe(0)
+  await expect.poll(readHud).toEqual({
+    moveX: 100,
+    moveY: 100,
+    keysByte0: 0,
+    keysByte2: 0,
+    spaceCount: 1,
+    escCount: 0,
+  })
+})

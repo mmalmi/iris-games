@@ -21,8 +21,8 @@ final class Controls extends View {
     private final boolean pad, multiplayer, look;
     private final float scale;
     private int stick = -1, pointer = -1, jump = -1;
-    private long held, pressed, direction;
-    private int buttons, clicks;
+    private long held, pressed, direction, hat;
+    private int buttons, clicks, padButtons, padClicks;
     private float dx,dy,x,y,moveX,moveY;
     final ByteBuffer packet = ByteBuffer.allocateDirect(128).order(ByteOrder.LITTLE_ENDIAN);
 
@@ -41,7 +41,12 @@ final class Controls extends View {
             case KEYCODE_BUTTON_A: key = KEYCODE_SPACE; break;
             case KEYCODE_BUTTON_B: key = KEYCODE_ESCAPE; break;
             case KEYCODE_BUTTON_X: key = KEYCODE_E; break;
-            case KEYCODE_BUTTON_Y: key = KEYCODE_Q; break;
+            case KEYCODE_BUTTON_Y: key = KEYCODE_F; break;
+            case KEYCODE_BUTTON_L1: key = KEYCODE_SHIFT_LEFT; break;
+            case KEYCODE_BUTTON_R1: key = KEYCODE_ENTER; break;
+            case KEYCODE_BUTTON_SELECT: key = KEYCODE_TAB; break;
+            case KEYCODE_BUTTON_THUMBL: key = KEYCODE_CTRL_LEFT; break;
+            case KEYCODE_BUTTON_THUMBR: key = KEYCODE_R; break;
             case KEYCODE_CTRL_RIGHT: key = KEYCODE_CTRL_LEFT; break;
             case KEYCODE_SHIFT_RIGHT: key = KEYCODE_SHIFT_LEFT; break;
         }
@@ -56,10 +61,18 @@ final class Controls extends View {
     }
     synchronized void reset() {
         stick = pointer = jump = -1;
-        held = pressed = direction = 0;
-        buttons = clicks = 0;
+        held = pressed = direction = hat = 0;
+        buttons = clicks = padButtons = padClicks = 0;
         dx = dy = moveX = moveY = 0;
         if (pad) invalidate();
+    }
+    private static float deadzone(float raw) {
+        if (!Float.isFinite(raw)) return 0f;
+        float c = Math.max(-1f, Math.min(1f, raw));
+        float mag = Math.abs(c);
+        if (mag <= 0.18f) return 0f;
+        float scaled = (mag - 0.18f) / 0.82f;
+        return c < 0f ? -scaled : scaled;
     }
     private void move(float mx, float my) {
         float length = Math.max(1f, (float)Math.hypot(mx,my));
@@ -71,9 +84,20 @@ final class Controls extends View {
         if (pad) invalidate();
     }
     synchronized void joystick(MotionEvent event) {
-        move(event.getAxisValue(MotionEvent.AXIS_X), -event.getAxisValue(MotionEvent.AXIS_Y));
-        dx += 12 * event.getAxisValue(MotionEvent.AXIS_Z);
-        dy += 12 * event.getAxisValue(MotionEvent.AXIS_RZ);
+        move(deadzone(event.getAxisValue(MotionEvent.AXIS_X)), -deadzone(event.getAxisValue(MotionEvent.AXIS_Y)));
+        dx += 12 * deadzone(event.getAxisValue(MotionEvent.AXIS_Z));
+        dy += 12 * deadzone(event.getAxisValue(MotionEvent.AXIS_RZ));
+        float hx = event.getAxisValue(MotionEvent.AXIS_HAT_X);
+        float hy = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+        long nextHat = (hy < -.5f ? 1L << 16 : hy > .5f ? 1L << 17 : 0L)
+            | (hx < -.5f ? 1L << 18 : hx > .5f ? 1L << 19 : 0L);
+        pressed |= nextHat & ~hat;
+        hat = nextHat;
+        float rt = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS));
+        float lt = Math.max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE));
+        int nextPadButtons = (rt > 0.25f ? 1 : 0) | (lt > 0.25f ? 2 : 0);
+        padClicks |= nextPadButtons & ~padButtons;
+        padButtons = nextPadButtons;
     }
     @Override public synchronized boolean onTouchEvent(MotionEvent event) {
         int action = event.getActionMasked(), index = event.getActionIndex();
@@ -130,14 +154,15 @@ final class Controls extends View {
         if (!look) sensitivity = 1f;
         packet.putInt(0,Math.round(width/scale)).putInt(4,Math.round(height/scale))
               .putFloat(8,scale).putInt(12,(blocked ? 0 : 38) | (multiplayer ? 16 : 0))
-              .putLong(16,blocked ? 0 : held|direction).putLong(24,blocked ? 0 : pressed)
+              .putLong(16,blocked ? 0 : held|direction|hat).putLong(24,blocked ? 0 : pressed)
               .putFloat(32,blocked ? 0 : dx*sensitivity).putFloat(36,blocked ? 0 : dy*sensitivity)
               .putFloat(40,blocked ? 0 : x).putFloat(44,blocked ? 0 : y)
-              .putInt(52,blocked ? 0 : buttons | (clicks << 8))
+              .putInt(52,blocked ? 0 : (buttons | padButtons) | ((clicks | padClicks) << 8))
               .putFloat(56,blocked ? 0 : moveX).putFloat(60,blocked ? 0 : moveY)
               .putDouble(80,nanos/1e6);
         pressed = 0;
         clicks = 0;
+        padClicks = 0;
         dx = dy = 0;
     }
 }
