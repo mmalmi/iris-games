@@ -1,13 +1,28 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte'
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
+  import TipButton from '@iris/svelte-ui/TipButton.svelte'
+  import TipModal from '@iris/svelte-ui/TipModal.svelte'
+  import type { ExchangeRateSnapshot } from '@iris/svelte-ui/exchangeRates'
   import {
     DEFAULT_IMGPROXY_SETTINGS,
     getCachedImgProxyUrl,
     resolveImgProxyUrl,
   } from '@iris/svelte-ui/imgproxy'
+  import { resolveLightningEndpoint, type TipSummary } from '@iris/svelte-ui/tips'
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
+  import { directoryRelays } from './relays'
+  import {
+    GAME_LISTING_KIND,
+    createGamesTipSigner,
+    gameTipCoordinate,
+    gamesSharedWallet,
+    loadGamesExchangeRates,
+    signAnonymousTip,
+    watchGamesTipReceipt,
+    watchTipSummary,
+  } from './tips'
   import MarkdownContent from './MarkdownContent.svelte'
   import ProgressBar from './ProgressBar.svelte'
   import Publisher from './Publisher.svelte'
@@ -202,6 +217,56 @@
     } catch {
       return ''
     }
+  })
+
+  let tipModalOpen = $state(false)
+  let tipRates = $state<ExchangeRateSnapshot | null>(null)
+  let tipSummary = $state<TipSummary>({ totalSats: 0, tipCount: 0, receipts: [] })
+  let tipWatcher: { close: () => void; recordLocalTip: (amountSats: number) => void } | null = null
+
+  const publisherPubkey = $derived(
+    resolvedGame && /^[0-9a-f]{64}$/.test(resolvedGame.author) ? resolvedGame.author : null,
+  )
+  const publisherProfile = $derived(
+    publisherPubkey ? ($publisherDirectory.profiles.get(publisherPubkey) ?? null) : null,
+  )
+  const gameCoordinate = $derived(
+    publisherPubkey && resolvedGame?.packageName
+      ? gameTipCoordinate(publisherPubkey, resolvedGame.packageName)
+      : null,
+  )
+  const canTipCreator = $derived(
+    Boolean(publisherPubkey && publisherPubkey !== viewer && resolveLightningEndpoint(publisherProfile)),
+  )
+  const tipSigner = $derived(createGamesTipSigner(viewer))
+
+  $effect(() => {
+    tipWatcher?.close()
+    tipWatcher = null
+    tipSummary = { totalSats: 0, tipCount: 0, receipts: [] }
+    tipModalOpen = false
+    if (!publisherPubkey || !gameCoordinate) return
+    let active = true
+    void loadGamesExchangeRates().then((next) => {
+      if (active && next) tipRates = next
+    })
+    const watcher = watchTipSummary(
+      { recipientPubkey: publisherPubkey, eventCoordinate: gameCoordinate },
+      (next) => {
+        if (active) tipSummary = next
+      },
+    )
+    tipWatcher = watcher
+    return () => {
+      active = false
+      watcher.close()
+      if (tipWatcher === watcher) tipWatcher = null
+    }
+  })
+
+  onDestroy(() => {
+    tipWatcher?.close()
+    tipWatcher = null
   })
 
   const nativePlayUrl = $derived.by(() => {
@@ -715,6 +780,28 @@
               suffix={resolvedGame.version ? 'v' + resolvedGame.version : ''}
             />
           {/if}
+          {#if canTipCreator}
+            <TipButton
+              totalSats={tipSummary.totalSats}
+              tipCount={tipSummary.tipCount}
+              rates={tipRates}
+              label="Tip creator"
+              size="sm"
+              variant="subtle"
+              onclick={() => { tipModalOpen = true }}
+              testId="game-tip-button"
+            />
+          {:else if tipSummary.totalSats > 0}
+            <TipButton
+              totalSats={tipSummary.totalSats}
+              tipCount={tipSummary.tipCount}
+              rates={tipRates}
+              size="sm"
+              variant="subtle"
+              disabled
+              testId="game-tip-count"
+            />
+          {/if}
         </div>
         <div class="tags">
           <span>{resolvedGame.genre}</span>
@@ -1074,6 +1161,31 @@
   {/if}
 </div>
 
+{#if publisherPubkey && resolvedGame && tipModalOpen}
+  <TipModal
+    open={tipModalOpen}
+    recipientPubkey={publisherPubkey}
+    profile={publisherProfile}
+    recipientName={resolvedGame.publisher}
+    targetLabel={resolvedGame.name}
+    eventCoordinate={gameCoordinate}
+    eventKind={GAME_LISTING_KIND}
+    eventId={resolvedGame.listing?.headId ?? null}
+    relays={directoryRelays}
+    rates={tipRates}
+    sharedWallet={gamesSharedWallet}
+    signEvent={tipSigner}
+    signAnonymousEvent={signAnonymousTip}
+    {imgProxy}
+    loadOriginalIfProxyFails={false}
+    watchReceipt={(inv, onPaid) => watchGamesTipReceipt(publisherPubkey, gameCoordinate, inv, onPaid)}
+    onSuccess={(res) => {
+      if (res.visibility !== 'direct') tipWatcher?.recordLocalTip(res.amountSats)
+    }}
+    onClose={() => { tipModalOpen = false }}
+  />
+{/if}
+
 <style>
   .listing-page {
     max-width: 900px;
@@ -1196,6 +1308,8 @@
   .pub-row {
     display: flex;
     align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
     color: #c2c5df;
     font-size: 15px;
     min-width: 0;

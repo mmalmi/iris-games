@@ -14,6 +14,8 @@ export interface PublisherProfile {
   display_name?: string
   picture?: string
   about?: string
+  lud16?: string
+  lud06?: string
   created_at?: number
 }
 
@@ -260,12 +262,20 @@ export function parseProfileEvent(event: Pick<Event, 'kind' | 'content' | 'creat
     const name = cleanName(data.name)
     const picture = sanitizePictureUrl(data.picture ?? data.image)
     const about = cleanAbout(data.about)
-    if (!display_name && !name && !picture && !about) return null
+    const lud16 = typeof data.lud16 === 'string' && data.lud16.trim().length > 0 && data.lud16.trim().length <= 512
+      ? data.lud16.trim()
+      : undefined
+    const lud06 = typeof data.lud06 === 'string' && data.lud06.trim().length > 0 && data.lud06.trim().length <= 1024
+      ? data.lud06.trim()
+      : undefined
+    if (!display_name && !name && !picture && !about && !lud16 && !lud06) return null
     return {
       ...(display_name ? { display_name } : {}),
       ...(name ? { name } : {}),
       ...(picture ? { picture } : {}),
       ...(about ? { about } : {}),
+      ...(lud16 ? { lud16 } : {}),
+      ...(lud06 ? { lud06 } : {}),
       created_at: event.created_at,
     }
   } catch {

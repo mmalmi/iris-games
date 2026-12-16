@@ -5,9 +5,22 @@
   import FavoriteStar from '@iris/svelte-ui/FavoriteStar.svelte'
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
   import SocialDistanceBadge from '@iris/svelte-ui/SocialDistanceBadge.svelte'
+  import TipButton from '@iris/svelte-ui/TipButton.svelte'
+  import TipModal from '@iris/svelte-ui/TipModal.svelte'
+  import type { ExchangeRateSnapshot } from '@iris/svelte-ui/exchangeRates'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
+  import { resolveLightningEndpoint, type TipSummary } from '@iris/svelte-ui/tips'
   import Icon from './Icon.svelte'
   import ProfileConnections from './ProfileConnections.svelte'
+  import { directoryRelays } from './relays'
+  import {
+    createGamesTipSigner,
+    gamesSharedWallet,
+    loadGamesExchangeRates,
+    signAnonymousTip,
+    watchGamesTipReceipt,
+    watchTipSummary,
+  } from './tips'
   import { gameLibrary, listingHref as buildListingHref, profileHref } from './entries'
   import { chatAddress } from './friends'
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
@@ -78,6 +91,10 @@
   let livePresence = $state<FriendPresence | null>(null)
   let authorLiveStreams = $state<LiveStreamListing[]>([])
   let editing = $state(false)
+  let tipModalOpen = $state(false)
+  let tipRates = $state<ExchangeRateSnapshot | null>(null)
+  let tipSummary = $state<TipSummary>({ totalSats: 0, tipCount: 0, receipts: [] })
+  let tipWatcher: { close: () => void; recordLocalTip: (amountSats: number) => void } | null = null
   let actionError = $state('')
   let actionNotice = $state('')
   let copiedProfileLink = $state(false)
@@ -159,9 +176,37 @@
   })
 
   const profile = $derived(validPubkey ? ($publisherDirectory.profiles.get(validPubkey) ?? null) : null)
+  const canTipProfile = $derived(Boolean(validPubkey && validPubkey !== viewer && resolveLightningEndpoint(profile)))
+  const tipSigner = $derived(createGamesTipSigner(viewer))
   const relationship = $derived(validPubkey ? relationshipFor($publisherDirectory, validPubkey) : null)
   const fallbackPublisher = $derived(validPubkey === shelf.author ? 'Iris Games' : '')
   const displayName = $derived(validPubkey ? publisherLabel(validPubkey, profile, fallbackPublisher) : '')
+
+  $effect(() => {
+    tipWatcher?.close()
+    tipWatcher = null
+    tipSummary = { totalSats: 0, tipCount: 0, receipts: [] }
+    tipModalOpen = false
+    if (!validPubkey) return
+    let active = true
+    void loadGamesExchangeRates().then((next) => {
+      if (active && next) tipRates = next
+    })
+    const watcher = watchTipSummary({ recipientPubkey: validPubkey }, (next) => {
+      if (active) tipSummary = next
+    })
+    tipWatcher = watcher
+    return () => {
+      active = false
+      watcher.close()
+      if (tipWatcher === watcher) tipWatcher = null
+    }
+  })
+
+  onDestroy(() => {
+    tipWatcher?.close()
+    tipWatcher = null
+  })
   const isFallbackName = $derived(Boolean(validPubkey && !hasExplicitPublisherName(profile, fallbackPublisher)))
   const npub = $derived(validPubkey ? npubEncode(validPubkey) : '')
   const isSelf = $derived(Boolean(viewer && validPubkey && viewer === validPubkey))
@@ -402,6 +447,16 @@
                   {favorite ? 'Favorited' : 'Favorite'}
                 </button>
               {/if}
+              {#if canTipProfile}
+                <TipButton
+                  totalSats={tipSummary.totalSats}
+                  tipCount={tipSummary.tipCount}
+                  rates={tipRates}
+                  label="Tip"
+                  onclick={() => { tipModalOpen = true }}
+                  testId="profile-tip-button"
+                />
+              {/if}
               {#if canDirectMessage && onMessage}
                 <button type="button" class="secondary" onclick={() => onMessage(validPubkey)}>
                   <Icon name="chat" size={16} />
@@ -541,6 +596,27 @@
     </section>
   {/if}
 </div>
+
+{#if validPubkey && tipModalOpen}
+  <TipModal
+    open={tipModalOpen}
+    recipientPubkey={validPubkey}
+    {profile}
+    recipientName={displayName}
+    relays={directoryRelays}
+    rates={tipRates}
+    sharedWallet={gamesSharedWallet}
+    signEvent={tipSigner}
+    signAnonymousEvent={signAnonymousTip}
+    {imgProxy}
+    loadOriginalIfProxyFails={false}
+    watchReceipt={(inv, onPaid) => watchGamesTipReceipt(validPubkey, null, inv, onPaid)}
+    onSuccess={(res) => {
+      if (res.visibility !== 'direct') tipWatcher?.recordLocalTip(res.amountSats)
+    }}
+    onClose={() => { tipModalOpen = false }}
+  />
+{/if}
 
 <style>
   .profile-page {
