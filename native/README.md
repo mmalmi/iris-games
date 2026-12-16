@@ -43,21 +43,20 @@ bash native/macos/build.sh arm64
 open 'native/target/aarch64-apple-darwin/Iris Games.app'
 ```
 
-For Intel, install the `x86_64-apple-darwin` Rust target and pass `x86_64` to the script. See [desktop controls](desktop/README.md) for the SDL3 shell. Run the following in `native` for the shared player and both shells on macOS with SDL3 and pkg-config. The web tests need the root frozen pnpm install. The multiplayer test also needs Playwright's Chromium.
+For Intel, install the `x86_64-apple-darwin` Rust target and pass `x86_64` to the script. See [desktop controls](desktop/README.md) for the SDL3 shell. Run the following in `native` for the shared player and both shells on macOS with SDL3 and pkg-config. The multiplayer browser test needs the root frozen pnpm install and Playwright's Chromium.
 
 ```sh
 cargo fmt --all --check
 cargo test --release --locked --workspace
 cargo clippy --release --locked --workspace --all-targets -- -D warnings
 cargo run --release --locked -p iris-games-desktop -- --smoke
-bash native/smoke.sh
-cargo test --release --locked lobby::tests::web_lobby_interop -- --ignored
+bash smoke.sh
 cargo test --release --locked net::tests::browser_interop -- --ignored
 ```
 
 Platform smoke scripts live at `native/macos/smoke.sh`, `native/linux/smoke.sh`, `native/windows/smoke.ps1`, and `native/android/smoke.py`. `native/smoke.sh` runs the Rust tests plus the host and built-package checks for available targets.
 
-The lobby check exchanges chat messages with the web client over loopback. The last check runs native and Chromium players against a local FIPS seed and temporary relay. It covers hosting in either direction, mesh worlds and elected host handoff. It requires no public announcement. Full public discovery and direct routes depend on network availability.
+The workspace tests check native store chat against a loopback relay. The browser uses in-game session chat. The last check runs native and Chromium players against a local FIPS seed and temporary relay. It covers hosting in either direction, mesh worlds and elected host handoff. It requires no public announcement. Full public discovery and direct routes depend on network availability.
 
 ## Resource checks
 

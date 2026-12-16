@@ -1,6 +1,6 @@
-//! Public store lobby, compatible with src/social.ts. Joining opens a single
-//! fixed relay. Only a deliberate Send publishes anything, using a fresh room
-//! key so the device account and multiplayer identity stay out of chat.
+//! Native public store lobby. Joining opens a single fixed relay. Only a
+//! deliberate Send publishes anything, using a fresh room key so the device
+//! account and multiplayer identity stay out of chat.
 use crate::settings::Preferences;
 use anyhow::{Result, ensure};
 use futures_util::{SinkExt, StreamExt};
@@ -251,38 +251,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "Requires frozen web dependencies"]
-    async fn web_lobby_interop() -> Result<()> {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut web = tokio::process::Command::new("node")
-            .args(["--experimental-strip-types", "src/lobby-test.mjs"])
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        timeout(Duration::from_secs(10), async {
-            let mut reader = BufReader::new(web.stdout.take().unwrap()).lines();
-            let url = reader.next_line().await?.expect("web relay listening");
-            assert!(url.starts_with("ws://127.0.0.1:"));
-            let (send, cmds) = mpsc::channel(4);
-            let (updates, mut recv) = mpsc::channel(4);
-            let worker =
-                tokio::spawn(async move { run(&url, "Sunny Finch".into(), cmds, updates).await });
-            assert!(recv.recv().await.unwrap().is_none());
-            send.send("Hello from native".into()).await?;
-            let echo = recv.recv().await.unwrap().unwrap();
-            assert_eq!(echo.name, "Sunny Finch");
-            let reply = recv.recv().await.unwrap().unwrap();
-            assert_eq!(reply.name, "Player 1234");
-            assert_eq!(reply.text, "Hello from web");
-            drop(send);
-            worker.await??;
-            web.kill().await?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await?
-    }
-
-    #[tokio::test]
     async fn local_lobby_requires_send_and_rejects_replays_and_other_rooms() -> Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}", listener.local_addr()?);
@@ -303,6 +271,15 @@ mod tests {
         send.send("Hello!".into()).await?;
         let packet: Value = serde_json::from_str(ws.next().await.unwrap()?.to_text()?)?;
         assert_eq!(packet[0], "EVENT");
+        assert_eq!(packet[1]["kind"], 21184);
+        let echo = timeout(Duration::from_secs(2), recv.recv())
+            .await?
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (echo.name.as_str(), echo.text.as_str()),
+            ("Sunny Finch", "Hello!")
+        );
         let frame = json!(["EVENT", SUB, packet[1]]);
         let mut forged = frame.clone();
         forged[2]["content"] = json!(
@@ -323,6 +300,20 @@ mod tests {
             ("Sunny Finch", "Hello!")
         );
         assert!(receive(&frame, room, other, &mut seen).is_none());
+
+        // A relay can send our own event back before a peer replies.
+        ws.send(Message::Text(frame.to_string().into())).await?;
+        let content = json!({"seq": 1, "pose": {"name": "Finch"}, "text": "Hi!"});
+        let reply = EventBuilder::new(Kind::from(KIND), content.to_string())
+            .tag(Tag::parse(["x", room])?)
+            .sign_with_keys(&Keys::generate())?;
+        let response = json!(["EVENT", req[1], reply]);
+        ws.send(Message::Text(response.to_string().into())).await?;
+        let line = timeout(Duration::from_secs(2), recv.recv())
+            .await?
+            .unwrap()
+            .unwrap();
+        assert_eq!((line.name.as_str(), line.text.as_str()), ("Finch", "Hi!"));
         drop(send);
         timeout(Duration::from_secs(2), worker).await???;
         Ok(())
