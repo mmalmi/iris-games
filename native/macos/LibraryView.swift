@@ -1,7 +1,118 @@
+import AppKit
 import SwiftUI
 
 private let lime = Color(red: 0.84, green: 1.0, blue: 0.47)
 private let night = Color(red: 0.045, green: 0.049, blue: 0.104)
+
+private struct ScrollPositionBridge: NSViewRepresentable {
+  let entryID: UUID
+  let targetY: () -> CGFloat
+  let onScroll: (CGFloat) -> Void
+
+  final class Coordinator: NSObject {
+    var entryID: UUID
+    var onScroll: (CGFloat) -> Void
+    weak var scrollView: NSScrollView?
+    var restoring = false
+
+    init(entryID: UUID, onScroll: @escaping (CGFloat) -> Void) {
+      self.entryID = entryID
+      self.onScroll = onScroll
+    }
+
+    func attach(to view: NSView) {
+      guard let sv = view.enclosingScrollView, sv !== scrollView else { return }
+      if let prev = scrollView {
+        NotificationCenter.default.removeObserver(
+          self, name: NSView.boundsDidChangeNotification, object: prev.contentView)
+      }
+      scrollView = sv
+      sv.contentView.postsBoundsChangedNotifications = true
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(boundsDidChange(_:)),
+        name: NSView.boundsDidChangeNotification, object: sv.contentView)
+    }
+
+    @objc private func boundsDidChange(_ note: Notification) {
+      guard !restoring, let clip = note.object as? NSClipView else { return }
+      onScroll(max(0, clip.bounds.origin.y))
+    }
+
+    func restore(_ y: CGFloat) {
+      guard let sv = scrollView else { return }
+      restoring = true
+      DispatchQueue.main.async { [weak self, weak sv] in
+        guard let self, let sv else { return }
+        let maxY = max(0, (sv.documentView?.bounds.height ?? 0) - sv.contentView.bounds.height)
+        let clamped = min(max(0, y), maxY)
+        sv.contentView.scroll(to: NSPoint(x: 0, y: clamped))
+        sv.reflectScrolledClipView(sv.contentView)
+        self.restoring = false
+      }
+    }
+
+    deinit {
+      NotificationCenter.default.removeObserver(self)
+    }
+  }
+
+  func makeCoordinator() -> Coordinator {
+    Coordinator(entryID: entryID, onScroll: onScroll)
+  }
+
+  func makeNSView(context: Context) -> NSView {
+    let v = NSView(frame: .zero)
+    DispatchQueue.main.async {
+      context.coordinator.attach(to: v)
+      context.coordinator.restore(targetY())
+    }
+    return v
+  }
+
+  func updateNSView(_ nsView: NSView, context: Context) {
+    context.coordinator.onScroll = onScroll
+    context.coordinator.attach(to: nsView)
+    if context.coordinator.entryID != entryID {
+      context.coordinator.entryID = entryID
+      context.coordinator.restore(targetY())
+    }
+  }
+}
+
+private struct InteractiveCard: ViewModifier {
+  let enabled: Bool
+  let radius: CGFloat
+  let action: () -> Void
+  @State private var hovered = false
+
+  func body(content: Content) -> some View {
+    if enabled {
+      content
+        .background(
+          .white.opacity(hovered ? 0.105 : 0.065),
+          in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .onHover { over in
+          hovered = over
+          if over { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+        }
+        .onDisappear {
+          if hovered {
+            hovered = false
+            NSCursor.pop()
+          }
+        }
+        .onTapGesture(perform: action)
+    } else {
+      content
+        .background(
+          .white.opacity(0.065),
+          in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+        )
+    }
+  }
+}
 
 struct LibraryView: View {
   @ObservedObject var model: Library
@@ -54,10 +165,16 @@ struct LibraryView: View {
         }.accessibilityLabel("Settings").help("Settings (⌘,)").disabled(model.busy != nil)
         if model.page?.activity != nil {
           Button {
-            model.load("#/activity")
+            model.showActivity(model.section, refresh: true)
           } label: {
             Image(systemName: "arrow.clockwise")
           }.help("Refresh")
+        } else if model.showingStore && (model.page?.path ?? "").isEmpty {
+          Button {
+            model.openStore(refresh: true)
+          } label: {
+            Image(systemName: "arrow.clockwise")
+          }.help("Refresh store")
         }
       }
       .padding(.horizontal, 28).padding(.top, 14)
@@ -118,6 +235,13 @@ struct LibraryView: View {
           }
           .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 28).padding(
             .vertical, 18)
+          .background(
+            ScrollPositionBridge(
+              entryID: model.currentEntryID,
+              targetY: { model.currentScrollY },
+              onScroll: { model.updateScrollY($0) }
+            )
+          )
         }.onChange(of: model.selected) { _, i in reader.scrollTo(i) }
       }
     }
@@ -190,6 +314,15 @@ struct LibraryView: View {
         ).foregroundStyle(.secondary)
       }
       ForEach(Array(rows.enumerated()), id: \.offset) { _, item in
+        let link = item.url?.hasPrefix("https://games.iris.to/") == true ? item.url : nil
+        let openItem = {
+          guard let link else { return }
+          if link.contains("#watch="), let url = URL(string: link) {
+            NSWorkspace.shared.open(url)
+          } else {
+            model.load(link)
+          }
+        }
         HStack {
           VStack(alignment: .leading, spacing: 5) {
             Text(item.kind == "presence" ? "Playing now" : item.kind.capitalized).foregroundStyle(
@@ -199,16 +332,16 @@ struct LibraryView: View {
             Text(item.detail).foregroundStyle(.secondary).lineLimit(4)
           }
           Spacer()
-          if let link = item.url, link.hasPrefix("https://games.iris.to/"),
-            let url = URL(string: link)
-          {
+          if let link, let url = URL(string: link) {
             if link.contains("#watch=") {
               Link("Watch in browser", destination: url)
             } else {
               Button("Open") { model.load(link) }
             }
           }
-        }.padding(16).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+        }
+        .padding(16)
+        .modifier(InteractiveCard(enabled: link != nil, radius: 14, action: openItem))
       }
     }
   }
@@ -256,7 +389,10 @@ struct LibraryView: View {
           }
         }
         .padding(12)
-        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+        .modifier(
+          InteractiveCard(
+            enabled: item.url != nil, radius: 12,
+            action: { if let link = item.url { model.load(link) } }))
       }
     }
     .padding(18)
@@ -278,14 +414,9 @@ struct LibraryView: View {
       }
       .frame(width: expanded ? 288 : 108, height: expanded ? 260 : 96)
       .clipShape(RoundedRectangle(cornerRadius: 16))
-      .onTapGesture { if !expanded { model.load(game.path, label: "Opening \(game.title)…") } }
       VStack(alignment: .leading, spacing: expanded ? 13 : 6) {
-        Button {
-          if !expanded { model.load(game.path, label: "Opening \(game.title)…") }
-        } label: {
-          Text(game.title).font(.system(size: expanded ? 34 : 20, weight: .heavy, design: .rounded))
-            .lineLimit(2)
-        }
+        Text(game.title).font(.system(size: expanded ? 34 : 20, weight: .heavy, design: .rounded))
+          .lineLimit(2)
         HStack {
           Button {
             model.load(String(game.path.prefix(63)), label: "Loading \(game.publisher)…")
@@ -308,7 +439,7 @@ struct LibraryView: View {
         playButton { model.load(game.path + "/play", label: "Loading \(game.title)…") }
       }
     }.padding(expanded ? 24 : 14)
-      .background(.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 22))
+      .modifier(InteractiveCard(enabled: !expanded, radius: 22, action: { model.openListing(game) }))
       .overlay(selection(number))
   }
 
@@ -333,7 +464,8 @@ struct LibraryView: View {
       actions()
       playButton(action)
     }
-    .padding(16).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
+    .padding(16)
+    .modifier(InteractiveCard(enabled: true, radius: 20, action: action))
     .overlay(selection(number))
   }
   private func selection(_ index: Int) -> some View {

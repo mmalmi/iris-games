@@ -33,6 +33,8 @@ pub enum Hit {
     IssueSession(usize),
     Explore,
     Home,
+    Back,
+    Forward,
     Submit,
     Play(usize),
     Host(usize),
@@ -236,6 +238,12 @@ impl Layout {
                 (200.0..=340., 255.0..=303.) => Some(Hit::Home),
                 _ => None,
             };
+        }
+        if (24.0..69.).contains(&y) && (204.0..240.).contains(&xx) && lib.can_go_back() {
+            return Some(Hit::Back);
+        }
+        if (24.0..69.).contains(&y) && (244.0..280.).contains(&xx) && lib.can_go_forward() {
+            return Some(Hit::Forward);
         }
         if (24.0..69.).contains(&y) && xx > self.width - 405. {
             return Some(match ((self.width - xx) / 81.) as usize {
@@ -582,6 +590,30 @@ impl Layout {
                 ..Default::default()
             };
         }
+        p.rect(
+            [x + 204., 28., 34., 34.],
+            if lib.can_go_back() { PANEL } else { 0xff301d17 },
+        );
+        p.text(
+            x + 215.,
+            34.,
+            18.,
+            if lib.can_go_back() { WHITE } else { 0xff6e5b58 },
+            "<",
+            20.,
+        );
+        p.rect(
+            [x + 244., 28., 34., 34.],
+            if lib.can_go_forward() { PANEL } else { 0xff301d17 },
+        );
+        p.text(
+            x + 256.,
+            34.,
+            18.,
+            if lib.can_go_forward() { WHITE } else { 0xff6e5b58 },
+            ">",
+            20.,
+        );
         for (i, name) in ["Library", "Explore", "Lobby", "Messages", "Settings"]
             .iter()
             .enumerate()

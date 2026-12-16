@@ -318,7 +318,13 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             }
         }
         Hit::Home => lib.home()?,
-        Hit::Explore => lib.resolve(String::new(), false)?,
+        Hit::Back => {
+            lib.go_back();
+        }
+        Hit::Forward => {
+            lib.go_forward();
+        }
+        Hit::Explore => lib.open_explore(false)?,
         Hit::Play(i) => return lib.play(i, ""),
         Hit::Host(i) => return lib.play(i, "host"),
         Hit::Submit => {
@@ -630,13 +636,49 @@ fn menu_event(
             None
         }
         Event::KeyDown {
+            scancode: Some(Key::Left),
+            keymod,
+            repeat: false,
+            ..
+        } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) => Some(Hit::Back),
+        Event::KeyDown {
+            scancode: Some(Key::Right),
+            keymod,
+            repeat: false,
+            ..
+        } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) => Some(Hit::Forward),
+        Event::KeyDown {
+            scancode: Some(Key::LeftBracket),
+            keymod,
+            repeat: false,
+            ..
+        } if keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD) => Some(Hit::Back),
+        Event::KeyDown {
+            scancode: Some(Key::RightBracket),
+            keymod,
+            repeat: false,
+            ..
+        } if keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD) => Some(Hit::Forward),
+        Event::MouseButtonDown {
+            mouse_btn: MouseButton::X1,
+            ..
+        } => Some(Hit::Back),
+        Event::MouseButtonDown {
+            mouse_btn: MouseButton::X2,
+            ..
+        } => Some(Hit::Forward),
+        Event::KeyDown {
             scancode: Some(Key::Escape),
             ..
         }
         | Event::GamepadButtonDown {
             button: Button::East,
             ..
-        } => Some(Hit::Home),
+        } => Some(if lib.can_go_back() {
+            Hit::Back
+        } else {
+            Hit::Home
+        }),
         Event::KeyDown {
             scancode: Some(Key::Return | Key::KpEnter),
             repeat: false,

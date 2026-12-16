@@ -223,6 +223,20 @@
       profileAuthor = null
       ensureCatalogStarted()
     }
+    const savedY = typeof history.state?.scrollY === 'number' ? history.state.scrollY : null
+    if (savedY !== null) {
+      requestAnimationFrame(() => window.scrollTo(0, savedY))
+    }
+  }
+
+  function pushNavHistory(url: string) {
+    try {
+      const prev = history.state && typeof history.state === 'object' ? history.state : {}
+      history.replaceState({ ...prev, scrollY: window.scrollY }, '')
+    } catch {
+      /* ignore state serialization failures */
+    }
+    history.pushState({ scrollY: 0 }, '', url)
   }
   $: if (view === 'store') {
     applyPageMeta(STORE_META)
@@ -266,7 +280,7 @@
       linked ||
       location.hash.startsWith('#/')
     ) {
-      history.pushState(null, '', gameLibrary)
+      pushNavHistory(gameLibrary)
       linked = false
       linkedKey = ''
     }
@@ -278,7 +292,7 @@
     view = 'create'
     listingAddress = null
     profileAuthor = null
-    if (!hasCreateLink() || location.search || location.hash) history.pushState(null, '', createRoute)
+    if (!hasCreateLink() || location.search || location.hash) pushNavHistory(createRoute)
     window.scrollTo(0, 0)
   }
   function openSettings() {
@@ -288,7 +302,7 @@
     profileAuthor = null
     const nextUrl = currentHashBasePath() + settingsHash
     if (location.pathname + location.search + location.hash !== nextUrl) {
-      history.pushState(null, '', nextUrl)
+      pushNavHistory(nextUrl)
     }
     window.scrollTo(0, 0)
   }
@@ -305,7 +319,7 @@
     listingAddress = null
     view = 'profile'
     if (location.pathname + location.search + location.hash !== nextUrl) {
-      history.pushState(null, '', nextUrl)
+      pushNavHistory(nextUrl)
     }
     window.scrollTo(0, 0)
   }
@@ -323,7 +337,7 @@
     profileAuthor = null
     view = 'listing'
     if (location.pathname + location.search + location.hash !== nextUrl) {
-      history.pushState(null, '', nextUrl)
+      pushNavHistory(nextUrl)
     }
     window.scrollTo(0, 0)
   }

@@ -80,6 +80,40 @@ struct Response: Decodable {
   let games: [Listing]?
   let manifest: Manifest?
   let peerBlocks: Int?
+
+  init(
+    activity: [Activity]? = nil,
+    error: String? = nil,
+    title: String? = nil,
+    id: String? = nil,
+    link: String? = nil,
+    path: String? = nil,
+    session: String? = nil,
+    games: [Listing]? = nil,
+    manifest: Manifest? = nil,
+    peerBlocks: Int? = nil
+  ) {
+    self.activity = activity
+    self.error = error
+    self.title = title
+    self.id = id
+    self.link = link
+    self.path = path
+    self.session = session
+    self.games = games
+    self.manifest = manifest
+    self.peerBlocks = peerBlocks
+  }
+}
+
+struct NavEntry: Identifiable {
+  let id: UUID
+  var showingStore: Bool
+  var section: String
+  var page: Response?
+  var query: String
+  var selected: Int
+  var scrollY: CGFloat
 }
 
 func takeString(_ p: UnsafeMutablePointer<CChar>) -> String {
@@ -102,17 +136,9 @@ final class Library: ObservableObject {
   @Published var query = ""
   @Published var section = ""
   @Published var showingStore = false
-  func showActivity(_ filter: String) {
-    showingStore = false
-    section = filter
-    if page?.activity == nil { load("#/activity") }
-  }
-  func openStore() {
-    if showingStore && busy != nil { return }
-    section = ""
-    showingStore = true
-    load("")
-  }
+  @Published private(set) var currentEntryID = UUID()
+  @Published private(set) var canGoBack = false
+  @Published private(set) var canGoForward = false
   @Published var games: [Game] = []
   @Published var page: Response?
   @Published var busy: String?
@@ -124,6 +150,144 @@ final class Library: ObservableObject {
   private var requestID = UUID()
   private var openingFolder = false
   private var importing = false
+  private var history: [NavEntry] = []
+  private var historyIndex = -1
+  private var cachedStore: Response?
+  private var cachedActivity: Response?
+  private let maxHistory = 40
+
+  var currentScrollY: CGFloat {
+    guard historyIndex >= 0 && historyIndex < history.count else { return 0 }
+    return history[historyIndex].scrollY
+  }
+
+  func updateScrollY(_ y: CGFloat) {
+    guard historyIndex >= 0 && historyIndex < history.count else { return }
+    history[historyIndex].scrollY = max(0, y)
+  }
+
+  private func syncHistoryFlags() {
+    canGoBack = historyIndex > 0
+    canGoForward = historyIndex >= 0 && historyIndex + 1 < history.count
+  }
+
+  private func saveCurrentEntry() {
+    guard historyIndex >= 0 && historyIndex < history.count else { return }
+    history[historyIndex].showingStore = showingStore
+    history[historyIndex].section = section
+    history[historyIndex].page = page
+    history[historyIndex].query = query
+    history[historyIndex].selected = selected
+  }
+
+  private func isSameDestination(
+    _ entry: NavEntry, showingStore: Bool, section: String, page: Response?
+  ) -> Bool {
+    if entry.showingStore != showingStore || entry.section != section { return false }
+    if (entry.page?.activity != nil) != (page?.activity != nil) { return false }
+    return (entry.page?.path ?? "") == (page?.path ?? "")
+      && (entry.page?.title ?? "") == (page?.title ?? "")
+  }
+
+  private func pushEntry(
+    showingStore: Bool, section: String, page: Response?, query: String = "", selected: Int = 0
+  ) {
+    saveCurrentEntry()
+    if historyIndex >= 0 && historyIndex < history.count,
+      isSameDestination(
+        history[historyIndex], showingStore: showingStore, section: section, page: page)
+    {
+      self.showingStore = showingStore
+      self.section = section
+      self.page = page
+      self.query = query
+      self.selected = selected
+      history[historyIndex].page = page
+      history[historyIndex].query = query
+      history[historyIndex].selected = selected
+      syncHistoryFlags()
+      return
+    }
+    if historyIndex >= 0 && historyIndex + 1 < history.count {
+      history.removeSubrange((historyIndex + 1)...)
+    }
+    let entry = NavEntry(
+      id: UUID(), showingStore: showingStore, section: section, page: page, query: query,
+      selected: selected, scrollY: 0)
+    history.append(entry)
+    if history.count > maxHistory {
+      history.removeFirst(history.count - maxHistory)
+    }
+    historyIndex = history.count - 1
+    self.showingStore = showingStore
+    self.section = section
+    self.page = page
+    self.query = query
+    self.selected = selected
+    self.currentEntryID = entry.id
+    syncHistoryFlags()
+  }
+
+  private func applyHistoryEntry(at index: Int) {
+    guard index >= 0 && index < history.count else { return }
+    requestID = UUID()
+    busy = nil
+    error = nil
+    saveCurrentEntry()
+    historyIndex = index
+    let entry = history[index]
+    showingStore = entry.showingStore
+    section = entry.section
+    page = entry.page
+    query = entry.query
+    selected = entry.selected
+    currentEntryID = entry.id
+    syncHistoryFlags()
+  }
+
+  func goBack() {
+    guard active == nil, canGoBack else { return }
+    applyHistoryEntry(at: historyIndex - 1)
+  }
+
+  func goForward() {
+    guard active == nil, canGoForward else { return }
+    applyHistoryEntry(at: historyIndex + 1)
+  }
+
+  func openListing(_ game: Listing) {
+    guard active == nil else { return }
+    requestID = UUID()
+    busy = nil
+    error = nil
+    let detail = Response(title: game.title, path: game.path, games: [game])
+    pushEntry(showingStore: true, section: "", page: detail)
+  }
+
+  func showActivity(_ filter: String, refresh: Bool = false) {
+    guard active == nil else { return }
+    if !refresh, let cached = cachedActivity {
+      pushEntry(showingStore: false, section: filter, page: cached)
+      return
+    }
+    saveCurrentEntry()
+    showingStore = false
+    section = filter
+    load("#/activity", replaceCurrent: refresh && page?.activity != nil)
+  }
+
+  func openStore(refresh: Bool = false) {
+    guard active == nil else { return }
+    if showingStore && busy != nil && !refresh { return }
+    if !refresh, let cached = cachedStore {
+      pushEntry(showingStore: true, section: "", page: cached)
+      return
+    }
+    saveCurrentEntry()
+    section = ""
+    showingStore = true
+    load("", replaceCurrent: refresh && showingStore && (page?.path ?? "").isEmpty && page?.activity == nil)
+  }
 
   init() {
     for name in ["star-catch"] {
@@ -164,12 +328,9 @@ final class Library: ObservableObject {
   }
   func home() {
     requestID = UUID()
-    showingStore = false
-    page = nil
     busy = nil
     error = nil
-    query = ""
-    selected = 0
+    pushEntry(showingStore: false, section: "", page: nil)
   }
   func play(_ game: Game, mode: String = "") {
     guard active == nil else { return }
@@ -251,7 +412,10 @@ final class Library: ObservableObject {
       error = "Could not open the folder picker. Quit and reopen Iris Games and try again."
     }
   }
-  func load(_ input: String, action: String = "resolve", label: String? = nil) {
+  func load(
+    _ input: String, action: String = "resolve", label: String? = nil,
+    replaceCurrent: Bool = false
+  ) {
     guard active == nil, action != "import" || !importing,
       input.utf8.count <= (action == "import" ? 4096 : 1024),
       !input.utf8.contains(0)
@@ -259,12 +423,17 @@ final class Library: ObservableObject {
       error = "Invalid or busy. Please try again."
       return
     }
+    let prevShowingStore = showingStore
+    let prevSection = section
+    let prevPage = page
+    saveCurrentEntry()
     if action == "resolve" && input != "#/activity" {
       showingStore = input.isEmpty || (page?.activity == nil && showingStore)
     } else if input == "#/activity" {
       showingStore = false
     }
     if action == "import" { importing = true }
+    let targetSection = input == "#/activity" ? section : ""
     query = ""
     selected = 0
     error = nil
@@ -291,18 +460,35 @@ final class Library: ObservableObject {
         guard self.requestID == request else { return }
         self.busy = nil
         guard let result else {
-          if action == "import", self.page == nil { self.showingStore = false }
+          self.showingStore = prevShowingStore
+          self.section = prevSection
+          self.page = prevPage
           self.error = "Unable to open the game."
           return
         }
         if let message = result.error {
-          if action == "import", self.page == nil { self.showingStore = false }
+          self.showingStore = prevShowingStore
+          self.section = prevSection
+          self.page = prevPage
           self.error = message
           return
         }
         guard let id = result.id, let info = result.manifest else {
-          self.page = result
-          self.showingStore = result.activity == nil
+          if result.activity != nil {
+            self.cachedActivity = result
+          } else if input.isEmpty && (result.path ?? "").isEmpty {
+            self.cachedStore = result
+          }
+          let nextStore = result.activity == nil
+          if replaceCurrent && self.historyIndex >= 0 && self.historyIndex < self.history.count {
+            self.showingStore = nextStore
+            self.section = targetSection
+            self.page = result
+            self.saveCurrentEntry()
+            self.syncHistoryFlags()
+          } else {
+            self.pushEntry(showingStore: nextStore, section: targetSection, page: result)
+          }
           return
         }
         let game = Game(id: id, manifest: info, link: result.link, builtin: nil)
@@ -317,8 +503,13 @@ final class Library: ObservableObject {
             return
           }
         }
-        self.showingStore = false
-        self.page = nil
+        if action == "import" {
+          self.pushEntry(showingStore: false, section: "", page: nil)
+        } else {
+          self.showingStore = prevShowingStore
+          self.section = prevSection
+          self.page = prevPage
+        }
         if let invite = result.session {
           if invite.hasPrefix("#save=") {
             self.error = "Open shared saves in the browser."

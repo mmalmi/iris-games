@@ -7,12 +7,21 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
+#[derive(Clone)]
 pub struct Item {
     pub title: String,
     pub detail: String,
     pub path: String,
     pub can_host: bool,
     pub remote: bool,
+}
+
+#[derive(Clone)]
+struct NavEntry {
+    title: String,
+    games: Vec<Item>,
+    query: String,
+    selected: usize,
 }
 
 pub struct Launch {
@@ -59,6 +68,9 @@ pub struct Library {
     pending: Option<Pending>,
     invitation: Option<Launch>,
     pub issue: Option<SessionIssue>,
+    history: Vec<NavEntry>,
+    history_index: usize,
+    cached_explore: Option<(String, Vec<Item>)>,
 }
 
 fn builtin() -> Result<Package> {
@@ -157,9 +169,105 @@ impl Library {
             pending: None,
             invitation: None,
             issue: None,
+            history: Vec::new(),
+            history_index: 0,
+            cached_explore: None,
         };
         this.home()?;
         Ok(this)
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.history.is_empty() && self.history_index + 1 < self.history.len()
+    }
+
+    fn save_current_entry(&mut self) {
+        if let Some(entry) = self.history.get_mut(self.history_index) {
+            entry.title.clone_from(&self.title);
+            entry.games.clone_from(&self.games);
+            entry.query.clone_from(&self.query);
+            entry.selected = self.selected;
+        }
+    }
+
+    fn push_entry(&mut self, title: String, games: Vec<Item>, query: String) {
+        self.save_current_entry();
+        if let Some(current) = self.history.get_mut(self.history_index)
+            && current.title == title
+            && current.query == query
+            && current.games.len() == games.len()
+            && current
+                .games
+                .iter()
+                .zip(&games)
+                .all(|(a, b)| a.path == b.path && a.remote == b.remote)
+        {
+            self.title = title;
+            self.games = games;
+            self.query = query;
+            self.selected = self.selected.min(self.games.len().saturating_sub(1));
+            self.save_current_entry();
+            return;
+        }
+        if !self.history.is_empty() && self.history_index + 1 < self.history.len() {
+            self.history.truncate(self.history_index + 1);
+        }
+        let entry = NavEntry {
+            title: title.clone(),
+            games: games.clone(),
+            query: query.clone(),
+            selected: 0,
+        };
+        self.history.push(entry);
+        if self.history.len() > 40 {
+            let overflow = self.history.len() - 40;
+            self.history.drain(..overflow);
+        }
+        self.history_index = self.history.len() - 1;
+        self.title = title;
+        self.games = games;
+        self.query = query;
+        self.selected = 0;
+    }
+
+    fn apply_history_index(&mut self, next: usize) -> bool {
+        let Some(entry) = self.history.get(next).cloned() else {
+            return false;
+        };
+        self.save_current_entry();
+        self.pending = None;
+        self.invitation = None;
+        self.issue = None;
+        self.notice.clear();
+        self.history_index = next;
+        self.title = entry.title;
+        self.games = entry.games;
+        self.query = entry.query;
+        self.selected = entry.selected.min(self.games.len().saturating_sub(1));
+        true
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        self.can_go_back() && self.apply_history_index(self.history_index - 1)
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        self.can_go_forward() && self.apply_history_index(self.history_index + 1)
+    }
+
+    pub fn open_explore(&mut self, refresh: bool) -> Result<()> {
+        if !refresh && let Some((title, games)) = self.cached_explore.clone() {
+            self.invitation = None;
+            self.issue = None;
+            self.notice.clear();
+            self.push_entry(title, games, String::new());
+            return Ok(());
+        }
+        self.resolve(String::new(), false)
     }
 
     pub fn invitation(&self) -> Option<&str> {
@@ -345,13 +453,10 @@ impl Library {
     pub fn home(&mut self) -> Result<()> {
         self.invitation = None;
         self.issue = None;
-        self.title = "Library".into();
-        self.query.clear();
         self.notice.clear();
-        self.selected = 0;
-        self.games.clear();
+        let mut games = Vec::new();
         let demo = builtin()?;
-        self.games.push(Item {
+        games.push(Item {
             title: demo.manifest.title,
             detail: demo.manifest.objective,
             path: String::new(),
@@ -368,11 +473,12 @@ impl Library {
                     && entry.file_type().is_ok_and(|t| t.is_dir())
                     && let Ok(item) = local_preview(&entry.path())
                 {
-                    self.games.push(item);
+                    games.push(item);
                 }
             }
         }
-        self.games[1..].sort_by(|a, b| a.title.cmp(&b.title));
+        games[1..].sort_by(|a, b| a.title.cmp(&b.title));
+        self.push_entry("Library".into(), games, String::new());
         Ok(())
     }
 
@@ -449,19 +555,18 @@ impl Library {
                 link,
             });
         }
-        self.title = data["title"].as_str().unwrap_or("Explore").to_owned();
-        self.selected = 0;
-        self.games.clear();
+        let title = data["title"].as_str().unwrap_or("Explore").to_owned();
+        let mut games = Vec::new();
         for row in data["games"].as_array().context("Missing game list")? {
-            let title = row["title"].as_str().unwrap_or_default();
-            if !title.to_lowercase().contains(&pending.search) {
+            let item_title = row["title"].as_str().unwrap_or_default();
+            if !item_title.to_lowercase().contains(&pending.search) {
                 continue;
             }
             let path = row["path"].as_str().context("Invalid game address")?;
             let author = row["publisher"].as_str().unwrap_or("Publisher");
             let objective = row["objective"].as_str().unwrap_or_default();
-            self.games.push(Item {
-                title: title.into(),
+            games.push(Item {
+                title: item_title.into(),
                 detail: if objective.is_empty() {
                     author.to_string()
                 } else {
@@ -472,6 +577,10 @@ impl Library {
                 can_host: false,
             });
         }
+        if pending.search.is_empty() && data["path"].as_str().unwrap_or_default().is_empty() {
+            self.cached_explore = Some((title.clone(), games.clone()));
+        }
+        self.push_entry(title, games, pending.search);
         Ok(None)
     }
 
@@ -581,5 +690,73 @@ fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
         assert!(lib.poll().is_err());
         assert!(lib.join().is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
+    use serde_json::json;
+    let temp = tempfile::tempdir()?;
+    let mut lib = Library::new(temp.path().join("library"), true)?;
+    assert!(!lib.can_go_back());
+    assert!(!lib.can_go_forward());
+
+    let (tx, request) = mpsc::channel();
+    tx.send(Ok(json!({
+        "title": "Store",
+        "path": "",
+        "games": [
+            {"title": "Alpha", "publisher": "Pub", "objective": "A", "path": "npub1a/alpha"},
+            {"title": "Beta", "publisher": "Pub", "objective": "B", "path": "npub1a/beta"},
+            {"title": "Gamma", "publisher": "Pub", "objective": "C", "path": "npub1a/gamma"}
+        ]
+    })))?;
+    lib.pending = Some(Pending {
+        request,
+        search: String::new(),
+        host: false,
+    });
+    assert!(lib.poll()?.is_none());
+    assert_eq!(lib.title, "Store");
+    assert_eq!(lib.games.len(), 3);
+    lib.selected = 2;
+    assert!(lib.can_go_back());
+    assert!(!lib.can_go_forward());
+
+    // Navigating to a publisher page pushes a new entry while remembering Store selection = 2.
+    let (tx2, request2) = mpsc::channel();
+    tx2.send(Ok(json!({
+        "title": "Pub",
+        "path": "npub1a",
+        "games": [
+            {"title": "Alpha", "publisher": "Pub", "objective": "A", "path": "npub1a/alpha"}
+        ]
+    })))?;
+    lib.pending = Some(Pending {
+        request: request2,
+        search: String::new(),
+        host: false,
+    });
+    assert!(lib.poll()?.is_none());
+    assert_eq!(lib.title, "Pub");
+    assert_eq!(lib.selected, 0);
+
+    // Back restores Store with all 3 items and selection = 2.
+    assert!(lib.go_back());
+    assert_eq!(lib.title, "Store");
+    assert_eq!(lib.games.len(), 3);
+    assert_eq!(lib.selected, 2);
+    assert!(lib.can_go_forward());
+
+    // Back again restores Library; Forward returns to Store at selection = 2.
+    assert!(lib.go_back());
+    assert_eq!(lib.title, "Library");
+    assert!(!lib.can_go_back());
+    assert!(lib.go_forward());
+    assert_eq!(lib.title, "Store");
+    assert_eq!(lib.selected, 2);
+    assert!(lib.go_forward());
+    assert_eq!(lib.title, "Pub");
+    assert!(!lib.can_go_forward());
     Ok(())
 }

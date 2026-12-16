@@ -14,6 +14,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var session: GameSession?
   private var overlay: NSHostingView<GameOverlay>?
   private var overlayKeys: Any?
+  private var navMonitor: Any?
   private var menuAccessory: NSTitlebarAccessoryViewController?
   private let notices = SessionNotices()
   private let friends = FriendsPanel()
@@ -65,6 +66,35 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self, selector: #selector(refreshController), name: name, object: nil)
     }
     refreshController()
+    navMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .swipe]) {
+      [weak self] event in
+      guard let self, event.window === self.window, self.player == nil,
+        self.window.attachedSheet == nil, !self.settings.presented
+      else { return event }
+      switch event.type {
+      case .otherMouseDown:
+        if event.buttonNumber == 3 {
+          self.model.goBack()
+          return nil
+        }
+        if event.buttonNumber == 4 {
+          self.model.goForward()
+          return nil
+        }
+      case .swipe:
+        if event.deltaX > 0 {
+          self.model.goBack()
+          return nil
+        }
+        if event.deltaX < 0 {
+          self.model.goForward()
+          return nil
+        }
+      default:
+        break
+      }
+      return event
+    }
     if let pendingURL { openAddress(pendingURL) }
     if let value = argument("--open") {
       openAddress(value)
@@ -93,6 +123,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     settings.presented = true
   }
   @objc private func find() { if player == nil { toolbar.focus() } }
+  @objc private func navigateBack() {
+    if player == nil && window.attachedSheet == nil && !settings.presented { model.goBack() }
+  }
+  @objc private func navigateForward() {
+    if player == nil && window.attachedSheet == nil && !settings.presented { model.goForward() }
+  }
   private func argument(_ key: String) -> String? {
     let args = CommandLine.arguments
     guard let i = args.firstIndex(of: key), i + 1 < args.count else { return nil }
@@ -139,6 +175,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       edit.addItem(withTitle: name, action: NSSelectorFromString(action), keyEquivalent: key)
     }
     let view = section("View")
+    let backItem = view.addItem(withTitle: "Back", action: #selector(navigateBack), keyEquivalent: "[")
+    backItem.target = self
+    let fwdItem = view.addItem(
+      withTitle: "Forward", action: #selector(navigateForward), keyEquivalent: "]")
+    fwdItem.target = self
+    view.addItem(.separator())
     let full = view.addItem(
       withTitle: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)),
       keyEquivalent: "f")
@@ -177,7 +219,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     let count = model.page == nil ? model.filtered.count : model.listings.count
     if buttons & (1 << 21) != 0 {
-      model.home()
+      if model.canGoBack { model.goBack() } else { model.home() }
       return
     }
     guard count > 0 else { return }

@@ -2,6 +2,39 @@ import AppKit
 import Combine
 import SwiftUI
 
+private struct HistoryControls: View {
+  @ObservedObject var model: Library
+
+  var body: some View {
+    HStack(spacing: 2) {
+      navButton("chevron.left", label: "Back", hint: "Back (⌘[)", enabled: model.canGoBack) {
+        model.goBack()
+      }
+      navButton("chevron.right", label: "Forward", hint: "Forward (⌘])", enabled: model.canGoForward)
+      {
+        model.goForward()
+      }
+    }
+    .buttonStyle(.plain)
+    .fixedSize()
+  }
+
+  private func navButton(
+    _ symbol: String, label: String, hint: String, enabled: Bool, action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: 13, weight: .semibold))
+        .frame(width: 28, height: 28)
+        .foregroundStyle(.white.opacity(enabled ? 0.9 : 0.28))
+        .contentShape(Rectangle())
+    }
+    .disabled(!enabled)
+    .accessibilityLabel(label)
+    .help(hint)
+  }
+}
+
 private struct Destinations: View {
   @ObservedObject var model: Library
   private let accent = Color(red: 0.84, green: 1, blue: 0.47)
@@ -50,6 +83,7 @@ final class LibraryToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegate {
   private var query: AnyCancellable?
   let bar = NSToolbar(identifier: "IrisGamesLibrary")
   private let brand = NSToolbarItem.Identifier("brand")
+  private let historyNav = NSToolbarItem.Identifier("historyNav")
   private let destinations = NSToolbarItem.Identifier("games")
   private let find = NSToolbarItem.Identifier("search")
   private let activity = NSToolbarItem.Identifier("activity")
@@ -96,7 +130,7 @@ final class LibraryToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegate {
     toolbarDefaultItemIdentifiers(toolbar)
   }
   func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-    [brand, .flexibleSpace, destinations, .flexibleSpace, find, activity, add]
+    [brand, historyNav, .flexibleSpace, destinations, .flexibleSpace, find, activity, add]
   }
   func toolbar(
     _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
@@ -117,6 +151,12 @@ final class LibraryToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegate {
       logo.sizingOptions = [.intrinsicContentSize]
       item.view = logo
       item.visibilityPriority = .low
+    case historyNav:
+      item.label = "Back / Forward"
+      let nav = NSHostingView(rootView: HistoryControls(model: model))
+      nav.sizingOptions = [.intrinsicContentSize]
+      item.view = nav
+      item.visibilityPriority = .high
     case destinations:
       item.label = "Games"
       item.view = NSHostingView(rootView: Destinations(model: model))

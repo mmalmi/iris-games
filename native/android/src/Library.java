@@ -26,7 +26,23 @@ public final class Library extends Activity {
     // Folder staging is private to this process and has a single writer.
     private static final ExecutorService LOCAL = new ThreadPoolExecutor(1, 1, 15, TimeUnit.SECONDS,
         new ArrayBlockingQueue<Runnable>(1));
+    private static final class NavEntry {
+        final boolean browse;
+        final JSONObject data;
+        String filter;
+        int scrollY;
+        NavEntry(boolean browse, JSONObject data, String filter) {
+            this.browse = browse;
+            this.data = data;
+            this.filter = filter;
+            this.scrollY = 0;
+        }
+    }
     private final ArrayList<View> cards = new ArrayList<>();
+    private final ArrayList<NavEntry> history = new ArrayList<>();
+    private int historyIndex = -1;
+    private JSONObject cachedStore;
+    private JSONObject cachedLibrary;
     private TextView noMatch;
     private String filter = "";
     private Ui ui;
@@ -54,10 +70,76 @@ public final class Library extends Activity {
         loadLibrary();
         if (state == null) handleLink(getIntent());
     }
+    private boolean canGoBack() { return historyIndex > 0; }
+    private boolean canGoForward() { return historyIndex >= 0 && historyIndex + 1 < history.size(); }
+    private void saveCurrentNav() {
+        if (historyIndex >= 0 && historyIndex < history.size()) {
+            NavEntry cur = history.get(historyIndex);
+            cur.filter = filter;
+            cur.scrollY = scroll != null ? Math.max(0, scroll.getScrollY()) : 0;
+        }
+    }
+    private void pushNav(boolean browse, JSONObject data) {
+        saveCurrentNav();
+        if (historyIndex >= 0 && historyIndex + 1 < history.size()) {
+            history.subList(historyIndex + 1, history.size()).clear();
+        }
+        NavEntry entry = new NavEntry(browse, data, "");
+        history.add(entry);
+        if (history.size() > 40) history.remove(0);
+        historyIndex = history.size() - 1;
+        filter = "";
+        renderEntry(entry);
+    }
+    private void renderEntry(NavEntry entry) {
+        generation++;
+        filter = entry.filter;
+        try {
+            renderList(entry.browse, entry.data);
+            final int y = entry.scrollY;
+            scroll.post(() -> scroll.scrollTo(0, y));
+        } catch (Exception e) {
+            error(entry.browse, "Couldn’t read this view.");
+        }
+    }
+    private void goBack() {
+        if (!canGoBack()) return;
+        saveCurrentNav();
+        historyIndex--;
+        renderEntry(history.get(historyIndex));
+    }
+    private void goForward() {
+        if (!canGoForward()) return;
+        saveCurrentNav();
+        historyIndex++;
+        renderEntry(history.get(historyIndex));
+    }
     private void back() {
-        if (store) loadLibrary(); else finish();
+        if (canGoBack()) goBack();
+        else if (store) loadLibrary();
+        else finish();
     }
     @Override public void onBackPressed() { back(); }
+    @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_FORWARD) {
+            if (canGoForward()) { goForward(); return true; }
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_BUTTON_PRESS) {
+            int btn = event.getActionButton();
+            if (btn == MotionEvent.BUTTON_BACK) {
+                if (canGoBack()) goBack();
+                return true;
+            }
+            if (btn == MotionEvent.BUTTON_FORWARD) {
+                if (canGoForward()) goForward();
+                return true;
+            }
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         handleLink(intent);
@@ -87,13 +169,27 @@ public final class Library extends Activity {
         row.addView(mark, ui.dp(46), ui.dp(46));
         ui.gap(row, 6);
         row.addView(ui.label("Iris Games", 25, WHITE, true), new LinearLayout.LayoutParams(0, WRAP, 1));
+        if (canGoBack() || canGoForward()) {
+            Button backBtn = ui.button("‹", false, this::goBack);
+            backBtn.setEnabled(canGoBack());
+            backBtn.setAlpha(canGoBack() ? 1f : 0.35f);
+            backBtn.setContentDescription("Back");
+            row.addView(backBtn);
+            ui.gap(row, 4);
+            Button fwdBtn = ui.button("›", false, this::goForward);
+            fwdBtn.setEnabled(canGoForward());
+            fwdBtn.setAlpha(canGoForward() ? 1f : 0.35f);
+            fwdBtn.setContentDescription("Forward");
+            row.addView(fwdBtn);
+            ui.gap(row, 6);
+        }
         row.addView(ui.button("Add game", false, this::add));
         list.addView(row, MATCH, WRAP);
         ui.gap(list, 12);
         row = ui.box(true);
-        row.addView(ui.button("Library", !browse, this::loadLibrary), new LinearLayout.LayoutParams(0, WRAP, 1));
+        row.addView(ui.button("Library", !browse, this::openLibrary), new LinearLayout.LayoutParams(0, WRAP, 1));
         ui.gap(row, 8);
-        row.addView(ui.button("Store", browse, () -> lookup("")), new LinearLayout.LayoutParams(0, WRAP, 1));
+        row.addView(ui.button("Store", browse, this::openStore), new LinearLayout.LayoutParams(0, WRAP, 1));
         list.addView(row, MATCH, WRAP);
         ui.gap(list, 12);
         EditText search = new EditText(this);
@@ -178,6 +274,20 @@ public final class Library extends Activity {
             error(browse, "A request is already in progress. Try again shortly.");
         }
     }
+    private void openLibrary() {
+        if (cachedLibrary != null) {
+            pushNav(false, cachedLibrary);
+            return;
+        }
+        loadLibrary();
+    }
+    private void openStore() {
+        if (cachedStore != null) {
+            pushNav(true, cachedStore);
+            return;
+        }
+        lookup("");
+    }
     private void loadLibrary() {
         run(false, "Couldn’t open your library.", () -> {
             if (starter == null) starter = new Imports(this, null).install().getString("id");
@@ -224,10 +334,20 @@ public final class Library extends Activity {
     }
     private void content(boolean browse, JSONObject data) throws Exception {
         if (data.has("id")) {
-            loadLibrary();
+            cachedLibrary = null;
+            if (historyIndex >= 0 && historyIndex < history.size()) {
+                renderEntry(history.get(historyIndex));
+            } else {
+                loadLibrary();
+            }
             details(data);
             return;
         }
+        if (!browse) cachedLibrary = data;
+        else if (data.optString("path", "").isEmpty()) cachedStore = data;
+        pushNav(browse, data);
+    }
+    private void renderList(boolean browse, JSONObject data) throws Exception {
         header(browse);
         JSONArray games = data.getJSONArray("games");
         if (games.length() == 0) {
@@ -302,7 +422,25 @@ public final class Library extends Activity {
         action.setContentDescription((local ? "Play " : "Get ") + title);
         heading.addView(action);
         card.addView(heading, MATCH, WRAP);
-        if (!local) card.addView(ui.label(Ui.visible(item.optString("publisher"),"Publisher"), 14, MINT, false));
+        if (!local) {
+            TextView pub = ui.label(Ui.visible(item.optString("publisher"),"Publisher"), 14, MINT, false);
+            String path = item.optString("path");
+            if (path.startsWith("npub1") && path.length() >= 63) {
+                String npub = path.substring(0, 63);
+                pub.setOnClickListener(v -> lookup(npub));
+            }
+            card.addView(pub);
+        }
+        card.setOnClickListener(v -> {
+            if (!local) {
+                String path = item.optString("path");
+                if (!path.isEmpty()) lookup(path + "/play");
+            } else if (info.optBoolean("multiplayer")) {
+                details(item);
+            } else {
+                play(item, "");
+            }
+        });
         String description = Ui.visible((local ? info : item).optString("objective"), "");
         if (!description.isEmpty()) {
             ui.gap(card, 8);
