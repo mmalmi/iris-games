@@ -7,9 +7,10 @@ use super::chat::{
     decode_chat_ack, decode_chat_packet, encode_chat_ack, encode_chat_packet,
 };
 use super::codec::{self, Codec, half, packet};
-use super::voice::{
-    MAX_VOICE_INBOX, TYPE_VOICE, VoicePacket, VoiceRateLimiter, decode_voice_packet,
-    encode_voice_packet,
+use super::voice::{MAX_VOICE_INBOX, VoicePacket};
+use super::voice_mesh::{
+    PeerDirectoryEntry, SESSION_VOICE_PORT, TYPE_PEER_DIRECTORY, VoiceAction, VoiceMesh,
+    decode_peer_directory, encode_peer_directory, peer_identity_from_xonly,
 };
 use super::{
     ControlOut, Inbox, MAX_MESH_PEERS, MAX_MESSAGE, MAX_PEERS, PORT, PeerInfo, Status,
@@ -119,12 +120,16 @@ pub(super) struct Room<'a> {
     chat_log: Arc<Mutex<ChatLog>>,
     voice_inbox: Arc<Mutex<VecDeque<VoicePacket>>>,
     chat_queue: SessionChatQueue,
-    voice_limiter: VoiceRateLimiter,
+    voice_mesh: VoiceMesh,
+    voice_peer_ids: HashMap<u16, [u8; 32]>,
+    voice_direct_targets: Vec<PeerIdentity>,
+    last_voice_tick: Instant,
     speaking_peers: HashMap<u16, Instant>,
     epoch_start: Instant,
     tag: [u8; 16],
     tag_hex: String,
     local_addr: String,
+    local_xonly: [u8; 32],
     host: Option<PeerIdentity>,
     peers: Vec<Peer>,
     next_id: u16,
@@ -158,11 +163,16 @@ impl<'a> Room<'a> {
         host: Option<PeerIdentity>,
         tag: [u8; 16],
         local_addr: String,
+        local_secret: [u8; 32],
+        local_xonly: [u8; 32],
         world: Option<World>,
         options: RoomOptions,
         allowed: Option<AllowedPeers>,
     ) -> Self {
         let tag_hex = hex::encode(tag);
+        let is_mobile = cfg!(target_os = "android") || cfg!(target_os = "ios");
+        let is_game_host = host.is_none() && world.as_ref().is_none_or(|w| w.elected);
+        let voice_mesh = VoiceMesh::new(&tag_hex, local_secret, local_xonly, is_game_host, is_mobile);
         let host_proof = if host.is_none() && world.is_none() {
             options
                 .keys
@@ -179,12 +189,16 @@ impl<'a> Room<'a> {
             chat_log,
             voice_inbox,
             chat_queue: SessionChatQueue::default(),
-            voice_limiter: VoiceRateLimiter::default(),
+            voice_mesh,
+            voice_peer_ids: HashMap::new(),
+            voice_direct_targets: Vec::new(),
+            last_voice_tick: Instant::now(),
             speaking_peers: HashMap::new(),
             epoch_start: Instant::now(),
             tag,
             tag_hex,
             local_addr,
+            local_xonly,
             host,
             peers: Vec::new(),
             next_id: 1,
@@ -337,6 +351,72 @@ impl<'a> Room<'a> {
         }
     }
 
+    async fn send_peer_directory_to(&self, to: PeerIdentity) {
+        let to_xonly = to.pubkey_bytes();
+        let mut entries = Vec::with_capacity(self.peers.len() + 1);
+        entries.push(PeerDirectoryEntry {
+            peer_id: 0,
+            xonly: self.local_xonly,
+        });
+        for p in &self.peers {
+            if p.key.pubkey_bytes() != to_xonly {
+                entries.push(PeerDirectoryEntry {
+                    peer_id: p.id,
+                    xonly: p.key.pubkey_bytes(),
+                });
+            }
+        }
+        for pkt in encode_peer_directory(&self.tag, &entries, false) {
+            let _ = self.endpoint.send_datagram(to, PORT, PORT, pkt).await;
+        }
+    }
+
+    async fn broadcast_peer_directory_entry(&self, peer_id: u16, xonly: [u8; 32], remove: bool) {
+        let packets = encode_peer_directory(&self.tag, &[PeerDirectoryEntry { peer_id, xonly }], remove);
+        for p in &self.peers {
+            if p.key.pubkey_bytes() != xonly {
+                for pkt in &packets {
+                    let _ = self
+                        .endpoint
+                        .send_datagram(p.key, PORT, PORT, pkt.clone())
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn execute_voice_actions(&mut self, actions: Vec<VoiceAction>) {
+        let mut need_direct_update = false;
+        for action in actions {
+            match action {
+                VoiceAction::SendDatagram { to, payload } => {
+                    let _ = self
+                        .endpoint
+                        .send_datagram(to, SESSION_VOICE_PORT, SESSION_VOICE_PORT, payload)
+                        .await;
+                }
+                VoiceAction::DeliverVoice(pkt) => {
+                    self.record_speaking(pkt.peer_id);
+                    self.push_voice_packet(pkt);
+                }
+                VoiceAction::TryDirect(peer) => {
+                    let _ = self.endpoint.register_peer_identity(peer).await;
+                    if !self
+                        .voice_direct_targets
+                        .iter()
+                        .any(|p| p.pubkey_bytes() == peer.pubkey_bytes())
+                    {
+                        self.voice_direct_targets.push(peer);
+                        need_direct_update = true;
+                    }
+                }
+            }
+        }
+        if need_direct_update {
+            self.try_direct().await;
+        }
+    }
+
     async fn admit_host_peer(&mut self, key: PeerIdentity, pubkey: Option<String>) -> Result<()> {
         let existing = self
             .peers
@@ -370,7 +450,13 @@ impl<'a> Room<'a> {
         self.control(key, WELCOME, &welcome).await;
         if existing.is_none() {
             self.send_ping(idx).await;
+            let now_ms = self.now_ms();
+            let acts = self.voice_mesh.admit_peer(peer_id, key.pubkey_bytes(), now_ms);
+            self.execute_voice_actions(acts).await;
+            self.broadcast_peer_directory_entry(peer_id, key.pubkey_bytes(), false)
+                .await;
         }
+        self.send_peer_directory_to(key).await;
         if self.world.is_none() {
             self.send_roster_to(key).await;
             self.broadcast_roster().await;
@@ -385,6 +471,10 @@ impl<'a> Room<'a> {
         mut stop: oneshot::Receiver<()>,
     ) -> Result<()> {
         let receiver = self.endpoint.register_service_receiver(PORT).await?;
+        let voice_receiver = self
+            .endpoint
+            .register_service_receiver(SESSION_VOICE_PORT)
+            .await?;
         if let Some(world) = self.world.as_mut() {
             world.start()?;
             if !world.elected {
@@ -403,6 +493,7 @@ impl<'a> Room<'a> {
             self.spawn_announce(false);
         }
         let mut batch = Vec::new();
+        let mut voice_batch = Vec::new();
         let mut timer = tokio::time::interval(Duration::from_millis(100));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -422,6 +513,20 @@ impl<'a> Room<'a> {
                     for message in batch.drain(..) {
                         if message.source_port==PORT && message.destination_port==PORT {
                             self.dispatch(message.source_peer,message.data.as_slice()).await?;
+                        }
+                    }
+                },
+                vn = voice_receiver.recv_batch_into(&mut voice_batch, 32) => {
+                    vn.context("Voice mesh service stopped.")?;
+                    let now_ms = self.now_ms();
+                    for message in voice_batch.drain(..) {
+                        if message.source_port == SESSION_VOICE_PORT && message.destination_port == SESSION_VOICE_PORT {
+                            let acts = self.voice_mesh.on_datagram(
+                                message.source_peer.pubkey_bytes(),
+                                message.data.as_slice(),
+                                now_ms,
+                            );
+                            self.execute_voice_actions(acts).await;
                         }
                     }
                 }
@@ -469,6 +574,20 @@ impl<'a> Room<'a> {
     }
 
     async fn handle_control_out(&mut self, cmd: ControlOut) {
+        let now_ms = self.now_ms();
+        match cmd {
+            ControlOut::VoiceListen(enabled) => {
+                let acts = self.voice_mesh.set_listen_enabled(enabled, now_ms);
+                self.execute_voice_actions(acts).await;
+                return;
+            }
+            ControlOut::VoiceSpeakArmed(armed) => {
+                let acts = self.voice_mesh.set_speak_armed(armed, now_ms);
+                self.execute_voice_actions(acts).await;
+                return;
+            }
+            _ => {}
+        }
         if self.peers.is_empty() {
             return;
         }
@@ -505,29 +624,12 @@ impl<'a> Room<'a> {
             }
             ControlOut::Voice {
                 bytes,
-                seq,
                 timestamp_ms,
             } => {
-                let peer_id = if status.role == 1 {
-                    0
-                } else {
-                    (status.peer_id & 0xffff) as u16
-                };
-                let Some(pkt) = encode_voice_packet(&self.tag, peer_id, seq, timestamp_ms, &bytes)
-                else {
-                    return;
-                };
-                if let Some(host) = self.host {
-                    let _ = self.endpoint.send_datagram(host, PORT, PORT, pkt).await;
-                } else {
-                    for peer in &self.peers {
-                        let _ = self
-                            .endpoint
-                            .send_datagram(peer.key, PORT, PORT, pkt.clone())
-                            .await;
-                    }
-                }
+                let acts = self.voice_mesh.send_voice(&bytes, timestamp_ms, now_ms);
+                self.execute_voice_actions(acts).await;
             }
+            ControlOut::VoiceListen(_) | ControlOut::VoiceSpeakArmed(_) => {}
         }
     }
 
@@ -561,9 +663,15 @@ impl<'a> Room<'a> {
                         return Ok(());
                     }
                     let idx = self.peers.len();
-                    self.add(from.unwrap(), self.next_id, None)?;
+                    let assigned = self.next_id;
+                    self.add(from.unwrap(), assigned, None)?;
                     self.next_id += 1;
                     self.send_ping(idx).await;
+                    let now_ms = self.now_ms();
+                    let acts = self
+                        .voice_mesh
+                        .admit_peer(assigned, from.unwrap().pubkey_bytes(), now_ms);
+                    self.execute_voice_actions(acts).await;
                     self.try_direct().await;
                 }
                 if kind == HELLO || index.is_none() {
@@ -635,6 +743,11 @@ impl<'a> Room<'a> {
                             s.connected = true;
                             s.detail = "Connected".into();
                         });
+                        let now_ms = self.now_ms();
+                        let mut acts = self.voice_mesh.set_local_role(false, assigned, now_ms);
+                        acts.extend(self.voice_mesh.admit_peer(0, host.pubkey_bytes(), now_ms));
+                        self.voice_peer_ids.insert(0, host.pubkey_bytes());
+                        self.execute_voice_actions(acts).await;
                         if let Some(keys) = &self.keys
                             && self.world.is_none()
                             && let Ok(ev) = sign_identity_proof(
@@ -776,8 +889,39 @@ impl<'a> Room<'a> {
                 }
                 self.sync_roster();
             }
+            TYPE_PEER_DIRECTORY if self.host.is_some() => {
+                if let Some(dir) = decode_peer_directory(body) {
+                    let now_ms = self.now_ms();
+                    let mut acts = Vec::new();
+                    for entry in dir.entries {
+                        if entry.xonly == self.local_xonly {
+                            continue;
+                        }
+                        if dir.remove {
+                            self.voice_peer_ids.remove(&entry.peer_id);
+                            self.voice_direct_targets
+                                .retain(|p| p.pubkey_bytes() != entry.xonly);
+                            acts.extend(self.voice_mesh.remove_peer(&entry.xonly, now_ms));
+                        } else {
+                            if let Some(pid) = peer_identity_from_xonly(&entry.xonly) {
+                                let _ = self.endpoint.register_peer_identity(pid).await;
+                            }
+                            self.voice_peer_ids.insert(entry.peer_id, entry.xonly);
+                            acts.extend(self.voice_mesh.admit_peer(entry.peer_id, entry.xonly, now_ms));
+                        }
+                    }
+                    self.execute_voice_actions(acts).await;
+                }
+            }
             PEER_LEFT if self.host.is_some() && self.world.is_none() && body.len() >= 2 => {
                 let pid = half(body);
+                if let Some(xonly) = self.voice_peer_ids.remove(&pid) {
+                    self.voice_direct_targets
+                        .retain(|p| p.pubkey_bytes() != xonly);
+                    let now_ms = self.now_ms();
+                    let acts = self.voice_mesh.remove_peer(&xonly, now_ms);
+                    self.execute_voice_actions(acts).await;
+                }
                 if self.client_roster.remove(&pid).is_some() {
                     self.sync_roster();
                 }
@@ -945,58 +1089,6 @@ impl<'a> Room<'a> {
                     }
                 }
             }
-            TYPE_VOICE => {
-                let Some(decoded) = decode_voice_packet(body) else {
-                    return Ok(());
-                };
-                let from_addr = xonly_addr(key);
-                let now_ms = self.now_ms();
-                if self.host.is_some() {
-                    let my_id = (self.status.borrow().peer_id & 0xffff) as u16;
-                    if decoded.peer_id == my_id {
-                        return Ok(());
-                    }
-                    let rate_key = format!("{from_addr}:{}", decoded.peer_id);
-                    if !self.voice_limiter.allow(&rate_key, now_ms) {
-                        return Ok(());
-                    }
-                    self.record_speaking(decoded.peer_id);
-                    self.push_voice_packet(decoded);
-                } else {
-                    if !self.voice_limiter.allow(&from_addr, now_ms) {
-                        return Ok(());
-                    }
-                    let peer_id = self.peers[index].id;
-                    let is_mesh = self.world.as_ref().is_some_and(|w| !w.elected);
-                    let auth_pkt = VoicePacket {
-                        peer_id,
-                        seq: decoded.seq,
-                        timestamp_ms: decoded.timestamp_ms,
-                        bytes: decoded.bytes,
-                    };
-                    self.record_speaking(peer_id);
-                    self.push_voice_packet(auth_pkt.clone());
-                    if !is_mesh
-                        && self.peers.len() > 1
-                        && let Some(relay) = encode_voice_packet(
-                            &self.tag,
-                            peer_id,
-                            auth_pkt.seq,
-                            auth_pkt.timestamp_ms,
-                            &auth_pkt.bytes,
-                        )
-                    {
-                        for other in &self.peers {
-                            if other.key.pubkey_bytes() != key.pubkey_bytes() {
-                                let _ = self
-                                    .endpoint
-                                    .send_datagram(other.key, PORT, PORT, relay.clone())
-                                    .await;
-                            }
-                        }
-                    }
-                }
-            }
             codec::DATA if (1..=901).contains(&body.len()) => {
                 let peer_id = self.peers[index].id;
                 self.inbox
@@ -1045,13 +1137,22 @@ impl<'a> Room<'a> {
         let peer = self.peers.swap_remove(index);
         let addr = xonly_addr(peer.key);
         self.chat_queue.drop_peer(&addr);
-        self.voice_limiter.drop_peer(&addr);
+        self.voice_direct_targets
+            .retain(|p| p.pubkey_bytes() != peer.key.pubkey_bytes());
+        let now_ms = self.now_ms();
+        let acts = self.voice_mesh.remove_peer(&peer.key.pubkey_bytes(), now_ms);
+        self.execute_voice_actions(acts).await;
         if self.speaking_peers.remove(&peer.id).is_some() {
             self.sync_speaking();
         }
         self.inbox.lock().unwrap().push(peer.id, 2, 0, &[])?;
         self.sync_roster();
         self.try_direct().await;
+        let elected_host = self.host.is_none() && self.world.as_ref().is_some_and(|w| w.elected);
+        if elected_host {
+            self.broadcast_peer_directory_entry(peer.id, peer.key.pubkey_bytes(), true)
+                .await;
+        }
         if let Some(world) = &mut self.world {
             world.lost(peer.key);
             if self.host.take().is_some() {
@@ -1128,7 +1229,7 @@ impl<'a> Room<'a> {
 
     async fn try_direct(&self) {
         let links = self.endpoint.peers().await.unwrap_or_default();
-        let peers = self
+        let mut peers = self
             .peers
             .iter()
             .map(|peer| {
@@ -1153,6 +1254,31 @@ impl<'a> Room<'a> {
                 config
             })
             .collect::<Vec<_>>();
+        // Authorize direct paths for admitted voice-mesh peers/helpers without duplicating game peers.
+        for vp in self.voice_mesh.peer_identities() {
+            if self
+                .peers
+                .iter()
+                .any(|p| p.key.pubkey_bytes() == vp.pubkey_bytes())
+            {
+                continue;
+            }
+            let direct_udp = links.iter().any(|link| {
+                link.connected
+                    && link.pubkey_bytes() == vp.pubkey_bytes()
+                    && link.transport_type.as_deref() == Some("udp")
+            });
+            let initiate = self
+                .voice_direct_targets
+                .iter()
+                .any(|t| t.pubkey_bytes() == vp.pubkey_bytes());
+            let mut config = PeerConfig::new(vp.npub(), "webrtc", vp.pubkey_full().to_string());
+            if !initiate || direct_udp {
+                config.connect_policy = ConnectPolicy::Manual;
+                config.auto_reconnect = false;
+            }
+            peers.push(config);
+        }
         // Removing a world peer must also stop background direct retries.
         let _ = self.endpoint.update_peers(peers).await;
     }
@@ -1216,6 +1342,12 @@ impl<'a> Room<'a> {
         self.try_direct().await;
         self.next_id = 1;
         self.host = winner;
+        let now_ms = self.now_ms();
+        let mut acts = self.voice_mesh.set_local_role(hosting, 0, now_ms);
+        if let Some(h) = winner {
+            acts.extend(self.voice_mesh.admit_peer(0, h.pubkey_bytes(), now_ms));
+        }
+        self.execute_voice_actions(acts).await;
         self.last_hello = None;
         self.started = Instant::now();
         self.status.send_modify(|s| {
@@ -1235,6 +1367,11 @@ impl<'a> Room<'a> {
     async fn tick(&mut self) -> Result<()> {
         self.tick_world().await?;
         let now_ms = self.now_ms();
+        if self.last_voice_tick.elapsed() >= Duration::from_secs(2) {
+            self.last_voice_tick = Instant::now();
+            let acts = self.voice_mesh.tick(now_ms);
+            self.execute_voice_actions(acts).await;
+        }
         let chat_retries = self.chat_queue.poll_retransmits(now_ms);
         for (target_addr, pkt) in chat_retries {
             if let Some(peer) = self.peers.iter().find(|p| xonly_addr(p.key) == target_addr) {
@@ -1357,6 +1494,14 @@ impl<'a> Room<'a> {
                         routes.push(label);
                     }
                 }
+                let any_direct = self.peers.iter().any(|p| p.direct == Some(true))
+                    || links.iter().any(|l| {
+                        l.connected
+                            && matches!(l.transport_type.as_deref(), Some("webrtc" | "udp" | "tcp"))
+                    });
+                let now_ms = self.now_ms();
+                let acts = self.voice_mesh.set_local_direct(any_direct, now_ms);
+                self.execute_voice_actions(acts).await;
                 let detail = routes.join(" + ");
                 self.status.send_modify(|s| s.detail = detail);
                 if !changed.is_empty() {
@@ -1373,6 +1518,9 @@ impl<'a> Room<'a> {
     }
 
     pub async fn close(&mut self) {
+        let now_ms = self.now_ms();
+        let leave_acts = self.voice_mesh.close_packets(now_ms);
+        self.execute_voice_actions(leave_acts).await;
         if let Some(world) = self.world.as_mut() {
             let _ = world.publish(false, true);
         }

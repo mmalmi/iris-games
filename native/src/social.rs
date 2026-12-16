@@ -901,6 +901,17 @@ mod tests {
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
+        struct VoiceMeshVector {
+            port: u16,
+            peer_directory_type: u8,
+            tag_hex: String,
+            peer_id: u16,
+            addr_hex: String,
+            expected_peer_directory_hex: String,
+            expected_room_tag8_hex: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Vectors {
             constants: Constants,
             valid_links: Vec<ValidLink>,
@@ -910,6 +921,7 @@ mod tests {
             diversity: DiversityCase,
             session_chat: SessionChatVector,
             session_voice: SessionVoiceVector,
+            voice_mesh: VoiceMeshVector,
         }
 
         let vectors: Vectors =
@@ -1043,6 +1055,34 @@ mod tests {
         assert_eq!(vdec.seq, v.seq);
         assert_eq!(vdec.timestamp_ms, v.timestamp_ms);
         assert_eq!(hex::encode(&vdec.bytes), v.opus_hex);
+
+        let m = &vectors.voice_mesh;
+        assert_eq!(crate::net::voice_mesh::SESSION_VOICE_PORT, m.port);
+        assert_eq!(
+            crate::net::voice_mesh::TYPE_PEER_DIRECTORY,
+            m.peer_directory_type
+        );
+        let dir_tag: [u8; 16] = hex::decode(&m.tag_hex).unwrap().try_into().unwrap();
+        let addr_bytes: [u8; 32] = hex::decode(&m.addr_hex).unwrap().try_into().unwrap();
+        let dir_pkts = crate::net::voice_mesh::encode_peer_directory(
+            &dir_tag,
+            &[crate::net::voice_mesh::PeerDirectoryEntry {
+                peer_id: m.peer_id,
+                xonly: addr_bytes,
+            }],
+            false,
+        );
+        assert_eq!(dir_pkts.len(), 1);
+        assert_eq!(hex::encode(&dir_pkts[0]), m.expected_peer_directory_hex);
+        let dir_dec = crate::net::voice_mesh::decode_peer_directory(&dir_pkts[0][17..]).unwrap();
+        assert!(!dir_dec.remove);
+        assert_eq!(dir_dec.entries.len(), 1);
+        assert_eq!(dir_dec.entries[0].peer_id, m.peer_id);
+        assert_eq!(dir_dec.entries[0].xonly, addr_bytes);
+        assert_eq!(
+            hex::encode(crate::net::voice_mesh::compute_room_tag(&m.tag_hex)),
+            m.expected_room_tag8_hex
+        );
     }
 
     #[test]

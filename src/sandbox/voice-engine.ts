@@ -45,6 +45,7 @@ export interface SessionVoiceEngine {
 }
 
 interface PeerDecoderState {
+  slot: number
   decoder?: AudioDecoder
   lastSeq?: number
   nextPlayTime: number
@@ -84,11 +85,22 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
 
   // Inbound state
   let playCtx: AudioContext | undefined
+  let playWorklet: AudioWorkletNode | undefined
+  let playWorkletLoading = false
   let playbackBlocked = false
   let unsupportedDecodeWarned = false
   const peers = new Map<number, PeerDecoderState>()
   const activeSpeakers = new Set<number>()
   let pruneTimer: ReturnType<typeof setInterval> | undefined
+
+  function allocSlot(): number {
+    let used = 0
+    for (const p of peers.values()) used |= 1 << p.slot
+    for (let i = 0; i < MAX_ACTIVE_SPEAKERS; i++) {
+      if ((used & (1 << i)) === 0) return i
+    }
+    return 0
+  }
 
   function setLocalTalking(next: boolean) {
     if (localTalking === next) return
@@ -121,6 +133,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         }
         if (now - state.lastPacketMs > SPEAKER_IDLE_MS) {
           if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
+          playWorklet?.port.postMessage({ slot: state.slot, reset: true })
           peers.delete(peerId)
         }
       }
@@ -176,6 +189,15 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
 
   function teardownInbound() {
     setPlaybackBlocked(false)
+    playWorkletLoading = false
+    try {
+      playWorklet?.port.postMessage('close')
+    } catch {
+      /* ignore */
+    }
+    playWorklet?.port.close()
+    playWorklet?.disconnect()
+    playWorklet = undefined
     for (const state of peers.values()) {
       if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
     }
@@ -203,6 +225,13 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         return
       }
       setPlaybackBlocked(false)
+      // Prefer the AudioWorklet ring-buffer mixer (zero AudioBuffer/BufferSource allocations per frame).
+      if (playWorklet && frame.sampleRate === OPUS_CONFIG.sampleRate) {
+        const pcm = new Float32Array(frame.numberOfFrames)
+        frame.copyTo(pcm, { planeIndex: 0, format: 'f32-planar' })
+        playWorklet.port.postMessage({ slot: state.slot, pcm }, [pcm.buffer])
+        return
+      }
       const now = playCtx.currentTime
       if (state.nextPlayTime > now + 0.18) return
       const buffer = playCtx.createBuffer(1, frame.numberOfFrames, frame.sampleRate)
@@ -216,6 +245,30 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     } finally {
       frame.close()
     }
+  }
+
+  function ensurePlayWorklet(ctx: AudioContext) {
+    if (playWorklet || playWorkletLoading || !ctx.audioWorklet || !globalThis.AudioWorkletNode) return
+    playWorkletLoading = true
+    void import('./voice-playback-worklet.js?worker&url')
+      .then(async ({ default: workletUrl }) => {
+        if (closed || !listenEnabled || playCtx !== ctx) return
+        await ctx.audioWorklet.addModule(workletUrl)
+        if (closed || !listenEnabled || playCtx !== ctx) return
+        const node = new AudioWorkletNode(ctx, 'voice-mixer', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        })
+        node.connect(ctx.destination)
+        playWorklet = node
+      })
+      .catch(() => {
+        /* Fall back gracefully to BufferSource playback if worklet unavailable. */
+      })
+      .finally(() => {
+        playWorkletLoading = false
+      })
   }
 
   function ensurePlayContext(): AudioContext | undefined {
@@ -234,6 +287,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
           if (playCtx === ctx && ctx.state === 'running') setPlaybackBlocked(false)
         }
         playCtx = ctx
+        ensurePlayWorklet(ctx)
       } catch {
         return undefined
       }
@@ -274,9 +328,20 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     if (outboundStarting) return true
     outboundStarting = true
     try {
-      const encConfig = { ...OPUS_CONFIG, bitrate: VOICE_BITRATE }
-      if (!globalThis.AudioEncoder || !(await AudioEncoder.isConfigSupported(encConfig)).supported) {
+      const baseConfig = { ...OPUS_CONFIG, bitrate: VOICE_BITRATE }
+      const dtxConfig = {
+        ...baseConfig,
+        opus: { signal: 'voice', usedtx: true, frameDuration: 20000 },
+      }
+      if (!globalThis.AudioEncoder) {
         throw new Error('Voice chat needs a browser with Opus encoding.')
+      }
+      let encConfig: AudioEncoderConfig = dtxConfig
+      if (!(await AudioEncoder.isConfigSupported(dtxConfig).catch(() => ({ supported: false }))).supported) {
+        if (!(await AudioEncoder.isConfigSupported(baseConfig)).supported) {
+          throw new Error('Voice chat needs a browser with Opus encoding.')
+        }
+        encConfig = baseConfig
       }
       const stream = await acquireMic('voice', {
         muted: false,
@@ -306,7 +371,8 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
       encoder = new AudioEncoder({
         output(chunk) {
           if (closed || !speakEnabled) return
-          if (chunk.byteLength === 0 || chunk.byteLength > MAX_VOICE_BYTES) return
+          // Suppress Opus DTX comfort-noise/silence stubs (<= 2B) so pauses use 0 bytes/sec.
+          if (chunk.byteLength <= 2 || chunk.byteLength > MAX_VOICE_BYTES) return
           const bytes = new Uint8Array(chunk.byteLength)
           chunk.copyTo(bytes)
           const seq = outSeq++ >>> 0
@@ -472,18 +538,22 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
           if (oldestId !== undefined) {
             const dropped = peers.get(oldestId)
             if (dropped?.decoder && dropped.decoder.state !== 'closed') dropped.decoder.close()
+            if (dropped) playWorklet?.port.postMessage({ slot: dropped.slot, reset: true })
             peers.delete(oldestId)
             activeSpeakers.delete(oldestId)
           }
         }
-        state = { nextPlayTime: 0, lastPacketMs: now }
+        state = { slot: allocSlot(), nextPlayTime: 0, lastPacketMs: now }
         peers.set(packet.peerId, state)
       }
       const resetWindow =
         state.lastSeq !== undefined &&
         (now - state.lastPacketMs > 1200 || (state.lastSeq > 32 && packet.seq < 16))
       if (state.lastSeq !== undefined && ((packet.seq - state.lastSeq) | 0) <= 0 && !resetWindow) return
-      if (resetWindow) state.nextPlayTime = 0
+      if (resetWindow) {
+        state.nextPlayTime = 0
+        playWorklet?.port.postMessage({ slot: state.slot, reset: true })
+      }
       state.lastSeq = packet.seq
       state.lastPacketMs = now
       if (ctx.state !== 'running') setPlaybackBlocked(true)

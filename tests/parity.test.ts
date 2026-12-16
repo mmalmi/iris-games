@@ -17,9 +17,14 @@ import {
   encodeChatAck,
   encodeChatPacket,
 } from '../src/sandbox/session-chat.ts'
+import { computeRoomTag } from '@iris/calls/protocolV4'
 import {
+  SESSION_VOICE_PORT,
+  TYPE_PEER_DIRECTORY,
   TYPE_VOICE,
+  decodePeerDirectory,
   decodeVoicePacket,
+  encodePeerDirectory,
   encodeVoicePacket,
 } from '../src/sandbox/session-voice.ts'
 import { searchAddress } from '../src/search-address.ts'
@@ -86,6 +91,15 @@ interface ParityVectors {
     timestampMs: number
     opusHex: string
     expectedPacketHex: string
+  }
+  voiceMesh: {
+    port: number
+    peerDirectoryType: number
+    tagHex: string
+    peerId: number
+    addrHex: string
+    expectedPeerDirectoryHex: string
+    expectedRoomTag8Hex: string
   }
 }
 
@@ -191,4 +205,17 @@ test('web session chat and voice wire formats match shared web/native parity vec
   assert.equal(vdec.seq, v.seq)
   assert.equal(vdec.timestampMs, v.timestampMs)
   assert.equal(Buffer.from(vdec.bytes).toString('hex'), v.opusHex)
+
+  const m = vectors.voiceMesh
+  assert.equal(SESSION_VOICE_PORT, m.port)
+  assert.equal(TYPE_PEER_DIRECTORY, m.peerDirectoryType)
+  const dirTag = Uint8Array.from(Buffer.from(m.tagHex, 'hex'))
+  const dirPackets = encodePeerDirectory(dirTag, [{ peerId: m.peerId, addr: m.addrHex }], false)
+  assert.equal(dirPackets.length, 1)
+  assert.equal(Buffer.from(dirPackets[0]).toString('hex'), m.expectedPeerDirectoryHex)
+  const dirDec = decodePeerDirectory(dirPackets[0].subarray(17))
+  assert.ok(dirDec)
+  assert.equal(dirDec.remove, false)
+  assert.deepEqual(dirDec.entries, [{ peerId: m.peerId, addr: m.addrHex }])
+  assert.equal(Buffer.from(computeRoomTag(m.tagHex)).toString('hex'), m.expectedRoomTag8Hex)
 })

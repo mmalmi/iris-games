@@ -172,5 +172,14 @@
     "timestampMs": 123456,
     "opusHex": "f8fffe01020304",
     "expectedPacketHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a1307002a00000040e20100f8fffe01020304"
+  },
+  "voiceMesh": {
+    "port": 39515,
+    "peerDirectoryType": 20,
+    "tagHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "peerId": 3,
+    "addrHex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "expectedPeerDirectoryHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a140003001111111111111111111111111111111111111111111111111111111111111111",
+    "expectedRoomTag8Hex": "3498b08419231f48"
   }
 }

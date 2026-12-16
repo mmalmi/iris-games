@@ -22,6 +22,7 @@ mod codec;
 mod room;
 pub mod roster;
 pub mod voice;
+pub mod voice_mesh;
 mod world;
 pub use announce::{Access, HostOptions, JoinOptions};
 pub use chat::ChatMessage;
@@ -86,9 +87,10 @@ pub(crate) enum ControlOut {
     },
     Voice {
         bytes: Vec<u8>,
-        seq: u32,
         timestamp_ms: u32,
     },
+    VoiceListen(bool),
+    VoiceSpeakArmed(bool),
 }
 
 pub struct Session {
@@ -354,6 +356,8 @@ impl Session {
         config: Config,
     ) -> Result<Self> {
         let max_players = room_opts.max_players.clone();
+        let local_secret = identity.keypair().secret_key().secret_bytes();
+        let local_xonly = identity.pubkey_bytes();
         let local_full = identity.pubkey_full().to_string();
         let local_addr = local_full.get(2..).unwrap_or(&local_full).to_owned();
         let (sender, status) = watch::channel(initial);
@@ -394,8 +398,19 @@ impl Session {
                         .await
                         .context("Could not start multiplayer.")?;
                     let mut room = room::Room::new(
-                        &endpoint, &sender, received, room_chat, room_voice, host, tag, local_addr,
-                        world, room_opts, allowed,
+                        &endpoint,
+                        &sender,
+                        received,
+                        room_chat,
+                        room_voice,
+                        host,
+                        tag,
+                        local_addr,
+                        local_secret,
+                        local_xonly,
+                        world,
+                        room_opts,
+                        allowed,
                     );
                     let result = room.run(outgoing, control_rx, closed).await;
                     room.close().await;
@@ -500,7 +515,7 @@ impl Session {
         self.chat_log.lock().unwrap().snapshot()
     }
 
-    pub fn send_voice(&self, opus_bytes: &[u8], seq: u32, timestamp_ms: u32) {
+    pub fn send_voice(&self, opus_bytes: &[u8], _seq: u32, timestamp_ms: u32) {
         if opus_bytes.is_empty() || opus_bytes.len() > voice::MAX_VOICE_BYTES {
             return;
         }
@@ -510,7 +525,6 @@ impl Session {
         }
         let _ = self.control_tx.try_send(ControlOut::Voice {
             bytes: opus_bytes.to_vec(),
-            seq,
             timestamp_ms,
         });
     }
@@ -518,6 +532,14 @@ impl Session {
     pub fn drain_voice(&self) -> Vec<VoicePacket> {
         let mut inbox = self.voice_inbox.lock().unwrap();
         inbox.drain(..).collect()
+    }
+
+    pub fn set_voice_listen(&self, enabled: bool) {
+        let _ = self.control_tx.try_send(ControlOut::VoiceListen(enabled));
+    }
+
+    pub fn set_voice_speak_armed(&self, armed: bool) {
+        let _ = self.control_tx.try_send(ControlOut::VoiceSpeakArmed(armed));
     }
 }
 

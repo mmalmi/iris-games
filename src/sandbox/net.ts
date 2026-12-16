@@ -1,5 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js'
+import type { FipsIdentity } from '@fips/core'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { isHexPubkey, type SessionAccess, type SessionAdmission } from '../publisher-trust.ts'
 import { decodeJoinToken, encodeJoinToken, extractHashParam } from '../haps-address.ts'
@@ -28,14 +29,26 @@ import {
   type SessionChatMessage,
 } from './session-chat.ts'
 import {
+  SESSION_VOICE_PORT,
+  TYPE_PEER_DIRECTORY,
   TYPE_VOICE,
-  VoiceRateLimiter,
-  decodeVoicePacket,
-  encodeVoicePacket,
+  decodePeerDirectory,
+  encodePeerDirectory,
+  type PeerDirectoryEntry,
   type SessionVoicePacket,
 } from './session-voice.ts'
+import { SessionVoiceMesh, type SessionVoiceMeshMetrics } from './voice-mesh.ts'
 
-export { TYPE_CHAT, TYPE_CHAT_ACK, TYPE_VOICE, type SessionChatMessage, type SessionVoicePacket }
+export {
+  SESSION_VOICE_PORT,
+  TYPE_CHAT,
+  TYPE_CHAT_ACK,
+  TYPE_PEER_DIRECTORY,
+  TYPE_VOICE,
+  type SessionChatMessage,
+  type SessionVoiceMeshMetrics,
+  type SessionVoicePacket,
+}
 
 export type JoinTarget = { kind: 'fips'; peer: string; secret: string }
 
@@ -103,6 +116,10 @@ export type NetSession = {
   sendOutbox(messages: NetOutMessage[] | ArrayBuffer): void
   sendChat?(text: string, displayName?: string): SessionChatMessage | null
   sendVoice?(opusBytes: Uint8Array, seq: number, timestampMs: number): void
+  setVoiceListen?(enabled: boolean): void
+  setVoiceSpeakArmed?(armed: boolean): void
+  setVoiceBackground?(background: boolean): void
+  getVoiceMetrics?(): SessionVoiceMeshMetrics | undefined
   getLinkStats?(): NetLinkStats
   close(): void
 }
@@ -412,12 +429,57 @@ export class ReliableCodec {
 export type RawLink = {
   localAddr: string
   peerFull?: string
+  identity?: FipsIdentity
   rememberPeerFull?(peerFull: string): void
   tryDirect?(targetPeerFull?: string): void
+  closeDirect?(peerAddr: string): void
   isDirect?(addr: string): boolean
+  getDirectPeers?(): ReadonlySet<string>
   setDirectListener?(listener: ((addr: string, direct: boolean) => void) | undefined): void
+  addDirectListener?(listener: (addr: string, direct: boolean) => void): () => void
+  registerPort?(port: number, handler: (fromAddr: string, data: Uint8Array) => void): () => void
+  sendPort?(dstAddr: string, port: number, data: Uint8Array): Promise<void>
   send(dstAddr: string, data: Uint8Array): void
   close(): void
+}
+
+export function isMobileVoiceViewport(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    navigator.maxTouchPoints > 0 &&
+    typeof window !== 'undefined' &&
+    window.innerWidth < 768
+  )
+}
+
+export function attachVoiceMesh(
+  link: RawLink,
+  roomId: string,
+  options: {
+    isGameHost: boolean
+    localPeerId?: number
+    listenEnabled: boolean
+    background: boolean
+    onVoice: (packet: SessionVoicePacket) => void
+  },
+): { mesh: SessionVoiceMesh; detachDirect?: () => void } | undefined {
+  if (!link.identity || !link.registerPort || !link.sendPort) return undefined
+  const mesh = new SessionVoiceMesh({
+    roomId,
+    identity: link.identity,
+    isGameHost: options.isGameHost,
+    localPeerId: options.localPeerId,
+    mobile: isMobileVoiceViewport(),
+    background: options.background,
+    listenEnabled: options.listenEnabled,
+    sendDatagram: (dst, payload) => link.sendPort!(dst, SESSION_VOICE_PORT, payload),
+    registerHandler: (handler) => link.registerPort!(SESSION_VOICE_PORT, handler),
+    getDirectPeers: link.getDirectPeers ? () => link.getDirectPeers!() : undefined,
+    tryDirect: link.tryDirect ? (peerFull) => link.tryDirect!(peerFull) : undefined,
+    onVoice: options.onVoice,
+  })
+  const detachDirect = link.addDirectListener?.(() => mesh.refreshTopology())
+  return { mesh, detachDirect }
 }
 
 export async function createFipsLink(
@@ -443,8 +505,10 @@ export async function createFipsLink(
   const connections = new Set<RTCPeerConnection>()
   const knownFullKeys = new Map<string, string>()
   const directConnectedPeers = new Set<string>()
+  const directCanonicalPeers = new Set<string>()
   const dialAfterByPeer = new Map<string, number>()
-  let directListener: ((addr: string, direct: boolean) => void) | undefined
+  let legacyDirectListener: ((addr: string, direct: boolean) => void) | undefined
+  const extraDirectListeners = new Set<(addr: string, direct: boolean) => void>()
 
   if (hostPeerFull && /^0[23][0-9a-f]{64}$/.test(hostPeerFull)) {
     knownFullKeys.set(hostPeerFull.slice(2), hostPeerFull)
@@ -487,9 +551,17 @@ export async function createFipsLink(
     if (event.remoteAddr.transport === 'webrtc') {
       const isNowDirect = event.state === 'connected'
       const had = directConnectedPeers.has(event.peerId)
-      if (isNowDirect) directConnectedPeers.add(event.peerId)
-      else directConnectedPeers.delete(event.peerId)
-      if (had !== isNowDirect) directListener?.(event.peerId, isNowDirect)
+      if (isNowDirect) {
+        directConnectedPeers.add(event.peerId)
+        directCanonicalPeers.add(`02${event.peerId}`)
+      } else {
+        directConnectedPeers.delete(event.peerId)
+        directCanonicalPeers.delete(`02${event.peerId}`)
+      }
+      if (had !== isNowDirect) {
+        legacyDirectListener?.(event.peerId, isNowDirect)
+        for (const listener of extraDirectListeners) listener(event.peerId, isNowDirect)
+      }
     }
   })
 
@@ -523,11 +595,17 @@ export async function createFipsLink(
   }
 
   const inFlight = new Set<Promise<unknown>>()
+  const extraUnregisters = new Set<() => void>()
   let closing = false
+
+  function resolveDst(dstAddr: string): string {
+    return dstAddr.length === 66 ? dstAddr : (knownFullKeys.get(dstAddr) ?? '02' + dstAddr)
+  }
 
   return {
     localAddr: peerHex,
     peerFull,
+    identity,
     rememberPeerFull(full: string) {
       if (/^0[23][0-9a-f]{64}$/.test(full)) {
         knownFullKeys.set(full.slice(2), full)
@@ -537,15 +615,42 @@ export async function createFipsLink(
       const short = addr.length === 66 ? addr.slice(2) : addr
       return directConnectedPeers.has(short)
     },
+    getDirectPeers() {
+      return directCanonicalPeers
+    },
     setDirectListener(listener: ((addr: string, direct: boolean) => void) | undefined) {
-      directListener = listener
+      legacyDirectListener = listener
+    },
+    addDirectListener(listener: (addr: string, direct: boolean) => void) {
+      extraDirectListeners.add(listener)
+      return () => {
+        extraDirectListeners.delete(listener)
+      }
+    },
+    registerPort(port: number, handler: (fromAddr: string, data: Uint8Array) => void) {
+      const unreg = node.registerService(port, ({ peerId, srcPort, payload }) => {
+        if (closing || signal.aborted || srcPort !== port) return
+        handler(peerId, payload)
+      })
+      extraUnregisters.add(unreg)
+      return () => {
+        extraUnregisters.delete(unreg)
+        unreg()
+      }
+    },
+    sendPort(dstAddr: string, port: number, data: Uint8Array) {
+      if (closing) return Promise.resolve()
+      const dst = resolveDst(dstAddr)
+      const pending = node
+        .sendDatagram({ dst, srcPort: port, dstPort: port, payload: data })
+        .catch(() => {})
+      inFlight.add(pending)
+      void pending.finally(() => inFlight.delete(pending))
+      return pending
     },
     send(dstAddr: string, data: Uint8Array) {
       if (closing) return
-      const dst =
-        dstAddr.length === 66
-          ? dstAddr
-          : (knownFullKeys.get(dstAddr) ?? '02' + dstAddr)
+      const dst = resolveDst(dstAddr)
       const pending = node
         .sendDatagram({ dst, srcPort: PORT, dstPort: PORT, payload: data })
         .catch(() => {})
@@ -562,10 +667,22 @@ export async function createFipsLink(
       knownFullKeys.set(short, targetPeerFull)
       void node.connect({ transport: 'webrtc', addr: targetPeerFull }).catch(() => {})
     },
+    closeDirect(peerAddr: string) {
+      if (closing) return
+      const short = peerAddr.length === 66 ? peerAddr.slice(2) : peerAddr
+      const full = knownFullKeys.get(short) ?? `02${short}`
+      directConnectedPeers.delete(short)
+      directCanonicalPeers.delete(`02${short}`)
+      dialAfterByPeer.delete(short)
+      void direct.close({ transport: 'webrtc', addr: full }).catch(() => {})
+    },
     close() {
       if (closing) return
       closing = true
       unregister()
+      for (const unreg of extraUnregisters) unreg()
+      extraUnregisters.clear()
+      extraDirectListeners.clear()
       const finish = () => {
         void node.stop().catch(() => {})
         for (const c of connections) c.close()
@@ -589,9 +706,15 @@ export class SandboxNet implements NetSession {
   private callbacks: NetCallbacks
   private codec = new ReliableCodec()
   private chatQueue = new SessionChatQueue()
-  private voiceLimiter = new VoiceRateLimiter()
+  private voiceMesh?: SessionVoiceMesh
+  private detachVoiceDirect?: () => void
+  private voiceListen = true
+  private voiceSpeakArmed = false
+  private voiceBackground = typeof document !== 'undefined' ? document.visibilityState !== 'visible' : false
+  private voicePeerIdToAddr = new Map<number, string>()
+  private voicePeerAddrs = new Set<string>()
   private inbox: NetInMessage[] = []
-  private link?: RawLink & { peerFull?: string; tryDirect?: () => void }
+  private link?: RawLink & { peerFull?: string; tryDirect?: (targetPeerFull?: string) => void }
   private tag: Uint8Array = new Uint8Array(16)
   private timer?: ReturnType<typeof setInterval>
   private abort = new AbortController()
@@ -977,6 +1100,7 @@ export class SandboxNet implements NetSession {
         )
     this.link = fips
     this.link.setDirectListener?.((addr, direct) => this.onDirectChange(addr, direct))
+    this.initVoiceMesh(true, 0)
     if (this.hostSigner) {
       this.hostProof = (await this.signIdentityProof(this.hostSigner, 'host')) ?? undefined
     }
@@ -1002,17 +1126,20 @@ export class SandboxNet implements NetSession {
     this.hostAddr = target.peer.slice(2)
     this.hostPing = createPingTracker()
     this.hostDirect = undefined
+    this.voicePeerIdToAddr.clear()
+    this.voicePeerAddrs.clear()
     this.link = options?.createLink
       ? options.createLink((from, data) => this.onPacket(from, data))
       : await createFipsLink(
-          false,
+          true,
           target.peer,
-          () => false,
+          (key) => key === this.hostAddr || this.voicePeerAddrs.has(key),
           (from, data) => this.onPacket(from, data),
           this.abort.signal,
-          2,
+          isMobileVoiceViewport() ? 8 : MAX_PEERS,
         )
     this.link.setDirectListener?.((addr, direct) => this.onDirectChange(addr, direct))
+    this.initVoiceMesh(false, 0)
 
     this.lastHostSeen = performance.now()
     this.startLoop()
@@ -1140,22 +1267,70 @@ export class SandboxNet implements NetSession {
     return null
   }
 
-  sendVoice(opusBytes: Uint8Array, seq: number, timestampMs: number): void {
-    if (this.closed || !this.link) return
-    if (this.role === ROLE_HOST) {
-      if (this.addrToPeer.size === 0) return
-      const pkt = encodeVoicePacket(this.tag, 0, seq, timestampMs, opusBytes)
-      if (!pkt) return
-      for (const addr of this.addrToPeer.keys()) {
-        this.link.send(addr, pkt)
+  private initVoiceMesh(isGameHost: boolean, localPeerId: number) {
+    this.detachVoiceDirect?.()
+    this.detachVoiceDirect = undefined
+    this.voiceMesh?.close()
+    this.voiceMesh = undefined
+    if (!this.link || !this.tagHex) return
+    const attached = attachVoiceMesh(this.link, this.tagHex, {
+      isGameHost,
+      localPeerId,
+      listenEnabled: this.voiceListen,
+      background: this.voiceBackground,
+      onVoice: (pkt) => this.callbacks.onVoice?.(pkt),
+    })
+    if (!attached) return
+    this.voiceMesh = attached.mesh
+    this.detachVoiceDirect = attached.detachDirect
+    if (this.voiceSpeakArmed) this.voiceMesh.setSpeakArmed(true)
+  }
+
+  private sendPeerDirectoryTo(dstAddr: string) {
+    if (!this.link) return
+    const entries: PeerDirectoryEntry[] = [{ peerId: 0, addr: this.link.localAddr }]
+    for (const [addr, peer] of this.addrToPeer) {
+      if (addr !== dstAddr) entries.push({ peerId: peer.peerId, addr })
+    }
+    for (const pkt of encodePeerDirectory(this.tag, entries, false)) {
+      this.link.send(dstAddr, pkt)
+    }
+  }
+
+  private broadcastPeerDirectoryEntry(peerId: number, peerAddr: string, remove = false) {
+    if (!this.link) return
+    const packets = encodePeerDirectory(this.tag, [{ peerId, addr: peerAddr }], remove)
+    for (const addr of this.addrToPeer.keys()) {
+      if (addr !== peerAddr) {
+        for (const pkt of packets) this.link.send(addr, pkt)
       }
-      return
     }
-    if (this.role === ROLE_CLIENT && this.connected && this.hostAddr) {
-      const pkt = encodeVoicePacket(this.tag, this.assignedPeerId, seq, timestampMs, opusBytes)
-      if (!pkt) return
-      this.link.send(this.hostAddr, pkt)
-    }
+  }
+
+  sendVoice(opusBytes: Uint8Array, seq: number, timestampMs: number): void {
+    if (this.closed || !this.voiceMesh) return
+    if (this.role === ROLE_HOST && this.addrToPeer.size === 0) return
+    if (this.role === ROLE_CLIENT && !this.connected) return
+    this.voiceMesh.sendVoice(opusBytes, seq, timestampMs)
+  }
+
+  setVoiceListen(enabled: boolean): void {
+    this.voiceListen = enabled
+    this.voiceMesh?.setListenEnabled(enabled)
+  }
+
+  setVoiceSpeakArmed(armed: boolean): void {
+    this.voiceSpeakArmed = armed
+    this.voiceMesh?.setSpeakArmed(armed)
+  }
+
+  setVoiceBackground(background: boolean): void {
+    this.voiceBackground = background
+    this.voiceMesh?.setBackground(background)
+  }
+
+  getVoiceMetrics(): SessionVoiceMeshMetrics | undefined {
+    return this.voiceMesh?.metrics()
   }
 
   private tick() {
@@ -1176,7 +1351,8 @@ export class SandboxNet implements NetSession {
           this.peerToAddr.delete(peer.peerId)
           this.codec.dropPeer(addr)
           this.chatQueue.dropPeer(addr)
-          this.voiceLimiter.drop(addr)
+          this.voiceMesh?.removePeer(addr)
+          this.link.closeDirect?.(addr)
           this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
           this.broadcastPeerLeft(peer.peerId)
           removed = true
@@ -1263,8 +1439,13 @@ export class SandboxNet implements NetSession {
     view.setUint16(0, peer.peerId, true)
     view.setInt32(2, this.seed, true)
     this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_WELCOME, wb))
-    if (isNew) sendPingProbe(peer.ping, this.link, fromAddr, this.tag, now)
+    if (isNew) {
+      sendPingProbe(peer.ping, this.link, fromAddr, this.tag, now)
+      this.voiceMesh?.admitPeer(peer.peerId, fromAddr)
+      this.broadcastPeerDirectoryEntry(peer.peerId, fromAddr, false)
+    }
     this.sendRosterTo(fromAddr)
+    this.sendPeerDirectoryTo(fromAddr)
     // Share session-local slots even for anonymous guests. Only the
     // existing signed proofs may attach a profile to a slot.
     const ids = new Uint8Array(2 * this.addrToPeer.size)
@@ -1377,7 +1558,8 @@ export class SandboxNet implements NetSession {
       this.peerToAddr.delete(peer.peerId)
       this.codec.dropPeer(fromAddr)
       this.chatQueue.dropPeer(fromAddr)
-      this.voiceLimiter.drop(fromAddr)
+      this.voiceMesh?.removePeer(fromAddr)
+      this.link?.closeDirect?.(fromAddr)
       this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
       this.broadcastPeerLeft(peer.peerId)
       this.emitPeersChanged()
@@ -1414,31 +1596,6 @@ export class SandboxNet implements NetSession {
       if (relayPkt) {
         for (const addr of this.addrToPeer.keys()) {
           if (addr !== fromAddr) this.sendChatPacket(addr, decoded.id, relayPkt, now)
-        }
-      }
-    } else if (type === TYPE_VOICE) {
-      if (!this.voiceLimiter.allow(fromAddr, now)) return
-      const decoded = decodeVoicePacket(body)
-      if (!decoded) return
-      const authPkt: SessionVoicePacket = {
-        peerId: peer.peerId,
-        seq: decoded.seq,
-        timestampMs: decoded.timestampMs,
-        bytes: decoded.bytes,
-      }
-      this.callbacks.onVoice?.(authPkt)
-      if (this.addrToPeer.size > 1) {
-        const relay = encodeVoicePacket(
-          this.tag,
-          peer.peerId,
-          decoded.seq,
-          decoded.timestampMs,
-          decoded.bytes,
-        )
-        if (relay) {
-          for (const addr of this.addrToPeer.keys()) {
-            if (addr !== fromAddr) this.link?.send(addr, relay)
-          }
         }
       }
     } else if (type === TYPE_PEER_PROOF) {
@@ -1577,6 +1734,10 @@ export class SandboxNet implements NetSession {
         this.callbacks.onStatus('connected')
         this.callbacks.onWelcome?.(peerId, seed)
         if (!this.clientRoster.has(0)) this.clientRoster.set(0, { peerId: 0, isHost: true })
+        this.voiceMesh?.setLocalRole(false, peerId)
+        this.voicePeerIdToAddr.set(0, this.hostAddr)
+        this.voicePeerAddrs.add(this.hostAddr)
+        this.voiceMesh?.admitPeer(0, this.hostAddr)
         sendPingProbe(this.hostPing, this.link, this.hostAddr, this.tag, now)
         this.emitPeersChanged()
         this.link?.tryDirect?.()
@@ -1610,8 +1771,33 @@ export class SandboxNet implements NetSession {
         })
         this.emitPeersChanged()
       }
+    } else if (type === TYPE_PEER_DIRECTORY) {
+      if (!this.connected) return
+      const dir = decodePeerDirectory(body)
+      if (!dir) return
+      const localAddr = this.link?.localAddr ?? ''
+      for (const entry of dir.entries) {
+        if (!entry.addr || entry.addr === localAddr) continue
+        if (dir.remove) {
+          this.voicePeerIdToAddr.delete(entry.peerId)
+          this.voicePeerAddrs.delete(entry.addr)
+          this.voiceMesh?.removePeer(entry.addr)
+          if (entry.addr !== this.hostAddr) this.link?.closeDirect?.(entry.addr)
+        } else {
+          this.voicePeerIdToAddr.set(entry.peerId, entry.addr)
+          this.voicePeerAddrs.add(entry.addr)
+          this.voiceMesh?.admitPeer(entry.peerId, entry.addr)
+        }
+      }
     } else if (type === TYPE_PEER_LEFT && body.byteLength >= 2) {
       const peerId = new DataView(body.buffer, body.byteOffset, body.byteLength).getUint16(0, true)
+      const leftAddr = this.voicePeerIdToAddr.get(peerId)
+      if (leftAddr) {
+        this.voicePeerIdToAddr.delete(peerId)
+        this.voicePeerAddrs.delete(leftAddr)
+        this.voiceMesh?.removePeer(leftAddr)
+        if (leftAddr !== this.hostAddr) this.link?.closeDirect?.(leftAddr)
+      }
       if (this.clientRoster.delete(peerId)) {
         this.emitPeersChanged()
       }
@@ -1658,12 +1844,6 @@ export class SandboxNet implements NetSession {
         mine: false,
         createdAt: Date.now(),
       })
-    } else if (type === TYPE_VOICE) {
-      if (!this.connected) return
-      const decoded = decodeVoicePacket(body)
-      if (!decoded || decoded.peerId === this.assignedPeerId) return
-      if (!this.voiceLimiter.allow(`${this.hostAddr}:${decoded.peerId}`, now)) return
-      this.callbacks.onVoice?.(decoded)
     } else if (type === TYPE_LEAVE) {
       this.close()
       this.callbacks.onStatus('closed', 'Host ended the session.')
@@ -1783,6 +1963,12 @@ export class SandboxNet implements NetSession {
     this.connected = false
     this.abort.abort()
     if (this.timer !== undefined) clearInterval(this.timer)
+    this.detachVoiceDirect?.()
+    this.detachVoiceDirect = undefined
+    this.voiceMesh?.close()
+    this.voiceMesh = undefined
+    this.voicePeerIdToAddr.clear()
+    this.voicePeerAddrs.clear()
     this.link?.setDirectListener?.(undefined)
     if (this.link) {
       const bye = wrapPacket(this.tag, TYPE_LEAVE)
@@ -1800,7 +1986,6 @@ export class SandboxNet implements NetSession {
     this.peerToAddr.clear()
     this.clientRoster.clear()
     this.chatQueue.clear()
-    this.voiceLimiter.clear()
     this.emitPeersChanged()
     this.pendingAuth.clear()
     this.lastAuthProof = undefined

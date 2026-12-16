@@ -258,6 +258,10 @@
   $: void setPreferredMicDeviceId(micDeviceId)
   $: inMultiplayer = Boolean(bundle.spec.multiplayer && net && (netStatus === 'hosting' || netStatus === 'connected'))
   $: voiceMicWanted = Boolean(inMultiplayer && voiceSpeakSetting)
+  $: if (net) {
+    net.setVoiceListen?.(voiceListen)
+    net.setVoiceSpeakArmed?.(voiceMicWanted)
+  }
   $: if (voiceEngine) {
     voiceEngine.setListenEnabled(voiceListen)
     voiceEngine.setMicMode(micMode)
@@ -3122,6 +3126,7 @@
       if (!minimized && social?.isChatOpen()) clearChatUnread()
     }
     const onHide = () => {
+      net?.setVoiceBackground?.(document.visibilityState !== 'visible')
       if (document.visibilityState === 'visible' && isAppInForeground()) {
         peerNotifier.dismissNotifications()
         if (!minimized && social?.isChatOpen()) clearChatUnread()
