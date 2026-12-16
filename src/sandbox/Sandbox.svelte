@@ -92,7 +92,6 @@
     STEP_SAVE_DIRTY,
     type FramePacket,
     type InputPacket,
-    type NetInMessage,
   } from './abi'
   import { SandboxRuntime, type SandboxBinaryAsset } from './runtime'
   import { effectiveMaxPlayers } from './spec'
@@ -2267,7 +2266,7 @@
         if (showFps && frame.scene && !minimized) sampleFps(performance.now())
         if (frame.audioCues.length) audio?.play(frame.audioCues)
         if (frame.pcm && frame.pcmRate) audio?.playPcm(frame.pcm, frame.pcmRate)
-        if (frame.netOut.length) net?.sendOutbox(frame.netOut)
+        if (frame.netOut?.byteLength) net?.sendOutbox(frame.netOut)
         if (frame.stepFlags & STEP_SAVE_DIRTY) scheduleSave()
         if ((frame.stepFlags & STEP_QUIT) && !paused && !minimized && !anyModalOpen && document.hasFocus()) {
           void quitGame(game)
@@ -3005,7 +3004,8 @@
               rtsTapRelease = false
             }
             mouseDx = mouseDy = wheelY = 0
-            const inbox: NetInMessage[] = net?.drainInbox() ?? []
+            const maxIn = runtime.netInCap > 0 ? Math.min(runtime.netInCap, 65_536) : 65_536
+            const inbox = net ? net.drainInbox(maxIn) : undefined
             runtime.step(dt, input, inbox)
           }
           raf = requestAnimationFrame(loop)

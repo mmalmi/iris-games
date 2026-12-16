@@ -14,6 +14,7 @@ import {
   ROLE_CLIENT,
   ROLE_HOST,
   ROLE_MESH,
+  forEachNetOut,
   type NetInMessage,
   type NetOutMessage,
 } from './abi.ts'
@@ -1010,7 +1011,7 @@ export class SandboxMeshNet implements NetSession {
         bytes: decoded.bytes,
       })
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
-      this.inbox.push({ peerId, kind: NET_DATA, flags: body[0], payload: body.slice(1) })
+      this.inbox.push({ peerId, kind: NET_DATA, flags: body[0], payload: body.subarray(1) })
     } else if (type === TYPE_REL_ACK) {
       this.codec.onAck(fromAddr, body)
     } else if (type === TYPE_REL_FRAG) {
@@ -1065,59 +1066,69 @@ export class SandboxMeshNet implements NetSession {
   }
 
   drainInbox(maxBytes = 65_536): NetInMessage[] {
-    if (!this.inbox.length) return []
-    const out: NetInMessage[] = []
+    const n = this.inbox.length
+    if (n === 0) return []
     let used = 0
     let count = 0
-    for (const msg of this.inbox) {
-      const len = msg.payload?.byteLength ?? 0
+    for (let i = 0; i < n; i++) {
+      const len = this.inbox[i].payload?.byteLength ?? 0
       const frame = (8 + len + 3) & ~3
       if (count > 0 && used + frame > maxBytes) break
-      out.push(msg)
       used += frame
       count++
     }
-    this.inbox = count === this.inbox.length ? [] : this.inbox.slice(count)
+    if (count === n) {
+      const out = this.inbox
+      this.inbox = []
+      return out
+    }
+    const out = this.inbox.slice(0, count)
+    this.inbox = this.inbox.slice(count)
     return out
   }
 
-  sendOutbox(messages: NetOutMessage[]) {
-    if (this.closed || !this.link || !messages.length) return
+  sendOutbox(messages: NetOutMessage[] | ArrayBuffer) {
+    if (this.closed || !this.link) return
+    if (messages instanceof ArrayBuffer) {
+      if (messages.byteLength === 0) return
+    } else if (messages.length === 0) {
+      return
+    }
     const now = performance.now()
-    for (const msg of messages) {
-      if (msg.target === NET_BROADCAST) {
-        if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
-          if (this.addrToPeer.size === 0) continue
-          const pkt = this.wrapUnreliable(msg)
+    forEachNetOut(messages, (target, reliable, channel, payload) => {
+      if (target === NET_BROADCAST) {
+        if (!reliable && payload.byteLength <= MAX_FRAG) {
+          if (this.addrToPeer.size === 0) return
+          const pkt = this.wrapUnreliable(channel, payload)
           for (const addr of this.addrToPeer.keys()) {
-            this.link.send(addr, pkt)
+            this.link!.send(addr, pkt)
           }
         } else {
           for (const addr of this.addrToPeer.keys()) {
-            this.sendToAddr(addr, msg, now)
+            this.sendToAddr(addr, reliable, channel, payload, now)
           }
         }
       } else {
-        const addr = this.peerToAddr.get(msg.target)
-        if (addr) this.sendToAddr(addr, msg, now)
+        const addr = this.peerToAddr.get(target)
+        if (addr) this.sendToAddr(addr, reliable, channel, payload, now)
       }
-    }
+    })
   }
 
-  private wrapUnreliable(msg: NetOutMessage): Uint8Array {
-    const out = new Uint8Array(18 + msg.payload.byteLength)
+  private wrapUnreliable(channel: number, payload: Uint8Array): Uint8Array {
+    const out = new Uint8Array(18 + payload.byteLength)
     out.set(this.channel.fipsTag, 0)
     out[16] = TYPE_UNRELIABLE
-    out[17] = msg.channel & 0xff
-    out.set(msg.payload, 18)
+    out[17] = channel & 0xff
+    out.set(payload, 18)
     return out
   }
 
-  private sendToAddr(addr: string, msg: NetOutMessage, now: number) {
-    if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
-      this.link?.send(addr, this.wrapUnreliable(msg))
+  private sendToAddr(addr: string, reliable: boolean, channel: number, payload: Uint8Array, now: number) {
+    if (!reliable && payload.byteLength <= MAX_FRAG) {
+      this.link?.send(addr, this.wrapUnreliable(channel, payload))
     } else {
-      const packets = this.codec.encode(this.channel.fipsTag, addr, msg.channel, msg.payload, now)
+      const packets = this.codec.encode(this.channel.fipsTag, addr, channel, payload, now)
       for (const pkt of packets) this.link?.send(addr, pkt)
     }
   }
@@ -1731,7 +1742,7 @@ export class SandboxElectedNet implements NetSession {
         peerId: peer.peerId,
         kind: NET_DATA,
         flags: body[0],
-        payload: body.slice(1),
+        payload: body.subarray(1),
       })
     } else if (type === TYPE_REL_ACK) {
       this.codec.onAck(fromAddr, body)
@@ -1801,7 +1812,7 @@ export class SandboxElectedNet implements NetSession {
     } else if (type === TYPE_PONG) {
       if (this.hostFull) this.link?.tryDirect?.(this.hostFull)
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
-      this.inbox.push({ peerId: 0, kind: NET_DATA, flags: body[0], payload: body.slice(1) })
+      this.inbox.push({ peerId: 0, kind: NET_DATA, flags: body[0], payload: body.subarray(1) })
     } else if (type === TYPE_REL_ACK) {
       this.codec.onAck(this.hostAddr, body)
     } else if (type === TYPE_REL_FRAG) {
@@ -1872,63 +1883,73 @@ export class SandboxElectedNet implements NetSession {
   }
 
   drainInbox(maxBytes = 65_536): NetInMessage[] {
-    if (!this.inbox.length) return []
-    const out: NetInMessage[] = []
+    const n = this.inbox.length
+    if (n === 0) return []
     let used = 0
     let count = 0
-    for (const msg of this.inbox) {
-      const len = msg.payload?.byteLength ?? 0
+    for (let i = 0; i < n; i++) {
+      const len = this.inbox[i].payload?.byteLength ?? 0
       const frame = (8 + len + 3) & ~3
       if (count > 0 && used + frame > maxBytes) break
-      out.push(msg)
       used += frame
       count++
     }
-    this.inbox = count === this.inbox.length ? [] : this.inbox.slice(count)
+    if (count === n) {
+      const out = this.inbox
+      this.inbox = []
+      return out
+    }
+    const out = this.inbox.slice(0, count)
+    this.inbox = this.inbox.slice(count)
     return out
   }
 
-  sendOutbox(messages: NetOutMessage[]) {
-    if (this.closed || !this.link || !messages.length) return
+  sendOutbox(messages: NetOutMessage[] | ArrayBuffer) {
+    if (this.closed || !this.link) return
+    if (messages instanceof ArrayBuffer) {
+      if (messages.byteLength === 0) return
+    } else if (messages.length === 0) {
+      return
+    }
     const now = performance.now()
-    for (const msg of messages) {
+    forEachNetOut(messages, (target, reliable, channel, payload) => {
       if (this.phase === 'host') {
-        if (msg.target === NET_BROADCAST) {
-          if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
-            if (this.addrToPeer.size === 0) continue
-            const pkt = this.wrapUnreliable(msg)
+        if (target === NET_BROADCAST) {
+          if (!reliable && payload.byteLength <= MAX_FRAG) {
+            if (this.addrToPeer.size === 0) return
+            const pkt = this.wrapUnreliable(channel, payload)
             for (const addr of this.addrToPeer.keys()) {
-              this.link.send(addr, pkt)
+              this.link!.send(addr, pkt)
             }
           } else {
             for (const addr of this.addrToPeer.keys()) {
-              this.sendToAddr(addr, msg, now)
+              this.sendToAddr(addr, reliable, channel, payload, now)
             }
           }
         } else {
-          const addr = this.peerToAddr.get(msg.target)
-          if (addr) this.sendToAddr(addr, msg, now)
+          const addr = this.peerToAddr.get(target)
+          if (addr) this.sendToAddr(addr, reliable, channel, payload, now)
         }
       } else if (this.phase === 'client' && this.connected && this.hostAddr) {
-        this.sendToAddr(this.hostAddr, msg, now)
+        this.sendToAddr(this.hostAddr, reliable, channel, payload, now)
       }
-    }
+    })
   }
 
-  private wrapUnreliable(msg: NetOutMessage): Uint8Array {
-    const out = new Uint8Array(18 + msg.payload.byteLength)
+  private wrapUnreliable(channel: number, payload: Uint8Array): Uint8Array {
+    const out = new Uint8Array(18 + payload.byteLength)
     out.set(this.channel.fipsTag, 0)
     out[16] = TYPE_UNRELIABLE
-    out[17] = msg.channel & 0xff
-    out.set(msg.payload, 18)
+    out[17] = channel & 0xff
+    out.set(payload, 18)
     return out
   }
 
-  private sendToAddr(addr: string, msg: NetOutMessage, now: number) {
-    if (!msg.reliable && msg.payload.byteLength <= MAX_FRAG) {
-      this.link?.send(addr, this.wrapUnreliable(msg))
+  private sendToAddr(addr: string, reliable: boolean, channel: number, payload: Uint8Array, now: number) {
+    if (!reliable && payload.byteLength <= MAX_FRAG) {
+      this.link?.send(addr, this.wrapUnreliable(channel, payload))
     } else {
-      const packets = this.codec.encode(this.channel.fipsTag, addr, msg.channel, msg.payload, now)
+      const packets = this.codec.encode(this.channel.fipsTag, addr, channel, payload, now)
       for (const pkt of packets) this.link?.send(addr, pkt)
     }
   }

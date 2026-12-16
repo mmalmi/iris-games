@@ -1,5 +1,12 @@
 import { checkModule } from '../wasm-policy.ts'
-import { MAX_SAVE_BYTES, type FramePacket, type InputPacket, type NetInMessage } from './abi.ts'
+import {
+  MAX_NET_BYTES,
+  MAX_SAVE_BYTES,
+  packNetIn,
+  type FramePacket,
+  type InputPacket,
+  type NetInMessage,
+} from './abi.ts'
 
 export type SandboxCallbacks = {
   frame(frame: FramePacket): void
@@ -18,6 +25,7 @@ export class SandboxRuntime {
   private loadWaiters: Array<(ok: boolean) => void> = []
   private callbacks: SandboxCallbacks
   private disposed = false
+  private _netInCap = 0
 
   constructor(callbacks: SandboxCallbacks) {
     this.callbacks = callbacks
@@ -47,6 +55,7 @@ export class SandboxRuntime {
       worker.onmessage = ({ data }: MessageEvent) => {
         if (this.worker !== worker) return
         if (data?.type === 'ready') {
+          this._netInCap = typeof data.netInCap === 'number' && data.netInCap > 0 ? data.netInCap : 0
           this.clearDeadline()
           this.cancelInit = undefined
           this.attachHandlers(worker)
@@ -91,32 +100,24 @@ export class SandboxRuntime {
     return this.pending || Boolean(this.cancelInit)
   }
 
-  step(dtMs: number, input: InputPacket, netIn: NetInMessage[]) {
+  get netInCap() {
+    return this._netInCap
+  }
+
+  step(dtMs: number, input: InputPacket, netIn?: NetInMessage[] | ArrayBuffer) {
     if (!this.worker || this.busy) return false
     this.pending = true
     this.deadline = setTimeout(() => this.fail('Game simulation timed out.'), 3000)
-    const transfer: Transferable[] = []
-    let totalBytes = 0
-    for (const msg of netIn) {
-      if (msg.payload) totalBytes += msg.payload.byteLength
-    }
-    let cloned: NetInMessage[]
-    if (totalBytes > 0) {
-      const slab = new Uint8Array(totalBytes)
-      let off = 0
-      cloned = netIn.map((msg) => {
-        if (!msg.payload || msg.payload.byteLength === 0) return msg
-        const len = msg.payload.byteLength
-        slab.set(msg.payload, off)
-        const view = slab.subarray(off, off + len)
-        off += len
-        return { ...msg, payload: view }
-      })
-      transfer.push(slab.buffer)
-    } else {
-      cloned = netIn
-    }
-    this.worker.postMessage({ type: 'step', dtMs, input, netIn: cloned }, transfer)
+    const slab =
+      netIn instanceof ArrayBuffer
+        ? netIn.byteLength > 0
+          ? netIn
+          : undefined
+        : netIn && netIn.length > 0
+          ? packNetIn(netIn, this._netInCap > 0 ? this._netInCap : MAX_NET_BYTES)
+          : undefined
+    const transfer: Transferable[] = slab ? [slab] : []
+    this.worker.postMessage({ type: 'step', dtMs, input, netIn: slab }, transfer)
     return true
   }
 
@@ -169,6 +170,7 @@ export class SandboxRuntime {
     this.cancelInit = undefined
     this.disposed = true
     this.pending = false
+    this._netInCap = 0
     this.clearDeadline()
     this.saveWaiter?.(null)
     this.saveWaiter = undefined

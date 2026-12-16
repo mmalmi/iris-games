@@ -278,7 +278,7 @@ export type FramePacket = {
   audioCues: AudioCueData[]
   pcm?: ArrayBuffer
   pcmRate?: number
-  netOut: NetOutMessage[]
+  netOut?: ArrayBuffer
 }
 
 const utf8 = new TextDecoder('utf-8', { fatal: false })
@@ -391,6 +391,72 @@ export function writeInput(view: DataView, ptr: number, input: InputPacket) {
   view.setFloat64(ptr + 80, input.timeMs, true)
 }
 
+export function packNetIn(messages: NetInMessage[], maxBytes = MAX_NET_BYTES): ArrayBuffer | undefined {
+  if (messages.length === 0 || maxBytes < 8) return undefined
+  let totalBytes = 0
+  let count = 0
+  for (let i = 0; i < messages.length; i++) {
+    const len = messages[i].payload?.byteLength ?? 0
+    if (len > MAX_NET_PACKET) continue
+    const total = align4(8 + len)
+    if (totalBytes + total > maxBytes) break
+    totalBytes += total
+    count = i + 1
+  }
+  if (totalBytes === 0) return undefined
+  const buf = new ArrayBuffer(totalBytes)
+  const view = new DataView(buf)
+  const bytes = new Uint8Array(buf)
+  let offset = 0
+  for (let i = 0; i < count; i++) {
+    const msg = messages[i]
+    const payload = msg.payload
+    const len = payload?.byteLength ?? 0
+    if (len > MAX_NET_PACKET) continue
+    const total = align4(8 + len)
+    view.setUint16(offset + 0, msg.peerId & 0xffff, true)
+    view.setUint8(offset + 2, msg.kind & 0xff)
+    view.setUint8(offset + 3, (msg.flags ?? 0) & 0xff)
+    view.setUint16(offset + 4, len, true)
+    view.setUint16(offset + 6, 0, true)
+    if (payload && len > 0) bytes.set(payload, offset + 8)
+    offset += total
+  }
+  return buf
+}
+
+export function writeNetInSlab(
+  view: DataView,
+  bytes: Uint8Array,
+  headerBase: number,
+  ptr: number,
+  cap: number,
+  slab: ArrayBuffer | undefined,
+) {
+  if (!slab || slab.byteLength === 0 || cap === 0) {
+    view.setUint32(headerBase + 64, 0, true)
+    return
+  }
+  let copyLen = slab.byteLength
+  if (copyLen > cap) {
+    // Clip cleanly at the last whole frame that fits inside the game's net_in buffer.
+    const srcView = new DataView(slab)
+    let off = 0
+    while (off + 8 <= slab.byteLength) {
+      const len = srcView.getUint16(off + 4, true)
+      const total = align4(8 + len)
+      if (off + total > cap || off + total > slab.byteLength) break
+      off += total
+    }
+    copyLen = off
+  }
+  if (copyLen > 0) {
+    checkSlice(view.byteLength, ptr, copyLen, 4)
+    bytes.set(new Uint8Array(slab, 0, copyLen), ptr)
+  }
+  view.setUint32(headerBase + 64, copyLen, true)
+}
+
 export function writeNetIn(
   view: DataView,
   bytes: Uint8Array,
@@ -419,6 +485,58 @@ export function writeNetIn(
 
 export const MAX_NET_OUT_FRAMES = 2048
 
+export function readNetOutSlab(
+  view: DataView,
+  bytes: Uint8Array,
+  ptr: number,
+  len: number,
+  cap: number,
+): ArrayBuffer | undefined {
+  if (len === 0) return undefined
+  if (len > cap || len > MAX_NET_BYTES) throw Error('Network outbox overflow')
+  checkSlice(view.byteLength, ptr, len, 4)
+  let offset = 0
+  let frames = 0
+  while (offset < len) {
+    if (offset + 8 > len) throw Error('Truncated network frame')
+    const size = view.getUint16(ptr + offset + 4, true)
+    if (size > MAX_NET_PACKET || offset + 8 + size > len) throw Error('Invalid network payload length')
+    offset += align4(8 + size)
+    if (++frames > MAX_NET_OUT_FRAMES) throw Error('Too many outgoing network frames')
+  }
+  // Copy the validated outbox region once into a single transferable slab so worker
+  // postMessage transfers 1 raw ArrayBuffer with zero JS frame objects.
+  return bytes.slice(ptr, ptr + len).buffer
+}
+
+export function forEachNetOut(
+  input: NetOutMessage[] | ArrayBuffer,
+  visit: (target: number, reliable: boolean, channel: number, payload: Uint8Array) => void,
+) {
+  if (input instanceof ArrayBuffer) {
+    const len = input.byteLength
+    if (len === 0) return
+    const view = new DataView(input)
+    const bytes = new Uint8Array(input)
+    let offset = 0
+    while (offset < len) {
+      if (offset + 8 > len) break
+      const target = view.getUint16(offset + 0, true)
+      const reliable = view.getUint8(offset + 2) !== 0
+      const channel = view.getUint8(offset + 3)
+      const size = view.getUint16(offset + 4, true)
+      if (size > MAX_NET_PACKET || offset + 8 + size > len) break
+      visit(target, reliable, channel, bytes.subarray(offset + 8, offset + 8 + size))
+      offset += align4(8 + size)
+    }
+    return
+  }
+  for (let i = 0; i < input.length; i++) {
+    const msg = input[i]
+    visit(msg.target, msg.reliable, msg.channel, msg.payload)
+  }
+}
+
 export function readNetOut(
   view: DataView,
   bytes: Uint8Array,
@@ -426,26 +544,12 @@ export function readNetOut(
   len: number,
   cap: number,
 ): NetOutMessage[] {
-  if (len === 0) return []
-  if (len > cap || len > MAX_NET_BYTES) throw Error('Network outbox overflow')
-  checkSlice(view.byteLength, ptr, len, 4)
-  // Copy the outbox region once into a single detached slab so worker postMessage
-  // transfers 1 ArrayBuffer instead of N separate buffers per frame.
-  const slab = bytes.slice(ptr, ptr + len)
+  const slab = readNetOutSlab(view, bytes, ptr, len, cap)
+  if (!slab) return []
   const out: NetOutMessage[] = []
-  let offset = 0
-  while (offset < len) {
-    if (offset + 8 > len) throw Error('Truncated network frame')
-    const target = view.getUint16(ptr + offset + 0, true)
-    const reliable = view.getUint8(ptr + offset + 2) !== 0
-    const channel = view.getUint8(ptr + offset + 3)
-    const size = view.getUint16(ptr + offset + 4, true)
-    if (size > MAX_NET_PACKET || offset + 8 + size > len) throw Error('Invalid network payload length')
-    const payload = slab.subarray(offset + 8, offset + 8 + size)
+  forEachNetOut(slab, (target, reliable, channel, payload) => {
     out.push({ target, reliable, channel, payload })
-    offset += align4(8 + size)
-    if (out.length > MAX_NET_OUT_FRAMES) throw Error('Too many outgoing network frames')
-  }
+  })
   return out
 }
 

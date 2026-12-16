@@ -15,23 +15,30 @@ import {
   HUD_TEXT,
   INPUT_BYTES,
   MAX_NET_OUT_FRAMES,
+  MAX_NET_PACKET,
   MESH_OP_DELETE,
   MESH_OP_UPLOAD,
   NET_BROADCAST,
   NET_DATA,
+  NET_JOIN,
   TEX_OP_UPLOAD,
   VERTEX_BYTES,
+  forEachNetOut,
+  packNetIn,
   readAudioCues,
   readHeader,
   readHudOps,
   readMeshOps,
   readNetOut,
+  readNetOutSlab,
   readPcm,
   readScene,
   readTexOps,
   writeInput,
   writeNetIn,
+  writeNetInSlab,
 } from '../src/sandbox/abi.ts'
+import { SandboxRuntime } from '../src/sandbox/runtime.ts'
 import { MemoryStore, HashTree } from '@hashtree/core'
 import { generateIdentity, toHex } from '@fips/core'
 import { SocialGraph } from 'nostr-social-graph'
@@ -1728,6 +1735,186 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       () => readNetOut(bigView, bigBytes, 0, tooMany * 8, tooMany * 8),
       /Too many outgoing network frames/,
     )
+  })
+
+  it('packNetIn and writeNetInSlab match writeNetIn byte-for-byte and clip cleanly at cap', () => {
+    const messages = [
+      { peerId: 1, kind: NET_JOIN },
+      { peerId: 2, kind: NET_DATA, flags: 3, payload: new Uint8Array([0xaa]) },
+      { peerId: 3, kind: NET_DATA, flags: 0, payload: new Uint8Array([1, 2, 3]) },
+      { peerId: 4, kind: NET_DATA, flags: 7, payload: new Uint8Array(MAX_NET_PACKET + 1) },
+      { peerId: 5, kind: NET_DATA, flags: 9, payload: new Uint8Array([10, 20, 30, 40, 50]) },
+    ]
+    const memA = new ArrayBuffer(1024)
+    const memB = new ArrayBuffer(1024)
+    const headerBase = 0
+    const netInPtr = 128
+
+    writeNetIn(new DataView(memA), new Uint8Array(memA), headerBase, netInPtr, 512, messages)
+    const slab = packNetIn(messages, 512)
+    assert.ok(slab instanceof ArrayBuffer)
+    writeNetInSlab(new DataView(memB), new Uint8Array(memB), headerBase, netInPtr, 512, slab)
+
+    assert.deepEqual(new Uint8Array(memB), new Uint8Array(memA))
+    assert.equal(new DataView(memB).getUint32(headerBase + 64, true), 8 + 12 + 12 + 16)
+
+    // When a pre-packed slab exceeds a smaller game netInCap, writeNetInSlab clips at a frame boundary.
+    const memClip = new ArrayBuffer(1024)
+    writeNetInSlab(new DataView(memClip), new Uint8Array(memClip), headerBase, netInPtr, 24, slab)
+    // First two frames are 8 + 12 = 20 bytes; third frame (+12 = 32) must not be partially copied.
+    assert.equal(new DataView(memClip).getUint32(headerBase + 64, true), 20)
+    assert.deepEqual(
+      new Uint8Array(memClip, netInPtr, 20),
+      new Uint8Array(memA, netInPtr, 20),
+    )
+    assert.equal(new Uint8Array(memClip)[netInPtr + 20], 0)
+
+    // Empty input packs to undefined and zeroes net_in_len.
+    assert.equal(packNetIn([]), undefined)
+    writeNetInSlab(new DataView(memClip), new Uint8Array(memClip), headerBase, netInPtr, 512, undefined)
+    assert.equal(new DataView(memClip).getUint32(headerBase + 64, true), 0)
+  })
+
+  it('readNetOutSlab transfers raw ABI frames directly into SandboxNet.sendOutbox', async () => {
+    const bus = new Map<string, (from: string, data: Uint8Array) => void>()
+    const makeLink = (peerFull: string) => (onPacket: (from: string, data: Uint8Array) => void) => {
+      const short = peerFull.slice(2)
+      bus.set(short, onPacket)
+      return {
+        localAddr: short,
+        peerFull,
+        send(dst: string, data: Uint8Array) {
+          bus.get(dst)?.(short, data)
+        },
+        close() {
+          bus.delete(short)
+        },
+      }
+    }
+    const hostPeer = '02' + 'aa'.repeat(32)
+    const guestPeer = '02' + 'bb'.repeat(32)
+    const host = new SandboxNet(ROLE_HOST, { onStatus() {} })
+    const guest = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+    try {
+      const target = await host.host(42, { createLink: makeLink(hostPeer) })
+      await guest.join(target, { createLink: makeLink(guestPeer) })
+      host.drainInbox()
+      guest.drainInbox()
+
+      // Build two WASM net_out frames: 1 unreliable broadcast (3B) + 1 reliable unicast (5B).
+      const mem = new ArrayBuffer(256)
+      const view = new DataView(mem)
+      const bytes = new Uint8Array(mem)
+      // Frame 0: broadcast, unreliable, channel 2, len 3 -> padded to 12 bytes
+      view.setUint16(0, NET_BROADCAST, true)
+      view.setUint8(2, 0)
+      view.setUint8(3, 2)
+      view.setUint16(4, 3, true)
+      bytes.set([7, 8, 9], 8)
+      // Frame 1: peerId 1, reliable, channel 5, len 5 -> padded to 16 bytes
+      view.setUint16(12, 1, true)
+      view.setUint8(14, 1)
+      view.setUint8(15, 5)
+      view.setUint16(16, 5, true)
+      bytes.set([11, 22, 33, 44, 55], 20)
+
+      const slab = readNetOutSlab(view, bytes, 0, 28, 256)
+      assert.ok(slab instanceof ArrayBuffer)
+      assert.equal(slab.byteLength, 28)
+
+      const visited: Array<{ target: number; reliable: boolean; channel: number; payload: number[] }> = []
+      forEachNetOut(slab, (t, r, c, p) => visited.push({ target: t, reliable: r, channel: c, payload: [...p] }))
+      assert.deepEqual(visited, [
+        { target: NET_BROADCAST, reliable: false, channel: 2, payload: [7, 8, 9] },
+        { target: 1, reliable: true, channel: 5, payload: [11, 22, 33, 44, 55] },
+      ])
+
+      host.sendOutbox(slab)
+      const received = guest.drainInbox()
+      assert.equal(received.length, 2)
+      assert.equal(received[0].flags, 2)
+      assert.deepEqual([...received[0].payload!], [7, 8, 9])
+      assert.equal(received[1].flags, 5)
+      assert.deepEqual([...received[1].payload!], [11, 22, 33, 44, 55])
+
+      // Validation errors still throw in readNetOutSlab.
+      assert.throws(() => readNetOutSlab(view, bytes, 0, 4, 256), /Truncated network frame/)
+      view.setUint16(4, 100, true)
+      assert.throws(() => readNetOutSlab(view, bytes, 0, 12, 256), /Invalid network payload length/)
+    } finally {
+      guest.close()
+      host.close()
+    }
+  })
+
+  it('SandboxRuntime.step transfers a single packed netIn ArrayBuffer with zero frame objects', async () => {
+    const posted: Array<{ data: Record<string, unknown>; transfer?: Transferable[] }> = []
+    let workerInstance: TestWorker | undefined
+    class TestWorker {
+      onmessage?: (event: { data: Record<string, unknown> }) => void
+      onerror?: () => void
+      constructor() {
+        workerInstance = this
+      }
+      postMessage(data: Record<string, unknown>, transfer?: Transferable[]) {
+        posted.push({ data, transfer })
+      }
+      terminate() {}
+    }
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
+    Object.defineProperty(globalThis, 'Worker', { configurable: true, value: TestWorker })
+    try {
+      const wasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x0c, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7d, 0x01, 0x7f,
+        0x03, 0x03, 0x02, 0x00, 0x01,
+        0x05, 0x04, 0x01, 0x01, 0x01, 0x02,
+        0x07, 0x18, 0x03, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+        0x04, 0x69, 0x6e, 0x69, 0x74, 0x00, 0x00, 0x04, 0x73, 0x74, 0x65, 0x70, 0x00, 0x01,
+        0x0a, 0x0b, 0x02, 0x04, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b,
+      ])
+      const runtime = new SandboxRuntime({ frame() {}, stopped() {} })
+      const started = runtime.start(wasm, 1, 0)
+      workerInstance!.onmessage!({ data: { type: 'ready', netInCap: 16_384 } })
+      await started
+      assert.equal(runtime.netInCap, 16_384)
+
+      const input = {
+        width: 800, height: 600, dpr: 1, flags: 0,
+        keysLo: 0, keysHi: 0, keysPressedLo: 0, keysPressedHi: 0,
+        mouseDx: 0, mouseDy: 0, mouseX: 0, mouseY: 0, wheelY: 0, mouseButtons: 0,
+        touchMoveX: 0, touchMoveY: 0, netRole: 1, netPeerId: 0,
+        netPeerCount: 1, netConnected: 1, timeMs: 100,
+      }
+      const msgs = [
+        { peerId: 3, kind: NET_DATA, flags: 1, payload: new Uint8Array([9, 8, 7]) },
+        { peerId: 4, kind: NET_JOIN },
+      ]
+      assert.equal(runtime.step(16, input, msgs), true)
+      const stepPost = posted.at(-1)!
+      assert.ok(stepPost.data.netIn instanceof ArrayBuffer)
+      assert.equal(stepPost.transfer?.length, 1)
+      assert.equal(stepPost.transfer![0], stepPost.data.netIn)
+      assert.equal((stepPost.data.netIn as ArrayBuffer).byteLength, 20)
+
+      // Complete frame, then step with empty inbox -> zero transfers.
+      workerInstance!.onmessage!({
+        data: {
+          type: 'frame',
+          frame: { stepFlags: 0, drawsCount: 0, meshOps: [], texOps: [], hudOps: [], audioCues: [] },
+        },
+      })
+      assert.equal(runtime.step(16, input, []), true)
+      const emptyPost = posted.at(-1)!
+      assert.equal(emptyPost.data.netIn, undefined)
+      assert.deepEqual(emptyPost.transfer, [])
+
+      runtime.stop()
+      assert.equal(runtime.netInCap, 0)
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'Worker', original)
+      else Reflect.deleteProperty(globalThis, 'Worker')
+    }
   })
 
   it('derives mobile shooter touch button labels and keys from game.json controls', () => {

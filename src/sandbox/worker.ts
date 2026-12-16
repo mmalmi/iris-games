@@ -12,15 +12,14 @@ import {
   readHeader,
   readHudOps,
   readMeshOps,
-  readNetOut,
+  readNetOutSlab,
   readPcm,
   readScene,
   readTexOps,
   writeInput,
-  writeNetIn,
+  writeNetInSlab,
   type FramePacket,
   type InputPacket,
-  type NetInMessage,
 } from './abi.ts'
 
 type GameExports = {
@@ -42,7 +41,7 @@ type InitRequest = {
   save?: Uint8Array
   assets?: SandboxBinaryAsset[]
 }
-type StepRequest = { type: 'step'; dtMs: number; input: InputPacket; netIn: NetInMessage[] }
+type StepRequest = { type: 'step'; dtMs: number; input: InputPacket; netIn?: ArrayBuffer }
 type SaveRequest = { type: 'save' }
 type LoadSaveRequest = { type: 'loadSave'; data: Uint8Array }
 type Request = InitRequest | StepRequest | SaveRequest | LoadSaveRequest
@@ -94,7 +93,7 @@ async function handleInit(req: InitRequest) {
     bytes.set(req.save, header.savePtr)
     if (!exportsObj.load_save(req.save.byteLength)) throw Error('Game rejected save.')
   }
-  post({ type: 'ready' })
+  post({ type: 'ready', netInCap: header.netInCap })
 }
 
 function handleStep(req: StepRequest) {
@@ -106,7 +105,7 @@ function handleStep(req: StepRequest) {
   let header = readHeader(view, headerBase)
   writeInput(view, header.inputPtr, req.input)
   if (header.netInCap > 0) {
-    writeNetIn(view, bytes, headerBase, header.netInPtr, header.netInCap, req.netIn)
+    writeNetInSlab(view, bytes, headerBase, header.netInPtr, header.netInCap, req.netIn)
   }
   // Reset WASM-produced lengths before step so stale outputs are never re-read.
   view.setUint32(headerBase + 20, 0, true) // mesh_ops_len
@@ -136,18 +135,9 @@ function handleStep(req: StepRequest) {
   const texOps = readTexOps(view, bytes, header.texOpsPtr, header.texOpsLen, transfer)
   const netOut =
     header.netOutCap > 0
-      ? readNetOut(view, bytes, header.netOutPtr, header.netOutLen, header.netOutCap)
-      : []
-  if (netOut.length > 0) {
-    const seen = new Set<ArrayBufferLike>()
-    for (const m of netOut) {
-      const buf = m.payload.buffer
-      if (!seen.has(buf)) {
-        seen.add(buf)
-        transfer.push(buf)
-      }
-    }
-  }
+      ? readNetOutSlab(view, bytes, header.netOutPtr, header.netOutLen, header.netOutCap)
+      : undefined
+  if (netOut) transfer.push(netOut)
 
   const { pcm, pcmRate } = readPcm(view, bytes, header.pcmPtr, header.pcmFrames, header.pcmRate, transfer)
 
