@@ -97,10 +97,12 @@ struct Game {
     audio: Option<sound::Playback>,
     _sleep_guard: Option<power::SleepGuard>,
     start_audio: bool,
+    id: String,
     title: String,
     capture: bool,
     multiplayer: bool,
     link: String,
+    mode: String,
     input: Input,
     frame: Frame,
     last: Instant,
@@ -120,9 +122,11 @@ impl Game {
         smoke: bool,
         muted: bool,
     ) -> Result<Self> {
+        let id = launch.package.id.clone();
         let title = launch.package.manifest.title.clone();
         let capture = launch.package.manifest.pointer_lock;
         let multiplayer = launch.package.manifest.multiplayer;
+        let mode = launch.mode.clone();
         let player = Player::new_with(launch.package, saved, &launch.mode, join)?;
         let sleep_guard = (!smoke && player.status().is_some()).then(power::SleepGuard::acquire);
         let audio = if muted {
@@ -139,6 +143,7 @@ impl Game {
             None
         };
         Ok(Self {
+            id,
             title,
             capture,
             multiplayer,
@@ -147,6 +152,7 @@ impl Game {
             _sleep_guard: sleep_guard,
             start_audio: !muted && !smoke,
             link: launch.link,
+            mode,
             input: Input::default(),
             frame: Frame::default(),
             last: Instant::now(),
@@ -249,6 +255,23 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         Hit::SignOut => lib.settings.apply("signout")?,
         Hit::Paste => bail!("Use Paste secret key in Settings"),
         Hit::Join => return Ok(lib.join()),
+        Hit::IssueHost => return lib.issue_launch("host-open".into()),
+        Hit::IssueRetry => {
+            if let Some(mode) = lib.issue.as_ref().map(|i| i.mode.clone()) {
+                return lib.issue_launch(mode);
+            }
+        }
+        Hit::IssueSolo => return lib.issue_launch(String::new()),
+        Hit::IssueSession(i) => {
+            if let Some(token) = lib
+                .issue
+                .as_ref()
+                .and_then(|issue| issue.sessions.get(i))
+                .map(|s| s.token.clone())
+            {
+                return lib.issue_launch(token);
+            }
+        }
         Hit::Home => lib.home()?,
         Hit::Explore => lib.resolve(String::new(), false)?,
         Hit::Play(i) => return lib.play(i, ""),
@@ -376,6 +399,59 @@ fn menu_event(
             return Ok(None);
         }
         return action(lib, hit);
+    }
+    if lib.issue.is_some() {
+        let hit = match e {
+            Event::KeyDown {
+                scancode: Some(Key::H),
+                repeat: false,
+                ..
+            } => Some(Hit::IssueHost),
+            Event::KeyDown {
+                scancode: Some(Key::R),
+                repeat: false,
+                ..
+            } => Some(Hit::IssueRetry),
+            Event::KeyDown {
+                scancode: Some(Key::P),
+                repeat: false,
+                ..
+            } => Some(Hit::IssueSolo),
+            Event::KeyDown {
+                scancode: Some(Key::_1),
+                repeat: false,
+                ..
+            } => Some(Hit::IssueSession(0)),
+            Event::KeyDown {
+                scancode: Some(Key::_2),
+                repeat: false,
+                ..
+            } => Some(Hit::IssueSession(1)),
+            Event::KeyDown {
+                scancode: Some(Key::_3),
+                repeat: false,
+                ..
+            } => Some(Hit::IssueSession(2)),
+            Event::KeyDown {
+                scancode: Some(Key::Escape),
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::East,
+                ..
+            } => Some(Hit::Home),
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => layout.hit(*x, *y, lib),
+            _ => None,
+        };
+        return match hit {
+            Some(hit) => action(lib, hit),
+            None => Ok(None),
+        };
     }
     if lib.invitation().is_some() {
         let hit = match e {
@@ -704,6 +780,8 @@ fn main() -> Result<()> {
         let first = if game.is_none() && launch.is_none() && (!redraw || (!visible && !smoke)) {
             if lib.busy() {
                 events.wait_event_timeout_ms(40)
+            } else if lib.issue.as_ref().is_some_and(|i| i.loading) {
+                events.wait_event_timeout_ms(80)
             } else if lib.lobby.as_ref().is_some_and(|room| room.active()) {
                 events.wait_event_timeout_ms(160)
             } else {
@@ -849,6 +927,9 @@ fn main() -> Result<()> {
         if let Some(room) = lib.lobby.as_mut() {
             redraw |= room.poll();
         }
+        if lib.poll_issue() {
+            redraw = true;
+        }
         if lib.busy() {
             match lib.poll() {
                 Ok(next) => launch = next,
@@ -857,11 +938,19 @@ fn main() -> Result<()> {
             redraw |= !lib.busy();
         }
         if let Some(next) = launch.take() {
-            let join = if !next.mode.is_empty() {
+            let mut join = if !next.mode.is_empty() {
                 iris_games::net::JoinOptions::for_settings(&lib.settings)
             } else {
                 Default::default()
             };
+            if !next.link.is_empty() {
+                join.game_link = Some(next.link.clone());
+            }
+            let fallback_id = next.package.id.clone();
+            let fallback_title = next.package.manifest.title.clone();
+            let fallback_mp = next.package.manifest.multiplayer;
+            let fallback_link = next.link.clone();
+            let fallback_mode = next.mode.clone();
             match Game::new(
                 next,
                 &lib.settings.prefs.saves(&saves),
@@ -880,7 +969,20 @@ fn main() -> Result<()> {
                     game = Some(started);
                 }
                 Err(err) if !smoke => {
-                    lib.notice = err.to_string();
+                    if fallback_mp
+                        && (fallback_mode.starts_with("#join=")
+                            || fallback_mode.starts_with("#world="))
+                    {
+                        lib.report_session_issue(
+                            fallback_id,
+                            fallback_title,
+                            fallback_link,
+                            fallback_mode,
+                            err.to_string(),
+                        );
+                    } else {
+                        lib.notice = err.to_string();
+                    }
                     redraw = true
                 }
                 Err(err) => return Err(err),
@@ -964,12 +1066,25 @@ fn main() -> Result<()> {
                 if smoke {
                     return Err(err);
                 }
-                game = None;
+                let failed = game.take();
                 renderer.clear_game();
                 mouse.set_relative_mouse_mode(&window, false);
                 text.start(&window);
                 window.set_title("Iris Games")?;
-                lib.notice = format!("Game stopped. {err}");
+                if let Some(failed) = failed
+                    && failed.multiplayer
+                    && (failed.mode.starts_with("#join=") || failed.mode.starts_with("#world="))
+                {
+                    lib.report_session_issue(
+                        failed.id,
+                        failed.title,
+                        failed.link,
+                        failed.mode,
+                        err.to_string(),
+                    );
+                } else {
+                    lib.notice = format!("Game stopped. {err}");
+                }
                 redraw = true;
                 continue;
             }

@@ -7,6 +7,7 @@ struct LibraryView: View {
   @ObservedObject var model: Library
   @ObservedObject var settings: GameSettings
   @State private var chatting = false
+  @State private var listingSessions: [Activity] = []
 
   var body: some View {
     VStack(spacing: 0) {
@@ -72,6 +73,9 @@ struct LibraryView: View {
               }
               ForEach(Array(model.listings.enumerated()), id: \.element.id) { index, game in
                 storeCard(game, number: index, expanded: page.path == game.path).id(index)
+                if page.path == game.path && !listingSessions.isEmpty {
+                  listingOpenSessions(listingSessions)
+                }
               }
             } else {
               if !model.query.isEmpty && model.filtered.isEmpty {
@@ -115,6 +119,30 @@ struct LibraryView: View {
     .buttonStyle(.plain)
     .sheet(isPresented: $chatting) { LobbyView(settings: settings) }
     .sheet(isPresented: $settings.presented) { SettingsView(settings: settings) }
+    .task(id: model.page?.path) {
+      listingSessions = []
+      guard let page = model.page,
+        let path = page.path,
+        let game = model.listings.first(where: { $0.path == path })
+      else { return }
+      let title = game.title
+      let found: [Activity] = await withCheckedContinuation { cont in
+        Library.worker.async {
+          let result = try? Library.request("resolve", "#/activity")
+          let now = UInt64(Date().timeIntervalSince1970)
+          let open = (result?.activity ?? []).filter { item in
+            item.kind == "session" && item.expires > now
+              && (item.url?.hasPrefix("https://games.iris.to/") == true)
+              && (item.title.caseInsensitiveCompare(title) == .orderedSame
+                || item.url?.contains(path) == true)
+          }
+          cont.resume(returning: open)
+        }
+      }
+      if !Task.isCancelled && model.page?.path == path {
+        listingSessions = found
+      }
+    }
     .alert(
       "Iris Games",
       isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })
@@ -178,6 +206,56 @@ struct LibraryView: View {
         }.padding(16).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
       }
     }
+  }
+
+  private func listingOpenSessions(_ items: [Activity]) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 8) {
+        Label("Open sessions", systemImage: "person.2.fill").font(.headline)
+        Text("\(items.count)")
+          .font(.caption.bold())
+          .padding(.horizontal, 8).padding(.vertical, 2)
+          .foregroundStyle(lime)
+          .background(lime.opacity(0.16), in: Capsule())
+      }
+      ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+        HStack {
+          VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+              Text(item.host ?? item.title).font(.callout.weight(.semibold)).lineLimit(1)
+              if let acc = item.access {
+                Text(acc)
+                  .font(.caption.weight(.semibold))
+                  .padding(.horizontal, 8).padding(.vertical, 2)
+                  .foregroundStyle(acc == "Open" ? lime : .cyan)
+                  .background((acc == "Open" ? lime : .cyan).opacity(0.16), in: Capsule())
+              }
+            }
+            if let p = item.players, let cap = item.maxPlayers {
+              Text("\(p) / \(cap) players").font(.caption).foregroundStyle(.secondary)
+            } else {
+              Text(item.detail).font(.caption).foregroundStyle(.secondary)
+            }
+          }
+          Spacer()
+          if let link = item.url {
+            Button {
+              model.load(link)
+            } label: {
+              Label("Join", systemImage: "chevron.right")
+                .font(.callout.weight(.semibold))
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(lime, in: Capsule())
+                .foregroundStyle(night)
+            }
+          }
+        }
+        .padding(12)
+        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+      }
+    }
+    .padding(18)
+    .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
   }
 
   private func storeCard(_ game: Listing, number: Int, expanded: Bool) -> some View {

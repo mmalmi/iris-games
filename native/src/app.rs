@@ -97,14 +97,19 @@ impl Player {
                 Session::join_with(mode, join)?
             } else if net_mode != "host" {
                 Session::world((mode != "host").then_some(mode), elected)?
-            } else if mode == "host" {
+            } else if mode == "host" || mode == "host-open" {
                 Session::host_with(
                     seed,
                     HostOptions {
+                        access: if mode == "host-open" {
+                            crate::net::Access::Open
+                        } else {
+                            crate::net::Access::Link
+                        },
                         max_players,
                         title: info.title.clone(),
+                        game_link: join.game_link,
                         keys: join.keys,
-                        ..HostOptions::default()
                     },
                 )?
             } else {

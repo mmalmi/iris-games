@@ -9,6 +9,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var library: NSView!
   private lazy var toolbar = LibraryToolbar(model) { [weak self] in self?.addFolder() }
   private var player: PlayerView?
+  private var activeMode = ""
   private var pendingURL: String?
   private var status: PlayerView.Multiplayer?
   private var padTimer: Timer?
@@ -340,7 +341,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private func launch(_ game: Game, _ mode: String) {
     let view = PlayerView(frame: library.bounds)
     player = view
-    view.onExit = { [weak self] error in self?.finish(error) }
+    activeMode = mode
+    view.onExit = { [weak self] error in self?.handleExit(error) }
     view.onMenu = { [weak self] in self?.gameMenu() }
     view.onMultiplayer = { [weak self] in self?.multiplayerMenu() }
     view.onStatus = { [weak self] status in
@@ -355,9 +357,85 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.title = game.manifest.title + "    ·    Shift+Tab for menu"
     view.start(game, mode: mode, settings: settings)
   }
+  private func handleExit(_ error: String?) {
+    guard let error,
+      let game = model.active,
+      game.manifest.multiplayer,
+      activeMode.hasPrefix("#join=") || activeMode.hasPrefix("#world=")
+    else {
+      finish(error)
+      return
+    }
+    let failedMode = activeMode
+    finish(nil)
+    presentSessionIssue(game: game, reason: error, failedMode: failedMode)
+  }
+  private func presentSessionIssue(game: Game, reason: String, failedMode: String) {
+    guard window.attachedSheet == nil else {
+      model.error = reason
+      return
+    }
+    let sheet = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 470, height: 320),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    sheet.appearance = NSAppearance(named: .darkAqua)
+    sheet.isReleasedWhenClosed = false
+    var afterClose: (() -> Void)?
+    let closeSheet = { [weak self, weak sheet] in
+      guard let self, let sheet else { return }
+      self.window.endSheet(sheet)
+    }
+    let root = SessionIssueView(
+      game: game,
+      reason: reason,
+      failedMode: failedMode,
+      onJoinToken: { [weak self] token in
+        afterClose = { self?.model.play(game, mode: token) }
+        closeSheet()
+      },
+      onJoinLink: { [weak self] link in
+        afterClose = { self?.model.load(link) }
+        closeSheet()
+      },
+      onHostOpen: { [weak self] in
+        afterClose = {
+          guard let self else { return }
+          if game.manifest.netMode == "host" {
+            self.model.play(game, mode: "")
+            if let failure = self.player?.hostLive(
+              settings: self.settings, access: "open",
+              maxPlayers: game.manifest.effectiveMaxPlayers)
+            {
+              self.model.error = failure
+            }
+          } else {
+            self.model.play(game, mode: "world")
+          }
+        }
+        closeSheet()
+      },
+      onRetry: { [weak self] in
+        afterClose = { self?.model.play(game, mode: failedMode) }
+        closeSheet()
+      },
+      onPlaySolo: { [weak self] in
+        afterClose = { self?.model.play(game, mode: "") }
+        closeSheet()
+      },
+      onClose: closeSheet
+    )
+    let controller = NSHostingController(rootView: root)
+    controller.sizingOptions = [.preferredContentSize]
+    sheet.contentViewController = controller
+    sheet.setContentSize(controller.view.fittingSize)
+    window.beginSheet(sheet) { _ in
+      afterClose?()
+    }
+  }
   private func finish(_ message: String? = nil) {
     let saveError = player?.stop()
     player = nil
+    activeMode = ""
     status = nil
     model.active = nil
     showLibrary()

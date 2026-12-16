@@ -88,12 +88,14 @@ impl Default for HostOptions {
 #[derive(Clone, Debug, Default)]
 pub struct JoinOptions {
     pub keys: Option<Keys>,
+    pub game_link: Option<String>,
 }
 
 impl JoinOptions {
     pub fn for_settings(settings: &crate::settings::Settings) -> Self {
         Self {
             keys: settings.signing_keys().ok().flatten(),
+            game_link: None,
         }
     }
 }

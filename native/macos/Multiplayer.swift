@@ -40,6 +40,24 @@ private func accessLabel(_ access: String) -> String {
   }
 }
 
+private func joinPeerKey(from mode: String) -> String? {
+  guard mode.hasPrefix("#join=") else { return nil }
+  let body = mode.dropFirst("#join=".count)
+  guard let dot = body.firstIndex(of: ".") else { return nil }
+  let peer = String(body[..<dot])
+  return peer.isEmpty ? nil : peer
+}
+
+private func activityMatchesGame(_ item: Activity, game: Game) -> Bool {
+  if item.title.caseInsensitiveCompare(game.manifest.title) == .orderedSame { return true }
+  if let link = game.link, let url = item.url,
+    let base = link.split(separator: "?").first
+  {
+    return url.hasPrefix(String(base))
+  }
+  return false
+}
+
 private func maxPlayerPresets(_ maxPlayers: Int) -> [Int] {
   let base = maxPlayers >= 32 ? [4, 8, 16, 32, 64] : [2, 4, 8, 16]
   var out = base.filter { $0 <= maxPlayers }
@@ -161,13 +179,7 @@ struct MultiplayerView: View {
   }
 
   private func matchesCurrentGame(_ item: Activity) -> Bool {
-    if item.title.caseInsensitiveCompare(game.manifest.title) == .orderedSame { return true }
-    if let link = game.link, let url = item.url,
-      let base = link.split(separator: "?").first
-    {
-      return url.hasPrefix(String(base))
-    }
-    return false
+    activityMatchesGame(item, game: game)
   }
 
   private func pill(_ text: String, accent: Bool = false) -> some View {
@@ -586,5 +598,158 @@ struct MultiplayerView: View {
         }
       }
     }
+  }
+}
+
+struct SessionIssueView: View {
+  let game: Game
+  let reason: String
+  let failedMode: String
+  let onJoinToken: (String) -> Void
+  let onJoinLink: (String) -> Void
+  let onHostOpen: () -> Void
+  let onRetry: () -> Void
+  let onPlaySolo: () -> Void
+  let onClose: () -> Void
+
+  @State private var sessions: [Activity]?
+  @State private var loadingSessions = false
+  @State private var error: String?
+
+  private func loadSessions() {
+    guard !loadingSessions else { return }
+    loadingSessions = true
+    error = nil
+    let excludedPeer = joinPeerKey(from: failedMode)
+    Library.worker.async {
+      let result = try? Library.request("resolve", "#/activity")
+      DispatchQueue.main.async {
+        loadingSessions = false
+        guard let result else {
+          sessions = []
+          return
+        }
+        let now = UInt64(Date().timeIntervalSince1970)
+        let open = (result.activity ?? []).filter { item in
+          guard item.kind == "session", item.expires > now,
+            let url = item.url, url.hasPrefix("https://games.iris.to/"),
+            activityMatchesGame(item, game: game)
+          else { return false }
+          if let excludedPeer, url.contains("#join=\(excludedPeer).") { return false }
+          return true
+        }
+        sessions = open
+      }
+    }
+  }
+
+  private func joinSession(_ url: String) {
+    switch parseInvite(url, currentLink: game.link) {
+    case .token(let token, let sameGame):
+      if sameGame {
+        onJoinToken(token)
+      } else {
+        onJoinLink(url)
+      }
+    case .failure(let message):
+      error = message
+    }
+  }
+
+  private func pill(_ text: String, accent: Bool = false) -> some View {
+    Text(text)
+      .font(.caption.weight(.semibold))
+      .padding(.horizontal, 9).padding(.vertical, 4)
+      .foregroundStyle(accent ? mpAccent : .white.opacity(0.9))
+      .background(
+        accent ? mpAccent.opacity(0.14) : Color.white.opacity(0.1),
+        in: Capsule()
+      )
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Text(game.manifest.title).font(.title2.bold())
+        Spacer()
+        Button("Library", action: onClose).keyboardShortcut(.cancelAction)
+      }
+
+      Text(reason)
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Text("Open sessions").font(.callout.weight(.semibold))
+          if let count = sessions?.count, count > 0 {
+            pill("\(count)", accent: true)
+          }
+          Spacer()
+          Button(loadingSessions ? "Checking…" : "Refresh") { loadSessions() }
+            .disabled(loadingSessions)
+            .controlSize(.small)
+        }
+
+        if loadingSessions && (sessions == nil || sessions?.isEmpty == true) {
+          HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Looking for open sessions…").font(.callout).foregroundStyle(.secondary)
+          }
+          .padding(.vertical, 4)
+        } else if let sessions, !sessions.isEmpty {
+          ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+              ForEach(Array(sessions.enumerated()), id: \.offset) { _, item in
+                HStack {
+                  VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                      Text(item.host ?? item.title).font(.callout.weight(.semibold)).lineLimit(1)
+                      if let acc = item.access { pill(acc, accent: acc != "Open") }
+                    }
+                    if let p = item.players, let cap = item.maxPlayers {
+                      Text("\(p) / \(cap) players").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                      Text(item.detail).font(.caption).foregroundStyle(.secondary)
+                    }
+                  }
+                  Spacer()
+                  if let url = item.url {
+                    Button("Join") { joinSession(url) }
+                      .buttonStyle(.borderedProminent)
+                      .controlSize(.small)
+                  }
+                }
+                .padding(10)
+                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+              }
+            }
+          }
+          .frame(maxHeight: 165)
+        } else {
+          Text("No other open sessions right now.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 4)
+        }
+      }
+      .padding(12)
+      .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+
+      HStack(spacing: 10) {
+        Button("Host open game", action: onHostOpen)
+          .buttonStyle(.borderedProminent)
+        Button("Try again", action: onRetry)
+        Button("Play solo", action: onPlaySolo)
+      }
+
+      if let error {
+        Text(error).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(22)
+    .frame(width: 470)
+    .onAppear { loadSessions() }
   }
 }

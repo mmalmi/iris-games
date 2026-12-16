@@ -21,6 +21,23 @@ pub struct Launch {
     pub link: String,
 }
 
+pub struct OpenSession {
+    pub host: String,
+    pub detail: String,
+    pub token: String,
+}
+
+pub struct SessionIssue {
+    pub id: String,
+    pub title: String,
+    pub link: String,
+    pub mode: String,
+    pub error: String,
+    pub sessions: Vec<OpenSession>,
+    pub loading: bool,
+    fetch: Option<Receiver<Result<Value>>>,
+}
+
 struct Pending {
     request: Receiver<Result<Value>>,
     search: String,
@@ -40,6 +57,7 @@ pub struct Library {
     pub selected: usize,
     pending: Option<Pending>,
     invitation: Option<Launch>,
+    pub issue: Option<SessionIssue>,
 }
 
 fn builtin() -> Result<Package> {
@@ -138,6 +156,7 @@ impl Library {
             selected: 0,
             pending: None,
             invitation: None,
+            issue: None,
         };
         this.home()?;
         Ok(this)
@@ -151,6 +170,138 @@ impl Library {
 
     pub fn join(&mut self) -> Option<Launch> {
         self.invitation.take()
+    }
+
+    pub fn report_session_issue(
+        &mut self,
+        id: String,
+        title: String,
+        link: String,
+        mode: String,
+        error: String,
+    ) {
+        self.invitation = None;
+        self.notice.clear();
+        let root = self.root.clone();
+        let (tx, rx) = mpsc::channel();
+        let fetch = std::thread::Builder::new()
+            .name("games-sessions".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let _ = tx.send(app::resolve("#/activity", &root));
+            })
+            .ok()
+            .map(|_| rx);
+        let loading = fetch.is_some();
+        self.issue = Some(SessionIssue {
+            id,
+            title,
+            link,
+            mode,
+            error,
+            sessions: Vec::new(),
+            loading,
+            fetch,
+        });
+    }
+
+    pub fn poll_issue(&mut self) -> bool {
+        let Some(issue) = self.issue.as_mut() else {
+            return false;
+        };
+        let Some(rx) = issue.fetch.as_ref() else {
+            return false;
+        };
+        let reply = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Session lookup interrupted")),
+            Ok(data) => data,
+        };
+        issue.fetch = None;
+        issue.loading = false;
+        let Ok(data) = reply else {
+            return true;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let excluded_peer = issue
+            .mode
+            .strip_prefix("#join=")
+            .and_then(|s| s.split('.').next())
+            .filter(|s| !s.is_empty());
+        let link_base = issue.link.split('?').next().filter(|s| !s.is_empty());
+        if let Some(items) = data["activity"].as_array() {
+            for item in items {
+                if issue.sessions.len() >= 3 {
+                    break;
+                }
+                if item["kind"].as_str() != Some("session") {
+                    continue;
+                }
+                if item["expires"].as_u64().unwrap_or(0) <= now {
+                    continue;
+                }
+                let Some(url) = item["url"].as_str() else {
+                    continue;
+                };
+                if !url.starts_with("https://games.iris.to/") {
+                    continue;
+                }
+                let title_match = item["title"]
+                    .as_str()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(&issue.title));
+                let link_match = link_base.is_some_and(|base| url.starts_with(base));
+                if !title_match && !link_match {
+                    continue;
+                }
+                if let Some(peer) = excluded_peer
+                    && url.contains(&format!("#join={peer}."))
+                {
+                    continue;
+                }
+                let Ok(parsed) = iris_games::address::parse_invite(
+                    url,
+                    (!issue.link.is_empty()).then_some(issue.link.as_str()),
+                ) else {
+                    continue;
+                };
+                if !parsed.same_game {
+                    continue;
+                }
+                let host = item["host"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Browser host")
+                    .to_owned();
+                let detail = item["detail"].as_str().unwrap_or("Open").to_owned();
+                issue.sessions.push(OpenSession {
+                    host,
+                    detail,
+                    token: parsed.token,
+                });
+            }
+        }
+        true
+    }
+
+    pub fn issue_launch(&mut self, mode: String) -> Result<Option<Launch>> {
+        let Some(issue) = self.issue.take() else {
+            return Ok(None);
+        };
+        let package = if issue.id.is_empty() {
+            builtin()?
+        } else {
+            let pkg = Package::open(&self.root.join(&issue.id))?;
+            ensure!(pkg.id == issue.id, "Installed game content has changed");
+            pkg
+        };
+        Ok(Some(Launch {
+            package,
+            mode,
+            link: issue.link,
+        }))
     }
 
     fn prepare(&mut self, launch: Launch) -> Result<Option<Launch>> {
@@ -173,6 +324,7 @@ impl Library {
 
     pub fn home(&mut self) -> Result<()> {
         self.invitation = None;
+        self.issue = None;
         self.title = "Library".into();
         self.query.clear();
         self.notice.clear();

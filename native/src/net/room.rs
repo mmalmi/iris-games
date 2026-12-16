@@ -875,7 +875,7 @@ impl<'a> Room<'a> {
             let waiting = self.peers.is_empty();
             ensure!(
                 !waiting || self.started.elapsed() < Duration::from_secs(22),
-                "Could not reach the host."
+                "Host is not reachable anymore. The session may have ended."
             );
             let interval = Duration::from_millis(if waiting { 500 } else { 2000 });
             if self.last_hello.is_none_or(|t| t.elapsed() >= interval) {

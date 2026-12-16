@@ -182,6 +182,7 @@ fn host_enforces_max_players_and_exchanges_peer_proofs() {
         &link,
         JoinOptions {
             keys: Some(guest1_keys.clone()),
+            ..JoinOptions::default()
         },
         cfg1,
     )

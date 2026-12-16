@@ -6,6 +6,7 @@ import android.os.*;
 import android.view.*;
 import android.widget.*;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import org.json.*;
 import static to.iris.games.Ui.*;
 
@@ -167,6 +168,111 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
             finish();
         });
     }
+    private void restartWithMode(String nextMode) {
+        Intent next = new Intent(getIntent());
+        next.putExtra("mode", nextMode);
+        startActivity(next);
+        finish();
+    }
+    private String safeReason(Throwable e) {
+        String raw = e.getMessage();
+        if (raw == null || raw.trim().isEmpty()) {
+            return "The game stopped. Check the game files or connection and try again.";
+        }
+        return raw.trim();
+    }
+    private static String failedPeer(String value) {
+        if (value == null || !value.startsWith("#join=")) return null;
+        String body = value.substring(6);
+        int dot = body.indexOf('.');
+        return dot > 0 ? body.substring(0, dot) : null;
+    }
+    private static String extractJoinToken(String url) {
+        if (url == null) return null;
+        int idx = url.indexOf("#join=");
+        if (idx >= 0) return url.substring(idx);
+        idx = url.indexOf("#world=");
+        return idx >= 0 ? url.substring(idx) : null;
+    }
+    private void sessionFailed(String reason) {
+        runOnUiThread(() -> {
+            if (isDestroyed() || isFinishing()) return;
+            menu = true;
+            updatePacing();
+            controls.reset();
+            boolean multiplayer = getIntent().getBooleanExtra("multiplayer", false);
+            LinearLayout box = ui.box(false);
+            box.setPadding(ui.dp(20), ui.dp(14), ui.dp(20), ui.dp(16));
+            box.addView(ui.label(reason, 15, DIM, false), MATCH, WRAP);
+            ui.gap(box, 12);
+            LinearLayout sessionsBox = ui.box(false);
+            if (multiplayer) {
+                sessionsBox.addView(ui.label("Looking for open sessions…", 13, DIM, false), MATCH, WRAP);
+                box.addView(sessionsBox, MATCH, WRAP);
+                ui.gap(box, 12);
+            }
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(title != null ? title : "Iris Games")
+                .setView(box)
+                .setOnCancelListener(d -> finish())
+                .create();
+            if (multiplayer) {
+                box.addView(ui.button("Host open game", true, () -> { dialog.dismiss(); restartWithMode("host-open"); }), MATCH, WRAP);
+                ui.gap(box, 8);
+            }
+            box.addView(ui.button("Try again", !multiplayer, () -> { dialog.dismiss(); restartWithMode(mode); }), MATCH, WRAP);
+            ui.gap(box, 8);
+            box.addView(ui.button("Play solo", false, () -> { dialog.dismiss(); restartWithMode(""); }), MATCH, WRAP);
+            ui.gap(box, 8);
+            box.addView(ui.button("Back to library", false, () -> { dialog.dismiss(); finish(); }), MATCH, WRAP);
+            dialog.show();
+            if (multiplayer) {
+                String excluded = failedPeer(mode);
+                String root = getFilesDir().getAbsolutePath();
+                new Thread(() -> {
+                    ArrayList<JSONObject> found = new ArrayList<>();
+                    try {
+                        byte[] raw = Native.request(root, "resolve", "#/activity");
+                        JSONObject res = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+                        JSONArray items = res.optJSONArray("activity");
+                        long now = System.currentTimeMillis() / 1000L;
+                        if (items != null) {
+                            for (int i = 0; i < items.length() && found.size() < 4; i++) {
+                                JSONObject item = items.optJSONObject(i);
+                                if (item == null || !"session".equals(item.optString("kind"))) continue;
+                                if (item.optLong("expires", 0) <= now) continue;
+                                String itemTitle = item.optString("title", "");
+                                if (title == null || !itemTitle.equalsIgnoreCase(title)) continue;
+                                String url = item.optString("url", "");
+                                if (!url.startsWith("https://games.iris.to/")) continue;
+                                if (excluded != null && url.contains("#join=" + excluded + ".")) continue;
+                                if (extractJoinToken(url) != null) found.add(item);
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                    runOnUiThread(() -> {
+                        if (isDestroyed() || isFinishing() || !dialog.isShowing()) return;
+                        sessionsBox.removeAllViews();
+                        if (found.isEmpty()) {
+                            sessionsBox.addView(ui.label("No other open sessions right now.", 13, DIM, false), MATCH, WRAP);
+                            return;
+                        }
+                        sessionsBox.addView(ui.label("Open sessions", 14, WHITE, true), MATCH, WRAP);
+                        ui.gap(sessionsBox, 6);
+                        for (JSONObject item : found) {
+                            String host = item.optString("host", item.optString("title", "Open session"));
+                            String detail = item.optString("detail", "");
+                            String token = extractJoinToken(item.optString("url", ""));
+                            if (token == null) continue;
+                            String label = detail.isEmpty() ? ("Join " + host) : ("Join " + host + " · " + detail);
+                            sessionsBox.addView(ui.button(label, false, () -> { dialog.dismiss(); restartWithMode(token); }), MATCH, WRAP);
+                            ui.gap(sessionsBox, 6);
+                        }
+                    });
+                }, "Iris Open Sessions").start();
+            }
+        });
+    }
     private void gameLoop(Surface surface) {
         long handle = 0;
         try (Sound sound = new Sound()) {
@@ -212,7 +318,11 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 }
             }
         } catch (Exception | LinkageError e) {
-            failed("The game stopped. Check the game files or connection and try again.");
+            if (mode != null && (mode.startsWith("#join=") || mode.startsWith("#world="))) {
+                sessionFailed(safeReason(e));
+            } else {
+                failed("The game stopped. Check the game files or connection and try again.");
+            }
         } finally {
             if (handle != 0) {
                 try { Native.close(handle); }

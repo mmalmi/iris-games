@@ -123,6 +123,7 @@
     discoverOpenSessions,
     rankOpenSessions,
     sessionGameKeyFromSearch,
+    subscribeOpenSessions,
     type ListedAccess,
     type OpenSession,
   } from './lobby'
@@ -417,6 +418,13 @@
   let loadingSessions = false
   let sessionsMessage = ''
   let sessionsAbort: AbortController | undefined
+  let issueSessionsList: OpenSession[] = []
+  let issueSessionsLoading = false
+  let issueSessionsSub: { close: () => void } | undefined
+  let issueSessionsProfiles: AbortController | undefined
+  let issueSessionsKey = ''
+  const issueRequestedHosts = new Set<string>()
+  let hostingOwn = false
   let hostAbort: AbortController | undefined
   let joinAbort: AbortController | undefined
   let joinSeq = 0
@@ -471,6 +479,25 @@
     (pk) => relationshipFor($publisherDirectory, pk),
     { isFavorite: (pk) => $userRelations.favorites.has(pk) },
   )
+  $: issueGameKey =
+    showSessionIssue && bundle.spec.multiplayer
+      ? sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
+      : undefined
+  $: issueOpenSessions = rankOpenSessions(
+    issueSessionsList.filter(
+      (s) => s.players < s.maxPlayers && (!lastJoinTarget || s.peer !== lastJoinTarget.peer),
+    ),
+    (pk) => relationshipFor($publisherDirectory, pk),
+    { isFavorite: (pk) => $userRelations.favorites.has(pk) },
+  )
+  $: if (showSessionIssue && bundle.spec.multiplayer && issueGameKey) {
+    if (issueSessionsKey !== issueGameKey || !issueSessionsSub) {
+      startIssueSessions(issueGameKey)
+    }
+  } else if (issueSessionsSub) {
+    stopIssueSessions()
+    issueSessionsList = []
+  }
   $: authenticatedPeers = connectedPeers.filter(
     (p): p is { peerId: number; pubkey: string; isHost?: boolean } => Boolean(p.pubkey),
   )
@@ -1364,6 +1391,46 @@
     pause(false)
   }
 
+  function stopIssueSessions() {
+    issueSessionsSub?.close()
+    issueSessionsSub = undefined
+    issueSessionsProfiles?.abort()
+    issueSessionsProfiles = undefined
+    issueRequestedHosts.clear()
+    issueSessionsKey = ''
+    issueSessionsLoading = false
+  }
+
+  function startIssueSessions(gameKey: string) {
+    stopIssueSessions()
+    issueSessionsKey = gameKey
+    issueSessionsLoading = true
+    issueSessionsProfiles = new AbortController()
+    const signal = issueSessionsProfiles.signal
+    void hydrateCached()
+    void ensureGraph()
+    issueSessionsSub = subscribeOpenSessions(
+      (found, state) => {
+        if (signal.aborted) return
+        issueSessionsList = found
+        issueSessionsLoading = state.loading
+        const hosts: string[] = []
+        const unseen: string[] = []
+        for (const s of found) {
+          if (s.anonymous) continue
+          if (!hosts.includes(s.host)) hosts.push(s.host)
+          if (!issueRequestedHosts.has(s.host)) {
+            issueRequestedHosts.add(s.host)
+            unseen.push(s.host)
+          }
+        }
+        if (hosts.length) watchPublishers(hosts)
+        if (unseen.length) void fetchPublisherContext(unseen, signal).catch(() => {})
+      },
+      gameKey,
+    )
+  }
+
   async function refreshOpenSessions() {
     sessionsAbort?.abort()
     sessionsAbort = new AbortController()
@@ -1374,7 +1441,7 @@
     void ensureGraph()
     try {
       const gameKey = sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
-      const found = await discoverOpenSessions(signal, gameKey)
+      const found = (await discoverOpenSessions(signal, gameKey)).filter((s) => s.players < s.maxPlayers)
       if (signal.aborted) return
       const hosts = [...new Set(found.filter((s) => !s.anonymous).map((s) => s.host))]
       if (hosts.length) watchPublishers(hosts)
@@ -1738,12 +1805,83 @@
 
   function joinOpenSession(session: OpenSession) {
     void maybeRequestNotificationPermission()
-    closeNetModal()
+    if (netModalOpen) closeNetModal()
     const target: JoinTarget = { kind: 'fips', peer: session.peer, secret: session.secret }
     const nextUrl = withHashParam(cleanBaseRel(), 'join', `${target.peer}.${target.secret}`)
     history.replaceState(null, '', nextUrl)
     onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
     void joinTargetNow(target)
+  }
+
+  async function hostOwnSession() {
+    if (!bundle.spec.multiplayer || hostingOwn || (netRole === ROLE_HOST && netStatus === 'connecting')) return
+    hostingOwn = true
+    void maybeRequestNotificationPermission()
+    const hadClientOrNoRuntime = !runtime || !ready || netRole === ROLE_CLIENT || Boolean(worldTarget)
+    const attempt = ++joinSeq
+    joinAbort?.abort()
+    hostAbort?.abort()
+    worldAbort?.abort()
+    void publisher?.stop()
+    publisher = undefined
+    hostListed = false
+    peerNotifier.stop()
+    closeSessionVoice()
+    clearSessionChat()
+    setPttHeld(false)
+    const prevNet = net
+    net = undefined
+    prevNet?.close()
+    pendingJoinTarget = undefined
+    lastJoinTarget = undefined
+    pendingWorldTarget = undefined
+    worldTarget = undefined
+    worldMode = ''
+    worldStore = undefined
+    worldLink = ''
+    worldSyncNote = ''
+    worldRev = 0
+    inviteUrl = ''
+    netPeers = 0
+    connectedPeers = []
+    resetSessionFriends()
+    joinAuthError = ''
+    joinNeedsSignIn = false
+    clientClosedReason = ''
+    netError = ''
+    hostBusyNote = ''
+    hostAccess = 'open'
+    netRole = ROLE_HOST
+    netStatus = 'idle'
+    if (extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')) {
+      const nextUrl = cleanBaseRel()
+      history.replaceState(null, '', nextUrl)
+      onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
+    }
+    try {
+      const seed = currentSeed || 1337
+      currentSeed = seed
+      if (hadClientOrNoRuntime) {
+        ready = false
+        loadLabel = 'Starting open session…'
+        loadPercent = 75
+        await bootRuntime(seed, ROLE_HOST)
+        if (cancelled || attempt !== joinSeq) return
+      }
+      const started = await startHosting()
+      if (cancelled) return
+      if (!started) {
+        openNetModal('host')
+      } else {
+        syncPauseSideEffects(false)
+      }
+    } catch (err) {
+      if (!cancelled && attempt === joinSeq) {
+        failure = err instanceof Error ? err.message : 'Could not start game.'
+      }
+    } finally {
+      hostingOwn = false
+    }
   }
 
   function playSoloInstead() {
@@ -1794,8 +1932,8 @@
     })
   }
 
-  async function startHosting() {
-    if (!bundle.spec.multiplayer || netStatus === 'connecting') return
+  async function startHosting(): Promise<boolean> {
+    if (!bundle.spec.multiplayer || netStatus === 'connecting') return false
     void maybeRequestNotificationPermission()
     joinSeq += 1
     joinAbort?.abort()
@@ -1824,7 +1962,7 @@
         netStatus = 'idle'
         hostBusyNote = ''
         netError = 'Sign in first to host a follows or friends-of-friends session.'
-        return
+        return false
       }
       hostBusyNote = 'Checking follows…'
       try {
@@ -1833,13 +1971,18 @@
         netStatus = 'error'
         hostBusyNote = ''
         netError = err instanceof Error ? err.message : 'Could not load your follows.'
-        return
+        return false
       }
     } else if (chosenAccess === 'open') {
+      netStatus = 'connecting'
+      hostBusyNote = 'Connecting…'
       signer = await resolveAuthSigner(signal)
     } else if (account || 'nostr' in window) {
+      netStatus = 'connecting'
+      hostBusyNote = 'Connecting…'
       signer = await resolveAuthSigner(signal)
     }
+    if (signal.aborted || cancelled) return false
     if (signer) {
       sessionViewerPubkey = signer.pubkey
       setViewer(signer.pubkey)
@@ -1918,6 +2061,7 @@
           ? 'Hosting multiplayer.'
           : `Hosting ${accessLabel(chosenAccess).toLowerCase()} session.`,
       )
+      return true
     } catch (err) {
       peerNotifier.stop()
       closeSessionVoice()
@@ -1928,6 +2072,7 @@
       netStatus = 'error'
       hostBusyNote = ''
       netError = err instanceof Error ? err.message : 'Could not start hosting.'
+      return false
     }
   }
 
@@ -2883,6 +3028,7 @@
       clearTimeout(noticeTimer)
       clearTimeout(rtsLongTimer)
       sessionsAbort?.abort()
+      stopIssueSessions()
       hostAbort?.abort()
       joinAbort?.abort()
       worldAbort?.abort()
@@ -3337,24 +3483,77 @@
     </div>
   {:else if showSessionIssue}
     <div class="overlay" role="alert">
-      <div class="card">
+      <div class="card" class:issue-card={bundle.spec.multiplayer}>
         <h2>{bundle.spec.title}</h2>
         <p>{joinAuthError || clientClosedReason}</p>
+        {#if bundle.spec.multiplayer && issueGameKey}
+          <div class="issue-sessions">
+            <div class="issue-sessions-head">
+              <span class="sublabel">Open sessions</span>
+              {#if issueOpenSessions.length}
+                <span class="badge">{issueOpenSessions.length}</span>
+              {/if}
+            </div>
+            {#if issueSessionsLoading && !issueOpenSessions.length}
+              <p class="issue-sessions-note">Looking for open sessions…</p>
+            {:else if issueOpenSessions.length}
+              <div class="sessions-list issue-sessions-list">
+                {#each issueOpenSessions as s (s.id)}
+                  <button type="button" class="session-row" onclick={() => joinOpenSession(s)}>
+                    <div class="session-info">
+                      <div class="session-top">
+                        {#if s.anonymous}
+                          <strong>Browser host</strong>
+                        {:else}
+                          <Publisher
+                            pubkey={s.host}
+                            profile={$publisherDirectory.profiles.get(s.host)}
+                            relationship={relationshipFor($publisherDirectory, s.host)}
+                            favorite={$userRelations.favorites.has(s.host)}
+                            size={20}
+                          />
+                        {/if}
+                        <span class="badge" class:social={s.access !== 'open'}>{accessLabel(s.access)}</span>
+                      </div>
+                      <span class="session-sub">{s.players} / {s.maxPlayers} players</span>
+                    </div>
+                    <span class="join-tag">Join</span>
+                  </button>
+                {/each}
+              </div>
+            {:else}
+              <p class="issue-sessions-note">No other open sessions right now.</p>
+            {/if}
+          </div>
+        {/if}
         <div class="row">
           {#if joinNeedsSignIn}
             <button class="primary" onclick={() => social.show('friends')}>Sign in to join</button>
+            {#if bundle.spec.multiplayer}
+              <button class="secondary" onclick={() => void hostOwnSession()}>Host open game</button>
+            {/if}
             <button class="secondary" onclick={playSoloInstead}>Play solo</button>
           {:else}
-            <button class="primary" onclick={playSoloInstead}>Play solo</button>
+            {#if bundle.spec.multiplayer}
+              <button class="primary" onclick={() => void hostOwnSession()}>Host open game</button>
+            {/if}
             {#if retryJoinTarget}
-              <button class="secondary" onclick={() => retryJoinTarget && void joinTargetNow(retryJoinTarget)}
+              <button
+                class={bundle.spec.multiplayer ? 'secondary' : 'primary'}
+                onclick={() => retryJoinTarget && void joinTargetNow(retryJoinTarget)}
                 >Try again</button
               >
             {:else if pendingWorldTarget}
-              <button class="secondary" onclick={() => pendingWorldTarget && void joinWorldNow(pendingWorldTarget)}
+              <button
+                class={bundle.spec.multiplayer ? 'secondary' : 'primary'}
+                onclick={() => pendingWorldTarget && void joinWorldNow(pendingWorldTarget)}
                 >Try again</button
               >
             {/if}
+            <button
+              class={bundle.spec.multiplayer || retryJoinTarget || pendingWorldTarget ? 'secondary' : 'primary'}
+              onclick={playSoloInstead}>Play solo</button
+            >
           {/if}
         </div>
         <div class="card-links">
@@ -3373,6 +3572,9 @@
         <ProgressBar label={loadLabel} value={loadPercent} />
         {#if isJoiningSession}
           <div class="row">
+            {#if bundle.spec.multiplayer}
+              <button class="secondary" onclick={() => void hostOwnSession()}>Host open game</button>
+            {/if}
             <button class="secondary" onclick={playSoloInstead}>Play solo</button>
           </div>
           <div class="card-links">
@@ -4555,8 +4757,13 @@
     border-radius: 20px;
     padding: 24px;
     width: min(380px, 90vw);
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
     color: white;
     text-align: center;
+  }
+  .card.issue-card {
+    width: min(440px, 92vw);
   }
   .card h2 {
     margin: 0 0 10px;
@@ -4565,11 +4772,37 @@
     color: #c5c9e4;
     margin: 0 0 18px;
   }
+  .issue-sessions {
+    margin: 0 0 16px;
+    padding: 12px;
+    border-radius: 15px;
+    background: #ffffff07;
+    border: 1px solid #ffffff14;
+    text-align: left;
+  }
+  .issue-sessions-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .issue-sessions-list {
+    max-height: min(210px, 32dvh);
+  }
+  .card p.issue-sessions-note {
+    margin: 0;
+    font-size: 13.5px;
+    color: #a8add0;
+  }
   .card .row {
     flex-wrap: wrap;
   }
   .card .row > * {
     min-width: 120px;
+  }
+  .card.issue-card .row > .primary {
+    flex: 1 0 100%;
   }
   .card-links {
     display: flex;

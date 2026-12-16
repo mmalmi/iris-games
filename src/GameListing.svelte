@@ -51,6 +51,12 @@
   import { coverStyle, formatGameTitle, mergeStoreGames, type StoreGame } from './store-catalog'
   import { formatDuration, formatLastPlayed } from './playtime'
   import { gamePersonal, noteGameAction } from './game-linear-store'
+  import {
+    accessLabel,
+    rankOpenSessions,
+    subscribeOpenSessions,
+    type OpenSession,
+  } from './sandbox/lobby'
   import { userRelations } from './user-relations'
   import {
     GAMES_ORIGIN,
@@ -138,6 +144,7 @@
   let lightboxCarousel = $state<SwipeCarousel<string> | undefined>(undefined)
   let copiedKind = $state<'' | 'listing' | 'play'>('')
   let copyTimer: ReturnType<typeof setTimeout> | undefined
+  let openSessions = $state<OpenSession[]>([])
 
   const resolvedGame = $derived.by((): StoreGame | undefined => {
     const propListing = game?.listing
@@ -157,6 +164,18 @@
   const playEntry = $derived(resolvedGame ? $gamePersonal.history[resolvedGame.key] : undefined)
   const trackingEnabled = $derived($gamePersonal.settings.playtimeTracking)
   const isSaved = $derived(resolvedGame ? saved.includes(resolvedGame.url) : false)
+  const sessionGameKey = $derived.by(() => {
+    if (address) return `${address.author}/${address.name}`
+    if (resolvedGame) return `${resolvedGame.author}/${resolvedGame.packageName}`
+    return ''
+  })
+  const rankedSessions = $derived(
+    rankOpenSessions(
+      openSessions.filter((s) => s.players < s.maxPlayers),
+      (pk) => relationshipFor($publisherDirectory, pk),
+      { isFavorite: (pk) => $userRelations.favorites.has(pk) },
+    ),
+  )
   const gallery = $derived.by(() => {
     if (!resolvedGame) return []
     const unique: string[] = []
@@ -293,6 +312,56 @@
   })
 
   let lastCoverUrl = ''
+  $effect(() => {
+    const key = sessionGameKey
+    openSessions = []
+    if (!key) return
+    const controller = new AbortController()
+    const requestedHosts = new Set<string>()
+    let sub: { close: () => void } | undefined
+    const stopSub = () => {
+      sub?.close()
+      sub = undefined
+    }
+    const startSub = () => {
+      stopSub()
+      if (controller.signal.aborted || document.hidden) return
+      sub = subscribeOpenSessions((found) => {
+        if (controller.signal.aborted) return
+        const next = found.filter((s) => s.players < s.maxPlayers)
+        openSessions = next
+        const hosts: string[] = []
+        const unseen: string[] = []
+        for (const s of next) {
+          if (s.anonymous) continue
+          if (!hosts.includes(s.host)) hosts.push(s.host)
+          if (!requestedHosts.has(s.host)) {
+            requestedHosts.add(s.host)
+            unseen.push(s.host)
+          }
+        }
+        if (hosts.length) watchPublishers(hosts)
+        if (unseen.length) void fetchPublisherContext(unseen, controller.signal).catch(() => {})
+      }, key)
+    }
+    const onVisibility = () => {
+      if (document.hidden) stopSub()
+      else if (!sub) startSub()
+    }
+    const onOnline = () => {
+      if (!document.hidden) startSub()
+    }
+    startSub()
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', onOnline)
+    return () => {
+      controller.abort()
+      stopSub()
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('online', onOnline)
+    }
+  })
+
   $effect(() => {
     const nextCover = resolvedGame?.cover ?? ''
     if (nextCover !== lastCoverUrl) {
@@ -701,6 +770,60 @@
         </div>
       </div>
     </section>
+
+    {#if rankedSessions.length}
+      <section class="panel sessions-card" aria-label="Open sessions">
+        <div class="card-head">
+          <h2>
+            <Icon name="friends" size={17} />
+            Open sessions
+            <span class="sessions-count">{rankedSessions.length}</span>
+          </h2>
+        </div>
+        <div class="sessions-list">
+          {#each rankedSessions as session (session.id)}
+            <a
+              class="session-row"
+              href={session.joinUrl}
+              onclick={(e) => {
+                if (
+                  onOpenProfile &&
+                  !session.anonymous &&
+                  e.target instanceof Element &&
+                  e.target.closest('[data-publisher]')
+                ) {
+                  e.preventDefault()
+                  onOpenProfile(session.host)
+                  return
+                }
+                noteGameAction(viewer, resolvedGame, 'open')
+              }}
+            >
+              <div class="session-info">
+                <div class="session-top">
+                  {#if session.anonymous}
+                    <strong class="session-anon">Browser host</strong>
+                  {:else}
+                    <Publisher
+                      pubkey={session.host}
+                      profile={$publisherDirectory.profiles.get(session.host)}
+                      relationship={relationshipFor($publisherDirectory, session.host)}
+                      favorite={$userRelations.favorites.has(session.host)}
+                      size={22}
+                    />
+                  {/if}
+                  <span class="session-pill" class:social={session.access !== 'open'}>
+                    {accessLabel(session.access)}
+                  </span>
+                </div>
+                <span class="session-meta">{session.players} / {session.maxPlayers} players</span>
+              </div>
+              <span class="session-join">Join <Icon name="right" size={16} /></span>
+            </a>
+          {/each}
+        </div>
+      </section>
+    {/if}
 
     <section class="playtime-card" aria-label="Your playtime">
       <div class="card-head">
@@ -1236,6 +1359,89 @@
     display: grid;
     gap: 14px;
     background: linear-gradient(135deg, #171a30, #131527);
+  }
+  .sessions-card {
+    display: grid;
+    gap: 14px;
+  }
+  .sessions-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: #d5ff7824;
+    color: var(--lime);
+    font-size: 12.5px;
+    font-weight: 680;
+  }
+  .sessions-list {
+    display: grid;
+    gap: 10px;
+  }
+  .session-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: 15px;
+    background: #ffffff0a;
+    box-shadow: inset 0 0 0 1px #ffffff12;
+    color: inherit;
+    text-decoration: none;
+    --pub-ring: #202237;
+    transition: background 0.15s, box-shadow 0.15s;
+  }
+  .session-row:hover {
+    background: #ffffff16;
+    box-shadow: inset 0 0 0 1px #d5ff7866;
+    --pub-ring: #2b2e45;
+  }
+  .session-info {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 5px;
+  }
+  .session-top {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+  }
+  .session-anon {
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .session-pill {
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #d5ff7822;
+    color: var(--lime);
+    font-weight: 600;
+  }
+  .session-pill.social {
+    background: #3ec1ff22;
+    color: #7cd5ff;
+  }
+  .session-meta {
+    font-size: 13.5px;
+    color: var(--soft);
+  }
+  .session-join {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--lime);
+    font-size: 14px;
+    font-weight: 650;
+    white-space: nowrap;
+    flex: none;
   }
   .card-head {
     display: flex;

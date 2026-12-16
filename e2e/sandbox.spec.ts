@@ -1853,3 +1853,237 @@ test('unreachable invite host lets players play solo, open the game page, or go 
     await seed.close()
   }
 })
+
+test('full or unreachable session offers live open sessions and 1-click Host open game, and game page lists live sessions', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const relayEvents = new Map<string, Event>()
+  const activeSubs = new Set<{ ws: WebSocketRoute; id: string; filters: Filter[] }>()
+  const now = Math.floor(Date.now() / 1000)
+
+  const pkgKey = generateSecretKey()
+  const gameSpec = {
+    engine: 'wasm-v1',
+    title: 'Arena Blast',
+    controls: [{ action: 'Move', key: 'KeyW' }],
+    objective: 'Browser arena multiplayer.',
+    multiplayer: true,
+    maxPlayers: 4,
+    pointerLock: false,
+    touchControls: 'fps',
+    assets: [],
+  }
+  const files = {
+    'game.json': json(gameSpec),
+    'game.wasm': buildSandboxTestWasm(false, false),
+  }
+  const { blocks, release, put } = await catalog(files)
+  const pkg = release.package
+  const relEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: now,
+      tags: [['d', `haps/release/${pkg.name}/${pkg.version}/${pkg.target}`]],
+      content: JSON.stringify(release),
+    },
+    pkgKey,
+  )
+  const cid = await put(json(relEvent))
+  const { payload, store } = await upload(blocks)
+  const headEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: now,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Arena Blast'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: gameSpec.objective,
+        card: cid,
+        releases: [{ id: relEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    pkgKey,
+  )
+  relayEvents.set(headEvent.id, headEvent)
+  const address = { author: relEvent.pubkey, name: pkg.name }
+  const listing = listingPath(address)
+  const play = playPath(address)
+
+  const wirePage = async (page: Page) => {
+    page.on('pageerror', (err) => {
+      throw err
+    })
+    await page.routeWebSocket('**/*', (ws) => {
+      const url = new URL(ws.url()).href
+      if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+      if (new URL(url).pathname === '/fips') return void ws.close()
+      const pageSubs = new Map<string, { ws: WebSocketRoute; id: string; filters: Filter[] }>()
+      ws.onClose(() => {
+        for (const sub of pageSubs.values()) activeSubs.delete(sub)
+      })
+      ws.onMessage((raw) => {
+        const [op, id, ...rest] = JSON.parse(String(raw))
+        if (op === 'REQ') {
+          const filters = rest as Filter[]
+          const sub = { ws, id: String(id), filters }
+          pageSubs.set(sub.id, sub)
+          activeSubs.add(sub)
+          for (const ev of relayEvents.values()) {
+            if (matchFilters(filters, ev)) ws.send(JSON.stringify(['EVENT', id, ev]))
+          }
+          ws.send(JSON.stringify(['EOSE', id]))
+        } else if (op === 'CLOSE') {
+          const sub = pageSubs.get(String(id))
+          if (sub) {
+            activeSubs.delete(sub)
+            pageSubs.delete(String(id))
+          }
+        } else if (op === 'EVENT') {
+          const ev = id as Event
+          const ok = verifyEvent(ev)
+          if (ok) {
+            relayEvents.set(ev.id, ev)
+            for (const sub of activeSubs) {
+              if (matchFilters(sub.filters, ev)) {
+                try {
+                  sub.ws.send(JSON.stringify(['EVENT', sub.id, ev]))
+                } catch {}
+              }
+            }
+          }
+          ws.send(JSON.stringify(['OK', ev.id, ok, '']))
+        }
+      })
+    })
+    await page.route(/^https:/, async (route) => {
+      const hex = route.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+      if (!hex) return route.abort()
+      const bytes =
+        blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+        (await store.get(fromHex(hex)))
+      if (!bytes) return route.abort()
+      return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+    })
+  }
+
+  const host1Ctx = await browser.newContext()
+  const host2Ctx = await browser.newContext()
+  const player1Ctx = await browser.newContext()
+  const player2Ctx = await browser.newContext({
+    viewport: { width: 360, height: 740 },
+    hasTouch: true,
+    isMobile: true,
+  })
+  const listingCtx = await browser.newContext({
+    viewport: { width: 360, height: 740 },
+    hasTouch: true,
+    isMobile: true,
+  })
+  try {
+    const [host1Page, host2Page, player1Page, player2Page, listingPage] = await Promise.all([
+      host1Ctx.newPage(),
+      host2Ctx.newPage(),
+      player1Ctx.newPage(),
+      player2Ctx.newPage(),
+      listingCtx.newPage(),
+    ])
+    await Promise.all([
+      wirePage(host1Page),
+      wirePage(host2Page),
+      wirePage(player1Page),
+      wirePage(player2Page),
+      wirePage(listingPage),
+    ])
+
+    // 1. Host 1 starts an Open session capped at 2 players; Player 1 fills it (2/2).
+    await host1Page.goto(baseURL + play)
+    const host1Canvas = host1Page.locator('canvas[data-sandbox]')
+    await expect(host1Canvas).toHaveAttribute('data-state', 'ready')
+    await host1Page.keyboard.press('Shift+Tab')
+    await host1Page.getByRole('button', { name: 'Multiplayer' }).click()
+    const mp1 = host1Page.getByRole('dialog', { name: 'Multiplayer' })
+    await mp1.getByRole('radio', { name: /Open/ }).click()
+    await mp1.getByRole('button', { name: '2', exact: true }).click()
+    await mp1.getByRole('button', { name: 'Host online', exact: true }).click()
+    const invite1Input = mp1.getByLabel('Invite link')
+    await expect(invite1Input).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]{48}$/, { timeout: 15000 })
+    const fullInvite = await invite1Input.inputValue()
+
+    await player1Page.goto(fullInvite)
+    await expect(player1Page.locator('canvas[data-sandbox]')).toHaveAttribute('data-net', 'connected', {
+      timeout: 20000,
+    })
+    await expect(host1Canvas).toHaveAttribute('data-peers', '1')
+
+    // 2. Host 2 starts a second Open session (1/4 players) for the same game.
+    await host2Page.goto(baseURL + play)
+    const host2Canvas = host2Page.locator('canvas[data-sandbox]')
+    await expect(host2Canvas).toHaveAttribute('data-state', 'ready')
+    await host2Page.keyboard.press('Shift+Tab')
+    await host2Page.getByRole('button', { name: 'Multiplayer' }).click()
+    const mp2 = host2Page.getByRole('dialog', { name: 'Multiplayer' })
+    await mp2.getByRole('radio', { name: /Open/ }).click()
+    await mp2.getByRole('button', { name: 'Host online', exact: true }).click()
+    await expect(mp2).toContainText('Listed in Open sessions', { timeout: 15000 })
+
+    // 3. Game listing page shows Host 2's live open session (and not full Host 1) on mobile without overflow.
+    await listingPage.goto(baseURL + listing)
+    const listingSessions = listingPage.locator('section[aria-label="Open sessions"]')
+    await expect(listingSessions).toBeVisible({ timeout: 15000 })
+    await expect(listingSessions).toContainText('1 / 4 players')
+    expect(await listingPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+
+    // 4. Player 2 clicks Host 1's full invite on mobile -> sees "This session is full.", Host 2's open session, and Host open game.
+    await player2Page.goto(fullInvite)
+    const fullAlert = player2Page.getByRole('alert')
+    await expect(fullAlert).toContainText('This session is full.', { timeout: 20000 })
+    await expect(fullAlert.getByRole('button', { name: 'Host open game' })).toBeVisible()
+    await expect(fullAlert).toContainText('1 / 4 players', { timeout: 15000 })
+    expect(await player2Page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+
+    // Clicking the open session row connects Player 2 straight to Host 2.
+    await fullAlert.getByRole('button', { name: /1 \/ 4 players/ }).click()
+    const player2Canvas = player2Page.locator('canvas[data-sandbox]')
+    await expect(player2Canvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(player2Canvas).toHaveAttribute('data-role', 'client')
+    await expect(player2Canvas).toHaveAttribute('data-net', 'connected')
+    await expect(host2Canvas).toHaveAttribute('data-peers', '1')
+
+    // 5. Stop Host 2 -> Player 2 sees host-ended recovery with 1-click Host open game -> boots as live open host!
+    await mp2.getByRole('button', { name: 'Stop hosting' }).click()
+    const endedAlert = player2Page.getByRole('alert')
+    await expect(endedAlert).toContainText(/Host ended the session/i, { timeout: 10000 })
+    await endedAlert.getByRole('button', { name: 'Host open game' }).click()
+    await expect(player2Canvas).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+    await expect(player2Canvas).toHaveAttribute('data-role', 'host', { timeout: 15000 })
+    await expect(player2Canvas).toHaveAttribute('data-net', 'hosting', { timeout: 15000 })
+    expect(new URL(player2Page.url()).hash).toBe('')
+
+    // And the game listing page live-updates to show Player 2's new open session!
+    await expect(listingSessions).toContainText('1 / 4 players', { timeout: 15000 })
+    await listingSessions.getByRole('link', { name: /Join/ }).first().click()
+    const listingPlayerCanvas = listingPage.locator('canvas[data-sandbox]')
+    await expect(listingPlayerCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(listingPlayerCanvas).toHaveAttribute('data-role', 'client')
+    await expect(listingPlayerCanvas).toHaveAttribute('data-net', 'connected')
+    await expect(player2Canvas).toHaveAttribute('data-peers', '1')
+  } finally {
+    await Promise.all([
+      host1Ctx.close(),
+      host2Ctx.close(),
+      player1Ctx.close(),
+      player2Ctx.close(),
+      listingCtx.close(),
+    ])
+    await seed.close()
+  }
+})

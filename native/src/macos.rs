@@ -113,7 +113,15 @@ unsafe extern "C" fn iris_open(
         } else {
             None
         };
-        let player = Player::new_with(pkg, Path::new(saves), mode, JoinOptions { keys })?;
+        let player = Player::new_with(
+            pkg,
+            Path::new(saves),
+            mode,
+            JoinOptions {
+                keys,
+                ..JoinOptions::default()
+            },
+        )?;
         let font = std::fs::read(font).context("Could not load the game font")?;
         let instance = wgpu::Instance::default();
         let surface = unsafe {

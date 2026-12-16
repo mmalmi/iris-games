@@ -92,9 +92,13 @@ async function fixture(
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }
-      if (filter.kinds[0] === SESSION_KIND && filter['#t']?.[0] === SESSION_TAG) {
+      const sessionTag = filter['#t']?.[0]
+      if (
+        filter.kinds[0] === SESSION_KIND &&
+        (sessionTag === SESSION_TAG || sessionTag === `iris-game:${event.pubkey}/${pkg.name}`)
+      ) {
         expect(filter.kinds).toEqual([SESSION_KIND])
-        expect(filter['#t']).toEqual([SESSION_TAG])
+        expect(filter['#t']).toEqual([sessionTag])
         expect(filter.authors).toBeUndefined()
         ws.send(JSON.stringify(['EOSE', id]))
         return

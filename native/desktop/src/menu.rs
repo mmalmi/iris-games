@@ -24,6 +24,10 @@ pub enum Hit {
     SensitivityDown,
     SensitivityUp,
     Join,
+    IssueHost,
+    IssueRetry,
+    IssueSolo,
+    IssueSession(usize),
     Explore,
     Home,
     Submit,
@@ -179,6 +183,29 @@ impl Layout {
                 .find_map(|(hit, [l, t, w, h], _)| {
                     ((l..l + w).contains(&xx) && (t..t + h).contains(&y)).then_some(hit)
                 });
+        }
+        if let Some(issue) = lib.issue.as_ref() {
+            for i in 0..issue.sessions.len() {
+                let top = 212. + i as f32 * 56.;
+                if (top..top + 48.).contains(&y) {
+                    return Some(Hit::IssueSession(i));
+                }
+            }
+            let bar_y = if issue.sessions.is_empty() {
+                252.
+            } else {
+                224. + issue.sessions.len() as f32 * 56.
+            };
+            if (bar_y..=bar_y + 48.).contains(&y) {
+                return match xx {
+                    0.0..=210. => Some(Hit::IssueHost),
+                    224.0..=364. => Some(Hit::IssueRetry),
+                    378.0..=518. => Some(Hit::IssueSolo),
+                    532.0..=662. => Some(Hit::Home),
+                    _ => None,
+                };
+            }
+            return None;
         }
         if lib.invitation().is_some() {
             return match (xx, y) {
@@ -401,6 +428,48 @@ impl Layout {
                 &lib.notice
             };
             p.text(x, self.bottom - 45., 15., LILAC, hint, w);
+            return Frame {
+                flags: 1,
+                hud: p.hud,
+                ..Default::default()
+            };
+        }
+        if let Some(issue) = lib.issue.as_ref() {
+            p.text(x, 102., 26., WHITE, &issue.title, w);
+            p.text(x, 142., 16., LILAC, &issue.error, w);
+            p.text(x, 182., 15., MUTED, "Open sessions", w);
+            if issue.loading && issue.sessions.is_empty() {
+                p.text(x, 212., 15., MUTED, "Looking for open sessions…", w);
+            } else if issue.sessions.is_empty() {
+                p.text(x, 212., 15., MUTED, "No other open sessions right now.", w);
+            } else {
+                for (i, s) in issue.sessions.iter().enumerate() {
+                    let top = 212. + i as f32 * 56.;
+                    p.rect([x, top, w, 48.], PANEL);
+                    p.text(
+                        x + 16.,
+                        top + 14.,
+                        16.,
+                        WHITE,
+                        &format!("[{}] {}  ·  {}", i + 1, s.host, s.detail),
+                        w - 110.,
+                    );
+                    p.text(right - 72., top + 14., 15., MINT, "Join", 60.);
+                }
+            }
+            let bar_y = if issue.sessions.is_empty() {
+                252.
+            } else {
+                224. + issue.sessions.len() as f32 * 56.
+            };
+            p.rect([x, bar_y, 210., 48.], MINT);
+            p.text(x + 18., bar_y + 13., 16., INK, "Host open game  (H)", 184.);
+            p.rect([x + 224., bar_y, 140., 48.], PANEL);
+            p.text(x + 242., bar_y + 13., 16., WHITE, "Try again  (R)", 116.);
+            p.rect([x + 378., bar_y, 140., 48.], PANEL);
+            p.text(x + 396., bar_y + 13., 16., WHITE, "Play solo  (P)", 116.);
+            p.rect([x + 532., bar_y, 130., 48.], PANEL);
+            p.text(x + 550., bar_y + 13., 16., WHITE, "Library  (Esc)", 106.);
             return Frame {
                 flags: 1,
                 hud: p.hud,
