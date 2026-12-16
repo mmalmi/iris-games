@@ -5,6 +5,7 @@ import { gameQuery, parseAddress, playHash, playPath, withHashParam } from '../h
 import { usesPathRoutes } from '../site-links.ts'
 import {
   isHexPubkey,
+  UNKNOWN_FOLLOW_DISTANCE,
   type PublisherRelationship,
   type SessionAccess,
 } from '../publisher-trust.ts'
@@ -236,27 +237,72 @@ export function selectSessions(
   return sessions.sort((a, b) => b.updatedAt - a.updatedAt || a.title.localeCompare(b.title))
 }
 
+export interface RankOpenSessionsOptions {
+  /** Private local favorites (e.g. friends saved on-device without a public follow). */
+  isFavorite?: (pubkey: string) => boolean
+}
+
+function sessionSocialTier(session: OpenSession, rel: PublisherRelationship | undefined, favorite: boolean): number {
+  if (session.anonymous || !rel) return 2 + UNKNOWN_FOLLOW_DISTANCE + 1
+  if (rel.self) return 0
+  if (favorite) return 1
+  if (rel.isRoot) return 2
+  if (rel.follows || rel.distance === 1) return 3
+  if (rel.friendsCount > 0 || rel.distance === 2) return 4
+  if (
+    rel.distance !== null &&
+    Number.isFinite(rel.distance) &&
+    rel.distance >= 0 &&
+    rel.distance < UNKNOWN_FOLLOW_DISTANCE
+  ) {
+    return 2 + rel.distance
+  }
+  return 2 + UNKNOWN_FOLLOW_DISTANCE
+}
+
 export function rankOpenSessions(
   sessions: readonly OpenSession[],
   relationship: (pubkey: string) => PublisherRelationship,
+  options?: RankOpenSessionsOptions,
 ): OpenSession[] {
-  const visible = sessions.filter((s) => {
-    if (s.anonymous) return s.access === 'open'
-    const rel = relationship(s.host)
-    if (rel.self) return true
-    return !rel.muted && !rel.overmuted
-  })
-  const rank = (s: OpenSession): number => {
-    if (s.anonymous) return 3
-    const rel = relationship(s.host)
-    if (rel.self) return 0
-    if (rel.follows) return 1
-    if (rel.friendsCount > 0 || (rel.distance !== null && rel.distance <= 2)) return 2
-    return 3
+  const scored: Array<{
+    session: OpenSession
+    tier: number
+    follows: number
+    friendsCount: number
+  }> = []
+  for (const session of sessions) {
+    if (session.anonymous) {
+      if (session.access !== 'open') continue
+      scored.push({
+        session,
+        tier: sessionSocialTier(session, undefined, false),
+        follows: 1,
+        friendsCount: 0,
+      })
+      continue
+    }
+    const rel = relationship(session.host)
+    if (!rel.self && (rel.muted || rel.overmuted)) continue
+    const favorite = Boolean(options?.isFavorite?.(session.host))
+    scored.push({
+      session,
+      tier: sessionSocialTier(session, rel, favorite),
+      follows: rel.follows ? 0 : 1,
+      friendsCount: Math.max(0, rel.friendsCount),
+    })
   }
-  return [...visible].sort(
-    (a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt || a.title.localeCompare(b.title),
-  )
+  return scored
+    .sort(
+      (a, b) =>
+        a.tier - b.tier ||
+        a.follows - b.follows ||
+        b.friendsCount - a.friendsCount ||
+        b.session.updatedAt - a.session.updatedAt ||
+        a.session.title.localeCompare(b.session.title) ||
+        a.session.id.localeCompare(b.session.id),
+    )
+    .map((entry) => entry.session)
 }
 
 export async function discoverOpenSessions(

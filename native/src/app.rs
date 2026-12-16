@@ -10,6 +10,7 @@ use crate::{
     store::Reader,
 };
 use anyhow::{Context, Result, bail, ensure};
+use nostr::{PublicKey, nips::nip19::FromBech32};
 use serde_json::Value;
 use std::{
     io::Write,
@@ -38,11 +39,14 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
         } else {
             60
         };
+        let viewer = prefs
+            .account()
+            .and_then(|profile| PublicKey::from_bech32(&profile.npub).ok());
         let response = tokio::time::timeout(Duration::from_secs(seconds), async {
             if let Some(address) = address {
                 catalog::resolve(&r, address, library).await
             } else {
-                crate::activity::load(&r).await
+                crate::activity::load(&r, viewer).await
             }
         })
         .await;

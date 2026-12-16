@@ -466,7 +466,11 @@
     setViewer(null)
   }
 
-  $: rankedOpenSessions = rankOpenSessions(openSessionsList, (pk) => relationshipFor($publisherDirectory, pk))
+  $: rankedOpenSessions = rankOpenSessions(
+    openSessionsList,
+    (pk) => relationshipFor($publisherDirectory, pk),
+    { isFavorite: (pk) => $userRelations.favorites.has(pk) },
+  )
   $: authenticatedPeers = connectedPeers.filter(
     (p): p is { peerId: number; pubkey: string; isHost?: boolean } => Boolean(p.pubkey),
   )
@@ -1372,10 +1376,10 @@
       const gameKey = sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
       const found = await discoverOpenSessions(signal, gameKey)
       if (signal.aborted) return
-      openSessionsList = found
       const hosts = [...new Set(found.filter((s) => !s.anonymous).map((s) => s.host))]
-      if (hosts.length) {
-        watchPublishers(hosts)
+      if (hosts.length) watchPublishers(hosts)
+      openSessionsList = found
+      if (hosts.length || $publisherDirectory.viewer) {
         void fetchPublisherContext(hosts, signal).catch(() => {})
       }
       sessionsMessage = found.length ? '' : 'No open sessions for this game yet.'
@@ -3742,6 +3746,7 @@
                         pubkey={s.host}
                         profile={$publisherDirectory.profiles.get(s.host)}
                         relationship={relationshipFor($publisherDirectory, s.host)}
+                        favorite={$userRelations.favorites.has(s.host)}
                         size={20}
                       />
                     {/if}

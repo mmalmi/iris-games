@@ -21,21 +21,41 @@
   let message = ''
   let sub: { close: () => void } | undefined
   let profiles: AbortController | undefined
+  let fetchedViewerContext: string | null = null
   const requestedHosts = new Set<string>()
 
-  $: ranked = rankOpenSessions(sessions, (pk) => relationshipFor($publisherDirectory, pk))
+  $: ranked = rankOpenSessions(
+    sessions,
+    (pk) => relationshipFor($publisherDirectory, pk),
+    { isFavorite: (pk) => $userRelations.favorites.has(pk) },
+  )
   $: count = ranked.length
+  $: if (profiles && $publisherDirectory.viewer && $publisherDirectory.viewer !== fetchedViewerContext) {
+    fetchedViewerContext = $publisherDirectory.viewer
+    void fetchPublisherContext([], profiles.signal).catch(() => {})
+  }
 
-  function loadHosts() {
+  function watchSessionHosts(list: readonly OpenSession[]) {
+    const hosts: string[] = []
+    for (const { host, anonymous } of list) {
+      if (!anonymous && !hosts.includes(host)) hosts.push(host)
+    }
+    if (!hosts.length) return
+    watchPublishers(hosts)
+    if (!$publisherDirectory.graphReady) void hydrateCached()
+  }
+
+  function loadHosts(list: readonly OpenSession[] = sessions) {
+    watchSessionHosts(list)
     if (!profiles) return
     const hosts: string[] = []
-    for (const { host, anonymous } of sessions) {
+    for (const { host, anonymous } of list) {
       if (anonymous || requestedHosts.has(host)) continue
       hosts.push(host)
       requestedHosts.add(host)
     }
     if (!hosts.length) return
-    watchPublishers(hosts)
+    if ($publisherDirectory.viewer) fetchedViewerContext = $publisherDirectory.viewer
     void fetchPublisherContext(hosts, profiles.signal).catch(() => {})
   }
 
@@ -51,10 +71,12 @@
     busy = true
     message = ''
     sub = subscribeOpenSessions((found, state) => {
-      sessions = found.filter((s) => s.players < s.maxPlayers)
+      const next = found.filter((s) => s.players < s.maxPlayers)
+      watchSessionHosts(next)
+      sessions = next
       busy = state.loading
       message = state.error
-      loadHosts()
+      loadHosts(next)
     })
   }
 
@@ -73,6 +95,7 @@
   function close() {
     profiles?.abort()
     profiles = undefined
+    fetchedViewerContext = null
     requestedHosts.clear()
   }
 

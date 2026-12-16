@@ -309,24 +309,27 @@ fn extract_follows(event: &Event) -> Vec<String> {
     out
 }
 
-async fn query_contact_lists(authors: &[PublicKey]) -> HashMap<String, Event> {
-    let mut winners: HashMap<String, Event> = HashMap::new();
-    if authors.is_empty() {
-        return winners;
+pub(crate) async fn query_social_lists(authors: &[PublicKey], kinds: &[u16]) -> Vec<Event> {
+    let mut winners: HashMap<(String, u16), Event> = HashMap::new();
+    if authors.is_empty() || kinds.is_empty() {
+        return Vec::new();
     }
+    let kind_set: HashSet<u16> = kinds.iter().copied().collect();
     let filter = Filter::new()
-        .kind(Kind::from(3))
+        .kinds(kinds.iter().map(|&k| Kind::from(k)))
         .authors(authors.to_vec())
-        .limit(authors.len().max(2));
+        .limit((authors.len() * kinds.len()).max(2));
     let mut tasks = FuturesUnordered::new();
+    let max_per_relay = authors.len() * kinds.len() * 2 + 4;
     for url in crate::store::RELAYS {
-        tasks.push(query_relay_events(url, &filter, authors.len() * 2 + 4));
+        tasks.push(query_relay_events(url, &filter, max_per_relay));
     }
     let allowed_authors: HashSet<String> = authors.iter().map(PublicKey::to_hex).collect();
     while let Some(events) = tasks.next().await {
         for ev in events {
             let author = ev.pubkey.to_hex();
-            if ev.kind != Kind::from(3)
+            let kind = ev.kind.as_u16();
+            if !kind_set.contains(&kind)
                 || !allowed_authors.contains(&author)
                 || ev.tags.len() > 4096
                 || ev.content.len() > 65_536
@@ -334,16 +337,25 @@ async fn query_contact_lists(authors: &[PublicKey]) -> HashMap<String, Event> {
             {
                 continue;
             }
-            let replace = winners.get(&author).is_none_or(|prev| {
+            let key = (author, kind);
+            let replace = winners.get(&key).is_none_or(|prev| {
                 ev.created_at > prev.created_at
                     || (ev.created_at == prev.created_at && ev.id < prev.id)
             });
             if replace {
-                winners.insert(author, ev);
+                winners.insert(key, ev);
             }
         }
     }
-    winners
+    winners.into_values().collect()
+}
+
+async fn query_contact_lists(authors: &[PublicKey]) -> HashMap<String, Event> {
+    query_social_lists(authors, &[3])
+        .await
+        .into_iter()
+        .map(|ev| (ev.pubkey.to_hex(), ev))
+        .collect()
 }
 
 async fn query_relay_events(url: &str, filter: &Filter, max_events: usize) -> Vec<Event> {

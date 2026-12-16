@@ -2,7 +2,7 @@
 //! and filters. No relay-provided URL, FIPS endpoint or private room is followed.
 use crate::{address::Address, package::label, store::Reader};
 use anyhow::Result;
-use nostr::{Alphabet, Event, Filter, Kind, SingleLetterTag, Timestamp, nips::nip19::ToBech32};
+use nostr::{Alphabet, Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp, nips::nip19::ToBech32};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const ORIGIN: &str = "https://games.iris.to/";
 const GAMES: &str = "iris-games";
 const SESSION: &str = "iris-game-session";
+const PUBLIC_SOCIAL_ROOT: &str = "4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0";
+const MAX_FOF_AUTHORS: usize = 48;
 const LIVE_TTL: u64 = 720;
 const CHAT: u16 = 1311;
 const REACTION: u16 = 7;
@@ -330,7 +332,157 @@ fn chat(streams: &BTreeMap<String, Row>, events: &[Event], now: u64) -> Vec<Row>
     rows
 }
 
-pub async fn load(r: &Reader) -> Result<Value> {
+fn extract_p_keys(event: &Event) -> Vec<PublicKey> {
+    let mut out = Vec::new();
+    for tag in event.tags.iter().take(4000) {
+        let slice = tag.as_slice();
+        if slice.first().is_some_and(|k| k == "p")
+            && let Some(pk) = slice.get(1)
+            && pk.len() == 64
+            && lower_hex(pk)
+            && let Ok(key) = PublicKey::from_hex(pk)
+        {
+            out.push(key);
+        }
+    }
+    out
+}
+
+struct SocialRanker {
+    viewer: Option<PublicKey>,
+    root: PublicKey,
+    follows: HashSet<PublicKey>,
+    muted: HashSet<PublicKey>,
+    friends_count: HashMap<PublicKey, usize>,
+}
+
+impl SocialRanker {
+    fn from_events(viewer: Option<PublicKey>, events: &[Event]) -> Self {
+        let public_root =
+            PublicKey::from_hex(PUBLIC_SOCIAL_ROOT).expect("valid public social root");
+        let mut latest_lists: HashMap<(PublicKey, u16), &Event> = HashMap::new();
+        for ev in events {
+            let kind = ev.kind.as_u16();
+            if kind != 3 && kind != 10000 {
+                continue;
+            }
+            let key = (ev.pubkey, kind);
+            let replace = latest_lists.get(&key).is_none_or(|prev| {
+                ev.created_at > prev.created_at
+                    || (ev.created_at == prev.created_at && ev.id < prev.id)
+            });
+            if replace {
+                latest_lists.insert(key, ev);
+            }
+        }
+        let follows_of = |owner: PublicKey| -> HashSet<PublicKey> {
+            latest_lists
+                .get(&(owner, 3))
+                .map(|ev| {
+                    extract_p_keys(ev)
+                        .into_iter()
+                        .filter(|&pk| pk != owner)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let viewer_follows = viewer.map(follows_of).unwrap_or_default();
+        let (root, follows) = match viewer {
+            Some(v) if v == public_root || !viewer_follows.is_empty() => (v, viewer_follows),
+            _ => (public_root, follows_of(public_root)),
+        };
+        let mute_owner = viewer.unwrap_or(root);
+        let muted: HashSet<PublicKey> = latest_lists
+            .get(&(mute_owner, 10000))
+            .map(|ev| {
+                extract_p_keys(ev)
+                    .into_iter()
+                    .filter(|&pk| Some(pk) != viewer)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut friends_count: HashMap<PublicKey, usize> = HashMap::new();
+        for &friend in &follows {
+            if muted.contains(&friend) {
+                continue;
+            }
+            for target in follows_of(friend) {
+                if target == root || Some(target) == viewer || target == friend {
+                    continue;
+                }
+                *friends_count.entry(target).or_insert(0) += 1;
+            }
+        }
+        Self {
+            viewer,
+            root,
+            follows,
+            muted,
+            friends_count,
+        }
+    }
+
+    fn fof_candidates(&self) -> Vec<PublicKey> {
+        let mut list: Vec<PublicKey> = self
+            .follows
+            .iter()
+            .copied()
+            .filter(|pk| !self.muted.contains(pk))
+            .collect();
+        list.sort();
+        list.truncate(MAX_FOF_AUTHORS);
+        list
+    }
+
+    fn tier(&self, pubkey: PublicKey, anonymous: bool) -> u8 {
+        if anonymous {
+            return 5;
+        }
+        if Some(pubkey) == self.viewer {
+            return 0;
+        }
+        if pubkey == self.root {
+            return 1;
+        }
+        if self.follows.contains(&pubkey) {
+            return 2;
+        }
+        if self.friends_count.get(&pubkey).copied().unwrap_or(0) > 0 {
+            return 3;
+        }
+        4
+    }
+
+    fn rank_sessions(&self, events: &[Event], now: u64) -> Vec<Row> {
+        let mut ranked: Vec<(u8, usize, u64, Row)> = events
+            .iter()
+            .filter_map(|e| {
+                let row = session(e, now)?;
+                let anonymous = named(e, "anon").next().is_some();
+                if !anonymous && Some(e.pubkey) != self.viewer && self.muted.contains(&e.pubkey) {
+                    return None;
+                }
+                let tier = self.tier(e.pubkey, anonymous);
+                let friends = if anonymous {
+                    0
+                } else {
+                    self.friends_count.get(&e.pubkey).copied().unwrap_or(0)
+                };
+                Some((tier, friends, e.created_at.as_secs(), row))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.title.cmp(&b.3.title))
+                .then_with(|| a.3.url.cmp(&b.3.url))
+        });
+        ranked.into_iter().take(20).map(|(_, _, _, row)| row).collect()
+    }
+}
+
+pub async fn load(r: &Reader, viewer: Option<PublicKey>) -> Result<Value> {
     let now = Timestamp::now().as_secs();
     let recent = |kind: u16, ttl| {
         Filter::new()
@@ -338,17 +490,39 @@ pub async fn load(r: &Reader) -> Result<Value> {
             .since(Timestamp::from_secs(now.saturating_sub(ttl)))
             .limit(40)
     };
-    let (sessions, live, players) = tokio::join!(
+    let public_root = PublicKey::from_hex(PUBLIC_SOCIAL_ROOT).expect("valid public social root");
+    let mut social_authors = vec![public_root];
+    if let Some(v) = viewer
+        && v != public_root
+    {
+        social_authors.push(v);
+    }
+    let (sessions, live, players, mut social_events) = tokio::join!(
         r.query(recent(30078, 180).hashtag(SESSION)),
         r.query(recent(30311, LIVE_TTL).hashtag(GAMES)),
         r.query(recent(30315, 180).identifier(GAMES)),
+        crate::net::announce::query_social_lists(&social_authors, &[3, 10000]),
     );
     let now = Timestamp::now().as_secs();
-    let mut activity: Vec<_> = latest(sessions, 30078, now)
-        .iter()
-        .filter_map(|e| session(e, now))
-        .take(20)
-        .collect();
+    let latest_sessions = latest(sessions, 30078, now);
+    let mut ranker = SocialRanker::from_events(viewer, &social_events);
+    let needs_fof = !ranker.follows.is_empty()
+        && latest_sessions.iter().any(|e| {
+            named(e, "anon").next().is_none()
+                && Some(e.pubkey) != ranker.viewer
+                && e.pubkey != ranker.root
+                && !ranker.follows.contains(&e.pubkey)
+                && !ranker.muted.contains(&e.pubkey)
+                && session(e, now).is_some()
+        });
+    if needs_fof {
+        let fof_authors = ranker.fof_candidates();
+        if !fof_authors.is_empty() {
+            social_events.extend(crate::net::announce::query_social_lists(&fof_authors, &[3]).await);
+            ranker = SocialRanker::from_events(viewer, &social_events);
+        }
+    }
+    let mut activity: Vec<_> = ranker.rank_sessions(&latest_sessions, now);
     let streams: BTreeMap<_, _> = latest(live, 30311, now)
         .iter()
         .filter_map(|e| stream(e, now))
@@ -578,6 +752,100 @@ mod tests {
         assert!(
             rows.iter()
                 .all(|row| row.url == url && row.expires == NOW + 10)
+        );
+    }
+
+    #[test]
+    fn sessions_sort_by_social_graph_and_hide_muted_hosts() {
+        let viewer = Keys::generate();
+        let follow_a = Keys::generate();
+        let follow_b = Keys::generate();
+        let fof_strong = Keys::generate();
+        let fof_weak = Keys::generate();
+        let stranger = Keys::generate();
+        let anon_host = Keys::generate();
+        let muted = Keys::generate();
+
+        let game = format!("?game={}/star-catch", viewer.public_key().to_bech32().unwrap());
+        let make_session = |keys: &Keys, ch: char, title: &str, at: u64, anon: bool| {
+            let peer_id = format!("02{}", ch.to_string().repeat(64));
+            let d = format!("{SESSION}:{peer_id}");
+            let secret = "a".repeat(48);
+            let mut tags: Vec<Vec<String>> = vec![
+                vec!["t".into(), SESSION.into()],
+                vec!["d".into(), d],
+                vec!["peer".into(), peer_id],
+                vec!["status".into(), "open".into()],
+                vec!["access".into(), "open".into()],
+                vec!["players".into(), "1".into(), "4".into()],
+                vec!["game".into(), game.clone()],
+                vec!["secret".into(), secret],
+                vec!["title".into(), title.into()],
+            ];
+            if anon {
+                tags.push(vec!["anon".into(), "1".into()]);
+            }
+            EventBuilder::new(Kind::from(30078), "")
+                .allow_self_tagging()
+                .custom_created_at(Timestamp::from_secs(at))
+                .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+                .sign_with_keys(keys)
+                .unwrap()
+        };
+
+        let follow_a_hex = follow_a.public_key().to_hex();
+        let follow_b_hex = follow_b.public_key().to_hex();
+        let fof_strong_hex = fof_strong.public_key().to_hex();
+        let fof_weak_hex = fof_weak.public_key().to_hex();
+        let muted_hex = muted.public_key().to_hex();
+
+        let graph_events = vec![
+            signed(
+                &viewer,
+                3,
+                NOW,
+                "",
+                &[&["p", &follow_a_hex], &["p", &follow_b_hex]],
+            ),
+            signed(&viewer, 10000, NOW, "", &[&["p", &muted_hex]]),
+            signed(
+                &follow_a,
+                3,
+                NOW,
+                "",
+                &[&["p", &fof_strong_hex], &["p", &fof_weak_hex]],
+            ),
+            signed(&follow_b, 3, NOW, "", &[&["p", &fof_strong_hex]]),
+        ];
+
+        // Give lower-trust hosts newer timestamps so sorting must come from social graph.
+        let sessions = latest(
+            vec![
+                make_session(&anon_host, '1', "Anon Newest", NOW - 1, true),
+                make_session(&stranger, '2', "Stranger", NOW - 2, false),
+                make_session(&muted, '3', "Muted Host", NOW - 3, false),
+                make_session(&fof_weak, '4', "FoF Weak", NOW - 4, false),
+                make_session(&fof_strong, '5', "FoF Strong", NOW - 5, false),
+                make_session(&follow_a, '6', "Direct Follow", NOW - 6, false),
+                make_session(&viewer, '7', "Self Host", NOW - 7, false),
+            ],
+            30078,
+            NOW,
+        );
+
+        let ranker = SocialRanker::from_events(Some(viewer.public_key()), &graph_events);
+        let rows = ranker.rank_sessions(&sessions, NOW);
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Self Host",
+                "Direct Follow",
+                "FoF Strong",
+                "FoF Weak",
+                "Stranger",
+                "Anon Newest",
+            ]
         );
     }
 }

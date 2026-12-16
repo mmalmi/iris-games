@@ -81,7 +81,12 @@ import { HashtreeSaveStorage, formatSaveHash, parseSaveHash, saveRootKey } from 
 import { formatGameTitle, mergeStoreGames, type StoreGame } from '../src/store-catalog.ts'
 import { isListingImage, selectGames } from '../src/haps.ts'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
-import { emptyRelationship, evaluateSessionAccess } from '../src/publisher-trust.ts'
+import {
+  PUBLIC_SOCIAL_ROOT,
+  computeRelationship,
+  emptyRelationship,
+  evaluateSessionAccess,
+} from '../src/publisher-trust.ts'
 import { prepare } from '../src/game-import.ts'
 import { readHapsFiles, type LoadProgress } from '../src/haps-files.ts'
 import { catalog, json } from './haps-fixture.ts'
@@ -1005,6 +1010,192 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
     assert.deepEqual(
       ranked.map((s) => s.host),
       [friendPk, strangerPk],
+    )
+  })
+
+  it('sorts open sessions by social graph distance, mutual friends, favorites, and signed vs anonymous hosts', async () => {
+    const now = 1797200500
+    const viewerSk = generateSecretKey()
+    const viewerPk = getPublicKey(viewerSk)
+    const favFollowSk = generateSecretKey()
+    const favFollowPk = getPublicKey(favFollowSk)
+    const favPrivateSk = generateSecretKey()
+    const favPrivatePk = getPublicKey(favPrivateSk)
+    const followStrongSk = generateSecretKey()
+    const followStrongPk = getPublicKey(followStrongSk)
+    const followPlainSk = generateSecretKey()
+    const followPlainPk = getPublicKey(followPlainSk)
+    const fofStrongSk = generateSecretKey()
+    const fofStrongPk = getPublicKey(fofStrongSk)
+    const fofWeakSk = generateSecretKey()
+    const fofWeakPk = getPublicKey(fofWeakSk)
+    const hop3Sk = generateSecretKey()
+    const hop3Pk = getPublicKey(hop3Sk)
+    const hop4Sk = generateSecretKey()
+    const hop4Pk = getPublicKey(hop4Sk)
+    const hop5Sk = generateSecretKey()
+    const hop5Pk = getPublicKey(hop5Sk)
+    const strangerSk = generateSecretKey()
+    const anonSk = generateSecretKey()
+    const mutedSk = generateSecretKey()
+    const mutedPk = getPublicKey(mutedSk)
+    const overmutedSk = generateSecretKey()
+    const overmutedPk = getPublicKey(overmutedSk)
+
+    const graph = new SocialGraph(viewerPk)
+    graph.setPprMinRankRatio(0)
+    graph.handleEvent(
+      [
+        finalizeEvent(
+          {
+            kind: 3,
+            created_at: now - 100,
+            tags: [
+              ['p', favFollowPk],
+              ['p', followStrongPk],
+              ['p', followPlainPk],
+            ],
+            content: '',
+          },
+          viewerSk,
+        ),
+        finalizeEvent({ kind: 10000, created_at: now - 100, tags: [['p', mutedPk]], content: '' }, viewerSk),
+        finalizeEvent(
+          {
+            kind: 3,
+            created_at: now - 100,
+            tags: [
+              ['p', followStrongPk],
+              ['p', fofStrongPk],
+              ['p', fofWeakPk],
+            ],
+            content: '',
+          },
+          favFollowSk,
+        ),
+        finalizeEvent(
+          {
+            kind: 3,
+            created_at: now - 100,
+            tags: [['p', fofStrongPk]],
+            content: '',
+          },
+          followStrongSk,
+        ),
+        finalizeEvent(
+          {
+            kind: 3,
+            created_at: now - 100,
+            tags: [
+              ['p', followStrongPk],
+              ['p', fofStrongPk],
+            ],
+            content: '',
+          },
+          followPlainSk,
+        ),
+        finalizeEvent({ kind: 3, created_at: now - 100, tags: [['p', hop3Pk]], content: '' }, fofWeakSk),
+        finalizeEvent({ kind: 3, created_at: now - 100, tags: [['p', hop4Pk]], content: '' }, hop3Sk),
+        finalizeEvent({ kind: 3, created_at: now - 100, tags: [['p', hop5Pk]], content: '' }, hop4Sk),
+        finalizeEvent({ kind: 10000, created_at: now - 100, tags: [['p', overmutedPk]], content: '' }, favFollowSk),
+        finalizeEvent({ kind: 10000, created_at: now - 100, tags: [['p', overmutedPk]], content: '' }, followStrongSk),
+        finalizeEvent({ kind: 10000, created_at: now - 100, tags: [['p', overmutedPk]], content: '' }, followPlainSk),
+      ],
+      true,
+    )
+    await graph.recalculateFollowDistances(5000, 100000, () => {})
+
+    const gameKey = `${viewerPk}/iris-classic`
+    const query = gameQuery({ author: viewerPk, name: 'iris-classic' })
+    const secret = 'a'.repeat(48)
+    let peerIdx = 1
+    const makeSession = (sk: Uint8Array, title: string, nowSec: number, anonymous = false) =>
+      finalizeEvent(
+        buildSessionEvent({
+          gameKey,
+          gameQuery: query,
+          title,
+          access: 'open',
+          players: 1,
+          peer: '02' + (peerIdx++).toString(16).padStart(64, '0'),
+          secret,
+          startedAt: nowSec,
+          nowSec,
+          anonymous,
+        }),
+        sk,
+      )
+
+    // Intentionally give weaker social-graph hosts newer timestamps so sorting must come from the graph.
+    const events = [
+      makeSession(anonSk, 'Anon Newest', now - 1, true),
+      makeSession(strangerSk, 'Signed Stranger', now - 2),
+      makeSession(mutedSk, 'Muted Host', now - 3),
+      makeSession(overmutedSk, 'Overmuted Host', now - 4),
+      makeSession(hop5Sk, 'Hop 5', now - 5),
+      makeSession(hop4Sk, 'Hop 4', now - 6),
+      makeSession(hop3Sk, 'Hop 3', now - 7),
+      makeSession(fofWeakSk, 'FoF 1 Friend', now - 8),
+      makeSession(fofStrongSk, 'FoF 3 Friends', now - 9),
+      makeSession(followPlainSk, 'Follow Plain', now - 10),
+      makeSession(followStrongSk, 'Follow Mutual', now - 11),
+      makeSession(favPrivateSk, 'Private Favorite', now - 12),
+      makeSession(favFollowSk, 'Favorite Follow', now - 13),
+      makeSession(viewerSk, 'Self Session', now - 14),
+    ]
+    const selected = selectSessions(events, now, gameKey)
+    const favorites = new Set([favFollowPk, favPrivatePk, mutedPk])
+    const ranked = rankOpenSessions(
+      selected,
+      (pk) => computeRelationship(graph, pk, viewerPk, viewerPk),
+      { isFavorite: (pk) => favorites.has(pk) },
+    )
+    assert.deepEqual(
+      ranked.map((s) => s.title),
+      [
+        'Self Session',
+        'Favorite Follow',
+        'Private Favorite',
+        'Follow Mutual',
+        'Follow Plain',
+        'FoF 3 Friends',
+        'FoF 1 Friend',
+        'Hop 3',
+        'Hop 4',
+        'Hop 5',
+        'Signed Stranger',
+        'Anon Newest',
+      ],
+    )
+
+    // Public-graph browsing (signed out): active discovery root (distance 0) ranks ahead of distance 1..N and randos.
+    const pubGraph = new SocialGraph(PUBLIC_SOCIAL_ROOT)
+    pubGraph.setPprMinRankRatio(0)
+    pubGraph.addFollower(PUBLIC_SOCIAL_ROOT, followPlainPk)
+    pubGraph.addFollower(followPlainPk, fofWeakPk)
+    pubGraph.addFollower(fofWeakPk, hop3Pk)
+    await pubGraph.recalculateFollowDistances(5000, 100000, () => {})
+
+    const rootSession: OpenSession = {
+      ...selected[0],
+      id: `${PUBLIC_SOCIAL_ROOT}:root`,
+      host: PUBLIC_SOCIAL_ROOT,
+      anonymous: false,
+      title: 'Public Root',
+      updatedAt: now - 30,
+    }
+    const pubRanked = rankOpenSessions(
+      [
+        ...selected.filter((s) =>
+          ['Anon Newest', 'Signed Stranger', 'Hop 3', 'FoF 1 Friend', 'Follow Plain'].includes(s.title),
+        ),
+        rootSession,
+      ],
+      (pk) => computeRelationship(pubGraph, pk, null, PUBLIC_SOCIAL_ROOT),
+    )
+    assert.deepEqual(
+      pubRanked.map((s) => s.title),
+      ['Public Root', 'Follow Plain', 'FoF 1 Friend', 'Hop 3', 'Signed Stranger', 'Anon Newest'],
     )
   })
 
