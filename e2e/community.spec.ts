@@ -170,32 +170,70 @@ test('in-game chat runs directly over the FIPS multiplayer session without publi
     await guest.goto(inviteHref)
     await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
 
-    // Both players open Chat and exchange messages directly over FIPS.
+    // Default HUD chat chip and top-left Shift+Tab overlay hint are visible on desktop.
+    const guestHudChat = guest.getByTestId('hud-chat')
+    await expect(guestHudChat).toBeVisible()
+    await expect(guestHudChat).toContainText('Chat')
+    const guestOverlayHint = guest.getByTestId('overlay-hint')
+    await expect(guestOverlayHint).toBeVisible()
+    await expect(guestOverlayHint).toContainText('Shift+Tab')
+
+    // Host opens Chat and sends 4 messages: HUD chat shows only the latest 3 by default.
     await host.keyboard.press('t')
     await expect(host.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
-    await field(host).click()
-    await host.keyboard.type('play together? ptj /')
-    await host.keyboard.press('Enter')
+    for (const msg of ['msg one', 'msg two', 'msg three', 'play together? ptj /']) {
+      await field(host).click()
+      await host.keyboard.type(msg)
+      await host.keyboard.press('Enter')
+    }
     await expect(host.getByRole('log')).toContainText('play together? ptj /')
 
-    // Wait for delivery before using the pending chat shortcut. Otherwise
-    // Shift+Tab races the incoming packet and may open the main overlay.
+    await expect(guestHudChat).toContainText('play together? ptj /')
+    const hudLines = guestHudChat.getByTestId('hud-chat-line')
+    await expect(hudLines).toHaveCount(3)
+    await expect(guestHudChat).not.toContainText('msg one')
+    await expect(guestHudChat).toContainText('msg two')
+    await expect(guestHudChat).toContainText('msg three')
+
+    // Clicking the HUD chat opens the Chat panel, where the user can disable HUD chat.
+    await guestHudChat.click()
+    await expect(guest.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
+    await expect(guest.getByRole('log')).toContainText('play together? ptj /')
+    const hudToggle = guest.getByTestId('toggle-hud-chat')
+    await expect(hudToggle).toBeChecked()
+    await hudToggle.uncheck()
+    await guest.keyboard.press('Escape')
+    await expect(guestHudChat).toHaveCount(0)
+
+    // With HUD chat disabled on guest, incoming chat falls back to the corner toast (labeled T) without overlapping roster.
+    await field(host).click()
+    await host.keyboard.type('fallback toast ping!')
+    await host.keyboard.press('Enter')
     const toast = guest.getByTestId('overlay-toast-chat')
-    await expect(toast).toContainText('play together? ptj /')
+    await expect(toast).toContainText('fallback toast ping!')
+    await expect(toast).toContainText('T')
     const roster = await guest.getByTestId('session-roster').boundingBox()
     expect((await toast.boundingBox())!.y).toBeGreaterThanOrEqual(roster!.y + roster!.height)
     await guest.keyboard.press('Shift+Tab')
-    await expect(guest.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
-    await expect(guest.getByRole('log')).toContainText('play together? ptj /')
+    await expect(guest.getByRole('log')).toContainText('fallback toast ping!')
 
-    // Ambient chat toast appears while playing without stealing focus; Shift+Tab jumps straight to Chat.
+    // Host has HUD chat enabled: ambient messages appear in HUD chat without stealing focus, and T opens Chat.
     await host.keyboard.press('Escape')
     await field(guest).click()
     await guest.keyboard.type('ambient ping!')
     await guest.keyboard.press('Enter')
-    await expect(host.getByTestId('overlay-toast-chat')).toContainText('ambient ping!')
-    await host.keyboard.press('Shift+Tab')
+    await expect(host.getByTestId('hud-chat')).toContainText('ambient ping!')
+    await host.keyboard.press('t')
     await expect(host.getByRole('log')).toContainText('ambient ping!')
+
+    // Overlay checkbox hides the persistent top-left Shift+Tab hint.
+    await host.keyboard.press('Escape')
+    await host.keyboard.press('Shift+Tab')
+    const hintToggle = host.getByTestId('toggle-overlay-hint')
+    await expect(hintToggle).toBeChecked()
+    await hintToggle.uncheck()
+    await host.keyboard.press('Escape')
+    await expect(host.getByTestId('overlay-hint')).toHaveCount(0)
 
     // Zero Nostr relay EVENT messages were published during chat!
     expect(publishedRelayEvents).toEqual([])

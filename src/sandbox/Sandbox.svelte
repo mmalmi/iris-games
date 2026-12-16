@@ -45,12 +45,20 @@
   import { friendChatStore, rememberSessionPlayers } from '../friend-chat'
   import {
     gamePersonal,
+    setHudChat,
+    setMicDeviceId,
     setMicMode,
     setMouseSensitivity,
+    setShowOverlayHint,
     setVoiceListen,
     setVoiceSpeak,
   } from '../game-linear-store'
-  import { mediaIndicator, setPttHeld, syncIndicatorMicMode } from '../media-devices'
+  import {
+    mediaIndicator,
+    setPreferredMicDeviceId,
+    setPttHeld,
+    syncIndicatorMicMode,
+  } from '../media-devices'
   import type { SessionVoicePacket } from './session-voice'
   import type { SessionVoiceEngine } from './voice-engine'
   import {
@@ -227,11 +235,18 @@
   let voiceEngine: SessionVoiceEngine | undefined
   let voiceEngineLoading: Promise<SessionVoiceEngine | undefined> | undefined
   let speakingPeers = new Set<number>()
+  let localTalking = false
+  let voicePlaybackBlocked = false
+  let windowFocused = typeof document === 'undefined' ? true : document.hasFocus()
   $: voiceListen = $gamePersonal.settings.voiceListen
   $: voiceSpeakSetting = $gamePersonal.settings.voiceSpeak
   $: micMode = $gamePersonal.settings.micMode
+  $: micDeviceId = $gamePersonal.settings.micDeviceId
+  $: hudChat = $gamePersonal.settings.hudChat
+  $: showOverlayHint = $gamePersonal.settings.showOverlayHint
   $: mouseSensitivity = $gamePersonal.settings.mouseSensitivity
   $: syncIndicatorMicMode(micMode)
+  $: void setPreferredMicDeviceId(micDeviceId)
   $: inMultiplayer = Boolean(bundle.spec.multiplayer && net && (netStatus === 'hosting' || netStatus === 'connected'))
   $: voiceMicWanted = Boolean(inMultiplayer && voiceSpeakSetting)
   $: if (voiceEngine) {
@@ -1107,6 +1122,8 @@
     voiceEngineLoading = undefined
     voiceEngine?.close()
     voiceEngine = undefined
+    localTalking = false
+    voicePlaybackBlocked = false
     if (speakingPeers.size > 0) speakingPeers = new Set()
   }
 
@@ -1124,6 +1141,15 @@
           },
           onSpeakingChange: (next) => {
             speakingPeers = new Set(next)
+          },
+          onLocalTalkingChange: (talking) => {
+            localTalking = talking
+          },
+          onPlaybackBlockedChange: (blocked) => {
+            voicePlaybackBlocked = blocked
+          },
+          onPlaybackWarning: (msg) => {
+            flash(msg)
           },
           onMicEnded: () => {
             setVoiceSpeak(false)
@@ -1242,7 +1268,7 @@
     }
     if (!chatVisible) {
       unread = true
-      if (isAppInForeground() && !minimized) {
+      if (isAppInForeground() && !minimized && !hudChat) {
         alertsRef?.pushToast({ kind: 'chat', pubkey: msg.pubkey, title: senderName, body: msg.text })
       }
     }
@@ -1262,9 +1288,13 @@
         peers: netPeers,
         send: sendSessionChat,
         onClearUnread: clearChatUnread,
+        hudChat,
+        onToggleHudChat: () => setHudChat(!hudChat),
         voiceListen,
         voiceSpeak: voiceSpeakSetting,
         micMode,
+        micDeviceId,
+        onSelectMicDevice: setMicDeviceId,
         onToggleVoiceListen: toggleSessionVoiceListen,
         onToggleVoiceSpeak: toggleSessionVoiceSpeak,
       } satisfies SessionChatBinding)
@@ -2503,6 +2533,7 @@
 
   function onKeyDown(e: KeyboardEvent) {
     if (minimized) return
+    voiceEngine?.unlock()
     if (e.code === 'CapsLock') {
       if (e.repeat) return
       capsLockOn = e.getModifierState('CapsLock')
@@ -3065,7 +3096,11 @@
       }
     })()
 
+    const onGestureUnlock = () => {
+      if (!minimized) voiceEngine?.unlock()
+    }
     const onBlur = () => {
+      windowFocused = false
       keysLo = keysHi = pressedLo = pressedHi = mouseHeld = mousePressed = 0
       mouseDx = mouseDy = wheelY = 0
       heldEscapeCodes.clear()
@@ -3073,6 +3108,7 @@
       setPttHeld(false)
     }
     const onFocus = () => {
+      windowFocused = true
       peerNotifier.dismissNotifications()
       if (!minimized && social?.isChatOpen()) clearChatUnread()
     }
@@ -3111,6 +3147,8 @@
     }
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('pointerdown', onGestureUnlock, { capture: true, passive: true })
+    window.addEventListener('touchstart', onGestureUnlock, { capture: true, passive: true })
     window.addEventListener('blur', onBlur)
     window.addEventListener('focus', onFocus)
     window.addEventListener('pagehide', onPageHide)
@@ -3135,6 +3173,8 @@
       void syncEscapeKeyboardLock(false)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('pointerdown', onGestureUnlock, { capture: true })
+      window.removeEventListener('touchstart', onGestureUnlock, { capture: true })
       window.removeEventListener('blur', onBlur)
       window.removeEventListener('focus', onFocus)
       window.removeEventListener('pagehide', onPageHide)
@@ -3169,8 +3209,11 @@
 {/snippet}
 
 {#snippet sessionPlayers()}
-  <div class="overlay-player-row self" data-testid="overlay-self">
+  <div class="overlay-player-row self" class:speaking={localTalking} data-testid="overlay-self">
     {@render localPlayer()}
+    {#if localTalking}
+      <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={14} /></span>
+    {/if}
     {#if netRole === ROLE_HOST && worldMode !== 'mesh'}<span class="mini-tag">Host</span>{/if}
   </div>
   {#each authenticatedPeers as p (p.peerId)}
@@ -3474,13 +3517,24 @@
 
     <div class="utilities">
       {#if !touchMode}
-        <div class="menu-hint"><kbd>⇧ Shift</kbd><kbd>Tab</kbd> Toggle overlay</div>
+        <div class="menu-hint">
+          <kbd>⇧ Shift</kbd><kbd>Tab</kbd> Toggle overlay
+          <label class="hint-toggle">
+            <input
+              type="checkbox"
+              checked={showOverlayHint}
+              data-testid="toggle-overlay-hint"
+              onchange={() => setShowOverlayHint(!showOverlayHint)}
+            />
+            <span>Show hint</span>
+          </label>
+        </div>
       {/if}
       {#if inMultiplayer}
         <button
           class="utility"
           class:voice-on={voiceSpeakSetting}
-          class:voice-hot={voiceSpeakSetting && (micMode === 'open' || $mediaIndicator.pttHeld)}
+          class:voice-hot={voiceSpeakSetting && (micMode === 'open' ? localTalking : $mediaIndicator.pttHeld)}
           data-testid="overlay-voice-mic"
           aria-label={voiceSpeakSetting ? 'Turn off in-game mic' : 'Turn on in-game mic'}
           aria-pressed={voiceSpeakSetting}
@@ -3555,6 +3609,11 @@
       overlayOpen={overlayFocused}
       modalOpen={anyModalOpen || Boolean(failure) || showSessionIssue}
       {touchMode}
+      {showOverlayHint}
+      {showFps}
+      {inMultiplayer}
+      {hudChat}
+      hudChatMessages={sessionChatLines}
       {ready}
       {streaming}
       viewers={streamViewers}
@@ -3565,18 +3624,27 @@
       updateLabel={ready && showFloatingUpdate ? updateLabel : ''}
       {updatingVersion}
       {pointerLocked}
+      pointerUnlocked={wantsPointerLock && !pointerLocked}
+      {windowFocused}
+      {voicePlaybackBlocked}
       onOpenOverlay={openOverlay}
       onOpenLive={() => liveRef?.open()}
       onOpenChat={() => social?.show('chat')}
       onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
       onOpenFriendRequest={() => openOverlay()}
       onMicClick={openOverlay}
+      onUnlockVoice={() => voiceEngine?.unlock()}
       {onApplyUpdate}
       {onDismissUpdate}
     >
       {#if ready && !paused && showPlayers && netPeers > 0}
         <aside class="session-roster" aria-label="Session players" data-testid="session-roster">
-          <div class="roster-row self" data-testid="roster-self">{@render localPlayer(true)}</div>
+          <div class="roster-row self" class:speaking={localTalking} data-testid="roster-self">
+            {@render localPlayer(true)}
+            {#if localTalking}
+              <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={12} /></span>
+            {/if}
+          </div>
           {#each visiblePeers as p, i (p.peerId)}
             <div class="roster-row">
               {#if p.pubkey}
@@ -4433,7 +4501,7 @@
   .bar :global(dialog[open]) {
     visibility: visible;
   }
-  .bar.open :is(button, a, .overlay-players, .overlay-update-bar),
+  .bar.open :is(button, a, .overlay-players, .overlay-update-bar, .hint-toggle),
   .bar :global(button.glass),
   .bar :global(dialog[open]) {
     pointer-events: auto;
@@ -4596,6 +4664,25 @@
     border-radius: 6px;
     padding: 3px 7px;
   }
+  .hint-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 8px;
+    padding-left: 10px;
+    border-left: 1px solid #ffffff1a;
+    color: #cfd5ec;
+    font-size: 12.5px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .hint-toggle input {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    accent-color: var(--green);
+    cursor: pointer;
+  }
   .utilities {
     justify-content: flex-end;
     flex-wrap: wrap;
@@ -4680,9 +4767,11 @@
     cursor: wait;
   }
   .roster-player.speaking,
+  .roster-row.speaking,
   .overlay-player-row.speaking {
     border-color: #d5ff7888;
     box-shadow: 0 0 0 1px #d5ff7855;
+    border-radius: 8px;
   }
   .speaking-tag {
     display: inline-flex;

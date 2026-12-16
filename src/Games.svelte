@@ -230,6 +230,10 @@
   function pushNavHistory(url: string) {
     pushHistoryEntry(url, undefined, !hidden)
   }
+  $: if (hidden) {
+    social?.close()
+    profileCard = null
+  }
   $: if (!hidden && view === 'store') {
     applyPageMeta(STORE_META)
   } else if (!hidden && view === 'invalid') {
@@ -1253,6 +1257,7 @@
 <Community
   bind:this={social}
   bind:account
+  disabled={hidden}
   game={activeSocialTarget.name}
   link={activeSocialTarget.link}
   {choices}
@@ -1261,19 +1266,21 @@
   onOpenProfilePage={openProfileByAddress}
   store
 />
-<ProfileCard
-  pubkey={profileCard?.pubkey ?? null}
-  viewer={activeViewer}
-  fallbackName={profileCard?.fallbackName ?? ''}
-  games={allGames}
-  onClose={() => (profileCard = null)}
-  onSignIn={() => social.show('login')}
-  onMessage={(pk) => {
-    profileCard = null
-    social.openDirectMessage(pk)
-  }}
-  onOpenGame={openListingByAddress}
-/>
+{#if !hidden && profileCard}
+  <ProfileCard
+    pubkey={profileCard.pubkey}
+    viewer={activeViewer}
+    fallbackName={profileCard.fallbackName ?? ''}
+    games={allGames}
+    onClose={() => (profileCard = null)}
+    onSignIn={() => social.show('login')}
+    onMessage={(pk) => {
+      profileCard = null
+      social.openDirectMessage(pk)
+    }}
+    onOpenGame={openListingByAddress}
+  />
+{/if}
 {#if linked && !hidden}
   {#await import('./Haps.svelte') then Haps}
     {#key linkedKey}

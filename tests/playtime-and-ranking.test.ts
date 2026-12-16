@@ -501,7 +501,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
   }
   const now = 1_750_000_000
 
-  // Safe defaults: tracking, local personalization, background message notifications, P2P sharing & voice listening ON; presence, playing & mic speaking strictly OFF, micMode PTT.
+  // Safe defaults: tracking, local personalization, background message notifications, P2P sharing, HUD chat, overlay hint & voice listening ON; presence, playing & mic speaking strictly OFF, micMode PTT.
   assert.deepEqual(readGamesSettings(storage), {
     playtimeTracking: true,
     personalizeForYou: true,
@@ -513,18 +513,46 @@ test('local settings toggle playtime tracking, personalization, presence and cle
     voiceListen: true,
     voiceSpeak: false,
     micMode: 'ptt',
+    micDeviceId: '',
+    hudChat: true,
+    showOverlayHint: true,
     mouseSensitivity: 1,
   })
-  writeGamesSettings({ voiceListen: false, voiceSpeak: true, micMode: 'open', mouseSensitivity: 0.65 }, storage)
+  writeGamesSettings(
+    {
+      voiceListen: false,
+      voiceSpeak: true,
+      micMode: 'open',
+      micDeviceId: 'usb-mic-1',
+      hudChat: false,
+      showOverlayHint: false,
+      mouseSensitivity: 0.65,
+    },
+    storage,
+  )
   assert.equal(readGamesSettings(storage).voiceListen, false)
   assert.equal(readGamesSettings(storage).voiceSpeak, true)
   assert.equal(readGamesSettings(storage).micMode, 'open')
+  assert.equal(readGamesSettings(storage).micDeviceId, 'usb-mic-1')
+  assert.equal(readGamesSettings(storage).hudChat, false)
+  assert.equal(readGamesSettings(storage).showOverlayHint, false)
   assert.equal(readGamesSettings(storage).mouseSensitivity, 0.65)
   assert.equal(formatMouseSensitivity(0.65), '0.65×')
   assert.equal(sanitizeMouseSensitivity(0.01), 0.1)
   assert.equal(sanitizeMouseSensitivity(99), 3)
   assert.equal(sanitizeMouseSensitivity(Number.NaN), 1)
-  writeGamesSettings({ voiceListen: true, voiceSpeak: false, micMode: 'ptt', mouseSensitivity: 1 }, storage)
+  writeGamesSettings(
+    {
+      voiceListen: true,
+      voiceSpeak: false,
+      micMode: 'ptt',
+      micDeviceId: '',
+      hudChat: true,
+      showOverlayHint: true,
+      mouseSensitivity: 1,
+    },
+    storage,
+  )
   assert.equal(isPlaytimeTrackingEnabled(storage), true)
   assert.equal(isPersonalizationEnabled(storage), true)
   assert.equal(isPresenceEnabled(storage), false)

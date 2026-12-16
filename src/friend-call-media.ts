@@ -177,6 +177,10 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
             mixer = undefined
             options.onMicEnded?.()
           },
+          onStreamChanged: (next) => {
+            if (closed || !micAcquired) return
+            mixer?.setMic(next, micLive)
+          },
         })
         if (closed) {
           releaseMic('call')

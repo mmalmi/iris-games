@@ -18,6 +18,7 @@ import {
   type MessagePolicy,
 } from './playtime.ts'
 import type { PublisherRelationship } from './publisher-trust.ts'
+import { setPreferredMicDeviceId } from './media-devices.ts'
 
 export interface GamePersonalState {
   viewer: string
@@ -225,6 +226,22 @@ export function setVoiceSpeak(enabled: boolean): void {
 
 export function setMicMode(mode: MicMode): void {
   settingsState = writeGamesSettings({ micMode: mode })
+  emit()
+}
+
+export function setMicDeviceId(micDeviceId: string): void {
+  settingsState = writeGamesSettings({ micDeviceId })
+  void setPreferredMicDeviceId(settingsState.micDeviceId)
+  emit()
+}
+
+export function setHudChat(hudChat: boolean): void {
+  settingsState = writeGamesSettings({ hudChat })
+  emit()
+}
+
+export function setShowOverlayHint(showOverlayHint: boolean): void {
+  settingsState = writeGamesSettings({ showOverlayHint })
   emit()
 }
 

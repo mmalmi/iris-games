@@ -199,9 +199,13 @@
           onInvite={() => show('invite')}
           {onOpenProfile}
           onClearUnread={sessionChat.onClearUnread}
+          hudChat={sessionChat.hudChat}
+          onToggleHudChat={sessionChat.onToggleHudChat}
           voiceListen={sessionChat.voiceListen}
           voiceSpeak={sessionChat.voiceSpeak}
           micMode={sessionChat.micMode}
+          micDeviceId={sessionChat.micDeviceId}
+          onSelectMicDevice={sessionChat.onSelectMicDevice}
           onToggleVoiceListen={sessionChat.onToggleVoiceListen}
           onToggleVoiceSpeak={sessionChat.onToggleVoiceSpeak}
         />

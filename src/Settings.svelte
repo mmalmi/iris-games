@@ -27,12 +27,15 @@
     gamePersonal,
     removeGamePlaytime,
     setDesktopNotifications,
+    setHudChat,
     setMessagePolicy,
+    setMicDeviceId,
     setMicMode,
     setMouseSensitivity,
     setP2PSharing,
     setPersonalizeForYou,
     setPlaytimeTracking,
+    setShowOverlayHint,
     setShowPlaying,
     setShowPresence,
     setVoiceListen,
@@ -40,7 +43,12 @@
   } from './game-linear-store'
   import type { MicMode } from './playtime'
   import { syncMessagePolicy } from './friend-chat'
-  import { queryMediaPermission, type MediaPermissionState } from './media-devices'
+  import {
+    listAudioInputDevices,
+    queryMediaPermission,
+    type AudioInputDevice,
+    type MediaPermissionState,
+  } from './media-devices'
   import {
     getNotificationPermission,
     requestNotificationPermission,
@@ -91,9 +99,15 @@
   const voiceListenEnabled = $derived($gamePersonal.settings.voiceListen)
   const voiceSpeakEnabled = $derived($gamePersonal.settings.voiceSpeak)
   const micMode = $derived($gamePersonal.settings.micMode)
+  const micDeviceId = $derived($gamePersonal.settings.micDeviceId)
+  const hudChatEnabled = $derived($gamePersonal.settings.hudChat)
+  const showOverlayHintEnabled = $derived($gamePersonal.settings.showOverlayHint)
   const mouseSensitivity = $derived($gamePersonal.settings.mouseSensitivity)
   let notifPermission = $state<BrowserNotificationPermission>(getNotificationPermission())
   let micPermission = $state<MediaPermissionState>('prompt')
+  let micDevices = $state<AudioInputDevice[]>([])
+  let micLabelsKnown = $state(false)
+  let micListBusy = $state(false)
   let p2pStatus = $state<P2PMeshStatus | null>(null)
   let cacheStats = $state<BlockCacheStats | null>(null)
   let cacheCleared = $state(false)
@@ -114,6 +128,27 @@
     }
   }
 
+  async function refreshMicDevices() {
+    const res = await listAudioInputDevices()
+    micDevices = res.devices
+    micLabelsKnown = res.hasLabels
+  }
+
+  async function revealMicNames() {
+    if (micListBusy || typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return
+    micListBusy = true
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+      for (const track of stream.getTracks()) track.stop()
+      micPermission = 'granted'
+      await refreshMicDevices()
+    } catch {
+      micPermission = await queryMediaPermission('microphone')
+    } finally {
+      micListBusy = false
+    }
+  }
+
   onMount(() => {
     applyPageMeta({
       canonical: STORE_URL,
@@ -127,6 +162,11 @@
     void queryMediaPermission('microphone').then((state) => {
       micPermission = state
     })
+    void refreshMicDevices()
+    const onDeviceChange = () => {
+      void refreshMicDevices()
+    }
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
     let unsub: (() => void) | undefined
     let active = true
     void import('./p2p-mesh')
@@ -139,6 +179,7 @@
       .catch(() => {})
     return () => {
       active = false
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
       unsub?.()
       clearTimeout(cacheTimer)
     }
@@ -213,6 +254,21 @@
 
   function changeMicMode(next: MicMode) {
     setMicMode(next)
+  }
+
+  function changeMicDevice(e: Event) {
+    const target = e.currentTarget as HTMLSelectElement
+    setMicDeviceId(target.value)
+  }
+
+  function toggleHudChat(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setHudChat(target.checked)
+  }
+
+  function toggleOverlayHint(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setShowOverlayHint(target.checked)
   }
 
   function changeMouseSensitivity(e: Event) {
@@ -507,7 +563,7 @@
     </SettingsGroup>
 
     <SettingsGroup title="Controls">
-      <SettingsGroupItem isLast={true}>
+      <SettingsGroupItem>
         <div class="row stack-mobile">
           <div class="row-copy">
             <label for="settings-mouse-sensitivity"><strong>Mouse sensitivity</strong></label>
@@ -536,6 +592,48 @@
             >
           </div>
         </div>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Show in-game chat HUD</strong>
+            <span class="sub">
+              Show the latest 3 multiplayer chat messages and the T shortcut in the corner during play.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Show in-game chat HUD"
+              checked={hudChatEnabled}
+              onchange={toggleHudChat}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem isLast={true}>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Show Shift+Tab overlay hint</strong>
+            <span class="sub">
+              Keep a subtle Shift+Tab reminder in the top-left corner on desktop (also highlights when mouse is unlocked).
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Show Shift+Tab overlay hint"
+              checked={showOverlayHintEnabled}
+              onchange={toggleOverlayHint}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
       </SettingsGroupItem>
     </SettingsGroup>
 
@@ -582,7 +680,7 @@
         </label>
       </SettingsGroupItem>
 
-      <SettingsGroupItem isLast={true}>
+      <SettingsGroupItem>
         <div class="row stack-mobile">
           <div class="row-copy">
             <strong>Microphone mode</strong>
@@ -603,6 +701,44 @@
               aria-pressed={micMode === 'open'}
               onclick={() => changeMicMode('open')}>Always on</button
             >
+          </div>
+        </div>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem isLast={true}>
+        <div class="row stack-mobile">
+          <div class="row-copy">
+            <label for="settings-mic-device"><strong>Microphone</strong></label>
+            <span class="sub">
+              Choose which microphone Iris Games uses for voice chat, streams, and calls.
+            </span>
+          </div>
+          <div class="mic-select-wrap">
+            <select
+              id="settings-mic-device"
+              class="mic-select"
+              aria-label="Microphone"
+              data-testid="settings-mic-select"
+              value={micDeviceId}
+              disabled={micPermission === 'unsupported'}
+              onchange={changeMicDevice}
+            >
+              <option value="">System default</option>
+              {#if micDeviceId && !micDevices.some((d) => d.deviceId === micDeviceId)}
+                <option value={micDeviceId}>Saved microphone</option>
+              {/if}
+              {#each micDevices as dev (dev.deviceId)}
+                <option value={dev.deviceId}>{dev.label}</option>
+              {/each}
+            </select>
+            {#if micPermission === 'prompt' && !micLabelsKnown}
+              <button
+                type="button"
+                class="ghost-btn"
+                disabled={micListBusy}
+                onclick={revealMicNames}
+              >{micListBusy ? 'Checking…' : 'Show names'}</button>
+            {/if}
           </div>
         </div>
         <p class="presence-status">
@@ -931,6 +1067,30 @@
     margin-top: 0;
     flex: 1;
     min-width: 180px;
+  }
+  .mic-select-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .mic-select {
+    min-width: 190px;
+    max-width: 280px;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 10px;
+    border: 1px solid #ffffff22;
+    background: #121426;
+    color: #fff;
+    font: inherit;
+    font-size: 13.5px;
+    cursor: pointer;
+  }
+  .mic-select:focus-visible {
+    outline: 2px solid var(--green);
+    outline-offset: 2px;
   }
   .row-copy {
     display: grid;

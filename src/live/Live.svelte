@@ -124,6 +124,11 @@
           micStream = undefined
           session?.setMic(undefined, false)
         },
+        onStreamChanged: (next) => {
+          if (!micEnabled) return
+          micStream = next
+          session?.setMic(next, micMode === 'open' || $mediaIndicator.pttHeld)
+        },
       })
       micStream = stream
       micEnabled = true

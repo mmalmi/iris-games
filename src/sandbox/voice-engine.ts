@@ -4,6 +4,7 @@ import {
   formatMediaError,
   releaseMic,
   setMicConsumerMuted,
+  setMicConsumerTalking,
   syncIndicatorMicMode,
 } from '../media-devices.ts'
 import { MAX_VOICE_BYTES, type SessionVoicePacket } from './session-voice.ts'
@@ -14,13 +15,15 @@ const MAX_ACTIVE_SPEAKERS = 8
 const SPEAKER_IDLE_MS = 5000
 const SPEAKING_BADGE_MS = 380
 const PTT_HANGOVER_MS = 160
-const VAD_THRESHOLD = 0.008
-const VAD_HANGOVER_MS = 320
+const VAD_THRESHOLD = 0.0045
+const VAD_HANGOVER_MS = 340
 
 export interface SessionVoiceEngineOptions {
   send: (opusBytes: Uint8Array, seq: number, timestampMs: number) => void
   onSpeakingChange?: (peerIds: ReadonlySet<number>) => void
   onLocalTalkingChange?: (talking: boolean) => void
+  onPlaybackBlockedChange?: (blocked: boolean) => void
+  onPlaybackWarning?: (message: string) => void
   onMicEnded?: () => void
   onError?: (message: string) => void
 }
@@ -68,6 +71,8 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
 
   // Inbound state
   let playCtx: AudioContext | undefined
+  let playbackBlocked = false
+  let unsupportedDecodeWarned = false
   const peers = new Map<number, PeerDecoderState>()
   const activeSpeakers = new Set<number>()
   let pruneTimer: ReturnType<typeof setInterval> | undefined
@@ -75,7 +80,14 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
   function setLocalTalking(next: boolean) {
     if (localTalking === next) return
     localTalking = next
+    setMicConsumerTalking('voice', next)
     options.onLocalTalkingChange?.(next)
+  }
+
+  function setPlaybackBlocked(next: boolean) {
+    if (playbackBlocked === next) return
+    playbackBlocked = next
+    options.onPlaybackBlockedChange?.(next)
   }
 
   function emitSpeakersIfChanged(prevSize: number, changed: boolean) {
@@ -138,6 +150,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
   }
 
   function teardownInbound() {
+    setPlaybackBlocked(false)
     for (const state of peers.values()) {
       if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
     }
@@ -148,14 +161,23 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     }
     const ctx = playCtx
     playCtx = undefined
-    void ctx?.close()
+    if (ctx) {
+      ctx.onstatechange = null
+      void ctx.close()
+    }
   }
 
   function playDecoded(state: PeerDecoderState, frame: AudioData) {
     try {
-      if (closed || !listenEnabled || !playCtx || playCtx.state !== 'running' || frame.numberOfFrames > 5760) {
+      if (closed || !listenEnabled || !playCtx || frame.numberOfFrames > 5760) {
         return
       }
+      if (playCtx.state !== 'running') {
+        setPlaybackBlocked(true)
+        void playCtx.resume().catch(() => {})
+        return
+      }
+      setPlaybackBlocked(false)
       const now = playCtx.currentTime
       if (state.nextPlayTime > now + 0.18) return
       const buffer = playCtx.createBuffer(1, frame.numberOfFrames, frame.sampleRate)
@@ -173,18 +195,51 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
 
   function ensurePlayContext(): AudioContext | undefined {
     if (closed || !listenEnabled) return undefined
-    if (!globalThis.AudioDecoder || !globalThis.AudioContext) return undefined
+    if (!globalThis.AudioDecoder || !globalThis.AudioContext) {
+      if (!unsupportedDecodeWarned) {
+        unsupportedDecodeWarned = true
+        options.onPlaybackWarning?.('Voice chat playback isn’t supported in this browser.')
+      }
+      return undefined
+    }
     if (!playCtx) {
       try {
-        playCtx = new AudioContext({ sampleRate: OPUS_CONFIG.sampleRate })
+        const ctx = new AudioContext({ sampleRate: OPUS_CONFIG.sampleRate })
+        ctx.onstatechange = () => {
+          if (playCtx === ctx && ctx.state === 'running') setPlaybackBlocked(false)
+        }
+        playCtx = ctx
       } catch {
         return undefined
       }
     }
     if (playCtx.state === 'suspended') {
-      void playCtx.resume().catch(() => {})
+      void playCtx
+        .resume()
+        .then(() => {
+          if (playCtx?.state === 'running') setPlaybackBlocked(false)
+        })
+        .catch(() => {})
     }
     return playCtx
+  }
+
+  function handleMicStreamChanged(stream: MediaStream) {
+    if (closed || !speakEnabled || !micCtx || !micWorklet) return
+    try {
+      micSource?.disconnect()
+    } catch {
+      /* ignore */
+    }
+    try {
+      micSource = micCtx.createMediaStreamSource(stream)
+      micSource.connect(micWorklet)
+      if (micCtx.state === 'suspended') void micCtx.resume().catch(() => {})
+    } catch {
+      speakEnabled = false
+      teardownOutbound(true)
+      options.onError?.('Couldn’t switch microphone.')
+    }
   }
 
   async function startOutbound(): Promise<boolean> {
@@ -199,11 +254,13 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
       }
       const stream = await acquireMic('voice', {
         muted: false,
+        talking: false,
         onEnded: () => {
           speakEnabled = false
           teardownOutbound(false)
           options.onMicEnded?.()
         },
+        onStreamChanged: handleMicStreamChanged,
       })
       if (closed || !speakEnabled) {
         releaseMic('voice')
@@ -313,6 +370,9 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         teardownOutbound(true)
         return false
       }
+      if (playCtx && playCtx.state === 'suspended') {
+        void playCtx.resume().catch(() => {})
+      }
       speakEnabled = true
       setMicConsumerMuted('voice', false)
       return await startOutbound()
@@ -362,9 +422,14 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         state = { nextPlayTime: 0, lastPacketMs: now }
         peers.set(packet.peerId, state)
       }
-      if (state.lastSeq !== undefined && ((packet.seq - state.lastSeq) | 0) <= 0) return
+      const resetWindow =
+        state.lastSeq !== undefined &&
+        (now - state.lastPacketMs > 1200 || (state.lastSeq > 32 && packet.seq < 16))
+      if (state.lastSeq !== undefined && ((packet.seq - state.lastSeq) | 0) <= 0 && !resetWindow) return
+      if (resetWindow) state.nextPlayTime = 0
       state.lastSeq = packet.seq
       state.lastPacketMs = now
+      if (ctx.state !== 'running') setPlaybackBlocked(true)
       const prevSize = activeSpeakers.size
       const added = !activeSpeakers.has(packet.peerId)
       activeSpeakers.add(packet.peerId)
@@ -399,7 +464,12 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
 
     unlock() {
       if (playCtx && playCtx.state === 'suspended') {
-        void playCtx.resume().catch(() => {})
+        void playCtx
+          .resume()
+          .then(() => {
+            if (playCtx?.state === 'running') setPlaybackBlocked(false)
+          })
+          .catch(() => {})
       }
       if (micCtx && micCtx.state === 'suspended') {
         void micCtx.resume().catch(() => {})

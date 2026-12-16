@@ -15,18 +15,23 @@
     peers: number
     send: (text: string) => boolean
     onClearUnread?: () => void
+    hudChat?: boolean
+    onToggleHudChat?: () => void
     voiceListen?: boolean
     voiceSpeak?: boolean
     micMode?: 'ptt' | 'open'
+    micDeviceId?: string
+    onSelectMicDevice?: (deviceId: string) => void
     onToggleVoiceListen?: () => void
     onToggleVoiceSpeak?: () => void
   }
 </script>
 
 <script lang="ts">
-  import { tick } from 'svelte'
+  import { onDestroy, onMount, tick } from 'svelte'
   import Icon from './Icon.svelte'
   import Publisher from './Publisher.svelte'
+  import { listAudioInputDevices, type AudioInputDevice } from './media-devices'
   import { publisherDirectory } from './publisher-directory'
 
   export let messages: SessionChatLine[] = []
@@ -38,9 +43,13 @@
   export let onInvite: (() => void) | undefined = undefined
   export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   export let onClearUnread: (() => void) | undefined = undefined
+  export let hudChat = true
+  export let onToggleHudChat: (() => void) | undefined = undefined
   export let voiceListen = true
   export let voiceSpeak = false
   export let micMode: 'ptt' | 'open' = 'ptt'
+  export let micDeviceId = ''
+  export let onSelectMicDevice: ((deviceId: string) => void) | undefined = undefined
   export let onToggleVoiceListen: (() => void) | undefined = undefined
   export let onToggleVoiceSpeak: (() => void) | undefined = undefined
 
@@ -49,6 +58,29 @@
   let draft = ''
   let error = ''
   let lastCount = 0
+  let micDevices: AudioInputDevice[] = []
+
+  async function refreshMicDevices() {
+    const res = await listAudioInputDevices()
+    micDevices = res.devices
+  }
+
+  onMount(() => {
+    void refreshMicDevices()
+    const onDeviceChange = () => {
+      void refreshMicDevices()
+    }
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
+    }
+  })
+
+  onDestroy(() => {})
+
+  $: if (active && voiceSpeak) {
+    void refreshMicDevices()
+  }
 
   $: inSession = status === 'hosting' || status === 'connected'
   $: canSend = inSession && peers > 0
@@ -145,6 +177,37 @@
       </button>
     {/if}
   </div>
+  {#if voiceSpeak && onSelectMicDevice}
+    <label class="mic-picker">
+      <span>Mic</span>
+      <select
+        aria-label="Microphone"
+        data-testid="session-mic-select"
+        value={micDeviceId}
+        onchange={(e) => onSelectMicDevice?.((e.currentTarget as HTMLSelectElement).value)}
+      >
+        <option value="">System default</option>
+        {#if micDeviceId && !micDevices.some((d) => d.deviceId === micDeviceId)}
+          <option value={micDeviceId}>Saved microphone</option>
+        {/if}
+        {#each micDevices as dev (dev.deviceId)}
+          <option value={dev.deviceId}>{dev.label}</option>
+        {/each}
+      </select>
+    </label>
+  {/if}
+{/if}
+
+{#if onToggleHudChat}
+  <label class="hud-toggle">
+    <input
+      type="checkbox"
+      checked={hudChat}
+      data-testid="toggle-hud-chat"
+      onchange={() => onToggleHudChat?.()}
+    />
+    <span>Show latest messages in game HUD</span>
+  </label>
 {/if}
 
 <div class="log" role="log" bind:this={log}>
@@ -265,6 +328,46 @@
     border-color: #d5ff7878;
     background: #d5ff7816;
     color: var(--green);
+  }
+  .mic-picker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .mic-picker select {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 1px solid #ffffff22;
+    background: #0004;
+    color: white;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .hud-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    font-size: 13px;
+    color: #cfd5ec;
+    cursor: pointer;
+    user-select: none;
+  }
+  .hud-toggle input {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    padding: 0;
+    accent-color: var(--green);
+    cursor: pointer;
   }
   .log {
     height: clamp(110px, 26dvh, 230px);

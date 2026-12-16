@@ -1,8 +1,13 @@
 import { writable } from 'svelte/store'
-import type { MicMode } from './playtime.ts'
+import { readGamesSettings, type MicMode } from './playtime.ts'
 
 export type MediaConsumer = 'stream' | 'voice' | 'call'
 export type MediaPermissionState = 'granted' | 'denied' | 'prompt' | 'unsupported'
+
+export interface AudioInputDevice {
+  deviceId: string
+  label: string
+}
 
 export interface MediaIndicatorState {
   micActive: boolean
@@ -14,12 +19,22 @@ export interface MediaIndicatorState {
   transmitting: boolean
 }
 
-const micOwners = new Map<MediaConsumer, { muted: boolean; onEnded?: () => void }>()
+interface MicOwnerEntry {
+  muted: boolean
+  talking?: boolean
+  onEnded?: () => void
+  onStreamChanged?: (stream: MediaStream) => void
+}
+
+const micOwners = new Map<MediaConsumer, MicOwnerEntry>()
 const camOwners = new Set<MediaConsumer>()
 let sharedMic: MediaStream | undefined
 let pendingMic: Promise<MediaStream> | undefined
 let pttHeld = false
 let currentMicMode: MicMode = 'ptt'
+let preferredMicDeviceId = readGamesSettings().micDeviceId
+let activeMicDeviceId = ''
+let micSwitchSeq = 0
 
 function makeIndicator(): MediaIndicatorState {
   const micSources = new Set(micOwners.keys())
@@ -27,8 +42,12 @@ function makeIndicator(): MediaIndicatorState {
   const micActive = micSources.size > 0
   let transmitting = false
   if (micActive) {
-    const anyUnmuted = [...micOwners.values()].some((o) => !o.muted)
-    transmitting = anyUnmuted && (currentMicMode === 'open' || pttHeld)
+    const unmuted = [...micOwners.values()].filter((o) => !o.muted)
+    if (currentMicMode === 'ptt') {
+      transmitting = unmuted.length > 0 && pttHeld
+    } else {
+      transmitting = unmuted.some((o) => o.talking !== false)
+    }
   }
   return {
     micActive,
@@ -76,6 +95,97 @@ export function setMicConsumerMuted(consumer: MediaConsumer, muted: boolean) {
   if (!entry || entry.muted === muted) return
   entry.muted = muted
   emitIndicator()
+}
+
+export function setMicConsumerTalking(consumer: MediaConsumer, talking: boolean) {
+  const entry = micOwners.get(consumer)
+  if (!entry || entry.talking === talking) return
+  entry.talking = talking
+  emitIndicator()
+}
+
+export async function listAudioInputDevices(): Promise<{
+  devices: AudioInputDevice[]
+  hasLabels: boolean
+}> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+    return { devices: [], hasLabels: false }
+  }
+  try {
+    const all = await navigator.mediaDevices.enumerateDevices()
+    const seen = new Set<string>()
+    const devices: AudioInputDevice[] = []
+    let hasLabels = false
+    let unnamed = 0
+    for (const info of all) {
+      if (info.kind !== 'audioinput') continue
+      const id = info.deviceId?.trim() ?? ''
+      if (!id || id === 'default' || seen.has(id)) continue
+      seen.add(id)
+      const label = info.label?.trim() ?? ''
+      if (label) hasLabels = true
+      devices.push({
+        deviceId: id,
+        label: label || `Microphone ${++unnamed}`,
+      })
+    }
+    return { devices, hasLabels }
+  } catch {
+    return { devices: [], hasLabels: false }
+  }
+}
+
+async function openMicStream(deviceId: string): Promise<MediaStream> {
+  const baseAudio: MediaTrackConstraints = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: { ideal: 1 },
+    sampleRate: { ideal: 48000 },
+  }
+  if (deviceId) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: { ...baseAudio, deviceId: { exact: deviceId } },
+        video: false,
+      })
+    } catch (err) {
+      const name = err instanceof Error ? err.name : ''
+      if (name !== 'OverconstrainedError' && name !== 'NotFoundError') throw err
+    }
+  }
+  return await navigator.mediaDevices.getUserMedia({ audio: baseAudio, video: false })
+}
+
+export async function setPreferredMicDeviceId(deviceId: string): Promise<void> {
+  const normalized = deviceId.trim()
+  if (preferredMicDeviceId === normalized) return
+  preferredMicDeviceId = normalized
+  if (!hasLiveAudioTrack(sharedMic) || micOwners.size === 0 || activeMicDeviceId === normalized) return
+  const seq = ++micSwitchSeq
+  try {
+    const next = await openMicStream(normalized)
+    if (seq !== micSwitchSeq || micOwners.size === 0) {
+      stopStreamTracks(next)
+      return
+    }
+    const prev = sharedMic
+    sharedMic = next
+    activeMicDeviceId = normalized
+    for (const track of next.getAudioTracks()) {
+      track.addEventListener('ended', () => handleSharedMicEnded(next), { once: true })
+    }
+    for (const entry of micOwners.values()) {
+      try {
+        entry.onStreamChanged?.(next)
+      } catch {
+        /* Ignore consumer switch errors. */
+      }
+    }
+    stopStreamTracks(prev)
+  } catch {
+    /* Keep the currently active stream if the newly selected device cannot be opened. */
+  }
 }
 
 export function formatMediaError(error: unknown, kind: 'microphone' | 'camera'): string {
@@ -133,9 +243,10 @@ function hasLiveAudioTrack(stream: MediaStream | undefined): stream is MediaStre
   return Boolean(stream?.getAudioTracks().some((t) => t.readyState === 'live'))
 }
 
-function handleSharedMicEnded() {
-  if (hasLiveAudioTrack(sharedMic)) return
+function handleSharedMicEnded(stream: MediaStream) {
+  if (sharedMic !== stream || hasLiveAudioTrack(sharedMic)) return
   sharedMic = undefined
+  activeMicDeviceId = ''
   const listeners = [...micOwners.values()].map((o) => o.onEnded)
   micOwners.clear()
   emitIndicator()
@@ -154,33 +265,37 @@ function handleSharedMicEnded() {
  */
 export async function acquireMic(
   consumer: MediaConsumer,
-  options?: { muted?: boolean; onEnded?: () => void },
+  options?: {
+    muted?: boolean
+    talking?: boolean
+    onEnded?: () => void
+    onStreamChanged?: (stream: MediaStream) => void
+  },
 ): Promise<MediaStream> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error(formatMediaError(undefined, 'microphone'))
   }
-  if (hasLiveAudioTrack(sharedMic)) {
-    micOwners.set(consumer, { muted: options?.muted ?? false, onEnded: options?.onEnded })
+  if (hasLiveAudioTrack(sharedMic) && activeMicDeviceId === preferredMicDeviceId) {
+    micOwners.set(consumer, {
+      muted: options?.muted ?? false,
+      talking: options?.talking,
+      onEnded: options?.onEnded,
+      onStreamChanged: options?.onStreamChanged,
+    })
     emitIndicator()
     return sharedMic
   }
   if (!pendingMic) {
-    pendingMic = navigator.mediaDevices
-      .getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: { ideal: 1 },
-          sampleRate: { ideal: 48000 },
-        },
-        video: false,
-      })
+    const requestedDeviceId = preferredMicDeviceId
+    pendingMic = openMicStream(requestedDeviceId)
       .then((stream) => {
-        for (const track of stream.getAudioTracks()) {
-          track.addEventListener('ended', handleSharedMicEnded, { once: true })
-        }
+        const prev = sharedMic
         sharedMic = stream
+        activeMicDeviceId = requestedDeviceId
+        for (const track of stream.getAudioTracks()) {
+          track.addEventListener('ended', () => handleSharedMicEnded(stream), { once: true })
+        }
+        if (prev && prev !== stream) stopStreamTracks(prev)
         return stream
       })
       .finally(() => {
@@ -191,7 +306,12 @@ export async function acquireMic(
   if (!hasLiveAudioTrack(stream)) {
     throw new Error('Microphone track ended immediately.')
   }
-  micOwners.set(consumer, { muted: options?.muted ?? false, onEnded: options?.onEnded })
+  micOwners.set(consumer, {
+    muted: options?.muted ?? false,
+    talking: options?.talking,
+    onEnded: options?.onEnded,
+    onStreamChanged: options?.onStreamChanged,
+  })
   emitIndicator()
   return stream
 }
@@ -201,6 +321,7 @@ export function releaseMic(consumer: MediaConsumer) {
   if (micOwners.size === 0 && sharedMic) {
     const stream = sharedMic
     sharedMic = undefined
+    activeMicDeviceId = ''
     stopStreamTracks(stream)
   }
   emitIndicator()
@@ -210,6 +331,7 @@ export function stopAllMic() {
   micOwners.clear()
   const stream = sharedMic
   sharedMic = undefined
+  activeMicDeviceId = ''
   stopStreamTracks(stream)
   emitIndicator()
 }

@@ -13,6 +13,14 @@
     kind: 'dm' | 'invite' | 'friend_req' | 'chat' | 'stream'
     pubkey?: string
   }
+
+  export interface HudChatMessage {
+    id: string
+    name: string
+    pubkey?: string
+    text: string
+    mine?: boolean
+  }
 </script>
 
 <script lang="ts">
@@ -39,7 +47,11 @@
   export let modalOpen = false
   export let touchMode = false
   export let showTouchTrigger = true
-  export let showStartupHint = true
+  export let showOverlayHint = true
+  export let showFps = false
+  export let inMultiplayer = false
+  export let hudChat = true
+  export let hudChatMessages: readonly HudChatMessage[] = []
   export let ready = true
   export let streaming = false
   export let viewers = 0
@@ -50,35 +62,41 @@
   export let updateLabel = ''
   export let updatingVersion = false
   export let pointerLocked = false
+  export let pointerUnlocked = false
+  export let windowFocused = true
+  export let voicePlaybackBlocked = false
   export let onOpenOverlay: () => void = () => {}
   export let onOpenLive: () => void = () => {}
   export let onOpenChat: () => void = () => {}
   export let onOpenFriends: (pubkey?: string) => void = () => {}
   export let onOpenFriendRequest: (pubkey?: string) => void = () => {}
   export let onMicClick: (() => void) | undefined = undefined
+  export let onUnlockVoice: (() => void) | undefined = undefined
   export let onApplyUpdate: (() => void) | undefined = undefined
   export let onDismissUpdate: (() => void) | undefined = undefined
 
   let toasts: ToastItem[] = []
   let nextToastId = 1
-  let startupHintVisible = false
-  let startupHintShown = false
-  let startupHintTimer: ReturnType<typeof setTimeout> | undefined
+  let hudChatQuiet = true
+  let hudChatQuietTimer: ReturnType<typeof setTimeout> | undefined
+  let lastHudChatKey = ''
   let lastSeenDmId = $friendChatStore.lastIncoming?.id ?? ''
 
-  $: if (ready && showStartupHint && !touchMode && !startupHintShown && !overlayOpen && !modalOpen) {
-    startupHintShown = true
-    startupHintVisible = true
-    clearTimeout(startupHintTimer)
-    startupHintTimer = setTimeout(() => {
-      startupHintVisible = false
-    }, 3600)
-  }
-
-  $: if (overlayOpen || modalOpen) {
-    if (startupHintVisible) {
-      startupHintVisible = false
-      clearTimeout(startupHintTimer)
+  $: visibleHudChat = hudChatMessages.slice(-3)
+  $: hudChatKey =
+    visibleHudChat.length > 0
+      ? `${hudChatMessages.length}:${visibleHudChat[visibleHudChat.length - 1].id}`
+      : ''
+  $: if (hudChatKey !== lastHudChatKey) {
+    lastHudChatKey = hudChatKey
+    clearTimeout(hudChatQuietTimer)
+    if (hudChatKey) {
+      hudChatQuiet = false
+      hudChatQuietTimer = setTimeout(() => {
+        hudChatQuiet = true
+      }, 10_000)
+    } else {
+      hudChatQuiet = true
     }
   }
 
@@ -172,13 +190,17 @@
   })
 
   onDestroy(() => {
-    clearTimeout(startupHintTimer)
+    clearTimeout(hudChatQuietTimer)
     for (const t of toasts) clearTimeout(t.timer)
   })
 
-  $: totalUnread = $friendChatStore.totalUnread + pendingFriendRequests + (chatUnread ? 1 : 0)
+  $: hudChatActive = inMultiplayer && ready && hudChat
+  $: visibleChatUnread = chatUnread && !hudChatActive
+  $: totalUnread = $friendChatStore.totalUnread + pendingFriendRequests + (visibleChatUnread ? 1 : 0)
+  $: onlyChatUnread = pendingFriendRequests === 0 && $friendChatStore.totalUnread === 0 && visibleChatUnread
   $: hasActionableToast = toasts.some((t) => t.kind !== 'info')
   $: showAmbient = !overlayOpen && !modalOpen
+  $: hintUrgent = pointerUnlocked || !windowFocused
   $: micMode = $gamePersonal.settings.micMode
 
   function handlePttDown(e: PointerEvent) {
@@ -199,6 +221,62 @@
 </script>
 
 {#if showAmbient}
+  {#if ready && !touchMode && showOverlayHint}
+    <button
+      type="button"
+      class="top-left-hint"
+      class:below-fps={showFps}
+      class:urgent={hintUrgent}
+      class:locked={pointerLocked}
+      tabindex="-1"
+      disabled={pointerLocked}
+      data-testid="overlay-hint"
+      aria-label={hintUrgent ? 'Click game to play or press Shift+Tab for Iris overlay' : 'Press Shift+Tab for Iris overlay'}
+      onclick={onOpenOverlay}
+    >
+      {#if hintUrgent}
+        <span class="hint-lead">Click to play</span>
+        <span class="hint-sep" aria-hidden="true">·</span>
+      {/if}
+      <kbd>Shift+Tab</kbd>
+      <span>Overlay</span>
+    </button>
+  {/if}
+
+  {#if hudChatActive}
+    <button
+      type="button"
+      class="hud-chat"
+      class:touch={touchMode}
+      class:below-fps={touchMode && showFps}
+      class:quiet={hudChatQuiet && !chatUnread}
+      class:has-messages={visibleHudChat.length > 0}
+      class:locked={pointerLocked}
+      tabindex="-1"
+      disabled={pointerLocked}
+      data-testid="hud-chat"
+      aria-label={touchMode ? 'Open game chat' : 'Open game chat (T)'}
+      onclick={onOpenChat}
+    >
+      {#if visibleHudChat.length > 0}
+        <div class="hud-chat-lines" aria-live="polite">
+          {#each visibleHudChat as line (line.id)}
+            <div class="hud-chat-line" class:mine={line.mine} data-testid="hud-chat-line">
+              <strong dir="auto">{line.name}</strong>
+              <span dir="auto">{line.text}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      <span class="hud-chat-foot">
+        {#if chatUnread}<span class="unread-dot" aria-hidden="true"></span>{/if}
+        <Icon name="chat" size={14} />
+        {#if !touchMode}<kbd>T</kbd>{/if}
+        <span>Chat</span>
+      </span>
+    </button>
+  {/if}
+
   <div class="ambient-corner" aria-live="polite" data-testid="iris-overlay-ambient">
     <div class="ambient-row roster-row">
       <slot />
@@ -295,18 +373,33 @@
         {:else}
           <button
             type="button"
-            class="pill mic-pill transmitting"
+            class="pill mic-pill"
+            class:transmitting={$mediaIndicator.transmitting}
             tabindex="-1"
             data-testid="mic-indicator-pill"
             data-transmitting={$mediaIndicator.transmitting}
-            aria-label="Microphone is on"
+            aria-label={$mediaIndicator.transmitting ? 'Microphone transmitting' : 'Microphone on'}
             onclick={() => (onMicClick ? onMicClick() : onOpenOverlay())}
           >
-            <span class="mic-dot hot" aria-hidden="true"></span>
+            <span class="mic-dot" class:hot={$mediaIndicator.transmitting} aria-hidden="true"></span>
             <Icon name="mic" size={15} />
-            <span>MIC ON</span>
+            <CopyLabel copied={$mediaIndicator.transmitting} label="Mic on" copiedLabel="TALKING" />
           </button>
         {/if}
+      {/if}
+
+      {#if voicePlaybackBlocked && onUnlockVoice}
+        <button
+          type="button"
+          class="pill voice-unlock-pill"
+          tabindex="-1"
+          data-testid="voice-unlock-pill"
+          aria-label="Enable incoming voice audio"
+          onclick={onUnlockVoice}
+        >
+          <Icon name="headphones" size={15} />
+          <span>{touchMode ? 'Tap to hear voice' : 'Click to hear voice'}</span>
+        </button>
       {/if}
 
       {#if $mediaIndicator.camActive}
@@ -338,17 +431,10 @@
           <span class="unread-dot" aria-hidden="true"></span>
           <Icon name={pendingFriendRequests > 0 || $friendChatStore.totalUnread > 0 ? 'friends' : 'chat'} size={15} />
           <span>{totalUnread}</span>
-          {#if !touchMode}<kbd>Shift+Tab</kbd>{/if}
+          {#if !touchMode}<kbd>{onlyChatUnread ? 'T' : 'Shift+Tab'}</kbd>{/if}
         </button>
       {/if}
     </div>
-
-    {#if startupHintVisible && !streaming && totalUnread === 0 && toasts.length === 0 && !notice && !updateLabel}
-      <div class="hint-pill" role="status" data-testid="overlay-hint">
-        <kbd>Shift+Tab</kbd>
-        <span>Iris overlay</span>
-      </div>
-    {/if}
 
     {#if notice}
       <div class="overlay-toast info-toast" role="status" data-testid="overlay-notice">
@@ -388,7 +474,7 @@
           <span class="toast-body" dir="auto">{item.body}</span>
         </span>
         {#if !touchMode && item.kind !== 'info'}
-          <kbd>{item.kind === 'stream' ? 'Shift+T' : 'Shift+Tab'}</kbd>
+          <kbd>{item.kind === 'stream' ? 'Shift+T' : item.kind === 'chat' ? 'T' : 'Shift+Tab'}</kbd>
         {/if}
       </button>
     {/each}
@@ -396,6 +482,142 @@
 {/if}
 
 <style>
+  .top-left-hint {
+    position: fixed;
+    top: max(env(safe-area-inset-top), 12px);
+    left: max(env(safe-area-inset-left), 14px);
+    z-index: 7;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: auto;
+    min-height: 0;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: #10152a9e;
+    border: 1px solid #ffffff1c;
+    color: #d6dcf5;
+    font: 550 12.5px/1.2 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
+    white-space: nowrap;
+    backdrop-filter: blur(8px);
+    opacity: 0.66;
+    cursor: pointer;
+    pointer-events: auto;
+    transition: opacity 160ms ease, border-color 160ms ease, background 160ms ease;
+  }
+  .top-left-hint.below-fps {
+    top: calc(max(env(safe-area-inset-top), 12px) + 32px);
+  }
+  .top-left-hint:hover:not(:disabled),
+  .top-left-hint.urgent {
+    opacity: 0.96;
+    background: #10152ae0;
+    border-color: #d5ff7866;
+    color: white;
+  }
+  .top-left-hint.locked {
+    pointer-events: none;
+    cursor: default;
+  }
+  .hint-lead {
+    color: #d5ff78;
+    font-weight: 620;
+  }
+  .hint-sep {
+    color: #8f96b8;
+  }
+  .hud-chat {
+    position: fixed;
+    left: max(env(safe-area-inset-left), 14px);
+    bottom: max(env(safe-area-inset-bottom), 14px);
+    z-index: 7;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    height: auto;
+    min-height: 0;
+    max-width: min(300px, calc(100vw - 28px));
+    padding: 6px 10px;
+    border-radius: 14px;
+    border: 1px solid #ffffff1c;
+    background: #10152acc;
+    color: #e6ebff;
+    backdrop-filter: blur(10px);
+    box-shadow: 0 8px 24px #0000003d;
+    font: 500 13px/1.35 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
+    white-space: normal;
+    text-align: left;
+    cursor: pointer;
+    pointer-events: auto;
+    transition: opacity 220ms ease, border-color 160ms ease, background 160ms ease;
+  }
+  .hud-chat.has-messages {
+    padding: 9px 11px 7px;
+    min-width: 170px;
+  }
+  .hud-chat.quiet {
+    opacity: 0.72;
+  }
+  .hud-chat:hover:not(:disabled) {
+    opacity: 1;
+    background: #10152ae6;
+    border-color: #d5ff7866;
+  }
+  .hud-chat.locked {
+    pointer-events: none;
+    cursor: default;
+  }
+  .hud-chat.touch {
+    bottom: auto;
+    top: max(env(safe-area-inset-top), 12px);
+    left: max(env(safe-area-inset-left), 12px);
+    max-width: min(215px, calc(100vw - 144px));
+  }
+  .hud-chat.touch.below-fps {
+    top: calc(max(env(safe-area-inset-top), 12px) + 32px);
+  }
+  .hud-chat-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    width: 100%;
+    min-width: 0;
+  }
+  .hud-chat-line {
+    font-size: 12.5px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .hud-chat-line strong {
+    color: #d5ff78;
+    font-weight: 640;
+    margin-right: 5px;
+  }
+  .hud-chat-line.mine strong {
+    color: #ffffff;
+  }
+  .hud-chat-line span {
+    color: #dce2f8;
+  }
+  .hud-chat-foot {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 560;
+    color: #c8cff0;
+  }
+  .voice-unlock-pill {
+    border-color: #d5ff7878;
+    background: #152126eb;
+    color: #eef8dc;
+  }
   .ambient-corner {
     position: fixed;
     top: max(env(safe-area-inset-top), 12px);
@@ -573,20 +795,6 @@
   }
   .trigger-dot.live {
     background: #ff4f5e;
-  }
-  .hint-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 6px 11px;
-    border-radius: 999px;
-    background: #10152ac4;
-    border: 1px solid #ffffff20;
-    color: #d6dcf5;
-    font-size: 12.5px;
-    backdrop-filter: blur(10px);
-    pointer-events: none;
-    animation: fade-in 180ms ease-out;
   }
   .overlay-toast {
     display: flex;

@@ -1,6 +1,18 @@
 import { strict as assert } from 'node:assert'
 import { describe, it } from 'node:test'
+import { get } from 'svelte/store'
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import {
+  acquireMic,
+  listAudioInputDevices,
+  mediaIndicator,
+  releaseMic,
+  setMicConsumerTalking,
+  setPreferredMicDeviceId,
+  setPttHeld,
+  stopAllMic,
+  syncIndicatorMicMode,
+} from '../src/media-devices.ts'
 import { NET_DATA, ROLE_CLIENT, ROLE_HOST } from '../src/sandbox/abi.ts'
 import { SandboxNet, type RawLink } from '../src/sandbox/net.ts'
 import {
@@ -236,6 +248,109 @@ describe('unsigned FIPS multiplayer voice chat', () => {
     } finally {
       eA.close()
       eB.close()
+    }
+  })
+
+  it('tracks real voice speaking state and switches microphone input devices seamlessly', async () => {
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const constraintsSeen: unknown[] = []
+    const stoppedStreams: string[] = []
+    let streamCount = 0
+
+    const fakeNav = {
+      mediaDevices: {
+        async enumerateDevices() {
+          return [
+            { kind: 'audioinput', deviceId: 'default', label: 'Default' },
+            { kind: 'audioinput', deviceId: 'mic-builtin', label: 'MacBook Pro Microphone' },
+            { kind: 'audioinput', deviceId: 'mic-usb', label: 'Blue Yeti' },
+            { kind: 'audiooutput', deviceId: 'spk-1', label: 'Speakers' },
+          ]
+        },
+        async getUserMedia(constraints: { audio?: { deviceId?: { exact?: string } } }) {
+          constraintsSeen.push(constraints)
+          const id = `stream-${++streamCount}`
+          let state: 'live' | 'ended' = 'live'
+          const track = {
+            get readyState() {
+              return state
+            },
+            addEventListener() {},
+            stop() {
+              state = 'ended'
+              stoppedStreams.push(id)
+            },
+          }
+          return {
+            id,
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+          } as unknown as MediaStream
+        },
+      },
+    }
+    Object.defineProperty(globalThis, 'navigator', { value: fakeNav, configurable: true })
+
+    try {
+      const listed = await listAudioInputDevices()
+      assert.equal(listed.hasLabels, true)
+      assert.deepEqual(listed.devices, [
+        { deviceId: 'mic-builtin', label: 'MacBook Pro Microphone' },
+        { deviceId: 'mic-usb', label: 'Blue Yeti' },
+      ])
+
+      const swapped: string[] = []
+      let endedCount = 0
+      await setPreferredMicDeviceId('mic-builtin')
+      syncIndicatorMicMode('open')
+
+      const first = await acquireMic('voice', {
+        muted: false,
+        talking: false,
+        onEnded: () => endedCount++,
+        onStreamChanged: (s) => swapped.push((s as unknown as { id: string }).id),
+      })
+      assert.equal((first as unknown as { id: string }).id, 'stream-1')
+      assert.deepEqual(
+        (constraintsSeen[0] as { audio?: { deviceId?: { exact?: string } } }).audio?.deviceId,
+        { exact: 'mic-builtin' },
+      )
+      // In Always on mode, voice starts armed (not transmitting) until VAD marks talking=true.
+      assert.equal(get(mediaIndicator).micActive, true)
+      assert.equal(get(mediaIndicator).transmitting, false)
+      setMicConsumerTalking('voice', true)
+      assert.equal(get(mediaIndicator).transmitting, true)
+      setMicConsumerTalking('voice', false)
+      assert.equal(get(mediaIndicator).transmitting, false)
+
+      // Live device switch acquires the new device, notifies consumer, stops old stream, never triggers onEnded.
+      await setPreferredMicDeviceId('mic-usb')
+      assert.deepEqual(swapped, ['stream-2'])
+      assert.deepEqual(
+        (constraintsSeen[1] as { audio?: { deviceId?: { exact?: string } } }).audio?.deviceId,
+        { exact: 'mic-usb' },
+      )
+      assert.deepEqual(stoppedStreams, ['stream-1'])
+      assert.equal(endedCount, 0)
+
+      // PTT mode responds directly to pttHeld.
+      syncIndicatorMicMode('ptt')
+      assert.equal(get(mediaIndicator).transmitting, false)
+      setPttHeld(true)
+      assert.equal(get(mediaIndicator).transmitting, true)
+      setPttHeld(false)
+      assert.equal(get(mediaIndicator).transmitting, false)
+
+      releaseMic('voice')
+      assert.equal(get(mediaIndicator).micActive, false)
+      assert.deepEqual(stoppedStreams, ['stream-1', 'stream-2'])
+    } finally {
+      stopAllMic()
+      await setPreferredMicDeviceId('')
+      setPttHeld(false)
+      syncIndicatorMicMode('ptt')
+      if (origNav) Object.defineProperty(globalThis, 'navigator', origNav)
+      else Reflect.deleteProperty(globalThis, 'navigator')
     }
   })
 })

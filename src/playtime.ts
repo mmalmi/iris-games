@@ -30,6 +30,12 @@ export function formatMouseSensitivity(value: number): string {
   return `${sanitizeMouseSensitivity(value).toFixed(2)}×`
 }
 
+export function sanitizeMicDeviceId(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  return trimmed.length > 0 && trimmed.length <= 256 ? trimmed : ''
+}
+
 export interface GamesSettings {
   /** Record strictly active, non-idle gameplay time locally in this browser. */
   playtimeTracking: boolean
@@ -50,6 +56,12 @@ export interface GamesSettings {
   voiceSpeak: boolean
   /** Microphone activation mode across in-game voice, streams, and calls: push to talk or always on. */
   micMode: MicMode
+  /** Preferred browser audioinput deviceId (empty string = system default). */
+  micDeviceId: string
+  /** On by default: show the latest 3 multiplayer chat messages & T hint in the game HUD. */
+  hudChat: boolean
+  /** On by default: keep the subtle Shift+Tab overlay hint visible in the top-left on desktop. */
+  showOverlayHint: boolean
   /** Host multiplier applied to relative mouse look deltas for pointer-lock games on this device. */
   mouseSensitivity: number
 }
@@ -65,6 +77,9 @@ export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   voiceListen: true,
   voiceSpeak: false,
   micMode: 'ptt',
+  micDeviceId: '',
+  hudChat: true,
+  showOverlayHint: true,
   mouseSensitivity: DEFAULT_MOUSE_SENSITIVITY,
 })
 
@@ -219,6 +234,13 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         parsed?.micMode === 'open' || parsed?.micMode === 'ptt'
           ? parsed.micMode
           : DEFAULT_GAMES_SETTINGS.micMode,
+      micDeviceId: sanitizeMicDeviceId(parsed?.micDeviceId),
+      hudChat:
+        typeof parsed?.hudChat === 'boolean' ? parsed.hudChat : DEFAULT_GAMES_SETTINGS.hudChat,
+      showOverlayHint:
+        typeof parsed?.showOverlayHint === 'boolean'
+          ? parsed.showOverlayHint
+          : DEFAULT_GAMES_SETTINGS.showOverlayHint,
       mouseSensitivity: sanitizeMouseSensitivity(parsed?.mouseSensitivity),
     }
   } catch {
@@ -253,6 +275,11 @@ export function writeGamesSettings(
       typeof patch.voiceSpeak === 'boolean' ? patch.voiceSpeak : prev.voiceSpeak,
     micMode:
       patch.micMode === 'open' || patch.micMode === 'ptt' ? patch.micMode : prev.micMode,
+    micDeviceId:
+      patch.micDeviceId !== undefined ? sanitizeMicDeviceId(patch.micDeviceId) : prev.micDeviceId,
+    hudChat: typeof patch.hudChat === 'boolean' ? patch.hudChat : prev.hudChat,
+    showOverlayHint:
+      typeof patch.showOverlayHint === 'boolean' ? patch.showOverlayHint : prev.showOverlayHint,
     mouseSensitivity:
       patch.mouseSensitivity !== undefined
         ? sanitizeMouseSensitivity(patch.mouseSensitivity)
