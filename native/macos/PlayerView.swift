@@ -106,6 +106,7 @@ final class PlayerView: NSView {
   private var dx: Float = 0, dy: Float = 0, wheel: Float = 0
   private var point = NSPoint.zero
   private var captured = false
+  private var wantsPointerLock = false
   private var menuDown = false
   private var nextStatus = 0.0
   private var inputWords = [UInt32](repeating: 0, count: 32)
@@ -144,6 +145,7 @@ final class PlayerView: NSView {
     var saves = Library.store.appendingPathComponent("Saves")
     if let account = prefs.account { saves.appendPathComponent(account.npub) }
     game = item
+    wantsPointerLock = false
     online = !mode.isEmpty
     wantsLayer = true
     var error: UnsafeMutablePointer<CChar>?
@@ -287,18 +289,27 @@ final class PlayerView: NSView {
     if let n = physicalKeys[e.keyCode] { held &= ~(1 << n) }
   }
   override func flagsChanged(with e: NSEvent) {
+    // AppKit sends both Caps Lock toggles as modifier changes.
+    if e.keyCode == 57 { pressed |= 1 << 55 }
     for (flag, bit) in [(NSEvent.ModifierFlags.shift, 5), (.control, 6)] {
-      if e.modifierFlags.contains(flag) { held |= 1 << bit } else { held &= ~(1 << bit) }
+      let mask = UInt64(1) << bit
+      if e.modifierFlags.contains(flag) {
+        pressed |= mask & ~held
+        held |= mask
+      } else {
+        held &= ~mask
+      }
     }
   }
   override func mouseDown(with e: NSEvent) {
-    guard playing, let game else { return }
+    guard playing, game != nil else { return }
     window?.makeFirstResponder(self)
-    if game.manifest.pointerLock && !captured && window?.isKeyWindow == true {
+    if wantsPointerLock && !captured && window?.isKeyWindow == true {
       if CGAssociateMouseAndMouseCursorPosition(0) == .success {
         NSCursor.hide()
         captured = true
       }
+      return
     }
     move(e)
     buttons |= 1
@@ -402,6 +413,8 @@ final class PlayerView: NSView {
         renderWidth, renderHeight, Float(scale), &hasAudio, &stepFlags)
     }
     if let failure { onExit?(takeString(failure)); return }
+    wantsPointerLock = game.manifest.pointerLock && (stepFlags & 2) != 0
+    if !wantsPointerLock { unlock() }
     if active && (stepFlags & 16) != 0 { onExit?(nil); return }
     if active && (stepFlags & 8) != 0 && game.manifest.multiplayer { onMultiplayer?() }
     if hasAudio && !audioAttempted {

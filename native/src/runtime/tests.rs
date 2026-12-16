@@ -228,19 +228,30 @@ fn suspended_step_keeps_one_input_and_hides_partial_output() -> Result<()> {
     let code = guest(
         "(i32.store (i32.const 80) (i32.const 768)) (i32.store (i32.const 84) (i32.const 4))",
         r#"(local $count i32)
+           (if (i32.eqz (i32.load8_u (i32.const 128))) (then (return (i32.const 7))))
            (local.set $count (i32.const 5000000))
            (loop $work (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
            (i32.store (i32.const 768) (i32.load (i32.const 128)))"#,
         r#"(func (export "write_save") (result i32) i32.const 4)"#,
     );
     let mut game = run(&code)?;
+    // Request lock and save, then suspend a long step that will release the pointer.
+    assert_eq!(game.step(&[0; 128], 16.0, |_| vec![])?.flags, 7);
     let first = game.step_for(&[9; 128], 16.0, |_| vec![], Duration::ZERO)?;
-    assert_eq!(first.flags, 0);
+    assert_eq!(first.flags, STEP_POINTER_LOCK);
     assert!(game.is_stepping());
     assert!(game.save()?.is_none());
     let credit = game.credit;
     while game.is_stepping() {
-        game.step(&[7; 128], 16.0, |_| panic!("inbox consumed twice"))?;
+        let frame = game.step(&[7; 128], 16.0, |_| panic!("inbox consumed twice"))?;
+        assert_eq!(
+            frame.flags,
+            if game.is_stepping() {
+                STEP_POINTER_LOCK
+            } else {
+                1
+            }
+        );
     }
     assert!(game.credit < credit);
     assert_eq!(game.save()?.unwrap(), [9; 4]);

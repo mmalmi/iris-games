@@ -6,6 +6,7 @@ import { fromHex } from '@hashtree/core'
 import { WebSocket } from 'ws'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { gameQuery } from '../src/haps-address'
+import type { InputPacket } from '../src/sandbox/abi'
 import { SESSION_KIND } from '../src/sandbox/lobby'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 
@@ -401,6 +402,88 @@ test('save imports must fit both limits and be accepted before replacing a game'
   // Reload before another valid import can mask a corrupted local root.
   await page.reload()
   await expect(canvas).toHaveAttribute('data-state', 'ready')
+})
+
+// Observe the packets that reach the game, including taps between rendered frames.
+async function observeInput(page: Page) {
+  return page.evaluateHandle(() => {
+    const stats = { frames: 0, primary: 0, clicks: 0, caps: 0, forward: 0 }
+    const post = Worker.prototype.postMessage
+    Worker.prototype.postMessage = function (data, ...rest: unknown[]) {
+      if (data?.type === 'step') {
+        const input: InputPacket = data.input
+        stats.frames++
+        if (input.mouseButtons & 1) stats.primary++
+        if (input.mouseButtons & 256) stats.clicks++
+        if (input.keysPressedHi & (1 << 23)) stats.caps++
+        if (input.keysPressedLo & 1) stats.forward++
+      }
+      Reflect.apply(post, this, [data, ...rest])
+    }
+    return stats
+  })
+}
+
+test('Capturing the pointer consumes only the focus click, including when held', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  const input = await observeInput(page)
+  const clicks = () => input.evaluate(s => s.clicks)
+  const frames = () => input.evaluate(s => s.frames)
+  const locked = () => page.evaluate(() => Boolean(document.pointerLockElement))
+  for (const previous of [1, 3]) {
+    await canvas.click() // ordinary menu selection
+    await expect.poll(clicks).toBe(previous)
+    await page.keyboard.press('Escape') // fixture enters gameplay
+    const start = await frames()
+    await expect.poll(frames).toBeGreaterThan(start + 3)
+    const held = await input.evaluate(s => s.primary)
+    await page.mouse.down()
+    await expect.poll(locked, { message: previous === 1 ? 'initial capture' : 'recapture' }).toBe(true)
+    const captured = await frames()
+    await expect.poll(frames).toBeGreaterThan(captured + 3)
+    expect(await input.evaluate(s => s.primary)).toBe(held)
+    expect(await clicks()).toBe(previous)
+    await page.mouse.up()
+    await page.mouse.down()
+    await expect.poll(clicks).toBe(previous + 1)
+    await expect.poll(() => input.evaluate(s => s.primary)).toBeGreaterThan(held)
+    await page.mouse.up()
+    await page.keyboard.press('Backslash') // return to menu
+    await expect.poll(locked).toBe(false)
+  }
+})
+
+test('Caps Lock sends one high-word press per toggle and respects rebinding', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+  const input = await observeInput(page)
+  const caps = () => input.evaluate(s => s.caps)
+  await page.keyboard.press('CapsLock')
+  await expect.poll(caps).toBe(1)
+  // On macOS, changing the lock state can produce a single event per toggle.
+  const toggle = (on: boolean) => page.evaluate(enabled => {
+    window.dispatchEvent(new KeyboardEvent(enabled ? 'keydown' : 'keyup', {
+      code: 'CapsLock', key: 'CapsLock', modifierCapsLock: enabled,
+    }))
+  }, on)
+  await toggle(true)
+  await expect.poll(caps).toBe(2)
+  await toggle(false)
+  await expect.poll(caps).toBe(3)
+
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.press('c')
+  const controls = page.getByRole('dialog', { name: 'Controls' })
+  await controls.getByRole('button', { name: /Move up/ }).click()
+  await toggle(true)
+  await controls.getByRole('button', { name: 'Done' }).click()
+  await toggle(false)
+  await expect.poll(() => input.evaluate(s => s.forward)).toBe(1)
+  expect(await caps()).toBe(3)
 })
 
 test('menus release pointer capture and in-game key swaps persist', async ({ page }) => {

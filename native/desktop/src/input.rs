@@ -4,6 +4,7 @@ use sdl3::{
     gamepad::{Axis, Button, Gamepad},
     keyboard::Scancode as Key,
     mouse::MouseButton,
+    sys::touch::SDL_TOUCH_MOUSEID,
 };
 
 const KEYS: &[Key] = {
@@ -64,6 +65,7 @@ const KEYS: &[Key] = {
         Period,
         Comma,
         Grave,
+        CapsLock,
     ]
 };
 
@@ -100,7 +102,8 @@ pub struct Input {
 }
 
 impl Input {
-    pub fn event(&mut self, e: &Event) {
+    /// Return true if the host should consume this click for pointer capture.
+    pub fn event(&mut self, e: &Event, capture_on_click: bool) -> bool {
         match *e {
             Event::KeyDown {
                 scancode: Some(k),
@@ -122,9 +125,19 @@ impl Input {
                 self.delta[1] += yrel;
             }
             Event::MouseButtonDown {
-                x, y, mouse_btn, ..
+                x,
+                y,
+                which,
+                mouse_btn,
+                ..
             } => {
                 self.cursor = [x, y];
+                if which != SDL_TOUCH_MOUSEID.0 {
+                    self.touch = false;
+                    if capture_on_click && mouse_btn == MouseButton::Left {
+                        return true;
+                    }
+                }
                 let mask = button(mouse_btn);
                 self.buttons |= mask | mask << 8;
             }
@@ -135,6 +148,7 @@ impl Input {
             Event::MouseWheel { y, .. } => self.wheel -= y,
             _ => {}
         }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -226,6 +240,9 @@ fn short_taps_survive_one_frame_and_high_mask_is_aligned() {
     assert_eq!(bit(Key::_0), 1 << 31);
     assert_eq!(bit(Key::Backspace), 1 << 47);
     assert_eq!(bit(Key::Grave), 1 << 54);
+    assert_eq!(bit(Key::CapsLock), 1 << 55);
+    assert_eq!(bit(Key::LCtrl), 1 << 6);
+    assert_eq!(bit(Key::RCtrl), 1 << 6);
     let mut input = Input {
         pressed: bit(Key::Space),
         buttons: 1 << 8,
@@ -248,4 +265,30 @@ fn short_taps_survive_one_frame_and_high_mask_is_aligned() {
     let my = f32::from_le_bytes(scaled[44..48].try_into().unwrap());
     assert!((dx - 10.).abs() < 1e-6 && (dy + 5.).abs() < 1e-6);
     assert!((mx - 100.).abs() < 1e-6 && (my - 50.).abs() < 1e-6);
+}
+
+#[test]
+fn capture_click_never_enters_the_game_packet() {
+    let press = |which, mouse_btn| Event::MouseButtonDown {
+        timestamp: 0,
+        window_id: 0,
+        which,
+        mouse_btn,
+        clicks: 1,
+        x: 10.,
+        y: 12.,
+    };
+    let click = press(1, MouseButton::Left);
+    let mut input = Input::default();
+    assert!(input.event(&click, true));
+    let packet = input.packet((320, 240), 1., (0., 16.), true, false, 1., None);
+    assert_eq!(&packet[52..54], &[0, 0]);
+    assert!(!input.event(&click, false));
+    assert_eq!(input.buttons, 257);
+    let mut input = Input::default();
+    assert!(!input.event(&press(1, MouseButton::Right), true));
+    assert_eq!(input.buttons, 514);
+    let mut input = Input::default();
+    assert!(!input.event(&press(SDL_TOUCH_MOUSEID.0, MouseButton::Left), true));
+    assert_eq!(input.buttons, 257);
 }

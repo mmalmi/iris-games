@@ -486,6 +486,8 @@
   let touchMoveY = 0
   let heldEscapeCodes = new Set<string>()
   let escapePulseFrames = 0
+  let capsLockOn: boolean | undefined
+  let releaseCapsLock = false
 
   // Touch tracking
   let moveTouchId = -1
@@ -2134,6 +2136,10 @@
 
   function onKeyDown(e: KeyboardEvent) {
     if (minimized) return
+    if (e.code === 'CapsLock') {
+      if (e.repeat) return
+      capsLockOn = e.getModifierState('CapsLock')
+    }
     if (controlsModalOpen && rebindingAction) {
       e.preventDefault()
       if (e.code === 'Escape') {
@@ -2240,6 +2246,9 @@
     audio?.unlock()
     voiceEngine?.unlock()
     if (setKey(e.code, true)) {
+      // Some keyboards send only one event per toggle. Let the game see
+      // that press for one step even if Caps Lock is bound to another action.
+      if (e.code === 'CapsLock') releaseCapsLock = true
       if (
         e.code === 'Escape' ||
         e.code === 'Space' ||
@@ -2255,6 +2264,12 @@
   function onKeyUp(e: KeyboardEvent) {
     if (e.code === 'KeyV') setPttHeld(false)
     if (minimized) return
+    // macOS may send only keyup when switching Caps Lock off. A normal
+    // down/up pair reports the same modifier state and counts just once.
+    if (e.code === 'CapsLock' && e.getModifierState('CapsLock') !== capsLockOn) {
+      onKeyDown(e)
+      return
+    }
     setKey(e.code, false)
   }
 
@@ -2268,8 +2283,13 @@
       mouseX = e.clientX - rect.left
       mouseY = e.clientY - rect.top
     }
-    if (wantsPointerLock && !pointerLocked && e.button === 0 && !touchMode) {
-      void glCanvas.requestPointerLock?.()?.catch(() => {})
+    if (
+      wantsPointerLock && !pointerLocked && e.button === 0 && !touchMode &&
+      typeof glCanvas.requestPointerLock === 'function'
+    ) {
+      // Capture is asynchronous. Neither the press nor its held state belongs to the game.
+      void glCanvas.requestPointerLock()?.catch(() => {})
+      return
     }
     if (bit) {
       mouseHeld |= bit
@@ -2616,6 +2636,10 @@
               timeMs: now - startTime,
             }
             pressedLo = pressedHi = mousePressed = 0
+            if (releaseCapsLock) {
+              releaseCapsLock = false
+              setKey('CapsLock', false)
+            }
             if (escapePulseFrames > 0) {
               escapePulseFrames--
               if (escapePulseFrames === 0 && heldEscapeCodes.size === 0) {

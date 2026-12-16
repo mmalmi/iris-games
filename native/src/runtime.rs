@@ -26,6 +26,7 @@ const SLICE: u64 = 16_000_000;
 const BURST: Duration = Duration::from_secs(4);
 const PER_FRAME: Duration = Duration::from_millis(50);
 
+const STEP_POINTER_LOCK: u32 = 1 << 1;
 const STEP_OPEN_MULTIPLAYER: u32 = 1 << 3;
 const STEP_QUIT: u32 = 1 << 4;
 const INPUT_MULTIPLAYER_MENU: u32 = 1 << 4;
@@ -104,6 +105,7 @@ pub struct Runtime {
     write_save: Option<TypedFunc<(), u32>>,
     credit: Duration,
     frame_fuel: u64,
+    pointer_lock: u32,
     paused: Option<(TypedResumableCallOutOfFuel<u32>, u64, u32)>,
 }
 
@@ -209,6 +211,7 @@ impl Runtime {
             write_save,
             credit: BURST,
             frame_fuel: (SLICE * 64 + pack_budget / 2).min(SLICE * 512),
+            pointer_lock: 0,
             paused: None,
         })
     }
@@ -319,6 +322,8 @@ impl Runtime {
                         self.paused = Some((pending, fuel, allowed_actions));
                         // Memory is mid-update. Do not expose partial commands or consume more input.
                         frame.clear();
+                        // Keep the last completed pointer request across slices, never one-shot actions.
+                        frame.flags = self.pointer_lock;
                         return Ok(());
                     }
                     self.store.set_fuel(SLICE.min(fuel))?;
@@ -329,7 +334,9 @@ impl Runtime {
         // Check the host's original input packet, never the guest's writable copy.
         flags &= !(STEP_OPEN_MULTIPLAYER | STEP_QUIT) | allowed_actions;
         // Guest memory can grow or completely change during any call.
-        abi::decode_into(self.memory.data(&self.store), self.header, flags, frame)
+        abi::decode_into(self.memory.data(&self.store), self.header, flags, frame)?;
+        self.pointer_lock = flags & STEP_POINTER_LOCK;
+        Ok(())
     }
 
     pub fn save(&mut self) -> Result<Option<Vec<u8>>> {

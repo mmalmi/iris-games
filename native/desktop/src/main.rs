@@ -108,6 +108,10 @@ struct Game {
 }
 
 impl Game {
+    fn wants_pointer_lock(&self) -> bool {
+        self.capture && self.frame.flags & 2 != 0
+    }
+
     fn new(
         launch: Launch,
         saved: &Path,
@@ -798,17 +802,6 @@ fn main() -> Result<()> {
                 }
                 _ if game.is_some() && focused && visible => {
                     let g = game.as_mut().unwrap();
-                    if g.capture
-                        && matches!(
-                            e,
-                            Event::MouseButtonDown {
-                                mouse_btn: MouseButton::Left,
-                                ..
-                            }
-                        )
-                    {
-                        mouse.set_relative_mouse_mode(&window, true);
-                    }
                     if matches!(
                         e,
                         Event::KeyDown {
@@ -818,7 +811,12 @@ fn main() -> Result<()> {
                     ) {
                         mouse.set_relative_mouse_mode(&window, false);
                     }
-                    g.input.event(&e);
+                    let capture_on_click = matches!(e, Event::MouseButtonDown { .. })
+                        && g.wants_pointer_lock()
+                        && !mouse.relative_mouse_mode(&window);
+                    if g.input.event(&e, capture_on_click) {
+                        mouse.set_relative_mouse_mode(&window, true);
+                    }
                 }
                 Event::Window { .. } => redraw = true,
                 Event::MouseMotion { .. } | Event::GamepadAxisMotion { .. } => {}
@@ -925,6 +923,9 @@ fn main() -> Result<()> {
             );
             let mut waiting = false;
             let result = step.and_then(|()| {
+                if !active.wants_pointer_lock() && mouse.relative_mouse_mode(&window) {
+                    mouse.set_relative_mouse_mode(&window, false);
+                }
                 if focused && visible && !smoke && active.frame.flags & 16 != 0 {
                     quit_game = true;
                     return Ok(());

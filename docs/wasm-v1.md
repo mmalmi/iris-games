@@ -56,12 +56,14 @@ All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 | 0, 4, 8 | width, height, dpr | Two u32 CSS pixel counts, then f32 pixel ratio |
 | 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu, 32 quit supported |
 | 16, 20 | keys_lo, keys_hi | u32 held keys |
-| 24, 28 | keys_pressed_lo, keys_pressed_hi | u32 new presses. Space is mask 16 in the low word |
+| 24, 28 | keys_pressed_lo, keys_pressed_hi | u32 new presses. Space is mask 16 in the low word. Caps Lock uses bit 23 in the high word on each toggle |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | f32 mouse input |
 | 52 | mouse_buttons | u32 held masks 1 left, 2 right, 4 middle. Shift masks left 8 bits for new presses. A tap sets mask 256 with default controls |
 | 56, 60 | touch_move_x, touch_move_y | f32 movement |
 | 64, 68, 72, 76 | role, peer_id, peer_count, connected | u32 session state |
 | 80 | time_ms | f64 elapsed milliseconds |
+
+Return flag 2 from `step` to request pointer lock during gameplay. With `pointerLock` enabled, the browser uses the first left click to capture the mouse. The next click reaches the game. Clear flag 2 for menus so they receive ordinary clicks.
 
 ## Drawing in 2D
 

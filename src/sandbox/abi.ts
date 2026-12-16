@@ -126,6 +126,7 @@ export const KEY_HI: Record<string, number> = {
   Period: 20,
   Comma: 21,
   Backquote: 22,
+  CapsLock: 23,
 }
 
 export type AbiHeader = {
