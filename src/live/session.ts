@@ -2,12 +2,15 @@ import { generateSecretKey, type Event } from 'nostr-tools/pure'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { naddrEncode } from 'nostr-tools/nip19'
 import { createNostrIdentitySignerFromSecretKey } from '@iris/identity/signers'
+import { fetchLnurlPayMetadata, resolveLightningEndpoint } from '@iris/svelte-ui/tips'
+import { get } from 'svelte/store'
 import { LiveChat, type Signer } from './chat.ts'
 import { address, announcement, GAMES_SITE_URL, invite, type Broadcast } from './links.ts'
 import { connectVideo, freshPeer } from './transport.ts'
 import { startCapture, startPlayback } from './media.ts'
 import { publishPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
 import { p2pActivity } from '../p2p-policy.ts'
+import { fetchPublisherContext, publisherDirectory } from '../publisher-directory.ts'
 
 import { relays } from './directory.ts'
 const now = () => Math.floor(Date.now() / 1000)
@@ -49,7 +52,8 @@ export async function startSession(options: Options) {
     secret: options.publicStream ? undefined : bytesToHex(crypto.getRandomValues(new Uint8Array(32))),
   }
   const link = location.origin + location.pathname + invite(room)
-  const chat = new LiveChat(address(room), room.secret)
+  const streamAddress = address(room)
+  const chat = new LiveChat(streamAddress, room.secret)
   const videoChat = room.secret
     ? undefined
     : 'https://video.iris.to/#/live/' +
@@ -83,8 +87,52 @@ export async function startSession(options: Options) {
         publishing = undefined
       })
   }
+  let authorizedProvider: string | null | undefined = undefined
+  let providerLookup: Promise<string | null> | null = null
+  const queuedTips: Event[] = []
+  function resolveAuthorizedProvider(): Promise<string | null> {
+    if (providerLookup) return providerLookup
+    providerLookup = (async () => {
+      try {
+        let hostProfile = get(publisherDirectory).profiles.get(room.host) ?? null
+        if (!hostProfile) {
+          await fetchPublisherContext([room.host], controller.signal).catch(() => {})
+          hostProfile = get(publisherDirectory).profiles.get(room.host) ?? null
+        }
+        const endpoint = resolveLightningEndpoint(hostProfile)
+        if (!endpoint || controller.signal.aborted) return null
+        const metadata = await fetchLnurlPayMetadata(endpoint, { signal: controller.signal })
+        return metadata.allowsNostr ? metadata.nostrPubkey : null
+      } catch {
+        return null
+      }
+    })().then((provider) => {
+      authorizedProvider = provider
+      if (provider && !controller.signal.aborted && queuedTips.length) {
+        let changed = false
+        for (const pending of queuedTips.splice(0)) {
+          if (chat.receiveTip(pending, provider)) changed = true
+        }
+        if (changed) options.update(chat.rows(me))
+      } else {
+        queuedTips.length = 0
+      }
+      return provider
+    })
+    return providerLookup
+  }
   const receive = (event: Event) => {
-    if (!controller.signal.aborted && chat.receive(event)) options.update(chat.rows(me))
+    if (controller.signal.aborted) return
+    if (isPublic && event.kind === 9735) {
+      if (authorizedProvider === undefined) {
+        if (queuedTips.length < 40) queuedTips.push(event)
+        void resolveAuthorizedProvider()
+      } else if (authorizedProvider && chat.receiveTip(event, authorizedProvider)) {
+        options.update(chat.rows(me))
+      }
+      return
+    }
+    if (chat.receive(event)) options.update(chat.rows(me))
   }
   let subscriptions: { close(): void }[] = []
   p2pActivity.setStreamActive(true)
@@ -152,6 +200,9 @@ export async function startSession(options: Options) {
     link,
     room,
     me,
+    address: streamAddress,
+    relays,
+    isPublic,
     videoChat,
     post: (text: string) => submit(chat.post(text, signer)),
     react: (id: string, emoji: string) => submit(chat.react(id, emoji, signer)),

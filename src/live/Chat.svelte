@@ -1,18 +1,61 @@
 <script lang="ts">
-  import { coolName } from '../profile-name'
-  import { tick } from 'svelte'
+  import { onDestroy, tick } from 'svelte'
+  import TipButton from '@iris/svelte-ui/TipButton.svelte'
+  import TipModal from '@iris/svelte-ui/TipModal.svelte'
+  import type { ExchangeRateSnapshot } from '@iris/svelte-ui/exchangeRates'
+  import { formatTipBadge, resolveLightningEndpoint } from '@iris/svelte-ui/tips'
+  import { coolName, publisherLabel } from '../profile-name'
+  import { fetchPublisherContext, publisherDirectory, watchPublishers } from '../publisher-directory'
+  import {
+    createGamesTipSigner,
+    gamesSharedWallet,
+    loadGamesExchangeRates,
+    signAnonymousTip,
+    watchGamesTipReceipt,
+  } from '../tips'
   import type { Session, Row } from './session'
   import Icon from '../Icon.svelte'
+
   export let session: Session
   export let rows: Row[]
   let draft = '',
     busy = false,
     error = ''
+  let tipOpen = false
+  let tipRates: ExchangeRateSnapshot | null = null
   let log: HTMLDivElement
   let input: HTMLInputElement
+
   export function focus() {
     input?.focus()
   }
+
+  $: hostPubkey = session.room.host
+  $: hostProfile = $publisherDirectory.profiles.get(hostPubkey) ?? null
+  $: canTipHost = Boolean(
+    session.isPublic && session.me !== hostPubkey && resolveLightningEndpoint(hostProfile),
+  )
+  $: hasTipRows = rows.some((row) => Boolean(row.tip))
+  $: tipSigner = createGamesTipSigner(session.me)
+
+  let hostFetchAbort: AbortController | null = null
+  $: if (session.isPublic && hostPubkey) {
+    hostFetchAbort?.abort()
+    hostFetchAbort = new AbortController()
+    watchPublishers([hostPubkey])
+    void fetchPublisherContext([hostPubkey], hostFetchAbort.signal).catch(() => {})
+  }
+
+  onDestroy(() => {
+    hostFetchAbort?.abort()
+  })
+
+  $: if ((tipOpen || hasTipRows) && (!tipRates || tipRates.stale)) {
+    void loadGamesExchangeRates().then((next) => {
+      if (next) tipRates = next
+    })
+  }
+
   $: if (log && rows.length) scroll(rows.at(-1)?.id)
   let last: string | undefined
   async function scroll(id?: string) {
@@ -21,6 +64,15 @@
     await tick()
     if (log) log.scrollTop = log.scrollHeight
   }
+
+  function senderLabel(row: Row): string {
+    if (row.tip?.anonymous || !row.pubkey) return 'Anonymous'
+    if (row.pubkey === session.me) return 'You'
+    if (row.pubkey === session.room.host) return 'Host'
+    const profile = $publisherDirectory.profiles.get(row.pubkey) ?? null
+    return profile?.display_name || profile?.name || coolName(row.pubkey)
+  }
+
   async function send(id?: string, emoji?: string) {
     if (busy) return
     const text = draft.trim()
@@ -44,37 +96,60 @@
 <div class="chat">
   <div class="row">
     <strong>Stream chat</strong>
-    {#if session.videoChat}<a href={session.videoChat} target="_blank" rel="noopener noreferrer"
-        >Iris Video ↗</a
-      >
-    {:else}<small>Encrypted</small>{/if}
+    <div class="header-actions">
+      {#if canTipHost}
+        <TipButton
+          label="Tip"
+          size="sm"
+          variant="pill"
+          testId="stream-tip-button"
+          onclick={() => {
+            tipOpen = true
+          }}
+        />
+      {/if}
+      {#if session.videoChat}<a href={session.videoChat} target="_blank" rel="noopener noreferrer"
+          >Iris Video ↗</a
+        >
+      {:else}<small>Encrypted</small>{/if}
+    </div>
   </div>
   <div class="transcript" role="log" aria-label="Stream chat" bind:this={log}>
     {#each rows as row (row.id)}
-      <div class="message">
-        <b
-          >{row.pubkey === session.me
-            ? 'You'
-            : row.pubkey === session.room.host
-              ? 'Host'
-              : coolName(row.pubkey)}</b
-        >
-        <bdi>{row.text}</bdi>
-        <div class="reactions">
-          {#each row.reactions as choice}
-            <button
-              type="button"
-              class:mine={choice.mine}
-              aria-label={'React ' + choice.emoji}
-              aria-pressed={choice.mine}
-              disabled={busy || choice.mine}
-              onclick={() => send(row.id, choice.emoji)}
-              >{choice.emoji}{#if choice.count}
-                {choice.count}{/if}</button
-            >
-          {/each}
+      {#if row.tip}
+        {@const badge = formatTipBadge(row.tip.amountSats, 'USD', tipRates)}
+        <div class="message tip" data-testid="stream-chat-tip">
+          <div class="tip-head">
+            <b>{senderLabel(row)}</b>
+            <span class="tip-pill" title={`${row.tip.amountSats.toLocaleString()} sats`}>
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true">
+                <path d="M13.5 2 4 13.5h6.5L9.5 22 20 10.5h-6.5L13.5 2Z" />
+              </svg>
+              {badge}
+            </span>
+          </div>
+          {#if row.text}<bdi class="tip-note">{row.text}</bdi>{/if}
         </div>
-      </div>
+      {:else}
+        <div class="message">
+          <b>{senderLabel(row)}</b>
+          <bdi>{row.text}</bdi>
+          <div class="reactions">
+            {#each row.reactions as choice}
+              <button
+                type="button"
+                class:mine={choice.mine}
+                aria-label={'React ' + choice.emoji}
+                aria-pressed={choice.mine}
+                disabled={busy || choice.mine}
+                onclick={() => send(row.id, choice.emoji)}
+                >{choice.emoji}{#if choice.count}
+                  {choice.count}{/if}</button
+              >
+            {/each}
+          </div>
+        </div>
+      {/if}
     {:else}
       <p>Say hello to the stream.</p>
     {/each}
@@ -101,12 +176,38 @@
   {#if error}<p role="alert">{error}</p>{/if}
 </div>
 
+{#if tipOpen && session.isPublic}
+  <TipModal
+    open={tipOpen}
+    recipientPubkey={hostPubkey}
+    profile={hostProfile}
+    recipientName={publisherLabel(hostPubkey, hostProfile)}
+    targetLabel="Live stream"
+    eventCoordinate={session.address}
+    eventKind={30311}
+    relays={session.relays}
+    rates={tipRates}
+    sharedWallet={gamesSharedWallet}
+    signEvent={tipSigner}
+    signAnonymousEvent={signAnonymousTip}
+    watchReceipt={(invoice, onPaid) => watchGamesTipReceipt(hostPubkey, session.address, invoice, onPaid)}
+    onClose={() => {
+      tipOpen = false
+    }}
+  />
+{/if}
+
 <style>
   .chat {
     display: flex;
     flex-direction: column;
     min-height: 0;
     flex: 1;
+  }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
   }
   .transcript {
     flex: 1;
@@ -121,6 +222,35 @@
     font-size: 15px;
     overflow-wrap: anywhere;
     line-height: 1.4;
+  }
+  .message.tip {
+    margin: 6px 0;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.28);
+  }
+  .tip-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .tip-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.22);
+    color: #fbbf24;
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .tip-note {
+    display: block;
+    margin-top: 4px;
   }
   .message b {
     color: #d5ff78;

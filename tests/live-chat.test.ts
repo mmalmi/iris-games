@@ -42,6 +42,7 @@ test('public chat signs 1311 and 7 events, handles early reactions and counts ea
   assert.deepEqual(chat.filters, [
     { kinds: [1311], '#a': [address], limit: 40 },
     { kinds: [7], '#a': [address], limit: 40 },
+    { kinds: [9735], '#a': [address], limit: 40 },
   ])
   const message = await chat.post('  evening  ', author)
   assert.equal(message.kind, 1311)
@@ -204,4 +205,112 @@ test('a 32-byte broadcast secret accepts a full-length Unicode message without p
   assert.equal(chat.receive(wire), true)
   assert.equal(chat.rows('')[0].text, text)
   assert.throws(() => new LiveChat('not-an-address', secret))
+})
+
+function syntheticBolt11(sats: number): string {
+  const hrp = `lnbc${sats * 10}n`
+  const charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+  const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+  const polymod = (values: number[]) => {
+    let chk = 1
+    for (const v of values) {
+      const top = chk >> 25
+      chk = ((chk & 0x1ffffff) << 5) ^ v
+      for (let i = 0; i < 5; i += 1) if ((top >> i) & 1) chk ^= gen[i]
+    }
+    return chk >>> 0
+  }
+  const hrpExpand = [...hrp].map((c) => c.charCodeAt(0) >> 5).concat(
+    [0],
+    [...hrp].map((c) => c.charCodeAt(0) & 31),
+  )
+  const data = new Array<number>(112).fill(0)
+  const mod = polymod([...hrpExpand, ...data, 0, 0, 0, 0, 0, 0]) ^ 1
+  const checksum = Array.from({ length: 6 }, (_, i) => (mod >> (5 * (5 - i))) & 31)
+  return `${hrp}1${[...data, ...checksum].map((w) => charset[w]).join('')}`
+}
+
+test('public stream chat displays verified kind 9735 tips chronologically and rejects forged receipts', async () => {
+  const provider = identity(9)
+  const attacker = identity(10)
+  const chat = new LiveChat(address)
+  const msg = author.signEvent({ ...draft, created_at: 1700000010, content: 'Welcome!' })
+  assert.equal(chat.receive(msg), true)
+
+  const reqPublic = viewer.signEvent({
+    kind: 9734,
+    created_at: 1700000015,
+    tags: [
+      ['p', author.pubkey],
+      ['a', address],
+      ['amount', '500000'],
+    ],
+    content: 'Great stream!',
+  })
+  const receiptPublic = provider.signEvent({
+    kind: 9735,
+    created_at: 1700000015,
+    tags: [
+      ['p', author.pubkey],
+      ['a', address],
+      ['bolt11', syntheticBolt11(500)],
+      ['description', JSON.stringify(reqPublic)],
+    ],
+    content: '',
+  })
+
+  const reqAnon = viewer.signEvent({
+    kind: 9734,
+    created_at: 1700000005,
+    tags: [
+      ['p', author.pubkey],
+      ['a', address],
+      ['amount', '100000'],
+      ['anon', ''],
+    ],
+    content: 'Secret cheer',
+  })
+  const receiptAnon = provider.signEvent({
+    kind: 9735,
+    created_at: 1700000005,
+    tags: [
+      ['p', author.pubkey],
+      ['a', address],
+      ['bolt11', syntheticBolt11(100)],
+      ['description', JSON.stringify(reqAnon)],
+    ],
+    content: '',
+  })
+
+  const forgedReceipt = attacker.signEvent({
+    kind: 9735,
+    created_at: 1700000020,
+    tags: [
+      ['p', author.pubkey],
+      ['a', address],
+      ['bolt11', syntheticBolt11(999)],
+      ['description', JSON.stringify(reqPublic)],
+    ],
+    content: '',
+  })
+
+  assert.equal(chat.receiveTip(forgedReceipt, provider.pubkey), false)
+  assert.equal(chat.receiveTip(receiptPublic, provider.pubkey), true)
+  assert.equal(chat.receiveTip(receiptPublic, provider.pubkey), false)
+  assert.equal(chat.receiveTip(receiptAnon, provider.pubkey), true)
+
+  const rows = chat.rows(viewer.pubkey)
+  assert.equal(rows.length, 3)
+  assert.deepEqual(rows[0].tip, { amountSats: 100, anonymous: true })
+  assert.equal(rows[0].pubkey, '')
+  assert.equal(rows[0].text, 'Secret cheer')
+  assert.equal(rows[1].tip, undefined)
+  assert.equal(rows[1].text, 'Welcome!')
+  assert.deepEqual(rows[2].tip, { amountSats: 500, anonymous: false })
+  assert.equal(rows[2].pubkey, viewer.pubkey)
+  assert.equal(rows[2].text, 'Great stream!')
+
+  // Encrypted link-only rooms reject public tip receipts.
+  const privateChat = new LiveChat(address, secret)
+  assert.equal(privateChat.receiveTip(receiptPublic, provider.pubkey), false)
 })

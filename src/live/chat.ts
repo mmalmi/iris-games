@@ -7,6 +7,7 @@ import type { Filter } from 'nostr-tools/filter'
 import { v2 as nip44 } from 'nostr-tools/nip44'
 import { createWrap } from 'nostr-tools/nip59'
 import { getEventHash, getPublicKey, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
+import { parseTipReceipt } from '@iris/svelte-ui/tips'
 
 export type Signer = {
   getPublicKey(): string | Promise<string>
@@ -18,11 +19,21 @@ type Rumor = Omit<Event, 'sig'>
 type Room = { secret: Uint8Array; recipient: string }
 type Votes = { senders: Map<string, number>; counts: number[] }
 type Message = { id: string; pubkey: string; created_at: number; text: string; votes: Votes }
+type TipItem = {
+  id: string
+  pubkey: string
+  created_at: number
+  text: string
+  amountSats: number
+  anonymous: boolean
+  paymentHash: string | null
+}
 const choices = ['❤️', '😂', '👏', '😮']
 const history = 40
 const reactors = 1000
 const maxText = 2000
 const maxCipher = 48 * 1024
+const maxTipTagBytes = 32 * 1024
 const now = () => Math.floor(Date.now() / 1000)
 const hex = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
@@ -86,6 +97,32 @@ function open(room: Room, wire: Event): Rumor | undefined {
     return rumor
 }
 
+function checkedTipReceipt(e: Event): Event | undefined {
+  if (
+    !e ||
+    e.kind !== 9735 ||
+    !hex(e.id) ||
+    !hex(e.pubkey) ||
+    typeof e.sig !== 'string' ||
+    !/^[0-9a-f]{128}$/.test(e.sig) ||
+    !Number.isSafeInteger(e.created_at) ||
+    e.created_at < 0 ||
+    e.created_at > now() + 300 ||
+    typeof e.content !== 'string' ||
+    e.content.length > maxText ||
+    !Array.isArray(e.tags) ||
+    e.tags.length > 64 ||
+    !e.tags.every(
+      (t) => Array.isArray(t) && t.length <= 16 && t.every((s) => typeof s === 'string' && s.length <= maxTipTagBytes),
+    )
+  ) {
+    return
+  }
+  const { kind, id, sig, pubkey, content, created_at, tags } = e
+  const clean: Event = { kind, id, sig, pubkey, content, created_at, tags: tags.map((t) => t.slice()) }
+  if (verifyEvent(clean)) return clean
+}
+
 function votes(): Votes {
   return { senders: new Map(), counts: choices.map(() => 0) }
 }
@@ -93,8 +130,10 @@ function votes(): Votes {
 export class LiveChat {
   readonly filters: Filter[]
   private readonly address: string
+  private readonly host: string
   readonly #room?: Room
   private readonly messages: Message[] = []
+  private readonly tips: TipItem[] = []
   private readonly pending = new Map<string, Votes>()
   private readonly seen = new Set<string>()
 
@@ -106,10 +145,11 @@ export class LiveChat {
     )
       throw new Error('Invalid stream address.')
     this.address = address
+    this.host = address.split(':')[1]
     if (linkSecretHex !== undefined) this.#room = linkRoom(address, linkSecretHex)
     this.filters = this.#room
       ? [{ kinds: [1059], '#p': [this.#room.recipient], limit: 2 * history }]
-      : [1311, 7].map((kind) => ({ kinds: [kind], '#a': [address], limit: history }))
+      : [1311, 7, 9735].map((kind) => ({ kinds: [kind], '#a': [address], limit: history }))
   }
 
   async post(text: string, signer: Signer): Promise<Event> {
@@ -185,6 +225,49 @@ export class LiveChat {
     return true
   }
 
+  receiveTip(e: Event, expectedProviderPubkey: string): boolean {
+    if (this.#room || !hex(expectedProviderPubkey) || !e || this.seen.has(e.id)) return false
+    const clean = checkedTipReceipt(e)
+    if (!clean) return false
+    const parsed = parseTipReceipt(clean, {
+      recipientPubkey: this.host,
+      eventCoordinate: this.address,
+      expectedProviderPubkey,
+    })
+    if (!parsed) return false
+    const descriptionTag = clean.tags.find((t) => t[0] === 'description')?.[1]
+    if (!descriptionTag) return false
+    try {
+      const req = JSON.parse(descriptionTag) as Event
+      if (!req || req.kind !== 9734 || !verifyEvent(req)) return false
+    } catch {
+      return false
+    }
+    if (this.seen.size >= 4 * history) this.seen.delete(this.seen.values().next().value!)
+    this.seen.add(clean.id)
+    if (
+      this.tips.some(
+        (existing) =>
+          existing.id === parsed.id ||
+          (parsed.paymentHash && existing.paymentHash === parsed.paymentHash),
+      )
+    ) {
+      return false
+    }
+    this.tips.push({
+      id: 'tip:' + parsed.id,
+      pubkey: parsed.anonymous ? '' : (parsed.senderPubkey ?? ''),
+      created_at: parsed.createdAt,
+      text: parsed.comment.slice(0, maxText),
+      amountSats: parsed.amountSats,
+      anonymous: parsed.anonymous,
+      paymentHash: parsed.paymentHash,
+    })
+    this.tips.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+    if (this.tips.length > history) return this.tips.shift()?.id !== 'tip:' + parsed.id
+    return true
+  }
+
   private addReaction({ tags, content, pubkey }: Rumor) {
     const id = tags.filter((t) => t[0] === 'e').at(-1)?.[1]
     const choice = ['', '+', '❤'].includes(content) ? 0 : choices.indexOf(content)
@@ -207,15 +290,29 @@ export class LiveChat {
   }
 
   rows(viewerPubkey: string) {
-    return this.messages.map(({ id, pubkey, text, votes }) => ({
-      id,
-      pubkey,
-      text,
-      reactions: choices.map((emoji, i) => ({
-        emoji,
-        count: votes.counts[i],
-        mine: !!((votes.senders.get(viewerPubkey) ?? 0) & (1 << i)),
+    const combined = [
+      ...this.messages.map(({ id, pubkey, created_at, text, votes }) => ({
+        id,
+        pubkey,
+        created_at,
+        text,
+        reactions: choices.map((emoji, i) => ({
+          emoji,
+          count: votes.counts[i],
+          mine: !!((votes.senders.get(viewerPubkey) ?? 0) & (1 << i)),
+        })),
+        tip: undefined as { amountSats: number; anonymous: boolean } | undefined,
       })),
-    }))
+      ...this.tips.map(({ id, pubkey, created_at, text, amountSats, anonymous }) => ({
+        id,
+        pubkey,
+        created_at,
+        text,
+        reactions: [] as { emoji: string; count: number; mine: boolean }[],
+        tip: { amountSats, anonymous },
+      })),
+    ]
+    combined.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+    return combined
   }
 }
