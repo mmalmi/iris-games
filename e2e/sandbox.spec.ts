@@ -453,6 +453,15 @@ test('Capturing the pointer consumes only the focus click, including when held',
     await expect.poll(clicks).toBe(previous + 1)
     await expect.poll(() => input.evaluate(s => s.primary)).toBeGreaterThan(held)
     await page.mouse.up()
+    if (previous === 1) {
+      await page.evaluate(() => document.exitPointerLock())
+      const notice = page.getByText(/Mouse unlocked/)
+      await expect(notice).toBeVisible()
+      await canvas.click()
+      await expect.poll(locked).toBe(true)
+      await expect(notice).toBeHidden({ timeout: 1000 })
+      expect(await clicks()).toBe(previous + 1)
+    }
     await page.keyboard.press('Backslash') // return to menu
     await expect.poll(locked).toBe(false)
   }

@@ -2455,6 +2455,10 @@
   function onPointerLockChange() {
     const wasLocked = pointerLocked
     pointerLocked = document.pointerLockElement === glCanvas
+    if (pointerLocked && noticeText === pointerUnlockHint({ escapeAlias, keyboardLockSupported })) {
+      clearTimeout(noticeTimer)
+      noticeText = ''
+    }
     if (
       wasLocked &&
       wantsPointerLock &&
