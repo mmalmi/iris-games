@@ -95,6 +95,9 @@ pub struct Input {
     buttons: u32,
     pad_keys: u64,
     pad_buttons: u32,
+    block_pad: bool,
+    blocked_keys: u64,
+    blocked_buttons: u32,
     cursor: [f32; 2],
     delta: [f32; 2],
     wheel: f32,
@@ -102,6 +105,10 @@ pub struct Input {
 }
 
 impl Input {
+    pub fn suppress_pad_until_release(&mut self) {
+        self.block_pad = true;
+    }
+
     /// Return true if the host should consume this click for pointer capture.
     pub fn event(&mut self, e: &Event, capture_on_click: bool) -> bool {
         match *e {
@@ -202,6 +209,17 @@ impl Input {
             buttons = u32::from(axis(Axis::TriggerRight) > 0.25)
                 | (u32::from(axis(Axis::TriggerLeft) > 0.25) << 1);
         }
+        // The controller action used to dismiss the overlay must not also
+        // activate an item in the game's own menu.
+        if self.block_pad {
+            self.blocked_keys = keys;
+            self.blocked_buttons = buttons;
+            self.block_pad = false;
+        }
+        self.blocked_keys &= keys;
+        self.blocked_buttons &= buttons;
+        keys &= !self.blocked_keys;
+        buttons &= !self.blocked_buttons;
         let mut bytes = [0; 128];
         let flags = 4
             | 32

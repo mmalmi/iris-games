@@ -1,8 +1,10 @@
 //! JNI bridge for Android. The platform owns an ANativeWindow reference until
 //! this renderer drops. Only the game thread calls into a running player.
 use crate::{
+    address::{format_share_invite, normalize_stored_link, parse_invite},
     app::{Player, resolve},
     frame::Frame,
+    net::{Access, HostOptions, JoinOptions},
     package::{MAX_IMAGE, MAX_MODULE, MAX_PACK, MAX_TOTAL, Package, manifest},
     renderer::Renderer,
 };
@@ -19,6 +21,8 @@ use std::{
 
 struct Game {
     player: Player,
+    link: Option<String>,
+    title: String,
     renderer: Renderer,
     frame: Frame,
 }
@@ -56,6 +60,17 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+// Keep only the verified catalog route, never an invitation or a URL supplied by a game.
+fn game_link(root: &Path, id: &str) -> Option<String> {
+    let mut link = String::new();
+    std::fs::File::open(root.join("Links").join(id))
+        .ok()?
+        .take(1025)
+        .read_to_string(&mut link)
+        .ok()?;
+    normalize_stored_link(&link)
+}
+
 fn library(root: &Path) -> Result<Value> {
     let dir = root.join("Library");
     std::fs::create_dir_all(&dir)?;
@@ -71,7 +86,7 @@ fn library(root: &Path) -> Result<Value> {
             && file.take(4097).read_to_end(&mut bytes).is_ok()
             && let Ok(info) = manifest(&bytes)
         {
-            games.push(json!({"id": id, "title": info.title, "manifest": info}));
+            games.push(json!({"id": id, "title": info.title, "manifest": info,"link":game_link(root, &id)}));
         }
     }
     games.sort_by(|a, b| a["title"].as_str().cmp(&b["title"].as_str()));
@@ -94,8 +109,26 @@ unsafe extern "C" fn ig_request(
     let result = guard(|| {
         let (root, op, input) = unsafe { (Path::new(string(root)?), string(op)?, string(input)?) };
         match op {
+            "friends" => crate::android_friends::command(root, input),
             "library" => library(root),
-            "resolve" => resolve(input, &root.join("Library")),
+            "resolve" => {
+                let result = resolve(input, &root.join("Library"))?;
+                if let Some(id) = result["id"].as_str().filter(|id| valid_id(id))
+                    && let Some(link) = result["link"].as_str().and_then(normalize_stored_link)
+                {
+                    let links = root.join("Links");
+                    std::fs::create_dir_all(&links)?;
+                    std::fs::write(links.join(id), link)?;
+                }
+                Ok(result)
+            }
+            "invite" => {
+                let (id, value) = input.split_once('\n').context("Missing invitation")?;
+                ensure!(valid_id(id), "Invalid game identifier");
+                let invite = parse_invite(value, game_link(root, id).as_deref())?;
+                ensure!(invite.same_game, "This invite is for another game");
+                Ok(json!({"token": invite.token}))
+            }
             "manifest" => {
                 let mut bytes = vec![];
                 std::fs::File::open(root.join("Import/game.json"))?
@@ -137,7 +170,15 @@ unsafe extern "C" fn ig_open(
             pkg.id == id,
             "The game files changed. Install this game again."
         );
-        let player = Player::new(pkg, &root.join("Saves"), mode)?;
+        let link = game_link(root, id);
+        let title = pkg.manifest.title.clone();
+        let options = JoinOptions {
+            game_link: link.clone(),
+            keys: (!mode.is_empty())
+                .then(crate::android_friends::signing_keys)
+                .flatten(),
+        };
+        let player = Player::new_with(pkg, &root.join("Saves"), mode, options)?;
         let font = [
             "/system/fonts/Roboto-Regular.ttf",
             "/system/fonts/RobotoStatic-Regular.ttf",
@@ -159,6 +200,8 @@ unsafe extern "C" fn ig_open(
         };
         Ok(Box::into_raw(Box::new(Game {
             player,
+            title,
+            link,
             renderer: Renderer::new(surface, &instance, &font)?,
             frame: Frame::default(),
         })))
@@ -170,6 +213,33 @@ unsafe extern "C" fn ig_open(
             ptr::null_mut()
         }
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ig_host(game: *mut Game, action: *const c_char, limit: u16) -> Text {
+    guard(|| {
+        let game = unsafe { &mut *game };
+        match unsafe { string(action)? } {
+            "stop" => game.player.stop_host(),
+            "limit" => game.player.set_max_players(limit),
+            action => {
+                let access = Access::parse(action)?;
+                ensure!(
+                    access == Access::Link || game.link.is_some(),
+                    "No catalog listing for this game"
+                );
+                game.player.host_live_with(HostOptions {
+                    access,
+                    max_players: limit,
+                    title: game.title.clone(),
+                    game_link: game.link.clone(),
+                    keys: crate::android_friends::signing_keys(),
+                })
+            }
+        }
+    })
+    .err()
+    .map_or(ptr::null_mut(), error)
 }
 
 #[unsafe(no_mangle)]
@@ -220,8 +290,12 @@ unsafe extern "C" fn ig_status(game: *mut Game) -> Text {
     let status = guard(|| {
         let game = unsafe { &*game };
         Ok(game.player.status().map_or(Value::Null, |s| {
+            let invite = (s.connected && (s.world || s.role == 1) && !s.invite.is_empty())
+                .then(|| format_share_invite(game.link.as_deref().unwrap_or_default(), &s.invite));
             json!({
-                "connected":s.connected,"peers":s.peer_count,"invite":s.invite,"detail":s.detail
+                "connected":s.connected, "players":1 + s.peer_count.max(s.peers.len() as u32),
+                "roster":s.peers, "invite":invite, "maxPlayers":s.max_players,
+                "world":s.world, "hosting":s.role == 1 && !s.world, "listed":s.listed
             })
         }))
     });

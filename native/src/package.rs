@@ -39,10 +39,10 @@ pub(crate) fn file_limit(path: &str) -> usize {
 pub type Assets<'a> = (Vec<(u32, &'a [u8])>, Vec<Texture>);
 type Files = BTreeMap<String, Vec<u8>>;
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Control {
-    action: String,
-    key: String,
+    pub action: String,
+    pub key: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -68,7 +68,7 @@ pub struct Manifest {
     #[serde(default = "none")]
     touch_controls: String,
     #[serde(default)]
-    controls: Vec<Control>,
+    pub controls: Vec<Control>,
     #[serde(default)]
     assets: Vec<String>,
 }

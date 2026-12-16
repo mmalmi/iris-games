@@ -40,6 +40,7 @@ public final class Library extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         ui = new Ui(this);
+        Friends.attach(this);
         scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
         scroll.setClipToPadding(false);
@@ -241,8 +242,24 @@ public final class Library extends Activity {
         if (!browse) {
             list.addView(ui.label("Play offline or browse the store to find more games.", 14, DIM, false));
             ui.gap(list, 12);
-            list.addView(ui.button("About Iris Games", false, this::about));
+            LinearLayout actions = ui.box(true);
+            actions.addView(ui.button("Friends", false, () -> Friends.open(this)),
+                new LinearLayout.LayoutParams(0, WRAP, 1));
+            ui.gap(actions, 8);
+            actions.addView(ui.button("Settings", false, this::settings),
+                new LinearLayout.LayoutParams(0, WRAP, 1));
+            list.addView(actions, MATCH, WRAP);
         }
+    }
+    private void settings() {
+        LinearLayout box = ui.box(false);
+        box.setPadding(ui.dp(22), ui.dp(8), ui.dp(22), 0);
+        box.addView(GameOverlay.joinAlerts(ui), MATCH, WRAP);
+        ui.gap(box, 12);
+        box.addView(ui.button("Presence & messages", false, () -> Friends.open(this)), MATCH, WRAP);
+        new AlertDialog.Builder(this).setTitle("Settings").setView(box)
+            .setPositiveButton("Done", null)
+            .setNeutralButton("About Iris Games", (d,w) -> about()).show();
     }
     private void about() {
         new AlertDialog.Builder(this).setTitle("Iris Games")
@@ -317,7 +334,7 @@ public final class Library extends Activity {
                         code.setHint("Invitation from another player");
                         code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
                         code.setSingleLine(true);
-                        code.setFilters(new InputFilter[]{new InputFilter.LengthFilter(160)});
+                        code.setFilters(new InputFilter[]{new InputFilter.LengthFilter(1024)});
                         new AlertDialog.Builder(this).setTitle("Paste an invite").setView(code)
                             .setNegativeButton("Cancel",null).setPositiveButton("Continue",
                             (a,b) -> confirm(item, code.getText().toString().trim())).show();
@@ -328,13 +345,14 @@ public final class Library extends Activity {
     }
     private void confirm(JSONObject item, String mode) {
         boolean host = "host".equals(mode);
-        if (!host && !(mode.startsWith("#join=") || mode.startsWith("#world="))) {
-            ui.toast("Expected an Iris Games invite"); return;
-        }
+        String validated;
+        try {
+            validated = host ? "host" : Imports.request(this, "invite", item.optString("id") + "\n" + mode).getString("token");
+        } catch (Exception e) { ui.toast("Expected an invite for this game."); return; }
         String action = host ? "Host" : "Join";
         new AlertDialog.Builder(this).setTitle(action + " multiplayer?")
             .setMessage("Direct connections can reveal your IP address to other players.")
-            .setPositiveButton(action, (d,w) -> play(item,mode)).setNegativeButton("Cancel",null).show();
+            .setPositiveButton(action, (d,w) -> play(item,validated)).setNegativeButton("Cancel",null).show();
     }
     private void play(JSONObject item, String mode) {
         JSONObject spec = item.optJSONObject("manifest");
@@ -342,6 +360,9 @@ public final class Library extends Activity {
         startActivity(new Intent(this, Game.class).putExtra("id", item.optString("id"))
             .putExtra("title", Ui.visible(item.optString("title"),"Iris Game")).putExtra("mode",mode)
             .putExtra("multiplayer", spec.optBoolean("multiplayer"))
+            .putExtra("pointerLock",spec.optBoolean("pointerLock"))
+            .putExtra("spec",spec.toString())
+            .putExtra("listedGame",item.optString("link").startsWith("https://games.iris.to/npub1"))
             .putExtra("touch",spec.optString("touchControls")));
     }
 }

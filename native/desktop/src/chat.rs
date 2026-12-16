@@ -1,0 +1,360 @@
+use crate::{library::Library, menu::Line};
+use fontdue::Font;
+use iris_games::frame::Frame;
+use sdl3::{
+    event::Event,
+    gamepad::Button,
+    keyboard::{Mod, Scancode as Key},
+    mouse::MouseButton,
+};
+
+const INK: u32 = 0xff1a0c0b;
+const PANEL: u32 = 0xff2b1918;
+const WHITE: u32 = 0xfffafafa;
+const DIM: u32 = 0xffd0bcb8;
+const LIME: u32 = 0xff78ffd5;
+
+#[derive(Default)]
+pub struct Chat {
+    opened: bool,
+    selected: Option<String>,
+    draft: String,
+    offset: usize,
+    scroll: usize,
+    error: String,
+}
+
+impl Chat {
+    pub fn focus(&self, lib: &mut Library) {
+        lib.settings.friends.focus(self.selected.as_deref());
+    }
+    pub fn opened(&self) -> bool {
+        self.opened
+    }
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+    pub fn open(&mut self) {
+        self.opened = true;
+    }
+
+    pub fn conversation(&mut self, lib: &mut Library, sender: Option<String>) {
+        self.open();
+        if let Some(i) = lib
+            .settings
+            .friends
+            .threads
+            .iter()
+            .position(|row| Some(&row.key) == sender.as_ref())
+        {
+            self.select(lib, i);
+        }
+    }
+
+    fn select(&mut self, lib: &mut Library, i: usize) {
+        if let Some(row) = lib.settings.friends.threads.get(i) {
+            self.selected = Some(row.key.clone());
+            lib.settings.friends.focus(self.selected.as_deref());
+            self.scroll = 0;
+            self.error.clear();
+            self.draft.clear();
+        }
+    }
+
+    pub fn event(
+        &mut self,
+        lib: &mut Library,
+        e: &Event,
+        (width, height): (u32, u32),
+        video: &sdl3::VideoSubsystem,
+    ) {
+        let rows = lib.settings.friends.threads.len();
+        let pos = lib
+            .settings
+            .friends
+            .threads
+            .iter()
+            .position(|t| Some(&t.key) == self.selected.as_ref());
+        let visible = (height as usize).saturating_sub(164) / 49;
+        let mut submit = false;
+        let mut reject = false;
+        let mut change = 0;
+        match e {
+            Event::KeyDown {
+                scancode: Some(Key::Escape | Key::F7),
+                repeat: false,
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::East,
+                ..
+            } => {
+                self.close();
+                lib.settings.friends.focus(None);
+                return;
+            }
+            Event::KeyDown {
+                scancode: Some(Key::Up),
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::DPadUp,
+                ..
+            } => change = -1,
+            Event::KeyDown {
+                scancode: Some(Key::Down),
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::DPadDown,
+                ..
+            } => change = 1,
+            Event::KeyDown {
+                scancode: Some(Key::Return | Key::KpEnter),
+                repeat: false,
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::South,
+                ..
+            } => submit = true,
+            Event::KeyDown {
+                scancode: Some(Key::Backspace),
+                ..
+            } => {
+                self.draft.pop();
+            }
+            Event::KeyDown {
+                scancode: Some(Key::V),
+                keymod,
+                repeat: false,
+                ..
+            } if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) => {
+                if let Ok(text) = video.clipboard().clipboard_text() {
+                    self.type_text(&text);
+                }
+            }
+            Event::TextInput { text, .. } => self.type_text(text),
+            Event::MouseWheel { y, mouse_x, .. } => {
+                if *mouse_x < 264. {
+                    self.offset = self
+                        .offset
+                        .saturating_add_signed(-y.signum() as isize)
+                        .min(rows.saturating_sub(visible));
+                } else {
+                    self.scroll = self
+                        .scroll
+                        .saturating_add_signed(y.signum() as isize)
+                        .min(1000);
+                }
+            }
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => {
+                if *y < 82. && *x > width as f32 - 130. {
+                    self.close();
+                    lib.settings.friends.focus(None);
+                    return;
+                }
+                if (30.0..248.).contains(x) && *y >= 100. {
+                    let i = ((*y - 100.) / 49.) as usize;
+                    if i < visible {
+                        self.select(lib, i + self.offset);
+                    }
+                    return;
+                }
+                if *x >= 274. && *y >= height as f32 - 95. && *y < height as f32 - 49. {
+                    submit = *x >= width as f32 - 147.;
+                    reject = *x < 389.;
+                }
+            }
+            _ => {}
+        }
+        if rows > 0 && (change != 0 || submit && pos.is_none()) {
+            let i = pos.map_or(0, |p| p.saturating_add_signed(change).min(rows - 1));
+            self.offset = self.offset.min(i).max((i + 1).saturating_sub(visible));
+            self.select(lib, i);
+            return;
+        }
+        let Some(row) = pos.and_then(|i| lib.settings.friends.threads.get(i)) else {
+            return;
+        };
+        let key = row.key.clone();
+        let result = if row.request && (submit || reject) {
+            self.draft.clear();
+            lib.settings.friends.decide(&key, submit)
+        } else if submit && !self.draft.trim().is_empty() {
+            lib.settings.friends.send(&key, &self.draft)
+        } else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                self.error.clear();
+                self.draft.clear();
+                self.scroll = 0;
+            }
+            Err(e) => self.error = e.to_string(),
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        if self.selected.is_none() {
+            return;
+        }
+        let remaining = 500usize.saturating_sub(self.draft.chars().count());
+        self.draft
+            .extend(text.chars().filter(|c| !c.is_control()).take(remaining));
+    }
+
+    pub fn frame(&self, lib: &Library, (width, height): (u32, u32), font: &Font) -> Frame {
+        let (w, h) = (width as f32, height as f32);
+        let mut p = Line {
+            font,
+            hud: Vec::new(),
+        };
+        let friends = &lib.settings.friends;
+        p.rect([0., 0., w, h], 0xf21a0c0b);
+        p.text(32., 29., 24., WHITE, "Friends & messages", w - 184.);
+        p.text(w - 118., 35., 15., LIME, "Done   Esc", 110.);
+        p.rect([28., 82., 222., h - 117.], PANEL);
+        let rows = &friends.threads;
+        let start = self.offset.min(
+            rows.len()
+                .saturating_sub((height as usize).saturating_sub(164) / 49),
+        );
+        for (i, row) in rows
+            .iter()
+            .skip(start)
+            .take((height as usize).saturating_sub(164) / 49)
+            .enumerate()
+        {
+            let y = 100. + 49. * i as f32;
+            let chosen = self.selected.as_deref() == Some(&row.key);
+            if chosen {
+                p.rect([32., y, 214., 46.], 0xff493332);
+            }
+            let detail = if row.request {
+                "Message request"
+            } else if row.unread > 0 {
+                "New message"
+            } else if row.online {
+                "Online"
+            } else {
+                "Offline"
+            };
+            p.text(46., y + 4., 16., WHITE, &row.name, 190.);
+            p.text(
+                46.,
+                y + 24.,
+                13.,
+                if row.request || !row.online {
+                    DIM
+                } else {
+                    LIME
+                },
+                detail,
+                190.,
+            );
+        }
+        if let Some(row) = rows.iter().find(|r| Some(&r.key) == self.selected.as_ref()) {
+            p.text(274., 87., 19., WHITE, &row.name, w - 318.);
+            let mut lines = Vec::new();
+            for msg in row.messages.iter().rev() {
+                let prefix = if msg.mine {
+                    if msg.failed {
+                        "You (unconfirmed)  ·  "
+                    } else if msg.delivered {
+                        "You  ·  "
+                    } else {
+                        "You (sending…)  ·  "
+                    }
+                } else {
+                    "Them  ·  "
+                };
+                let mut wrapped = Vec::new();
+                let mut line = String::from(prefix);
+                let mut used = 120.;
+                for c in msg.text.chars() {
+                    let advance = font.metrics(c, 16.).advance_width;
+                    if used + advance > w - 315. {
+                        wrapped.push(std::mem::take(&mut line));
+                        used = 0.;
+                    }
+                    used += advance;
+                    line.push(c);
+                }
+                wrapped.push(line);
+                lines.extend(wrapped.into_iter().rev().map(|s| (s, msg.mine)));
+            }
+            let count = ((h - 250.) / 24.) as usize;
+            for (i, (line, mine)) in lines
+                .iter()
+                .skip(self.scroll.min(lines.len().saturating_sub(count)))
+                .take(count)
+                .enumerate()
+            {
+                p.text(
+                    274.,
+                    h - 132. - 24. * i as f32,
+                    16.,
+                    if *mine { LIME } else { WHITE },
+                    line,
+                    w - 304.,
+                );
+            }
+            p.rect([274., h - 95., w - 431., 46.], PANEL);
+            let draft = if row.request {
+                "Decline"
+            } else if self.draft.is_empty() {
+                "Write a message"
+            } else {
+                &self.draft
+            };
+            p.text(286., h - 81., 15., WHITE, draft, w - 444.);
+            p.rect([w - 147., h - 95., 113., 46.], LIME);
+            p.text(
+                w - 129.,
+                h - 81.,
+                15.,
+                INK,
+                if row.request { "Accept" } else { "Send" },
+                95.,
+            );
+            p.text(274., h - 39., 14., DIM, &self.error, w - 306.);
+        } else {
+            let (title, detail) = if !friends.enabled() {
+                (
+                    "You’re offline",
+                    "Enable online presence in Settings → Privacy.",
+                )
+            } else if !friends.connected {
+                ("Connecting…", "Looking for friends online")
+            } else if rows.is_empty() {
+                (
+                    "No one online",
+                    "Friends and recent players will appear here.",
+                )
+            } else {
+                ("Choose a player", "Use ↑ and ↓ to select a conversation.")
+            };
+            p.text(280., 118., 20., WHITE, title, w - 315.);
+            p.text(
+                280.,
+                158.,
+                15.,
+                DIM,
+                friends.error.as_deref().unwrap_or(detail),
+                w - 315.,
+            );
+        }
+        Frame {
+            flags: 1,
+            hud: p.hud,
+            ..Default::default()
+        }
+    }
+}

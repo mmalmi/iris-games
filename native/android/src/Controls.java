@@ -18,7 +18,7 @@ final class Controls extends View {
         KEYCODE_J,KEYCODE_P,KEYCODE_T,KEYCODE_SLASH,KEYCODE_PERIOD,KEYCODE_COMMA,KEYCODE_GRAVE
     };
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final boolean pad, multiplayer;
+    private final boolean pad, multiplayer, look;
     private final float scale;
     private int stick = -1, pointer = -1, jump = -1;
     private long held, pressed, direction;
@@ -26,10 +26,11 @@ final class Controls extends View {
     private float dx,dy,x,y,moveX,moveY;
     final ByteBuffer packet = ByteBuffer.allocateDirect(128).order(ByteOrder.LITTLE_ENDIAN);
 
-    Controls(Context app, String touch, boolean multiplayer, float scale) {
+    Controls(Context app, String touch, boolean multiplayer, boolean pointerLock, float scale) {
         super(app);
         this.scale = scale;
         this.multiplayer = multiplayer;
+        look = pointerLock || "fps".equals(touch);
         pad = "dpad".equals(touch) || "fps".equals(touch);
         setWillNotDraw(!pad);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
@@ -125,11 +126,15 @@ final class Controls extends View {
         paint.setTextAlign(Paint.Align.CENTER);
         c.drawText("Jump",getWidth()-px,py+4*scale,paint);
     }
-    synchronized void snapshot(int width, int height, long nanos) {
+    synchronized void snapshot(int width, int height, long nanos, boolean blocked, float sensitivity) {
+        if (!look) sensitivity = 1f;
         packet.putInt(0,Math.round(width/scale)).putInt(4,Math.round(height/scale))
-              .putFloat(8,scale).putInt(12,6 | (multiplayer ? 16 : 0) | 32).putLong(16,held|direction).putLong(24,pressed)
-              .putFloat(32,dx).putFloat(36,dy).putFloat(40,x).putFloat(44,y)
-              .putInt(52,buttons | (clicks << 8)).putFloat(56,moveX).putFloat(60,moveY)
+              .putFloat(8,scale).putInt(12,(blocked ? 0 : 38) | (multiplayer ? 16 : 0))
+              .putLong(16,blocked ? 0 : held|direction).putLong(24,blocked ? 0 : pressed)
+              .putFloat(32,blocked ? 0 : dx*sensitivity).putFloat(36,blocked ? 0 : dy*sensitivity)
+              .putFloat(40,blocked ? 0 : x).putFloat(44,blocked ? 0 : y)
+              .putInt(52,blocked ? 0 : buttons | (clicks << 8))
+              .putFloat(56,blocked ? 0 : moveX).putFloat(60,blocked ? 0 : moveY)
               .putDouble(80,nanos/1e6);
         pressed = 0;
         clicks = 0;

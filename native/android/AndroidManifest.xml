@@ -24,6 +24,7 @@
         </activity>
         <activity android:name=".Notices" android:exported="false" />
         <activity android:name=".Game" android:exported="false"
+                android:supportsPictureInPicture="true"
                 android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize" />
     </application>
 </manifest>

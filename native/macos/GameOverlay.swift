@@ -248,6 +248,14 @@ struct GameOverlay: View {
               overlayAccent)
             Text("Iris Games").font(.system(size: 17, weight: .bold, design: .rounded))
             Spacer()
+            tool("Friends & messages", "bubble.left.and.bubble.right.fill") {
+              settings.openFriends?(nil)
+            }
+            .overlay(alignment: .topTrailing) {
+              if settings.conversations.contains(where: { $0.unread > 0 }) {
+                Circle().fill(overlayAccent).frame(width: 8, height: 8)
+              }
+            }
             tool(
               muted ? "Turn sound on" : "Mute",
               muted ? "speaker.slash.fill" : "speaker.wave.2.fill", toggleSound)

@@ -47,6 +47,7 @@ struct Pending {
 pub struct Library {
     pub settings: iris_games::settings::Settings,
     pub options: bool,
+    pub privacy: bool,
     pub lobby: Option<iris_games::lobby::Lobby>,
     pub draft: String,
     root: PathBuf,
@@ -144,6 +145,7 @@ impl Library {
                 isolated,
             )?,
             options: false,
+            privacy: false,
             lobby: None,
             draft: String::new(),
             root,
@@ -290,6 +292,18 @@ impl Library {
             }
         }
         true
+    }
+
+    // Reload only the installed content that was already running. A different
+    // package (even one with the same title) must go through the library.
+    pub fn relaunch(&self, id: &str, mode: String) -> Result<Launch> {
+        let package = Package::open(&self.root.join(id))?;
+        ensure!(package.id == id, "Installed game content has changed");
+        Ok(Launch {
+            package,
+            mode,
+            link: self.link(id),
+        })
     }
 
     pub fn issue_launch(&mut self, mode: String) -> Result<Option<Launch>> {

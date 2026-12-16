@@ -9,6 +9,7 @@
 extern void ig_free(char *);
 extern char *ig_request(const char *, const char *, const char *);
 extern void *ig_open(void *, const char *, const char *, const char *, char **);
+extern char *ig_host(void *, const char *, uint16_t);
 extern char *ig_frame(void *, const uint8_t *, float, uint32_t, uint32_t, float, uint32_t *);
 extern void ig_mix(void *, float *, size_t);
 extern char *ig_status(void *);
@@ -88,6 +89,16 @@ jlong API(open)(JNIEnv *env, jclass cls, jobject surface, jstring root, jstring 
         return 0;
     }
     return (jlong)(intptr_t)p;
+}
+
+void API(host)(JNIEnv *env, jclass cls, jlong handle, jstring action, jint limit) {
+    Player *p = (Player *)(intptr_t)handle;
+    char name[16];
+    if (!p || limit < 2 || limit > 64) {
+        fail(env, "Invalid hosting settings");
+        return;
+    }
+    if (copy(env, action, name, sizeof name)) check(env, ig_host(p->game, name, (uint16_t)limit));
 }
 
 jint API(frame)(JNIEnv *env, jclass cls, jlong handle, jobject input, jfloat dt, jint w, jint h, jfloat scale) {

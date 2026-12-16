@@ -1,0 +1,373 @@
+package to.iris.games;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.text.*;
+import android.view.*;
+import android.view.inputmethod.EditorInfo;
+import android.widget.*;
+import java.util.Locale;
+import org.json.*;
+import static to.iris.games.Ui.*;
+
+// Owned by the Activity. Only mounted while the overlay is open.
+final class GameOverlay extends FrameLayout {
+    enum Page { MENU, CONTROLS, MULTIPLAYER }
+    private final Game game;
+    private final Ui ui;
+    private final JSONObject spec;
+    private Page page;
+    private final int limit;
+    private int players;
+    private String access = "link";
+    private Button resume;
+    private EditText code;
+
+    static SharedPreferences prefs(Context app) {
+        return app.getSharedPreferences("Game", Context.MODE_PRIVATE);
+    }
+    static Switch joinAlerts(Ui ui) {
+        Switch toggle = new Switch(ui.context);
+        toggle.setText("Show player join notifications");
+        toggle.setTextColor(WHITE);
+        toggle.setTextSize(15);
+        toggle.setMinHeight(ui.dp(48));
+        toggle.setSwitchPadding(ui.dp(10));
+        SharedPreferences prefs = prefs(ui.context);
+        toggle.setChecked(prefs.getBoolean("joinAlerts", true));
+        toggle.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("joinAlerts", checked).apply());
+        return toggle;
+    }
+
+    GameOverlay(Game game, Ui ui, Page initial) {
+        super(game);
+        this.game = game;
+        this.ui = ui;
+        page = initial;
+        JSONObject manifest;
+        try { manifest = new JSONObject(game.getIntent().getStringExtra("spec")); }
+        catch (JSONException e) { manifest = new JSONObject(); }
+        spec = manifest;
+        int cap = "mesh".equals(spec.optString("netMode")) ? 9 : 64;
+        limit = Math.max(2, Math.min(cap, spec.optInt("maxPlayers", cap)));
+        players = limit;
+        setClickable(true);
+        ui.safeArea(this, 14);
+        render();
+    }
+
+    private LinearLayout.LayoutParams stretch() {
+        return new LinearLayout.LayoutParams(0, WRAP, 1);
+    }
+    private Button action(String title, int icon, boolean primary, Runnable click) {
+        Button b = ui.button(title, primary, click);
+        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setMinHeight(ui.dp(48));
+        b.setStateListAnimator(null);
+        b.setCompoundDrawablePadding(ui.dp(13));
+        if (icon != 0) {
+            Drawable glyph = game.getDrawable(icon).mutate();
+            glyph.setTint(primary ? BG : WHITE);
+            glyph.setBounds(0, 0, ui.dp(22), ui.dp(22));
+            b.setCompoundDrawablesRelative(glyph, null, null, null);
+        }
+        if (!primary) b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x55ffffff),
+            ui.background(0x18ffffff, 12), null));
+        return b;
+    }
+    private void icon(LinearLayout row, int glyph, String label, Runnable click) {
+        Button b = action("",glyph,false,click);
+        b.setContentDescription(label);
+        b.setTooltipText(label);
+        b.setPadding(ui.dp(13), 0, 0, 0);
+        ui.gap(row, 6);
+        row.addView(b, ui.dp(48), ui.dp(48));
+    }
+    private void go(Page next) {
+        page = page == next ? Page.MENU : next;
+        render();
+    }
+    boolean back() {
+        if (page == Page.MENU) return false;
+        go(Page.MENU);
+        return true;
+    }
+    private ScrollView scroll(LinearLayout box) {
+        ScrollView scroll = new ScrollView(game);
+        scroll.setOverScrollMode(OVER_SCROLL_IF_CONTENT_SCROLLS);
+        scroll.setFillViewport(true);
+        scroll.addView(box, MATCH, WRAP);
+        return scroll;
+    }
+
+    void render() {
+        removeAllViews();
+        resume = null;
+        code = null;
+        boolean wide = getResources().getConfiguration().screenWidthDp >= 600;
+        setBackground(new GradientDrawable(wide ? GradientDrawable.Orientation.LEFT_RIGHT :
+            GradientDrawable.Orientation.TOP_BOTTOM, wide ?
+            new int[]{0xfa0c0d1b,0xcd0c0d1b,0x740c0d1b} :
+            new int[]{0xca0c0d1b,0xf20c0d1b,0xa20c0d1b}));
+        LinearLayout shell = ui.box(false);
+        addView(shell, MATCH, MATCH);
+        LinearLayout header = ui.box(true);
+        ImageView mark = new ImageView(game);
+        mark.setImageDrawable(game.getApplicationInfo().loadIcon(game.getPackageManager()));
+        header.addView(mark,ui.dp(34),ui.dp(34));
+        ui.gap(header,4);
+        header.addView(ui.label("Iris Games", 16, WHITE, true), stretch());
+        header.addView(ui.button("Friends",false,game::openFriends));
+        icon(header, game.muted ? android.R.drawable.ic_lock_silent_mode : android.R.drawable.ic_lock_silent_mode_off,
+            game.muted ? "Turn sound on" : "Mute sound", () -> {
+                game.muted = !game.muted;
+                prefs(game).edit().putBoolean("mute", game.muted).apply();
+                render();
+            });
+        icon(header,android.R.drawable.ic_menu_close_clear_cancel,"Close overlay",game::resumeGame);
+        shell.addView(header, MATCH, WRAP);
+        ui.gap(shell, 10);
+        LinearLayout body = ui.box(true);
+        shell.addView(body, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        if (wide || page == Page.MENU) {
+            int side = wide ? ui.dp(Math.min(320, getResources().getConfiguration().screenWidthDp * 39 / 100)) : MATCH;
+            body.addView(scroll(menu()), side, MATCH);
+        }
+        if (page != Page.MENU) {
+            if (wide) ui.gap(body,16);
+            LinearLayout panel = ui.box(false);
+            panel.setGravity(Gravity.TOP);
+            panel.setPadding(ui.dp(16),ui.dp(14),ui.dp(16),ui.dp(14));
+            LinearLayout bar = ui.box(true);
+            bar.addView(ui.label(page == Page.CONTROLS ? "Controls" : "Multiplayer",21,WHITE,true),stretch());
+            if (!wide) bar.addView(ui.button("Back",false,this::back));
+            panel.addView(bar,MATCH,WRAP);
+            ui.gap(panel, 12);
+            if (page == Page.CONTROLS) controls(panel); else multiplayer(panel);
+            ScrollView detail = scroll(panel);
+            detail.setBackground(ui.background(0xf618192d,20));
+            detail.setClipToOutline(true);
+            body.addView(detail, new LinearLayout.LayoutParams(0,WRAP,1));
+        }
+        if (resume != null && page == Page.MENU) resume.requestFocus();
+    }
+
+    private LinearLayout menu() {
+        LinearLayout box = ui.box(false);
+        TextView title = ui.label(game.gameTitle(),30,WHITE,true);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        box.addView(title,MATCH,WRAP);
+        ui.gap(box, 4);
+        box.addView(ui.label(game.sessionLabel(),14,game.online() ? MINT : DIM,true));
+        ui.gap(box, 18);
+        resume = action("Resume",android.R.drawable.ic_media_play,true,game::resumeGame);
+        box.addView(resume, MATCH, WRAP);
+        if (game.invite() != null) {
+            ui.gap(box, 6);
+            box.addView(action(game.world() ? "Copy world link" : "Copy invite",
+                android.R.drawable.ic_menu_share,false,game::copyInvite), MATCH, WRAP);
+        }
+        if (spec.optBoolean("multiplayer")) {
+            ui.gap(box, 6);
+            box.addView(action("Multiplayer",android.R.drawable.ic_menu_myplaces,false,
+                () -> go(Page.MULTIPLAYER)), MATCH, WRAP);
+        }
+        ui.gap(box, 6);
+        box.addView(action("Controls",android.R.drawable.ic_menu_manage,false,
+            () -> go(Page.CONTROLS)), MATCH, WRAP);
+        ui.gap(box, 12);
+        View divider = new View(game);
+        divider.setBackgroundColor(0x33ffffff);
+        box.addView(divider,MATCH,ui.dp(1));
+        ui.gap(box, 12);
+        box.addView(action("Return to library",android.R.drawable.ic_menu_revert,false,game::finish),MATCH,WRAP);
+        return box;
+    }
+    private String key(String raw) {
+        switch (raw) {
+            case "ShiftLeft": case "ShiftRight": return "Shift";
+            case "ControlLeft": case "ControlRight": return "Ctrl";
+            case "ArrowUp": return "↑";
+            case "ArrowDown": return "↓";
+            case "ArrowLeft": return "←";
+            case "ArrowRight": return "→";
+            case "Escape": return "Esc";
+            case "Minus": return "−";
+            case "Equal": return "=";
+            case "BracketLeft": return "[";
+            case "BracketRight": return "]";
+            case "Backquote": return "`";
+            case "Slash": return "/";
+            case "Comma": return ",";
+            case "Period": return ".";
+        }
+        if (raw.startsWith("Key") && raw.length() == 4) return raw.substring(3);
+        if (raw.startsWith("Digit") && raw.length() == 6) return raw.substring(5);
+        return visible(raw, "Key");
+    }
+    private void binding(LinearLayout box, String code, String label) {
+        LinearLayout row = ui.box(true);
+        TextView cap = ui.label(code, 13, WHITE, true);
+        cap.setGravity(Gravity.CENTER);
+        cap.setPadding(ui.dp(6),ui.dp(7),ui.dp(6),ui.dp(7));
+        cap.setBackground(ui.background(0x22ffffff,7));
+        row.addView(cap,ui.dp(94),WRAP);
+        ui.gap(row,12);
+        row.addView(ui.label(label,14,WHITE,false),stretch());
+        box.addView(row,MATCH,WRAP);
+        ui.gap(box,6);
+    }
+    private void controls(LinearLayout box) {
+        String touch = spec.optString("touchControls");
+        if ("dpad".equals(touch) || "fps".equals(touch)) {
+            binding(box,"Left stick","Move");
+            binding(box,"Jump","Jump");
+            if ("fps".equals(touch)) binding(box,"Drag","Look around");
+        } else {
+            binding(box,"Tap","Primary action");
+        }
+        if (spec.optBoolean("pointerLock") || "fps".equals(touch)) {
+            int value = Math.round(game.sensitivity * 20);
+            slider(box,"Look sensitivity",value,2,60,true,n -> {
+                game.sensitivity = n / 20f;
+                prefs(game).edit().putFloat("sensitivity",game.sensitivity).apply();
+            });
+        }
+        JSONArray bindings = spec.optJSONArray("controls");
+        if (bindings != null && bindings.length() != 0) {
+            ui.gap(box, 8);
+            box.addView(ui.label("Keyboard", 14, DIM, true));
+            ui.gap(box, 10);
+            for (int i=0; i<bindings.length(); i++) {
+                JSONObject binding = bindings.optJSONObject(i);
+                if (binding != null)
+                    binding(box,key(binding.optString("key")),visible(binding.optString("action"), "Action"));
+            }
+        }
+        ui.gap(box, 8);
+        binding(box, "Shift + Tab", "Toggle overlay");
+        binding(box, "Start", "Controller menu");
+    }
+    private void slider(LinearLayout box, String label, int value, int min, int max,
+                        boolean scale, java.util.function.IntConsumer change) {
+        LinearLayout row = ui.box(true);
+        row.addView(ui.label(label,14,WHITE,true),stretch());
+        TextView current = ui.label("",14,MINT,true);
+        row.addView(current);
+        box.addView(row, MATCH, WRAP);
+        SeekBar slider = new SeekBar(game);
+        slider.setContentDescription(label);
+        slider.setMin(min);
+        slider.setMax(max);
+        slider.setProgressTintList(ColorStateList.valueOf(MINT));
+        slider.setThumbTintList(ColorStateList.valueOf(MINT));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int v, boolean user) {
+                current.setText(scale ? String.format(Locale.ROOT,"%.2f×",v/20f) : Integer.toString(v));
+                if (user) change.accept(v);
+            }
+            public void onStartTrackingTouch(SeekBar s) {}
+            public void onStopTrackingTouch(SeekBar s) {}
+        });
+        slider.setProgress(value);
+        current.setText(scale ? String.format(Locale.ROOT,"%.2f×",value/20f) : Integer.toString(value));
+        box.addView(slider,MATCH,ui.dp(46));
+    }
+    private void multiplayer(LinearLayout box) {
+        if (game.online()) {
+            JSONObject session = game.session;
+            box.addView(ui.label(game.sessionLabel(),16,MINT,true));
+            ui.gap(box,8);
+            box.addView(ui.label("The game continues while the overlay is open.",14,DIM,false));
+            if (session.optBoolean("listed")) box.addView(ui.label("Listed in open sessions",14,DIM,false));
+            ui.gap(box,10);
+            if (game.invite() != null && resume == null) {
+                box.addView(ui.button(game.world() ? "Copy world link" : "Copy invite",true,game::copyInvite),MATCH,WRAP);
+                ui.gap(box,8);
+            }
+            if (session.optBoolean("connected") && game.getPackageManager()
+                    .hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                box.addView(ui.button("Pin session",false,game::pin),MATCH,WRAP);
+                ui.gap(box,8);
+            }
+            if (session.optBoolean("hosting") && limit > 2) {
+                players = session.optInt("maxPlayers",limit);
+                slider(box,"Max players", players, 2, limit, false, n -> players = n);
+                box.addView(ui.button("Apply limit",false,() -> game.host("limit",players)),MATCH,WRAP);
+                ui.gap(box,8);
+            }
+            Button stop = ui.button(session.optBoolean("hosting") ? "Stop hosting" :
+                game.world() ? "Leave world" : "Disconnect",false,game::disconnect);
+            stop.setTextColor(0xffffa4a4);
+            box.addView(stop,MATCH,WRAP);
+            JSONArray peers = session.optJSONArray("roster");
+            if (peers != null && peers.length() > 0) {
+                ui.gap(box, 12);
+                box.addView(ui.label("Other players",14,DIM,true));
+                for (int i=0; i<peers.length(); i++) {
+                    JSONObject peer = peers.optJSONObject(i);
+                    if (peer == null) continue;
+                    ui.gap(box, 6);
+                    box.addView(ui.label(visible(peer.optString("name"),"Player"),15,WHITE,false));
+                }
+            }
+        } else {
+            box.addView(ui.label("Direct connections can reveal your IP address to other players.",14,DIM,false));
+            ui.gap(box, 12);
+            boolean host = "host".equals(spec.optString("netMode","host"));
+            if (host) {
+                if (game.getIntent().getBooleanExtra("listedGame",false)) {
+                    String[] accessModes = {"link","open","follows","fof"};
+                    String[] labels = {"Private invite link","Open listing","People you follow","Friends of friends"};
+                    Spinner spinner = new Spinner(game);
+                    spinner.setAdapter(new ArrayAdapter<>(game,android.R.layout.simple_spinner_dropdown_item,labels));
+                    spinner.setContentDescription("Who can join");
+                    spinner.setSelection(java.util.Arrays.asList(accessModes).indexOf(access));
+                    spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                        public void onItemSelected(AdapterView<?> v, View item, int i, long id) { access = accessModes[i]; }
+                        public void onNothingSelected(AdapterView<?> v) {}
+                    });
+                    box.addView(spinner,MATCH,ui.dp(48));
+                }
+                if (limit > 2) slider(box,"Max players",players,2,limit,false,n -> players = n);
+                box.addView(ui.button("Host online", true, () -> game.host(access,players)),MATCH,WRAP);
+                ui.gap(box, 8);
+            }
+            box.addView(ui.button("Create shared world",!host,game::createWorld),MATCH,WRAP);
+            ui.gap(box,8);
+            LinearLayout sessions = ui.box(false);
+            box.addView(ui.button("Find open sessions",false,() -> game.loadSessions(sessions,null)),MATCH,WRAP);
+            ui.gap(box, 8);
+            box.addView(sessions,MATCH,WRAP);
+            code = new EditText(game);
+            code.setSingleLine(true);
+            code.setHint("Paste an invite or room code");
+            code.setTextSize(14);
+            code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            code.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            code.setFilters(new InputFilter[] { new InputFilter.LengthFilter(1024) });
+            code.setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO);
+            code.setOnEditorActionListener((v,action,e) -> {
+                if (action != EditorInfo.IME_ACTION_DONE) return false;
+                join();
+                return true;
+            });
+            box.addView(code,MATCH,ui.dp(50));
+            box.addView(ui.button("Join",false,this::join),MATCH,WRAP);
+        }
+        ui.gap(box, 10);
+        box.addView(joinAlerts(ui), MATCH, WRAP);
+    }
+
+    private void join() {
+        if (!game.join(code.getText().toString().trim())) code.setError("Expected an invite for this game.");
+    }
+}

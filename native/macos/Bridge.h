@@ -30,3 +30,4 @@ void iris_settings_close(void *settings);
 void *iris_lobby_open(const void *settings);
 char *iris_lobby_update(void *lobby, const char *command);
 void iris_lobby_close(void *lobby);
+char *iris_friends_update(void *settings, const char *command);

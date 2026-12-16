@@ -2,11 +2,14 @@ pub mod activity;
 pub mod address;
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "android")]
+mod android_friends;
 pub mod app;
 pub mod audio;
 mod catalog;
 mod covers;
 pub mod frame;
+pub mod friends;
 pub mod haps;
 pub mod lobby;
 #[cfg(target_os = "macos")]

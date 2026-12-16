@@ -1,9 +1,13 @@
 //! Native Linux and Windows launcher. SDL owns the platform window and devices.
 //! Graphics, simulation, storage and networking live in the shared player.
+mod chat;
 mod input;
 mod library;
 mod menu;
+mod notices;
+mod overlay;
 mod power;
+mod privacy;
 mod sound;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,6 +15,7 @@ use input::Input;
 use iris_games::{app::Player, frame::Frame, renderer::Renderer};
 use library::{Launch, Library};
 use menu::{Hit, Layout};
+use overlay::{Action, Page};
 use sdl3::{
     event::{Event, WindowEvent},
     gamepad::Button,
@@ -105,6 +110,10 @@ struct Game {
     mode: String,
     input: Input,
     frame: Frame,
+    ui: overlay::Overlay,
+    observed_at: Option<Instant>,
+    last_notice: Option<Instant>,
+    last_count: Option<usize>,
     last: Instant,
     elapsed: f64,
 }
@@ -127,6 +136,7 @@ impl Game {
         let capture = launch.package.manifest.pointer_lock;
         let multiplayer = launch.package.manifest.multiplayer;
         let mode = launch.mode.clone();
+        let ui = overlay::Overlay::new(&launch.package.manifest);
         let player = Player::new_with(launch.package, saved, &launch.mode, join)?;
         let sleep_guard = (!smoke && player.status().is_some()).then(power::SleepGuard::acquire);
         let audio = if muted {
@@ -155,6 +165,10 @@ impl Game {
             mode,
             input: Input::default(),
             frame: Frame::default(),
+            ui,
+            observed_at: None,
+            last_notice: None,
+            last_count: None,
             last: Instant::now(),
             elapsed: 0.,
         })
@@ -184,7 +198,7 @@ impl Game {
         self.last = now;
         self.elapsed += f64::from(dt);
         let scale = if self.capture { mouse_sensitivity } else { 1.0 };
-        let packet = self.input.packet(
+        let mut packet = self.input.packet(
             size,
             dpr,
             (self.elapsed, dt),
@@ -193,6 +207,9 @@ impl Game {
             scale,
             pad,
         );
+        if self.ui.open() {
+            packet[12..16].copy_from_slice(&16u32.to_le_bytes());
+        }
         self.player.step_into(&packet, dt, &mut self.frame)
     }
 }
@@ -219,7 +236,14 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
                 room.join()?;
             }
         }
+        Hit::Messages => unreachable!("messages handled by window"),
+        Hit::Privacy => {
+            lib.privacy = !lib.privacy;
+            lib.notice.clear();
+        }
+        Hit::PrivacyOption(command) => lib.settings.apply(command)?,
         Hit::Settings => {
+            lib.privacy = false;
             lib.options = !lib.options;
             lib.notice.clear();
         }
@@ -346,6 +370,42 @@ fn menu_event(
             Ok(None)
         };
     }
+    if lib.privacy {
+        let options = privacy::rows(lib);
+        let hit = match e {
+            Event::KeyDown {
+                scancode: Some(Key::Escape | Key::F4),
+                repeat: false,
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::East,
+                ..
+            } => Some(Hit::Privacy),
+            Event::KeyDown {
+                scancode: Some(k),
+                repeat: false,
+                ..
+            } => [Key::_1, Key::_2, Key::_3, Key::_4]
+                .iter()
+                .position(|v| v == k)
+                .and_then(|i| options.get(i))
+                .map(|(_, _, cmd)| Hit::PrivacyOption(cmd)),
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => layout.hit(*x, *y, lib),
+            _ => None,
+        };
+        return if let Some(hit) = hit {
+            lib.notice.clear();
+            action(lib, hit)
+        } else {
+            Ok(None)
+        };
+    }
     if lib.options {
         let hit = match e {
             Event::KeyDown {
@@ -356,6 +416,7 @@ fn menu_event(
             } => match key {
                 Key::Escape | Key::F4 => Some(Hit::Settings),
                 Key::Return | Key::KpEnter => Some(Hit::Switch),
+                Key::D => Some(Hit::Privacy),
                 Key::S => Some(Hit::Sound),
                 Key::P => Some(Hit::Peers),
                 Key::Minus | Key::Left => Some(Hit::SensitivityDown),
@@ -769,25 +830,45 @@ fn main() -> Result<()> {
         text.start(&window)
     }
     let mouse = sdl.mouse();
-    let mut tooltip = None;
+    let mut panel = notices::Panel::default();
+    let mut message_sender = None::<String>;
+    let mut chat = chat::Chat::default();
     'main: loop {
+        if let Some(game) = &mut game {
+            redraw |= game.ui.expire_toast();
+        }
+        panel.sync(&window, &events, &font, game.as_ref(), focused && visible);
+        let poll_social = lib.settings.friends.enabled() || panel.pending();
         // Block while idle. Catalog work happens off the window thread.
         let first = if game.is_none() && launch.is_none() && (!redraw || (!visible && !smoke)) {
             if lib.busy() {
                 events.wait_event_timeout_ms(40)
             } else if lib.issue.as_ref().is_some_and(|i| i.loading) {
                 events.wait_event_timeout_ms(80)
-            } else if lib.lobby.as_ref().is_some_and(|room| room.active()) {
+            } else if poll_social || lib.lobby.as_ref().is_some_and(|room| room.active()) {
                 events.wait_event_timeout_ms(160)
             } else {
                 Some(events.wait_event())
             }
         } else if !smoke
             && let Some(active) = game.as_ref()
-            && (!focused || !visible)
+            && (!focused
+                || !visible
+                || (active.ui.open() && !redraw && active.player.status().is_none()))
         {
             if active.player.status().is_none() {
-                Some(events.wait_event())
+                if lib.issue.as_ref().is_some_and(|i| i.loading)
+                    || poll_social
+                    || active.ui.timeout().is_some()
+                {
+                    let wait = active
+                        .ui
+                        .timeout()
+                        .map_or(160, |d| d.as_millis().clamp(1, 160) as u32);
+                    events.wait_event_timeout_ms(wait)
+                } else {
+                    Some(events.wait_event())
+                }
             } else {
                 let wait = background_wait_ms(active.last.elapsed());
                 if wait > 0 {
@@ -801,6 +882,40 @@ fn main() -> Result<()> {
         };
         let mut leave = false;
         for e in first.into_iter().chain(events.poll_iter().take(256)) {
+            if e.get_window_id()
+                .is_some_and(|id| id != 0 && id != window.id())
+            {
+                if let Some(action) = panel.event(&e) {
+                    if action == notices::Action::Unpin {
+                        if let Some(g) = &mut game {
+                            g.ui.pinned = false;
+                        }
+                        continue;
+                    }
+                    if window.is_minimized() {
+                        window.restore();
+                    }
+                    window.raise();
+                    if let Some(g) = &mut game {
+                        g.overlay(if action == notices::Action::Multiplayer {
+                            Page::Multiplayer
+                        } else {
+                            Page::Menu
+                        });
+                        mouse.set_relative_mouse_mode(&window, false);
+                    }
+                    if action == notices::Action::OpenChat {
+                        chat.conversation(&mut lib, message_sender.take());
+                        text.start(&window);
+                    } else if chat.opened() {
+                        chat.close();
+                        lib.settings.friends.focus(None);
+                        text.stop(&window);
+                    }
+                    redraw = true;
+                }
+                continue;
+            }
             match e {
                 Event::Quit { .. }
                 | Event::Window {
@@ -812,6 +927,7 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     focused = false;
+                    lib.settings.friends.focus(None);
                     mouse.set_relative_mouse_mode(&window, false);
                     if let Some(g) = &mut game {
                         g.input = Input::default();
@@ -823,6 +939,9 @@ fn main() -> Result<()> {
                 } => {
                     focused = true;
                     visible = true;
+                    if focused && chat.opened() {
+                        chat.focus(&mut lib);
+                    }
                     redraw = true;
                 }
                 Event::Window {
@@ -830,6 +949,7 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     visible = false;
+                    lib.settings.friends.focus(None);
                     mouse.set_relative_mouse_mode(&window, false);
                     if let Some(g) = &mut game {
                         g.input = Input::default();
@@ -844,37 +964,141 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     visible = true;
+                    if focused && chat.opened() {
+                        chat.focus(&mut lib);
+                    }
                     redraw = true;
                 }
                 Event::GamepadAdded { .. } | Event::GamepadRemoved { .. } => pad = first_pad(),
+                Event::Window { .. } => redraw = true,
                 Event::KeyDown {
                     scancode: Some(Key::F11),
                     repeat: false,
                     ..
                 } => {
                     window.set_fullscreen(window.fullscreen_state() == FullscreenType::Off)?;
+                    redraw = true;
                 }
                 Event::KeyDown {
-                    scancode: Some(Key::F1),
-                    ..
-                }
-                | Event::GamepadButtonDown {
-                    button: Button::Start,
-                    ..
-                } if game.is_some() => leave = true,
-                Event::KeyDown {
-                    scancode: Some(Key::F3),
+                    scancode: Some(Key::Tab),
+                    keymod,
                     repeat: false,
                     ..
-                } if game.is_some() => {
-                    if let Some(link) = game.as_ref().and_then(Game::invite)
-                        && video.clipboard().set_clipboard_text(&link).is_ok()
-                    {
-                        tooltip = Some(Instant::now());
+                } if chat.opened()
+                    && game.is_some()
+                    && keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) =>
+                {
+                    chat.close();
+                    lib.settings.friends.focus(None);
+                    text.stop(&window);
+                    if let Some(g) = &mut game {
+                        g.overlay(Page::Hidden);
                     }
+                    redraw = true;
+                }
+                _ if chat.opened() => {
+                    if focused && visible {
+                        chat.event(&mut lib, &e, window.size(), &video);
+                        if !chat.opened() {
+                            lib.settings.friends.focus(None);
+                            if game.is_some() {
+                                text.stop(&window);
+                            }
+                        }
+                        redraw = true;
+                    }
+                }
+                Event::KeyDown {
+                    scancode: Some(Key::F7),
+                    repeat: false,
+                    ..
+                } if focused && visible && !lib.options && lib.lobby.is_none() => {
+                    if let Some(g) = game.as_mut() {
+                        g.overlay(Page::Menu);
+                        mouse.set_relative_mouse_mode(&window, false);
+                        text.start(&window);
+                    }
+                    chat.open();
+                    redraw = true;
                 }
                 _ if game.is_some() && focused && visible => {
                     let g = game.as_mut().unwrap();
+                    let command = match &e {
+                        Event::KeyDown {
+                            scancode: Some(Key::F1),
+                            repeat: false,
+                            ..
+                        } => Some(Action::Library),
+                        Event::KeyDown {
+                            scancode: Some(Key::F2),
+                            repeat: false,
+                            ..
+                        } if g.multiplayer => Some(Action::Page(Page::Multiplayer)),
+                        Event::KeyDown {
+                            scancode: Some(Key::F3),
+                            repeat: false,
+                            ..
+                        } => Some(Action::Copy),
+                        Event::KeyDown {
+                            scancode: Some(Key::Tab),
+                            keymod,
+                            repeat: false,
+                            ..
+                        } if keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) => {
+                            Some(if g.ui.open() {
+                                Action::Resume
+                            } else {
+                                Action::Page(Page::Menu)
+                            })
+                        }
+                        Event::GamepadButtonDown {
+                            button: Button::Start,
+                            ..
+                        } => Some(if g.ui.open() {
+                            Action::Resume
+                        } else {
+                            Action::Page(Page::Menu)
+                        }),
+                        _ if g.ui.open() => g.ui.event(&e),
+                        _ => None,
+                    };
+                    if let Some(action) = command {
+                        if matches!(action, Action::Page(_)) && !g.ui.open() {
+                            g.overlay(Page::Menu);
+                        }
+                        match action {
+                            Action::Library => leave = true,
+                            Action::Messages => {
+                                chat.open();
+                                text.start(&window);
+                            }
+                            Action::Fullscreen => window
+                                .set_fullscreen(window.fullscreen_state() == FullscreenType::Off)?,
+                            _ => match g.perform(action, &mut lib, &video) {
+                                Ok(Some(next)) => {
+                                    launch = Some(next);
+                                    leave = true;
+                                }
+                                Ok(None) => {}
+                                Err(err) => g.ui.toast(err.to_string()),
+                            },
+                        }
+                        if g.ui.open() {
+                            mouse.set_relative_mouse_mode(&window, false);
+                        }
+                        if !g.ui.open() {
+                            lib.issue = None;
+                        }
+                        redraw = true;
+                        if leave {
+                            break;
+                        }
+                        continue;
+                    }
+                    if g.ui.open() {
+                        redraw = true;
+                        continue;
+                    }
                     if matches!(
                         e,
                         Event::KeyDown {
@@ -891,11 +1115,21 @@ fn main() -> Result<()> {
                         mouse.set_relative_mouse_mode(&window, true);
                     }
                 }
-                Event::Window { .. } => redraw = true,
                 Event::MouseMotion { .. } | Event::GamepadAxisMotion { .. } => {}
                 _ if game.is_none() && launch.is_none() && focused => {
                     redraw = true;
                     let layout = Layout::new(window.size(), &lib);
+                    if let Event::MouseButtonDown {
+                        mouse_btn: MouseButton::Left,
+                        x,
+                        y,
+                        ..
+                    } = e
+                        && layout.hit(x, y, &lib) == Some(Hit::Messages)
+                    {
+                        chat.open();
+                        continue;
+                    }
                     match menu_event(&mut lib, &layout, &e, &video) {
                         Ok(next) => launch = next,
                         Err(err) => lib.notice = err.to_string(),
@@ -912,11 +1146,25 @@ fn main() -> Result<()> {
                     lib.notice = e.to_string()
                 }
             }
-            tooltip = None;
+            chat.close();
+            lib.settings.friends.focus(None);
             window.set_title("Iris Games")?;
             mouse.set_relative_mouse_mode(&window, false);
             text.start(&window);
             renderer.clear_game();
+            redraw = true;
+        }
+        redraw |= lib.settings.friends.poll();
+        if let Some(sender) = lib.settings.friends.incoming() {
+            if !focused || !visible {
+                if panel.message(Instant::now()) {
+                    message_sender = Some(sender);
+                }
+            } else if let Some(g) = game.as_mut() {
+                g.ui.toast("New message   ·   F7 to open");
+            } else if !chat.opened() {
+                lib.notice = "New message   ·   F7 to open".into();
+            }
             redraw = true;
         }
         if let Some(room) = lib.lobby.as_mut() {
@@ -955,11 +1203,10 @@ fn main() -> Result<()> {
                 lib.settings.prefs.muted,
             ) {
                 Ok(started) => {
+                    chat.close();
+                    lib.settings.friends.focus(None);
                     text.stop(&window);
-                    window.set_title(&format!(
-                        "{}   ·   F1 Library   ·   F11 Fullscreen",
-                        started.title
-                    ))?;
+                    window.set_title(&format!("{}   ·   Shift+Tab   Game menu", started.title))?;
                     renderer.clear_game();
                     game = Some(started);
                 }
@@ -990,9 +1237,18 @@ fn main() -> Result<()> {
             last_dpr = w as f32 / size.0 as f32;
         }
         let mut quit_game = false;
-        let mut open_multiplayer = false;
+
         if let Some(active) = game.as_mut() {
-            let online = active.player.status().is_some();
+            let status = active.player.status();
+            let online = status.is_some();
+            if let Some(s) = status.as_ref() {
+                active.observe(s, &mut lib, focused && visible, &mut panel);
+            }
+            let paused = active.ui.open() && !online;
+            redraw |= active.ui.expire_toast();
+            if paused && !redraw {
+                continue;
+            }
             if !should_step_game(focused, visible, online, smoke) {
                 continue;
             }
@@ -1011,30 +1267,37 @@ fn main() -> Result<()> {
                 last_dpr
             };
             let start = Instant::now();
-            let step = active.step(
-                step_size,
-                step_dpr,
-                focused && visible && mouse.relative_mouse_mode(&window),
-                lib.settings.prefs.mouse_sensitivity,
-                pad.as_ref().filter(|_| focused && visible),
-            );
+            let step = if paused {
+                Ok(())
+            } else {
+                active.step(
+                    step_size,
+                    step_dpr,
+                    focused && visible && mouse.relative_mouse_mode(&window),
+                    lib.settings.prefs.mouse_sensitivity,
+                    pad.as_ref()
+                        .filter(|_| focused && visible && !active.ui.open()),
+                )
+            };
             let mut waiting = false;
             let result = step.and_then(|()| {
                 if !active.wants_pointer_lock() && mouse.relative_mouse_mode(&window) {
                     mouse.set_relative_mouse_mode(&window, false);
                 }
-                if focused && visible && !smoke && active.frame.flags & 16 != 0 {
+                if focused && visible && !smoke && !active.ui.open() && active.frame.flags & 16 != 0
+                {
                     quit_game = true;
                     return Ok(());
                 }
-                if focused && visible && !smoke && active.multiplayer && active.frame.flags & 8 != 0
+                if focused
+                    && visible
+                    && !smoke
+                    && !active.ui.open()
+                    && active.multiplayer
+                    && active.frame.flags & 8 != 0
                 {
-                    if let Some(link) = active.invite() {
-                        let _ = video.clipboard().set_clipboard_text(&link);
-                        tooltip = Some(Instant::now());
-                    } else if active.player.status().is_none() {
-                        open_multiplayer = true;
-                    }
+                    mouse.set_relative_mouse_mode(&window, false);
+                    active.overlay(Page::Multiplayer);
                 }
                 if active.start_audio
                     && (!active.frame.cues.is_empty() || !active.frame.pcm.is_empty())
@@ -1044,23 +1307,52 @@ fn main() -> Result<()> {
                         .map_err(|e| eprintln!("Audio unavailable: {e}"))
                         .ok();
                 }
-                if active.frame.flags & 1 == 0
-                    && let Some(status) = active.player.status()
-                    && !status.connected
-                {
+                let base = active.frame.hud.len();
+                let flags = active.frame.flags;
+                if flags & 1 == 0 && status.as_ref().is_some_and(|s| !s.connected) {
                     waiting = true;
-                    if render_w == 0 || render_h == 0 {
-                        return renderer.render(&active.frame, 0, 0, step_dpr);
-                    }
-                    let message = menu::waiting(step_size, &font, &active.title, &status.detail);
-                    return renderer.render(&message, render_w, render_h, step_dpr);
+                    active.frame.hud.extend(
+                        menu::waiting(step_size, &font, &active.title, "Connecting to players…")
+                            .hud,
+                    );
+                    active.frame.flags |= 1;
                 }
-                renderer.render(&active.frame, render_w, render_h, step_dpr)
+                if render_w > 0 && render_h > 0 {
+                    if chat.opened() {
+                        active
+                            .frame
+                            .hud
+                            .extend(chat.frame(&lib, step_size, &font).hud);
+                        active.frame.flags |= 1;
+                    } else if active.ui.open() || active.ui.timeout().is_some() {
+                        overlay::draw(
+                            active,
+                            &lib,
+                            step_size,
+                            &font,
+                            status.as_ref(),
+                            window.fullscreen_state() != FullscreenType::Off,
+                        );
+                        active.frame.flags |= 1;
+                    }
+                }
+                let result = renderer.render(&active.frame, render_w, render_h, step_dpr);
+                active.frame.hud.truncate(base);
+                active.frame.flags = flags;
+                // The GPU already owns these uploads. Solo pause redraws only
+                // the retained scene and HUD as overlay state changes.
+                active.frame.meshes.clear();
+                active.frame.textures.clear();
+                redraw = false;
+                result
             });
             if let Err(err) = result {
                 if smoke {
                     return Err(err);
                 }
+                chat.close();
+                lib.settings.friends.focus(None);
+                lib.issue = None;
                 let failed = game.take();
                 renderer.clear_game();
                 mouse.set_relative_mouse_mode(&window, false);
@@ -1084,20 +1376,17 @@ fn main() -> Result<()> {
                 continue;
             }
             if !quit_game {
-                if let Some(status) = active.player.status() {
-                    let title = if tooltip.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-                        "Invite copied".to_owned()
-                    } else {
-                        let copy = if status.role == 1 || status.invite.starts_with("#world=") {
-                            "   ·   F3 Copy invite"
-                        } else {
-                            ""
-                        };
-                        format!(
-                            "{}   ·   {}{copy}   ·   F1 Library",
-                            active.title, status.detail
-                        )
-                    };
+                if let Some(s) = status.as_ref() {
+                    let title = format!(
+                        "{}   ·   {}   ·   Shift+Tab   Game menu",
+                        active.title,
+                        overlay::label(s)
+                    );
+                    if window.title() != title {
+                        window.set_title(&title)?;
+                    }
+                } else if active.ui.open() {
+                    let title = format!("{}   ·   Shift+Tab   Game menu", active.title);
                     if window.title() != title {
                         window.set_title(&title)?;
                     }
@@ -1178,36 +1467,25 @@ fn main() -> Result<()> {
                 }
                 continue;
             }
-            let frame = Layout::new(size, &lib).frame(&lib, &font);
+            let frame = if chat.opened() {
+                chat.frame(&lib, size, &font)
+            } else {
+                Layout::new(size, &lib).frame(&lib, &font)
+            };
             renderer.render(&frame, render_w, render_h, last_dpr)?;
             redraw = false;
             if smoke {
                 launch = lib.play(0, "")?;
             }
         }
-        if quit_game || open_multiplayer {
-            let mut mp_title = None;
+        if quit_game {
             if let Some(mut g) = game.take() {
-                if open_multiplayer {
-                    mp_title = Some(g.title.clone());
-                }
                 let result = g.player.save();
                 lib.home()?;
                 if let Err(e) = result {
                     lib.notice = e.to_string()
                 }
             }
-            if let Some(title) = mp_title {
-                if let Some(i) = lib.games.iter().position(|g| g.title == title) {
-                    lib.selected = i;
-                }
-                if lib.notice.is_empty() {
-                    lib.notice =
-                        "Select Host to start a session, or paste an invite link or #join= code and press Enter."
-                            .into();
-                }
-            }
-            tooltip = None;
             window.set_title("Iris Games")?;
             mouse.set_relative_mouse_mode(&window, false);
             text.start(&window);

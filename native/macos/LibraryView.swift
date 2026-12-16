@@ -6,7 +6,6 @@ private let night = Color(red: 0.045, green: 0.049, blue: 0.104)
 struct LibraryView: View {
   @ObservedObject var model: Library
   @ObservedObject var settings: GameSettings
-  @State private var chatting = false
   @State private var listingSessions: [Activity] = []
 
   var body: some View {
@@ -21,7 +20,8 @@ struct LibraryView: View {
         .font(.system(size: 19, weight: .bold, design: .rounded)).lineLimit(1)
         if let path = model.page?.path, !path.isEmpty {
           Button {
-            let target = path.hasPrefix("nhash1")
+            let target =
+              path.hasPrefix("nhash1")
               ? "https://games.iris.to/#/" + path
               : "https://games.iris.to/" + path
             if let url = URL(string: target) {
@@ -33,10 +33,13 @@ struct LibraryView: View {
         }
         Spacer()
         Button {
-          chatting = true
+          settings.openFriends?(nil)
         } label: {
-          Label("Chat", systemImage: "bubble.left.fill")
-        }.help("Store lobby").disabled(model.busy != nil)
+          Label("Friends", systemImage: "person.2.fill")
+          if settings.conversations.contains(where: { $0.unread > 0 }) {
+            Circle().fill(lime).frame(width: 7, height: 7)
+          }
+        }.help("Friends, messages and public lobby").disabled(model.busy != nil)
         Button {
           settings.presented = true
         } label: {
@@ -120,7 +123,6 @@ struct LibraryView: View {
     }
     .background(night.ignoresSafeArea()).foregroundStyle(.white).preferredColorScheme(.dark)
     .buttonStyle(.plain)
-    .sheet(isPresented: $chatting) { LobbyView(settings: settings) }
     .sheet(isPresented: $settings.presented) { SettingsView(settings: settings) }
     .task(id: model.page?.path) {
       listingSessions = []

@@ -12,6 +12,9 @@ const MINT: u32 = 0xffb5fb98;
 
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub enum Hit {
+    Messages,
+    Privacy,
+    PrivacyOption(&'static str),
     Chat,
     ChatSubmit,
     Settings,
@@ -35,26 +38,34 @@ pub enum Hit {
     Host(usize),
 }
 
-struct Line<'a> {
-    hud: Vec<Hud>,
-    font: &'a Font,
+pub(crate) struct Line<'a> {
+    pub hud: Vec<Hud>,
+    pub font: &'a Font,
 }
 
 impl Line<'_> {
-    fn rect(&mut self, xywh: [f32; 4], color: u32) {
+    pub fn rect(&mut self, xywh: [f32; 4], color: u32) {
         self.hud.push(Hud::Rect { xywh, color });
     }
-    fn text(&mut self, x: f32, y: f32, size: f32, color: u32, s: &str, mut width: f32) {
+    pub fn text(&mut self, x: f32, y: f32, size: f32, color: u32, s: &str, mut width: f32) {
         let mut text = String::new();
         for c in s.chars() {
             if c.is_control() {
                 continue;
             }
-            width -= self.font.metrics(c, size).advance_width;
-            if width < size {
-                text.push('…');
+            let advance = self.font.metrics(c, size).advance_width;
+            if advance > width {
+                let dots = self.font.metrics('…', size).advance_width;
+                while width < dots {
+                    let Some(last) = text.pop() else { break };
+                    width += self.font.metrics(last, size).advance_width;
+                }
+                if width >= dots {
+                    text.push('…');
+                }
                 break;
             }
+            width -= advance;
             text.push(c);
         }
         self.hud.push(Hud::Text {
@@ -67,7 +78,7 @@ impl Line<'_> {
             flags: 0,
         });
     }
-    fn pixel(&mut self, x: f32, y: f32, p: f32, rows: [u8; 7], color: u32) {
+    pub fn pixel(&mut self, x: f32, y: f32, p: f32, rows: [u8; 7], color: u32) {
         for (r, mask) in rows.into_iter().enumerate() {
             for c in 0..7 {
                 if mask & (1 << (6 - c)) != 0 {
@@ -105,8 +116,20 @@ pub fn waiting((w, h): (u32, u32), font: &Font, title: &str, detail: &str) -> Fr
 
 // Shared geometry for drawing and hit testing the launcher settings.
 fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
+    if lib.privacy {
+        let mut rows = vec![(Hit::Privacy, [width - 112., 24., 112., 42.], "Back")];
+        for (i, (name, _, command)) in crate::privacy::rows(lib).into_iter().enumerate() {
+            rows.push((
+                Hit::PrivacyOption(command),
+                [0., 105. + i as f32 * 67., width, 54.],
+                name,
+            ));
+        }
+        return rows;
+    }
     let prefs = &lib.settings.prefs;
     let mut rows = vec![
+        (Hit::Privacy, [width - 275., 24., 150., 42.], "Privacy"),
         (Hit::Settings, [width - 112., 24., 112., 42.], "Done"),
         (Hit::Create, [0., 167., 154., 42.], "Create profile"),
         (Hit::Paste, [164., 167., 166., 42.], "Paste secret key"),
@@ -214,11 +237,12 @@ impl Layout {
                 _ => None,
             };
         }
-        if (24.0..69.).contains(&y) && xx > self.width - 360. {
-            return Some(match ((self.width - xx) / 90.) as usize {
+        if (24.0..69.).contains(&y) && xx > self.width - 405. {
+            return Some(match ((self.width - xx) / 81.) as usize {
                 0 => Hit::Settings,
-                1 => Hit::Chat,
-                2 => Hit::Explore,
+                1 => Hit::Messages,
+                2 => Hit::Chat,
+                3 => Hit::Explore,
                 _ => Hit::Home,
             });
         }
@@ -255,12 +279,14 @@ impl Layout {
             25.,
             30.,
             WHITE,
-            if lib.options {
+            if lib.privacy {
+                "Privacy"
+            } else if lib.options {
                 "Settings"
             } else {
                 "Iris Games"
             },
-            w - 380.,
+            w - 410.,
         );
         if let Some(room) = &lib.lobby {
             let end = self.bottom - 109.;
@@ -354,6 +380,63 @@ impl Layout {
                 ..Default::default()
             };
         }
+        if lib.privacy {
+            let options = crate::privacy::rows(lib);
+            for (hit, [l, t, width, height], label) in actions(lib, w) {
+                p.rect([x + l, t, width, height], PANEL);
+                let top = t + (height - 20.) / 2.;
+                if let Hit::PrivacyOption(command) = hit {
+                    if let Some((idx, (_, value, _))) = options
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (_, _, c))| *c == command)
+                    {
+                        p.text(
+                            x + 18.,
+                            top,
+                            16.,
+                            WHITE,
+                            &format!("{}   {label}", idx + 1),
+                            w * 0.57 - 24.,
+                        );
+                        p.text(x + w * 0.57, top, 16., MINT, value, w * 0.43 - 10.);
+                    }
+                } else {
+                    p.text(x + l + 18., top, 16., WHITE, label, width - 18.);
+                }
+            }
+            if self.bottom >= 490. {
+                let help = match lib.settings.prefs.requests {
+                    iris_games::friends::Requests::Friends => {
+                        "Only people you follow can send messages."
+                    }
+                    iris_games::friends::Requests::Recent => {
+                        "Players from the last 7 days can send up to 10 silent requests in total."
+                    }
+                    iris_games::friends::Requests::Everyone => {
+                        "Anyone can request a chat. Up to 10 silent requests, one per player."
+                    }
+                };
+                p.text(x, 382., 15., LILAC, help, w);
+            }
+            p.text(
+                x,
+                self.bottom - 49.,
+                15.,
+                LILAC,
+                if lib.notice.is_empty() {
+                    "Click an option or press its number to change it.  Esc to go back."
+                } else {
+                    &lib.notice
+                },
+                w,
+            );
+            return Frame {
+                flags: 1,
+                hud: p.hud,
+                ..Default::default()
+            };
+        }
         if lib.options {
             let prefs = &lib.settings.prefs;
             let (name, detail) = match prefs.account() {
@@ -412,7 +495,8 @@ impl Layout {
                     60.,
                 );
             }
-            p.text(
+            if self.bottom >= 510. {
+                p.text(
                 x,
                 417.,
                 15.,
@@ -420,6 +504,7 @@ impl Layout {
                 "With peers off, the store uses only relays and mirrors. Use - / + to tune sensitivity.",
                 w,
             );
+            }
             let hint = if lib.notice.is_empty() {
                 lib.settings.warning.as_deref().unwrap_or(
                     "Profiles stay on this device. Keys are saved in the system keychain.",
@@ -497,19 +582,19 @@ impl Layout {
                 ..Default::default()
             };
         }
-        for (i, name) in ["Library", "Explore", "Chat", "Settings"]
+        for (i, name) in ["Library", "Explore", "Lobby", "Messages", "Settings"]
             .iter()
             .enumerate()
         {
-            let l = right - 360. + i as f32 * 90.;
+            let l = right - 405. + i as f32 * 81.;
             let current = lib.title == *name;
             if current {
-                p.rect([l, 24., 90., 42.], PANEL)
+                p.rect([l, 24., 81., 42.], PANEL)
             }
             p.text(
-                l + 14.,
+                l + 6.,
                 35.,
-                16.,
+                14.,
                 if current { MINT } else { MUTED },
                 name,
                 98.,

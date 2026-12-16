@@ -4,10 +4,12 @@ The ARM64 app supports Android 8 (API 26) and newer. It uses Android views, the 
 
 - **Library** plays installed games and the bundled Star Catch offline. **Add game** opens a link or imports a folder through the system picker.
 - **Store** looks up public game releases. **Search games** filters loaded titles locally. Paste a game or publisher link and press Go to look it up. Opening a link from the website asks for confirmation first.
-- Tap **⋯** during play to pause a solo game, mute audio or exit. Solo saves stay on this device when the game supports them. Android can recreate the game when the display surface is lost.
-- For multiplayer, select **Host** or **Join**. Use **Copy invite** in the game menu to share a private invitation with players who have the same game. Direct connections may reveal your IP address to other participants.
+- Tap **⋯**, press **Shift+Tab** or use the controller **Start** button to open the game overlay. Solo games pause. Choose **Controls** for touch and keyboard bindings, or **Return to library** to exit. Solo saves stay on this device when the game supports them.
+- Under **Multiplayer**, host a private game, look for open sessions, create a shared world or paste an invite. **Copy invite** shares your session with players who have the same game. Direct connections may reveal your IP address to other participants.
+- Online games keep running while the overlay is open. **Pin session** uses Android picture-in-picture on supported devices. Pinned games are silent and receive no controls. Use the system expand button to return. Android can recreate the game when the display surface is lost.
+- Open **Friends** from the library or overlay for messages and privacy. Sharing presence makes your temporary guest profile public and starts off disabled. Message requests default to verified recent players. Requests are silent and capped at ten, one per sender. Change message alerts here and player join alerts under **Settings**.
 
-Touch, keyboard and basic gamepad inputs are supported. This version has no account manager, store chat, public activity feed, broadcasting or cloud saves. The game and store use the same direct networking implementation as the desktop player.
+Touch, keyboard and basic gamepad inputs are supported. This version has no persistent account manager, store chat, public activity feed, broadcasting or cloud saves. The game and store use the same direct networking implementation as the desktop player.
 
 ## Build the unsigned APK
 
@@ -29,7 +31,7 @@ adb -s emulator-5568 install game-signed.apk
 python3 native/android/smoke.py emulator-5568
 ~~~
 
-The test checks offline launch, visible feedback from tapping the game, pause, resume, return to the library, local title filtering and rejection of an invalid external link. It writes screen captures and memory samples under .work/and-smoke and reports frame pacing when the emulator provides SurfaceFlinger timestamps. No public game download, signing key or identity is needed during this test.
+The test checks offline launch, touch feedback, the overlay, keyboard and controller shortcuts, privacy and notification controls, return to the library, local title filtering and rejection of an invalid external link. Use a fresh test profile with default settings. The test restores the toggles and leaves presence off. It writes screen captures and memory samples under .work/and-smoke and reports frame pacing when the emulator provides SurfaceFlinger timestamps. No public game download, release signing key or identity is needed during this test.
 
 ## Zapstore listing
 

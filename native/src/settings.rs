@@ -1,5 +1,6 @@
 //! Device profiles never publish metadata. Only public IDs and settings go
 //! into the app's data directory. Games receive neither keys nor account IDs.
+use crate::friends::{Friends, Requests};
 use anyhow::{Context, Result, bail, ensure};
 use nostr::{
     Keys, PublicKey, SecretKey,
@@ -52,6 +53,10 @@ pub struct Preferences {
     pub selected: Option<String>,
     pub muted: bool,
     pub disable_peers: bool,
+    pub disable_join_notices: bool,
+    pub disable_message_notices: bool,
+    pub show_presence: bool,
+    pub requests: Requests,
     #[serde(default = "default_mouse_sensitivity")]
     pub mouse_sensitivity: f32,
 }
@@ -63,6 +68,10 @@ impl Default for Preferences {
             selected: None,
             muted: false,
             disable_peers: false,
+            disable_join_notices: false,
+            disable_message_notices: false,
+            show_presence: false,
+            requests: Requests::default(),
             mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
         }
     }
@@ -166,6 +175,7 @@ impl Vault {
 pub struct Settings {
     root: PathBuf,
     pub prefs: Preferences,
+    pub friends: Friends,
     vault: Vault,
     pub warning: Option<String>,
 }
@@ -183,12 +193,44 @@ impl Settings {
     }
 
     fn with_vault(root: &Path, vault: Vault) -> Result<Self> {
-        Ok(Self {
+        let mut settings = Self {
             root: root.into(),
             prefs: Preferences::load(root)?,
+            friends: Friends::default(),
             vault,
             warning: None,
-        })
+        };
+        if cfg!(target_os = "android") {
+            // A guest identity never survives the Android app process.
+            settings.prefs.show_presence = false;
+            settings.prefs.profiles.clear();
+            settings.prefs.selected = None;
+        }
+        settings.select_friends_account()?;
+        if settings.prefs.show_presence
+            && let Err(e) = settings.start_friends()
+        {
+            settings.prefs.show_presence = false;
+            settings.warning = Some(e.to_string());
+        }
+        Ok(settings)
+    }
+
+    fn select_friends_account(&mut self) -> Result<()> {
+        self.friends = Friends::default();
+        if let Some(key) = self.prefs.selected.as_deref() {
+            self.friends
+                .set_account(PublicKey::from_bech32(key)?, &self.root);
+        }
+        self.friends.configure(&self.prefs);
+        Ok(())
+    }
+
+    fn start_friends(&mut self) -> Result<()> {
+        let keys = self.signing_keys()?.context("Sign in to go online.")?;
+        self.friends.start(keys)?;
+        self.friends.configure(&self.prefs);
+        Ok(())
     }
 
     pub fn signing_keys(&self) -> Result<Option<Keys>> {
@@ -201,6 +243,20 @@ impl Settings {
     pub fn apply(&mut self, command: &str) -> Result<()> {
         let mut next = self.prefs.clone();
         match command {
+            "joins" => next.disable_join_notices = !next.disable_join_notices,
+            "messages" => next.disable_message_notices = !next.disable_message_notices,
+            "requests" => next.requests = next.requests.next(),
+            "requests:friends" => next.requests = Requests::Friends,
+            "requests:recent" => next.requests = Requests::Recent,
+            "requests:everyone" => next.requests = Requests::Everyone,
+            "presence" => {
+                if cfg!(target_os = "android") && next.selected.is_none() {
+                    self.apply("create")?;
+                    next = self.prefs.clone();
+                }
+                ensure!(next.selected.is_some(), "Sign in to share online presence.");
+                next.show_presence = !next.show_presence;
+            }
             "sound" => next.muted = !next.muted,
             "peers" => next.disable_peers = !next.disable_peers,
             "signout" => next.selected = None,
@@ -246,12 +302,35 @@ impl Settings {
                 next.profiles.insert(0, profile);
             }
         }
+        let switch = self.prefs.selected != next.selected;
+        if switch {
+            next.show_presence = false;
+            if self.prefs.selected.is_some() && self.prefs.requests == Requests::Everyone {
+                next.requests = Requests::default();
+            }
+        }
+        let start = next.show_presence && !self.prefs.show_presence;
+        let keys = if start {
+            Some(self.signing_keys()?.context("Sign in to go online.")?)
+        } else {
+            None
+        };
         std::fs::create_dir_all(&self.root)?;
         let file = tempfile::NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(&file, &next)?;
         file.persist(self.root.join("settings.json"))?;
+        let stop = !next.show_presence && self.prefs.show_presence;
         self.prefs = next;
+        if switch {
+            self.select_friends_account()?;
+        } else if stop {
+            self.friends.go_offline();
+        }
         self.warning = None;
+        if let Some(keys) = keys {
+            self.friends.start(keys)?;
+        }
+        self.friends.configure(&self.prefs);
         Ok(())
     }
 }

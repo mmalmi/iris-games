@@ -359,3 +359,16 @@ unsafe extern "C" fn iris_lobby_update(handle: *mut Lobby, command: *const c_cha
 unsafe extern "C" fn iris_lobby_close(handle: *mut Lobby) {
     drop(unsafe { Box::from_raw(handle) });
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_friends_update(handle: *mut Settings, command: *const c_char) -> Text {
+    let result = guard(|| {
+        let settings = unsafe { handle.as_mut() }.context("Missing settings")?;
+        settings.social_command(unsafe { string(command)? })
+    });
+    match result {
+        Ok(Value::Null) => ptr::null_mut(),
+        Ok(value) => owned(value.to_string()),
+        Err(error) => owned(json!({"error":error.to_string()}).to_string()),
+    }
+}

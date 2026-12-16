@@ -17,6 +17,9 @@ private struct Notice: View {
         if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(.secondary) }
       }
       .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+      if activate != nil && unpin == nil {
+        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+      }
       if let activate, let unpin {
         Button(action: activate) {
           Image(systemName: "arrow.up.forward.app.fill").frame(width: 26, height: 32)
@@ -26,6 +29,8 @@ private struct Notice: View {
           .help("Unpin").accessibilityLabel("Unpin")
       }
     }
+    .contentShape(Rectangle())
+    .onTapGesture { if unpin == nil { activate?() } }
     .buttonStyle(.plain)
     .foregroundStyle(.white)
     .padding(.horizontal, 16)
@@ -36,17 +41,20 @@ private struct Notice: View {
 }
 
 private final class NoticeView: NSHostingView<Notice> {
-  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { rootView.unpin != nil }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { rootView.activate != nil }
   override func hitTest(_ point: NSPoint) -> NSView? {
-    rootView.unpin == nil ? nil : super.hitTest(point)
+    rootView.activate == nil ? nil : super.hitTest(point)
   }
 }
 
-// The temporary notice never takes focus, consumes clicks or displays a remote
-// name or an invitation on another desktop. Only an explicitly pinned panel is interactive.
+// Foreground gameplay toasts pass clicks through. Desktop banners never reveal
+// a player name, message, or invite, and only activate the app on a deliberate click.
 final class SessionNotices {
   private var toast: NoticeView?
   private var panel: NSPanel?
+  private var banner: NSPanel?
+  private var lastMessage = -Double.infinity
+  var openPlayers: (() -> Void)?
   private var dismissal: DispatchWorkItem?
   private var lastJoin = -Double.infinity
 
@@ -63,14 +71,34 @@ final class SessionNotices {
       let count = status.players - previous.players
       show(
         count == 1 ? "A player joined" : "\(count) players joined",
-        icon: "person.2.fill", in: window, detail: "Iris Games  ·  \(status.players) players")
+        icon: "person.2.fill", in: window, detail: "Iris Games  ·  \(status.players) players",
+        activate: openPlayers)
     }
     if session.pinned { updatePin(session, in: window) }
   }
 
-  func show(_ text: String, icon: String, in window: NSWindow, detail: String? = nil) {
+  func message(in window: NSWindow, playing: Bool, open: @escaping () -> Void) {
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now - lastMessage >= 5 else { return }
+    lastMessage = now
+    show(
+      "New message", icon: "bubble.left.fill", in: window,
+      detail: playing && window.isKeyWindow ? "Friends  ·  ⇧ Tab" : "Iris Games  ·  Open chat",
+      activate: open, interactive: !playing)
+  }
+
+  func show(
+    _ text: String, icon: String, in window: NSWindow, detail: String? = nil,
+    activate: (() -> Void)? = nil, interactive: Bool = false
+  ) {
     clearToast()
-    let content = Notice(text: text, icon: icon, detail: detail)
+    var content = Notice(text: text, icon: icon, detail: detail)
+    if let activate, interactive || !window.isKeyWindow {
+      content.activate = { [weak self] in
+        self?.clearToast()
+        activate()
+      }
+    }
     if window.isKeyWindow, let container = window.contentView {
       let view = NoticeView(rootView: content)
       view.sizingOptions = []
@@ -80,7 +108,7 @@ final class SessionNotices {
       container.addSubview(view)
       toast = view
     } else {
-      guard panel == nil else { return }
+
       float(content, screen: NSScreen.main, pinned: false)
     }
     let work = DispatchWorkItem { [weak self] in self?.clearToast() }
@@ -92,7 +120,6 @@ final class SessionNotices {
     guard session.pinned, !window.isKeyWindow, window.attachedSheet == nil,
       let status = session.status
     else { return }
-    clearToast()
     let notice = Notice(
       text: session.game.manifest.title, icon: "gamecontroller.fill", detail: status.label,
       activate: { [weak window] in
@@ -108,14 +135,16 @@ final class SessionNotices {
   }
 
   private func float(_ notice: Notice, screen: NSScreen?, pinned: Bool) {
-    if let view = panel?.contentView as? NSHostingView<Notice> {
+    if pinned, let view = panel?.contentView as? NSHostingView<Notice> {
       view.rootView = notice
       return
     }
     guard let screen else { return }
     let area = screen.visibleFrame
     let width: CGFloat = pinned ? 320 : 260
-    let frame = NSRect(x: area.maxX - width - 18, y: area.minY + 18, width: width, height: 66)
+    let frame = NSRect(
+      x: area.maxX - width - 18, y: area.minY + 18 + (!pinned && panel != nil ? 74 : 0),
+      width: width, height: 66)
     let panel = NSPanel(
       contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered, defer: false)
@@ -127,15 +156,16 @@ final class SessionNotices {
     panel.backgroundColor = .clear
     panel.hidesOnDeactivate = false
     panel.isMovableByWindowBackground = pinned
-    panel.ignoresMouseEvents = !pinned
+    panel.ignoresMouseEvents = notice.activate == nil
     let view = NoticeView(rootView: notice)
     view.sizingOptions = []
     panel.contentView = view
     panel.orderFrontRegardless()
-    self.panel = panel
+    if pinned { self.panel = panel } else { banner = panel }
   }
 
   func hidePanel() {
+    clearToast()
     panel?.orderOut(nil)
     panel = nil
   }
@@ -144,7 +174,8 @@ final class SessionNotices {
     dismissal = nil
     toast?.removeFromSuperview()
     toast = nil
-    if panel?.ignoresMouseEvents == true { hidePanel() }
+    banner?.orderOut(nil)
+    banner = nil
   }
   func endSession() {
     clearToast()

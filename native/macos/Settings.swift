@@ -9,6 +9,9 @@ struct Preferences: Decodable {
   var profiles: [GameProfile] = []
   var selected: String?
   var account: GameProfile? { profiles.first { $0.npub == selected } }
+  var show_presence = false
+  var disable_message_notices = false
+  var requests = "recent"
   var muted = false
   var disable_peers = false
   var mouse_sensitivity: Float = 1
@@ -19,6 +22,39 @@ final class GameSettings: ObservableObject {
     let prefs: Preferences?
     let warning, error: String?
   }
+  private struct SocialState: Decodable {
+    let threads: [Conversation]?
+    let connected: Bool?
+    let incoming, error: String?
+  }
+  @Published private(set) var conversations: [Conversation] = []
+  @Published private(set) var connected = false
+  @Published var socialError: String?
+  var openFriends: ((String?) -> Void)?
+  var onMessage: ((String) -> Void)?
+  private var polling: Timer?
+
+  @discardableResult func social(_ command: String) -> Bool {
+    guard let handle, let value = iris_friends_update(handle, command) else { return false }
+    let raw = takeString(value)
+    guard let snapshot = try? JSONDecoder().decode(SocialState.self, from: Data(raw.utf8)) else {
+      return false
+    }
+    socialError = snapshot.error
+    guard let threads = snapshot.threads else { return false }
+    connected = snapshot.connected == true
+    conversations = threads
+    if let sender = snapshot.incoming { onMessage?(sender) }
+    return true
+  }
+  func playedWith(_ roster: [PlayerView.Peer]) {
+    guard prefs.account != nil, prefs.requests != "friends", !roster.isEmpty,
+      let data = try? JSONEncoder().encode(roster.compactMap(\.pubkey)),
+      let keys = String(data: data, encoding: .utf8)
+    else { return }
+    social("played:" + keys)
+  }
+
   private let handle: UnsafeMutableRawPointer?
   @Published private(set) var prefs = Preferences()
   @Published var error: String?
@@ -39,7 +75,10 @@ final class GameSettings: ObservableObject {
     handle = iris_settings_open(Library.store.path, &failure)
     if let failure { error = takeString(failure) } else { update("") }
   }
-  deinit { if let handle { iris_settings_close(handle) } }
+  deinit {
+    polling?.invalidate()
+    if let handle { iris_settings_close(handle) }
+  }
 
   var rawHandle: UnsafeMutableRawPointer? { handle }
 
@@ -54,7 +93,21 @@ final class GameSettings: ObservableObject {
       return
     }
     error = state.warning
+    let changed =
+      self.prefs.selected != prefs.selected || self.prefs.show_presence != prefs.show_presence
+      || self.prefs.requests != prefs.requests
     self.prefs = prefs
+    if changed {
+      polling?.invalidate()
+      polling = nil
+      social("read")
+      if prefs.show_presence {
+        polling = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+          self?.social("poll")
+        }
+        polling?.tolerance = 0.1
+      }
+    }
   }
 }
 
@@ -125,6 +178,34 @@ struct SettingsView: View {
         } footer: {
           Text(
             "Keys stay in Keychain. Names are generated locally. Each profile has separate saves on this Mac."
+          )
+        }
+        Section {
+          Toggle(
+            "Share online presence",
+            isOn: Binding(
+              get: { settings.prefs.show_presence }, set: { _ in settings.update("presence") })
+          )
+          .disabled(settings.prefs.account == nil)
+          Picker(
+            "Message requests",
+            selection: Binding(
+              get: { settings.prefs.requests }, set: { settings.update("requests:" + $0) })
+          ) {
+            Text("Friends only").tag("friends")
+            Text("Recent players").tag("recent")
+            Text("Everyone").tag("everyone")
+          }
+          Toggle(
+            "Direct message alerts",
+            isOn: Binding(
+              get: { !settings.prefs.disable_message_notices },
+              set: { _ in settings.update("messages") }))
+        } header: {
+          Text("Privacy")
+        } footer: {
+          Text(
+            "Sign in to share online status publicly. Your game stays private. Recent players includes verified players from the last 7 days. Up to 10 silent requests, one per player."
           )
         }
         Section {

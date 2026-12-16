@@ -25,9 +25,14 @@ Choose **Explore** to fetch public listings. Type to search, then press Enter. P
 - **F11** toggles fullscreen. In a game, **F1** saves and returns to the library. Click to capture the mouse in games that request it. **Esc** releases it.
 - **F2** hosts the selected multiplayer game. Once connected, **F3** copies a private invitation. For local-only games, select the same installed game on the other computer, paste the invitation fragment and press Enter.
 - When you open an invite, choose **Join game** or press **J** to connect. **Esc** declines. Other players may see your IP address when you connect.
-- On a controller, use the D-pad and south button to select and play. The north button explores, west hosts, and Start leaves a game. The left stick maps to WASD, the right stick moves the camera, and the triggers map to mouse buttons.
+- On a controller, use the D-pad and south button to select and play. The north button explores, west hosts, and Start toggles the in-game overlay. The left stick maps to WASD, the right stick moves the camera, and the triggers map to mouse buttons.
 - **Settings** (F4) lets you switch saved profiles, sign out, create a local profile or import a key with **Paste secret key**. You can also toggle game sound and store peers.
-- **Chat** (F6) opens the public store lobby. Choose **Join online**, type a message and press Enter to send it. Esc leaves.
+- **Shift+Tab** opens the overlay. Use the mouse or arrows and Enter to choose an action. Esc resumes. On a controller use the D-pad and south button to choose, east to resume. Solo games pause, while multiplayer keeps running without sending game input.
+- **Controls** shows the bindings supplied by each game. Scroll or use the arrow buttons for long lists. In mouse-look games adjust sensitivity with − and +, or select the value to reset.
+- **Multiplayer** (F2 during play) lets you host, join from the clipboard, start a shared world, or browse open sessions. **Pin session** keeps the game title and player count visible when you switch apps. Click the card or a player-join alert to return to Multiplayer. Your desktop environment controls floating window placement.
+- **Messages** (F7) opens Friends & messages in the library or during play. Click a background message alert to open the conversation. In-game notifications stay out of the way of gameplay input.
+- **Settings → Privacy** controls public online presence, message requests, direct message alerts, and player join alerts.
+- **Lobby** (F6) opens the public store lobby. Choose **Join online**, type a message and press Enter to send it. Esc leaves.
 
 ## Optional app links
 

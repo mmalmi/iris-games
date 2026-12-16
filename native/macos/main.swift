@@ -16,6 +16,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var overlayKeys: Any?
   private var menuAccessory: NSTitlebarAccessoryViewController?
   private let notices = SessionNotices()
+  private let friends = FriendsPanel()
   private var padMenuHeld = false
   private var padTimer: Timer?
   private var lastButtons: UInt64 = 0
@@ -23,6 +24,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
     NSApp.appearance = NSAppearance(named: .darkAqua)
+    settings.openFriends = { [weak self] key in
+      guard let self else { return }
+      self.friends.show(self.settings, key: key)
+    }
+    settings.onMessage = { [weak self] key in
+      guard let self else { return }
+      self.notices.message(in: self.window, playing: self.player?.playing == true) { [weak self] in
+        self?.settings.openFriends?(key)
+      }
+    }
+    notices.openPlayers = { [weak self] in
+      guard let self, self.session?.status != nil else { return }
+      NSApp.activate()
+      if self.window.isMiniaturized { self.window.deminiaturize(nil) }
+      self.window.makeKeyAndOrderFront(nil)
+      self.openMultiplayer()
+    }
     buildMenu()
     window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1060, height: 670),
@@ -107,6 +125,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     command("Search Games", #selector(find), "f")
     command("Add Game Folder…", #selector(addFolder), "o")
+    command("Friends & Messages", #selector(openFriends), "j")
     command("Game Menu", #selector(gameMenu), "i")
     command("Multiplayer…", #selector(openMultiplayer), "")
     command("Copy Invite", #selector(copyInvite), "k")
@@ -179,7 +198,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     else { return }
     model.openFolder(in: window)
   }
+  @objc private func openFriends() { settings.openFriends?(nil) }
   @objc private func back() {
+    if friends.focused {
+      friends.close()
+      return
+    }
     guard window.attachedSheet == nil else { return }
     if player != nil { finish() } else { window.performClose(nil) }
   }
@@ -364,6 +388,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       guard let self, status != session.status else { return }
       let previous = session.status
       session.status = status
+      if status.connected { self.settings.playedWith(status.roster) }
       if !session.actions.contains(session.selected ?? .resume) { session.selected = nil }
       self.window.title = game.manifest.title + "    ·    " + status.label
       self.notices.update(
@@ -481,6 +506,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func windowDidExitFullScreen(_ notification: Notification) { session?.fullscreen = false }
   func windowWillExitFullScreen(_ notification: Notification) { player?.unlock() }
   func windowWillClose(_ notification: Notification) {
+    friends.close()
     endSession()
     player?.stop()
   }

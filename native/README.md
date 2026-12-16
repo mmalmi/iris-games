@@ -18,6 +18,16 @@ Settings also control game sound and store peer connections. With peers off the 
 
 Choose **Chat** and **Join online** to enter the public store lobby. Only sending a message shares your display name and text. Chat uses a temporary session key. Leaving closes the connection and clears the local conversation.
 
+## Friends and privacy
+
+Open **Friends & Messages** with ⌘J on Mac, **Messages** with F7 on Windows and Linux, or **Friends** on Android. On Mac you can pin the separate window above your game. On Windows and Linux the inbox opens inside the player. On Android the app can pin a running multiplayer session using picture-in-picture.
+
+**Public online presence** is off by default. Enabling it publishes a temporary messaging address and your online status, without your current game. Both players need to be online to chat. Your display name is generated from your profile. The native player keeps message bodies in memory for the current online session. Desktop saves contact decisions and recent-player times per profile. Android uses a temporary guest profile and goes offline when you leave the app.
+
+Choose **Friends only**, **Recent players** (default) or **Everyone** in Settings on Mac, Settings → Privacy on Windows and Linux, or Friends on Android. Friends only allows people you follow. On a temporary guest profile this blocks all new chats. Recent players allows a silent request from someone in a verified multiplayer session with you in the last seven days. Everyone accepts requests from other signed profiles as well. You can receive ten pending requests, up to ten per hour and one per sender per week. Accept a request to reply and allow alerts. Decline to silence that sender for a week.
+
+You can turn message and player-join alerts off separately. Click a desktop background banner to open the conversation or multiplayer controls. Banners during active desktop play pass clicks through to your game. Message previews stay inside the inbox. Android shows direct message alerts inside the app.
+
 ## Playing on Mac
 
 - Launch **Star Catch** offline or choose **Add game** to import a folder containing a game manifest, its module and declared assets. Installed games and solo saves stay in Application Support, keyed by game content.
@@ -26,11 +36,11 @@ Choose **Chat** and **Join online** to enter the public store lobby. Only sendin
 - Press **Shift+Tab**, click **Game menu** in the title bar or use the controller menu button to open the overlay. Solo games pause. Online sessions keep running. Use ↑ and ↓ then Return to choose an action, or Esc to resume. **Controls** shows the game's key bindings and mouse sensitivity when supported.
 - Use ⌃⌘F for full screen. Click inside the game to capture the mouse when supported. Esc releases it. ⌘W returns to the library.
 - A brief banner appears when players join, even while using another app. Turn it off in **Settings** under **Show player join notifications**. Choose **Multiplayer → Pin session** to keep the game title and player count visible when switching apps. Return to the game or unpin it from the floating panel.
-- **Open sessions**, **Live** and the **Recent activity** button show recent public activity. Refresh to fetch new events. Use the browser for watching, broadcasting, access-controlled play, private social features, shared saves and persistent world checkpoints. Native world sessions provide live synchronization and host handoff. Game and save data are local to each installation.
+- **Open sessions**, **Live** and the **Recent activity** button show recent public activity. Refresh to fetch new events. Use the browser for watching, broadcasting, audio and video calls, shared saves and persistent world checkpoints. Native world sessions provide live synchronization and host handoff. Game and save data are local to each installation.
 
 ## Playing on Android
 
-Play the bundled game offline, open a game link or import a folder using **Add game**. The store uses public relays, mirrors and peers. Select a multiplayer game and choose **Host** or **Join** to connect. Open the in-game menu to mute, copy a host invitation or exit. Solo saves live in private app storage. Removing the app removes those saves. Use the web player for profiles, chat and streams.
+Play the bundled game offline, open a game link or import a folder using **Add game**. The store uses public relays, mirrors and peers. Select a multiplayer game and choose **Host** or **Join** to connect. Open the in-game menu to mute, copy a host invitation or exit. Solo saves live in private app storage. Removing the app removes those saves. Use the web player for persistent profiles, public chat and streams.
 
 ## Building
 

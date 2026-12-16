@@ -100,7 +100,7 @@ impl JoinOptions {
     }
 }
 
-fn single_tag<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
+pub(crate) fn single_tag<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
     let mut hits = event
         .tags
         .iter()
@@ -294,7 +294,7 @@ impl AllowedPeers {
     }
 }
 
-fn extract_follows(event: &Event) -> Vec<String> {
+pub(crate) fn extract_follows(event: &Event) -> Vec<String> {
     let mut out = Vec::new();
     for tag in event.tags.iter().take(4000) {
         let slice = tag.as_slice();
@@ -321,6 +321,11 @@ pub(crate) async fn query_social_lists(authors: &[PublicKey], kinds: &[u16]) -> 
         .kinds(kinds.iter().map(|&k| Kind::from(k)))
         .authors(authors.to_vec())
         .limit((authors.len() * kinds.len()).max(2));
+    let filter = if kinds == [30315] {
+        filter.identifier("iris-games")
+    } else {
+        filter
+    };
     let mut tasks = FuturesUnordered::new();
     let max_per_relay = authors.len() * kinds.len() * 2 + 4;
     for url in crate::store::RELAYS {
@@ -331,7 +336,8 @@ pub(crate) async fn query_social_lists(authors: &[PublicKey], kinds: &[u16]) -> 
         for ev in events {
             let author = ev.pubkey.to_hex();
             let kind = ev.kind.as_u16();
-            if !kind_set.contains(&kind)
+            if (kind == 30315 && single_tag(&ev, "d") != Some("iris-games"))
+                || !kind_set.contains(&kind)
                 || !allowed_authors.contains(&author)
                 || ev.tags.len() > 4096
                 || ev.content.len() > 65_536
@@ -507,7 +513,7 @@ impl Publisher {
     }
 }
 
-async fn publish_event_to_relays(event: &Event) -> bool {
+pub(crate) async fn publish_event_to_relays(event: &Event) -> bool {
     let payload = json!(["EVENT", event]).to_string();
     let id = event.id.to_hex();
     let mut tasks = FuturesUnordered::new();
