@@ -243,6 +243,26 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
   const cache = new Map<string, Promise<Uint8Array>>()
   let remaining = sandboxLimits.total + 32 * 1024 * 1024
   let totalLookups = 4096
+  async function readCatalogBlock(hash: Uint8Array, limit: number, abort: AbortSignal) {
+    abort.throwIfAborted()
+    if (--totalLookups < 0) throw Error('Too many Haps blocks.')
+    const key = toHex(hash)
+    let pending = cache.get(key)
+    if (!pending) {
+      if (remaining < limit) throw Error('Haps payload too large.')
+      remaining -= limit
+      pending = fetchBlock(hash, limit, abort).then((bytes) => {
+        remaining += limit - bytes.length
+        return checked(hash, bytes, limit)
+      })
+      cache.set(key, pending)
+    }
+    // Retain small directory nodes, never a second copy of the game.
+    const data = await pending
+    if (data.length > 64 * 1024 && cache.get(key) === pending) cache.delete(key)
+    if (data.length > limit) throw Error('Oversized Haps block.')
+    return data
+  }
   function tree(limit: number, abort: AbortSignal, stepLookups = 64) {
     const readonly = async (): Promise<never> => {
       throw Error('Read-only catalog.')
@@ -255,23 +275,8 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
         async get(hash) {
           abort.throwIfAborted()
           // Count cache hits too, so repeated fanout links cannot expand forever.
-          if (--stepLookups < 0 || --totalLookups < 0) throw Error('Too many Haps blocks.')
-          const key = toHex(hash)
-          let pending = cache.get(key)
-          if (!pending) {
-            if (remaining < limit) throw Error('Haps payload too large.')
-            remaining -= limit
-            pending = fetchBlock(hash, limit, abort).then((bytes) => {
-              remaining += limit - bytes.length
-              return checked(hash, bytes, limit)
-            })
-            cache.set(key, pending)
-          }
-          // Retain small directory nodes, never a second copy of the game.
-          const data = await pending
-          if (data.length > 64 * 1024 && cache.get(key) === pending) cache.delete(key)
-          if (data.length > limit) throw Error('Oversized Haps block.')
-          return data
+          if (--stepLookups < 0) throw Error('Too many Haps blocks.')
+          return readCatalogBlock(hash, limit, abort)
         },
       },
     })
@@ -281,7 +286,18 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
     const entry = await tree(64 * 1024, abort).resolvePath(root, hapsBlockPath(hash), abort)
     if (!entry || (entry.type !== LinkType.Blob && entry.type !== LinkType.File))
       throw Error('Missing Haps block.')
-    const bytes = await tree(limit + 28, abort).get(entry.cid, { maxBytes: limit })
+    let bytes: Uint8Array | null
+    if (entry.type === LinkType.Blob) {
+      // Single unchunked catalog blob (including unencrypted Haps 0.1.37+ File tree nodes):
+      // read raw bytes directly so HashTree.get() never expands an inner File tree node.
+      const rawLimit = limit + (entry.cid.key ? 28 : 0)
+      const raw = await readCatalogBlock(entry.cid.hash, rawLimit, abort)
+      abort.throwIfAborted()
+      bytes = entry.cid.key ? await decryptObject(raw, entry.cid.key) : raw
+      if (bytes.byteLength > limit) throw Error('Oversized Haps block.')
+    } else {
+      bytes = await tree(limit + 28, abort).get(entry.cid, { maxBytes: limit })
+    }
     abort.throwIfAborted()
     if (!bytes) throw Error('Missing Haps file.')
     onChunk?.(bytes.byteLength)

@@ -440,4 +440,69 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn unencrypted_catalog_and_chunked_asset_round_trip() -> Result<()> {
+        let storage = Arc::new(MemoryStore::new());
+        let tree = HashTree::new(HashTreeConfig::new(storage.clone()).public());
+        let pak = vec![7u8; CHUNK * 2 + 1234];
+        let mut files = vec![];
+        for (path, data) in [
+            ("game.json", b"{}".to_vec()),
+            ("game.wasm", vec![1; 10]),
+            ("assets/pak0.pak", pak.clone()),
+        ] {
+            let (cid, size) = tree.put_file(&data).await?;
+            assert!(cid.key.is_none());
+            files.push(json!({"path":path,"size":size,"executable":false,"cid":cid.to_string()}));
+        }
+        let manifest = serde_json::to_vec(&json!({"schema":"haps.files.v1","files":files}))?;
+        let (manifest_cid, _) = tree.put_file(&manifest).await?;
+        let nhash = manifest_hash(&manifest_cid.to_string())?;
+
+        // Wrap every unencrypted inner block (including pak0.pak's unencrypted File tree node)
+        // in an unencrypted outer catalog directory under blobs/xx/yy/zzzz...
+        let mut by_prefix: BTreeMap<(String, String), Vec<DirEntry>> = BTreeMap::new();
+        for hash in storage.keys() {
+            let bytes = storage.get(&hash).await?.unwrap();
+            let hex = hex::encode(hash);
+            by_prefix
+                .entry((hex[..2].to_string(), hex[2..4].to_string()))
+                .or_default()
+                .push(
+                    DirEntry::from_cid(&hex[4..], &Cid::public(hash))
+                        .with_size(bytes.len() as u64)
+                        .with_link_type(LinkType::Blob),
+                );
+        }
+        let mut top_dirs: BTreeMap<String, Vec<DirEntry>> = BTreeMap::new();
+        for ((p1, p2), entries) in by_prefix {
+            let dir = tree.put_directory(entries).await?;
+            top_dirs
+                .entry(p1)
+                .or_default()
+                .push(DirEntry::from_cid(p2, &dir).with_link_type(LinkType::Dir));
+        }
+        let mut blob_entries = Vec::new();
+        for (p1, entries) in top_dirs {
+            let dir = tree.put_directory(entries).await?;
+            blob_entries.push(DirEntry::from_cid(p1, &dir).with_link_type(LinkType::Dir));
+        }
+        let blobs_dir = tree.put_directory(blob_entries).await?;
+        let root_dir = tree
+            .put_directory(vec![
+                DirEntry::from_cid("blobs", &blobs_dir).with_link_type(LinkType::Dir),
+            ])
+            .await?;
+        let payload = format!("htree://{}", manifest_hash(&root_dir.to_string())?);
+        let read = |hash: Hash, _limit| {
+            let store = storage.clone();
+            async move { store.get(&hash).await?.context("missing test block") }
+        };
+        let catalog = Catalog::new(read, Some(&payload))?;
+        let loaded = catalog.files(&nhash).await?;
+        assert_eq!(loaded["assets/pak0.pak"], pak);
+        assert_eq!(loaded["game.wasm"], vec![1; 10]);
+        Ok(())
+    }
 }

@@ -208,3 +208,66 @@ test('streams large multi-chunk sandbox .pak assets with SHA-256 verification an
   assert.deepEqual(result.get('assets/pak0.pak'), pak)
   assert.ok(progressCalls >= 3)
 })
+
+test('reads unencrypted Haps 0.1.37+ multi-chunk files through hapsPayloadReader without expanding inner tree nodes', async () => {
+  const store = new MemoryStore()
+  const tree = new HashTree({ store })
+  const pakSize = 4 * 1024 * 1024 + 1234
+  const pak = new Uint8Array(pakSize)
+  for (let i = 0; i < pakSize; i++) pak[i] = (i * 17 + 3) & 0xff
+  const gameJson = json({ engine: 'wasm-v1', title: 'Public', objective: 'Test', assets: ['assets/pak0.pak'] })
+  const gameWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])
+
+  const putUnencrypted = async (bytes: Uint8Array) => {
+    const { cid } = await tree.putFile(bytes, { unencrypted: true })
+    assert.equal(cid.key, undefined)
+    return toHex(cid.hash)
+  }
+  const files = [
+    { path: 'game.json', cid: await putUnencrypted(gameJson), size: gameJson.length, executable: false },
+    { path: 'game.wasm', cid: await putUnencrypted(gameWasm), size: gameWasm.length, executable: false },
+    { path: 'assets/pak0.pak', cid: await putUnencrypted(pak), size: pak.length, executable: false },
+  ]
+  const manifest = await putUnencrypted(json({ schema: 'haps.files.v1', files }))
+  const release = event({ schema: 'haps.release.v1', manifest, package: { target: 'iris-game-v1' } })
+
+  // Pack all unencrypted Haps blocks into an unencrypted outer catalog directory under blobs/xx/yy/...
+  const dirs = new Map<string, { name: string; cid: { hash: Uint8Array }; size: number; type: LinkType }[]>()
+  const addEntry = (path: string, entry: { cid: { hash: Uint8Array }; size: number; type: LinkType }) => {
+    const parts = path.split('/')
+    const name = parts.pop()!
+    const parent = parts.join('/')
+    if (!dirs.has(parent)) dirs.set(parent, [])
+    dirs.get(parent)!.push({ ...entry, name })
+  }
+  for (const hash of store.keys()) {
+    const bytes = (await store.get(hash))!
+    const hex = toHex(hash)
+    addEntry('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4), {
+      cid: { hash },
+      size: bytes.length,
+      type: LinkType.Blob,
+    })
+  }
+  let rootCid: { hash: Uint8Array } | undefined
+  for (const [path, links] of dirs) {
+    const result = await tree.putDirectory(links, { unencrypted: true })
+    if (!path) rootCid = result.cid
+    else addEntry(path, { cid: result.cid, size: result.size, type: LinkType.Dir })
+  }
+  assert.ok(rootCid)
+  const payload = 'htree://' + nhashEncode(rootCid)
+  const read = hapsPayloadReader(
+    payload,
+    async (hash, limit) => {
+      const bytes = await store.get(hash)
+      assert.ok(bytes && bytes.length <= limit)
+      return bytes
+    },
+    signal,
+  )
+  const result = await readHapsFiles(release, read, signal)
+  assert.equal(result.get('assets/pak0.pak')?.length, pakSize)
+  assert.deepEqual(result.get('assets/pak0.pak'), pak)
+  assert.deepEqual(result.get('game.wasm'), gameWasm)
+})
