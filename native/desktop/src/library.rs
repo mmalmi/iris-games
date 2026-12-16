@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use iris_games::{address::Address, app, package::Package};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -49,6 +50,7 @@ pub struct SessionIssue {
 
 struct Pending {
     request: Receiver<Result<Value>>,
+    address: String,
     search: String,
     host: bool,
 }
@@ -71,6 +73,7 @@ pub struct Library {
     history: Vec<NavEntry>,
     history_index: usize,
     cached_explore: Option<(String, Vec<Item>)>,
+    cached_pages: HashMap<String, (String, Vec<Item>)>,
 }
 
 fn builtin() -> Result<Package> {
@@ -172,6 +175,7 @@ impl Library {
             history: Vec::new(),
             history_index: 0,
             cached_explore: None,
+            cached_pages: HashMap::new(),
         };
         this.home()?;
         Ok(this)
@@ -504,16 +508,29 @@ impl Library {
         } else {
             (String::new(), text.to_lowercase())
         };
+        if !host
+            && !address.is_empty()
+            && !address.ends_with("/play")
+            && !address.contains('#')
+            && let Some((title, games)) = self.cached_pages.get(&address).cloned()
+        {
+            self.notice.clear();
+            self.query.clear();
+            self.push_entry(title, games, String::new());
+            return Ok(());
+        }
         let root = self.root.clone();
+        let req_address = address.clone();
         let (tx, request) = mpsc::channel();
         std::thread::Builder::new()
             .name("games-catalog".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let _ = tx.send(app::resolve(&address, &root));
+                let _ = tx.send(app::resolve(&req_address, &root));
             })?;
         self.pending = Some(Pending {
             request,
+            address,
             search,
             host,
         });
@@ -579,6 +596,15 @@ impl Library {
         }
         if pending.search.is_empty() && data["path"].as_str().unwrap_or_default().is_empty() {
             self.cached_explore = Some((title.clone(), games.clone()));
+        } else if !pending.address.is_empty()
+            && !pending.address.ends_with("/play")
+            && !pending.address.contains('#')
+        {
+            if self.cached_pages.len() >= 40 {
+                self.cached_pages.clear();
+            }
+            self.cached_pages
+                .insert(pending.address, (title.clone(), games.clone()));
         }
         self.push_entry(title, games, pending.search);
         Ok(None)
@@ -658,6 +684,7 @@ fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
     tx.send(Ok(json!({"id":package.id,"link":link,"session":session})))?;
     lib.pending = Some(Pending {
         request,
+        address: String::new(),
         search: String::new(),
         host: false,
     });
@@ -684,6 +711,7 @@ fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
         tx.send(Ok(json!({"id":package.id,"link":link,"session":mode})))?;
         lib.pending = Some(Pending {
             request,
+            address: String::new(),
             search: String::new(),
             host: false,
         });
@@ -713,6 +741,7 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
     })))?;
     lib.pending = Some(Pending {
         request,
+        address: String::new(),
         search: String::new(),
         host: false,
     });
@@ -734,6 +763,7 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
     })))?;
     lib.pending = Some(Pending {
         request: request2,
+        address: "npub1a".into(),
         search: String::new(),
         host: false,
     });

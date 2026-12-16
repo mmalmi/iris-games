@@ -12,6 +12,7 @@ import android.widget.*;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Locale;
 import java.io.*;
 import java.util.concurrent.*;
@@ -43,6 +44,7 @@ public final class Library extends Activity {
     private int historyIndex = -1;
     private JSONObject cachedStore;
     private JSONObject cachedLibrary;
+    private final HashMap<String, JSONObject> cachedPages = new HashMap<>();
     private TextView noMatch;
     private String filter = "";
     private Ui ui;
@@ -305,6 +307,13 @@ public final class Library extends Activity {
     }
     private void lookup(String address) {
         if (address.length() > 1024) { ui.toast("Address too long"); return; }
+        if (!address.isEmpty() && !address.endsWith("/play") && !address.contains("#")) {
+            JSONObject cached = cachedPages.get(address);
+            if (cached != null) {
+                pushNav(true, cached);
+                return;
+            }
+        }
         run(true, address.isEmpty() ? "Couldn’t load the store. Check your connection." :
             "Couldn’t open this game link. Check the link and try again.",
             () -> Imports.request(this, "resolve", address));
@@ -353,7 +362,14 @@ public final class Library extends Activity {
             return;
         }
         if (!browse) cachedLibrary = data;
-        else if (data.optString("path", "").isEmpty()) cachedStore = data;
+        else {
+            String path = data.optString("path", "");
+            if (path.isEmpty()) cachedStore = data;
+            else {
+                if (cachedPages.size() >= 40) cachedPages.clear();
+                cachedPages.put(path, data);
+            }
+        }
         pushNav(browse, data);
     }
     private void renderList(boolean browse, JSONObject data) throws Exception {

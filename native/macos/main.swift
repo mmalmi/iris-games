@@ -223,8 +223,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return
     }
     guard count > 0 else { return }
-    if buttons & (1 << 16) != 0 { model.selected = max(0, model.selected - 1) }
-    if buttons & (1 << 17) != 0 { model.selected = min(count - 1, model.selected + 1) }
+    if buttons & (1 << 16) != 0 { model.moveSelection(-1, count: count) }
+    if buttons & (1 << 17) != 0 { model.moveSelection(1, count: count) }
     if buttons & (1 << 4) != 0 && pad.buttonA.isPressed {
       let i = min(count - 1, model.selected)
       if model.page != nil {

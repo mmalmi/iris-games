@@ -41,13 +41,28 @@ private struct ScrollPositionBridge: NSViewRepresentable {
     func restore(_ y: CGFloat) {
       guard let sv = scrollView else { return }
       restoring = true
+      let target = max(0, y)
+      let apply: (NSScrollView) -> CGFloat = { scrollView in
+        scrollView.documentView?.layoutSubtreeIfNeeded()
+        scrollView.contentView.layoutSubtreeIfNeeded()
+        let maxY = max(0, (scrollView.documentView?.bounds.height ?? 0) - scrollView.contentView.bounds.height)
+        let clamped = min(target, maxY)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: clamped))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        return maxY
+      }
       DispatchQueue.main.async { [weak self, weak sv] in
         guard let self, let sv else { return }
-        let maxY = max(0, (sv.documentView?.bounds.height ?? 0) - sv.contentView.bounds.height)
-        let clamped = min(max(0, y), maxY)
-        sv.contentView.scroll(to: NSPoint(x: 0, y: clamped))
-        sv.reflectScrolledClipView(sv.contentView)
-        self.restoring = false
+        let maxY = apply(sv)
+        if target > 0 && maxY + 2 < target {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self, weak sv] in
+            guard let self, let sv else { return }
+            _ = apply(sv)
+            self.restoring = false
+          }
+        } else {
+          self.restoring = false
+        }
       }
     }
 
@@ -242,19 +257,24 @@ struct LibraryView: View {
               onScroll: { model.updateScrollY($0) }
             )
           )
-        }.onChange(of: model.selected) { _, i in reader.scrollTo(i) }
+        }.onChange(of: model.selectionScrollTick) { _, _ in reader.scrollTo(model.selected) }
       }
     }
     .background(night.ignoresSafeArea()).foregroundStyle(.white).preferredColorScheme(.dark)
     .buttonStyle(.plain)
     .sheet(isPresented: $settings.presented) { SettingsView(settings: settings) }
     .task(id: model.page?.path) {
-      listingSessions = []
       guard let page = model.page,
         let path = page.path,
         let game = model.listings.first(where: { $0.path == path })
-      else { return }
+      else {
+        listingSessions = []
+        return
+      }
       let title = game.title
+      let cached = model.cachedSessions(for: path, title: title)
+      listingSessions = cached.items
+      if cached.fetched { return }
       let found: [Activity] = await withCheckedContinuation { cont in
         Library.worker.async {
           let result = try? Library.request("resolve", "#/activity")
@@ -269,6 +289,7 @@ struct LibraryView: View {
         }
       }
       if !Task.isCancelled && model.page?.path == path {
+        model.cacheSessions(found, for: path)
         listingSessions = found
       }
     }
@@ -419,7 +440,7 @@ struct LibraryView: View {
           .lineLimit(2)
         HStack {
           Button {
-            model.load(String(game.path.prefix(63)), label: "Loading \(game.publisher)…")
+            model.openPublisher(String(game.path.prefix(63)), name: game.publisher)
           } label: {
             Label(game.publisher, systemImage: "person.crop.circle.fill").lineLimit(1)
           }.help("View publisher")

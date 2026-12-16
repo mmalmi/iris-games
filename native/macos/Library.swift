@@ -146,6 +146,7 @@ final class Library: ObservableObject {
   @Published var join: (Game, String)?
   @Published var active: Game?
   @Published var selected = 0
+  @Published private(set) var selectionScrollTick = 0
   var onPlay: ((Game, String) -> Void)?
   private var requestID = UUID()
   private var openingFolder = false
@@ -153,8 +154,54 @@ final class Library: ObservableObject {
   private var history: [NavEntry] = []
   private var historyIndex = -1
   private var cachedStore: Response?
-  private var cachedActivity: Response?
+  private(set) var cachedActivity: Response?
+  private var cachedPages: [String: Response] = [:]
+  private var cachedListingSessions: [String: [Activity]] = [:]
   private let maxHistory = 40
+
+  func moveSelection(_ delta: Int, count: Int) {
+    guard count > 0 else { return }
+    selected = min(max(0, selected + delta), count - 1)
+    selectionScrollTick &+= 1
+  }
+
+  func cachedSessions(for path: String, title: String) -> (items: [Activity], fetched: Bool) {
+    if let exact = cachedListingSessions[path] {
+      return (exact, true)
+    }
+    if let activity = cachedActivity?.activity {
+      let now = UInt64(Date().timeIntervalSince1970)
+      let open = activity.filter { item in
+        item.kind == "session" && item.expires > now
+          && (item.url?.hasPrefix("https://games.iris.to/") == true)
+          && (item.title.caseInsensitiveCompare(title) == .orderedSame
+            || item.url?.contains(path) == true)
+      }
+      return (open, false)
+    }
+    return ([], false)
+  }
+
+  func cacheSessions(_ items: [Activity], for path: String) {
+    if cachedListingSessions.count >= 40, cachedListingSessions[path] == nil,
+      let first = cachedListingSessions.keys.first
+    {
+      cachedListingSessions.removeValue(forKey: first)
+    }
+    cachedListingSessions[path] = items
+  }
+
+  func openPublisher(_ npub: String, name: String) {
+    guard active == nil else { return }
+    if let cached = cachedPages[npub] {
+      requestID = UUID()
+      busy = nil
+      error = nil
+      pushEntry(showingStore: true, section: "", page: cached)
+      return
+    }
+    load(npub, label: "Loading \(name)…")
+  }
 
   var currentScrollY: CGFloat {
     guard historyIndex >= 0 && historyIndex < history.count else { return 0 }
@@ -271,6 +318,7 @@ final class Library: ObservableObject {
 
   func showActivity(_ filter: String, refresh: Bool = false) {
     guard active == nil else { return }
+    if refresh { cachedListingSessions.removeAll() }
     if !refresh, let cached = cachedActivity {
       pushEntry(showingStore: false, section: filter, page: cached)
       return
@@ -483,6 +531,13 @@ final class Library: ObservableObject {
             self.cachedActivity = result
           } else if input.isEmpty && (result.path ?? "").isEmpty {
             self.cachedStore = result
+          } else if !input.isEmpty && !input.hasSuffix("/play") {
+            if self.cachedPages.count >= 40, self.cachedPages[input] == nil,
+              let first = self.cachedPages.keys.first
+            {
+              self.cachedPages.removeValue(forKey: first)
+            }
+            self.cachedPages[input] = result
           }
           let nextStore = result.activity == nil
           if replaceCurrent && self.historyIndex >= 0 && self.historyIndex < self.history.count {
