@@ -13,10 +13,40 @@ use std::time::{Duration, Instant};
 
 // HUD colors are ABGR.
 const LIME: u32 = 0xff78ffd5;
+const GOOD: u32 = 0xffa2f5a8;
+const WARN: u32 = 0xff24bffb;
+const BAD: u32 = 0xff7171f8;
 const INK: u32 = 0xff1a0d0b;
 const PANEL: u32 = 0xfa2a1816;
 const WHITE: u32 = 0xfffffafa;
 const MUTED: u32 = 0xffd8c6c2;
+
+fn latency_color(rtt_ms: Option<u32>, direct: Option<bool>) -> u32 {
+    if let Some(rtt) = rtt_ms {
+        if rtt < 50 {
+            GOOD
+        } else if rtt <= 120 {
+            WARN
+        } else {
+            BAD
+        }
+    } else if direct == Some(false) {
+        WARN
+    } else {
+        GOOD
+    }
+}
+
+fn format_link_stat(rtt_ms: Option<u32>, direct: Option<bool>) -> Option<String> {
+    match (rtt_ms, direct) {
+        (Some(ms), Some(is_direct)) => {
+            Some(format!("{ms} ms · {}", if is_direct { "Direct" } else { "Relay" }))
+        }
+        (Some(ms), None) => Some(format!("{ms} ms")),
+        (None, Some(is_direct)) => Some(if is_direct { "Direct" } else { "Relay" }.into()),
+        (None, None) => None,
+    }
+}
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -516,6 +546,23 @@ impl Painter<'_, '_> {
                     end_x -= 38.;
                     self.p.text(end_x, t + 5., 13., MUTED, "Host", 38.);
                 }
+                if let Some(stat) = format_link_stat(player.rtt_ms, player.direct) {
+                    let stat_w = (stat
+                        .chars()
+                        .map(|ch| self.p.font.metrics(ch, 12.).advance_width)
+                        .sum::<f32>()
+                        + 12.)
+                        .min(130.);
+                    end_x -= stat_w;
+                    self.p.text(
+                        end_x,
+                        t + 5.,
+                        12.,
+                        latency_color(player.rtt_ms, player.direct),
+                        &stat,
+                        stat_w,
+                    );
+                }
                 if player.is_self && player.name != "You" {
                     end_x -= 34.;
                     self.p.text(end_x, t + 5., 13., LIME, "You", 34.);
@@ -724,14 +771,20 @@ pub fn draw(
             if status.is_some() { LIME } else { MUTED },
             4,
         );
-        painter.p.text(
-            margin + 21.,
-            top,
-            14.,
-            WHITE,
-            &status.map(label).unwrap_or_else(|| "Paused".into()),
-            side - 13.,
-        );
+        let subtitle = match status {
+            Some(s) => {
+                let mut text = label(s);
+                if s.connected
+                    && let Some(stat) = format_link_stat(s.rtt_ms, s.direct)
+                {
+                    text.push_str("  ·  ");
+                    text.push_str(&stat);
+                }
+                text
+            }
+            None => "Paused".into(),
+        };
+        painter.p.text(margin + 21., top, 14., WHITE, &subtitle, side - 13.);
         top += 29.;
         for (action, title, hint) in actions {
             if action == Action::Library {
@@ -823,15 +876,31 @@ pub fn draw(
         }
         p = painter.p;
     } else if lib.settings.prefs.show_fps && game.fps > 0 {
-        let label = format!("{} FPS", game.fps);
-        let width = label
+        let fps_label = format!("{} FPS", game.fps);
+        let net_stat = status
+            .filter(|s| s.connected)
+            .and_then(|s| format_link_stat(s.rtt_ms, s.direct).map(|text| (text, latency_color(s.rtt_ms, s.direct))));
+        let fps_w = fps_label
             .chars()
             .map(|ch| font.metrics(ch, 12.).advance_width)
             .sum::<f32>()
-            .max(46.)
-            + 14.;
+            .max(46.);
+        let sep_w = if net_stat.is_some() { 14. } else { 0. };
+        let stat_w = net_stat
+            .as_ref()
+            .map(|(text, _)| {
+                text.chars()
+                    .map(|ch| font.metrics(ch, 12.).advance_width)
+                    .sum::<f32>()
+            })
+            .unwrap_or(0.);
+        let width = fps_w + sep_w + stat_w + 14.;
         p.card([8., 8., width, 22.], 0xc9190b08, 6);
-        p.strong(15., 12., 12., WHITE, &label, width - 10.);
+        p.strong(15., 12., 12., WHITE, &fps_label, fps_w + 4.);
+        if let Some((text, color)) = net_stat {
+            p.text(15. + fps_w + 4., 12., 12., MUTED, "·", 10.);
+            p.strong(15. + fps_w + sep_w, 12., 12., color, &text, stat_w + 4.);
+        }
     }
     if let Some((text, end)) = &ui.toast {
         if *end > Instant::now() {

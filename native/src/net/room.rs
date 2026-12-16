@@ -53,6 +53,11 @@ struct Peer {
     codec: Codec,
     pubkey: Option<String>,
     proof: Option<Event>,
+    rtt_ms: Option<u32>,
+    direct: Option<bool>,
+    ping_seq: u32,
+    pending_ping: Option<(u32, Instant)>,
+    last_ping: Option<Instant>,
 }
 
 fn xonly_addr(key: PeerIdentity) -> String {
@@ -202,8 +207,20 @@ impl<'a> Room<'a> {
     }
 
     fn sync_roster(&self) {
+        let host_rtt = self.peers.first().and_then(|p| p.rtt_ms);
+        let host_direct = self.peers.first().and_then(|p| p.direct);
         let peers = if self.host.is_some() && self.world.is_none() {
-            self.client_roster.values().cloned().collect()
+            self.client_roster
+                .values()
+                .cloned()
+                .map(|mut info| {
+                    if info.peer_id == 0 {
+                        info.rtt_ms = host_rtt;
+                        info.direct = host_direct;
+                    }
+                    info
+                })
+                .collect()
         } else {
             self.peers
                 .iter()
@@ -212,14 +229,63 @@ impl<'a> Room<'a> {
                     name: peer_display_name(p.id, p.pubkey.as_deref(), false),
                     pubkey: p.pubkey.clone(),
                     is_host: false,
+                    rtt_ms: p.rtt_ms,
+                    direct: p.direct,
                 })
                 .collect()
         };
         let count = self.peers.len() as u32;
+        let (rtt_ms, direct) = if self.peers.is_empty() {
+            (None, None)
+        } else {
+            let max_rtt = self.peers.iter().filter_map(|p| p.rtt_ms).max();
+            let all_direct = self
+                .peers
+                .iter()
+                .all(|p| p.direct.is_some())
+                .then(|| self.peers.iter().all(|p| p.direct == Some(true)));
+            (max_rtt, all_direct)
+        };
         self.status.send_modify(|s| {
             s.peer_count = count;
+            s.rtt_ms = rtt_ms;
+            s.direct = direct;
             s.peers = peers;
         });
+    }
+
+    async fn send_ping(&mut self, index: usize) {
+        let now = Instant::now();
+        let (key, seq) = {
+            let peer = &mut self.peers[index];
+            peer.ping_seq = peer.ping_seq.wrapping_add(1);
+            peer.pending_ping = Some((peer.ping_seq, now));
+            peer.last_ping = Some(now);
+            (peer.key, peer.ping_seq)
+        };
+        self.control(key, PING, &seq.to_le_bytes()).await;
+    }
+
+    fn accept_pong(&mut self, index: usize, body: &[u8]) -> bool {
+        let peer = &mut self.peers[index];
+        let Some((expected_seq, sent_at)) = peer.pending_ping else {
+            return false;
+        };
+        if body.len() >= 4 {
+            let seq = u32::from_le_bytes(body[..4].try_into().unwrap());
+            if seq != expected_seq {
+                return false;
+            }
+        }
+        let next = (sent_at.elapsed().as_secs_f64() * 1000.0)
+            .round()
+            .clamp(0.0, 9999.0) as u32;
+        peer.pending_ping = None;
+        if peer.rtt_ms == Some(next) {
+            return false;
+        }
+        peer.rtt_ms = Some(next);
+        true
     }
 
     async fn send_roster_to(&self, to: PeerIdentity) {
@@ -279,6 +345,9 @@ impl<'a> Room<'a> {
         welcome[..2].copy_from_slice(&peer_id.to_le_bytes());
         welcome[2..].copy_from_slice(&self.status.borrow().seed.to_le_bytes());
         self.control(key, WELCOME, &welcome).await;
+        if existing.is_none() {
+            self.send_ping(idx).await;
+        }
         if self.world.is_none() {
             self.send_roster_to(key).await;
             self.broadcast_roster().await;
@@ -362,8 +431,10 @@ impl<'a> Room<'a> {
                     if self.peers.len() >= MAX_MESH_PEERS || self.next_id == u16::MAX {
                         return Ok(());
                     }
+                    let idx = self.peers.len();
                     self.add(from.unwrap(), self.next_id, None)?;
                     self.next_id += 1;
+                    self.send_ping(idx).await;
                     self.try_direct().await;
                 }
                 if kind == HELLO || index.is_none() {
@@ -423,9 +494,12 @@ impl<'a> Room<'a> {
                                 name: "Host".into(),
                                 pubkey: None,
                                 is_host: true,
+                                rtt_ms: None,
+                                direct: None,
                             },
                         );
                         self.add(host, 0, None)?;
+                        self.send_ping(0).await;
                         self.status.send_modify(|s| {
                             s.peer_id = assigned as u32;
                             s.seed = seed;
@@ -542,7 +616,15 @@ impl<'a> Room<'a> {
         self.peers[index].seen = Instant::now();
         match kind {
             LEAVE => self.remove(index).await?,
-            PING if self.host.is_none() => self.control(key, PONG, &[]).await,
+            PING => {
+                let echo = &body[..body.len().min(8)];
+                self.control(key, PONG, echo).await;
+            }
+            PONG => {
+                if self.accept_pong(index, body) {
+                    self.sync_roster();
+                }
+            }
             ROSTER
                 if self.host.is_some()
                     && self.world.is_none()
@@ -558,6 +640,8 @@ impl<'a> Room<'a> {
                             name: format!("Guest {pid}"),
                             pubkey: None,
                             is_host: false,
+                            rtt_ms: None,
+                            direct: None,
                         });
                     }
                 }
@@ -592,6 +676,8 @@ impl<'a> Room<'a> {
                                 name: peer_display_name(pid, Some(&pk), is_host),
                                 pubkey: Some(pk),
                                 is_host,
+                                rtt_ms: None,
+                                direct: None,
                             },
                         );
                         self.sync_roster();
@@ -661,6 +747,11 @@ impl<'a> Room<'a> {
             codec: Codec::default(),
             pubkey,
             proof: None,
+            rtt_ms: None,
+            direct: None,
+            ping_seq: 0,
+            pending_ping: None,
+            last_ping: None,
         });
         self.sync_roster();
         Ok(())
@@ -800,13 +891,12 @@ impl<'a> Room<'a> {
                     }
                 }
             }
-            if self
-                .last_hello
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
-            {
-                self.last_hello = Some(Instant::now());
-                for peer in &self.peers {
-                    self.control(peer.key, PING, &[]).await;
+            for i in 0..self.peers.len() {
+                if self.peers[i]
+                    .last_ping
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                {
+                    self.send_ping(i).await;
                 }
             }
             return Ok(());
@@ -877,22 +967,36 @@ impl<'a> Room<'a> {
                 !waiting || self.started.elapsed() < Duration::from_secs(22),
                 "Host is not reachable anymore. The session may have ended."
             );
-            let interval = Duration::from_millis(if waiting { 500 } else { 2000 });
-            if self.last_hello.is_none_or(|t| t.elapsed() >= interval) {
-                self.last_hello = Some(Instant::now());
-                if waiting && let Some(proof) = self.last_auth_proof.clone() {
-                    self.control(host, AUTH_PROOF, &proof).await;
-                } else {
-                    let body = if waiting {
-                        self.world
+            if waiting {
+                if self
+                    .last_hello
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                {
+                    self.last_hello = Some(Instant::now());
+                    if let Some(proof) = self.last_auth_proof.clone() {
+                        self.control(host, AUTH_PROOF, &proof).await;
+                    } else {
+                        let body = self
+                            .world
                             .as_ref()
                             .map(|w| w.local.as_bytes())
-                            .unwrap_or_default()
-                    } else {
-                        &[]
-                    };
-                    self.control(host, if waiting { HELLO } else { PING }, body)
-                        .await;
+                            .unwrap_or_default();
+                        self.control(host, HELLO, body).await;
+                    }
+                }
+            } else if self.peers[0]
+                .last_ping
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                self.send_ping(0).await;
+            }
+        } else if self.world.as_ref().is_none_or(|w| w.elected) {
+            for i in 0..self.peers.len() {
+                if self.peers[i]
+                    .last_ping
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                {
+                    self.send_ping(i).await;
                 }
             }
         }
@@ -923,16 +1027,23 @@ impl<'a> Room<'a> {
         if !self.peers.is_empty()
             && self
                 .last_snapshot
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
         {
             self.last_snapshot = Some(Instant::now());
             if let Ok(links) = self.endpoint.peers().await {
                 let mut routes = Vec::new();
-                for peer in &self.peers {
+                let mut changed = Vec::new();
+                for (i, peer) in self.peers.iter_mut().enumerate() {
                     let transport = links
                         .iter()
                         .find(|p| p.connected && p.pubkey_bytes() == peer.key.pubkey_bytes())
                         .and_then(|p| p.transport_type.as_deref());
+                    let is_direct = matches!(transport, Some("webrtc" | "udp" | "tcp"));
+                    if peer.direct != Some(is_direct) {
+                        let had_direct = peer.direct.is_some();
+                        peer.direct = Some(is_direct);
+                        changed.push((i, had_direct));
+                    }
                     let label = match transport {
                         Some("webrtc") => "WebRTC",
                         Some("udp") => "UDP",
@@ -943,7 +1054,16 @@ impl<'a> Room<'a> {
                         routes.push(label);
                     }
                 }
-                self.status.send_modify(|s| s.detail = routes.join(" + "));
+                let detail = routes.join(" + ");
+                self.status.send_modify(|s| s.detail = detail);
+                if !changed.is_empty() {
+                    self.sync_roster();
+                    for (i, had_direct) in changed {
+                        if had_direct {
+                            self.send_ping(i).await;
+                        }
+                    }
+                }
             }
         }
         Ok(())

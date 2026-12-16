@@ -146,17 +146,23 @@ final class PlayerView: NSView {
     let name: String
     let pubkey: String?
     let isHost: Bool
+    let rttMs: Int?
+    let direct: Bool?
     var id: Int { peerId }
   }
   struct SessionPlayer: Decodable, Equatable {
     let name: String
     let isSelf, isHost, checked: Bool
+    let rttMs: Int?
+    let direct: Bool?
     let avatar: String?
   }
   struct Multiplayer: Decodable, Equatable {
     let detail, invite, access, worldMode: String
     let connected, listed, world: Bool
     let peers, maxPlayers, role: Int
+    let rttMs: Int?
+    let direct: Bool?
     let roster: [Peer]
     let playerRows: [SessionPlayer]?
     var canInvite: Bool { connected && (role == 1 || world || invite.hasPrefix("#world=")) }

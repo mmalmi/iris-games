@@ -46,6 +46,10 @@ pub struct PeerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pubkey: Option<String>,
     pub is_host: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +66,8 @@ pub struct Status {
     pub seed: u32,
     pub invite: String,
     pub detail: String,
+    pub rtt_ms: Option<u32>,
+    pub direct: Option<bool>,
     pub peers: Vec<PeerInfo>,
     pub error: Option<String>,
 }
@@ -192,6 +198,8 @@ impl Session {
             invite: world.invite.clone(),
             connected: false,
             detail: "Finding world peers…".into(),
+            rtt_ms: None,
+            direct: None,
             peers: Vec::new(),
             error: None,
         };
@@ -253,6 +261,8 @@ impl Session {
             } else {
                 "Connecting…".into()
             },
+            rtt_ms: None,
+            direct: None,
             peers: Vec::new(),
             error: None,
         };
@@ -284,6 +294,8 @@ impl Session {
             invite: fragment.to_owned(),
             connected: false,
             detail: "Connecting…".to_string(),
+            rtt_ms: None,
+            direct: None,
             peers: Vec::new(),
             error: None,
         };

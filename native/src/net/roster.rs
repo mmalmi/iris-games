@@ -31,6 +31,10 @@ pub struct PlayerRow {
     pub is_self: bool,
     pub is_host: bool,
     pub checked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
     #[serde(serialize_with = "picture")]
     pub avatar: Option<Arc<Avatar>>,
 }
@@ -120,7 +124,12 @@ impl Roster {
         }
         let mut authors = Vec::new();
         let mut cache = self.cache.lock().unwrap();
-        let mut row = |key: Option<PublicKey>, name: String, is_self, is_host| {
+        let mut row = |key: Option<PublicKey>,
+                       name: String,
+                       is_self,
+                       is_host,
+                       rtt_ms: Option<u32>,
+                       direct: Option<bool>| {
             if let Some(key) = key {
                 authors.push(key);
             }
@@ -130,6 +139,8 @@ impl Roster {
                 is_self,
                 is_host,
                 checked: is_self && key.is_some(),
+                rtt_ms,
+                direct,
                 avatar: profile.and_then(|p| p.avatar.clone()),
             }
         };
@@ -140,13 +151,22 @@ impl Roster {
                 .unwrap_or_else(|| "You".into()),
             true,
             status.role == 1,
+            None,
+            None,
         )];
         for peer in status.peers.iter().take(super::MAX_PEERS) {
             let key = peer
                 .pubkey
                 .as_deref()
                 .and_then(|s| PublicKey::from_hex(s).ok());
-            rows.push(row(key, peer.name.clone(), false, peer.is_host));
+            rows.push(row(
+                key,
+                peer.name.clone(),
+                false,
+                peer.is_host,
+                peer.rtt_ms,
+                peer.direct,
+            ));
         }
         authors.sort_unstable();
         authors.dedup();
@@ -335,6 +355,8 @@ mod tests {
                 name: "Guest 1".into(),
                 pubkey: None,
                 is_host: false,
+                rtt_ms: Some(14),
+                direct: Some(true),
             }],
             access: "link".into(),
             listed: false,
@@ -343,6 +365,8 @@ mod tests {
             seed: 0,
             invite: String::new(),
             detail: String::new(),
+            rtt_ms: Some(14),
+            direct: Some(true),
             error: None,
         };
         let guest = Roster::new(None, tokio::runtime::Handle::current());

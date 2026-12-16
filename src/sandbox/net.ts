@@ -65,6 +65,13 @@ export type ConnectedPeer = {
   peerId: number
   pubkey?: string
   isHost?: boolean
+  rttMs?: number
+  direct?: boolean
+}
+
+export type NetLinkStats = {
+  rttMs?: number
+  direct?: boolean
 }
 
 export class AuthRequiredError extends Error {
@@ -96,6 +103,7 @@ export type NetSession = {
   sendOutbox(messages: NetOutMessage[] | ArrayBuffer): void
   sendChat?(text: string, displayName?: string): SessionChatMessage | null
   sendVoice?(opusBytes: Uint8Array, seq: number, timestampMs: number): void
+  getLinkStats?(): NetLinkStats
   close(): void
 }
 
@@ -180,6 +188,79 @@ export function wrapPacket(tag: Uint8Array, type: number, body?: Uint8Array): Ui
   out[16] = type
   if (body) out.set(body, 17)
   return out
+}
+
+export type PingTracker = {
+  seq: number
+  pendingSeq?: number
+  pendingAt?: number
+  lastSentAt: number
+  rttMs?: number
+}
+
+export function createPingTracker(): PingTracker {
+  return { seq: 0, lastSentAt: 0 }
+}
+
+export function encodePingBody(seq: number): Uint8Array {
+  const out = new Uint8Array(4)
+  new DataView(out.buffer).setUint32(0, seq >>> 0, true)
+  return out
+}
+
+export function decodePingSeq(body: Uint8Array): number | undefined {
+  if (body.byteLength < 4) return undefined
+  return new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(0, true)
+}
+
+export function pongEchoBody(body: Uint8Array): Uint8Array | undefined {
+  return body.byteLength > 0 ? body.subarray(0, Math.min(8, body.byteLength)) : undefined
+}
+
+export function sendPingProbe(
+  tracker: PingTracker,
+  link: RawLink | undefined,
+  addr: string,
+  tag: Uint8Array,
+  now: number,
+) {
+  if (!link || !addr) return
+  const seq = (tracker.seq + 1) >>> 0
+  tracker.seq = seq
+  tracker.pendingSeq = seq
+  tracker.pendingAt = now
+  tracker.lastSentAt = now
+  link.send(addr, wrapPacket(tag, TYPE_PING, encodePingBody(seq)))
+}
+
+export function acceptPongProbe(tracker: PingTracker, body: Uint8Array, now: number): boolean {
+  if (tracker.pendingAt === undefined) return false
+  const seq = decodePingSeq(body)
+  if (seq !== undefined && tracker.pendingSeq !== undefined && seq !== tracker.pendingSeq) return false
+  const next = Math.max(0, Math.min(9999, Math.round(now - tracker.pendingAt)))
+  tracker.pendingAt = undefined
+  tracker.pendingSeq = undefined
+  if (tracker.rttMs === next) return false
+  tracker.rttMs = next
+  return true
+}
+
+export function summarizeLinkStats(peers: ReadonlyArray<{ rttMs?: number; direct?: boolean }>): NetLinkStats {
+  if (peers.length === 0) return {}
+  let maxRtt: number | undefined
+  let allHaveDirect = true
+  let allDirect = true
+  for (const p of peers) {
+    if (p.rttMs !== undefined) {
+      maxRtt = maxRtt === undefined ? p.rttMs : Math.max(maxRtt, p.rttMs)
+    }
+    if (p.direct === undefined) allHaveDirect = false
+    else if (!p.direct) allDirect = false
+  }
+  return {
+    ...(maxRtt !== undefined ? { rttMs: maxRtt } : {}),
+    ...(allHaveDirect ? { direct: allDirect } : {}),
+  }
 }
 
 type PendingFrag = {
@@ -333,6 +414,8 @@ export type RawLink = {
   peerFull?: string
   rememberPeerFull?(peerFull: string): void
   tryDirect?(targetPeerFull?: string): void
+  isDirect?(addr: string): boolean
+  setDirectListener?(listener: ((addr: string, direct: boolean) => void) | undefined): void
   send(dstAddr: string, data: Uint8Array): void
   close(): void
 }
@@ -361,6 +444,7 @@ export async function createFipsLink(
   const knownFullKeys = new Map<string, string>()
   const directConnectedPeers = new Set<string>()
   const dialAfterByPeer = new Map<string, number>()
+  let directListener: ((addr: string, direct: boolean) => void) | undefined
 
   if (hostPeerFull && /^0[23][0-9a-f]{64}$/.test(hostPeerFull)) {
     knownFullKeys.set(hostPeerFull.slice(2), hostPeerFull)
@@ -401,8 +485,11 @@ export async function createFipsLink(
   node.on('peer', (event) => {
     if (event.remoteAddr.transport === 'websocket' && event.state === 'connected') admit()
     if (event.remoteAddr.transport === 'webrtc') {
-      if (event.state === 'connected') directConnectedPeers.add(event.peerId)
+      const isNowDirect = event.state === 'connected'
+      const had = directConnectedPeers.has(event.peerId)
+      if (isNowDirect) directConnectedPeers.add(event.peerId)
       else directConnectedPeers.delete(event.peerId)
+      if (had !== isNowDirect) directListener?.(event.peerId, isNowDirect)
     }
   })
 
@@ -445,6 +532,13 @@ export async function createFipsLink(
       if (/^0[23][0-9a-f]{64}$/.test(full)) {
         knownFullKeys.set(full.slice(2), full)
       }
+    },
+    isDirect(addr: string) {
+      const short = addr.length === 66 ? addr.slice(2) : addr
+      return directConnectedPeers.has(short)
+    },
+    setDirectListener(listener: ((addr: string, direct: boolean) => void) | undefined) {
+      directListener = listener
     },
     send(dstAddr: string, data: Uint8Array) {
       if (closing) return
@@ -513,7 +607,10 @@ export class SandboxNet implements NetSession {
   private hostProof?: Event
   private checkPeer?: (guestPubkey: string) => SessionAdmission
   private pendingAuth = new Map<string, { nonce: string; createdAt: number }>()
-  private addrToPeer = new Map<string, { peerId: number; seen: number; pubkey?: string; proof?: Event }>()
+  private addrToPeer = new Map<
+    string,
+    { peerId: number; seen: number; pubkey?: string; proof?: Event; ping: PingTracker; direct?: boolean }
+  >()
   private peerToAddr = new Map<number, string>()
 
   // Client state
@@ -521,6 +618,8 @@ export class SandboxNet implements NetSession {
   private assignedPeerId = 0
   private lastHostSeen = 0
   private connected = false
+  private hostPing = createPingTracker()
+  private hostDirect?: boolean
   private joinSigner?: AuthSigner
   private announcedPeer?: string
   private authInFlight = false
@@ -561,13 +660,53 @@ export class SandboxNet implements NetSession {
 
   getConnectedPeers(): ConnectedPeer[] {
     if (this.role === ROLE_HOST) {
-      return [...this.addrToPeer.values()].map(({ peerId, pubkey }) => ({ peerId, pubkey, isHost: false }))
+      return [...this.addrToPeer.values()].map(({ peerId, pubkey, ping, direct }) => ({
+        peerId,
+        pubkey,
+        isHost: false,
+        ...(ping.rttMs !== undefined ? { rttMs: ping.rttMs } : {}),
+        ...(direct !== undefined ? { direct } : {}),
+      }))
     }
     if (!this.connected) return []
     const selfPubkey = this.joinSigner?.pubkey
     return [...this.clientRoster.values()]
       .filter((entry) => entry.peerId !== this.assignedPeerId && (!selfPubkey || entry.pubkey !== selfPubkey))
-      .map(({ peerId, pubkey, isHost }) => ({ peerId, pubkey, isHost }))
+      .map(({ peerId, pubkey, isHost }) => ({
+        peerId,
+        pubkey,
+        isHost,
+        ...(peerId === 0 && this.hostPing.rttMs !== undefined ? { rttMs: this.hostPing.rttMs } : {}),
+        ...(peerId === 0 && this.hostDirect !== undefined ? { direct: this.hostDirect } : {}),
+      }))
+  }
+
+  getLinkStats(): NetLinkStats {
+    if (this.role === ROLE_HOST) {
+      return summarizeLinkStats(this.getConnectedPeers())
+    }
+    if (!this.connected) return {}
+    return {
+      ...(this.hostPing.rttMs !== undefined ? { rttMs: this.hostPing.rttMs } : {}),
+      ...(this.hostDirect !== undefined ? { direct: this.hostDirect } : {}),
+    }
+  }
+
+  private onDirectChange(addr: string, direct: boolean) {
+    if (this.closed || !this.link) return
+    const now = performance.now()
+    if (this.role === ROLE_HOST) {
+      const peer = this.addrToPeer.get(addr)
+      if (!peer || peer.direct === direct) return
+      peer.direct = direct
+      sendPingProbe(peer.ping, this.link, addr, this.tag, now)
+      this.emitPeersChanged()
+    } else if (this.role === ROLE_CLIENT && this.connected && addr === this.hostAddr) {
+      if (this.hostDirect === direct) return
+      this.hostDirect = direct
+      sendPingProbe(this.hostPing, this.link, this.hostAddr, this.tag, now)
+      this.emitPeersChanged()
+    }
   }
 
   private emitPeersChanged() {
@@ -837,6 +976,7 @@ export class SandboxNet implements NetSession {
           maxConn,
         )
     this.link = fips
+    this.link.setDirectListener?.((addr, direct) => this.onDirectChange(addr, direct))
     if (this.hostSigner) {
       this.hostProof = (await this.signIdentityProof(this.hostSigner, 'host')) ?? undefined
     }
@@ -860,6 +1000,8 @@ export class SandboxNet implements NetSession {
     this.callbacks.onStatus('connecting')
 
     this.hostAddr = target.peer.slice(2)
+    this.hostPing = createPingTracker()
+    this.hostDirect = undefined
     this.link = options?.createLink
       ? options.createLink((from, data) => this.onPacket(from, data))
       : await createFipsLink(
@@ -870,6 +1012,7 @@ export class SandboxNet implements NetSession {
           this.abort.signal,
           2,
         )
+    this.link.setDirectListener?.((addr, direct) => this.onDirectChange(addr, direct))
 
     this.lastHostSeen = performance.now()
     this.startLoop()
@@ -1026,6 +1169,7 @@ export class SandboxNet implements NetSession {
         if (now - challenge.createdAt > AUTH_NONCE_TTL_MS) this.pendingAuth.delete(addr)
       }
       let removed = false
+      let linkUpdated = false
       for (const [addr, peer] of this.addrToPeer) {
         if (now - peer.seen > PEER_TIMEOUT_MS) {
           this.addrToPeer.delete(addr)
@@ -1036,9 +1180,18 @@ export class SandboxNet implements NetSession {
           this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
           this.broadcastPeerLeft(peer.peerId)
           removed = true
+          continue
+        }
+        const nextDirect = this.link.isDirect?.(addr)
+        if (nextDirect !== undefined && peer.direct !== nextDirect) {
+          peer.direct = nextDirect
+          linkUpdated = true
+        }
+        if (now - peer.ping.lastSentAt >= 2000) {
+          sendPingProbe(peer.ping, this.link, addr, this.tag, now)
         }
       }
-      if (removed) this.emitPeersChanged()
+      if (removed || linkUpdated) this.emitPeersChanged()
     } else if (this.role === ROLE_CLIENT) {
       if (!this.connected) {
         if (!this.authInFlight && !this.authProofSent && now - this.lastPing >= 500) {
@@ -1054,9 +1207,14 @@ export class SandboxNet implements NetSession {
           this.callbacks.onStatus('closed', 'Disconnected from host.')
           return
         }
-        if (now - this.lastPing >= 2000) {
+        const nextDirect = this.link.isDirect?.(this.hostAddr)
+        if (nextDirect !== undefined && this.hostDirect !== nextDirect) {
+          this.hostDirect = nextDirect
+          this.emitPeersChanged()
+        }
+        if (now - this.hostPing.lastSentAt >= 2000) {
           this.lastPing = now
-          this.link.send(this.hostAddr, wrapPacket(this.tag, TYPE_PING))
+          sendPingProbe(this.hostPing, this.link, this.hostAddr, this.tag, now)
         }
       }
     }
@@ -1077,13 +1235,21 @@ export class SandboxNet implements NetSession {
 
   private admitPeer(fromAddr: string, now: number, pubkey?: string) {
     let peer = this.addrToPeer.get(fromAddr)
+    let isNew = false
     if (!peer) {
       if (this.addrToPeer.size >= this.maxPeers) {
         this.sendAuthReject(fromAddr, 'This session is full.')
         return
       }
+      isNew = true
       const peerId = this.nextPeerId++
-      peer = { peerId, seen: now, pubkey }
+      peer = {
+        peerId,
+        seen: now,
+        pubkey,
+        ping: createPingTracker(),
+        direct: this.link?.isDirect?.(fromAddr),
+      }
       this.addrToPeer.set(fromAddr, peer)
       this.peerToAddr.set(peerId, fromAddr)
       this.inbox.push({ peerId, kind: NET_JOIN })
@@ -1097,6 +1263,7 @@ export class SandboxNet implements NetSession {
     view.setUint16(0, peer.peerId, true)
     view.setInt32(2, this.seed, true)
     this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_WELCOME, wb))
+    if (isNew) sendPingProbe(peer.ping, this.link, fromAddr, this.tag, now)
     this.sendRosterTo(fromAddr)
     // Share session-local slots even for anonymous guests. Only the
     // existing signed proofs may attach a profile to a slot.
@@ -1313,7 +1480,9 @@ export class SandboxNet implements NetSession {
         }
       }
     } else if (type === TYPE_PING) {
-      this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_PONG))
+      this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_PONG, pongEchoBody(body)))
+    } else if (type === TYPE_PONG) {
+      if (acceptPongProbe(peer.ping, body, now)) this.emitPeersChanged()
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
       this.pushInbox(
         {
@@ -1403,10 +1572,12 @@ export class SandboxNet implements NetSession {
       if (!this.connected) {
         this.assignedPeerId = peerId
         this.connected = true
+        this.hostDirect = this.link?.isDirect?.(this.hostAddr)
         this.inbox.push({ peerId: 0, kind: NET_JOIN })
         this.callbacks.onStatus('connected')
         this.callbacks.onWelcome?.(peerId, seed)
         if (!this.clientRoster.has(0)) this.clientRoster.set(0, { peerId: 0, isHost: true })
+        sendPingProbe(this.hostPing, this.link, this.hostAddr, this.tag, now)
         this.emitPeersChanged()
         this.link?.tryDirect?.()
         if (this.joinSigner) {
@@ -1496,7 +1667,12 @@ export class SandboxNet implements NetSession {
     } else if (type === TYPE_LEAVE) {
       this.close()
       this.callbacks.onStatus('closed', 'Host ended the session.')
+    } else if (type === TYPE_PING) {
+      if (this.connected) {
+        this.link?.send(this.hostAddr, wrapPacket(this.tag, TYPE_PONG, pongEchoBody(body)))
+      }
     } else if (type === TYPE_PONG) {
+      if (acceptPongProbe(this.hostPing, body, now)) this.emitPeersChanged()
       this.link?.tryDirect?.()
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
       this.pushInbox({ peerId: 0, kind: NET_DATA, flags: body[0], payload: body.subarray(1) }, false)
@@ -1607,6 +1783,7 @@ export class SandboxNet implements NetSession {
     this.connected = false
     this.abort.abort()
     if (this.timer !== undefined) clearInterval(this.timer)
+    this.link?.setDirectListener?.(undefined)
     if (this.link) {
       const bye = wrapPacket(this.tag, TYPE_LEAVE)
       if (this.role === ROLE_HOST) {
@@ -1617,6 +1794,8 @@ export class SandboxNet implements NetSession {
       this.link.close()
       this.link = undefined
     }
+    this.hostPing = createPingTracker()
+    this.hostDirect = undefined
     this.addrToPeer.clear()
     this.peerToAddr.clear()
     this.clientRoster.clear()

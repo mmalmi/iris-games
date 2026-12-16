@@ -133,7 +133,21 @@ fn native_udp_round_trip() {
     assert_eq!(next(&mut client), expected);
     client.send(&payload(0, false, 42)).unwrap();
     assert_eq!(next(&mut host), payload(1, false, 42));
-    wait(|| client.status().detail.contains("UDP"));
+    wait(|| {
+        let cs = client.status();
+        let hs = host.status();
+        cs.detail.contains("UDP")
+            && cs.rtt_ms.is_some()
+            && cs.direct == Some(true)
+            && cs.peers.iter().any(|p| p.is_host && p.rtt_ms.is_some() && p.direct == Some(true))
+            && hs.rtt_ms.is_some()
+            && hs.direct == Some(true)
+            && hs.peers.iter().any(|p| p.peer_id == 1 && p.rtt_ms.is_some() && p.direct == Some(true))
+    });
+    let client_rows = client.roster.rows(&client.status());
+    assert!(client_rows.iter().any(|r| r.is_host && r.rtt_ms.is_some() && r.direct == Some(true)));
+    let host_rows = host.roster.rows(&host.status());
+    assert!(host_rows.iter().any(|r| !r.is_self && r.rtt_ms.is_some() && r.direct == Some(true)));
     drop(client);
     assert_eq!(next(&mut host), [1, 0, 2, 0, 0, 0, 0, 0]);
 }

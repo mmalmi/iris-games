@@ -104,6 +104,7 @@
     type AuthSigner,
     type ConnectedPeer,
     type JoinTarget,
+    type NetLinkStats,
     type NetSession,
     type NetSessionStatus,
   } from './net'
@@ -370,7 +371,19 @@
   let netStatus: NetSessionStatus = 'idle'
   let netPeers = 0
   let connectedPeers: ConnectedPeer[] = []
+  let netLinkStats: NetLinkStats = {}
   let guestNames = new Map<number, string>()
+
+  function latencyTone(rttMs?: number): 'good' | 'warn' | 'bad' {
+    if (rttMs === undefined) return 'good'
+    if (rttMs < 50) return 'good'
+    if (rttMs <= 120) return 'warn'
+    return 'bad'
+  }
+
+  function hasLinkStats(stats: { rttMs?: number; direct?: boolean }): boolean {
+    return stats.rttMs !== undefined || stats.direct !== undefined
+  }
   let viewportWidth = window.innerWidth
   $: visiblePeers = connectedPeers.slice(0, viewportWidth < 560 ? 1 : viewportWidth < 800 ? 2 : 3)
   $: hiddenPeers = netPeers - visiblePeers.length
@@ -502,7 +515,7 @@
     issueSessionsList = []
   }
   $: authenticatedPeers = connectedPeers.filter(
-    (p): p is { peerId: number; pubkey: string; isHost?: boolean } => Boolean(p.pubkey),
+    (p): p is ConnectedPeer & { pubkey: string } => Boolean(p.pubkey),
   )
 
   // Keep the subscription stable through roster redraws. Guest labels never
@@ -1272,6 +1285,7 @@
   function updateRoster(count: number, peers: ConnectedPeer[]) {
     netPeers = count
     connectedPeers = peers
+    netLinkStats = net?.getLinkStats?.() ?? {}
     if (guestNames.size) {
       const guests = new Set(peers.filter((p) => !p.pubkey).map((p) => p.peerId))
       guestNames = new Map([...guestNames].filter(([id]) => guests.has(id)))
@@ -1596,6 +1610,7 @@
     publisher = undefined
     hostListed = false
     connectedPeers = []
+    netLinkStats = {}
     netPeers = 0
     seenRemoteCheckpoints = new Set()
     peerNotifier.startSession('world')
@@ -1895,6 +1910,7 @@
     inviteUrl = ''
     netPeers = 0
     connectedPeers = []
+    netLinkStats = {}
     resetSessionFriends()
     joinAuthError = ''
     joinNeedsSignIn = false
@@ -1962,6 +1978,7 @@
     inviteUrl = ''
     netPeers = 0
     connectedPeers = []
+    netLinkStats = {}
     resetSessionFriends()
     netRole = ROLE_SOLO
     netStatus = 'idle'
@@ -2047,6 +2064,7 @@
     publisher = undefined
     hostListed = false
     connectedPeers = []
+    netLinkStats = {}
     resetSessionFriends()
     netPeers = 0
     netRole = ROLE_HOST
@@ -2160,6 +2178,7 @@
     inviteUrl = ''
     netPeers = 0
     connectedPeers = []
+    netLinkStats = {}
     resetSessionFriends()
     netStatus = 'idle'
     netError = ''
@@ -3188,6 +3207,13 @@
         {/if}
         {#if reqState === 'incoming'}<span class="request-label">Friend request</span>{/if}
       </button>
+      {#if hasLinkStats(p)}
+        <span class="peer-net" data-testid="peer-net-stat">
+          {#if p.rttMs !== undefined}<span class="lat-{latencyTone(p.rttMs)}">{p.rttMs} ms</span>{/if}
+          {#if p.rttMs !== undefined && p.direct !== undefined}<span class="net-sep">·</span>{/if}
+          {#if p.direct !== undefined}<span class={p.direct ? 'link-direct' : 'link-relay'}>{p.direct ? 'Direct' : 'Relay'}</span>{/if}
+        </span>
+      {/if}
       {#if reqState === 'incoming'}
         <div class="req-inline">
           <button
@@ -3225,7 +3251,15 @@
       {#if speakingPeers.has(p.peerId)}
         <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={13} /></span>
       {/if}
-      <span>Guest profile</span>
+      {#if hasLinkStats(p)}
+        <span class="peer-net" data-testid="peer-net-stat">
+          {#if p.rttMs !== undefined}<span class="lat-{latencyTone(p.rttMs)}">{p.rttMs} ms</span>{/if}
+          {#if p.rttMs !== undefined && p.direct !== undefined}<span class="net-sep">·</span>{/if}
+          {#if p.direct !== undefined}<span class={p.direct ? 'link-direct' : 'link-relay'}>{p.direct ? 'Direct' : 'Relay'}</span>{/if}
+        </span>
+      {:else}
+        <span class="guest-tag">Guest profile</span>
+      {/if}
     </div>
   {/each}
   {#if netPeers > connectedPeers.length}
@@ -3272,7 +3306,7 @@
   ></canvas>
   <canvas class="hud" bind:this={hudCanvas}></canvas>
   {#if showFps && fps && !minimized}
-    <span class="fps-counter" data-testid="fps-counter">{fps} FPS</span>
+    <span class="fps-counter" data-testid="fps-counter">{fps} FPS{#if inMultiplayer && hasLinkStats(netLinkStats)}{#if netLinkStats.rttMs !== undefined}<span class="net-sep">·</span><span class="lat-{latencyTone(netLinkStats.rttMs)}" data-testid="hud-rtt">{netLinkStats.rttMs} ms</span>{/if}{#if netLinkStats.direct !== undefined}<span class="net-sep">·</span><span class={netLinkStats.direct ? 'link-direct' : 'link-relay'} data-testid="hud-link">{netLinkStats.direct ? 'Direct' : 'Relay'}</span>{/if}{/if}</span>
   {/if}
 
   {#if overlayFocused && !minimized}
@@ -3298,6 +3332,14 @@
             {#if inMultiplayer}
               <i></i>{worldMode ? 'Shared world' : netRole === ROLE_HOST ? 'Hosting' : 'Multiplayer'}
               · {netPeers + 1} {netPeers === 0 ? 'player' : 'players'}
+              {#if hasLinkStats(netLinkStats)}
+                {#if netLinkStats.rttMs !== undefined}
+                  · <span class="lat-{latencyTone(netLinkStats.rttMs)}">{netLinkStats.rttMs} ms</span>
+                {/if}
+                {#if netLinkStats.direct !== undefined}
+                  · <span class={netLinkStats.direct ? 'link-direct' : 'link-relay'}>{netLinkStats.direct ? 'Direct' : 'Relay'}</span>
+                {/if}
+              {/if}
             {:else if netStatus === 'connecting'}
               Connecting…
             {:else if streaming}
@@ -3480,7 +3522,7 @@
         class="utility fps-toggle"
         aria-label="Show FPS"
         aria-pressed={showFps}
-        title="Show frames per second"
+        title="Show FPS and latency"
         onclick={toggleFps}
       >FPS</button>
       <Live
@@ -3834,6 +3876,13 @@
         {worldMode === 'mesh' ? 'Shared world' : netRole === ROLE_HOST ? 'Shared world · Hosting' : 'Shared world'}
       </span>
       <span class="badge listed">{netPeers + 1} {netPeers === 0 ? 'player' : 'players'}</span>
+      {#if hasLinkStats(netLinkStats)}
+        <span class="badge net-pill" data-testid="session-net-pill">
+          {#if netLinkStats.rttMs !== undefined}<span class="lat-{latencyTone(netLinkStats.rttMs)}">{netLinkStats.rttMs} ms</span>{/if}
+          {#if netLinkStats.rttMs !== undefined && netLinkStats.direct !== undefined}<span class="net-sep">·</span>{/if}
+          {#if netLinkStats.direct !== undefined}<span class={netLinkStats.direct ? 'link-direct' : 'link-relay'}>{netLinkStats.direct ? 'Direct' : 'Relay'}</span>{/if}
+        </span>
+      {/if}
       {#if worldSyncNote}<span class="badge listed">{worldSyncNote}</span>{/if}
     </div>
     <p>
@@ -3861,6 +3910,13 @@
     <div class="status-pills">
       <span class="badge">{accessLabel(activeAccess)}</span>
       <span class="badge listed">{netPeers + 1} / {activeMaxPlayers} players</span>
+      {#if hasLinkStats(netLinkStats)}
+        <span class="badge net-pill" data-testid="session-net-pill">
+          {#if netLinkStats.rttMs !== undefined}<span class="lat-{latencyTone(netLinkStats.rttMs)}">{netLinkStats.rttMs} ms</span>{/if}
+          {#if netLinkStats.rttMs !== undefined && netLinkStats.direct !== undefined}<span class="net-sep">·</span>{/if}
+          {#if netLinkStats.direct !== undefined}<span class={netLinkStats.direct ? 'link-direct' : 'link-relay'}>{netLinkStats.direct ? 'Direct' : 'Relay'}</span>{/if}
+        </span>
+      {/if}
       {#if hostListed}<span class="badge listed">Listed in Open sessions</span>{/if}
     </div>
     <p>
@@ -3902,6 +3958,17 @@
       Need background hosting, direct peer connections, or offline LAN play? Use the <a href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">desktop app</a>.
     </p>
   {:else if netRole === ROLE_CLIENT}
+    <div class="status-pills">
+      <span class="badge">Connected</span>
+      <span class="badge listed">{netPeers + 1} {netPeers === 0 ? 'player' : 'players'}</span>
+      {#if hasLinkStats(netLinkStats)}
+        <span class="badge net-pill" data-testid="session-net-pill">
+          {#if netLinkStats.rttMs !== undefined}<span class="lat-{latencyTone(netLinkStats.rttMs)}">{netLinkStats.rttMs} ms</span>{/if}
+          {#if netLinkStats.rttMs !== undefined && netLinkStats.direct !== undefined}<span class="net-sep">·</span>{/if}
+          {#if netLinkStats.direct !== undefined}<span class={netLinkStats.direct ? 'link-direct' : 'link-relay'}>{netLinkStats.direct ? 'Direct' : 'Relay'}</span>{/if}
+        </span>
+      {/if}
+    </div>
     <p>Connected to host running {bundle.spec.title}.</p>
     {#if inMultiplayer}
       <div class="peers-list">
@@ -4296,12 +4363,44 @@
     position: absolute;
     top: max(8px, env(safe-area-inset-top));
     left: max(8px, env(safe-area-inset-left));
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     pointer-events: none;
     padding: 3px 7px;
     background: #080b19c9;
     color: #fff;
     font: 600 12px/1.35 ui-monospace, monospace;
     border-radius: 6px;
+  }
+  .net-sep {
+    opacity: 0.48;
+  }
+  .lat-good,
+  .link-direct {
+    color: #a8f5a2;
+  }
+  .lat-warn,
+  .link-relay {
+    color: #fbbf24;
+  }
+  .lat-bad {
+    color: #f87171;
+  }
+  .peer-net {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+    flex: none;
+    font: 600 11.5px/1.2 ui-monospace, monospace;
+    white-space: nowrap;
+  }
+  .badge.net-pill {
+    gap: 4px;
+    background: #ffffff14;
+    color: #e6e9f8;
+    font-family: ui-monospace, monospace;
   }
   .overlay-scrim,
   .bar.behind {
@@ -4708,7 +4807,7 @@
   .anonymous {
     min-height: 48px;
   }
-  .anonymous span {
+  .anonymous .guest-tag {
     margin-left: auto;
     color: #b9bdd4;
     font-size: 13px;

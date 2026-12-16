@@ -399,7 +399,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       guard let self, status != session.status else { return }
       let previous = session.status
       session.status = status
-      if status.connected && (previous?.connected != true || previous?.roster != status.roster) {
+      let rosterIds = { (list: [PlayerView.Peer]?) in
+        list?.map { "\($0.peerId):\($0.pubkey ?? "")" }
+      }
+      if status.connected
+        && (previous?.connected != true || rosterIds(previous?.roster) != rosterIds(status.roster))
+      {
         self.settings.playedWith(status.roster)
       }
       if !session.actions.contains(session.selected ?? .resume) { session.selected = nil }

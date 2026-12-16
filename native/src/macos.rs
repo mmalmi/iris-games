@@ -187,6 +187,8 @@ unsafe extern "C" fn iris_status(window: *const Window, players: bool) -> Text {
             "worldMode": s.world_mode,
             "invite": s.invite,
             "detail": s.detail,
+            "rttMs": s.rtt_ms,
+            "direct": s.direct,
             "role": s.role,
             "roster": s.peers,
             "playerRows": players.then(|| player.players()),

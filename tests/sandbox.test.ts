@@ -49,9 +49,13 @@ import {
   MAX_PEERS,
   ReliableCodec,
   SandboxNet,
+  acceptPongProbe,
+  createPingTracker,
+  encodePingBody,
   formatJoin,
   parseJoin,
   roomTag,
+  summarizeLinkStats,
 } from '../src/sandbox/net.ts'
 import { SESSION_MAX_PLAYERS } from '../src/sandbox/lobby.ts'
 import { ROLE_CLIENT, ROLE_HOST, ROLE_MESH } from '../src/sandbox/abi.ts'
@@ -725,7 +729,10 @@ describe('open multiplayer sessions and nostr-social-graph access control', () =
         assert.equal(joined.seed, 4242)
         assert.equal(joined.peerId, 1)
         assert.equal(host.peerCount, 1)
-        assert.deepEqual(host.getConnectedPeers(), [{ peerId: 1, pubkey: friendPk, isHost: false }])
+        assert.deepEqual(
+          host.getConnectedPeers().map(({ peerId, pubkey, isHost }) => ({ peerId, pubkey, isHost })),
+          [{ peerId: 1, pubkey: friendPk, isHost: false }],
+        )
       } finally {
         friendClient.close()
       }
@@ -2001,5 +2008,108 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
     await assert.rejects(() => pending, (err: unknown) => err instanceof Error && err.name === 'AbortError')
     assert.ok(performance.now() - started < 1000, 'close() must abort pending join immediately')
     assert.equal(abortStatuses.some((s) => s.status === 'error'), false)
+  })
+
+  it('SandboxNet measures bidirectional RTT and tracks Direct vs Relay transitions', async () => {
+    const hostAddr = 'aa'.repeat(32)
+    const clientAddr = 'bb'.repeat(32)
+    let hostOnPacket: ((from: string, data: Uint8Array) => void) | undefined
+    let clientOnPacket: ((from: string, data: Uint8Array) => void) | undefined
+    let hostDirectCb: ((addr: string, direct: boolean) => void) | undefined
+    let clientDirectCb: ((addr: string, direct: boolean) => void) | undefined
+    let isDirect = false
+
+    const host = new SandboxNet(ROLE_HOST, { onStatus() {} })
+    const client = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+    try {
+      const target = await host.host(123, {
+        createLink(onPacket) {
+          hostOnPacket = onPacket
+          return {
+            localAddr: hostAddr,
+            peerFull: '02' + hostAddr,
+            isDirect: () => isDirect,
+            setDirectListener(cb) {
+              hostDirectCb = cb
+            },
+            send(_dst, data) {
+              const copy = new Uint8Array(data)
+              setTimeout(() => clientOnPacket?.(hostAddr, copy), 12)
+            },
+            close() {},
+          }
+        },
+      })
+      assert.deepEqual(host.getLinkStats(), {})
+
+      await client.join(target, {
+        createLink(onPacket) {
+          clientOnPacket = onPacket
+          return {
+            localAddr: clientAddr,
+            isDirect: () => isDirect,
+            setDirectListener(cb) {
+              clientDirectCb = cb
+            },
+            send(_dst, data) {
+              const copy = new Uint8Array(data)
+              setTimeout(() => hostOnPacket?.(clientAddr, copy), 12)
+            },
+            close() {},
+          }
+        },
+      })
+
+      const deadline = performance.now() + 1000
+      while (performance.now() < deadline) {
+        if (host.getLinkStats().rttMs !== undefined && client.getLinkStats().rttMs !== undefined) break
+        await new Promise((r) => setTimeout(r, 15))
+      }
+
+      assert.equal(host.getLinkStats().direct, false)
+      assert.equal(client.getLinkStats().direct, false)
+      assert.ok((host.getLinkStats().rttMs ?? -1) >= 10)
+      assert.ok((client.getLinkStats().rttMs ?? -1) >= 10)
+      assert.equal(host.getConnectedPeers()[0]?.direct, false)
+      assert.equal(client.getConnectedPeers()[0]?.direct, false)
+
+      // Upgrade to direct WebRTC -> flips both sides immediately to Direct.
+      isDirect = true
+      hostDirectCb?.(clientAddr, true)
+      clientDirectCb?.(hostAddr, true)
+      assert.equal(host.getLinkStats().direct, true)
+      assert.equal(client.getLinkStats().direct, true)
+      assert.equal(host.getConnectedPeers()[0]?.direct, true)
+      assert.equal(client.getConnectedPeers()[0]?.direct, true)
+    } finally {
+      host.close()
+      client.close()
+    }
+
+    // Stale pong seq is ignored; empty legacy pong still resolves pending probe.
+    const tracker = createPingTracker()
+    tracker.seq = 2
+    tracker.pendingSeq = 2
+    tracker.pendingAt = 100
+    assert.equal(acceptPongProbe(tracker, encodePingBody(1), 125), false)
+    assert.equal(tracker.rttMs, undefined)
+    assert.equal(acceptPongProbe(tracker, new Uint8Array(0), 125), true)
+    assert.equal(tracker.rttMs, 25)
+
+    assert.deepEqual(summarizeLinkStats([]), {})
+    assert.deepEqual(
+      summarizeLinkStats([
+        { rttMs: 12, direct: true },
+        { rttMs: 64, direct: false },
+      ]),
+      { rttMs: 64, direct: false },
+    )
+    assert.deepEqual(
+      summarizeLinkStats([
+        { rttMs: 8, direct: true },
+        { rttMs: 19, direct: true },
+      ]),
+      { rttMs: 19, direct: true },
+    )
   })
 })

@@ -185,6 +185,9 @@ struct MultiplayerView: View {
             Text(player.name).font(.callout).lineLimit(1)
             if player.isSelf && player.name != "You" { pill("You", accent: true) }
             Spacer(minLength: 0)
+            if player.rttMs != nil || player.direct != nil {
+              LinkStatLabel(rttMs: player.rttMs, direct: player.direct, size: 11.5)
+            }
             if player.isHost { pill("Host") }
           }
         }
@@ -293,6 +296,11 @@ struct MultiplayerView: View {
             accent: true)
         }
         if current.listed { pill("Listed") }
+        if current.connected && (current.rttMs != nil || current.direct != nil) {
+          LinkStatLabel(rttMs: current.rttMs, direct: current.direct, size: 11.5)
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(Color.white.opacity(0.1), in: Capsule())
+        }
       }
       if !current.connected {
         Text("Connecting…").foregroundStyle(.secondary)

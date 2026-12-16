@@ -285,6 +285,30 @@ final class GameOverlay extends FrameLayout {
     }
     private LinearLayout roster;
 
+    private static String linkStat(JSONObject obj) {
+        boolean hasRtt = obj.has("rttMs") && !obj.isNull("rttMs");
+        boolean hasDirect = obj.has("direct") && !obj.isNull("direct");
+        if (!hasRtt && !hasDirect) return null;
+        StringBuilder sb = new StringBuilder();
+        if (hasRtt) sb.append(obj.optInt("rttMs")).append(" ms");
+        if (hasRtt && hasDirect) sb.append(" · ");
+        if (hasDirect) sb.append(obj.optBoolean("direct") ? "Direct" : "Relay");
+        return sb.toString();
+    }
+
+    private static int linkColor(JSONObject obj) {
+        if (obj.has("rttMs") && !obj.isNull("rttMs")) {
+            int rtt = obj.optInt("rttMs");
+            if (rtt < 50) return 0xffa8f5a2;
+            if (rtt <= 120) return 0xfffbbf24;
+            return 0xfff87171;
+        }
+        if (obj.has("direct") && !obj.isNull("direct") && !obj.optBoolean("direct")) {
+            return 0xfffbbf24;
+        }
+        return 0xffa8f5a2;
+    }
+
     void updatePlayers(JSONObject session) {
         if (roster == null) return;
         roster.removeAllViews();
@@ -323,6 +347,8 @@ final class GameOverlay extends FrameLayout {
             label.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(label,stretch());
             if (player.optBoolean("isSelf") && !name.equals("You")) row.addView(ui.label("You  ",13,MINT,true));
+            String stat = linkStat(player);
+            if (stat != null) row.addView(ui.label(stat + (player.optBoolean("isHost") ? "  " : ""),12,linkColor(player),true));
             if (player.optBoolean("isHost")) row.addView(ui.label("Host",13,DIM,true));
             roster.addView(row,MATCH,WRAP);
         }
@@ -332,6 +358,11 @@ final class GameOverlay extends FrameLayout {
         if (game.online()) {
             JSONObject session = game.session;
             box.addView(ui.label(game.sessionLabel(),16,MINT,true));
+            String sessionStat = session.optBoolean("connected") ? linkStat(session) : null;
+            if (sessionStat != null) {
+                ui.gap(box,4);
+                box.addView(ui.label(sessionStat,13,linkColor(session),true));
+            }
             ui.gap(box,8);
             box.addView(ui.label("The game continues while the overlay is open.",14,DIM,false));
             if (session.optBoolean("listed")) box.addView(ui.label("Listed in open sessions",14,DIM,false));

@@ -296,7 +296,8 @@ unsafe extern "C" fn ig_status(game: *mut Game, players: bool) -> Text {
                 "connected":s.connected, "players":1 + s.peer_count.max(s.peers.len() as u32),
                 "playerRows":players.then(|| game.player.players()),
                 "roster":s.peers, "invite":invite, "maxPlayers":s.max_players,
-                "world":s.world, "hosting":s.role == 1 && !s.world, "listed":s.listed
+                "world":s.world, "hosting":s.role == 1 && !s.world, "listed":s.listed,
+                "rttMs":s.rtt_ms, "direct":s.direct
             })
         }))
     });

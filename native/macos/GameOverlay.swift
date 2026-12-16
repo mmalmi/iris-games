@@ -2,8 +2,42 @@ import AppKit
 import SwiftUI
 
 let overlayAccent = Color(red: 0.84, green: 1, blue: 0.47)
+let latencyGood = Color(red: 0.66, green: 0.96, blue: 0.64)
+let latencyWarn = Color(red: 0.98, green: 0.75, blue: 0.14)
+let latencyBad = Color(red: 0.97, green: 0.44, blue: 0.44)
 private let ink = Color(red: 0.045, green: 0.049, blue: 0.104)
 private let panelColor = Color(red: 0.085, green: 0.09, blue: 0.16)
+
+func latencyColor(_ rttMs: Int) -> Color {
+  if rttMs < 50 { return latencyGood }
+  if rttMs <= 120 { return latencyWarn }
+  return latencyBad
+}
+
+func linkColor(_ direct: Bool) -> Color {
+  direct ? latencyGood : latencyWarn
+}
+
+struct LinkStatLabel: View {
+  let rttMs: Int?
+  let direct: Bool?
+  var size: CGFloat = 12
+
+  var body: some View {
+    HStack(spacing: 4) {
+      if let rttMs {
+        Text("\(rttMs) ms").foregroundStyle(latencyColor(rttMs))
+      }
+      if rttMs != nil && direct != nil {
+        Text("·").foregroundStyle(.white.opacity(0.45))
+      }
+      if let direct {
+        Text(direct ? "Direct" : "Relay").foregroundStyle(linkColor(direct))
+      }
+    }
+    .font(.system(size: size, weight: .semibold, design: .monospaced))
+  }
+}
 
 extension PlayerView.Multiplayer {
   var players: Int { max(roster.count, peers) + 1 }
@@ -268,7 +302,7 @@ struct GameOverlay: View {
                 .frame(height: 36)
             }
             .buttonStyle(OverlayButton(emphasized: settings.prefs.show_fps, round: true))
-            .accessibilityLabel("Show FPS").help("Show frames per second")
+            .accessibilityLabel("Show FPS").help("Show FPS and latency")
             tool(
               session.fullscreen ? "Exit full screen" : "Full screen",
               session.fullscreen
@@ -292,6 +326,12 @@ struct GameOverlay: View {
                       .font(.system(size: 11))
                   }
                   Text(session.status?.label ?? "Paused")
+                  if let status = session.status, status.connected,
+                    status.rttMs != nil || status.direct != nil
+                  {
+                    Text("·").foregroundStyle(.white.opacity(0.45))
+                    LinkStatLabel(rttMs: status.rttMs, direct: status.direct, size: 12)
+                  }
                 }
                 .font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.78))
               }.padding(.horizontal, 5)
@@ -360,13 +400,21 @@ struct FpsBadgeView: View {
     ZStack(alignment: .topLeading) {
       Color.clear
       if settings.prefs.show_fps && session.fps > 0 {
-        Text("\(session.fps) FPS")
-          .font(.system(size: 12, weight: .semibold, design: .monospaced))
-          .foregroundStyle(.white)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 3)
-          .background(ink.opacity(0.8), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-          .padding(8)
+        HStack(spacing: 5) {
+          Text("\(session.fps) FPS")
+            .foregroundStyle(.white)
+          if let status = session.status, status.connected,
+            status.rttMs != nil || status.direct != nil
+          {
+            Text("·").foregroundStyle(.white.opacity(0.45))
+            LinkStatLabel(rttMs: status.rttMs, direct: status.direct, size: 12)
+          }
+        }
+        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(ink.opacity(0.8), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .padding(8)
       }
     }
     .allowsHitTesting(false)
