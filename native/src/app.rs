@@ -4,7 +4,7 @@ use crate::{
     audio::Mixer,
     catalog,
     frame::{Frame, Texture},
-    net::{HostOptions, JoinOptions, Session, Status},
+    net::{ChatMessage, HostOptions, JoinOptions, Session, Status, VoicePacket},
     package::Package,
     runtime::Runtime,
     store::Reader,
@@ -209,6 +209,28 @@ impl Player {
     }
     pub fn status(&self) -> Option<Status> {
         self.network.as_ref().map(Session::status)
+    }
+    pub fn send_chat(&self, text: &str, display_name: Option<&str>) -> Option<ChatMessage> {
+        self.network
+            .as_ref()
+            .and_then(|net| net.send_chat(text, display_name))
+    }
+    pub fn chat_messages(&self) -> (u64, Vec<ChatMessage>) {
+        self.network
+            .as_ref()
+            .map(Session::chat_messages)
+            .unwrap_or_default()
+    }
+    pub fn send_voice(&self, opus_bytes: &[u8], seq: u32, timestamp_ms: u32) {
+        if let Some(net) = &self.network {
+            net.send_voice(opus_bytes, seq, timestamp_ms);
+        }
+    }
+    pub fn drain_voice(&self) -> Vec<VoicePacket> {
+        self.network
+            .as_ref()
+            .map(Session::drain_voice)
+            .unwrap_or_default()
     }
     pub fn step(&mut self, input: &[u8; 128], dt: f32) -> Result<Frame> {
         let mut frame = Frame::default();

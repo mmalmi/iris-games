@@ -45,7 +45,9 @@
   import type { MicMode } from './playtime'
   import { syncMessagePolicy } from './friend-chat'
   import {
+    formatMediaError,
     listAudioInputDevices,
+    normalizeMicRms,
     queryMediaPermission,
     type AudioInputDevice,
     type MediaPermissionState,
@@ -107,8 +109,11 @@
   let notifPermission = $state<BrowserNotificationPermission>(getNotificationPermission())
   let micPermission = $state<MediaPermissionState>('prompt')
   let micDevices = $state<AudioInputDevice[]>([])
-  let micLabelsKnown = $state(false)
-  let micListBusy = $state(false)
+  let micTesting = $state(false)
+  let micTestLevel = $state(0)
+  let micTestNoSignal = $state(false)
+  let micTestError = $state('')
+  let micTestStop: (() => void) | null = null
   let p2pStatus = $state<P2PMeshStatus | null>(null)
   let cacheStats = $state<BlockCacheStats | null>(null)
   let cacheCleared = $state(false)
@@ -132,22 +137,93 @@
   async function refreshMicDevices() {
     const res = await listAudioInputDevices()
     micDevices = res.devices
-    micLabelsKnown = res.hasLabels
   }
 
-  async function revealMicNames() {
-    if (micListBusy || typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return
-    micListBusy = true
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
-      for (const track of stream.getTracks()) track.stop()
-      micPermission = 'granted'
-      await refreshMicDevices()
-    } catch {
-      micPermission = await queryMediaPermission('microphone')
-    } finally {
-      micListBusy = false
+  function stopMicTest() {
+    micTestStop?.()
+    micTestStop = null
+    micTesting = false
+    micTestLevel = 0
+    micTestNoSignal = false
+  }
+
+  async function startMicTest(deviceId = micDeviceId) {
+    stopMicTest()
+    micTestError = ''
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      micTestError = formatMediaError(undefined, 'microphone')
+      return
     }
+    micTesting = true
+    try {
+      const base: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: { ideal: 1 },
+      }
+      let stream: MediaStream
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: deviceId ? { ...base, deviceId: { exact: deviceId } } : base,
+          video: false,
+        })
+      } catch (err) {
+        const name = err instanceof Error ? err.name : ''
+        if (deviceId && (name === 'OverconstrainedError' || name === 'NotFoundError')) {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: base, video: false })
+        } else {
+          throw err
+        }
+      }
+      if (!micTesting) {
+        for (const t of stream.getTracks()) t.stop()
+        return
+      }
+      micPermission = 'granted'
+      void refreshMicDevices()
+      const ctx = new AudioContext()
+      const src = ctx.createMediaStreamSource(stream)
+      const analyser = ctx.createAnalyser()
+      analyser.fftSize = 1024
+      src.connect(analyser)
+      const samples = new Float32Array(analyser.fftSize)
+      const startedAt = performance.now()
+      let heardSignal = false
+      let smooth = 0
+      const timer = setInterval(() => {
+        analyser.getFloatTimeDomainData(samples)
+        let sumSq = 0
+        for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i]
+        const rms = Math.sqrt(sumSq / samples.length)
+        const level = normalizeMicRms(rms)
+        smooth = level >= smooth ? level : smooth * 0.72 + level * 0.28
+        if (rms >= 0.001) {
+          heardSignal = true
+          micTestNoSignal = false
+        } else if (!heardSignal && performance.now() - startedAt >= 2500) {
+          micTestNoSignal = true
+        }
+        micTestLevel = smooth < 0.01 ? 0 : smooth
+      }, 65)
+      micTestStop = () => {
+        clearInterval(timer)
+        try {
+          src.disconnect()
+        } catch {}
+        for (const t of stream.getTracks()) t.stop()
+        void ctx.close()
+      }
+    } catch (err) {
+      micTesting = false
+      micTestError = formatMediaError(err, 'microphone')
+      micPermission = await queryMediaPermission('microphone')
+    }
+  }
+
+  function toggleMicTest() {
+    if (micTesting) stopMicTest()
+    else void startMicTest()
   }
 
   onMount(() => {
@@ -180,6 +256,7 @@
       .catch(() => {})
     return () => {
       active = false
+      stopMicTest()
       navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
       unsub?.()
       clearTimeout(cacheTimer)
@@ -260,6 +337,7 @@
   function changeMicDevice(e: Event) {
     const target = e.currentTarget as HTMLSelectElement
     setMicDeviceId(target.value)
+    if (micTesting) void startMicTest(target.value)
   }
 
   function toggleHudChat(e: Event) {
@@ -644,7 +722,7 @@
           <span class="row-copy">
             <strong>Listen to in-game voice</strong>
             <span class="sub">
-              Hear other players talking in multiplayer sessions over encrypted peer-to-peer audio.
+              Hear other players talking in multiplayer games.
             </span>
           </span>
           <span class="switch">
@@ -732,18 +810,46 @@
                 <option value={dev.deviceId}>{dev.label}</option>
               {/each}
             </select>
-            {#if micPermission === 'prompt' && !micLabelsKnown}
-              <button
-                type="button"
-                class="ghost-btn"
-                disabled={micListBusy}
-                onclick={revealMicNames}
-              >
-                <StableLabel active={micListBusy ? 'Checking…' : 'Show names'} states={['Show names', 'Checking…']} />
-              </button>
-            {/if}
+            <button
+              type="button"
+              class="ghost-btn"
+              data-testid="settings-mic-test"
+              disabled={micPermission === 'unsupported'}
+              onclick={toggleMicTest}
+            >
+              <StableLabel active={micTesting ? 'Stop test' : 'Test mic'} states={['Test mic', 'Stop test']} />
+            </button>
           </div>
         </div>
+        {#if micTesting}
+          <div class="mic-test-wrap" data-testid="settings-mic-meter">
+            <div
+              class="mic-meter-track"
+              role="meter"
+              aria-label="Microphone level"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow={Math.round(micTestLevel * 100)}
+            >
+              <div
+                class="mic-meter-fill"
+                class:warn={micTestNoSignal}
+                style:width={`${Math.round(micTestLevel * 100)}%`}
+              ></div>
+            </div>
+            <span class="mic-test-label" class:warn={micTestNoSignal}>
+              {#if micTestNoSignal}
+                No mic signal — check input or mute switch
+              {:else if micTestLevel > 0.05}
+                Signal detected
+              {:else}
+                Speak to test microphone…
+              {/if}
+            </span>
+          </div>
+        {:else if micTestError}
+          <p class="presence-status mic-test-err" role="alert">{micTestError}</p>
+        {/if}
         <p class="presence-status">
           {#if micPermission === 'unsupported'}
             Unavailable · This browser doesn’t support microphone capture.
@@ -1075,15 +1181,16 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     justify-content: flex-end;
+    flex: none;
   }
   .mic-select {
-    min-width: 190px;
-    max-width: 280px;
+    min-width: 155px;
+    max-width: 220px;
     height: 36px;
-    padding: 0 12px;
-    border-radius: 10px;
+    padding: 0 16px;
+    border-radius: 999px;
     border: 1px solid #ffffff22;
     background: #121426;
     color: #fff;
@@ -1094,6 +1201,37 @@
   .mic-select:focus-visible {
     outline: 2px solid var(--green);
     outline-offset: 2px;
+  }
+  .mic-test-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .mic-meter-track {
+    height: 7px;
+    border-radius: 999px;
+    background: #ffffff14;
+    overflow: hidden;
+  }
+  .mic-meter-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--lime);
+    transition: width 70ms linear;
+  }
+  .mic-meter-fill.warn {
+    background: #fbbf24;
+  }
+  .mic-test-label {
+    font-size: 12.5px;
+    color: var(--soft);
+  }
+  .mic-test-label.warn {
+    color: #fde68a;
+  }
+  .mic-test-err {
+    color: #ffb8c5;
   }
   .row-copy {
     display: grid;

@@ -9,6 +9,16 @@ const WHITE: u32 = 0xfffff8f6;
 const LILAC: u32 = 0xffffb4c3;
 const MUTED: u32 = 0xffd0b4b1;
 const MINT: u32 = 0xffb5fb98;
+const WARN: u32 = 0xff24bffb;
+const BAD: u32 = 0xff7171f8;
+
+#[derive(Default, Clone, Copy)]
+pub struct MicTestInfo<'a> {
+    pub active: bool,
+    pub level: f32,
+    pub no_signal: bool,
+    pub error: Option<&'a str>,
+}
 
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub enum Hit {
@@ -24,6 +34,13 @@ pub enum Hit {
     SignOut,
     Sound,
     Peers,
+    HudChat,
+    OverlayHint,
+    VoiceListen,
+    VoiceSpeak,
+    MicMode,
+    CycleMic,
+    TestMic,
     SensitivityDown,
     SensitivityUp,
     Join,
@@ -140,24 +157,41 @@ fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
         return rows;
     }
     let prefs = &lib.settings.prefs;
+    let half = ((width - 12.) * 0.5).floor();
+    let right_col = half + 12.;
     let mut rows = vec![
-        (Hit::Privacy, [width - 275., 24., 150., 42.], "Privacy"),
-        (Hit::Settings, [width - 112., 24., 112., 42.], "Done"),
-        (Hit::Create, [0., 167., 154., 42.], "Create profile"),
-        (Hit::Paste, [164., 167., 166., 42.], "Paste secret key"),
-        (Hit::Sound, [0., 239., width, 50.], "Game sound"),
+        (Hit::Privacy, [width - 244., 24., 120., 38.], "Privacy"),
+        (Hit::Settings, [width - 112., 24., 112., 38.], "Done"),
+        (Hit::Create, [0., 138., 150., 38.], "Create profile"),
+        (Hit::Paste, [160., 138., 162., 38.], "Paste secret key"),
+        (Hit::Sound, [0., 188., half, 36.], "Game sound"),
         (
             Hit::Peers,
-            [0., 297., width, 50.],
-            "Use peers for store downloads",
+            [right_col, 188., width - right_col, 36.],
+            "Store peers",
         ),
-        (Hit::SensitivityDown, [width - 182., 361., 44., 38.], "-"),
-        (Hit::SensitivityUp, [width - 48., 361., 44., 38.], "+"),
+        (Hit::HudChat, [0., 230., half, 36.], "In-game chat HUD"),
+        (
+            Hit::OverlayHint,
+            [right_col, 230., width - right_col, 36.],
+            "Shift+Tab hint",
+        ),
+        (Hit::VoiceListen, [0., 272., half, 36.], "Listen to voice"),
+        (
+            Hit::VoiceSpeak,
+            [right_col, 272., width - right_col, 36.],
+            "Mic in multiplayer",
+        ),
+        (Hit::MicMode, [0., 314., half, 36.], "Mic mode"),
+        (Hit::SensitivityDown, [width - 144., 317., 34., 30.], "-"),
+        (Hit::SensitivityUp, [width - 38., 317., 34., 30.], "+"),
+        (Hit::CycleMic, [0., 356., width - 134., 36.], "Microphone"),
+        (Hit::TestMic, [width - 124., 356., 124., 36.], "Test mic"),
     ];
     if prefs.profiles.len() > 1 || (prefs.account().is_none() && !prefs.profiles.is_empty()) {
         rows.push((
             Hit::Switch,
-            [340., 167., 137., 42.],
+            [332., 138., 134., 38.],
             if prefs.account().is_some() {
                 "Switch profile"
             } else {
@@ -166,7 +200,7 @@ fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
         ));
     }
     if prefs.account().is_some() {
-        rows.push((Hit::SignOut, [width - 105., 167., 105., 42.], "Sign out"));
+        rows.push((Hit::SignOut, [width - 102., 138., 102., 38.], "Sign out"));
     }
     rows
 }
@@ -325,6 +359,7 @@ impl Layout {
         lib: &Library,
         font: &Font,
         mini: Option<&MiniPlayerInfo<'_>>,
+        mic_test: MicTestInfo<'_>,
     ) -> Frame {
         let mut p = Line {
             font,
@@ -507,24 +542,34 @@ impl Layout {
                 ),
                 None => (
                     "Playing as guest",
-                    "Create a local profile or sign in with your Nostr secret key.",
+                    "Create a local profile or sign in with your secret key.",
                 ),
             };
-            p.text(x, 89., 22., WHITE, name, w);
-            p.text(x, 124., 15., MUTED, detail, w);
-            p.rect([x, 355., w, 50.], PANEL);
-            p.text(x + 18., 370., 16., WHITE, "Mouse sensitivity", w - 220.);
+            p.text(x, 76., 21., WHITE, name, w);
+            p.text(x, 107., 14., MUTED, detail, w);
+            let half = ((w - 12.) * 0.5).floor();
+            let right_col = half + 12.;
+            p.pill([x + right_col, 314., w - right_col, 36.], PANEL);
             p.text(
-                right - 126.,
-                370.,
-                16.,
+                x + right_col + 16.,
+                324.,
+                14.5,
+                WHITE,
+                "Sensitivity",
+                (w - right_col - 160.).max(40.),
+            );
+            p.text(
+                right - 104.,
+                324.,
+                14.5,
                 MINT,
                 &format!("{:.2}×", prefs.mouse_sensitivity),
-                74.,
+                64.,
             );
             for (hit, [l, t, width, height], label) in actions(lib, w) {
-                let primary =
-                    hit == Hit::Switch || (hit == Hit::Create && prefs.account().is_none());
+                let primary = hit == Hit::Switch
+                    || (hit == Hit::Create && prefs.account().is_none())
+                    || (hit == Hit::TestMic && mic_test.active);
                 let is_step = matches!(hit, Hit::SensitivityDown | Hit::SensitivityUp);
                 let bg = if primary {
                     MINT
@@ -533,47 +578,126 @@ impl Layout {
                 } else {
                     PANEL
                 };
-                p.rect([x + l, t, width, height], bg);
-                p.text(
-                    x + l + if is_step { 16. } else { 18. },
-                    t + (height - 20.) / 2.,
-                    16.,
-                    if primary { INK } else { WHITE },
-                    label,
-                    if is_step { 48. } else { width - 22. },
-                );
-                let on = match hit {
-                    Hit::Sound => !prefs.muted,
-                    Hit::Peers => !prefs.disable_peers,
-                    _ => continue,
+                p.pill([x + l, t, width, height], bg);
+                let display = match hit {
+                    Hit::TestMic if mic_test.active => "Stop test",
+                    _ => label,
+                };
+                let text_pad = if is_step { 13. } else { 16. };
+                let value_pad = match hit {
+                    Hit::Sound
+                    | Hit::Peers
+                    | Hit::HudChat
+                    | Hit::OverlayHint
+                    | Hit::VoiceListen
+                    | Hit::VoiceSpeak => 52.,
+                    Hit::MicMode => 92.,
+                    Hit::CycleMic => width * 0.58,
+                    _ => 18.,
                 };
                 p.text(
-                    right - 60.,
-                    t + 15.,
-                    16.,
-                    if on { MINT } else { MUTED },
-                    if on { "On" } else { "Off" },
-                    60.,
+                    x + l + text_pad,
+                    t + (height - 17.) / 2.,
+                    14.5,
+                    if primary { INK } else { WHITE },
+                    display,
+                    if is_step {
+                        20.
+                    } else {
+                        (width - text_pad - value_pad).max(32.)
+                    },
                 );
+                let right_x = x + l + width;
+                match hit {
+                    Hit::Sound
+                    | Hit::Peers
+                    | Hit::HudChat
+                    | Hit::OverlayHint
+                    | Hit::VoiceListen
+                    | Hit::VoiceSpeak => {
+                        let on = match hit {
+                            Hit::Sound => !prefs.muted,
+                            Hit::Peers => !prefs.disable_peers,
+                            Hit::HudChat => prefs.hud_chat,
+                            Hit::OverlayHint => prefs.show_overlay_hint,
+                            Hit::VoiceListen => prefs.voice_listen,
+                            Hit::VoiceSpeak => prefs.voice_speak,
+                            _ => false,
+                        };
+                        p.text(
+                            right_x - 42.,
+                            t + (height - 17.) / 2.,
+                            14.5,
+                            if on { MINT } else { MUTED },
+                            if on { "On" } else { "Off" },
+                            36.,
+                        );
+                    }
+                    Hit::MicMode => {
+                        let mode_label = if prefs.mic_mode == "open" {
+                            "Always on"
+                        } else {
+                            "Hold V"
+                        };
+                        p.text(
+                            right_x - 86.,
+                            t + (height - 17.) / 2.,
+                            14.,
+                            MINT,
+                            mode_label,
+                            78.,
+                        );
+                    }
+                    Hit::CycleMic => {
+                        let mic_name = if prefs.mic_device_id.is_empty() {
+                            "System default"
+                        } else {
+                            prefs.mic_device_id.as_str()
+                        };
+                        p.text(
+                            x + l + 116.,
+                            t + (height - 17.) / 2.,
+                            14.,
+                            MINT,
+                            mic_name,
+                            (width - 130.).max(40.),
+                        );
+                    }
+                    _ => {}
+                }
             }
-            if self.bottom >= 510. {
-                p.text(
-                x,
-                417.,
-                15.,
-                MUTED,
-                "With peers off, the store uses only relays and mirrors. Use - / + to tune sensitivity.",
-                w,
-            );
+            if mic_test.active {
+                let meter_y = 400.;
+                p.pill([x, meter_y, w, 7.], 0x26ffffff);
+                let lv = mic_test.level.clamp(0.0, 1.0);
+                if lv > 0.01 {
+                    p.pill(
+                        [x, meter_y, (w * lv).max(7.), 7.],
+                        if mic_test.no_signal { WARN } else { MINT },
+                    );
+                }
+                if mic_test.no_signal {
+                    p.text(
+                        x,
+                        meter_y + 11.,
+                        13.,
+                        WARN,
+                        "No mic signal — check input device or system mute",
+                        w,
+                    );
+                }
+            } else if let Some(err) = mic_test.error {
+                p.text(x, 400., 13., BAD, err, w);
             }
             let hint = if lib.notice.is_empty() {
-                lib.settings.warning.as_deref().unwrap_or(
-                    "Profiles stay on this device. Keys are saved in the system keychain.",
-                )
+                lib.settings
+                    .warning
+                    .as_deref()
+                    .unwrap_or("Press T in multiplayer games for chat and voice controls.")
             } else {
                 &lib.notice
             };
-            p.text(x, self.bottom - 45., 15., LILAC, hint, w);
+            p.text(x, self.bottom - 34., 14., LILAC, hint, w);
             return Frame {
                 flags: 1,
                 hud: p.hud,
@@ -657,13 +781,21 @@ impl Layout {
         );
         p.rect(
             [x + 244., 28., 34., 34.],
-            if lib.can_go_forward() { PANEL } else { 0xff301d17 },
+            if lib.can_go_forward() {
+                PANEL
+            } else {
+                0xff301d17
+            },
         );
         p.text(
             x + 256.,
             34.,
             18.,
-            if lib.can_go_forward() { WHITE } else { 0xff6e5b58 },
+            if lib.can_go_forward() {
+                WHITE
+            } else {
+                0xff6e5b58
+            },
             ">",
             20.,
         );
@@ -767,24 +899,27 @@ impl Layout {
         } else {
             (lib.notice.as_str(), 0xff9ca6ff)
         };
-        let hint_width = if mini.is_some() { (w - 316.).max(120.) } else { w };
+        let hint_width = if mini.is_some() {
+            (w - 316.).max(120.)
+        } else {
+            w
+        };
         p.text(x, self.bottom - 45., 15., color, hint, hint_width);
         if let Some(m) = mini {
             let [mx, my, mw, mh] = self.mini_rect();
             p.rect([mx - 1., my - 1., mw + 2., mh + 2.], MINT);
             p.rect([mx, my, mw, mh], 0xff2b1812);
-            p.rect([mx + 14., my + 20., 8., 8.], if m.online { MINT } else { MUTED });
+            p.rect(
+                [mx + 14., my + 20., 8., 8.],
+                if m.online { MINT } else { MUTED },
+            );
             p.text(mx + 28., my + 14., 16., WHITE, m.title, mw - 140.);
             p.text(mx + 14., my + 44., 13., MUTED, m.subtitle, mw - 28.);
             let bx = mx + mw - 102.;
             let by = my + 10.;
-            for (i, label) in [
-                if m.muted { "U" } else { "M" },
-                "^",
-                "x",
-            ]
-            .into_iter()
-            .enumerate()
+            for (i, label) in [if m.muted { "U" } else { "M" }, "^", "x"]
+                .into_iter()
+                .enumerate()
             {
                 let rx = bx + i as f32 * 32.;
                 p.rect([rx, by, 28., 28.], PANEL);

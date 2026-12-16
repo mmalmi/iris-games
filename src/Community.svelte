@@ -406,8 +406,8 @@
     background: #262942;
     color: white;
     border: 1px solid #ffffff17;
-    border-radius: 10px;
-    padding: 7px 12px;
+    border-radius: 999px;
+    padding: 7px 14px;
     min-width: 0;
     max-width: 62%;
     text-overflow: ellipsis;

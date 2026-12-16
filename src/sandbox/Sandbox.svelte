@@ -4628,8 +4628,8 @@
     justify-content: flex-start;
     gap: 14px;
     height: 46px;
-    padding: 0 16px;
-    border-radius: 12px;
+    padding: 0 20px;
+    border-radius: 999px;
     color: inherit;
     font-size: 16px;
     font-weight: 590;
@@ -4694,8 +4694,8 @@
     margin: 0;
     background: #ffffff10;
     border: 1px solid #ffffff20;
-    border-radius: 6px;
-    padding: 3px 7px;
+    border-radius: 999px;
+    padding: 3px 9px;
   }
   .hint-toggle {
     display: inline-flex;
@@ -5538,7 +5538,7 @@
   .link-btn {
     background: #ffffff14;
     border: 0;
-    border-radius: 16px;
+    border-radius: 999px;
     padding: 5px 12px;
     color: var(--green);
     font: inherit;

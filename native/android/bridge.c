@@ -14,6 +14,10 @@ extern char *ig_host(void *, const char *, uint16_t);
 extern char *ig_frame(void *, const uint8_t *, float, uint32_t, uint32_t, float, uint32_t *);
 extern void ig_mix(void *, float *, size_t);
 extern char *ig_status(void *, bool);
+extern char *ig_chat_messages(void *);
+extern char *ig_send_chat(void *, const char *, const char *);
+extern void ig_send_voice(void *, const uint8_t *, uint32_t, uint32_t, uint32_t);
+extern int32_t ig_pop_voice(void *, int32_t *, uint8_t *, uint32_t);
 extern char *ig_close(void *);
 
 typedef struct {
@@ -128,6 +132,44 @@ void API(mix)(JNIEnv *env, jclass cls, jlong handle, jobject pcm, jint frames) {
 jbyteArray API(status)(JNIEnv *env, jclass cls, jlong handle, jboolean players) {
     Player *p = (Player *)(intptr_t)handle;
     return p ? result(env, ig_status(p->game, players != 0)) : NULL;
+}
+
+jbyteArray API(chatMessages)(JNIEnv *env, jclass cls, jlong handle) {
+    Player *p = (Player *)(intptr_t)handle;
+    return p ? result(env, ig_chat_messages(p->game)) : NULL;
+}
+
+jbyteArray API(sendChat)(JNIEnv *env, jclass cls, jlong handle, jstring text, jstring name) {
+    Player *p = (Player *)(intptr_t)handle;
+    char body[1024], sender[128];
+    if (!p || !copy(env, text, body, sizeof body) || !copy(env, name, sender, sizeof sender)) {
+        return NULL;
+    }
+    return result(env, ig_send_chat(p->game, body, sender));
+}
+
+void API(sendVoice)(JNIEnv *env, jclass cls, jlong handle, jbyteArray opus, jint len, jint seq, jint tsMs) {
+    Player *p = (Player *)(intptr_t)handle;
+    if (!p || !opus || len <= 0 || len > 600) return;
+    uint8_t buf[600];
+    (*env)->GetByteArrayRegion(env, opus, 0, len, (jbyte *)buf);
+    if ((*env)->ExceptionCheck(env)) return;
+    ig_send_voice(p->game, buf, (uint32_t)len, (uint32_t)seq, (uint32_t)tsMs);
+}
+
+jint API(popVoice)(JNIEnv *env, jclass cls, jlong handle, jintArray meta, jbyteArray out) {
+    Player *p = (Player *)(intptr_t)handle;
+    if (!p || !meta || !out) return 0;
+    jsize cap = (*env)->GetArrayLength(env, out);
+    if (cap <= 0 || (*env)->GetArrayLength(env, meta) < 3) return 0;
+    uint8_t buf[600];
+    uint32_t lim = cap > 600 ? 600 : (uint32_t)cap;
+    int32_t header[3] = {0, 0, 0};
+    int32_t n = ig_pop_voice(p->game, header, buf, lim);
+    if (n <= 0 || n > (int32_t)lim) return 0;
+    (*env)->SetIntArrayRegion(env, meta, 0, 3, (const jint *)header);
+    (*env)->SetByteArrayRegion(env, out, 0, n, (const jbyte *)buf);
+    return (jint)n;
 }
 
 void API(close)(JNIEnv *env, jclass cls, jlong handle) {

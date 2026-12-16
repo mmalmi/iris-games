@@ -124,10 +124,17 @@ final class PlayerView: NSView {
   private var sampledFrames = 0
   private var lastFps = 0
   private var inputWords = [UInt32](repeating: 0, count: 32)
+  private var voiceScratch = [UInt8](repeating: 0, count: 600)
+  private var lastPointerReport: (Bool, Bool, Bool)?
   var game: Game!
   var onExit: ((String?) -> Void)?
   var onMenu: (() -> Void)?
+  var onChat: (() -> Void)?
   var onMultiplayer: (() -> Void)?
+  var onPtt: ((Bool) -> Void)?
+  var voicePttActive: (() -> Bool)?
+  var onVoicePacket: ((UInt16, UInt32, Data) -> Void)?
+  var onPointerState: ((Bool, Bool, Bool) -> Void)?
   var showingPlayers: (() -> Bool)?
   var onStatus: ((Multiplayer) -> Void)?
   var onFps: ((Int) -> Void)?
@@ -174,6 +181,25 @@ final class PlayerView: NSView {
     let rttMs: Int?
     let direct: Bool?
     let avatar: String?
+    let speaking: Bool?
+  }
+  struct ChatMessage: Decodable, Identifiable, Equatable {
+    let id: String
+    let peerId: Int
+    let pubkey: String?
+    let isHost: Bool
+    let name: String
+    let text: String
+    let mine: Bool
+    let createdAt: UInt64
+  }
+  private struct ChatSnapshot: Decodable {
+    let seq: UInt64
+    let messages: [ChatMessage]
+  }
+  private struct SendChatReply: Decodable {
+    let message: ChatMessage?
+    let error: String?
   }
   struct Multiplayer: Decodable, Equatable {
     let detail, invite, access, worldMode: String
@@ -182,6 +208,8 @@ final class PlayerView: NSView {
     let rttMs: Int?
     let direct: Bool?
     let roster: [Peer]
+    let speakingPeers: [Int]?
+    let chatSeq: UInt64?
     let playerRows: [SessionPlayer]?
     var canInvite: Bool { connected && (role == 1 || world || invite.hasPrefix("#world=")) }
   }
@@ -253,6 +281,45 @@ final class PlayerView: NSView {
     let data = Data(takeString(iris_status(player, false)).utf8)
     return try? JSONDecoder().decode(Multiplayer.self, from: data)
   }
+  func chatMessages() -> (UInt64, [ChatMessage]) {
+    guard let player else { return (0, []) }
+    let data = Data(takeString(iris_chat_messages(player)).utf8)
+    guard let snap = try? JSONDecoder().decode(ChatSnapshot.self, from: data) else {
+      return (0, [])
+    }
+    return (snap.seq, snap.messages)
+  }
+  func sendChat(_ text: String, name: String?) -> (ChatMessage?, String?) {
+    guard let player else { return (nil, "Game is not running.") }
+    let raw = takeString(iris_send_chat(player, text, name ?? ""))
+    guard let reply = try? JSONDecoder().decode(SendChatReply.self, from: Data(raw.utf8)) else {
+      return (nil, "Could not send message.")
+    }
+    return (reply.message, reply.error)
+  }
+  func sendVoice(_ data: Data, seq: UInt32, tsMs: UInt32) {
+    guard let player, online, !data.isEmpty, data.count <= 600 else { return }
+    data.withUnsafeBytes { raw in
+      guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+      iris_send_voice(player, base, UInt32(data.count), seq, tsMs)
+    }
+  }
+  private func reportPointerState() {
+    let state = (wantsPointerLock, captured, window?.isKeyWindow == true)
+    if let prev = lastPointerReport, prev == state { return }
+    lastPointerReport = state
+    onPointerState?(state.0, state.1, state.2)
+  }
+  func focusAndLock() {
+    window?.makeFirstResponder(self)
+    if wantsPointerLock && !captured && window?.isKeyWindow == true {
+      if CGAssociateMouseAndMouseCursorPosition(0) == .success {
+        NSCursor.hide()
+        captured = true
+      }
+    }
+    reportPointerState()
+  }
   func hostLive(settings: GameSettings, access: String, maxPlayers: Int) -> String? {
     guard let player, let game else { return "Game is not running." }
     let limit = UInt16(max(2, min(64, maxPlayers)))
@@ -297,6 +364,7 @@ final class PlayerView: NSView {
     if !focused || docked { clearInput() }
     // A connected player must keep stepping for other participants.
     display?.isPaused = !online && (!focused || !playing || docked)
+    reportPointerState()
   }
   deinit { disableBackgroundStepping() }
   @discardableResult func stop() -> String? {
@@ -312,6 +380,7 @@ final class PlayerView: NSView {
   }
   func clearInput() {
     unlock()
+    onPtt?(false)
     held = 0
     pressed = 0
     buttons = 0
@@ -325,6 +394,7 @@ final class PlayerView: NSView {
       CGAssociateMouseAndMouseCursorPosition(1)
       NSCursor.unhide()
       captured = false
+      reportPointerState()
     }
   }
   override func keyDown(with e: NSEvent) {
@@ -341,12 +411,24 @@ final class PlayerView: NSView {
       unlock()
       return
     }
+    let mods = e.modifierFlags.intersection([.command, .control, .option])
+    if mods.isEmpty && e.keyCode == 9 && online && voicePttActive?() == true {
+      onPtt?(true)
+      return
+    }
+    if mods.isEmpty && !e.modifierFlags.contains(.shift) && e.keyCode == 17 && online
+      && (!game.manifest.pointerLock || wantsPointerLock)
+    {
+      onChat?()
+      return
+    }
     if let n = physicalKeys[e.keyCode] {
       pressed |= 1 << n
       held |= 1 << n
     }
   }
   override func keyUp(with e: NSEvent) {
+    if e.keyCode == 9 { onPtt?(false) }
     if let n = physicalKeys[e.keyCode] { held &= ~(1 << n) }
   }
   override func flagsChanged(with e: NSEvent) {
@@ -370,6 +452,7 @@ final class PlayerView: NSView {
       if CGAssociateMouseAndMouseCursorPosition(0) == .success {
         NSCursor.hide()
         captured = true
+        reportPointerState()
       }
       return
     }
@@ -422,9 +505,23 @@ final class PlayerView: NSView {
     last = now
     elapsed += dt
     if online && elapsed >= nextStatus {
-      nextStatus = elapsed + 300
+      nextStatus = elapsed + 250
       let data = Data(takeString(iris_status(player, !playing && showingPlayers?() == true)).utf8)
       if let status = try? JSONDecoder().decode(Multiplayer.self, from: data) { onStatus?(status) }
+    }
+    if online, let onVoicePacket {
+      var peerId: UInt16 = 0
+      var seq: UInt32 = 0
+      var tsMs: UInt32 = 0
+      var drained = 0
+      while drained < 16 {
+        let n = voiceScratch.withUnsafeMutableBufferPointer { buf in
+          iris_pop_voice(player, &peerId, &seq, &tsMs, buf.baseAddress, UInt32(buf.count))
+        }
+        if n <= 0 { break }
+        onVoicePacket(peerId, seq, Data(voiceScratch.prefix(Int(n))))
+        drained += 1
+      }
     }
     var pad = Gamepad(fps: game.manifest.pointerLock)
     ignoredPadKeys &= pad.keys
@@ -487,6 +584,7 @@ final class PlayerView: NSView {
     }
     wantsPointerLock = game.manifest.pointerLock && (stepFlags & 2) != 0
     if !wantsPointerLock { unlock() }
+    reportPointerState()
     if active && (stepFlags & 16) != 0 { onExit?(nil); return }
     if active && (stepFlags & 8) != 0 && game.manifest.multiplayer { onMultiplayer?() }
     if hasAudio && !audioAttempted {

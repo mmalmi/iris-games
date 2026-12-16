@@ -103,7 +103,7 @@ async function fixture(
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }
-      if (filter.kinds[0] === 0) {
+      if (filter.kinds[0] === 0 || filter.kinds[0] === 10063) {
         expect(filter.authors).toEqual([event.pubkey])
         ws.send(JSON.stringify(['EOSE', id]))
         return

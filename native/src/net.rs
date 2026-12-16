@@ -17,11 +17,15 @@ use std::sync::{
 use tokio::sync::{mpsc, watch};
 
 pub mod announce;
+pub mod chat;
 mod codec;
 mod room;
 pub mod roster;
+pub mod voice;
 mod world;
 pub use announce::{Access, HostOptions, JoinOptions};
+pub use chat::ChatMessage;
+pub use voice::VoicePacket;
 use world::World;
 #[cfg(test)]
 mod tests;
@@ -69,7 +73,22 @@ pub struct Status {
     pub rtt_ms: Option<u32>,
     pub direct: Option<bool>,
     pub peers: Vec<PeerInfo>,
+    pub speaking_peers: Vec<u16>,
+    pub chat_seq: u64,
     pub error: Option<String>,
+}
+
+pub(crate) enum ControlOut {
+    Chat {
+        id: String,
+        text: String,
+        name: Option<String>,
+    },
+    Voice {
+        bytes: Vec<u8>,
+        seq: u32,
+        timestamp_ms: u32,
+    },
 }
 
 pub struct Session {
@@ -77,7 +96,10 @@ pub struct Session {
     status: watch::Receiver<Status>,
     status_tx: watch::Sender<Status>,
     inbox: Arc<Mutex<Inbox>>,
+    chat_log: Arc<Mutex<chat::ChatLog>>,
+    voice_inbox: Arc<Mutex<VecDeque<VoicePacket>>>,
     outbox: mpsc::Sender<Vec<u8>>,
+    control_tx: mpsc::Sender<ControlOut>,
     max_players: Arc<AtomicU16>,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -201,6 +223,8 @@ impl Session {
             rtt_ms: None,
             direct: None,
             peers: Vec::new(),
+            speaking_peers: Vec::new(),
+            chat_seq: 0,
             error: None,
         };
         let room_opts = room::RoomOptions {
@@ -264,6 +288,8 @@ impl Session {
             rtt_ms: None,
             direct: None,
             peers: Vec::new(),
+            speaking_peers: Vec::new(),
+            chat_seq: 0,
             error: None,
         };
         let room_opts = room::RoomOptions {
@@ -297,6 +323,8 @@ impl Session {
             rtt_ms: None,
             direct: None,
             peers: Vec::new(),
+            speaking_peers: Vec::new(),
+            chat_seq: 0,
             error: None,
         };
         let room_opts = room::RoomOptions {
@@ -331,9 +359,14 @@ impl Session {
         let (sender, status) = watch::channel(initial);
         let status_tx = sender.clone();
         let (outbox, outgoing) = mpsc::channel(64);
+        let (control_tx, control_rx) = mpsc::channel(128);
         let (stop, closed) = tokio::sync::oneshot::channel();
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let received = inbox.clone();
+        let chat_log = Arc::new(Mutex::new(chat::ChatLog::default()));
+        let room_chat = chat_log.clone();
+        let voice_inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let room_voice = voice_inbox.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -361,10 +394,10 @@ impl Session {
                         .await
                         .context("Could not start multiplayer.")?;
                     let mut room = room::Room::new(
-                        &endpoint, &sender, received, host, tag, local_addr, world, room_opts,
-                        allowed,
+                        &endpoint, &sender, received, room_chat, room_voice, host, tag, local_addr,
+                        world, room_opts, allowed,
                     );
-                    let result = room.run(outgoing, closed).await;
+                    let result = room.run(outgoing, control_rx, closed).await;
                     room.close().await;
                     let _ = endpoint.shutdown().await;
                     result
@@ -383,7 +416,10 @@ impl Session {
             status,
             status_tx,
             inbox,
+            chat_log,
+            voice_inbox,
             outbox,
+            control_tx,
             max_players,
             _stop: stop,
         })
@@ -406,6 +442,82 @@ impl Session {
             bail!("Multiplayer send queue unavailable.");
         }
         Ok(())
+    }
+
+    pub fn send_chat(&self, text: &str, display_name: Option<&str>) -> Option<ChatMessage> {
+        let status = self.status.borrow().clone();
+        if !status.connected || status.peer_count == 0 {
+            return None;
+        }
+        let clean_text = chat::sanitize_chat_text(text);
+        if clean_text.is_empty() {
+            return None;
+        }
+        let clean_name = display_name
+            .map(chat::sanitize_chat_name)
+            .filter(|s| !s.is_empty());
+        let id = chat::random_chat_id();
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.control_tx
+            .try_send(ControlOut::Chat {
+                id: id.clone(),
+                text: clean_text.clone(),
+                name: clean_name.clone(),
+            })
+            .ok()?;
+        let is_host = status.role == 1;
+        let peer_id = if is_host {
+            0
+        } else {
+            (status.peer_id & 0xffff) as u16
+        };
+        let fallback = if is_host {
+            "Host".to_owned()
+        } else if status.role == 3 {
+            "You".to_owned()
+        } else {
+            format!("Guest {peer_id}")
+        };
+        let msg = ChatMessage {
+            id,
+            peer_id,
+            pubkey: None,
+            is_host,
+            name: clean_name.unwrap_or(fallback),
+            text: clean_text,
+            mine: true,
+            created_at,
+        };
+        let seq = self.chat_log.lock().unwrap().push(msg.clone());
+        self.status_tx.send_modify(|s| s.chat_seq = seq);
+        Some(msg)
+    }
+
+    pub fn chat_messages(&self) -> (u64, Vec<ChatMessage>) {
+        self.chat_log.lock().unwrap().snapshot()
+    }
+
+    pub fn send_voice(&self, opus_bytes: &[u8], seq: u32, timestamp_ms: u32) {
+        if opus_bytes.is_empty() || opus_bytes.len() > voice::MAX_VOICE_BYTES {
+            return;
+        }
+        let status = self.status.borrow();
+        if !status.connected || status.peer_count == 0 {
+            return;
+        }
+        let _ = self.control_tx.try_send(ControlOut::Voice {
+            bytes: opus_bytes.to_vec(),
+            seq,
+            timestamp_ms,
+        });
+    }
+
+    pub fn drain_voice(&self) -> Vec<VoicePacket> {
+        let mut inbox = self.voice_inbox.lock().unwrap();
+        inbox.drain(..).collect()
     }
 }
 

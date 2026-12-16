@@ -184,6 +184,8 @@ struct MultiplayerView: View {
             }
             Text(player.name).font(.callout).lineLimit(1)
             if player.isSelf && player.name != "You" { pill("You", accent: true) }
+            SpeakingBadge(
+              voice: session.voice, isSelf: player.isSelf, peerSpeaking: player.speaking == true)
             Spacer(minLength: 0)
             if player.rttMs != nil || player.direct != nil {
               LinkStatLabel(rttMs: player.rttMs, direct: player.direct, size: 11.5)

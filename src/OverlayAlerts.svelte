@@ -352,39 +352,75 @@
           <button
             type="button"
             class="pill mic-pill"
-            class:transmitting={$mediaIndicator.transmitting}
+            class:transmitting={$mediaIndicator.transmitting && !$mediaIndicator.micNoSignal}
+            class:no-signal={$mediaIndicator.micNoSignal}
             tabindex="-1"
             data-testid="mic-indicator-pill"
             data-transmitting={$mediaIndicator.transmitting}
-            aria-label={$mediaIndicator.transmitting ? 'Microphone transmitting' : 'Hold to talk'}
+            data-no-signal={$mediaIndicator.micNoSignal}
+            aria-label={$mediaIndicator.micNoSignal
+              ? 'No microphone signal detected'
+              : $mediaIndicator.transmitting
+                ? 'Microphone transmitting'
+                : 'Hold to talk'}
+            title={$mediaIndicator.micNoSignal
+              ? 'Microphone input is silent — check selected mic or hardware mute'
+              : undefined}
             onpointerdown={handlePttDown}
             onpointerup={handlePttUp}
             onpointercancel={handlePttUp}
             onlostpointercapture={handlePttUp}
           >
-            <span class="mic-dot" class:hot={$mediaIndicator.transmitting} aria-hidden="true"></span>
-            <Icon name={$mediaIndicator.transmitting ? 'mic' : 'micOff'} size={15} />
-            <CopyLabel
-              copied={$mediaIndicator.transmitting}
-              label={touchMode ? 'Hold to talk' : 'Mic ready'}
-              copiedLabel="TALKING"
-            />
+            <span
+              class="mic-dot"
+              class:hot={$mediaIndicator.transmitting && !$mediaIndicator.micNoSignal}
+              class:warn={$mediaIndicator.micNoSignal}
+              aria-hidden="true"
+            ></span>
+            <Icon name={$mediaIndicator.transmitting && !$mediaIndicator.micNoSignal ? 'mic' : 'micOff'} size={15} />
+            {#if $mediaIndicator.micNoSignal}
+              <span>No mic signal</span>
+            {:else}
+              <CopyLabel
+                copied={$mediaIndicator.transmitting}
+                label={touchMode ? 'Hold to talk' : 'Mic ready'}
+                copiedLabel="TALKING"
+              />
+            {/if}
             {#if !touchMode}<kbd>V</kbd>{/if}
           </button>
         {:else}
           <button
             type="button"
             class="pill mic-pill"
-            class:transmitting={$mediaIndicator.transmitting}
+            class:transmitting={$mediaIndicator.transmitting && !$mediaIndicator.micNoSignal}
+            class:no-signal={$mediaIndicator.micNoSignal}
             tabindex="-1"
             data-testid="mic-indicator-pill"
             data-transmitting={$mediaIndicator.transmitting}
-            aria-label={$mediaIndicator.transmitting ? 'Microphone transmitting' : 'Microphone on'}
+            data-no-signal={$mediaIndicator.micNoSignal}
+            aria-label={$mediaIndicator.micNoSignal
+              ? 'No microphone signal detected'
+              : $mediaIndicator.transmitting
+                ? 'Microphone transmitting'
+                : 'Microphone on'}
+            title={$mediaIndicator.micNoSignal
+              ? 'Microphone input is silent — check selected mic or hardware mute'
+              : undefined}
             onclick={() => (onMicClick ? onMicClick() : onOpenOverlay())}
           >
-            <span class="mic-dot" class:hot={$mediaIndicator.transmitting} aria-hidden="true"></span>
-            <Icon name="mic" size={15} />
-            <CopyLabel copied={$mediaIndicator.transmitting} label="Mic on" copiedLabel="TALKING" />
+            <span
+              class="mic-dot"
+              class:hot={$mediaIndicator.transmitting && !$mediaIndicator.micNoSignal}
+              class:warn={$mediaIndicator.micNoSignal}
+              aria-hidden="true"
+            ></span>
+            <Icon name={$mediaIndicator.micNoSignal ? 'micOff' : 'mic'} size={15} />
+            {#if $mediaIndicator.micNoSignal}
+              <span>No mic signal</span>
+            {:else}
+              <CopyLabel copied={$mediaIndicator.transmitting} label="Mic on" copiedLabel="TALKING" />
+            {/if}
           </button>
         {/if}
       {/if}
@@ -539,8 +575,8 @@
     height: auto;
     min-height: 0;
     max-width: min(300px, calc(100vw - 28px));
-    padding: 6px 10px;
-    border-radius: 14px;
+    padding: 6px 12px;
+    border-radius: 999px;
     border: 1px solid #ffffff1c;
     background: #10152acc;
     color: #e6ebff;
@@ -554,7 +590,8 @@
     transition: opacity 220ms ease, border-color 160ms ease, background 160ms ease;
   }
   .hud-chat.has-messages {
-    padding: 9px 11px 7px;
+    padding: 10px 14px 8px;
+    border-radius: 20px;
     min-width: 170px;
   }
   .hud-chat.quiet {
@@ -693,6 +730,11 @@
     background: #31111ef0;
     color: #fff;
   }
+  .mic-pill.no-signal {
+    border-color: #fbbf2488;
+    background: #2b2112f0;
+    color: #fde68a;
+  }
   .mic-dot {
     width: 8px;
     height: 8px;
@@ -704,6 +746,10 @@
     background: #ff4f5e;
     box-shadow: 0 0 0 3px #ff4f5e52;
     animation: mic-pulse 1.2s ease-in-out infinite;
+  }
+  .mic-dot.warn {
+    background: #fbbf24;
+    box-shadow: 0 0 0 3px #fbbf2440;
   }
   .cam-pill {
     border-color: #ff4f5e70;
@@ -868,8 +914,8 @@
   }
   kbd {
     flex: none;
-    padding: 2px 6px;
-    border-radius: 6px;
+    padding: 2px 7px;
+    border-radius: 999px;
     background: #ffffff14;
     border: 1px solid #ffffff26;
     color: #e4e8fa;

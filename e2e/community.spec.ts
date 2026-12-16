@@ -144,7 +144,8 @@ test('in-game chat runs directly over the FIPS multiplayer session without publi
     await expect(button(host, 'Send')).toBeDisabled()
     await expect(button(host, 'Join online')).toHaveCount(0)
     await expect(host.getByText(/Online chat is public/i)).toHaveCount(0)
-    await expect(host.getByText(/Direct FIPS chat/i)).toBeVisible()
+    await expect(host.getByText(/Private to current players in this game/i)).toBeVisible()
+    await expect(host.getByRole('dialog', { name: 'Chat' })).not.toContainText(/FIPS|Nostr/i)
 
     // Friends & share game link still work before hosting.
     await host.keyboard.press('Escape')
@@ -180,7 +181,9 @@ test('in-game chat runs directly over the FIPS multiplayer session without publi
 
     // Host opens Chat and sends 4 messages: HUD chat shows only the latest 3 by default.
     await host.keyboard.press('t')
-    await expect(host.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
+    await expect(host.getByRole('dialog', { name: 'Chat' }).getByText('2 players', { exact: true })).toBeVisible({
+      timeout: 10_000,
+    })
     for (const msg of ['msg one', 'msg two', 'msg three', 'play together? ptj /']) {
       await field(host).click()
       await host.keyboard.type(msg)
@@ -197,7 +200,9 @@ test('in-game chat runs directly over the FIPS multiplayer session without publi
 
     // Clicking the HUD chat opens the Chat panel, where the user can disable HUD chat.
     await guestHudChat.click()
-    await expect(guest.getByText('2 players · FIPS')).toBeVisible({ timeout: 10_000 })
+    await expect(guest.getByRole('dialog', { name: 'Chat' }).getByText('2 players', { exact: true })).toBeVisible({
+      timeout: 10_000,
+    })
     await expect(guest.getByRole('log')).toContainText('play together? ptj /')
     const hudToggle = guest.getByTestId('toggle-hud-chat')
     await expect(hudToggle).toBeChecked()

@@ -75,7 +75,7 @@ final class Ui {
         b.setPadding(dp(13), 0, dp(13), 0);
         b.setTextColor(bright ? BG : WHITE);
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x446a7299),
-            background(bright ? MINT : CARD, 14), null));
+            background(bright ? MINT : CARD, 999), null));
         b.setOnClickListener(v -> action.run());
         return b;
     }

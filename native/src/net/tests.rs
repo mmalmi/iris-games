@@ -139,15 +139,29 @@ fn native_udp_round_trip() {
         cs.detail.contains("UDP")
             && cs.rtt_ms.is_some()
             && cs.direct == Some(true)
-            && cs.peers.iter().any(|p| p.is_host && p.rtt_ms.is_some() && p.direct == Some(true))
+            && cs
+                .peers
+                .iter()
+                .any(|p| p.is_host && p.rtt_ms.is_some() && p.direct == Some(true))
             && hs.rtt_ms.is_some()
             && hs.direct == Some(true)
-            && hs.peers.iter().any(|p| p.peer_id == 1 && p.rtt_ms.is_some() && p.direct == Some(true))
+            && hs
+                .peers
+                .iter()
+                .any(|p| p.peer_id == 1 && p.rtt_ms.is_some() && p.direct == Some(true))
     });
     let client_rows = client.roster.rows(&client.status());
-    assert!(client_rows.iter().any(|r| r.is_host && r.rtt_ms.is_some() && r.direct == Some(true)));
+    assert!(
+        client_rows
+            .iter()
+            .any(|r| r.is_host && r.rtt_ms.is_some() && r.direct == Some(true))
+    );
     let host_rows = host.roster.rows(&host.status());
-    assert!(host_rows.iter().any(|r| !r.is_self && r.rtt_ms.is_some() && r.direct == Some(true)));
+    assert!(
+        host_rows
+            .iter()
+            .any(|r| !r.is_self && r.rtt_ms.is_some() && r.direct == Some(true))
+    );
     drop(client);
     assert_eq!(next(&mut host), [1, 0, 2, 0, 0, 0, 0, 0]);
 }
@@ -240,6 +254,107 @@ fn host_enforces_max_players_and_exchanges_peer_proofs() {
 }
 
 #[test]
+fn session_chat_and_voice_relay_without_wasm_leakage() {
+    fn loopback_udp(addr: &str) -> Config {
+        let mut config = base_config();
+        config.transports.udp = TransportInstances::Single(UdpConfig {
+            bind_addr: Some(addr.to_owned()),
+            public: Some(false),
+            accept_connections: Some(true),
+            advertise_on_nostr: Some(false),
+            ..Default::default()
+        });
+        config
+    }
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let mut host = Session::start_host(SEED, HostOptions::default(), loopback_udp(&addr)).unwrap();
+    wait(|| host.status().connected || host.status().error.is_some());
+    assert!(host.status().connected, "{:?}", host.status().error);
+    let link = host.status().invite;
+    let (key, _) = parse_invite(&link).unwrap();
+
+    let mut cfg1 = loopback_udp("127.0.0.1:0");
+    cfg1.peers
+        .push(PeerConfig::for_peer_with_address(key, "udp", addr.clone()));
+    let mut alice = Session::start_join(&link, JoinOptions::default(), cfg1).unwrap();
+
+    let mut cfg2 = loopback_udp("127.0.0.1:0");
+    cfg2.peers
+        .push(PeerConfig::for_peer_with_address(key, "udp", addr));
+    let mut bob = Session::start_join(&link, JoinOptions::default(), cfg2).unwrap();
+
+    wait(|| alice.status().connected && bob.status().connected && host.status().peer_count == 2);
+    // Drain join notifications from WASM inboxes before chat/voice traffic.
+    let _ = host.receive(4096);
+    let _ = alice.receive(4096);
+    let _ = bob.receive(4096);
+
+    // Alice sends chat -> Host and Bob receive with authoritative peer_id; Alice never gets duplicate.
+    let sent = alice.send_chat("hello from alice", Some("Alice")).unwrap();
+    assert!(sent.mine);
+    wait(|| {
+        host.chat_messages()
+            .1
+            .iter()
+            .any(|m| m.text == "hello from alice")
+            && bob
+                .chat_messages()
+                .1
+                .iter()
+                .any(|m| m.text == "hello from alice")
+    });
+    assert_eq!(alice.chat_messages().1.len(), 1);
+    let bob_msg = bob.chat_messages().1.pop().unwrap();
+    assert!(!bob_msg.mine);
+    assert_eq!(bob_msg.peer_id, alice.status().peer_id as u16);
+
+    // Host replies -> both Alice and Bob receive with peer_id 0 and is_host true.
+    host.send_chat("welcome!", Some("Host")).unwrap();
+    wait(|| {
+        alice
+            .chat_messages()
+            .1
+            .iter()
+            .any(|m| m.text == "welcome!" && m.is_host)
+            && bob
+                .chat_messages()
+                .1
+                .iter()
+                .any(|m| m.text == "welcome!" && m.is_host)
+    });
+
+    // Alice sends voice -> Host and Bob receive with authoritative peer_id + speaking badge.
+    let opus = [0xf8u8, 10, 20, 30, 40];
+    alice.send_voice(&opus, 1, 1000);
+    let mut host_voice = Vec::new();
+    let mut bob_voice = Vec::new();
+    wait(|| {
+        host_voice.extend(host.drain_voice());
+        bob_voice.extend(bob.drain_voice());
+        !host_voice.is_empty() && !bob_voice.is_empty()
+    });
+    assert_eq!(host_voice[0].peer_id, alice.status().peer_id as u16);
+    assert_eq!(host_voice[0].bytes, opus);
+    assert_eq!(bob_voice[0].peer_id, alice.status().peer_id as u16);
+    assert_eq!(bob_voice[0].bytes, opus);
+    assert!(
+        host.status()
+            .speaking_peers
+            .contains(&(alice.status().peer_id as u16))
+    );
+    assert!(alice.drain_voice().is_empty());
+
+    // Chat and voice never leak into the WASM game inbox.
+    assert!(host.receive(4096).is_empty());
+    assert!(alice.receive(4096).is_empty());
+    assert!(bob.receive(4096).is_empty());
+}
+
+#[test]
 #[ignore = "Requires frozen web dependencies and Playwright Chromium"]
 fn browser_interop() {
     for mode in ["host", "guest", "mesh", "elected"] {
@@ -318,6 +433,24 @@ fn browser_interop() {
         if mode == "host" && std::env::var_os("IRIS_TEST_DIRECT").is_some() {
             wait(|| session.status().detail.contains("WebRTC"));
         }
+        // Exchange unsigned session chat and voice frames across Web <-> Native.
+        session
+            .send_chat("native-chat-ping", Some("Native"))
+            .expect("send native chat");
+        session.send_voice(&[0xf8, 0xaa, 0xbb, 0xcc], 1, 1000);
+        let mut recv_voice = Vec::new();
+        wait(|| {
+            recv_voice.extend(session.drain_voice());
+            session
+                .chat_messages()
+                .1
+                .iter()
+                .any(|m| !m.mine && m.text == "web-chat-pong")
+                && recv_voice
+                    .iter()
+                    .any(|v| v.bytes.as_slice() == [0xf8, 0x11, 0x22, 0x33])
+        });
+
         session.send(&payload(u16::MAX, false, 42)).unwrap();
         assert!(child.wait().unwrap().success());
         if mode == "elected" {

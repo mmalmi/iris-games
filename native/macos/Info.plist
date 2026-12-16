@@ -12,6 +12,7 @@
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Find players and verified game files on your local network when you connect.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Use your microphone for multiplayer in-game voice chat when you turn it on.</string>
   <key>CFBundleURLTypes</key>
   <array><dict>
     <key>CFBundleURLName</key><string>to.iris.games.link</string>

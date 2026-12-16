@@ -32,7 +32,11 @@
   import Icon from './Icon.svelte'
   import Publisher from './Publisher.svelte'
   import StableLabel from './StableLabel.svelte'
-  import { listAudioInputDevices, type AudioInputDevice } from './media-devices'
+  import {
+    listAudioInputDevices,
+    mediaIndicator,
+    type AudioInputDevice,
+  } from './media-devices'
   import { publisherDirectory } from './publisher-directory'
 
   export let messages: SessionChatLine[] = []
@@ -142,7 +146,7 @@
   </span>
   <span class="meta">
     {#if inSession}
-      {peers + 1} {peers === 0 ? 'player' : 'players'} · FIPS
+      {peers + 1} {peers === 0 ? 'player' : 'players'}
     {:else if status === 'connecting'}
       Joining session
     {:else}
@@ -199,6 +203,18 @@
         {/each}
       </select>
     </label>
+    <div class="mic-meter-row" data-testid="session-mic-meter">
+      <div class="mic-meter-track" role="meter" aria-label="Microphone level" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round($mediaIndicator.micLevel * 100)}>
+        <div
+          class="mic-meter-fill"
+          class:hot={$mediaIndicator.transmitting}
+          style:width={`${Math.round($mediaIndicator.micLevel * 100)}%`}
+        ></div>
+      </div>
+      {#if $mediaIndicator.micNoSignal}
+        <span class="mic-warn" role="status">No mic signal — check input or mute</span>
+      {/if}
+    </div>
   {/if}
 {/if}
 
@@ -239,7 +255,7 @@
       {:else if inSession}
         Waiting for other players to join this game.
       {:else if status === 'connecting'}
-        Connecting to players over FIPS…
+        Connecting…
       {:else}
         Host or join a multiplayer session to chat with players in this game.
       {/if}
@@ -269,7 +285,7 @@
 {#if error}<p class="err" role="alert">{error}</p>{/if}
 
 <p class="note">
-  Direct FIPS chat with players in this game. Messages aren’t signed or published on Nostr.
+  Private to current players in this game. Clears when the session ends.
 </p>
 
 {#if !inSession && status !== 'connecting' && onSetupMultiplayer}
@@ -316,8 +332,8 @@
     justify-content: center;
     gap: 7px;
     height: 36px;
-    padding: 0 12px;
-    border-radius: 12px;
+    padding: 0 14px;
+    border-radius: 999px;
     border: 1px solid #ffffff20;
     background: #ffffff0e;
     color: #d6dcf5;
@@ -345,15 +361,40 @@
   .mic-picker select {
     flex: 1;
     min-width: 0;
-    height: 32px;
-    padding: 0 10px;
-    border-radius: 10px;
+    height: 34px;
+    padding: 0 16px;
+    border-radius: 999px;
     border: 1px solid #ffffff22;
     background: #0004;
     color: white;
     font: inherit;
     font-size: 13px;
     cursor: pointer;
+  }
+  .mic-meter-row {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 7px;
+  }
+  .mic-meter-track {
+    height: 6px;
+    border-radius: 999px;
+    background: #ffffff16;
+    overflow: hidden;
+  }
+  .mic-meter-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--green);
+    transition: width 70ms linear;
+  }
+  .mic-meter-fill.hot {
+    background: #ff5c6c;
+  }
+  .mic-warn {
+    font-size: 12px;
+    color: #fde68a;
   }
   .hud-toggle {
     display: inline-flex;
@@ -430,18 +471,20 @@
     color: #ffb8c5;
   }
   .note {
-    font-size: 13.5px;
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.45;
   }
   input {
     font: inherit;
     background: #0003;
     color: white;
     border: 1px solid #ffffff30;
-    border-radius: 16px;
+    border-radius: 999px;
     flex: 1;
     min-width: 0;
     height: 42px;
-    padding: 0 12px;
+    padding: 0 16px;
     box-sizing: border-box;
   }
   button[type='submit'] {
@@ -452,7 +495,7 @@
     border: none;
     background: var(--green);
     color: #101123;
-    border-radius: 24px;
+    border-radius: 999px;
     width: 42px;
     padding: 0;
     height: 42px;
@@ -472,7 +515,7 @@
     height: 42px;
     margin-top: 12px;
     border: none;
-    border-radius: 24px;
+    border-radius: 999px;
     background: #ffffff15;
     color: white;
     font: inherit;

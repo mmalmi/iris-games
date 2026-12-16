@@ -31,6 +31,7 @@ pub struct PlayerRow {
     pub is_self: bool,
     pub is_host: bool,
     pub checked: bool,
+    pub speaking: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +129,7 @@ impl Roster {
                        name: String,
                        is_self,
                        is_host,
+                       speaking,
                        rtt_ms: Option<u32>,
                        direct: Option<bool>| {
             if let Some(key) = key {
@@ -139,6 +141,7 @@ impl Roster {
                 is_self,
                 is_host,
                 checked: is_self && key.is_some(),
+                speaking,
                 rtt_ms,
                 direct,
                 avatar: profile.and_then(|p| p.avatar.clone()),
@@ -151,6 +154,7 @@ impl Roster {
                 .unwrap_or_else(|| "You".into()),
             true,
             status.role == 1,
+            false,
             None,
             None,
         )];
@@ -164,6 +168,7 @@ impl Roster {
                 peer.name.clone(),
                 false,
                 peer.is_host,
+                status.speaking_peers.contains(&peer.peer_id),
                 peer.rtt_ms,
                 peer.direct,
             ));
@@ -367,6 +372,8 @@ mod tests {
             detail: String::new(),
             rtt_ms: Some(14),
             direct: Some(true),
+            speaking_peers: vec![1],
+            chat_seq: 0,
             error: None,
         };
         let guest = Roster::new(None, tokio::runtime::Handle::current());

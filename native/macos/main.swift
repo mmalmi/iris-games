@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import GameController
 import SwiftUI
 
@@ -25,6 +26,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var padMenuHeld = false
   private var padTimer: Timer?
   private var lastButtons: UInt64 = 0
+  private var prefsSub: AnyCancellable?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
@@ -32,6 +34,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     settings.openFriends = { [weak self] key in
       guard let self else { return }
       self.friends.show(self.settings, key: key)
+    }
+    prefsSub = settings.$prefs.sink { [weak self] _ in
+      DispatchQueue.main.async { self?.syncVoice() }
     }
     settings.onMessage = { [weak self] key in
       guard let self else { return }
@@ -298,6 +303,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     session.selected = nil
     switch action {
     case .resume: resume()
+    case .chat:
+      session.page = session.page == .chat ? .menu : .chat
+      if session.page == .chat { session.chatUnread = 0 }
     case .invite: copyInvite()
     case .multiplayer: session.page = session.page == .multiplayer ? .menu : .multiplayer
     case .controls: session.page = session.page == .controls ? .menu : .controls
@@ -315,6 +323,45 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard isFullscreenPlaying, model.active?.manifest.multiplayer == true else { return }
     showOverlay(.multiplayer)
   }
+  private func openChat() {
+    guard isFullscreenPlaying, session?.status != nil, window.attachedSheet == nil else { return }
+    if overlay != nil && session?.page == .chat {
+      resume()
+    } else {
+      showOverlay(.chat)
+    }
+  }
+  private func syncVoice() {
+    guard let session else { return }
+    let active = session.status != nil
+    let prefs = settings.prefs
+    session.voice.configure(
+      listen: active && prefs.voice_listen,
+      speak: active && prefs.voice_speak,
+      micMode: prefs.mic_mode,
+      deviceUID: prefs.mic_device_id
+    )
+  }
+  private func syncChat(status: PlayerView.Multiplayer) {
+    guard let session, let player else { return }
+    let nextSeq = status.chatSeq ?? 0
+    guard nextSeq != session.chatSeq || (session.chatMessages.isEmpty && nextSeq > 0) else {
+      return
+    }
+    let oldIds = Set(session.chatMessages.map(\.id))
+    let (seq, messages) = player.chatMessages()
+    session.chatSeq = seq
+    session.chatMessages = messages
+    let remoteNew = messages.filter { !$0.mine && !oldIds.contains($0.id) }
+    if !remoteNew.isEmpty && !(overlay != nil && session.page == .chat) {
+      session.chatUnread += remoteNew.count
+      if !settings.prefs.hud_chat {
+        notices.sessionChat(in: window, playing: player.playing) { [weak self] in
+          self?.openChat()
+        }
+      }
+    }
+  }
 
   private func showOverlay(_ page: GameSession.Page) {
     guard let session, let player, let container = window.contentView,
@@ -322,6 +369,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     else { return }
     session.page = page
     session.selected = nil
+    session.overlayOpen = true
+    if page == .chat { session.chatUnread = 0 }
     guard overlay == nil else { return }
     player.playing = false
     let pad = Gamepad()
@@ -353,6 +402,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
           if let failure = player.stopHosting() { return failure }
           self.session?.status = nil
           self.session?.pinned = false
+          self.session?.voice.stop()
+          self.session?.chatMessages = []
+          self.session?.chatUnread = 0
+          self.session?.chatSeq = 0
           self.notices.endSession()
           self.window.title = game.manifest.title
           return nil
@@ -365,6 +418,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       session: session, settings: settings,
       multiplayer: multiplayer,
       perform: { [weak self] action in self?.perform(action) },
+      sendChat: { [weak self] text in
+        guard let self, let player = self.player, let session = self.session else {
+          return "Session unavailable."
+        }
+        let (msg, err) = player.sendChat(text, name: self.settings.prefs.account?.name)
+        if let msg {
+          let (seq, all) = player.chatMessages()
+          session.chatSeq = seq
+          session.chatMessages = all.isEmpty ? session.chatMessages + [msg] : all
+        }
+        return err
+      },
       toggleFullscreen: { [weak self] in self?.window.toggleFullScreen(nil) },
       toggleSound: { [weak self] in
         self?.toggleSound()
@@ -409,6 +474,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     overlayKeys = nil
     overlay.removeFromSuperview()
     self.overlay = nil
+    session?.overlayOpen = false
     if let session, let player {
       if abs(session.sensitivity - player.mouseSensitivity) > 0.001 {
         settings.update(String(format: "sensitivity:%.2f", session.sensitivity))
@@ -426,6 +492,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private func endSession() {
     closeOverlay()
     notices.endSession()
+    session?.voice.stop()
     session = nil
     if let menuAccessory,
       let i = window.titlebarAccessoryViewControllers.firstIndex(of: menuAccessory)
@@ -450,12 +517,46 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     view.frame = container.bounds
     view.autoresizingMask = [.width, .height]
     container.addSubview(view)
-    let fpsBadge = PassthroughHostingView(
-      rootView: FpsBadgeView(session: session, settings: settings))
-    fpsBadge.sizingOptions = []
-    fpsBadge.frame = container.bounds
-    fpsBadge.autoresizingMask = [.width, .height]
-    container.addSubview(fpsBadge)
+    let hudInteractive: () -> Bool = { [weak session] in
+      guard let session else { return false }
+      return !session.pointerCaptured && !session.overlayOpen
+    }
+    let topLeftHud = InteractiveHudHostingView(
+      rootView: HudTopLeftView(
+        session: session, settings: settings,
+        onOpenOverlay: { [weak self] in self?.gameMenu() },
+        onClickToPlay: { [weak view] in view?.focusAndLock() }))
+    topLeftHud.isInteractive = hudInteractive
+    topLeftHud.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(topLeftHud)
+    NSLayoutConstraint.activate([
+      topLeftHud.topAnchor.constraint(equalTo: container.topAnchor),
+      topLeftHud.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+    ])
+
+    let bottomLeftHud = InteractiveHudHostingView(
+      rootView: HudChatFeedView(
+        session: session, settings: settings,
+        onOpenChat: { [weak self] in self?.openChat() }))
+    bottomLeftHud.isInteractive = hudInteractive
+    bottomLeftHud.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(bottomLeftHud)
+    NSLayoutConstraint.activate([
+      bottomLeftHud.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+      bottomLeftHud.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+    ])
+
+    let topRightHud = InteractiveHudHostingView(
+      rootView: HudMicPillView(
+        session: session, settings: settings, voice: session.voice,
+        onOpenChat: { [weak self] in self?.openChat() }))
+    topRightHud.isInteractive = hudInteractive
+    topRightHud.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(topRightHud)
+    NSLayoutConstraint.activate([
+      topRightHud.topAnchor.constraint(equalTo: container.topAnchor),
+      topRightHud.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+    ])
     window.toolbar = nil
     window.titleVisibility = .visible
     window.contentView = container
@@ -570,15 +671,43 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     self.session = session
     player = view
     activeMode = mode
+    session.voice.onSend = { [weak view] data, seq, tsMs in
+      view?.sendVoice(data, seq: seq, tsMs: tsMs)
+    }
     view.onExit = { [weak self] error in self?.handleExit(error) }
     view.onMenu = { [weak self] in self?.gameMenu() }
+    view.onChat = { [weak self] in self?.openChat() }
     view.onMultiplayer = { [weak self] in self?.openMultiplayer() }
+    view.voicePttActive = { [weak self, weak session] in
+      guard let self, let session else { return false }
+      return session.voice.speaking && self.settings.prefs.mic_mode == "ptt"
+    }
+    view.onPtt = { [weak session] held in
+      session?.pttHeld = held
+      session?.voice.setPttHeld(held)
+    }
+    view.onVoicePacket = { [weak session] peerId, seq, data in
+      session?.voice.receivePacket(peerId: peerId, seq: seq, data: data)
+    }
+    view.onPointerState = { [weak session] wants, captured, focused in
+      session?.wantsPointerLock = wants
+      session?.pointerCaptured = captured
+      session?.windowFocused = focused
+    }
     view.onFps = { [weak session] fps in session?.fps = fps }
     view.showingPlayers = { [weak session] in session?.page == .multiplayer }
     view.onStatus = { [weak self] status in
-      guard let self, status != session.status else { return }
+      guard let self else { return }
       let previous = session.status
-      session.status = status
+      let changed = status != previous
+      if changed {
+        session.status = status
+      }
+      if previous == nil {
+        self.syncVoice()
+      }
+      self.syncChat(status: status)
+      guard changed else { return }
       let rosterIds = { (list: [PlayerView.Peer]?) in
         list?.map { "\($0.peerId):\($0.pubkey ?? "")" }
       }

@@ -31,6 +31,31 @@ fn default_mouse_sensitivity() -> f32 {
     DEFAULT_MOUSE_SENSITIVITY
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_mic_mode() -> String {
+    "ptt".into()
+}
+
+pub fn sanitize_mic_mode(value: &str) -> String {
+    if value == "open" {
+        "open".into()
+    } else {
+        "ptt".into()
+    }
+}
+
+pub fn sanitize_mic_device_id(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Profile {
     pub npub: String,
@@ -60,6 +85,18 @@ pub struct Preferences {
     pub requests: Requests,
     #[serde(default = "default_mouse_sensitivity")]
     pub mouse_sensitivity: f32,
+    #[serde(default = "default_true")]
+    pub hud_chat: bool,
+    #[serde(default = "default_true")]
+    pub show_overlay_hint: bool,
+    #[serde(default = "default_true")]
+    pub voice_listen: bool,
+    #[serde(default)]
+    pub voice_speak: bool,
+    #[serde(default = "default_mic_mode")]
+    pub mic_mode: String,
+    #[serde(default)]
+    pub mic_device_id: String,
 }
 
 impl Default for Preferences {
@@ -75,6 +112,12 @@ impl Default for Preferences {
             show_presence: false,
             requests: Requests::default(),
             mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
+            hud_chat: true,
+            show_overlay_hint: true,
+            voice_listen: true,
+            voice_speak: false,
+            mic_mode: "ptt".into(),
+            mic_device_id: String::new(),
         }
     }
 }
@@ -98,6 +141,8 @@ impl Preferences {
             "Invalid selection"
         );
         prefs.mouse_sensitivity = sanitize_mouse_sensitivity(prefs.mouse_sensitivity);
+        prefs.mic_mode = sanitize_mic_mode(&prefs.mic_mode);
+        prefs.mic_device_id = sanitize_mic_device_id(&prefs.mic_device_id);
         Ok(prefs)
     }
 
@@ -261,6 +306,22 @@ impl Settings {
             }
             "sound" => next.muted = !next.muted,
             "fps" => next.show_fps = !next.show_fps,
+            "hud_chat" => next.hud_chat = !next.hud_chat,
+            "overlay_hint" => next.show_overlay_hint = !next.show_overlay_hint,
+            "voice_listen" => next.voice_listen = !next.voice_listen,
+            "voice_speak" => next.voice_speak = !next.voice_speak,
+            "mic_mode" => {
+                next.mic_mode = if next.mic_mode == "open" {
+                    "ptt".into()
+                } else {
+                    "open".into()
+                };
+            }
+            "mic_mode:ptt" => next.mic_mode = "ptt".into(),
+            "mic_mode:open" => next.mic_mode = "open".into(),
+            _ if command.starts_with("mic_device:") => {
+                next.mic_device_id = sanitize_mic_device_id(&command[11..]);
+            }
             "peers" => next.disable_peers = !next.disable_peers,
             "signout" => next.selected = None,
             _ if command.starts_with("sensitivity:") => {

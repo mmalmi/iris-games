@@ -878,6 +878,29 @@ mod tests {
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
+        struct SessionChatVector {
+            tag_hex: String,
+            id: String,
+            peer_id: u16,
+            raw_name: String,
+            expected_name: String,
+            raw_text: String,
+            expected_text: String,
+            expected_type: u8,
+            expected_ack_type: u8,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SessionVoiceVector {
+            tag_hex: String,
+            peer_id: u16,
+            seq: u32,
+            timestamp_ms: u32,
+            opus_hex: String,
+            expected_packet_hex: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Vectors {
             constants: Constants,
             valid_links: Vec<ValidLink>,
@@ -885,6 +908,8 @@ mod tests {
             share_invites: Vec<ShareInvite>,
             session_wire: SessionWire,
             diversity: DiversityCase,
+            session_chat: SessionChatVector,
+            session_voice: SessionVoiceVector,
         }
 
         let vectors: Vectors =
@@ -972,6 +997,52 @@ mod tests {
         );
         let ids: Vec<String> = ordered.into_iter().map(|r| r.id).collect();
         assert_eq!(ids, vectors.diversity.expected_order);
+
+        let c = &vectors.session_chat;
+        let chat_tag: [u8; 16] = hex::decode(&c.tag_hex).unwrap().try_into().unwrap();
+        let chat_pkt = crate::net::chat::encode_chat_packet(
+            &chat_tag,
+            &crate::net::chat::ChatWireMessage {
+                id: c.id.clone(),
+                text: c.raw_text.clone(),
+                peer_id: Some(c.peer_id),
+                name: Some(c.raw_name.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(chat_pkt[16], crate::net::chat::TYPE_CHAT);
+        assert_eq!(crate::net::chat::TYPE_CHAT, c.expected_type);
+        let chat_dec = crate::net::chat::decode_chat_packet(&chat_pkt[17..]).unwrap();
+        assert_eq!(chat_dec.id, c.id);
+        assert_eq!(chat_dec.peer_id, Some(c.peer_id));
+        assert_eq!(chat_dec.name.as_deref(), Some(c.expected_name.as_str()));
+        assert_eq!(chat_dec.text, c.expected_text);
+        let ack = crate::net::chat::encode_chat_ack(&chat_tag, &c.id).unwrap();
+        assert_eq!(ack[16], crate::net::chat::TYPE_CHAT_ACK);
+        assert_eq!(crate::net::chat::TYPE_CHAT_ACK, c.expected_ack_type);
+        assert_eq!(
+            crate::net::chat::decode_chat_ack(&ack[17..]).as_deref(),
+            Some(c.id.as_str())
+        );
+
+        let v = &vectors.session_voice;
+        let voice_tag: [u8; 16] = hex::decode(&v.tag_hex).unwrap().try_into().unwrap();
+        let opus = hex::decode(&v.opus_hex).unwrap();
+        let vpkt = crate::net::voice::encode_voice_packet(
+            &voice_tag,
+            v.peer_id,
+            v.seq,
+            v.timestamp_ms,
+            &opus,
+        )
+        .unwrap();
+        assert_eq!(vpkt[16], crate::net::voice::TYPE_VOICE);
+        assert_eq!(hex::encode(&vpkt), v.expected_packet_hex);
+        let vdec = crate::net::voice::decode_voice_packet(&vpkt[17..]).unwrap();
+        assert_eq!(vdec.peer_id, v.peer_id);
+        assert_eq!(vdec.seq, v.seq);
+        assert_eq!(vdec.timestamp_ms, v.timestamp_ms);
+        assert_eq!(hex::encode(&vdec.bytes), v.opus_hex);
     }
 
     #[test]
