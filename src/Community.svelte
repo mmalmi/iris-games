@@ -146,6 +146,7 @@
 <svelte:window onkeydown={keyboard} />
 <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <dialog
+  class:game-sheet={overlayOnly}
   aria-label={panel === 'login' && account ? (editingProfile ? 'Edit profile' : 'Your profile') : names[panel]}
   bind:this={dialog}
   onclick={onDialogClick}

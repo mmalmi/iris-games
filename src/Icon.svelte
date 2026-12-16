@@ -2,6 +2,7 @@
   export let name: string
   export let size = 20
   const icons: Record<string, string> = {
+    exit: 'M10 4H4v16h6M10 12h11m-5-5 5 5-5 5',
     search: 'M20 20l-5-5m2-5a7 7 0 1 1-14 0 7 7 0 1 1 14 0',
     heart: 'M12 21C9 18 2 14 2 8a5.4 5.4 0 0 1 10-2.6A5.4 5.4 0 0 1 22 8c0 6-7 10-10 13Z',
     external: 'M5 19 19 5M6 5h13v13',
@@ -41,6 +42,8 @@
     expand: 'M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6',
   }
   const fills: Record<string, string> = {
+    pause: 'M5 4h5v16H5zM14 4h5v16h-5z',
+    keyboard: 'M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM5 8h2v2H5zm4 0h2v2H9zm4 0h2v2h-2zm4 0h2v2h-2zM5 11h2v2H5zm4 0h2v2H9zm4 0h2v2h-2zm4 0h2v2h-2zM7 15h10v1.5H7z',
     multiplayer:
       'M8 5a5 5 0 0 0-5 4l-2 8a3.3 3.3 0 0 0 5.7 3L10 16h4l3.3 4a3.3 3.3 0 0 0 5.7-3l-2-8a5 5 0 0 0-5-4H8Zm-1 3h2v2h2v2H9v2H7v-2H5v-2h2V8Zm10 0a1.4 1.4 0 1 1 0 2.8A1.4 1.4 0 0 1 17 8Zm-2.5 3.2a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8Z',
     play: 'M5 4c0-1.6 1.6-2.5 3-1.7L21 10.4c1.2.7 1.2 2.5 0 3.2L8 21.7c-1.4.8-3-.1-3-1.7Z',

@@ -70,6 +70,7 @@
     ensureGraph,
     fetchPublisherContext,
     hydrateCached,
+    ingestProfileEvent,
     prepareHostSocialGraph,
     publisherDirectory,
     relationshipFor,
@@ -219,6 +220,8 @@
   let profileRef: Profile
   let alertsRef: OverlayAlerts
   let barEl: HTMLDivElement
+  let menuBehindPanel = false
+  let confirmQuit = false
   let unread = false
   let chatMessages: SessionChatMessage[] = []
   let voiceEngine: SessionVoiceEngine | undefined
@@ -503,6 +506,43 @@
     (p): p is { peerId: number; pubkey: string; isHost?: boolean } => Boolean(p.pubkey),
   )
 
+  // Keep the subscription stable through roster redraws. Guest labels never
+  // become Nostr addresses. Local games do not open relay connections.
+  $: sessionAuthors = inMultiplayer
+    ? [...new Set([...(effectiveViewer ? [effectiveViewer] : []), ...authenticatedPeers.map(p => p.pubkey)])].sort().join(',')
+    : ''
+  let closeProfiles: (() => void) | undefined
+  $: followSessionProfiles(sessionAuthors)
+  function followSessionProfiles(keys: string) {
+    closeProfiles?.()
+    if (!keys) return
+    const authors = keys.split(',').slice(0, 64)
+    watchPublishers(authors)
+    const request = new AbortController()
+    void fetchPublisherContext(authors, AbortSignal.any([request.signal, AbortSignal.timeout(4500)])).catch(() => {})
+    let subscription: { close(): void } | undefined
+    closeProfiles = () => {
+      request.abort()
+      subscription?.close()
+    }
+    void import('../nostr-bus').then(({ subscribePublicNostr }) => {
+      if (request.signal.aborted) return
+      subscription = subscribePublicNostr(
+        [{ kinds: [0], authors, limit: authors.length }],
+        {
+          onEvent(event) {
+            if (!request.signal.aborted && authors.includes(event.pubkey)) void ingestProfileEvent(event).catch(() => {})
+          },
+        },
+        {
+          beforeVerify: (e) =>
+            e.kind === 0 && authors.includes(e.pubkey) && e.content.length <= 16384 && e.tags.length <= 32,
+        },
+      )
+    }).catch(() => {})
+  }
+  onDestroy(() => closeProfiles?.())
+
   // Only SandboxNet attaches a signed player identity to a session slot.
   // Guest aliases, world beacons and public game listings never grant access.
   $: if (net instanceof SandboxNet && net.isConnected && effectiveViewer && authenticatedPeers.length) {
@@ -540,6 +580,10 @@
   let binaryAssets: SandboxBinaryAsset[] = []
   let renderer: SandboxRenderer | undefined
   let audio: SandboxAudio | undefined
+  // Suspending a solo game must not stop serving peers or recording a broadcast.
+  let suspendedAt: number | undefined
+  $: freezeGame = ready && paused && !minimized && !streaming && !net && netRole === ROLE_SOLO
+  $: if (!freezeGame && suspendedAt !== undefined) ensureRenderLoop?.()
   let raf = 0
   let ensureRenderLoop: (() => void) | undefined
 
@@ -870,7 +914,8 @@
 
   function syncPauseSideEffects(active: boolean, refocus = true) {
     if (active) {
-      keysLo = keysHi = mouseHeld = 0
+      keysLo = keysHi = pressedLo = pressedHi = mouseHeld = mousePressed = 0
+      mouseDx = mouseDy = wheelY = 0
       heldEscapeCodes.clear()
       escapePulseFrames = 0
       if (document.pointerLockElement === glCanvas) document.exitPointerLock()
@@ -881,12 +926,15 @@
   }
 
   function pause(active: boolean) {
+    if (active && overlayFocused) menuBehindPanel = true
+    if (!active) menuBehindPanel = false
     if (active) overlayFocused = false
     modalPaused = active
     syncPauseSideEffects(active || overlayFocused || Boolean(profileCardPubkey))
   }
 
   function openOverlay() {
+    confirmQuit = inviteCopied = worldCopied = false
     overlayFocused = true
     syncPauseSideEffects(true)
     void tick().then(() => {
@@ -921,6 +969,7 @@
     profileRef?.close()
     profileCardPubkey = null
     modalPaused = false
+    menuBehindPanel = false
     overlayFocused = false
     syncPauseSideEffects(false, refocus)
   }
@@ -1182,7 +1231,7 @@
     if (!chatVisible) {
       unread = true
       if (isAppInForeground() && !minimized) {
-        alertsRef?.pushToast({ kind: 'chat', title: senderName, body: msg.text })
+        alertsRef?.pushToast({ kind: 'chat', pubkey: msg.pubkey, title: senderName, body: msg.text })
       }
     }
   }
@@ -1233,11 +1282,6 @@
   function updateSessionPeers(count: number, peers: ConnectedPeer[], active = true) {
     updateRoster(count, peers)
     const keys = peers.map((p) => p.pubkey).filter((pk): pk is string => Boolean(pk))
-    if (count) {
-      const profiles = effectiveViewer ? [...keys, effectiveViewer] : keys
-      watchPublishers(profiles)
-      void fetchPublisherContext(profiles, AbortSignal.timeout(4500)).catch(() => {})
-    }
     sentFriendRequests = new Set([...sentFriendRequests].filter((pk) => keys.includes(pk)))
     incomingFriendRequests = new Set([...incomingFriendRequests].filter((pk) => keys.includes(pk)))
     if (active) peerNotifier.updatePeers(peers)
@@ -1295,6 +1339,7 @@
     alertsRef?.pushToast({
       kind: 'info',
       title: name,
+      pubkey: fromPubkey,
       body: 'Accepted friend request · Mutual favorite',
       durationMs: 5000,
     })
@@ -1372,8 +1417,7 @@
 
   function handleStreamChat({ pubkey, text }: { pubkey: string; text: string }) {
     watchPublishers([pubkey])
-    const name = publisherLabel(pubkey, $publisherDirectory.profiles.get(pubkey) ?? null)
-    alertsRef?.pushToast({ kind: 'stream', title: name, body: text })
+    alertsRef?.pushToast({ kind: 'stream', pubkey, body: text })
   }
 
   function openNetModal(tab: 'host' | 'world' | 'sessions' = 'host') {
@@ -1706,7 +1750,8 @@
       await navigator.clipboard.writeText(worldLink)
       worldCopied = true
     } catch {
-      flash('Select and copy the shared world link.')
+      if (overlayFocused) social?.show('invite')
+      else flash('Select and copy the shared world link.')
     }
   }
 
@@ -2143,7 +2188,8 @@
       await navigator.clipboard.writeText(inviteUrl)
       inviteCopied = true
     } catch {
-      flash('Select and copy the invite link.')
+      if (overlayFocused) social?.show('invite')
+      else flash('Select and copy the invite link.')
     }
   }
 
@@ -2478,6 +2524,10 @@
       return
     }
     if (overlayFocused && !anyModalOpen) {
+      if (e.repeat && (e.key === 'Enter' || e.code === 'Space')) {
+        e.preventDefault()
+        return
+      }
       // Shift+Tab is the game shortcut. Keep forward Tab inside the overlay,
       // including after a request button disappears on acceptance.
       if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -2491,10 +2541,23 @@
       }
       if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault()
+        if (confirmQuit) {
+          confirmQuit = false
+          return
+        }
         closeOverlay(true)
         return
       }
       if (!e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          const actions = Array.from(barEl.querySelectorAll<HTMLElement>('.overlay-actions :is(button:enabled, a[href])'))
+          const i = actions.indexOf(document.activeElement as HTMLElement)
+          if (i >= 0) {
+            e.preventDefault()
+            actions[(i + (e.key === 'ArrowDown' ? 1 : -1) + actions.length) % actions.length].focus()
+          }
+          return
+        }
         if (e.code === 'KeyC') {
           e.preventDefault()
           openControlsModal()
@@ -2834,7 +2897,7 @@
       return
     }
 
-    const startTime = performance.now()
+    let startTime = performance.now()
 
     void (async () => {
       try {
@@ -2876,6 +2939,15 @@
         const loop = (now: number) => {
           raf = 0
           if (cancelled || !runtime || failure) return
+          if (freezeGame) {
+            suspendedAt ??= now
+            return
+          }
+          if (suspendedAt !== undefined) {
+            startTime += now - suspendedAt
+            suspendedAt = undefined
+            lastTime = now - 1000 / 60
+          }
           // A docked solo preview stays animated at about 20 fps. Keep the
           // normal cadence for broadcasts, multiplayer and foreground input.
           const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
@@ -2975,7 +3047,8 @@
     })()
 
     const onBlur = () => {
-      keysLo = keysHi = mouseHeld = 0
+      keysLo = keysHi = pressedLo = pressedHi = mouseHeld = mousePressed = 0
+      mouseDx = mouseDy = wheelY = 0
       heldEscapeCodes.clear()
       escapePulseFrames = 0
       setPttHeld(false)
@@ -3061,7 +3134,26 @@
   })
 </script>
 
+{#snippet localPlayer(compact = false)}
+  {#if effectiveViewer}
+    <Publisher
+      pubkey={effectiveViewer}
+      profile={$publisherDirectory.profiles.get(effectiveViewer)}
+      own
+      fallback={account?.name}
+      size={compact ? 20 : 30}
+      suffix="You"
+    />
+  {:else}
+    <Icon name="user" size={compact ? 18 : 20} />You
+  {/if}
+{/snippet}
+
 {#snippet sessionPlayers()}
+  <div class="overlay-player-row self" data-testid="overlay-self">
+    {@render localPlayer()}
+    {#if netRole === ROLE_HOST && worldMode !== 'mesh'}<span class="mini-tag">Host</span>{/if}
+  </div>
   {#each authenticatedPeers as p (p.peerId)}
     {@const reqState = friendRequestStateFor(
       p.pubkey,
@@ -3191,33 +3283,134 @@
   <div
     class="bar"
     class:open={overlayFocused && !minimized}
+    class:behind={menuBehindPanel && modalPaused && !minimized}
     role={overlayFocused ? 'dialog' : undefined}
     aria-label="Iris overlay"
     aria-modal={overlayFocused || undefined}
     data-testid="iris-overlay-bar"
     bind:this={barEl}
   >
-    <div class="bar-head">
-      <img src={appAssetPath('games.svg')} width="36" height="36" alt="" />
-      <div class="playing">
-        <h2>{bundle.spec.title}</h2>
-        <span>
-          {#if netStatus === 'hosting' || netStatus === 'connected'}
-            <i></i>{worldMode ? 'Shared world' : netRole === ROLE_HOST ? 'Hosting' : 'Multiplayer'}
-            · {netPeers + 1} {netPeers === 0 ? 'player' : 'players'}
-          {:else if netStatus === 'connecting'}
-            Connecting…
-          {:else}
-            Single player
+    <div class="menu-body">
+      <div class="menu-rail">
+        <div class="playing">
+          <h2 dir="auto">{bundle.spec.title}</h2>
+          <span>
+            {#if inMultiplayer}
+              <i></i>{worldMode ? 'Shared world' : netRole === ROLE_HOST ? 'Hosting' : 'Multiplayer'}
+              · {netPeers + 1} {netPeers === 0 ? 'player' : 'players'}
+            {:else if netStatus === 'connecting'}
+              Connecting…
+            {:else if streaming}
+              <Icon name="live" size={15} />Live
+            {:else}
+              <Icon name="pause" size={13} />Paused
+            {/if}
+          </span>
+        </div>
+        <div class="overlay-actions">
+          <button class="resume" aria-label="Resume game" onclick={() => closeOverlay(true)}>
+            <Icon name="play" size={17} />Resume
+            {#if !touchMode}<kbd aria-hidden="true">Esc</kbd>{/if}
+          </button>
+          {#if bundle.spec.multiplayer}
+            <button onclick={() => openNetModal()}>
+              <Icon name="multiplayer" size={20} />
+              {worldMode && inMultiplayer ? 'Shared world' : netStatus === 'hosting' ? 'Host settings' : netStatus === 'connected' ? 'Session' : 'Multiplayer'}
+              <Icon name="right" size={14} />
+            </button>
           {/if}
-        </span>
+          {#if worldLink || inviteUrl}
+            <button onclick={worldLink ? copyWorldLink : copyInvite}>
+              <Icon name="copy" size={18} />
+              <CopyLabel copied={worldLink ? worldCopied : inviteCopied} label={worldLink ? 'Copy world link' : 'Copy invite'} />
+            </button>
+          {/if}
+          <button aria-label="Controls" aria-keyshortcuts="C" onclick={openControlsModal}>
+            <Icon name="keyboard" size={19} />Controls{#if !touchMode}<kbd>C</kbd>{/if}
+          </button>
+          <button onclick={openSavesModal}><Icon name="folder" size={19} />Saves<Icon name="right" size={14} /></button>
+          <div class="menu-divider"></div>
+          <a aria-label="Games" href={gameLibrary} onclick={handleBackToGames} title="Browse games and keep this game open">
+            <Icon name="library" size={19} />Back to games
+          </a>
+          {#if onQuit}
+            <button
+              class:confirm={confirmQuit}
+              disabled={quitting || !runtime}
+              onclick={() => {
+                if (!confirmQuit) confirmQuit = true
+                else if (runtime) void quitGame(runtime)
+              }}
+              onblur={() => (confirmQuit = false)}
+            >
+              <Icon name="exit" size={19} />{confirmQuit ? 'Confirm quit' : 'Quit game'}
+            </button>
+          {/if}
+        </div>
       </div>
-      <button class="accent resume" aria-label="Resume game" onclick={() => closeOverlay(true)}>
-        <Icon name="play" size={15} />Resume
-        {#if !touchMode}<kbd aria-hidden="true">Shift+Tab</kbd>{/if}
-      </button>
+      {#if !minimized && overlayFocused && (inMultiplayer || incomingFriendRequests.size > 0)}
+        <aside class="overlay-players" aria-label="Players in session" data-testid="overlay-players-card">
+          <div class="overlay-players-head">
+            <strong>Players · {netPeers + 1}</strong>
+            <label class="show-players">
+              <input type="checkbox" checked={showPlayers} onchange={togglePlayers} /> Show players in game
+            </label>
+          </div>
+          <div class="overlay-players-list">{@render sessionPlayers()}</div>
+        </aside>
+      {/if}
     </div>
-
+    <div class="bar-head">
+      <div class="brand"><img src={appAssetPath('games.svg')} width="32" height="32" alt="" /><span>Iris Games</span></div>
+      <button aria-label="Friends" title="Friends and messages (P)" aria-keyshortcuts="P" onclick={() => social.show('friends')}>
+        <Icon name="friends" size={19} />
+        {#if $friendChatStore.totalUnread}<span class="unread">{$friendChatStore.totalUnread}</span>{/if}
+      </button>
+      {#if bundle.spec.multiplayer}
+        <button aria-label="Chat" title="Game chat (T)" aria-keyshortcuts="T" onclick={() => social.show('chat')}>
+          <Icon name="chat" size={19} />
+          {#if unread}<span class="unread">New</span>{/if}
+        </button>
+      {/if}
+      <button aria-label={bundle.spec.multiplayer ? 'Invite' : 'Share game'} title={bundle.spec.multiplayer ? 'Invite (J)' : 'Share game (J)'} aria-keyshortcuts="J" onclick={() => social.show('invite')}>
+        <Icon name="share" size={18} />
+      </button>
+      <button aria-label={muted ? 'Unmute' : 'Mute'} title={muted ? 'Unmute' : 'Mute'} onclick={toggleMute}>
+        <Icon name={muted ? 'muted' : 'sound'} size={19} />
+      </button>
+      {#if fullscreenSupported}
+        <button
+          class="utility"
+          aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+          aria-pressed={fullscreen}
+          title={fullscreen
+            ? 'Exit fullscreen'
+            : keyboardLockSupported
+              ? 'Fullscreen (captures Esc for game)'
+              : 'Fullscreen'}
+          onclick={toggleFullscreen}
+        >
+          <svg
+            aria-hidden="true"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            {#if fullscreen}
+              <path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" />
+            {:else}
+              <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />
+            {/if}
+          </svg>
+        </button>
+      {/if}
+      <button aria-label="Close overlay" title="Close overlay" onclick={() => closeOverlay(true)}><Icon name="close" size={20} /></button>
+    </div>
     {#if !minimized && overlayFocused && updateLabel && onApplyUpdate}
       <div class="overlay-update-bar">
         <span class="overlay-update-copy">
@@ -3237,67 +3430,10 @@
       </div>
     {/if}
 
-    {#if !minimized && overlayFocused && (netPeers > 0 || incomingFriendRequests.size > 0)}
-      <aside class="overlay-players" aria-label="Players in session" data-testid="overlay-players-card">
-        <div class="overlay-players-head">
-          <strong>Playing together</strong>
-          {#if netPeers > 0}
-            <label class="show-players">
-              <input type="checkbox" checked={showPlayers} onchange={togglePlayers} /> Show players in game
-            </label>
-          {/if}
-        </div>
-        <div class="overlay-players-list">{@render sessionPlayers()}</div>
-      </aside>
-    {/if}
-
-    <div class="overlay-actions">
-      <section>
-        <h3>Game</h3>
-        {#if bundle.spec.multiplayer}
-          <button onclick={() => openNetModal()}>
-            <Icon name="multiplayer" size={19} />
-            {#if worldMode && (netStatus === 'connected' || netStatus === 'hosting')}
-              Shared world
-            {:else if netStatus === 'hosting'}
-              Host settings
-            {:else if netStatus === 'connected'}
-              Session
-            {:else}
-              Multiplayer
-            {/if}
-          </button>
-        {/if}
-        <button aria-label="Controls" aria-keyshortcuts="C" onclick={openControlsModal}>
-          <Icon name="settings" size={19} />Controls<kbd>C</kbd>
-        </button>
-        <button onclick={openSavesModal}><Icon name="library" size={19} />Saves</button>
-      </section>
-      <section>
-        <h3>Social</h3>
-        <button aria-label="Friends" aria-keyshortcuts="P" onclick={() => social.show('friends')}>
-          <Icon name="friends" size={19} />Friends
-          {#if $friendChatStore.totalUnread}<span class="unread">{$friendChatStore.totalUnread}</span>{/if}
-          <kbd>P</kbd>
-        </button>
-        {#if bundle.spec.multiplayer}
-          <button aria-label="Chat" aria-keyshortcuts="T" onclick={() => social.show('chat')}>
-            <Icon name="chat" size={19} />Chat
-            {#if unread}<span class="unread">New</span>{/if}
-            <kbd>T</kbd>
-          </button>
-        {/if}
-        <button aria-label="Invite" aria-keyshortcuts="J" onclick={() => social.show('invite')}>
-          <Icon name="send" size={19} />Invite<kbd>J</kbd>
-        </button>
-      </section>
-    </div>
     <div class="utilities">
-      <a aria-label="Games" href={gameLibrary} onclick={handleBackToGames}><Icon name="back" size={17} />Games</a>
-      <button class="utility" aria-label={muted ? 'Unmute' : 'Mute'} onclick={toggleMute}>
-        <Icon name={muted ? 'muted' : 'sound'} size={18} />
-        <span class="util-label"><CopyLabel copied={muted} label="Mute" copiedLabel="Unmute" /></span>
-      </button>
+      {#if !touchMode}
+        <div class="menu-hint"><kbd>⇧ Shift</kbd><kbd>Tab</kbd> Toggle overlay</div>
+      {/if}
       {#if inMultiplayer}
         <button
           class="utility"
@@ -3347,38 +3483,6 @@
         title="Show frames per second"
         onclick={toggleFps}
       >FPS</button>
-      {#if fullscreenSupported}
-        <button
-          class="utility"
-          aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-          aria-pressed={fullscreen}
-          title={fullscreen
-            ? 'Exit fullscreen'
-            : keyboardLockSupported
-              ? 'Fullscreen (captures Esc for game)'
-              : 'Fullscreen'}
-          onclick={toggleFullscreen}
-        >
-          <svg
-            aria-hidden="true"
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            {#if fullscreen}
-              <path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" />
-            {:else}
-              <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />
-            {/if}
-          </svg>
-          <span class="util-label"><CopyLabel copied={fullscreen} label="Fullscreen" copiedLabel="Windowed" /></span>
-        </button>
-      {/if}
       <Live
         showLabel
         bind:this={liveRef}
@@ -3427,7 +3531,8 @@
       {onDismissUpdate}
     >
       {#if ready && !paused && showPlayers && netPeers > 0}
-        <aside class="session-roster" aria-label="Other players" data-testid="session-roster">
+        <aside class="session-roster" aria-label="Session players" data-testid="session-roster">
+          <div class="roster-row self" data-testid="roster-self">{@render localPlayer(true)}</div>
           {#each visiblePeers as p, i (p.peerId)}
             <div class="roster-row">
               {#if p.pubkey}
@@ -3738,6 +3843,10 @@
         Connected to this shared world. If the host leaves, another online player automatically takes over.
       {/if}
     </p>
+    <div class="peers-list">
+      <span class="sublabel">Players in session</span>
+      {@render sessionPlayers()}
+    </div>
     <label class="field">
       Shared world link
       <input readonly value={worldLink} onclick={(e) => (e.currentTarget as HTMLInputElement).select()} />
@@ -3777,7 +3886,7 @@
       Invite link
       <input readonly value={inviteUrl} onclick={(e) => (e.currentTarget as HTMLInputElement).select()} />
     </label>
-    {#if netPeers || incomingFriendRequests.size}
+    {#if inMultiplayer}
       <div class="peers-list">
         <span class="sublabel">Connected players</span>
         {@render sessionPlayers()}
@@ -3792,7 +3901,7 @@
     </p>
   {:else if netRole === ROLE_CLIENT}
     <p>Connected to host running {bundle.spec.title}.</p>
-    {#if netPeers || incomingFriendRequests.size}
+    {#if inMultiplayer}
       <div class="peers-list">
         <span class="sublabel">Players in session</span>
         {@render sessionPlayers()}
@@ -4192,187 +4301,223 @@
     font: 600 12px/1.35 ui-monospace, monospace;
     border-radius: 6px;
   }
-  .utilities .fps-toggle {
-    justify-content: center;
-    font-size: 13px;
-    font-weight: 650;
-  }
-  .utilities .fps-toggle[aria-pressed='true'] {
-    color: var(--green);
-    background: #dcff8021;
+  .overlay-scrim,
+  .bar.behind {
+    background: linear-gradient(90deg, #080a19eb, #090c20a6 64%, #0b1026bf);
   }
   .overlay-scrim {
     position: fixed;
     inset: 0;
-    background: #06091688;
-    backdrop-filter: blur(4px);
     z-index: 4;
   }
   .bar {
+    --edge: clamp(16px, 4vw, 72px);
+    --vertical: clamp(14px, 4dvh, 48px);
     position: fixed;
-    inset: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
-      max(10px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-    margin: clamp(10px, 6dvh, 72px) auto auto;
-    max-width: 638px;
-    height: fit-content;
-    max-height: calc(100dvh - max(10px, env(safe-area-inset-top)) - max(10px, env(safe-area-inset-bottom)));
+    z-index: 6;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    padding: max(var(--vertical), env(safe-area-inset-top)) max(var(--edge), env(safe-area-inset-right))
+      max(var(--vertical), env(safe-area-inset-bottom)) max(var(--edge), env(safe-area-inset-left));
+    gap: 14px;
+    pointer-events: none;
+    visibility: hidden;
     overflow: auto;
     overscroll-behavior: contain;
-    visibility: hidden;
-    border-radius: 22px;
-    border: 1px solid #ffffff24;
-    background: #14172ff7;
-    color: white;
-    box-shadow: 0 24px 80px #02041588;
-    z-index: 6;
-    --gutter: 22px;
-  }
-  .bar,
-  .overlay-players-list {
+    color: #f4f5ff;
     touch-action: pan-y;
   }
   .bar.open,
   .bar :global(dialog[open]) {
     visibility: visible;
   }
+  .bar.open :is(button, a, .overlay-players, .overlay-update-bar),
+  .bar :global(button.glass),
+  .bar :global(dialog[open]) {
+    pointer-events: auto;
+  }
   .bar-head,
-  .utilities {
+  .brand,
+  .utilities,
+  .menu-hint {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 18px var(--gutter);
+    gap: 9px;
   }
   .bar-head {
-    border-bottom: 1px solid var(--line);
+    order: -2;
+  }
+  .brand {
+    margin-right: auto;
+    font-weight: 720;
+    font-size: 18px;
+    white-space: nowrap;
+  }
+  .bar-head button {
+    position: relative;
+    padding: 0;
+    width: 40px;
+    height: 40px;
+    background: #e2e8ff19;
+    color: inherit;
+  }
+  .unread {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    color: #121b0b;
+    background: var(--green);
+    border-radius: 99px;
+    padding: 3px 6px;
+    font-size: 11px;
+    font-weight: 650;
+  }
+  .menu-body {
+    flex: 1 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+  }
+  .menu-rail {
+    width: clamp(284px, 29vw, 390px);
+    min-width: 0;
   }
   .playing {
-    flex: 1;
-    min-width: 0;
+    padding: 0 5px 16px;
   }
   .playing h2 {
     margin: 0;
-    font-size: 21px;
-    line-height: 1.24;
-    font-weight: 650;
+    font-size: clamp(28px, 3.2vw, 44px);
+    font-weight: 720;
+    letter-spacing: -0.025em;
+    line-height: 1.1;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .playing span {
     display: flex;
     align-items: center;
-    gap: 6px;
-    margin-top: 2px;
-    font-size: 13px;
-    color: #bdc3da;
+    gap: 7px;
+    margin-top: 6px;
+    color: #d3d5e5;
+    font-weight: 500;
+    font-size: 14px;
   }
   .playing i {
-    width: 7px;
-    height: 7px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     background: var(--green);
   }
-  .resume {
+  .overlay-actions {
+    display: grid;
+    gap: 4px;
+  }
+  .overlay-actions button,
+  .overlay-actions a {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 14px;
+    height: 46px;
     padding: 0 16px;
-    gap: 8px;
+    border-radius: 12px;
+    color: inherit;
+    font-size: 16px;
+    font-weight: 590;
+    text-decoration: none;
+  }
+  .overlay-actions :global(svg:first-child) {
+    width: 20px;
+  }
+  .overlay-actions :global(svg + svg),
+  .overlay-actions kbd {
+    margin-left: auto;
+    opacity: 0.72;
+  }
+  .overlay-actions .resume {
+    height: 50px;
+    font-weight: 670;
+    color: #101709;
+    background: var(--green);
+  }
+  .overlay-actions .resume:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 2px #ffffff45;
+  }
+  .bar-head button:hover,
+  .overlay-actions :is(a, button):hover,
+  .overlay-actions :is(a, button):focus-visible,
+  .utilities .utility:hover,
+  .utilities :global(button.glass:hover) {
+    background: #ffffff20;
+  }
+  .overlay-actions .resume:is(:hover, :focus-visible) {
+    background: var(--green);
+  }
+  .overlay-actions .resume:hover {
+    background: #e2ffa3;
+  }
+  .overlay-actions .confirm {
+    background: #ff526225;
+    color: #ffc2c4;
+  }
+  .menu-divider {
+    height: 1px;
+    background: #ffffff24;
+    margin: 7px 0;
   }
   .bar kbd {
     font: 550 12px/1.35 var(--font-ui, sans-serif);
-    padding: 2px 6px;
-    border-radius: 6px;
-    border: 1px solid #ffffff29;
-    color: #d3d8ec;
-    margin-left: auto;
-    background: #02051b40;
-  }
-  .bar .resume kbd {
-    border-color: #15200a30;
-    background: #ffffff42;
+    padding: 0;
+    border: 0;
     color: inherit;
-    margin-left: 4px;
+    background: none;
+    box-shadow: none;
   }
-  .overlay-actions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 18px;
-    padding: 18px var(--gutter) 20px;
-  }
-  .overlay-actions h3,
-  .overlay-players-head strong {
-    margin: 0;
-    color: #c1c6df;
-    font-size: 12px;
-    font-weight: 620;
-    letter-spacing: 0.075em;
-    text-transform: uppercase;
-  }
-  .overlay-actions section {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
+  .menu-hint {
+    margin-right: auto;
+    font-size: 13px;
+    color: #c2c6dc;
     gap: 6px;
   }
-  .overlay-actions h3 {
-    margin-bottom: 4px;
-  }
-  .overlay-actions button {
-    position: relative;
-    justify-content: flex-start;
-    gap: 12px;
-    height: 46px;
-    border-radius: 12px;
-    padding: 0 14px;
-    background: #ffffff0e;
-  }
-  .overlay-actions button :global(svg) {
-    color: #c3ccff;
-  }
-  .overlay-actions button:hover,
-  .overlay-actions button:focus-visible {
-    background: #ffffff20;
-  }
-  .unread {
+  .menu-hint kbd {
+    color: white;
+    margin: 0;
+    background: #ffffff10;
+    border: 1px solid #ffffff20;
+    border-radius: 6px;
     padding: 3px 7px;
-    border-radius: 99px;
-    color: #121b0b;
-    background: var(--green);
-    font-size: 12px;
   }
   .utilities {
-    gap: 3px;
-    padding: 10px calc(var(--gutter) - 8px);
-    border-top: 1px solid var(--line);
-    background: #070a1d47;
+    justify-content: flex-end;
     flex-wrap: wrap;
+    gap: 6px;
   }
-  .utilities a,
   .utilities .utility,
   .utilities :global(button.glass) {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
+    padding: 0 13px;
     height: 40px;
-    padding: 0 10px;
+    gap: 7px;
     font-size: 14px;
-    color: #e2e5f7;
-    border-radius: 10px;
-    background: transparent;
+    background: #e2e8ff15;
+    color: #f0f2ff;
     box-shadow: none;
     backdrop-filter: none;
   }
-  .utilities a {
-    text-decoration: none;
-    margin-right: auto;
+  .utilities .fps-toggle {
+    font-weight: 650;
+    font-size: 13px;
   }
-  .utilities :global(button.profile) {
-    display: block;
-    background: #ffffff10;
-    margin-left: 4px;
-  }
-  .utilities a:hover,
-  .utilities .utility:hover,
-  .utilities :global(button.glass:hover) {
-    background: #ffffff1a;
+  .utilities .fps-toggle[aria-pressed='true'] {
+    background: #dcff8021;
+    color: var(--green);
   }
   .utilities .utility.voice-on {
     border-color: #d5ff7878;
@@ -4393,7 +4538,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    margin: 14px var(--gutter) 0;
+    order: -1;
+    align-self: flex-end;
+    max-width: 100%;
     padding: 10px 12px 10px 14px;
     border-radius: 14px;
     border: 1px solid #d5ff7852;
@@ -4442,7 +4589,7 @@
     color: var(--green);
     flex: none;
   }
-  .utilities a:focus-visible {
+  .overlay-actions a:focus-visible {
     outline: 2px solid var(--green);
   }
   .session-roster {
@@ -4511,12 +4658,24 @@
     cursor: pointer;
   }
   .show-players input {
+    margin: 0;
     width: 16px;
     height: 16px;
     accent-color: #9cafff;
   }
   .overlay-players {
-    padding: 14px var(--gutter) 0;
+    width: min(410px, 50%);
+    padding: 17px;
+    min-width: 0;
+    border: 1px solid #ffffff20;
+    background: #171b30f5;
+    border-radius: 18px;
+  }
+  .self {
+    color: #e5e9f9;
+  }
+  .self .mini-tag {
+    margin-left: auto;
   }
   .overlay-players-head {
     display: flex;
@@ -4530,7 +4689,7 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 5px;
-    max-height: min(185px, 30dvh);
+    max-height: min(380px, 46dvh);
     overflow: auto;
     padding: 4px;
     margin: -4px;
@@ -4622,135 +4781,142 @@
     background: #ffffff12;
     color: #b9bdd4;
   }
-  @media (max-width: 610px), (max-height: 510px) {
+  @media (min-width: 880px) and (min-height: 530px) {
+    .bar.behind {
+      visibility: visible;
+    }
+  }
+  @media (max-height: 610px), (max-width: 690px) {
     .bar {
-      --gutter: 14px;
-      border-radius: 16px;
+      --vertical: 12px;
+      --edge: 16px;
+      gap: 10px;
+      pointer-events: auto;
     }
-    .bar-head {
-      padding-block: 10px;
-      gap: 8px;
+    .playing {
+      padding-bottom: 10px;
     }
-    .overlay-actions {
-      padding-block: 12px;
-      gap: 8px;
+    .playing h2 {
+      font-size: 26px;
     }
-    .overlay-actions button {
-      padding: 0 10px;
-      gap: 8px;
+    .overlay-actions :is(a, button) {
       height: 44px;
+      font-size: 15px;
+      gap: 10px;
+      padding-inline: 12px;
+    }
+    .menu-divider {
+      margin-block: 4px;
+    }
+    .overlay-players {
+      padding: 12px;
+    }
+    .overlay-players-head strong {
       font-size: 14px;
     }
+    .menu-hint {
+      display: none;
+    }
+  }
+  @media (max-width: 760px) {
+    .overlay-player-row.requested {
+      flex-wrap: wrap;
+    }
+    .requested .peer-profile-btn {
+      flex-basis: 100%;
+    }
+  }
+  @media (max-width: 690px) {
+    .menu-body {
+      flex-direction: column;
+      justify-content: center;
+      gap: 14px;
+    }
+    .menu-rail,
     .overlay-players {
-      padding-top: 10px;
+      width: min(100%, 430px);
     }
     .utilities {
-      padding-block: 5px;
+      justify-content: center;
     }
-    .utilities a,
+  }
+  @media (pointer: coarse) {
+    .bar-head button {
+      width: 44px;
+      height: 44px;
+    }
     .utilities .utility,
     .utilities :global(button.glass) {
-      padding: 0 8px;
+      height: 44px;
     }
   }
-  @media (max-width: 540px), (pointer: coarse) {
-    .bar kbd {
+  @media (max-width: 520px) {
+    .brand span {
       display: none;
     }
-    .overlay-actions .unread {
-      position: absolute;
-      right: 3px;
-      top: -4px;
+    .bar-head {
+      gap: 5px;
+    }
+    .utilities .utility,
+    .utilities :global(button.glass) {
+      padding: 0 10px;
     }
   }
-  @media (max-width: 540px) {
-    .playing h2 {
-      font-size: 17px;
+  @media (max-width: 366px) {
+    .bar {
+      --edge: 10px;
     }
-    .bar-head img {
-      display: none;
-    }
-    .utilities .utility > span {
-      display: none;
-    }
-    .utilities .utility {
+    .bar-head button {
       width: 40px;
-    }
-    .resume {
-      padding: 0 12px;
-    }
-    .requested .peer-profile-btn {
-      flex-direction: column;
-      align-items: flex-start;
-      justify-content: center;
-      height: 54px;
-      gap: 2px;
-    }
-    .request-label {
-      font-size: 12px;
-    }
-    .overlay-player-row {
-      padding-inline: 5px;
-      gap: 4px;
-    }
-    .mini-btn {
-      padding: 0 8px;
+      height: 42px;
     }
   }
-  @media (max-width: 365px) {
-    .utilities :global(.stream-label) {
+  @media (max-height: 455px) and (min-width: 560px) {
+    .bar {
+      --vertical: 9px;
+      gap: 6px;
+    }
+    .menu-body {
+      flex-direction: row;
+      align-items: flex-start;
+      justify-content: space-between;
+    }
+    .menu-rail {
+      width: min(100%, 530px);
+    }
+    .playing {
+      display: flex;
+      gap: 14px;
+      align-items: center;
+      flex-wrap: wrap;
+      padding-bottom: 6px;
+    }
+    .playing h2 {
+      font-size: 22px;
+    }
+    .playing span {
+      margin: 0;
+    }
+    .overlay-actions {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .overlay-actions :is(a, button) {
+      height: 40px;
+    }
+    .overlay-actions kbd,
+    .menu-divider {
       display: none;
     }
-    .utilities :global(button.profile) {
-      max-width: 68px;
+    .menu-body:has(.overlay-players) .menu-rail {
+      width: 55%;
     }
-  }
-  @media (max-height: 440px) and (min-width: 541px) {
-    .overlay-actions {
-      padding-block: 8px;
-    }
-    .overlay-actions section {
-      gap: 3px;
-    }
-    .overlay-actions button {
-      height: 38px;
-    }
-    .overlay-actions h3 {
-      margin-bottom: 0;
-    }
-    .overlay-players-head {
-      margin-bottom: 3px;
-    }
-    .utilities {
-      padding-block: 2px;
-    }
-  }
-  @media (max-height: 440px) and (min-width: 700px) {
-    .bar:has(.overlay-players) {
-      display: grid;
-      max-width: 820px;
-      grid-template-columns: minmax(0, 0.9fr) minmax(0, 1fr);
-    }
-    .bar-head,
-    .utilities {
-      grid-column: 1 / -1;
-    }
-    .overlay-players {
-      padding: 8px 0 8px var(--gutter);
-      min-width: 0;
+    .menu-body:has(.overlay-players) .overlay-actions :is(a, button) {
+      font-size: 13px;
+      gap: 6px;
+      padding-inline: 7px;
     }
     .overlay-players-list {
-      max-height: 118px;
-    }
-    .requested .peer-profile-btn {
-      flex-direction: column;
-      align-items: flex-start;
-      justify-content: center;
-      height: 54px;
-      gap: 2px;
-    }
-    .overlay-actions kbd {
-      display: none;
+      max-height: 100px;
     }
   }
   .overlay {
@@ -4844,15 +5010,18 @@
     text-decoration: underline;
     text-underline-offset: 3px;
   }
-  dialog {
+  dialog,
+  .bar :global(dialog),
+  :global(.iris-player-scope dialog.game-sheet) {
     box-sizing: border-box;
     background: #14162d;
     border: 1px solid #ffffff24;
     border-radius: 20px;
     color: white;
-    width: min(390px, 90vw);
-    margin: clamp(16px, 8dvh, 72px) auto auto;
-    max-height: calc(100dvh - 2 * clamp(16px, 8dvh, 72px));
+    width: min(460px, 94vw);
+    margin: auto max(4vw, env(safe-area-inset-right)) auto auto;
+    max-height: calc(100dvh - 48px);
+    overscroll-behavior: contain;
     padding: 22px;
     font:
       450 15px/1.45 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
@@ -4875,9 +5044,33 @@
     min-width: 84px;
     text-align: center;
   }
-  dialog::backdrop {
-    background: #03041ab8;
-    backdrop-filter: blur(8px);
+  dialog::backdrop,
+  .bar :global(dialog)::backdrop,
+  :global(.iris-player-scope dialog.game-sheet)::backdrop {
+    background: #04071b94;
+    backdrop-filter: none;
+  }
+  @media (max-width: 879px), (max-height: 529px) {
+    dialog,
+    .bar :global(dialog),
+    :global(.iris-player-scope dialog.game-sheet) {
+      width: min(510px, 100vw);
+      max-width: 100vw;
+      margin: auto auto 0;
+      padding: 18px max(16px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+      max-height: calc(100dvh - max(10px, env(safe-area-inset-top)));
+      border-radius: 20px 20px 0 0;
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .bar.open .menu-body,
+    dialog[open],
+    :global(.iris-player-scope dialog.game-sheet[open]) {
+      animation: reveal-panel 130ms ease-out;
+    }
+    @keyframes reveal-panel {
+      from { opacity: 0; transform: translateY(5px); }
+    }
   }
   dialog .dlg-head {
     display: flex;

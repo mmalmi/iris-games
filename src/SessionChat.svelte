@@ -26,6 +26,8 @@
 <script lang="ts">
   import { tick } from 'svelte'
   import Icon from './Icon.svelte'
+  import Publisher from './Publisher.svelte'
+  import { publisherDirectory } from './publisher-directory'
 
   export let messages: SessionChatLine[] = []
   export let status: NetSessionStatus = 'idle'
@@ -153,7 +155,11 @@
           type="button"
           class="sender-link"
           onclick={() => onOpenProfile?.(line.pubkey!, line.name)}
-        >{line.name}</button>
+        >
+          <Publisher pubkey={line.pubkey} profile={$publisherDirectory.profiles.get(line.pubkey)} fallback={line.name} />
+        </button>
+      {:else if line.mine && line.pubkey}
+        <b><Publisher own pubkey={line.pubkey} profile={$publisherDirectory.profiles.get(line.pubkey)} fallback={line.name} /></b>
       {:else}
         <b>{line.name}</b>
       {/if}
@@ -286,7 +292,9 @@
     color: #eef3ff;
   }
   .sender-link {
-    display: inline;
+    max-width: 100%;
+    display: inline-flex;
+    vertical-align: middle;
     background: none;
     border: none;
     padding: 0;

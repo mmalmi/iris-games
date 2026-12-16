@@ -7,6 +7,7 @@
   import { coolName, publisherLabel } from './profile-name'
   import {
     badgeDistance,
+    emptyRelationship,
     explicitPublisherName,
     hasSocialBadge,
     socialBadgeTitle,
@@ -18,6 +19,7 @@
     pubkey: string
     profile?: PublisherProfile | null
     relationship?: PublisherRelationship | null
+    own?: boolean
     fallback?: string
     size?: number
     suffix?: string
@@ -28,7 +30,8 @@
   let {
     pubkey,
     profile = null,
-    relationship = null,
+    relationship: suppliedRelationship = null,
+    own = false,
     fallback = '',
     size = 20,
     suffix = '',
@@ -42,6 +45,7 @@
   const explicitName = $derived(explicitPublisherName(profile, fallback))
   const fallbackName = $derived(coolName(pubkey))
   const name = $derived(publisherLabel(pubkey, profile, fallback))
+  const relationship = $derived(own ? emptyRelationship(pubkey, pubkey, false) : suppliedRelationship)
   const distance = $derived(relationship ? badgeDistance(relationship) : null)
   const showBadge = $derived(relationship ? hasSocialBadge(relationship) : false)
   const badgeTitle = $derived(relationship ? socialBadgeTitle(relationship) : '')

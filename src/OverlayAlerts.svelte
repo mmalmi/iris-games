@@ -23,7 +23,7 @@
   import { friendChatStore } from './friend-chat'
   import { gamePersonal } from './game-linear-store'
   import { mediaIndicator, setPttHeld } from './media-devices'
-  import { publisherLabel } from './profile-name'
+  import Publisher from './Publisher.svelte'
   import { publisherDirectory, watchPublishers } from './publisher-directory'
 
   interface ToastItem {
@@ -88,11 +88,9 @@
       lastSeenDmId = incoming.id
       if (!overlayOpen && !modalOpen) {
         watchPublishers([incoming.from])
-        const name = publisherLabel(incoming.from, $publisherDirectory.profiles.get(incoming.from) ?? null)
         if (incoming.invite) {
           pushToast({
             kind: 'invite',
-            title: name,
             body: incoming.text
               ? `Invited you to ${incoming.invite.game}: ${incoming.text}`
               : `Invited you to ${incoming.invite.game}`,
@@ -102,7 +100,6 @@
         } else if (incoming.text) {
           pushToast({
             kind: 'dm',
-            title: name,
             body: incoming.text,
             pubkey: incoming.from,
             durationMs: 6000,
@@ -369,19 +366,25 @@
         data-testid={`overlay-toast-${item.kind}`}
         onclick={() => activateToast(item)}
       >
-        <span class="toast-icon" aria-hidden="true">
-          {#if item.kind === 'stream'}
-            <Icon name="live" size={16} />
-          {:else if item.kind === 'chat'}
-            <Icon name="chat" size={16} />
-          {:else if item.kind === 'info'}
-            <Icon name="star" size={16} />
-          {:else}
-            <Icon name="friends" size={16} />
-          {/if}
-        </span>
+        {#if !item.pubkey}
+          <span class="toast-icon" aria-hidden="true">
+            {#if item.kind === 'stream'}
+              <Icon name="live" size={16} />
+            {:else if item.kind === 'chat'}
+              <Icon name="chat" size={16} />
+            {:else if item.kind === 'info'}
+              <Icon name="star" size={16} />
+            {:else}
+              <Icon name="friends" size={16} />
+            {/if}
+          </span>
+        {/if}
         <span class="toast-copy">
-          {#if item.title}<strong dir="auto">{item.title}</strong>{/if}
+          {#if item.pubkey}
+            <strong><Publisher pubkey={item.pubkey} profile={$publisherDirectory.profiles.get(item.pubkey)} fallback={item.title} size={22} /></strong>
+          {:else if item.title}
+            <strong dir="auto">{item.title}</strong>
+          {/if}
           <span class="toast-body" dir="auto">{item.body}</span>
         </span>
         {#if !touchMode && item.kind !== 'info'}

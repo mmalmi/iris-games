@@ -168,9 +168,9 @@ export function socialBadgeTitle(relationship: PublisherRelationship): string {
 
 export function cleanName(value: unknown): string {
   if (typeof value !== 'string') return ''
-  return Array.from(value.replace(/[\p{Cc}\p{Bidi_Control}\p{Cs}]/gu, '').trim())
-    .slice(0, 40)
-    .join('')
+  const clean = value.replace(/[\p{Cc}\p{Bidi_Control}\p{Cs}]/gu, '').trim()
+  if (/npub1|nhash1|^[0-9a-f]{64}$/i.test(clean)) return ''
+  return Array.from(clean).slice(0, 40).join('')
 }
 
 export function cleanAbout(value: unknown): string {

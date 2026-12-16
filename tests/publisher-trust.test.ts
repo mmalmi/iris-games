@@ -166,6 +166,9 @@ test('profile parsing sanitizes names and restricts picture URLs to http(s)', ()
   assert.equal(explicitPublisherName(parsed, 'Iris Games'), 'PixelFox')
   assert.equal(explicitPublisherName(null, 'Iris Games'), 'Iris Games')
   assert.equal(explicitPublisherName(null, ''), '')
+  for (const address of ['Npub1example', 'nhash1example', 'a'.repeat(64)]) {
+    assert.equal(explicitPublisherName(null, address), '')
+  }
 
   assert.equal(sanitizePictureUrl('javascript:alert(1)'), '')
   assert.equal(sanitizePictureUrl('data:image/svg+xml,<svg/>'), '')

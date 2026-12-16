@@ -2,7 +2,8 @@
   import { onMount } from 'svelte'
   import type { Account } from '../accounts'
   import { gamesOrigin } from '../entries'
-  import { readSavedSelection } from '../publisher-directory'
+  import Publisher from '../Publisher.svelte'
+  import { publisherDirectory, readSavedSelection } from '../publisher-directory'
   import Icon from '../Icon.svelte'
   export let account: Account | undefined = undefined
   export let pause: (value: boolean) => void = () => {}
@@ -62,8 +63,14 @@
 
 <button
   class="glass profile"
-  onclick={openModal}>{account?.name || (account ? 'Profile' : pendingSelection ? pendingSelection.name || 'Profile' : 'Sign in')}</button
+  onclick={openModal}
 >
+  {#if account}
+    <Publisher own pubkey={account.pubkey} profile={$publisherDirectory.profiles.get(account.pubkey)} fallback={account.name} size={23} />
+  {:else}
+    {pendingSelection ? 'Profile' : 'Sign in'}
+  {/if}
+</button>
 <dialog
   bind:this={modal}
   oncancel={(e) => {
@@ -103,8 +110,8 @@
     font-size: 14px;
   }
   .profile {
-    max-width: 125px;
-    display: block;
+    max-width: 162px;
+    display: inline-flex;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

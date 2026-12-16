@@ -680,6 +680,10 @@ test('overlay keeps resume, play and social actions accessible on small screens'
     await page.setViewportSize({ width, height })
     await page.keyboard.press('Shift+Tab')
     await expect(panel.getByRole('button', { name: 'Resume game' })).toBeFocused()
+    await page.keyboard.press('ArrowDown')
+    await expect(panel.getByRole('button', { name: 'Multiplayer', exact: true })).toBeFocused()
+    await page.keyboard.press('ArrowUp')
+    await expect(panel.getByRole('button', { name: 'Resume game' })).toBeFocused()
     for (const name of ['Friends', 'Chat', 'Controls', 'Saves', 'Multiplayer', 'Invite']) {
       await panel.getByRole('button', { name, exact: true }).click({ trial: true })
     }
@@ -695,6 +699,30 @@ test('overlay keeps resume, play and social actions accessible on small screens'
   await expect(page.getByRole('dialog', { name: 'Multiplayer' })).toBeVisible()
   await page.keyboard.press('Shift+Tab')
   await expect(canvas).toBeFocused()
+})
+
+test('plain Tab stays with the game and quitting from the overlay requires confirmation', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await page.keyboard.press('Tab')
+  await expect(page.getByTestId('iris-overlay-bar')).toBeHidden()
+  await page.keyboard.press('Shift+Tab')
+  const frames = () => canvas.getAttribute('data-frames')
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const frozen = await frames()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await frames()).toBe(frozen)
+  const quit = page.getByRole('button', { name: 'Quit game' })
+  await quit.click()
+  await expect(canvas).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(quit).toBeVisible()
+  await quit.click()
+  await page.getByRole('button', { name: 'Confirm quit' }).click()
+  await expect(canvas).toHaveCount(0)
+  await expect(page.getByTestId('mini-player')).toHaveCount(0)
 })
 
 test('a game menu can request Multiplayer on a fresh press without starting a session', async ({ page }) => {
@@ -767,6 +795,8 @@ test('wasm-v1 Haps package runs in worker sandbox and connects host and guest ov
     const strip = hostPage.getByTestId('session-roster')
     await expect(strip).toBeVisible()
     await expect(guestPage.getByTestId('session-roster')).toBeVisible()
+    await expect(strip.getByTestId('roster-self')).toContainText('You')
+    await expect(strip.locator('.pub-badge.self')).toHaveCount(0)
     for (const enabled of [false, true]) {
       await hostPage.keyboard.press('Shift+Tab')
       await hostPage.getByLabel('Show players in game').setChecked(enabled)
@@ -1037,6 +1067,12 @@ function createLiveMockRelay() {
   return {
     stored,
     observed,
+    broadcast(ev: Event) {
+      storeEvent(ev)
+      for (const sub of subs) {
+        if (!sub.closed && matchFilters(sub.filters, ev)) sub.ws.send(JSON.stringify(['EVENT', sub.id, ev]))
+      }
+    },
     addPreloaded(ev: Event) {
       storeEvent(ev)
     },
@@ -1586,6 +1622,12 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
       relay.attach(ws)
     })
     await page.route(/^https:/, async (route) => {
+      if (route.request().url().startsWith('https://imgproxy.iris.to/')) {
+        return route.fulfill({
+          contentType: 'image/png',
+          body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64'),
+        })
+      }
       const hex = route.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
       if (!hex) return route.abort()
       const bytes =
@@ -1632,7 +1674,9 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     for (const [page, name] of [[guestPage, 'Alice'], [hostPage, 'Bob']] as const) {
       const strip = page.getByTestId('session-roster')
       await expect(strip).toContainText(name)
-      await expect(strip.locator('.pub-avatar')).toBeVisible()
+      await expect(strip.locator('.pub-avatar')).toHaveCount(2)
+      await expect(strip.getByTestId('roster-self')).toContainText('You')
+      await expect(strip.locator('.pub-badge.self')).toBeVisible()
       await page.evaluate(() => {
         const canvas = document.querySelector<HTMLCanvasElement>('canvas.hud')!
         const ctx = canvas.getContext('2d')!
@@ -1682,6 +1726,18 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     const playersCard = guestPage.getByTestId('overlay-players-card')
     await expect(playersCard).toBeVisible({ timeout: 10000 })
     await expect(playersCard).toContainText('Alice')
+    const self = playersCard.getByTestId('overlay-self')
+    await expect(self).toContainText('Bob')
+    await expect(self).toContainText('You')
+    await expect(self.locator('.pub-badge.self svg')).toBeVisible()
+    await expect(self.getByRole('button')).toHaveCount(0)
+    relay.broadcast(finalizeEvent({
+      kind: 0, created_at: now + 1, tags: [],
+      content: JSON.stringify({ display_name: 'Alice Updated', picture: 'https://avatars.example/alice.png', about: 'Voxel builder' }),
+    }, hostSk))
+    const alice = playersCard.getByRole('button', { name: /Alice Updated/ })
+    await expect(alice).toBeVisible()
+    await expect(alice.locator('.pub-avatar img')).toHaveAttribute('src', /^https:\/\/imgproxy\.iris\.to\//)
     // A cancelled signature must not mark the request sent, or break the overlay.
     await guestPage.evaluate(() => sessionStorage.setItem('rejectFriend', '1'))
     await playersCard.getByTestId('overlay-add-friend').click()
