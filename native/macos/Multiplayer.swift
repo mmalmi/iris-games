@@ -25,10 +25,12 @@ func parseInvite(_ input: String, currentLink: String?) -> InviteResult {
 }
 
 func formatShareInvite(game: Game, invite: String) -> String {
-  if let url = game.webLink {
-    return url.absoluteString + (url.absoluteString.contains("?") ? "&" : "?") + invite.dropFirst()
+  guard let url = game.webLink else { return invite }
+  let base = url.absoluteString
+  if base.contains("#/") {
+    return base + (base.contains("?") ? "&" : "?") + invite.dropFirst()
   }
-  return invite
+  return base + invite
 }
 
 private func accessLabel(_ access: String) -> String {
@@ -50,10 +52,11 @@ private func joinPeerKey(from mode: String) -> String? {
 
 private func activityMatchesGame(_ item: Activity, game: Game) -> Bool {
   if item.title.caseInsensitiveCompare(game.manifest.title) == .orderedSame { return true }
-  if let link = game.link, let url = item.url,
-    let base = link.split(separator: "?").first
-  {
-    return url.hasPrefix(String(base))
+  if let base = game.canonicalLink, let url = item.url {
+    if url.hasPrefix(base) { return true }
+    let legacyBase = base.replacingOccurrences(
+      of: "https://games.iris.to/", with: "https://games.iris.to/#/")
+    if url.hasPrefix(legacyBase) { return true }
   }
   return false
 }
@@ -139,7 +142,7 @@ struct MultiplayerView: View {
 
   private func submit(_ raw: String) {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    switch parseInvite(trimmed, currentLink: game.link) {
+    switch parseInvite(trimmed, currentLink: game.canonicalLink ?? game.link) {
     case .token(let token, let sameGame):
       error = nil
       if sameGame {
@@ -635,7 +638,11 @@ struct SessionIssueView: View {
             let url = item.url, url.hasPrefix("https://games.iris.to/"),
             activityMatchesGame(item, game: game)
           else { return false }
-          if let excludedPeer, url.contains("#join=\(excludedPeer).") { return false }
+          if let excludedPeer,
+            url.contains("#join=\(excludedPeer).") || url.contains("join=\(excludedPeer).")
+          {
+            return false
+          }
           return true
         }
         sessions = open
@@ -644,7 +651,7 @@ struct SessionIssueView: View {
   }
 
   private func joinSession(_ url: String) {
-    switch parseInvite(url, currentLink: game.link) {
+    switch parseInvite(url, currentLink: game.canonicalLink ?? game.link) {
     case .token(let token, let sameGame):
       if sameGame {
         onJoinToken(token)

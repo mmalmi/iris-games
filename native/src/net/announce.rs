@@ -438,18 +438,15 @@ impl Publisher {
         let Some(link) = options.game_link.as_deref().filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        let Ok(addr) = Address::parse(link) else {
+        let normalized = crate::address::normalize_stored_link(link);
+        let Ok(addr) = Address::parse(normalized.as_deref().unwrap_or(link)) else {
             return Ok(None);
         };
         let (Some(author), Some(name)) = (addr.author, addr.name.as_deref()) else {
             return Ok(None);
         };
         let game_key = format!("{}/{name}", author.to_hex());
-        let mut game_query = format!("?game={}", addr.path());
-        if let Some(pin) = addr.pin.as_deref() {
-            game_query.push_str("&nhash=");
-            game_query.push_str(pin);
-        }
+        let game_query = format!("?game={}", addr.path());
         Ok(Some(Self {
             keys,
             anonymous,
@@ -624,7 +621,7 @@ mod tests {
             access: Access::Open,
             max_players: 16,
             title: "Quake".into(),
-            game_link: Some(format!("https://games.iris.to/#/{npub}/quake/play")),
+            game_link: Some(format!("https://games.iris.to/{npub}/quake/play")),
             keys: None,
         };
         let pub_ = Publisher::new(&opts, peer.clone(), secret.clone())
@@ -642,6 +639,23 @@ mod tests {
         assert_eq!(single_tag(&open, "secret"), Some(secret.as_str()));
         assert_eq!(
             single_tag(&open, "game"),
+            Some(format!("?game={npub}/quake").as_str())
+        );
+
+        // Legacy stored link with ?nhash= normalizes cleanly without leaking &nhash= into the announcement.
+        let pin = crate::haps::manifest_hash(&"ab".repeat(32)).unwrap();
+        let legacy_opts = HostOptions {
+            game_link: Some(format!(
+                "https://games.iris.to/#/{npub}/quake/play?nhash={pin}"
+            )),
+            ..opts.clone()
+        };
+        let legacy_pub = Publisher::new(&legacy_opts, peer.clone(), secret.clone())
+            .unwrap()
+            .unwrap();
+        let legacy_open = legacy_pub.build_event(2, 16, false, now).unwrap();
+        assert_eq!(
+            single_tag(&legacy_open, "game"),
             Some(format!("?game={npub}/quake").as_str())
         );
 

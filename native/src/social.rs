@@ -1,0 +1,938 @@
+//! Social-graph filtering and publisher-diversified store ranking matching
+//! `src/publisher-trust.ts`, `src/publisher-directory.ts`, and `src/store-catalog.ts`.
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt, future::select_ok};
+use hashtree_core::{
+    Cid, Hash, HashTree, HashTreeConfig, LinkType, ObjectKey, Store, StoreError, TreeEntry,
+    from_hex, sha256, to_hex,
+};
+use nostr::{Event, PublicKey};
+use nostr_social_graph::{MOBILE_MAX_BYTES, NostrEvent, SocialGraph};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
+
+/// Default Iris public social graph root (matches `PUBLIC_SOCIAL_ROOT` on web).
+pub const PUBLIC_SOCIAL_ROOT: &str =
+    "4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0";
+/// Official Iris Games publisher (`npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag`).
+pub const OFFICIAL_PUBLISHER: &str =
+    "a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235";
+pub const OVERMUTE_THRESHOLD: f64 = 3.0;
+pub const MAX_VISIBLE_FOLLOW_DISTANCE: u32 = 5;
+pub const PUBLISHER_DIVERSITY_DECAY: f64 = 0.72;
+pub const DUPLICATE_TITLE_FACTOR: f64 = 0.5;
+
+const SNAPSHOT_PUBLISHER: &str = "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0";
+const SNAPSHOT_DIRECTORY: &str = "social-graph";
+const SNAPSHOT_RELAYS: [&str; 2] = ["wss://temp.iris.to", "wss://relay.primal.net"];
+const SNAPSHOT_BLOCKS: &str = "https://cdn.iris.to";
+const SNAPSHOT_CACHE_FILE: &str = "social-graph.bin";
+const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_BLOCK_BYTES: usize = MOBILE_MAX_BYTES + 128 * 1024;
+const MAX_WIRE_BYTES: usize = 2 * MAX_BLOCK_BYTES;
+const MAX_BLOCK_READS: usize = 128;
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+fn is_valid_pubkey(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+const DAY_SECS: f64 = 86_400.0;
+
+#[derive(Deserialize)]
+struct SnapshotManifest {
+    version: u32,
+    root: String,
+    graph_since: u64,
+    graph_completed_at: u64,
+    generated_at: u64,
+    files: HashMap<String, SnapshotFile>,
+    #[serde(default)]
+    mobile_roots: HashMap<String, SnapshotProjection>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotFile {
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct SnapshotProjection {
+    file: String,
+    #[serde(flatten)]
+    info: SnapshotFile,
+}
+
+pub struct StoreSocialFilter {
+    graph: SocialGraph,
+    viewer_hex: Option<String>,
+    effective_root_hex: String,
+    official_hex: String,
+    muted_by_owner: HashSet<String>,
+    root_follows: HashSet<String>,
+    viewer_follows: HashSet<String>,
+}
+
+impl StoreSocialFilter {
+    pub fn from_graph(
+        mut graph: SocialGraph,
+        viewer: Option<PublicKey>,
+        live_events: &[Event],
+    ) -> Self {
+        let viewer_hex = viewer.map(|pk| pk.to_hex());
+        for ev in live_events {
+            if matches!(ev.kind.as_u16(), 3 | 10000) && ev.verify().is_ok() {
+                let converted = to_graph_event(ev);
+                graph.handle_event(&converted, true, OVERMUTE_THRESHOLD);
+            }
+        }
+        let effective_root_hex = match &viewer_hex {
+            Some(v) if v == PUBLIC_SOCIAL_ROOT || !graph.get_followed_by_user(v).is_empty() => {
+                v.clone()
+            }
+            _ => PUBLIC_SOCIAL_ROOT.to_owned(),
+        };
+        let _ = graph.set_root(&effective_root_hex);
+        graph.recalculate_follow_distances();
+
+        let mute_owner = viewer_hex.as_deref().unwrap_or(&effective_root_hex);
+        let muted_by_owner: HashSet<String> =
+            graph.get_muted_by_user(mute_owner).into_iter().collect();
+        let root_follows: HashSet<String> = graph
+            .get_followed_by_user(&effective_root_hex)
+            .into_iter()
+            .collect();
+        let viewer_follows: HashSet<String> = viewer_hex
+            .as_deref()
+            .map(|v| graph.get_followed_by_user(v).into_iter().collect())
+            .unwrap_or_default();
+
+        Self {
+            graph,
+            viewer_hex,
+            effective_root_hex,
+            official_hex: OFFICIAL_PUBLISHER.to_owned(),
+            muted_by_owner,
+            root_follows,
+            viewer_follows,
+        }
+    }
+
+    /// Exact parity with `isPubkeyAllowedInGraph` / `isAuthorVisible` in `src/publisher-trust.ts`.
+    pub fn is_store_author_allowed(&self, pubkey: PublicKey) -> bool {
+        self.is_store_author_allowed_hex(&pubkey.to_hex())
+    }
+
+    pub fn is_store_author_allowed_hex(&self, author: &str) -> bool {
+        if !is_valid_pubkey(author) {
+            return false;
+        }
+        if self.viewer_hex.as_deref() == Some(author) {
+            return true;
+        }
+        if self.muted_by_owner.contains(author) {
+            return false;
+        }
+        if author == self.official_hex || author == self.effective_root_hex {
+            return true;
+        }
+        if self.root_follows.contains(author) || self.viewer_follows.contains(author) {
+            return true;
+        }
+        if self.graph.is_overmuted(author, OVERMUTE_THRESHOLD) {
+            return false;
+        }
+        let distance = self.graph.get_follow_distance(author);
+        distance <= MAX_VISIBLE_FOLLOW_DISTANCE
+    }
+
+    fn is_deprioritized_hex(&self, author: &str) -> bool {
+        if self.viewer_hex.as_deref() == Some(author) || author == self.effective_root_hex {
+            return false;
+        }
+        self.muted_by_owner.contains(author) || self.graph.is_overmuted(author, OVERMUTE_THRESHOLD)
+    }
+
+    fn friends_count_hex(&self, author: &str) -> usize {
+        if self.root_follows.is_empty() {
+            return 0;
+        }
+        self.graph
+            .get_followers_by_user(author)
+            .into_iter()
+            .filter(|follower| {
+                follower != &self.effective_root_hex
+                    && self.viewer_hex.as_deref() != Some(follower.as_str())
+                    && follower != author
+                    && !self.muted_by_owner.contains(follower)
+                    && self.root_follows.contains(follower)
+                    && !self.graph.is_overmuted(follower, OVERMUTE_THRESHOLD)
+            })
+            .count()
+    }
+
+    /// Exact parity with `trustScore` in `src/store-catalog.ts`.
+    pub fn trust_score_hex(&self, author: &str) -> f64 {
+        if self.is_deprioritized_hex(author) {
+            return -8.0;
+        }
+        let is_self = self.viewer_hex.as_deref() == Some(author);
+        let follows = author != self.effective_root_hex && self.root_follows.contains(author);
+        let mut score = if is_self || follows {
+            3.0
+        } else {
+            let friends = self.friends_count_hex(author);
+            if friends > 0 {
+                1.1 + 1.8_f64.min((1.0 + friends as f64).log2() * 0.5)
+            } else if self.graph.get_follow_distance(author) == 3 {
+                0.45
+            } else {
+                0.0
+            }
+        };
+        if author == self.official_hex {
+            score = score.max(2.2);
+        }
+        score
+    }
+
+    /// Compute the same Hot ranking score used by `sortStoreGames(..., { sort: 'hot' })` on web.
+    pub fn hot_score(&self, author_hex: &str, updated_at: u64, has_cover: bool, now: u64) -> f64 {
+        let trust = self.trust_score_hex(author_hex);
+        let age_days = if updated_at > 0 {
+            now.saturating_sub(updated_at) as f64 / DAY_SECS
+        } else {
+            30.0
+        };
+        let freshness = if updated_at > 0 {
+            3.2 * 0.5_f64.powf(age_days / 14.0)
+        } else {
+            0.6
+        };
+        let polish = if has_cover { 0.35 } else { 0.0 };
+        trust * 2.4 + freshness + polish
+    }
+}
+
+/// Normalize a game title for duplicate-clone detection (matches `normalizeGameTitle` on web).
+pub fn normalize_title(title: &str) -> String {
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Greedy publisher- and title-diversified ordering matching `diversifyByPublisher` in `src/store-catalog.ts`.
+/// Continuous exponential decay (`0.72^count`) prevents any single publisher from dominating
+/// the store catalog even if they publish dozens of games, while duplicate titles sink cleanly.
+pub fn diversify_by_publisher<T>(
+    items: Vec<T>,
+    author_of: impl Fn(&T) -> String,
+    title_of: impl Fn(&T) -> String,
+    score_of: impl Fn(&T) -> f64,
+    updated_at_of: impl Fn(&T) -> u64,
+) -> Vec<T> {
+    if items.len() <= 1 {
+        return items;
+    }
+    struct Scored<T> {
+        item: T,
+        author: String,
+        norm_title: String,
+        score: f64,
+        updated_at: u64,
+        index: usize,
+    }
+    let mut unique_authors = HashSet::new();
+    let mut title_counts: HashMap<String, usize> = HashMap::new();
+    let mut remaining: Vec<Scored<T>> = items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let author = author_of(&item);
+            let norm_title = normalize_title(&title_of(&item));
+            let score = score_of(&item);
+            let updated_at = updated_at_of(&item);
+            unique_authors.insert(author.clone());
+            if !norm_title.is_empty() {
+                *title_counts.entry(norm_title.clone()).or_insert(0) += 1;
+            }
+            Scored {
+                item,
+                author,
+                norm_title,
+                score,
+                updated_at,
+                index,
+            }
+        })
+        .collect();
+    remaining.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    let multi_author = unique_authors.len() > 1;
+    let has_duplicate_titles = title_counts.values().any(|&c| c > 1);
+    if !multi_author && !has_duplicate_titles {
+        return remaining.into_iter().map(|r| r.item).collect();
+    }
+
+    let mut shown_authors: HashMap<String, i32> = HashMap::new();
+    let mut shown_titles: HashMap<String, i32> = HashMap::new();
+    let mut output = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let mut best_idx = 0usize;
+        let mut best_value = f64::NEG_INFINITY;
+        for (i, row) in remaining.iter().enumerate() {
+            let author_factor = if multi_author {
+                let count = shown_authors.get(&row.author).copied().unwrap_or(0);
+                PUBLISHER_DIVERSITY_DECAY.powi(count)
+            } else {
+                1.0
+            };
+            let title_factor = if !row.norm_title.is_empty() {
+                let count = shown_titles.get(&row.norm_title).copied().unwrap_or(0);
+                if count > 0 {
+                    DUPLICATE_TITLE_FACTOR.powi(count)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let factor = author_factor * title_factor;
+            let value = if row.score >= 0.0 {
+                row.score * factor
+            } else {
+                row.score / factor
+            };
+            if value > best_value {
+                best_value = value;
+                best_idx = i;
+            }
+        }
+        let picked = remaining.remove(best_idx);
+        *shown_authors.entry(picked.author).or_insert(0) += 1;
+        if !picked.norm_title.is_empty() {
+            *shown_titles.entry(picked.norm_title).or_insert(0) += 1;
+        }
+        output.push(picked.item);
+    }
+    output
+}
+
+fn to_graph_event(ev: &Event) -> NostrEvent {
+    NostrEvent {
+        created_at: ev.created_at.as_secs(),
+        content: ev.content.clone(),
+        tags: ev.tags.iter().map(|t| t.as_slice().to_vec()).collect(),
+        kind: u32::from(ev.kind.as_u16()),
+        pubkey: ev.pubkey.to_hex(),
+        id: ev.id.to_hex(),
+        sig: ev.sig.to_string(),
+    }
+}
+
+fn read_cached_snapshot(path: &Path) -> Option<(SocialGraph, bool)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MOBILE_MAX_BYTES as u64 {
+        return None;
+    }
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < SNAPSHOT_CACHE_TTL);
+    let bytes = std::fs::read(path).ok()?;
+    let graph = SocialGraph::from_mobile_binary(PUBLIC_SOCIAL_ROOT, &bytes, 1)
+        .or_else(|_| SocialGraph::from_binary(PUBLIC_SOCIAL_ROOT, &bytes).map_err(|_| ()))
+        .ok()?;
+    Some((graph, fresh))
+}
+
+fn write_cached_snapshot(path: &Path, bytes: &[u8]) {
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if let Ok(mut file) = tempfile::NamedTempFile::new_in(dir)
+        && file.write_all(bytes).is_ok()
+    {
+        let _ = file.persist(path);
+    }
+}
+
+/// Load the cached/bootstrapped public social graph + live kind 3/10000 overlay for store filtering.
+pub async fn load_store_filter(cache_dir: &Path, viewer: Option<PublicKey>) -> StoreSocialFilter {
+    let cache_path = cache_dir.join(SNAPSHOT_CACHE_FILE);
+    let cached = read_cached_snapshot(&cache_path);
+    let needs_fetch = !cached.as_ref().is_some_and(|(_, fresh)| *fresh);
+
+    let public_root = PublicKey::from_hex(PUBLIC_SOCIAL_ROOT).expect("valid public social root");
+    let mut social_authors = vec![public_root];
+    if let Some(v) = viewer
+        && v != public_root
+    {
+        social_authors.push(v);
+    }
+
+    let (fetched, live_events) = tokio::join!(
+        async {
+            if needs_fetch {
+                fetch_public_snapshot(PUBLIC_SOCIAL_ROOT).await.ok()
+            } else {
+                None
+            }
+        },
+        crate::net::announce::query_social_lists(&social_authors, &[3, 10000]),
+    );
+
+    let graph = if let Some((graph, bytes)) = fetched {
+        write_cached_snapshot(&cache_path, &bytes);
+        graph
+    } else if let Some((graph, _)) = cached {
+        graph
+    } else {
+        SocialGraph::new(PUBLIC_SOCIAL_ROOT)
+    };
+
+    StoreSocialFilter::from_graph(graph, viewer, &live_events)
+}
+
+async fn fetch_public_snapshot(root: &str) -> Result<(SocialGraph, Vec<u8>)> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("clock error")?
+        .as_secs();
+    let publisher = PublicKey::parse(SNAPSHOT_PUBLISHER).context("invalid snapshot publisher")?;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let requests = SNAPSHOT_RELAYS
+            .iter()
+            .map(|relay| Box::pin(query_snapshot_root(relay, publisher, now)));
+        let (cid, _) = select_ok(requests).await?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .build()?;
+        let store = Arc::new(SnapshotBlocks {
+            client,
+            requests: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+        });
+        read_snapshot_mobile(store, cid, now, root).await
+    })
+    .await
+    .context("social graph snapshot timed out")?
+}
+
+async fn query_snapshot_root(relay: &str, publisher: PublicKey, now: u64) -> Result<Cid> {
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(MAX_FRAME_BYTES))
+        .max_message_size(Some(MAX_FRAME_BYTES));
+    let (mut socket, _) = connect_async_with_config(relay, Some(config), false).await?;
+    let request = json!([
+        "REQ",
+        "graph-name",
+        {
+            "authors": [publisher.to_hex()],
+            "kinds": [30064],
+            "#d": [SNAPSHOT_DIRECTORY],
+            "#l": ["hashtree"],
+            "limit": 1
+        }
+    ]);
+    socket
+        .send(Message::Text(request.to_string().into()))
+        .await?;
+    for _ in 0..16 {
+        let Some(Ok(frame)) = socket.next().await else {
+            break;
+        };
+        let Message::Text(raw) = frame else { continue };
+        let Ok(Value::Array(mut frame)) = serde_json::from_str(&raw) else {
+            continue;
+        };
+        if frame.get(1).and_then(Value::as_str) != Some("graph-name") {
+            continue;
+        }
+        match frame.first().and_then(Value::as_str) {
+            Some("EOSE" | "CLOSED") => break,
+            Some("EVENT") if frame.len() == 3 => {
+                if let Ok(event) = serde_json::from_value::<Event>(frame.swap_remove(2))
+                    && let Some(cid) = parse_snapshot_cid(&event, publisher, now)
+                {
+                    return Ok(cid);
+                }
+            }
+            _ => {}
+        }
+    }
+    bail!("no valid signed social graph directory")
+}
+
+fn parse_snapshot_cid(event: &Event, publisher: PublicKey, now: u64) -> Option<Cid> {
+    if event.pubkey != publisher
+        || event.kind.as_u16() != 30064
+        || event.created_at.as_secs() > now.saturating_add(300)
+        || event.verify().is_err()
+    {
+        return None;
+    }
+    let mut name = None;
+    let mut hash = None;
+    let mut key = None;
+    let mut labeled = false;
+    for tag in event.tags.iter().map(|t| t.as_slice()) {
+        match tag.first()?.as_str() {
+            "d" if name.is_none() => name = Some(tag.get(1)?.as_str()),
+            "hash" if hash.is_none() => hash = Some(from_hex(tag.get(1)?).ok()?),
+            "key" if key.is_none() && tag.get(1)?.len() == 64 => {
+                key = Some(ObjectKey::from_hex(tag.get(1)?).ok()?)
+            }
+            "d" | "hash" | "key" | "selfEncryptedKey" | "encryptedKey" | "encrypted_key" => {
+                return None;
+            }
+            "l" if tag.get(1).map(String::as_str) == Some("hashtree") => labeled = true,
+            _ => {}
+        }
+    }
+    if name != Some(SNAPSHOT_DIRECTORY) || !labeled {
+        return None;
+    }
+    Some(Cid {
+        hash: hash?,
+        key: Some(key?),
+    })
+}
+
+async fn read_snapshot_mobile<S: Store>(
+    store: Arc<S>,
+    cid: Cid,
+    now: u64,
+    root: &str,
+) -> Result<(SocialGraph, Vec<u8>)> {
+    let tree = HashTree::new(HashTreeConfig::new(store).public());
+    let mut entries = HashMap::new();
+    for entry in tree.list_directory_required(&cid).await? {
+        if entries.insert(entry.name.clone(), entry).is_some() {
+            bail!("duplicate snapshot directory entry");
+        }
+    }
+    let manifest_entry = entries
+        .get("manifest.json")
+        .context("missing snapshot manifest")?;
+    let manifest: SnapshotManifest =
+        serde_json::from_slice(&read_tree_entry(&tree, manifest_entry, MAX_MANIFEST_BYTES).await?)?;
+    if manifest.version != 1
+        || !is_valid_pubkey(&manifest.root)
+        || manifest.graph_completed_at == 0
+        || manifest.graph_since > manifest.graph_completed_at
+        || manifest.graph_completed_at > manifest.generated_at
+        || manifest.generated_at > now.saturating_add(300)
+    {
+        bail!("invalid snapshot manifest");
+    }
+    let (name, file) = if root == manifest.root {
+        let info = manifest
+            .files
+            .get("mobile.bin")
+            .context("missing mobile.bin in manifest")?;
+        ("mobile.bin", info)
+    } else {
+        let alt = manifest
+            .mobile_roots
+            .get(root)
+            .context("missing root projection in manifest")?;
+        (alt.file.as_str(), &alt.info)
+    };
+    if file.size > MOBILE_MAX_BYTES as u64 || !is_valid_pubkey(&file.sha256) {
+        bail!("invalid mobile snapshot metadata");
+    }
+    let entry = entries.get(name).context("missing mobile snapshot entry")?;
+    if entry.size != file.size {
+        bail!("mobile snapshot size mismatch");
+    }
+    let bytes = read_tree_entry(&tree, entry, MOBILE_MAX_BYTES as u64).await?;
+    if to_hex(&sha256(&bytes)) != file.sha256 {
+        bail!("mobile snapshot digest mismatch");
+    }
+    let graph = SocialGraph::from_mobile_binary(root, &bytes, 1)
+        .map_err(|e| anyhow::anyhow!("invalid mobile social graph: {e}"))?;
+    Ok((graph, bytes))
+}
+
+async fn read_tree_entry<S: Store>(
+    tree: &HashTree<S>,
+    entry: &TreeEntry,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    if !matches!(entry.link_type, LinkType::File | LinkType::Blob) || entry.size > limit {
+        bail!("invalid snapshot entry size or type");
+    }
+    let bytes = tree
+        .get(
+            &Cid {
+                hash: entry.hash,
+                key: entry.key,
+            },
+            Some(entry.size),
+        )
+        .await?
+        .context("missing snapshot file")?;
+    if bytes.len() as u64 != entry.size {
+        bail!("snapshot file length mismatch");
+    }
+    Ok(bytes)
+}
+
+struct SnapshotBlocks {
+    client: reqwest::Client,
+    requests: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+#[async_trait]
+impl Store for SnapshotBlocks {
+    async fn get(&self, hash: &Hash) -> std::result::Result<Option<Vec<u8>>, StoreError> {
+        if self.requests.fetch_add(1, Ordering::Relaxed) >= MAX_BLOCK_READS {
+            return Err(StoreError::Other(
+                "snapshot request budget exhausted".into(),
+            ));
+        }
+        let url = format!("{SNAPSHOT_BLOCKS}/{}.bin", to_hex(hash));
+        let mut response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))?;
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_BLOCK_BYTES as u64)
+        {
+            return Err(StoreError::Other("oversized snapshot block".into()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))?
+        {
+            if bytes.len() + chunk.len() > MAX_BLOCK_BYTES
+                || self
+                    .bytes
+                    .fetch_add(chunk.len(), Ordering::Relaxed)
+                    .saturating_add(chunk.len())
+                    > MAX_WIRE_BYTES
+            {
+                return Err(StoreError::Other("snapshot byte budget exhausted".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if sha256(&bytes) != *hash {
+            return Err(StoreError::Other("snapshot block digest mismatch".into()));
+        }
+        Ok(Some(bytes))
+    }
+
+    async fn put(&self, _hash: Hash, _data: Vec<u8>) -> std::result::Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    async fn has(&self, _hash: &Hash) -> std::result::Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    async fn delete(&self, _hash: &Hash) -> std::result::Result<bool, StoreError> {
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp, nips::nip19::FromBech32};
+
+    fn signed_list(keys: &Keys, kind: u16, at: u64, targets: &[PublicKey]) -> Event {
+        EventBuilder::new(Kind::from(kind), "")
+            .allow_self_tagging()
+            .custom_created_at(Timestamp::from_secs(at))
+            .tags(
+                targets
+                    .iter()
+                    .map(|pk| Tag::parse(["p", &pk.to_hex()]).unwrap()),
+            )
+            .sign_with_keys(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn official_publisher_matches_npub() {
+        let pk = PublicKey::from_bech32(
+            "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
+        )
+        .unwrap();
+        assert_eq!(pk.to_hex(), OFFICIAL_PUBLISHER);
+    }
+
+    #[test]
+    fn filters_strangers_muted_overmuted_and_beyond_max_distance() {
+        let now = Timestamp::now().as_secs();
+        let viewer = Keys::generate();
+        let hop1 = Keys::generate();
+        let hop1_b = Keys::generate();
+        let hop1_c = Keys::generate();
+        let hop2 = Keys::generate();
+        let hop3 = Keys::generate();
+        let hop4 = Keys::generate();
+        let hop5 = Keys::generate();
+        let hop6 = Keys::generate();
+        let stranger = Keys::generate();
+        let muted = Keys::generate();
+        let overmuted = Keys::generate();
+
+        let events = vec![
+            signed_list(
+                &viewer,
+                3,
+                now,
+                &[hop1.public_key(), hop1_b.public_key(), hop1_c.public_key()],
+            ),
+            signed_list(&viewer, 10000, now, &[muted.public_key()]),
+            signed_list(&hop1, 3, now, &[hop2.public_key(), muted.public_key()]),
+            signed_list(&hop1, 10000, now, &[overmuted.public_key()]),
+            signed_list(&hop1_b, 10000, now, &[overmuted.public_key()]),
+            signed_list(&hop1_c, 10000, now, &[overmuted.public_key()]),
+            signed_list(&hop2, 3, now, &[hop3.public_key(), overmuted.public_key()]),
+            signed_list(&hop3, 3, now, &[hop4.public_key()]),
+            signed_list(&hop4, 3, now, &[hop5.public_key()]),
+            signed_list(&hop5, 3, now, &[hop6.public_key()]),
+        ];
+
+        let filter = StoreSocialFilter::from_graph(
+            SocialGraph::new(PUBLIC_SOCIAL_ROOT),
+            Some(viewer.public_key()),
+            &events,
+        );
+
+        assert!(filter.is_store_author_allowed(viewer.public_key()));
+        assert!(filter.is_store_author_allowed(PublicKey::from_hex(OFFICIAL_PUBLISHER).unwrap()));
+        assert!(filter.is_store_author_allowed(hop1.public_key()));
+        assert!(filter.is_store_author_allowed(hop2.public_key()));
+        assert!(filter.is_store_author_allowed(hop5.public_key()));
+        assert!(!filter.is_store_author_allowed(hop6.public_key()));
+        assert!(!filter.is_store_author_allowed(stranger.public_key()));
+        assert!(!filter.is_store_author_allowed(muted.public_key()));
+        assert!(!filter.is_store_author_allowed(overmuted.public_key()));
+    }
+
+    #[test]
+    fn diversify_prevents_single_publisher_from_dominating_catalog() {
+        let mut rows = Vec::new();
+        for i in 0..15 {
+            rows.push((
+                format!("spammer-{i}"),
+                "spammer".to_owned(),
+                format!("Spammer Game {i}"),
+                10.0_f64,
+                2000 - i as u64,
+            ));
+        }
+        rows.push((
+            "indie-a".into(),
+            "indie-a".into(),
+            "Indie A".into(),
+            6.0,
+            1500,
+        ));
+        rows.push((
+            "indie-b".into(),
+            "indie-b".into(),
+            "Indie B".into(),
+            5.5,
+            1400,
+        ));
+        rows.push((
+            "indie-c".into(),
+            "indie-c".into(),
+            "Indie C".into(),
+            5.0,
+            1300,
+        ));
+
+        let ordered =
+            diversify_by_publisher(rows, |r| r.1.clone(), |r| r.2.clone(), |r| r.3, |r| r.4);
+        let top6: Vec<&str> = ordered.iter().take(6).map(|r| r.0.as_str()).collect();
+        assert!(
+            top6.contains(&"indie-a"),
+            "expected indie-a in top 6: {top6:?}"
+        );
+        assert!(
+            top6.contains(&"indie-b"),
+            "expected indie-b in top 6: {top6:?}"
+        );
+        assert!(
+            top6.contains(&"indie-c"),
+            "expected indie-c in top 6: {top6:?}"
+        );
+    }
+
+    #[test]
+    fn diversify_sinks_duplicate_titles() {
+        let rows = vec![
+            ("orig", "pub-a", "Quake", 9.0_f64, 2000_u64),
+            ("clone-1", "pub-b", "Quake!", 8.9, 1999),
+            ("other", "pub-c", "Doom", 7.0, 1998),
+        ];
+        let ordered = diversify_by_publisher(
+            rows,
+            |r| r.1.to_owned(),
+            |r| r.2.to_owned(),
+            |r| r.3,
+            |r| r.4,
+        );
+        let ids: Vec<&str> = ordered.into_iter().map(|r| r.0).collect();
+        assert_eq!(ids, vec!["orig", "other", "clone-1"]);
+    }
+
+    #[test]
+    fn matches_shared_web_native_parity_vectors() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Constants {
+            public_social_root: String,
+            official_publisher: String,
+            official_npub: String,
+            overmute_threshold: f64,
+            max_visible_follow_distance: u32,
+            publisher_diversity_decay: f64,
+            duplicate_title_factor: f64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ValidLink {
+            input: String,
+            path: String,
+            play: bool,
+            pin: Option<String>,
+            session: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DiversityItem {
+            id: String,
+            author: String,
+            title: String,
+            score: f64,
+            updated_at: u64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DiversityCase {
+            items: Vec<DiversityItem>,
+            expected_order: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Vectors {
+            constants: Constants,
+            valid_links: Vec<ValidLink>,
+            invalid_links: Vec<String>,
+            diversity: DiversityCase,
+        }
+
+        let vectors: Vectors =
+            serde_json::from_str(include_str!("../../tests/parity-vectors.json")).unwrap();
+        assert_eq!(PUBLIC_SOCIAL_ROOT, vectors.constants.public_social_root);
+        assert_eq!(OFFICIAL_PUBLISHER, vectors.constants.official_publisher);
+        assert_eq!(
+            PublicKey::from_bech32(&vectors.constants.official_npub)
+                .unwrap()
+                .to_hex(),
+            OFFICIAL_PUBLISHER
+        );
+        assert_eq!(OVERMUTE_THRESHOLD, vectors.constants.overmute_threshold);
+        assert_eq!(
+            MAX_VISIBLE_FOLLOW_DISTANCE,
+            vectors.constants.max_visible_follow_distance
+        );
+        assert_eq!(
+            PUBLISHER_DIVERSITY_DECAY,
+            vectors.constants.publisher_diversity_decay
+        );
+        assert_eq!(
+            DUPLICATE_TITLE_FACTOR,
+            vectors.constants.duplicate_title_factor
+        );
+
+        for row in &vectors.valid_links {
+            let parsed = crate::address::Address::parse(&row.input)
+                .unwrap_or_else(|e| panic!("expected valid {}: {e}", row.input));
+            assert_eq!(parsed.path(), row.path, "{}", row.input);
+            assert_eq!(parsed.play, row.play, "{}", row.input);
+            assert_eq!(parsed.pin, row.pin, "{}", row.input);
+            assert_eq!(parsed.session, row.session, "{}", row.input);
+        }
+        for bad in &vectors.invalid_links {
+            assert!(
+                crate::address::Address::parse(bad).is_err(),
+                "expected invalid: {bad}"
+            );
+        }
+
+        let ordered = diversify_by_publisher(
+            vectors.diversity.items,
+            |r| r.author.clone(),
+            |r| r.title.clone(),
+            |r| r.score,
+            |r| r.updated_at,
+        );
+        let ids: Vec<String> = ordered.into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vectors.diversity.expected_order);
+    }
+
+    #[test]
+    #[ignore = "Queries live public relays and social-graph snapshot"]
+    fn live_store_filters_spam() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("Library");
+        std::fs::create_dir_all(&lib).unwrap();
+        let res = crate::app::resolve("", &lib).unwrap();
+        let games = res["games"].as_array().expect("games array");
+        let titles: Vec<&str> = games.iter().filter_map(|g| g["title"].as_str()).collect();
+        eprintln!("Live native Store titles ({}): {titles:?}", titles.len());
+        assert!(!titles.is_empty(), "expected non-empty live Store");
+        assert!(
+            titles
+                .iter()
+                .all(|t| !t.contains("<img") && !t.contains("i72100g")),
+            "unexpected spam listing in live Store: {titles:?}"
+        );
+    }
+}

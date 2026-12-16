@@ -1,8 +1,10 @@
 //! Public, short-lived Iris Games announcements. The store verifies signatures
 //! and filters. No relay-provided URL, FIPS endpoint or private room is followed.
-use crate::{address::Address, package::label, store::Reader};
+use crate::{address::Address, package::label, social::PUBLIC_SOCIAL_ROOT, store::Reader};
 use anyhow::Result;
-use nostr::{Alphabet, Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp, nips::nip19::ToBech32};
+use nostr::{
+    Alphabet, Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp, nips::nip19::ToBech32,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -10,7 +12,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const ORIGIN: &str = "https://games.iris.to/";
 const GAMES: &str = "iris-games";
 const SESSION: &str = "iris-game-session";
-const PUBLIC_SOCIAL_ROOT: &str = "4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0";
 const MAX_FOF_AUTHORS: usize = 48;
 const LIVE_TTL: u64 = 720;
 const CHAT: u16 = 1311;
@@ -118,7 +119,7 @@ fn presence(e: &Event, now: u64) -> Option<Row> {
         kind: "presence",
         title,
         detail: crate::names::fallback(e.pubkey),
-        url: format!("{ORIGIN}#/{npub}"),
+        url: format!("{ORIGIN}{npub}"),
         expires: expires(e, now, 180)?,
         host: None,
         access: None,
@@ -170,14 +171,7 @@ fn session(e: &Event, now: u64) -> Option<Row> {
         .unwrap_or("Iris Game");
     // The secret is public only for explicitly advertised sessions. Put it
     // exclusively in the fragment, never in the query sent to the server.
-    let params = game
-        .pin
-        .as_ref()
-        .map_or_else(String::new, |p| format!("nhash={p}&"));
-    let url = format!(
-        "{ORIGIN}#/{}/play?{params}join={host}.{secret}",
-        game.path()
-    );
+    let url = format!("{ORIGIN}{}/play#join={host}.{secret}", game.path());
     let host_label = if anonymous {
         "Anonymous host".into()
     } else {
@@ -478,7 +472,11 @@ impl SocialRanker {
                 .then_with(|| a.3.title.cmp(&b.3.title))
                 .then_with(|| a.3.url.cmp(&b.3.url))
         });
-        ranked.into_iter().take(20).map(|(_, _, _, row)| row).collect()
+        ranked
+            .into_iter()
+            .take(20)
+            .map(|(_, _, _, row)| row)
+            .collect()
     }
 }
 
@@ -518,7 +516,8 @@ pub async fn load(r: &Reader, viewer: Option<PublicKey>) -> Result<Value> {
     if needs_fof {
         let fof_authors = ranker.fof_candidates();
         if !fof_authors.is_empty() {
-            social_events.extend(crate::net::announce::query_social_lists(&fof_authors, &[3]).await);
+            social_events
+                .extend(crate::net::announce::query_social_lists(&fof_authors, &[3]).await);
             ranker = SocialRanker::from_events(viewer, &social_events);
         }
     }
@@ -575,7 +574,7 @@ mod tests {
         assert_eq!(row.title, "Playing Star Catch");
         assert_eq!(
             row.url,
-            format!("{ORIGIN}#/{}", keys.public_key().to_bech32().unwrap())
+            format!("{ORIGIN}{}", keys.public_key().to_bech32().unwrap())
         );
         assert!(presence(&playing, NOW + 179).is_none());
         let cleared = signed(&keys, 30315, NOW, "", base);
@@ -609,13 +608,13 @@ mod tests {
     }
 
     #[test]
-    fn sessions_keep_the_pin_and_only_the_explicit_public_join_fragment() {
+    fn sessions_emit_clean_play_url_with_join_fragment_and_reject_unverified_pins() {
         let keys = Keys::generate();
         let host = format!("02{}", "c".repeat(64));
         let secret = "a".repeat(48);
         let pin = crate::haps::manifest_hash(&"ab".repeat(32)).unwrap();
         let path = format!("{}/star-catch", keys.public_key().to_bech32().unwrap());
-        let query = format!("?game={path}&nhash={pin}");
+        let query = format!("?game={path}");
         let announce = |status: &str, access: &str, count: &str, game: &str, secret: &str| {
             signed(
                 &keys,
@@ -637,17 +636,23 @@ mod tests {
         };
         let open = announce("open", "open", "1", &query, &secret);
         let row = session(&open, NOW).unwrap();
-        assert_eq!(
-            row.url,
-            format!("{ORIGIN}#/{path}/play?nhash={pin}&join={host}.{secret}")
-        );
+        assert_eq!(row.url, format!("{ORIGIN}{path}/play#join={host}.{secret}"));
         let parsed = Address::parse(&row.url).unwrap();
-        assert_eq!(parsed.pin, Some(pin.clone()));
+        assert_eq!(parsed.path(), path);
+        assert_eq!(parsed.pin, None);
+        assert_eq!(parsed.session, Some(format!("#join={host}.{secret}")));
         assert!(session(&open, NOW + 150).is_none());
         for invalid in [
             announce("ended", "open", "1", &query, &secret),
             announce("open", "link", "1", &query, &secret),
             announce("open", "open", "4", &query, &secret),
+            announce(
+                "open",
+                "open",
+                "1",
+                &format!("{query}&nhash={pin}"),
+                &secret,
+            ),
             announce(
                 "open",
                 "open",
@@ -659,7 +664,7 @@ mod tests {
                 "open",
                 "open",
                 "1",
-                &format!("?game={path}"),
+                &query,
                 &format!("{secret}&nhash={pin}"),
             ),
         ] {
@@ -766,7 +771,10 @@ mod tests {
         let anon_host = Keys::generate();
         let muted = Keys::generate();
 
-        let game = format!("?game={}/star-catch", viewer.public_key().to_bech32().unwrap());
+        let game = format!(
+            "?game={}/star-catch",
+            viewer.public_key().to_bech32().unwrap()
+        );
         let make_session = |keys: &Keys, ch: char, title: &str, at: u64, anon: bool| {
             let peer_id = format!("02{}", ch.to_string().repeat(64));
             let d = format!("{SESSION}:{peer_id}");

@@ -108,14 +108,13 @@ pub fn is_address(text: &str) -> bool {
 // the supplied query, room secret, or invitation. Guest bytes have no say
 // in this mapping. Accept only the same game origin when reading it back.
 fn shareable(link: &str) -> bool {
-    link.starts_with("https://games.iris.to/#/")
-        && Address::parse(link).is_ok_and(|a| a.pin.is_some() && a.session.is_none())
+    iris_games::address::is_canonical_play_link(link)
 }
 
 impl Library {
     fn remember(&self, id: &str, link: &str) -> Result<()> {
         use std::io::Write;
-        ensure!(shareable(link), "Expected a pinned game link");
+        ensure!(shareable(link), "Expected a canonical game link");
         let parent = self.root.with_file_name("links");
         std::fs::create_dir_all(&parent)?;
         let mut file = tempfile::NamedTempFile::new_in(&parent)?;
@@ -131,9 +130,8 @@ impl Library {
             && std::fs::File::open(path)
                 .and_then(|f| f.take(1025).read_to_string(&mut text))
                 .is_ok()
-            && shareable(&text)
         {
-            text
+            iris_games::address::normalize_stored_link(&text).unwrap_or_default()
         } else {
             String::new()
         }
@@ -231,7 +229,11 @@ impl Library {
             .strip_prefix("#join=")
             .and_then(|s| s.split('.').next())
             .filter(|s| !s.is_empty());
-        let link_base = issue.link.split('?').next().filter(|s| !s.is_empty());
+        let link_base = issue
+            .link
+            .split(['?', '#'])
+            .next()
+            .filter(|s| !s.is_empty());
         if let Some(items) = data["activity"].as_array() {
             for item in items {
                 if issue.sessions.len() >= 3 {
@@ -257,7 +259,8 @@ impl Library {
                     continue;
                 }
                 if let Some(peer) = excluded_peer
-                    && url.contains(&format!("#join={peer}."))
+                    && (url.contains(&format!("#join={peer}."))
+                        || url.contains(&format!("join={peer}.")))
                 {
                     continue;
                 }
@@ -517,7 +520,10 @@ fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
     )?;
     package.install(&lib.root)?;
     let link = "https://games.iris.to/#/nhash1qqs2n2qtfmv9rm9qr389pnthsn4xmwajw6y56hd8zmg5sf3zll4vt3g9yyqngfg9t0ytv5z6ttz9tznq8grp4v487tvhn3l3lkc45ehu7y398pgtaekvn";
+    let clean_link = "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play";
     let session = format!("#join=02{}.{}", "ab".repeat(32), "cd".repeat(24));
+    assert!(shareable(clean_link));
+    assert!(!shareable(&format!("{clean_link}{session}")));
     let (tx, request) = mpsc::channel();
     tx.send(Ok(json!({"id":package.id,"link":link,"session":session})))?;
     lib.pending = Some(Pending {
@@ -529,6 +535,13 @@ fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
     assert_eq!(lib.invitation(), Some("Test"));
     assert_eq!(lib.link(&package.id), link);
     assert!(!shareable(&format!("{link}?{}", &session[1..])));
+    // Legacy saved links normalize cleanly on read.
+    std::fs::write(
+        lib.root.with_file_name("links").join(&package.id),
+        "https://games.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?nhash=nhash1qqs2n2qtfmv9rm9qr389pnthsn4xmwajw6y56hd8zmg5sf3zll4vt3g9yyqngfg9t0ytv5z6ttz9tznq8grp4v487tvhn3l3lkc45ehu7y398pgtaekvn",
+    )?;
+    assert_eq!(lib.link(&package.id), clean_link);
+    std::fs::write(lib.root.with_file_name("links").join(&package.id), link)?;
     assert_eq!(lib.join().unwrap().mode, session);
     assert!(lib.join().is_none());
     assert!(lib.play(1, &session).is_err());

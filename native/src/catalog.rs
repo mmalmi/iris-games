@@ -1,13 +1,15 @@
 //! Signed Nostr package heads identify one publisher, name, release and file manifest.
-//! Like the browser, a supplied hash always wins and is never upgraded.
+//! Standalone content-addressed builds use `#/<nhash>`; author play routes always resolve
+//! the publisher's latest signed release without unverified `?nhash=` pins.
 use crate::{
     address::Address,
     haps,
     package::{Package, label, valid_name},
+    social,
     store::Reader,
 };
 use anyhow::{Context, Result, bail, ensure};
-use nostr::{Event, Filter, Kind, nips::nip19::ToBech32};
+use nostr::{Event, Filter, Kind, PublicKey, Timestamp, nips::nip19::ToBech32};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, sync::atomic::Ordering};
 
@@ -83,10 +85,13 @@ impl Listing {
             release: release.clone(),
         })
     }
-    fn card(&self, publisher: &str, cover: Option<String>) -> Value {
-        let title = tag(&self.event, "name")
+    fn title(&self) -> &str {
+        tag(&self.event, "name")
             .filter(|s| label(s, 120))
-            .unwrap_or(&self.name);
+            .unwrap_or(&self.name)
+    }
+    fn card(&self, publisher: &str, cover: Option<String>) -> Value {
+        let title = self.title();
         let head = serde_json::from_str::<Value>(&self.event.content).ok();
         let description = head
             .as_ref()
@@ -130,7 +135,9 @@ impl Listing {
 }
 
 async fn discover(r: &Reader, a: &Address) -> Vec<Listing> {
-    let mut filter = Filter::new().kind(Kind::from(32267)).limit(40);
+    let untargeted = a.author.is_none() && a.name.is_none();
+    let limit = if untargeted { 80 } else { 40 };
+    let mut filter = Filter::new().kind(Kind::from(32267)).limit(limit);
     if let Some(pk) = a.author {
         filter = filter.author(pk);
     }
@@ -150,13 +157,43 @@ async fn discover(r: &Reader, a: &Address) -> Vec<Listing> {
             }
             Listing::select(event, name, a.version.as_deref())
         })
-        .take(40)
+        .take(limit)
         .collect()
 }
 
-pub async fn resolve(r: &Reader, a: Address, library: &Path) -> Result<Value> {
+pub async fn resolve(
+    r: &Reader,
+    a: Address,
+    library: &Path,
+    viewer: Option<PublicKey>,
+    discovery_dir: &Path,
+) -> Result<Value> {
+    let untargeted_store = !a.play && a.author.is_none() && a.name.is_none() && a.pin.is_none();
     let mut games = if a.pin.is_some() {
         vec![]
+    } else if untargeted_store {
+        let (mut found, social_filter) = tokio::join!(
+            discover(r, &a),
+            social::load_store_filter(discovery_dir, viewer)
+        );
+        found.retain(|g| social_filter.is_store_author_allowed(g.event.pubkey));
+        let now = Timestamp::now().as_secs();
+        let mut ranked = social::diversify_by_publisher(
+            found,
+            |g| g.event.pubkey.to_hex(),
+            |g| g.title().to_owned(),
+            |g| {
+                social_filter.hot_score(
+                    &g.event.pubkey.to_hex(),
+                    g.event.created_at.as_secs(),
+                    cover(&g.event.tags).is_some(),
+                    now,
+                )
+            },
+            |g| g.event.created_at.as_secs(),
+        );
+        ranked.truncate(40);
+        ranked
     } else {
         discover(r, &a).await
     };
@@ -183,16 +220,7 @@ pub async fn resolve(r: &Reader, a: Address, library: &Path) -> Result<Value> {
         );
     }
     let (pin, files) = if let Some(pin) = &a.pin {
-        let files = match haps::files(r, pin, None).await {
-            Ok(files) => files,
-            Err(e) if a.name.is_some() => {
-                let Some(game) = discover(r, &a).await.into_iter().next() else {
-                    return Err(e);
-                };
-                haps::files(r, pin, Some(&game.payload)).await?
-            }
-            Err(e) => return Err(e),
-        };
+        let files = haps::files(r, pin, None).await?;
         (pin.clone(), files)
     } else {
         let Some(game) = games.pop() else {
@@ -210,7 +238,7 @@ pub async fn resolve(r: &Reader, a: Address, library: &Path) -> Result<Value> {
     let pkg = Package::from_files(files)?;
     pkg.install(library)?;
     let link = if a.name.is_some() && a.pin.is_none() {
-        format!("https://games.iris.to/#/{}/play?nhash={pin}", a.path())
+        format!("https://games.iris.to/{}/play", a.path())
     } else {
         format!("https://games.iris.to/#/{pin}")
     };

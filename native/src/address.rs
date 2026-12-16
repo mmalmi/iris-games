@@ -72,10 +72,11 @@ pub fn parse_invite(input: &str, current_link: Option<&str>) -> Result<ParsedInv
         token.starts_with("#join=") || token.starts_with("#world="),
         "Expected an invite link or room code"
     );
-    let same_game = match current_link
-        .filter(|s| !s.is_empty())
-        .and_then(|link| Address::parse(link).ok())
-    {
+    let same_game = match current_link.filter(|s| !s.is_empty()).and_then(|link| {
+        normalize_stored_link(link)
+            .and_then(|norm| Address::parse(&norm).ok())
+            .or_else(|| Address::parse(link).ok())
+    }) {
         Some(current) => {
             parsed.path() == current.path()
                 && match (&parsed.pin, &current.pin) {
@@ -86,6 +87,48 @@ pub fn parse_invite(input: &str, current_link: Option<&str>) -> Result<ParsedInv
         None => true,
     };
     Ok(ParsedInvite { token, same_game })
+}
+
+/// Format a canonical shareable web play link (`https://games.iris.to/<npub>/<name>/play`
+/// or standalone `https://games.iris.to/#/<nhash>`), normalizing legacy `#/<npub>/.../play?nhash=...`
+/// links stored by older native builds while rejecting any link carrying a session secret.
+pub fn normalize_stored_link(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://games.iris.to/") {
+        return None;
+    }
+    if let Ok(addr) = Address::parse(trimmed) {
+        if !addr.play || addr.session.is_some() || addr.version.is_some() {
+            return None;
+        }
+        return Some(addr.canonical_play_url());
+    }
+    // Upgrade legacy native links of the form `https://games.iris.to/#/<npub>/<name>/play?nhash=<pin>`.
+    let rest = trimmed.strip_prefix("https://games.iris.to/")?;
+    let body = rest.strip_prefix("#/").unwrap_or(rest);
+    let (path, query) = body.split_once('?')?;
+    if !path.starts_with("npub1") || !path.ends_with("/play") || path.contains('#') {
+        return None;
+    }
+    let mut saw_nhash = false;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == "nhash" && !saw_nhash && pin(&v).is_ok() {
+            saw_nhash = true;
+        } else {
+            return None;
+        }
+    }
+    if !saw_nhash {
+        return None;
+    }
+    let addr = Address::parse(&format!("https://games.iris.to/{path}")).ok()?;
+    (addr.play && addr.name.is_some() && addr.pin.is_none() && addr.session.is_none())
+        .then(|| addr.canonical_play_url())
+}
+
+/// Whether `link` is already a canonical, secret-free shareable play link.
+pub fn is_canonical_play_link(link: &str) -> bool {
+    normalize_stored_link(link).is_some_and(|norm| norm == link)
 }
 pub fn pin(value: &str) -> Result<String> {
     ensure!(
@@ -103,6 +146,15 @@ impl Address {
             (Some(pk), Some(name)) => format!("{}/{name}", pk.to_bech32().unwrap()),
             (Some(pk), None) => pk.to_bech32().unwrap(),
             _ => self.pin.clone().unwrap_or_default(),
+        }
+    }
+    pub fn canonical_play_url(&self) -> String {
+        if self.author.is_some() && self.name.is_some() && self.pin.is_none() {
+            format!("https://games.iris.to/{}/play", self.path())
+        } else if let Some(pin) = &self.pin {
+            format!("https://games.iris.to/#/{pin}")
+        } else {
+            format!("https://games.iris.to/{}", self.path())
         }
     }
     pub fn parse(value: &str) -> Result<Self> {
@@ -139,7 +191,6 @@ impl Address {
                     a.play = k != "listing";
                     path = v.into_owned();
                 }
-                "nhash" if a.pin.is_none() && a.version.is_none() => a.pin = Some(pin(&v)?),
                 "version" if a.version.is_none() && a.pin.is_none() && v.len() <= 256 => {
                     semver::Version::parse(&v)?;
                     a.version = Some(v.into_owned());
@@ -191,12 +242,21 @@ mod tests {
     fn follows_games_links_only() {
         let p = nostr::Keys::generate().public_key().to_bech32().unwrap();
         let path = format!("{p}/star-catch");
+        let valid_pin = crate::haps::manifest_hash(&"ab".repeat(32)).unwrap();
         assert_eq!(Address::parse(&p).unwrap().path(), p);
         assert_eq!(Address::parse(&path).unwrap().path(), path);
+        assert_eq!(
+            Address::parse(&format!("https://games.iris.to/{path}/play"))
+                .unwrap()
+                .canonical_play_url(),
+            format!("https://games.iris.to/{path}/play")
+        );
         let secret = format!("02{}.{}", "a".repeat(64), "b".repeat(48));
         for url in [
+            format!("https://games.iris.to/{path}/play#join={secret}"),
             format!("https://games.iris.to/#/{path}/play?join={secret}"),
             format!("games.iris.to/?game={path}#join={secret}"),
+            format!("iris-games://open/{path}/play#join={secret}"),
             format!("iris-games://open/{path}/play?join={secret}"),
         ] {
             let a = Address::parse(&url).unwrap();
@@ -204,14 +264,49 @@ mod tests {
             assert_eq!(a.path(), path);
             assert_eq!(a.session, Some(format!("#join={secret}")));
         }
+        let nhash_join = Address::parse(&format!(
+            "https://games.iris.to/#/{valid_pin}?join={secret}"
+        ))
+        .unwrap();
+        assert!(nhash_join.play);
+        assert_eq!(nhash_join.pin.as_deref(), Some(valid_pin.as_str()));
+        assert_eq!(nhash_join.session, Some(format!("#join={secret}")));
         for bad in [
             format!("https://games.iris.to.evil/#/{p}"),
             format!("{path}/play?relay=wss://example.org"),
             format!("{p}/../foo"),
             format!("{path}/play?nhash=nhash1f"),
+            format!("https://games.iris.to/{path}/play?nhash={valid_pin}"),
+            format!("https://games.iris.to/#/{path}/play?nhash={valid_pin}&join={secret}"),
+            format!("https://games.iris.to/?game={path}&nhash={valid_pin}"),
         ] {
-            assert!(Address::parse(&bad).is_err());
+            assert!(Address::parse(&bad).is_err(), "expected invalid: {bad}");
         }
+        // Legacy stored links upgrade cleanly to canonical play URLs without secrets.
+        assert_eq!(
+            normalize_stored_link(&format!(
+                "https://games.iris.to/#/{path}/play?nhash={valid_pin}"
+            )),
+            Some(format!("https://games.iris.to/{path}/play"))
+        );
+        assert_eq!(
+            normalize_stored_link(&format!("https://games.iris.to/{path}/play")),
+            Some(format!("https://games.iris.to/{path}/play"))
+        );
+        assert_eq!(
+            normalize_stored_link(&format!("https://games.iris.to/#/{valid_pin}")),
+            Some(format!("https://games.iris.to/#/{valid_pin}"))
+        );
+        assert_eq!(
+            normalize_stored_link(&format!("https://games.iris.to/{path}/play#join={secret}")),
+            None
+        );
+        assert!(is_canonical_play_link(&format!(
+            "https://games.iris.to/{path}/play"
+        )));
+        assert!(!is_canonical_play_link(&format!(
+            "https://games.iris.to/#/{path}/play?nhash={valid_pin}"
+        )));
     }
 
     #[test]
@@ -219,13 +314,37 @@ mod tests {
         let p = nostr::Keys::generate().public_key().to_bech32().unwrap();
         let path = format!("{p}/quake");
         let other = format!("{p}/other");
+        let valid_pin = crate::haps::manifest_hash(&"ab".repeat(32)).unwrap();
         let join_val = format!("02{}.{}", "a".repeat(64), "b".repeat(48));
         let raw_join = format!("#join={join_val}");
         let raw_world = format!("#world={}", "c".repeat(48));
-        let current = format!("https://games.iris.to/#/{path}/play");
+        let current = format!("https://games.iris.to/{path}/play");
+        let legacy_current = format!("https://games.iris.to/#/{path}/play?nhash={valid_pin}");
 
         assert_eq!(
             parse_invite(&raw_join, Some(&current)).unwrap(),
+            ParsedInvite {
+                token: raw_join.clone(),
+                same_game: true,
+            }
+        );
+        assert_eq!(
+            parse_invite(
+                &format!("https://games.iris.to/{path}/play#join={join_val}"),
+                Some(&current)
+            )
+            .unwrap(),
+            ParsedInvite {
+                token: raw_join.clone(),
+                same_game: true,
+            }
+        );
+        assert_eq!(
+            parse_invite(
+                &format!("https://games.iris.to/{path}/play#join={join_val}"),
+                Some(&legacy_current)
+            )
+            .unwrap(),
             ParsedInvite {
                 token: raw_join.clone(),
                 same_game: true,

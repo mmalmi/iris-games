@@ -1,0 +1,127 @@
+{
+  "constants": {
+    "publicSocialRoot": "4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0",
+    "officialPublisher": "a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235",
+    "officialNpub": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
+    "overmuteThreshold": 3,
+    "maxVisibleFollowDistance": 5,
+    "publisherDiversityDecay": 0.72,
+    "duplicateTitleFactor": 0.5
+  },
+  "validLinks": [
+    {
+      "input": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
+      "play": false
+    },
+    {
+      "input": "https://games.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
+      "play": false
+    },
+    {
+      "input": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "play": false
+    },
+    {
+      "input": "https://games.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "play": false
+    },
+    {
+      "input": "https://games.iris.to/?listing=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "play": false
+    },
+    {
+      "input": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "play": true
+    },
+    {
+      "input": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "play": true,
+      "session": "#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+    },
+    {
+      "input": "https://games.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "play": true,
+      "session": "#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+    },
+    {
+      "input": "https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+      "play": true,
+      "session": "#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+    },
+    {
+      "input": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds/play#world=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "canonicalWeb": "/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds/play#world=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "path": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds",
+      "play": true,
+      "session": "#world=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "input": "https://games.iris.to/#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
+      "canonicalWeb": "#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
+      "path": "nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
+      "play": true,
+      "pin": "nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn"
+    },
+    {
+      "input": "https://games.iris.to/#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn?join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "canonicalWeb": "#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn?join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "path": "nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
+      "play": true,
+      "pin": "nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
+      "session": "#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+    }
+  ],
+  "invalidLinks": [
+    "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?nhash=nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
+    "https://games.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?nhash=nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn&join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+    "https://games.iris.to/?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake&nhash=nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
+    "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play?relay=wss://example.org",
+    "https://games.iris.to.evil/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+    "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/../quake",
+    "https://games.iris.to/#/nhash1bad"
+  ],
+  "diversity": {
+    "items": [
+      { "id": "spam-1", "author": "spam", "title": "Blast 1", "score": 10.0, "updatedAt": 2000 },
+      { "id": "spam-2", "author": "spam", "title": "Blast 2", "score": 9.9, "updatedAt": 1999 },
+      { "id": "spam-3", "author": "spam", "title": "Blast 3", "score": 9.8, "updatedAt": 1998 },
+      { "id": "spam-4", "author": "spam", "title": "Blast 4", "score": 9.7, "updatedAt": 1997 },
+      { "id": "spam-5", "author": "spam", "title": "Blast 5", "score": 9.6, "updatedAt": 1996 },
+      { "id": "spam-6", "author": "spam", "title": "Blast 6", "score": 9.5, "updatedAt": 1995 },
+      { "id": "indie-a", "author": "indie-a", "title": "Quake", "score": 8.2, "updatedAt": 1900 },
+      { "id": "clone-a", "author": "clone", "title": "Quake!", "score": 8.0, "updatedAt": 1950 },
+      { "id": "indie-b", "author": "indie-b", "title": "Doom", "score": 6.0, "updatedAt": 1800 },
+      { "id": "indie-c", "author": "indie-c", "title": "Star Catch", "score": 4.5, "updatedAt": 1700 }
+    ],
+    "expectedOrder": [
+      "spam-1",
+      "indie-a",
+      "spam-2",
+      "indie-b",
+      "spam-3",
+      "indie-c",
+      "clone-a",
+      "spam-4",
+      "spam-5",
+      "spam-6"
+    ]
+  }
+}

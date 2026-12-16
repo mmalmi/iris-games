@@ -168,12 +168,15 @@ impl Game {
         if self.link.is_empty() {
             return Some(status.invite);
         }
-        let separator = if self.link.contains('?') { '&' } else { '?' };
-        Some(format!(
-            "{}{separator}{}",
-            self.link,
-            status.invite.trim_start_matches('#')
-        ))
+        if self.link.contains("#/") {
+            let separator = if self.link.contains('?') { '&' } else { '?' };
+            return Some(format!(
+                "{}{separator}{}",
+                self.link,
+                status.invite.trim_start_matches('#')
+            ));
+        }
+        Some(format!("{}{}", self.link, status.invite))
     }
 
     fn step(

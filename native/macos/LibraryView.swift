@@ -21,7 +21,10 @@ struct LibraryView: View {
         .font(.system(size: 19, weight: .bold, design: .rounded)).lineLimit(1)
         if let path = model.page?.path, !path.isEmpty {
           Button {
-            if let url = URL(string: "https://games.iris.to/#/" + path) {
+            let target = path.hasPrefix("nhash1")
+              ? "https://games.iris.to/#/" + path
+              : "https://games.iris.to/" + path
+            if let url = URL(string: target) {
               NSWorkspace.shared.open(url)
             }
           } label: {

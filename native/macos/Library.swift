@@ -30,9 +30,24 @@ struct Game: Identifiable, Codable {
     if let builtin { return Bundle.main.resourceURL!.appendingPathComponent(builtin).path }
     return Library.folder.appendingPathComponent(id).path
   }
+  var canonicalLink: String? {
+    guard let raw = link?.trimmingCharacters(in: .whitespacesAndNewlines),
+      raw.hasPrefix("https://games.iris.to/")
+    else { return nil }
+    let rest = String(raw.dropFirst("https://games.iris.to/".count))
+    if rest.hasPrefix("#/nhash1") {
+      let base = String(rest.split(separator: "?", maxSplits: 1)[0])
+      return "https://games.iris.to/" + base
+    }
+    let stripped = rest.hasPrefix("#/") ? String(rest.dropFirst(2)) : rest
+    guard stripped.hasPrefix("npub1") else { return nil }
+    let pathOnly = String(
+      stripped.split(whereSeparator: { $0 == "?" || $0 == "#" }).first ?? "")
+    guard !pathOnly.isEmpty else { return nil }
+    return "https://games.iris.to/" + pathOnly
+  }
   var webLink: URL? {
-    guard let link, link.hasPrefix("https://games.iris.to/#/") else { return nil }
-    return URL(string: link)
+    canonicalLink.flatMap(URL.init(string:))
   }
 }
 struct Listing: Decodable, Identifiable {
@@ -192,7 +207,7 @@ final class Library: ObservableObject {
     prompt.addButton(withTitle: "Cancel")
     guard prompt.runModal() == .alertFirstButtonReturn else { return }
     let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    switch parseInvite(raw, currentLink: game.link) {
+    switch parseInvite(raw, currentLink: game.canonicalLink ?? game.link) {
     case .token(let token, let sameGame):
       if sameGame {
         join = (game, token)

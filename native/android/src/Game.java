@@ -189,10 +189,18 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     }
     private static String extractJoinToken(String url) {
         if (url == null) return null;
-        int idx = url.indexOf("#join=");
-        if (idx >= 0) return url.substring(idx);
-        idx = url.indexOf("#world=");
-        return idx >= 0 ? url.substring(idx) : null;
+        for (String key : new String[]{"join=", "world="}) {
+            int idx = url.indexOf("#" + key);
+            if (idx >= 0) return url.substring(idx);
+            idx = url.indexOf("?" + key);
+            if (idx < 0) idx = url.indexOf("&" + key);
+            if (idx >= 0) {
+                int end = url.indexOf('&', idx + 1);
+                String pair = end > 0 ? url.substring(idx + 1, end) : url.substring(idx + 1);
+                return "#" + pair;
+            }
+        }
+        return null;
     }
     private void sessionFailed(String reason) {
         runOnUiThread(() -> {
@@ -245,7 +253,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                                 if (title == null || !itemTitle.equalsIgnoreCase(title)) continue;
                                 String url = item.optString("url", "");
                                 if (!url.startsWith("https://games.iris.to/")) continue;
-                                if (excluded != null && url.contains("#join=" + excluded + ".")) continue;
+                                if (excluded != null && (url.contains("#join=" + excluded + ".") || url.contains("join=" + excluded + "."))) continue;
                                 if (extractJoinToken(url) != null) found.add(item);
                             }
                         }

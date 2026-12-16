@@ -44,7 +44,7 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
             .and_then(|profile| PublicKey::from_bech32(&profile.npub).ok());
         let response = tokio::time::timeout(Duration::from_secs(seconds), async {
             if let Some(address) = address {
-                catalog::resolve(&r, address, library).await
+                catalog::resolve(&r, address, library, viewer, &discovery).await
             } else {
                 crate::activity::load(&r, viewer).await
             }

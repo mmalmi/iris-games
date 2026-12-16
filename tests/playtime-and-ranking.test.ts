@@ -425,6 +425,62 @@ test('sortStoreGames cleanly separates For you, Hot, Latest and Most played whil
   )
 })
 
+test('sortStoreGames prevents a high-volume publisher or title clone from dominating Hot and For you', () => {
+  const shelfAuthor = makePubkey()
+  const spammer = makePubkey()
+  const indieA = makePubkey()
+  const indieB = makePubkey()
+  const indieC = makePubkey()
+  const now = 1_750_000_000
+
+  const makeGame = (author: string, slug: string, name: string, updatedAt: number): StoreGame => ({
+    key: `${author}/${slug}`,
+    packageName: slug,
+    name,
+    url: './' + slug,
+    author,
+    publisher: '',
+    cover: 'https://cdn.iris.to/' + '11'.repeat(32) + '.png',
+    images: [],
+    genre: 'Arcade',
+    mode: 'Single player',
+    description: 'Game description.',
+    updatedAt,
+  })
+
+  const games: StoreGame[] = []
+  for (let i = 0; i < 20; i++) {
+    games.push(makeGame(spammer, `flood-${i}`, `Flood Game ${i}`, now - i * 10))
+  }
+  games.push(
+    makeGame(indieA, 'indie-a', 'Indie A', now - 86_400),
+    makeGame(indieB, 'indie-b', 'Indie B', now - 86_400 * 2),
+    makeGame(indieC, 'indie-c', 'Indie C', now - 86_400 * 3),
+    makeGame(indieB, 'flood-clone', 'Flood Game 0!', now - 5),
+  )
+
+  const rel = (author: string): PublisherRelationship => {
+    if (author === spammer) return makeRel({ follows: true, distance: 1 })
+    if (author === indieA) return makeRel({ distance: 2, friendsCount: 4 })
+    if (author === indieB) return makeRel({ distance: 2, friendsCount: 2 })
+    if (author === indieC) return makeRel({ distance: 3 })
+    return makeRel()
+  }
+
+  for (const sort of ['hot', 'for-you'] as const) {
+    const ordered = sortStoreGames(games, { sort, shelfAuthor, relationship: rel, now })
+    const top8 = ordered.slice(0, 8).map((g) => g.packageName)
+    assert.ok(top8.includes('indie-a'), `${sort}: expected indie-a in top 8 (${top8.join(', ')})`)
+    assert.ok(top8.includes('indie-b'), `${sort}: expected indie-b in top 8 (${top8.join(', ')})`)
+    assert.ok(top8.includes('indie-c'), `${sort}: expected indie-c in top 8 (${top8.join(', ')})`)
+    assert.ok(
+      ordered.findIndex((g) => g.packageName === 'flood-clone') >
+        ordered.findIndex((g) => g.packageName === 'indie-b'),
+      `${sort}: duplicate title clone should sink behind original distinct games`,
+    )
+  }
+})
+
 test('local settings toggle playtime tracking, personalization, presence and clearing played times cleanly', () => {
   const storage = memoryStorage()
   const author = makePubkey()

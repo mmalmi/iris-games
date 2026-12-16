@@ -2276,6 +2276,7 @@ dependencies = [
  "nostr",
  "nostr-pubsub",
  "nostr-pubsub-fips",
+ "nostr-social-graph",
  "nvpn-fips-core",
  "pollster",
  "rand 0.8.8",

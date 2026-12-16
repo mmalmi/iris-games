@@ -41,7 +41,7 @@ In-game session chat stays inside the active FIPS multiplayer session: messages 
 
 ## Native player
 
-The [native player for desktop and Android](native/README.md) shares this repository and the game formats with the web store. Paste a publisher address, game address, exact content hash or Games link into either search field and press Return. Normal web links stay in your browser. The listing’s **Open in app** action uses the separate `iris-games:` URL scheme.
+The [native player for desktop and Android](native/README.md) shares this repository, game formats, canonical link rules, store social-graph filtering, and publisher-diversified ranking with the web store (cross-checked by `tests/parity-vectors.json` under both `pnpm test` and `cargo test`). Paste a publisher address, game address, exact content hash or Games link into either search field and press Return. Normal web links stay in your browser. The listing’s **Open in app** action uses the separate `iris-games:` URL scheme.
 
 ## Build and verification
 

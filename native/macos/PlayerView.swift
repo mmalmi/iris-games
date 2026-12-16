@@ -207,7 +207,8 @@ final class PlayerView: NSView {
     guard let player, let game else { return "Game is not running." }
     let limit = UInt16(max(2, min(64, maxPlayers)))
     if let failure = iris_host(
-      player, settings.rawHandle, access, limit, game.manifest.title, game.link)
+      player, settings.rawHandle, access, limit, game.manifest.title,
+      game.canonicalLink ?? game.link)
     {
       return takeString(failure)
     }

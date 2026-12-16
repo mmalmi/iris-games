@@ -1,6 +1,6 @@
 # Iris Games for desktop and Android
 
-This preview plays the same zero-import `wasm-v1` games as the browser. The Rust player uses wasmi for game code and wgpu for drawing. It runs on its own without a web view, Drive daemon, account, or local HTTP server.
+This preview plays the same zero-import `wasm-v1` games as the browser and keeps route parsing, canonical share links, store social-graph filtering, and publisher-diversified ranking in sync with the web store (verified against `../tests/parity-vectors.json` in `cargo test` and `pnpm test`). The Rust player uses wasmi for game code and wgpu for drawing. It runs on its own without a web view, Drive daemon, account, or local HTTP server.
 
 ## Downloads
 

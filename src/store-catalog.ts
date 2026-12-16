@@ -166,6 +166,15 @@ export function mergeStoreGames(
 }
 
 const DAY = 86_400
+export const PUBLISHER_DIVERSITY_DECAY = 0.72
+export const DUPLICATE_TITLE_FACTOR = 0.5
+
+export function normalizeGameTitle(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+}
 
 function trustScore(rel: PublisherRelationship, isOfficial: boolean): number {
   if (isDeprioritized(rel)) return -8
@@ -198,19 +207,51 @@ interface ScoredRow {
   updatedAt: number
 }
 
-function diversifyByPublisher(rows: ScoredRow[], decay: number, maxSteps: number): StoreGame[] {
-  const remaining = rows.slice().sort(
-    (a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.index - b.index,
-  )
-  const shown = new Map<string, number>()
-  const output: StoreGame[] = []
+export interface DiversifiableRow<T> {
+  item: T
+  author: string
+  title: string
+  score: number
+  updatedAt: number
+}
+
+/**
+ * Greedy publisher- and title-diversified ordering (shared with `native/src/social.rs`).
+ * Continuous uncapped exponential decay (`0.72^count`) prevents any single publisher from
+ * dominating the store catalog even if they publish dozens of games, while duplicate titles sink.
+ */
+export function diversifyRankedItems<T>(
+  items: readonly DiversifiableRow<T>[],
+  decay = PUBLISHER_DIVERSITY_DECAY,
+  duplicateTitleFactor = DUPLICATE_TITLE_FACTOR,
+): T[] {
+  if (items.length <= 1) return items.map((r) => r.item)
+  const uniqueAuthors = new Set<string>()
+  const titleCounts = new Map<string, number>()
+  const remaining = items.map((row, index) => {
+    const normTitle = normalizeGameTitle(row.title)
+    uniqueAuthors.add(row.author)
+    if (normTitle) titleCounts.set(normTitle, (titleCounts.get(normTitle) ?? 0) + 1)
+    return { ...row, normTitle, index }
+  })
+  remaining.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.index - b.index)
+  const multiAuthor = uniqueAuthors.size > 1
+  const hasDuplicateTitles = [...titleCounts.values()].some((c) => c > 1)
+  if (!multiAuthor && !hasDuplicateTitles) {
+    return remaining.map((r) => r.item)
+  }
+  const shownAuthors = new Map<string, number>()
+  const shownTitles = new Map<string, number>()
+  const output: T[] = []
   while (remaining.length) {
     let bestIdx = 0
     let bestValue = -Infinity
     for (let i = 0; i < remaining.length; i++) {
       const row = remaining[i]
-      const count = shown.get(row.game.author) ?? 0
-      const factor = Math.pow(decay, Math.min(maxSteps, count))
+      const authorFactor = multiAuthor ? Math.pow(decay, shownAuthors.get(row.author) ?? 0) : 1
+      const titleCount = row.normTitle ? (shownTitles.get(row.normTitle) ?? 0) : 0
+      const titleFactor = titleCount > 0 ? Math.pow(duplicateTitleFactor, titleCount) : 1
+      const factor = authorFactor * titleFactor
       const value = row.score >= 0 ? row.score * factor : row.score / factor
       if (value > bestValue) {
         bestValue = value
@@ -218,8 +259,11 @@ function diversifyByPublisher(rows: ScoredRow[], decay: number, maxSteps: number
       }
     }
     const [picked] = remaining.splice(bestIdx, 1)
-    output.push(picked.game)
-    shown.set(picked.game.author, (shown.get(picked.game.author) ?? 0) + 1)
+    output.push(picked.item)
+    shownAuthors.set(picked.author, (shownAuthors.get(picked.author) ?? 0) + 1)
+    if (picked.normTitle) {
+      shownTitles.set(picked.normTitle, (shownTitles.get(picked.normTitle) ?? 0) + 1)
+    }
   }
   return output
 }
@@ -314,13 +358,15 @@ export function sortStoreGames(games: readonly StoreGame[], options: SortStoreGa
     return { game, index, score, updatedAt }
   })
 
-  // Apply gentle publisher diversity when browsing multiple publishers so one spammer
-  // cannot bury the catalog; skip diversity when all visible games share one publisher.
-  const uniqueAuthors = new Set(games.map((g) => g.author))
-  if (uniqueAuthors.size <= 1) {
-    return rows
-      .sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt || a.index - b.index)
-      .map((row) => row.game)
-  }
-  return diversifyByPublisher(rows, 0.72, 4)
+  // Apply continuous publisher and duplicate-title diversity so no single publisher or
+  // cloned title can dominate the catalog.
+  return diversifyRankedItems(
+    rows.map((r) => ({
+      item: r.game,
+      author: r.game.author,
+      title: r.game.name,
+      score: r.score,
+      updatedAt: r.updatedAt,
+    })),
+  )
 }

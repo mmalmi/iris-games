@@ -17,4 +17,5 @@ pub mod package;
 pub mod renderer;
 pub mod runtime;
 pub mod settings;
+pub mod social;
 pub mod store;
