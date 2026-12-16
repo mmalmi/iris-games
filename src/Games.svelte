@@ -358,6 +358,7 @@
   }
   const bundledGames: StoreGame[] = []
   let discovered: Listing[] = readCachedListings()
+  const initialHadCache = discovered.length > 0
   let discovering = false
   let catalogSynced = false
   let social: Community,
@@ -445,6 +446,7 @@
         mergeDiscoveredListings(found, signal)
       }
     } catch {
+      if (!combined.aborted) catalogSynced = true
       /* Offline or relays unavailable; keep featured and cached listings. */
     } finally {
       if (refreshAbort === run) {
@@ -462,6 +464,7 @@
   function ensureCatalogStarted() {
     if (catalogStarted || linked) return
     catalogStarted = true
+    discovering = true
     catalogAbort = new AbortController()
     const signal = catalogAbort.signal
     void (async () => {
@@ -1083,6 +1086,8 @@
         {/snippet}
       </SwipeCarousel>
     </section>
+    {:else if !catalogSynced && !initialHadCache}
+      <div class="hero hero-placeholder" aria-hidden="true"></div>
     {/if}
     <section aria-label="Game library">
       <h2 class="sr-only">Game library</h2>
@@ -1214,7 +1219,7 @@
               ? 'No matching games.'
               : savedOnly
                 ? 'Tap a heart to save a game on this device.'
-                : discovering
+                : discovering || !catalogSynced
                   ? 'Discovering games…'
                   : 'No games found yet.'}
           </p>
@@ -1559,6 +1564,11 @@
     position: relative;
     height: clamp(340px, 34vw, 436px);
     background: #10132b;
+  }
+  .hero-placeholder {
+    background:
+      radial-gradient(ellipse at 72% 38%, #20254b, transparent 62%),
+      #10132b;
   }
   .hero :global(.hero-carousel) {
     width: 100%;

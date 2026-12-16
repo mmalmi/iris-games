@@ -353,6 +353,41 @@ function sessionSignature(sessions: readonly OpenSession[]): string {
     .join('|')
 }
 
+const cachedSessionEvents = new Map<string, Event>()
+
+function pruneSessionMap(map: Map<string, Event>, nowSec: number): void {
+  const cutoff = nowSec - SESSION_TTL_SEC
+  for (const [key, ev] of map) {
+    if (ev.created_at < cutoff) map.delete(key)
+  }
+}
+
+function recordCachedSessionEvent(key: string, event: Event, nowSec: number): void {
+  const prev = cachedSessionEvents.get(key)
+  if (prev && (prev.id === event.id || !isNewerSessionEvent(event, prev))) return
+  if (!prev && cachedSessionEvents.size >= MAX_TRACKED_SESSIONS) {
+    pruneSessionMap(cachedSessionEvents, nowSec)
+    if (cachedSessionEvents.size >= MAX_TRACKED_SESSIONS) {
+      let oldestKey: string | undefined
+      let oldestAt = Infinity
+      for (const [k, ev] of cachedSessionEvents) {
+        if (ev.created_at < oldestAt) {
+          oldestAt = ev.created_at
+          oldestKey = k
+        }
+      }
+      if (!oldestKey || event.created_at < oldestAt) return
+      cachedSessionEvents.delete(oldestKey)
+    }
+  }
+  cachedSessionEvents.set(key, event)
+}
+
+export function getCachedOpenSessions(filterGameKey?: string, nowSec = Math.floor(Date.now() / 1000)): OpenSession[] {
+  pruneSessionMap(cachedSessionEvents, nowSec)
+  return selectSessions([...cachedSessionEvents.values()], nowSec, filterGameKey)
+}
+
 export function subscribeOpenSessions(
   onUpdate: (sessions: OpenSession[], state: OpenSessionsState) => void,
   filterGameKey?: string,
@@ -423,6 +458,7 @@ export function subscribeOpenSessions(
           }
         }
         events.set(key, event)
+        if (!options?.relays) recordCachedSessionEvent(key, event, nowSec)
         error = ''
         emit(selectSessions([...events.values()], nowSec, filterGameKey), true)
       },

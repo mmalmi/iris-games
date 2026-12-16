@@ -204,6 +204,9 @@
     min-height: 0;
     flex: 1;
   }
+  .chat > .row {
+    min-height: 32px;
+  }
   .header-actions {
     display: flex;
     align-items: center;

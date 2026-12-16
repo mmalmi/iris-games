@@ -86,7 +86,18 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
     },
     writeBundle(options, bundle) {
       const dir = options.dir ?? 'dist'
-      const indexSource = readFileSync(join(dir, 'index.html'), 'utf8')
+      const indexPath = join(dir, 'index.html')
+      let indexSource = readFileSync(indexPath, 'utf8')
+      const latinFont = Object.keys(bundle)
+        .sort()
+        .find((file) => /^assets\/outfit-latin-wght-normal-[\w-]+\.woff2$/.test(file))
+      if (latinFont) {
+        const preloadTag = `<link rel="preload" as="font" type="font/woff2" crossorigin href="./${latinFont}">`
+        if (!indexSource.includes(preloadTag)) {
+          indexSource = indexSource.replace('  </head>', `    ${preloadTag}\n  </head>`)
+          writeFileSync(indexPath, indexSource)
+        }
+      }
       const headTags = [extractBundleHeadTags(indexSource), extractCreatePreloadTags(Object.keys(bundle))]
         .filter(Boolean)
         .join('\n    ')

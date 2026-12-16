@@ -17,6 +17,7 @@
 
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
+  import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
   import { appAssetPath } from './site-links'
   import { friendChatStore } from './friend-chat'
@@ -287,7 +288,11 @@
           >
             <span class="mic-dot" class:hot={$mediaIndicator.transmitting} aria-hidden="true"></span>
             <Icon name={$mediaIndicator.transmitting ? 'mic' : 'micOff'} size={15} />
-            <span>{$mediaIndicator.transmitting ? 'TALKING' : touchMode ? 'Hold to talk' : 'Mic ready'}</span>
+            <CopyLabel
+              copied={$mediaIndicator.transmitting}
+              label={touchMode ? 'Hold to talk' : 'Mic ready'}
+              copiedLabel="TALKING"
+            />
             {#if !touchMode}<kbd>V</kbd>{/if}
           </button>
         {:else}

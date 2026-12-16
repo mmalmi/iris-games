@@ -279,6 +279,13 @@
   .account :global(.account-row) {
     grid-template-columns: minmax(0, 1fr);
   }
+  .account :global(.account-row-avatar) {
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: #1c203a;
+  }
   .account :global(.account-select-button) {
     height: auto;
   }

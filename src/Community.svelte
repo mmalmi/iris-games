@@ -225,38 +225,38 @@
         {:catch}<p role="alert">Couldn’t load profile editor.</p>{/await}
       </div>
     {:else if panel === 'login' && signInPromise}
+      {#if account}
+        <div class="profile-actions">
+          <a
+            class="view-profile-btn"
+            href={profileHref({ author: account.pubkey })}
+            data-testid="account-view-profile"
+            onclick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0 || !onOpenProfilePage || !account)
+                return
+              e.preventDefault()
+              const pk = account.pubkey
+              close()
+              onOpenProfilePage(pk)
+            }}
+          >
+            <Icon name="user" size={16} />
+            View profile
+          </a>
+          <button
+            class="edit-profile-btn"
+            type="button"
+            data-testid="account-edit-profile"
+            onclick={() => (editingProfile = true)}
+          >
+            <Icon name="pen" size={16} />
+            Edit profile
+          </button>
+        </div>
+      {/if}
       {#await signInPromise}
         <div class="panel-loading login-loading" role="status">Loading sign-in…</div>
       {:then SignIn}
-        {#if account}
-          <div class="profile-actions">
-            <a
-              class="view-profile-btn"
-              href={profileHref({ author: account.pubkey })}
-              data-testid="account-view-profile"
-              onclick={(e) => {
-                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0 || !onOpenProfilePage || !account)
-                  return
-                e.preventDefault()
-                const pk = account.pubkey
-                close()
-                onOpenProfilePage(pk)
-              }}
-            >
-              <Icon name="user" size={16} />
-              View profile
-            </a>
-            <button
-              class="edit-profile-btn"
-              type="button"
-              data-testid="account-edit-profile"
-              onclick={() => (editingProfile = true)}
-            >
-              <Icon name="pen" size={16} />
-              Edit profile
-            </button>
-          </div>
-        {/if}
         <svelte:component
           this={SignIn.default}
           current={account}

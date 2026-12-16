@@ -2,7 +2,9 @@
   import { onMount } from 'svelte'
   import SettingsGroup from '@iris/svelte-ui/SettingsGroup.svelte'
   import SettingsGroupItem from '@iris/svelte-ui/SettingsGroupItem.svelte'
+  import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
+  import ProfileEditor from './ProfileEditor.svelte'
   import Publisher from './Publisher.svelte'
   import { gameLibrary, listingHref as buildListingHref, profileHref } from './entries'
   import { NATIVE_ANDROID_APP_URL, NATIVE_DESKTOP_APP_URL } from './site-links'
@@ -309,13 +311,7 @@
           </div>
         </SettingsGroupItem>
         <SettingsGroupItem isLast={true}>
-          {#await import('./ProfileEditor.svelte')}
-            <p class="empty-note" role="status">Loading profile editor…</p>
-          {:then { default: ProfileEditor }}
-            <ProfileEditor pubkey={viewer} />
-          {:catch}
-            <p class="empty-note" role="alert">Couldn’t load profile editor.</p>
-          {/await}
+          <ProfileEditor pubkey={viewer} />
         </SettingsGroupItem>
       </SettingsGroup>
     {/if}
@@ -495,9 +491,12 @@
               oninput={changeMouseSensitivity}
             />
             <span class="sens-value">{formatMouseSensitivity(mouseSensitivity)}</span>
-            {#if mouseSensitivity !== DEFAULT_MOUSE_SENSITIVITY}
-              <button type="button" class="ghost-btn" onclick={resetMouseSensitivity}>Reset</button>
-            {/if}
+            <button
+              type="button"
+              class="ghost-btn sens-reset-btn"
+              disabled={mouseSensitivity === DEFAULT_MOUSE_SENSITIVITY}
+              onclick={resetMouseSensitivity}>Reset</button
+            >
           </div>
         </div>
       </SettingsGroupItem>
@@ -675,7 +674,7 @@
             <span class="sub">Clears learned For you preferences without erasing tracked playtime.</span>
           </div>
           <button type="button" class="ghost-btn reset-taste-btn" onclick={handleResetTaste}>
-            {tasteResetDone ? 'Taste reset' : 'Reset taste'}
+            <CopyLabel copied={tasteResetDone} label="Reset taste" copiedLabel="Taste reset" />
           </button>
         </div>
       </SettingsGroupItem>
@@ -724,14 +723,14 @@
             <strong>Verified block cache</strong>
             <span class="sub">
               {#if cacheStats}
-                {formatBytes(Math.max(cacheStats.idbBytes, cacheStats.ramBytes))} of {formatBytes(cacheStats.maxIdbBytes)} used. Keeps verified game and index blocks for faster loads and direct sharing.
+                {formatBytes(Math.max(cacheStats.idbBytes, cacheStats.ramBytes))} of {formatBytes(cacheStats.maxIdbBytes)} used · Local cache for verified game and index blocks.
               {:else}
-                Bounded local cache for verified game and index blocks (up to 1 GiB).
+                Local cache for verified game and index blocks (up to 1 GiB).
               {/if}
             </span>
           </div>
           <button type="button" class="ghost-btn clear-cache-btn" onclick={handleClearBlockCache}>
-            {cacheCleared ? 'Cache cleared' : 'Clear cache'}
+            <CopyLabel copied={cacheCleared} label="Clear cache" copiedLabel="Cache cleared" />
           </button>
         </div>
       </SettingsGroupItem>
@@ -888,6 +887,7 @@
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
+    min-height: 32px;
     margin-top: 10px;
   }
   .notif-status-row .presence-status {
@@ -1105,9 +1105,13 @@
   .clear-cache-btn {
     min-width: 118px;
   }
-  .ghost-btn:hover {
+  .ghost-btn:hover:not(:disabled) {
     background: #ffffff1c;
     color: #fff;
+  }
+  .ghost-btn:disabled {
+    opacity: 0.38;
+    cursor: default;
   }
   .danger-btn {
     padding: 7px 14px;
@@ -1179,6 +1183,14 @@
     .stack-mobile {
       flex-direction: column;
       align-items: stretch;
+    }
+    .sens-control {
+      width: 100%;
+    }
+    .sens-range {
+      flex: 1;
+      min-width: 0;
+      width: auto;
     }
     .sort-control {
       width: 100%;

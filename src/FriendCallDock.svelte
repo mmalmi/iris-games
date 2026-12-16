@@ -127,17 +127,19 @@
     <div class="call-head">
       <div class="peer">
         {#if peerPubkey}
-          <Avatar
-            pubkey={peerPubkey}
-            {profile}
-            name={peerName}
-            fallbackName={peerName}
-            size={34}
-            saturation={62}
-            lightness={58}
-            {imgProxy}
-            loadOriginalIfProxyFails={false}
-          />
+          <span class="peer-avatar">
+            <Avatar
+              pubkey={peerPubkey}
+              {profile}
+              name={peerName}
+              fallbackName={peerName}
+              size={34}
+              saturation={62}
+              lightness={58}
+              {imgProxy}
+              loadOriginalIfProxyFails={false}
+            />
+          </span>
         {/if}
         <div class="peer-copy">
           <strong dir="auto">{peerName}</strong>
@@ -359,6 +361,16 @@
     gap: 10px;
     min-width: 0;
   }
+  .peer-avatar {
+    width: 34px;
+    height: 34px;
+    flex: none;
+    border-radius: 50%;
+    overflow: hidden;
+    background: #1c203a;
+    display: inline-grid;
+    place-items: center;
+  }
   .peer-copy {
     display: grid;
     min-width: 0;
@@ -375,6 +387,7 @@
     align-items: center;
     gap: 6px;
     font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
     color: #b7bed8;
   }
   .live-dot {
@@ -536,6 +549,7 @@
   }
   .call-mode-btn {
     margin-left: auto;
+    min-width: 52px;
     height: 30px;
     padding: 0 10px;
     border-radius: 999px;

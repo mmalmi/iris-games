@@ -182,6 +182,9 @@
     overflow: hidden;
     border-radius: 10px;
   }
+  .recent-cover > :global(.cover-slot),
+  .recent-cover > :global(.cover-art),
+  .recent-cover > :global(img),
   .recent-cover > :global(*) {
     width: 100%;
     height: 100%;

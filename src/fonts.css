@@ -3,7 +3,18 @@
 @font-face {
   font-family: 'Outfit Fallback';
   src: local('Arial'), local('Helvetica Neue'), local('Helvetica');
-  size-adjust: 95.5%;
+  font-weight: 100 519;
+  size-adjust: 98.3%;
+  ascent-override: 94.2%;
+  descent-override: 26.2%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: 'Outfit Fallback';
+  src: local('Arial'), local('Helvetica Neue'), local('Helvetica');
+  font-weight: 520 900;
+  size-adjust: 100.2%;
   ascent-override: 94.2%;
   descent-override: 26.2%;
   line-gap-override: 0%;

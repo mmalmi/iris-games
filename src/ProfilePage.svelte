@@ -10,6 +10,7 @@
   import type { ExchangeRateSnapshot } from '@iris/svelte-ui/exchangeRates'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import { resolveLightningEndpoint, type TipSummary } from '@iris/svelte-ui/tips'
+  import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
   import ProfileConnections from './ProfileConnections.svelte'
   import { directoryRelays } from './relays'
@@ -390,10 +391,72 @@
               <FavoriteStar favorite />
             {/if}
           </div>
+
+          <div class="actions">
+            {#if isSelf}
+              <button type="button" class="primary" onclick={() => (editing = !editing)}>
+                <CopyLabel copied={editing} label="Edit profile" copiedLabel="Cancel edit" />
+              </button>
+            {:else}
+              <button
+                type="button"
+                class={following ? 'secondary' : 'primary'}
+                disabled={followPending}
+                onclick={handleToggleFollow}
+              >
+                <CopyLabel copied={following} label="Follow" copiedLabel="Following" />
+              </button>
+              {#if viewer}
+                <button
+                  type="button"
+                  class="secondary"
+                  aria-pressed={favorite}
+                  onclick={handleToggleFavorite}
+                >
+                  <FavoriteStar {favorite} />
+                  <CopyLabel copied={favorite} label="Favorite" copiedLabel="Favorited" />
+                </button>
+              {/if}
+              {#if canDirectMessage && onMessage}
+                <button type="button" class="secondary chat-action-btn" onclick={() => onMessage(validPubkey)}>
+                  <Icon name="chat" size={16} />
+                  Message
+                </button>
+              {:else}
+                <a class="secondary chat-action-btn" href={chatAddress(validPubkey)} target="_blank" rel="noopener noreferrer">
+                  <Icon name="chat" size={16} />
+                  Chat
+                </a>
+              {/if}
+            {/if}
+            {#if socialUrl}
+              <a class="secondary" href={socialUrl} target="_blank" rel="noopener noreferrer">
+                <Icon name="external" size={15} />
+                Iris
+              </a>
+            {/if}
+            {#if !isSelf && canTipProfile}
+              <TipButton
+                totalSats={tipSummary.totalSats}
+                tipCount={tipSummary.tipCount}
+                rates={tipRates}
+                label="Tip"
+                onclick={() => { tipModalOpen = true }}
+                testId="profile-tip-button"
+                class="profile-tip-btn"
+              />
+            {/if}
+          </div>
+
           <div class="meta-row">
             <button type="button" class="copy-profile-link" onclick={copyProfileLink}>
-              <Icon name={copiedProfileLink ? 'check' : 'copy'} size={14} />
-              <span>{copiedProfileLink ? 'Link copied' : 'Copy profile link'}</span>
+              <CopyLabel
+                copied={copiedProfileLink}
+                icon="copy"
+                iconSize={14}
+                label="Copy profile link"
+                copiedLabel="Link copied"
+              />
             </button>
             {#if socialContext.followsViewer}
               <span class="pill">Follows you</span>
@@ -431,61 +494,6 @@
             </div>
           {/if}
 
-          <div class="actions">
-            {#if isSelf}
-              <button type="button" class="primary" onclick={() => (editing = !editing)}>
-                {editing ? 'Cancel edit' : 'Edit profile'}
-              </button>
-            {:else}
-              <button
-                type="button"
-                class={following ? 'secondary' : 'primary'}
-                disabled={followPending}
-                onclick={handleToggleFollow}
-              >
-                {following ? 'Following' : 'Follow'}
-              </button>
-              {#if viewer}
-                <button
-                  type="button"
-                  class="secondary"
-                  aria-pressed={favorite}
-                  onclick={handleToggleFavorite}
-                >
-                  <FavoriteStar {favorite} />
-                  {favorite ? 'Favorited' : 'Favorite'}
-                </button>
-              {/if}
-              {#if canTipProfile}
-                <TipButton
-                  totalSats={tipSummary.totalSats}
-                  tipCount={tipSummary.tipCount}
-                  rates={tipRates}
-                  label="Tip"
-                  onclick={() => { tipModalOpen = true }}
-                  testId="profile-tip-button"
-                />
-              {/if}
-              {#if canDirectMessage && onMessage}
-                <button type="button" class="secondary" onclick={() => onMessage(validPubkey)}>
-                  <Icon name="chat" size={16} />
-                  Message
-                </button>
-              {:else}
-                <a class="secondary" href={chatAddress(validPubkey)} target="_blank" rel="noopener noreferrer">
-                  <Icon name="chat" size={16} />
-                  Chat
-                </a>
-              {/if}
-            {/if}
-            {#if socialUrl}
-              <a class="secondary" href={socialUrl} target="_blank" rel="noopener noreferrer">
-                <Icon name="external" size={15} />
-                Iris
-              </a>
-            {/if}
-          </div>
-
           {#if actionError}
             <p class="status err" role="alert">{actionError}</p>
           {:else if actionNotice}
@@ -496,7 +504,9 @@
 
       {#if isSelf && editing}
         <div class="editor-wrap">
-          {#await import('./ProfileEditor.svelte') then { default: ProfileEditor }}
+          {#await import('./ProfileEditor.svelte')}
+            <p class="editor-loading" role="status">Loading profile editor…</p>
+          {:then { default: ProfileEditor }}
             <ProfileEditor
               pubkey={validPubkey}
               onSaved={() => {
@@ -693,6 +703,11 @@
   .avatar-wrap {
     position: relative;
     flex: none;
+    width: 84px;
+    height: 84px;
+    border-radius: 50%;
+    background: linear-gradient(145deg, #252847, #14162b);
+    box-shadow: inset 0 0 0 1px #ffffff1c;
   }
   .avatar-wrap :global(.page-avatar) {
     border-radius: 50%;
@@ -824,7 +839,16 @@
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
-    margin-top: 4px;
+    margin-top: 2px;
+  }
+  .actions :global(.profile-tip-btn) {
+    height: 40px;
+    min-height: 40px;
+    padding: 0 15px;
+    font-size: 14px;
+  }
+  .chat-action-btn {
+    min-width: 108px;
   }
   .primary,
   .secondary {
@@ -876,11 +900,20 @@
     padding-top: 18px;
     border-top: 1px solid #ffffff14;
   }
+  .editor-loading {
+    min-height: 260px;
+    display: grid;
+    place-items: center;
+    margin: 0;
+    color: var(--soft);
+    font-size: 14px;
+  }
 
   .section-head {
     display: flex;
     align-items: center;
     gap: 8px;
+    min-height: 24px;
     margin-bottom: 14px;
   }
   .section-head h2 {
@@ -1032,6 +1065,21 @@
     }
     .hero-copy {
       width: 100%;
+    }
+    .actions {
+      gap: 6px;
+    }
+    .primary,
+    .secondary,
+    .actions :global(.profile-tip-btn) {
+      height: 36px;
+      min-height: 36px;
+      padding: 0 11px;
+      font-size: 13px;
+      gap: 5px;
+    }
+    .chat-action-btn {
+      min-width: 88px;
     }
     .grid {
       grid-template-columns: 1fr;

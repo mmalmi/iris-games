@@ -44,9 +44,16 @@
     justify-content: space-between;
     align-items: baseline;
     gap: 10px;
+    min-height: 18px;
     font-size: 13px;
     color: #d7d9ee;
     margin-bottom: 7px;
+  }
+  .meta span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .meta small {
     color: #adb2d4;

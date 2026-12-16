@@ -3289,7 +3289,8 @@
     <div class="utilities">
       <a aria-label="Games" href={gameLibrary} onclick={handleBackToGames}><Icon name="back" size={17} />Games</a>
       <button class="utility" aria-label={muted ? 'Unmute' : 'Mute'} onclick={toggleMute}>
-        <Icon name={muted ? 'muted' : 'sound'} size={18} /><span>{muted ? 'Unmute' : 'Mute'}</span>
+        <Icon name={muted ? 'muted' : 'sound'} size={18} />
+        <span class="util-label"><CopyLabel copied={muted} label="Mute" copiedLabel="Unmute" /></span>
       </button>
       {#if inMultiplayer}
         <button
@@ -3319,7 +3320,7 @@
           onclick={toggleSessionVoiceListen}
         >
           <Icon name={voiceListen ? 'headphones' : 'headphonesOff'} size={18} />
-          <span>{voiceListen ? 'Voice' : 'Deafened'}</span>
+          <span class="util-label"><CopyLabel copied={!voiceListen} label="Voice" copiedLabel="Deafened" /></span>
         </button>
         {#if voiceSpeakSetting}
           <button
@@ -3329,7 +3330,7 @@
             title={micMode === 'ptt' ? 'Push to talk (hold V) — click for Always on' : 'Always on — click for Push to talk'}
             onclick={() => setMicMode(micMode === 'ptt' ? 'open' : 'ptt')}
           >
-            <span>{micMode === 'ptt' ? 'PTT' : 'Open'}</span>
+            <span class="util-label"><CopyLabel copied={micMode !== 'ptt'} label="PTT" copiedLabel="Open" /></span>
           </button>
         {/if}
       {/if}
@@ -3369,7 +3370,7 @@
               <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />
             {/if}
           </svg>
-          <span>{fullscreen ? 'Windowed' : 'Fullscreen'}</span>
+          <span class="util-label"><CopyLabel copied={fullscreen} label="Fullscreen" copiedLabel="Windowed" /></span>
         </button>
       {/if}
       <Live
@@ -4005,9 +4006,12 @@
         <label for="sandbox-mouse-sensitivity">Mouse sensitivity</label>
         <div class="sens-meta">
           <span class="sens-val">{formatMouseSensitivity(mouseSensitivity)}</span>
-          {#if mouseSensitivity !== DEFAULT_MOUSE_SENSITIVITY}
-            <button type="button" class="sens-reset" onclick={resetMouseSensitivity}>Reset</button>
-          {/if}
+          <button
+            type="button"
+            class="sens-reset"
+            disabled={mouseSensitivity === DEFAULT_MOUSE_SENSITIVITY}
+            onclick={resetMouseSensitivity}>Reset</button
+          >
         </div>
       </div>
       <input
@@ -4202,7 +4206,7 @@
     position: fixed;
     inset: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
       max(10px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-    margin: auto;
+    margin: clamp(10px, 6dvh, 72px) auto auto;
     max-width: 638px;
     height: fit-content;
     max-height: calc(100dvh - max(10px, env(safe-area-inset-top)) - max(10px, env(safe-area-inset-bottom)));
@@ -4660,7 +4664,7 @@
     .bar-head img {
       display: none;
     }
-    .utilities .utility span {
+    .utilities .utility > span {
       display: none;
     }
     .utilities .utility {
@@ -4776,6 +4780,7 @@
   .issue-sessions {
     margin: 0 0 16px;
     padding: 12px;
+    min-height: 86px;
     border-radius: 15px;
     background: #ffffff07;
     border: 1px solid #ffffff14;
@@ -5211,6 +5216,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    min-height: 24px;
     font-size: 14px;
   }
   .sens-meta {
@@ -5219,6 +5225,8 @@
     gap: 8px;
   }
   .sens-val {
+    min-width: 42px;
+    text-align: right;
     font-variant-numeric: tabular-nums;
     font-weight: 600;
     color: var(--green);
@@ -5235,6 +5243,10 @@
     font-size: 12px;
     line-height: 1.25;
     cursor: pointer;
+  }
+  .sens-reset:disabled {
+    opacity: 0.38;
+    cursor: default;
   }
   .sens-range {
     width: 100%;

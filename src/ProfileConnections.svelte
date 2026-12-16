@@ -93,6 +93,7 @@
   button, a { color: inherit; background: none; padding: 5px 0; border: 0; font: inherit; cursor: pointer; }
   button:disabled { opacity: .5; cursor: default; }
   strong, button[aria-expanded=true], a { color: #f9f9ff; }
+  .counts strong, .pagination span { font-variant-numeric: tabular-nums; }
   button:enabled:hover, button[aria-expanded=true] { text-decoration: underline; text-underline-offset: 4px; }
   section { margin-top: 6px; padding: 6px; max-height: min(250px, 42dvh); overflow: auto; border-radius: 12px; background: #07092170; }
   a { display: flex; text-decoration: none; padding: 7px; border-radius: 8px; }

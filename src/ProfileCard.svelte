@@ -727,6 +727,7 @@
   }
   .add-friend-btn {
     height: 36px;
+    min-width: 112px;
     padding: 0 13px;
     background: #d5ff7820;
     color: #d5ff78;
@@ -738,7 +739,9 @@
   .req-sent-chip {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     height: 36px;
+    min-width: 112px;
     padding: 0 12px;
     border-radius: 999px;
     font-size: 13px;
@@ -952,6 +955,13 @@
   }
   .mini-ring {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    flex: none;
+    overflow: hidden;
+    background: #202340;
     border-radius: 999px;
     box-shadow: 0 0 0 2px #15172c;
     margin-left: -6px;

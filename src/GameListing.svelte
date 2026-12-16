@@ -68,6 +68,7 @@
   import { gamePersonal, noteGameAction } from './game-linear-store'
   import {
     accessLabel,
+    getCachedOpenSessions,
     rankOpenSessions,
     subscribeOpenSessions,
     type OpenSession,
@@ -159,7 +160,16 @@
   let lightboxCarousel = $state<SwipeCarousel<string> | undefined>(undefined)
   let copiedKind = $state<'' | 'listing' | 'play'>('')
   let copyTimer: ReturnType<typeof setTimeout> | undefined
-  let openSessions = $state<OpenSession[]>([])
+  let openSessions = $state<OpenSession[]>(
+    untrack(() => {
+      const initialKey = address
+        ? `${address.author}/${address.name}`
+        : game
+          ? `${game.author}/${game.packageName}`
+          : ''
+      return initialKey ? getCachedOpenSessions(initialKey).filter((s) => s.players < s.maxPlayers) : []
+    }),
+  )
 
   const resolvedGame = $derived.by((): StoreGame | undefined => {
     const propListing = game?.listing
@@ -388,7 +398,7 @@
   let lastCoverUrl = ''
   $effect(() => {
     const key = sessionGameKey
-    openSessions = []
+    openSessions = key ? getCachedOpenSessions(key).filter((s) => s.players < s.maxPlayers) : []
     if (!key) return
     const controller = new AbortController()
     const requestedHosts = new Set<string>()
@@ -794,7 +804,7 @@
               totalSats={tipSummary.totalSats}
               tipCount={tipSummary.tipCount}
               rates={tipRates}
-              label="Tip creator"
+              label="Tip"
               size="sm"
               variant="subtle"
               onclick={() => { tipModalOpen = true }}
@@ -848,8 +858,14 @@
             aria-pressed={isSaved}
             onclick={() => onToggleSave(resolvedGame)}
           >
-            <Icon name={isSaved ? 'saved' : 'heart'} size={17} />
-            {isSaved ? 'Saved' : 'Save'}
+            <CopyLabel
+              copied={isSaved}
+              icon="heart"
+              copiedIcon="saved"
+              iconSize={17}
+              label="Save"
+              copiedLabel="Saved"
+            />
           </button>
 
           <button
@@ -866,60 +882,6 @@
         </div>
       </div>
     </section>
-
-    {#if rankedSessions.length}
-      <section class="panel sessions-card" aria-label="Open sessions">
-        <div class="card-head">
-          <h2>
-            <Icon name="friends" size={17} />
-            Open sessions
-            <span class="sessions-count">{rankedSessions.length}</span>
-          </h2>
-        </div>
-        <div class="sessions-list">
-          {#each rankedSessions as session (session.id)}
-            <a
-              class="session-row"
-              href={session.joinUrl}
-              onclick={(e) => {
-                if (
-                  onOpenProfile &&
-                  !session.anonymous &&
-                  e.target instanceof Element &&
-                  e.target.closest('[data-publisher]')
-                ) {
-                  e.preventDefault()
-                  onOpenProfile(session.host)
-                  return
-                }
-                noteGameAction(viewer, resolvedGame, 'open')
-              }}
-            >
-              <div class="session-info">
-                <div class="session-top">
-                  {#if session.anonymous}
-                    <strong class="session-anon">Browser host</strong>
-                  {:else}
-                    <Publisher
-                      pubkey={session.host}
-                      profile={$publisherDirectory.profiles.get(session.host)}
-                      relationship={relationshipFor($publisherDirectory, session.host)}
-                      favorite={$userRelations.favorites.has(session.host)}
-                      size={22}
-                    />
-                  {/if}
-                  <span class="session-pill" class:social={session.access !== 'open'}>
-                    {accessLabel(session.access)}
-                  </span>
-                </div>
-                <span class="session-meta">{session.players} / {session.maxPlayers} players</span>
-              </div>
-              <span class="session-join">Join <Icon name="right" size={16} /></span>
-            </a>
-          {/each}
-        </div>
-      </section>
-    {/if}
 
     <section class="playtime-card" aria-label="Your playtime">
       <div class="card-head">
@@ -1059,6 +1021,60 @@
         {/if}
       </div>
     </section>
+
+    {#if rankedSessions.length}
+      <section class="panel sessions-card" aria-label="Open sessions">
+        <div class="card-head">
+          <h2>
+            <Icon name="friends" size={17} />
+            Open sessions
+            <span class="sessions-count">{rankedSessions.length}</span>
+          </h2>
+        </div>
+        <div class="sessions-list">
+          {#each rankedSessions as session (session.id)}
+            <a
+              class="session-row"
+              href={session.joinUrl}
+              onclick={(e) => {
+                if (
+                  onOpenProfile &&
+                  !session.anonymous &&
+                  e.target instanceof Element &&
+                  e.target.closest('[data-publisher]')
+                ) {
+                  e.preventDefault()
+                  onOpenProfile(session.host)
+                  return
+                }
+                noteGameAction(viewer, resolvedGame, 'open')
+              }}
+            >
+              <div class="session-info">
+                <div class="session-top">
+                  {#if session.anonymous}
+                    <strong class="session-anon">Browser host</strong>
+                  {:else}
+                    <Publisher
+                      pubkey={session.host}
+                      profile={$publisherDirectory.profiles.get(session.host)}
+                      relationship={relationshipFor($publisherDirectory, session.host)}
+                      favorite={$userRelations.favorites.has(session.host)}
+                      size={22}
+                    />
+                  {/if}
+                  <span class="session-pill" class:social={session.access !== 'open'}>
+                    {accessLabel(session.access)}
+                  </span>
+                </div>
+                <span class="session-meta">{session.players} / {session.maxPlayers} players</span>
+              </div>
+              <span class="session-join">Join <Icon name="right" size={16} /></span>
+            </a>
+          {/each}
+        </div>
+      </section>
+    {/if}
   {/if}
 
   {#if previewIndex !== null && gallery[previewIndex]}
@@ -1318,10 +1334,14 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    min-height: 32px;
     color: #c2c5df;
     font-size: 15px;
     min-width: 0;
+  }
+  .pub-row :global(.iris-tip-btn) {
+    flex: none;
   }
   .pub-trigger {
     display: inline-flex;
@@ -1335,6 +1355,8 @@
     text-decoration: none;
     font: inherit;
     cursor: pointer;
+    min-width: 0;
+    overflow: hidden;
     max-width: 100%;
     transition: background 0.14s, color 0.14s;
   }

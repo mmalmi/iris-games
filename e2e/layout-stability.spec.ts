@@ -1,8 +1,34 @@
-import { expect, test } from '@playwright/test'
-import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
+import { expect, test, type Page } from '@playwright/test'
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { listingPath, profilePath } from '../src/haps-address'
 import { buildSessionEvent, SESSION_TAG, sessionGameKeyFromSearch } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { seedPublicGraphAuthors } from './fixtures/socialGraph'
+
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'base64',
+)
+
+async function installClsObserver(page: Page) {
+  await page.addInitScript(() => {
+    const entries: Array<{ value: number; hadRecentInput: boolean }> = []
+    ;(window as unknown as { __clsEntries?: typeof entries }).__clsEntries = entries
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries() as Array<PerformanceEntry & { value?: number; hadRecentInput?: boolean }>) {
+        entries.push({ value: entry.value ?? 0, hadRecentInput: Boolean(entry.hadRecentInput) })
+      }
+    }).observe({ type: 'layout-shift', buffered: true })
+  })
+}
+
+async function unexpectedCls(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const entries = (window as unknown as { __clsEntries?: Array<{ value: number; hadRecentInput: boolean }> })
+      .__clsEntries ?? []
+    return entries.filter((e) => !e.hadRecentInput).reduce((sum, e) => sum + e.value, 0)
+  })
+}
 
 test('store header and modals stay anchored without layout shifts while async chunks and relay data load', async ({
   page,
@@ -219,8 +245,50 @@ test('copy buttons retain their width and sibling alignment when clicked', async
     await page.evaluate(() => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? []),
   ).toHaveLength(2)
 
+  // Game listing Save/Saved toggle retains width and Invite alignment.
+  const saveBtn = page.getByRole('button', { name: 'Save', exact: true })
+  const inviteBtn = page.getByRole('button', { name: 'Invite', exact: true })
+  await expect(saveBtn).toBeVisible()
+  await expect(inviteBtn).toBeVisible()
+  const saveBefore = (await saveBtn.boundingBox())!
+  const inviteListingBefore = (await inviteBtn.boundingBox())!
+  await saveBtn.click()
+  const savedBtn = page.getByRole('button', { name: 'Saved', exact: true })
+  await expect(savedBtn).toBeVisible()
+  const saveAfter = (await savedBtn.boundingBox())!
+  const inviteListingAfter = (await inviteBtn.boundingBox())!
+  expect(Math.abs(saveAfter.width - saveBefore.width)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(inviteListingAfter.x - inviteListingBefore.x)).toBeLessThanOrEqual(0.5)
+
+  // Profile page Copy profile link button retains width when clicked.
+  await page.goto(profilePath({ author: starCatch.author }))
+  const copyProfileBtn = page.getByRole('button', { name: 'Copy profile link' })
+  await expect(copyProfileBtn).toBeVisible()
+  const profileCopyBefore = (await copyProfileBtn.boundingBox())!
+  await copyProfileBtn.click()
+  const copiedProfileBtn = page.getByRole('button', { name: 'Link copied' })
+  await expect(copiedProfileBtn).toBeVisible()
+  const profileCopyAfter = (await copiedProfileBtn.boundingBox())!
+  expect(Math.abs(profileCopyAfter.width - profileCopyBefore.width)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(profileCopyAfter.height - profileCopyBefore.height)).toBeLessThanOrEqual(0.5)
+
+  // Settings Reset taste & Clear cache buttons retain width when clicked.
+  await page.goto('/#/settings')
+  const resetTasteBtn = page.getByRole('button', { name: 'Reset taste', exact: true })
+  const clearCacheBtn = page.getByRole('button', { name: 'Clear cache', exact: true })
+  await expect(resetTasteBtn).toBeVisible()
+  await expect(clearCacheBtn).toBeVisible()
+  const resetBefore = (await resetTasteBtn.boundingBox())!
+  const clearBefore = (await clearCacheBtn.boundingBox())!
+  await resetTasteBtn.click()
+  const resetAfter = (await page.getByRole('button', { name: 'Taste reset', exact: true }).boundingBox())!
+  expect(Math.abs(resetAfter.width - resetBefore.width)).toBeLessThanOrEqual(0.5)
+  await clearCacheBtn.click()
+  const clearAfter = (await page.getByRole('button', { name: 'Cache cleared', exact: true }).boundingBox())!
+  expect(Math.abs(clearAfter.width - clearBefore.width)).toBeLessThanOrEqual(0.5)
+
   // Invite modal copy button (Copy invite -> Copied)
-  await page.getByRole('button', { name: 'Friends' }).click()
+  await page.getByRole('button', { name: 'Friends', exact: true }).click()
   const dlg = page.getByRole('dialog')
   await dlg.getByRole('button', { name: /Invite/ }).click()
   const copyInviteBtn = dlg.getByRole('button', { name: 'Copy invite' })
@@ -284,5 +352,199 @@ test('/create mounts directly into the full guide without flashing static fallba
     await expect(noJsPage.locator('.static-create h1')).toContainText('Create and publish a game on Iris Games')
   } finally {
     await noJsCtx.close()
+  }
+})
+
+test('store, listing, profile, and settings avoid layout shifts across desktop and mobile as async data loads', async ({
+  browser,
+  baseURL,
+}) => {
+  const now = Math.floor(Date.now() / 1000)
+  const authorSk = generateSecretKey()
+  const authorPk = getPublicKey(authorSk)
+  const viewerPk = getPublicKey(generateSecretKey())
+  const heroShot = `https://cdn.iris.to/${'ab'.repeat(32)}.png`
+  const avatarPic = `https://cdn.iris.to/${'cd'.repeat(32)}.png`
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch stars across galaxies in multiplayer.',
+    createdAt: now,
+    images: [heroShot],
+    key: authorSk,
+  })
+  const profileEvent = finalizeEvent(
+    {
+      kind: 0,
+      created_at: now,
+      tags: [],
+      content: JSON.stringify({
+        name: 'Aurora Studio',
+        about: 'Building tiny zero-import WebAssembly browser games on Haps.',
+        picture: avatarPic,
+        lud16: 'aurora@getalby.com',
+      }),
+    },
+    authorSk,
+  )
+  const gameQuery = starCatch.legacyPlayPath.slice(1)
+  const sessionEvent = finalizeEvent(
+    buildSessionEvent({
+      gameKey: sessionGameKeyFromSearch(gameQuery)!,
+      gameQuery,
+      title: 'Star Catch',
+      peer: '02' + '1'.repeat(64),
+      secret: 'a'.repeat(48),
+      access: 'open',
+      anonymous: false,
+      players: 1,
+      maxPlayers: 4,
+      startedAt: now,
+      nowSec: now,
+    }),
+    authorSk,
+  )
+
+  async function openObservedPage(viewport: { width: number; height: number }, signedIn = false) {
+    const ctx = await browser.newContext({ viewport })
+    const page = await ctx.newPage()
+    await installClsObserver(page)
+    await seedPublicGraphAuthors(page, [authorPk, viewerPk])
+    if (signedIn) {
+      await page.addInitScript((pk: string) => {
+        localStorage.setItem(
+          'iris:shared-login:selection',
+          JSON.stringify({ kind: 'local', pubkey: pk, name: 'Test Player' }),
+        )
+      }, viewerPk)
+    }
+    await page.route('**imgproxy**', async (route) => {
+      await new Promise((r) => setTimeout(r, 50))
+      await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
+    })
+    await page.route('https://cdn.iris.to/**', async (route) => {
+      await new Promise((r) => setTimeout(r, 50))
+      await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
+    })
+    await page.route('**/assets/*.js', async (route) => {
+      await new Promise((r) => setTimeout(r, 40))
+      await route.continue()
+    })
+    await page.routeWebSocket('**/*', (ws) => {
+      if (ws.url().includes('/fips')) return ws.close()
+      ws.onMessage((raw) => {
+        let msg: [string, string, ...Array<Record<string, unknown>>]
+        try {
+          msg = JSON.parse(String(raw))
+        } catch {
+          return
+        }
+        if (msg[0] !== 'REQ') return
+        const [, id, ...filters] = msg
+        setTimeout(() => {
+          try {
+            for (const f of filters) {
+              const kinds = Array.isArray(f?.kinds) ? (f.kinds as number[]) : []
+              const tags = Array.isArray(f?.['#t']) ? (f['#t'] as string[]) : []
+              if (kinds.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+              if (kinds.includes(0)) ws.send(JSON.stringify(['EVENT', id, profileEvent]))
+              if (tags.some((t) => t === SESSION_TAG || t.startsWith('iris-game:'))) {
+                ws.send(JSON.stringify(['EVENT', id, sessionEvent]))
+              }
+            }
+            ws.send(JSON.stringify(['EOSE', id]))
+          } catch {
+            /* Socket closed. */
+          }
+        }, 120)
+      })
+    })
+    return { ctx, page }
+  }
+
+  for (const viewport of [
+    { width: 1170, height: 760 },
+    { width: 390, height: 844 },
+  ]) {
+    // 1. Store cold load: hero placeholder prevents filter bar & grid shift when hero games load.
+    {
+      const { ctx, page } = await openObservedPage(viewport)
+      try {
+        await page.goto(baseURL + '/')
+        const filter = page.locator('.filter')
+        await expect(filter).toBeVisible()
+        const filterBefore = (await filter.boundingBox())!
+        await expect(page.getByTestId('featured-carousel')).toBeVisible()
+        await expect(page.getByRole('navigation').getByRole('button', { name: 'Open sessions' })).toContainText('1')
+        const filterAfter = (await filter.boundingBox())!
+        expect(Math.abs(filterAfter.y - filterBefore.y)).toBeLessThanOrEqual(1)
+        expect(await unexpectedCls(page)).toBeLessThanOrEqual(0.01)
+      } finally {
+        await ctx.close()
+      }
+    }
+
+    // 2. GameListing cold load: Tip button and Open sessions arrive without shifting Playtime or Screenshots.
+    {
+      const { ctx, page } = await openObservedPage(viewport)
+      try {
+        await page.goto(baseURL + listingPath({ author: authorPk, name: starCatch.name }))
+        await expect(page.getByTestId('game-tip-button')).toBeVisible()
+        await expect(page.locator('section[aria-label="Open sessions"]')).toContainText('1 / 4 players')
+        expect(await unexpectedCls(page)).toBeLessThanOrEqual(0.01)
+      } finally {
+        await ctx.close()
+      }
+    }
+
+    // 3. ProfilePage cold load: avatar slot and action buttons stay anchored when profile, picture, and Tip load.
+    {
+      const { ctx, page } = await openObservedPage(viewport)
+      try {
+        await page.goto(baseURL + profilePath({ author: authorPk }))
+        const avatarWrap = page.locator('.avatar-wrap')
+        const actions = page.locator('.profile-hero .actions')
+        await expect(avatarWrap).toBeVisible()
+        await expect(actions).toBeVisible()
+        const avatarBefore = (await avatarWrap.boundingBox())!
+        const actionsBefore = (await actions.boundingBox())!
+        await expect(page.getByTestId('profile-page-about')).toBeVisible()
+        await expect(page.getByTestId('profile-tip-button')).toBeVisible()
+        const avatarAfter = (await avatarWrap.boundingBox())!
+        const actionsAfter = (await actions.boundingBox())!
+        expect(Math.round(avatarBefore.width)).toBe(84)
+        expect(Math.round(avatarBefore.height)).toBe(84)
+        expect(Math.round(avatarAfter.width)).toBe(84)
+        expect(Math.round(avatarAfter.height)).toBe(84)
+        expect(Math.abs(actionsAfter.y - actionsBefore.y)).toBeLessThanOrEqual(1)
+        expect(Math.abs(actionsAfter.height - actionsBefore.height)).toBeLessThanOrEqual(1)
+        expect(await unexpectedCls(page)).toBeLessThanOrEqual(0.03)
+      } finally {
+        await ctx.close()
+      }
+    }
+
+    // 4. Settings signed-in load + mouse sensitivity slider drag: zero ProfileEditor jump & zero slider jump.
+    {
+      const { ctx, page } = await openObservedPage(viewport, true)
+      try {
+        await page.goto(baseURL + '/#/settings')
+        await expect(page.getByTestId('profile-editor')).toBeVisible()
+        await page.waitForTimeout(200)
+        expect(await unexpectedCls(page)).toBeLessThanOrEqual(0.01)
+
+        const slider = page.getByRole('slider', { name: 'Mouse sensitivity' })
+        await slider.scrollIntoViewIfNeeded()
+        const sliderBefore = (await slider.boundingBox())!
+        await slider.fill('0.7')
+        await expect(page.locator('.sens-value')).toHaveText('0.70×')
+        const sliderAfter = (await slider.boundingBox())!
+        expect(Math.abs(sliderAfter.x - sliderBefore.x)).toBeLessThanOrEqual(0.5)
+        expect(Math.abs(sliderAfter.y - sliderBefore.y)).toBeLessThanOrEqual(0.5)
+        expect(Math.abs(sliderAfter.width - sliderBefore.width)).toBeLessThanOrEqual(0.5)
+      } finally {
+        await ctx.close()
+      }
+    }
   }
 })
