@@ -103,8 +103,20 @@ async function fixture(
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }
+      if (filter.kinds[0] === 9735) {
+        expect(filter.kinds).toEqual([9735])
+        expect(filter['#a']).toEqual([`32267:${event.pubkey}:${pkg.name}`])
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
       if (filter.kinds[0] === 0) {
         expect(filter.authors).toEqual([event.pubkey])
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
+      if (filter.kinds[0] === 9735) {
+        expect(filter.kinds).toEqual([9735])
+        expect(filter['#a']).toEqual([`32267:${event.pubkey}:${pkg.name}`])
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }

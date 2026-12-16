@@ -247,9 +247,6 @@
     tipModalOpen = false
     if (!publisherPubkey || !gameCoordinate) return
     let active = true
-    void loadGamesExchangeRates().then((next) => {
-      if (active && next) tipRates = next
-    })
     const watcher = watchTipSummary(
       { recipientPubkey: publisherPubkey, eventCoordinate: gameCoordinate },
       (next) => {
@@ -261,6 +258,18 @@
       active = false
       watcher.close()
       if (tipWatcher === watcher) tipWatcher = null
+    }
+  })
+
+  $effect(() => {
+    if (!tipModalOpen && tipSummary.totalSats <= 0) return
+    if (tipRates && !tipRates.stale) return
+    let active = true
+    void loadGamesExchangeRates().then((next) => {
+      if (active && next) tipRates = next
+    })
+    return () => {
+      active = false
     }
   })
 
