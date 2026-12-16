@@ -177,9 +177,8 @@ test('store cards show publisher small avatars and update checkmarks from signed
 
   await page.goto(gamesOrigin)
   const publishers = page.locator(`[data-publisher="${studioAuthor}"]`)
-  await expect(publishers).toHaveCount(1)
-  await expect(publishers.first().locator('.iris-avatar')).toBeVisible()
-  await expect(publishers.first().locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
+  // Outside the social graph while anonymous: pre-rejected and hidden from the Store.
+  await expect(publishers).toHaveCount(0)
   expect(followQueries).toBe(0)
 
   await page.getByRole('button', { name: 'Friends', exact: true }).click()
@@ -189,6 +188,9 @@ test('store cards show publisher small avatars and update checkmarks from signed
   await expect(page.getByRole('button', { name: 'Invite Iris Games' })).toBeVisible()
   await page.keyboard.press('Escape')
 
+  // Once the viewer's follow list includes studioAuthor, their game appears with the Following badge.
+  await expect(publishers).toHaveCount(1)
+  await expect(publishers.first().locator('.iris-avatar')).toBeVisible()
   const badges = publishers.locator('[data-testid="social-distance-badge"]')
   await expect(badges).toHaveCount(1)
   await expect(badges.first()).toHaveClass(/following/)
@@ -276,35 +278,29 @@ test('store cards and publisher links render proxied avatars and follow-distance
     })
   })
 
-  // 1. Store listings and Profile Cards show verified public-graph badges without downloading payloads.
-  const directCard = page.getByTestId('profile-card')
+  // 1. Direct links to non-social-graph listings still work and show deterministic coolName + minidenticon.
   await page.goto('/' + listingQuery({ author: direct, name: 'orbit-run' }))
   await expect(page.locator('main')).toContainText('Orbit Run')
 
-  // Public-graph distance badges on Profile Cards (direct, trusted, friend) render from bundled graph.
-  await page.goto('/?games')
-  const grid = page.locator('.grid')
-  const knownRow = grid.locator(`[data-publisher="${knownPubkey}"]`)
-  await expect(knownRow).toContainText('Nova Studio')
-
-  // Verify stranger publisher shows deterministic coolName instead of npub1...
-  const strangerRow = grid.locator(`[data-publisher="${strangerPubkey}"]`)
-  const strangerLabel = strangerRow.locator('.pub-label')
+  const directCard = page.getByTestId('profile-card')
+  await page.goto('/' + listingQuery({ author: strangerPubkey, name: 'void-drift' }))
+  await expect(page.getByRole('heading', { level: 1, name: 'Void Drift' })).toBeVisible()
+  const strangerListingPub = page.locator(`[data-publisher="${strangerPubkey}"]`).first()
+  const strangerLabel = strangerListingPub.locator('.pub-label')
   await expect(strangerLabel).toHaveText(/^[A-Z][a-z]+ [A-Z][a-z]+$/)
   const coolPlaceholder = (await strangerLabel.textContent())!.trim()
-  await expect(strangerRow).not.toContainText('npub1')
-  await expect(strangerRow.locator('.iris-minidenticon')).toBeVisible()
-  await expect(strangerRow.locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
+  await expect(strangerListingPub).not.toContainText('npub1')
+  await expect(strangerListingPub.locator('.iris-minidenticon')).toBeVisible()
+  await expect(strangerListingPub.locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
 
-  // Clicking the stranger publisher opens Profile Card with the same coolName and zero npub1 text.
-  await strangerRow.click()
-  await expect(directCard).toBeVisible()
-  await expect(directCard).toContainText(coolPlaceholder)
-  await expect(directCard).not.toContainText('npub1')
-  await page.keyboard.press('Escape')
-  await expect(directCard).not.toBeVisible()
+  // Anonymous store hides both unknown authors (knownPubkey and strangerPubkey are outside PUBLIC_SOCIAL_ROOT).
+  await page.goto('/?games')
+  const grid = page.locator('.grid')
+  await expect(grid.locator(`[data-publisher="${strangerPubkey}"]`)).toHaveCount(0)
+  await expect(grid.locator(`[data-publisher="${knownPubkey}"]`)).toHaveCount(0)
 
-  // 2. Store grid with a signed-in viewer fetches kind-0 avatar (via imgproxy) and viewer follows.
+  // 2. Store grid with a signed-in viewer fetches viewer follows, reveals followed knownPubkey (with proxied avatar),
+  //    and keeps unfollowed strangerPubkey hidden from the Store grid.
   await page.addInitScript(
     (pubkey) => {
       localStorage.setItem('iris:shared-login:selection', JSON.stringify({ kind: 'shared', pubkey }))
@@ -314,6 +310,7 @@ test('store cards and publisher links render proxied avatars and follow-distance
   await page.setViewportSize({ width: 360, height: 740 })
   await page.goto('/?games')
 
+  const knownRow = grid.locator(`[data-publisher="${knownPubkey}"]`)
   await expect(knownRow).toContainText('Nova Studio')
   await expect(knownRow.locator('img.iris-avatar-image')).toHaveAttribute(
     'src',
@@ -324,13 +321,18 @@ test('store cards and publisher links render proxied avatars and follow-distance
     'aria-label',
     'Following',
   )
+  await expect(grid.locator(`[data-publisher="${strangerPubkey}"]`)).toHaveCount(0)
 
-  await expect(strangerLabel).toHaveText(coolPlaceholder)
-  await expect(strangerRow).not.toContainText('npub1')
-  await expect(strangerRow.locator('.iris-minidenticon')).toBeVisible()
-  await expect(strangerRow.locator('[data-testid="social-distance-badge"]')).toHaveCount(0)
+  // Clicking the followed publisher opens Profile Card with Nova Studio and zero npub1 text.
+  await knownRow.click()
+  await expect(directCard).toBeVisible()
+  await expect(directCard).toContainText('Nova Studio')
+  await expect(directCard).not.toContainText('npub1')
+  await page.keyboard.press('Escape')
+  await expect(directCard).not.toBeVisible()
 
   // Verify bundled public graph badges for direct, trusted, and friend publishers on Profile Card.
+  expect(coolPlaceholder).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+$/)
   expect(direct).toHaveLength(64)
   expect(trusted).toHaveLength(64)
   expect(friend).toHaveLength(64)

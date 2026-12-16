@@ -1,5 +1,6 @@
 import { verifyEvent, type Event } from 'nostr-tools/pure'
 import type { Filter } from 'nostr-tools/filter'
+import { isHexPubkey } from './publisher-trust.ts'
 import {
   gameTarget,
   manifestHash,
@@ -55,11 +56,27 @@ function isLiveRelaySource(info: { cached: boolean; source: string }): boolean {
   return !info.cached && info.source !== HASHTREE_INDEX_SOURCE_ID && info.source !== P2P_NOSTR_SOURCE_ID
 }
 
+export interface DiscoverGamesOptions {
+  /** Pre-parse / pre-verify author filter for untargeted store discovery (skipped for direct links). */
+  allowAuthor?: (pubkey: string) => boolean
+  cache?: 'cache-first' | 'network-only' | 'cache-only'
+}
+
 // A lookup is always initiated by the player. Ignore relay hints and URLs in
 // third-party events, including any r tags meant for external clients.
-async function lookup(signal: AbortSignal, filter: Filter, settleOnLiveMatchMs?: number) {
+async function lookup(
+  signal: AbortSignal,
+  filter: Filter,
+  options?: {
+    settleOnLiveMatchMs?: number
+    allowAuthor?: (pubkey: string) => boolean
+    cache?: 'cache-first' | 'network-only' | 'cache-only'
+  },
+) {
   signal.throwIfAborted()
   let budget = 240
+  const settleOnLiveMatchMs = options?.settleOnLiveMatchMs
+  const allowAuthor = options?.allowAuthor
   const inner = settleOnLiveMatchMs ? new AbortController() : undefined
   const collected = inner ? new Map<string, Event>() : undefined
   const liveRelaySources = inner ? new Set<string>() : undefined
@@ -83,7 +100,10 @@ async function lookup(signal: AbortSignal, filter: Filter, settleOnLiveMatchMs?:
       maxEvents: 120,
       includeIndex: true,
       includeP2P: true,
+      cache: options?.cache,
+      beforeParse: allowAuthor ? (header) => allowAuthor(header.pubkey) : undefined,
       beforeVerify(event) {
+        if (allowAuthor && !allowAuthor(event.pubkey)) return false
         return (
           --budget >= 0 &&
           typeof event.content === 'string' &&
@@ -118,16 +138,25 @@ async function lookup(signal: AbortSignal, filter: Filter, settleOnLiveMatchMs?:
   }
 }
 
-export async function discoverGames(signal: AbortSignal, address?: GameAddress) {
+export async function discoverGames(
+  signal: AbortSignal,
+  address?: GameAddress,
+  options?: DiscoverGamesOptions,
+) {
+  const allowAuthor = address ? undefined : options?.allowAuthor
   const events = await lookup(
     signal,
     {
       kinds: [32267],
       ...(address
         ? { authors: [address.author], '#d': [address.name], limit: 1 }
-        : { '#t': ['iris-game'], limit: 40 }),
+        : { '#t': ['iris-game'], limit: 100 }),
     },
-    address ? 750 : undefined,
+    {
+      settleOnLiveMatchMs: address ? 750 : undefined,
+      allowAuthor,
+      cache: options?.cache,
+    },
   )
   const matches = selectGames(events, address)
   // Seed verified public listings into the P2P feed when idle so peers without relays can discover them.
@@ -146,7 +175,11 @@ export async function discoverGames(signal: AbortSignal, address?: GameAddress) 
   const head = selectGames(events, { author, name })[0]
   if (!head) return []
   const tag = 'haps/release/' + name + '/' + version + '/' + gameTarget
-  const releases = await lookup(signal, { kinds: [30078], authors: [author], '#d': [tag], limit: 1 }, 300)
+  const releases = await lookup(
+    signal,
+    { kinds: [30078], authors: [author], '#d': [tag], limit: 1 },
+    { settleOnLiveMatchMs: 300 },
+  )
   const release = releases
     .filter(
       (e) => e.kind === 30078 && e.pubkey === author && e.tags.some((t) => t[0] === 'd' && t[1] === tag),
@@ -169,13 +202,18 @@ export async function discoverAuthorGames(signal: AbortSignal, author: string) {
  * Watch for newly discovered public game listings arriving over P2P nostr-pubsub
  * without opening duplicate relay subscriptions.
  */
-export function subscribePeerGames(onListings: (listings: Listing[]) => void): { close: () => void } {
+export function subscribePeerGames(
+  onListings: (listings: Listing[]) => void,
+  options?: { allowAuthor?: (pubkey: string) => boolean },
+): { close: () => void } {
+  const allowAuthor = options?.allowAuthor
   const seen = new Map<string, Event>()
   let budget = 240
   return subscribePublicNostr(
     [{ kinds: [32267], '#t': ['iris-game'], limit: 40 }],
     {
       onEvent(event) {
+        if (allowAuthor && !allowAuthor(event.pubkey)) return
         if (seen.has(event.id) || seen.size >= 120) return
         seen.set(event.id, event)
         const listings = selectGames([...seen.values()])
@@ -186,7 +224,9 @@ export function subscribePeerGames(onListings: (listings: Listing[]) => void): {
       relays: [],
       includeIndex: false,
       includeP2P: true,
+      beforeParse: allowAuthor ? (header) => allowAuthor(header.pubkey) : undefined,
       beforeVerify(event) {
+        if (allowAuthor && !allowAuthor(event.pubkey)) return false
         return (
           --budget >= 0 &&
           event.kind === 32267 &&
@@ -277,13 +317,15 @@ function isStoredListing(item: unknown): item is Listing {
   if (!item || typeof item !== 'object') return false
   const row = item as Partial<Listing>
   return (
-    typeof row.author === 'string' &&
+    isHexPubkey(row.author) &&
     typeof row.name === 'string' &&
     typeof row.version === 'string' &&
     typeof row.payload === 'string' &&
     typeof row.updatedAt === 'number' &&
     Number.isFinite(row.updatedAt) &&
+    (row.icon === undefined || isListingImage(row.icon)) &&
     Array.isArray(row.images) &&
+    row.images.every((img) => isListingImage(img)) &&
     Boolean(row.release && typeof row.release === 'object' && typeof row.release.id === 'string')
   )
 }

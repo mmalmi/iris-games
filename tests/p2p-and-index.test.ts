@@ -35,6 +35,7 @@ import {
   HASHTREE_INDEX_NAME,
   attachP2PNostrSource,
   configureNostrBusForTests,
+  getNostrRuntime,
   publishPublicNostr,
   queryPublicNostr,
   resetNostrBusForTests,
@@ -942,4 +943,125 @@ test('remoteBlock hedges Blossom in parallel when 1-hop P2P stalls instead of bl
   } finally {
     globalThis.fetch = origFetch
   }
+})
+
+test('discoverGames pre-rejects disallowed authors before JSON.parse / signature checks while allowing direct links', async (t) => {
+  t.after(async () => {
+    await resetNostrBusForTests()
+    useNostrWebSocketImplementation(undefined)
+  })
+  configureNostrBusForTests({ indexEnabled: false })
+
+  const trustedSk = generateSecretKey()
+  const trustedAuthor = getPublicKey(trustedSk)
+  const strangerSk = generateSecretKey()
+  const strangerAuthor = getPublicKey(strangerSk)
+  const nowSec = Math.floor(Date.now() / 1000)
+
+  const trustedEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: nowSec,
+      tags: [
+        ['d', 'trusted-game'],
+        ['name', 'Trusted Game'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload: 'htree://nhash1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq',
+        description: 'In-graph game.',
+        releases: [{ version: '1.0.0', id: 'a'.repeat(64), cid: 'b'.repeat(64), target: 'iris-game-v1' }],
+      }),
+    },
+    trustedSk,
+  )
+  const strangerEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: nowSec + 1,
+      tags: [
+        ['d', 'stranger-game'],
+        ['name', 'Stranger Game'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload: 'htree://nhash1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq',
+        description: 'Out-of-graph game.',
+        releases: [{ version: '1.0.0', id: 'c'.repeat(64), cid: 'd'.repeat(64), target: 'iris-game-v1' }],
+      }),
+    },
+    strangerSk,
+  )
+  // Tampered-sig event from a stranger: if pre-parse drops it, verificationFailures stays 0.
+  const bogusStrangerFrame = JSON.stringify([
+    'EVENT',
+    'SUB_ID',
+    {
+      ...strangerEvent,
+      id: 'f'.repeat(64),
+      sig: '0'.repeat(128),
+    },
+  ])
+
+  useNostrWebSocketImplementation(
+    class {
+      static readonly OPEN = 1
+      readyState = 1
+      onopen?: () => void
+      onmessage?: (ev: { data: string }) => void
+      onerror?: () => void
+      onclose?: () => void
+      constructor(_url: string) {
+        queueMicrotask(() => this.onopen?.())
+      }
+      send(raw: string) {
+        const [verb, id, filter] = JSON.parse(raw)
+        if (verb !== 'REQ') return
+        queueMicrotask(() => {
+          if (filter?.authors?.includes(strangerAuthor)) {
+            this.onmessage?.({ data: JSON.stringify(['EVENT', id, strangerEvent]) })
+          } else {
+            this.onmessage?.({ data: bogusStrangerFrame.replace('SUB_ID', id) })
+            this.onmessage?.({ data: JSON.stringify(['EVENT', id, strangerEvent]) })
+            this.onmessage?.({ data: JSON.stringify(['EVENT', id, trustedEvent]) })
+          }
+          this.onmessage?.({ data: JSON.stringify(['EOSE', id]) })
+        })
+      }
+      close() {
+        this.readyState = 3
+      }
+    } as unknown as typeof WebSocket,
+  )
+
+  const seenByFilter: string[] = []
+  const allowedSet = new Set([trustedAuthor])
+  const storeGames = await discoverGames(new AbortController().signal, undefined, {
+    allowAuthor: (pk) => {
+      seenByFilter.push(pk)
+      return allowedSet.has(pk)
+    },
+  })
+  assert.equal(storeGames.length, 1)
+  assert.equal(storeGames[0].author, trustedAuthor)
+  assert.equal(storeGames[0].name, 'trusted-game')
+  assert.ok(seenByFilter.includes(strangerAuthor))
+  // The invalid-sig stranger event must have been dropped BEFORE signature verification.
+  const metrics = getNostrRuntime().metrics()
+  assert.equal(metrics.verificationFailures, 0)
+  assert.ok(metrics.filteredEvents >= 2, `expected pre-filtered stranger frames, got ${metrics.filteredEvents}`)
+
+  // Direct link (targeted address) bypasses store allowAuthor and still resolves stranger-game.
+  const directGames = await discoverGames(
+    new AbortController().signal,
+    { author: strangerAuthor, name: 'stranger-game' },
+    { allowAuthor: (pk) => allowedSet.has(pk) },
+  )
+  assert.equal(directGames.length, 1)
+  assert.equal(directGames[0].author, strangerAuthor)
+  assert.equal(directGames[0].name, 'stranger-game')
 })

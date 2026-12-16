@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test'
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { PLAYTIME_STORAGE_KEY } from '../src/playtime'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 test('store sort pills switch between For you, Hot, Latest and Most played with local linear taste and playtime', async ({
   page,
@@ -43,6 +44,7 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
     description: 'Catch falling stars in single player arcade.',
     createdAt: now - 86_400 * 20,
   })
+  await seedPublicGraphAuthors(page, [realmGame.author, voxelGame.author, turboGame.author, starGame.author])
 
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()

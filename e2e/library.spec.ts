@@ -11,6 +11,7 @@ import {
   sessionGameKeyFromSearch,
 } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame, makeWasmFiles } from '../tests/wasm-fixture'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 const catalog = 'https://games.iris.to'
 
@@ -36,6 +37,7 @@ test('library, games and shared links stay on Games and load the player on deman
     title: 'Star Catch',
     description: 'Catch five stars in a row.',
   })
+  await seedPublicGraphAuthors(page, [starCatch.author])
   const unexpected: string[] = []
   const downloads: string[] = []
   const requests: string[] = []
@@ -358,6 +360,7 @@ test('saved legacy ?game= bookmarks migrate to hash routes', async ({ page }) =>
     title: 'Star Catch',
     description: 'Catch stars.',
   })
+  await seedPublicGraphAuthors(page, [starCatch.author])
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
@@ -384,6 +387,7 @@ test('the store streams open sessions live, keeps the count across listings, and
     description: 'Multiplayer star catch.',
     multiplayer: true,
   })
+  await seedPublicGraphAuthors(page, [starCatch.author])
   const now = Math.floor(Date.now() / 1000)
   const key = generateSecretKey()
   await page.clock.install()

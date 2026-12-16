@@ -10,6 +10,7 @@ import {
   emptyRelationship,
   evaluateSessionAccess,
   isHexPubkey,
+  isPubkeyAllowedInGraph,
   parseProfileEvent,
   type FollowedBySummary,
   type PublisherProfile,
@@ -17,6 +18,7 @@ import {
   type SessionAccess,
   type SessionAdmission,
 } from './publisher-trust.ts'
+import { shelf } from './shelf.ts'
 
 declare const __SOCIAL_GRAPH_SHA256__: string
 
@@ -27,6 +29,7 @@ export interface PublisherDirectoryState {
   profiles: Map<string, PublisherProfile>
   relationships: Map<string, PublisherRelationship>
   version: number
+  graphVersion: number
 }
 
 const SELECTION_STORAGE_KEY = 'iris:shared-login:selection'
@@ -54,6 +57,7 @@ const fetchedProfiles = new Set<string>()
 const fetchedViewerLists = new Set<string>()
 const fetchedSubjectFollows = new Set<string>()
 let version = 0
+let graphVersion = 0
 
 function makeState(): PublisherDirectoryState {
   return {
@@ -63,14 +67,24 @@ function makeState(): PublisherDirectoryState {
     profiles,
     relationships,
     version,
+    graphVersion,
   }
 }
 
 export const publisherDirectory = writable<PublisherDirectoryState>(makeState())
 
-function emit() {
+function emit(graphChanged = false) {
   version++
+  if (graphChanged) graphVersion++
   publisherDirectory.set(makeState())
+}
+
+/**
+ * Fast read-only check for untargeted Store discovery ingress (`beforeParse` / `beforeVerify`)
+ * and catalog cache admission. Never allocates IDs in the social graph for unknown pubkeys.
+ */
+export function isStoreAuthorAllowed(pubkey: string): boolean {
+  return isPubkeyAllowedInGraph(graph, pubkey, currentViewer, effectiveRoot, shelf.author)
 }
 
 export function relationshipFor(state: PublisherDirectoryState, pubkey: string): PublisherRelationship {
@@ -268,7 +282,8 @@ async function boundedBytes(response: Response): Promise<Uint8Array<ArrayBuffer>
   return result
 }
 
-async function recomputeAll(recalculate = false) {
+async function recomputeAll(recalculate = false, graphLoaded = false) {
+  const prevRoot = effectiveRoot
   if (graph) {
     const nextRoot = discoveryRoot(graph, currentViewer)
     if (graph.getRoot() !== nextRoot) {
@@ -287,7 +302,7 @@ async function recomputeAll(recalculate = false) {
       relationships.set(pubkey, emptyRelationship(pubkey, currentViewer, publicGraph))
     }
   }
-  emit()
+  emit(recalculate || graphLoaded || effectiveRoot !== prevRoot)
 }
 
 async function loadFromBytes(bytes: Uint8Array): Promise<SocialGraph> {
@@ -317,7 +332,7 @@ export async function hydrateCached(): Promise<void> {
     const loaded = await loadFromBytes(local)
     if (loaded.size().users > 0 && !graph) {
       graph = loaded
-      await recomputeAll()
+      await recomputeAll(false, true)
     }
   } catch {
     /* Cached graph is optional. */
@@ -343,7 +358,7 @@ export function ensureGraph(): Promise<SocialGraph | undefined> {
           const loaded = await loadFromBytes(local)
           if (loaded.size().users > 0) {
             graph = loaded
-            await recomputeAll()
+            await recomputeAll(false, true)
             return graph
           }
         } catch {
@@ -358,7 +373,7 @@ export function ensureGraph(): Promise<SocialGraph | undefined> {
       ).join('')
       if (digest !== __SOCIAL_GRAPH_SHA256__) throw new Error('Social graph hash mismatch')
       graph = await loadFromBytes(bytes)
-      await recomputeAll()
+      await recomputeAll(false, true)
       return graph
     } catch {
       return undefined
@@ -469,7 +484,11 @@ export async function ingestGraphEvents(events: readonly Event[]): Promise<void>
  * follow/mute lists (kinds 3 & 10000) when signed in — from the fixed directory
  * relays when loading discovered store listings or open sessions.
  */
-export async function fetchPublisherContext(authors: readonly string[], signal: AbortSignal): Promise<void> {
+export async function fetchPublisherContext(
+  authors: readonly string[],
+  signal: AbortSignal,
+  options?: { includeViewerLists?: boolean },
+): Promise<void> {
   signal.throwIfAborted()
   const uniqueAuthors: string[] = []
   for (const author of authors) {
@@ -478,7 +497,9 @@ export async function fetchPublisherContext(authors: readonly string[], signal: 
       if (uniqueAuthors.length >= MAX_PROFILE_AUTHORS) break
     }
   }
-  const viewerToFetch = currentViewer && !fetchedViewerLists.has(currentViewer) ? currentViewer : null
+  const includeViewerLists = options?.includeViewerLists ?? true
+  const viewerToFetch =
+    includeViewerLists && currentViewer && !fetchedViewerLists.has(currentViewer) ? currentViewer : null
   if (!uniqueAuthors.length && !viewerToFetch) return
 
   const { queryPublicNostr } = await import('./nostr-bus.ts')

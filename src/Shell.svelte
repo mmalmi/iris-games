@@ -35,6 +35,7 @@
   } from './router'
   import { extractHashParam, extractSessionHash, parsePathRoute, withHashParam } from './haps-address'
   import { p2pActivity } from './p2p-policy'
+  import { isStoreAuthorAllowed } from './publisher-directory'
   import { friendChatStore } from './friend-chat'
 
   type PlayerSpec = {
@@ -199,8 +200,10 @@
         {
           onListing(found) {
             if (closed || untrack(() => activePlayer?.id) !== playerId) return
-            cacheDiscoveredListings([found])
-            latestListing = found
+            if (isStoreAuthorAllowed(found.author)) {
+              cacheDiscoveredListings([found])
+              latestListing = found
+            }
             if (isNewerPlayableRelease(found, currentListing)) {
               const existing = untrack(() => availableUpdate)
               if (!existing || isNewerListing(found, existing)) {
@@ -540,6 +543,12 @@
   function navigate(href: string, options?: { replace?: boolean }) {
     const resolved = isSameOriginUrl(href, location.origin, location.href)
     if (!resolved) {
+      try {
+        const parsed = new URL(href, location.href)
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return
+      } catch {
+        return
+      }
       if (options?.replace) location.replace(href)
       else location.assign(href)
       return

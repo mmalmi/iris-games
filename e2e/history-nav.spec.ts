@@ -3,8 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildPublishedWasmGame, makeWasmFiles, type PublishedWasmGame } from '../tests/wasm-fixture'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 async function mountRelayGames(page: Page, games: PublishedWasmGame[]) {
+  await seedPublicGraphAuthors(page, games.map((g) => g.author))
   const cdnRequests: string[] = []
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()

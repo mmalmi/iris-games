@@ -10,6 +10,7 @@ import { WebSocket } from 'ws'
 import { PRESENCE_KIND } from '../src/presence'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
@@ -288,6 +289,8 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     const bobPage = await bobContext.newPage()
     bobPage.on('pageerror', (err) => errors.push(`bob: ${err.message}`))
 
+    await seedPublicGraphAuthors(page, [studioAuthor])
+    await seedPublicGraphAuthors(bobPage, [studioAuthor])
     await installExtensionSigner(page, aliceSk, alicePk)
     await installExtensionSigner(bobPage, bobSk, bobPk)
     await bobPage.addInitScript(() => {

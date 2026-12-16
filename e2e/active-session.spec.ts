@@ -3,8 +3,10 @@ import { WebSocket as WsClient } from 'ws'
 import { ACTIVE_SESSION_STORAGE_KEY, ACTIVE_SESSION_TTL_MS } from '../src/active-session'
 import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 async function mountRelayGames(page: Page, games: PublishedWasmGame[], fipsSeedUrl?: string) {
+  await seedPublicGraphAuthors(page, games.map((g) => g.author))
   const cdnRequests: string[] = []
   await page.routeWebSocket('**/*', (ws: WebSocketRoute) => {
     const url = new URL(ws.url()).href

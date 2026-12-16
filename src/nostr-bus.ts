@@ -5,6 +5,7 @@ import {
   type NostrEvent,
   type NostrFilter,
   type NostrRuntime,
+  type RuntimeBeforeParse,
   type RuntimeBeforeVerify,
   type RuntimeEventInfo,
   type RuntimeSource,
@@ -422,6 +423,7 @@ export interface QueryPublicNostrOptions {
   includeIndex?: boolean
   includeP2P?: boolean
   cache?: 'cache-first' | 'network-only' | 'cache-only'
+  beforeParse?: RuntimeBeforeParse
   beforeVerify?: RuntimeBeforeVerify
   limit?: number
   maxEvents?: number
@@ -486,6 +488,7 @@ export async function queryPublicNostr(
       isolated: true,
       sources,
       limit: options.limit,
+      beforeParse: options.beforeParse,
       beforeVerify: options.beforeVerify,
       settle: options.settle,
       onEvent: (event, info) => {
@@ -528,6 +531,7 @@ export interface SubscribePublicNostrOptions {
   includeIndex?: boolean
   includeP2P?: boolean
   cache?: 'cache-first' | 'network-only' | 'cache-only'
+  beforeParse?: RuntimeBeforeParse
   beforeVerify?: RuntimeBeforeVerify
   deadline?: number
   settle?: { sources?: number; graceMs?: number; ids?: boolean }
@@ -580,6 +584,7 @@ export function subscribePublicNostr(
       sources,
       cache: options.cache ?? 'cache-first',
       isolated: true,
+      beforeParse: options.beforeParse,
       beforeVerify: options.beforeVerify,
       deadline: options.deadline,
       settle: options.settle,

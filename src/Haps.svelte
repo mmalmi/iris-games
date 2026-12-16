@@ -22,7 +22,7 @@
   import { recordGameAction } from './playtime'
   import Icon from './Icon.svelte'
   import ProgressBar from './ProgressBar.svelte'
-  import { publisherDirectory } from './publisher-directory'
+  import { isStoreAuthorAllowed, publisherDirectory } from './publisher-directory'
   export let play: Launch
   export let close: () => void
   export let listing: Listing | undefined = undefined
@@ -121,7 +121,7 @@
           : 'This game couldn’t be found.'
         return
       }
-      if (!address.version) {
+      if (!address.version && isStoreAuthorAllowed(game.author)) {
         cacheDiscoveredListings([game])
         onListingUpdate?.(game)
       }

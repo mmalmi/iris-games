@@ -4,6 +4,7 @@ import type { Event } from 'nostr-tools/pure'
 /** Default Iris public social graph root (matches Haps, Iris Social and Iris Git). */
 export const PUBLIC_SOCIAL_ROOT = '4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0'
 export const OVERMUTE_THRESHOLD = 3
+export const MAX_VISIBLE_FOLLOW_DISTANCE = 5
 export const UNKNOWN_FOLLOW_DISTANCE = 1000
 
 const HEX_PUBKEY = /^[0-9a-f]{64}$/
@@ -324,4 +325,58 @@ export function explicitPublisherName(
   const explicit = cleanName(profile?.display_name) || cleanName(profile?.name)
   if (explicit) return explicit
   return cleanName(fallback)
+}
+
+/**
+ * Whether an author is visible in public store discovery (matches iris-social / iris-graph):
+ * - Always allows the signed-in viewer (`self`).
+ * - Always hides directly muted authors.
+ * - Allows the official store publisher (`isOfficial`) unless directly muted.
+ * - Allows the active discovery root and direct follows (unless directly muted).
+ * - Hides overmuted authors and authors beyond `MAX_VISIBLE_FOLLOW_DISTANCE` (or unreachable).
+ */
+export function isAuthorVisible(
+  relationship: PublisherRelationship,
+  isOfficial = false,
+  maxDistance = MAX_VISIBLE_FOLLOW_DISTANCE,
+): boolean {
+  if (relationship.self) return true
+  if (relationship.muted) return false
+  if (isOfficial) return true
+  if (relationship.isRoot || relationship.follows) return true
+  if (relationship.overmuted) return false
+  return relationship.distance !== null && relationship.distance <= maxDistance
+}
+
+/**
+ * Fast read-only O(1) social-graph check for pre-parse / pre-verify ingress filtering.
+ * Never allocates IDs in `graph` for unknown pubkeys.
+ */
+export function isPubkeyAllowedInGraph(
+  graph: SocialGraph | undefined,
+  pubkey: string,
+  viewer: string | null,
+  effectiveRoot: string,
+  officialAuthor?: string,
+  maxDistance = MAX_VISIBLE_FOLLOW_DISTANCE,
+): boolean {
+  if (!HEX_PUBKEY.test(pubkey)) return false
+  if (viewer !== null && pubkey === viewer) return true
+  if (!graph) {
+    return pubkey === officialAuthor || pubkey === effectiveRoot
+  }
+  const { ids } = graph.getInternalData()
+  const known = ids.has(pubkey)
+  const muteOwner = viewer ?? effectiveRoot
+  if (known && ids.has(muteOwner) && graph.isMuting(muteOwner, pubkey)) {
+    return false
+  }
+  if (officialAuthor && pubkey === officialAuthor) return true
+  if (pubkey === effectiveRoot) return true
+  if (!known) return false
+  if (ids.has(effectiveRoot) && graph.isFollowing(effectiveRoot, pubkey)) return true
+  if (viewer !== null && ids.has(viewer) && graph.isFollowing(viewer, pubkey)) return true
+  if (graph.isOvermuted(pubkey, OVERMUTE_THRESHOLD)) return false
+  const distance = graph.getFollowDistance(pubkey)
+  return distance >= 0 && distance <= maxDistance
 }

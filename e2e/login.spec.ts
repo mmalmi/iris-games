@@ -1,6 +1,7 @@
 import { HASHTREE_INDEX_ARCHIVE_AUTHOR, HASHTREE_INDEX_NAME, HASHTREE_INDEX_ROOT_KINDS } from '../src/nostr-bus'
 import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 import { expect, test, type BrowserContext } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -200,12 +201,15 @@ test('the store can invite an Iris contact without publishing anything or puttin
   const { npubEncode } = await import('nostr-tools/nip19')
   const activity = await offlineOrigins(context, baseURL!)
   const owner = generateSecretKey(),
-    friend = getPublicKey(generateSecretKey())
+    friendSk = generateSecretKey(),
+    friend = getPublicKey(friendSk)
   const starCatch = await buildPublishedWasmGame({
+    key: friendSk,
     name: 'star-catch',
     title: 'Star Catch',
     description: 'Catch stars with friends.',
   })
+  await seedPublicGraphAuthors(page, [starCatch.author])
   const list = finalizeEvent(
     { kind: 3, created_at: Math.floor(Date.now() / 1000), tags: [['p', friend, '', 'River']], content: '' },
     owner,

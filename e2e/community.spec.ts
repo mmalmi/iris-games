@@ -3,6 +3,7 @@ import { test, expect, type BrowserContext, type Page, type WebSocketRoute } fro
 import { WebSocket } from 'ws'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const field = (page: Page) => page.getByLabel('Chat message')
@@ -36,6 +37,7 @@ test('store filters locally, remembers favorites, has no public store chat, and 
     description: 'Catch falling stars in solo arcade play.',
     images: [heroShot],
   })
+  await seedPublicGraphAuthors(page, [starCatch.author])
   const unexpectedHttp: string[] = []
   await page.route(/^https:\/\/imgproxy\.iris\.to\//, (route) =>
     route.fulfill({ contentType: 'image/png', body: artworkPng }),
@@ -212,6 +214,7 @@ test('the narrow store keeps search and the featured game actions on one line', 
     description: 'Catch falling stars.',
     images: [heroShot],
   })
+  await seedPublicGraphAuthors(page, [starCatch.author])
   await page.route(/^https:\/\/imgproxy\.iris\.to\//, (route) =>
     route.fulfill({ contentType: 'image/png', body: artworkPng }),
   )

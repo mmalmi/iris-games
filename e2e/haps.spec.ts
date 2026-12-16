@@ -10,6 +10,7 @@ import { fromHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
 import { gameQuery, listingPath, manifestHash, nhashHash, playPath } from '../src/haps-address'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 // Valid 1x1 PNG bytes for mocked imgproxy artwork responses.
 const artworkPng = Buffer.from(
@@ -147,6 +148,7 @@ async function fixture(
   })
   const nhash = manifestHash(release.manifest)
   return {
+    author: event.pubkey,
     requests,
     link: gameQuery(address),
     play: playPath(address),
@@ -190,7 +192,8 @@ test('Haps Play link auto-launches, resolves only its publisher and stays on cle
 test('store automatically discovers Haps games without downloading payloads until Play, and opens local wasm-v1 folders', async ({
   page,
 }) => {
-  const { requests, play } = await fixture(page)
+  const { author, requests, play } = await fixture(page)
+  await seedPublicGraphAuthors(page, [author])
   const dir = mkdtempSync(join(tmpdir(), 'iris-wasm-local-'))
   try {
     const localFiles = makeWasmFiles({ title: 'Local Star', objective: 'Play locally.' })
@@ -223,11 +226,12 @@ test('discovered Haps listings render icon and screenshots through imgproxy with
 }) => {
   const icon = `https://cdn.iris.to/${'1a'.repeat(32)}.png`
   const shot = `https://cdn.iris.to/${'2b'.repeat(32)}.png`
-  const { requests } = await fixture(page, undefined, false, [
+  const { author, requests } = await fixture(page, undefined, false, [
     ['icon', icon],
     ['image', shot],
     ['image', 'https://untrusted.example/leak.png'],
   ])
+  await seedPublicGraphAuthors(page, [author])
   await page.goto('/?games')
   const card = page.getByRole('link', { name: 'Game', exact: true })
   await expect(card.locator('img.cover-img')).toHaveAttribute('src', /^https:\/\/imgproxy\.iris\.to\//)
@@ -257,12 +261,13 @@ test('gallery modal preloads only prev and next screenshots at lightbox size thr
   const encodeShot = (url: string) => Buffer.from(url, 'utf8').toString('base64url')
   const encodedShots = shots.map(encodeShot)
 
-  const { requests } = await fixture(
+  const { author, requests } = await fixture(
     page,
     undefined,
     false,
     shots.map((url) => ['image', url]),
   )
+  await seedPublicGraphAuthors(page, [author])
 
   const lightboxRequestsFor = (index: number) =>
     requests.filter((u) => u.includes('/rs:fit:1280:720/') && u.endsWith('/' + encodedShots[index]))
@@ -507,6 +512,7 @@ test('game listing page refreshes stale session cache on reload and auto-updates
   })
 
   // 1. Browse Store so v1.0.0 is cached in sessionStorage, then open the listing page.
+  await seedPublicGraphAuthors(page, [v1.author])
   await page.goto('/?games')
   const card = page.getByRole('link', { name: 'Star Hop', exact: true })
   await expect(card).toBeVisible()

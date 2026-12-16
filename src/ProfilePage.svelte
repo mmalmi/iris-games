@@ -31,6 +31,7 @@
   import {
     badgeDistance,
     hasSocialBadge,
+    isAuthorVisible,
     isHexPubkey,
     socialBadgeTitle,
   } from './publisher-trust'
@@ -212,10 +213,13 @@
     if (validPubkey) {
       const desc = profile?.about?.trim() || `${displayName} on Iris Games.`
       const canonical = GAMES_ORIGIN + profilePath({ author: validPubkey })
+      const authorVisible = $publisherDirectory.graphReady
+        ? isAuthorVisible(relationshipFor($publisherDirectory, validPubkey), validPubkey === shelf.author)
+        : validPubkey === shelf.author
       applyPageMeta({
         canonical,
         description: desc,
-        robots: INDEX_ROBOTS,
+        robots: authorVisible ? INDEX_ROBOTS : NOINDEX_ROBOTS,
         ogTitle: `${displayName} · Iris Games`,
         ogDescription: desc,
         ogUrl: canonical,
@@ -543,6 +547,7 @@
     max-width: 900px;
     margin: 0 auto;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 20px;
   }
 
@@ -585,6 +590,7 @@
     border-radius: 22px;
     box-shadow: inset 0 0 0 1px #ffffff12;
     padding: 22px;
+    min-width: 0;
   }
   .state-card {
     display: grid;
@@ -938,6 +944,9 @@
     .hero-top {
       flex-direction: column;
       gap: 14px;
+    }
+    .hero-copy {
+      width: 100%;
     }
     .grid {
       grid-template-columns: 1fr;

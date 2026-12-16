@@ -11,6 +11,7 @@ import {
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { WebSocket } from 'ws'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed.ts'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph.ts'
 import { gameQuery } from '../src/haps-address.ts'
 import { PUBLIC_P2P_NOSTR_KINDS } from '../src/p2p-policy.ts'
 import { buildSessionEvent } from '../src/sandbox/lobby.ts'
@@ -69,6 +70,7 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
     // Build a real wasm-v1 Haps package ("Mesh Orbit") and load every Hashtree block ONLY into the FIPS peer's store.
     const authorSk = generateSecretKey()
     const authorPk = getPublicKey(authorSk)
+    await seedPublicGraphAuthors(page, [authorPk])
     const nowSec = Math.floor(Date.now() / 1000)
     const { blocks, release, put } = await catalog(
       makeWasmFiles({ title: 'Mesh Orbit', objective: 'Discovered over P2P.' }),

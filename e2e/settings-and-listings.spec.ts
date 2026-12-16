@@ -7,6 +7,7 @@ import { listingPath } from '../src/haps-address'
 import { PLAYTIME_STORAGE_KEY } from '../src/playtime'
 import { PRESENCE_KIND, buildPresenceEvent } from '../src/presence'
 import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
@@ -78,6 +79,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
     description: 'Catch falling stars.',
     createdAt: now - 3600,
   })
+  await seedPublicGraphAuthors(page, [starCatch.author])
   const orbitKey = `${sandboxAuthor}/orbit-arena`
   const starKey = `${starCatch.author}/${starCatch.name}`
   const seededHistory = {
@@ -494,6 +496,7 @@ Play **solo** or *co-op* over FIPS.
       ['description', markdownDescription],
     ],
   })
+  await seedPublicGraphAuthors(page, [starlight.author])
 
   const external: string[] = []
   await page.routeWebSocket('**/*', (ws) => {

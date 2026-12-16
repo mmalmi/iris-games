@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { buildSessionEvent, SESSION_TAG, sessionGameKeyFromSearch } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 test('store header and modals stay anchored without layout shifts while async chunks and relay data load', async ({
   page,
@@ -14,6 +15,7 @@ test('store header and modals stay anchored without layout shifts while async ch
     description: 'Catch stars.',
     createdAt: now,
   })
+  await seedPublicGraphAuthors(page, [starCatch.author])
   const gameQuery = starCatch.legacyPlayPath.slice(1)
   const sessionEvent = finalizeEvent(
     buildSessionEvent({
@@ -132,6 +134,7 @@ test('copy buttons retain their width and sibling alignment when clicked', async
     title: 'Star Catch',
     description: 'Catch stars.',
   })
+  await seedPublicGraphAuthors(page, [starCatch.author])
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {

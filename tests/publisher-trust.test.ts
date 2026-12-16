@@ -5,6 +5,7 @@ import test from 'node:test'
 import { SocialGraph } from 'nostr-social-graph'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import {
+  MAX_VISIBLE_FOLLOW_DISTANCE,
   PUBLIC_SOCIAL_ROOT,
   badgeDistance,
   computeRelationship,
@@ -12,6 +13,8 @@ import {
   emptyRelationship,
   explicitPublisherName,
   hasSocialBadge,
+  isAuthorVisible,
+  isPubkeyAllowedInGraph,
   parseProfileEvent,
   sanitizePictureUrl,
   socialBadgeTitle,
@@ -168,4 +171,108 @@ test('profile parsing sanitizes names and restricts picture URLs to http(s)', ()
   assert.equal(sanitizePictureUrl('data:image/svg+xml,<svg/>'), '')
   assert.equal(sanitizePictureUrl('https://user:pass@example.com/a.png'), '')
   assert.equal(sanitizePictureUrl('https://example.com/a.png'), 'https://example.com/a.png')
+})
+
+test('isAuthorVisible and isPubkeyAllowedInGraph enforce social-graph visibility without growing graph IDs', async () => {
+  const viewerSk = generateSecretKey()
+  const viewer = getPublicKey(viewerSk)
+  const official = getPublicKey(generateSecretKey())
+  const hop1Sk = generateSecretKey()
+  const hop1 = getPublicKey(hop1Sk)
+  const hop2Sk = generateSecretKey()
+  const hop2 = getPublicKey(hop2Sk)
+  const hop3Sk = generateSecretKey()
+  const hop3 = getPublicKey(hop3Sk)
+  const hop4Sk = generateSecretKey()
+  const hop4 = getPublicKey(hop4Sk)
+  const hop5Sk = generateSecretKey()
+  const hop5 = getPublicKey(hop5Sk)
+  const hop6 = getPublicKey(generateSecretKey())
+  const friend2Sk = generateSecretKey()
+  const friend2 = getPublicKey(friend2Sk)
+  const friend3Sk = generateSecretKey()
+  const friend3 = getPublicKey(friend3Sk)
+  const mutedPub = getPublicKey(generateSecretKey())
+  const overmutedPub = getPublicKey(generateSecretKey())
+  const stranger = getPublicKey(generateSecretKey())
+
+  const graph = new SocialGraph(PUBLIC_SOCIAL_ROOT)
+  graph.setPprMinRankRatio(0)
+  const created_at = now()
+  graph.handleEvent(
+    [
+      finalizeEvent(
+        {
+          kind: 3,
+          created_at,
+          tags: [
+            ['p', hop1],
+            ['p', friend2],
+            ['p', friend3],
+          ],
+          content: '',
+        },
+        viewerSk,
+      ),
+      finalizeEvent({ kind: 10000, created_at, tags: [['p', mutedPub]], content: '' }, viewerSk),
+      finalizeEvent({ kind: 3, created_at, tags: [['p', hop2]], content: '' }, hop1Sk),
+      finalizeEvent({ kind: 3, created_at, tags: [['p', hop3]], content: '' }, hop2Sk),
+      finalizeEvent({ kind: 3, created_at, tags: [['p', hop4]], content: '' }, hop3Sk),
+      finalizeEvent({ kind: 3, created_at, tags: [['p', hop5]], content: '' }, hop4Sk),
+      finalizeEvent({ kind: 3, created_at, tags: [['p', hop6]], content: '' }, hop5Sk),
+      finalizeEvent({ kind: 10000, created_at, tags: [['p', overmutedPub]], content: '' }, hop1Sk),
+      finalizeEvent({ kind: 10000, created_at, tags: [['p', overmutedPub]], content: '' }, friend2Sk),
+      finalizeEvent({ kind: 10000, created_at, tags: [['p', overmutedPub]], content: '' }, friend3Sk),
+    ],
+    true,
+  )
+
+  const root = discoveryRoot(graph, viewer)
+  assert.equal(root, viewer)
+  await graph.setRoot(root)
+
+  const idsBefore = graph.getInternalData().ids.size
+  assert.equal(MAX_VISIBLE_FOLLOW_DISTANCE, 5)
+
+  const cases: Array<[string, boolean]> = [
+    [viewer, true],
+    [official, true],
+    [hop1, true],
+    [hop2, true],
+    [hop3, true],
+    [hop4, true],
+    [hop5, true],
+    [hop6, false],
+    [mutedPub, false],
+    [overmutedPub, false],
+    [stranger, false],
+  ]
+
+  for (const [pubkey, expected] of cases) {
+    const isOfficial = pubkey === official
+    const rel = computeRelationship(graph, pubkey, viewer, root)
+    assert.equal(isAuthorVisible(rel, isOfficial), expected, `isAuthorVisible mismatch for ${pubkey}`)
+    assert.equal(
+      isPubkeyAllowedInGraph(graph, pubkey, viewer, root, official),
+      expected,
+      `isPubkeyAllowedInGraph mismatch for ${pubkey}`,
+    )
+  }
+
+  // Checking strangers or unknown official keys must never allocate IDs in the bounded graph.
+  assert.equal(graph.getInternalData().ids.size, idsBefore)
+
+  // Before the graph loads, only viewer, official publisher, and active root are allowed.
+  assert.equal(isPubkeyAllowedInGraph(undefined, viewer, viewer, PUBLIC_SOCIAL_ROOT, official), true)
+  assert.equal(isPubkeyAllowedInGraph(undefined, official, null, PUBLIC_SOCIAL_ROOT, official), true)
+  assert.equal(isPubkeyAllowedInGraph(undefined, PUBLIC_SOCIAL_ROOT, null, PUBLIC_SOCIAL_ROOT, official), true)
+  assert.equal(isPubkeyAllowedInGraph(undefined, stranger, null, PUBLIC_SOCIAL_ROOT, official), false)
+
+  // Directly muting the official publisher still hides it for that viewer.
+  graph.handleEvent(
+    [finalizeEvent({ kind: 10000, created_at: created_at + 1, tags: [['p', official]], content: '' }, viewerSk)],
+    true,
+  )
+  assert.equal(isPubkeyAllowedInGraph(graph, official, viewer, root, official), false)
+  assert.equal(isAuthorVisible(computeRelationship(graph, official, viewer, root), true), false)
 })

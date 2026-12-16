@@ -41,10 +41,12 @@
     ensureGraph,
     fetchPublisherContext,
     hydrateCached,
+    isStoreAuthorAllowed,
     publisherDirectory,
     relationshipFor,
     watchPublishers,
   } from './publisher-directory'
+  import { isAuthorVisible } from './publisher-trust'
   import { shelf } from './shelf'
   import { coverStyle, formatGameTitle, mergeStoreGames, type StoreGame } from './store-catalog'
   import { formatDuration, formatLastPlayed } from './playtime'
@@ -251,8 +253,10 @@
             const current = untrack(() => fetchedListing ?? game?.listing)
             if (!current || isNewerListing(found, current)) {
               fetchedListing = found
-              cacheDiscoveredListings([found])
-              onListingUpdate?.(found)
+              if (isStoreAuthorAllowed(found.author)) {
+                cacheDiscoveredListings([found])
+                onListingUpdate?.(found)
+              }
             }
           },
           onEose() {
@@ -339,10 +343,13 @@
       const desc = resolvedGame.description || 'Play directly in your browser on Iris Games.'
       const canonical =
         GAMES_ORIGIN + listingPath({ author: resolvedGame.author, name: resolvedGame.packageName })
+      const authorVisible = $publisherDirectory.graphReady
+        ? isAuthorVisible(relationshipFor($publisherDirectory, resolvedGame.author), resolvedGame.author === shelf.author)
+        : resolvedGame.author === shelf.author
       applyPageMeta({
         canonical,
         description: desc,
-        robots: INDEX_ROBOTS,
+        robots: authorVisible ? INDEX_ROBOTS : NOINDEX_ROBOTS,
         ogTitle: `${resolvedGame.name} · Iris Games`,
         ogDescription: desc,
         ogUrl: canonical,
@@ -441,8 +448,10 @@
         if (found[0] && (!targetListing || isNewerListing(found[0], targetListing))) {
           targetListing = found[0]
           fetchedListing = found[0]
-          cacheDiscoveredListings([found[0]])
-          onListingUpdate?.(found[0])
+          if (isStoreAuthorAllowed(found[0].author)) {
+            cacheDiscoveredListings([found[0]])
+            onListingUpdate?.(found[0])
+          }
         }
         listingSynced = true
       }

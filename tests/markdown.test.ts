@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { noteEncode, npubEncode, nprofileEncode } from 'nostr-tools/nip19'
 import { plainSummary, selectGames } from '../src/haps.ts'
+import { parseProfileEvent } from '../src/publisher-trust.ts'
 import {
   collectMentionPubkeys,
   markdownImage,
@@ -192,4 +193,67 @@ test('selectGames strips Markdown for card summaries while preserving Markdown i
   assert.equal(fromHead.description, plainSummary(markdownBody, 200))
   assert.equal(fromHead.description, 'How to play Jump over hazards Press Space to dash')
   assert.equal(fromHead.about, markdownBody)
+})
+
+test('XSS probes in kind-0 profiles and kind-32267 game listings are neutralized to plain text or stripped', () => {
+  const sk = generateSecretKey()
+  const profile = parseProfileEvent({
+    kind: 0,
+    created_at: 1797411329,
+    content: JSON.stringify({
+      name: 'i73317 <img src=x onerror="window.__xv_p_name=1">',
+      display_name: 'i73317 <svg onload="window.__xv_p_dn=1"></svg>',
+      about: '<img src=x onerror="1">\n[j](javascript:window.__xv_pm_link=3)\n<iframe srcdoc="<script>1</script>"></iframe>',
+      website: 'javascript:window.__xv_p_web=1',
+      picture: 'javascript:window.__xv_p_pic=1',
+      banner: 'javascript:window.__xv_p_banner=1',
+      nip05: 'i73317@<img src=x onerror="1">',
+    }),
+  })
+  assert.ok(profile)
+  assert.equal(profile.picture, undefined)
+  assert.equal('website' in profile, false)
+  assert.equal('banner' in profile, false)
+  assert.equal('nip05' in profile, false)
+
+  const listingEv = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: 1797396861,
+      tags: [
+        ['d', 'i72100game'],
+        ['t', 'haps'],
+        ['haps_head', '1'],
+        ['t', 'iris-game'],
+        ['name', 'i72100g <img src=x onerror="window.__x_name=1">'],
+        ['summary', 'i72100g summary <img src=x onerror="window.__x_sum=1"> [s](javascript:window.__x_sum2=1)'],
+        [
+          'description',
+          'i72100g about <img src=x onerror="window.__x_desc=1">\n\n[d](javascript:window.__x_desc2=1)\n\n<svg onload="window.__x_desc3=1"></svg>\n\n## h2 i72100',
+        ],
+        ['icon', 'javascript:window.__x_icon=1'],
+        ['image', 'https://evil.example/a.png'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        description: 'i72100 head <img src=x onerror=window.__x_head=1>',
+        payload: 'htree://nhash1qqsq3vajjyhjuayrep3cn0yg9qvwuhsj69n4w25da7lpm2fxteqvc0c9yyq5hedwelazn8lra94n9rjzrtnggwaq3lnu8asl82pe6vzxe9s3a2qessgah',
+        releases: [{ version: '0.1.0', id: 'a'.repeat(64), cid: 'b'.repeat(64), target: 'iris-game-v1' }],
+      }),
+    },
+    sk,
+  )
+
+  const [game] = selectGames([listingEv])
+  assert.ok(game)
+  assert.equal(game.icon, undefined)
+  assert.deepEqual(game.images, [])
+  assert.ok(!game.description.includes('javascript:'))
+
+  const tree = parseMarkdown(game.about ?? '')
+  const nodes = flatten(tree)
+  assert.deepEqual(nodes.filter((n) => n.type === 'link'), [])
+  assert.deepEqual(nodes.filter((n) => n.type === 'image'), [])
+  assert.ok(nodes.some((n) => n.type === 'text' && n.text.includes('<img src=x')))
+  assert.ok(nodes.some((n) => n.type === 'text' && n.text.includes('<svg onload=')))
 })

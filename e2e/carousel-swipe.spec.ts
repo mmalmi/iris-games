@@ -1,11 +1,13 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 const svgFor = (color: string, label: string) =>
   `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450"><rect width="800" height="450" fill="${color}"/><text x="400" y="235" text-anchor="middle" fill="#fff" font-size="48" font-family="sans-serif">${label}</text></svg>`
 
 async function mountCarouselGames(page: Page, games: PublishedWasmGame[], shots: string[]) {
+  await seedPublicGraphAuthors(page, games.map((g) => g.author))
   const requests: string[] = []
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()

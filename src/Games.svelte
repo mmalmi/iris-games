@@ -19,6 +19,7 @@
     ensureGraph,
     fetchPublisherContext,
     hydrateCached,
+    isStoreAuthorAllowed,
     publisherDirectory,
     readSavedSelection,
     readSavedViewer,
@@ -397,15 +398,23 @@
     const pending = authors.filter((author) => !inFlightCatalogAuthors.has(author))
     if (!pending.length) return
     for (const author of pending) inFlightCatalogAuthors.add(author)
-    void fetchPublisherContext(pending, signal)
+    void fetchPublisherContext(pending, signal, { includeViewerLists: false })
       .catch(() => {})
       .finally(() => {
         for (const author of pending) inFlightCatalogAuthors.delete(author)
       })
   }
+  function pruneDisallowedListings() {
+    const allowed = discovered.filter((item) => isStoreAuthorAllowed(item.author))
+    if (allowed.length !== discovered.length) {
+      discovered = allowed
+      writeCachedListings(allowed)
+    }
+  }
   function mergeDiscoveredListings(incoming: Listing[], signal?: AbortSignal) {
-    if (!incoming.length) return
-    const { listings: merged, changed } = mergeListings(discovered, incoming)
+    const allowed = incoming.filter((item) => isStoreAuthorAllowed(item.author))
+    if (!allowed.length) return
+    const { listings: merged, changed } = mergeListings(discovered, allowed)
     if (changed) {
       discovered = merged
       writeCachedListings(merged)
@@ -413,16 +422,24 @@
     const authors = [...new Set(discovered.map((item) => item.author))]
     watchPublishers(authors)
     void ensureGraph()
-    requestCatalogProfiles(authors, signal)
+    if (changed) requestCatalogProfiles(authors, signal)
   }
   $: if (latestListing) {
     mergeDiscoveredListings([latestListing], catalogAbort?.signal)
   }
-  async function refreshCatalog(signal: AbortSignal) {
+  let refreshAbort: AbortController | undefined
+  async function refreshCatalog(signal: AbortSignal, forceNetwork = false) {
+    refreshAbort?.abort()
+    const run = new AbortController()
+    refreshAbort = run
+    const combined = AbortSignal.any([signal, run.signal])
     discovering = true
     try {
-      const found = await discoverGames(signal)
-      if (signal.aborted) return
+      const found = await discoverGames(combined, undefined, {
+        allowAuthor: isStoreAuthorAllowed,
+        ...(forceNetwork ? { cache: 'network-only' as const } : {}),
+      })
+      if (combined.aborted) return
       catalogSynced = true
       if (found.length) {
         mergeDiscoveredListings(found, signal)
@@ -430,31 +447,66 @@
     } catch {
       /* Offline or relays unavailable; keep featured and cached listings. */
     } finally {
-      if (!signal.aborted) discovering = false
+      if (refreshAbort === run) {
+        refreshAbort = undefined
+        if (!signal.aborted) discovering = false
+      }
     }
   }
   let catalogAbort: AbortController | undefined
   let peerGamesSub: { close: () => void } | undefined
   let catalogStarted = false
+  let catalogGraphReady = false
+  let lastCatalogGraphVersion = -1
+  let lastCatalogViewer: string | null = null
   function ensureCatalogStarted() {
     if (catalogStarted || linked) return
     catalogStarted = true
     catalogAbort = new AbortController()
-    const cachedAuthors = [...new Set(discovered.map((item) => item.author))]
-    if (cachedAuthors.length) {
-      watchPublishers(cachedAuthors)
-      void ensureGraph()
-      requestCatalogProfiles(cachedAuthors, catalogAbort.signal)
-    }
-    void refreshCatalog(catalogAbort.signal)
-    peerGamesSub = subscribePeerGames((incoming) => {
-      if (catalogAbort && !catalogAbort.signal.aborted) {
-        mergeDiscoveredListings(incoming, catalogAbort.signal)
+    const signal = catalogAbort.signal
+    void (async () => {
+      await hydrateCached()
+      if (signal.aborted) return
+      await ensureGraph()
+      if (signal.aborted) return
+      pruneDisallowedListings()
+      const cachedAuthors = [...new Set(discovered.map((item) => item.author))]
+      if (cachedAuthors.length) {
+        watchPublishers(cachedAuthors)
+        requestCatalogProfiles(cachedAuthors, signal)
       }
-    })
+      if (initialViewer) {
+        void fetchPublisherContext([initialViewer], signal).catch(() => {})
+      }
+      lastCatalogGraphVersion = $publisherDirectory.graphVersion
+      lastCatalogViewer = $publisherDirectory.viewer
+      catalogGraphReady = true
+      void refreshCatalog(signal)
+      peerGamesSub = subscribePeerGames(
+        (incoming) => {
+          if (catalogAbort && !catalogAbort.signal.aborted) {
+            mergeDiscoveredListings(incoming, catalogAbort.signal)
+          }
+        },
+        { allowAuthor: isStoreAuthorAllowed },
+      )
+    })()
     if ($gamePersonal.settings.p2pSharing) {
       void import('./p2p-mesh').then(({ ensureP2PMesh }) => ensureP2PMesh()).catch(() => {})
     }
+  }
+  $: if (
+    catalogGraphReady &&
+    !linked &&
+    catalogAbort &&
+    !catalogAbort.signal.aborted &&
+    ($publisherDirectory.graphVersion !== lastCatalogGraphVersion ||
+      $publisherDirectory.viewer !== lastCatalogViewer)
+  ) {
+    lastCatalogGraphVersion = $publisherDirectory.graphVersion
+    lastCatalogViewer = $publisherDirectory.viewer
+    pruneDisallowedListings()
+    void refreshCatalog(catalogAbort.signal, true)
   }
   $: {
     p2pActivity.setEnabled($gamePersonal.settings.p2pSharing)
@@ -535,6 +587,7 @@
     window.addEventListener('pageshow', onReturn)
     return () => {
       mountAbort.abort()
+      refreshAbort?.abort()
       catalogAbort?.abort()
       peerGamesSub?.close()
       peerGamesSub = undefined
@@ -608,7 +661,12 @@
     }
   }
   $: activeViewer = account?.pubkey ?? $publisherDirectory.viewer
-  $: allGames = mergeStoreGames(bundledGames, discovered, shelf.author, (author) =>
+  $: visibleDiscovered = (
+    void $publisherDirectory.graphVersion,
+    void $publisherDirectory.viewer,
+    discovered.filter((item) => isStoreAuthorAllowed(item.author))
+  )
+  $: allGames = mergeStoreGames(bundledGames, visibleDiscovered, shelf.author, (author) =>
     relationshipFor($publisherDirectory, author),
   )
   $: syncGamePersonal(activeViewer, allGames, (author) => relationshipFor($publisherDirectory, author))
