@@ -34,6 +34,7 @@
   } from './user-relations'
   import Icon from './Icon.svelte'
   import ProfileCard from './ProfileCard.svelte'
+  import StableLabel from './StableLabel.svelte'
 
   export let viewer: string | null
   export let link: string
@@ -782,9 +783,12 @@
     {/if}
     <div class="prompt">
       <p role="status">{failed ? 'Couldn’t find your public follows.' : 'People you follow on Iris'}</p>
-      <button type="button" class="load-btn" onclick={load} disabled={busy}
-        >{busy ? 'Loading…' : failed ? 'Try again' : 'Load friends'}</button
-      >
+      <button type="button" class="load-btn" onclick={load} disabled={busy}>
+        <StableLabel
+          active={busy ? 'Loading…' : failed ? 'Try again' : 'Load friends'}
+          states={['Load friends', 'Loading…', 'Try again']}
+        />
+      </button>
     </div>
     {#if quickPeople.length}
       <div class="people">

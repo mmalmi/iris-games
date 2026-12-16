@@ -21,6 +21,7 @@
   import OverlayAlerts from '../OverlayAlerts.svelte'
   import ProgressBar from '../ProgressBar.svelte'
   import Publisher from '../Publisher.svelte'
+  import StableLabel, { type StableLabelState } from '../StableLabel.svelte'
   import Live from '../live/Live.svelte'
   import Profile from '../live/Profile.svelte'
   import { gameLibrary, listingHref } from '../entries'
@@ -161,6 +162,14 @@
   } from './escape'
 
   export let bundle: PreparedSandbox
+  const overlayAcceptFriendStates = ['Accept', 'Accepting…'] as const
+  const overlayFriendStates: readonly StableLabelState[] = [
+    { label: 'Add friend', icon: 'plus' },
+    { label: 'Sending…', icon: 'plus' },
+    { label: 'Request sent' },
+  ]
+  const overlayMicStates = ['Mic', 'Mic (V)', 'Mic on'] as const
+  const refreshSessionsStates = ['Refresh', 'Checking…'] as const
   export let minimized = false
   export let updateLabel = ''
   export let showFloatingUpdate = false
@@ -3263,8 +3272,14 @@
             type="button"
             class="mini-btn accent"
             data-testid="overlay-accept-friend"
-            disabled={friendBusy.has(p.pubkey)} onclick={() => runFriendAction(p.pubkey, true)}>Accept</button
+            disabled={friendBusy.has(p.pubkey)}
+            onclick={() => runFriendAction(p.pubkey, true)}
           >
+            <StableLabel
+              active={friendBusy.has(p.pubkey) ? 'Accepting…' : 'Accept'}
+              states={overlayAcceptFriendStates}
+            />
+          </button>
           <button
             type="button"
             class="mini-btn"
@@ -3274,17 +3289,26 @@
       {:else if reqState === 'friends'}
         <span class="mini-tag" data-testid="overlay-friends-badge">Friends</span>
       {:else if reqState === 'sent'}
-        <span class="mini-tag muted" data-testid="overlay-request-sent">Request sent</span>
+        <span class="mini-tag muted friend-status" data-testid="overlay-request-sent">
+          <StableLabel active="Request sent" states={overlayFriendStates} iconSize={15} />
+        </span>
       {:else if p.pubkey === effectiveViewer}
         <span class="mini-tag muted">Your profile</span>
       {:else if net instanceof SandboxNet}
         <button
           type="button"
-          class="mini-btn"
+          class="mini-btn friend-action"
           data-testid="overlay-add-friend"
           title="Send a private friend request"
-          disabled={friendBusy.has(p.pubkey)} onclick={() => runFriendAction(p.pubkey)}><Icon name="plus" size={15} />Add friend</button
+          disabled={friendBusy.has(p.pubkey)}
+          onclick={() => runFriendAction(p.pubkey)}
         >
+          <StableLabel
+            active={friendBusy.has(p.pubkey) ? 'Sending…' : 'Add friend'}
+            states={overlayFriendStates}
+            iconSize={15}
+          />
+        </button>
       {/if}
     </div>
   {/each}
@@ -3407,7 +3431,11 @@
           {#if worldLink || inviteUrl}
             <button onclick={worldLink ? copyWorldLink : copyInvite}>
               <Icon name="copy" size={18} />
-              <CopyLabel copied={worldLink ? worldCopied : inviteCopied} label={worldLink ? 'Copy world link' : 'Copy invite'} />
+              <CopyLabel
+                align="start"
+                copied={worldLink ? worldCopied : inviteCopied}
+                label={worldLink ? 'Copy world link' : 'Copy invite'}
+              />
             </button>
           {/if}
           <button aria-label="Controls" aria-keyshortcuts="C" onclick={openControlsModal}>
@@ -3510,7 +3538,7 @@
           aria-label={updatingVersion ? 'Updating game' : updateLabel}
           onclick={onApplyUpdate}
         >
-          {updatingVersion ? 'Updating…' : updateLabel}
+          <StableLabel active={updatingVersion ? 'Updating…' : updateLabel} states={[updateLabel, 'Updating…']} />
         </button>
       </div>
     {/if}
@@ -3546,7 +3574,12 @@
           onclick={toggleSessionVoiceSpeak}
         >
           <Icon name={voiceSpeakSetting ? 'mic' : 'micOff'} size={18} />
-          <span>{voiceSpeakSetting ? (micMode === 'ptt' ? 'Mic (V)' : 'Mic on') : 'Mic'}</span>
+          <span class="util-label">
+            <StableLabel
+              active={voiceSpeakSetting ? (micMode === 'ptt' ? 'Mic (V)' : 'Mic on') : 'Mic'}
+              states={overlayMicStates}
+            />
+          </span>
         </button>
         <button
           class="utility"
@@ -4184,7 +4217,7 @@
         <div class="sessions-head">
           <span class="sublabel">Open {bundle.spec.title} worlds</span>
           <button class="link-btn refresh-btn" disabled={loadingSessions} onclick={refreshOpenSessions}>
-            {loadingSessions ? 'Checking…' : 'Refresh'}
+            <StableLabel active={loadingSessions ? 'Checking…' : 'Refresh'} states={refreshSessionsStates} />
           </button>
         </div>
         {#if loadingSessions && !rankedOpenSessions.length}
@@ -4888,6 +4921,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    min-height: 44px;
+    box-sizing: border-box;
     padding: 4px 10px;
     border-radius: 12px;
     background: #ffffff0c;
@@ -4938,10 +4973,14 @@
     flex: none;
   }
   .mini-btn {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex: none;
     border: 1px solid #ffffff24;
     border-radius: 999px;
-    padding: 5px 10px;
+    padding: 0 10px;
     background: #ffffff14;
     color: white;
     font-weight: 600;
@@ -4949,6 +4988,7 @@
     gap: 4px;
     font-size: 13px;
     cursor: pointer;
+    white-space: nowrap;
   }
   .mini-btn:not(.accent):hover {
     background: #ffffff28;
@@ -4970,6 +5010,19 @@
   .mini-tag.muted {
     background: #ffffff12;
     color: #b9bdd4;
+  }
+  .mini-tag.friend-status {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 36px;
+    padding: 0 10px;
+    border: 1px solid transparent;
+    gap: 4px;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
   }
   @media (min-width: 880px) and (min-height: 530px) {
     .bar.behind {

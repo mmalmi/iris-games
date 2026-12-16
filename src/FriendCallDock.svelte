@@ -3,6 +3,7 @@
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
+  import StableLabel from './StableLabel.svelte'
   import {
     acceptFriendCall,
     attachFriendCallCanvas,
@@ -273,7 +274,7 @@
             onpointercancel={onPttUp}
             onlostpointercapture={onPttUp}
           >
-            {$mediaIndicator.pttHeld ? 'Talking' : 'Hold V'}
+            <StableLabel active={$mediaIndicator.pttHeld ? 'Talking' : 'Hold V'} states={['Hold V', 'Talking']} />
           </button>
         {/if}
         <button
@@ -305,7 +306,7 @@
             title={micMode === 'ptt' ? 'Switch to Always on mic' : 'Switch to Push to talk'}
             onclick={() => setMicMode(micMode === 'ptt' ? 'open' : 'ptt')}
           >
-            {micMode === 'ptt' ? 'PTT' : 'Open'}
+            <StableLabel active={micMode === 'ptt' ? 'PTT' : 'Open'} states={['PTT', 'Open']} />
           </button>
         {/if}
         <button

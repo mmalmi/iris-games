@@ -51,6 +51,7 @@
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
   import ProfileConnections from './ProfileConnections.svelte'
+  import StableLabel from './StableLabel.svelte'
   import { directoryRelays } from './relays'
   import {
     createGamesTipSigner,
@@ -123,6 +124,7 @@
   }: Props = $props()
 
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
+  const followButtonStates = ['Follow', 'Updating…', 'Following'] as const
 
   const initialPk = untrack(() => (pubkey && isHexPubkey(pubkey) ? pubkey : null))
   const initialProfileCache = initialPk ? readProfileCache(initialPk) : undefined
@@ -449,19 +451,37 @@
               <button
                 type="button"
                 class={following ? 'secondary' : 'primary'}
+                data-testid="profile-page-follow"
+                aria-busy={followPending}
                 disabled={followPending}
                 onclick={handleToggleFollow}
               >
-                <CopyLabel copied={following} label="Follow" copiedLabel="Following" />
+                <StableLabel
+                  active={followPending ? 'Updating…' : following ? 'Following' : 'Follow'}
+                  states={followButtonStates}
+                />
               </button>
               {#if viewer}
                 <button
                   type="button"
-                  class="secondary"
+                  class="secondary fav-action-btn"
+                  class:active={favorite}
+                  data-testid="profile-page-favorite"
                   aria-pressed={favorite}
                   onclick={handleToggleFavorite}
                 >
-                  <FavoriteStar {favorite} />
+                  <svg
+                    class="fav-icon"
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill={favorite ? 'currentColor' : 'none'}
+                    stroke="currentColor"
+                    stroke-width="2"
+                    aria-hidden="true"
+                  >
+                    <path d="m12 3 2.78 5.63L21 9.54l-4.5 4.39L17.56 20 12 17.08 6.44 20l1.06-6.07L3 9.54l6.22-.91Z" />
+                  </svg>
                   <CopyLabel copied={favorite} label="Favorite" copiedLabel="Favorited" />
                 </button>
               {/if}
@@ -542,11 +562,14 @@
             </div>
           {/if}
 
-          {#if actionError}
-            <p class="status err" role="alert">{actionError}</p>
-          {:else if actionNotice}
-            <p class="status" role="status">{actionNotice}</p>
-          {/if}
+          <p
+            class="status"
+            class:err={Boolean(actionError)}
+            role={actionError ? 'alert' : actionNotice ? 'status' : undefined}
+            aria-hidden={!actionError && !actionNotice ? 'true' : undefined}
+          >
+            {actionError || actionNotice}
+          </p>
         </div>
       </div>
 
@@ -734,6 +757,9 @@
     box-shadow: inset 0 0 0 1px #ffffff12;
     padding: 22px;
     min-width: 0;
+  }
+  .profile-hero {
+    padding-bottom: 12px;
   }
   .state-card {
     display: grid;
@@ -930,13 +956,26 @@
   .secondary:hover:not(:disabled) {
     background: #ffffff1f;
   }
+  .fav-action-btn .fav-icon {
+    flex: none;
+  }
+  .fav-action-btn.active {
+    color: #f3c14b;
+    background: #e2a51d20;
+    box-shadow: inset 0 0 0 1px #e2a51d4d;
+  }
+  .fav-action-btn.active:hover:not(:disabled) {
+    background: #e2a51d30;
+  }
   .primary:disabled,
   .secondary:disabled {
     opacity: 0.6;
     cursor: wait;
   }
   .status {
-    margin: 4px 0 0;
+    margin: 0;
+    min-height: 19px;
+    line-height: 19px;
     font-size: 13px;
     color: var(--soft);
   }
@@ -1106,6 +1145,9 @@
     .state-card {
       padding: 16px;
       border-radius: 18px;
+    }
+    .profile-hero {
+      padding-bottom: 8px;
     }
     .hero-top {
       flex-direction: column;

@@ -27,6 +27,7 @@
   import { onDestroy, onMount } from 'svelte'
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
+  import StableLabel from './StableLabel.svelte'
   import { appAssetPath } from './site-links'
   import { friendChatStore } from './friend-chat'
   import { gamePersonal } from './game-linear-store'
@@ -311,7 +312,7 @@
             onclick={onApplyUpdate}
           >
             <Icon name="reset" size={14} />
-            <span>{updatingVersion ? 'Updating…' : updateLabel}</span>
+            <StableLabel active={updatingVersion ? 'Updating…' : updateLabel} states={[updateLabel, 'Updating…']} />
             {#if pointerLocked && !touchMode && !updatingVersion}<kbd>Shift+Tab</kbd>{/if}
           </button>
           {#if onDismissUpdate && !updatingVersion}

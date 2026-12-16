@@ -6,6 +6,7 @@
   import Icon from './Icon.svelte'
   import ProfileEditor from './ProfileEditor.svelte'
   import Publisher from './Publisher.svelte'
+  import StableLabel from './StableLabel.svelte'
   import { gameLibrary, listingHref as buildListingHref, profileHref } from './entries'
   import { NATIVE_ANDROID_APP_URL, NATIVE_DESKTOP_APP_URL } from './site-links'
   import { publisherDirectory, relationshipFor } from './publisher-directory'
@@ -737,7 +738,9 @@
                 class="ghost-btn"
                 disabled={micListBusy}
                 onclick={revealMicNames}
-              >{micListBusy ? 'Checking…' : 'Show names'}</button>
+              >
+                <StableLabel active={micListBusy ? 'Checking…' : 'Show names'} states={['Show names', 'Checking…']} />
+              </button>
             {/if}
           </div>
         </div>

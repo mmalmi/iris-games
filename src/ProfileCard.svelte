@@ -7,6 +7,7 @@
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
   import ProfileConnections from './ProfileConnections.svelte'
+  import StableLabel, { type StableLabelState } from './StableLabel.svelte'
   import { profileHref } from './entries'
   import { chatAddress } from './friends'
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
@@ -71,6 +72,13 @@
   }: Props = $props()
 
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
+  const followButtonStates = ['Follow', 'Updating…', 'Following'] as const
+  const acceptFriendStates = ['Accept', 'Accepting…'] as const
+  const friendActionStates: readonly StableLabelState[] = [
+    { label: 'Add friend', icon: 'friends' },
+    { label: 'Sending…', icon: 'friends' },
+    { label: 'Request sent' },
+  ]
 
   let dialog = $state<HTMLDialogElement | undefined>(undefined)
   let actionError = $state('')
@@ -401,8 +409,10 @@
                 class="req-accept"
                 disabled={friendBusy}
                 data-testid="profile-accept-friend"
-                onclick={handleAcceptFriendReq}>{friendBusy ? 'Accepting…' : 'Accept'}</button
+                onclick={handleAcceptFriendReq}
               >
+                <StableLabel active={friendBusy ? 'Accepting…' : 'Accept'} states={acceptFriendStates} />
+              </button>
               {#if onIgnoreFriendRequest}
                 <button
                   type="button"
@@ -441,11 +451,16 @@
               title="Send a private friend request"
               onclick={handleSendFriendReq}
             >
-              <Icon name="friends" size={16} />
-              {friendBusy ? 'Sending…' : 'Add friend'}
+              <StableLabel
+                active={friendBusy ? 'Sending…' : 'Add friend'}
+                states={friendActionStates}
+                iconSize={16}
+              />
             </button>
           {:else if effectiveFriendState === 'sent'}
-            <span class="req-sent-chip" data-testid="profile-friend-sent">Request sent</span>
+            <span class="req-sent-chip" data-testid="profile-friend-sent">
+              <StableLabel active="Request sent" states={friendActionStates} iconSize={16} />
+            </span>
           {/if}
 
           <button
@@ -458,7 +473,10 @@
             title={viewer ? (following ? 'Unfollow publicly' : 'Follow publicly') : 'Sign in to follow'}
             onclick={handleToggleFollow}
           >
-            {followPending ? 'Updating…' : following ? 'Following' : 'Follow'}
+            <StableLabel
+              active={followPending ? 'Updating…' : following ? 'Following' : 'Follow'}
+              states={followButtonStates}
+            />
           </button>
 
           {#if canDirectMessage}
@@ -703,8 +721,8 @@
     gap: 6px;
   }
   .req-accept,
-  .req-ignore,
-  .add-friend-btn {
+  .req-ignore {
+    box-sizing: border-box;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -715,7 +733,8 @@
     font: inherit;
     font-size: 13px;
     font-weight: 600;
-    padding: 6px 12px;
+    height: 32px;
+    padding: 0 12px;
   }
   .req-accept {
     background: #d5ff78;
@@ -725,26 +744,36 @@
     background: #ffffff14;
     color: #d6dcf5;
   }
-  .add-friend-btn {
-    height: 36px;
-    min-width: 112px;
+  .card .actions .add-friend-btn,
+  .card .actions .req-sent-chip {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 38px;
     padding: 0 13px;
+    border-radius: 999px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    flex: none;
+    white-space: nowrap;
+  }
+  .card .actions .add-friend-btn {
+    cursor: pointer;
     background: #d5ff7820;
     color: #d5ff78;
     border: 1px solid #d5ff7844;
   }
-  .add-friend-btn:hover:not(:disabled) {
+  .card .actions .add-friend-btn:hover:not(:disabled) {
     background: #d5ff7832;
   }
-  .req-sent-chip {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 36px;
-    min-width: 112px;
-    padding: 0 12px;
-    border-radius: 999px;
-    font-size: 13px;
+  .card .actions .add-friend-btn:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+  .card .actions .req-sent-chip {
     color: #b9bdd4;
     background: #ffffff0e;
     border: 1px solid #ffffff1a;
@@ -806,15 +835,17 @@
     color: #fff;
   }
 
-  .actions {
+  .card .actions {
     display: flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    margin-top: 0;
   }
-  .fav-btn,
-  .follow-btn,
-  .msg-btn {
+  .card .actions .fav-btn,
+  .card .actions .follow-btn,
+  .card .actions .msg-btn {
+    box-sizing: border-box;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -829,65 +860,66 @@
     text-decoration: none;
     transition: background 0.14s, color 0.14s, filter 0.14s;
   }
-  .fav-btn {
+  .card .actions .fav-btn {
     width: 38px;
     padding: 0;
     background: #ffffff12;
     color: #b7bad8;
     flex: none;
   }
-  .fav-btn:hover {
+  .card .actions .fav-btn:hover {
     background: #ffffff20;
     color: #fff;
   }
-  .fav-btn.active {
+  .card .actions .fav-btn.active {
     background: #e2a51d24;
     color: #f3c14b;
     box-shadow: inset 0 0 0 1px #e2a51d55;
   }
 
-  .follow-btn {
+  .card .actions .follow-btn {
     padding: 0 16px;
     background: #d5ff78;
     color: #131c0a;
     flex: 1;
     min-width: 96px;
   }
-  .follow-btn:hover:not(:disabled) {
+  .card .actions .follow-btn:hover:not(:disabled) {
     filter: brightness(1.06);
   }
-  .follow-btn.following {
+  .card .actions .follow-btn.following {
     background: #ffffff14;
     color: #f0f2ff;
     box-shadow: inset 0 0 0 1px #ffffff20;
   }
-  .follow-btn.following:hover:not(:disabled) {
+  .card .actions .follow-btn.following:hover:not(:disabled) {
     background: #ffffff22;
   }
-  .follow-btn:disabled {
+  .card .actions .follow-btn:disabled {
     opacity: 0.6;
     cursor: wait;
   }
 
-  .msg-btn {
+  .card .actions .msg-btn {
     min-width: 108px;
     padding: 0 15px;
     background: #ffffff14;
     color: #f0f2ff;
     white-space: nowrap;
   }
-  .msg-btn:hover {
+  .card .actions .msg-btn:hover {
     background: #ffffff24;
   }
-  .msg-btn.primary {
+  .card .actions .msg-btn.primary {
     background: #d5ff7822;
     color: #d5ff78;
     box-shadow: inset 0 0 0 1px #d5ff7852;
   }
-  .msg-btn.primary:hover {
+  .card .actions .msg-btn.primary:hover {
     background: #d5ff7834;
   }
-  .edit-profile-btn {
+  .card .actions .edit-profile-btn {
+    box-sizing: border-box;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -904,7 +936,7 @@
     color: #101125;
     transition: filter 0.14s;
   }
-  .edit-profile-btn:hover {
+  .card .actions .edit-profile-btn:hover {
     filter: brightness(1.06);
   }
   .editor-panel {

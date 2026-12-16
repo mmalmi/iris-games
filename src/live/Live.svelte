@@ -10,6 +10,7 @@
   } from '../notifications'
   import CopyLabel from '../CopyLabel.svelte'
   import Icon from '../Icon.svelte'
+  import StableLabel from '../StableLabel.svelte'
   import Chat from './Chat.svelte'
   import Profile from './Profile.svelte'
   import { gameLibrary } from '../entries'
@@ -348,7 +349,11 @@
     onclick={show}
   >
     <Icon name="live" size={showLabel ? 18 : 21} />
-    {#if showLabel}<span class="stream-label">{streaming ? 'Live' : 'Stream'}</span>{/if}
+    {#if showLabel}
+      <span class="stream-label">
+        <StableLabel active={streaming ? 'Live' : 'Stream'} states={['Stream', 'Live']} />
+      </span>
+    {/if}
     {#if unread || issue}<i></i>{/if}
   </button>
   <dialog
@@ -389,7 +394,10 @@
           onclick={toggleMic}
         >
           <Icon name={micEnabled ? 'mic' : 'micOff'} size={17} />
-          <span>{micEnabled ? (micLive ? 'Mic live' : 'Mic (hold V)') : 'Mic off'}</span>
+          <StableLabel
+            active={micEnabled ? (micLive ? 'Mic live' : 'Mic (hold V)') : 'Mic off'}
+            states={['Mic off', 'Mic (hold V)', 'Mic live']}
+          />
         </button>
         <button
           type="button"
@@ -400,7 +408,7 @@
           onclick={toggleCamera}
         >
           <Icon name={camEnabled ? 'camera' : 'cameraOff'} size={17} />
-          <span>{camEnabled ? 'Cam on' : 'Cam off'}</span>
+          <StableLabel active={camEnabled ? 'Cam on' : 'Cam off'} states={['Cam off', 'Cam on']} />
         </button>
       </div>
       {#if micEnabled}
@@ -469,7 +477,10 @@
           onclick={toggleMic}
         >
           <Icon name={micEnabled ? 'mic' : 'micOff'} size={17} />
-          <span>{micEnabled ? (micLive ? 'Mic live' : 'Mic (hold V)') : 'Add mic'}</span>
+          <StableLabel
+            active={micEnabled ? (micLive ? 'Mic live' : 'Mic (hold V)') : 'Add mic'}
+            states={['Add mic', 'Mic (hold V)', 'Mic live']}
+          />
         </button>
         <button
           type="button"
@@ -480,7 +491,7 @@
           onclick={toggleCamera}
         >
           <Icon name={camEnabled ? 'camera' : 'cameraOff'} size={17} />
-          <span>{camEnabled ? 'Cam on' : 'Add cam'}</span>
+          <StableLabel active={camEnabled ? 'Cam on' : 'Add cam'} states={['Add cam', 'Cam on']} />
         </button>
       </div>
       {#if micEnabled}
@@ -613,7 +624,7 @@
   }
   .media-bar {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
     margin: 12px 0 8px;
   }

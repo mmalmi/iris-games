@@ -8,6 +8,7 @@
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
+  import StableLabel from './StableLabel.svelte'
   import {
     MAX_PROFILE_ABOUT_LENGTH,
     MAX_PROFILE_NAME_LENGTH,
@@ -31,6 +32,8 @@
 
   const editorId = `iris-profile-editor-${++nextEditorId}`
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
+  const uploadStates = ['Upload', 'Uploading…', '100%'] as const
+  const saveStates = ['Save profile', 'Saving…'] as const
 
   let baseEvent = $state.raw<Event | null>(null)
   let loading = $state(false)
@@ -330,7 +333,7 @@
               onclick={() => fileInput?.click()}
             >
               <Icon name="upload" size={15} />
-              <span>{uploadLabel}</span>
+              <StableLabel active={uploadLabel} states={uploadStates} />
             </button>
           </div>
           {#if uploadError}
@@ -391,7 +394,7 @@
             aria-busy={saving}
             disabled={!canSubmit}
           >
-            {saving ? 'Saving…' : 'Save profile'}
+            <StableLabel active={saving ? 'Saving…' : 'Save profile'} states={saveStates} />
           </button>
         </div>
       </div>
@@ -511,13 +514,15 @@
     opacity: 0.6;
   }
 
-  .upload-btn,
-  .save-btn,
-  .cancel-btn {
+  .profile-editor .upload-btn,
+  .profile-editor .actions .save-btn,
+  .profile-editor .actions .cancel-btn {
+    box-sizing: border-box;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
+    height: 40px;
     min-height: 40px;
     padding: 0 14px;
     border-radius: 12px;
@@ -529,22 +534,22 @@
     white-space: nowrap;
     flex: 0 0 auto;
   }
-  .upload-btn {
+  .profile-editor .upload-btn {
     background: #ffffff10;
     color: #f3f5ff;
   }
-  .upload-btn:hover:not(:disabled) {
+  .profile-editor .upload-btn:hover:not(:disabled) {
     background: #ffffff1c;
   }
-  .cancel-btn {
+  .profile-editor .actions .cancel-btn {
     border-radius: 999px;
     background: #ffffff0e;
     color: #e4e7f7;
   }
-  .cancel-btn:hover:not(:disabled) {
+  .profile-editor .actions .cancel-btn:hover:not(:disabled) {
     background: #ffffff1a;
   }
-  .save-btn {
+  .profile-editor .actions .save-btn {
     border-radius: 999px;
     border-color: transparent;
     background: #d5ff78;
@@ -552,7 +557,7 @@
     font-weight: 660;
     padding: 0 18px;
   }
-  .save-btn:hover:not(:disabled) {
+  .profile-editor .actions .save-btn:hover:not(:disabled) {
     filter: brightness(1.06);
   }
   button:disabled {
@@ -576,10 +581,11 @@
     font-size: 13px;
     color: #9da2be;
   }
-  .actions {
+  .profile-editor .actions {
     display: flex;
     align-items: center;
     gap: 8px;
+    margin-top: 0;
     margin-left: auto;
   }
 

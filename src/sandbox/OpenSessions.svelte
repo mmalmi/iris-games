@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import Icon from '../Icon.svelte'
   import Publisher from '../Publisher.svelte'
+  import StableLabel from '../StableLabel.svelte'
   import {
     ensureGraph,
     fetchPublisherContext,
@@ -138,7 +139,7 @@
     <h2>Open sessions</h2>
     <div class="actions">
       <button class="refresh-btn" aria-label="Refresh sessions" disabled={busy} onclick={start}>
-        {busy ? '…' : 'Refresh'}
+        <StableLabel active={busy ? '…' : 'Refresh'} states={['Refresh', '…']} />
       </button>
       <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
     </div>

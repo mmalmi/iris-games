@@ -31,6 +31,7 @@
   import { onDestroy, onMount, tick } from 'svelte'
   import Icon from './Icon.svelte'
   import Publisher from './Publisher.svelte'
+  import StableLabel from './StableLabel.svelte'
   import { listAudioInputDevices, type AudioInputDevice } from './media-devices'
   import { publisherDirectory } from './publisher-directory'
 
@@ -161,7 +162,10 @@
         onclick={onToggleVoiceSpeak}
       >
         <Icon name={voiceSpeak ? 'mic' : 'micOff'} size={15} />
-        <span>{voiceSpeak ? (micMode === 'ptt' ? 'Mic (hold V)' : 'Mic on') : 'Mic off'}</span>
+        <StableLabel
+          active={voiceSpeak ? (micMode === 'ptt' ? 'Mic (hold V)' : 'Mic on') : 'Mic off'}
+          states={['Mic off', 'Mic (hold V)', 'Mic on']}
+        />
       </button>
     {/if}
     {#if onToggleVoiceListen}
@@ -173,7 +177,7 @@
         onclick={onToggleVoiceListen}
       >
         <Icon name={voiceListen ? 'headphones' : 'headphonesOff'} size={15} />
-        <span>{voiceListen ? 'Listening' : 'Voice muted'}</span>
+        <StableLabel active={voiceListen ? 'Listening' : 'Voice muted'} states={['Listening', 'Voice muted']} />
       </button>
     {/if}
   </div>
@@ -305,7 +309,8 @@
     margin-top: 10px;
   }
   .voice-btn {
-    flex: 1;
+    flex: 1 1 0;
+    min-width: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;

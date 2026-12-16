@@ -5,6 +5,7 @@
   import { CREATE_META, CREATE_TITLE, applyPageMeta } from './seo'
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
+  import StableLabel from './StableLabel.svelte'
 
   export let opening = false
   export let error = ''
@@ -91,7 +92,7 @@
         disabled={opening}
       >
         <Icon name="folder" size={17} />
-        {opening ? 'Opening…' : 'Open game folder'}
+        <StableLabel active={opening ? 'Opening…' : 'Open game folder'} states={['Open game folder', 'Opening…']} />
       </button>
       {#if error}<p class="folder-error" role="alert">{error}</p>{/if}
     </div>
