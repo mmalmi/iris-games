@@ -108,6 +108,8 @@ final class PlayerView: NSView {
   private var captured = false
   private var wantsPointerLock = false
   private var menuDown = false
+  private var ignoredPadKeys: UInt64 = 0
+  private var ignoredTriggers: UInt32 = 0
   private var nextStatus = 0.0
   private var inputWords = [UInt32](repeating: 0, count: 32)
   var game: Game!
@@ -117,21 +119,31 @@ final class PlayerView: NSView {
   var onStatus: ((Multiplayer) -> Void)?
   var playing = true {
     didSet {
-      if !playing { clearInput() }
+      if !playing {
+        clearInput()
+      } else {
+        let pad = Gamepad(fps: game?.manifest.pointerLock == true)
+        menuDown = pad.menu
+        // A button used to dismiss the overlay belongs to it until released.
+        ignoredPadKeys = pad.keys
+        ignoredTriggers = pad.buttons
+        previousPad = 0
+        previousTriggers = 0
+      }
       updateFocus(window?.isKeyWindow == true)
     }
   }
   var online = false
   var muted = false { didSet { audio?.mainMixerNode.outputVolume = muted ? 0 : 0.4 } }
   var mouseSensitivity: Float = 1
-  struct Peer: Decodable, Identifiable {
+  struct Peer: Decodable, Identifiable, Equatable {
     let peerId: Int
     let name: String
     let pubkey: String?
     let isHost: Bool
     var id: Int { peerId }
   }
-  struct Multiplayer: Decodable {
+  struct Multiplayer: Decodable, Equatable {
     let detail, invite, access, worldMode: String
     let connected, listed, world: Bool
     let peers, maxPlayers, role: Int
@@ -268,7 +280,7 @@ final class PlayerView: NSView {
     }
   }
   override func keyDown(with e: NSEvent) {
-    if e.isARepeat { return }
+    guard playing, !e.isARepeat else { return }
     if e.keyCode == 103 {
       window?.toggleFullScreen(nil)
       return
@@ -290,6 +302,7 @@ final class PlayerView: NSView {
     if let n = physicalKeys[e.keyCode] { held &= ~(1 << n) }
   }
   override func flagsChanged(with e: NSEvent) {
+    guard playing else { return }
     // AppKit sends both Caps Lock toggles as modifier changes.
     if e.keyCode == 57 { pressed |= 1 << 55 }
     for (flag, bit) in [(NSEvent.ModifierFlags.shift, 5), (.control, 6)] {
@@ -318,22 +331,25 @@ final class PlayerView: NSView {
   }
   override func mouseUp(with e: NSEvent) { buttons &= ~1 }
   override func rightMouseDown(with e: NSEvent) {
+    guard playing else { return }
     move(e)
     buttons |= 2
     clicked |= 2
   }
   override func rightMouseUp(with e: NSEvent) { buttons &= ~2 }
   override func otherMouseDown(with e: NSEvent) {
+    guard playing else { return }
     move(e)
     buttons |= 4
     clicked |= 4
   }
   override func otherMouseUp(with e: NSEvent) { buttons &= ~4 }
-  override func scrollWheel(with e: NSEvent) { wheel -= Float(e.scrollingDeltaY) }
+  override func scrollWheel(with e: NSEvent) { if playing { wheel -= Float(e.scrollingDeltaY) } }
   override func mouseMoved(with e: NSEvent) { move(e) }
   override func mouseDragged(with e: NSEvent) { move(e) }
   override func rightMouseDragged(with e: NSEvent) { move(e) }
   private func move(_ e: NSEvent) {
+    guard playing else { return }
     point = convert(e.locationInWindow, from: nil)
     if captured || buttons != 0 {
       dx += Float(e.deltaX)
@@ -362,7 +378,11 @@ final class PlayerView: NSView {
       let data = Data(takeString(iris_status(player)).utf8)
       if let status = try? JSONDecoder().decode(Multiplayer.self, from: data) { onStatus?(status) }
     }
-    let pad = Gamepad(fps: game.manifest.pointerLock)
+    var pad = Gamepad(fps: game.manifest.pointerLock)
+    ignoredPadKeys &= pad.keys
+    ignoredTriggers &= pad.buttons
+    pad.keys &= ~ignoredPadKeys
+    pad.buttons &= ~ignoredTriggers
     if active && pad.menu && !menuDown {
       menuDown = true
       onMenu?()

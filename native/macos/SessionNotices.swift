@@ -1,0 +1,154 @@
+import AppKit
+import SwiftUI
+
+private struct Notice: View {
+  let text: String
+  let icon: String
+  var detail: String?
+  var activate: (() -> Void)?
+  var unpin: (() -> Void)?
+
+  var body: some View {
+    HStack(spacing: 12) {
+      Image(systemName: icon).font(.system(size: 17, weight: .semibold))
+        .foregroundStyle(overlayAccent)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(text).font(.system(size: 14, weight: .bold, design: .rounded))
+        if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(.secondary) }
+      }
+      .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+      if let activate, let unpin {
+        Button(action: activate) {
+          Image(systemName: "arrow.up.forward.app.fill").frame(width: 26, height: 32)
+        }
+        .help("Return to game").accessibilityLabel("Return to game")
+        Button(action: unpin) { Image(systemName: "xmark").frame(width: 26, height: 32) }
+          .help("Unpin").accessibilityLabel("Unpin")
+      }
+    }
+    .buttonStyle(.plain)
+    .foregroundStyle(.white)
+    .padding(.horizontal, 16)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(Color(red: 0.092, green: 0.098, blue: 0.17), in: RoundedRectangle(cornerRadius: 15))
+    .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(.white.opacity(0.13)))
+  }
+}
+
+private final class NoticeView: NSHostingView<Notice> {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { rootView.unpin != nil }
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    rootView.unpin == nil ? nil : super.hitTest(point)
+  }
+}
+
+// The temporary notice never takes focus, consumes clicks or displays a remote
+// name or an invitation on another desktop. Only an explicitly pinned panel is interactive.
+final class SessionNotices {
+  private var toast: NoticeView?
+  private var panel: NSPanel?
+  private var dismissal: DispatchWorkItem?
+  private var lastJoin = -Double.infinity
+
+  func update(
+    _ session: GameSession, previous: PlayerView.Multiplayer?, in window: NSWindow,
+    notify: Bool
+  ) {
+    guard let status = session.status else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    if notify, status.connected, let previous, previous.connected,
+      status.players > previous.players, now - lastJoin >= 6
+    {
+      lastJoin = now
+      let count = status.players - previous.players
+      show(
+        count == 1 ? "A player joined" : "\(count) players joined",
+        icon: "person.2.fill", in: window, detail: "Iris Games  ·  \(status.players) players")
+    }
+    if session.pinned { updatePin(session, in: window) }
+  }
+
+  func show(_ text: String, icon: String, in window: NSWindow, detail: String? = nil) {
+    clearToast()
+    let content = Notice(text: text, icon: icon, detail: detail)
+    if window.isKeyWindow, let container = window.contentView {
+      let view = NoticeView(rootView: content)
+      view.sizingOptions = []
+      view.frame = NSRect(
+        x: container.bounds.width - 262, y: 22, width: 240, height: detail == nil ? 46 : 62)
+      view.autoresizingMask = [.minXMargin, .maxYMargin]
+      container.addSubview(view)
+      toast = view
+    } else {
+      guard panel == nil else { return }
+      float(content, screen: NSScreen.main, pinned: false)
+    }
+    let work = DispatchWorkItem { [weak self] in self?.clearToast() }
+    dismissal = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+  }
+
+  func updatePin(_ session: GameSession, in window: NSWindow) {
+    guard session.pinned, !window.isKeyWindow, window.attachedSheet == nil,
+      let status = session.status
+    else { return }
+    clearToast()
+    let notice = Notice(
+      text: session.game.manifest.title, icon: "gamecontroller.fill", detail: status.label,
+      activate: { [weak window] in
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+      },
+      unpin: { [weak self, weak session] in
+        session?.pinned = false
+        self?.hidePanel()
+      })
+    float(notice, screen: window.screen ?? NSScreen.main, pinned: true)
+  }
+
+  private func float(_ notice: Notice, screen: NSScreen?, pinned: Bool) {
+    if let view = panel?.contentView as? NSHostingView<Notice> {
+      view.rootView = notice
+      return
+    }
+    guard let screen else { return }
+    let area = screen.visibleFrame
+    let width: CGFloat = pinned ? 320 : 260
+    let frame = NSRect(x: area.maxX - width - 18, y: area.minY + 18, width: width, height: 66)
+    let panel = NSPanel(
+      contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered, defer: false)
+    panel.isReleasedWhenClosed = false
+    panel.isFloatingPanel = true
+    panel.level = .floating
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hidesOnDeactivate = false
+    panel.isMovableByWindowBackground = pinned
+    panel.ignoresMouseEvents = !pinned
+    let view = NoticeView(rootView: notice)
+    view.sizingOptions = []
+    panel.contentView = view
+    panel.orderFrontRegardless()
+    self.panel = panel
+  }
+
+  func hidePanel() {
+    panel?.orderOut(nil)
+    panel = nil
+  }
+  private func clearToast() {
+    dismissal?.cancel()
+    dismissal = nil
+    toast?.removeFromSuperview()
+    toast = nil
+    if panel?.ignoresMouseEvents == true { hidePanel() }
+  }
+  func endSession() {
+    clearToast()
+    hidePanel()
+    lastJoin = -Double.infinity
+  }
+}

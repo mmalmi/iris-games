@@ -23,8 +23,18 @@ final class GameSettings: ObservableObject {
   @Published private(set) var prefs = Preferences()
   @Published var error: String?
   @Published var presented = false
+  @Published var joinNotices = true {
+    didSet {
+      if ProcessInfo.processInfo.environment["IRIS_GAMES_TEST_HOME"] == nil {
+        UserDefaults.standard.set(!joinNotices, forKey: "hidePlayerJoins")
+      }
+    }
+  }
 
   init() {
+    if ProcessInfo.processInfo.environment["IRIS_GAMES_TEST_HOME"] == nil {
+      joinNotices = !UserDefaults.standard.bool(forKey: "hidePlayerJoins")
+    }
     var failure: UnsafeMutablePointer<CChar>?
     handle = iris_settings_open(Library.store.path, &failure)
     if let failure { error = takeString(failure) } else { update("") }
@@ -50,6 +60,7 @@ final class GameSettings: ObservableObject {
 
 struct SettingsView: View {
   @ObservedObject var settings: GameSettings
+  var onDone: (() -> Void)?
   @State private var key = ""
   @State private var adding = false
 
@@ -64,7 +75,8 @@ struct SettingsView: View {
       HStack {
         Text("Settings").font(.title2.bold())
         Spacer()
-        Button("Done") { settings.presented = false }.keyboardShortcut(.cancelAction)
+        Button("Done") { if let onDone { onDone() } else { settings.presented = false } }
+          .keyboardShortcut(.cancelAction)
       }.padding(.horizontal, 22).padding(.top, 20)
       Form {
         Section {
@@ -142,6 +154,7 @@ struct SettingsView: View {
               in: 0.1...3.0,
               step: 0.05)
           }
+          Toggle("Show player join notifications", isOn: $settings.joinNotices)
           Toggle(
             "Use peers for store downloads",
             isOn: Binding(

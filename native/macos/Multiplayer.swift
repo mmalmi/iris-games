@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
 
-private let mpAccent = Color(red: 0.84, green: 1.0, blue: 0.47)
-
 private struct InviteResponse: Decodable {
   let token, error: String?
   let sameGame: Bool?
@@ -77,62 +75,26 @@ struct MultiplayerView: View {
 
   let game: Game
   @ObservedObject var settings: GameSettings
-  let initialOnline: Bool
-  let statusProvider: () -> PlayerView.Multiplayer?
+  @ObservedObject var session: GameSession
   let onHost: (String, Int) -> String?
   let onCreateWorld: () -> Void
   let onSetMaxPlayers: (Int) -> String?
   let onJoinToken: (String) -> Void
   let onJoinLink: (String) -> Void
-  let onCopyInvite: () -> Bool
   let onDisconnect: () -> String?
-  let onClose: () -> Void
 
-  @State private var tab: Tab
-  @State private var isOnline: Bool
+  @State private var tab: Tab = .host
   @State private var hostAccess = "link"
-  @State private var hostMaxPlayers: Int
-  @State private var liveMaxPlayers: Int
+  @State private var hostMaxPlayers = 2
+  @State private var liveMaxPlayers = 2
   @State private var invite = ""
   @State private var error: String?
-  @State private var copied = false
-  @State private var status: PlayerView.Multiplayer?
   @State private var sessions: [Activity]?
   @State private var loadingSessions = false
   @State private var showSettings = false
+  @Environment(\.controlSize) private var controlSize
 
-  init(
-    game: Game,
-    settings: GameSettings,
-    online: Bool,
-    statusProvider: @escaping () -> PlayerView.Multiplayer?,
-    onHost: @escaping (String, Int) -> String?,
-    onCreateWorld: @escaping () -> Void,
-    onSetMaxPlayers: @escaping (Int) -> String?,
-    onJoinToken: @escaping (String) -> Void,
-    onJoinLink: @escaping (String) -> Void,
-    onCopyInvite: @escaping () -> Bool,
-    onDisconnect: @escaping () -> String?,
-    onClose: @escaping () -> Void
-  ) {
-    self.game = game
-    self.settings = settings
-    self.initialOnline = online
-    self.statusProvider = statusProvider
-    self.onHost = onHost
-    self.onCreateWorld = onCreateWorld
-    self.onSetMaxPlayers = onSetMaxPlayers
-    self.onJoinToken = onJoinToken
-    self.onJoinLink = onJoinLink
-    self.onCopyInvite = onCopyInvite
-    self.onDisconnect = onDisconnect
-    self.onClose = onClose
-    let cap = game.manifest.effectiveMaxPlayers
-    _tab = State(initialValue: game.manifest.netMode == "host" ? .host : .world)
-    _isOnline = State(initialValue: online)
-    _hostMaxPlayers = State(initialValue: cap)
-    _liveMaxPlayers = State(initialValue: cap)
-  }
+  private var compact: Bool { controlSize == .small }
 
   private var gameMaxPlayers: Int { game.manifest.effectiveMaxPlayers }
   private var isMeshWorld: Bool { game.manifest.netMode == "mesh" }
@@ -189,9 +151,9 @@ struct MultiplayerView: View {
     Text(text)
       .font(.caption.weight(.semibold))
       .padding(.horizontal, 9).padding(.vertical, 4)
-      .foregroundStyle(accent ? mpAccent : .white.opacity(0.9))
+      .foregroundStyle(accent ? overlayAccent : .white.opacity(0.9))
       .background(
-        accent ? mpAccent.opacity(0.14) : Color.white.opacity(0.1),
+        accent ? overlayAccent.opacity(0.14) : Color.white.opacity(0.1),
         in: Capsule()
       )
   }
@@ -203,7 +165,7 @@ struct MultiplayerView: View {
         ForEach(peers) { peer in
           HStack(spacing: 6) {
             Image(systemName: peer.isHost ? "crown.fill" : "person.fill")
-              .font(.caption).foregroundStyle(peer.isHost ? mpAccent : .secondary)
+              .font(.caption).foregroundStyle(peer.isHost ? overlayAccent : .secondary)
             Text(peer.name).font(.callout).lineLimit(1)
             if peer.isHost {
               Text("Host").font(.caption2).foregroundStyle(.secondary)
@@ -218,84 +180,120 @@ struct MultiplayerView: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: compact ? 8 : 14) {
       HStack {
-        Label("Multiplayer", systemImage: "person.2.fill").font(.title2.bold())
+        Text("Multiplayer").font(.system(size: 22, weight: .bold, design: .rounded))
         Spacer()
-        Button("Close", action: onClose).keyboardShortcut(.cancelAction)
+        if session.status != nil {
+          Button {
+            session.pinned.toggle()
+          } label: {
+            Label(
+              session.pinned ? "Pinned" : "Pin session",
+              systemImage: session.pinned ? "pin.fill" : "pin"
+            )
+            .foregroundStyle(session.pinned ? overlayAccent : .white)
+          }
+          .help("Keep a small session panel visible when switching apps")
+          .accessibilityValue(session.pinned ? "Pinned" : "Unpinned")
+        }
       }
 
-      if isOnline {
-        let current = status ?? statusProvider()
-        if current?.world == true {
-          worldActiveView(current)
-        } else if current?.role == 1 {
+      if let current = session.status {
+        if current.role == 1 && !current.world {
           hostActiveView(current)
         } else {
-          clientActiveView(current)
+          players(current)
+          if current.world {
+            Text(
+              current.worldMode == "mesh"
+                ? "Anyone with the link can join. Edits sync automatically."
+                : "Anyone with the link can join. If the host leaves, another player takes over."
+            )
+            .font(.callout).foregroundStyle(.secondary)
+          }
+          leaveButton(current.world ? "Leave world" : "Disconnect")
         }
       } else {
-        Picker("", selection: $tab) {
-          ForEach(Tab.allCases, id: \.self) { t in
-            Text(t.rawValue).tag(t)
+        HStack(spacing: 4) {
+          ForEach(Tab.allCases, id: \.self) { item in
+            Button {
+              tab = item
+            } label: {
+              Text(item.rawValue)
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .lineLimit(1).minimumScaleFactor(0.85)
+                .foregroundStyle(tab == item ? overlayAccent : .white.opacity(0.75))
+                .frame(maxWidth: .infinity, minHeight: compact ? 28 : 32)
+                .background(
+                  tab == item ? overlayAccent.opacity(0.12) : .clear,
+                  in: RoundedRectangle(cornerRadius: 9)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(tab == item ? .isSelected : [])
           }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
+        .padding(4)
+        .background(.black.opacity(0.23), in: RoundedRectangle(cornerRadius: 12))
         .onChange(of: tab) { _, next in
           error = nil
           if next == .sessions && sessions == nil { loadSessions() }
         }
 
+        Text("Direct connections can reveal your IP address to other players.")
+          .font(.caption).foregroundStyle(.secondary)
         switch tab {
         case .host: hostSetupTab
         case .world: worldSetupTab
         case .sessions: openSessionsTab
         }
-
-        Text("Direct connections can reveal your IP address to other players.")
-          .font(.caption).foregroundStyle(.secondary)
       }
 
       if let error {
-        Text(error).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
+        Text(error).foregroundStyle(.red).font(.callout).fixedSize(
+          horizontal: false, vertical: true)
       }
     }
-    .padding(22)
-    .frame(width: 470)
-    .sheet(isPresented: $showSettings) { SettingsView(settings: settings) }
+    .padding(compact ? 14 : 22)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .sheet(isPresented: $showSettings) {
+      SettingsView(settings: settings, onDone: { showSettings = false })
+    }
     .onAppear {
-      if isOnline {
-        let current = statusProvider()
-        status = current
-        if let cap = current?.maxPlayers, cap >= 2 { liveMaxPlayers = cap }
-      }
+      tab = game.manifest.netMode == "host" ? .host : .world
+      hostMaxPlayers = gameMaxPlayers
+      liveMaxPlayers = session.status?.maxPlayers ?? gameMaxPlayers
     }
-    .task(id: isOnline) {
-      while isOnline && !Task.isCancelled {
-        status = statusProvider()
-        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+  }
+
+  private func players(_ current: PlayerView.Multiplayer) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 7) {
+        if current.connected {
+          pill(
+            current.world
+              ? "Shared world" : current.role == 1 ? accessLabel(current.access) : "Connected",
+            accent: true)
+        }
+        if current.listed { pill("Listed") }
+      }
+      if !current.connected {
+        Text("Connecting…").foregroundStyle(.secondary)
+      } else {
+        Text("The game continues while the overlay is open.")
+          .font(.callout).foregroundStyle(.secondary)
+        if !current.roster.isEmpty {
+          rosterView("Other players", peers: current.roster)
+        }
       }
     }
   }
 
   @ViewBuilder
-  private func hostActiveView(_ current: PlayerView.Multiplayer?) -> some View {
-    let total = (current?.peers ?? 0) + 1
-    let limit = current?.maxPlayers ?? liveMaxPlayers
-    let shareText = current.map { formatShareInvite(game: game, invite: $0.invite) } ?? ""
-    HStack(spacing: 6) {
-      pill(accessLabel(current?.access ?? hostAccess), accent: true)
-      pill("\(total) / \(limit) players")
-      if current?.listed == true { pill("Listed in Open sessions") }
-    }
-    Text(
-      current?.connected == true
-        ? "Hosting on this Mac (\(total) / \(limit) players). Background stepping stays active while open."
-        : (current?.detail ?? "Connecting…")
-    )
-    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-
+  private func hostActiveView(_ current: PlayerView.Multiplayer) -> some View {
+    players(current)
     if gameMaxPlayers > 2 {
       HStack {
         Text("Max players").font(.callout.weight(.medium))
@@ -306,126 +304,24 @@ struct MultiplayerView: View {
           in: 2...gameMaxPlayers
         )
         .onChange(of: liveMaxPlayers) { _, next in
-          error = onSetMaxPlayers(next)
+          if next != current.maxPlayers { error = onSetMaxPlayers(next) }
         }
       }
       .padding(10)
       .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
-
-    if !shareText.isEmpty {
-      VStack(alignment: .leading, spacing: 5) {
-        Text("Invite link").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-        TextField("", text: .constant(shareText))
-          .textFieldStyle(.roundedBorder)
-          .font(.system(.caption, design: .monospaced))
-      }
-    }
-
-    if let roster = current?.roster, !roster.isEmpty {
-      rosterView("Connected players", peers: roster)
-    }
-
-    HStack(spacing: 10) {
-      Button {
-        copied = onCopyInvite()
-      } label: {
-        Label(copied ? "Invite copied" : "Copy invite", systemImage: "doc.on.doc.fill")
-      }
-      .buttonStyle(.borderedProminent)
-      .disabled(current?.canInvite != true)
-      Button("Stop hosting") {
-        if let failure = onDisconnect() {
-          error = failure
-        } else {
-          copied = false
-          status = nil
-          isOnline = false
-        }
-      }
-      Spacer()
-      Button("Resume", action: onClose)
-    }
+    leaveButton("Stop hosting")
   }
 
-  @ViewBuilder
-  private func worldActiveView(_ current: PlayerView.Multiplayer?) -> some View {
-    let total = (current?.peers ?? 0) + 1
-    let shareText = current.map { formatShareInvite(game: game, invite: $0.invite) } ?? ""
-    HStack(spacing: 6) {
-      pill(
-        current?.worldMode == "mesh"
-          ? "Shared world"
-          : (current?.role == 1 ? "Shared world · Hosting" : "Shared world"),
-        accent: true
-      )
-      pill("\(total) \(total == 1 ? "player" : "players")")
+  private func leaveButton(_ label: String) -> some View {
+    Button(label) {
+      error = onDisconnect()
     }
-    Text(
-      current?.worldMode == "mesh"
-        ? "Anyone with this link can drop in anytime and edits stay in sync automatically."
-        : (current?.role == 1
-          ? "Your Mac is hosting this shared world. If you leave, another online player automatically takes over."
-          : "Connected to this shared world. If the host leaves, another online player automatically takes over.")
-    )
-    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-
-    if !shareText.isEmpty {
-      VStack(alignment: .leading, spacing: 5) {
-        Text("Shared world link").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-        TextField("", text: .constant(shareText))
-          .textFieldStyle(.roundedBorder)
-          .font(.system(.caption, design: .monospaced))
-      }
-    }
-
-    if let roster = current?.roster, !roster.isEmpty {
-      rosterView("Connected players", peers: roster)
-    }
-
-    HStack(spacing: 10) {
-      Button {
-        copied = onCopyInvite()
-      } label: {
-        Label(copied ? "World link copied" : "Copy world link", systemImage: "doc.on.doc.fill")
-      }
-      .buttonStyle(.borderedProminent)
-      .disabled(current?.canInvite != true)
-      Button("Leave world") {
-        if let failure = onDisconnect() { error = failure }
-      }
-      Spacer()
-      Button("Resume", action: onClose)
-    }
-  }
-
-  @ViewBuilder
-  private func clientActiveView(_ current: PlayerView.Multiplayer?) -> some View {
-    Text(
-      current?.connected == true
-        ? "Connected to host running \(game.manifest.title)."
-        : (current?.detail ?? "Connecting…")
-    )
-    .font(.callout).foregroundStyle(.secondary)
-
-    if let roster = current?.roster, !roster.isEmpty {
-      rosterView("Players in session", peers: roster)
-    }
-
-    HStack(spacing: 10) {
-      Button("Disconnect") {
-        if let failure = onDisconnect() { error = failure }
-      }
-      Spacer()
-      Button("Resume", action: onClose).buttonStyle(.borderedProminent)
-    }
+    .foregroundStyle(.red)
   }
 
   private var hostSetupTab: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text("Host directly from your Mac—no separate game server needed.")
-        .font(.callout).foregroundStyle(.secondary)
-
+    VStack(alignment: .leading, spacing: compact ? 8 : 12) {
       LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
         accessCard("link", "Invite link", "Private · anyone with link")
         accessCard("open", "Open", "Listed · anyone can join")
@@ -449,7 +345,9 @@ struct MultiplayerView: View {
           HStack {
             Text("Max players").font(.callout.weight(.medium))
             Spacer()
-            Stepper("\(hostMaxPlayers) / \(gameMaxPlayers)", value: $hostMaxPlayers, in: 2...gameMaxPlayers)
+            Stepper(
+              "\(hostMaxPlayers) / \(gameMaxPlayers)", value: $hostMaxPlayers,
+              in: 2...gameMaxPlayers)
           }
           HStack(spacing: 6) {
             ForEach(maxPlayerPresets(gameMaxPlayers), id: \.self) { preset in
@@ -457,15 +355,16 @@ struct MultiplayerView: View {
                 .buttonStyle(.plain)
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 10).padding(.vertical, 4)
-                .foregroundStyle(hostMaxPlayers == preset ? mpAccent : .white.opacity(0.8))
+                .foregroundStyle(hostMaxPlayers == preset ? overlayAccent : .white.opacity(0.8))
                 .background(
-                  hostMaxPlayers == preset ? mpAccent.opacity(0.16) : Color.white.opacity(0.08),
+                  hostMaxPlayers == preset
+                    ? overlayAccent.opacity(0.16) : Color.white.opacity(0.08),
                   in: Capsule()
                 )
             }
           }
         }
-        .padding(10)
+        .padding(.horizontal, 10).padding(.vertical, compact ? 6 : 10)
         .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
       }
 
@@ -475,16 +374,13 @@ struct MultiplayerView: View {
           if let failure = onHost(hostAccess, hostMaxPlayers) {
             error = failure
           } else {
-            copied = false
             liveMaxPlayers = hostMaxPlayers
-            isOnline = true
-            status = statusProvider()
           }
         } label: {
-          Label("Host online", systemImage: "person.2.fill").frame(maxWidth: .infinity)
+          Label("Host online", systemImage: "person.2.fill").font(.headline).frame(
+            maxWidth: .infinity, minHeight: 40)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
+        .buttonStyle(OverlayButton(emphasized: true))
         .disabled(needsSignIn)
       }
     }
@@ -501,14 +397,14 @@ struct MultiplayerView: View {
         Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(10)
+      .padding(.horizontal, 10).padding(.vertical, compact ? 6 : 10)
       .background(
-        selected ? mpAccent.opacity(0.14) : Color.white.opacity(0.06),
+        selected ? overlayAccent.opacity(0.14) : Color.white.opacity(0.06),
         in: RoundedRectangle(cornerRadius: 10)
       )
       .overlay(
         RoundedRectangle(cornerRadius: 10)
-          .stroke(selected ? mpAccent.opacity(0.75) : Color.white.opacity(0.1), lineWidth: 1)
+          .stroke(selected ? overlayAccent.opacity(0.75) : Color.white.opacity(0.1), lineWidth: 1)
       )
     }
     .buttonStyle(.plain)
@@ -526,16 +422,16 @@ struct MultiplayerView: View {
       Button {
         onCreateWorld()
       } label: {
-        Label("Create shared world", systemImage: "globe").frame(maxWidth: .infinity)
+        Label("Create shared world", systemImage: "globe").font(.headline).frame(
+          maxWidth: .infinity, minHeight: 40)
       }
-      .buttonStyle(.borderedProminent)
-      .controlSize(.large)
+      .buttonStyle(OverlayButton(emphasized: true))
 
       Divider()
       VStack(alignment: .leading, spacing: 6) {
         Text("Join shared world").font(.callout.weight(.medium))
         HStack {
-          SecureField("World link or #world=…", text: $invite).onSubmit { submit(invite) }
+          SecureField("Paste a world link", text: $invite).onSubmit { submit(invite) }
           Button("Join") { submit(invite) }
             .disabled(invite.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
@@ -546,7 +442,7 @@ struct MultiplayerView: View {
   private var openSessionsTab: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
-        Text("Open \(game.manifest.title) worlds").font(.callout.weight(.semibold))
+        Text("Open sessions").font(.callout.weight(.semibold))
         Spacer()
         Button(loadingSessions ? "Checking…" : "Refresh") { loadSessions() }
           .disabled(loadingSessions)
@@ -595,7 +491,9 @@ struct MultiplayerView: View {
       VStack(alignment: .leading, spacing: 6) {
         Text("Join with invite link or room code").font(.callout.weight(.medium))
         HStack {
-          SecureField("Invite link or #join=…", text: $invite).onSubmit { submit(invite) }
+          SecureField("Paste an invite link or room code", text: $invite).onSubmit {
+            submit(invite)
+          }
           Button("Join") { submit(invite) }
             .disabled(invite.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
@@ -667,9 +565,9 @@ struct SessionIssueView: View {
     Text(text)
       .font(.caption.weight(.semibold))
       .padding(.horizontal, 9).padding(.vertical, 4)
-      .foregroundStyle(accent ? mpAccent : .white.opacity(0.9))
+      .foregroundStyle(accent ? overlayAccent : .white.opacity(0.9))
       .background(
-        accent ? mpAccent.opacity(0.14) : Color.white.opacity(0.1),
+        accent ? overlayAccent.opacity(0.14) : Color.white.opacity(0.1),
         in: Capsule()
       )
   }
@@ -752,7 +650,8 @@ struct SessionIssueView: View {
       }
 
       if let error {
-        Text(error).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
+        Text(error).foregroundStyle(.red).font(.callout).fixedSize(
+          horizontal: false, vertical: true)
       }
     }
     .padding(22)

@@ -11,11 +11,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var player: PlayerView?
   private var activeMode = ""
   private var pendingURL: String?
-  private var status: PlayerView.Multiplayer?
+  private var session: GameSession?
+  private var overlay: NSHostingView<GameOverlay>?
+  private var overlayKeys: Any?
+  private var menuAccessory: NSTitlebarAccessoryViewController?
+  private let notices = SessionNotices()
+  private var padMenuHeld = false
   private var padTimer: Timer?
   private var lastButtons: UInt64 = 0
-  private weak var sensitivityLabel: NSTextField?
-  private var sensitivityDraft: Float?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
@@ -134,14 +137,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   private func libraryController() {
-    guard window.isKeyWindow, !settings.presented, player == nil, model.busy == nil,
-      model.join == nil,
-      let pad = Gamepad.pad
+    guard window.isKeyWindow, window.attachedSheet == nil, !settings.presented,
+      player == nil || overlay != nil, model.busy == nil, model.join == nil, let pad = Gamepad.pad
     else { return }
+    let input = Gamepad()
+    let buttons = input.keys & ~lastButtons
+    lastButtons = input.keys
+    defer { padMenuHeld = input.menu }
+    if overlay != nil, let session {
+      if (input.menu && !padMenuHeld) || buttons & (1 << 21) != 0 {
+        resume()
+      } else if buttons & (1 << 16) != 0 {
+        session.move(-1)
+      } else if buttons & (1 << 17) != 0 {
+        session.move(1)
+      } else if buttons & (1 << 4) != 0 {
+        perform(session.selected ?? .resume)
+      }
+      return
+    }
     let count = model.page == nil ? model.filtered.count : model.listings.count
-    let now = Gamepad().keys
-    let buttons = now & ~lastButtons
-    lastButtons = now
     if buttons & (1 << 21) != 0 {
       model.home()
       return
@@ -164,198 +179,211 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     else { return }
     model.openFolder(in: window)
   }
-  @objc private func back() { if player != nil { finish() } else { window.performClose(nil) } }
+  @objc private func back() {
+    guard window.attachedSheet == nil else { return }
+    if player != nil { finish() } else { window.performClose(nil) }
+  }
   @objc private func openBrowser() {
     if let link = model.active?.webLink { NSWorkspace.shared.open(link) }
   }
   @objc private func copyInvite() {
-    _ = copyCurrentInvite()
-  }
-  @discardableResult private func copyCurrentInvite() -> Bool {
-    guard let status = status ?? player?.currentStatus(), let game = model.active, status.canInvite
-    else { return false }
+    guard let status = player?.currentStatus(), let game = model.active, status.canInvite else {
+      return
+    }
     let link = formatShareInvite(game: game, invite: status.invite)
     NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(link, forType: .string)
-    window.title = "Invite copied"
-    return true
+    let copied = NSPasteboard.general.setString(link, forType: .string)
+    let success = status.world ? "World link copied" : "Invite copied"
+    notices.show(
+      copied ? success : "Couldn’t copy invite",
+      icon: copied ? "checkmark" : "exclamationmark.triangle.fill", in: window)
   }
-  @objc private func sensitivityChanged(_ sender: NSSlider) {
-    let stepped = (Float(sender.doubleValue) * 20).rounded() / 20
-    let clamped = min(3.0, max(0.1, stepped))
-    player?.mouseSensitivity = clamped
-    sensitivityDraft = clamped
-    sensitivityLabel?.stringValue = String(format: "%.2f×", clamped)
+
+  private func perform(_ action: GameSession.Action) {
+    guard let session, overlay != nil, window.attachedSheet == nil else { return }
+    session.selected = nil
+    switch action {
+    case .resume: resume()
+    case .invite: copyInvite()
+    case .multiplayer: session.page = session.page == .multiplayer ? .menu : .multiplayer
+    case .controls: session.page = session.page == .controls ? .menu : .controls
+    case .browser: openBrowser()
+    case .library: finish()
+    }
   }
+
   @objc private func gameMenu() {
-    guard let player, player.playing, let game = model.active else { return }
-    player.playing = false
-    let alert = NSAlert()
-    alert.messageText = game.manifest.title
-    var info = [game.manifest.objective]
-    if let status { info.append("\(status.detail) · Peers connected \(status.peers)") }
-    info.append(
-      game.manifest.controls.prefix(12).map {
-        $0.key.replacingOccurrences(of: "Key", with: "") + "   " + $0.action
-      }.joined(separator: "\n"))
-    info.append(
-      "Shift+Tab   Game menu\n⌃⌘F   Full screen"
-        + (game.manifest.pointerLock ? "\nEsc   Release mouse" : ""))
-    alert.informativeText = info.filter { !$0.isEmpty }.joined(separator: "\n\n")
-    sensitivityDraft = nil
-    sensitivityLabel = nil
-    if game.manifest.pointerLock {
-      let box = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 42))
-      let heading = NSTextField(labelWithString: "Mouse sensitivity")
-      heading.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
-      heading.frame = NSRect(x: 0, y: 24, width: 200, height: 16)
-      let readout = NSTextField(labelWithString: String(format: "%.2f×", player.mouseSensitivity))
-      readout.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
-      readout.alignment = .right
-      readout.frame = NSRect(x: 200, y: 24, width: 80, height: 16)
-      let slider = NSSlider(
-        value: Double(player.mouseSensitivity), minValue: 0.1, maxValue: 3.0,
-        target: self, action: #selector(sensitivityChanged(_:)))
-      slider.frame = NSRect(x: 0, y: 0, width: 280, height: 20)
-      box.addSubview(heading)
-      box.addSubview(readout)
-      box.addSubview(slider)
-      alert.accessoryView = box
-      sensitivityLabel = readout
-    }
-    var commands: [() -> Void] = []
-    func button(_ title: String, action: @escaping () -> Void) {
-      alert.addButton(withTitle: title)
-      commands.append(action)
-    }
-    button("Resume") {}
-    if game.manifest.multiplayer {
-      if status?.canInvite == true { button("Copy invite") { self.copyInvite() } }
-      button("Multiplayer…") { DispatchQueue.main.async { self.multiplayerMenu() } }
-    }
-    if game.webLink != nil { button("Open in browser") { self.openBrowser() } }
-    button(player.muted ? "Sound on" : "Mute") {
-      self.settings.update("sound")
-      player.muted = self.settings.prefs.muted
-    }
-    button("Return to library") { self.finish() }
-    alert.beginSheetModal(for: window) { answer in
-      if let next = self.sensitivityDraft {
-        self.settings.update(String(format: "sensitivity:%.2f", next))
-      }
-      self.sensitivityDraft = nil
-      self.sensitivityLabel = nil
-      let i = answer.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-      if commands.indices.contains(i) { commands[i]() }
-      if self.player === player && self.window.attachedSheet == nil {
-        player.playing = true
-        self.window.makeFirstResponder(player)
-      }
-    }
+    guard window.attachedSheet == nil else { return }
+    if overlay != nil { resume() } else { showOverlay(.menu) }
   }
-  private func switchMode(_ game: Game, mode: String) {
-    let saveError = player?.stop()
-    player = nil
-    status = nil
-    model.active = game
-    launch(game, mode)
-    if let saveError { model.error = saveError }
+  @objc private func openMultiplayer() {
+    guard model.active?.manifest.multiplayer == true else { return }
+    showOverlay(.multiplayer)
   }
-  @objc private func openMultiplayer() { multiplayerMenu() }
-  private func multiplayerMenu() {
-    guard let player, let game = model.active, game.manifest.multiplayer,
+
+  private func showOverlay(_ page: GameSession.Page) {
+    guard let session, let player, let container = window.contentView,
       window.attachedSheet == nil
     else { return }
+    session.page = page
+    session.selected = nil
+    guard overlay == nil else { return }
     player.playing = false
-    let sheet = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 470, height: 340),
-      styleMask: [.titled], backing: .buffered, defer: false)
-    sheet.appearance = NSAppearance(named: .darkAqua)
-    sheet.isReleasedWhenClosed = false
-    var afterClose: (() -> Void)?
-    let closeSheet = { [weak self, weak sheet] in
-      guard let self, let sheet else { return }
-      self.window.endSheet(sheet)
-    }
-    let root = MultiplayerView(
-      game: game,
-      settings: settings,
-      online: player.online,
-      statusProvider: { [weak player] in player?.currentStatus() },
+    let pad = Gamepad()
+    padMenuHeld = pad.menu
+    lastButtons = pad.keys
+    session.fullscreen = window.styleMask.contains(.fullScreen)
+    session.sensitivity = player.mouseSensitivity
+    let game = session.game
+    let multiplayer = MultiplayerView(
+      game: game, settings: settings, session: session,
       onHost: { [weak self, weak player] access, maxPlayers in
         guard let self, let player else { return "Game is not running." }
         if game.manifest.netMode == "host" {
           return player.hostLive(settings: self.settings, access: access, maxPlayers: maxPlayers)
         }
-        afterClose = { self.switchMode(game, mode: "host") }
-        closeSheet()
+        self.switchMode(game, mode: "host")
         return nil
       },
-      onCreateWorld: { [weak self] in
-        afterClose = { self?.switchMode(game, mode: "world") }
-        closeSheet()
-      },
-      onSetMaxPlayers: { [weak player] limit in
-        player?.setMaxPlayers(limit)
-      },
-      onJoinToken: { [weak self] token in
-        afterClose = { self?.switchMode(game, mode: token) }
-        closeSheet()
-      },
+      onCreateWorld: { [weak self] in self?.switchMode(game, mode: "world") },
+      onSetMaxPlayers: { [weak player] limit in player?.setMaxPlayers(limit) },
+      onJoinToken: { [weak self] in self?.switchMode(game, mode: $0) },
       onJoinLink: { [weak self] link in
-        afterClose = {
-          self?.finish()
-          self?.model.load(link)
-        }
-        closeSheet()
+        self?.finish()
+        self?.model.load(link)
       },
-      onCopyInvite: { [weak self] in self?.copyCurrentInvite() ?? false },
       onDisconnect: { [weak self, weak player] in
         guard let self, let player else { return nil }
-        let current = self.status ?? player.currentStatus()
-        if current?.world == false && current?.role == 1 {
+        if let status = player.currentStatus(), !status.world && status.role == 1 {
           if let failure = player.stopHosting() { return failure }
-          self.status = nil
-          self.window.title = game.manifest.title + "    ·    Shift+Tab for menu"
+          self.session?.status = nil
+          self.session?.pinned = false
+          self.notices.endSession()
+          self.window.title = game.manifest.title
           return nil
         }
-        afterClose = { self.switchMode(game, mode: "") }
-        closeSheet()
+        self.switchMode(game, mode: "")
         return nil
-      },
-      onClose: closeSheet
-    )
-    let controller = NSHostingController(rootView: root)
-    controller.sizingOptions = [.preferredContentSize]
-    sheet.contentViewController = controller
-    sheet.setContentSize(controller.view.fittingSize)
-    window.beginSheet(sheet) { _ in
-      if let next = afterClose {
-        next()
-      } else if self.player === player {
-        player.playing = true
-        self.window.makeFirstResponder(player)
       }
+    )
+    let menu = GameOverlay(
+      session: session, settings: settings,
+      multiplayer: multiplayer,
+      perform: { [weak self] action in self?.perform(action) },
+      toggleFullscreen: { [weak self] in self?.window.toggleFullScreen(nil) },
+      toggleSound: { [weak self] in
+        guard let self else { return }
+        self.settings.update("sound")
+        self.player?.muted = self.settings.prefs.muted
+      }
+    )
+    let view = NSHostingView(rootView: menu)
+    view.sizingOptions = []
+    view.frame = container.bounds
+    view.autoresizingMask = [.width, .height]
+    container.addSubview(view)
+    overlay = view
+    window.makeFirstResponder(view)
+    overlayKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self, self.overlay != nil, event.window === self.window,
+        self.window.attachedSheet == nil
+      else { return event }
+      if event.keyCode == 53 || (event.keyCode == 48 && event.modifierFlags.contains(.shift)) {
+        if !event.isARepeat { self.resume() }
+        return nil
+      }
+      guard !(self.window.firstResponder is NSTextView),
+        event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+      else { return event }
+      guard session.page == .menu else { return event }
+      switch event.keyCode {
+      case 126, 125:
+        session.move(event.keyCode == 126 ? -1 : 1)
+      case 36, 76:
+        if !event.isARepeat { self.perform(session.selected ?? .resume) }
+      default: return event
+      }
+      return nil
     }
   }
+
+  private func closeOverlay() {
+    guard let overlay else { return }
+    if let overlayKeys { NSEvent.removeMonitor(overlayKeys) }
+    overlayKeys = nil
+    overlay.removeFromSuperview()
+    self.overlay = nil
+    if let session, let player {
+      if abs(session.sensitivity - player.mouseSensitivity) > 0.001 {
+        settings.update(String(format: "sensitivity:%.2f", session.sensitivity))
+      }
+      player.mouseSensitivity = settings.prefs.mouse_sensitivity
+      player.muted = settings.prefs.muted
+    }
+  }
+  private func resume() {
+    closeOverlay()
+    player?.playing = true
+    window.makeFirstResponder(player)
+  }
+
+  private func endSession() {
+    closeOverlay()
+    notices.endSession()
+    session = nil
+    if let menuAccessory,
+      let i = window.titlebarAccessoryViewControllers.firstIndex(of: menuAccessory)
+    {
+      window.removeTitlebarAccessoryViewController(at: i)
+    }
+    menuAccessory = nil
+  }
+
+  private func switchMode(_ game: Game, mode: String) {
+    endSession()
+    let saveError = player?.stop()
+    player = nil
+    model.active = game
+    launch(game, mode)
+    if let saveError { model.error = saveError }
+  }
+
   private func launch(_ game: Game, _ mode: String) {
-    let view = PlayerView(frame: library.bounds)
+    let container = NSView(frame: window.contentView?.bounds ?? library.bounds)
+    let view = PlayerView(frame: container.bounds)
+    view.autoresizingMask = [.width, .height]
+    container.addSubview(view)
+    let session = GameSession(game)
+    self.session = session
     player = view
     activeMode = mode
     view.onExit = { [weak self] error in self?.handleExit(error) }
     view.onMenu = { [weak self] in self?.gameMenu() }
-    view.onMultiplayer = { [weak self] in self?.multiplayerMenu() }
+    view.onMultiplayer = { [weak self] in self?.openMultiplayer() }
     view.onStatus = { [weak self] status in
-      self?.status = status
-      self?.window.title =
-        game.manifest.title + "    ·    " + status.detail
-        + (status.canInvite ? "    ·    ⌘K Copy invite" : "")
+      guard let self, status != session.status else { return }
+      let previous = session.status
+      session.status = status
+      if !session.actions.contains(session.selected ?? .resume) { session.selected = nil }
+      self.window.title = game.manifest.title + "    ·    " + status.label
+      self.notices.update(
+        session, previous: previous, in: self.window, notify: self.settings.joinNotices)
     }
     window.toolbar = nil
     window.titleVisibility = .visible
-    window.contentView = view
-    window.title = game.manifest.title + "    ·    Shift+Tab for menu"
+    window.contentView = container
+    window.title = game.manifest.title
+    let menu = NSTitlebarAccessoryViewController()
+    menu.layoutAttribute = .right
+    let button = NSButton(title: "Game menu   ⇧ Tab", target: self, action: #selector(gameMenu))
+    button.isBordered = false
+    button.font = .systemFont(ofSize: 12, weight: .medium)
+    button.frame = NSRect(x: 0, y: 0, width: 138, height: 27)
+    menu.view = button
+    window.addTitlebarAccessoryViewController(menu)
+    menuAccessory = menu
     view.start(game, mode: mode, settings: settings)
+    if view.online, let status = view.currentStatus() { view.onStatus?(status) }
   }
   private func handleExit(_ error: String?) {
     guard let error,
@@ -433,19 +461,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   private func finish(_ message: String? = nil) {
+    endSession()
     let saveError = player?.stop()
     player = nil
     activeMode = ""
-    status = nil
     model.active = nil
     showLibrary()
     model.error = message ?? saveError
   }
-  func windowDidResignKey(_ notification: Notification) { player?.updateFocus(false) }
-  func windowDidBecomeKey(_ notification: Notification) { player?.updateFocus(true) }
+  func windowDidResignKey(_ notification: Notification) {
+    player?.updateFocus(false)
+    if let session { notices.updatePin(session, in: window) }
+  }
+  func windowDidBecomeKey(_ notification: Notification) {
+    player?.updateFocus(true)
+    notices.hidePanel()
+  }
+  func windowDidEnterFullScreen(_ notification: Notification) { session?.fullscreen = true }
+  func windowDidExitFullScreen(_ notification: Notification) { session?.fullscreen = false }
   func windowWillExitFullScreen(_ notification: Notification) { player?.unlock() }
-  func windowWillClose(_ notification: Notification) { player?.stop() }
-  func applicationWillTerminate(_ notification: Notification) { player?.stop() }
+  func windowWillClose(_ notification: Notification) {
+    endSession()
+    player?.stop()
+  }
+  func applicationWillTerminate(_ notification: Notification) {
+    endSession()
+    player?.stop()
+  }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
   private func openAddress(_ link: String) {
     guard link.hasPrefix("iris-games://open/") || link.hasPrefix("https://games.iris.to/") else {
