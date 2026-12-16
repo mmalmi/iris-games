@@ -629,7 +629,7 @@ export function startFriendCall(peerPubkey: string, video: boolean, overrideFips
     return false
   }
   const peerFips = overrideFipsPeer ?? bridge.getFriendFipsPeer(peerPubkey)
-  if (!peerFips) {
+  if (!peerFips || bridge.getFriendForFipsPeer(peerFips)?.pubkey !== peerPubkey) {
     callStore.set(emptyCallState('', 'Friend isn’t reachable online right now.'))
     return false
   }

@@ -42,7 +42,7 @@
     withHashParam,
     withoutHashSessionParams,
   } from '../haps-address'
-  import { friendChatStore } from '../friend-chat'
+  import { friendChatStore, rememberSessionPlayers } from '../friend-chat'
   import {
     gamePersonal,
     setMicMode,
@@ -502,6 +502,12 @@
   $: authenticatedPeers = connectedPeers.filter(
     (p): p is { peerId: number; pubkey: string; isHost?: boolean } => Boolean(p.pubkey),
   )
+
+  // Only SandboxNet attaches a signed player identity to a session slot.
+  // Guest aliases, world beacons and public game listings never grant access.
+  $: if (net instanceof SandboxNet && net.isConnected && effectiveViewer && authenticatedPeers.length) {
+    rememberSessionPlayers(effectiveViewer, authenticatedPeers.map((p) => p.pubkey))
+  }
 
   // Keep the names in the player. A game can request a label for a
   // numeric peer ID, but never receives the result or a profile key.
@@ -1163,8 +1169,8 @@
     if (!isAppInForeground()) {
       notifyBackgroundMessage({
         id: `session-chat:${bundle.gameId}:${++chatNotifSeq}`,
-        title: `${senderName} · ${bundle.spec.title}`,
-        body: msg.text,
+        title: 'Iris Games',
+        body: 'New game chat message',
         tag: chatNotificationTag,
         onClick: () => {
           if (minimized) onExpandPlayer?.()

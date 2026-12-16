@@ -27,6 +27,7 @@
     gamePersonal,
     removeGamePlaytime,
     setDesktopNotifications,
+    setMessagePolicy,
     setMicMode,
     setMouseSensitivity,
     setP2PSharing,
@@ -38,6 +39,7 @@
     setVoiceSpeak,
   } from './game-linear-store'
   import type { MicMode } from './playtime'
+  import { syncMessagePolicy } from './friend-chat'
   import { queryMediaPermission, type MediaPermissionState } from './media-devices'
   import {
     getNotificationPermission,
@@ -78,6 +80,12 @@
   const personalizeEnabled = $derived($gamePersonal.settings.personalizeForYou)
   const presenceEnabled = $derived($gamePersonal.settings.showPresence)
   const playingEnabled = $derived($gamePersonal.settings.showPlaying)
+  const messagePolicy = $derived($gamePersonal.settings.messagePolicy)
+  const policies = [
+    { id: 'friends', label: 'Friends only' },
+    { id: 'recent', label: 'Recent players' },
+    { id: 'everyone', label: 'Everyone' },
+  ] as const
   const notificationsEnabled = $derived($gamePersonal.settings.desktopNotifications)
   const p2pEnabled = $derived($gamePersonal.settings.p2pSharing)
   const voiceListenEnabled = $derived($gamePersonal.settings.voiceListen)
@@ -413,13 +421,13 @@
       {/each}
     </SettingsGroup>
 
-    <SettingsGroup title="Presence">
+    <SettingsGroup title="Presence and messages">
       <SettingsGroupItem>
         <label class="row toggle-row">
           <span class="row-copy">
             <strong>Show online presence</strong>
             <span class="sub">
-              Lets signed-in friends see when you’re online and message you live on Iris Games. Off by default.
+              Publish your online status and enable live messages. Your status is public. Off by default.
             </span>
           </span>
           <span class="switch">
@@ -435,7 +443,7 @@
         </label>
       </SettingsGroupItem>
 
-      <SettingsGroupItem isLast={true}>
+      <SettingsGroupItem>
         <label class="row toggle-row" class:dim={!presenceEnabled}>
           <span class="row-copy">
             <strong>Show what you’re playing</strong>
@@ -461,11 +469,40 @@
           {:else if !viewer}
             Saved · Sign in via Friends to share your live status.
           {:else if playingEnabled}
-            Visible to friends · Shares online status and current game.
+            Public · Shares online status and current game.
           {:else}
-            Visible to friends · Shares online status only (hides current game).
+            Public · Shares online status only.
           {/if}
         </p>
+      </SettingsGroupItem>
+      <SettingsGroupItem isLast={true}>
+        <div class="row-copy">
+          <strong>Who can message you</strong>
+          <div class="sort-control message-policy" role="group" aria-label="Who can message you">
+            {#each policies as option (option.id)}
+              <button
+                type="button"
+                aria-pressed={messagePolicy === option.id}
+                onclick={() => {
+                  setMessagePolicy(option.id)
+                  syncMessagePolicy(option.id)
+                }}>{option.label}</button
+              >
+            {/each}
+          </div>
+          <span class="sub">
+            {#if messagePolicy === 'friends'}
+              Only people you follow and friends you’ve added can message you. Clears requests and pauses other chats.
+            {:else}
+              {#if messagePolicy === 'recent'}
+                Only players you’ve played with online in the last 7 days can send a request.
+              {:else}
+                Anyone signed in can send a request.
+              {/if}
+              Friends and approved chats go straight to your inbox. Up to 10 silent requests per hour, one per sender per week.
+            {/if}
+          </span>
+        </div>
       </SettingsGroupItem>
     </SettingsGroup>
 
@@ -1149,6 +1186,12 @@
     max-width: 100%;
     overflow-x: auto;
     scrollbar-width: none;
+  }
+  .message-policy {
+    justify-self: start;
+    margin: 6px 0;
+    flex-wrap: wrap;
+    border-radius: 17px;
   }
   .sort-control::-webkit-scrollbar {
     display: none;

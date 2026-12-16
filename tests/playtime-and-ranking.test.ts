@@ -507,6 +507,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
     personalizeForYou: true,
     showPresence: false,
     showPlaying: false,
+    messagePolicy: 'recent',
     desktopNotifications: true,
     p2pSharing: true,
     voiceListen: true,

@@ -15,8 +15,11 @@ import {
   type PresenceController,
   type PresenceGame,
 } from './presence.ts'
+import { MessageRequests, recordRecentPlayers } from './message-requests.ts'
+import { readGamesSettings, SETTINGS_STORAGE_KEY, type MessagePolicy } from './playtime.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 import {
+  closeNotificationsByTag,
   focusRegisteredDm,
   isAppInForeground,
   notifyBackgroundMessage,
@@ -68,6 +71,8 @@ export interface FriendChatSnapshot {
   threads: ReadonlyMap<string, readonly DirectMessage[]>
   unread: ReadonlyMap<string, number>
   totalUnread: number
+  friends: ReadonlySet<string>
+  requests: readonly DirectMessage[]
   lastIncoming: DirectMessage | null
   presence: ReadonlyMap<string, FriendPresence>
   version: number
@@ -139,7 +144,7 @@ function isWireEventShape(value: unknown): value is Event {
     typeof e.kind === 'number' &&
     typeof e.created_at === 'number' &&
     typeof e.content === 'string' &&
-    Array.isArray(e.tags)
+    Array.isArray(e.tags) && e.tags.every((tag) => Array.isArray(tag) && tag.every((item) => typeof item === 'string'))
   )
 }
 
@@ -179,7 +184,8 @@ export function decodeWire(
     const text = data.text === undefined ? '' : sanitizeDmText(data.text)
     const invite = data.invite === undefined ? undefined : sanitizeInvite(data.invite, extraOrigins)
     if (!text && !invite) return null
-    const proof = data.proof !== undefined && isWireEventShape(data.proof) ? data.proof : undefined
+    const proof = data.proof
+    if (proof !== undefined && !isWireEventShape(proof)) return null
     return {
       v: 1,
       type: 'msg',
@@ -202,7 +208,7 @@ export function verifyPresenceProof(
 ): FriendPresence | null {
   if (!isHexPubkey(fromFipsPeerId) || !isHexPubkey(proof.pubkey)) return null
   const parsed = parsePresenceEvents([proof], nowSec).get(proof.pubkey)
-  if (!parsed?.fipsPeer) return null
+  if (!parsed?.fipsPeer || parsed.expiresAt <= nowSec) return null
   if (parsed.fipsPeer.slice(2) !== fromFipsPeerId) return null
   return parsed
 }
@@ -222,6 +228,7 @@ export interface FriendChatEngineOptions {
   onUpdate?: () => void
   onQueueChanged?: (recipients: readonly string[]) => void
   storage?: QueueStorageLike | null
+  messagePolicy?: MessagePolicy
   canSendLive?: () => boolean
   retryDelaysMs?: readonly number[]
   deliveryTimeoutMs?: number
@@ -258,7 +265,7 @@ interface PendingOutbound {
 /**
  * Pure, transport-agnostic FIPS direct messaging engine.
  * Authenticates friends using signed NIP-38 presence proofs bound to FIPS peer IDs,
- * drops packets from non-friends, handles delivery acks/retries, and bounds all state.
+ * separates requests from trusted conversations and handles delivery acks/retries.
  */
 export class FriendChatEngine {
   readonly ownerPubkey: string
@@ -278,6 +285,10 @@ export class FriendChatEngine {
   private allowedFriends = new Set<string>()
   private readonly peerToPubkey = new Map<string, { pubkey: string; peerFull: string; expiresAt: number }>()
   private readonly presenceByPubkey = new Map<string, FriendPresence>()
+  private readonly requests: MessageRequests
+  // A signed hello can precede a large message. Keep unapproved proofs separate
+  // from peerToPubkey so they never authorize calls or a direct WebRTC connection.
+  private readonly requestProofs = new Map<string, FriendPresence>()
   private readonly threads = new Map<string, DirectMessage[]>()
   private readonly unread = new Map<string, number>()
   private readonly seenInbound = new Set<string>()
@@ -302,6 +313,19 @@ export class FriendChatEngine {
     this.canSendLive = options.canSendLive ?? (() => true)
     this.retryDelaysMs = options.retryDelaysMs ?? RETRY_DELAYS_MS
     this.deliveryTimeoutMs = options.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS
+    this.requests = new MessageRequests({
+      viewer: this.ownerPubkey,
+      storage: this.storage,
+      now: this.nowMs,
+      policy: options.messagePolicy ?? 'recent',
+      restore: (item) => {
+        if (typeof item.id !== 'string' || !MSG_ID_RE.test(item.id) || item.to !== this.ownerPubkey) return
+        const text = sanitizeDmText(item.text)
+        const invite = sanitizeInvite(item.invite, this.allowedOrigins)
+        if (!text && !invite) return
+        return { id: item.id, from: item.from, to: this.ownerPubkey, mine: false, text, invite, createdAt: item.createdAt }
+      },
+    })
     this.loadQueuedFromStorage()
   }
 
@@ -492,13 +516,69 @@ export class FriendChatEngine {
     for (const pk of pubkeys) {
       if (isHexPubkey(pk) && pk !== this.ownerPubkey) next.add(pk)
     }
+    if (this.allowedFriends.size === next.size && [...next].every((pk) => this.allowedFriends.has(pk))) return
     this.allowedFriends = next
+    // A follow list may load after the first packet. Don't lose a friend's
+    // first message or leave it stranded behind an unnecessary approval.
+    for (const msg of this.requests.requests()) {
+      if (next.has(msg.from) && this.acceptRequest(msg.from) && this.activeThread !== msg.from) {
+        this.unread.set(msg.from, (this.unread.get(msg.from) ?? 0) + 1)
+      }
+    }
+    this.notify()
+  }
+
+  getFriends(): ReadonlySet<string> {
+    return this.allowedFriends
+  }
+
+  setMessagePolicy(policy: MessagePolicy) {
+    this.requests.setPolicy(policy)
+    this.requestProofs.clear()
+    this.notify()
+  }
+
+  rememberPlayers(pubkeys: Iterable<string>) {
+    this.requests.rememberPlayers(pubkeys)
+  }
+
+  getRequests() {
+    return this.requests.requests()
+  }
+
+  private acceptsMessages(pk: string) {
+    return this.allowedFriends.has(pk) || this.requests.allows(pk)
+  }
+
+  acceptRequest(pk: string): boolean {
+    if (this.closed || !this.getRequests().some((m) => m.from === pk)) return false
+    const msg = this.requests.approve(pk, this.allowedFriends.has(pk))
+    if (!msg) return false
+    this.pushMessage(pk, msg)
+    for (const [peerId, proof] of this.requestProofs) {
+      if (proof.pubkey !== pk) continue
+      this.requestProofs.delete(peerId)
+      this.ingestPresence([proof])
+    }
+    this.notify()
+    return true
+  }
+
+  declineRequest(pk: string) {
+    this.requests.decline(pk)
+    for (const [peerId, proof] of this.requestProofs) {
+      if (proof.pubkey === pk) this.requestProofs.delete(peerId)
+    }
+    this.notify()
+  }
+
+  private rememberProof(peerId: string, proof: FriendPresence) {
+    this.requestProofs.set(peerId, proof)
+    if (this.requestProofs.size > 24) this.requestProofs.delete(this.requestProofs.keys().next().value!)
   }
 
   addAllowedFriend(pubkey: string) {
-    if (isHexPubkey(pubkey) && pubkey !== this.ownerPubkey) {
-      this.allowedFriends.add(pubkey)
-    }
+    this.setAllowedFriends([...this.allowedFriends, pubkey])
   }
 
   isAllowedFipsPeer(fipsPeerKey: string): boolean {
@@ -662,6 +742,11 @@ export class FriendChatEngine {
     const invite = input.invite ? sanitizeInvite(input.invite, this.allowedOrigins) : undefined
     if (!text && !invite) throw new Error('Enter a message or game invite.')
 
+    // Deliberately starting a conversation permits a reply, never a call.
+    if (!this.acceptsMessages(friendPubkey)) {
+      if (!this.acceptRequest(friendPubkey)) this.requests.approve(friendPubkey)
+    }
+
     const dstPeerFull =
       (overrideFipsPeer && isFipsPeer(overrideFipsPeer) ? overrideFipsPeer : undefined) ??
       this.getPresence(friendPubkey)?.fipsPeer
@@ -771,8 +856,12 @@ export class FriendChatEngine {
     if (packet.type === 'hello') {
       const verified = verifyPresenceProof(fromPeerId, packet.proof, now)
       if (!verified || verified.pubkey === this.ownerPubkey) return false
-      if (!this.allowedFriends.has(verified.pubkey)) return false
-      this.ingestPresence([verified])
+      if (!this.acceptsMessages(verified.pubkey)) {
+        if (!this.requests.canRequest(verified.pubkey)) return false
+        this.rememberProof(fromPeerId, verified)
+      } else {
+        this.ingestPresence([verified])
+      }
       return true
     }
 
@@ -785,7 +874,7 @@ export class FriendChatEngine {
         item.msg.status = 'delivered'
         this.notify()
       }
-      this.maybeDial(item.dstPeerFull)
+      if (this.allowedFriends.has(item.friendPubkey)) this.maybeDial(item.dstPeerFull)
       return true
     }
 
@@ -797,39 +886,31 @@ export class FriendChatEngine {
     }
 
     // packet.type === 'msg'
-    let senderPubkey: string | undefined
-    let senderPeerFull: string | undefined
+    const proof = packet.proof
+      ? verifyPresenceProof(fromPeerId, packet.proof, now)
+      : this.requestProofs.get(fromPeerId)
+    if (packet.proof && !proof) return false
+    const known = this.peerToPubkey.get(fromPeerId)
+    const sender = proof?.fipsPeer && proof.expiresAt > now
+      ? { pubkey: proof.pubkey, peerFull: proof.fipsPeer }
+      : known && known.expiresAt > now ? known : null
 
-    if (packet.proof) {
-      const verified = verifyPresenceProof(fromPeerId, packet.proof, now)
-      if (verified && verified.pubkey !== this.ownerPubkey) {
-        if (!this.allowedFriends.has(verified.pubkey)) return false
-        this.ingestPresence([verified])
-        senderPubkey = verified.pubkey
-        senderPeerFull = verified.fipsPeer
-      }
+    if (!sender) {
+      // Ask for the signed proof if the datagram arrived before its hello.
+      const ask = encodeWire({ v: 1, type: 'need_proof', id: packet.id })
+      void Promise.resolve(this.sendDatagram('02' + fromPeerId, ask)).catch(() => {})
+      return false
     }
+    const { pubkey: senderPubkey, peerFull: senderPeerFull } = sender
+    if (senderPubkey === this.ownerPubkey) return false
+    const trusted = this.acceptsMessages(senderPubkey)
+    if (!trusted && !this.requests.canRequest(senderPubkey, packet.id)) return false
 
-    if (!senderPubkey) {
-      const known = this.peerToPubkey.get(fromPeerId)
-      if (known && known.expiresAt > now) {
-        if (!this.allowedFriends.has(known.pubkey)) return false
-        senderPubkey = known.pubkey
-        senderPeerFull = known.peerFull
-      } else {
-        // Ask sender for their signed NIP-38 presence proof (can be answered over either 02/03 prefix).
-        const ask = encodeWire({ v: 1, type: 'need_proof', id: packet.id })
-        void Promise.resolve(this.sendDatagram('02' + fromPeerId, ask)).catch(() => {})
-        return false
-      }
-    }
-
-    // Always ack valid messages from friends (even duplicates, in case our previous ack dropped).
-    if (senderPeerFull) {
-      const ack = encodeWire({ v: 1, type: 'ack', id: packet.id })
-      void Promise.resolve(this.sendDatagram(senderPeerFull, ack)).catch(() => {})
-      this.maybeDial(senderPeerFull)
-    }
+    // Retry an ack for the original request, but never ack other messages
+    // until the recipient accepts the sender.
+    const ack = encodeWire({ v: 1, type: 'ack', id: packet.id })
+    void Promise.resolve(this.sendDatagram(senderPeerFull, ack)).catch(() => {})
+    if (this.allowedFriends.has(senderPubkey)) this.maybeDial(senderPeerFull)
 
     const dedupeKey = `${senderPubkey}:${packet.id}`
     if (this.seenInbound.has(dedupeKey)) return false
@@ -848,6 +929,13 @@ export class FriendChatEngine {
       ...(packet.invite ? { invite: packet.invite } : {}),
       createdAt: this.nowMs(),
     }
+    if (!trusted) {
+      if (!this.requests.add(incomingMsg)) return false
+      if (proof) this.rememberProof(fromPeerId, proof)
+      this.notify()
+      return true
+    }
+    if (proof) this.ingestPresence([proof])
     this.pushMessage(senderPubkey, incomingMsg)
     this.lastIncoming = incomingMsg
 
@@ -881,6 +969,8 @@ function emptySnapshot(): FriendChatSnapshot {
     threads: new Map(),
     unread: new Map(),
     totalUnread: 0,
+    friends: new Set(),
+    requests: [],
     lastIncoming: null,
     presence: new Map(),
     version: 0,
@@ -952,33 +1042,15 @@ let startingViewer: string | null = null
 let startGen = 0
 let lastBrowserNotifiedDmId = ''
 
-async function notifyFriendDmInBackground(msg: DirectMessage) {
+function notifyFriendDmInBackground(msg: DirectMessage) {
   if (isAppInForeground()) return
-  let senderName = 'Friend'
-  try {
-    const [{ get }, { publisherDirectory }, { publisherLabel }] = await Promise.all([
-      import('svelte/store'),
-      import('./publisher-directory.ts'),
-      import('./profile-name.ts'),
-    ])
-    const profile = get(publisherDirectory).profiles.get(msg.from) ?? null
-    senderName = publisherLabel(msg.from, profile)
-  } catch {
-    /* Fallback to generic sender title if profile lookup is unavailable. */
-  }
-  const body = msg.invite
-    ? msg.text
-      ? `Invited you to ${msg.invite.game}: ${msg.text}`
-      : `Invited you to ${msg.invite.game}`
-    : msg.text
-  if (!body) return
   notifyBackgroundMessage({
-    id: 'dm:' + msg.id,
-    title: senderName,
-    body,
+    id: 'dm:' + msg.from + ':' + msg.id,
+    title: 'Iris Games',
+    body: msg.invite ? 'New game invitation' : 'New direct message',
     tag: 'iris-games:dm:' + msg.from,
     onClick: () => {
-      focusRegisteredDm(msg.from)
+      if (session?.viewer === msg.to) focusRegisteredDm(msg.from)
     },
   })
 }
@@ -990,9 +1062,9 @@ function emitStore() {
     return
   }
   const lastIncoming = session.engine.getLastIncoming()
-  if (lastIncoming && lastIncoming.id !== lastBrowserNotifiedDmId) {
-    lastBrowserNotifiedDmId = lastIncoming.id
-    void notifyFriendDmInBackground(lastIncoming)
+  if (lastIncoming && lastIncoming.from + ':' + lastIncoming.id !== lastBrowserNotifiedDmId) {
+    lastBrowserNotifiedDmId = lastIncoming.from + ':' + lastIncoming.id
+    notifyFriendDmInBackground(lastIncoming)
   }
   store.set({
     viewer: session.viewer,
@@ -1002,6 +1074,8 @@ function emitStore() {
     threads: session.engine.getThreads(),
     unread: session.engine.getUnread(),
     totalUnread: session.engine.getTotalUnread(),
+    friends: session.engine.getFriends(),
+    requests: session.engine.getRequests(),
     lastIncoming,
     presence: session.engine.getAllPresence(),
     version: storeVersion,
@@ -1012,14 +1086,14 @@ async function seedAllowedFriends(current: ActiveSession) {
   if (current.stopped || current.allowedSeeded) return
   current.allowedSeeded = true
   try {
-    const [{ directFollowsFor, ensureGraph, fetchPublisherContext, hydrateCached, setViewer }, { favoritePubkeysFor }] =
+    const [{ directFollowsFor, ensureGraph, fetchPublisherContext, hydrateCached, setViewer }, { scanMutualFavorites }] =
       await Promise.all([import('./publisher-directory.ts'), import('./user-relations.ts')])
     if (current.stopped) return
     const syncLocal = () => {
       if (current.stopped) return
       const allowed = new Set<string>([
         ...directFollowsFor(current.viewer),
-        ...favoritePubkeysFor(current.viewer),
+        ...scanMutualFavorites(current.viewer),
       ])
       current.engine.setAllowedFriends(allowed)
     }
@@ -1051,6 +1125,34 @@ export function syncFriendChatAllowed(viewer: string, pubkeys: Iterable<string>)
 export function addFriendChatAllowed(viewer: string, pubkey: string) {
   if (!session || session.stopped || session.viewer !== viewer) return
   session.engine.addAllowedFriend(pubkey)
+}
+
+export function rememberSessionPlayers(viewer: string, pubkeys: Iterable<string>) {
+  if (!isHexPubkey(viewer)) return
+  if (session?.viewer === viewer && !session.stopped) {
+    session.engine.rememberPlayers(pubkeys)
+  } else if (readGamesSettings().messagePolicy !== 'friends') {
+    recordRecentPlayers(viewer, defaultQueueStorage(), pubkeys, Date.now())
+  }
+}
+
+export function acceptMessageRequest(viewer: string, pubkey: string): boolean {
+  return session?.viewer === viewer && session.engine.acceptRequest(pubkey)
+}
+
+export function declineMessageRequest(viewer: string, pubkey: string) {
+  if (session?.viewer === viewer) session.engine.declineRequest(pubkey)
+}
+
+export function syncMessagePolicy(policy: MessagePolicy) {
+  session?.engine.setMessagePolicy(policy)
+}
+
+function syncPrivacyFromStorage(event: StorageEvent) {
+  if (event.key !== null && event.key !== SETTINGS_STORAGE_KEY) return
+  const settings = readGamesSettings()
+  if (!settings.showPresence) stopFriendChat()
+  else syncMessagePolicy(settings.messagePolicy)
 }
 
 export function ingestFriendChatPresence(entries: Iterable<FriendPresence>) {
@@ -1092,6 +1194,9 @@ export function stopFriendChat() {
   callSessionStopHook?.()
   if (prev && !prev.stopped) {
     prev.stopped = true
+    window.removeEventListener('storage', syncPrivacyFromStorage)
+    for (const pk of prev.engine.getThreads().keys()) closeNotificationsByTag('iris-games:dm:' + pk)
+    lastBrowserNotifiedDmId = ''
     prev.stopQueueWatch()
     prev.presence.stop()
     prev.engine.close()
@@ -1215,6 +1320,7 @@ export async function startFriendChat(
       localPeerFull,
       allowedOrigins: extraOrigins,
       storage: defaultQueueStorage(),
+      messagePolicy: readGamesSettings().messagePolicy,
       canSendLive: () => Boolean(currentRef && !currentRef.stopped && currentRef.connected),
       sendDatagram: (dst, payload) =>
         node
@@ -1317,6 +1423,7 @@ export async function startFriendChat(
     })
 
     session = current
+    window.addEventListener('storage', syncPrivacyFromStorage)
     startingViewer = null
     syncQueueWatch(current.engine.getQueuedRecipients())
     emitStore()

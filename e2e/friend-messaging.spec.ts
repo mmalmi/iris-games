@@ -498,7 +498,8 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
         (window as unknown as { __dmNotif: { state: { notifications: Array<{ title: string; body: string }> } } })
           .__dmNotif.state.notifications[0],
     )
-    expect(dmNotif.body).toBe('Ping while backgrounded!')
+    expect(dmNotif.title).toBe('Iris Games')
+    expect(dmNotif.body).toBe('New direct message')
     await bobPage.evaluate(() => {
       ;(window as unknown as { __dmNotif: { clickLast: () => boolean } }).__dmNotif.clickLast()
     })
@@ -541,6 +542,94 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     expect(errors).toEqual([])
   } finally {
     await bobContext.close()
+    await seed.close()
+  }
+})
+
+test('message privacy stays independent of presence and unapproved messages wait quietly in Requests', async ({
+  browser,
+  page,
+  baseURL,
+}) => {
+  const senderKey = generateSecretKey()
+  const recipientKey = generateSecretKey()
+  const sender = getPublicKey(senderKey)
+  const recipient = getPublicKey(recipientKey)
+  const relay = new MemoryRelay()
+  const created_at = Math.floor(Date.now() / 1000)
+  relay.seed(finalizeEvent({ kind: 3, created_at, tags: [['p', recipient, '', 'River']], content: '' }, senderKey))
+  const seed = await startLocalFipsWebSocketSeed()
+  const other = await browser.newContext({ serviceWorkers: 'block' })
+  try {
+    await wireOrigin(page.context(), baseURL!, relay, seed.url)
+    await wireOrigin(other, baseURL!, relay, seed.url)
+    const receiving = await other.newPage()
+    await installExtensionSigner(page, senderKey, sender)
+    await installExtensionSigner(receiving, recipientKey, recipient)
+    await receiving.addInitScript(() => {
+      Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false })
+      Object.assign(window, {
+        Notification: class {
+          static permission = 'granted'
+          constructor() { sessionStorage.setItem('test-notified', '1') }
+        },
+      })
+    })
+    await receiving.goto(gamesOrigin + '/?settings')
+    await signInWithExtension(receiving)
+    const policy = receiving.getByRole('group', { name: 'Who can message you' })
+    await expect(policy.getByRole('button', { name: 'Recent players' })).toHaveAttribute('aria-pressed', 'true')
+    await policy.getByRole('button', { name: 'Friends only' }).click()
+    await receiving.reload()
+    await expect(policy.getByRole('button', { name: 'Friends only' })).toHaveAttribute('aria-pressed', 'true')
+    const presence = receiving.getByRole('switch', { name: 'Show online presence' })
+    await expect(presence).not.toBeChecked()
+    expect(relay.published).toEqual([])
+    await presence.click()
+    await expect.poll(() => relay.published.some(e => e.pubkey === recipient && e.tags.some(t => t[0] === 'fips'))).toBe(true)
+    await policy.getByRole('button', { name: 'Everyone' }).click()
+    await receiving.setViewportSize({ width: 360, height: 740 })
+    await policy.scrollIntoViewIfNeeded()
+    expect(await receiving.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+    if (process.env.CAPTURE_SHOTS) {
+      await receiving.screenshot({ path: process.env.CAPTURE_SHOTS + '/message-settings.png' })
+    }
+    await receiving.setViewportSize({ width: 1280, height: 800 })
+
+    await page.goto(gamesOrigin + '/?games')
+    await signInWithExtension(page)
+    await page.getByRole('button', { name: 'Friends', exact: true }).click()
+    await page.getByRole('button', { name: 'Go online' }).click()
+    await expect.poll(() => relay.published.some(e => e.pubkey === sender && e.tags.some(t => t[0] === 'fips'))).toBe(true)
+    await page.getByRole('button', { name: 'Load friends' }).click()
+    await page.locator(`[data-friend="${recipient}"]`).getByRole('button', { name: /Message / }).click()
+    await page.getByRole('textbox', { name: 'Direct message' }).fill('Another round tomorrow?')
+    await page.getByRole('button', { name: 'Send direct message' }).click()
+    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('Delivered')
+
+    const friends = receiving.getByRole('button', { name: 'Friends', exact: true })
+    await expect(friends).not.toHaveClass(/unread/)
+    expect(await receiving.evaluate(() => sessionStorage.getItem('test-notified'))).toBeNull()
+    await friends.click()
+    await receiving.getByRole('button', { name: /Message requests/ }).click()
+    await expect(receiving.getByRole('dialog')).toContainText('Another round tomorrow?')
+    await expect(receiving.getByRole('dialog')).not.toContainText(/npub1|FIPS/i)
+    await receiving.setViewportSize({ width: 360, height: 740 })
+    expect(await receiving.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+    if (process.env.CAPTURE_SHOTS) await receiving.screenshot({ path: process.env.CAPTURE_SHOTS + '/request-mobile.png' })
+    await receiving.getByRole('button', { name: 'Accept', exact: true }).click()
+    await expect(receiving.getByRole('log', { name: 'Direct messages' })).toContainText('Another round tomorrow?')
+    await expect(receiving.getByTestId('dm-audio-call')).toHaveCount(0)
+    await receiving.getByRole('textbox', { name: 'Direct message' }).fill('See you tomorrow!')
+    await receiving.getByRole('button', { name: 'Send direct message' }).click()
+    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('See you tomorrow!')
+    // Hashtree may signal independently. Neither user signs anything except presence.
+    const signed = relay.published.filter((e) => e.pubkey === sender || e.pubkey === recipient)
+    expect([...new Set(signed.map((e) => e.kind))]).toEqual([PRESENCE_KIND])
+    expect(relay.published.some((event) => [4, 1059, 1060].includes(event.kind))).toBe(false)
+    expect(JSON.stringify(relay.published)).not.toMatch(/Another round tomorrow|See you tomorrow/)
+  } finally {
+    await other.close()
     await seed.close()
   }
 })

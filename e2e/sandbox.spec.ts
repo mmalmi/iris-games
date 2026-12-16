@@ -1648,6 +1648,14 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     }
     const roster = guestPage.getByTestId('session-roster')
     await expect(roster.locator('.pub-badge.following')).toBeVisible()
+    // Both sides remember only verified session peers, even before adding
+    // friends. Looking up someone's contacts doesn't grant message access.
+    const playedWith = (page: Page, owner: string) => page.evaluate((pk) => {
+      const entries: [string, number][] = JSON.parse(localStorage.getItem('iris-games.played-with.v1:' + pk) || '[]')
+      return entries.map(([peer]) => peer)
+    }, owner)
+    await expect.poll(() => playedWith(hostPage, hostPk)).toEqual([guestPk])
+    await expect.poll(() => playedWith(guestPage, guestPk)).toEqual([hostPk])
     const bounds = await roster.boundingBox()
     expect(bounds!.x).toBeGreaterThan(guestPage.viewportSize()!.width * 0.7)
     expect(bounds!.y).toBeLessThan(32)
@@ -1657,6 +1665,7 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     await expect(preview.getByTestId('profile-page-link')).toHaveAttribute('href', /^\/npub1/)
     await preview.getByRole('button', { name: '1 follow', exact: true }).click()
     await expect(preview.getByRole('region', { name: 'Follows' }).getByRole('link', { name: /Carla/ })).toBeVisible()
+    expect(await playedWith(guestPage, guestPk)).toEqual([hostPk])
     await preview.getByRole('button', { name: '1 known follower', exact: true }).click()
     await expect(preview.getByRole('region', { name: 'Known followers' }).getByRole('link', { name: /Bob/ })).toBeVisible()
     await preview.getByRole('button', { name: 'Close', exact: true }).click()

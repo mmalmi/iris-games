@@ -5,6 +5,8 @@
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import { chatAddress, findFriends, follows, nameBatch, withNames, type Friend } from './friends'
   import {
+    acceptMessageRequest,
+    declineMessageRequest,
     friendChatStore,
     ingestFriendChatPresence,
     retryFriendMessage,
@@ -62,6 +64,7 @@
   let target = ''
   let localProfileTarget: { pubkey: string; fallbackName?: string } | null = null
 
+  let showRequests = false
   let handledDmPubkey: string | null = null
   $: if ((viewer ?? '') !== owner) reset(viewer ?? '')
   $: setRelationsViewer(owner || null)
@@ -69,12 +72,8 @@
   $: presence = mergePresence(relayPresence, $friendChatStore.presence)
   $: presenceEnabled = $gamePersonal.settings.showPresence
 
-  // Sync loaded follows + favorites into friendChat allowlist so incoming FIPS DMs work cleanly.
-  $: if (owner && $friendChatStore.active) {
-    const allowed = new Set<string>([...$userRelations.favorites])
-    for (const p of people ?? []) allowed.add(p.pubkey)
-    if (allowed.size > 0) syncFriendChatAllowed(owner, allowed)
-  }
+  $: requests = owner === $friendChatStore.viewer ? $friendChatStore.requests : []
+  $: if (!requests.length) showRequests = false
 
   let lastScrollKey = ''
 
@@ -230,6 +229,7 @@
     request = new AbortController()
     setActiveFriendThread(null)
     owner = next
+    showRequests = false
     people = selected = chatTarget = undefined
     relayPresence = new Map()
     shown = 0
@@ -266,6 +266,7 @@
         }))
       if (signal.aborted) return
       people = list
+      syncFriendChatAllowed(owner, [...list.map((p) => p.pubkey), ...$userRelations.mutualFavorites])
       const start = shown
       shown = Math.min(list.length, shown + nameBatch)
       const page = await withNames(list.slice(start, shown), signal)
@@ -300,6 +301,7 @@
   }
 
   function openDm(person: Friend) {
+    showRequests = false
     selected = undefined
     chatTarget = person
     draft = ''
@@ -529,10 +531,49 @@
 {/snippet}
 
 <div class="friends">
+  {#if requests.length && !chatTarget && !selected && !showRequests}
+    <button class="request-link" type="button" onclick={() => (showRequests = true)}>
+      <Icon name="chat" size={17} />
+      Message requests
+      <span>{requests.length}</span>
+      <Icon name="right" size={14} />
+    </button>
+  {/if}
   {#if !viewer}
     <div class="prompt">
       <p>Find people you follow on Iris.</p>
       <button type="button" onclick={login}>Sign in</button>
+    </div>
+  {:else if showRequests}
+    <div class="dm-head">
+      <button type="button" class="back" aria-label="Back to friends" onclick={() => (showRequests = false)}
+        ><Icon name="back" size={18} /></button
+      >
+      <strong>Message requests</strong>
+    </div>
+    <p class="request-help">Requests expire after 7 days. Accept to chat and receive notifications.</p>
+    <div class="people">
+      {#each requests as message (message.from)}
+        {@const pk = message.from}
+        {@const label = publisherLabel(pk, $publisherDirectory.profiles.get(pk))}
+        <div class="message-request">
+          <strong dir="auto">{label}</strong>
+          <p dir="auto">{message.text || 'Game invitation'}</p>
+          <div class="request-actions">
+            <button type="button" class="pill" onclick={() => declineMessageRequest(owner, pk)}>Decline</button>
+            <button
+              type="button"
+              class="online-cta"
+              onclick={() => {
+                if (acceptMessageRequest(owner, pk)) {
+                  openDmByPubkey(pk)
+                  if (!presence.get(pk)?.fipsPeer) void refreshPresenceFor([pk], request.signal)
+                }
+              }}>Accept</button
+            >
+          </div>
+        </div>
+      {/each}
     </div>
   {:else if chatTarget}
     {@const friend = chatTarget}
@@ -565,26 +606,28 @@
       </button>
       {#if canSendLive}
         <div class="dm-head-actions">
-          <button
-            type="button"
-            class="call-btn"
-            data-testid="dm-audio-call"
-            title={`Voice call ${friendLabel}`}
-            aria-label={`Voice call ${friendLabel}`}
-            onclick={() => void placeCall(friend, false)}
-          >
-            <Icon name="phone" size={16} />
-          </button>
-          <button
-            type="button"
-            class="call-btn"
-            data-testid="dm-video-call"
-            title={`Video call ${friendLabel}`}
-            aria-label={`Video call ${friendLabel}`}
-            onclick={() => void placeCall(friend, true)}
-          >
-            <Icon name="camera" size={16} />
-          </button>
+          {#if $friendChatStore.friends.has(friend.pubkey)}
+            <button
+              type="button"
+              class="call-btn"
+              data-testid="dm-audio-call"
+              title={`Voice call ${friendLabel}`}
+              aria-label={`Voice call ${friendLabel}`}
+              onclick={() => void placeCall(friend, false)}
+            >
+              <Icon name="phone" size={16} />
+            </button>
+            <button
+              type="button"
+              class="call-btn"
+              data-testid="dm-video-call"
+              title={`Video call ${friendLabel}`}
+              aria-label={`Video call ${friendLabel}`}
+              onclick={() => void placeCall(friend, true)}
+            >
+              <Icon name="camera" size={16} />
+            </button>
+          {/if}
           {#if link}
             <button
               type="button"
@@ -851,6 +894,39 @@
     color: #f9f9ff;
     font:
       480 15px/1.35 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
+  }
+  .request-link,
+  .request-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .request-link {
+    background: #ffffff0d;
+    color: #e8e9fe;
+    padding: 11px 14px;
+    border-radius: 12px;
+  }
+  .request-link span {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+  }
+  .message-request {
+    display: grid;
+    gap: 8px;
+    padding: 13px;
+    border-radius: 14px;
+    background: #ffffff0a;
+    overflow-wrap: anywhere;
+  }
+  .request-actions {
+    justify-content: flex-end;
+  }
+  .request-help,
+  .message-request p {
+    margin: 0;
+    font-size: 14px;
+    color: #c5c8e2;
   }
   .prompt,
   .lookup-person,

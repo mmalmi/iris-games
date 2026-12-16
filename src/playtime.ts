@@ -7,6 +7,12 @@ export const IDLE_TIMEOUT_MS = 60_000
 export const FLUSH_INTERVAL_MS = 15_000
 export const SESSION_GAP_SECONDS = 300
 
+export type MessagePolicy = 'friends' | 'recent' | 'everyone'
+
+function messagePolicy(value: unknown, fallback: MessagePolicy): MessagePolicy {
+  return value === 'friends' || value === 'recent' || value === 'everyone' ? value : fallback
+}
+
 export type MicMode = 'ptt' | 'open'
 
 export const MOUSE_SENSITIVITY_MIN = 0.1
@@ -33,6 +39,7 @@ export interface GamesSettings {
   showPresence: boolean
   /** Opt-in: include which game you are currently playing in your presence status. */
   showPlaying: boolean
+  messagePolicy: MessagePolicy
   /** On by default: browser notifications for incoming messages when not in foreground. */
   desktopNotifications: boolean
   /** On by default: P2P Nostr pubsub & local-only Hashtree block sharing while browsing (paused during games). */
@@ -52,6 +59,7 @@ export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   personalizeForYou: true,
   showPresence: false,
   showPlaying: false,
+  messagePolicy: 'recent',
   desktopNotifications: true,
   p2pSharing: true,
   voiceListen: true,
@@ -190,6 +198,7 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         typeof parsed?.showPlaying === 'boolean'
           ? parsed.showPlaying
           : DEFAULT_GAMES_SETTINGS.showPlaying,
+      messagePolicy: messagePolicy(parsed?.messagePolicy, DEFAULT_GAMES_SETTINGS.messagePolicy),
       desktopNotifications:
         typeof parsed?.desktopNotifications === 'boolean'
           ? parsed.desktopNotifications
@@ -231,6 +240,7 @@ export function writeGamesSettings(
       typeof patch.showPresence === 'boolean' ? patch.showPresence : prev.showPresence,
     showPlaying:
       typeof patch.showPlaying === 'boolean' ? patch.showPlaying : prev.showPlaying,
+    messagePolicy: messagePolicy(patch.messagePolicy, prev.messagePolicy),
     desktopNotifications:
       typeof patch.desktopNotifications === 'boolean'
         ? patch.desktopNotifications

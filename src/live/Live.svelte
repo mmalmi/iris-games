@@ -1,7 +1,6 @@
 <script lang="ts">
   import { canShortcut } from '../shortcuts'
   import { onDestroy, tick } from 'svelte'
-  import { get } from 'svelte/store'
   import type { Account } from '../accounts'
   import {
     closeNotificationsByTag,
@@ -9,8 +8,6 @@
     maybeRequestNotificationPermission,
     notifyBackgroundMessage,
   } from '../notifications'
-  import { publisherLabel } from '../profile-name'
-  import { publisherDirectory } from '../publisher-directory'
   import CopyLabel from '../CopyLabel.svelte'
   import Icon from '../Icon.svelte'
   import Chat from './Chat.svelte'
@@ -237,12 +234,10 @@
           if (last && last.pubkey !== session?.me && last.id !== lastNotifiedRowId) {
             lastNotifiedRowId = last.id
             if (!isAppInForeground()) {
-              const profile = get(publisherDirectory).profiles.get(last.pubkey) ?? null
-              const senderName = publisherLabel(last.pubkey, profile)
               notifyBackgroundMessage({
                 id: 'stream:' + last.id,
-                title: `${senderName} · Stream chat`,
-                body: last.text,
+                title: 'Iris Games',
+                body: 'New stream chat message',
                 tag: 'iris-games:stream',
                 onClick: () => {
                   onFocusStream?.()

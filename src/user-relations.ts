@@ -355,7 +355,7 @@ async function syncRelationsToFriendChat(viewer: string): Promise<void> {
     ])
     const allowed = new Set<string>([
       ...directFollowsFor(viewer),
-      ...scanFavoritePubkeys(viewer),
+      ...scanMutualFavorites(viewer),
     ])
     syncFriendChatAllowed(viewer, allowed)
   } catch {

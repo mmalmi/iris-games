@@ -53,7 +53,7 @@
     <p>This game needs a shareable link before you can invite someone.</p>
   {/if}
 {/snippet}
-{#if !linkSummary}{@render linkActions()}{/if}
+{#if !friends && !linkSummary}{@render linkActions()}{/if}
 {#if friends && friendsPromise}
   {#await friendsPromise}
     <div class="friends-loading" role="status">Loading friends…</div>

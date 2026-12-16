@@ -15,6 +15,7 @@ import {
   type GameMeta,
   type GamesSettings,
   type MicMode,
+  type MessagePolicy,
 } from './playtime.ts'
 import type { PublisherRelationship } from './publisher-trust.ts'
 
@@ -194,6 +195,11 @@ export function setShowPresence(enabled: boolean): void {
 
 export function setShowPlaying(enabled: boolean): void {
   settingsState = writeGamesSettings({ showPlaying: enabled })
+  emit()
+}
+
+export function setMessagePolicy(messagePolicy: MessagePolicy) {
+  settingsState = writeGamesSettings({ messagePolicy })
   emit()
 }
 

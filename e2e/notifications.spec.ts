@@ -207,8 +207,8 @@ test('prompts notification permission once on first chat open, notifies in backg
     await second.getByLabel('Chat message').press('Enter')
     await expect.poll(async () => (await readHarness(page)).notifications.length).toBe(1)
     const firstNotif = (await readHarness(page)).notifications[0]
-    expect(firstNotif.body).toBe('background ping!')
-    expect(firstNotif.title).toContain('Star Catch')
+    expect(firstNotif.body).toBe('New game chat message')
+    expect(firstNotif.title).toBe('Iris Games')
 
     // Clicking the notification focuses the window, opens Chat, and focuses the message input.
     await page.evaluate(() => {
@@ -319,7 +319,7 @@ test('clicking a background chat notification from a docked game expands the gam
     await second.getByLabel('Chat message').press('Enter')
 
     await expect.poll(async () => (await readHarness(page)).notifications.length).toBe(1)
-    expect((await readHarness(page)).notifications[0].body).toBe('hop back in!')
+    expect((await readHarness(page)).notifications[0].body).toBe('New game chat message')
 
     // Clicking the notification expands Star Catch back to fullscreen and focuses its Chat input.
     await page.evaluate(() => {
