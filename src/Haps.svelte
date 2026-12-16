@@ -15,6 +15,7 @@
     discoverGames,
     downloadGame,
     downloadNhash,
+    readCachedListings,
     type Listing,
     type LoadProgress,
   } from './haps'
@@ -114,7 +115,13 @@
         return await play(files, nhashHash(nhashOnly))
       }
       if (!address) return
-      const game = presetListing ?? (await discoverGames(signal, address))[0]
+      const target = address
+      let game: Listing | undefined = presetListing ?? (await discoverGames(signal, target))[0]
+      if (!game && !target.version) {
+        game = readCachedListings().find(
+          (item) => item.author === target.author && item.name === target.name,
+        )
+      }
       if (!game) {
         message = address.version
           ? 'This version couldn’t be found.'

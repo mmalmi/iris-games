@@ -904,6 +904,7 @@
           onSortChange={setSort}
           onOpenStore={openStore}
           onOpenListing={openListingByAddress}
+          onOpenProfile={openProfileByAddress}
           onSignIn={() => social.show('login')}
         />
       {:else if settingsLoadError}
@@ -1116,6 +1117,16 @@
             enterkeyhint="go"
             autocapitalize="off"
             spellcheck={false}
+            onpaste={(e) => {
+              const pasted = e.clipboardData?.getData('text')?.trim()
+              if (!pasted) return
+              const route = searchAddress(pasted)
+              if (!route) return
+              e.preventDefault()
+              query = ''
+              search.blur()
+              openRoute(route.startsWith('/') ? route : currentHashBasePath() + route)
+            }}
             onkeydown={(e) => {
               if (e.key === 'Escape') {
                 query = ''
@@ -1223,6 +1234,7 @@
   {choices}
   pause={(active) => (socialOpen = active)}
   onOpenProfile={openProfileCard}
+  onOpenProfilePage={openProfileByAddress}
   store
 />
 <ProfileCard

@@ -306,3 +306,74 @@ test('the store can invite an Iris contact without publishing anything or puttin
   expect(sent.every((t) => ['REQ', 'CLOSE'].includes(t))).toBe(true)
   expect(activity.unexpected).toEqual([])
 })
+
+test('sign-in resolves Nostr profile names with extension badge and View profile opens own profile page', async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  const { finalizeEvent, generateSecretKey, getPublicKey } = await import('nostr-tools/pure')
+  const { npubEncode } = await import('nostr-tools/nip19')
+  const activity = await offlineOrigins(context, baseURL!)
+  const extSk = generateSecretKey()
+  const extPk = getPublicKey(extSk)
+  const extNpub = npubEncode(extPk)
+  const profileEvent = finalizeEvent(
+    {
+      kind: 0,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [],
+      content: JSON.stringify({ display_name: 'Sirius', about: 'Building Iris.' }),
+    },
+    extSk,
+  )
+
+  await page.addInitScript((key) => {
+    if (location.hostname === 'games.iris.to') {
+      Object.assign(window, {
+        nostr: {
+          getPublicKey: async () => key,
+          signEvent: async () => {
+            throw Error('No signatures needed.')
+          },
+        },
+      })
+    }
+  }, extPk)
+
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (Array.isArray(filter?.kinds) && filter.kinds.includes(0) && filter.authors?.includes(extPk)) {
+        ws.send(JSON.stringify(['EVENT', id, profileEvent]))
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await page.goto(catalog)
+  await button('Sign in').click()
+  await button('Sign in with extension').click()
+  await expect(button('Your profile')).toBeVisible()
+
+  await button('Your profile').click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Sirius')
+  await expect(dialog).toContainText('Extension')
+  await expect(dialog).not.toContainText(/nostr/i)
+  await expect(dialog.getByTestId('account-view-profile')).toHaveAttribute('href', `/${extNpub}`)
+
+  await dialog.getByTestId('account-view-profile').click()
+  await expect.poll(() => new URL(page.url()).pathname).toBe(`/${extNpub}`)
+  await expect(page.getByRole('heading', { name: 'Sirius' })).toBeVisible()
+
+  await page.getByRole('link', { name: 'Settings' }).click()
+  const settingsViewProfile = page.getByRole('link', { name: 'View profile', exact: true })
+  await expect(settingsViewProfile).toBeVisible()
+  await settingsViewProfile.click()
+  await expect.poll(() => new URL(page.url()).pathname).toBe(`/${extNpub}`)
+  expect(activity.unexpected).toEqual([])
+})

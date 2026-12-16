@@ -1,25 +1,36 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
-  import AccountSwitcher from '@iris/svelte-ui/AccountSwitcher.svelte'
-  import { coolName } from '@iris/svelte-ui/profile'
+  import AccountSwitcher, { type AccountSwitcherAccount } from '@iris/svelte-ui/AccountSwitcher.svelte'
+  import Avatar from '@iris/svelte-ui/Avatar.svelte'
+  import Name from '@iris/svelte-ui/Name.svelte'
+  import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
+  import { getProfileDisplayName, getProfileName } from '@iris/svelte-ui/profile'
   import { iris, supported, type Account } from './accounts'
   import { gamesOrigin } from './entries'
+  import { fetchPublisherContext, publisherDirectory, watchPublishers } from './publisher-directory'
 
-  export let current: Account | undefined
-  export let select: (account: Account) => void
-  export let back: () => void
-  export let allowGuestEdit = true
+  interface Props {
+    current?: Account
+    select: (account: Account) => void
+    back: () => void
+    allowGuestEdit?: boolean
+  }
 
-  let profiles: Account[] = []
-  let loading = supported,
-    failed = false,
-    busy = false,
-    creating = false
-  let name = '',
-    key = '',
-    error = '',
-    keyError = ''
-  let extensionAvailable = false
+  let { current, select, back, allowGuestEdit = true }: Props = $props()
+
+  // Route external profile pictures through Iris imgproxy only (matches CSP img-src).
+  const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
+
+  let profiles = $state<Account[]>([])
+  let loading = $state(supported)
+  let failed = $state(false)
+  let busy = $state(false)
+  let creating = $state(false)
+  let name = $state('')
+  let key = $state('')
+  let error = $state('')
+  let keyError = $state('')
+  let extensionAvailable = $state(false)
   const controller = new AbortController()
   const { signal } = controller
   const signupRequestId = crypto.randomUUID()
@@ -27,6 +38,26 @@
   onMount(() => {
     if (supported) void refresh()
   })
+
+  function accountBadge(method: Account['method']): string | undefined {
+    if (method === 'extension') return 'Extension'
+    if (method === 'nip46') return 'Remote'
+    return undefined
+  }
+
+  const switcherAccounts = $derived<AccountSwitcherAccount[]>(
+    profiles.map((p) => {
+      const profile = $publisherDirectory.profiles.get(p.pubkey) ?? null
+      return {
+        id: p.pubkey,
+        name: getProfileDisplayName(profile, p.pubkey, undefined, p.name),
+        badge: accountBadge(p.method),
+        avatarKey: p.pubkey,
+        current: p.pubkey === current?.pubkey,
+        removable: false,
+      }
+    }),
+  )
 
   async function refresh() {
     loading = true
@@ -36,6 +67,11 @@
       const extension = (window as Window & { nostr?: { getPublicKey?: unknown; signEvent?: unknown } }).nostr
       extensionAvailable =
         typeof extension?.getPublicKey === 'function' && typeof extension.signEvent === 'function'
+      const pubkeys = profiles.map((p) => p.pubkey)
+      if (pubkeys.length && !signal.aborted) {
+        watchPublishers(pubkeys)
+        void fetchPublisherContext(pubkeys, signal, { includeViewerLists: false }).catch(() => {})
+      }
     } catch {
       failed = true
     } finally {
@@ -66,8 +102,9 @@
         const actual = await iris.getClient().getPublicKey(id, { signal })
         if (actual !== id) throw new Error()
       }
-      await iris.selectSharedAccount(id, { name: profile.name, signal })
-      return profile
+      const nextName = getProfileName($publisherDirectory.profiles.get(id)) || profile.name
+      await iris.selectSharedAccount(id, { name: nextName, signal })
+      return nextName ? { ...profile, name: nextName } : profile
     })
   }
   async function remote() {
@@ -132,13 +169,7 @@
   {:else}
     <fieldset disabled={busy}>
       <AccountSwitcher
-        accounts={profiles.map((p) => ({
-          id: p.pubkey,
-          name: p.name || coolName(p.pubkey),
-          avatarKey: p.pubkey,
-          current: p.pubkey === current?.pubkey,
-          removable: false,
-        }))}
+        accounts={switcherAccounts}
         onSelect={(p) => choose(p.id)}
         onCreateProfile={() => {
           creating = true
@@ -165,7 +196,32 @@
         }}
         error={keyError}
         addBusy={busy}
-      />
+      >
+        {#snippet accountAvatar(item)}
+          {@const pubProfile = $publisherDirectory.profiles.get(item.id) ?? null}
+          <Avatar
+            pubkey={item.avatarKey ?? item.id}
+            profile={pubProfile}
+            name={item.name}
+            fallbackName={item.name}
+            size={32}
+            saturation={62}
+            lightness={58}
+            {imgProxy}
+            loadOriginalIfProxyFails={false}
+            class="account-row-avatar"
+          />
+        {/snippet}
+        {#snippet accountName(item)}
+          {@const saved = profiles.find((p) => p.pubkey === item.id)}
+          {@const pubProfile = $publisherDirectory.profiles.get(item.id) ?? null}
+          <Name
+            pubkey={item.id}
+            profile={pubProfile}
+            name={getProfileName(pubProfile) || saved?.name || undefined}
+          />
+        {/snippet}
+      </AccountSwitcher>
     </fieldset>
     {#if busy}<p role="status">Connecting…</p>{/if}
   {/if}

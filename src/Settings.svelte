@@ -4,7 +4,7 @@
   import SettingsGroupItem from '@iris/svelte-ui/SettingsGroupItem.svelte'
   import Icon from './Icon.svelte'
   import Publisher from './Publisher.svelte'
-  import { gameLibrary, listingHref as buildListingHref } from './entries'
+  import { gameLibrary, listingHref as buildListingHref, profileHref } from './entries'
   import { NATIVE_ANDROID_APP_URL, NATIVE_DESKTOP_APP_URL } from './site-links'
   import { publisherDirectory, relationshipFor } from './publisher-directory'
   import { STORE_SORT_OPTIONS, type StoreGame, type StoreSort } from './store-catalog'
@@ -54,10 +54,11 @@
     onSortChange: (next: StoreSort) => void
     onOpenStore: () => void
     onOpenListing: (author: string, packageName: string) => void
+    onOpenProfile?: (author: string) => void
     onSignIn: () => void
   }
 
-  let { viewer, sort, catalogGames, onSortChange, onOpenStore, onOpenListing, onSignIn }: Props = $props()
+  let { viewer, sort, catalogGames, onSortChange, onOpenStore, onOpenListing, onOpenProfile, onSignIn }: Props = $props()
 
   let confirmClearAll = $state(false)
   let tasteResetDone = $state(false)
@@ -290,6 +291,23 @@
   <div class="groups">
     {#if viewer}
       <SettingsGroup title="Profile">
+        <SettingsGroupItem>
+          <div class="row">
+            <span class="row-copy">
+              <strong>Public profile page</strong>
+              <span class="sub">View your published games, bio, and social graph on Iris Games.</span>
+            </span>
+            <a
+              class="ghost-btn"
+              href={profileHref({ author: viewer })}
+              onclick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0 || !onOpenProfile) return
+                e.preventDefault()
+                onOpenProfile(viewer)
+              }}>View profile</a
+            >
+          </div>
+        </SettingsGroupItem>
         <SettingsGroupItem isLast={true}>
           {#await import('./ProfileEditor.svelte')}
             <p class="empty-note" role="status">Loading profile editor…</p>
@@ -1078,6 +1096,7 @@
     background: #ffffff0e;
     color: #e4e6f5;
     box-shadow: inset 0 0 0 1px #ffffff16;
+    text-decoration: none;
     white-space: nowrap;
   }
   .reset-taste-btn {

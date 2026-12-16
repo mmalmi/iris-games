@@ -4,6 +4,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure
 import { npubEncode } from 'nostr-tools/nip19'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
+import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 import {
   listingHash,
   listingPath,
@@ -190,4 +191,126 @@ test('search opens a publisher, a game, a play link and a standalone nhash on de
     }
     await page.close()
   }
+})
+
+test('pasting a games.iris.to invite or profile URL into search navigates immediately without pressing Enter', async ({
+  page,
+}) => {
+  const publisher = npubEncode('12'.repeat(32))
+  const joinHash = `#join=${'02' + 'ab'.repeat(32)}.${'cd'.repeat(24)}`
+  const inviteUrl = `https://games.iris.to/${publisher}/star-catch/play${joinHash}`
+  const profileUrl = `https://games.iris.to/${publisher}`
+
+  async function pasteIntoSearch(text: string) {
+    const search = page.getByRole('searchbox', { name: 'Search games' })
+    await search.click()
+    await search.evaluate((el, value) => {
+      const data = new DataTransfer()
+      data.setData('text/plain', value)
+      const event = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })
+      const notCancelled = el.dispatchEvent(event)
+      if (notCancelled && el instanceof HTMLInputElement) {
+        el.value = value
+        el.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+    }, text)
+  }
+
+  await page.goto('/')
+  await pasteIntoSearch(profileUrl)
+  await expect.poll(() => new URL(page.url()).pathname).toBe('/' + publisher)
+
+  await page.goto('/')
+  await pasteIntoSearch(inviteUrl)
+  await expect.poll(() => {
+    const u = new URL(page.url())
+    return `${u.pathname}${u.hash}`
+  }).toBe(`/${publisher}/star-catch/play${joinHash}`)
+
+  await page.goto('/')
+  await pasteIntoSearch('plain search text')
+  await expect(page.getByRole('searchbox', { name: 'Search games' })).toHaveValue('plain search text')
+  expect(new URL(page.url()).pathname).toBe('/')
+})
+
+test('play links fall back to cached signed listings when relays are unavailable', async ({ page }) => {
+  const authorSk = generateSecretKey()
+  const authorPk = getPublicKey(authorSk)
+  await seedPublicGraphAuthors(page, [authorPk])
+  const { blocks, release, put } = await catalog(
+    makeWasmFiles({ title: 'Cached Star', objective: 'Loads from cache if relays drop.' }),
+  )
+  const pkg = { ...release.package, name: 'cached-star' }
+  const now = Math.floor(Date.now() / 1000)
+  const releaseEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: now,
+      tags: [['d', `haps/release/${pkg.name}/1.0.0/iris-game-v1`]],
+      content: JSON.stringify({ ...release, package: pkg }),
+    },
+    authorSk,
+  )
+  const cid = await put(json(releaseEvent))
+  const { payload, store } = await upload(blocks)
+  const head = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: now,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Cached Star'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: 'Loads from cache if relays drop.',
+        card: cid,
+        releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    authorSk,
+  )
+
+  let relaysOnline = true
+  await page.routeWebSocket('**/*', (ws) => {
+    if (!relaysOnline || ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, head]))
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.route('https://cdn.iris.to/**', async (route) => {
+    const hash = new URL(route.request().url()).pathname.slice(1).replace(/\.bin$/, '')
+    const body = await store.get(fromHex(hash))
+    if (!body) return route.abort()
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/octet-stream',
+      headers: { 'access-control-allow-origin': '*' },
+      body: Buffer.from(body),
+    })
+  })
+  await page.route('**/*', async (route) => {
+    const url = new URL(route.request().url())
+    if (url.hostname === '127.0.0.1' || url.hostname === 'localhost') return route.continue()
+    if (url.hostname === 'cdn.iris.to') return route.fallback()
+    return route.abort()
+  })
+
+  // 1. Discover once on Store so the verified listing enters sessionStorage cache.
+  await page.goto('/')
+  await expect(page.getByRole('link', { name: 'Cached Star', exact: true })).toBeVisible()
+
+  // 2. Drop all relays and open the play link directly (new page load clears in-memory Nostr cache).
+  relaysOnline = false
+  await page.goto(playPath({ author: authorPk, name: pkg.name }))
+  const sandbox = page.locator('canvas[data-sandbox]')
+  await expect(sandbox).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+  await expect(page).toHaveTitle('Cached Star · Iris Games')
 })

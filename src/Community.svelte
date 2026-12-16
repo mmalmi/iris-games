@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte'
   import type { Account } from './accounts'
+  import { profileHref } from './entries'
   import { socialShortcut, type SocialTab } from './shortcuts'
   import { maybeRequestNotificationPermission } from './notifications'
   import type { SessionChatBinding } from './SessionChat.svelte'
@@ -21,6 +22,7 @@
   export let account: Account | undefined = undefined
   export let pause: (active: boolean) => void = () => {}
   export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
+  export let onOpenProfilePage: ((pubkey: string) => void) | undefined = undefined
   $: tabs = sessionChat ? (['chat', 'friends', 'invite'] as const) : (['friends', 'invite'] as const)
   const names = { chat: 'Chat', friends: 'Friends', invite: 'Invite', login: 'Sign in' }
   const keys: Record<SocialTab, string> = { chat: 'T', friends: 'P', invite: 'J' }
@@ -227,15 +229,33 @@
         <div class="panel-loading login-loading" role="status">Loading sign-in…</div>
       {:then SignIn}
         {#if account}
-          <button
-            class="edit-profile-btn"
-            type="button"
-            data-testid="account-edit-profile"
-            onclick={() => (editingProfile = true)}
-          >
-            <Icon name="pen" size={16} />
-            Edit profile
-          </button>
+          <div class="profile-actions">
+            <a
+              class="view-profile-btn"
+              href={profileHref({ author: account.pubkey })}
+              data-testid="account-view-profile"
+              onclick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0 || !onOpenProfilePage || !account)
+                  return
+                e.preventDefault()
+                const pk = account.pubkey
+                close()
+                onOpenProfilePage(pk)
+              }}
+            >
+              <Icon name="user" size={16} />
+              View profile
+            </a>
+            <button
+              class="edit-profile-btn"
+              type="button"
+              data-testid="account-edit-profile"
+              onclick={() => (editingProfile = true)}
+            >
+              <Icon name="pen" size={16} />
+              Edit profile
+            </button>
+          </div>
         {/if}
         <svelte:component
           this={SignIn.default}
@@ -450,9 +470,33 @@
   .edit-profile-wrap {
     margin-top: 16px;
   }
+  .profile-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .view-profile-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 14px;
+    border-radius: 36px;
+    font: inherit;
+    font-weight: 600;
+    text-decoration: none;
+    color: white;
+    background: #ffffff14;
+    border: 1px solid #ffffff1c;
+    cursor: pointer;
+  }
+  .view-profile-btn:hover {
+    background: #ffffff24;
+  }
   .edit-profile-btn {
     width: 100%;
-    margin-top: 14px;
     font-weight: 640;
     color: #101125;
     background: var(--green);
