@@ -20,9 +20,8 @@ resources="$app/Contents/Resources"
 mkdir -p "$resources"/star-catch "$app/Contents/MacOS"
 cp macos/Info.plist "$app/Contents/"
 cp ../examples/star-catch/game.json "$resources/star-catch/"
-mkdir "$stage/AppIcon.iconset"
-xcrun swift macos/tools/icon.swift "$stage/AppIcon.iconset"
-iconutil -c icns "$stage/AppIcon.iconset" -o "$resources/AppIcon.icns"
+# iconutil requires system services unavailable to an isolated build.
+cp macos/AppIcon.icns "$resources/AppIcon.icns"
 python3 macos/tools/notices.py "$resources/THIRD_PARTY.txt" "$target"
 rustc ../examples/star-catch/game.rs --crate-type cdylib --target wasm32-unknown-unknown \
   -C opt-level=z -C lto=yes -C codegen-units=1 -C panic=abort -C strip=symbols -C link-arg=--max-memory=67108864 -o "$resources/star-catch/game.wasm"

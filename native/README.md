@@ -48,6 +48,18 @@ The [Haps recipe](../haps.toml) has one build per desktop target. See the [Linux
 
 The reference build uses stable Rust 1.99.0 with the `wasm32-unknown-unknown` target, Xcode 27.2 with Swift 6.4 in Swift 5 mode, the macOS SDK, Python 3.9+, and macOS system frameworks and fonts. Install these prerequisites separately. The recipe compiles the bundled example from source and loads dependencies through Cargo.lock. It requires no JavaScript tools.
 
+The Mac icon is a checked-in asset so isolated builds can copy it without invoking iconutil. When the gamepad artwork changes, regenerate it from the SVG on a Mac with these commands from the repository root.
+
+```sh
+(
+  cd native
+  icons=$(mktemp -d)
+  mkdir "$icons/AppIcon.iconset"
+  xcrun swift macos/tools/icon.swift "$icons/AppIcon.iconset"
+  iconutil -c icns "$icons/AppIcon.iconset" -o macos/AppIcon.icns
+)
+```
+
 From the repository root on Apple Silicon, run
 
 ```sh
