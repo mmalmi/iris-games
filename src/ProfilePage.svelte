@@ -1164,12 +1164,12 @@
     .actions :global(.profile-tip-btn) {
       height: 36px;
       min-height: 36px;
-      padding: 0 11px;
+      padding: 0 10px;
       font-size: 13px;
       gap: 5px;
     }
     .chat-action-btn {
-      min-width: 88px;
+      min-width: 78px;
     }
     .grid {
       grid-template-columns: 1fr;
