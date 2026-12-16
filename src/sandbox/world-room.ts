@@ -1282,7 +1282,21 @@ export class SandboxElectedNet implements NetSession {
 
     await Promise.race([
       hostSeen,
-      new Promise<void>((resolve) => setTimeout(resolve, options?.discoveryWaitMs ?? 1400)),
+      new Promise<void>((resolve) => {
+        if (this.abort.signal.aborted) {
+          resolve()
+          return
+        }
+        const onAbort = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          this.abort.signal.removeEventListener('abort', onAbort)
+          resolve()
+        }, options?.discoveryWaitMs ?? 1400)
+        this.abort.signal.addEventListener('abort', onAbort, { once: true })
+      }),
     ])
     this.abort.signal.throwIfAborted()
 

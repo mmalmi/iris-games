@@ -23,7 +23,7 @@
   import Publisher from '../Publisher.svelte'
   import Live from '../live/Live.svelte'
   import Profile from '../live/Profile.svelte'
-  import { gameLibrary } from '../entries'
+  import { gameLibrary, listingHref } from '../entries'
   import { GAMES_ORIGIN, NOINDEX_ROBOTS, STORE_DESCRIPTION, STORE_URL, applyPageMeta } from '../seo'
   import { NATIVE_DESKTOP_APP_URL, appAssetPath } from '../site-links'
   import type { Account } from '../accounts'
@@ -34,6 +34,7 @@
   import {
     extractHashParam,
     listingPath,
+    parseAddress,
     parseHashRoute,
     parsePathRoute,
     playPath,
@@ -247,18 +248,33 @@
   $: paused = overlayFocused || modalPaused || Boolean(profileCardPubkey)
   $: anyModalOpen = netModalOpen || controlsModalOpen || savesModalOpen || modalPaused || Boolean(profileCardPubkey)
   let playSession: PlaySessionController | undefined
+  $: showSessionIssue = Boolean(joinAuthError || clientClosedReason)
+  $: retryJoinTarget = pendingJoinTarget ?? lastJoinTarget
+  $: isJoiningSession =
+    !ready &&
+    !failure &&
+    !showSessionIssue &&
+    (Boolean(pendingJoinTarget) || Boolean(worldTarget)) &&
+    netStatus === 'connecting'
   $: playSession?.setPaused(
-    paused || minimized || netModalOpen || controlsModalOpen || savesModalOpen || Boolean(failure) || !ready,
+    paused ||
+      minimized ||
+      netModalOpen ||
+      controlsModalOpen ||
+      savesModalOpen ||
+      Boolean(failure) ||
+      showSessionIssue ||
+      !ready,
   )
   $: sessionState =
-    failure || joinAuthError || (netRole === ROLE_CLIENT && netStatus === 'closed')
+    failure || showSessionIssue || (netRole === ROLE_CLIENT && netStatus === 'closed')
       ? ('ended' as const)
       : ready
         ? ('active' as const)
         : ('loading' as const)
   $: onPlayerState?.({
     title: bundle.spec.title,
-    dockable: !failure,
+    dockable: ready && sessionState === 'active',
     muted,
     toggleMute: !failure ? toggleMute : null,
     sessionState,
@@ -389,10 +405,15 @@
   let sessionsMessage = ''
   let sessionsAbort: AbortController | undefined
   let hostAbort: AbortController | undefined
+  let joinAbort: AbortController | undefined
+  let joinSeq = 0
   let publisher: SessionPublisher | undefined
   let pendingJoinTarget: JoinTarget | undefined
+  let lastJoinTarget: JoinTarget | undefined
+  let pendingWorldTarget: WorldTarget | undefined
   let joinAuthError = ''
   let joinNeedsSignIn = false
+  let clientClosedReason = ''
   let currentSeed = 0
   let net: NetSession | undefined
   let hadAccount = false
@@ -469,6 +490,7 @@
   let renderer: SandboxRenderer | undefined
   let audio: SandboxAudio | undefined
   let raf = 0
+  let ensureRenderLoop: (() => void) | undefined
 
   // Input state accumulated between worker steps
   let keysLo = 0
@@ -516,6 +538,17 @@
   }
 
   const baseLink = cleanBaseUrl()
+
+  function resolveGamePageHref(): string {
+    try {
+      const addr = parseAddress(location.search, location.hash, location.pathname)
+      return listingHref({ author: addr.author, name: addr.name })
+    } catch {
+      return ''
+    }
+  }
+
+  const gamePageHref = resolveGamePageHref()
 
   function flash(msg: string) {
     clearTimeout(noticeTimer)
@@ -1400,17 +1433,24 @@
   }
 
   async function joinWorldNow(target: WorldTarget, updateHash = false) {
+    const attempt = ++joinSeq
     const mode = preferredWorldMode()
+    joinAbort?.abort()
+    hostAbort?.abort()
     worldAbort?.abort()
     worldAbort = new AbortController()
     const signal = worldAbort.signal
 
     pendingJoinTarget = undefined
+    lastJoinTarget = undefined
+    pendingWorldTarget = target
     joinAuthError = ''
     joinNeedsSignIn = false
+    clientClosedReason = ''
     failure = ''
     netError = ''
     ready = false
+    stopRuntime()
     loadLabel = 'Joining shared world…'
     loadPercent = undefined
 
@@ -1464,12 +1504,13 @@
           store.loadAll(signal),
           hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey),
         ])
-        if (signal.aborted) return
+        if (signal.aborted || attempt !== joinSeq || cancelled) return
 
         loadLabel = 'Loading shared world…'
         loadPercent = 82
         await bootRuntime(started.seed, ROLE_MESH, personalLocal?.bytes)
-        if (signal.aborted) return
+        if (signal.aborted || attempt !== joinSeq || cancelled) return
+        pendingWorldTarget = undefined
         peerNotifier.markWorldReady(netPeers)
 
         for (const cp of checkpoints) {
@@ -1514,13 +1555,14 @@
           store.loadAll(signal),
           hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey),
         ])
-        if (signal.aborted) return
+        if (signal.aborted || attempt !== joinSeq || cancelled) return
 
         netRole = started.role
         loadLabel = started.role === ROLE_HOST ? 'Loading shared world as host…' : 'Syncing from active host…'
         loadPercent = 82
         await bootRuntime(started.seed, started.role, personalLocal?.bytes)
-        if (signal.aborted) return
+        if (signal.aborted || attempt !== joinSeq || cancelled) return
+        pendingWorldTarget = undefined
         peerNotifier.markWorldReady(netPeers)
 
         const latest = checkpoints[0]
@@ -1539,7 +1581,7 @@
         )
       }
     } catch (err) {
-      if (signal.aborted) return
+      if (signal.aborted || attempt !== joinSeq || cancelled) return
       peerNotifier.stop()
       closeSessionVoice()
       setPttHeld(false)
@@ -1578,11 +1620,21 @@
   }
 
   async function joinTargetNow(target: JoinTarget) {
+    const attempt = ++joinSeq
+    joinAbort?.abort()
+    joinAbort = new AbortController()
+    const signal = joinAbort.signal
+    hostAbort?.abort()
+    worldAbort?.abort()
     pendingJoinTarget = target
+    lastJoinTarget = target
+    pendingWorldTarget = undefined
     joinAuthError = ''
     joinNeedsSignIn = false
+    clientClosedReason = ''
     failure = ''
     ready = false
+    stopRuntime()
     loadLabel = 'Connecting to host…'
     loadPercent = undefined
     peerNotifier.stop()
@@ -1592,19 +1644,33 @@
     void publisher?.stop()
     publisher = undefined
     hostListed = false
+    worldTarget = undefined
+    worldMode = ''
+    worldStore = undefined
+    worldLink = ''
+    worldSyncNote = ''
+    worldRev = 0
     netRole = ROLE_CLIENT
     resetSessionFriends()
     netStatus = 'connecting'
     peerNotifier.startSession('client')
     const clientNet = new SandboxNet(ROLE_CLIENT, {
       onStatus(status, detail) {
+        if (attempt !== joinSeq || net !== clientNet) return
         netStatus = status
-        if (detail) flash(detail)
-        if (status === 'closed' && detail && net === clientNet) {
-          peerNotifier.notifySessionEvent(detail)
+        if (status === 'closed') {
+          closeSessionVoice()
+          setPttHeld(false)
+          closeAllOverlayModals(false)
+          syncPauseSideEffects(true, false)
+          clientClosedReason = detail || 'Host is not reachable anymore.'
+          if (detail) peerNotifier.notifySessionEvent(detail)
+        } else if (detail) {
+          flash(detail)
         }
       },
       onPeersChanged(count, peers) {
+        if (attempt !== joinSeq || net !== clientNet) return
         updateSessionPeers(count, peers, clientNet.isConnected)
       },
       onFriendRequest: handleIncomingFriendRequest,
@@ -1614,23 +1680,30 @@
     })
     net = clientNet
     try {
-      const signer = await resolveAuthSigner()
+      const signer = await resolveAuthSigner(signal)
+      if (signal.aborted || attempt !== joinSeq || cancelled) return
       if (signer) {
         sessionViewerPubkey = signer.pubkey
         setViewer(signer.pubkey)
       }
       const { seed } = await clientNet.join(target, { signer })
+      if (signal.aborted || attempt !== joinSeq || cancelled) return
       pendingJoinTarget = undefined
       loadLabel = 'Generating world…'
       loadPercent = 82
       await bootRuntime(seed, ROLE_CLIENT)
+      if (signal.aborted || attempt !== joinSeq || cancelled) return
       flash('Connected to host.')
     } catch (err) {
+      if (signal.aborted || attempt !== joinSeq || cancelled) {
+        clientNet.close()
+        return
+      }
       peerNotifier.stop()
       closeSessionVoice()
       setPttHeld(false)
-      net?.close()
-      net = undefined
+      clientNet.close()
+      if (net === clientNet) net = undefined
       netRole = ROLE_SOLO
       netStatus = 'error'
       if (err instanceof AuthRequiredError) {
@@ -1641,7 +1714,7 @@
         joinAuthError = err.message
       } else {
         joinNeedsSignIn = false
-        joinAuthError = err instanceof Error ? err.message : 'Could not connect to host.'
+        joinAuthError = err instanceof Error ? err.message : 'Host is not reachable anymore.'
       }
     }
   }
@@ -1657,22 +1730,64 @@
   }
 
   function playSoloInstead() {
+    joinSeq += 1
+    joinAbort?.abort()
+    hostAbort?.abort()
+    worldAbort?.abort()
+    void publisher?.stop()
+    publisher = undefined
+    hostListed = false
+    peerNotifier.stop()
+    closeSessionVoice()
+    clearSessionChat()
+    setPttHeld(false)
+    const prevNet = net
+    net = undefined
+    prevNet?.close()
     pendingJoinTarget = undefined
+    lastJoinTarget = undefined
+    pendingWorldTarget = undefined
+    worldTarget = undefined
+    worldMode = ''
+    worldStore = undefined
+    worldLink = ''
+    worldSyncNote = ''
+    worldRev = 0
+    inviteUrl = ''
+    netPeers = 0
+    connectedPeers = []
+    resetSessionFriends()
+    netRole = ROLE_SOLO
+    netStatus = 'idle'
+    netError = ''
+    hostBusyNote = ''
     joinAuthError = ''
     joinNeedsSignIn = false
+    clientClosedReason = ''
+    ready = false
     if (extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')) {
       const nextUrl = cleanBaseRel()
       history.replaceState(null, '', nextUrl)
-      onPlayerState?.({ url: nextUrl })
+      onPlayerState?.({ url: nextUrl, sessionState: 'loading' })
     }
     loadLabel = 'Generating world…'
     loadPercent = 75
-    void bootRuntime(currentSeed || 1337, ROLE_SOLO)
+    void bootRuntime(currentSeed || 1337, ROLE_SOLO).catch((err) => {
+      if (!cancelled) failure = err instanceof Error ? err.message : 'Could not start game.'
+    })
   }
 
   async function startHosting() {
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return
     void maybeRequestNotificationPermission()
+    joinSeq += 1
+    joinAbort?.abort()
+    pendingJoinTarget = undefined
+    lastJoinTarget = undefined
+    pendingWorldTarget = undefined
+    joinAuthError = ''
+    joinNeedsSignIn = false
+    clientClosedReason = ''
     netError = ''
     hostBusyNote = ''
     hostAbort?.abort()
@@ -1800,6 +1915,8 @@
   }
 
   async function stopMultiplayer() {
+    joinSeq += 1
+    joinAbort?.abort()
     hostAbort?.abort()
     worldAbort?.abort()
     if (worldStore && worldTarget) {
@@ -1815,6 +1932,12 @@
     net = undefined
     const wasWorld = Boolean(worldTarget)
     const wasClient = netRole === ROLE_CLIENT
+    pendingJoinTarget = undefined
+    lastJoinTarget = undefined
+    pendingWorldTarget = undefined
+    joinAuthError = ''
+    joinNeedsSignIn = false
+    clientClosedReason = ''
     worldTarget = undefined
     worldMode = ''
     worldStore = undefined
@@ -1836,7 +1959,9 @@
         history.replaceState(null, '', nextUrl)
         onPlayerState?.({ url: nextUrl })
       }
-      void bootRuntime(1337, ROLE_SOLO)
+      void bootRuntime(1337, ROLE_SOLO).catch((err) => {
+        if (!cancelled) failure = err instanceof Error ? err.message : 'Could not start game.'
+      })
     } else {
       netRole = ROLE_SOLO
     }
@@ -1975,17 +2100,24 @@
       previous?.stop()
       runtime = next
       wantsPointerLock = false
+      ensureRenderLoop?.()
     } finally {
       if (runtime !== next) next.stop()
       pendingRestore = undefined
     }
   }
 
-  async function bootRuntime(seed: number, role: number, overrideSave?: Uint8Array) {
+  function stopRuntime() {
     pendingRestore?.stop()
+    pendingRestore = undefined
     runtime?.stop()
+    runtime = undefined
     clearTimeout(saveTimer)
     saveTimer = undefined
+  }
+
+  async function bootRuntime(seed: number, role: number, overrideSave?: Uint8Array) {
+    stopRuntime()
     const next = createRuntime()
     runtime = next
     wantsPointerLock = false
@@ -1996,6 +2128,8 @@
       (role === ROLE_CLIENT ? undefined : (await hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey))?.bytes)
     if (cancelled || runtime !== next) return
     await next.start(bundle.wasm, currentSeed, role, save, binaryAssets, bundle.spec.memoryMiB)
+    if (cancelled || runtime !== next) return
+    ensureRenderLoop?.()
   }
 
   function bindingsKey() {
@@ -2231,7 +2365,7 @@
       setPttHeld(true)
       return
     }
-    if (paused || netModalOpen || controlsModalOpen || savesModalOpen) return
+    if (paused || netModalOpen || controlsModalOpen || savesModalOpen || showSessionIssue) return
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
     // Leave game bindings and text input in pointer-lock games' menus alone.
     if (
@@ -2274,7 +2408,7 @@
   }
 
   function onMouseDown(e: MouseEvent) {
-    if (paused || minimized || netModalOpen) return
+    if (paused || minimized || netModalOpen || showSessionIssue) return
     audio?.unlock()
     voiceEngine?.unlock()
     const bit = e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : 0
@@ -2303,7 +2437,7 @@
   }
 
   function onMouseMove(e: MouseEvent) {
-    if (paused || minimized || netModalOpen) return
+    if (paused || minimized || netModalOpen || showSessionIssue) return
     const rect = glCanvas.getBoundingClientRect()
     mouseX = e.clientX - rect.left
     mouseY = e.clientY - rect.top
@@ -2314,7 +2448,7 @@
   }
 
   function onWheel(e: WheelEvent) {
-    if (paused || minimized || netModalOpen) return
+    if (paused || minimized || netModalOpen || showSessionIssue) return
     wheelY += Math.sign(e.deltaY)
   }
 
@@ -2548,32 +2682,6 @@
         }
         if (cancelled) return
 
-        const joinTarget = bundle.spec.multiplayer ? parseJoin(location.hash) : undefined
-        const initialWorld = bundle.spec.multiplayer ? parseWorldHash(location.hash) : undefined
-        if (initialWorld) {
-          await joinWorldNow(initialWorld)
-          if (cancelled) return
-        } else if (joinTarget) {
-          await joinTargetNow(joinTarget)
-          if (cancelled) return
-        } else {
-          let snapshotSave: Uint8Array | undefined
-          const saveHash = parseSaveHash(location.hash)
-          if (saveHash) {
-            loadLabel = 'Decrypting shared world snapshot…'
-            loadPercent = undefined
-            snapshotSave = await hashtreeSaves.readByHash(saveHash, createBlossomAdapter())
-            if (cancelled) return
-          }
-          loadLabel = 'Generating world…'
-          loadPercent = 75
-          const defaultSeed = 1337
-          await bootRuntime(defaultSeed, ROLE_SOLO, snapshotSave)
-          if (snapshotSave) flash('Loaded world snapshot.')
-        }
-
-        if (cancelled) return
-
         const playMeta = resolveGameMetaFromSearch(
           location.search,
           {
@@ -2587,17 +2695,18 @@
         if (playMeta) {
           playSession = startPlaySession(playMeta, {
             viewer: () => account?.pubkey ?? readSavedViewer(),
-            paused: paused || minimized || netModalOpen || controlsModalOpen || savesModalOpen,
+            paused: true,
           })
         }
 
         let lastTime = performance.now() - 1000 / 60
         const loop = (now: number) => {
-          if (cancelled) return
+          raf = 0
+          if (cancelled || !runtime || failure) return
           // A docked solo preview stays animated at about 20 fps. Keep the
           // normal cadence for broadcasts, multiplayer and foreground input.
           const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
-          if (runtime && !runtime.busy && !quitting && !failure && (!preview || now - lastTime >= 49)) {
+          if (!runtime.busy && !quitting && (!preview || now - lastTime >= 49)) {
             // Match the worker's 100 ms ceiling. Shorter caps slow simulation
             // and starve PCM on slow displays and after missed refreshes.
             const dt = Math.min(100, Math.max(1, now - lastTime))
@@ -2605,7 +2714,7 @@
             const w = glCanvas.clientWidth || window.innerWidth
             const h = glCanvas.clientHeight || window.innerHeight
             const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
-            const blocked = paused || minimized || netModalOpen
+            const blocked = paused || minimized || netModalOpen || showSessionIssue
             const lookScale = bundle.spec.pointerLock ? mouseSensitivity : 1
             const input: InputPacket = {
               width: Math.round(w),
@@ -2656,7 +2765,35 @@
           }
           raf = requestAnimationFrame(loop)
         }
-        raf = requestAnimationFrame(loop)
+        ensureRenderLoop = () => {
+          if (cancelled || raf || !runtime || failure) return
+          lastTime = performance.now() - 1000 / 60
+          raf = requestAnimationFrame(loop)
+        }
+
+        const joinTarget = bundle.spec.multiplayer ? parseJoin(location.hash) : undefined
+        const initialWorld = bundle.spec.multiplayer ? parseWorldHash(location.hash) : undefined
+        if (initialWorld) {
+          await joinWorldNow(initialWorld)
+          if (cancelled) return
+        } else if (joinTarget) {
+          await joinTargetNow(joinTarget)
+          if (cancelled) return
+        } else {
+          let snapshotSave: Uint8Array | undefined
+          const saveHash = parseSaveHash(location.hash)
+          if (saveHash) {
+            loadLabel = 'Decrypting shared world snapshot…'
+            loadPercent = undefined
+            snapshotSave = await hashtreeSaves.readByHash(saveHash, createBlossomAdapter())
+            if (cancelled) return
+          }
+          loadLabel = 'Generating world…'
+          loadPercent = 75
+          const defaultSeed = 1337
+          await bootRuntime(defaultSeed, ROLE_SOLO, snapshotSave)
+          if (snapshotSave) flash('Loaded world snapshot.')
+        }
       } catch (err) {
         if (!cancelled) {
           failure = err instanceof Error ? err.message : 'Could not start game.'
@@ -2726,6 +2863,7 @@
       clearTimeout(rtsLongTimer)
       sessionsAbort?.abort()
       hostAbort?.abort()
+      joinAbort?.abort()
       worldAbort?.abort()
       void publisher?.stop()
       void syncEscapeKeyboardLock(false)
@@ -3073,7 +3211,7 @@
     <OverlayAlerts
       bind:this={alertsRef}
       overlayOpen={overlayFocused}
-      modalOpen={anyModalOpen || Boolean(failure) || Boolean(joinAuthError)}
+      modalOpen={anyModalOpen || Boolean(failure) || showSessionIssue}
       {touchMode}
       {ready}
       {streaming}
@@ -3145,22 +3283,40 @@
         <h2>Game stopped</h2>
         <p>{failure}</p>
         <a class="primary" href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>
+        {#if gamePageHref}
+          <div class="card-links">
+            <a href={gamePageHref}>Game page</a>
+          </div>
+        {/if}
       </div>
     </div>
-  {:else if joinAuthError}
+  {:else if showSessionIssue}
     <div class="overlay" role="alert">
       <div class="card">
         <h2>{bundle.spec.title}</h2>
-        <p>{joinAuthError}</p>
+        <p>{joinAuthError || clientClosedReason}</p>
         <div class="row">
           {#if joinNeedsSignIn}
             <button class="primary" onclick={() => social.show('friends')}>Sign in to join</button>
-          {:else if pendingJoinTarget}
-            <button class="primary" onclick={() => pendingJoinTarget && void joinTargetNow(pendingJoinTarget)}
-              >Try again</button
-            >
+            <button class="secondary" onclick={playSoloInstead}>Play solo</button>
+          {:else}
+            <button class="primary" onclick={playSoloInstead}>Play solo</button>
+            {#if retryJoinTarget}
+              <button class="secondary" onclick={() => retryJoinTarget && void joinTargetNow(retryJoinTarget)}
+                >Try again</button
+              >
+            {:else if pendingWorldTarget}
+              <button class="secondary" onclick={() => pendingWorldTarget && void joinWorldNow(pendingWorldTarget)}
+                >Try again</button
+              >
+            {/if}
           {/if}
-          <button class="secondary" onclick={playSoloInstead}>Play solo</button>
+        </div>
+        <div class="card-links">
+          {#if gamePageHref}
+            <a href={gamePageHref}>Game page</a>
+          {/if}
+          <a href={gameLibrary} onclick={handleBackToGames}>Iris Games</a>
         </div>
       </div>
     </div>
@@ -3170,11 +3326,22 @@
         <h2>{bundle.spec.title}</h2>
         <p>{bundle.spec.objective}</p>
         <ProgressBar label={loadLabel} value={loadPercent} />
+        {#if isJoiningSession}
+          <div class="row">
+            <button class="secondary" onclick={playSoloInstead}>Play solo</button>
+          </div>
+          <div class="card-links">
+            {#if gamePageHref}
+              <a href={gamePageHref}>Game page</a>
+            {/if}
+            <a href={gameLibrary} onclick={handleBackToGames}>Iris Games</a>
+          </div>
+        {/if}
       </div>
     </div>
   {/if}
 
-  {#if touchMode && !failure && !paused && !minimized && !netModalOpen}
+  {#if touchMode && ready && !failure && !showSessionIssue && !paused && !minimized && !netModalOpen}
     <div
       class="stick"
       role="group"
@@ -4293,11 +4460,12 @@
     z-index: 10;
   }
   .card {
+    box-sizing: border-box;
     background: #14172f;
     border: 1px solid #ffffff24;
     border-radius: 20px;
     padding: 24px;
-    width: min(360px, 86vw);
+    width: min(380px, 90vw);
     color: white;
     text-align: center;
   }
@@ -4307,6 +4475,40 @@
   .card p {
     color: #c5c9e4;
     margin: 0 0 18px;
+  }
+  .card .row {
+    flex-wrap: wrap;
+  }
+  .card .row > * {
+    min-width: 120px;
+  }
+  .card-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px 18px;
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid #ffffff16;
+  }
+  .card-links a {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 0 6px;
+    color: #c5c9e4;
+    font-size: 14px;
+    font-weight: 550;
+    text-decoration: none;
+    border-radius: 10px;
+  }
+  .card-links a:hover,
+  .card-links a:focus-visible {
+    color: white;
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
   dialog {
     box-sizing: border-box;

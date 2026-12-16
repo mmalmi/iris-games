@@ -8,7 +8,7 @@
     parseNhashAddress,
     type GameAddress,
   } from './haps-address'
-  import { playHref } from './entries'
+  import { gameLibrary, listingHref, playHref } from './entries'
   import {
     GAME_DOWNLOAD_MS,
     discoverGames,
@@ -46,6 +46,7 @@
     listing.name === address.name
       ? listing
       : undefined
+  const gamePageHref = address ? listingHref({ author: address.author, name: address.name }) : ''
   $: dialogTitle = presetListing?.title || (address ? formatGameTitle(address.name) : 'Open game')
   let busy = false
   let progressLabel = ''
@@ -164,6 +165,14 @@
   {#if (address || nhashOnly) && !busy && message}
     <button class="primary" onclick={launch}>Try again</button>
   {/if}
+  {#if !busy && message}
+    <div class="dialog-links">
+      {#if gamePageHref}
+        <a href={gamePageHref}>Game page</a>
+      {/if}
+      <a href={gameLibrary}>Iris Games</a>
+    </div>
+  {/if}
 </dialog>
 
 <style>
@@ -237,5 +246,32 @@
   }
   .primary:hover {
     background: white;
+  }
+  .dialog-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px 18px;
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid #ffffff16;
+  }
+  .dialog-links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+    padding: 0 6px;
+    color: #c5c9e4;
+    font-size: 14px;
+    font-weight: 550;
+    text-decoration: none;
+    border-radius: 10px;
+  }
+  .dialog-links a:hover,
+  .dialog-links a:focus-visible {
+    color: white;
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
 </style>

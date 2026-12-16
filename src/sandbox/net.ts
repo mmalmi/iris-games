@@ -56,6 +56,7 @@ export type HostOptions = {
 
 export type JoinOptions = {
   signer?: AuthSigner
+  timeoutMs?: number
   createLink?: (onPacket: (fromAddr: string, data: Uint8Array) => void) => RawLink
 }
 
@@ -119,6 +120,7 @@ const MAX_SEEN_IDS = 8192
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
 export const PEER_TIMEOUT_MS = 14_000
+export const JOIN_TIMEOUT_MS = 12_000
 const AUTH_NONCE_TTL_MS = 30_000
 const MAX_PENDING_AUTH = 64
 const AUTH_KIND = 22242
@@ -874,29 +876,54 @@ export class SandboxNet implements NetSession {
 
     return new Promise((resolve, reject) => {
       let settled = false
+      let deadline: ReturnType<typeof setTimeout> | undefined
+      let authExtended = false
+      const cleanup = () => {
+        clearTimeout(deadline)
+        this.abort.signal.removeEventListener('abort', onAbort)
+        this.rejectJoin = undefined
+      }
       const settleReject = (err: Error) => {
         if (settled) return
         settled = true
-        clearTimeout(deadline)
-        this.rejectJoin = undefined
+        cleanup()
         this.close()
         this.callbacks.onStatus('error', err.message)
         reject(err)
       }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new DOMException('Connection canceled.', 'AbortError'))
+      }
+      if (this.abort.signal.aborted) {
+        onAbort()
+        return
+      }
+      this.abort.signal.addEventListener('abort', onAbort, { once: true })
       this.rejectJoin = settleReject
 
-      const deadline = setTimeout(() => {
-        if (!this.connected) {
-          settleReject(Error('Could not reach the host browser.'))
-        }
-      }, 22_000)
+      const timeoutMs = options?.timeoutMs ?? JOIN_TIMEOUT_MS
+      const armDeadline = (ms: number) => {
+        clearTimeout(deadline)
+        deadline = setTimeout(() => {
+          if (this.connected) return
+          if (this.authInFlight && !authExtended) {
+            authExtended = true
+            armDeadline(15_000)
+            return
+          }
+          settleReject(Error('Host is not reachable anymore. The session may have ended.'))
+        }, ms)
+      }
+      armDeadline(timeoutMs)
 
       const origWelcome = this.callbacks.onWelcome
       this.callbacks.onWelcome = (peerId, seed) => {
         if (settled) return
         settled = true
-        clearTimeout(deadline)
-        this.rejectJoin = undefined
+        cleanup()
         this.callbacks.onWelcome = origWelcome
         origWelcome?.(peerId, seed)
         resolve({ peerId, seed })
