@@ -591,6 +591,9 @@ export class SandboxRenderer {
     gl.viewport(0, 0, pw, ph)
 
     this.drawScene(frame.scene, frame.draws, frame.drawsCount)
+    // Worker replies arrive outside requestAnimationFrame. Submit the 3D
+    // view before drawing the HUD, without waiting for the GPU to finish.
+    if (document.pointerLockElement === gl.canvas) gl.flush()
     this.drawHud(frame.hudOps, width, height, dpr, names)
   }
 

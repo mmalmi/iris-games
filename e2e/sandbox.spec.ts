@@ -409,7 +409,13 @@ test('save imports must fit both limits and be accepted before replacing a game'
 // Observe the packets that reach the game, including taps between rendered frames.
 async function observeInput(page: Page) {
   return page.evaluateHandle(() => {
-    const stats = { frames: 0, primary: 0, clicks: 0, caps: 0, forward: 0 }
+    const stats = { frames: 0, primary: 0, clicks: 0, caps: 0, forward: 0, flushes: 0, unlockedFlushes: 0 }
+    const flush = WebGL2RenderingContext.prototype.flush
+    WebGL2RenderingContext.prototype.flush = function () {
+      if (this.canvas === document.pointerLockElement) stats.flushes++
+      else stats.unlockedFlushes++
+      flush.call(this)
+    }
     const post = Worker.prototype.postMessage
     Worker.prototype.postMessage = function (data, ...rest: unknown[]) {
       if (data?.type === 'step') {
@@ -445,7 +451,10 @@ test('Capturing the pointer consumes only the focus click, including when held',
     await page.mouse.down()
     await expect.poll(locked, { message: previous === 1 ? 'initial capture' : 'recapture' }).toBe(true)
     const captured = await frames()
+    const submitted = await input.evaluate(s => s.flushes)
     await expect.poll(frames).toBeGreaterThan(captured + 3)
+    await expect.poll(() => input.evaluate(s => s.flushes)).toBeGreaterThan(submitted)
+    expect(await input.evaluate(s => s.unlockedFlushes)).toBe(0)
     expect(await input.evaluate(s => s.primary)).toBe(held)
     expect(await clicks()).toBe(previous)
     await page.mouse.up()
