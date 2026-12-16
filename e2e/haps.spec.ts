@@ -174,6 +174,8 @@ test('Haps Play link auto-launches, resolves only its publisher and stays on cle
   const dialog = page.getByRole('dialog', { name: 'Open game' })
   await page.goto('/' + link + '&version=9.9.9')
   await expect(dialog.getByRole('status')).toContainText('version')
+  await expect(dialog.getByRole('link', { name: 'Game page' })).toBeVisible()
+  await expect(dialog.getByRole('link', { name: 'Iris Games' })).toBeVisible()
   expect(requests.slice(before).every((r) => r.startsWith('wss:'))).toBe(true)
   await page.goto('/' + link + '&version=0.8.0')
   await expect(sandbox).toHaveAttribute('data-state', 'ready')
@@ -181,6 +183,7 @@ test('Haps Play link auto-launches, resolves only its publisher and stays on cle
   const beforeBad = requests.length
   await page.goto('/?game=bad')
   await expect(dialog.getByRole('status')).toContainText('invalid')
+  await expect(dialog.getByRole('link', { name: 'Iris Games' })).toBeVisible()
   expect(requests.slice(beforeBad)).toEqual([])
 })
 

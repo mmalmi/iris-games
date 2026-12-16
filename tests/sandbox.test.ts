@@ -1581,4 +1581,45 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       tabAria: 'Scoreboard',
     })
   })
+
+  it('SandboxNet.join times out cleanly on an unreachable host and aborts immediately when closed', async () => {
+    const deadTarget = {
+      kind: 'fips' as const,
+      peer: '02' + 'ab'.repeat(32),
+      secret: 'cd'.repeat(24),
+    }
+    const noopLink = () => ({
+      localAddr: '11'.repeat(32),
+      send() {},
+      close() {},
+    })
+
+    // 1. Unreachable host rejects after timeoutMs with a clear status + error.
+    const statuses: Array<{ status: string; detail?: string }> = []
+    const timedOut = new SandboxNet(ROLE_CLIENT, {
+      onStatus(status, detail) {
+        statuses.push({ status, detail })
+      },
+    })
+    await assert.rejects(
+      () => timedOut.join(deadTarget, { createLink: noopLink, timeoutMs: 80 }),
+      /not reachable anymore/i,
+    )
+    assert.equal(statuses.at(-1)?.status, 'error')
+    assert.match(statuses.at(-1)?.detail ?? '', /not reachable anymore/i)
+
+    // 2. Closing while connecting aborts immediately without waiting for timeout or emitting error status.
+    const abortStatuses: Array<{ status: string; detail?: string }> = []
+    const canceled = new SandboxNet(ROLE_CLIENT, {
+      onStatus(status, detail) {
+        abortStatuses.push({ status, detail })
+      },
+    })
+    const started = performance.now()
+    const pending = canceled.join(deadTarget, { createLink: noopLink, timeoutMs: 10_000 })
+    setTimeout(() => canceled.close(), 20)
+    await assert.rejects(() => pending, (err: unknown) => err instanceof Error && err.name === 'AbortError')
+    assert.ok(performance.now() - started < 1000, 'close() must abort pending join immediately')
+    assert.equal(abortStatuses.some((s) => s.status === 'error'), false)
+  })
 })

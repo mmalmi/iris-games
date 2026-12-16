@@ -5,7 +5,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event
 import { fromHex } from '@hashtree/core'
 import { WebSocket } from 'ws'
 import { catalog, json, upload } from '../tests/haps-fixture'
-import { gameQuery } from '../src/haps-address'
+import { gameQuery, listingPath, playPath } from '../src/haps-address'
 import { SESSION_KIND } from '../src/sandbox/lobby'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 
@@ -319,6 +319,8 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu
 
   return {
     pin: gameQuery(address),
+    listing: listingPath(address),
+    play: playPath(address),
   }
 }
 
@@ -1659,6 +1661,94 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     expect(relay.observed.some((ev) => ev.kind === 3)).toBe(false)
   } finally {
     await Promise.all([hostCtx.close(), guestCtx.close(), thirdCtx.close()])
+    await seed.close()
+  }
+})
+
+test('unreachable invite host lets players play solo, open the game page, or go to Iris Games', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
+  const mobileCtx = await browser.newContext({
+    viewport: { width: 360, height: 740 },
+    hasTouch: true,
+    isMobile: true,
+  })
+  try {
+    const hostPage = await hostCtx.newPage()
+    const guestPage = await guestCtx.newPage()
+    const mobilePage = await mobileCtx.newPage()
+    const { pin, listing, play } = await setupHapsSandbox([hostPage, guestPage, mobilePage], seed.url)
+    const deadInvite = `${baseURL}${play}#join=02${'de'.repeat(32)}.${'ef'.repeat(24)}`
+
+    // 1. While connecting to an unreachable invite, Play solo cancels immediately and boots solo cleanly.
+    await guestPage.goto(deadInvite)
+    const statusCard = guestPage.getByRole('status')
+    await expect(statusCard).toContainText('Connecting to host', { timeout: 10000 })
+    await expect(statusCard.getByRole('link', { name: 'Game page' })).toHaveAttribute('href', listing)
+    await expect(statusCard.getByRole('link', { name: 'Iris Games' })).toHaveAttribute('href', '/')
+    await statusCard.getByRole('button', { name: 'Play solo' }).click()
+    const guestCanvas = guestPage.locator('canvas[data-sandbox]')
+    await expect(guestCanvas).toHaveAttribute('data-state', 'ready', { timeout: 10000 })
+    await expect(guestCanvas).toHaveAttribute('data-role', 'solo')
+    await expect(guestCanvas).toHaveAttribute('data-net', 'idle')
+    expect(new URL(guestPage.url()).pathname).toBe(play)
+    expect(new URL(guestPage.url()).hash).toBe('')
+
+    // 2. When host is unreachable after timeout, user can go to the game page or Iris Games without a stuck mini-player.
+    await mobilePage.goto(deadInvite)
+    const mobileAlert = mobilePage.getByRole('alert')
+    await expect(mobileAlert).toContainText(/not reachable anymore/i, { timeout: 20000 })
+    await expect(mobileAlert.getByRole('button', { name: 'Play solo' })).toBeVisible()
+    await expect(mobileAlert.getByRole('button', { name: 'Try again' })).toBeVisible()
+    await expect(mobileAlert.getByRole('link', { name: 'Game page' })).toBeVisible()
+    await expect(mobileAlert.getByRole('link', { name: 'Iris Games' })).toBeVisible()
+    expect(await mobilePage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+
+    await mobileAlert.getByRole('link', { name: 'Game page' }).tap()
+    await expect(mobilePage).toHaveURL(new RegExp(listing.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
+    await expect(mobilePage.getByRole('heading', { name: 'Sandbox Cube' })).toBeVisible()
+    await expect(mobilePage.getByTestId('mini-player')).toHaveCount(0)
+
+    await mobilePage.goto(deadInvite)
+    await expect(mobilePage.getByRole('status')).toContainText('Connecting to host', { timeout: 10000 })
+    await mobilePage.getByRole('status').getByRole('link', { name: 'Iris Games' }).tap()
+    await expect(mobilePage).toHaveURL(/\/$/)
+    await expect(mobilePage.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
+    await expect(mobilePage.getByTestId('mini-player')).toHaveCount(0)
+
+    // 3. When a live host stops hosting mid-session, the guest gets clear recovery actions and can play solo.
+    await hostPage.goto(baseURL + '/' + pin)
+    const hostCanvas = hostPage.locator('canvas[data-sandbox]')
+    await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
+    await hostPage.keyboard.press('Shift+Tab')
+    await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
+    const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
+    await mp.getByRole('button', { name: 'Host online', exact: true }).click()
+    const inviteInput = mp.getByLabel('Invite link')
+    await expect(inviteInput).toHaveValue(/[&#?]join=0[23][0-9a-f]{64}\.[0-9a-f]+$/, { timeout: 15000 })
+    const liveInvite = await inviteInput.inputValue()
+
+    await guestPage.goto(liveInvite)
+    await expect(guestCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(guestCanvas).toHaveAttribute('data-role', 'client')
+    await expect(guestCanvas).toHaveAttribute('data-net', 'connected')
+
+    await mp.getByRole('button', { name: 'Stop hosting' }).click()
+    const endedAlert = guestPage.getByRole('alert')
+    await expect(endedAlert).toContainText(/Host ended the session/i, { timeout: 10000 })
+    await expect(endedAlert.getByRole('link', { name: 'Game page' })).toHaveAttribute('href', listing)
+    await expect(endedAlert.getByRole('link', { name: 'Iris Games' })).toHaveAttribute('href', '/')
+    await endedAlert.getByRole('button', { name: 'Play solo' }).click()
+    await expect(guestCanvas).toHaveAttribute('data-state', 'ready', { timeout: 10000 })
+    await expect(guestCanvas).toHaveAttribute('data-role', 'solo')
+    await expect(guestCanvas).toHaveAttribute('data-net', 'idle')
+    expect(new URL(guestPage.url()).hash).toBe('')
+  } finally {
+    await Promise.all([hostCtx.close(), guestCtx.close(), mobileCtx.close()])
     await seed.close()
   }
 })
