@@ -165,18 +165,10 @@ impl Game {
         if (status.role != 1 && !status.invite.starts_with("#world=")) || !status.connected {
             return None;
         }
-        if self.link.is_empty() {
-            return Some(status.invite);
-        }
-        if self.link.contains("#/") {
-            let separator = if self.link.contains('?') { '&' } else { '?' };
-            return Some(format!(
-                "{}{separator}{}",
-                self.link,
-                status.invite.trim_start_matches('#')
-            ));
-        }
-        Some(format!("{}{}", self.link, status.invite))
+        Some(iris_games::address::format_share_invite(
+            &self.link,
+            &status.invite,
+        ))
     }
 
     fn step(

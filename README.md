@@ -57,6 +57,7 @@ Open the printed URL for the store.
 ```sh
 pnpm check
 pnpm test
+pnpm test:parity
 pnpm build
 pnpm exec playwright install chromium
 pnpm e2e

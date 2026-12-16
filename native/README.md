@@ -54,7 +54,7 @@ bash smoke.sh
 cargo test --release --locked net::tests::browser_interop -- --ignored
 ```
 
-Platform smoke scripts live at `native/macos/smoke.sh`, `native/linux/smoke.sh`, `native/windows/smoke.ps1`, and `native/android/smoke.py`. `native/smoke.sh` runs the Rust tests plus the host and built-package checks for available targets.
+Platform smoke scripts live at `native/macos/smoke.sh`, `native/linux/smoke.sh`, `native/windows/smoke.ps1`, and `native/android/smoke.py`. `native/smoke.sh` runs the Rust tests, the shared web/native parity gate (`scripts/test-parity.sh`, also enforced by `pnpm release:site`), and the host and built-package checks for available targets.
 
 The workspace tests check native store chat against a loopback relay. The browser uses in-game session chat. The last check runs native and Chromium players against a local FIPS seed and temporary relay. It covers hosting in either direction, mesh worlds and elected host handoff. It requires no public announcement. Full public discovery and direct routes depend on network availability.
 

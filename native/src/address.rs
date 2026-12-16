@@ -126,6 +126,19 @@ pub fn normalize_stored_link(raw: &str) -> Option<String> {
         .then(|| addr.canonical_play_url())
 }
 
+/// Format a shareable multiplayer invite URL from a canonical play link and `#join=` / `#world=` token.
+/// Clean path URLs append `#join=...` directly; standalone `#/<nhash>` URLs append `?join=...`.
+pub fn format_share_invite(base_link: &str, invite: &str) -> String {
+    if base_link.is_empty() {
+        return invite.to_owned();
+    }
+    if base_link.contains("#/") {
+        let separator = if base_link.contains('?') { '&' } else { '?' };
+        return format!("{base_link}{separator}{}", invite.trim_start_matches('#'));
+    }
+    format!("{base_link}{invite}")
+}
+
 /// Whether `link` is already a canonical, secret-free shareable play link.
 pub fn is_canonical_play_link(link: &str) -> bool {
     normalize_stored_link(link).is_some_and(|norm| norm == link)

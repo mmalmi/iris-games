@@ -13,6 +13,7 @@ test "$("${HTREE_BIN:-htree}" user | awk 'NR==1 {print $1}')" = "$publisher"
 pnpm install --frozen-lockfile
 pnpm check
 pnpm test
+pnpm test:parity
 pnpm build
 pnpm e2e
 

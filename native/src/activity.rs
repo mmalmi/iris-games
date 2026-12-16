@@ -190,6 +190,11 @@ fn session(e: &Event, now: u64) -> Option<Row> {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn session_url(e: &Event, now: u64) -> Option<String> {
+    session(e, now).map(|r| r.url)
+}
+
 fn stream(e: &Event, now: u64) -> Option<(String, Row)> {
     let id = tag(e, "d")?;
     if !peer(id)

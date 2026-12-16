@@ -98,6 +98,35 @@
     "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/../quake",
     "https://games.iris.to/#/nhash1bad"
   ],
+  "shareInvites": [
+    {
+      "base": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play",
+      "key": "join",
+      "value": "021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "expected": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+    },
+    {
+      "base": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds/play",
+      "key": "world",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds/play#world=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "base": "https://games.iris.to/#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn",
+      "key": "join",
+      "value": "021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222",
+      "expected": "https://games.iris.to/#/nhash1qqs2h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2cym3cqn?join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+    }
+  ],
+  "sessionWire": {
+    "gameLink": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play",
+    "gameKey": "a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235/quake",
+    "gameQuery": "?game=npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake",
+    "title": "Quake",
+    "peer": "021111111111111111111111111111111111111111111111111111111111111111",
+    "secret": "222222222222222222222222222222222222222222222222",
+    "expectedJoinUrl": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=021111111111111111111111111111111111111111111111111111111111111111.222222222222222222222222222222222222222222222222"
+  },
   "diversity": {
     "items": [
       { "id": "spam-1", "author": "spam", "title": "Blast 1", "score": 10.0, "updatedAt": 2000 },

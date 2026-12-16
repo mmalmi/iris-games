@@ -176,7 +176,7 @@ export function normalizeGameTitle(title: string): string {
     .trim()
 }
 
-function trustScore(rel: PublisherRelationship, isOfficial: boolean): number {
+export function trustScore(rel: PublisherRelationship, isOfficial: boolean): number {
   if (isDeprioritized(rel)) return -8
   let score = 0
   if (rel.self || rel.follows) score = 3.0
@@ -184,6 +184,20 @@ function trustScore(rel: PublisherRelationship, isOfficial: boolean): number {
   else if (rel.distance === 3) score = 0.45
   if (isOfficial) score = Math.max(score, 2.2)
   return score
+}
+
+export function hotScore(
+  rel: PublisherRelationship,
+  isOfficial: boolean,
+  updatedAt: number,
+  hasCover: boolean,
+  now: number,
+): number {
+  const trust = trustScore(rel, isOfficial)
+  const ageDays = updatedAt > 0 ? Math.max(0, (now - updatedAt) / DAY) : 30
+  const freshness = updatedAt > 0 ? 3.2 * Math.pow(0.5, ageDays / 14) : 0.6
+  const polish = hasCover ? 0.35 : 0
+  return trust * 2.4 + freshness + polish
 }
 
 function lexicalMatch(game: StoreGame, terms: readonly string[]): number {
@@ -341,9 +355,7 @@ export function sortStoreGames(games: readonly StoreGame[], options: SortStoreGa
     const lexical = lexicalMatch(game, terms)
 
     if (options.sort === 'hot') {
-      const freshness = updatedAt > 0 ? 3.2 * Math.pow(0.5, ageDays / 14) : 0.6
-      const polish = game.cover || game.images.length ? 0.35 : 0
-      const score = trust * 2.4 + freshness + polish + lexical * 6
+      const score = hotScore(rel, isOfficial, updatedAt, Boolean(game.cover || game.images.length), now) + lexical * 6
       return { game, index, score, updatedAt }
     }
 

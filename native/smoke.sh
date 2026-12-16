@@ -8,6 +8,11 @@ cd "$root"
 echo "==> Rust workspace unit tests"
 cargo test --locked --workspace
 
+if command -v node >/dev/null 2>&1 && [[ -d "$root/../node_modules" ]]; then
+    echo "==> Web <-> Native parity gate"
+    sh "$root/../scripts/test-parity.sh"
+fi
+
 os="$(uname -s)"
 if [[ "$os" == "Darwin" ]]; then
     echo "==> macOS SDL desktop smoke"

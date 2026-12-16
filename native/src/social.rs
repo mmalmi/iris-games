@@ -845,6 +845,24 @@ mod tests {
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
+        struct ShareInvite {
+            base: String,
+            key: String,
+            value: String,
+            expected: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SessionWire {
+            game_link: String,
+            game_query: String,
+            title: String,
+            peer: String,
+            secret: String,
+            expected_join_url: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct DiversityItem {
             id: String,
             author: String,
@@ -864,6 +882,8 @@ mod tests {
             constants: Constants,
             valid_links: Vec<ValidLink>,
             invalid_links: Vec<String>,
+            share_invites: Vec<ShareInvite>,
+            session_wire: SessionWire,
             diversity: DiversityCase,
         }
 
@@ -905,6 +925,43 @@ mod tests {
                 "expected invalid: {bad}"
             );
         }
+
+        for row in &vectors.share_invites {
+            let token = format!("#{}={}", row.key, row.value);
+            let formatted = crate::address::format_share_invite(&row.base, &token);
+            assert_eq!(formatted, row.expected, "{}", row.base);
+            let invite = crate::address::parse_invite(&formatted, Some(&row.base)).unwrap();
+            assert_eq!(invite.token, token);
+            assert!(invite.same_game);
+        }
+
+        let wire = &vectors.session_wire;
+        let now = nostr::Timestamp::now().as_secs();
+        let publisher = crate::net::announce::Publisher::new(
+            &crate::net::HostOptions {
+                access: crate::net::Access::Open,
+                max_players: 16,
+                title: wire.title.clone(),
+                game_link: Some(wire.game_link.clone()),
+                keys: Some(Keys::generate()),
+            },
+            wire.peer.clone(),
+            wire.secret.clone(),
+        )
+        .unwrap()
+        .unwrap();
+        let event = publisher.build_event(1, 16, false, now).unwrap();
+        let game_tag = event
+            .tags
+            .iter()
+            .find(|t| t.as_slice().first().is_some_and(|k| k == "game"))
+            .and_then(|t| t.as_slice().get(1))
+            .map(String::as_str);
+        assert_eq!(game_tag, Some(wire.game_query.as_str()));
+        assert_eq!(
+            crate::activity::session_url(&event, now + 1).as_deref(),
+            Some(wire.expected_join_url.as_str())
+        );
 
         let ordered = diversify_by_publisher(
             vectors.diversity.items,
