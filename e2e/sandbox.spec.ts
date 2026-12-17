@@ -8,6 +8,7 @@ import { catalog, json, upload } from '../tests/haps-fixture'
 import { encodeJoinToken, gameQuery, listingPath, playPath } from '../src/haps-address'
 import type { InputPacket } from '../src/sandbox/abi'
 import { SESSION_KIND } from '../src/sandbox/lobby'
+import { coolName } from '../src/profile-name'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 
 // Hand-assembled zero-import wasm-v1 module:
@@ -131,8 +132,18 @@ function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false
     ...i32Const(addr), ...i32Const(y), ...i32Store(8),
     ...i32Const(addr), ...i32Const(0x41800000), ...i32Store(12), // size = 16
     ...i32Const(addr), ...i32Const(-1), ...i32Store(16),
-    ...i32Const(addr), ...i32Const(1152), ...i32Store(20),
+    ...i32Const(addr), ...i32Const(1160), ...i32Store(20),
     ...i32Const(addr), ...i32Const(4), ...i32Store(24),
+  ]
+  const inlineTokenBytes = Array.from(new TextEncoder().encode('\x1e1:Guest 1\x1f tagged \x1e0:Host\x1f'))
+  const inlineTextOp = (addr: number, y: number) => [
+    ...i32Const(addr), ...i32Const((3 << 24) | 3), ...i32Store(0), // HUD_TEXT, align=0, flags=3 (bold+shadow)
+    ...i32Const(addr), ...i32Const(0x42000000), ...i32Store(4), // x = 32
+    ...i32Const(addr), ...i32Const(y), ...i32Store(8),
+    ...i32Const(addr), ...i32Const(0x41800000), ...i32Store(12), // size = 16
+    ...i32Const(addr), ...i32Const(-1), ...i32Store(16),
+    ...i32Const(addr), ...i32Const(1200), ...i32Store(20),
+    ...i32Const(addr), ...i32Const(inlineTokenBytes.length), ...i32Store(24),
   ]
   const stepCode: number[] = [
     0,
@@ -191,13 +202,29 @@ function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false
     0x72, // i32.or
     ...i32Store(20),
     ...(playerLabels ? [
-      ...i32Const(1152), ...i32Const(0x72656550), ...i32Store(0), // "Peer"
+      ...i32Const(1160), ...i32Const(0x72656550), ...i32Store(0), // "Peer"
       ...label(1072, 1, 0x43000000), // y = 128
       ...label(1100, 2, 0x43200000), // y = 160
-    ] : []),
-    ...i32Const(64),
-    ...i32Const(playerLabels ? 104 : 48),
-    ...i32Store(44), // header.hud_len
+      ...i32Const(64),
+      ...i32Const(104),
+      ...i32Store(44), // header.hud_len default
+      // Only emit inline peer-token HUD line (y = 192) when InputState.flags & 64 is set.
+      ...i32Const(256),
+      ...i32Load(12),
+      ...i32Const(64),
+      0x71, // i32.and
+      0x04,
+      0x40, // if (flags & 64)
+      ...inlineTextOp(1128, 0x43400000), // y = 192
+      ...i32Const(64),
+      ...i32Const(132),
+      ...i32Store(44), // header.hud_len = 132
+      0x0b, // end if
+    ] : [
+      ...i32Const(64),
+      ...i32Const(48),
+      ...i32Store(44), // header.hud_len
+    ]),
     // Optional stereo silence. Write exactly dt_ms * 16 frames at 16 kHz.
     ...(pcm ? [
       ...i32Const(64), ...i32Const(16384), ...i32Store(88),
@@ -236,6 +263,14 @@ function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false
     ...uleb(writeSaveCode.length), ...writeSaveCode,
     ...uleb(loadSaveCode.length), ...loadSaveCode,
   ])
+  if (playerLabels) {
+    // Active data segment at offset 1200 holding "\x1e1:Guest 1\x1f tagged \x1e0:Host\x1f"
+    section(11, [
+      1,
+      0, ...i32Const(1200), 0x0b,
+      ...uleb(inlineTokenBytes.length), ...inlineTokenBytes,
+    ])
+  }
   return new Uint8Array(bytes)
 }
 
@@ -2308,6 +2343,16 @@ test('gamepad input has zero idle polling overhead and maps left stick + buttons
     ...i32Const(64),
     0x0b,
   ]
+  const inlineTokenBytes = Array.from(new TextEncoder().encode('\x1e1:Guest 1\x1f tagged \x1e0:Host\x1f'))
+  const inlineTextOp = (addr: number, y: number) => [
+    ...i32Const(addr), ...i32Const((3 << 24) | 3), ...i32Store(0), // HUD_TEXT, align=0, flags=3 (bold+shadow)
+    ...i32Const(addr), ...i32Const(0x42000000), ...i32Store(4), // x = 32
+    ...i32Const(addr), ...i32Const(y), ...i32Store(8),
+    ...i32Const(addr), ...i32Const(0x41800000), ...i32Store(12), // size = 16
+    ...i32Const(addr), ...i32Const(-1), ...i32Store(16),
+    ...i32Const(addr), ...i32Const(1200), ...i32Store(20),
+    ...i32Const(addr), ...i32Const(inlineTokenBytes.length), ...i32Store(24),
+  ]
   const stepCode: number[] = [
     0,
     // Count Space rising edges at mem[16000]
@@ -2770,6 +2815,184 @@ test('guests in open and private sessions can share working invite links on desk
     )
   } finally {
     await Promise.all([hostCtx.close(), guest1Ctx.close(), guest2Ctx.close()])
+    await seed.close()
+  }
+})
+
+test('in-game HUD, inline peer tokens, and overlay chat show Nostr profile names (with >32 tags) and coolnames', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const relay = createLiveMockRelay()
+  const hostSk = generateSecretKey()
+  const hostPk = getPublicKey(hostSk)
+  const guestSk = generateSecretKey()
+  const guestPk = getPublicKey(guestSk)
+  const guestCool = coolName(guestPk)
+  const now = Math.floor(Date.now() / 1000)
+
+  // Host has >32 tags on kind-0 (real-world identity proofs); Guest has NO kind-0 profile -> coolname.
+  const manyTags = Array.from({ length: 40 }, (_, i) => ['i', `site:${i}`, 'proof'])
+  relay.addPreloaded(
+    finalizeEvent(
+      { kind: 0, created_at: now, tags: manyTags, content: JSON.stringify({ display_name: 'Martti' }) },
+      hostSk,
+    ),
+  )
+
+  const wasm = buildSandboxTestWasm(false, false, true)
+  const gameSpec = {
+    engine: 'wasm-v1',
+    title: 'Arena Names',
+    objective: 'Verify in-game and chat player names.',
+    multiplayer: true,
+    pointerLock: false,
+    touchControls: 'none',
+    assets: [],
+  }
+  const { blocks, release, put } = await catalog({ 'game.json': json(gameSpec), 'game.wasm': wasm })
+  const pkg = release.package
+  const pkgKey = generateSecretKey()
+  const relEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: now,
+      tags: [['d', `haps/release/${pkg.name}/${pkg.version}/${pkg.target}`]],
+      content: JSON.stringify(release),
+    },
+    pkgKey,
+  )
+  const cid = await put(json(relEvent))
+  const { payload, store } = await upload(blocks)
+  const headEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: now,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Arena Names'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: gameSpec.objective,
+        card: cid,
+        releases: [{ id: relEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    pkgKey,
+  )
+  relay.addPreloaded(headEvent)
+  const pin = gameQuery({ author: relEvent.pubkey, name: pkg.name })
+
+  const wirePage = async (page: Page) => {
+    page.on('pageerror', (err) => {
+      throw err
+    })
+    await page.routeWebSocket('**/*', (ws) => {
+      const url = new URL(ws.url()).href
+      if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+      if (url === 'wss://fips2.iris.to/fips') return void ws.close()
+      relay.attach(ws)
+    })
+    await page.route(/^https:/, async (route) => {
+      const hex = route.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+      if (!hex) return route.abort()
+      const bytes =
+        blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+        (await store.get(fromHex(hex)))
+      if (!bytes) return route.abort()
+      return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+    })
+  }
+
+  const installHudSpy = (page: Page) =>
+    page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('canvas.hud')!
+      const ctx = canvas.getContext('2d')!
+      const draw = ctx.fillText.bind(ctx)
+      ctx.fillText = (text, x, y, width) => {
+        if (y === 128) canvas.dataset.host = text
+        if (y === 160) canvas.dataset.guest = text
+        if (y === 192) canvas.dataset.feed = text
+        draw(text, x, y, width)
+      }
+    })
+
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
+  try {
+    const hostPage = await hostCtx.newPage()
+    const guestPage = await guestCtx.newPage()
+    await exposeSigner(hostPage, hostSk)
+    await exposeSigner(guestPage, guestSk)
+    await Promise.all([wirePage(hostPage), wirePage(guestPage)])
+
+    await hostPage.goto(baseURL! + '/' + pin)
+    const hostCanvas = hostPage.locator('canvas[data-sandbox]')
+    await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
+    await installHudSpy(hostPage)
+
+    await hostPage.keyboard.press('Shift+Tab')
+    await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
+    const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
+    await mp.getByRole('button', { name: 'Host online', exact: true }).click()
+    const inviteInput = mp.getByLabel('Invite link')
+    await expect(inviteInput).toHaveValue(/[&#?]join=[A-Za-z0-9_-]{76}$/, { timeout: 15000 })
+    const inviteUrl = await inviteInput.inputValue()
+    await mp.getByRole('button', { name: 'Close' }).click()
+
+    // Even before any guest joins, host's own Nostr name (with 40 kind-0 tags!) resolves in-game.
+    await expect(hostPage.locator('canvas.hud')).toHaveAttribute('data-host', 'Martti', { timeout: 10000 })
+
+    // Guest (signed in, NO kind-0 name -> coolname) joins.
+    await guestPage.goto(inviteUrl)
+    const guestCanvas = guestPage.locator('canvas[data-sandbox]')
+    await expect(guestCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(guestCanvas).toHaveAttribute('data-net', 'connected', { timeout: 15000 })
+    await expect(hostCanvas).toHaveAttribute('data-peers', '1', { timeout: 15000 })
+    await installHudSpy(guestPage)
+
+    // Both host and guest see Martti + guest's coolname in scoreboard AND inline killfeed HUD!
+    const expectedGuestScoreboard = guestCool.length > 16 ? guestCool.slice(0, 15) + '…' : guestCool
+    for (const page of [hostPage, guestPage]) {
+      await expect(page.locator('canvas.hud')).toHaveAttribute('data-host', 'Martti', { timeout: 10000 })
+      await expect(page.locator('canvas.hud')).toHaveAttribute('data-guest', expectedGuestScoreboard, { timeout: 10000 })
+      await expect(page.locator('canvas.hud')).toHaveAttribute('data-feed', `${expectedGuestScoreboard} tagged Martti`, {
+        timeout: 10000,
+      })
+    }
+
+    // Overlay chat shows Guest's coolname (NOT "Guest 1") and Host's Nostr name ("Martti").
+    await guestPage.keyboard.press('t')
+    await guestPage.getByLabel('Chat message').fill('gg from coolname')
+    await guestPage.getByLabel('Chat message').press('Enter')
+    const guestChatLog = guestPage.getByRole('dialog', { name: 'Chat' }).getByRole('log')
+    await expect(guestChatLog).toContainText(guestCool)
+    await expect(guestChatLog).not.toContainText('Guest 1')
+
+    await hostPage.keyboard.press('t')
+    const hostChatLog = hostPage.getByRole('dialog', { name: 'Chat' }).getByRole('log')
+    await expect(hostChatLog).toContainText('gg from coolname', { timeout: 10000 })
+    await expect(hostChatLog).toContainText(guestCool)
+    await expect(hostChatLog).not.toContainText('Guest 1')
+    await hostPage.getByLabel('Chat message').fill('nice shot')
+    await hostPage.getByLabel('Chat message').press('Enter')
+    await expect(guestChatLog).toContainText('nice shot', { timeout: 10000 })
+    await expect(guestChatLog).toContainText('Martti')
+    await guestPage.keyboard.press('Escape')
+
+    // Turning off "Show players in game" cleanly falls back to "Guest 1 tagged Host" with no raw tokens.
+    await guestPage.keyboard.press('Shift+Tab')
+    await guestPage.getByLabel('Show players in game').uncheck()
+    await guestPage.keyboard.press('Shift+Tab')
+    await expect(guestPage.locator('canvas.hud')).toHaveAttribute('data-feed', 'Guest 1 tagged Host')
+  } finally {
+    await Promise.all([hostCtx.close(), guestCtx.close()])
     await seed.close()
   }
 })

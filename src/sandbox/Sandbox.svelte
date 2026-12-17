@@ -30,7 +30,7 @@
   import type { Account } from '../accounts'
   import type { PreparedSandbox } from '../game-import'
   import type { PlayerStatePatch } from '../player-host'
-  import { explicitPublisherName, type SessionAccess } from '../publisher-trust'
+  import type { SessionAccess } from '../publisher-trust'
   import { npubEncode } from 'nostr-tools/nip19'
   import {
     encodeJoinToken,
@@ -101,6 +101,7 @@
     watchPublishers,
   } from '../publisher-directory'
   import {
+    INPUT_HUD_PEER_TOKENS,
     INPUT_MULTIPLAYER_MENU,
     KEY_HI,
     KEY_LO,
@@ -788,7 +789,7 @@
         },
         {
           beforeVerify: (e) =>
-            e.kind === 0 && authors.includes(e.pubkey) && e.content.length <= 16384 && e.tags.length <= 32,
+            e.kind === 0 && authors.includes(e.pubkey) && e.content.length <= 65536 && e.tags.length <= 4096,
         },
       )
     }).catch(() => {})
@@ -811,15 +812,19 @@
   let hudNames: Map<number, string>
   $: {
     const labels = new Map<number, string>()
-    if (showPlayers && netPeers && net?.isConnected) {
+    if (showPlayers && inMultiplayer && net?.isConnected) {
       for (const p of connectedPeers) {
         const name = p.pubkey
-          ? explicitPublisherName($publisherDirectory.profiles.get(p.pubkey))
+          ? publisherLabel(p.pubkey, $publisherDirectory.profiles.get(p.pubkey) ?? null)
           : guestNames.get(p.peerId)
         if (name) labels.set(p.peerId, scoreboardName(name))
       }
-      if (net instanceof SandboxNet && effectiveViewer) {
-        const name = explicitPublisherName($publisherDirectory.profiles.get(effectiveViewer), account?.name)
+      if (effectiveViewer) {
+        const name = publisherLabel(
+          effectiveViewer,
+          $publisherDirectory.profiles.get(effectiveViewer) ?? null,
+          account?.name,
+        )
         if (name) labels.set(net.peerId, scoreboardName(name))
       }
     }
@@ -1664,17 +1669,31 @@
   }
 
   function localChatDisplayName(): string | undefined {
-    if (account) {
-      const profile = get(publisherDirectory).profiles.get(account.pubkey) ?? null
-      return explicitPublisherName(profile, account.name) || undefined
+    const pubkey = effectiveViewer
+    if (pubkey) {
+      const profile = get(publisherDirectory).profiles.get(pubkey) ?? null
+      return publisherLabel(pubkey, profile, account?.name)
     }
     return undefined
   }
 
+  function isGenericChatName(name?: string): boolean {
+    if (!name) return true
+    return name === 'Host' || name === 'You' || /^(?:Guest|Player) \d+$/.test(name)
+  }
+
+  function resolveChatSenderPubkey(msg: SessionChatMessage, peers: readonly ConnectedPeer[] = connectedPeers): string | undefined {
+    if (msg.pubkey) return msg.pubkey
+    if (msg.mine) return effectiveViewer ?? undefined
+    return peers.find((p) => p.peerId === msg.peerId)?.pubkey
+  }
+
   function resolveChatSenderName(msg: SessionChatMessage): string {
-    if (msg.pubkey) {
-      const profile = get(publisherDirectory).profiles.get(msg.pubkey) ?? null
-      return publisherLabel(msg.pubkey, profile, msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`))
+    const pubkey = resolveChatSenderPubkey(msg)
+    if (pubkey) {
+      const profile = get(publisherDirectory).profiles.get(pubkey) ?? null
+      const customFallback = isGenericChatName(msg.name) ? undefined : msg.name
+      return publisherLabel(pubkey, profile, customFallback ?? (msg.mine ? account?.name : undefined))
     }
     return msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`)
   }
@@ -1694,22 +1713,25 @@
           autoMuteOvermuted,
         ),
     )
-    .map(
-      (msg): SessionChatLine => ({
+    .map((msg): SessionChatLine => {
+      const pubkey = resolveChatSenderPubkey(msg, connectedPeers)
+      const customFallback = isGenericChatName(msg.name) ? undefined : msg.name
+      const name = pubkey
+        ? publisherLabel(
+            pubkey,
+            $publisherDirectory.profiles.get(pubkey) ?? null,
+            customFallback ?? (msg.mine ? account?.name : undefined),
+          )
+        : msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`)
+      return {
         id: msg.id,
-        name: msg.pubkey
-          ? publisherLabel(
-              msg.pubkey,
-              $publisherDirectory.profiles.get(msg.pubkey) ?? null,
-              msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`),
-            )
-          : msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`),
-        pubkey: msg.pubkey,
+        name,
+        pubkey,
         text: msg.text,
         mine: msg.mine,
         ...(msg.undelivered ? { undelivered: true } : {}),
-      }),
-    )
+      }
+    })
 
   function handleChatDeliveryFailed(id: string) {
     let changed = false
@@ -3608,7 +3630,8 @@
                 (touchMode ? 2 : 0) |
                 (!blocked ? 4 : 0) |
                 (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0) |
-                (onQuit && !blocked ? INPUT_QUIT : 0),
+                (onQuit && !blocked ? INPUT_QUIT : 0) |
+                INPUT_HUD_PEER_TOKENS,
               keysLo: blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0,
               keysHi: blocked ? 0 : keysHi,
               keysPressedLo: blocked ? 0 : (pressedLo | (usePad ? gamepad.keysPressedLo : 0)) >>> 0,

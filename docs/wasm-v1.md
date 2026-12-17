@@ -57,7 +57,7 @@ All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 | Byte offsets | Fields | Type and meaning |
 | --- | --- | --- |
 | 0, 4, 8 | width, height, dpr | Two u32 CSS pixel counts, then f32 pixel ratio |
-| 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu, 32 quit supported |
+| 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu, 32 quit supported, 64 inline HUD peer tokens supported |
 | 16, 20 | keys_lo, keys_hi | u32 held keys |
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | u32 new presses. Space is mask 16 in the low word. Caps Lock uses bit 23 in the high word on each toggle |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | f32 mouse input |
@@ -79,7 +79,9 @@ Use CSS pixels from the top left. Leave the scene zeroed for a black background.
 
 For a multiplayer scoreboard, draw each name as a separate **Text** record. Keep a readable fallback in the string. For network peer IDs 0 through 62, set `flags = style | ((peer_id + 1) << 2)` with `style` between 0 and 3. Use the actual peer ID (host 0), never a score rank, bot index or team slot. Leave the upper bits zero for ordinary text and higher IDs. Reserve nine times the font size for the name.
 
-The browser draws a known player's display name when **Show players in game** is on. Other players and older versions render your fallback. The game receives no profile data. Treat labels as display text only. Players can use the Iris overlay to check a profile or add a friend.
+When `InputState.flags & 64` is set, ordinary **Text** records (upper 6 bits of `flags` zero) may also embed inline peer tokens using ASCII Record/Unit Separators: `\x1e<peer_id>:<fallback>\x1f` (for example, `\x1e1:Guest 1\x1f tagged \x1e0:Host\x1f`). The player substitutes each known peer's display name (or coolname) on the host side and keeps `<fallback>` when a player is anonymous or **Show players in game** is off. Only emit inline tokens when `InputState.flags & 64` is set so older players render plain fallback text.
+
+The browser draws a known player's display name (or deterministic coolname, matching the Iris overlay) when **Show players in game** is on. Other players and older versions render your fallback. The game receives no profile data. Treat labels as display text only. Players can use the Iris overlay to check a profile or add a friend.
 
 See [Star Catch source](https://games.iris.to/examples/star-catch/game.rs) for a working frame. The [ABI source](https://games.iris.to/docs/wasm-abi.txt) defines key masks and layouts for sprites, scenes, mesh uploads, textures and audio.
 

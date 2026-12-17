@@ -84,6 +84,30 @@ export const ROLE_MESH = 3
 export const INPUT_WORLD_ONLY_LOAD = 1 << 3
 export const INPUT_MULTIPLAYER_MENU = 1 << 4
 export const INPUT_QUIT = 1 << 5
+export const INPUT_HUD_PEER_TOKENS = 1 << 6
+
+const HUD_PEER_TOKEN_RE = /\x1e(\d{1,5}):([^\x1e\x1f]*)\x1f/g
+
+export function resolveHudText(
+  text: string,
+  flags: number,
+  names?: ReadonlyMap<number, string>,
+): { text: string; peerReplaced: boolean } {
+  // Bits 2..7 hold peer ID + 1. Zero preserves ordinary HUD text (with optional inline peer tokens).
+  const ref = flags >>> 2
+  if (ref) {
+    const name = names?.get(ref - 1)
+    return { text: name || text, peerReplaced: Boolean(name) }
+  }
+  if (text.includes('\x1e')) {
+    const resolved = text.replace(HUD_PEER_TOKEN_RE, (_m, rawId: string, fallback: string) => {
+      const id = Number(rawId)
+      return names?.get(id) || fallback
+    })
+    return { text: resolved, peerReplaced: false }
+  }
+  return { text, peerReplaced: false }
+}
 
 export const KEY_LO: Record<string, number> = {
   KeyW: 0,

@@ -21,6 +21,7 @@ import {
   TEX_NEAREST,
   TEX_REPEAT,
   VERTEX_BYTES,
+  resolveHudText,
   type AudioCueData,
   type FramePacket,
   type HudCommand,
@@ -771,20 +772,19 @@ export class SandboxRenderer {
         ctx.drawImage(tex.canvas, sx, sy, sw, sh, op.x, op.y, op.w, op.h)
         if (alpha < 1) ctx.globalAlpha = 1
       } else if (op.op === HUD_TEXT) {
-        // Bits 2..7 hold peer ID + 1. Zero preserves ordinary HUD text.
-        const ref = op.flags >>> 2
-        const name = ref ? names?.get(ref - 1) : undefined
+        const resolved = resolveHudText(op.text, op.flags, names)
         const weight = op.flags & 1 ? '650' : '500'
         const size = Math.max(8, Math.min(96, op.size || 14))
         ctx.font = `${weight} ${size}px 'Outfit Variable', system-ui, sans-serif`
         ctx.textAlign = op.align === 1 ? 'center' : op.align === 2 ? 'right' : 'left'
         ctx.textBaseline = 'top'
+        const maxWidth = resolved.peerReplaced ? size * 9 : undefined
         if (op.flags & 2) {
           ctx.fillStyle = 'rgba(0,0,0,0.65)'
-          ctx.fillText(name || op.text, op.x + 1.5, op.y + 1.5, name ? size * 9 : undefined)
+          ctx.fillText(resolved.text, op.x + 1.5, op.y + 1.5, maxWidth)
         }
         ctx.fillStyle = cssRgba(op.rgba)
-        ctx.fillText(name || op.text, op.x, op.y, name ? size * 9 : undefined)
+        ctx.fillText(resolved.text, op.x, op.y, maxWidth)
       }
     }
   }

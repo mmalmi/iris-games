@@ -34,6 +34,7 @@ const IO_STATUS_ERROR: u16 = 5;
 
 const DEFAULT_EXTRA_QUOTA_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_EXTRA_QUOTA_KIB: u32 = (DEFAULT_EXTRA_QUOTA_BYTES / 1024) as u32;
+const INPUT_HUD_PEER_TOKENS: u32 = 1 << 6;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GamePermissions {
@@ -458,10 +459,11 @@ impl Player {
     }
     pub fn step_into(&mut self, input: &[u8; 128], dt: f32, frame: &mut Frame) -> Result<()> {
         let mut bytes = *input;
+        let mut flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) | INPUT_HUD_PEER_TOKENS;
         if !self.multiplayer {
-            let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) & !(1 << 4);
-            bytes[12..16].copy_from_slice(&flags.to_le_bytes());
+            flags &= !(1 << 4);
         }
+        bytes[12..16].copy_from_slice(&flags.to_le_bytes());
         if let Some(status) = self.status() {
             if let Some(error) = status.error {
                 bail!("{error}")
@@ -504,6 +506,8 @@ impl Player {
         if let Some(net) = &mut self.network {
             net.send(&frame.net)?;
             net.resolve_hud(&mut frame.hud);
+        } else {
+            crate::net::roster::strip_hud_peer_tokens(&mut frame.hud);
         }
         if !frame.io_out.is_empty() {
             let io_out = std::mem::take(&mut frame.io_out);

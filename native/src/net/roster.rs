@@ -205,9 +205,11 @@ impl Roster {
     }
 
     // Resolve wasm-v1 HUD_TEXT peer name references (`flags = style | ((peer_id + 1) << 2)`)
-    // strictly on the host side after WASM finishes stepping. Games never see profile data.
+    // and inline tokens (`\x1e<peer_id>:<fallback>\x1f`) strictly on the host side after
+    // WASM finishes stepping. Games never see profile data.
     pub(crate) fn resolve_hud(&self, status: &Status, hud: &mut [Hud]) {
         if !status.connected {
+            strip_hud_peer_tokens(hud);
             return;
         }
         let authors = self.collect_authors(status);
@@ -218,15 +220,7 @@ impl Roster {
         } else {
             (status.peer_id & 0xffff) as u16
         };
-        for cmd in hud.iter_mut() {
-            let Hud::Text { flags, text, .. } = cmd else {
-                continue;
-            };
-            let peer_ref = *flags >> 2;
-            if peer_ref == 0 {
-                continue;
-            }
-            let peer_id = u16::from(peer_ref - 1);
+        let lookup = |peer_id: u16| -> Option<String> {
             let key = if peer_id == local_peer_id {
                 self.own
             } else {
@@ -237,13 +231,26 @@ impl Roster {
                     .and_then(|p| p.pubkey.as_deref())
                     .and_then(|hex| PublicKey::from_hex(hex).ok())
             };
-            if let Some(pk) = key {
+            key.map(|pk| {
                 let raw = cache
                     .profiles
                     .get(&pk)
                     .and_then(|p| p.name.clone())
                     .unwrap_or_else(|| names::fallback(pk));
-                *text = scoreboard_name(&raw);
+                scoreboard_name(&raw)
+            })
+        };
+        for cmd in hud.iter_mut() {
+            let Hud::Text { flags, text, .. } = cmd else {
+                continue;
+            };
+            let peer_ref = *flags >> 2;
+            if peer_ref != 0 {
+                if let Some(resolved) = lookup(u16::from(peer_ref - 1)) {
+                    *text = resolved;
+                }
+            } else if text.contains('\x1e') {
+                *text = resolve_inline_peer_tokens(text, &lookup);
             }
         }
     }
@@ -381,7 +388,8 @@ impl Roster {
                 &cache,
                 peer.peer_id,
                 key,
-                peer.name.clone(),
+                key.map(names::fallback)
+                    .unwrap_or_else(|| peer.name.clone()),
                 false,
                 peer.is_host,
                 status.speaking_peers.contains(&peer.peer_id),
@@ -402,6 +410,48 @@ fn scoreboard_name(name: &str) -> String {
     } else {
         name.to_owned()
     }
+}
+
+pub(crate) fn strip_hud_peer_tokens(hud: &mut [Hud]) {
+    for cmd in hud.iter_mut() {
+        if let Hud::Text { flags, text, .. } = cmd
+            && (*flags >> 2) == 0
+            && text.contains('\x1e')
+        {
+            *text = resolve_inline_peer_tokens(text, &|_| None);
+        }
+    }
+}
+
+fn resolve_inline_peer_tokens(text: &str, lookup: &dyn Fn(u16) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('\x1e') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('\x1f') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let body = &after[..end];
+        if let Some((raw_id, fallback)) = body.split_once(':')
+            && !raw_id.is_empty()
+            && raw_id.len() <= 5
+            && !fallback.contains('\x1e')
+            && let Ok(peer_id) = raw_id.parse::<u16>()
+        {
+            if let Some(name) = lookup(peer_id) {
+                out.push_str(&name);
+            } else {
+                out.push_str(fallback);
+            }
+        } else {
+            out.push_str(&rest[start..start + 1 + end + 1]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 async fn refresh(shared: &Mutex<Cache>, authors: &[PublicKey]) {
@@ -732,6 +782,15 @@ mod tests {
                 flags: 3,
                 text: "Score 99".into(),
             },
+            Hud::Text {
+                x: 10.,
+                y: 90.,
+                size: 13.,
+                color: 0xffffffff,
+                align: 0,
+                flags: 3,
+                text: "\x1e11:Guest 11\x1f chewed on \x1e0:Host\x1f's boomstick (\x1e4:Guest 4\x1f)".into(),
+            },
         ];
         roster.resolve_hud(&status, &mut hud);
         let texts: Vec<&str> = hud
@@ -741,7 +800,69 @@ mod tests {
                 _ => "",
             })
             .collect();
-        assert_eq!(texts, vec!["Martti", "Alice", "Guest 4", "Score 99"]);
+        assert_eq!(
+            texts,
+            vec![
+                "Martti",
+                "Alice",
+                "Guest 4",
+                "Score 99",
+                "Martti chewed on Alice's boomstick (Guest 4)",
+            ]
+        );
+
+        let mut disconnected_hud = vec![Hud::Text {
+            x: 10.,
+            y: 90.,
+            size: 13.,
+            color: 0xffffffff,
+            align: 0,
+            flags: 3,
+            text: "\x1e11:Guest 11\x1f WINS".into(),
+        }];
+        strip_hud_peer_tokens(&mut disconnected_hud);
+        assert_eq!(
+            match &disconnected_hud[0] {
+                Hud::Text { text, .. } => text.as_str(),
+                _ => "",
+            },
+            "Guest 11 WINS"
+        );
+
+        // Signed peer without kind-0 profile gets deterministic coolname in HUD, chat, and roster rows.
+        let cool_peer = Keys::generate();
+        let cool_expected = names::fallback(cool_peer.public_key());
+        let mut status_with_cool = status.clone();
+        status_with_cool.peers.push(crate::net::PeerInfo {
+            peer_id: 7,
+            name: "Guest 7".into(),
+            pubkey: Some(cool_peer.public_key().to_hex()),
+            is_host: false,
+            rtt_ms: None,
+            direct: None,
+        });
+        let mut cool_hud = vec![Hud::Text {
+            x: 10.,
+            y: 10.,
+            size: 13.,
+            color: 0xffffffff,
+            align: 0,
+            flags: 3,
+            text: "Watching \x1e7:Guest 7\x1f".into(),
+        }];
+        roster.resolve_hud(&status_with_cool, &mut cool_hud);
+        assert_eq!(
+            match &cool_hud[0] {
+                Hud::Text { text, .. } => text.as_str(),
+                _ => "",
+            },
+            format!("Watching {}", scoreboard_name(&cool_expected))
+        );
+        let rows = roster.rows(&status_with_cool);
+        assert_eq!(
+            rows.iter().find(|r| r.peer_id == 7).map(|r| r.name.as_str()),
+            Some(cool_expected.as_str())
+        );
 
         let mut chat = vec![
             ChatMessage {

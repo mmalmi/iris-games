@@ -5,6 +5,7 @@ import {
   ABI_HEADER_BYTES,
   ABI_MAGIC,
   ABI_VERSION,
+  INPUT_HUD_PEER_TOKENS,
   IO_OP_PKG_LOAD,
   IO_OP_PKG_READ,
   IO_OP_STATUS,
@@ -22,6 +23,7 @@ import {
   parseIoOut,
   readHeader,
   readIoOutSlab,
+  resolveHudText,
   writeIoInSlab,
 } from '../src/sandbox/abi.ts'
 import { parseSandbox } from '../src/sandbox/spec.ts'
@@ -415,4 +417,39 @@ test('abi header validates io_in/io_out slabs and showActivity defaults false', 
   assert.equal(readGamesSettings(st).showActivity, false)
   assert.equal(writeGamesSettings({ showActivity: true }, st).showActivity, true)
   assert.equal(readGamesSettings(st).showActivity, true)
+})
+
+test('resolveHudText resolves scoreboard flags and inline peer tokens with clean fallbacks', () => {
+  assert.equal(INPUT_HUD_PEER_TOKENS, 64)
+  const names = new Map<number, string>([
+    [0, 'Alice'],
+    [2, 'Swift Otter'],
+  ])
+  // Whole-cell scoreboard peer ID ref
+  assert.deepEqual(resolveHudText('Host', 2 | ((0 + 1) << 2), names), {
+    text: 'Alice',
+    peerReplaced: true,
+  })
+  assert.deepEqual(resolveHudText('Guest 5', 2 | ((5 + 1) << 2), names), {
+    text: 'Guest 5',
+    peerReplaced: false,
+  })
+  // Inline tokens inside killfeed / banner / spectator strings
+  assert.deepEqual(
+    resolveHudText('\x1e2:Guest 2\x1f chewed on \x1e0:Host\x1f\'s boomstick', 3, names),
+    { text: 'Swift Otter chewed on Alice\'s boomstick', peerReplaced: false },
+  )
+  assert.deepEqual(
+    resolveHudText('\x1e5:Guest 5\x1f joined \x1e0:Host\x1f', 3, names),
+    { text: 'Guest 5 joined Alice', peerReplaced: false },
+  )
+  // When Show players in game is off (empty/no map), strip tokens cleanly to fallback
+  assert.deepEqual(
+    resolveHudText('\x1e2:Guest 2\x1f WINS (20 frags)', 3, new Map()),
+    { text: 'Guest 2 WINS (20 frags)', peerReplaced: false },
+  )
+  assert.deepEqual(resolveHudText('Plain HUD text', 3, names), {
+    text: 'Plain HUD text',
+    peerReplaced: false,
+  })
 })
