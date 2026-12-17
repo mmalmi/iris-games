@@ -112,6 +112,49 @@ fn local_preview(folder: &Path) -> Result<Item> {
     })
 }
 
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+fn format_updated_date(unix_sec: u64, now_sec: u64) -> Option<String> {
+    if unix_sec == 0 {
+        return None;
+    }
+    let delta = now_sec as i128 - unix_sec as i128;
+    if (-300..60).contains(&delta) {
+        return Some("Updated just now".into());
+    }
+    if (60..3600).contains(&delta) {
+        return Some(format!("Updated {}m ago", delta / 60));
+    }
+    if (3600..86_400).contains(&delta) {
+        return Some(format!("Updated {}h ago", delta / 3600));
+    }
+    if (86_400..86_400 * 14).contains(&delta) {
+        return Some(format!("Updated {}d ago", delta / 86_400));
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, month, day) = civil_from_days((unix_sec / 86_400) as i64);
+    let (now_year, _, _) = civil_from_days((now_sec / 86_400) as i64);
+    let mon = MONTHS.get(month.saturating_sub(1) as usize)?;
+    if year == now_year {
+        Some(format!("Updated {mon} {day}"))
+    } else {
+        Some(format!("Updated {mon} {day}, {year}"))
+    }
+}
+
 pub fn is_address(text: &str) -> bool {
     text.is_empty()
         || text.starts_with("npub1")
@@ -573,6 +616,11 @@ impl Library {
             });
         }
         let title = data["title"].as_str().unwrap_or("Explore").to_owned();
+        let single_listing = data["path"].as_str().is_some_and(|p| p.contains('/'));
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let mut games = Vec::new();
         for row in data["games"].as_array().context("Missing game list")? {
             let item_title = row["title"].as_str().unwrap_or_default();
@@ -582,13 +630,24 @@ impl Library {
             let path = row["path"].as_str().context("Invalid game address")?;
             let author = row["publisher"].as_str().unwrap_or("Publisher");
             let objective = row["objective"].as_str().unwrap_or_default();
+            let mut parts: Vec<String> = vec![author.to_string()];
+            if single_listing {
+                if let Some(version) = row["version"].as_str().filter(|v| !v.is_empty()) {
+                    parts.push(format!("v{version}"));
+                }
+                if let Some(updated) = row["updatedAt"]
+                    .as_u64()
+                    .and_then(|ts| format_updated_date(ts, now_sec))
+                {
+                    parts.push(updated);
+                }
+            }
+            if !objective.is_empty() {
+                parts.push(objective.to_string());
+            }
             games.push(Item {
                 title: item_title.into(),
-                detail: if objective.is_empty() {
-                    author.to_string()
-                } else {
-                    format!("{author}  ·  {objective}")
-                },
+                detail: parts.join("  ·  "),
                 path: path.to_owned(),
                 remote: true,
                 can_host: false,
@@ -789,4 +848,17 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
     assert_eq!(lib.title, "Pub");
     assert!(!lib.can_go_forward());
     Ok(())
+}
+
+#[test]
+fn formats_listing_updated_dates_cleanly() {
+    let now = 1_797_508_800; // 2026-12-17T12:00:00Z
+    assert_eq!(format_updated_date(0, now), None);
+    assert_eq!(format_updated_date(now, now).as_deref(), Some("Updated just now"));
+    assert_eq!(format_updated_date(now + 120, now).as_deref(), Some("Updated just now"));
+    assert_eq!(format_updated_date(now - 300, now).as_deref(), Some("Updated 5m ago"));
+    assert_eq!(format_updated_date(now - 7_200, now).as_deref(), Some("Updated 2h ago"));
+    assert_eq!(format_updated_date(now - 86_400 * 3, now).as_deref(), Some("Updated 3d ago"));
+    assert_eq!(format_updated_date(now - 86_400 * 14, now).as_deref(), Some("Updated Dec 3"));
+    assert_eq!(format_updated_date(1_760_529_600, now).as_deref(), Some("Updated Oct 15, 2025"));
 }

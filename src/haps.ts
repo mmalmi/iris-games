@@ -8,6 +8,9 @@ import {
   type GameAddress,
 } from './haps-address.ts'
 import {
+  formatListingDate,
+  formatListingDateTime,
+  formatListingUpdated,
   isListingImage,
   isNewerListing,
   isNewerPlayableRelease,
@@ -19,6 +22,9 @@ import {
   type Pointer,
 } from './haps-listing.ts'
 export {
+  formatListingDate,
+  formatListingDateTime,
+  formatListingUpdated,
   isListingImage,
   isNewerListing,
   isNewerPlayableRelease,

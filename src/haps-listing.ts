@@ -99,6 +99,51 @@ export function formatGameTitle(slug: string): string {
     .join(' ')
 }
 
+const MINUTE_SECONDS = 60
+const HOUR_SECONDS = 3600
+const DAY_SECONDS = 86_400
+const RELATIVE_MAX_DAYS = 14
+const FUTURE_SKEW_SECONDS = 300
+
+export function formatListingDate(unixSec: number, nowSec = Math.floor(Date.now() / 1000)): string {
+  if (!Number.isFinite(unixSec) || unixSec <= 0) return ''
+  const delta = nowSec - unixSec
+  if (delta >= -FUTURE_SKEW_SECONDS && delta < MINUTE_SECONDS) return 'just now'
+  if (delta >= MINUTE_SECONDS && delta < HOUR_SECONDS) return `${Math.floor(delta / MINUTE_SECONDS)}m ago`
+  if (delta >= HOUR_SECONDS && delta < DAY_SECONDS) return `${Math.floor(delta / HOUR_SECONDS)}h ago`
+  if (delta >= DAY_SECONDS && delta < DAY_SECONDS * RELATIVE_MAX_DAYS) {
+    return `${Math.floor(delta / DAY_SECONDS)}d ago`
+  }
+  try {
+    const date = new Date(unixSec * 1000)
+    const nowDate = new Date(nowSec * 1000)
+    return date.toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      ...(date.getFullYear() === nowDate.getFullYear() ? {} : { year: 'numeric' }),
+    })
+  } catch {
+    return ''
+  }
+}
+
+export function formatListingUpdated(unixSec: number, nowSec = Math.floor(Date.now() / 1000)): string {
+  const formatted = formatListingDate(unixSec, nowSec)
+  return formatted ? `Updated ${formatted}` : ''
+}
+
+export function formatListingDateTime(unixSec: number): string {
+  if (!Number.isFinite(unixSec) || unixSec <= 0) return ''
+  try {
+    return new Date(unixSec * 1000).toLocaleString(undefined, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    })
+  } catch {
+    return ''
+  }
+}
+
 function cleanText(value: unknown, limit: number): string {
   if (typeof value !== 'string') return ''
   return value

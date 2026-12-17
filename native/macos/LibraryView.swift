@@ -556,7 +556,13 @@ struct LibraryView: View {
           } label: {
             Label(game.publisher, systemImage: "person.crop.circle.fill").lineLimit(1)
           }.help("View publisher")
-          if expanded { Text("·  v" + game.version).font(.callout).lineLimit(1) }
+          if expanded {
+            Text("·  v" + game.version).font(.callout).lineLimit(1)
+            if let updated = game.updatedLabel {
+              Text("·  " + updated).font(.callout).lineLimit(1)
+                .help(game.updatedTooltip ?? updated)
+            }
+          }
         }.foregroundStyle(.secondary)
         if !game.objective.isEmpty {
           Text(game.objective).font(expanded ? .title3 : .body).lineLimit(expanded ? 7 : 2)

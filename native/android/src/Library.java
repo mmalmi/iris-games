@@ -11,7 +11,10 @@ import android.view.*;
 import android.widget.*;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.Locale;
 import java.io.*;
@@ -378,7 +381,8 @@ public final class Library extends Activity {
         if (games.length() == 0) {
             list.addView(ui.label("No games found. Check your connection or try a game link.", 16, DIM, false));
         }
-        for (int i = 0; i < games.length(); i++) card(games.getJSONObject(i));
+        boolean singleListing = browse && data.optString("path", "").contains("/");
+        for (int i = 0; i < games.length(); i++) card(games.getJSONObject(i), singleListing);
         if (games.length() > 0) {
             noMatch = ui.label("No matching games",16,DIM,false);
             list.addView(noMatch);
@@ -412,7 +416,29 @@ public final class Library extends Activity {
             .setPositiveButton("Close", null)
             .setNeutralButton("Licenses", (d,w) -> startActivity(new Intent(this, Notices.class))).show();
     }
-    private void card(JSONObject item) throws Exception {
+    private static String formatReleaseMeta(String version, long updatedAt) {
+        String ver = Ui.visible(version, "");
+        String updated = formatUpdatedDate(updatedAt, System.currentTimeMillis() / 1000L);
+        if (!ver.isEmpty() && !updated.isEmpty()) return "v" + ver + " · " + updated;
+        if (!ver.isEmpty()) return "v" + ver;
+        return updated;
+    }
+    private static String formatUpdatedDate(long unixSec, long nowSec) {
+        if (unixSec <= 0) return "";
+        long delta = nowSec - unixSec;
+        if (delta >= -300 && delta < 60) return "Updated just now";
+        if (delta >= 60 && delta < 3600) return "Updated " + (delta / 60) + "m ago";
+        if (delta >= 3600 && delta < 86_400) return "Updated " + (delta / 3600) + "h ago";
+        if (delta >= 86_400 && delta < 86_400L * 14) return "Updated " + (delta / 86_400) + "d ago";
+        Date date = new Date(unixSec * 1000L);
+        Calendar cal = Calendar.getInstance();
+        cal.setTime(date);
+        Calendar nowCal = Calendar.getInstance();
+        nowCal.setTimeInMillis(nowSec * 1000L);
+        String pattern = cal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) ? "MMM d" : "MMM d, yyyy";
+        return "Updated " + new SimpleDateFormat(pattern, Locale.getDefault()).format(date);
+    }
+    private void card(JSONObject item, boolean singleListing) throws Exception {
         String title = Ui.visible(item.getString("title"),"Iris Game");
         JSONObject info = item.optJSONObject("manifest");
         boolean local = info != null;
@@ -455,6 +481,13 @@ public final class Library extends Activity {
                 pub.setOnClickListener(v -> lookup(npub));
             }
             card.addView(pub);
+            if (singleListing) {
+                String releaseMeta = formatReleaseMeta(item.optString("version", ""), item.optLong("updatedAt", 0));
+                if (!releaseMeta.isEmpty()) {
+                    ui.gap(card, 4);
+                    card.addView(ui.label(releaseMeta, 13, DIM, false));
+                }
+            }
         }
         card.setOnClickListener(v -> {
             if (!local) {

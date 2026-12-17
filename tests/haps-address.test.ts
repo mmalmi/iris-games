@@ -20,6 +20,9 @@ import {
   manifestHash,
 } from '../src/haps-address.ts'
 import {
+  formatListingDate,
+  formatListingDateTime,
+  formatListingUpdated,
   isNewerListing,
   isNewerPlayableRelease,
   listingReleaseKey,
@@ -246,4 +249,40 @@ test('isNewerListing and isNewerPlayableRelease distinguish metadata edits from 
   assert.equal(merged.listings.length, 1)
   assert.equal(merged.listings[0].version, '1.1.0')
   assert.equal(mergeListings(merged.listings, [v1]).changed, false)
+})
+
+test('formatListingUpdated renders clean relative times under 14 days and calendar dates beyond', () => {
+  const now = Math.floor(Date.UTC(2026, 11, 17, 12, 0, 0) / 1000)
+  assert.equal(formatListingDate(0, now), '')
+  assert.equal(formatListingUpdated(-10, now), '')
+  assert.equal(formatListingUpdated(Number.NaN, now), '')
+
+  assert.equal(formatListingUpdated(now, now), 'Updated just now')
+  assert.equal(formatListingUpdated(now - 59, now), 'Updated just now')
+  assert.equal(formatListingUpdated(now + 120, now), 'Updated just now')
+  assert.equal(formatListingUpdated(now - 60, now), 'Updated 1m ago')
+  assert.equal(formatListingUpdated(now - 3599, now), 'Updated 59m ago')
+  assert.equal(formatListingUpdated(now - 3600, now), 'Updated 1h ago')
+  assert.equal(formatListingUpdated(now - 86_399, now), 'Updated 23h ago')
+  assert.equal(formatListingUpdated(now - 86_400, now), 'Updated 1d ago')
+  assert.equal(formatListingUpdated(now - 86_400 * 13, now), 'Updated 13d ago')
+
+  const sameYearTs = Math.floor(Date.UTC(2026, 9, 15, 12, 0, 0) / 1000)
+  const sameYearLabel = formatListingUpdated(sameYearTs, now)
+  assert.ok(sameYearLabel.startsWith('Updated '))
+  assert.ok(!sameYearLabel.includes('ago'))
+  assert.ok(!sameYearLabel.includes('2026'))
+
+  const prevYearTs = Math.floor(Date.UTC(2025, 9, 15, 12, 0, 0) / 1000)
+  const prevYearLabel = formatListingUpdated(prevYearTs, now)
+  assert.ok(prevYearLabel.startsWith('Updated '))
+  assert.ok(prevYearLabel.includes('2025'))
+
+  const farFutureTs = Math.floor(Date.UTC(2027, 2, 10, 12, 0, 0) / 1000)
+  const farFutureLabel = formatListingUpdated(farFutureTs, now)
+  assert.ok(farFutureLabel.startsWith('Updated '))
+  assert.ok(farFutureLabel.includes('2027'))
+
+  assert.equal(formatListingDateTime(0), '')
+  assert.ok(formatListingDateTime(prevYearTs).includes('2025'))
 })

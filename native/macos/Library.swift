@@ -52,9 +52,10 @@ struct Game: Identifiable, Codable {
 }
 struct Listing: Decodable, Identifiable {
   let title, objective, publisher, path, version: String
+  let updatedAt: UInt64?
   let coverImage: NSImage?
   var id: String { path }
-  enum CodingKeys: String, CodingKey { case title, objective, publisher, path, version, cover }
+  enum CodingKeys: String, CodingKey { case title, objective, publisher, path, version, updatedAt, cover }
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     title = try c.decode(String.self, forKey: .title)
@@ -62,7 +63,35 @@ struct Listing: Decodable, Identifiable {
     publisher = try c.decode(String.self, forKey: .publisher)
     path = try c.decode(String.self, forKey: .path)
     version = try c.decode(String.self, forKey: .version)
+    updatedAt = try c.decodeIfPresent(UInt64.self, forKey: .updatedAt)
     coverImage = try c.decodeIfPresent(Data.self, forKey: .cover).flatMap(NSImage.init(data:))
+  }
+
+  var updatedLabel: String? {
+    guard let updatedAt, updatedAt > 0 else { return nil }
+    return Self.formatUpdated(updatedAt)
+  }
+
+  var updatedTooltip: String? {
+    guard let updatedAt, updatedAt > 0 else { return nil }
+    let date = Date(timeIntervalSince1970: TimeInterval(updatedAt))
+    return "Last updated " + DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short)
+  }
+
+  static func formatUpdated(_ unixSec: UInt64, now: Date = Date()) -> String {
+    let nowSec = Int64(now.timeIntervalSince1970)
+    let delta = nowSec - Int64(unixSec)
+    if delta >= -300 && delta < 60 { return "Updated just now" }
+    if delta >= 60 && delta < 3600 { return "Updated \(delta / 60)m ago" }
+    if delta >= 3600 && delta < 86_400 { return "Updated \(delta / 3600)h ago" }
+    if delta >= 86_400 && delta < 86_400 * 14 { return "Updated \(delta / 86_400)d ago" }
+    let date = Date(timeIntervalSince1970: TimeInterval(unixSec))
+    let sameYear =
+      Calendar.current.component(.year, from: date)
+      == Calendar.current.component(.year, from: now)
+    let fmt = DateFormatter()
+    fmt.setLocalizedDateFormatFromTemplate(sameYear ? "MMMd" : "yMMMd")
+    return "Updated " + fmt.string(from: date)
   }
 }
 struct Activity: Decodable {

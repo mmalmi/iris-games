@@ -1590,12 +1590,14 @@
   .version-label {
     color: #c8cbe4;
     font-weight: 520;
+    font-variant-numeric: tabular-nums;
   }
   .meta-sep {
     opacity: 0.55;
   }
   .updated-date {
     color: var(--soft);
+    font-variant-numeric: tabular-nums;
   }
 
   .actions {
@@ -2138,6 +2140,16 @@
       height: 42px;
       padding: 0 14px;
       font-size: 14px;
+    }
+  }
+  @media (max-width: 360px) {
+    .release-meta {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+    }
+    .meta-sep {
+      display: none;
     }
   }
 </style>

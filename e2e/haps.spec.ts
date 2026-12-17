@@ -470,14 +470,14 @@ test('game listing page refreshes stale session cache on reload and auto-updates
     version: '1.0.0',
     title: 'Star Hop',
     description: 'First release.',
-    createdAt: now - 60,
+    createdAt: now - 86_400 * 3,
   })
   const v2 = await buildVersionedRelease(key, {
     name: 'star-hop',
     version: '1.1.0',
     title: 'Star Hop',
     description: 'Second release after reload.',
-    createdAt: now - 20,
+    createdAt: now - 7_200,
   })
   const v3 = await buildVersionedRelease(key, {
     name: 'star-hop',
@@ -546,18 +546,21 @@ test('game listing page refreshes stale session cache on reload and auto-updates
   const expectedListingPath = listingPath({ author: v1.author, name: v1.name })
   await expect(page).toHaveURL(new RegExp(`${expectedListingPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
   await expect(page.locator('main')).toContainText('v1.0.0')
+  await expect(page.getByTestId('game-release-meta')).toContainText('Updated 3d ago')
   await expect(page.locator('main')).toContainText('First release.')
 
   // 2. Publish v1.1.0 and reload the listing page — stale sessionStorage must refresh to v1.1.0.
   currentHead = v2.head
   await page.reload()
   await expect(page.locator('main')).toContainText('v1.1.0')
+  await expect(page.getByTestId('game-release-meta')).toContainText('Updated 2h ago')
   await expect(page.locator('main')).toContainText('Second release after reload.')
 
   // 3. Push v1.2.0 live while the listing page stays open — it auto-updates in place without manual refresh.
   currentHead = v3.head
   for (const sub of liveSubs) sub.send(v3.head)
   await expect(page.locator('main')).toContainText('v1.2.0')
+  await expect(page.getByTestId('game-release-meta')).toContainText('Updated just now')
   await expect(page.locator('main')).toContainText('Third release pushed live.')
 
   // 4. Clicking Play launches the latest v1.2.0 build.

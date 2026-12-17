@@ -162,6 +162,12 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('20m')
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('2')
   await expect(page.getByRole('button', { name: 'Play Star Catch' })).toBeVisible()
+  const starMeta = page.getByTestId('game-release-meta')
+  await expect(starMeta).toContainText('v1.0.0')
+  await expect(starMeta).toContainText('Updated 1h ago')
+  await expect(starMeta.locator('time')).toHaveAttribute('datetime', new Date((now - 3600) * 1000).toISOString())
+  await expect(starMeta.locator('time')).toHaveAttribute('title', /^Last updated /)
+  await expect(page.locator('.tags .tag-pill')).toHaveText(['Game'])
 
   // Return to Settings via the listing page's Playtime Settings link.
   await page.getByRole('region', { name: 'Your playtime' }).getByRole('link', { name: 'Settings' }).click()
@@ -410,10 +416,13 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
 test('cold-loading a third-party Haps listing page loads metadata only until Play and handles invalid links', async ({
   page,
 }) => {
+  const olderPublishedAt = Math.floor(Date.UTC(2025, 9, 15, 12, 0, 0) / 1000)
   const starlight = await buildPublishedWasmGame({
     name: 'starlight-arena',
     title: 'Starlight Arena',
     description: 'Leap across glowing starlight arenas.',
+    version: '2.1.0',
+    createdAt: olderPublishedAt,
   })
 
   const cdnRequests: string[] = []
@@ -440,6 +449,10 @@ test('cold-loading a third-party Haps listing page loads metadata only until Pla
   await page.goto(starlight.listingPath)
   await expect(page.getByRole('heading', { name: 'Starlight Arena' })).toBeVisible()
   await expect(page.locator('main')).toContainText('Leap across glowing starlight arenas.')
+  const starlightMeta = page.getByTestId('game-release-meta')
+  await expect(starlightMeta).toContainText('v2.1.0')
+  await expect(starlightMeta).toContainText(/Updated .*2025/)
+  await expect(starlightMeta.locator('time')).toHaveAttribute('datetime', new Date(olderPublishedAt * 1000).toISOString())
   await expect(page.getByRole('region', { name: 'Your playtime' })).toContainText('Not played yet')
   expect(cdnRequests).toEqual([])
 
