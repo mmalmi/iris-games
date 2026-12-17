@@ -50,7 +50,7 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
     HAPS_GUIDE,
     'htree://self/my-game',
     'https://git.iris.to/',
-    'play URL',
+    'game page',
     'wasm-v1',
     'AbiHeader',
     'keys_pressed_lo',
@@ -184,10 +184,10 @@ test('the guide ships the Star Catch starter and keeps publishing opt-in', () =>
   assert.match(guide, /performance test part of the release gate/)
 })
 
-test('the guide gives players the play URL first and matches the current game routes', () => {
+test('the guide gives players the game page link first and matches the current game routes', () => {
   const { agentPrompt, combinedMarkdown, guideHtml } = createGuideData()
   const game = { author: 'ab'.repeat(32), name: 'my-game' }
-  const routes = [playPath(game), listingPath(game)]
+  const routes = [listingPath(game), playPath(game)]
   for (const guide of [combinedMarkdown, guideHtml]) {
     const examples = guide
       .replaceAll('&lt;', '<')
@@ -200,7 +200,7 @@ test('the guide gives players the play URL first and matches the current game ro
     )
     assert.doesNotMatch(guide, /\?game=|\?listing=|\?nhash=/)
   }
-  assert.match(agentPrompt, /test the play URL/)
+  assert.match(agentPrompt, /test the game page/)
   assert.match(agentPrompt, /ZIP only on request/)
 })
 
