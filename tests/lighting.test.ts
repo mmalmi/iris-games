@@ -5,7 +5,7 @@ import { RenderScale } from '../src/sandbox/wolfenberg/scale.ts'
 
 test('ordinary games and other binaries of the same size use the standard renderer', () => {
   assert.equal(supportsLighting(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])), false)
-  assert.equal(supportsLighting(new Uint8Array(1008381)), false)
+  assert.equal(supportsLighting(new Uint8Array(1008517)), false)
 })
 
 test('lighting reduces resolution after sustained slow frames and recovers gradually', () => {

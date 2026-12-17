@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { readHapsManifest } from '../src/haps-files.ts'
 import { prepare } from '../src/game-import.ts'
+import { readNetOutSlab } from '../src/sandbox/abi.ts'
 import test from 'node:test'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { withHashParam, type SessionParamKey } from '../src/haps-address.ts'
@@ -44,6 +45,7 @@ import {
 } from '../src/store-catalog.ts'
 
 interface ParityVectors {
+  networkOutbox: { hex: string; valid: boolean }[]
   lazyPackage: {
     manifest: string
     wasmHex: string
@@ -131,6 +133,15 @@ interface ParityVectors {
 const vectors: ParityVectors = JSON.parse(
   readFileSync(new URL('./parity-vectors.json', import.meta.url), 'utf8'),
 )
+
+test('network outboxes can omit final padding but must include the complete payload', () => {
+  for (const { hex, valid } of vectors.networkOutbox) {
+    const bytes = Uint8Array.from(Buffer.from(hex, 'hex'))
+    const decode = () => readNetOutSlab(new DataView(bytes.buffer), bytes, 0, bytes.length, bytes.length)
+    if (valid) assert.doesNotThrow(decode)
+    else assert.throws(decode)
+  }
+})
 
 test('signed lazy game has the native ID and slot order without fetching later chapters', async () => {
   const v = vectors.lazyPackage

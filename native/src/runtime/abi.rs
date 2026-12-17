@@ -159,9 +159,14 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
         let len = (word(header, 4) & 0xffff) as usize;
         count += 1;
         ensure!(len <= 65000 && count <= 1024, "Invalid network frame");
-        take(&mut packets, len.next_multiple_of(4))?;
+        // As in readNetOutSlab, require the full payload. Older games may
+        // omit trailing alignment bytes when there is no next packet.
+        take(&mut packets, len)?;
+        let padding = len.next_multiple_of(4) - len;
+        packets = &packets[padding.min(packets.len())..];
     }
     frame.net.extend_from_slice(net);
+    frame.net.resize(net.len().next_multiple_of(4), 0);
     ensure!(h[30] <= h[29], "Host IO outbox overflow");
     let io_out = span(mem, h[28], h[30] as usize, 4)?;
     let mut io_packets = io_out;
@@ -274,6 +279,31 @@ fn hud(mem: &[u8], mut ops: &[u8], out: &mut Vec<Hud>) -> Result<()> {
             }
             _ => bail!("Unknown HUD command"),
         });
+    }
+    Ok(())
+}
+
+#[test]
+fn network_outbox_matches_web_and_supplies_padding_to_transport() -> Result<()> {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/parity-vectors.json"))?;
+    for v in vectors["networkOutbox"].as_array().unwrap() {
+        let net = hex::decode(v["hex"].as_str().unwrap())?;
+        let mut mem = vec![0u8; 128];
+        mem[0..4].copy_from_slice(&0x5741534du32.to_le_bytes());
+        mem[4] = 1;
+        mem[68] = 128;
+        mem[72] = net.len() as u8;
+        mem[76] = net.len() as u8;
+        mem.extend_from_slice(&net);
+        let mut frame = Frame::default();
+        let result = decode_into(&mem, 0, 0, &mut frame);
+        assert_eq!(result.is_ok(), v["valid"].as_bool().unwrap(), "{v}");
+        if result.is_ok() {
+            assert_eq!(frame.net.len(), net.len().next_multiple_of(4));
+            assert_eq!(&frame.net[..net.len()], net);
+            assert!(frame.net[net.len()..].iter().all(|b| *b == 0));
+        }
     }
     Ok(())
 }

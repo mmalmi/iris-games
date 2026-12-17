@@ -1,4 +1,11 @@
 {
+  "networkOutbox": [
+    { "hex": "ffff0000020000000102", "valid": true },
+    { "hex": "ffff00000200000001020000", "valid": true },
+    { "hex": "ffff000002000000010200000000010003000000010203", "valid": true },
+    { "hex": "ffff00000200000001", "valid": false },
+    { "hex": "ffff0000020000000102000000", "valid": false }
+  ],
   "lazyPackage": {
     "manifest": "{\"engine\":\"wasm-v1\",\"title\":\"Parity\",\"objective\":\"Play both chapters\",\"assets\":[\"assets/base.pak\"],\"lazyAssets\":[\"assets/yard.pak\",\"assets/crypt.pak\"]}",
     "wasmHex": "0061736d01000000",
