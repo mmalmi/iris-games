@@ -104,6 +104,7 @@ pub struct JoinOptions {
     pub keys: Option<Keys>,
     pub game_link: Option<String>,
     pub voice_enabled: bool,
+    pub host_config: Option<Vec<u8>>,
 }
 
 impl Default for JoinOptions {
@@ -112,6 +113,7 @@ impl Default for JoinOptions {
             keys: None,
             game_link: None,
             voice_enabled: true,
+            host_config: None,
         }
     }
 }
@@ -129,6 +131,7 @@ impl JoinOptions {
             keys,
             game_link: None,
             voice_enabled: settings.prefs.voice_listen || settings.prefs.voice_speak,
+            host_config: None,
         }
     }
 }
@@ -353,14 +356,14 @@ pub(crate) async fn query_social_lists(authors: &[PublicKey], kinds: &[u16]) -> 
     let filter = Filter::new()
         .kinds(kinds.iter().map(|&k| Kind::from(k)))
         .authors(authors.to_vec())
-        .limit((authors.len() * kinds.len()).max(2));
+        .limit((authors.len() * kinds.len() * 4).clamp(4, 128));
     let filter = if kinds == [30315] {
         filter.identifier("iris-games")
     } else {
         filter
     };
     let mut tasks = FuturesUnordered::new();
-    let max_per_relay = authors.len() * kinds.len() * 2 + 4;
+    let max_per_relay = (authors.len() * kinds.len() * 4 + 4).min(128);
     for url in crate::store::RELAYS {
         tasks.push(query_relay_events(url, &filter, max_per_relay));
     }
@@ -416,7 +419,8 @@ async fn query_relay_events(url: &str, filter: &Filter, max_events: usize) -> Ve
         {
             return;
         }
-        for _ in 0..max_events.min(128) {
+        let max_frames = (max_events * 4 + 32).min(512);
+        for _ in 0..max_frames {
             let Some(Ok(msg)) = ws.next().await else {
                 break;
             };

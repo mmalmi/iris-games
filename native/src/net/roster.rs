@@ -61,12 +61,15 @@ struct Profile {
     avatar: Option<Arc<Avatar>>,
 }
 
+const MAX_CACHED_PROFILES: usize = 128;
+
 #[derive(Default)]
 struct Cache {
     profiles: HashMap<PublicKey, Profile>,
     authors: Vec<PublicKey>,
     last: Option<Instant>,
     fetching: bool,
+    pending_authors: Option<Vec<PublicKey>>,
     revision: u64,
 }
 
@@ -88,7 +91,10 @@ impl Cache {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.content) else {
                 continue;
             };
-            let source = value["picture"].as_str().and_then(proxy_url);
+            let source = value["picture"]
+                .as_str()
+                .or_else(|| value["image"].as_str())
+                .and_then(proxy_url);
             let avatar = self
                 .profiles
                 .get(&event.pubkey)
@@ -180,10 +186,19 @@ impl Roster {
     ) {
         authors.sort_unstable();
         authors.dedup();
-        if authors.is_empty() || cache.fetching {
+        if authors.is_empty() {
             return;
         }
         let has_new_author = authors.iter().any(|a| !cache.authors.contains(a));
+        if cache.fetching {
+            if has_new_author {
+                let pending = cache.pending_authors.get_or_insert_with(Vec::new);
+                pending.extend(authors);
+                pending.sort_unstable();
+                pending.dedup();
+            }
+            return;
+        }
         let retry_interval = if authors.iter().any(|a| !cache.profiles.contains_key(a)) {
             Duration::from_secs(6)
         } else {
@@ -196,11 +211,22 @@ impl Roster {
         cache.fetching = true;
         cache.last = Some(Instant::now());
         cache.authors.clone_from(&authors);
-        cache.profiles.retain(|k, _| authors.contains(k));
+        if cache.profiles.len() > MAX_CACHED_PROFILES {
+            cache.profiles.retain(|k, _| authors.contains(k));
+        }
         let shared = shared.clone();
+        let rt = runtime.clone();
         runtime.spawn(async move {
             refresh(&shared, &authors).await;
-            shared.lock().unwrap().fetching = false;
+            let followup = {
+                let mut guard = shared.lock().unwrap();
+                guard.fetching = false;
+                guard.pending_authors.take()
+            };
+            if let Some(next_authors) = followup {
+                let mut guard = shared.lock().unwrap();
+                Self::schedule_refresh(&mut guard, &rt, &shared, next_authors);
+            }
         });
     }
 
@@ -481,10 +507,12 @@ async fn refresh(shared: &Mutex<Cache>, authors: &[PublicKey]) {
     let work = stream::iter(pending).for_each_concurrent(4, |(key, url)| {
         let client = &client;
         async move {
-            if let Some(avatar) = download(client, &url).await
-                && let Some(p) = shared.lock().unwrap().profiles.get_mut(&key)
-            {
-                p.avatar = Some(Arc::new(avatar));
+            if let Some(avatar) = download(client, &url).await {
+                let mut guard = shared.lock().unwrap();
+                if let Some(p) = guard.profiles.get_mut(&key) {
+                    p.avatar = Some(Arc::new(avatar));
+                    guard.revision = guard.revision.saturating_add(1);
+                }
             }
         }
     });
@@ -897,5 +925,40 @@ mod tests {
             chat[1].pubkey.as_deref(),
             Some(host.public_key().to_hex().as_str())
         );
+    }
+
+    #[test]
+    fn cache_queues_new_authors_while_fetching_and_reads_image_field() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let first = Keys::generate();
+        let second = Keys::generate();
+        let shared = Arc::new(Mutex::new(Cache::default()));
+        {
+            let mut cache = shared.lock().unwrap();
+            cache.fetching = true;
+            cache.authors = vec![first.public_key()];
+            Roster::schedule_refresh(
+                &mut cache,
+                rt.handle(),
+                &shared,
+                vec![first.public_key(), second.public_key()],
+            );
+            let pending = cache.pending_authors.as_ref().unwrap();
+            assert!(pending.contains(&second.public_key()));
+
+            let ev = EventBuilder::new(
+                Kind::Metadata,
+                r#"{"name":"ImgUser","image":"https://cdn.iris.to/avatar.png"}"#,
+            )
+            .sign_with_keys(&second)
+            .unwrap();
+            cache.update(vec![ev]);
+            let prof = cache.profiles.get(&second.public_key()).unwrap();
+            assert_eq!(prof.name.as_deref(), Some("ImgUser"));
+            assert!(prof.source.as_deref().is_some_and(|s| s.starts_with("https://imgproxy.iris.to/")));
+        }
     }
 }

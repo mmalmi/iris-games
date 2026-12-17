@@ -2,6 +2,11 @@
 //!
 //! Resumes `<saves>/<package-id>.host.json` when present so the `#join=` invite link,
 //! seed, room secret, and open listing stay stable across restarts and host migrations.
+//! Accepts an optional `--config <FILE>` server config (standard Quake/Source `key value`
+//! or `key = value` lines with `#` / `//` comments): host-level directives (`mode`,
+//! `max_players`, `game_link`, `package`, `saves`, `package_id`) configure the daemon
+//! while the full config file is also forwarded to the game's `load_save` hook on boot
+//! (e.g. `bot_minplayers 5`, `bot_skill 1`, `spectate 1`, `map lqdm1`, `fraglimit 20`).
 use anyhow::{Context, Result, bail, ensure};
 use iris_games::{
     app::{INPUT_SKIP_RENDER, Player},
@@ -17,10 +22,103 @@ use std::{
 const TICK_INTERVAL: Duration = Duration::from_micros(16_667);
 const SAVE_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 const STATUS_LOG_INTERVAL: Duration = Duration::from_secs(300);
+const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
 const KEY_DOWN_LO: u32 = 1 << 17;
 const KEY_RIGHT_LO: u32 = 1 << 19;
 const KEY_M_HI: u32 = 1 << 4;
+
+#[derive(Default)]
+struct ParsedHostConfig {
+    package: Option<PathBuf>,
+    saves: Option<PathBuf>,
+    package_id: Option<String>,
+    mode: Option<String>,
+    game_link: Option<String>,
+    max_players: Option<u16>,
+    has_game_spectate: bool,
+}
+
+fn strip_cfg_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            return &raw[..i];
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') && (i == 0 || bytes[i - 1] != b':') {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
+fn parse_host_config(text: &str) -> ParsedHostConfig {
+    let mut out = ParsedHostConfig::default();
+    for raw_line in text.lines() {
+        let line = strip_cfg_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
+        let Some(mut key) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let mut rest = parts.next().map(str::trim).unwrap_or("");
+        if key.eq_ignore_ascii_case("set")
+            || key.eq_ignore_ascii_case("seta")
+            || key.eq_ignore_ascii_case("sets")
+        {
+            let mut sub = rest.splitn(2, |c: char| c.is_whitespace() || c == '=');
+            let Some(k2) = sub.next().map(str::trim) else {
+                continue;
+            };
+            key = k2;
+            rest = sub.next().map(str::trim).unwrap_or("");
+        }
+        let val = rest
+            .trim_start_matches('=')
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        match key.to_ascii_lowercase().as_str() {
+            "package" => out.package = Some(PathBuf::from(val)),
+            "saves" => out.saves = Some(PathBuf::from(val)),
+            "package_id" => out.package_id = Some(val.to_owned()),
+            "mode" => out.mode = Some(val.to_owned()),
+            "game_link" => out.game_link = Some(val.to_owned()),
+            "max_players" | "maxplayers" => {
+                if let Ok(n) = val.parse::<u16>() {
+                    out.max_players = Some(n.clamp(2, 64));
+                }
+            }
+            "spectate" | "host_spectate" | "dedicated" => {
+                out.has_game_spectate = true;
+            }
+            _ => {}
+        }
+    }
+    out
+}
 
 struct Args {
     package: PathBuf,
@@ -28,6 +126,9 @@ struct Args {
     package_id: Option<String>,
     mode: String,
     game_link: Option<String>,
+    max_players: Option<u16>,
+    config_path: Option<PathBuf>,
+    config_bytes: Option<Vec<u8>>,
     quake_spectate: bool,
     max_frames: Option<u64>,
 }
@@ -36,8 +137,10 @@ fn parse_args() -> Result<Args> {
     let mut package: Option<PathBuf> = None;
     let mut saves: Option<PathBuf> = None;
     let mut package_id: Option<String> = None;
-    let mut mode = "host".to_owned();
+    let mut mode: Option<String> = None;
     let mut game_link: Option<String> = None;
+    let mut max_players: Option<u16> = None;
+    let mut config_path: Option<PathBuf> = None;
     let mut quake_spectate = false;
     let mut max_frames: Option<u64> = None;
 
@@ -45,6 +148,11 @@ fn parse_args() -> Result<Args> {
     while let Some(arg) = it.next() {
         let s = arg.to_string_lossy();
         match s.as_ref() {
+            "--config" => {
+                config_path = Some(PathBuf::from(
+                    it.next().context("Missing value for --config")?,
+                ));
+            }
             "--package" => {
                 package = Some(PathBuf::from(
                     it.next().context("Missing value for --package")?,
@@ -64,11 +172,12 @@ fn parse_args() -> Result<Args> {
                 );
             }
             "--mode" => {
-                mode = it
-                    .next()
-                    .context("Missing value for --mode")?
-                    .to_string_lossy()
-                    .into_owned();
+                mode = Some(
+                    it.next()
+                        .context("Missing value for --mode")?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
             "--game-link" => {
                 game_link = Some(
@@ -77,6 +186,15 @@ fn parse_args() -> Result<Args> {
                         .to_string_lossy()
                         .into_owned(),
                 );
+            }
+            "--max-players" => {
+                let raw = it
+                    .next()
+                    .context("Missing value for --max-players")?
+                    .to_string_lossy()
+                    .into_owned();
+                let n: u16 = raw.parse().context("Invalid --max-players value")?;
+                max_players = Some(n.clamp(2, 64));
             }
             "--quake-spectate" => {
                 quake_spectate = true;
@@ -91,7 +209,7 @@ fn parse_args() -> Result<Args> {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: iris-games-host --package <DIR> --saves <DIR> [--package-id <ID>] [--mode host|host-open] [--game-link <URL>] [--quake-spectate] [--max-frames <N>]"
+                    "Usage: iris-games-host [--config <FILE>] --package <DIR> --saves <DIR> [--package-id <ID>] [--mode host|host-open] [--max-players <N>] [--game-link <URL>] [--quake-spectate] [--max-frames <N>]"
                 );
                 std::process::exit(0);
             }
@@ -99,6 +217,40 @@ fn parse_args() -> Result<Args> {
         }
     }
 
+    let mut config_bytes = None;
+    let mut cfg_has_spectate = false;
+    if let Some(ref path) = config_path {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("Could not read server config at {}", path.display()))?;
+        ensure!(
+            raw.len() <= MAX_CONFIG_BYTES,
+            "Server config exceeds {} bytes",
+            MAX_CONFIG_BYTES
+        );
+        let parsed = parse_host_config(&raw);
+        if package.is_none() {
+            package = parsed.package;
+        }
+        if saves.is_none() {
+            saves = parsed.saves;
+        }
+        if package_id.is_none() {
+            package_id = parsed.package_id;
+        }
+        if mode.is_none() {
+            mode = parsed.mode;
+        }
+        if game_link.is_none() {
+            game_link = parsed.game_link;
+        }
+        if max_players.is_none() {
+            max_players = parsed.max_players;
+        }
+        cfg_has_spectate = parsed.has_game_spectate;
+        config_bytes = Some(raw.into_bytes());
+    }
+
+    let mode = mode.unwrap_or_else(|| "host".to_owned());
     ensure!(
         mode == "host" || mode == "host-open",
         "--mode must be 'host' or 'host-open'"
@@ -109,7 +261,11 @@ fn parse_args() -> Result<Args> {
         package_id,
         mode,
         game_link,
-        quake_spectate,
+        max_players,
+        config_path,
+        config_bytes,
+        // Avoid double-toggling spectate when server config already specifies it.
+        quake_spectate: quake_spectate && !cfg_has_spectate,
         max_frames,
     })
 }
@@ -138,11 +294,15 @@ fn main() -> Result<()> {
         game_link: args.game_link,
         // Headless host does not listen/speak and never forwards voice audio.
         voice_enabled: false,
+        host_config: args.config_bytes,
     };
     let mut player = Player::new_with(pkg, &args.saves, &args.mode, join)?;
+    if let Some(limit) = args.max_players {
+        let _ = player.set_max_players(limit);
+    }
     let mut frame = Frame::default();
 
-    // Optional Quake Dedicated Server (Spectating) toggle sequence once runtime boots:
+    // Optional legacy Quake Dedicated Server (Spectating) toggle sequence when no server config sets `spectate`:
     // M (open map menu) -> Right (Settings tab) -> Down x4 (Host Mode row) -> Right (Spectating) -> M (close).
     let spectate_keys: &[(u32, u32)] = &[
         (0, KEY_M_HI),
@@ -167,8 +327,8 @@ fn main() -> Result<()> {
     let mut total_frames: u64 = 0;
 
     eprintln!(
-        "iris-games-host: starting title={title:?} package_id={pkg_id} mode={} quake_spectate={}",
-        args.mode, args.quake_spectate
+        "iris-games-host: starting title={title:?} package_id={pkg_id} mode={} config={:?} quake_spectate={}",
+        args.mode, args.config_path, args.quake_spectate
     );
 
     loop {
@@ -255,4 +415,31 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_quake_style_server_config_for_host_daemon() {
+        let cfg = r#"
+            # Headless server config
+            mode = host-open
+            max_players 16
+            set game_link "https://games.iris.to/npub1585q/quake/play"
+            // Game cvars ignored by host parser except spectate detection
+            spectate 1
+            bot_minplayers 5
+            bot_skill 1
+        "#;
+        let parsed = parse_host_config(cfg);
+        assert_eq!(parsed.mode.as_deref(), Some("host-open"));
+        assert_eq!(parsed.max_players, Some(16));
+        assert_eq!(
+            parsed.game_link.as_deref(),
+            Some("https://games.iris.to/npub1585q/quake/play")
+        );
+        assert!(parsed.has_game_spectate);
+    }
 }

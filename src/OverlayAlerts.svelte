@@ -34,7 +34,7 @@
   import { gamePersonal } from './game-linear-store'
   import { mediaIndicator, setPttHeld } from './media-devices'
   import Publisher from './Publisher.svelte'
-  import { publisherDirectory, watchPublishers } from './publisher-directory'
+  import { fetchPublisherContext, publisherDirectory, watchPublishers } from './publisher-directory'
 
   interface ToastItem {
     id: number
@@ -112,6 +112,9 @@
       lastSeenDmId = incoming.id
       if (!overlayOpen && !modalOpen) {
         watchPublishers([incoming.from])
+        void fetchPublisherContext([incoming.from], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(
+          () => {},
+        )
         if (incoming.invite) {
           pushToast({
             kind: 'invite',
@@ -143,6 +146,12 @@
   export function pushToast(input: OverlayToastInput) {
     const body = input.body.trim()
     if (!body) return
+    if (input.pubkey) {
+      watchPublishers([input.pubkey])
+      void fetchPublisherContext([input.pubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(
+        () => {},
+      )
+    }
     const id = nextToastId++
     const duration =
       input.durationMs ?? (input.kind === 'invite' || input.kind === 'friend_req' ? 8000 : input.kind === 'info' ? 3500 : 5500)

@@ -961,7 +961,16 @@ export class SandboxNet implements NetSession {
   private hostRoomSecret?: string
   private addrToPeer = new Map<
     string,
-    { peerId: number; seen: number; pubkey?: string; proof?: Event; ping: PingTracker; direct?: boolean }
+    {
+      peerId: number
+      seen: number
+      pubkey?: string
+      proof?: Event
+      ping: PingTracker
+      direct?: boolean
+      proofSyncAt?: number
+      proofSyncRemaining?: number
+    }
   >()
   private peerToAddr = new Map<number, string>()
 
@@ -974,6 +983,7 @@ export class SandboxNet implements NetSession {
   private hostDirect?: boolean
   private joinSigner?: AuthSigner
   private announcedPeer?: string
+  private ownPeerProof?: { pkt: Uint8Array; sentAt: number; remaining: number }
   private authInFlight = false
   private authProofSent = false
   private lastAuthProof?: Uint8Array
@@ -1217,7 +1227,9 @@ export class SandboxNet implements NetSession {
       if (!proof || this.closed || !this.link) return false
       this.joinSigner = signer
       this.announcedPeer = signer.pubkey
-      this.link.send(this.hostAddr, this.encodePeerProofPacket(this.assignedPeerId, proof))
+      const pkt = this.encodePeerProofPacket(this.assignedPeerId, proof)
+      this.link.send(this.hostAddr, pkt)
+      this.ownPeerProof = { pkt, sentAt: performance.now(), remaining: 3 }
       return true
     }
     return false
@@ -1633,6 +1645,11 @@ export class SandboxNet implements NetSession {
         if (now - peer.ping.lastSentAt >= 2000) {
           sendPingProbe(peer.ping, this.link, addr, this.tag, now)
         }
+        if (peer.proofSyncRemaining && peer.proofSyncRemaining > 0 && now - (peer.proofSyncAt ?? 0) >= 1200) {
+          this.sendRosterTo(addr)
+          peer.proofSyncAt = now
+          peer.proofSyncRemaining -= 1
+        }
       }
       if (removed || linkUpdated) this.emitPeersChanged()
     } else if (this.role === ROLE_CLIENT) {
@@ -1646,6 +1663,21 @@ export class SandboxNet implements NetSession {
           this.link.send(this.hostAddr, this.lastAuthProof)
         }
       } else {
+        if (this.ownPeerProof) {
+          const delayMs = this.ownPeerProof.remaining === 3 ? 800 : this.ownPeerProof.remaining === 2 ? 1600 : 2400
+          if (now - this.ownPeerProof.sentAt >= delayMs) {
+            this.link.send(this.hostAddr, this.ownPeerProof.pkt)
+            if (this.ownPeerProof.remaining <= 1) {
+              this.ownPeerProof = undefined
+            } else {
+              this.ownPeerProof = {
+                pkt: this.ownPeerProof.pkt,
+                sentAt: now,
+                remaining: this.ownPeerProof.remaining - 1,
+              }
+            }
+          }
+        }
         if (this.callbacks.onHostRestarted && now - this.lastHostSeen > HOST_SILENCE_RECONNECT_MS) {
           this.close({ sendLeave: false })
           this.callbacks.onHostRestarted()
@@ -1699,6 +1731,8 @@ export class SandboxNet implements NetSession {
         pubkey,
         ping: createPingTracker(),
         direct: this.link?.isDirect?.(fromAddr),
+        proofSyncAt: now,
+        proofSyncRemaining: 2,
       }
       this.addrToPeer.set(fromAddr, peer)
       this.peerToAddr.set(peerId, fromAddr)
@@ -1900,8 +1934,12 @@ export class SandboxNet implements NetSession {
       peer.proof = decoded.event
       if (changed) {
         const pkt = this.encodePeerProofPacket(peer.peerId, decoded.event)
-        for (const addr of this.addrToPeer.keys()) {
-          if (addr !== fromAddr) this.link?.send(addr, pkt)
+        for (const [addr, other] of this.addrToPeer) {
+          if (addr !== fromAddr) {
+            this.link?.send(addr, pkt)
+            other.proofSyncAt = now
+            other.proofSyncRemaining = Math.max(other.proofSyncRemaining ?? 0, 1)
+          }
         }
         this.emitPeersChanged()
       }

@@ -825,41 +825,86 @@
   )
 
   // Keep the subscription stable through roster redraws. Guest labels never
-  // become Nostr addresses. Local games do not open relay connections.
-  $: sessionAuthors = inMultiplayer
-    ? [...new Set([...(effectiveViewer ? [effectiveViewer] : []), ...authenticatedPeers.map(p => p.pubkey)])].sort().join(',')
-    : ''
+  // become Nostr addresses. Anonymous local games do not open relay connections.
+  $: sessionChatPubkeys = chatMessages
+    .map((m) => m.pubkey)
+    .filter((pk): pk is string => Boolean(pk))
+  $: sessionAuthors =
+    inMultiplayer || effectiveViewer
+      ? [
+          ...new Set([
+            ...(effectiveViewer ? [effectiveViewer] : []),
+            ...(inMultiplayer ? authenticatedPeers.map((p) => p.pubkey) : []),
+            ...(inMultiplayer ? sessionChatPubkeys : []),
+          ]),
+        ]
+          .sort()
+          .join(',')
+      : ''
   let closeProfiles: (() => void) | undefined
+  let profileRetryTimer: ReturnType<typeof setTimeout> | undefined
+  const profileLifetime = new AbortController()
+  let lastFollowedAuthors = new Set<string>()
   $: followSessionProfiles(sessionAuthors)
   function followSessionProfiles(keys: string) {
     closeProfiles?.()
-    if (!keys) return
+    clearTimeout(profileRetryTimer)
+    profileRetryTimer = undefined
+    if (!keys) {
+      lastFollowedAuthors = new Set()
+      return
+    }
     const authors = keys.split(',').slice(0, 64)
     watchPublishers(authors)
+    const dir = get(publisherDirectory)
+    const toFetch = authors.filter((pk) => !lastFollowedAuthors.has(pk) || !dir.profiles.has(pk))
+    lastFollowedAuthors = new Set(authors)
+    if (toFetch.length) {
+      void fetchPublisherContext(
+        toFetch,
+        AbortSignal.any([profileLifetime.signal, AbortSignal.timeout(5000)]),
+        { force: true, cache: 'network-only' },
+      ).catch(() => {})
+    }
     const request = new AbortController()
-    void fetchPublisherContext(authors, AbortSignal.any([request.signal, AbortSignal.timeout(4500)])).catch(() => {})
     let subscription: { close(): void } | undefined
     closeProfiles = () => {
       request.abort()
       subscription?.close()
     }
     void import('../nostr-bus').then(({ subscribePublicNostr }) => {
-      if (request.signal.aborted) return
+      if (request.signal.aborted || profileLifetime.signal.aborted) return
       subscription = subscribePublicNostr(
-        [{ kinds: [0], authors, limit: authors.length }],
+        [{ kinds: [0], authors }],
         {
           onEvent(event) {
             if (!request.signal.aborted && authors.includes(event.pubkey)) void ingestProfileEvent(event).catch(() => {})
           },
         },
         {
+          cache: 'network-only',
           beforeVerify: (e) =>
             e.kind === 0 && authors.includes(e.pubkey) && e.content.length <= 65536 && e.tags.length <= 4096,
         },
       )
     }).catch(() => {})
+    profileRetryTimer = setTimeout(() => {
+      profileRetryTimer = undefined
+      if (request.signal.aborted || profileLifetime.signal.aborted) return
+      const missing = authors.filter((pk) => !get(publisherDirectory).profiles.has(pk))
+      if (!missing.length) return
+      void fetchPublisherContext(
+        missing,
+        AbortSignal.any([profileLifetime.signal, AbortSignal.timeout(5000)]),
+        { includeViewerLists: false, force: true, cache: 'network-only' },
+      ).catch(() => {})
+    }, 8000)
   }
-  onDestroy(() => closeProfiles?.())
+  onDestroy(() => {
+    clearTimeout(profileRetryTimer)
+    profileLifetime.abort()
+    closeProfiles?.()
+  })
 
   // Only SandboxNet attaches a signed player identity to a session slot.
   // Guest aliases, world beacons and public game listings never grant access.
@@ -1818,7 +1863,14 @@
   }
 
   function handleIncomingSessionChat(msg: SessionChatMessage) {
-    if (msg.pubkey) watchPublishers([msg.pubkey])
+    if (msg.pubkey) {
+      watchPublishers([msg.pubkey])
+      if (!get(publisherDirectory).profiles.has(msg.pubkey)) {
+        void fetchPublisherContext([msg.pubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(
+          () => {},
+        )
+      }
+    }
     // A name already shared in session chat is a guest alias, never a
     // verified identity or a target for social actions.
     else if (!msg.mine && msg.name && connectedPeers.some((p) => p.peerId === msg.peerId && !p.pubkey)) {
@@ -1910,7 +1962,7 @@
 
   function handleIncomingFriendRequest(fromPubkey: string) {
     watchPublishers([fromPubkey])
-    void fetchPublisherContext([fromPubkey], AbortSignal.timeout(4500)).catch(() => {})
+    void fetchPublisherContext([fromPubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(() => {})
     const name = publisherLabel(fromPubkey, $publisherDirectory.profiles.get(fromPubkey) ?? null)
     // A private favorite alone does not grant consent to a two-way friendship.
     const crossed = sentFriendRequests.has(fromPubkey) || $userRelations.mutualFavorites.has(fromPubkey)
@@ -1947,6 +1999,7 @@
   function handleFriendAccepted(fromPubkey: string) {
     if (!sentFriendRequests.has(fromPubkey)) return
     watchPublishers([fromPubkey])
+    void fetchPublisherContext([fromPubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(() => {})
     const name = publisherLabel(fromPubkey, $publisherDirectory.profiles.get(fromPubkey) ?? null)
     const nextSent = new Set(sentFriendRequests)
     nextSent.delete(fromPubkey)
@@ -2038,6 +2091,7 @@
 
   function handleStreamChat({ pubkey, text }: { pubkey: string; text: string }) {
     watchPublishers([pubkey])
+    void fetchPublisherContext([pubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(() => {})
     alertsRef?.pushToast({ kind: 'stream', pubkey, body: text })
   }
 

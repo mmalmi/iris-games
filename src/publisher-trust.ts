@@ -241,7 +241,7 @@ export function computeSocialContext(
 export function sanitizePictureUrl(value: unknown): string {
   if (typeof value !== 'string') return ''
   const trimmed = value.trim()
-  if (!trimmed || trimmed.length > 512) return ''
+  if (!trimmed || trimmed.length > 2048) return ''
   try {
     const url = new URL(trimmed)
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return ''
@@ -253,13 +253,13 @@ export function sanitizePictureUrl(value: unknown): string {
 }
 
 export function parseProfileEvent(event: Pick<Event, 'kind' | 'content' | 'created_at'>): PublisherProfile | null {
-  if (event.kind !== 0 || typeof event.content !== 'string' || event.content.length > 16384) return null
+  if (event.kind !== 0 || typeof event.content !== 'string' || event.content.length > 65536) return null
   try {
     const raw = JSON.parse(event.content)
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
     const data = raw as Record<string, unknown>
-    const display_name = cleanName(data.display_name)
-    const name = cleanName(data.name)
+    const display_name = cleanName(data.display_name ?? data.displayName)
+    const name = cleanName(data.name ?? data.username)
     const picture = sanitizePictureUrl(data.picture ?? data.image)
     const about = cleanAbout(data.about)
     const lud16 = typeof data.lud16 === 'string' && data.lud16.trim().length > 0 && data.lud16.trim().length <= 512

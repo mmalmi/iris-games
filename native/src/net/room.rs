@@ -74,6 +74,8 @@ struct Peer {
     ping_seq: u32,
     pending_ping: Option<(u32, Instant)>,
     last_ping: Option<Instant>,
+    proof_sync_at: Instant,
+    proof_sync_remaining: u8,
 }
 
 fn xonly_addr(key: PeerIdentity) -> String {
@@ -1164,6 +1166,13 @@ impl<'a> Room<'a> {
                                 {
                                     self.control(key, PEER_PROOF, &hpkt).await;
                                 }
+                                let now = Instant::now();
+                                for other in &mut self.peers {
+                                    if other.key.pubkey_bytes() != key.pubkey_bytes() {
+                                        other.proof_sync_at = now;
+                                        other.proof_sync_remaining = other.proof_sync_remaining.max(1);
+                                    }
+                                }
                                 if let Ok(pkt) = encode_peer_proof(pid, &ev) {
                                     for other in &self.peers {
                                         if other.key.pubkey_bytes() != key.pubkey_bytes() {
@@ -1306,10 +1315,11 @@ impl<'a> Room<'a> {
 
     fn add(&mut self, key: PeerIdentity, id: u16, pubkey: Option<String>) -> Result<()> {
         self.inbox.lock().unwrap().push(id, 1, 0, &[])?;
+        let now = Instant::now();
         self.peers.push(Peer {
             key,
             id,
-            seen: Instant::now(),
+            seen: now,
             codec: Codec::default(),
             pubkey,
             proof: None,
@@ -1318,6 +1328,8 @@ impl<'a> Room<'a> {
             ping_seq: 0,
             pending_ping: None,
             last_ping: None,
+            proof_sync_at: now,
+            proof_sync_remaining: if self.host.is_none() { 2 } else { 0 },
         });
         self.sync_roster();
         Ok(())
@@ -1678,6 +1690,14 @@ impl<'a> Room<'a> {
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
                 {
                     self.send_ping(i).await;
+                }
+                if self.peers[i].proof_sync_remaining > 0
+                    && self.peers[i].proof_sync_at.elapsed() >= Duration::from_millis(1200)
+                {
+                    let peer_key = self.peers[i].key;
+                    self.peers[i].proof_sync_at = Instant::now();
+                    self.peers[i].proof_sync_remaining -= 1;
+                    self.send_roster_to(peer_key).await;
                 }
             }
         }

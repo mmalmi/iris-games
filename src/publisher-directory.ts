@@ -40,6 +40,8 @@ const RECORD_KEY = 'current'
 const MAX_WATCHED = 512
 const MAX_GRAPH_BYTES = 4 * 1024 * 1024
 const MAX_PROFILE_AUTHORS = 40
+const PROFILE_FOUND_TTL_MS = 5 * 60_000
+const PROFILE_MISS_TTL_MS = 15_000
 
 let graph: SocialGraph | undefined
 let graphLoad: Promise<SocialGraph | undefined> | undefined
@@ -52,8 +54,9 @@ let currentViewer: string | null = null
 let effectiveRoot = PUBLIC_SOCIAL_ROOT
 const watched = new Set<string>()
 const profiles = new Map<string, PublisherProfile>()
+const profileEventIds = new Map<string, string>()
 const relationships = new Map<string, PublisherRelationship>()
-const fetchedProfiles = new Set<string>()
+const profileFetchState = new Map<string, { at: number; found: boolean }>()
 const fetchedViewerLists = new Set<string>()
 const fetchedSubjectFollows = new Set<string>()
 let version = 0
@@ -442,6 +445,23 @@ function isBoundedGraphEvent(event: Event): boolean {
   )
 }
 
+function isNewerProfileEvent(pubkey: string, createdAt: number, eventId: string): boolean {
+  const prev = profiles.get(pubkey)
+  if (!prev) return true
+  const prevTs = prev.created_at ?? 0
+  if (createdAt !== prevTs) return createdAt > prevTs
+  const prevId = profileEventIds.get(pubkey)
+  return !prevId || eventId < prevId
+}
+
+function shouldFetchProfile(pubkey: string, now: number, force = false): boolean {
+  if (force) return true
+  const state = profileFetchState.get(pubkey)
+  if (!state) return true
+  const ttl = state.found ? PROFILE_FOUND_TTL_MS : PROFILE_MISS_TTL_MS
+  return now - state.at >= ttl
+}
+
 /**
  * Ingest an already-signed Nostr kind-0 profile event into the in-memory profile
  * directory after verifying bounds and signature.
@@ -455,15 +475,12 @@ export async function ingestProfileEvent(event: Event): Promise<boolean> {
   }
   const { verifyEvent } = await import('nostr-tools/pure')
   if (!verifyEvent(event)) return false
-  const prev = profiles.get(event.pubkey)
-  if (prev && (prev.created_at ?? 0) > event.created_at) return false
-  fetchedProfiles.add(event.pubkey)
+  if (!isNewerProfileEvent(event.pubkey, event.created_at, event.id)) return false
   const parsed = parseProfileEvent(event)
-  if (parsed) {
-    profiles.set(event.pubkey, parsed)
-  } else {
-    profiles.delete(event.pubkey)
-  }
+  if (!parsed) return false
+  profiles.set(event.pubkey, parsed)
+  profileEventIds.set(event.pubkey, event.id)
+  profileFetchState.set(event.pubkey, { at: Date.now(), found: true })
   emit()
   return true
 }
@@ -496,12 +513,14 @@ export async function ingestGraphEvents(events: readonly Event[]): Promise<void>
 export async function fetchPublisherContext(
   authors: readonly string[],
   signal: AbortSignal,
-  options?: { includeViewerLists?: boolean },
+  options?: { includeViewerLists?: boolean; force?: boolean; cache?: 'cache-first' | 'network-only' },
 ): Promise<void> {
   signal.throwIfAborted()
+  const now = Date.now()
+  const force = options?.force ?? false
   const uniqueAuthors: string[] = []
   for (const author of authors) {
-    if (isHexPubkey(author) && !fetchedProfiles.has(author) && !uniqueAuthors.includes(author)) {
+    if (isHexPubkey(author) && shouldFetchProfile(author, now, force) && !uniqueAuthors.includes(author)) {
       uniqueAuthors.push(author)
       if (uniqueAuthors.length >= MAX_PROFILE_AUTHORS) break
     }
@@ -517,7 +536,7 @@ export async function fetchPublisherContext(
   const wantedProfiles = new Set(uniqueAuthors)
   const latestProfiles = new Map<string, Event>()
   const latestGraph = new Map<string, Event>()
-  let budget = uniqueAuthors.length * 6 + (viewerToFetch ? 12 : 0)
+  let budget = uniqueAuthors.length * 8 + (viewerToFetch ? 12 : 0)
 
   const beforeVerify = (event: {
     id: string
@@ -579,13 +598,16 @@ export async function fetchPublisherContext(
     }
   }
 
+  const profileLimit = Math.min(256, Math.max(uniqueAuthors.length * 4, 8))
+  const profileCache = options?.cache ?? (force ? 'network-only' : 'cache-first')
   const [profileRes, viewerRes] = await Promise.all([
     uniqueAuthors.length
-      ? queryPublicNostr([{ kinds: [0], authors: uniqueAuthors, limit: uniqueAuthors.length }], {
+      ? queryPublicNostr([{ kinds: [0], authors: uniqueAuthors, limit: profileLimit }], {
           signal,
           timeoutMs: 4500,
           includeIndex: true,
           includeP2P: true,
+          cache: profileCache,
           beforeVerify,
         }).catch(() => ({ events: [] as Event[], settled: false, complete: false }))
       : Promise.resolve(undefined),
@@ -605,19 +627,24 @@ export async function fetchPublisherContext(
 
   if (signal.aborted) return
 
-  const profilesSettled = profileRes ? profileRes.settled : false
+  const finishedAt = Date.now()
+  const profilesComplete = profileRes ? profileRes.complete : false
   let profilesChanged = false
-  if (profilesSettled) {
-    for (const author of uniqueAuthors) fetchedProfiles.add(author)
-  }
   for (const [pubkey, event] of latestProfiles) {
-    fetchedProfiles.add(pubkey)
     const parsed = parseProfileEvent(event)
     if (!parsed) continue
-    const prev = profiles.get(pubkey)
-    if (!prev || (parsed.created_at ?? 0) >= (prev.created_at ?? 0)) {
+    profileFetchState.set(pubkey, { at: finishedAt, found: true })
+    if (isNewerProfileEvent(pubkey, event.created_at, event.id)) {
       profiles.set(pubkey, parsed)
+      profileEventIds.set(pubkey, event.id)
       profilesChanged = true
+    }
+  }
+  if (profilesComplete) {
+    for (const author of uniqueAuthors) {
+      if (!latestProfiles.has(author)) {
+        profileFetchState.set(author, { at: finishedAt, found: profiles.has(author) })
+      }
     }
   }
   if (profilesChanged) emit()

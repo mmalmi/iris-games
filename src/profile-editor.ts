@@ -58,12 +58,12 @@ function isNewerEvent(candidate: Pick<Event, 'created_at' | 'id'>, existing: Pic
 export function isBoundedProfileEvent(event: Event): boolean {
   if (event.kind !== 0 || !isHexPubkey(event.pubkey) || !isHexPubkey(event.id)) return false
   if (typeof event.sig !== 'string' || event.sig.length !== 128) return false
-  if (typeof event.content !== 'string' || event.content.length > 16384) return false
+  if (typeof event.content !== 'string' || event.content.length > 65536) return false
   if (!Number.isSafeInteger(event.created_at) || event.created_at < 0 || event.created_at > Date.now() / 1000 + 300) {
     return false
   }
-  if (!Array.isArray(event.tags) || event.tags.length > 32) return false
-  let remaining = 8192
+  if (!Array.isArray(event.tags) || event.tags.length > 4096) return false
+  let remaining = 131072
   return event.tags.every(
     (tag) =>
       Array.isArray(tag) &&

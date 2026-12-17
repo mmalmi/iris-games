@@ -19,7 +19,7 @@
   import { gamePersonal, setMicMode } from './game-linear-store'
   import { mediaIndicator, setPttHeld, syncIndicatorMicMode } from './media-devices'
   import { publisherLabel } from './profile-name'
-  import { publisherDirectory, watchPublishers } from './publisher-directory'
+  import { fetchPublisherContext, publisherDirectory, watchPublishers } from './publisher-directory'
 
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
 
@@ -32,7 +32,10 @@
   $: micMode = $gamePersonal.settings.micMode
   $: syncIndicatorMicMode(micMode)
   $: peerPubkey = state.peerPubkey
-  $: if (peerPubkey) watchPublishers([peerPubkey])
+  $: if (peerPubkey) {
+    watchPublishers([peerPubkey])
+    void fetchPublisherContext([peerPubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(() => {})
+  }
   $: profile = peerPubkey ? ($publisherDirectory.profiles.get(peerPubkey) ?? null) : null
   $: peerName = peerPubkey ? publisherLabel(peerPubkey, profile) : 'Friend'
   $: hasVideoStage = state.phase === 'active' && !state.minimized && (state.remoteVideo || state.localVideo)

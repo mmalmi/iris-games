@@ -287,6 +287,7 @@
         people = [...list.slice(0, start), ...page, ...list.slice(shown)]
         const keysToCheck = [...new Set([...page.map((p) => p.pubkey), ...$userRelations.favorites])]
         watchPublishers(keysToCheck)
+        void fetchPublisherContext(keysToCheck, signal, { includeViewerLists: false }).catch(() => {})
         void refreshPresenceFor(keysToCheck, signal)
       }
     } catch {

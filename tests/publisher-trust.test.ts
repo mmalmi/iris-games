@@ -279,3 +279,61 @@ test('isAuthorVisible and isPubkeyAllowedInGraph enforce social-graph visibility
   assert.equal(isPubkeyAllowedInGraph(graph, official, viewer, root, official), false)
   assert.equal(isAuthorVisible(computeRelationship(graph, official, viewer, root), true), false)
 })
+
+test('parseProfileEvent accepts displayName, username, and large kind-0 payloads up to 64 KiB', () => {
+  const longBio = 'a'.repeat(18_000)
+  const longPic = 'https://cdn.iris.to/' + 'x'.repeat(600) + '.png'
+  const parsed = parseProfileEvent({
+    kind: 0,
+    created_at: 1700000001,
+    content: JSON.stringify({
+      displayName: 'Camel Name',
+      username: 'handle_name',
+      picture: longPic,
+      about: longBio,
+    }),
+  })
+  assert.ok(parsed)
+  assert.equal(parsed.display_name, 'Camel Name')
+  assert.equal(parsed.name, 'handle_name')
+  assert.equal(parsed.picture, longPic)
+})
+
+test('ingestProfileEvent updates to newer kind-0 and ignores older or empty events', async () => {
+  const { get } = await import('svelte/store')
+  const { ingestProfileEvent, publisherDirectory } = await import('../src/publisher-directory.ts')
+
+  const sk = generateSecretKey()
+  const pk = getPublicKey(sk)
+  const nowSec = Math.floor(Date.now() / 1000)
+
+  const v1 = finalizeEvent(
+    { kind: 0, created_at: nowSec - 10, tags: [], content: JSON.stringify({ name: 'InitialName' }) },
+    sk,
+  )
+  assert.equal(await ingestProfileEvent(v1), true)
+  assert.equal(get(publisherDirectory).profiles.get(pk)?.name, 'InitialName')
+
+  // Newer profile update must replace cached value.
+  const v2 = finalizeEvent(
+    {
+      kind: 0,
+      created_at: nowSec - 2,
+      tags: [],
+      content: JSON.stringify({ display_name: 'UpdatedName', picture: 'https://cdn.iris.to/new.png' }),
+    },
+    sk,
+  )
+  assert.equal(await ingestProfileEvent(v2), true)
+  assert.equal(get(publisherDirectory).profiles.get(pk)?.display_name, 'UpdatedName')
+  assert.equal(get(publisherDirectory).profiles.get(pk)?.picture, 'https://cdn.iris.to/new.png')
+
+  // Older event must not downgrade.
+  assert.equal(await ingestProfileEvent(v1), false)
+  assert.equal(get(publisherDirectory).profiles.get(pk)?.display_name, 'UpdatedName')
+
+  // Unparseable/empty newer event must not wipe out an already valid cached profile.
+  const emptyNewer = finalizeEvent({ kind: 0, created_at: nowSec, tags: [], content: '{}' }, sk)
+  assert.equal(await ingestProfileEvent(emptyNewer), false)
+  assert.equal(get(publisherDirectory).profiles.get(pk)?.display_name, 'UpdatedName')
+})

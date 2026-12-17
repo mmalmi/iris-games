@@ -120,6 +120,7 @@ pub struct Player {
     host_lease: Option<HostLease>,
     host_record: Option<StoredHostSession>,
     resumed_host_save: bool,
+    host_config: Option<Vec<u8>>,
     seed: u32,
     multiplayer: bool,
     net_mode: String,
@@ -158,7 +159,8 @@ impl Player {
     pub fn new(package: Package, saves: &Path, mode: &str) -> Result<Self> {
         Self::new_with(package, saves, mode, JoinOptions::default())
     }
-    pub fn new_with(package: Package, saves: &Path, mode: &str, join: JoinOptions) -> Result<Self> {
+    pub fn new_with(package: Package, saves: &Path, mode: &str, mut join: JoinOptions) -> Result<Self> {
+        let host_config = join.host_config.take();
         let mut seed = rand::random();
         let package_id = package.id.clone();
         let info = &package.manifest;
@@ -296,6 +298,7 @@ impl Player {
             host_lease,
             host_record,
             resumed_host_save,
+            host_config,
             seed,
             multiplayer,
             net_mode,
@@ -420,11 +423,17 @@ impl Player {
         // its own isolated `.host.save` file.
         let save = if role == 0 {
             Self::read_save_file(&self.save_path)?
-        } else if role == 1 && self.resumed_host_save {
-            Self::read_save_file(&host_session::host_save_path(
-                &self.saves_dir,
-                &self.package_id,
-            ))?
+        } else if role == 1 {
+            if let Some(cfg) = self.host_config.clone() {
+                Some(cfg)
+            } else if self.resumed_host_save {
+                Self::read_save_file(&host_session::host_save_path(
+                    &self.saves_dir,
+                    &self.package_id,
+                ))?
+            } else {
+                None
+            }
         } else {
             None
         };

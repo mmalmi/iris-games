@@ -1,6 +1,7 @@
 import { npubEncode } from 'nostr-tools/nip19'
 import type { Event } from 'nostr-tools/pure'
 import { queryPublicNostr } from './nostr-bus.ts'
+import { ingestProfileEvent } from './publisher-directory.ts'
 
 export type Friend = { pubkey: string; npub: string; name: string }
 export const nameBatch = 48
@@ -22,7 +23,7 @@ async function lookup(kind: 0 | 3, authors: string[], signal: AbortSignal) {
       includeP2P: true,
       cache: 'network-only',
       beforeVerify(e) {
-        let remaining = kind === 3 ? 1024 * 1024 : 8192
+        let remaining = kind === 3 ? 1024 * 1024 : 131072
         return (
           --budget >= 0 &&
           wanted.has(e.pubkey) &&
@@ -31,12 +32,12 @@ async function lookup(kind: 0 | 3, authors: string[], signal: AbortSignal) {
           typeof e.sig === 'string' &&
           e.sig.length === 128 &&
           typeof e.content === 'string' &&
-          e.content.length <= 16384 &&
+          e.content.length <= (kind === 3 ? 16384 : 65536) &&
           Number.isSafeInteger(e.created_at) &&
           e.created_at >= 0 &&
           e.created_at <= Date.now() / 1000 + 300 &&
           Array.isArray(e.tags) &&
-          e.tags.length <= (kind === 3 ? 8192 : 32) &&
+          e.tags.length <= (kind === 3 ? 8192 : 4096) &&
           e.tags.every(
             (tag) =>
               Array.isArray(tag) &&
@@ -92,12 +93,18 @@ export async function withNames(page: Friend[], signal: AbortSignal) {
   const keys = page.filter((person) => !person.name && key(person.pubkey)).map((person) => person.pubkey)
   if (!keys.length) return page
   const profiles = await lookup(0, keys, signal)
+  for (const ev of profiles.values()) {
+    void ingestProfileEvent(ev).catch(() => {})
+  }
   return page.map((person) => {
     const profile = profiles.get(person.pubkey)
     if (!profile || person.name) return person
     try {
       const data = JSON.parse(profile.content)
-      return { ...person, name: label(data?.display_name) || label(data?.name) }
+      return {
+        ...person,
+        name: label(data?.display_name) || label(data?.displayName) || label(data?.name) || label(data?.username),
+      }
     } catch {
       return person
     }

@@ -40,6 +40,8 @@
     profileFetch = controller
     void fetchPublisherContext([pubkey], AbortSignal.any([controller.signal, AbortSignal.timeout(4500)]), {
       includeViewerLists: false,
+      force: true,
+      cache: 'network-only',
     }).catch(() => {})
   }
   onDestroy(() => profileFetch?.abort())
