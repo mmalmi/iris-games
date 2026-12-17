@@ -114,7 +114,7 @@ async function readHarness(page: Page): Promise<HarnessRead> {
   })
 }
 
-test('prompts notification permission once on first chat open, notifies in background, clicks focus chat, and respects Settings toggle', async ({
+test('never prompts on chat open, enables notifications via explicit button in chat, notifies in background, clicks focus chat, and respects Settings toggle', async ({
   browser,
   baseURL,
 }) => {
@@ -161,16 +161,24 @@ test('prompts notification permission once on first chat open, notifies in backg
     // Never prompts on page load.
     expect((await readHarness(page)).permissionRequests).toBe(0)
 
-    // Opening Chat for the first time prompts once and grants permission.
+    // Opening Chat never triggers an unsolicited browser permission prompt.
     await page.keyboard.press('t')
     await expect(page.getByLabel('Chat message')).toBeFocused()
+    expect((await readHarness(page)).permissionRequests).toBe(0)
+    const enableBtn = page.getByTestId('enable-notifications-btn')
+    await expect(enableBtn).toBeVisible()
+
+    // Clicking Enable notifications prompts once, grants permission, and hides the button.
+    await enableBtn.click()
     await expect.poll(async () => (await readHarness(page)).permissionRequests).toBe(1)
     expect((await readHarness(page)).permission).toBe('granted')
+    await expect(enableBtn).toBeHidden()
 
     // Closing and reopening Chat never nags again.
     await page.keyboard.press('Escape')
     await page.keyboard.press('t')
     expect((await readHarness(page)).permissionRequests).toBe(1)
+    await expect(enableBtn).toBeHidden()
 
     // Start hosting and connect a guest over FIPS.
     await page.getByRole('button', { name: 'Set up multiplayer', exact: true }).click()
@@ -379,15 +387,25 @@ test('multiplayer host gets native notifications when a player joins or leaves w
     await host.goto(baseURL + starCatch.playPath)
     await expect(host.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
 
-    // Start hosting -> requests browser notification permission once on user gesture.
+    // Start hosting -> does NOT trigger an unsolicited browser notification prompt.
     await host.keyboard.press('Shift+Tab')
     await host.getByRole('button', { name: 'Multiplayer', exact: true }).click()
     await host.getByRole('button', { name: 'Host online', exact: true }).click()
     const inviteInput = host.getByLabel('Invite link')
     await expect(inviteInput).toBeVisible({ timeout: 15_000 })
     const inviteHref = await inviteInput.inputValue()
-    expect((await readHarness(host)).permissionRequests).toBe(1)
+    expect((await readHarness(host)).permissionRequests).toBe(0)
+
+    // Enable notifications explicitly via the button in Session Chat.
+    await host.keyboard.press('Escape')
+    await host.keyboard.press('t')
+    const enableBtn = host.getByTestId('enable-notifications-btn')
+    await expect(enableBtn).toBeVisible()
+    await enableBtn.click()
+    await expect.poll(async () => (await readHarness(host)).permissionRequests).toBe(1)
     expect((await readHarness(host)).permission).toBe('granted')
+    await expect(enableBtn).toBeHidden()
+    await host.keyboard.press('Escape')
 
     // Unfocus host window (still visible on screen, just not focused).
     await host.evaluate(() => {

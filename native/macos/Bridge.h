@@ -10,9 +10,10 @@ void *iris_open(void *view, const char *path, const char *saves, const char *mod
                 const char *font, const char *expected_id, const void *settings, char **error);
 char *iris_frame(void *player, const uint8_t input[128], float dt, uint32_t width, uint32_t height, float scale, bool *has_audio, uint32_t *step_flags);
 char *iris_redraw(void *player, uint32_t width, uint32_t height, float scale);
-char *iris_status(void *player, bool players);
+char *iris_status(void *player, uint8_t players_mode);
 char *iris_chat_messages(void *player);
 char *iris_send_chat(void *player, const char *text, const char *name);
+void iris_set_voice_state(void *player, bool listen, bool speak_armed);
 void iris_send_voice(void *player, const uint8_t *opus, uint32_t len, uint32_t seq, uint32_t ts_ms);
 int32_t iris_pop_voice(void *player, uint16_t *peer_id, uint32_t *seq, uint32_t *ts_ms, uint8_t *buf, uint32_t cap);
 char *iris_host(void *player, const void *settings, const char *access, uint16_t max_players,

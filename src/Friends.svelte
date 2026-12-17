@@ -16,7 +16,13 @@
     syncFriendChatAllowed,
   } from './friend-chat'
   import { gamePersonal, setShowPresence } from './game-linear-store'
-  import { closeNotificationsByTag, maybeRequestNotificationPermission } from './notifications'
+  import {
+    closeNotificationsByTag,
+    getNotificationPermission,
+    requestNotificationPermission,
+    subscribeNotificationPermission,
+    type BrowserNotificationPermission,
+  } from './notifications'
   import type { FriendPresence } from './presence'
   import {
     fetchPublisherContext,
@@ -113,7 +119,12 @@
   $: activeThreads = chatTarget ? ($friendChatStore.threads.get(chatTarget.pubkey) ?? []) : []
   $: scrollIfNew(chatTarget?.pubkey ?? '', activeThreads.length)
 
+  const unsubNotifPerm = subscribeNotificationPermission((perm) => {
+    notifPermission = perm
+  })
+
   onDestroy(() => {
+    unsubNotifPerm()
     request.abort()
     setActiveFriendThread(null)
   })
@@ -284,10 +295,16 @@
     }
   }
 
+  let notifPermission: BrowserNotificationPermission = getNotificationPermission()
+  $: notificationsEnabled = $gamePersonal.settings.desktopNotifications
+
+  async function enableNotifications() {
+    notifPermission = await requestNotificationPermission()
+  }
+
   function goOnline() {
     if (!owner) return
     setShowPresence(true)
-    void maybeRequestNotificationPermission()
     void startFriendChat(owner)
     const keys = [...new Set([...allEntries.map((p) => p.pubkey), ...quickPeople.map((p) => p.pubkey)])]
     if (keys.length) void refreshPresenceFor(keys, request.signal)
@@ -309,7 +326,7 @@
     sendError = ''
     setActiveFriendThread(person.pubkey)
     closeNotificationsByTag('iris-games:dm:' + person.pubkey)
-    void maybeRequestNotificationPermission()
+    notifPermission = getNotificationPermission()
     watchPublishers([person.pubkey])
     void fetchPublisherContext([person.pubkey], request.signal).catch(() => {})
     void tick().then(() => {
@@ -645,6 +662,21 @@
       {/if}
     </div>
 
+    {#if notificationsEnabled && notifPermission === 'default'}
+      <div class="notif-bar">
+        <span>Get notified when new messages arrive</span>
+        <button
+          type="button"
+          class="notif-cta"
+          data-testid="enable-notifications-btn"
+          onclick={enableNotifications}
+        >
+          <Icon name="bell" size={14} />
+          Enable notifications
+        </button>
+      </div>
+    {/if}
+
     <div class="dm-log" role="log" aria-label="Direct messages" bind:this={logEl}>
       {#each activeThreads as msg (msg.id)}
         <div class="dm-msg" class:mine={msg.mine}>
@@ -780,6 +812,19 @@
         <span>Go online to message friends live</span>
         <button type="button" class="online-cta" onclick={goOnline}>Go online</button>
       </div>
+    {:else if notificationsEnabled && notifPermission === 'default'}
+      <div class="notif-bar">
+        <span>Get notified for incoming messages</span>
+        <button
+          type="button"
+          class="notif-cta"
+          data-testid="enable-notifications-btn"
+          onclick={enableNotifications}
+        >
+          <Icon name="bell" size={14} />
+          Enable notifications
+        </button>
+      </div>
     {/if}
     <div class="prompt">
       <p role="status">{failed ? 'Couldn’t find your public follows.' : 'People you follow on Iris'}</p>
@@ -802,6 +847,19 @@
       <div class="online-bar">
         <span>Go online to message friends live</span>
         <button type="button" class="online-cta" onclick={goOnline}>Go online</button>
+      </div>
+    {:else if notificationsEnabled && notifPermission === 'default'}
+      <div class="notif-bar">
+        <span>Get notified for incoming messages</span>
+        <button
+          type="button"
+          class="notif-cta"
+          data-testid="enable-notifications-btn"
+          onclick={enableNotifications}
+        >
+          <Icon name="bell" size={14} />
+          Enable notifications
+        </button>
       </div>
     {/if}
     <input
@@ -967,6 +1025,35 @@
   }
   .online-cta:hover {
     background: #e5ffab;
+  }
+  .notif-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px 7px 12px;
+    border-radius: 13px;
+    background: #ffffff0c;
+    border: 1px solid #ffffff1a;
+    font-size: 13px;
+    color: #d6dcf4;
+  }
+  .notif-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    font-size: 12.5px;
+    font-weight: 620;
+    border-radius: 999px;
+    background: #ffffff18;
+    color: #f4f7ff;
+    white-space: nowrap;
+    flex: none;
+  }
+  .notif-cta:hover {
+    background: #ffffff28;
   }
 
   .filter-bar {

@@ -5,7 +5,6 @@
   import {
     closeNotificationsByTag,
     isAppInForeground,
-    maybeRequestNotificationPermission,
     notifyBackgroundMessage,
   } from '../notifications'
   import CopyLabel from '../CopyLabel.svelte'
@@ -216,7 +215,6 @@
   onDestroy(() => stop())
   async function start() {
     if (streaming) return
-    void maybeRequestNotificationPermission()
     note = issue = ''
     busy = true
     controller = new AbortController()

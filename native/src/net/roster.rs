@@ -290,21 +290,24 @@ impl Roster {
 
     // No relay or image request for anonymous players. Session shutdown drops the runtime.
     pub(crate) fn rows(&self, status: &Status) -> Vec<PlayerRow> {
+        self.rows_capped(status, super::MAX_PEERS)
+    }
+
+    pub(crate) fn rows_capped(&self, status: &Status, max_peers: usize) -> Vec<PlayerRow> {
         if !status.connected {
             return Vec::new();
         }
-        let mut authors = Vec::new();
+        let limit = max_peers.min(super::MAX_PEERS);
+        let authors = self.collect_authors(status);
         let mut cache = self.cache.lock().unwrap();
-        let mut row = |key: Option<PublicKey>,
-                       name: String,
-                       is_self,
-                       is_host,
-                       speaking,
-                       rtt_ms: Option<u32>,
-                       direct: Option<bool>| {
-            if let Some(key) = key {
-                authors.push(key);
-            }
+        let make_row = |cache: &Cache,
+                        key: Option<PublicKey>,
+                        name: String,
+                        is_self,
+                        is_host,
+                        speaking,
+                        rtt_ms: Option<u32>,
+                        direct: Option<bool>| {
             let profile = key.and_then(|k| cache.profiles.get(&k));
             PlayerRow {
                 name: profile.and_then(|p| p.name.clone()).unwrap_or(name),
@@ -317,7 +320,8 @@ impl Roster {
                 avatar: profile.and_then(|p| p.avatar.clone()),
             }
         };
-        let mut rows = vec![row(
+        let mut rows = vec![make_row(
+            &cache,
             self.own,
             self.own
                 .map(names::fallback)
@@ -328,12 +332,34 @@ impl Roster {
             None,
             None,
         )];
-        for peer in status.peers.iter().take(super::MAX_PEERS) {
+        let selected_peers: Vec<&super::PeerInfo> = if status.peers.len() <= limit {
+            status.peers.iter().collect()
+        } else {
+            let mut speaking: Vec<&super::PeerInfo> = status
+                .peers
+                .iter()
+                .filter(|p| status.speaking_peers.contains(&p.peer_id))
+                .take(limit)
+                .collect();
+            if speaking.len() < limit {
+                for p in &status.peers {
+                    if speaking.len() >= limit {
+                        break;
+                    }
+                    if !status.speaking_peers.contains(&p.peer_id) {
+                        speaking.push(p);
+                    }
+                }
+            }
+            speaking
+        };
+        for peer in selected_peers {
             let key = peer
                 .pubkey
                 .as_deref()
                 .and_then(|s| PublicKey::from_hex(s).ok());
-            rows.push(row(
+            rows.push(make_row(
+                &cache,
                 key,
                 peer.name.clone(),
                 false,

@@ -207,6 +207,12 @@ impl Player {
             .map(|net| net.roster.rows(&net.status()))
             .unwrap_or_default()
     }
+    pub fn hud_players(&self, max_peers: usize) -> Vec<crate::net::roster::PlayerRow> {
+        self.network
+            .as_ref()
+            .map(|net| net.roster.rows_capped(&net.status(), max_peers))
+            .unwrap_or_default()
+    }
     pub fn status(&self) -> Option<Status> {
         self.network.as_ref().map(Session::status)
     }
@@ -224,6 +230,16 @@ impl Player {
     pub fn send_voice(&self, opus_bytes: &[u8], seq: u32, timestamp_ms: u32) {
         if let Some(net) = &self.network {
             net.send_voice(opus_bytes, seq, timestamp_ms);
+        }
+    }
+    pub fn set_voice_listen(&self, enabled: bool) {
+        if let Some(net) = &self.network {
+            net.set_voice_listen(enabled);
+        }
+    }
+    pub fn set_voice_speak_armed(&self, armed: bool) {
+        if let Some(net) = &self.network {
+            net.set_voice_speak_armed(armed);
         }
     }
     pub fn drain_voice(&self) -> Vec<VoicePacket> {

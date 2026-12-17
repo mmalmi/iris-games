@@ -1,46 +1,133 @@
-import AVFoundation
+import AudioToolbox
 import AppKit
 import GameController
 import QuartzCore
 
-private final class Samples {
-  let source: UnsafeMutableRawPointer
-  let buffer = UnsafeMutablePointer<Float>.allocate(capacity: 16384)
-  init(_ player: UnsafeMutableRawPointer) { source = iris_audio(player) }
+// Strictly output-only CoreAudio DefaultOutput unit: has no input bus, so game
+// playback never touches CoreAudio input streams or triggers macOS microphone
+// permissions (even on duplex/loopback default outputs such as BlackHole or AirPods).
+private final class GameAudioOutput {
+  private let source: UnsafeMutableRawPointer
+  private let buffer = UnsafeMutablePointer<Float>.allocate(capacity: 16384)
+  private var unit: AudioComponentInstance?
+  private var retainedSelf: Unmanaged<GameAudioOutput>?
+
+  init?(_ player: UnsafeMutableRawPointer, muted: Bool) {
+    source = iris_audio(player)
+    var desc = AudioComponentDescription(
+      componentType: kAudioUnitType_Output,
+      componentSubType: kAudioUnitSubType_DefaultOutput,
+      componentManufacturer: kAudioUnitManufacturer_Apple,
+      componentFlags: 0,
+      componentFlagsMask: 0
+    )
+    guard let comp = AudioComponentFindNext(nil, &desc) else {
+      cleanup()
+      return nil
+    }
+    var instance: AudioComponentInstance?
+    guard AudioComponentInstanceNew(comp, &instance) == noErr, let au = instance else {
+      cleanup()
+      return nil
+    }
+    unit = au
+
+    var asbd = AudioStreamBasicDescription(
+      mSampleRate: 48_000,
+      mFormatID: kAudioFormatLinearPCM,
+      mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+      mBytesPerPacket: 4,
+      mFramesPerPacket: 1,
+      mBytesPerFrame: 4,
+      mChannelsPerFrame: 2,
+      mBitsPerChannel: 32,
+      mReserved: 0
+    )
+    guard
+      AudioUnitSetProperty(
+        au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+        &asbd, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)) == noErr
+    else {
+      cleanup()
+      return nil
+    }
+
+    let ref = Unmanaged.passRetained(self)
+    var cb = AURenderCallbackStruct(
+      inputProc: { inRefCon, _, _, _, inNumberFrames, ioData in
+        guard let ioData, inNumberFrames <= 8192 else { return -1 }
+        let audio = Unmanaged<GameAudioOutput>.fromOpaque(inRefCon).takeUnretainedValue()
+        let abl = UnsafeMutableAudioBufferListPointer(ioData)
+        guard abl.count == 2,
+          let left = abl[0].mData?.assumingMemoryBound(to: Float.self),
+          let right = abl[1].mData?.assumingMemoryBound(to: Float.self),
+          abl[0].mDataByteSize >= inNumberFrames * 4,
+          abl[1].mDataByteSize >= inNumberFrames * 4
+        else { return -1 }
+        iris_mix(audio.source, audio.buffer, inNumberFrames)
+        let n = Int(inNumberFrames)
+        for i in 0..<n {
+          left[i] = audio.buffer[i * 2]
+          right[i] = audio.buffer[i * 2 + 1]
+        }
+        return noErr
+      },
+      inputProcRefCon: ref.toOpaque()
+    )
+    guard
+      AudioUnitSetProperty(
+        au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+        &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size)) == noErr
+    else {
+      ref.release()
+      cleanup()
+      return nil
+    }
+    retainedSelf = ref
+
+    AudioUnitSetParameter(
+      au, kHALOutputParam_Volume, kAudioUnitScope_Global, 0, muted ? 0 : 0.4, 0)
+    guard AudioUnitInitialize(au) == noErr, AudioOutputUnitStart(au) == noErr else {
+      stop()
+      return nil
+    }
+  }
+
+  func setMuted(_ muted: Bool) {
+    guard let au = unit else { return }
+    AudioUnitSetParameter(
+      au, kHALOutputParam_Volume, kAudioUnitScope_Global, 0, muted ? 0 : 0.4, 0)
+  }
+
+  func stop() {
+    if let au = unit {
+      unit = nil
+      AudioOutputUnitStop(au)
+      AudioUnitUninitialize(au)
+      AudioComponentInstanceDispose(au)
+    }
+    if let ref = retainedSelf {
+      retainedSelf = nil
+      ref.release()
+    }
+  }
+
+  private func cleanup() {
+    if let au = unit {
+      unit = nil
+      AudioComponentInstanceDispose(au)
+    }
+  }
+
   deinit {
+    stop()
     iris_audio_free(source)
     buffer.deallocate()
   }
 }
 
-// AVFoundation retains Samples through the final render callback, even after the window closes.
-private func startAudio(_ player: UnsafeMutableRawPointer, muted: Bool) -> AVAudioEngine? {
-  guard let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)
-  else { return nil }
-  let engine = AVAudioEngine()
-  guard engine.outputNode.outputFormat(forBus: 0).channelCount > 0 else { return nil }
-  let audio = Samples(player)
-  let node = AVAudioSourceNode(format: format) { _, _, count, output in
-    let buffers = UnsafeMutableAudioBufferListPointer(output)
-    guard buffers.count == 2, count <= 8192,
-      let left = buffers[0].mData?.assumingMemoryBound(to: Float.self),
-      let right = buffers[1].mData?.assumingMemoryBound(to: Float.self),
-      buffers[0].mDataByteSize >= count * 4, buffers[1].mDataByteSize >= count * 4
-    else { return -1 }
-    iris_mix(audio.source, audio.buffer, count)
-    for i in 0..<Int(count) {
-      left[i] = audio.buffer[i * 2]
-      right[i] = audio.buffer[i * 2 + 1]
-    }
-    return 0
-  }
-  engine.attach(node)
-  engine.connect(node, to: engine.mainMixerNode, format: format)
-  engine.mainMixerNode.outputVolume = muted ? 0 : 0.4
-  do {
-    try engine.start()
-    return engine
-  } catch { return nil }
+private func startAudio(_ player: UnsafeMutableRawPointer, muted: Bool) -> GameAudioOutput? {
+  GameAudioOutput(player, muted: muted)
 }
 
 // The bit positions are the public wasm-v1 input contract, independent of keyboard layout.
@@ -126,7 +213,7 @@ final class PlayerView: NSView {
   private var backgroundTimer: Timer?
   private var backgroundActivity: NSObjectProtocol?
   private var lastStepWall: CFTimeInterval = 0
-  private var audio: AVAudioEngine?
+  private var audio: GameAudioOutput?
   private var audioAttempted = false
   private var last: CFTimeInterval?
   private var elapsed = 0.0
@@ -155,7 +242,7 @@ final class PlayerView: NSView {
   var voicePttActive: (() -> Bool)?
   var onVoicePacket: ((UInt16, UInt32, Data) -> Void)?
   var onPointerState: ((Bool, Bool, Bool) -> Void)?
-  var showingPlayers: (() -> Bool)?
+  var playerRowsMode: (() -> UInt8)?
   var onStatus: ((Multiplayer) -> Void)?
   var onFps: ((Int) -> Void)?
   var playing = true {
@@ -184,7 +271,7 @@ final class PlayerView: NSView {
     }
   }
   var online = false
-  var muted = false { didSet { audio?.mainMixerNode.outputVolume = muted ? 0 : 0.4 } }
+  var muted = false { didSet { audio?.setMuted(muted) } }
   var mouseSensitivity: Float = 1
   struct Peer: Decodable, Identifiable, Equatable {
     let peerId: Int
@@ -298,7 +385,8 @@ final class PlayerView: NSView {
   }
   func currentStatus() -> Multiplayer? {
     guard let player else { return nil }
-    let data = Data(takeString(iris_status(player, false)).utf8)
+    let mode = playerRowsMode?() ?? 0
+    let data = Data(takeString(iris_status(player, mode)).utf8)
     return try? JSONDecoder().decode(Multiplayer.self, from: data)
   }
   func chatMessages() -> (UInt64, [ChatMessage]) {
@@ -316,6 +404,10 @@ final class PlayerView: NSView {
       return (nil, "Could not send message.")
     }
     return (reply.message, reply.error)
+  }
+  func setVoiceState(listen: Bool, speakArmed: Bool) {
+    guard let player, online else { return }
+    iris_set_voice_state(player, listen, speakArmed)
   }
   func sendVoice(_ data: Data, seq: UInt32, tsMs: UInt32) {
     guard let player, online, !data.isEmpty, data.count <= 600 else { return }
@@ -526,7 +618,8 @@ final class PlayerView: NSView {
     elapsed += dt
     if online && elapsed >= nextStatus {
       nextStatus = elapsed + 250
-      let data = Data(takeString(iris_status(player, !playing && showingPlayers?() == true)).utf8)
+      let mode = playerRowsMode?() ?? 0
+      let data = Data(takeString(iris_status(player, mode)).utf8)
       if let status = try? JSONDecoder().decode(Multiplayer.self, from: data) { onStatus?(status) }
     }
     if online, let onVoicePacket {

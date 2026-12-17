@@ -55,6 +55,7 @@
   import {
     getNotificationPermission,
     requestNotificationPermission,
+    subscribeNotificationPermission,
     type BrowserNotificationPermission,
   } from './notifications'
   import { getSharedBlockCache, type BlockCacheStats } from './block-cache'
@@ -244,6 +245,9 @@
       void refreshMicDevices()
     }
     navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
+    const unsubNotif = subscribeNotificationPermission((perm) => {
+      notifPermission = perm
+    })
     let unsub: (() => void) | undefined
     let active = true
     void import('./p2p-mesh')
@@ -258,6 +262,7 @@
       active = false
       stopMicTest()
       navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
+      unsubNotif()
       unsub?.()
       clearTimeout(cacheTimer)
     }
@@ -899,11 +904,16 @@
             {:else if notifPermission === 'denied'}
               Blocked · Enable notifications for this site in your browser settings.
             {:else}
-              On · Browser permission will be requested when you first open chat or multiplayer.
+              On · Click Enable notifications here or in chat to allow browser alerts.
             {/if}
           </p>
           {#if notificationsEnabled && notifPermission === 'default'}
-            <button type="button" class="ghost-btn" onclick={allowNotificationsNow}>Allow now</button>
+            <button
+              type="button"
+              class="ghost-btn"
+              data-testid="settings-enable-notifications"
+              onclick={allowNotificationsNow}
+            >Enable notifications</button>
           {/if}
         </div>
       </SettingsGroupItem>

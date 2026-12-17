@@ -196,9 +196,14 @@ unsafe extern "C" fn iris_redraw(window: *mut Window, width: u32, height: u32, s
     }))
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn iris_status(window: *const Window, players: bool) -> Text {
+unsafe extern "C" fn iris_status(window: *const Window, players_mode: u8) -> Text {
     let player = &unsafe { &*window }.player;
     let status = player.status().map_or(Value::Null, |s| {
+        let player_rows = match players_mode {
+            1 => Some(player.hud_players(3)),
+            2 => Some(player.players()),
+            _ => None,
+        };
         json!({
             "connected": s.connected,
             "peers": s.peer_count,
@@ -215,7 +220,7 @@ unsafe extern "C" fn iris_status(window: *const Window, players: bool) -> Text {
             "roster": s.peers,
             "speakingPeers": s.speaking_peers,
             "chatSeq": s.chat_seq,
-            "playerRows": players.then(|| player.players()),
+            "playerRows": player_rows,
         })
     });
     owned(status.to_string())
@@ -258,6 +263,18 @@ unsafe extern "C" fn iris_send_chat(
             .unwrap_or_else(|e| json!({ "error": e.to_string() }))
             .to_string(),
     )
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_set_voice_state(window: *const Window, listen: bool, speak_armed: bool) {
+    let _ = guard(|| {
+        if window.is_null() {
+            return Ok(());
+        }
+        let player = &unsafe { &*window }.player;
+        player.set_voice_listen(listen);
+        player.set_voice_speak_armed(speak_armed);
+        Ok(())
+    });
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_send_voice(

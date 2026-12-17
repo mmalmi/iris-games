@@ -289,6 +289,7 @@ pub struct VoiceEngine {
     playback: Option<ActivePlayback>,
     active_device: String,
     active_test_only: bool,
+    mic_activated: bool,
     pub error: Option<String>,
     last_prune: Instant,
 }
@@ -307,9 +308,14 @@ impl VoiceEngine {
             playback: None,
             active_device: String::new(),
             active_test_only: false,
+            mic_activated: false,
             error: None,
             last_prune: Instant::now(),
         }
+    }
+
+    pub fn activate_mic(&mut self) {
+        self.mic_activated = true;
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -357,20 +363,26 @@ impl VoiceEngine {
         let mic_mode_open = prefs.mic_mode == "open";
         let device_name = prefs.mic_device_id.as_str();
         if smoke {
+            self.mic_activated = false;
             self.stop_all();
             return;
         }
         if !online {
+            self.mic_activated = false;
             if !self.active_test_only {
                 self.stop_all();
             }
             return;
         }
+        if !speak {
+            self.mic_activated = false;
+        }
+        let capture_wanted = speak && (mic_mode_open || self.mic_activated);
         self.active_test_only = false;
         let mode_changed = if let Ok(mut st) = self.shared.lock() {
             let changed = st.mic_mode_open != mic_mode_open;
             st.listen = listen;
-            st.speak = speak;
+            st.speak = capture_wanted;
             st.test_only = false;
             st.mic_mode_open = mic_mode_open;
             if changed {
@@ -393,7 +405,7 @@ impl VoiceEngine {
             self.playback = None;
         }
 
-        if speak {
+        if capture_wanted {
             if self.capture.is_none() || self.active_device != device_name {
                 self.start_capture(sdl, device_name, false);
             }

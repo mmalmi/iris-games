@@ -3,6 +3,7 @@ import AudioToolbox
 import CoreAudio
 import Foundation
 import QuartzCore
+import os
 
 struct AudioInputDevice: Identifiable, Equatable {
   let uid: String
@@ -154,7 +155,6 @@ private let signalDetectRms: Float = 0.001
 private let pttSilenceWarnSec: CFTimeInterval = 1.2
 private let openSilenceWarnSec: CFTimeInterval = 3.0
 private let levelEmitIntervalSec: CFTimeInterval = 0.065
-private let maxQueuedBuffersPerPeer = 10
 
 private func makePcm48kMonoFormat() -> AVAudioFormat {
   AVAudioFormat(
@@ -297,14 +297,224 @@ final class MicTester: ObservableObject {
   }
 }
 
+// Strictly output-only 48 kHz mono mixer backed by CoreAudio DefaultOutput.
+// Has no input bus so listening to voice chat never triggers macOS mic permissions
+// (even on duplex/loopback default outputs such as BlackHole or AirPods).
+private final class VoicePlaybackOutput {
+  private static let maxSlots = 8
+  private static let ringCapacity = 19_200  // 400 ms @ 48 kHz
+  private static let maxBuffered = 9_600  // cap latency at 200 ms per peer
+
+  private struct Slot {
+    var peerId: UInt16?
+    var readIdx = 0
+    var writeIdx = 0
+    var count = 0
+    var buffer = [Float](repeating: 0, count: ringCapacity)
+  }
+
+  private var lock = os_unfair_lock()
+  private var slots = [Slot](repeating: Slot(), count: maxSlots)
+  private var volume: Float = 1.0
+  private var unit: AudioComponentInstance?
+  private var retainedSelf: Unmanaged<VoicePlaybackOutput>?
+
+  init?(muted: Bool) {
+    volume = muted ? 0 : 1
+    var desc = AudioComponentDescription(
+      componentType: kAudioUnitType_Output,
+      componentSubType: kAudioUnitSubType_DefaultOutput,
+      componentManufacturer: kAudioUnitManufacturer_Apple,
+      componentFlags: 0,
+      componentFlagsMask: 0
+    )
+    guard let comp = AudioComponentFindNext(nil, &desc) else { return nil }
+    var instance: AudioComponentInstance?
+    guard AudioComponentInstanceNew(comp, &instance) == noErr, let au = instance else { return nil }
+    unit = au
+
+    var asbd = AudioStreamBasicDescription(
+      mSampleRate: voiceSampleRate,
+      mFormatID: kAudioFormatLinearPCM,
+      mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+      mBytesPerPacket: 4,
+      mFramesPerPacket: 1,
+      mBytesPerFrame: 4,
+      mChannelsPerFrame: 1,
+      mBitsPerChannel: 32,
+      mReserved: 0
+    )
+    guard
+      AudioUnitSetProperty(
+        au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+        &asbd, UInt32(MemoryLayout<AudioStreamBasicDescription>.size)) == noErr
+    else {
+      cleanup()
+      return nil
+    }
+
+    let ref = Unmanaged.passRetained(self)
+    var cb = AURenderCallbackStruct(
+      inputProc: { inRefCon, _, _, _, inNumberFrames, ioData in
+        guard let ioData else { return -1 }
+        let mixer = Unmanaged<VoicePlaybackOutput>.fromOpaque(inRefCon).takeUnretainedValue()
+        let abl = UnsafeMutableAudioBufferListPointer(ioData)
+        guard abl.count >= 1,
+          let out = abl[0].mData?.assumingMemoryBound(to: Float.self),
+          abl[0].mDataByteSize >= inNumberFrames * 4
+        else { return -1 }
+        mixer.render(into: out, frames: Int(inNumberFrames))
+        return noErr
+      },
+      inputProcRefCon: ref.toOpaque()
+    )
+    guard
+      AudioUnitSetProperty(
+        au, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+        &cb, UInt32(MemoryLayout<AURenderCallbackStruct>.size)) == noErr
+    else {
+      ref.release()
+      cleanup()
+      return nil
+    }
+    retainedSelf = ref
+
+    guard AudioUnitInitialize(au) == noErr, AudioOutputUnitStart(au) == noErr else {
+      stop()
+      return nil
+    }
+  }
+
+  func setMuted(_ muted: Bool) {
+    os_unfair_lock_lock(&lock)
+    volume = muted ? 0 : 1
+    os_unfair_lock_unlock(&lock)
+  }
+
+  func push(peerId: UInt16, samples: UnsafePointer<Float>, count: Int) {
+    guard count > 0 else { return }
+    os_unfair_lock_lock(&lock)
+    defer { os_unfair_lock_unlock(&lock) }
+    var slotIdx: Int?
+    for i in 0..<Self.maxSlots {
+      if slots[i].peerId == peerId {
+        slotIdx = i
+        break
+      }
+    }
+    if slotIdx == nil {
+      for i in 0..<Self.maxSlots where slots[i].peerId == nil {
+        slots[i].peerId = peerId
+        slots[i].readIdx = 0
+        slots[i].writeIdx = 0
+        slots[i].count = 0
+        slotIdx = i
+        break
+      }
+    }
+    guard let idx = slotIdx else { return }
+    let cap = Self.ringCapacity
+    // Drop oldest samples if buffer exceeds max latency cap.
+    if slots[idx].count + count > Self.maxBuffered {
+      let drop = min(slots[idx].count, slots[idx].count + count - Self.maxBuffered)
+      slots[idx].readIdx = (slots[idx].readIdx + drop) % cap
+      slots[idx].count -= drop
+    }
+    let toWrite = min(count, cap - slots[idx].count)
+    var w = slots[idx].writeIdx
+    for i in 0..<toWrite {
+      slots[idx].buffer[w] = samples[i]
+      w += 1
+      if w == cap { w = 0 }
+    }
+    slots[idx].writeIdx = w
+    slots[idx].count += toWrite
+  }
+
+  func removePeer(_ peerId: UInt16) {
+    os_unfair_lock_lock(&lock)
+    for i in 0..<Self.maxSlots where slots[i].peerId == peerId {
+      slots[i].peerId = nil
+      slots[i].readIdx = 0
+      slots[i].writeIdx = 0
+      slots[i].count = 0
+    }
+    os_unfair_lock_unlock(&lock)
+  }
+
+  func clear() {
+    os_unfair_lock_lock(&lock)
+    for i in 0..<Self.maxSlots {
+      slots[i].peerId = nil
+      slots[i].readIdx = 0
+      slots[i].writeIdx = 0
+      slots[i].count = 0
+    }
+    os_unfair_lock_unlock(&lock)
+  }
+
+  private func render(into out: UnsafeMutablePointer<Float>, frames: Int) {
+    for i in 0..<frames { out[i] = 0 }
+    os_unfair_lock_lock(&lock)
+    let gain = volume
+    if gain > 0 {
+      let cap = Self.ringCapacity
+      for s in 0..<Self.maxSlots where slots[s].peerId != nil && slots[s].count > 0 {
+        let take = min(frames, slots[s].count)
+        var r = slots[s].readIdx
+        for i in 0..<take {
+          out[i] += slots[s].buffer[r]
+          r += 1
+          if r == cap { r = 0 }
+        }
+        slots[s].readIdx = r
+        slots[s].count -= take
+      }
+    }
+    os_unfair_lock_unlock(&lock)
+    if gain > 0 {
+      for i in 0..<frames {
+        let v = out[i] * gain
+        out[i] = max(-1.0, min(1.0, v))
+      }
+    }
+  }
+
+  func stop() {
+    if let au = unit {
+      unit = nil
+      AudioOutputUnitStop(au)
+      AudioUnitUninitialize(au)
+      AudioComponentInstanceDispose(au)
+    }
+    if let ref = retainedSelf {
+      retainedSelf = nil
+      ref.release()
+    }
+  }
+
+  private func cleanup() {
+    if let au = unit {
+      unit = nil
+      AudioComponentInstanceDispose(au)
+    }
+  }
+
+  deinit {
+    stop()
+  }
+}
+
 final class VoiceEngine: ObservableObject {
   @Published private(set) var speaking = false
+  @Published private(set) var permissionNeeded = false
   @Published private(set) var localTalking = false
   @Published private(set) var micLevel: Float = 0
   @Published private(set) var micNoSignal = false
   @Published var error: String?
 
   var onSend: ((Data, UInt32, UInt32) -> Void)?
+  var onPermissionDenied: (() -> Void)?
 
   private var listenEnabled = true
   private var speakRequested = false
@@ -337,20 +547,19 @@ final class VoiceEngine: ObservableObject {
   // Playback state (confined to audioQueue)
   private final class PeerStream {
     let decoder: AVAudioConverter
-    let player: AVAudioPlayerNode
     var lastSeq: UInt32?
     var lastPacketAt: CFTimeInterval = 0
-    var queued = 0
-    init(decoder: AVAudioConverter, player: AVAudioPlayerNode) {
+    init(decoder: AVAudioConverter) {
       self.decoder = decoder
-      self.player = player
     }
   }
-  private var playbackEngine: AVAudioEngine?
+  private var playbackOutput: VoicePlaybackOutput?
   private var peers: [UInt16: PeerStream] = [:]
   private var pruneTimer: Timer?
 
-  func configure(listen: Bool, speak: Bool, micMode: String, deviceUID: String) {
+  func configure(
+    listen: Bool, speak: Bool, micMode: String, deviceUID: String, allowPrompt: Bool = false
+  ) {
     let prevDevice = self.deviceUID
     let prevMode = self.micMode
     let prevSpeak = self.speakRequested
@@ -361,13 +570,10 @@ final class VoiceEngine: ObservableObject {
 
     audioQueue.async { [weak self] in
       guard let self else { return }
-      self.playbackEngine?.mainMixerNode.outputVolume = listen ? 1 : 0
+      self.playbackOutput?.setMuted(!listen)
       if !listen {
         self.clearPeersLocked()
       }
-    }
-    if listen || speak {
-      ensurePruneTimer()
     }
 
     if prevMode != self.micMode {
@@ -380,9 +586,11 @@ final class VoiceEngine: ObservableObject {
     }
 
     if !speak {
+      permissionNeeded = false
       stopCapture()
-    } else if !prevSpeak || !speaking || prevDevice != deviceUID {
-      startCapture(deviceUID: deviceUID)
+    } else if !prevSpeak || !speaking || prevDevice != deviceUID || (allowPrompt && permissionNeeded)
+    {
+      startCapture(deviceUID: deviceUID, allowPrompt: allowPrompt)
     }
   }
 
@@ -410,19 +618,41 @@ final class VoiceEngine: ObservableObject {
     smoothLevel = 0
   }
 
-  private func startCapture(deviceUID: String) {
+  private func startCapture(deviceUID: String, allowPrompt: Bool) {
     stopCapture()
     error = nil
-    generation += 1
-    let gen = generation
-    requestMicrophoneAccess { [weak self] granted in
-      guard let self, self.generation == gen, self.speakRequested else { return }
-      guard granted else {
-        self.error = "Microphone access denied. Enable it in System Settings → Privacy & Security."
-        self.speaking = false
+    let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+    switch auth {
+    case .authorized:
+      permissionNeeded = false
+      beginCapture(deviceUID: deviceUID)
+    case .notDetermined:
+      guard allowPrompt else {
+        // Never prompt on session join/open; wait for an explicit Mic click or PTT press.
+        permissionNeeded = true
+        speaking = false
         return
       }
-      self.beginCapture(deviceUID: deviceUID)
+      permissionNeeded = false
+      generation += 1
+      let gen = generation
+      requestMicrophoneAccess { [weak self] granted in
+        guard let self, self.generation == gen, self.speakRequested else { return }
+        guard granted else {
+          self.error = "Microphone access denied. Enable it in System Settings → Privacy & Security."
+          self.speaking = false
+          self.onPermissionDenied?()
+          return
+        }
+        self.beginCapture(deviceUID: deviceUID)
+      }
+    default:
+      permissionNeeded = false
+      speaking = false
+      if allowPrompt {
+        error = "Microphone access denied. Enable it in System Settings → Privacy & Security."
+        onPermissionDenied?()
+      }
     }
   }
 
@@ -607,20 +837,19 @@ final class VoiceEngine: ObservableObject {
     }
   }
 
-  private func ensurePlaybackEngineLocked() -> AVAudioEngine? {
-    if let eng = playbackEngine {
-      if !eng.isRunning { try? eng.start() }
-      return eng
+  private func ensurePlaybackOutputLocked() -> VoicePlaybackOutput? {
+    if let out = playbackOutput {
+      out.setMuted(!listenEnabled)
+      return out
     }
-    let eng = AVAudioEngine()
-    guard eng.outputNode.outputFormat(forBus: 0).channelCount > 0 else { return nil }
-    eng.mainMixerNode.outputVolume = listenEnabled ? 1 : 0
-    playbackEngine = eng
-    return eng
+    guard let out = VoicePlaybackOutput(muted: !listenEnabled) else { return nil }
+    playbackOutput = out
+    DispatchQueue.main.async { [weak self] in self?.ensurePruneTimer() }
+    return out
   }
 
   private func decodeAndPlayLocked(peerId: UInt16, seq: UInt32, data: Data) {
-    guard let eng = ensurePlaybackEngineLocked(), let opusFormat = makeOpusFormat() else { return }
+    guard let out = ensurePlaybackOutputLocked(), let opusFormat = makeOpusFormat() else { return }
     let pcm48k = makePcm48kMonoFormat()
     let now = CACurrentMediaTime()
 
@@ -628,13 +857,12 @@ final class VoiceEngine: ObservableObject {
     if let existing = peers[peerId] {
       stream = existing
     } else {
+      if peers.count >= 8, let oldest = peers.min(by: { $0.value.lastPacketAt < $1.value.lastPacketAt })?.key {
+        peers.removeValue(forKey: oldest)
+        out.removePeer(oldest)
+      }
       guard let dec = AVAudioConverter(from: opusFormat, to: pcm48k) else { return }
-      let node = AVAudioPlayerNode()
-      eng.attach(node)
-      eng.connect(node, to: eng.mainMixerNode, format: pcm48k)
-      if !eng.isRunning { try? eng.start() }
-      node.play()
-      let created = PeerStream(decoder: dec, player: node)
+      let created = PeerStream(decoder: dec)
       peers[peerId] = created
       stream = created
     }
@@ -651,7 +879,6 @@ final class VoiceEngine: ObservableObject {
     }
     stream.lastSeq = seq
     stream.lastPacketAt = now
-    if stream.queued >= maxQueuedBuffersPerPeer { return }
 
     let inBuf = AVAudioCompressedBuffer(
       format: opusFormat, packetCapacity: 1, maximumPacketSize: max(600, data.count))
@@ -675,17 +902,10 @@ final class VoiceEngine: ObservableObject {
       outStatus.pointee = .haveData
       return inBuf
     }
-    guard st != .error, outPcm.frameLength > 0 else { return }
-    if !eng.isRunning { try? eng.start() }
-    if !stream.player.isPlaying { stream.player.play() }
-    stream.queued += 1
-    stream.player.scheduleBuffer(outPcm) { [weak self] in
-      self?.audioQueue.async {
-        if let peer = self?.peers[peerId], peer.queued > 0 {
-          peer.queued -= 1
-        }
-      }
+    guard st != .error, outPcm.frameLength > 0, let channel = outPcm.floatChannelData?[0] else {
+      return
     }
+    out.push(peerId: peerId, samples: channel, count: Int(outPcm.frameLength))
   }
 
   private func ensurePruneTimer() {
@@ -703,19 +923,14 @@ final class VoiceEngine: ObservableObject {
     let now = CACurrentMediaTime()
     let stale = peers.filter { now - $0.value.lastPacketAt > 5.0 }.map(\.key)
     for id in stale {
-      if let stream = peers.removeValue(forKey: id) {
-        stream.player.stop()
-        playbackEngine?.detach(stream.player)
-      }
+      peers.removeValue(forKey: id)
+      playbackOutput?.removePeer(id)
     }
   }
 
   private func clearPeersLocked() {
-    for (_, stream) in peers {
-      stream.player.stop()
-      playbackEngine?.detach(stream.player)
-    }
     peers.removeAll()
+    playbackOutput?.clear()
   }
 
   func stopCapture() {
@@ -742,14 +957,15 @@ final class VoiceEngine: ObservableObject {
 
   func stop() {
     speakRequested = false
+    permissionNeeded = false
     stopCapture()
     pruneTimer?.invalidate()
     pruneTimer = nil
     audioQueue.async { [weak self] in
       guard let self else { return }
       self.clearPeersLocked()
-      self.playbackEngine?.stop()
-      self.playbackEngine = nil
+      self.playbackOutput?.stop()
+      self.playbackOutput = nil
     }
   }
 
@@ -759,7 +975,7 @@ final class VoiceEngine: ObservableObject {
       eng.inputNode.removeTap(onBus: 0)
       eng.stop()
     }
-    let pb = playbackEngine
+    let pb = playbackOutput
     audioQueue.async {
       pb?.stop()
     }

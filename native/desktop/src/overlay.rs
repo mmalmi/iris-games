@@ -99,6 +99,7 @@ pub enum Action {
     Join,
     Session(usize),
     Pin,
+    ShowPlayers,
     Leave,
     HudChat,
     OverlayHint,
@@ -746,6 +747,17 @@ impl Painter<'_, '_> {
         let row = |y| [left, y, w, 38.];
         if let Some(status) = status {
             self.button(
+                ShowPlayers,
+                [right - 252., y - 4., 119., 35.],
+                if lib.settings.prefs.show_players {
+                    "Players HUD: On"
+                } else {
+                    "Players HUD: Off"
+                },
+                "",
+                lib.settings.prefs.show_players,
+            );
+            self.button(
                 Pin,
                 [right - 127., y - 4., 127., 35.],
                 if self.ui.pinned {
@@ -967,12 +979,21 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
     };
     let ui = &mut game.ui;
     ui.hud_hits.clear();
-    if ui.page == Page::Multiplayer && status.is_some_and(|s| s.connected) {
+    let want_full_players = ui.page == Page::Multiplayer && status.is_some_and(|s| s.connected);
+    let want_hud_players = !ui.open()
+        && lib.settings.prefs.show_players
+        && status.is_some_and(|s| s.connected && count(s) > 1);
+    if want_full_players || want_hud_players {
         if ui
             .players_updated
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
+            || (want_full_players && ui.players.len() < status.map_or(0, count))
         {
-            ui.players = game.player.players();
+            ui.players = if want_full_players {
+                game.player.players()
+            } else {
+                game.player.hud_players(3)
+            };
             ui.players_updated = Some(Instant::now());
         }
     } else {
@@ -1319,6 +1340,80 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 }
             }
         }
+        let mut top_right_y = 10.;
+        if let Some(st) = status
+            && st.connected
+            && lib.settings.prefs.show_players
+            && count(st) > 1
+        {
+            let visible = ui.players.len().min(4);
+            let card_w = 158.;
+            let row_h = 26.;
+            let card_h = if visible > 0 {
+                8. + visible as f32 * row_h
+            } else {
+                34.
+            };
+            let rect = [w - card_w - 10., top_right_y, card_w, card_h];
+            p.card(rect, 0xbc190b08, 12);
+            if visible > 0 {
+                let total_peers = st.peers.len().max(st.peer_count as usize);
+                let visible_peers = visible.saturating_sub(1);
+                let hidden = total_peers.saturating_sub(visible_peers);
+                for (idx, player) in ui.players.iter().take(visible).enumerate() {
+                    let ry = rect[1] + 4. + idx as f32 * row_h;
+                    let speaking = player.speaking || (player.is_self && ctx.voice.local_talking);
+                    if speaking {
+                        p.card([rect[0] + 4., ry, card_w - 8., row_h - 2.], 0x2678ffd5, 7);
+                    }
+                    let ax = rect[0] + 8.;
+                    let ay = ry + 3.;
+                    if player.avatar.is_some() {
+                        p.hud.push(Hud::Sprite {
+                            texture: PLAYER_FACE_BASE + idx as u32,
+                            xywh: [ax, ay, 18., 18.],
+                            uv: [0., 0., 1., 1.],
+                            color: WHITE,
+                        });
+                    } else {
+                        p.card([ax, ay, 18., 18.], 0xff51443d, 9);
+                        p.card([ax + 6.5, ay + 3.5, 5., 5.], MUTED, 2);
+                        p.card([ax + 3.5, ay + 10., 11., 5.], MUTED, 2);
+                    }
+                    let mut text_max = card_w - 38.;
+                    if idx == 1 && hidden > 0 {
+                        let tag = format!("+{hidden}");
+                        p.strong(rect[0] + card_w - 28., ry + 5., 11., MUTED, &tag, 24.);
+                        text_max -= 26.;
+                    }
+                    if speaking {
+                        p.card([rect[0] + card_w - 15., ry + 9., 6., 6.], LIME, 3);
+                        text_max -= 12.;
+                    }
+                    p.text(
+                        ax + 24.,
+                        ry + 5.,
+                        12.,
+                        if player.is_self { 0xfff9e9e5 } else { WHITE },
+                        &player.name,
+                        text_max.max(24.),
+                    );
+                }
+            } else {
+                p.strong(
+                    rect[0] + 12.,
+                    rect[1] + 9.,
+                    12.,
+                    WHITE,
+                    &format!("{} players", count(st)),
+                    card_w - 24.,
+                );
+            }
+            if !ctx.locked {
+                ui.hud_hits.push((Action::Page(Page::Multiplayer), rect));
+            }
+            top_right_y += card_h + 6.;
+        }
         if status.is_some() && ctx.voice.capturing {
             let (label, bg, fg) = if ctx.voice.mic_no_signal {
                 ("No mic signal", 0xee1c2b3d, WARN)
@@ -1337,9 +1432,9 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 .sum::<f32>()
                 + 24.
                 + bar_w;
-            let rect = [w - lw - 10., 10., lw, 26.];
+            let rect = [w - lw - 10., top_right_y, lw, 26.];
             p.pill(rect, bg);
-            p.strong(rect[0] + 12., 16., 12., fg, label, lw - 16. - bar_w);
+            p.strong(rect[0] + 12., top_right_y + 6., 12., fg, label, lw - 16. - bar_w);
             if show_bars {
                 let lv = ctx.voice.mic_level.clamp(0.0, 1.0);
                 let bar_color = if ctx.voice.local_talking {
@@ -1355,6 +1450,22 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                     p.rect([bx + i as f32 * 5., rect[1] + 19. - bh, 3., bh], bar_color);
                 }
             }
+            if !ctx.locked {
+                ui.hud_hits.push((Action::Page(Page::Chat), rect));
+            }
+        } else if status.is_some()
+            && lib.settings.prefs.voice_speak
+            && lib.settings.prefs.mic_mode != "open"
+        {
+            let label = "Hold V to talk";
+            let lw = label
+                .chars()
+                .map(|ch| font.metrics(ch, 12.).advance_width)
+                .sum::<f32>()
+                + 22.;
+            let rect = [w - lw - 10., top_right_y, lw, 26.];
+            p.pill(rect, 0xb8190b08);
+            p.strong(rect[0] + 11., top_right_y + 6., 12., MUTED, label, lw - 18.);
             if !ctx.locked {
                 ui.hud_hits.push((Action::Page(Page::Chat), rect));
             }
@@ -1487,6 +1598,9 @@ impl Game {
                 sdl3::url::open_url(&url)?;
             }
             Action::Pin => self.ui.pinned = !self.ui.pinned,
+            Action::ShowPlayers => {
+                lib.settings.apply("show_players")?;
+            }
             Action::Sound => {
                 lib.settings.apply("sound")?;
                 if lib.settings.prefs.muted {

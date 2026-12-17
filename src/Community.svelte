@@ -3,7 +3,6 @@
   import type { Account } from './accounts'
   import { profileHref } from './entries'
   import { socialShortcut, type SocialTab } from './shortcuts'
-  import { maybeRequestNotificationPermission } from './notifications'
   import type { SessionChatBinding } from './SessionChat.svelte'
   import Icon from './Icon.svelte'
   import Invite from './Invite.svelte'
@@ -102,7 +101,6 @@
     if (tab === 'chat') {
       chatStarted = true
       sessionChat?.onClearUnread?.()
-      void maybeRequestNotificationPermission()
       void tick().then(() => chatRef?.focusInput?.())
     }
     dialog.scrollTop = 0
@@ -203,6 +201,7 @@
           onToggleHudChat={sessionChat.onToggleHudChat}
           voiceListen={sessionChat.voiceListen}
           voiceSpeak={sessionChat.voiceSpeak}
+          voicePermissionPending={sessionChat.voicePermissionPending}
           micMode={sessionChat.micMode}
           micDeviceId={sessionChat.micDeviceId}
           onSelectMicDevice={sessionChat.onSelectMicDevice}

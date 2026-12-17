@@ -126,7 +126,7 @@ test('3-player multiplayer game chat delivers messages across host and all guest
     title: 'Chat Trio',
     description: 'Three-player game chat verification.',
     multiplayer: true,
-    maxPlayers: 4,
+    maxPlayers: 6,
   })
   const relay = createInMemoryRelay([game.listingEvent])
   const hostCtx = await browser.newContext()
@@ -217,7 +217,7 @@ test('same-account two-tab multiplayer session keeps client roster active so bot
     title: 'Same Account Chat',
     description: 'Regression test for same-profile client roster.',
     multiplayer: true,
-    maxPlayers: 4,
+    maxPlayers: 6,
   })
   const relay = createInMemoryRelay([game.listingEvent])
   const hostCtx = await browser.newContext()
@@ -345,7 +345,7 @@ test('in-game voicechat shows live mic level and speaking indicators across HUD,
     title: 'Voice Indicators',
     description: 'Multiplayer voice indicator E2E test.',
     multiplayer: true,
-    maxPlayers: 4,
+    maxPlayers: 6,
   })
   const relay = createInMemoryRelay([game.listingEvent])
   const voiceBrowser = await chromium.launch({
@@ -454,6 +454,73 @@ test('in-game voicechat shows live mic level and speaking indicators across HUD,
     await expect(host.getByTestId('session-roster').locator('.roster-player .speaking-tag')).toBeVisible({
       timeout: 8_000,
     })
+
+    // 6. Fresh player with voiceSpeak pre-enabled in PTT mode does NOT acquire mic on join; pressing V arms it on demand.
+    const pttCtx = await voiceBrowser.newContext({ permissions: ['microphone'] })
+    const promptCtx = await voiceBrowser.newContext()
+    try {
+      await Promise.all([
+        wireGameContext(pttCtx, game, seed.url, relay),
+        wireGameContext(promptCtx, game, seed.url, relay),
+      ])
+      const pttGuest = await pttCtx.newPage()
+      await pttGuest.addInitScript(() => {
+        localStorage.setItem(
+          'iris-games.settings.v1',
+          JSON.stringify({ voiceSpeak: true, voiceListen: true, micMode: 'ptt' }),
+        )
+        let gumCalls = 0
+        const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+        navigator.mediaDevices.getUserMedia = (constraints) => {
+          gumCalls++
+          ;(window as unknown as { __gumCalls: number }).__gumCalls = gumCalls
+          return orig(constraints)
+        }
+        ;(window as unknown as { __gumCalls: number }).__gumCalls = 0
+      })
+      await pttGuest.goto(inviteHref)
+      await expect(pttGuest.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+      await expect(pttGuest.getByTestId('mic-standby-pill')).toBeVisible({ timeout: 10_000 })
+      expect(await pttGuest.evaluate(() => (window as unknown as { __gumCalls: number }).__gumCalls)).toBe(0)
+
+      // Pressing V activates mic capture on demand.
+      await pttGuest.keyboard.down('KeyV')
+      await expect(pttGuest.getByTestId('mic-indicator-pill')).toBeVisible({ timeout: 10_000 })
+      expect(await pttGuest.evaluate(() => (window as unknown as { __gumCalls: number }).__gumCalls)).toBeGreaterThan(0)
+      await pttGuest.keyboard.up('KeyV')
+
+      // 7. Fresh player with voiceSpeak open mode whose mic permission is still 'prompt' does NOT prompt on join.
+      const promptGuest = await promptCtx.newPage()
+      await promptGuest.addInitScript(() => {
+        localStorage.setItem(
+          'iris-games.settings.v1',
+          JSON.stringify({ voiceSpeak: true, voiceListen: true, micMode: 'open' }),
+        )
+        let gumCalls = 0
+        Object.defineProperty(navigator, 'permissions', {
+          configurable: true,
+          value: {
+            query: async () => ({ state: 'prompt' }),
+          },
+        })
+        const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+        navigator.mediaDevices.getUserMedia = (constraints) => {
+          gumCalls++
+          ;(window as unknown as { __gumCalls: number }).__gumCalls = gumCalls
+          return orig(constraints)
+        }
+        ;(window as unknown as { __gumCalls: number }).__gumCalls = 0
+      })
+      await promptGuest.goto(inviteHref)
+      await expect(promptGuest.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', {
+        timeout: 15_000,
+      })
+      await expect(promptGuest.getByTestId('mic-allow-pill')).toBeVisible({ timeout: 10_000 })
+      expect(await promptGuest.evaluate(() => (window as unknown as { __gumCalls: number }).__gumCalls)).toBe(0)
+    } finally {
+      await pttCtx.close()
+      await promptCtx.close()
+    }
   } finally {
     await hostCtx.close()
     await guestCtx.close()

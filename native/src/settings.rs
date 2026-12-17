@@ -79,6 +79,8 @@ pub struct Preferences {
     pub selected: Option<String>,
     pub muted: bool,
     pub show_fps: bool,
+    #[serde(default)]
+    pub show_activity: bool,
     pub disable_peers: bool,
     pub disable_join_notices: bool,
     pub disable_message_notices: bool,
@@ -90,6 +92,8 @@ pub struct Preferences {
     pub hud_chat: bool,
     #[serde(default = "default_true")]
     pub show_overlay_hint: bool,
+    #[serde(default = "default_true")]
+    pub show_players: bool,
     #[serde(default = "default_true")]
     pub voice_listen: bool,
     #[serde(default)]
@@ -107,6 +111,7 @@ impl Default for Preferences {
             selected: None,
             muted: false,
             show_fps: false,
+            show_activity: false,
             disable_peers: false,
             disable_join_notices: false,
             disable_message_notices: false,
@@ -115,6 +120,7 @@ impl Default for Preferences {
             mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
             hud_chat: true,
             show_overlay_hint: true,
+            show_players: true,
             voice_listen: true,
             voice_speak: false,
             mic_mode: "ptt".into(),
@@ -427,6 +433,7 @@ impl Settings {
             "fps" => next.show_fps = !next.show_fps,
             "hud_chat" => next.hud_chat = !next.hud_chat,
             "overlay_hint" => next.show_overlay_hint = !next.show_overlay_hint,
+            "show_players" => next.show_players = !next.show_players,
             "voice_listen" => next.voice_listen = !next.voice_listen,
             "voice_speak" => next.voice_speak = !next.voice_speak,
             "mic_mode" => {
@@ -600,8 +607,12 @@ mod tests {
         assert_eq!(legacy.prefs.mouse_sensitivity, DEFAULT_MOUSE_SENSITIVITY);
         s.apply("fps")?;
         assert!(s.prefs.show_fps);
+        assert!(s.prefs.show_players);
+        s.apply("show_players")?;
+        assert!(!s.prefs.show_players);
         let reloaded_fps = Settings::open(dir.path(), true)?;
         assert!(reloaded_fps.prefs.show_fps);
+        assert!(!reloaded_fps.prefs.show_players);
         Ok(())
     }
 

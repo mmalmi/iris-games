@@ -159,7 +159,19 @@ struct MultiplayerView: View {
 
   private func rosterView(_ players: [PlayerView.SessionPlayer]) -> some View {
     VStack(alignment: .leading, spacing: 6) {
-      Text("Players").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+      HStack {
+        Text("Players").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        Spacer()
+        Toggle(
+          "Show players in game",
+          isOn: Binding(
+            get: { settings.prefs.show_players },
+            set: { _ in settings.update("show_players") })
+        )
+        .toggleStyle(.checkbox)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      }
       LazyVStack(alignment: .leading, spacing: 9) {
         ForEach(players.indices, id: \.self) { i in
           let player = players[i]

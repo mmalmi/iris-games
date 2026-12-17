@@ -85,6 +85,7 @@ final class GameSession: ObservableObject {
   @Published var windowFocused = true
   @Published var overlayOpen = false
   @Published var pttHeld = false
+  @Published var micActivated = false
   let voice = VoiceEngine()
 
   let game: Game
@@ -222,6 +223,7 @@ struct SessionChatView: View {
   @ObservedObject var settings: GameSettings
   @ObservedObject var voice: VoiceEngine
   let onSend: (String) -> String?
+  let onToggleMic: () -> Void
   @StateObject private var micMonitor = MicDeviceMonitor()
   @State private var draft = ""
   @State private var sendError: String?
@@ -255,19 +257,21 @@ struct SessionChatView: View {
 
       VStack(alignment: .leading, spacing: 8) {
         HStack(spacing: 8) {
-          Button {
-            settings.update("voice_speak")
-          } label: {
+          let micLabel: String = {
+            if voice.permissionNeeded { return "Allow mic" }
+            if !settings.prefs.voice_speak { return "Mic off" }
+            return settings.prefs.mic_mode == "ptt" ? "Mic (hold V)" : "Mic on"
+          }()
+          let micActive = settings.prefs.voice_speak && !voice.permissionNeeded
+          Button(action: onToggleMic) {
             Label(
-              settings.prefs.voice_speak
-                ? (settings.prefs.mic_mode == "ptt" ? "Mic (hold V)" : "Mic on")
-                : "Mic off",
-              systemImage: settings.prefs.voice_speak ? "mic.fill" : "mic.slash.fill"
+              micLabel,
+              systemImage: micActive ? "mic.fill" : "mic.slash.fill"
             )
             .font(.system(size: 12, weight: .semibold))
             .padding(.horizontal, 10).padding(.vertical, 6)
           }
-          .buttonStyle(OverlayButton(emphasized: settings.prefs.voice_speak, round: true))
+          .buttonStyle(OverlayButton(emphasized: micActive, round: true))
 
           Button {
             settings.update("voice_listen")
@@ -426,6 +430,7 @@ struct GameOverlay: View {
   let multiplayer: MultiplayerView
   let perform: (GameSession.Action) -> Void
   let sendChat: (String) -> String?
+  let toggleMic: () -> Void
   let toggleFullscreen: () -> Void
   let toggleSound: () -> Void
   let toggleFps: () -> Void
@@ -577,7 +582,8 @@ struct GameOverlay: View {
                       session: session,
                       settings: settings,
                       voice: session.voice,
-                      onSend: sendChat)
+                      onSend: sendChat,
+                      onToggleMic: toggleMic)
                   } else {
                     multiplayer.controlSize(height < 420 ? .small : .regular)
                   }
@@ -847,55 +853,226 @@ struct HudChatFeedView: View {
   }
 }
 
-struct HudMicPillView: View {
+struct HudTopRightView: View {
   @ObservedObject var session: GameSession
   @ObservedObject var settings: GameSettings
   @ObservedObject var voice: VoiceEngine
+  let onOpenPlayers: () -> Void
   let onOpenChat: () -> Void
+  let onAllowMic: () -> Void
+
+  private func avatarView(_ encoded: String?, checked: Bool) -> some View {
+    Group {
+      if let encoded, let data = Data(base64Encoded: encoded), let image = NSImage(data: data) {
+        Image(nsImage: image)
+          .resizable()
+          .scaledToFill()
+          .clipShape(Circle())
+      } else {
+        Image(systemName: "person.crop.circle.fill")
+          .resizable()
+          .foregroundStyle(.white.opacity(0.62))
+      }
+    }
+    .frame(width: 19, height: 19)
+    .overlay(alignment: .bottomTrailing) {
+      if checked {
+        Image(systemName: "checkmark.circle.fill")
+          .font(.system(size: 9, weight: .bold))
+          .symbolRenderingMode(.palette)
+          .foregroundStyle(.white, Color.blue)
+          .background(.blue, in: Circle())
+          .offset(x: 2, y: 1)
+      }
+    }
+  }
+
+  private func rosterRow(
+    _ player: PlayerView.SessionPlayer,
+    speaking: Bool,
+    trailingCount: Int?,
+    showFriendsIcon: Bool
+  ) -> some View {
+    HStack(spacing: 6) {
+      HStack(spacing: 6) {
+        avatarView(player.avatar, checked: player.checked)
+        Text(player.name)
+          .font(.system(size: 12, weight: player.isSelf ? .semibold : .medium))
+          .foregroundStyle(player.isSelf ? Color(red: 0.9, green: 0.92, blue: 0.98) : .white)
+          .lineLimit(1)
+          .truncationMode(.tail)
+        Spacer(minLength: 0)
+        if speaking {
+          Image(systemName: "mic.fill")
+            .font(.system(size: 10.5, weight: .bold))
+            .foregroundStyle(overlayAccent)
+        }
+      }
+      .padding(.horizontal, 3)
+      .frame(height: 26)
+      .background(
+        speaking ? overlayAccent.opacity(0.14) : Color.clear,
+        in: RoundedRectangle(cornerRadius: 7)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 7)
+          .stroke(speaking ? overlayAccent.opacity(0.45) : Color.clear, lineWidth: 1)
+      )
+
+      if let count = trailingCount, count > 0 {
+        Text("+\(count)")
+          .font(.system(size: 11, weight: .semibold, design: .rounded))
+          .monospacedDigit()
+          .foregroundStyle(.white.opacity(0.84))
+          .frame(minWidth: 22)
+      } else if showFriendsIcon {
+        Image(systemName: "person.2.fill")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(.white.opacity(0.75))
+          .frame(width: 22)
+      }
+    }
+  }
 
   var body: some View {
-    if session.status != nil && voice.speaking && !session.overlayOpen {
-      let warn = voice.micNoSignal
-      let active = voice.localTalking
-      let label: String =
-        warn
-        ? "No mic signal"
-        : (active ? "TALKING" : (settings.prefs.mic_mode == "ptt" ? "Mic ready (V)" : "Mic on"))
-      Button(action: onOpenChat) {
-        HStack(spacing: 6) {
-          Image(systemName: warn ? "exclamationmark.triangle.fill" : "mic.fill")
-            .font(.system(size: 11, weight: .bold))
-          Text(label)
-            .font(.system(size: 11.5, weight: .bold))
-          if !warn {
-            HStack(alignment: .bottom, spacing: 2) {
-              ForEach([1.15, 1.45, 0.95], id: \.self) { scale in
-                let h = max(3, min(11, CGFloat(3 + min(1, Double(voice.micLevel) * scale) * 8)))
-                Capsule()
-                  .fill(active ? ink : overlayAccent.opacity(voice.micLevel > 0.02 ? 0.95 : 0.45))
-                  .frame(width: 2.5, height: h)
+    if let status = session.status, !session.overlayOpen {
+      let showRoster = status.connected && settings.prefs.show_players && status.players > 1
+      let rows = status.playerRows ?? []
+      let selfRow = rows.first(where: \.isSelf)
+      let peerRows = Array(rows.filter { !$0.isSelf }.prefix(3))
+      let totalPeers = max(status.roster.count, status.peers)
+      let hiddenPeers = max(0, totalPeers - peerRows.count)
+
+      let showLiveMic = voice.speaking
+      let showAllowMic = !showLiveMic && voice.permissionNeeded && settings.prefs.voice_speak
+      let showStandbyPtt =
+        !showLiveMic && !showAllowMic && settings.prefs.voice_speak
+        && settings.prefs.mic_mode == "ptt"
+
+      if showRoster || showLiveMic || showAllowMic || showStandbyPtt {
+        VStack(alignment: .trailing, spacing: 6) {
+          if showRoster {
+            Button(action: onOpenPlayers) {
+              VStack(alignment: .leading, spacing: 2) {
+                if let me = selfRow {
+                  rosterRow(
+                    me,
+                    speaking: voice.localTalking,
+                    trailingCount: nil,
+                    showFriendsIcon: false
+                  )
+                }
+                if !peerRows.isEmpty {
+                  ForEach(Array(peerRows.enumerated()), id: \.offset) { idx, peer in
+                    rosterRow(
+                      peer,
+                      speaking: peer.speaking == true,
+                      trailingCount: idx == 0 ? hiddenPeers : nil,
+                      showFriendsIcon: idx == 0 && hiddenPeers == 0
+                    )
+                  }
+                } else {
+                  HStack(spacing: 6) {
+                    Image(systemName: "person.2.fill")
+                      .font(.system(size: 11.5, weight: .semibold))
+                      .foregroundStyle(.white.opacity(0.8))
+                    Text("\(status.players) players")
+                      .font(.system(size: 12, weight: .semibold))
+                      .foregroundStyle(.white.opacity(0.9))
+                  }
+                  .padding(.horizontal, 4)
+                  .frame(height: 26)
+                }
               }
+              .padding(.horizontal, 6)
+              .padding(.vertical, 4)
+              .frame(width: 158, alignment: .leading)
+              .background(ink.opacity(0.74), in: RoundedRectangle(cornerRadius: 12))
+              .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                  .stroke(.white.opacity(0.12), lineWidth: 1)
+              )
             }
-            .frame(height: 11, alignment: .bottom)
+            .buttonStyle(.plain)
+            .help("Show all players")
+          }
+
+          if showLiveMic {
+            let warn = voice.micNoSignal
+            let active = voice.localTalking
+            let label: String =
+              warn
+              ? "No mic signal"
+              : (active ? "TALKING" : (settings.prefs.mic_mode == "ptt" ? "Mic ready (V)" : "Mic on"))
+            Button(action: onOpenChat) {
+              HStack(spacing: 6) {
+                Image(systemName: warn ? "exclamationmark.triangle.fill" : "mic.fill")
+                  .font(.system(size: 11, weight: .bold))
+                Text(label)
+                  .font(.system(size: 11.5, weight: .bold))
+                if !warn {
+                  HStack(alignment: .bottom, spacing: 2) {
+                    ForEach([1.15, 1.45, 0.95], id: \.self) { scale in
+                      let h = max(3, min(11, CGFloat(3 + min(1, Double(voice.micLevel) * scale) * 8)))
+                      Capsule()
+                        .fill(active ? ink : overlayAccent.opacity(voice.micLevel > 0.02 ? 0.95 : 0.45))
+                        .frame(width: 2.5, height: h)
+                    }
+                  }
+                  .frame(height: 11, alignment: .bottom)
+                }
+              }
+              .foregroundStyle(warn ? Color.orange : (active ? ink : .white.opacity(0.92)))
+              .padding(.horizontal, 10)
+              .padding(.vertical, 5)
+              .background(
+                warn ? Color.orange.opacity(0.22) : (active ? overlayAccent : ink.opacity(0.8)),
+                in: Capsule()
+              )
+              .overlay(
+                Capsule()
+                  .stroke(
+                    warn ? Color.orange.opacity(0.65) : .white.opacity(active ? 0 : 0.16),
+                    lineWidth: 1)
+              )
+            }
+            .buttonStyle(.plain)
+          } else if showAllowMic {
+            Button(action: onAllowMic) {
+              HStack(spacing: 6) {
+                Image(systemName: "mic.slash.fill")
+                  .font(.system(size: 11, weight: .bold))
+                Text("Allow mic")
+                  .font(.system(size: 11.5, weight: .bold))
+              }
+              .foregroundStyle(.white.opacity(0.9))
+              .padding(.horizontal, 10)
+              .padding(.vertical, 5)
+              .background(ink.opacity(0.8), in: Capsule())
+              .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Request microphone permission for voice chat")
+          } else if showStandbyPtt {
+            Button(action: onOpenChat) {
+              HStack(spacing: 6) {
+                Image(systemName: "mic")
+                  .font(.system(size: 11, weight: .semibold))
+                Text("Hold V to talk")
+                  .font(.system(size: 11.5, weight: .semibold))
+              }
+              .foregroundStyle(.white.opacity(0.82))
+              .padding(.horizontal, 10)
+              .padding(.vertical, 5)
+              .background(ink.opacity(0.72), in: Capsule())
+              .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
           }
         }
-        .foregroundStyle(warn ? Color.orange : (active ? ink : .white.opacity(0.92)))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(
-          warn ? Color.orange.opacity(0.22) : (active ? overlayAccent : ink.opacity(0.8)),
-          in: Capsule()
-        )
-        .overlay(
-          Capsule()
-            .stroke(
-              warn ? Color.orange.opacity(0.65) : .white.opacity(active ? 0 : 0.16),
-              lineWidth: 1)
-        )
+        .padding(10)
+        .fixedSize()
       }
-      .buttonStyle(.plain)
-      .padding(10)
-      .fixedSize()
     }
   }
 }

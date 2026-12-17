@@ -1160,7 +1160,7 @@ fn main() -> Result<()> {
                             ..
                         } = e
                             && in_session
-                            && voice.is_capturing()
+                            && (voice.is_capturing() || lib.settings.prefs.voice_speak)
                             && lib.settings.prefs.mic_mode != "open"
                             && !keymod.intersects(
                                 Mod::LCTRLMOD
@@ -1171,6 +1171,7 @@ fn main() -> Result<()> {
                                     | Mod::RGUIMOD,
                             )
                         {
+                            voice.activate_mic();
                             voice.set_ptt_held(true);
                             redraw = true;
                             continue;
@@ -1211,7 +1212,15 @@ fn main() -> Result<()> {
                             && let Some(hud_action) = g.ui.hud_hit(x, y)
                         {
                             match hud_action {
-                                Action::ClickToPlay => {
+                                Action::VoiceSpeak => {
+                                let turning_on = !lib.settings.prefs.voice_speak;
+                                if let Err(err) = lib.settings.apply("voice_speak") {
+                                    g.ui.toast(err.to_string());
+                                } else if turning_on {
+                                    voice.activate_mic();
+                                }
+                            }
+                            Action::ClickToPlay => {
                                     if g.wants_pointer_lock() {
                                         mouse.set_relative_mouse_mode(&window, true);
                                     }
@@ -1285,6 +1294,14 @@ fn main() -> Result<()> {
                             Action::CycleMic => {
                                 if let Err(err) = cycle_mic(&sdl, &mut lib, &mut voice) {
                                     g.ui.toast(err.to_string());
+                                }
+                            }
+                            Action::VoiceSpeak => {
+                                let turning_on = !lib.settings.prefs.voice_speak;
+                                if let Err(err) = lib.settings.apply("voice_speak") {
+                                    g.ui.toast(err.to_string());
+                                } else if turning_on {
+                                    voice.activate_mic();
                                 }
                             }
                             Action::ClickToPlay => {
@@ -1545,6 +1562,13 @@ fn main() -> Result<()> {
             let online = status.is_some();
             voice.sync_session(&sdl, smoke, online, &lib.settings.prefs);
             if online && !smoke {
+                active
+                    .player
+                    .set_voice_listen(lib.settings.prefs.voice_listen);
+                active.player.set_voice_speak_armed(
+                    lib.settings.prefs.voice_speak
+                        && (voice.is_capturing() || lib.settings.prefs.mic_mode != "open"),
+                );
                 for (bytes, seq, ts_ms) in voice.drain_outbound() {
                     active.player.send_voice(&bytes, seq, ts_ms);
                 }
@@ -1643,7 +1667,15 @@ fn main() -> Result<()> {
                         || active.ui.timeout().is_some()
                         || (lib.settings.prefs.show_fps && active.fps > 0)
                         || lib.settings.prefs.show_overlay_hint
-                        || (online && (lib.settings.prefs.hud_chat || voice.is_capturing()))
+                        || (online
+                            && (lib.settings.prefs.hud_chat
+                                || voice.is_capturing()
+                                || (lib.settings.prefs.voice_speak
+                                    && lib.settings.prefs.mic_mode != "open")
+                                || (lib.settings.prefs.show_players
+                                    && status
+                                        .as_ref()
+                                        .is_some_and(|s| s.connected && s.peer_count > 0))))
                     {
                         overlay::draw(
                             active,

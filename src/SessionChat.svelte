@@ -20,6 +20,7 @@
     onToggleHudChat?: () => void
     voiceListen?: boolean
     voiceSpeak?: boolean
+    voicePermissionPending?: boolean
     micMode?: 'ptt' | 'open'
     micDeviceId?: string
     onSelectMicDevice?: (deviceId: string) => void
@@ -39,6 +40,13 @@
     mediaIndicator,
     type AudioInputDevice,
   } from './media-devices'
+  import { gamePersonal } from './game-linear-store'
+  import {
+    getNotificationPermission,
+    requestNotificationPermission,
+    subscribeNotificationPermission,
+    type BrowserNotificationPermission,
+  } from './notifications'
   import { publisherDirectory } from './publisher-directory'
 
   export let messages: SessionChatLine[] = []
@@ -54,6 +62,7 @@
   export let onToggleHudChat: (() => void) | undefined = undefined
   export let voiceListen = true
   export let voiceSpeak = false
+  export let voicePermissionPending = false
   export let micMode: 'ptt' | 'open' = 'ptt'
   export let micDeviceId = ''
   export let onSelectMicDevice: ((deviceId: string) => void) | undefined = undefined
@@ -67,6 +76,13 @@
   let error = ''
   let lastCount = 0
   let micDevices: AudioInputDevice[] = []
+  let notifPermission: BrowserNotificationPermission = getNotificationPermission()
+  $: notificationsEnabled = $gamePersonal.settings.desktopNotifications
+  $: if (active) notifPermission = getNotificationPermission()
+
+  async function enableNotifications() {
+    notifPermission = await requestNotificationPermission()
+  }
 
   async function refreshMicDevices() {
     const res = await listAudioInputDevices()
@@ -75,11 +91,16 @@
 
   onMount(() => {
     void refreshMicDevices()
+    notifPermission = getNotificationPermission()
+    const unsubNotif = subscribeNotificationPermission((perm) => {
+      notifPermission = perm
+    })
     const onDeviceChange = () => {
       void refreshMicDevices()
     }
     navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
     return () => {
+      unsubNotif()
       navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
     }
   })
@@ -161,17 +182,18 @@
 {#if inSession && (onToggleVoiceSpeak || onToggleVoiceListen)}
   <div class="voice-strip" role="group" aria-label="Session voice">
     {#if onToggleVoiceSpeak}
+      {@const micActive = voiceSpeak && !voicePermissionPending}
       <button
         type="button"
         class="voice-btn"
-        class:on={voiceSpeak}
-        aria-pressed={voiceSpeak}
+        class:on={micActive}
+        aria-pressed={micActive}
         onclick={onToggleVoiceSpeak}
       >
-        <Icon name={voiceSpeak ? 'mic' : 'micOff'} size={15} />
+        <Icon name={micActive ? 'mic' : 'micOff'} size={15} />
         <StableLabel
-          active={voiceSpeak ? (micMode === 'ptt' ? 'Mic (hold V)' : 'Mic on') : 'Mic off'}
-          states={['Mic off', 'Mic (hold V)', 'Mic on']}
+          active={voicePermissionPending ? 'Allow mic' : voiceSpeak ? (micMode === 'ptt' ? 'Mic (hold V)' : 'Mic on') : 'Mic off'}
+          states={['Mic off', 'Allow mic', 'Mic (hold V)', 'Mic on']}
         />
       </button>
     {/if}
@@ -188,7 +210,7 @@
       </button>
     {/if}
   </div>
-  {#if voiceSpeak && onSelectMicDevice}
+  {#if voiceSpeak && !voicePermissionPending && onSelectMicDevice}
     <label class="mic-picker">
       <span>Mic</span>
       <select
@@ -224,16 +246,31 @@
   {/if}
 {/if}
 
-{#if onToggleHudChat}
-  <label class="hud-toggle">
-    <input
-      type="checkbox"
-      checked={hudChat}
-      data-testid="toggle-hud-chat"
-      onchange={() => onToggleHudChat?.()}
-    />
-    <span>Show latest messages in game HUD</span>
-  </label>
+{#if onToggleHudChat || (notificationsEnabled && notifPermission === 'default')}
+  <div class="chat-opts">
+    {#if onToggleHudChat}
+      <label class="hud-toggle">
+        <input
+          type="checkbox"
+          checked={hudChat}
+          data-testid="toggle-hud-chat"
+          onchange={() => onToggleHudChat?.()}
+        />
+        <span>Show latest messages in game HUD</span>
+      </label>
+    {/if}
+    {#if notificationsEnabled && notifPermission === 'default'}
+      <button
+        type="button"
+        class="notif-btn"
+        data-testid="enable-notifications-btn"
+        onclick={enableNotifications}
+      >
+        <Icon name="bell" size={14} />
+        <span>Enable notifications</span>
+      </button>
+    {/if}
+  </div>
 {/if}
 
 <div class="log" role="log" bind:this={log}>
@@ -405,15 +442,40 @@
     font-size: 12px;
     color: #fde68a;
   }
+  .chat-opts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 10px;
+  }
   .hud-toggle {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    margin-top: 10px;
     font-size: 13px;
     color: #cfd5ec;
     cursor: pointer;
     user-select: none;
+  }
+  .notif-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    border: 1px solid #ffffff1c;
+    border-radius: 999px;
+    background: #ffffff10;
+    color: #e4e9ff;
+    font: 600 12.5px/1 inherit;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .notif-btn:hover {
+    background: #ffffff1d;
+    border-color: #d5ff7848;
   }
   .hud-toggle input {
     flex: none;

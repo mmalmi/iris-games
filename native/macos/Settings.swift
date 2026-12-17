@@ -18,6 +18,7 @@ struct Preferences: Decodable {
   var mouse_sensitivity: Float = 1
   var hud_chat = true
   var show_overlay_hint = true
+  var show_players = true
   var voice_listen = true
   var voice_speak = false
   var mic_mode = "ptt"
@@ -316,6 +317,10 @@ struct SettingsView: View {
             isOn: Binding(
               get: { settings.prefs.hud_chat }, set: { _ in settings.update("hud_chat") }))
           Toggle(
+            "Show players in game",
+            isOn: Binding(
+              get: { settings.prefs.show_players }, set: { _ in settings.update("show_players") }))
+          Toggle(
             "Show Shift+Tab overlay hint",
             isOn: Binding(
               get: { settings.prefs.show_overlay_hint },
@@ -382,7 +387,7 @@ struct SettingsView: View {
           Text("Voice & mic")
         } footer: {
           Text(
-            "Private to current players in your game. Press T in-game for chat and voice."
+            "Private to current players in your game. Microphone access is only requested when you turn it on or hold V in multiplayer."
           )
         }
       }.formStyle(.grouped).toggleStyle(.switch)

@@ -331,16 +331,58 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       showOverlay(.chat)
     }
   }
-  private func syncVoice() {
+  private func syncVoice(allowPrompt: Bool = false) {
     guard let session else { return }
     let active = session.status != nil
     let prefs = settings.prefs
+    if !active || !prefs.voice_speak {
+      session.micActivated = false
+    }
+    // Keep mic hardware closed on session join/host in PTT mode until the user
+    // explicitly turns mic on in this session or presses V to talk.
+    let speakHardware =
+      active && prefs.voice_speak && (prefs.mic_mode == "open" || session.micActivated)
     session.voice.configure(
       listen: active && prefs.voice_listen,
-      speak: active && prefs.voice_speak,
+      speak: speakHardware,
       micMode: prefs.mic_mode,
-      deviceUID: prefs.mic_device_id
+      deviceUID: prefs.mic_device_id,
+      allowPrompt: allowPrompt
     )
+    player?.setVoiceState(
+      listen: active && prefs.voice_listen,
+      speakArmed: active && prefs.voice_speak
+        && (session.voice.speaking || prefs.mic_mode == "ptt")
+    )
+  }
+
+  private func toggleMicFromUser() {
+    guard let session else { return }
+    if session.voice.permissionNeeded {
+      session.micActivated = true
+      syncVoice(allowPrompt: true)
+      return
+    }
+    if settings.prefs.voice_speak {
+      session.micActivated = false
+      settings.update("voice_speak")
+    } else {
+      session.micActivated = true
+      settings.update("voice_speak")
+      syncVoice(allowPrompt: true)
+    }
+  }
+
+  private func activatePtt(_ held: Bool) {
+    guard let session else { return }
+    if held && !session.voice.speaking && settings.prefs.voice_speak
+      && settings.prefs.mic_mode == "ptt"
+    {
+      session.micActivated = true
+      syncVoice(allowPrompt: true)
+    }
+    session.pttHeld = held
+    session.voice.setPttHeld(held)
   }
   private func syncChat(status: PlayerView.Multiplayer) {
     guard let session, let player else { return }
@@ -402,6 +444,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
           if let failure = player.stopHosting() { return failure }
           self.session?.status = nil
           self.session?.pinned = false
+          self.session?.micActivated = false
           self.session?.voice.stop()
           self.session?.chatMessages = []
           self.session?.chatUnread = 0
@@ -430,6 +473,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         return err
       },
+      toggleMic: { [weak self] in self?.toggleMicFromUser() },
       toggleFullscreen: { [weak self] in self?.window.toggleFullScreen(nil) },
       toggleSound: { [weak self] in
         self?.toggleSound()
@@ -463,12 +507,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       guard !(self.window.firstResponder is NSTextView),
         event.modifierFlags.intersection([.command, .control, .option]).isEmpty
       else { return event }
-      if event.keyCode == 9 && session.status != nil && session.voice.speaking
+      if event.keyCode == 9 && session.status != nil
+        && (session.voice.speaking || self.settings.prefs.voice_speak)
         && self.settings.prefs.mic_mode == "ptt"
       {
         if !event.isARepeat {
-          session.pttHeld = true
-          session.voice.setPttHeld(true)
+          self.activatePtt(true)
         }
         return nil
       }
@@ -565,9 +609,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     ])
 
     let topRightHud = InteractiveHudHostingView(
-      rootView: HudMicPillView(
+      rootView: HudTopRightView(
         session: session, settings: settings, voice: session.voice,
-        onOpenChat: { [weak self] in self?.openChat() }))
+        onOpenPlayers: { [weak self] in self?.openMultiplayer() },
+        onOpenChat: { [weak self] in self?.openChat() },
+        onAllowMic: { [weak self] in self?.toggleMicFromUser() }))
     topRightHud.isInteractive = hudInteractive
     topRightHud.translatesAutoresizingMaskIntoConstraints = false
     container.addSubview(topRightHud)
@@ -692,17 +738,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     session.voice.onSend = { [weak view] data, seq, tsMs in
       view?.sendVoice(data, seq: seq, tsMs: tsMs)
     }
+    session.voice.onPermissionDenied = { [weak self] in
+      guard let self else { return }
+      self.session?.micActivated = false
+      if self.settings.prefs.voice_speak {
+        self.settings.update("voice_speak")
+      }
+    }
     view.onExit = { [weak self] error in self?.handleExit(error) }
     view.onMenu = { [weak self] in self?.gameMenu() }
     view.onChat = { [weak self] in self?.openChat() }
     view.onMultiplayer = { [weak self] in self?.openMultiplayer() }
     view.voicePttActive = { [weak self, weak session] in
       guard let self, let session else { return false }
-      return session.voice.speaking && self.settings.prefs.mic_mode == "ptt"
+      return (session.voice.speaking || self.settings.prefs.voice_speak)
+        && self.settings.prefs.mic_mode == "ptt"
     }
-    view.onPtt = { [weak session] held in
-      session?.pttHeld = held
-      session?.voice.setPttHeld(held)
+    view.onPtt = { [weak self] held in
+      self?.activatePtt(held)
     }
     view.onVoicePacket = { [weak session] peerId, seq, data in
       session?.voice.receivePacket(peerId: peerId, seq: seq, data: data)
@@ -713,7 +766,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       session?.windowFocused = focused
     }
     view.onFps = { [weak session] fps in session?.fps = fps }
-    view.showingPlayers = { [weak session] in session?.page == .multiplayer }
+    view.playerRowsMode = { [weak self, weak session] in
+      guard let self, let session else { return 0 }
+      if session.overlayOpen {
+        return session.page == .multiplayer ? 2 : 0
+      }
+      return self.settings.prefs.show_players ? 1 : 0
+    }
     view.onStatus = { [weak self] status in
       guard let self else { return }
       let previous = session.status

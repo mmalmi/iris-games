@@ -67,12 +67,16 @@
   export let pointerUnlocked = false
   export let windowFocused = true
   export let voicePlaybackBlocked = false
+  export let voicePttStandby = false
+  export let voicePermissionPending = false
   export let onOpenOverlay: () => void = () => {}
   export let onOpenLive: () => void = () => {}
   export let onOpenChat: () => void = () => {}
   export let onOpenFriends: (pubkey?: string) => void = () => {}
   export let onOpenFriendRequest: (pubkey?: string) => void = () => {}
   export let onMicClick: (() => void) | undefined = undefined
+  export let onActivatePtt: (() => void) | undefined = undefined
+  export let onAllowMic: (() => void) | undefined = undefined
   export let onUnlockVoice: (() => void) | undefined = undefined
   export let onApplyUpdate: (() => void) | undefined = undefined
   export let onDismissUpdate: (() => void) | undefined = undefined
@@ -213,6 +217,7 @@
     } catch {
       /* ignore */
     }
+    onActivatePtt?.()
     setPttHeld(true)
   }
 
@@ -449,6 +454,34 @@
             {/if}
           </button>
         {/if}
+      {:else if voicePermissionPending && onAllowMic}
+        <button
+          type="button"
+          class="pill mic-pill"
+          tabindex="-1"
+          data-testid="mic-allow-pill"
+          aria-label="Allow microphone access"
+          onclick={onAllowMic}
+        >
+          <Icon name="micOff" size={15} />
+          <span>Allow mic</span>
+        </button>
+      {:else if voicePttStandby}
+        <button
+          type="button"
+          class="pill mic-pill"
+          tabindex="-1"
+          data-testid="mic-standby-pill"
+          aria-label="Hold to talk"
+          onpointerdown={handlePttDown}
+          onpointerup={handlePttUp}
+          onpointercancel={handlePttUp}
+          onlostpointercapture={handlePttUp}
+        >
+          <Icon name="micOff" size={15} />
+          <span>{touchMode ? 'Hold to talk' : 'Hold V'}</span>
+          {#if !touchMode}<kbd>V</kbd>{/if}
+        </button>
       {/if}
 
       {#if voicePlaybackBlocked && onUnlockVoice}

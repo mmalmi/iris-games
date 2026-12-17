@@ -56,6 +56,7 @@
   } from '../game-linear-store'
   import {
     mediaIndicator,
+    queryMediaPermission,
     setPreferredMicDeviceId,
     setPttHeld,
     syncIndicatorMicMode,
@@ -65,7 +66,6 @@
   import {
     closeNotificationsByTag,
     isAppInForeground,
-    maybeRequestNotificationPermission,
     notifyBackgroundMessage,
     registerDmFocusHandler,
   } from '../notifications'
@@ -171,7 +171,7 @@
     { label: 'Sending…', icon: 'plus' },
     { label: 'Request sent' },
   ]
-  const overlayMicStates = ['Mic', 'Mic (V)', 'Mic on'] as const
+  const overlayMicStates = ['Mic', 'Allow mic', 'Mic (V)', 'Mic on'] as const
   const refreshSessionsStates = ['Refresh', 'Checking…'] as const
   export let minimized = false
   export let updateLabel = ''
@@ -250,6 +250,9 @@
   let localTalking = false
   let voicePlaybackBlocked = false
   let voiceError = ''
+  let sessionMicActivated = false
+  let voicePermissionPending = false
+  let voicePromptInFlight = false
   let windowFocused = typeof document === 'undefined' ? true : document.hasFocus()
   $: voiceListen = $gamePersonal.settings.voiceListen
   $: voiceSpeakSetting = $gamePersonal.settings.voiceSpeak
@@ -261,10 +264,15 @@
   $: syncIndicatorMicMode(micMode)
   $: void setPreferredMicDeviceId(micDeviceId)
   $: inMultiplayer = Boolean(bundle.spec.multiplayer && net && (netStatus === 'hosting' || netStatus === 'connected'))
-  $: voiceMicWanted = Boolean(inMultiplayer && voiceSpeakSetting)
+  // Keep mic hardware closed on session join/host in PTT mode until the user
+  // explicitly enables mic in this session or presses V to talk.
+  $: voiceMicWanted = Boolean(inMultiplayer && voiceSpeakSetting && (micMode === 'open' || sessionMicActivated))
+  $: voicePttStandby = Boolean(
+    inMultiplayer && voiceSpeakSetting && micMode === 'ptt' && !sessionMicActivated && !voicePermissionPending,
+  )
   $: if (net) {
     net.setVoiceListen?.(voiceListen)
-    net.setVoiceSpeakArmed?.(voiceMicWanted)
+    net.setVoiceSpeakArmed?.(Boolean(inMultiplayer && voiceSpeakSetting && ($mediaIndicator.micActive || micMode === 'ptt')))
   }
   $: if (voiceEngine) {
     voiceEngine.setListenEnabled(voiceListen)
@@ -272,12 +280,17 @@
     voiceEngine.setPttHeld($mediaIndicator.pttHeld)
   }
   $: if (voiceMicWanted) {
-    void syncSessionVoiceSpeak(true)
-  } else if (voiceEngine) {
-    void voiceEngine.setSpeakEnabled(false)
+    if (!voicePromptInFlight && !voicePermissionPending && !$mediaIndicator.micActive) {
+      void syncSessionVoiceSpeak(true, false)
+    }
+  } else {
+    voicePermissionPending = false
+    if (voiceEngine) void voiceEngine.setSpeakEnabled(false)
   }
-  $: if (!inMultiplayer && voiceEngine) {
-    closeSessionVoice()
+  $: if (!inMultiplayer) {
+    sessionMicActivated = false
+    voicePermissionPending = false
+    if (voiceEngine) closeSessionVoice()
   }
   let chatNotifSeq = 0
   const chatNotificationTag = 'iris-games:chat:' + bundle.gameId
@@ -1213,6 +1226,9 @@
     localTalking = false
     voicePlaybackBlocked = false
     voiceError = ''
+    sessionMicActivated = false
+    voicePermissionPending = false
+    voicePromptInFlight = false
     if (speakingPeers.size > 0) speakingPeers = new Set()
   }
 
@@ -1261,15 +1277,31 @@
     return voiceEngineLoading
   }
 
-  async function syncSessionVoiceSpeak(enabled: boolean) {
+  async function syncSessionVoiceSpeak(enabled: boolean, allowPrompt: boolean) {
     if (!enabled) {
+      voicePermissionPending = false
       await voiceEngine?.setSpeakEnabled(false)
       return
     }
-    const engine = await ensureSessionVoice()
-    if (!engine || !voiceMicWanted) return
-    const ok = await engine.setSpeakEnabled(true)
-    if (ok) voiceError = ''
+    if (!allowPrompt) {
+      if (voicePromptInFlight || $mediaIndicator.micActive) return
+      const perm = await queryMediaPermission('microphone')
+      if (voicePromptInFlight || $mediaIndicator.micActive || !voiceMicWanted) return
+      if (perm !== 'granted') {
+        voicePermissionPending = true
+        return
+      }
+    }
+    voicePermissionPending = false
+    if (allowPrompt) voicePromptInFlight = true
+    try {
+      const engine = await ensureSessionVoice()
+      if (!engine || !(inMultiplayer && voiceSpeakSetting)) return
+      const ok = await engine.setSpeakEnabled(true)
+      if (ok) voiceError = ''
+    } finally {
+      if (allowPrompt) voicePromptInFlight = false
+    }
   }
 
   function handleIncomingSessionVoice(packet: SessionVoicePacket) {
@@ -1283,9 +1315,31 @@
     })
   }
 
+  function activateSessionPttOnDemand() {
+    if (!inMultiplayer || !voiceSpeakSetting || micMode !== 'ptt' || $mediaIndicator.micActive) return
+    sessionMicActivated = true
+    voicePermissionPending = false
+    void syncSessionVoiceSpeak(true, true)
+  }
+
   function toggleSessionVoiceSpeak() {
     voiceError = ''
-    setVoiceSpeak(!voiceSpeakSetting)
+    if (voicePermissionPending) {
+      sessionMicActivated = true
+      voicePermissionPending = false
+      void syncSessionVoiceSpeak(true, true)
+      return
+    }
+    if (!voiceSpeakSetting) {
+      sessionMicActivated = true
+      voicePermissionPending = false
+      setVoiceSpeak(true)
+      void syncSessionVoiceSpeak(true, true)
+    } else {
+      sessionMicActivated = false
+      voicePermissionPending = false
+      setVoiceSpeak(false)
+    }
   }
 
   function toggleSessionVoiceListen() {
@@ -1397,6 +1451,7 @@
         onToggleHudChat: () => setHudChat(!hudChat),
         voiceListen,
         voiceSpeak: voiceSpeakSetting,
+        voicePermissionPending,
         micMode,
         micDeviceId,
         onSelectMicDevice: setMicDeviceId,
@@ -1901,7 +1956,6 @@
 
   async function startSharedWorld() {
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return
-    void maybeRequestNotificationPermission()
     const target = createWorldTarget()
     await joinWorldNow(target, true)
     if (worldTarget) {
@@ -2042,7 +2096,6 @@
   }
 
   function joinOpenSession(session: OpenSession) {
-    void maybeRequestNotificationPermission()
     if (netModalOpen) closeNetModal()
     const target: JoinTarget = { kind: 'fips', peer: session.peer, secret: session.secret }
     const nextUrl = withHashParam(cleanBaseRel(), 'join', encodeJoinToken(target.peer, target.secret))
@@ -2054,7 +2107,6 @@
   async function hostOwnSession() {
     if (!bundle.spec.multiplayer || hostingOwn || (netRole === ROLE_HOST && netStatus === 'connecting')) return
     hostingOwn = true
-    void maybeRequestNotificationPermission()
     const hadClientOrNoRuntime = !runtime || !ready || netRole === ROLE_CLIENT || Boolean(worldTarget)
     const attempt = ++joinSeq
     clearSlowJoin()
@@ -2176,7 +2228,6 @@
 
   async function startHosting(): Promise<boolean> {
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return false
-    void maybeRequestNotificationPermission()
     joinSeq += 1
     clearSlowJoin()
     joinAbort?.abort()
@@ -2726,13 +2777,14 @@
       !e.ctrlKey &&
       !e.altKey &&
       !e.metaKey &&
-      $mediaIndicator.micActive &&
+      ($mediaIndicator.micActive || (inMultiplayer && voiceSpeakSetting)) &&
       micMode === 'ptt' &&
       !keyOverrides.KeyV &&
       escapeAlias !== e.code &&
       !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable], [role="textbox"]'))
     ) {
       e.preventDefault()
+      activateSessionPttOnDemand()
       setPttHeld(true)
       return
     }
@@ -3776,28 +3828,41 @@
         </div>
       {/if}
       {#if inMultiplayer}
+        {@const overlayMicActive = voiceSpeakSetting && !voicePermissionPending}
         <button
           class="utility"
-          class:voice-on={voiceSpeakSetting}
-          class:voice-hot={voiceSpeakSetting && (micMode === 'open' ? localTalking : $mediaIndicator.pttHeld)}
+          class:voice-on={overlayMicActive}
+          class:voice-hot={overlayMicActive && (micMode === 'open' ? localTalking : $mediaIndicator.pttHeld)}
           data-testid="overlay-voice-mic"
-          aria-label={voiceSpeakSetting ? 'Turn off in-game mic' : 'Turn on in-game mic'}
-          aria-pressed={voiceSpeakSetting}
-          title={voiceSpeakSetting
-            ? micMode === 'ptt'
-              ? 'Mic armed (hold V to talk) — click to disable'
-              : 'Mic live — click to mute'
-            : 'Enable in-game voice mic'}
+          aria-label={voicePermissionPending
+            ? 'Allow microphone access'
+            : voiceSpeakSetting
+              ? 'Turn off in-game mic'
+              : 'Turn on in-game mic'}
+          aria-pressed={overlayMicActive}
+          title={voicePermissionPending
+            ? 'Click to allow microphone access'
+            : voiceSpeakSetting
+              ? micMode === 'ptt'
+                ? 'Mic armed (hold V to talk) — click to disable'
+                : 'Mic live — click to mute'
+              : 'Enable in-game voice mic'}
           onclick={toggleSessionVoiceSpeak}
         >
-          <Icon name={voiceSpeakSetting ? 'mic' : 'micOff'} size={18} />
+          <Icon name={overlayMicActive ? 'mic' : 'micOff'} size={18} />
           <span class="util-label">
             <StableLabel
-              active={voiceSpeakSetting ? (micMode === 'ptt' ? 'Mic (V)' : 'Mic on') : 'Mic'}
+              active={voicePermissionPending
+                ? 'Allow mic'
+                : voiceSpeakSetting
+                  ? micMode === 'ptt'
+                    ? 'Mic (V)'
+                    : 'Mic on'
+                  : 'Mic'}
               states={overlayMicStates}
             />
           </span>
-          {#if voiceSpeakSetting}
+          {#if overlayMicActive && $mediaIndicator.micActive}
             <span
               class="overlay-mic-bars"
               class:hot={$mediaIndicator.transmitting}
@@ -3894,12 +3959,16 @@
       pointerUnlocked={wantsPointerLock && !pointerLocked}
       {windowFocused}
       {voicePlaybackBlocked}
+      {voicePttStandby}
+      {voicePermissionPending}
       onOpenOverlay={openOverlay}
       onOpenLive={() => liveRef?.open()}
       onOpenChat={() => social?.show('chat')}
       onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
       onOpenFriendRequest={() => openOverlay()}
       onMicClick={openOverlay}
+      onActivatePtt={activateSessionPttOnDemand}
+      onAllowMic={toggleSessionVoiceSpeak}
       onUnlockVoice={() => voiceEngine?.unlock()}
       {onApplyUpdate}
       {onDismissUpdate}

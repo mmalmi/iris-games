@@ -85,13 +85,36 @@ export function isAppInForeground(runtime?: NotificationRuntime): boolean {
 }
 
 let inFlightPermission: Promise<BrowserNotificationPermission> | null = null
+const permissionListeners = new Set<(perm: BrowserNotificationPermission) => void>()
+
+function emitNotificationPermission(perm: BrowserNotificationPermission) {
+  for (const listener of permissionListeners) {
+    try {
+      listener(perm)
+    } catch {
+      /* Ignore subscriber errors. */
+    }
+  }
+}
+
+export function subscribeNotificationPermission(
+  listener: (perm: BrowserNotificationPermission) => void,
+): () => void {
+  permissionListeners.add(listener)
+  return () => {
+    permissionListeners.delete(listener)
+  }
+}
 
 export async function requestNotificationPermission(
   runtime?: NotificationRuntime,
 ): Promise<BrowserNotificationPermission> {
   const Ctor = resolveNotificationCtor(runtime)
   if (!Ctor) return 'unsupported'
-  if (Ctor.permission !== 'default') return Ctor.permission
+  if (Ctor.permission !== 'default') {
+    if (!runtime) emitNotificationPermission(Ctor.permission)
+    return Ctor.permission
+  }
   const storage = runtime && 'storage' in runtime ? runtime.storage : defaultStorage()
   try {
     storage?.setItem(NOTIFICATION_PROMPTED_KEY, '1')
@@ -102,6 +125,10 @@ export async function requestNotificationPermission(
   const task = Promise.resolve()
     .then(() => Ctor.requestPermission())
     .catch(() => Ctor.permission)
+    .then((perm) => {
+      if (!runtime) emitNotificationPermission(perm)
+      return perm
+    })
   if (!runtime) {
     inFlightPermission = task
     task.finally(() => {
