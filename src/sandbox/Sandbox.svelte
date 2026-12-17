@@ -3488,9 +3488,26 @@
 
 {#snippet sessionPlayers()}
   <div class="overlay-player-row self" class:speaking={localTalking} data-testid="overlay-self">
-    {@render localPlayer()}
-    {#if localTalking}
-      <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={14} /></span>
+    {#if effectiveViewer}
+      <button
+        type="button"
+        class="peer-profile-btn"
+        onclick={() =>
+          openPlayerProfile(
+            effectiveViewer,
+            publisherLabel(effectiveViewer, $publisherDirectory.profiles.get(effectiveViewer) ?? null, account?.name),
+          )}
+      >
+        {@render localPlayer()}
+        {#if localTalking}
+          <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={14} /></span>
+        {/if}
+      </button>
+    {:else}
+      {@render localPlayer()}
+      {#if localTalking}
+        <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={14} /></span>
+      {/if}
     {/if}
     {#if netRole === ROLE_HOST && worldMode !== 'mesh'}<span class="mini-tag">Host</span>{/if}
   </div>
@@ -3930,7 +3947,14 @@
         }}
       />
       {#if !streaming}
-        <Profile bind:this={profileRef} bind:account sessionViewer={sessionViewerPubkey} {pause} />
+        <Profile
+          bind:this={profileRef}
+          bind:account
+          sessionViewer={sessionViewerPubkey}
+          {pause}
+          onViewProfile={(pk) =>
+            openPlayerProfile(pk, publisherLabel(pk, $publisherDirectory.profiles.get(pk) ?? null, account?.name))}
+        />
       {/if}
     </div>
   </div>
@@ -5017,6 +5041,15 @@
     color: #f0f2ff;
     box-shadow: none;
     backdrop-filter: none;
+  }
+  .utilities :global(button.glass.signin) {
+    background: var(--green);
+    color: #101709;
+    font-weight: 650;
+  }
+  .utilities :global(button.glass.signin:hover) {
+    background: #e2ffa3;
+    color: #101709;
   }
   .utilities .fps-toggle {
     font-weight: 650;

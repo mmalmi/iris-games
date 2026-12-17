@@ -1761,7 +1761,8 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     await expect(self).toContainText('You')
     await expect(self.locator('.pub-badge.self svg')).toBeVisible()
     await expect(guestPage.locator('button.profile')).toContainText('Bob')
-    await expect(self.getByRole('button')).toHaveCount(0)
+    await expect(self.getByTestId('overlay-add-friend')).toHaveCount(0)
+    await expect(self.getByRole('button', { name: /Bob/ })).toBeVisible()
     relay.broadcast(finalizeEvent({
       kind: 0, created_at: now + 1, tags: [],
       content: JSON.stringify({ display_name: 'Alice Updated', picture: 'https://avatars.example/alice.png', about: 'Voxel builder' }),

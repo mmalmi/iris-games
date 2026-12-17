@@ -376,7 +376,7 @@
       </label>
 
       <div class="foot">
-        <span class="hint">
+        <span class="editor-hint">
           {#if loading}
             Loading profile…
           {:else}
@@ -485,6 +485,7 @@
     box-sizing: border-box;
     width: 100%;
     min-width: 0;
+    margin: 0;
     padding: 10px 12px;
     border: 1px solid #ffffff1a;
     border-radius: 12px;
@@ -577,7 +578,7 @@
     flex-wrap: wrap;
     padding-top: 2px;
   }
-  .hint {
+  .editor-hint {
     font-size: 13px;
     color: #9da2be;
   }

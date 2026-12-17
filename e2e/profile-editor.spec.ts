@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { loadSharedLoginBundle } from './fixtures/sharedLoginBundle'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
+import { npubEncode } from 'nostr-tools/nip19'
+import { fromHex } from '@hashtree/core'
 import { BLOSSOM_AUTH_KIND } from '../src/profile-editor'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
@@ -390,4 +392,186 @@ test('signed-in publisher can edit their own profile inline from ProfileCard', a
     display_name: 'Pixel Studio',
     about: 'Updated inline from ProfileCard.',
   })
+})
+
+test('Shift+Tab overlay highlights Sign in when signed out and supports quick inline Edit profile when signed in', async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  const sk = generateSecretKey()
+  const pk = getPublicKey(sk)
+  const now = Math.floor(Date.now() / 1000)
+
+  let latestKind0: Event = finalizeEvent(
+    {
+      kind: 0,
+      created_at: now - 30,
+      tags: [],
+      content: JSON.stringify({
+        name: 'Arena Ace',
+        display_name: 'Arena Ace',
+        about: 'In-game bio',
+      }),
+    },
+    sk,
+  )
+
+  const { blocks, release, put } = await buildCatalog(
+    makeWasmFiles({ title: 'Overlay Dash', objective: 'Test Shift+Tab profile UI.' }),
+  )
+  const pkg = { ...release.package, name: 'overlay-dash' }
+  const releaseEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: now - 10,
+      tags: [['d', `haps/release/${pkg.name}/1.0.0/iris-game-v1`]],
+      content: JSON.stringify({ ...release, package: pkg }),
+    },
+    sk,
+  )
+  const cid = await put(json(releaseEvent))
+  const { payload, store } = await upload(blocks)
+  const head = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: now - 10,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Overlay Dash'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: 'Test Shift+Tab profile UI.',
+        card: cid,
+        releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    sk,
+  )
+
+  await setupSignedInContext(context, baseURL!, async (route) => {
+    const url = route.request().url()
+    const hex = url.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (!hex) return false
+    const bytes =
+      blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+      (await store.get(fromHex(hex)))
+    if (!bytes) return false
+    await route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+    return true
+  })
+
+  await page.exposeFunction(
+    '__signOverlayProfileEvent',
+    (draft: { kind: number; created_at: number; tags: string[][]; content: string }) => finalizeEvent(draft, sk),
+  )
+  await page.addInitScript((pubkey) => {
+    if (location.hostname === 'games.iris.to') {
+      Object.assign(window, {
+        nostr: {
+          getPublicKey: async () => pubkey,
+          signEvent: async (draft: unknown) =>
+            (window as unknown as { __signOverlayProfileEvent: (d: unknown) => Promise<unknown> }).__signOverlayProfileEvent(draft),
+        },
+      })
+    }
+  }, pk)
+
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) {
+      ws.close()
+      return
+    }
+    ws.onMessage((raw) => {
+      if (typeof raw !== 'string') return
+      const [type, a, b] = JSON.parse(raw)
+      if (type === 'EVENT') {
+        const ev = a as Event
+        if (verifyEvent(ev)) {
+          if (ev.kind === 0 && ev.pubkey === pk) latestKind0 = ev
+          ws.send(JSON.stringify(['OK', ev.id, true, '']))
+        }
+        return
+      }
+      if (type !== 'REQ') return
+      const subId = a as string
+      const filter = b as { kinds?: number[]; authors?: string[] }
+      if (filter.kinds?.includes(32267)) {
+        ws.send(JSON.stringify(['EVENT', subId, head]))
+      } else if (filter.kinds?.includes(0) && filter.authors?.includes(pk)) {
+        ws.send(JSON.stringify(['EVENT', subId, latestKind0]))
+      }
+      ws.send(JSON.stringify(['EOSE', subId]))
+    })
+  })
+
+  await page.goto(`${gamesOrigin}/${npubEncode(pk)}/overlay-dash/play`)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+
+  // 1. Open Shift+Tab overlay while signed out: Sign in button uses lime highlight fill.
+  await page.keyboard.press('Shift+Tab')
+  const overlayBar = page.getByTestId('iris-overlay-bar')
+  await expect(overlayBar).toBeVisible()
+  const signInBtn = overlayBar.locator('button.profile')
+  await expect(signInBtn).toHaveText('Sign in')
+  await expect(signInBtn).toHaveClass(/\bsignin\b/)
+  await expect(signInBtn).toHaveCSS('background-color', 'rgb(213, 255, 120)')
+
+  // Sign in from the overlay dialog.
+  await signInBtn.click()
+  const signInDialog = page.getByRole('dialog', { name: 'Sign in' })
+  await expect(signInDialog).toBeVisible()
+  await signInDialog.getByRole('button', { name: 'Sign in with extension', exact: true }).click()
+  await expect(signInDialog).toBeHidden()
+
+  // 2. Reopen Shift+Tab overlay: profile pill now shows display name without highlight class.
+  await page.keyboard.press('Shift+Tab')
+  await expect(overlayBar).toBeVisible()
+  await expect(signInBtn).toContainText('Arena Ace')
+  await expect(signInBtn).not.toHaveClass(/\bsignin\b/)
+
+  // 3. Open Your profile modal from Shift+Tab overlay and quick-edit inline.
+  await signInBtn.click()
+  const profileDialog = page.getByRole('dialog', { name: 'Your profile' })
+  await expect(profileDialog).toBeVisible()
+  await expect(profileDialog.getByTestId('account-view-profile')).toBeVisible()
+  await expect(profileDialog.getByTestId('account-edit-profile')).toBeVisible()
+  await profileDialog.getByTestId('account-edit-profile').click()
+
+  const editDialog = page.getByRole('dialog', { name: 'Edit profile' })
+  await expect(editDialog).toBeVisible()
+  await expect(editDialog.getByTestId('profile-editor-name')).toHaveValue('Arena Ace')
+  await editDialog.getByTestId('profile-editor-name').fill('Quake Legend')
+  await editDialog.getByTestId('profile-editor-about').fill('Edited from Shift+Tab.')
+  await editDialog.getByTestId('profile-editor-save').click()
+
+  // Returns to Your profile modal with confirmation notice and updates overlay pill live.
+  await expect(page.getByRole('dialog', { name: 'Your profile' })).toBeVisible()
+  await expect(page.getByTestId('overlay-profile-notice')).toContainText('Profile saved.')
+  expect(JSON.parse(latestKind0.content)).toMatchObject({
+    name: 'Quake Legend',
+    display_name: 'Quake Legend',
+    about: 'Edited from Shift+Tab.',
+  })
+
+  // 4. View profile opens in-game ProfileCard without leaving the game.
+  await page.getByTestId('account-view-profile').click()
+  const card = page.getByTestId('profile-card')
+  await expect(card).toBeVisible()
+  await expect(card.getByRole('heading', { name: 'Quake Legend' })).toBeVisible()
+  await expect(card.getByTestId('profile-about')).toContainText('Edited from Shift+Tab.')
+  await page.keyboard.press('Escape')
+  await expect(card).toBeHidden()
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+
+  // 5. Reopen Shift+Tab overlay at mobile width (360px): updated name visible, zero horizontal overflow.
+  await page.setViewportSize({ width: 360, height: 680 })
+  await page.keyboard.press('Shift+Tab')
+  await expect(signInBtn).toContainText('Quake Legend')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
 })
