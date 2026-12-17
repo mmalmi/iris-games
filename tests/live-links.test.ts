@@ -12,6 +12,7 @@ import {
   mediaId,
   parseWatch,
   profileUrl,
+  videoReplayUrl,
 } from '../src/live/links.ts'
 
 const key = generateSecretKey()
@@ -19,11 +20,16 @@ const room = { host: getPublicKey(key), peer: '02' + getPublicKey(generateSecret
 const uuidRoom = { host: getPublicKey(key), peer: '6dfa2dee-1c45-44bc-9ae0-e4017c328cdf' }
 const now = Math.floor(Date.now() / 1000)
 
-test('a watch link identifies a FIPS peer or public Hashtree UUID and carries no server settings', () => {
+test('a watch link uses bech32 npub, accepts legacy hex, and carries no server settings', () => {
   const secret = 'ac'.repeat(32)
   const privateRoom = { ...room, secret }
+  assert.ok(invite(uuidRoom).startsWith(`#watch=${npubEncode(uuidRoom.host)}.`))
+  assert.ok(invite(privateRoom).startsWith(`#watch=${npubEncode(privateRoom.host)}.`))
   assert.deepEqual(parseWatch(invite(privateRoom)), privateRoom)
   assert.deepEqual(parseWatch(invite(uuidRoom)), uuidRoom)
+  // Legacy 64-hex watch links remain decodable
+  assert.deepEqual(parseWatch(`#watch=${uuidRoom.host}.${uuidRoom.peer}`), uuidRoom)
+  assert.deepEqual(parseWatch(`#watch=${privateRoom.host}.${privateRoom.peer}.${secret}`), privateRoom)
   assert.equal(isHashtreeBroadcast(uuidRoom), true)
   assert.equal(isHashtreeBroadcast(room), false)
   assert.equal(isHashtreeBroadcast(privateRoom), false)
@@ -37,12 +43,20 @@ test('a watch link identifies a FIPS peer or public Hashtree UUID and carries no
   assert.throws(() => announcement(privateRoom, 'game', GAMES_SITE_URL, now, now, false))
 })
 
-test('public announcements canonicalize to games.iris.to and include games.iris.to HLS URLs without video.iris.to', () => {
-  const expectedWatch = `${GAMES_SITE_URL}/${invite(uuidRoom)}`
-  const expectedProfile = `${GAMES_SITE_URL}/#/${npubEncode(uuidRoom.host)}`
+test('public announcements use npub links, games.iris.to game URL, and video.iris.to replay URL when saving', () => {
+  const hostNpub = npubEncode(uuidRoom.host)
+  const expectedWatch = `${GAMES_SITE_URL}/#watch=${hostNpub}.${uuidRoom.peer}`
+  const expectedProfile = `${GAMES_SITE_URL}/#/${hostNpub}`
+  const expectedGameUrl = `${GAMES_SITE_URL}/${hostNpub}/pond-hop`
+  const expectedVideoReplay = `https://video.iris.to/#/${hostNpub}/${encodeURIComponent(`videos/live-${uuidRoom.peer}`)}`
   assert.equal(profileUrl(uuidRoom.host, 'http://127.0.0.1:4173'), expectedProfile)
+  assert.equal(videoReplayUrl(uuidRoom), expectedVideoReplay)
+
+  // Live-only stream (no replay saved): stays independent of video.iris.to
   const liveDraft = announcement(uuidRoom, 'Pond Hop', 'http://127.0.0.1:4173', now, now, false, {
     gatewayOrigin: GAMES_SITE_URL,
+    gameUrl: expectedGameUrl,
+    saveReplay: false,
     relayHints: ['wss://temp.iris.to/'],
   })
   assert.deepEqual(
@@ -50,16 +64,33 @@ test('public announcements canonicalize to games.iris.to and include games.iris.
     [
       ['r', expectedWatch],
       ['r', expectedProfile],
+      ['r', expectedGameUrl],
     ],
   )
   const summary = liveDraft.tags.find((t) => t[0] === 'summary')?.[1]
-  assert.equal(summary, `Watch live: ${expectedWatch}\nProfile: ${expectedProfile}`)
+  assert.equal(summary, `Play Pond Hop: ${expectedGameUrl}\nWatch live: ${expectedWatch}`)
   assert.equal(
     liveDraft.tags.find((t) => t[0] === 'streaming')?.[1],
     `${GAMES_SITE_URL}/live/${uuidRoom.host}/${uuidRoom.peer}/index.m3u8`,
   )
   assert.equal(liveDraft.tags.find((t) => t[0] === 'recording'), undefined)
   assert.ok(!JSON.stringify(liveDraft).includes('video.iris.to'))
+
+  // Saved stream: description mentions games.iris.to game URL and permanent npub video.iris.to URL,
+  // while HLS gateway stays on games.iris.to/live/*.
+  const savedLive = announcement(uuidRoom, 'Pond Hop', GAMES_SITE_URL, now, now, false, {
+    gatewayOrigin: GAMES_SITE_URL,
+    gameUrl: expectedGameUrl,
+    saveReplay: true,
+  })
+  assert.equal(
+    savedLive.tags.find((t) => t[0] === 'summary')?.[1],
+    `Play Pond Hop: ${expectedGameUrl}\nWatch: ${expectedVideoReplay}`,
+  )
+  assert.equal(
+    savedLive.tags.find((t) => t[0] === 'streaming')?.[1],
+    `${GAMES_SITE_URL}/live/${uuidRoom.host}/${uuidRoom.peer}/index.m3u8`,
+  )
 
   const endedLiveOnly = announcement(uuidRoom, 'Pond Hop', GAMES_SITE_URL, now, now + 10, true, {
     gatewayOrigin: GAMES_SITE_URL,
@@ -70,11 +101,17 @@ test('public announcements canonicalize to games.iris.to and include games.iris.
 
   const endedWithReplay = announcement(uuidRoom, 'Pond Hop', GAMES_SITE_URL, now, now + 10, true, {
     gatewayOrigin: GAMES_SITE_URL,
+    gameUrl: expectedGameUrl,
+    saveReplay: true,
     includeRecording: true,
   })
   assert.equal(
     endedWithReplay.tags.find((t) => t[0] === 'recording')?.[1],
     `${GAMES_SITE_URL}/live/${uuidRoom.host}/${uuidRoom.peer}/recording.m3u8`,
+  )
+  assert.equal(
+    endedWithReplay.tags.find((t) => t[0] === 'summary')?.[1],
+    `Play Pond Hop: ${expectedGameUrl}\nWatch: ${expectedVideoReplay}`,
   )
 })
 

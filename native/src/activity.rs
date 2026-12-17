@@ -223,6 +223,7 @@ fn stream(e: &Event, now: u64) -> Option<(String, Row)> {
         return None;
     }
     let host = e.pubkey.to_hex();
+    let host_npub = e.pubkey.to_bech32().ok()?;
     let raw = tag(e, "title").unwrap_or("");
     let title = raw.strip_suffix(" · Iris Games").unwrap_or(raw);
     let title = if label(title, 80) {
@@ -236,7 +237,7 @@ fn stream(e: &Event, now: u64) -> Option<(String, Row)> {
             kind: "stream",
             title: title.into(),
             detail: "Live now".into(),
-            url: format!("{ORIGIN}#watch={host}.{id}"),
+            url: format!("{ORIGIN}#watch={host_npub}.{id}"),
             expires: expires(e, now, LIVE_TTL)?,
             host: None,
             access: None,
@@ -716,7 +717,7 @@ mod tests {
         };
         let live = broadcast("live");
         let (room, row) = stream(&live, NOW).unwrap();
-        let url = format!("{ORIGIN}#watch={}.{id}", keys.public_key().to_hex());
+        let url = format!("{ORIGIN}#watch={}.{id}", keys.public_key().to_bech32().unwrap());
         assert_eq!(row.url, url);
         assert_eq!(row.title, "Star Catch");
         assert!(stream(&live, NOW + LIVE_TTL).is_none());
@@ -739,7 +740,7 @@ mod tests {
         assert_eq!(uuid_room, format!("30311:{}:{uuid_id}", keys.public_key().to_hex()));
         assert_eq!(
             uuid_row.url,
-            format!("{ORIGIN}#watch={}.{uuid_id}", keys.public_key().to_hex())
+            format!("{ORIGIN}#watch={}.{uuid_id}", keys.public_key().to_bech32().unwrap())
         );
         let latest = latest(vec![live, broadcast("ended")], 30311, NOW);
         assert!(latest.iter().all(|e| stream(e, NOW).is_none()));

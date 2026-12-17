@@ -26,12 +26,14 @@
   import type { StreamHudMessage } from '../OverlayAlerts.svelte'
   import { isHashtreeBroadcast, type Broadcast } from './links'
   export let game = ''
+  export let gameUrl = ''
   export let watch: Broadcast | undefined = undefined
   export let getCanvas: () => HTMLCanvasElement = () => screen
   export let pause: (value: boolean) => void = () => {}
   export let account: Account | undefined = undefined
   export let audio: MediaStream | undefined = undefined
   export let streaming = false
+  export let streamPublic = false
   export let viewers = 0
   export let unread = false
   export let showChatOverlay = true
@@ -39,6 +41,7 @@
   export let disabled = false
   export let showLabel = false
   export let onChat: ((msg: { pubkey: string; text: string }) => void) | undefined = undefined
+  export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   export let onOpenChange: ((open: boolean) => void) | undefined = undefined
   export let onFocusStream: (() => void) | undefined = undefined
   let screen: HTMLCanvasElement, videoEl: HTMLVideoElement, modal: HTMLDialogElement
@@ -53,6 +56,7 @@
     muted = true,
     copied = false,
     opened = false
+  let watchMode: 'live' | 'replay' = 'live'
   let issue = '',
     note = '',
     mediaIssue = '',
@@ -70,6 +74,7 @@
   $: syncIndicatorMicMode(micMode)
   $: micLive = micEnabled && (micMode === 'open' || $mediaIndicator.pttHeld)
   $: streaming = !!session || busy
+  $: streamPublic = Boolean(session?.isPublic)
   $: chatMessages = session
     ? rows.slice(-8).map((row) => ({
         id: row.id,
@@ -230,6 +235,7 @@
     saveReplay = false
     showChatOverlay = true
     chatMessages = []
+    watchMode = 'live'
   }
   onDestroy(() => stop())
   async function start() {
@@ -245,6 +251,7 @@
         canvas: getCanvas(),
         video: videoEl,
         game,
+        gameUrl,
         watch,
         signal,
         audio,
@@ -290,6 +297,9 @@
         notice(message) {
           if (!signal.aborted) note = message
         },
+        onModeChange(mode) {
+          if (!signal.aborted) watchMode = mode
+        },
       })
       if (!signal.aborted) session = current
     } catch (error) {
@@ -319,7 +329,7 @@
   <section class="theater">
     <div class="top">
       <a href={gameLibrary}><Icon name="back" /> Games</a>
-      {#if playing}<div class="badge">Live</div>{/if}
+      {#if playing}<div class="badge" class:replay={watchMode === 'replay'}>{watchMode === 'replay' ? 'Replay' : 'Live'}</div>{/if}
       {#if !streaming}<Profile bind:account />
       {:else}<button class="secondary" onclick={() => stop()}>Leave</button>{/if}
     </div>
@@ -371,7 +381,7 @@
         >
       {/if}
     </div>
-    {#if session}<aside><Chat bind:this={chat} {rows} {session} /></aside>{/if}
+    {#if session}<aside><Chat bind:this={chat} {rows} {session} {onOpenProfile} /></aside>{/if}
   </section>
 {:else}
   <button
@@ -480,7 +490,7 @@
       {/if}
       {#if mediaIssue}<p class="media-err" role="alert">{mediaIssue}</p>{/if}
       {#if note}<p role="status">{note}</p>{/if}
-      <div class="thread"><Chat bind:this={chat} {session} {rows} /></div>
+      <div class="thread"><Chat bind:this={chat} {session} {rows} {onOpenProfile} /></div>
       <button class="wide end" onclick={() => stop()}>End stream</button>
     {:else}
       <div class="options">
@@ -609,6 +619,9 @@
     display: inline-flex;
     vertical-align: middle;
     text-transform: uppercase;
+  }
+  .badge.replay {
+    background: #2b3556 !important;
   }
   .studio h2 {
     display: flex;

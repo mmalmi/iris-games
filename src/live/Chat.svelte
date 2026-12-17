@@ -5,8 +5,18 @@
   import type { ExchangeRateSnapshot } from '@iris/svelte-ui/exchangeRates'
   import { formatTipBadge, resolveLightningEndpoint } from '@iris/svelte-ui/tips'
   import { formatChatIso, formatChatTime, formatChatTooltip } from '../chat-time'
+  import { profileHash, profilePath } from '../haps-address'
   import { coolName, publisherLabel } from '../profile-name'
-  import { fetchPublisherContext, publisherDirectory, watchPublishers } from '../publisher-directory'
+  import Publisher from '../Publisher.svelte'
+  import {
+    ensureGraph,
+    fetchPublisherContext,
+    publisherDirectory,
+    relationshipFor,
+    watchPublishers,
+  } from '../publisher-directory'
+  import { usesPathRoutes } from '../site-links'
+  import { userRelations } from '../user-relations'
   import {
     createGamesTipSigner,
     gamesSharedWallet,
@@ -20,6 +30,7 @@
 
   export let session: Session
   export let rows: Row[]
+  export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   let draft = '',
     busy = false,
     error = ''
@@ -40,17 +51,48 @@
   $: hasTipRows = rows.some((row) => Boolean(row.tip))
   $: tipSigner = createGamesTipSigner(session.me)
 
-  let hostFetchAbort: AbortController | null = null
-  $: if (session.isPublic && hostPubkey) {
-    hostFetchAbort?.abort()
-    hostFetchAbort = new AbortController()
-    watchPublishers([hostPubkey])
-    void fetchPublisherContext([hostPubkey], hostFetchAbort.signal).catch(() => {})
+  let authorsKey = ''
+  let authorsFetchAbort: AbortController | null = null
+  $: if (session.isPublic) {
+    const pubkeys = [
+      ...new Set([
+        ...(hostPubkey ? [hostPubkey] : []),
+        ...rows.map((r) => (r.tip?.anonymous ? '' : r.pubkey)).filter(Boolean),
+      ]),
+    ]
+    const nextKey = pubkeys.join(',')
+    if (nextKey !== authorsKey) {
+      authorsKey = nextKey
+      authorsFetchAbort?.abort()
+      if (pubkeys.length) {
+        authorsFetchAbort = new AbortController()
+        watchPublishers(pubkeys)
+        void ensureGraph()
+        void fetchPublisherContext(pubkeys, authorsFetchAbort.signal, { includeViewerLists: false }).catch(
+          () => {},
+        )
+      }
+    }
+  } else if (authorsFetchAbort) {
+    authorsFetchAbort.abort()
+    authorsFetchAbort = null
+    authorsKey = ''
   }
 
   onDestroy(() => {
-    hostFetchAbort?.abort()
+    authorsFetchAbort?.abort()
   })
+
+  function authorProfileHref(pubkey: string): string {
+    return usesPathRoutes() ? profilePath({ author: pubkey }) : profileHash({ author: pubkey })
+  }
+
+  function handleAuthorClick(event: MouseEvent, pubkey: string, fallback: string) {
+    if (!onOpenProfile) return
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+    event.preventDefault()
+    onOpenProfile(pubkey, fallback)
+  }
 
   $: if ((tipOpen || hasTipRows) && (!tipRates || tipRates.stale)) {
     void loadGamesExchangeRates().then((next) => {
@@ -121,9 +163,29 @@
       {@const timeTitle = formatChatTooltip(createdAtMs)}
       {#if row.tip}
         {@const badge = formatTipBadge(row.tip.amountSats, 'USD', tipRates)}
+        {@const tipAuthor = !row.tip.anonymous && row.pubkey ? row.pubkey : ''}
         <div class="message tip" data-testid="stream-chat-tip" title={timeTitle || undefined}>
           <div class="tip-head">
-            <b>{senderLabel(row)}</b>
+            {#if tipAuthor}
+              <a
+                class="user-row"
+                href={authorProfileHref(tipAuthor)}
+                data-testid="stream-chat-user-row"
+                onclick={(e) => handleAuthorClick(e, tipAuthor, senderLabel(row))}
+              >
+                <Publisher
+                  pubkey={tipAuthor}
+                  profile={$publisherDirectory.profiles.get(tipAuthor)}
+                  relationship={relationshipFor($publisherDirectory, tipAuthor)}
+                  own={tipAuthor === session.me}
+                  favorite={$userRelations.favorites.has(tipAuthor)}
+                  suffix={tipAuthor === session.room.host && tipAuthor !== session.me ? 'Host' : ''}
+                  size={20}
+                />
+              </a>
+            {:else}
+              <b>{senderLabel(row)}</b>
+            {/if}
             <div class="tip-meta">
               {#if timeLabel}
                 <time class="msg-time" datetime={formatChatIso(createdAtMs)} title={timeTitle || undefined}
@@ -142,17 +204,39 @@
         </div>
       {:else}
         <div class="message" title={timeTitle || undefined}>
-          <div class="message-line">
-            <div class="message-body">
+          {#if row.pubkey}
+            <a
+              class="user-row"
+              href={authorProfileHref(row.pubkey)}
+              data-testid="stream-chat-user-row"
+              onclick={(e) => handleAuthorClick(e, row.pubkey, senderLabel(row))}
+            >
+              <Publisher
+                pubkey={row.pubkey}
+                profile={$publisherDirectory.profiles.get(row.pubkey)}
+                relationship={relationshipFor($publisherDirectory, row.pubkey)}
+                own={row.pubkey === session.me}
+                favorite={$userRelations.favorites.has(row.pubkey)}
+                suffix={row.pubkey === session.room.host && row.pubkey !== session.me ? 'Host' : ''}
+                size={20}
+              />
+              {#if timeLabel}
+                <time class="msg-time" datetime={formatChatIso(createdAtMs)} title={timeTitle || undefined}
+                  >{timeLabel}</time
+                >
+              {/if}
+            </a>
+          {:else}
+            <div class="user-row static">
               <b>{senderLabel(row)}</b>
-              <bdi>{row.text}</bdi>
+              {#if timeLabel}
+                <time class="msg-time" datetime={formatChatIso(createdAtMs)} title={timeTitle || undefined}
+                  >{timeLabel}</time
+                >
+              {/if}
             </div>
-            {#if timeLabel}
-              <time class="msg-time" datetime={formatChatIso(createdAtMs)} title={timeTitle || undefined}
-                >{timeLabel}</time
-              >
-            {/if}
-          </div>
+          {/if}
+          <bdi class="message-text">{row.text}</bdi>
           <div class="reactions">
             {#each row.reactions as choice}
               <button
@@ -245,15 +329,43 @@
     overflow-wrap: anywhere;
     line-height: 1.4;
   }
-  .message-line {
+  .user-row {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
-    gap: 10px;
-  }
-  .message-body {
+    gap: 8px;
+    width: 100%;
     min-width: 0;
+    padding: 3px 6px;
+    margin: -3px -6px 3px;
+    border-radius: 9px;
+    color: inherit;
+    text-decoration: none;
+    transition: background 140ms ease;
+  }
+  a.user-row:hover {
+    background: #ffffff12;
+  }
+  a.user-row:focus-visible {
+    outline: 2px solid var(--green);
+    outline-offset: 1px;
+  }
+  .user-row :global(.publisher) {
     flex: 1;
+    min-width: 0;
+    font-size: 13.5px;
+    font-weight: 620;
+    color: #d5ff78;
+    --pub-ring: #181a2b;
+  }
+  .message-text {
+    display: block;
+    padding-left: 27px;
+  }
+  .tip-head .user-row {
+    width: auto;
+    flex: 1;
+    margin: -3px 0 -3px -6px;
   }
   .msg-time {
     flex: none;

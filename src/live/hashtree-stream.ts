@@ -41,9 +41,12 @@ import type { Signer } from './chat.ts'
 import {
   address,
   announcement,
+  canonicalGameUrl,
   GAMES_SITE_URL,
   invite,
   isFipsPeerId,
+  streamDescription,
+  videoReplayUrl,
   type Broadcast,
 } from './links.ts'
 import { computePipLayout, type PipLayout } from './media.ts'
@@ -484,6 +487,7 @@ export interface HashtreeBroadcastHandle {
 export async function startHashtreeBroadcast(options: {
   room: Broadcast
   game: string
+  gameUrl?: string
   signer: Signer
   canvas: HTMLCanvasElement
   audio?: MediaStream
@@ -496,7 +500,7 @@ export async function startHashtreeBroadcast(options: {
   notice(message: string): void
   ended(message: string): void
 }): Promise<HashtreeBroadcastHandle> {
-  const { room, game, signer, canvas, saveReplay, relays, signal } = options
+  const { room, game, gameUrl, signer, canvas, saveReplay, relays, signal } = options
   signal.throwIfAborted()
   const treeName = liveTreeName(room.peer)
   const relayHints = normalizePublicRelayHints(relays)
@@ -573,6 +577,8 @@ export async function startHashtreeBroadcast(options: {
     const draft = announcement(room, game, GAMES_SITE_URL, startedSec, lastActivityAt, ended, {
       gatewayOrigin: opts?.gateway,
       includeRecording: opts?.includeRecording ?? false,
+      saveReplay,
+      gameUrl,
       relayHints,
     })
     const event = await signer.signEvent(draft)
@@ -597,13 +603,17 @@ export async function startHashtreeBroadcast(options: {
 
   async function publishReplayEvent(stopResult: BroadcastStopResult): Promise<void> {
     const watchUrl = `${GAMES_SITE_URL}/${invite(room)}`
+    const replayUrl = videoReplayUrl(room)
+    const gameLink = canonicalGameUrl(gameUrl, GAMES_SITE_URL)
     const durationSec = Math.max(1, Math.round(stopResult.durationMs / 1000))
     const tags: string[][] = [
       ['d', treeName],
       ['title', `${game} · Iris Games`],
       ['published_at', String(nowSec())],
       ['duration', String(durationSec)],
+      ['r', replayUrl],
       ['r', watchUrl],
+      ...(gameLink !== GAMES_SITE_URL ? [['r', gameLink]] : []),
       ['t', 'gaming'],
       ['t', 'iris-games'],
     ]
@@ -617,7 +627,11 @@ export async function startHashtreeBroadcast(options: {
     const event = await signer.signEvent({
       kind: NIP71_VIDEO_KIND,
       created_at: nowSec(),
-      content: `${game} live replay on ${GAMES_SITE_URL}`,
+      content: streamDescription(room, game, GAMES_SITE_URL, {
+        gameUrl,
+        saveReplay: true,
+        includeRecording: true,
+      }),
       tags,
     })
     if (event.pubkey !== room.host) return
@@ -632,7 +646,10 @@ export async function startHashtreeBroadcast(options: {
       tree,
       id: room.peer,
       title: `${game} · Iris Games`,
-      description: `Watch live: ${GAMES_SITE_URL}/${invite(room)}`,
+      description: streamDescription(room, game, GAMES_SITE_URL, {
+        gameUrl,
+        saveReplay,
+      }),
       activityAddress: address(room),
       input: media.stream,
       getPreview: () => media.compositeCanvas,
@@ -724,9 +741,15 @@ export async function startHashtreeBroadcast(options: {
           }).catch(() => {})
         }
       } finally {
-        registerLiveStreamBlockProvider(null)
         media.close()
-        buffer.clear()
+        // When a replay is saved without Blossom (pure P2P / local mode), keep serving the
+        // finalized archive blocks until a newer stream starts or the page closes.
+        if (saveReplay && !storage) {
+          /* keep buffer registered for P2P replay readers */
+        } else {
+          registerLiveStreamBlockProvider(null)
+          buffer.clear()
+        }
       }
     })()
     return stopping
@@ -821,6 +844,7 @@ export async function startHashtreeWatch(options: {
   ready(): void
   ended(message: string): void
   notice(message: string): void
+  onModeChange?(mode: 'live' | 'replay'): void
 }): Promise<HashtreeWatchHandle> {
   const { room, video, relays, signal } = options
   signal.throwIfAborted()
@@ -843,6 +867,7 @@ export async function startHashtreeWatch(options: {
   let latestActivityEvent: { id: string; created_at: number; status?: string; streaming?: string; recording?: string } | undefined
   let usingNativeHls = false
   let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let endedGraceTimer: ReturnType<typeof setTimeout> | undefined
   let inspectionSeq = 0
 
   video.muted = muted
@@ -871,12 +896,17 @@ export async function startHashtreeWatch(options: {
     }
   }
 
-  function tryNativeHlsFallback(): boolean {
-    const hlsUrl = latestActivityEvent?.streaming || latestActivityEvent?.recording
+  function tryNativeHlsFallback(preferRecording = false): boolean {
+    const fallbackFile = preferRecording || currentSnapshot?.live === false ? 'recording.m3u8' : 'index.m3u8'
+    const hlsUrl =
+      latestActivityEvent?.streaming ||
+      latestActivityEvent?.recording ||
+      `${expectedHlsPrefix}${fallbackFile}`
     if (!hlsUrl || !hlsUrl.startsWith(expectedHlsPrefix)) return false
     if (!video.canPlayType('application/vnd.apple.mpegurl')) return false
     disposePlayback()
     usingNativeHls = true
+    options.onModeChange?.(hlsUrl.endsWith('/recording.m3u8') ? 'replay' : 'live')
     video.src = hlsUrl
     video.muted = muted
     void video.play().catch(() => {})
@@ -884,9 +914,10 @@ export async function startHashtreeWatch(options: {
   }
 
   function startMsePlayback(snapshot: LiveVideoSnapshot, resumeAt?: number) {
+    options.onModeChange?.(snapshot.live ? 'live' : 'replay')
     const Source = mediaSourceFor(snapshot.mimeType)
     if (!Source) {
-      if (!tryNativeHlsFallback()) {
+      if (!tryNativeHlsFallback(!snapshot.live)) {
         options.notice('Waiting for compatible stream format…')
       }
       return
@@ -894,10 +925,14 @@ export async function startHashtreeWatch(options: {
     disposePlayback()
     const gen = playbackGeneration
     const readRange = playbackRangeReader(readStore, () => !closed && gen === playbackGeneration)
+    // For ended replays opened fresh (resumeAt === undefined), start from 0:00
+    // rather than jumping to the last live join point near EOF.
     const joinSnapshot =
       resumeAt !== undefined && snapshot.dvr
         ? { ...snapshot, join: joinAtTime(snapshot.dvr, resumeAt) }
-        : snapshot
+        : snapshot.live
+          ? snapshot
+          : { ...snapshot, join: undefined }
     playback = new LiveVideoPlayback(
       Source,
       joinSnapshot,
@@ -905,7 +940,7 @@ export async function startHashtreeWatch(options: {
       () => video,
       () => {
         if (closed || gen !== playbackGeneration) return
-        if (!tryNativeHlsFallback()) {
+        if (!tryNativeHlsFallback(!snapshot.live)) {
           options.notice('Stream playback interrupted. Retrying…')
         }
       },
@@ -924,6 +959,8 @@ export async function startHashtreeWatch(options: {
 
   function applySnapshot(snapshot: LiveVideoSnapshot) {
     if (closed) return
+    clearTimeout(endedGraceTimer)
+    endedGraceTimer = undefined
     currentSnapshot = snapshot
     if (playback && !usingNativeHls) {
       playback.update(snapshot)
@@ -1006,14 +1043,28 @@ export async function startHashtreeWatch(options: {
     latestActivityEvent = { id: event.id, created_at: event.created_at, status, streaming, recording }
 
     if (status === 'ended' && !recording) {
-      options.ended('Stream ended')
+      // Wait briefly for any saved 30064 replay root before declaring the stream ended
+      // (a replay can exist in Hashtree even when HLS gateway recording URL is unset).
+      if (currentSnapshot && !currentSnapshot.live) return
+      clearTimeout(endedGraceTimer)
+      endedGraceTimer = setTimeout(() => {
+        if (closed) return
+        if (currentSnapshot && !currentSnapshot.live) return
+        if (!latestRootEvent || currentSnapshot?.live) {
+          options.ended('Stream ended')
+        }
+      }, currentSnapshot?.live ? 500 : 2500)
       return
     }
-    if (!playback && !usingNativeHls && streaming && !currentSnapshot) {
-      // If MSE snapshot hasn't arrived yet and browser has native HLS (Safari), keep MSE preferred
-      // once root arrives, or play HLS immediately if no MSE codec is supported.
-      if (!mediaSourceFor('video/webm;codecs=vp8') && !mediaSourceFor('video/mp4;codecs=avc1.42E01E')) {
-        tryNativeHlsFallback()
+    if (!playback && !usingNativeHls && (streaming || recording)) {
+      const preferRec = !streaming && Boolean(recording)
+      if (
+        (currentSnapshot && !mediaSourceFor(currentSnapshot.mimeType)) ||
+        (!currentSnapshot &&
+          !mediaSourceFor('video/webm;codecs=vp8') &&
+          !mediaSourceFor('video/mp4;codecs=avc1.42E01E'))
+      ) {
+        tryNativeHlsFallback(preferRec)
       }
     }
   }
@@ -1045,6 +1096,8 @@ export async function startHashtreeWatch(options: {
     closed = true
     clearTimeout(retryTimer)
     retryTimer = undefined
+    clearTimeout(endedGraceTimer)
+    endedGraceTimer = undefined
     sub.close()
     video.removeEventListener('loadeddata', markReady)
     video.removeEventListener('playing', markReady)

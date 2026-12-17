@@ -39,13 +39,21 @@
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
   import StableLabel from './StableLabel.svelte'
-  import { appAssetPath } from './site-links'
+  import { appAssetPath, usesPathRoutes } from './site-links'
   import { friendChatStore } from './friend-chat'
   import { gamePersonal } from './game-linear-store'
+  import { profileHash, profilePath } from './haps-address'
   import { mediaIndicator, setPttHeld } from './media-devices'
   import Publisher from './Publisher.svelte'
-  import { coolName } from './profile-name'
-  import { fetchPublisherContext, publisherDirectory, watchPublishers } from './publisher-directory'
+  import { coolName, publisherLabel } from './profile-name'
+  import {
+    ensureGraph,
+    fetchPublisherContext,
+    publisherDirectory,
+    relationshipFor,
+    watchPublishers,
+  } from './publisher-directory'
+  import { userRelations } from './user-relations'
 
   interface ToastItem {
     id: number
@@ -67,6 +75,7 @@
   export let hudChatMessages: readonly HudChatMessage[] = []
   export let ready = true
   export let streaming = false
+  export let streamPublic = false
   export let viewers = 0
   export let streamUnread = false
   export let streamChatOverlay = true
@@ -86,6 +95,7 @@
   export let onOpenLive: () => void = () => {}
   export let onOpenLiveChat: () => void = () => {}
   export let onCloseStreamChat: () => void = () => {}
+  export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   export let onOpenChat: () => void = () => {}
   export let onOpenFriends: (pubkey?: string) => void = () => {}
   export let onOpenFriendRequest: (pubkey?: string) => void = () => {}
@@ -140,6 +150,39 @@
     } else {
       streamChatQuiet = true
     }
+  }
+
+  let lastStreamAuthorKey = ''
+  $: if (streamPublic) {
+    const authors = [
+      ...new Set(visibleStreamChat.map((line) => (line.anonymous ? '' : line.pubkey || '')).filter(Boolean)),
+    ]
+    const key = authors.join(',')
+    if (key !== lastStreamAuthorKey) {
+      lastStreamAuthorKey = key
+      if (authors.length) {
+        watchPublishers(authors)
+        void ensureGraph()
+        void fetchPublisherContext(authors, AbortSignal.timeout(4500), { includeViewerLists: false }).catch(
+          () => {},
+        )
+      }
+    }
+  } else {
+    lastStreamAuthorKey = ''
+  }
+
+  function streamProfileHref(pubkey: string): string {
+    return usesPathRoutes() ? profilePath({ author: pubkey }) : profileHash({ author: pubkey })
+  }
+
+  function handleStreamAuthorClick(event: MouseEvent, line: StreamHudMessage) {
+    if (pointerLocked || !line.pubkey || line.anonymous) return
+    if (!onOpenProfile) return
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+    event.preventDefault()
+    const profile = $publisherDirectory.profiles.get(line.pubkey) ?? null
+    onOpenProfile(line.pubkey, publisherLabel(line.pubkey, profile))
   }
 
   function streamSenderName(line: StreamHudMessage): string {
@@ -624,31 +667,57 @@
           </button>
         </div>
         {#if visibleStreamChat.length > 0}
-          <button
-            type="button"
-            class="stream-hud-body"
-            tabindex="-1"
-            disabled={pointerLocked}
-            aria-label="Reply in stream chat"
-            onclick={onOpenLiveChat}
-          >
-            <div class="hud-chat-lines" aria-live="polite">
+          <div class="stream-hud-body" aria-live="polite">
+            <div class="hud-chat-lines">
               {#each visibleStreamChat as line (line.id)}
-                <div
-                  class="hud-chat-line"
-                  class:mine={line.mine}
-                  class:tip={Boolean(line.tipSats)}
-                  data-testid="stream-hud-chat-line"
-                >
-                  <strong dir="auto">{streamSenderName(line)}</strong>
-                  {#if line.tipSats}
-                    <span class="stream-hud-tip">⚡ {line.tipSats.toLocaleString()}</span>
-                  {/if}
-                  {#if line.text}<span dir="auto">{line.text}</span>{/if}
-                </div>
+                {#if line.pubkey && !line.anonymous}
+                  <a
+                    class="stream-hud-line-row"
+                    class:mine={line.mine}
+                    class:tip={Boolean(line.tipSats)}
+                    href={streamProfileHref(line.pubkey)}
+                    tabindex="-1"
+                    data-testid="stream-hud-chat-line"
+                    onclick={(e) => handleStreamAuthorClick(e, line)}
+                  >
+                    <Publisher
+                      pubkey={line.pubkey}
+                      profile={$publisherDirectory.profiles.get(line.pubkey)}
+                      relationship={relationshipFor($publisherDirectory, line.pubkey)}
+                      own={Boolean(line.mine)}
+                      favorite={$userRelations.favorites.has(line.pubkey)}
+                      suffix={line.isHost && !line.mine ? 'Host' : ''}
+                      size={18}
+                    />
+                    <span class="stream-hud-line-msg">
+                      {#if line.tipSats}
+                        <span class="stream-hud-tip">⚡ {line.tipSats.toLocaleString()}</span>
+                      {/if}
+                      {#if line.text}<span dir="auto">{line.text}</span>{/if}
+                    </span>
+                  </a>
+                {:else}
+                  <button
+                    type="button"
+                    class="stream-hud-line-row"
+                    class:tip={Boolean(line.tipSats)}
+                    tabindex="-1"
+                    disabled={pointerLocked}
+                    data-testid="stream-hud-chat-line"
+                    onclick={onOpenLiveChat}
+                  >
+                    <strong dir="auto">{streamSenderName(line)}</strong>
+                    <span class="stream-hud-line-msg">
+                      {#if line.tipSats}
+                        <span class="stream-hud-tip">⚡ {line.tipSats.toLocaleString()}</span>
+                      {/if}
+                      {#if line.text}<span dir="auto">{line.text}</span>{/if}
+                    </span>
+                  </button>
+                {/if}
               {/each}
             </div>
-          </button>
+          </div>
         {/if}
       </div>
     {/if}
@@ -1216,6 +1285,54 @@
     width: 100%;
     text-align: left;
   }
+  .stream-hud-line-row {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    width: 100%;
+    padding: 4px 6px;
+    margin: 0 -6px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: #e6ebff;
+    font: inherit;
+    font-size: 12.5px;
+    line-height: 1.35;
+    text-align: left;
+    text-decoration: none;
+    cursor: pointer;
+    box-shadow: none;
+    height: auto;
+    min-height: 0;
+    transition: background 140ms ease;
+  }
+  .stream-hud-line-row:hover {
+    background: #ffffff14;
+  }
+  .stream-hud-line-row :global(.publisher) {
+    font-size: 12px;
+    font-weight: 620;
+    color: #d5ff78;
+    --pub-ring: #10152a;
+  }
+  .stream-hud-line-row.mine :global(.publisher) {
+    color: #ffffff;
+  }
+  .stream-hud-line-row.tip :global(.publisher) {
+    color: #fbbf24;
+  }
+  .stream-hud-line-msg {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    padding-left: 25px;
+    color: #dce2f8;
+  }
   .stream-hud-tip {
     display: inline-flex;
     align-items: center;
@@ -1226,9 +1343,6 @@
     color: #fbbf24;
     font-size: 11px;
     font-weight: 700;
-  }
-  .hud-chat-line.tip strong {
-    color: #fbbf24;
   }
   @keyframes fade-in {
     from {
