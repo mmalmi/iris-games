@@ -296,8 +296,9 @@ unsafe extern "C" fn ig_status(game: *mut Game, players: bool) -> Text {
     let status = guard(|| {
         let game = unsafe { &*game };
         Ok(game.player.status().map_or(Value::Null, |s| {
-            let invite = (s.connected && (s.world || s.role == 1) && !s.invite.is_empty())
-                .then(|| format_share_invite(game.link.as_deref().unwrap_or_default(), &s.invite));
+            let invite = s
+                .shareable_invite()
+                .map(|inv| format_share_invite(game.link.as_deref().unwrap_or_default(), inv));
             json!({
                 "connected":s.connected, "players":1 + s.peer_count.max(s.peers.len() as u32),
                 "playerRows":players.then(|| game.player.players()),

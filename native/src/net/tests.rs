@@ -95,6 +95,63 @@ fn rejects_malformed_invites_without_connecting() {
 }
 
 #[test]
+fn shareable_invite_covers_connected_host_guest_and_world() {
+    let base = Status {
+        role: 2,
+        peer_id: 1,
+        peer_count: 1,
+        max_players: 8,
+        access: "link".into(),
+        listed: false,
+        world: false,
+        world_mode: String::new(),
+        connected: false,
+        seed: 1337,
+        invite: "#join=test-token".into(),
+        detail: "Connecting…".into(),
+        rtt_ms: None,
+        direct: None,
+        peers: Vec::new(),
+        speaking_peers: Vec::new(),
+        chat_seq: 0,
+        error: None,
+    };
+    assert_eq!(base.shareable_invite(), None);
+
+    let guest_connected = Status {
+        connected: true,
+        ..base.clone()
+    };
+    assert_eq!(guest_connected.shareable_invite(), Some("#join=test-token"));
+
+    let host_connected = Status {
+        role: 1,
+        connected: true,
+        ..base.clone()
+    };
+    assert_eq!(host_connected.shareable_invite(), Some("#join=test-token"));
+
+    let world_connected = Status {
+        role: 3,
+        world: true,
+        connected: true,
+        invite: "#world=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        ..base.clone()
+    };
+    assert_eq!(
+        world_connected.shareable_invite(),
+        Some("#world=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    );
+
+    let empty_invite = Status {
+        connected: true,
+        invite: String::new(),
+        ..base
+    };
+    assert_eq!(empty_invite.shareable_invite(), None);
+}
+
+#[test]
 fn native_udp_round_trip() {
     fn loopback_udp(addr: &str) -> Config {
         let mut config = base_config();
@@ -123,6 +180,8 @@ fn native_udp_round_trip() {
         .push(PeerConfig::for_peer_with_address(key, "udp", addr));
     let mut client = Session::start(0, Some(&link), config).unwrap();
     wait(|| joined(&client) && joined(&host));
+    assert_eq!(host.status().shareable_invite(), Some(link.as_str()));
+    assert_eq!(client.status().shareable_invite(), Some(link.as_str()));
     assert_eq!(client.status().seed, SEED);
     assert_eq!(client.status().peer_id, 1);
     assert_eq!(next(&mut host), [1, 0, 1, 0, 0, 0, 0, 0]);

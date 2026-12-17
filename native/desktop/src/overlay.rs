@@ -1019,8 +1019,16 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 "T",
             ));
         }
-        if status.is_some_and(|s| s.connected && (s.world || s.role == 1)) {
-            actions.push((Action::Copy, "Copy invite", "F3"));
+        if let Some(s) = status.filter(|s| s.shareable_invite().is_some()) {
+            actions.push((
+                Action::Copy,
+                if s.world {
+                    "Copy world link"
+                } else {
+                    "Copy invite"
+                },
+                "F3",
+            ));
         }
         if game.multiplayer {
             actions.push((
@@ -1380,9 +1388,14 @@ impl Game {
 
     pub fn copy_invite(&mut self, video: &sdl3::VideoSubsystem) {
         if let Some(link) = self.invite() {
+            let world = self.player.status().is_some_and(|s| s.world);
             self.ui
                 .toast(if video.clipboard().set_clipboard_text(&link).is_ok() {
-                    "Invite copied"
+                    if world {
+                        "World link copied"
+                    } else {
+                        "Invite copied"
+                    }
                 } else {
                     "Couldn't copy invite"
                 });
@@ -1747,6 +1760,132 @@ mod tests {
             Some(Action::Page(Page::Multiplayer))
         );
         assert_eq!(game.ui.event(&press(Button::East)), Some(Action::Resume));
+        Ok(())
+    }
+
+    #[test]
+    fn guest_overlay_exposes_copy_invite_only_while_connected() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut lib = Library::new(home.path().join("library"), true)?;
+        let launch = lib.play(0, "")?.unwrap();
+        let ui = Overlay::new(&launch.package.manifest);
+        let mut game = Game {
+            id: launch.package.id.clone(),
+            title: "Local game".into(),
+            link: "https://games.iris.to/".into(),
+            mode: String::new(),
+            player: Player::new(launch.package, home.path(), "")?,
+            audio: None,
+            _sleep_guard: None,
+            start_audio: false,
+            capture: true,
+            multiplayer: true,
+            input: Default::default(),
+            frame: Frame::default(),
+            ui,
+            observed_at: None,
+            last_notice: None,
+            last_count: None,
+            last: Instant::now(),
+            elapsed: 0.,
+            fps_start: None,
+            fps_frames: 0,
+            fps: 0,
+        };
+        let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
+        let guest_status = Status {
+            role: 2,
+            peer_id: 1,
+            peer_count: 1,
+            max_players: 8,
+            access: "link".into(),
+            listed: false,
+            world: false,
+            world_mode: String::new(),
+            connected: true,
+            seed: 42,
+            invite: "#join=test-token".into(),
+            detail: "Connected".into(),
+            rtt_ms: None,
+            direct: None,
+            peers: Vec::new(),
+            speaking_peers: Vec::new(),
+            chat_seq: 0,
+            error: None,
+        };
+        game.overlay(Page::Menu);
+        game.frame.clear();
+        draw(
+            &mut game,
+            &lib,
+            (1024, 680),
+            &font,
+            HudContext {
+                status: Some(&guest_status),
+                fullscreen: false,
+                focused: true,
+                locked: false,
+                voice: VoiceSnapshot::default(),
+                voice_error: None,
+            },
+        );
+        assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Copy));
+        assert!(
+            game.frame
+                .hud
+                .iter()
+                .any(|h| matches!(h, Hud::Text { text, .. } if text == "Copy invite"))
+        );
+
+        let disconnected_guest = Status {
+            connected: false,
+            ..guest_status.clone()
+        };
+        game.frame.clear();
+        draw(
+            &mut game,
+            &lib,
+            (1024, 680),
+            &font,
+            HudContext {
+                status: Some(&disconnected_guest),
+                fullscreen: false,
+                focused: true,
+                locked: false,
+                voice: VoiceSnapshot::default(),
+                voice_error: None,
+            },
+        );
+        assert!(!game.ui.hits.iter().any(|(id, _)| *id == Action::Copy));
+
+        let world_status = Status {
+            role: 3,
+            world: true,
+            invite: "#world=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ..guest_status
+        };
+        game.frame.clear();
+        draw(
+            &mut game,
+            &lib,
+            (1024, 680),
+            &font,
+            HudContext {
+                status: Some(&world_status),
+                fullscreen: false,
+                focused: true,
+                locked: false,
+                voice: VoiceSnapshot::default(),
+                voice_error: None,
+            },
+        );
+        assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Copy));
+        assert!(
+            game.frame
+                .hud
+                .iter()
+                .any(|h| matches!(h, Hud::Text { text, .. } if text == "Copy world link"))
+        );
         Ok(())
     }
 }

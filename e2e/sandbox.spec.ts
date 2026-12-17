@@ -1017,8 +1017,30 @@ test('follows-only FIPS session publishes open lobby, admits followed peer and r
     await expect(friendCanvas).toHaveAttribute('data-net', 'connected')
     await expect(hostCanvas).toHaveAttribute('data-peers', '1')
 
-    // 3. Unfollowed stranger tries the exact same invite link and is rejected cleanly.
-    await strangerPage.goto(inviteUrl)
+    // 2b. Connected guest can also share the session link in-app (overlay, Session modal, Invite dialog, Friends).
+    await friendPage.keyboard.press('Shift+Tab')
+    await expect(friendPage.getByRole('button', { name: 'Copy invite' })).toBeVisible()
+    await friendPage.getByRole('button', { name: 'Session', exact: true }).click()
+    const friendSessionDialog = friendPage.getByRole('dialog', { name: 'Multiplayer' })
+    const guestSessionInvite = friendSessionDialog.getByLabel('Invite link')
+    await expect(guestSessionInvite).toHaveValue(inviteUrl)
+    await expect(friendSessionDialog.getByRole('button', { name: 'Copy invite' })).toBeVisible()
+    const sharedByGuestUrl = await guestSessionInvite.inputValue()
+    await friendSessionDialog.getByRole('button', { name: 'Close' }).click()
+    await friendPage.keyboard.press('Shift+Tab')
+    await friendPage.getByRole('button', { name: 'Invite', exact: true }).click()
+    const friendInviteDialog = friendPage.getByRole('dialog', { name: 'Invite' })
+    await expect(friendInviteDialog).toContainText('Anyone with access can use this link to join this')
+    await expect(friendInviteDialog).not.toContainText('Ask the host')
+    await expect(friendInviteDialog.getByLabel('Invite link')).toHaveValue(inviteUrl)
+    await friendInviteDialog.getByRole('button', { name: /^Friends/ }).click()
+    const friendFriendsDialog = friendPage.getByRole('dialog', { name: 'Friends' })
+    await friendFriendsDialog.getByText('Share session invite', { exact: true }).click()
+    await expect(friendFriendsDialog.getByLabel('Invite link')).toHaveValue(inviteUrl)
+    await friendFriendsDialog.getByRole('button', { name: 'Close' }).click()
+
+    // 3. Unfollowed stranger tries the link shared by the guest and is still rejected by the host.
+    await strangerPage.goto(sharedByGuestUrl)
     await expect(strangerPage.getByRole('alert')).toContainText('people the host follows', { timeout: 15000 })
     await expect(hostCanvas).toHaveAttribute('data-peers', '1')
     await strangerPage.getByRole('button', { name: 'Play solo' }).click()
@@ -2525,4 +2547,189 @@ test('gamepad input has zero idle polling overhead and maps left stick + buttons
     spaceCount: 1,
     escCount: 0,
   })
+})
+
+test('guests in open and private sessions can share working invite links on desktop and touch, and clear them on disconnect', async ({
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(90000)
+  const seed = await startLocalFipsWebSocketSeed()
+  const relay = createLiveMockRelay()
+  const pkgKey = generateSecretKey()
+  const now = Math.floor(Date.now() / 1000)
+  const gameSpec = {
+    engine: 'wasm-v1',
+    title: 'Guest Share Test',
+    objective: 'Share session invites as a guest.',
+    multiplayer: true,
+    maxPlayers: 8,
+    netMode: 'host',
+    pointerLock: false,
+    touchControls: 'fps',
+    assets: [],
+  }
+  const files = {
+    'game.json': json(gameSpec),
+    'game.wasm': buildSandboxTestWasm(false, false),
+  }
+  const { blocks, release, put } = await catalog(files)
+  const pkg = release.package
+  const relEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: now,
+      tags: [['d', `haps/release/${pkg.name}/${pkg.version}/${pkg.target}`]],
+      content: JSON.stringify(release),
+    },
+    pkgKey,
+  )
+  const cid = await put(json(relEvent))
+  const { payload, store } = await upload(blocks)
+  const headEvent = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: now,
+      tags: [
+        ['d', pkg.name],
+        ['name', gameSpec.title],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: gameSpec.objective,
+        card: cid,
+        releases: [{ id: relEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    pkgKey,
+  )
+  relay.addPreloaded(headEvent)
+  const play = playPath({ author: relEvent.pubkey, name: pkg.name })
+
+  const wirePage = async (page: Page) => {
+    page.on('pageerror', (err) => {
+      throw err
+    })
+    await page.routeWebSocket('**/*', (ws) => {
+      const url = new URL(ws.url()).href
+      if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+      if (new URL(url).pathname === '/fips') return void ws.close()
+      relay.attach(ws)
+    })
+    await page.route(/^https:/, async (route) => {
+      const hex = route.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+      if (!hex) return route.abort()
+      const bytes =
+        blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+        (await store.get(fromHex(hex)))
+      if (!bytes) return route.abort()
+      return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+    })
+  }
+
+  const hostCtx = await browser.newContext()
+  const guest1Ctx = await browser.newContext()
+  const guest2Ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  })
+  try {
+    const [hostPage, guest1Page, guest2Page] = await Promise.all([
+      hostCtx.newPage(),
+      guest1Ctx.newPage(),
+      guest2Ctx.newPage(),
+    ])
+    await Promise.all([wirePage(hostPage), wirePage(guest1Page), wirePage(guest2Page)])
+
+    // 1. Signed-out host starts an Open session.
+    await hostPage.goto(baseURL + play)
+    const hostCanvas = hostPage.locator('canvas[data-sandbox]')
+    await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
+    await hostPage.keyboard.press('Shift+Tab')
+    await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
+    const hostMp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
+    await hostMp.getByRole('radio', { name: /Open/ }).click()
+    await hostMp.getByRole('button', { name: 'Host online', exact: true }).click()
+    const hostInviteInput = hostMp.getByLabel('Invite link')
+    await expect(hostInviteInput).toHaveValue(/#join=[A-Za-z0-9_-]{76}$/, { timeout: 15000 })
+    const hostInviteUrl = await hostInviteInput.inputValue()
+
+    // 2. Guest 1 joins via Store -> Open sessions and copies the session invite link in-app.
+    await guest1Page.goto(baseURL + '/?games')
+    await guest1Page.getByRole('button', { name: /Open sessions/ }).click()
+    const openDialog = guest1Page.getByRole('dialog', { name: 'Open sessions' })
+    await openDialog.getByRole('link', { name: /Guest Share Test/ }).click()
+    const guest1Canvas = guest1Page.locator('canvas[data-sandbox]')
+    await expect(guest1Canvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(guest1Canvas).toHaveAttribute('data-role', 'client')
+    await expect(guest1Canvas).toHaveAttribute('data-net', 'connected')
+    await expect(hostCanvas).toHaveAttribute('data-peers', '1', { timeout: 15000 })
+
+    await guest1Page.keyboard.press('Shift+Tab')
+    await expect(guest1Page.getByRole('button', { name: 'Copy invite' })).toBeVisible()
+    await guest1Page.getByRole('button', { name: 'Session', exact: true }).click()
+    const guest1Session = guest1Page.getByRole('dialog', { name: 'Multiplayer' })
+    const guest1InviteInput = guest1Session.getByLabel('Invite link')
+    await expect(guest1InviteInput).toHaveValue(hostInviteUrl)
+    const guest1InviteUrl = await guest1InviteInput.inputValue()
+    await guest1Session.getByRole('button', { name: 'Close' }).click()
+
+    // 3. Guest 2 (touch viewport) joins via the invite link shared by Guest 1 and can share it too without overflow.
+    await guest2Page.goto(guest1InviteUrl)
+    const guest2Canvas = guest2Page.locator('canvas[data-sandbox]')
+    await expect(guest2Canvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(guest2Canvas).toHaveAttribute('data-role', 'client')
+    await expect(guest2Canvas).toHaveAttribute('data-net', 'connected')
+    await expect(hostCanvas).toHaveAttribute('data-peers', '2', { timeout: 15000 })
+
+    await guest2Page.getByRole('button', { name: 'Iris overlay' }).click()
+    await expect(guest2Page.getByRole('button', { name: 'Copy invite' })).toBeVisible()
+    await guest2Page.getByRole('button', { name: 'Session', exact: true }).click()
+    const guest2Session = guest2Page.getByRole('dialog', { name: 'Multiplayer' })
+    await expect(guest2Session.getByLabel('Invite link')).toHaveValue(hostInviteUrl)
+    await expect(guest2Session.getByRole('button', { name: 'Copy invite' })).toBeVisible()
+    expect(await guest2Session.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+    await guest2Session.getByRole('button', { name: 'Close' }).click()
+
+    // 4. When host stops hosting, Guest 1 clears the dead session invite and falls back to the plain game link in solo.
+    await hostMp.getByRole('button', { name: 'Stop hosting' }).click()
+    const endedAlert = guest1Page.getByRole('alert')
+    await expect(endedAlert).toBeVisible({ timeout: 15000 })
+    await endedAlert.getByRole('button', { name: 'Play solo' }).click()
+    await expect(guest1Canvas).toHaveAttribute('data-state', 'ready', { timeout: 10000 })
+    await expect(guest1Canvas).toHaveAttribute('data-role', 'solo')
+    await guest1Page.keyboard.press('Shift+Tab')
+    await expect(guest1Page.getByRole('button', { name: 'Copy invite' })).toHaveCount(0)
+    await guest1Page.getByRole('button', { name: 'Invite', exact: true }).click()
+    await expect(guest1Page.getByRole('dialog', { name: 'Invite' }).getByLabel('Invite link')).toHaveValue(
+      baseURL + play,
+    )
+    await guest1Page.getByRole('dialog', { name: 'Invite' }).getByRole('button', { name: 'Close' }).click()
+
+    // 5. Private Invite-link session: guest joins via link and can also share the session link in-app.
+    await hostPage.keyboard.press('Shift+Tab')
+    await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
+    await hostMp.getByRole('radio', { name: /Invite link/ }).click()
+    await hostMp.getByRole('button', { name: 'Host online', exact: true }).click()
+    await expect(hostInviteInput).toHaveValue(/#join=[A-Za-z0-9_-]{76}$/, { timeout: 15000 })
+    const privateInviteUrl = await hostInviteInput.inputValue()
+    await guest1Page.goto(privateInviteUrl)
+    await expect(guest1Canvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(guest1Canvas).toHaveAttribute('data-role', 'client')
+    await expect(guest1Canvas).toHaveAttribute('data-net', 'connected')
+    await guest1Page.keyboard.press('Shift+Tab')
+    await expect(guest1Page.getByRole('button', { name: 'Copy invite' })).toBeVisible()
+    await guest1Page.getByRole('button', { name: 'Invite', exact: true }).click()
+    await expect(guest1Page.getByRole('dialog', { name: 'Invite' }).getByLabel('Invite link')).toHaveValue(
+      privateInviteUrl,
+    )
+  } finally {
+    await Promise.all([hostCtx.close(), guest1Ctx.close(), guest2Ctx.close()])
+    await seed.close()
+  }
 })

@@ -291,7 +291,7 @@
         >
       {:else if panel === 'invite'}
         {#if inviteMode === 'session'}
-          <p>Anyone with access can use this link to join your <strong>{game}</strong> session.</p>
+          <p>Anyone with access can use this link to join this <strong>{game}</strong> session.</p>
         {:else if inviteMode === 'guest'}
           <p>This link opens <strong>{game}</strong>. Ask the host for a link to this session.</p>
         {:else if setupMultiplayer}

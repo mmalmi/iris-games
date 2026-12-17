@@ -203,13 +203,8 @@ impl Game {
 
     fn invite(&self) -> Option<String> {
         let status = self.player.status()?;
-        if (status.role != 1 && !status.invite.starts_with("#world=")) || !status.connected {
-            return None;
-        }
-        Some(iris_games::address::format_share_invite(
-            &self.link,
-            &status.invite,
-        ))
+        let invite = status.shareable_invite()?;
+        Some(iris_games::address::format_share_invite(&self.link, invite))
     }
 
     fn step(

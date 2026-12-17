@@ -32,7 +32,7 @@ You can turn message and player-join alerts off separately. Click a desktop back
 
 - Launch **Star Catch** offline or choose **Add game** to import a folder containing a game manifest, its module and declared assets. Installed games and solo saves stay in Application Support, keyed by game content.
 - Open **Store** to find public releases. Search by title, or press ⌘F and paste a publisher address, game address, exact content hash or Games link. Press Return to open it. **Open in app** on the website hands off a game explicitly. Regular web links keep opening in the browser.
-- Choose **Host** or **Start world** for a multiplayer game, then ⌘K to copy a private invitation. Players who imported a local game need identical files. They can choose **Join** beside it to paste a room code. Direct connections may show your IP address to other participants.
+- Host or join a multiplayer session (or **Start world**), then press ⌘K to copy an invite link. Players who imported a local game need identical files. They can choose **Join** beside it to paste a room code. Direct connections may show your IP address to other participants.
 - Press **Shift+Tab**, click **Game menu** in the title bar or use the controller menu button to open the overlay. Solo games pause. Online sessions keep running. Use ↑ and ↓ then Return to choose an action, or Esc to resume. **Controls** shows the game's key bindings and mouse sensitivity when supported. A subtle top-left **Shift+Tab** hint stays visible during play (and highlights when the pointer is released) unless turned off in the overlay or **Settings**.
 - In multiplayer sessions, press **T** (or click the bottom-left HUD chat feed) to open **Session chat** and voice controls. Turn on your microphone in push-to-talk (**hold V**) or **Always on** mode, choose an input device, and check the live mic level meter (also available with **Test mic** in **Settings**). Show or hide the in-game 3-message chat HUD from the chat panel or **Settings**.
 - Use ⌃⌘F for full screen. Click inside the game to capture the mouse when supported. Esc releases it. ⌘W returns to the library.
@@ -42,7 +42,7 @@ You can turn message and player-join alerts off separately. Click a desktop back
 
 ## Playing on Android
 
-Play the bundled game offline, open a game link or import a folder using **Add game**. The store uses public relays, mirrors and peers. Select a multiplayer game and choose **Host** or **Join** to connect. Open the in-game menu to mute, copy a host invitation or exit. Solo saves live in private app storage. Removing the app removes those saves. Use the web player for persistent profiles, public chat and streams.
+Play the bundled game offline, open a game link or import a folder using **Add game**. The store uses public relays, mirrors and peers. Select a multiplayer game and choose **Host** or **Join** to connect. Open the in-game menu to mute, copy a session invite or exit. Solo saves live in private app storage. Removing the app removes those saves. Use the web player for persistent profiles, public chat and streams.
 
 ## Building
 

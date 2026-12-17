@@ -79,6 +79,13 @@ pub struct Status {
     pub error: Option<String>,
 }
 
+impl Status {
+    /// Session invite fragment (`#join=` or `#world=`) when this session is connected.
+    pub fn shareable_invite(&self) -> Option<&str> {
+        (self.connected && !self.invite.is_empty()).then_some(self.invite.as_str())
+    }
+}
+
 pub(crate) enum ControlOut {
     Chat {
         id: String,

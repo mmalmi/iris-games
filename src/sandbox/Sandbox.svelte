@@ -970,7 +970,7 @@
   }
 
   function buildInvite(target: JoinTarget) {
-    return withHashParam(cleanBaseUrl(), 'join', encodeJoinToken(target.peer, target.secret))
+    return withHashParam(minimized ? baseLink : cleanBaseUrl(), 'join', encodeJoinToken(target.peer, target.secret))
   }
 
   async function updateKeyboardLock(): Promise<boolean> {
@@ -1747,6 +1747,8 @@
     worldTarget = target
     worldMode = mode
     worldLink = buildWorldLink(target)
+    inviteUrl = ''
+    inviteCopied = false
     worldRev = 0
     worldSyncNote = ''
     if (updateHash) {
@@ -1931,6 +1933,8 @@
     worldLink = ''
     worldSyncNote = ''
     worldRev = 0
+    inviteUrl = ''
+    inviteCopied = false
     netRole = ROLE_CLIENT
     resetSessionFriends()
     netStatus = 'connecting'
@@ -1940,6 +1944,8 @@
         if (attempt !== joinSeq || net !== clientNet) return
         netStatus = status
         if (status === 'closed') {
+          inviteUrl = ''
+          inviteCopied = false
           closeSessionVoice()
           setPttHeld(false)
           closeAllOverlayModals(false)
@@ -1975,12 +1981,18 @@
       loadPercent = 82
       await bootRuntime(seed, ROLE_CLIENT)
       if (signal.aborted || attempt !== joinSeq || cancelled) return
+      if (clientNet.isConnected) {
+        inviteUrl = buildInvite(target)
+        inviteCopied = false
+      }
       flash('Connected to host.')
     } catch (err) {
       if (signal.aborted || attempt !== joinSeq || cancelled) {
         clientNet.close()
         return
       }
+      inviteUrl = ''
+      inviteCopied = false
       peerNotifier.stop()
       closeSessionVoice()
       setPttHeld(false)
@@ -2198,6 +2210,8 @@
     connectedPeers = []
     netLinkStats = {}
     resetSessionFriends()
+    inviteUrl = ''
+    inviteCopied = false
     netPeers = 0
     netRole = ROLE_HOST
     activeAccess = chosenAccess
@@ -4218,13 +4232,24 @@
       {/if}
     </div>
     <p>Connected to host running {bundle.spec.title}.</p>
+    {#if inviteUrl}
+      <label class="field">
+        Invite link
+        <input readonly value={inviteUrl} onclick={(e) => (e.currentTarget as HTMLInputElement).select()} />
+      </label>
+    {/if}
     {#if inMultiplayer}
       <div class="peers-list">
         <span class="sublabel">Players in session</span>
         {@render sessionPlayers()}
       </div>
     {/if}
-    <button class="secondary" onclick={stopMultiplayer}>Disconnect</button>
+    <div class="row">
+      {#if inviteUrl}
+        <button class="primary" onclick={copyInvite}><CopyLabel copied={inviteCopied} label="Copy invite" /></button>
+      {/if}
+      <button class="secondary" onclick={stopMultiplayer}>Disconnect</button>
+    </div>
   {:else}
     <div class="mp-tabs" role="tablist">
       <button

@@ -57,6 +57,8 @@
     align-items: center;
     justify-items: center;
     gap: inherit;
+    color: inherit;
+    font: inherit;
   }
   .stable-label.start {
     justify-items: start;
@@ -68,6 +70,12 @@
     justify-content: center;
     gap: inherit;
     white-space: nowrap;
+    color: inherit;
+    font: inherit;
+  }
+  .slot > span {
+    color: inherit;
+    font: inherit;
   }
   .stable-label.start .slot {
     justify-content: flex-start;

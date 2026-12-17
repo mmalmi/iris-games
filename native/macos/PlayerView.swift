@@ -231,7 +231,7 @@ final class PlayerView: NSView {
     let speakingPeers: [Int]?
     let chatSeq: UInt64?
     let playerRows: [SessionPlayer]?
-    var canInvite: Bool { connected && (role == 1 || world || invite.hasPrefix("#world=")) }
+    var canInvite: Bool { connected && !invite.isEmpty }
   }
   func start(_ item: Game, mode: String, settings: GameSettings) {
     let prefs = settings.prefs
