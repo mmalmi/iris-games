@@ -190,8 +190,17 @@ test('in-game chat runs directly over the FIPS multiplayer session without publi
       await host.keyboard.press('Enter')
     }
     await expect(host.getByRole('log')).toContainText('play together? ptj /')
+    const hostTimes = host.getByRole('log').locator('time')
+    await expect(hostTimes).toHaveCount(4)
+    await expect(hostTimes.first()).toHaveAttribute('datetime', /^\d{4}-\d{2}-\d{2}T/)
+    await expect(hostTimes.first()).toHaveAttribute('title', /\d/)
+    await expect(host.getByRole('log').locator('.line').first()).toHaveAttribute('title', /\d/)
+    if (process.env.CAPTURE_SHOTS) {
+      await host.screenshot({ path: `${process.env.CAPTURE_SHOTS}/session-chat-desktop.png` })
+    }
 
     await expect(guestHudChat).toContainText('play together? ptj /')
+    await expect(guestHudChat.locator('time')).toHaveCount(0)
     const hudLines = guestHudChat.getByTestId('hud-chat-line')
     await expect(hudLines).toHaveCount(3)
     await expect(guestHudChat).not.toContainText('msg one')

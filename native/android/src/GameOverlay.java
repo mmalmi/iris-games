@@ -8,10 +8,13 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.os.Build;
 import android.text.*;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.widget.*;
+import java.text.DateFormat;
+import java.util.Date;
 import java.util.Locale;
 import org.json.*;
 import static to.iris.games.Ui.*;
@@ -429,6 +432,8 @@ final class GameOverlay extends FrameLayout {
             chatLog.addView(ui.label("Say hello to players in this game.", 13, DIM, false), MATCH, WRAP);
             return;
         }
+        DateFormat clockFmt = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault());
+        DateFormat fullFmt = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM, Locale.getDefault());
         for (int i = 0; i < messages.length(); i++) {
             JSONObject m = messages.optJSONObject(i);
             if (m == null) continue;
@@ -436,6 +441,9 @@ final class GameOverlay extends FrameLayout {
             String sender = visible(m.optString("name"), "Player");
             if (m.optBoolean("isHost")) sender = sender + " (Host)";
             String text = m.optString("text");
+            long createdAt = m.optLong("createdAt", 0L);
+            String clock = createdAt > 0 ? clockFmt.format(new Date(createdAt)) : "";
+            String full = createdAt > 0 ? fullFmt.format(new Date(createdAt)) : null;
             SpannableStringBuilder line = new SpannableStringBuilder();
             line.append(sender).append(": ");
             line.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), 0, line.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -443,10 +451,21 @@ final class GameOverlay extends FrameLayout {
             int start = line.length();
             line.append(text);
             line.setSpan(new android.text.style.ForegroundColorSpan(0xffe6ecff), start, line.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            LinearLayout row = ui.box(true);
+            row.setGravity(Gravity.TOP);
+            row.setPadding(0, ui.dp(2), 0, ui.dp(2));
             TextView tv = ui.label("", 13, WHITE, false);
             tv.setText(line);
-            tv.setPadding(0, ui.dp(2), 0, ui.dp(2));
-            chatLog.addView(tv, MATCH, WRAP);
+            row.addView(tv, new LinearLayout.LayoutParams(0, WRAP, 1));
+            if (!clock.isEmpty()) {
+                TextView timeTv = ui.label(clock, 11, 0xff9ba0c2, false);
+                timeTv.setPadding(ui.dp(8), ui.dp(1), 0, 0);
+                row.addView(timeTv, WRAP, WRAP);
+            }
+            if (full != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                row.setTooltipText(full);
+            }
+            chatLog.addView(row, MATCH, WRAP);
         }
         if (chatScroll != null) {
             chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));

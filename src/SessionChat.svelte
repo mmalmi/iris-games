@@ -7,6 +7,7 @@
     pubkey?: string
     text: string
     mine: boolean
+    createdAt?: number
     undelivered?: boolean
   }
 
@@ -36,6 +37,7 @@
   import Icon from './Icon.svelte'
   import Publisher from './Publisher.svelte'
   import StableLabel from './StableLabel.svelte'
+  import { formatChatIso, formatChatTime, formatChatTooltip } from './chat-time'
   import {
     listAudioInputDevices,
     mediaIndicator,
@@ -292,23 +294,30 @@
 
 <div class="log" role="log" bind:this={log}>
   {#each messages as line (line.id)}
-    <div class:mine={line.mine} class:failed={line.undelivered}>
-      {#if line.pubkey && onOpenProfile && !line.mine}
-        <button
-          type="button"
-          class="sender-link"
-          onclick={() => onOpenProfile?.(line.pubkey!, line.name)}
-        >
-          <Publisher pubkey={line.pubkey} profile={$publisherDirectory.profiles.get(line.pubkey)} fallback={line.name} />
-        </button>
-      {:else if line.mine && line.pubkey}
-        <b><Publisher own pubkey={line.pubkey} profile={$publisherDirectory.profiles.get(line.pubkey)} fallback={line.name} /></b>
-      {:else}
-        <b>{line.name}</b>
-      {/if}
-      <span dir="auto">{line.text}</span>
-      {#if line.undelivered}
-        <em class="undelivered" data-testid="chat-undelivered">Not delivered</em>
+    {@const timeLabel = formatChatTime(line.createdAt)}
+    {@const timeTitle = formatChatTooltip(line.createdAt)}
+    <div class="line" class:mine={line.mine} class:failed={line.undelivered} title={timeTitle || undefined}>
+      <div class="line-body">
+        {#if line.pubkey && onOpenProfile && !line.mine}
+          <button
+            type="button"
+            class="sender-link"
+            onclick={() => onOpenProfile?.(line.pubkey!, line.name)}
+          >
+            <Publisher pubkey={line.pubkey} profile={$publisherDirectory.profiles.get(line.pubkey)} fallback={line.name} />
+          </button>
+        {:else if line.mine && line.pubkey}
+          <b><Publisher own pubkey={line.pubkey} profile={$publisherDirectory.profiles.get(line.pubkey)} fallback={line.name} /></b>
+        {:else}
+          <b>{line.name}</b>
+        {/if}
+        <span dir="auto">{line.text}</span>
+        {#if line.undelivered}
+          <em class="undelivered" data-testid="chat-undelivered">Not delivered</em>
+        {/if}
+      </div>
+      {#if timeLabel}
+        <time class="time" datetime={formatChatIso(line.createdAt)} title={timeTitle || undefined}>{timeLabel}</time>
       {/if}
     </div>
   {:else}
@@ -516,6 +525,27 @@
   .log > div {
     margin-bottom: 4px;
   }
+  .log > div.line {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .log .line-body {
+    min-width: 0;
+    flex: 1;
+  }
+  .log .time {
+    flex: none;
+    font-size: 11.5px;
+    color: var(--muted);
+    opacity: 0.72;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .log > div.line:hover .time {
+    opacity: 1;
+  }
   .log > div:last-child {
     margin-bottom: 0;
   }
@@ -528,7 +558,7 @@
   .log .mine b {
     color: #eef3ff;
   }
-  .log .failed > span {
+  .log .failed .line-body > span {
     opacity: 0.65;
   }
   .undelivered {

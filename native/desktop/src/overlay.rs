@@ -774,6 +774,17 @@ impl Painter<'_, '_> {
             let start = total.saturating_sub(max_lines);
             for (i, msg) in self.ui.chat_messages[start..].iter().enumerate() {
                 let ly = top + 9. + i as f32 * 20.;
+                let clock = crate::chat::format_chat_clock(msg.created_at);
+                let time_w = clock
+                    .as_deref()
+                    .map(|t| {
+                        t.chars()
+                            .map(|ch| self.p.font.metrics(ch, 11.5).advance_width)
+                            .sum::<f32>()
+                            + 10.
+                    })
+                    .unwrap_or(0.);
+                let body_w = (w - 24. - time_w).max(60.);
                 let prefix = if msg.is_host {
                     format!("{} (Host): ", msg.name)
                 } else {
@@ -783,7 +794,7 @@ impl Painter<'_, '_> {
                     .chars()
                     .map(|ch| self.p.font.metrics(ch, 13.).advance_width)
                     .sum::<f32>()
-                    .min((w - 24.) * 0.45);
+                    .min(body_w * 0.45);
                 self.p.strong(
                     x + 12.,
                     ly,
@@ -798,8 +809,18 @@ impl Painter<'_, '_> {
                     13.,
                     0xffeef2ff,
                     &msg.text,
-                    (w - 24. - pw).max(20.),
+                    (body_w - pw).max(20.),
                 );
+                if let Some(t) = clock {
+                    self.p.text(
+                        x + w - 12. - (time_w - 10.),
+                        ly + 1.,
+                        11.5,
+                        MUTED,
+                        &t,
+                        time_w,
+                    );
+                }
             }
         }
         let input_y = top + log_h + 8.;

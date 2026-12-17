@@ -190,6 +190,17 @@ for (const [visibility, game] of [
         await input.fill(message)
         await input.press('Enter')
         await expect(viewer.getByText(message, { exact: true })).toBeVisible()
+        const streamTime = viewer.getByRole('log', { name: 'Stream chat' }).locator('time.msg-time').first()
+        await expect(streamTime).toBeVisible()
+        await expect(streamTime).toHaveAttribute('datetime', /^\d{4}-\d{2}-\d{2}T/)
+        await expect(streamTime).toHaveAttribute('title', /\d/)
+        await expect(viewer.getByRole('log', { name: 'Stream chat' }).locator('.message').first()).toHaveAttribute(
+          'title',
+          /\d/,
+        )
+        if (process.env.CAPTURE_SHOTS && !privateStream) {
+          await viewer.screenshot({ path: `${process.env.CAPTURE_SHOTS}/stream-chat-desktop.png` })
+        }
         await button(viewer, 'React ❤️').click()
         await expect(button(page, 'React ❤️')).toContainText('1')
         await button(page, 'End stream').click()

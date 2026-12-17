@@ -423,14 +423,28 @@ impl Layout {
                     .skip(room.lines.len().saturating_sub(count))
                     .enumerate()
                 {
+                    let ly = 133. + i as f32 * 32.;
+                    let clock = crate::chat::format_chat_clock(line.created_at);
+                    let time_w = clock
+                        .as_deref()
+                        .map(|t| {
+                            t.chars()
+                                .map(|ch| font.metrics(ch, 13.).advance_width)
+                                .sum::<f32>()
+                                + 12.
+                        })
+                        .unwrap_or(0.);
                     p.text(
                         x,
-                        133. + i as f32 * 32.,
+                        ly,
                         16.,
                         WHITE,
                         &format!("{}   {}", line.name, line.text),
-                        w,
+                        (w - time_w).max(80.),
                     );
+                    if let Some(t) = clock {
+                        p.text(x + w - (time_w - 12.), ly + 2., 13., MUTED, &t, time_w);
+                    }
                 }
                 p.rect([x, end, w - 146., 48.], PANEL);
                 p.text(

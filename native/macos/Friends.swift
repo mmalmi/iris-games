@@ -5,6 +5,7 @@ struct Conversation: Decodable, Identifiable {
   struct Message: Decodable {
     let mine, delivered, failed: Bool
     let text, id: String
+    let created_at: UInt64?
   }
   let key, name: String
   let online, request: Bool
@@ -150,17 +151,39 @@ private struct FriendsView: View {
             ScrollView {
               LazyVStack(spacing: 9) {
                 ForEach(Array(row.messages.enumerated()), id: \.offset) { idx, message in
-                  Text(verbatim: message.text)
-                    .padding(10).background(
-                      message.mine ? overlayAccent.opacity(0.13) : Color.white.opacity(0.09),
-                      in: RoundedRectangle(cornerRadius: 12)
-                    )
-                    .frame(maxWidth: .infinity, alignment: message.mine ? .trailing : .leading).id(
-                      idx)
-                  if message.failed {
-                    Text("Delivery unconfirmed").font(.caption).foregroundStyle(.secondary)
-                      .frame(maxWidth: .infinity, alignment: .trailing)
+                  let prevMs = idx > 0 ? row.messages[idx - 1].created_at : nil
+                  let clock = ChatTime.clock(message.created_at)
+                  let full = ChatTime.tooltip(message.created_at)
+                  if let day = ChatTime.dayDivider(message.created_at, previous: prevMs) {
+                    Text(day)
+                      .font(.caption2.weight(.medium))
+                      .foregroundStyle(.secondary)
+                      .padding(.horizontal, 9).padding(.vertical, 2)
+                      .background(Color.white.opacity(0.08), in: Capsule())
                   }
+                  VStack(alignment: message.mine ? .trailing : .leading, spacing: 3) {
+                    Text(verbatim: message.text)
+                      .padding(10).background(
+                        message.mine ? overlayAccent.opacity(0.13) : Color.white.opacity(0.09),
+                        in: RoundedRectangle(cornerRadius: 12)
+                      )
+                    if !clock.isEmpty || message.failed {
+                      HStack(spacing: 5) {
+                        if !clock.isEmpty {
+                          Text(clock).monospacedDigit()
+                        }
+                        if message.failed {
+                          if !clock.isEmpty { Text("·") }
+                          Text("Delivery unconfirmed")
+                        }
+                      }
+                      .font(.caption2)
+                      .foregroundStyle(.secondary)
+                    }
+                  }
+                  .help(full)
+                  .frame(maxWidth: .infinity, alignment: message.mine ? .trailing : .leading)
+                  .id(idx)
                 }
               }
             }.onChange(of: row.messages.last?.id, initial: true) { _, _ in

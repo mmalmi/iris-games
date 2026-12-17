@@ -1,7 +1,10 @@
 import SwiftUI
 
 struct LobbyView: View {
-  private struct Row: Decodable { let name, text: String }
+  private struct Row: Decodable {
+    let name, text: String
+    let created_at: UInt64?
+  }
   private struct Snapshot: Decodable {
     let name, error: String?
     let connected, active: Bool?
@@ -51,8 +54,20 @@ struct LobbyView: View {
                 Text("No messages yet.").foregroundStyle(.secondary)
               }
               ForEach(Array((room?.lines ?? []).enumerated()), id: \.offset) { i, row in
-                (Text(row.name + "  ").bold().foregroundColor(.green) + Text(verbatim: row.text))
-                  .id(i)
+                let clock = ChatTime.clock(row.created_at)
+                let full = ChatTime.tooltip(row.created_at)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                  (Text(row.name + "  ").bold().foregroundColor(.green) + Text(verbatim: row.text))
+                  Spacer(minLength: 6)
+                  if !clock.isEmpty {
+                    Text(clock)
+                      .font(.system(size: 11).monospacedDigit())
+                      .foregroundStyle(.secondary)
+                      .fixedSize()
+                  }
+                }
+                .help(full)
+                .id(i)
               }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
           }.background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))

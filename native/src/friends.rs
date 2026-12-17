@@ -52,6 +52,7 @@ pub struct Message {
     pub id: String,
     pub delivered: bool,
     pub failed: bool,
+    pub created_at: u64,
 }
 
 #[derive(Serialize)]
@@ -126,6 +127,12 @@ pub struct Friends {
 }
 fn now() -> u64 {
     Timestamp::now().as_secs()
+}
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 fn valid_key(key: &str) -> bool {
     key.len() == 64 && PublicKey::from_hex(key).is_ok()
@@ -381,6 +388,7 @@ impl Friends {
             id: id.into(),
             delivered: true,
             failed: false,
+            created_at: now_ms(),
         });
         if request {
             record(&mut self.contacts.requested, key, at);
@@ -446,6 +454,7 @@ impl Friends {
                 id,
                 delivered: false,
                 failed: false,
+                created_at: now_ms(),
             });
         }
         Ok(())
@@ -654,6 +663,7 @@ mod tests {
         let contact = person();
         s.social_command(&format!(r#"played:["{contact}"]"#))?;
         assert!(s.friends.receive(&contact, "first", "private body", now()));
+        assert!(s.friends.threads[0].messages[0].created_at > 0);
         s.friends.decide(&contact, true)?;
         let data = std::fs::read_to_string(s.friends.path.as_ref().unwrap())?;
         assert!(!data.contains("private body"));

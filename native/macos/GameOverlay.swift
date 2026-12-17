@@ -285,6 +285,53 @@ private struct ControlsView: View {
   }
 }
 
+enum ChatTime {
+  private static let clockFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateStyle = .none
+    f.timeStyle = .short
+    return f
+  }()
+
+  private static let fullFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateStyle = .medium
+    f.timeStyle = .medium
+    return f
+  }()
+
+  static func clock(_ ms: UInt64?) -> String {
+    guard let ms, ms > 0 else { return "" }
+    return clockFormatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1000.0))
+  }
+
+  static func tooltip(_ ms: UInt64?) -> String {
+    guard let ms, ms > 0 else { return "" }
+    return fullFormatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1000.0))
+  }
+
+  static func dayDivider(_ ms: UInt64?, previous prevMs: UInt64?, now: Date = Date()) -> String? {
+    guard let ms, ms > 0 else { return nil }
+    let date = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+    let cal = Calendar.current
+    if let prevMs, prevMs > 0 {
+      let prev = Date(timeIntervalSince1970: Double(prevMs) / 1000.0)
+      if cal.isDate(date, inSameDayAs: prev) { return nil }
+    } else if cal.isDate(date, inSameDayAs: now) {
+      return nil
+    }
+    if cal.isDate(date, inSameDayAs: now) { return "Today" }
+    if let yesterday = cal.date(byAdding: .day, value: -1, to: now),
+       cal.isDate(date, inSameDayAs: yesterday) {
+      return "Yesterday"
+    }
+    let sameYear = cal.component(.year, from: date) == cal.component(.year, from: now)
+    let fmt = DateFormatter()
+    fmt.setLocalizedDateFormatFromTemplate(sameYear ? "MMMd" : "yMMMd")
+    return fmt.string(from: date)
+  }
+}
+
 struct SessionChatView: View {
   @ObservedObject var session: GameSession
   @ObservedObject var settings: GameSettings
@@ -409,6 +456,8 @@ struct SessionChatView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
             } else {
               ForEach(session.chatMessages) { msg in
+                let clock = ChatTime.clock(msg.createdAt)
+                let full = ChatTime.tooltip(msg.createdAt)
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                   Text(msg.name)
                     .font(.system(size: 12.5, weight: .bold))
@@ -424,7 +473,15 @@ struct SessionChatView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(.white.opacity(0.92))
                     .fixedSize(horizontal: false, vertical: true)
+                  Spacer(minLength: 6)
+                  if !clock.isEmpty {
+                    Text(clock)
+                      .font(.system(size: 11).monospacedDigit())
+                      .foregroundStyle(.secondary)
+                      .fixedSize()
+                  }
                 }
+                .help(full)
                 .id(msg.id)
               }
             }

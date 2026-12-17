@@ -4,6 +4,7 @@
   import TipModal from '@iris/svelte-ui/TipModal.svelte'
   import type { ExchangeRateSnapshot } from '@iris/svelte-ui/exchangeRates'
   import { formatTipBadge, resolveLightningEndpoint } from '@iris/svelte-ui/tips'
+  import { formatChatIso, formatChatTime, formatChatTooltip } from '../chat-time'
   import { coolName, publisherLabel } from '../profile-name'
   import { fetchPublisherContext, publisherDirectory, watchPublishers } from '../publisher-directory'
   import {
@@ -117,24 +118,43 @@
   </div>
   <div class="transcript" role="log" aria-label="Stream chat" bind:this={log}>
     {#each rows as row (row.id)}
+      {@const createdAtMs = row.created_at * 1000}
+      {@const timeLabel = formatChatTime(createdAtMs)}
+      {@const timeTitle = formatChatTooltip(createdAtMs)}
       {#if row.tip}
         {@const badge = formatTipBadge(row.tip.amountSats, 'USD', tipRates)}
-        <div class="message tip" data-testid="stream-chat-tip">
+        <div class="message tip" data-testid="stream-chat-tip" title={timeTitle || undefined}>
           <div class="tip-head">
             <b>{senderLabel(row)}</b>
-            <span class="tip-pill" title={`${row.tip.amountSats.toLocaleString()} sats`}>
-              <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true">
-                <path d="M13.5 2 4 13.5h6.5L9.5 22 20 10.5h-6.5L13.5 2Z" />
-              </svg>
-              {badge}
-            </span>
+            <div class="tip-meta">
+              {#if timeLabel}
+                <time class="msg-time" datetime={formatChatIso(createdAtMs)} title={timeTitle || undefined}
+                  >{timeLabel}</time
+                >
+              {/if}
+              <span class="tip-pill" title={`${row.tip.amountSats.toLocaleString()} sats`}>
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true">
+                  <path d="M13.5 2 4 13.5h6.5L9.5 22 20 10.5h-6.5L13.5 2Z" />
+                </svg>
+                {badge}
+              </span>
+            </div>
           </div>
           {#if row.text}<bdi class="tip-note">{row.text}</bdi>{/if}
         </div>
       {:else}
-        <div class="message">
-          <b>{senderLabel(row)}</b>
-          <bdi>{row.text}</bdi>
+        <div class="message" title={timeTitle || undefined}>
+          <div class="message-line">
+            <div class="message-body">
+              <b>{senderLabel(row)}</b>
+              <bdi>{row.text}</bdi>
+            </div>
+            {#if timeLabel}
+              <time class="msg-time" datetime={formatChatIso(createdAtMs)} title={timeTitle || undefined}
+                >{timeLabel}</time
+              >
+            {/if}
+          </div>
           <div class="reactions">
             {#each row.reactions as choice}
               <button
@@ -227,6 +247,27 @@
     overflow-wrap: anywhere;
     line-height: 1.4;
   }
+  .message-line {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .message-body {
+    min-width: 0;
+    flex: 1;
+  }
+  .msg-time {
+    flex: none;
+    font-size: 11.5px;
+    color: #a6aac9;
+    opacity: 0.72;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .message:hover .msg-time {
+    opacity: 1;
+  }
   .message.tip {
     margin: 6px 0;
     padding: 9px 11px;
@@ -239,6 +280,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+  .tip-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
   }
   .tip-pill {
     display: inline-flex;

@@ -1735,6 +1735,7 @@
         pubkey,
         text: msg.text,
         mine: msg.mine,
+        createdAt: msg.createdAt,
         ...(msg.undelivered ? { undelivered: true } : {}),
       }
     })

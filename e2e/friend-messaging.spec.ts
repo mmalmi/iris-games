@@ -451,6 +451,12 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     await bobPage.getByRole('button', { name: 'Send direct message' }).click()
     await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('On my way!', { timeout: 10_000 })
     await expect(bobLog).toContainText('Delivered', { timeout: 10_000 })
+    const aliceDmLog = page.getByRole('log', { name: 'Direct messages' })
+    const dmTimes = aliceDmLog.locator('time.dm-time')
+    await expect(dmTimes).toHaveCount(3)
+    await expect(dmTimes.first()).toHaveAttribute('datetime', /^\d{4}-\d{2}-\d{2}T/)
+    await expect(dmTimes.first()).toHaveAttribute('title', /\d/)
+    await expect(aliceDmLog.locator('.dm-msg').first()).toHaveAttribute('title', /\d/)
     if (shotDir) await page.screenshot({ path: `${shotDir}/dm-desktop.png` })
 
     // 5. Bob closes Friends and backgrounds the tab -> Alice sends a DM -> Bob gets a background notification and clicking focuses Alice's DM thread!

@@ -14,6 +14,20 @@ const WHITE: u32 = 0xfffafafa;
 const DIM: u32 = 0xffd0bcb8;
 const LIME: u32 = 0xff78ffd5;
 
+pub fn format_chat_clock(ms: u64) -> Option<String> {
+    if ms == 0 {
+        return None;
+    }
+    let ticks = i64::try_from(ms).ok()?.checked_mul(1_000_000)?;
+    let mut dt = sdl3::sys::time::SDL_DateTime::default();
+    // SAFETY: `dt` is a valid aligned `SDL_DateTime` pointer; `SDL_TimeToDateTime` is thread-safe.
+    let ok = unsafe { sdl3::sys::time::SDL_TimeToDateTime(ticks, &mut dt, true) };
+    if !ok {
+        return None;
+    }
+    Some(format!("{:02}:{:02}", dt.hour, dt.minute))
+}
+
 #[derive(Default)]
 pub struct Chat {
     opened: bool,
@@ -264,20 +278,26 @@ impl Chat {
             p.text(274., 87., 19., WHITE, &row.name, w - 318.);
             let mut lines = Vec::new();
             for msg in row.messages.iter().rev() {
+                let clock = format_chat_clock(msg.created_at)
+                    .map(|t| format!("{t}  ·  "))
+                    .unwrap_or_default();
                 let prefix = if msg.mine {
                     if msg.failed {
-                        "You (unconfirmed)  ·  "
+                        format!("{clock}You (unconfirmed)  ·  ")
                     } else if msg.delivered {
-                        "You  ·  "
+                        format!("{clock}You  ·  ")
                     } else {
-                        "You (sending…)  ·  "
+                        format!("{clock}You (sending…)  ·  ")
                     }
                 } else {
-                    "Them  ·  "
+                    format!("{clock}Them  ·  ")
                 };
                 let mut wrapped = Vec::new();
-                let mut line = String::from(prefix);
-                let mut used = 120.;
+                let mut used = prefix
+                    .chars()
+                    .map(|c| font.metrics(c, 16.).advance_width)
+                    .sum::<f32>();
+                let mut line = prefix;
                 for c in msg.text.chars() {
                     let advance = font.metrics(c, 16.).advance_width;
                     if used + advance > w - 315. {
@@ -356,5 +376,18 @@ impl Chat {
             hud: p.hud,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_chat_clock;
+
+    #[test]
+    fn formats_valid_timestamps_as_hh_mm() {
+        assert_eq!(format_chat_clock(0), None);
+        let formatted = format_chat_clock(1_797_509_083_000).expect("valid clock time");
+        assert_eq!(formatted.len(), 5);
+        assert_eq!(formatted.as_bytes()[2], b':');
     }
 }

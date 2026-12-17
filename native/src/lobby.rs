@@ -29,6 +29,7 @@ const KIND: u16 = 21184;
 pub struct Line {
     pub name: String,
     pub text: String,
+    pub created_at: u64,
 }
 
 pub struct Lobby {
@@ -173,6 +174,7 @@ fn receive(
     Some(Line {
         name: name.into(),
         text: text.into(),
+        created_at: event.created_at.as_secs().saturating_mul(1000),
     })
 }
 
@@ -216,7 +218,11 @@ async fn run(
                     .tag(Tag::parse(["x",room.as_str()])?).sign_with_keys(&keys)?;
                 let payload = json!(["EVENT", event]).to_string();
                 timeout(Duration::from_secs(5), socket.send(Message::Text(payload.into()))).await??;
-                let _ = updates.try_send(Some(Line { name: name.clone(), text }));
+                let created_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let _ = updates.try_send(Some(Line { name: name.clone(), text, created_at }));
             }
             data = socket.next() => {
                 let Some(message) = data else { break };

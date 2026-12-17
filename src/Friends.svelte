@@ -3,6 +3,7 @@
   import { decode, npubEncode } from 'nostr-tools/nip19'
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
+  import { chatDayDivider, formatChatIso, formatChatTime, formatChatTooltip } from './chat-time'
   import { chatAddress, findFriends, follows, nameBatch, withNames, type Friend } from './friends'
   import {
     acceptMessageRequest,
@@ -678,8 +679,14 @@
     {/if}
 
     <div class="dm-log" role="log" aria-label="Direct messages" bind:this={logEl}>
-      {#each activeThreads as msg (msg.id)}
-        <div class="dm-msg" class:mine={msg.mine}>
+      {#each activeThreads as msg, idx (msg.id)}
+        {@const dayLabel = chatDayDivider(msg.createdAt, idx > 0 ? activeThreads[idx - 1].createdAt : undefined)}
+        {@const timeLabel = formatChatTime(msg.createdAt)}
+        {@const timeTitle = formatChatTooltip(msg.createdAt)}
+        {#if dayLabel}
+          <div class="dm-day" role="separator" aria-label={dayLabel}>{dayLabel}</div>
+        {/if}
+        <div class="dm-msg" class:mine={msg.mine} title={timeTitle || undefined}>
           <div class="bubble">
             {#if msg.text}<p class="dm-text">{msg.text}</p>{/if}
             {#if msg.invite}
@@ -692,27 +699,35 @@
               </a>
             {/if}
           </div>
-          {#if msg.mine && msg.status}
+          {#if (msg.mine && msg.status) || timeLabel}
             <small
               class="dm-meta"
-              class:queued={msg.status === 'queued'}
-              class:failed={msg.status === 'failed'}
-              data-status={msg.status}
+              class:queued={msg.mine && msg.status === 'queued'}
+              class:failed={msg.mine && msg.status === 'failed'}
+              data-status={msg.mine ? msg.status : undefined}
             >
-              {#if msg.status === 'queued'}
-                <Icon name="clock" size={12} />
-                Queued · sends when online
-              {:else if msg.status === 'sending'}
-                Sending…
-              {:else if msg.status === 'delivered'}
-                Delivered
-              {:else}
-                Not delivered
-                <button
-                  type="button"
-                  class="retry-link"
-                  onclick={() => retryFriendMessage(friend.pubkey, msg.id)}>Retry</button
+              {#if timeLabel}
+                <time class="dm-time" datetime={formatChatIso(msg.createdAt)} title={timeTitle || undefined}
+                  >{timeLabel}</time
                 >
+              {/if}
+              {#if msg.mine && msg.status}
+                {#if timeLabel}<span class="dm-dot" aria-hidden="true">·</span>{/if}
+                {#if msg.status === 'queued'}
+                  <Icon name="clock" size={12} />
+                  Queued · sends when online
+                {:else if msg.status === 'sending'}
+                  Sending…
+                {:else if msg.status === 'delivered'}
+                  Delivered
+                {:else}
+                  Not delivered
+                  <button
+                    type="button"
+                    class="retry-link"
+                    onclick={() => retryFriendMessage(friend.pubkey, msg.id)}>Retry</button
+                  >
+                {/if}
               {/if}
             </small>
           {/if}
@@ -1489,12 +1504,33 @@
     font-weight: 640;
     flex: none;
   }
+  .dm-day {
+    align-self: center;
+    margin: 4px 0 2px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    background: #ffffff0e;
+    color: #9ba0c2;
+    font-size: 11px;
+    font-weight: 560;
+    letter-spacing: 0.01em;
+  }
   .dm-meta {
     font-size: 11.5px;
     color: #9ba0c2;
     display: inline-flex;
     align-items: center;
     gap: 6px;
+  }
+  .dm-time {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.85;
+  }
+  .dm-msg:hover .dm-time {
+    opacity: 1;
+  }
+  .dm-dot {
+    opacity: 0.6;
   }
   .dm-meta.queued {
     color: #f4d38b;
