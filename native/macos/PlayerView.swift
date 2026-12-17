@@ -53,7 +53,9 @@ let physicalKeys: [UInt16: Int] = [
   35: 49, 17: 50, 44: 51, 47: 52, 43: 53, 50: 54,
 ]
 struct Gamepad {
-  static var pad: GCExtendedGamepad? { GCController.controllers().first?.extendedGamepad }
+  static var pad: GCExtendedGamepad? {
+    (GCController.current ?? GCController.controllers().first)?.extendedGamepad
+  }
   static var connected: Bool { pad != nil }
   var x: Float = 0, y: Float = 0, dx: Float = 0, dy: Float = 0
   var keys: UInt64 = 0

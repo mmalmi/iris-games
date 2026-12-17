@@ -54,6 +54,8 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
     'AbiHeader',
     'keys_pressed_lo',
     'mouse_buttons',
+    'touch_move_x',
+    'Gamepads',
     'HUD_RECT',
     'STEP_OPEN_MULTIPLAYER',
   ]) {

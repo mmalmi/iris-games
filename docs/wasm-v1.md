@@ -65,6 +65,8 @@ All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 
 Return flag 2 from `step` to request pointer lock during gameplay. With `pointerLock` enabled, the browser uses the first left click to capture the mouse. The next click reaches the game. Clear flag 2 for menus so they receive ordinary clicks.
 
+**Gamepads** work automatically on web and native players with no manifest flag required (even when `touchControls` is `none` and `flags & 2` is unset). The left stick writes rescaled, unit-clamped analog movement to `touch_move_x` (`-1` left to `+1` right) and `touch_move_y` (`-1` down to `+1` up) with a `0.18` deadzone; prefer `touch_move_x`/`touch_move_y` when nonzero instead of adding it to keyboard keys, since native players also mirror left-stick thresholds to `WASD`/arrows. The right stick adds to `dx`/`dy`, triggers map to `mouse_buttons` (R2 left, L2 right, threshold `0.25`), **Start** toggles the Iris overlay, and buttons map to `keys_lo` (`A`/South → `Space`, `B`/East → `Escape`, `X`/West → `KeyE`, `Y`/North → `KeyF`, `L1` → `ShiftLeft`, `R1` → `Enter`, `Select` → `Tab`, `L3` → `ControlLeft`, `R3` → `KeyR`, D-pad → `ArrowUp`/`Down`/`Left`/`Right`). `InputState` carries one local player slot (multiple connected controllers switch to whichever pad is active rather than exposing separate local player indices).
+
 ## Drawing in 2D
 
 Use CSS pixels from the top left. Leave the scene zeroed for a black background. Append these records at `hud_ptr`, set `hud_len` and return 1. Colors are `u32` in `0xAABBGGRR` order.

@@ -379,7 +379,7 @@ export function buildCreateOutputs(
 
 - [Create a game](${CREATE_URL}): Build a wasm-v1 game, test it locally and optionally publish with Haps and share source on Iris Git.
 - [Markdown guide](${GAMES_ORIGIN}/create.md): The same steps and wasm-v1 reference, with links to the Star Catch starter.
-- [Generic wasm-v1 Sandbox ABI](${GAMES_ORIGIN}/docs/wasm-v1.md): Binary ABI header, memory/asset limits, WebGL draw calls, HUD, audio, FIPS P2P networking, and encrypted Hashtree saves.
+- [Generic wasm-v1 Sandbox ABI](${GAMES_ORIGIN}/docs/wasm-v1.md): Binary ABI header, keyboard/mouse/touch/gamepad input, memory/asset limits, WebGL draw calls, HUD, audio, FIPS P2P networking, and encrypted Hashtree saves.
 
 ## Related Iris tools (no GitHub account required)
 
