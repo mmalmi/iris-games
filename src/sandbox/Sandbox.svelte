@@ -50,10 +50,24 @@
     setMicDeviceId,
     setMicMode,
     setMouseSensitivity,
+    setShowActivity,
     setShowOverlayHint,
     setVoiceListen,
     setVoiceSpeak,
   } from '../game-linear-store'
+  import { remoteBlock } from '../pack'
+  import ActivityMonitor, { type ActivitySnapshot } from './ActivityMonitor.svelte'
+  import PermissionsModal from './PermissionsModal.svelte'
+  import { getSharedGameExtraStorage } from './game-storage'
+  import { SandboxHostIo, type HostIoStats } from './host-io'
+  import {
+    DEFAULT_GAME_STORAGE_QUOTA_BYTES,
+    getGamePermissions,
+    setGamePermission,
+    subscribePermissions,
+    type GamePermissions,
+    type PermissionKind,
+  } from './permissions'
   import {
     mediaIndicator,
     queryMediaPermission,
@@ -308,8 +322,15 @@
   let streamUnread = false
   $: effectiveViewer = account?.pubkey ?? sessionViewerPubkey ?? null
   $: setRelationsViewer(effectiveViewer)
-  $: paused = overlayFocused || modalPaused || Boolean(profileCardPubkey)
-  $: anyModalOpen = netModalOpen || controlsModalOpen || savesModalOpen || modalPaused || Boolean(profileCardPubkey)
+  $: paused = overlayFocused || modalPaused || permissionsModalOpen || Boolean(activePromptKind) || Boolean(profileCardPubkey)
+  $: anyModalOpen =
+    netModalOpen ||
+    controlsModalOpen ||
+    savesModalOpen ||
+    permissionsModalOpen ||
+    Boolean(activePromptKind) ||
+    modalPaused ||
+    Boolean(profileCardPubkey)
   let playSession: PlaySessionController | undefined
   $: showSessionIssue = Boolean(joinAuthError || clientClosedReason)
   $: retryJoinTarget = pendingJoinTarget ?? lastJoinTarget
@@ -373,6 +394,168 @@
     try {
       localStorage.setItem(fpsKey, String(showFps))
     } catch { /* Still usable for this game. */ }
+  }
+
+  $: showActivity = $gamePersonal.settings.showActivity
+  function toggleActivity() {
+    setShowActivity(!showActivity)
+  }
+
+  let gamePermissions: GamePermissions = getGamePermissions(bundle.gameId)
+  let permissionsModalOpen = false
+  let activePromptKind: PermissionKind | null = null
+  let promptQueue: Array<{ kind: PermissionKind; resolve: (allowed: boolean) => void }> = []
+  const deniedPermissionsThisSession = new Set<PermissionKind>()
+  let hostIo: SandboxHostIo | undefined
+  let extraUsedBytes = 0
+  let extraQuotaBytes = DEFAULT_GAME_STORAGE_QUOTA_BYTES
+
+  let actWindowStart = 0
+  let actStepSum = 0
+  let actFrames = 0
+  let actTxBytes = 0
+  let actRxBytes = 0
+  let actLastStepMs = 0
+  let activityStats: ActivitySnapshot = {
+    stepMs: 0,
+    cpuPct: 0,
+    memoryBytes: 0,
+    memoryLimitBytes: bundle.spec.memoryMiB * 1024 * 1024,
+    netAllowed: gamePermissions.networking,
+    netActive: false,
+    netPeers: 0,
+    netTxBps: 0,
+    netRxBps: 0,
+    packageLoadedBytes: bundle.wasm.byteLength,
+    packageTotalBytes: bundle.wasm.byteLength,
+    extraUsedBytes: 0,
+    extraQuotaBytes: DEFAULT_GAME_STORAGE_QUOTA_BYTES,
+  }
+
+  function syncActivitySnapshot(now: number, force = false) {
+    if (!force && (!showActivity || minimized)) return
+    const ioStats: HostIoStats | undefined = hostIo?.getStats()
+    const elapsed = actWindowStart > 0 ? Math.max(1, now - actWindowStart) : 500
+    if (force || now - actWindowStart >= 500) {
+      const avgStep = actFrames > 0 ? actStepSum / actFrames : actLastStepMs
+      const cpuPct = Math.min(100, (actStepSum / elapsed) * 100)
+      const scale = 1000 / elapsed
+      activityStats = {
+        stepMs: avgStep,
+        cpuPct,
+        memoryBytes: runtime?.memoryBytes ?? activityStats.memoryBytes,
+        memoryLimitBytes: bundle.spec.memoryMiB * 1024 * 1024,
+        netAllowed: gamePermissions.networking,
+        netActive: Boolean(net && gamePermissions.networking && (inMultiplayer || netStatus === 'connecting')),
+        netPeers,
+        netTxBps: actTxBytes * scale,
+        netRxBps: actRxBytes * scale,
+        packageLoadedBytes: ioStats?.packageLoadedBytes ?? activityStats.packageLoadedBytes,
+        packageTotalBytes: ioStats?.packageTotalBytes ?? activityStats.packageTotalBytes,
+        extraUsedBytes: ioStats?.extraUsedBytes ?? extraUsedBytes,
+        extraQuotaBytes: ioStats?.extraQuotaBytes ?? extraQuotaBytes,
+      }
+      actWindowStart = now
+      actStepSum = 0
+      actFrames = 0
+      actTxBytes = 0
+      actRxBytes = 0
+    }
+  }
+
+  $: if (showActivity && !minimized) {
+    syncActivitySnapshot(performance.now(), true)
+  }
+
+  function openPermissionsModal() {
+    permissionsModalOpen = true
+    pause(true)
+    void hostIo?.refreshUsage()
+  }
+
+  function closePermissionsModal() {
+    permissionsModalOpen = false
+    pause(false)
+  }
+
+  function handleTogglePermission(kind: PermissionKind, allowed: boolean) {
+    if (allowed) deniedPermissionsThisSession.delete(kind)
+    gamePermissions = setGamePermission(bundle.gameId, kind, allowed, bundle.spec.title)
+    if (kind === 'networking' && !allowed && (net || netRole !== ROLE_SOLO || netStatus === 'connecting')) {
+      playSoloInstead()
+    }
+    syncActivitySnapshot(performance.now(), true)
+  }
+
+  async function handleClearExtraStorage() {
+    await getSharedGameExtraStorage().clear(bundle.gameId)
+    extraUsedBytes = 0
+    await hostIo?.refreshUsage()
+    syncActivitySnapshot(performance.now(), true)
+  }
+
+  function drainNextPrompt() {
+    if (activePromptKind || promptQueue.length === 0) return
+    const next = promptQueue[0]
+    if (gamePermissions[next.kind]) {
+      promptQueue.shift()
+      next.resolve(true)
+      drainNextPrompt()
+      return
+    }
+    if (deniedPermissionsThisSession.has(next.kind)) {
+      promptQueue.shift()
+      next.resolve(false)
+      drainNextPrompt()
+      return
+    }
+    activePromptKind = next.kind
+    pause(true)
+  }
+
+  function requestGamePermission(kind: PermissionKind): Promise<boolean> {
+    if (gamePermissions[kind]) return Promise.resolve(true)
+    if (deniedPermissionsThisSession.has(kind)) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      promptQueue.push({ kind, resolve })
+      drainNextPrompt()
+    })
+  }
+
+  function resolvePermissionPrompt(allowed: boolean) {
+    const kind = activePromptKind
+    activePromptKind = null
+    const current = promptQueue.shift()
+    if (kind) {
+      if (allowed) {
+        deniedPermissionsThisSession.delete(kind)
+        gamePermissions = setGamePermission(bundle.gameId, kind, true, bundle.spec.title)
+      } else {
+        deniedPermissionsThisSession.add(kind)
+      }
+      // Resolve any duplicate queued requests for the same permission kind immediately.
+      for (let i = promptQueue.length - 1; i >= 0; i--) {
+        if (promptQueue[i].kind === kind) {
+          const [dup] = promptQueue.splice(i, 1)
+          dup.resolve(allowed)
+        }
+      }
+    }
+    current?.resolve(allowed)
+    syncActivitySnapshot(performance.now(), true)
+    if (promptQueue.length > 0) {
+      drainNextPrompt()
+    } else {
+      pause(false)
+    }
+  }
+
+  function ensureNetworkingAllowedByUserAction() {
+    deniedPermissionsThisSession.delete('networking')
+    if (!gamePermissions.networking) {
+      gamePermissions = setGamePermission(bundle.gameId, 'networking', true, bundle.spec.title)
+    }
+    syncActivitySnapshot(performance.now(), true)
   }
 
   function sampleFps(now: number) {
@@ -1092,6 +1275,9 @@
       savesModalOpen = false
       savesDialog?.close()
     }
+    if (permissionsModalOpen) {
+      permissionsModalOpen = false
+    }
     social?.close()
     liveRef?.close()
     profileRef?.close()
@@ -1209,7 +1395,22 @@
     },
   })
 
+  const unsubGamePermissions = subscribePermissions(() => {
+    const next = getGamePermissions(bundle.gameId)
+    const wasNet = gamePermissions.networking
+    gamePermissions = next
+    if (wasNet && !next.networking && (net || netRole !== ROLE_SOLO || netStatus === 'connecting')) {
+      playSoloInstead()
+    }
+    syncActivitySnapshot(performance.now(), true)
+  })
+
   onDestroy(() => {
+    unsubGamePermissions()
+    hostIo?.dispose()
+    hostIo = undefined
+    while (promptQueue.length > 0) promptQueue.shift()?.resolve(false)
+    activePromptKind = null
     p2pActivity.setMultiplayerActive(false)
     peerNotifier.stop()
     closeSessionVoice()
@@ -1783,6 +1984,7 @@
   }
 
   async function joinWorldNow(target: WorldTarget, updateHash = false) {
+    ensureNetworkingAllowedByUserAction()
     const attempt = ++joinSeq
     const mode = preferredWorldMode()
     clearSlowJoin()
@@ -1976,6 +2178,7 @@
   }
 
   async function joinTargetNow(target: JoinTarget) {
+    ensureNetworkingAllowedByUserAction()
     const attempt = ++joinSeq
     clearSlowJoin()
     joinAbort?.abort()
@@ -2228,6 +2431,7 @@
 
   async function startHosting(): Promise<boolean> {
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return false
+    ensureNetworkingAllowedByUserAction()
     joinSeq += 1
     clearSlowJoin()
     joinAbort?.abort()
@@ -2512,9 +2716,21 @@
         frameCount++
         if (glCanvas) glCanvas.dataset.frames = String(frameCount)
         if (showFps && frame.scene && !minimized) sampleFps(performance.now())
+        if (typeof frame.stepMs === 'number') {
+          actLastStepMs = frame.stepMs
+          if (showActivity && !minimized) {
+            actStepSum += frame.stepMs
+            actFrames++
+          }
+        }
         if (frame.audioCues.length) audio?.play(frame.audioCues)
         if (frame.pcm && frame.pcmRate) audio?.playPcm(frame.pcm, frame.pcmRate)
-        if (frame.netOut?.byteLength) net?.sendOutbox(frame.netOut)
+        if (frame.netOut?.byteLength && gamePermissions.networking) {
+          actTxBytes += frame.netOut.byteLength
+          net?.sendOutbox(frame.netOut)
+        }
+        if (frame.ioOut?.byteLength) hostIo?.handleIoOut(frame.ioOut)
+        if (showActivity && !minimized) syncActivitySnapshot(performance.now())
         if (frame.stepFlags & STEP_SAVE_DIRTY) scheduleSave()
         if ((frame.stepFlags & STEP_QUIT) && !paused && !minimized && !anyModalOpen && document.hasFocus()) {
           void quitGame(game)
@@ -2527,7 +2743,9 @@
           !minimized &&
           !anyModalOpen &&
           document.hasFocus()
-        ) openNetModal()
+        ) {
+          openNetModal()
+        }
       },
       stopped(reason: string) {
         if (game === runtime) failure = reason
@@ -3153,6 +3371,7 @@
       try {
         const assetCount = bundle.spec.assets.length
         binaryAssets = []
+        let eagerBytes = bundle.wasm.byteLength
         for (let i = 0; i < assetCount; i++) {
           loadLabel = `Loading assets (${i + 1} / ${assetCount})…`
           loadPercent = 15 + ((i + 1) / Math.max(1, assetCount)) * 45
@@ -3160,13 +3379,37 @@
           const bytes = bundle.assets.get(path)
           if (!bytes) continue
           if (bytes instanceof Blob) {
+            eagerBytes += bytes.size
             binaryAssets.push({ slot: i + 1, bytes })
           } else {
+            eagerBytes += bytes.byteLength
             const mime = path.endsWith('.webp') ? 'image/webp' : 'image/png'
             await renderer!.loadAssetTexture(i + 1, bytes, mime)
           }
         }
         if (cancelled) return
+
+        hostIo?.dispose()
+        hostIo = new SandboxHostIo({
+          gameId: bundle.gameId,
+          eagerAssetCount: assetCount,
+          eagerBytes,
+          lazyAssetPaths: bundle.spec.lazyAssets ?? [],
+          lazyAssets: bundle.lazyAssets,
+          getPermissions: () => gamePermissions,
+          requestPermission: (kind) => requestGamePermission(kind),
+          deliverAsset: async (slot, bytes) => {
+            if (!runtime) return false
+            return runtime.deliverAsset(slot, bytes)
+          },
+          externalRead: (hash, limit, signal) => remoteBlock(hash, limit, signal),
+          onStatsChange: (s) => {
+            extraUsedBytes = s.extraUsedBytes
+            extraQuotaBytes = s.extraQuotaBytes
+            syncActivitySnapshot(performance.now(), true)
+          },
+        })
+        syncActivitySnapshot(performance.now(), true)
 
         const playMeta = resolveGameMetaFromSearch(
           location.search,
@@ -3273,8 +3516,14 @@
             }
             mouseDx = mouseDy = wheelY = 0
             const maxIn = runtime.netInCap > 0 ? Math.min(runtime.netInCap, 65_536) : 65_536
-            const inbox = net ? net.drainInbox(maxIn) : undefined
-            runtime.step(dt, input, inbox)
+            const inbox = net && gamePermissions.networking ? net.drainInbox(maxIn) : undefined
+            if (inbox instanceof ArrayBuffer) {
+              actRxBytes += inbox.byteLength
+            } else if (Array.isArray(inbox)) {
+              for (const msg of inbox) actRxBytes += 8 + (msg.payload?.byteLength ?? 0)
+            }
+            const ioIn = hostIo && runtime.ioInCap > 0 ? hostIo.drainIoIn(runtime.ioInCap) : undefined
+            runtime.step(dt, input, inbox, ioIn)
           }
           raf = requestAnimationFrame(loop)
         }
@@ -3666,6 +3915,9 @@
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
     <div class="overlay-scrim" data-testid="iris-overlay-scrim" onclick={() => closeOverlay(true)}></div>
   {/if}
+  {#if showActivity && !minimized}
+    <ActivityMonitor stats={activityStats} belowFps={showFps && Boolean(fps)} overlayOpen={overlayFocused} {touchMode} />
+  {/if}
 
   <div
     class="bar"
@@ -3728,6 +3980,9 @@
             <Icon name="keyboard" size={19} />Controls{#if !touchMode}<kbd>C</kbd>{/if}
           </button>
           <button onclick={openSavesModal}><Icon name="folder" size={19} />Saves<Icon name="right" size={14} /></button>
+          <button data-testid="overlay-permissions" onclick={openPermissionsModal}>
+            <Icon name="shield" size={19} />Permissions<Icon name="right" size={14} />
+          </button>
           <div class="menu-divider"></div>
           <a aria-label="Games" href={gameLibrary} onclick={handleBackToGames} title="Browse games and keep this game open">
             <Icon name="library" size={19} />Back to games
@@ -3928,6 +4183,14 @@
         title="Show FPS and latency"
         onclick={toggleFps}
       >FPS</button>
+      <button
+        class="utility fps-toggle"
+        data-testid="overlay-activity-toggle"
+        aria-label="Show activity monitor"
+        aria-pressed={showActivity}
+        title="Show CPU, memory, network, and storage"
+        onclick={toggleActivity}
+      >Activity</button>
       <Live
         showLabel
         bind:this={liveRef}
@@ -4516,6 +4779,11 @@
           </div>
         {/if}
         <div class="stack">
+          {#if !gamePermissions.networking}
+            <p class="muted" data-testid="net-permission-note">
+              Networking is off for this game. Hosting enables it — turn it off anytime in Permissions.
+            </p>
+          {/if}
           <button class="primary" disabled={netStatus === 'connecting'} onclick={() => startHosting()}>
             {netStatus === 'connecting' ? hostBusyNote || 'Connecting…' : 'Host online'}
           </button>
@@ -4747,6 +5015,19 @@
     />
   {/await}
 {/if}
+
+<PermissionsModal
+  open={permissionsModalOpen}
+  gameTitle={bundle.spec.title}
+  permissions={gamePermissions}
+  {extraUsedBytes}
+  {extraQuotaBytes}
+  promptKind={activePromptKind}
+  onToggle={handleTogglePermission}
+  onClearStorage={handleClearExtraStorage}
+  onClose={closePermissionsModal}
+  onResolvePrompt={resolvePermissionPrompt}
+/>
 
 <style>
   .stage {

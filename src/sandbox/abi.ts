@@ -19,6 +19,26 @@ export const MAX_HUD_BYTES = 256 * 1024
 export const MAX_NET_BYTES = 256 * 1024
 export const MAX_NET_PACKET = 65000
 export const MAX_SAVE_BYTES = 4 * 1024 * 1024
+export const MAX_IO_BYTES = 256 * 1024
+export const MAX_IO_PAYLOAD = 240 * 1024
+export const MAX_IO_OUT_FRAMES = 32
+
+export const IO_OP_PKG_LOAD = 1
+export const IO_OP_PKG_READ = 2
+export const IO_OP_STORAGE_READ = 3
+export const IO_OP_STORAGE_WRITE = 4
+export const IO_OP_STATUS = 5
+
+export const IO_STATUS_OK = 0
+export const IO_STATUS_NOT_FOUND = 1
+export const IO_STATUS_DENIED = 2
+export const IO_STATUS_INVALID = 3
+export const IO_STATUS_QUOTA = 4
+export const IO_STATUS_ERROR = 5
+
+export const IO_PERM_NETWORKING = 1 << 0
+export const IO_PERM_STORAGE_READ = 1 << 1
+export const IO_PERM_STORAGE_WRITE = 1 << 2
 
 export const STEP_RENDER = 1 << 0
 export const STEP_POINTER_LOCK = 1 << 1
@@ -153,6 +173,12 @@ export type AbiHeader = {
   pcmPtr: number
   pcmFrames: number
   pcmRate: number
+  ioInPtr: number
+  ioInCap: number
+  ioInLen: number
+  ioOutPtr: number
+  ioOutCap: number
+  ioOutLen: number
 }
 
 export type InputPacket = {
@@ -267,6 +293,20 @@ export type AudioCueData = {
   pan: number
 }
 
+export type IoRequest = {
+  reqId: number
+  op: number
+  flags: number
+  payload: Uint8Array
+}
+
+export type IoResponse = {
+  reqId: number
+  status: number
+  op: number
+  payload?: Uint8Array
+}
+
 export type FramePacket = {
   stepFlags: number
   scene?: SceneData
@@ -279,6 +319,9 @@ export type FramePacket = {
   pcm?: ArrayBuffer
   pcmRate?: number
   netOut?: ArrayBuffer
+  ioOut?: ArrayBuffer
+  stepMs?: number
+  memoryBytes?: number
 }
 
 const utf8 = new TextDecoder('utf-8', { fatal: false })
@@ -330,15 +373,29 @@ export function readHeader(view: DataView, base: number): AbiHeader {
   const pcmPtr = view.getUint32(base + 88, true)
   const pcmFrames = view.getUint32(base + 92, true)
   const pcmRate = view.getUint32(base + 96, true)
+  const ioInPtr = view.getUint32(base + 100, true)
+  const ioInCap = view.getUint32(base + 104, true)
+  const ioInLen = view.getUint32(base + 108, true)
+  const ioOutPtr = view.getUint32(base + 112, true)
+  const ioOutCap = view.getUint32(base + 116, true)
+  const ioOutLen = view.getUint32(base + 120, true)
 
   checkSlice(view.byteLength, inputPtr, INPUT_BYTES, 4)
   checkSlice(view.byteLength, scenePtr, SCENE_BYTES, 4)
-  if (netInCap > MAX_NET_BYTES || netOutCap > MAX_NET_BYTES || saveCap > MAX_SAVE_BYTES) {
+  if (
+    netInCap > MAX_NET_BYTES ||
+    netOutCap > MAX_NET_BYTES ||
+    saveCap > MAX_SAVE_BYTES ||
+    ioInCap > MAX_IO_BYTES ||
+    ioOutCap > MAX_IO_BYTES
+  ) {
     throw Error('ABI buffer capacity exceeds limit')
   }
   if (netInCap > 0) checkSlice(view.byteLength, netInPtr, netInCap, 4)
   if (netOutCap > 0) checkSlice(view.byteLength, netOutPtr, netOutCap, 4)
   if (saveCap > 0) checkSlice(view.byteLength, savePtr, saveCap, 4)
+  if (ioInCap > 0) checkSlice(view.byteLength, ioInPtr, ioInCap, 4)
+  if (ioOutCap > 0) checkSlice(view.byteLength, ioOutPtr, ioOutCap, 4)
 
   return {
     inputPtr,
@@ -364,6 +421,12 @@ export function readHeader(view: DataView, base: number): AbiHeader {
     pcmPtr,
     pcmFrames,
     pcmRate,
+    ioInPtr,
+    ioInCap,
+    ioInLen,
+    ioOutPtr,
+    ioOutCap,
+    ioOutLen,
   }
 }
 
@@ -550,6 +613,119 @@ export function readNetOut(
   forEachNetOut(slab, (target, reliable, channel, payload) => {
     out.push({ target, reliable, channel, payload })
   })
+  return out
+}
+
+export function packIoIn(responses: IoResponse[], maxBytes = MAX_IO_BYTES): { slab?: ArrayBuffer; taken: number } {
+  if (responses.length === 0 || maxBytes < 12) return { taken: 0 }
+  let totalBytes = 0
+  let taken = 0
+  for (let i = 0; i < responses.length; i++) {
+    const len = responses[i].payload?.byteLength ?? 0
+    if (len > MAX_IO_PAYLOAD) {
+      if (taken === 0) taken = 1
+      break
+    }
+    const total = align4(12 + len)
+    if (totalBytes + total > maxBytes) break
+    totalBytes += total
+    taken = i + 1
+  }
+  if (totalBytes === 0) return { taken }
+  const buf = new ArrayBuffer(totalBytes)
+  const view = new DataView(buf)
+  const bytes = new Uint8Array(buf)
+  let offset = 0
+  for (let i = 0; i < taken; i++) {
+    const res = responses[i]
+    const payload = res.payload
+    const len = payload?.byteLength ?? 0
+    if (len > MAX_IO_PAYLOAD) continue
+    const total = align4(12 + len)
+    view.setUint32(offset + 0, res.reqId >>> 0, true)
+    view.setUint16(offset + 4, res.status & 0xffff, true)
+    view.setUint16(offset + 6, res.op & 0xffff, true)
+    view.setUint32(offset + 8, len >>> 0, true)
+    if (payload && len > 0) bytes.set(payload, offset + 12)
+    offset += total
+  }
+  return { slab: buf, taken }
+}
+
+export function writeIoInSlab(
+  view: DataView,
+  bytes: Uint8Array,
+  headerBase: number,
+  ptr: number,
+  cap: number,
+  slab: ArrayBuffer | undefined,
+) {
+  if (!slab || slab.byteLength === 0 || cap === 0) {
+    view.setUint32(headerBase + 108, 0, true)
+    return
+  }
+  let copyLen = slab.byteLength
+  if (copyLen > cap) {
+    const srcView = new DataView(slab)
+    let off = 0
+    while (off + 12 <= slab.byteLength) {
+      const len = srcView.getUint32(off + 8, true)
+      const total = align4(12 + len)
+      if (off + total > cap || off + total > slab.byteLength) break
+      off += total
+    }
+    copyLen = off
+  }
+  if (copyLen > 0) {
+    checkSlice(view.byteLength, ptr, copyLen, 4)
+    bytes.set(new Uint8Array(slab, 0, copyLen), ptr)
+  }
+  view.setUint32(headerBase + 108, copyLen, true)
+}
+
+export function readIoOutSlab(
+  view: DataView,
+  bytes: Uint8Array,
+  ptr: number,
+  len: number,
+  cap: number,
+): ArrayBuffer | undefined {
+  if (len === 0) return undefined
+  if (len > cap || len > MAX_IO_BYTES) throw Error('Host IO outbox overflow')
+  checkSlice(view.byteLength, ptr, len, 4)
+  let offset = 0
+  let frames = 0
+  while (offset < len) {
+    if (offset + 12 > len) throw Error('Truncated host IO frame')
+    const size = view.getUint32(ptr + offset + 8, true)
+    if (size > MAX_IO_PAYLOAD || offset + 12 + size > len) throw Error('Invalid host IO payload length')
+    offset += align4(12 + size)
+    if (++frames > MAX_IO_OUT_FRAMES) throw Error('Too many host IO requests')
+  }
+  return bytes.slice(ptr, ptr + len).buffer
+}
+
+export function parseIoOut(slab: ArrayBuffer): IoRequest[] {
+  const len = slab.byteLength
+  if (len === 0) return []
+  const view = new DataView(slab)
+  const bytes = new Uint8Array(slab)
+  const out: IoRequest[] = []
+  let offset = 0
+  while (offset + 12 <= len) {
+    const reqId = view.getUint32(offset + 0, true)
+    const op = view.getUint16(offset + 4, true)
+    const flags = view.getUint16(offset + 6, true)
+    const size = view.getUint32(offset + 8, true)
+    if (size > MAX_IO_PAYLOAD || offset + 12 + size > len) break
+    out.push({
+      reqId,
+      op,
+      flags,
+      payload: bytes.slice(offset + 12, offset + 12 + size),
+    })
+    offset += align4(12 + size)
+  }
   return out
 }
 

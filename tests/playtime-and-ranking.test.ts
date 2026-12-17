@@ -516,6 +516,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
     micDeviceId: '',
     hudChat: true,
     showOverlayHint: true,
+    showActivity: false,
     mouseSensitivity: 1,
   })
   writeGamesSettings(

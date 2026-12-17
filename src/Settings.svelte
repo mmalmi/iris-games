@@ -36,12 +36,22 @@
     setP2PSharing,
     setPersonalizeForYou,
     setPlaytimeTracking,
+    setShowActivity,
     setShowOverlayHint,
     setShowPlaying,
     setShowPresence,
     setVoiceListen,
     setVoiceSpeak,
   } from './game-linear-store'
+  import {
+    listGamePermissions,
+    removeGamePermissions,
+    setGamePermission,
+    subscribePermissions,
+    type GamePermissionEntry,
+    type PermissionKind,
+  } from './sandbox/permissions'
+  import { getSharedGameExtraStorage, type GameStorageUsage } from './sandbox/game-storage'
   import type { MicMode } from './playtime'
   import { syncMessagePolicy } from './friend-chat'
   import {
@@ -106,7 +116,40 @@
   const micDeviceId = $derived($gamePersonal.settings.micDeviceId)
   const hudChatEnabled = $derived($gamePersonal.settings.hudChat)
   const showOverlayHintEnabled = $derived($gamePersonal.settings.showOverlayHint)
+  const showActivityEnabled = $derived($gamePersonal.settings.showActivity)
   const mouseSensitivity = $derived($gamePersonal.settings.mouseSensitivity)
+  let permissionEntries = $state<GamePermissionEntry[]>(listGamePermissions())
+  let extraStorageByGame = $state<Map<string, GameStorageUsage>>(new Map())
+
+  async function refreshGamePermissions() {
+    permissionEntries = listGamePermissions()
+    try {
+      extraStorageByGame = await getSharedGameExtraStorage().listUsage()
+    } catch {
+      extraStorageByGame = new Map()
+    }
+  }
+
+  const permissionRows = $derived.by(() => {
+    const byId = new Map<string, GamePermissionEntry>()
+    for (const entry of permissionEntries) byId.set(entry.gameId, entry)
+    for (const [gameId, usage] of extraStorageByGame) {
+      if (usage.usedBytes > 0 && !byId.has(gameId)) {
+        byId.set(gameId, {
+          gameId,
+          title: 'Game',
+          networking: false,
+          storageRead: false,
+          storageWrite: false,
+          updatedAt: 0,
+        })
+      }
+    }
+    return [...byId.values()].map((entry) => ({
+      ...entry,
+      usage: extraStorageByGame.get(entry.gameId),
+    }))
+  })
   let notifPermission = $state<BrowserNotificationPermission>(getNotificationPermission())
   let micPermission = $state<MediaPermissionState>('prompt')
   let micDevices = $state<AudioInputDevice[]>([])
@@ -248,6 +291,10 @@
     const unsubNotif = subscribeNotificationPermission((perm) => {
       notifPermission = perm
     })
+    const unsubPerms = subscribePermissions(() => {
+      void refreshGamePermissions()
+    })
+    void refreshGamePermissions()
     let unsub: (() => void) | undefined
     let active = true
     void import('./p2p-mesh')
@@ -263,6 +310,7 @@
       stopMicTest()
       navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
       unsubNotif()
+      unsubPerms()
       unsub?.()
       clearTimeout(cacheTimer)
     }
@@ -353,6 +401,27 @@
   function toggleOverlayHint(e: Event) {
     const target = e.currentTarget as HTMLInputElement
     setShowOverlayHint(target.checked)
+  }
+
+  function toggleShowActivity(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setShowActivity(target.checked)
+  }
+
+  function handleToggleGamePermission(entry: GamePermissionEntry, kind: PermissionKind) {
+    setGamePermission(entry.gameId, kind, !entry[kind], entry.title)
+    void refreshGamePermissions()
+  }
+
+  async function handleClearGameExtraStorage(gameId: string) {
+    await getSharedGameExtraStorage().clear(gameId)
+    await refreshGamePermissions()
+  }
+
+  async function handleResetGamePermissions(gameId: string) {
+    removeGamePermissions(gameId)
+    await getSharedGameExtraStorage().clear(gameId)
+    await refreshGamePermissions()
   }
 
   function changeMouseSensitivity(e: Event) {
@@ -699,7 +768,7 @@
         </label>
       </SettingsGroupItem>
 
-      <SettingsGroupItem isLast={true}>
+      <SettingsGroupItem>
         <label class="row toggle-row">
           <span class="row-copy">
             <strong>Show Shift+Tab overlay hint</strong>
@@ -719,6 +788,92 @@
           </span>
         </label>
       </SettingsGroupItem>
+
+      <SettingsGroupItem isLast={true}>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Show activity monitor</strong>
+            <span class="sub">
+              Display live CPU, memory, network, and storage usage while playing.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Show activity monitor"
+              data-testid="settings-show-activity"
+              checked={showActivityEnabled}
+              onchange={toggleShowActivity}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+      </SettingsGroupItem>
+    </SettingsGroup>
+
+    <SettingsGroup title="Game permissions">
+      <SettingsGroupItem isLast={permissionRows.length === 0}>
+        <div class="row-copy">
+          <strong>Storage and networking</strong>
+          <span class="sub">
+            Games can always load their own game files. Networking, reading external storage, and writing extra storage stay off until you allow them.
+          </span>
+        </div>
+        {#if permissionRows.length === 0}
+          <p class="presence-status" data-testid="settings-permissions-empty">
+            No games have extra permissions turned on yet.
+          </p>
+        {/if}
+      </SettingsGroupItem>
+
+      {#each permissionRows as entry, idx (entry.gameId)}
+        <SettingsGroupItem isLast={idx === permissionRows.length - 1}>
+          <div class="perm-game-row" data-testid={`settings-perm-game-${entry.gameId}`}>
+            <div class="perm-game-head">
+              <strong dir="auto">{entry.title}</strong>
+              {#if entry.usage && entry.usage.usedBytes > 0}
+                <span class="sub">
+                  Extra storage: {formatBytes(entry.usage.usedBytes)} / {Math.round(entry.usage.quotaBytes / (1024 * 1024))} MB
+                </span>
+              {/if}
+            </div>
+            <div class="perm-game-controls">
+              <div class="sort-control perm-pills" role="group" aria-label={`Permissions for ${entry.title}`}>
+                <button
+                  type="button"
+                  aria-pressed={entry.networking}
+                  onclick={() => handleToggleGamePermission(entry, 'networking')}
+                >Networking</button>
+                <button
+                  type="button"
+                  aria-pressed={entry.storageRead}
+                  onclick={() => handleToggleGamePermission(entry, 'storageRead')}
+                >Read storage</button>
+                <button
+                  type="button"
+                  aria-pressed={entry.storageWrite}
+                  onclick={() => handleToggleGamePermission(entry, 'storageWrite')}
+                >Write storage</button>
+              </div>
+              <div class="perm-game-actions">
+                {#if entry.usage && entry.usage.usedBytes > 0}
+                  <button
+                    type="button"
+                    class="ghost-btn"
+                    onclick={() => handleClearGameExtraStorage(entry.gameId)}
+                  >Clear storage</button>
+                {/if}
+                <button
+                  type="button"
+                  class="ghost-btn"
+                  onclick={() => handleResetGamePermissions(entry.gameId)}
+                >Reset</button>
+              </div>
+            </div>
+          </div>
+        </SettingsGroupItem>
+      {/each}
     </SettingsGroup>
 
     <SettingsGroup title="Voice &amp; mic">
@@ -1059,6 +1214,30 @@
   }
   .native-links a {
     text-decoration: none;
+  }
+
+  .perm-game-row {
+    display: grid;
+    gap: 10px;
+  }
+  .perm-game-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .perm-game-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .perm-game-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .settings-page {

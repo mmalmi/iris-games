@@ -5,6 +5,7 @@ export const sandboxLimits = {
   pack: 256 * 1024 * 1024,
   total: 512 * 1024 * 1024,
   assets: 32,
+  lazyAssets: 64,
 } as const
 
 export function memoryLimitMiB(value: unknown = 128): number {
@@ -125,6 +126,7 @@ export type SandboxSpec = {
   pointerLock: boolean
   touchControls: TouchMode
   assets: string[]
+  lazyAssets: string[]
   controls: ControlBinding[]
 }
 
@@ -142,6 +144,7 @@ const allowedKeys = new Set([
   'pointerLock',
   'touchControls',
   'assets',
+  'lazyAssets',
   'controls',
 ])
 
@@ -199,17 +202,30 @@ export function parseSandbox(json: string): SandboxSpec {
     throw Error('Invalid touchControls mode.')
   }
   const assets: string[] = []
+  const seenAssets = new Set<string>()
   if (spec.assets !== undefined) {
     if (!Array.isArray(spec.assets) || spec.assets.length > sandboxLimits.assets) {
       throw Error('Invalid game assets list.')
     }
-    const seen = new Set<string>()
     for (const item of spec.assets) {
-      if (typeof item !== 'string' || !isSandboxAsset(item) || seen.has(item)) {
+      if (typeof item !== 'string' || !isSandboxAsset(item) || seenAssets.has(item)) {
         throw Error('Invalid game asset path.')
       }
-      seen.add(item)
+      seenAssets.add(item)
       assets.push(item)
+    }
+  }
+  const lazyAssets: string[] = []
+  if (spec.lazyAssets !== undefined) {
+    if (!Array.isArray(spec.lazyAssets) || spec.lazyAssets.length > sandboxLimits.lazyAssets) {
+      throw Error('Invalid lazy game assets list.')
+    }
+    for (const item of spec.lazyAssets) {
+      if (typeof item !== 'string' || !isSandboxAsset(item) || seenAssets.has(item)) {
+        throw Error('Invalid lazy game asset path.')
+      }
+      seenAssets.add(item)
+      lazyAssets.push(item)
     }
   }
   const controls: ControlBinding[] = []
@@ -248,6 +264,7 @@ export function parseSandbox(json: string): SandboxSpec {
     pointerLock: spec.pointerLock ?? false,
     touchControls: touch,
     assets,
+    lazyAssets,
     controls,
   }
 }

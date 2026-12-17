@@ -71,6 +71,8 @@ pub struct Manifest {
     pub controls: Vec<Control>,
     #[serde(default)]
     assets: Vec<String>,
+    #[serde(default)]
+    pub lazy_assets: Vec<String>,
 }
 impl Manifest {
     fn limit(&self, path: &str) -> usize {
@@ -165,6 +167,14 @@ pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
                 .all(|s| valid_asset(s) && seen.insert(s.as_str())),
         "Invalid or duplicate asset"
     );
+    ensure!(
+        info.lazy_assets.len() <= 64
+            && info
+                .lazy_assets
+                .iter()
+                .all(|s| valid_asset(s) && seen.insert(s.as_str())),
+        "Invalid or duplicate lazy asset"
+    );
     seen.clear();
     ensure!(
         info.controls.len() <= 24
@@ -183,9 +193,10 @@ impl Package {
         ensure!(
             (files.len() == 1)
                 || (spec.engine == "wasm-v1"
-                    && files.len() == spec.assets.len() + 2
+                    && files.len() == spec.assets.len() + spec.lazy_assets.len() + 2
                     && files.contains_key("game.wasm")
-                    && spec.assets.iter().all(|s| files.contains_key(s))),
+                    && spec.assets.iter().all(|s| files.contains_key(s))
+                    && spec.lazy_assets.iter().all(|s| files.contains_key(s))),
             "Game files differ from the manifest"
         );
         let mut digest = Sha256::new();
@@ -229,7 +240,7 @@ impl Package {
         let wasm = read("game.wasm", MAX_MODULE).context("Missing or oversized game.wasm")?;
         let mut remaining = MAX_TOTAL - json.len() - wasm.len();
         let mut files = BTreeMap::from([("game.json".into(), json), ("game.wasm".into(), wasm)]);
-        for path in &spec.assets {
+        for path in spec.assets.iter().chain(spec.lazy_assets.iter()) {
             let bytes = read(path, remaining.min(spec.limit(path)))
                 .context("Could not read the declared assets")?;
             remaining -= bytes.len();
@@ -240,6 +251,17 @@ impl Package {
 
     pub fn source(&self) -> &[u8] {
         &self.files["game.wasm"]
+    }
+
+    pub fn lazy_assets_map(&self) -> BTreeMap<u32, Vec<u8>> {
+        let base = self.manifest.assets.len() as u32 + 1;
+        let mut out = BTreeMap::new();
+        for (i, path) in self.manifest.lazy_assets.iter().enumerate() {
+            if let Some(bytes) = self.files.get(path) {
+                out.insert(base + i as u32, bytes.clone());
+            }
+        }
+        out
     }
 
     pub fn assets(&self) -> Result<Assets<'_>> {

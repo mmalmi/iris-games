@@ -23,9 +23,13 @@ export class SandboxRuntime {
   private saving?: Promise<Uint8Array | null>
   private saveWaiter?: (bytes: Uint8Array | null) => void
   private loadWaiters: Array<(ok: boolean) => void> = []
+  private assetWaiters = new Map<number, (ok: boolean) => void>()
+  private nextAssetReqId = 1
   private callbacks: SandboxCallbacks
   private disposed = false
   private _netInCap = 0
+  private _ioInCap = 0
+  private _memoryBytes = 0
 
   constructor(callbacks: SandboxCallbacks) {
     this.callbacks = callbacks
@@ -56,6 +60,8 @@ export class SandboxRuntime {
         if (this.worker !== worker) return
         if (data?.type === 'ready') {
           this._netInCap = typeof data.netInCap === 'number' && data.netInCap > 0 ? data.netInCap : 0
+          this._ioInCap = typeof data.ioInCap === 'number' && data.ioInCap > 0 ? data.ioInCap : 0
+          this._memoryBytes = typeof data.memoryBytes === 'number' && data.memoryBytes > 0 ? data.memoryBytes : 0
           this.clearDeadline()
           this.cancelInit = undefined
           this.attachHandlers(worker)
@@ -82,7 +88,11 @@ export class SandboxRuntime {
       if (data?.type === 'frame') {
         this.clearDeadline()
         this.pending = false
-        this.callbacks.frame(data.frame as FramePacket)
+        const frame = data.frame as FramePacket
+        if (typeof frame.memoryBytes === 'number' && frame.memoryBytes > 0) {
+          this._memoryBytes = frame.memoryBytes
+        }
+        this.callbacks.frame(frame)
       } else if (data?.type === 'saved') {
         const waiter = this.saveWaiter
         this.saveWaiter = undefined
@@ -90,6 +100,15 @@ export class SandboxRuntime {
       } else if (data?.type === 'loaded') {
         const waiter = this.loadWaiters.shift()
         waiter?.(Boolean(data.ok))
+      } else if (data?.type === 'assetDelivered') {
+        if (typeof data.memoryBytes === 'number' && data.memoryBytes > 0) {
+          this._memoryBytes = data.memoryBytes
+        }
+        const waiter = this.assetWaiters.get(data.reqId as number)
+        if (waiter) {
+          this.assetWaiters.delete(data.reqId as number)
+          waiter(Boolean(data.ok))
+        }
       } else if (data?.type === 'error') {
         this.fail(data.message || 'Simulation stopped.')
       }
@@ -104,7 +123,15 @@ export class SandboxRuntime {
     return this._netInCap
   }
 
-  step(dtMs: number, input: InputPacket, netIn?: NetInMessage[] | ArrayBuffer) {
+  get ioInCap() {
+    return this._ioInCap
+  }
+
+  get memoryBytes() {
+    return this._memoryBytes
+  }
+
+  step(dtMs: number, input: InputPacket, netIn?: NetInMessage[] | ArrayBuffer, ioIn?: ArrayBuffer) {
     if (!this.worker || this.busy) return false
     this.pending = true
     this.deadline = setTimeout(() => this.fail('Game simulation timed out.'), 3000)
@@ -116,9 +143,29 @@ export class SandboxRuntime {
         : netIn && netIn.length > 0
           ? packNetIn(netIn, this._netInCap > 0 ? this._netInCap : MAX_NET_BYTES)
           : undefined
-    const transfer: Transferable[] = slab ? [slab] : []
-    this.worker.postMessage({ type: 'step', dtMs, input, netIn: slab }, transfer)
+    const ioSlab = ioIn && ioIn.byteLength > 0 ? ioIn : undefined
+    const transfer: Transferable[] = []
+    if (slab) transfer.push(slab)
+    if (ioSlab) transfer.push(ioSlab)
+    this.worker.postMessage({ type: 'step', dtMs, input, netIn: slab, ioIn: ioSlab }, transfer)
     return true
+  }
+
+  async deliverAsset(slot: number, bytes: Blob | Uint8Array): Promise<boolean> {
+    if (!this.worker || this.cancelInit || this.disposed) return false
+    const blob = bytes instanceof Blob ? bytes : new Blob([bytes as BlobPart])
+    if (!blob.size) return false
+    const reqId = this.nextAssetReqId++
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.assetWaiters.delete(reqId)) resolve(false)
+      }, 6000)
+      this.assetWaiters.set(reqId, (ok) => {
+        clearTimeout(timer)
+        resolve(ok)
+      })
+      this.worker?.postMessage({ type: 'deliverAsset', reqId, slot, bytes: blob })
+    })
   }
 
   async requestSave(): Promise<Uint8Array | null> {
@@ -171,10 +218,14 @@ export class SandboxRuntime {
     this.disposed = true
     this.pending = false
     this._netInCap = 0
+    this._ioInCap = 0
+    this._memoryBytes = 0
     this.clearDeadline()
     this.saveWaiter?.(null)
     this.saveWaiter = undefined
     for (const waiter of this.loadWaiters.splice(0)) waiter(false)
+    for (const waiter of this.assetWaiters.values()) waiter(false)
+    this.assetWaiters.clear()
     this.worker?.terminate()
     this.worker = undefined
   }

@@ -42,7 +42,7 @@ Use the publisher and package name from Haps. Test the **play URL** in a fresh b
 
 ### Store listing and images
 
-Keep store artwork and listing files outside `stage/`. The `iris-game-v1` payload in `stage/` may contain only `game.json`, `game.wasm` and declared in-game `assets/`; any extra file in `stage/` fails package validation. Store text and images live on the signed Haps `kind 32267` listing instead (conventionally tracked in `listings/<name>.json` with files in `listings/media/`).
+Keep store artwork and listing files outside `stage/`. The `iris-game-v1` payload in `stage/` may contain only `game.json`, `game.wasm` and declared in-game `assets/` (either eager `assets` or on-demand `lazyAssets`); any extra file in `stage/` fails package validation. Store text and images live on the signed Haps `kind 32267` listing instead (conventionally tracked in `listings/<name>.json` with files in `listings/media/`).
 
 ```text
 my-game/

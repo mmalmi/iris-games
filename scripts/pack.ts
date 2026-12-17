@@ -78,6 +78,11 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
         const bytes = outputs.get(raw)
         if (!bytes) return next()
         res.setHeader('Content-Type', contentType(raw))
+        res.setHeader('Content-Length', String(bytes.byteLength))
+        if (req.method === 'HEAD') {
+          res.end()
+          return
+        }
         res.end(bytes)
       })
     },

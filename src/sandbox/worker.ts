@@ -11,12 +11,14 @@ import {
   readAudioCues,
   readHeader,
   readHudOps,
+  readIoOutSlab,
   readMeshOps,
   readNetOutSlab,
   readPcm,
   readScene,
   readTexOps,
   writeInput,
+  writeIoInSlab,
   writeNetInSlab,
   type FramePacket,
   type InputPacket,
@@ -41,10 +43,11 @@ type InitRequest = {
   save?: Uint8Array
   assets?: SandboxBinaryAsset[]
 }
-type StepRequest = { type: 'step'; dtMs: number; input: InputPacket; netIn?: ArrayBuffer }
+type StepRequest = { type: 'step'; dtMs: number; input: InputPacket; netIn?: ArrayBuffer; ioIn?: ArrayBuffer }
 type SaveRequest = { type: 'save' }
 type LoadSaveRequest = { type: 'loadSave'; data: Uint8Array }
-type Request = InitRequest | StepRequest | SaveRequest | LoadSaveRequest
+type DeliverAssetRequest = { type: 'deliverAsset'; reqId: number; slot: number; bytes: Blob }
+type Request = InitRequest | StepRequest | SaveRequest | LoadSaveRequest | DeliverAssetRequest
 
 const post = self.postMessage.bind(self) as (message: unknown, transfer?: Transferable[]) => void
 
@@ -93,7 +96,30 @@ async function handleInit(req: InitRequest) {
     bytes.set(req.save, header.savePtr)
     if (!exportsObj.load_save(req.save.byteLength)) throw Error('Game rejected save.')
   }
-  post({ type: 'ready', netInCap: header.netInCap })
+  post({ type: 'ready', netInCap: header.netInCap, ioInCap: header.ioInCap, memoryBytes: bytes.byteLength })
+}
+
+async function handleDeliverAsset(req: DeliverAssetRequest) {
+  if (!exportsObj) throw Error('Not initialized')
+  if (!exportsObj.alloc_asset || !exportsObj.load_asset) {
+    post({ type: 'assetDelivered', reqId: req.reqId, ok: false })
+    return
+  }
+  const len = req.bytes.size
+  if (!len) {
+    post({ type: 'assetDelivered', reqId: req.reqId, ok: false })
+    return
+  }
+  const ptr = exportsObj.alloc_asset(len) >>> 0
+  const { bytes } = memView()
+  checkSlice(bytes.byteLength, ptr, len, 1)
+  const chunk = 4 * 1024 * 1024
+  for (let offset = 0; offset < len; offset += chunk) {
+    const part = await req.bytes.slice(offset, offset + chunk).arrayBuffer()
+    bytes.set(new Uint8Array(part), ptr + offset)
+  }
+  const ok = (exportsObj.load_asset(req.slot | 0, ptr, len) | 0) !== 0
+  post({ type: 'assetDelivered', reqId: req.reqId, ok, memoryBytes: memView().bytes.byteLength })
 }
 
 function handleStep(req: StepRequest) {
@@ -107,6 +133,9 @@ function handleStep(req: StepRequest) {
   if (header.netInCap > 0) {
     writeNetInSlab(view, bytes, headerBase, header.netInPtr, header.netInCap, req.netIn)
   }
+  if (header.ioInCap > 0) {
+    writeIoInSlab(view, bytes, headerBase, header.ioInPtr, header.ioInCap, req.ioIn)
+  }
   // Reset WASM-produced lengths before step so stale outputs are never re-read.
   view.setUint32(headerBase + 20, 0, true) // mesh_ops_len
   view.setUint32(headerBase + 28, 0, true) // tex_ops_len
@@ -115,10 +144,12 @@ function handleStep(req: StepRequest) {
   view.setUint32(headerBase + 52, 0, true) // audio_count
   view.setUint32(headerBase + 76, 0, true) // net_out_len
   view.setUint32(headerBase + 92, 0, true) // pcm_frames
+  view.setUint32(headerBase + 120, 0, true) // io_out_len
 
   const t0 = performance.now()
   let stepFlags = exportsObj.step(dt) | 0
-  credit -= performance.now() - t0
+  const stepMs = performance.now() - t0
+  credit -= stepMs
   if (credit < 0) throw Error('Game exceeded CPU time budget')
 
   // Check the original input packet, never the game's writable copy. A held
@@ -138,6 +169,12 @@ function handleStep(req: StepRequest) {
       ? readNetOutSlab(view, bytes, header.netOutPtr, header.netOutLen, header.netOutCap)
       : undefined
   if (netOut) transfer.push(netOut)
+
+  const ioOut =
+    header.ioOutCap > 0
+      ? readIoOutSlab(view, bytes, header.ioOutPtr, header.ioOutLen, header.ioOutCap)
+      : undefined
+  if (ioOut) transfer.push(ioOut)
 
   const { pcm, pcmRate } = readPcm(view, bytes, header.pcmPtr, header.pcmFrames, header.pcmRate, transfer)
 
@@ -173,6 +210,9 @@ function handleStep(req: StepRequest) {
     pcm,
     pcmRate,
     netOut,
+    ioOut,
+    stepMs,
+    memoryBytes: bytes.byteLength,
   }
   post({ type: 'frame', frame }, transfer)
 }
@@ -226,6 +266,7 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
     else if (data.type === 'step') handleStep(data)
     else if (data.type === 'save') handleSave()
     else if (data.type === 'loadSave') handleLoadSave(data)
+    else if (data.type === 'deliverAsset') await handleDeliverAsset(data)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Simulation failed'
     post({ type: 'error', message })

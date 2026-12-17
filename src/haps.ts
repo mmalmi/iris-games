@@ -418,6 +418,7 @@ export async function downloadGame(
     }
   }
   const read = hapsPayloadReader(game.payload, scopedRemoteBlock, signal)
+  const lazyRead = hapsPayloadReader(game.payload, scopedRemoteBlock, new AbortController().signal)
   const event =
     'cid' in game.release ? ((await readHapsJson(game.release.cid, read, signal)) as Event) : game.release
   const data = JSON.parse(event.content)
@@ -431,7 +432,7 @@ export async function downloadGame(
     data.package?.target !== gameTarget
   )
     throw Error('Game and listing differ.')
-  const files = await readHapsFiles(event, read, signal, onProgress)
+  const files = await readHapsFiles(event, read, signal, onProgress, lazyRead)
   const nhash = manifestHash(data.manifest)
   remember(nhash, game.payload)
   return { files, nhash }
@@ -463,6 +464,7 @@ export async function downloadNhash(
         hapsPayloadReader(last.payload, remoteBlock, signal),
         signal,
         onProgress,
+        hapsPayloadReader(last.payload, remoteBlock, new AbortController().signal),
       )
     }
   } catch {

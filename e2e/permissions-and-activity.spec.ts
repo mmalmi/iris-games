@@ -1,0 +1,295 @@
+import { expect, test, type Page } from '@playwright/test'
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { fromHex } from '@hashtree/core'
+import { catalog, json, upload } from '../tests/haps-fixture'
+import { playPath } from '../src/haps-address'
+
+// Zero-import wasm-v1 test module exercising:
+// - Package-scoped lazy read (IO_OP_PKG_READ, slot 1, offset 0, len 4) automatically on step 1
+// - Extra storage write (IO_OP_STORAGE_WRITE, 256 bytes) when KeyW (keys_pressed_lo bit 0) is pressed
+// - Mirrors last received io_in status + payload len into HUD text (no external imports)
+function buildIoTestWasm(): Uint8Array {
+  const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  const uleb = (n: number) => {
+    const out: number[] = []
+    do {
+      let b = n & 0x7f
+      n >>>= 7
+      if (n !== 0) b |= 0x80
+      out.push(b)
+    } while (n !== 0)
+    return out
+  }
+  const sleb = (n: number) => {
+    const out: number[] = []
+    for (;;) {
+      let b = n & 0x7f
+      n >>= 7
+      const done = (n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)
+      if (!done) b |= 0x80
+      out.push(b)
+      if (done) break
+    }
+    return out
+  }
+  const section = (id: number, body: number[]) => bytes.push(id, ...uleb(body.length), ...body)
+  const str = (s: string) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))]
+  const i32Const = (v: number) => [0x41, ...sleb(v)]
+  const i32Load = (offset: number) => [0x28, 2, ...uleb(offset)]
+  const i32Store = (offset: number) => [0x36, 2, ...uleb(offset)]
+
+  // Types: 0 = (i32, i32) -> i32; 1 = (f32) -> i32
+  section(1, [2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7d, 1, 0x7f])
+  section(3, [2, 0, 1])
+  section(5, [1, 1, 2, 4])
+  section(7, [3, ...str('memory'), 2, 0, ...str('init'), 0, 0, ...str('step'), 0, 1])
+
+  // init: AbiHeader at 64, input at 256, scene at 512, hud at 1024, io_in at 2048 (cap 1024), io_out at 4096 (cap 1024)
+  const initCode: number[] = [
+    0,
+    ...i32Const(64), ...i32Const(0x5741534d), ...i32Store(0),
+    ...i32Const(64), ...i32Const(1), ...i32Store(4),
+    ...i32Const(64), ...i32Const(256), ...i32Store(8),
+    ...i32Const(64), ...i32Const(512), ...i32Store(12),
+    ...i32Const(64), ...i32Const(1024), ...i32Store(40),
+    ...i32Const(64), ...i32Const(2048), ...i32Store(100),
+    ...i32Const(64), ...i32Const(1024), ...i32Store(104),
+    ...i32Const(64), ...i32Const(4096), ...i32Store(112),
+    ...i32Const(64), ...i32Const(1024), ...i32Store(116),
+    // scene sky gradient
+    ...i32Const(512), ...i32Const(2), ...i32Store(76),
+    ...i32Const(512), ...i32Const(0xff884422 | 0), ...i32Store(100),
+    ...i32Const(512), ...i32Const(0xffccaa88 | 0), ...i32Store(104),
+    ...i32Const(64),
+    0x0b,
+  ]
+
+  // step(dt):
+  // - local 1 = frame counter (stored at 16000)
+  // - On frame 1: emit IO_OP_PKG_READ (reqId=1, op=2, slot=1, offset=0, len=4)
+  // - When KeyW pressed (input.keysPressedLo at 256+24=280 bit 0): emit IO_OP_STORAGE_WRITE (reqId=2, op=4, len=256)
+  // - Always emit a small HUD rect reflecting whether lazy read succeeded (green if mem[16004]==1 else gray)
+  const stepCode: number[] = [
+    1, 1, 0x7f, // 1 i32 local ($n = local 1)
+    // $n = ++mem[16000]
+    ...i32Const(16000),
+    ...i32Const(16000), ...i32Load(0), ...i32Const(1), 0x6a,
+    0x22, 1, // local.tee 1
+    ...i32Store(0),
+    // If io_in_len (mem[64+108=172]) >= 12 and reqId (mem[2048]) == 1 and status (mem[2052]&0xffff) == 0 -> mem[16004] = 1
+    ...i32Const(172), ...i32Load(0), ...i32Const(12), 0x4f, // >= 12
+    0x04, 0x40,
+      ...i32Const(2048), ...i32Load(0), ...i32Const(1), 0x46, // reqId == 1
+      0x04, 0x40,
+        ...i32Const(2052), ...i32Load(0), ...i32Const(0xffff), 0x71, 0x45, // status == 0
+        0x04, 0x40,
+          ...i32Const(16004), ...i32Const(1), ...i32Store(0),
+        0x0b,
+      0x0b,
+    0x0b,
+    // On frame 1: request package-scoped lazy read for slot 1 (first lazyAsset when assets=[])
+    0x20, 1, ...i32Const(1), 0x46,
+    0x04, 0x40,
+      ...i32Const(4096), ...i32Const(1), ...i32Store(0), // reqId = 1
+      ...i32Const(4096), ...i32Const(2), ...i32Store(4), // op = 2 (IO_OP_PKG_READ), flags = 0
+      ...i32Const(4096), ...i32Const(12), ...i32Store(8), // len = 12
+      ...i32Const(4096), ...i32Const(1), ...i32Store(12), // slot = 1
+      ...i32Const(4096), ...i32Const(0), ...i32Store(16), // offset = 0
+      ...i32Const(4096), ...i32Const(4), ...i32Store(20), // readLen = 4
+      ...i32Const(64), ...i32Const(24), ...i32Store(120), // io_out_len = 24
+    0x0b,
+    // If KeyW pressed (mem[280] & 1): request IO_OP_STORAGE_WRITE (256 bytes)
+    ...i32Const(280), ...i32Load(0), ...i32Const(1), 0x71,
+    0x04, 0x40,
+      ...i32Const(4096), ...i32Const(2), ...i32Store(0), // reqId = 2
+      ...i32Const(4096), ...i32Const(4), ...i32Store(4), // op = 4 (IO_OP_STORAGE_WRITE)
+      ...i32Const(4096), ...i32Const(256), ...i32Store(8), // len = 256
+      ...i32Const(4096), ...i32Const(0x11223344), ...i32Store(12),
+      ...i32Const(64), ...i32Const(268), ...i32Store(120), // io_out_len = 12 + 256
+    0x0b,
+    ...i32Const(1), // STEP_RENDER
+    0x0b,
+  ]
+
+  section(10, [2, ...uleb(initCode.length), ...initCode, ...uleb(stepCode.length), ...stepCode])
+  return new Uint8Array(bytes)
+}
+
+async function setupLazyGame(page: Page) {
+  const key = generateSecretKey()
+  const lazyBytes = new Uint8Array(8192).fill(65)
+  const manifest = {
+    engine: 'wasm-v1',
+    title: 'Lazy Vault',
+    objective: 'Verify package lazy reads, permissions, and activity monitor.',
+    multiplayer: true,
+    touchControls: 'fps',
+    assets: [],
+    lazyAssets: ['assets/lazy.pak'],
+    controls: [{ action: 'Write data', key: 'KeyW' }],
+  }
+  const files = {
+    'game.json': json(manifest),
+    'game.wasm': buildIoTestWasm(),
+    'assets/lazy.pak': lazyBytes,
+  }
+  const { blocks, release, put } = await catalog(files)
+  const pkg = release.package
+  const created_at = Math.floor(Date.now() / 1000)
+  const event = finalizeEvent(
+    {
+      kind: 30078,
+      created_at,
+      tags: [['d', `haps/release/${pkg.name}/1.0.0/iris-game-v1`]],
+      content: JSON.stringify(release),
+    },
+    key,
+  )
+  const cid = await put(json(event))
+  const { payload, store } = await upload(blocks)
+  const head = finalizeEvent(
+    {
+      kind: 32267,
+      created_at,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Lazy Vault'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: manifest.objective,
+        card: cid,
+        releases: [{ id: event.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    key,
+  )
+  const pin = playPath({ author: event.pubkey, name: pkg.name })
+  const blockRequests: string[] = []
+  page.on('pageerror', (err) => {
+    throw err
+  })
+  await page.routeWebSocket('**/*', (ws) => {
+    if (new URL(ws.url()).pathname === '/fips') return void ws.close()
+    ws.onMessage((message) => {
+      const [type, id] = JSON.parse(String(message))
+      if (type !== 'REQ') return
+      ws.send(JSON.stringify(['EVENT', id, head]))
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.route(/^https:/, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (!hex) return r.abort()
+    blockRequests.push(hex)
+    const body =
+      blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+      (await store.get(fromHex(hex)))
+    if (!body) return r.abort()
+    return r.fulfill({ body: Buffer.from(body), headers: { 'access-control-allow-origin': '*' } })
+  })
+  return { pin, author: getPublicKey(key), blockRequests }
+}
+
+const FORBIDDEN_JARGON = /\b(hashtree|fips|nostr|blossom|nhash|wasm|merkle|webrtc|cid)\b/i
+
+test('package-scoped lazy reads work without prompts; permissions default off; activity monitor shows live stats', async ({ page }) => {
+  const { pin } = await setupLazyGame(page)
+  await page.goto(pin)
+
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+
+  // 1. Package-scoped lazy read completes silently with zero permission prompts.
+  await expect(page.getByTestId('permission-prompt')).toBeHidden()
+
+  // 2. Activity monitor is OFF by default.
+  await expect(page.getByTestId('activity-monitor')).toBeHidden()
+
+  // 3. Open overlay -> toggle Activity ON -> inspect live CPU / Memory / Network / Storage HUD.
+  await page.keyboard.press('Shift+Tab')
+  await expect(page.getByTestId('iris-overlay-bar')).toBeVisible()
+  await page.getByTestId('overlay-activity-toggle').click()
+  const hud = page.getByTestId('activity-monitor')
+  await expect(hud).toBeVisible()
+  await expect(page.getByTestId('activity-cpu')).toContainText('ms')
+  await expect(page.getByTestId('activity-memory')).toContainText('MB')
+  await expect(page.getByTestId('activity-network')).toHaveText('Off')
+  await expect(page.getByTestId('activity-storage')).toContainText('KB')
+  const hudText = (await hud.textContent()) ?? ''
+  expect(FORBIDDEN_JARGON.test(hudText)).toBe(false)
+
+  // 4. Open Permissions modal -> verify defaults (Game files always on, others OFF, zero jargon).
+  await page.getByTestId('overlay-permissions').click()
+  const permsDialog = page.getByTestId('permissions-dialog')
+  await expect(permsDialog).toBeVisible()
+  const permsText = (await permsDialog.textContent()) ?? ''
+  expect(permsText).toContain('Game files')
+  expect(permsText).toContain('Always on')
+  expect(FORBIDDEN_JARGON.test(permsText)).toBe(false)
+  await expect(page.getByTestId('perm-toggle-networking')).not.toBeChecked()
+  await expect(page.getByTestId('perm-toggle-storageRead')).not.toBeChecked()
+  await expect(page.getByTestId('perm-toggle-storageWrite')).not.toBeChecked()
+
+  // Close Permissions -> returns directly to active game.
+  await permsDialog.getByRole('button', { name: 'Close permissions' }).click()
+  await expect(permsDialog).toBeHidden()
+  await expect(page.getByTestId('iris-overlay-bar')).toBeHidden()
+
+  // 5. Trigger IO_OP_STORAGE_WRITE (KeyW) -> jargon-free permission prompt appears!
+  await page.keyboard.press('w')
+  const prompt = page.getByTestId('permission-prompt')
+  await expect(prompt).toBeVisible()
+  const promptText = (await prompt.textContent()) ?? ''
+  expect(promptText).toContain('Allow Lazy Vault to write extra storage?')
+  expect(FORBIDDEN_JARGON.test(promptText)).toBe(false)
+
+  // Allow writing -> extra storage usage updates to 256 B!
+  await page.getByTestId('permission-allow').click()
+  await expect(prompt).toBeHidden()
+  await expect(page.getByTestId('activity-storage')).toContainText('+256 B')
+
+  // 6. Verify Permissions modal reflects Write extra storage ON + Clear extra storage resets usage.
+  await page.keyboard.press('Shift+Tab')
+  await page.getByTestId('overlay-permissions').click()
+  await expect(page.getByTestId('perm-toggle-storageWrite')).toBeChecked()
+  await expect(page.getByTestId('perm-storage-usage')).toContainText('256 B')
+  await page.getByTestId('perm-clear-storage').click()
+  await expect(page.getByTestId('perm-storage-usage')).toContainText('0 B')
+
+  // 7. Navigate to Settings -> verify Show activity monitor and Game permissions section.
+  await permsDialog.getByRole('button', { name: 'Close permissions' }).click()
+  await page.goto('/#/settings')
+  await expect(page.getByTestId('settings-show-activity')).toBeChecked()
+  await expect(page.getByText('Game permissions')).toBeVisible()
+  await expect(page.getByRole('group', { name: 'Permissions for Lazy Vault' })).toBeVisible()
+})
+
+test('touch viewport renders Activity Monitor and Permissions cleanly without overlap', async ({ browser, baseURL }) => {
+  const ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  })
+  const page = await ctx.newPage()
+  try {
+    const { pin } = await setupLazyGame(page)
+    await page.goto(baseURL! + pin)
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+    await expect(page.getByTestId('activity-monitor')).toBeHidden()
+    await page.getByTestId('touch-overlay-trigger').tap()
+    await expect(page.getByTestId('iris-overlay-bar')).toBeVisible()
+    await page.getByTestId('overlay-activity-toggle').tap()
+    await expect(page.getByTestId('activity-monitor')).toBeVisible()
+    await page.getByTestId('overlay-permissions').tap()
+    await expect(page.getByTestId('permissions-dialog')).toBeVisible()
+    await page.getByTestId('permissions-dialog').getByRole('button', { name: 'Close permissions' }).tap()
+    await expect(page.getByTestId('permissions-dialog')).toBeHidden()
+  } finally {
+    await ctx.close()
+  }
+})

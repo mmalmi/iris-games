@@ -81,7 +81,7 @@ struct Entry {
 fn entries(data: &[u8]) -> Result<BTreeMap<String, (Cid, usize)>> {
     let manifest: Manifest = serde_json::from_slice(data)?;
     ensure!(
-        manifest.schema == "haps.files.v1" && (2..=34).contains(&manifest.files.len()),
+        manifest.schema == "haps.files.v1" && (2..=98).contains(&manifest.files.len()),
         "Invalid Haps file manifest"
     );
     let mut remaining = MAX_TOTAL;

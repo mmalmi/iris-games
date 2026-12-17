@@ -103,6 +103,9 @@ pub struct Runtime {
     header: usize,
     step: TypedFunc<f32, u32>,
     write_save: Option<TypedFunc<(), u32>>,
+    alloc_asset: Option<TypedFunc<u32, u32>>,
+    load_asset: Option<TypedFunc<(u32, u32, u32), u32>>,
+    pending_io_in: Vec<u8>,
     credit: Duration,
     frame_fuel: u64,
     pointer_lock: u32,
@@ -209,6 +212,9 @@ impl Runtime {
             header,
             step,
             write_save,
+            alloc_asset: alloc,
+            load_asset: load,
+            pending_io_in: Vec::new(),
             credit: BURST,
             frame_fuel: (SLICE * 64 + pack_budget / 2).min(SLICE * 512),
             pointer_lock: 0,
@@ -218,6 +224,37 @@ impl Runtime {
 
     pub fn is_stepping(&self) -> bool {
         self.paused.is_some()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.memory.data(&self.store).len()
+    }
+
+    pub fn io_in_cap(&self) -> usize {
+        let mem = self.memory.data(&self.store);
+        abi::header(mem, self.header).map_or(0, |h| h[26] as usize)
+    }
+
+    pub fn set_io_in(&mut self, slab: Vec<u8>) {
+        self.pending_io_in = slab;
+    }
+
+    pub fn deliver_asset(&mut self, slot: u32, bytes: &[u8]) -> Result<bool> {
+        if self.is_stepping() || bytes.is_empty() {
+            return Ok(false);
+        }
+        let Some((alloc, load)) = self.alloc_asset.zip(self.load_asset) else {
+            return Ok(false);
+        };
+        let len = u32::try_from(bytes.len())?;
+        let mut fuel = pack_fuel(bytes.len() as u64).max(BASE_FUEL);
+        let deadline = Instant::now() + STARTUP_TIME;
+        let ptr = metered_call(&mut self.store, &alloc, len, &mut fuel, deadline)
+            .context("Lazy asset allocation failed")?;
+        self.memory.write(&mut self.store, ptr as usize, bytes)?;
+        let accepted = metered_call(&mut self.store, &load, (slot, ptr, len), &mut fuel, deadline)
+            .context("Lazy asset loading failed")?;
+        Ok(accepted != 0)
     }
 
     pub fn step(
@@ -281,8 +318,21 @@ impl Runtime {
                 }
                 mem[self.header + 64..self.header + 68]
                     .copy_from_slice(&(inbox.len() as u32).to_le_bytes());
+                let io_in_cap = h[26] as usize;
+                let io_in = std::mem::take(&mut self.pending_io_in);
+                let io_len = if io_in_cap > 0 && io_in.len() <= io_in_cap {
+                    if !io_in.is_empty() {
+                        let start = h[25] as usize;
+                        mem[start..start + io_in.len()].copy_from_slice(&io_in);
+                    }
+                    io_in.len()
+                } else {
+                    0
+                };
+                mem[self.header + 108..self.header + 112]
+                    .copy_from_slice(&(io_len as u32).to_le_bytes());
                 // Clear output counts before each guest call.
-                for offset in [20, 28, 36, 44, 52, 76, 92] {
+                for offset in [20, 28, 36, 44, 52, 76, 92, 120] {
                     mem[self.header + offset..self.header + offset + 4].fill(0);
                 }
                 self.credit = (self.credit + PER_FRAME).min(BURST);

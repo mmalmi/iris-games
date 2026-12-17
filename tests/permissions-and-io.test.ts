@@ -1,0 +1,418 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { sha256 } from '@hashtree/core'
+import {
+  ABI_HEADER_BYTES,
+  ABI_MAGIC,
+  ABI_VERSION,
+  IO_OP_PKG_LOAD,
+  IO_OP_PKG_READ,
+  IO_OP_STATUS,
+  IO_OP_STORAGE_READ,
+  IO_OP_STORAGE_WRITE,
+  IO_PERM_NETWORKING,
+  IO_PERM_STORAGE_READ,
+  IO_PERM_STORAGE_WRITE,
+  IO_STATUS_DENIED,
+  IO_STATUS_INVALID,
+  IO_STATUS_OK,
+  IO_STATUS_QUOTA,
+  align4,
+  packIoIn,
+  parseIoOut,
+  readHeader,
+  readIoOutSlab,
+  writeIoInSlab,
+} from '../src/sandbox/abi.ts'
+import { parseSandbox } from '../src/sandbox/spec.ts'
+import { readHapsManifest, getLazyAssets } from '../src/haps-files.ts'
+import { prepare } from '../src/game-import.ts'
+import {
+  DEFAULT_GAME_PERMISSIONS,
+  PACKAGE_STORAGE_COPY,
+  PERMISSION_COPY,
+  getGamePermissions,
+  listGamePermissions,
+  permissionMask,
+  removeGamePermissions,
+  setGamePermission,
+  type PermissionStorage,
+} from '../src/sandbox/permissions.ts'
+import { GameStorageQuotaError, MemoryGameExtraStorage } from '../src/sandbox/game-storage.ts'
+import { SandboxHostIo } from '../src/sandbox/host-io.ts'
+import { DEFAULT_GAMES_SETTINGS, readGamesSettings, writeGamesSettings } from '../src/playtime.ts'
+
+function memoryStorage(): PermissionStorage {
+  const map = new Map<string, string>()
+  return {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => void map.set(k, v),
+    removeItem: (k) => void map.delete(k),
+  }
+}
+
+function encodeIoRequest(reqId: number, op: number, payload: Uint8Array = new Uint8Array(0)): ArrayBuffer {
+  const total = align4(12 + payload.byteLength)
+  const buf = new ArrayBuffer(total)
+  const view = new DataView(buf)
+  view.setUint32(0, reqId >>> 0, true)
+  view.setUint16(4, op, true)
+  view.setUint16(6, 0, true)
+  view.setUint32(8, payload.byteLength >>> 0, true)
+  new Uint8Array(buf).set(payload, 12)
+  return buf
+}
+
+function decodeIoIn(slab: ArrayBuffer) {
+  const view = new DataView(slab)
+  const bytes = new Uint8Array(slab)
+  const out: Array<{ reqId: number; status: number; op: number; payload: Uint8Array }> = []
+  let off = 0
+  while (off + 12 <= slab.byteLength) {
+    const reqId = view.getUint32(off + 0, true)
+    const status = view.getUint16(off + 4, true)
+    const op = view.getUint16(off + 6, true)
+    const len = view.getUint32(off + 8, true)
+    out.push({ reqId, status, op, payload: bytes.slice(off + 12, off + 12 + len) })
+    off += align4(12 + len)
+  }
+  return out
+}
+
+async function flush() {
+  for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0))
+}
+
+test('spec validates lazyAssets disjoint from assets and rejects duplicates/overflow', () => {
+  const ok = parseSandbox(
+    JSON.stringify({
+      engine: 'wasm-v1',
+      title: 'Lazy Quest',
+      objective: 'Load worlds on demand.',
+      assets: ['assets/core.pak'],
+      lazyAssets: ['assets/maps/e1m1.pak', 'assets/music/track02.pak'],
+    }),
+  )
+  assert.deepEqual(ok.assets, ['assets/core.pak'])
+  assert.deepEqual(ok.lazyAssets, ['assets/maps/e1m1.pak', 'assets/music/track02.pak'])
+
+  assert.throws(() =>
+    parseSandbox(
+      JSON.stringify({
+        engine: 'wasm-v1',
+        title: 'Overlap',
+        objective: 'Invalid overlap.',
+        assets: ['assets/core.pak'],
+        lazyAssets: ['assets/core.pak'],
+      }),
+    ),
+  )
+
+  const tooMany = Array.from({ length: 65 }, (_, i) => `assets/p${i}.pak`)
+  assert.throws(() =>
+    parseSandbox(
+      JSON.stringify({
+        engine: 'wasm-v1',
+        title: 'Too Many',
+        objective: 'Invalid count.',
+        lazyAssets: tooMany,
+      }),
+    ),
+  )
+})
+
+test('readHapsManifest keeps lazyAssets unloaded at launch and supports package-scoped range reads', async () => {
+  const enc = new TextEncoder()
+  const manifestJson = enc.encode(
+    JSON.stringify({
+      engine: 'wasm-v1',
+      title: 'Lazy Package',
+      objective: 'Stream levels from signed package.',
+      assets: ['assets/core.pak'],
+      lazyAssets: ['assets/level1.pak'],
+    }),
+  )
+  const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+  const coreBytes = enc.encode('CORE-PACK-DATA')
+  const lazyBytes = enc.encode('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+
+  const blobs = new Map<string, Uint8Array>()
+  const put = async (bytes: Uint8Array) => {
+    const hash = await sha256(bytes)
+    const hex = Buffer.from(hash).toString('hex')
+    blobs.set(hex, bytes)
+    return hex
+  }
+
+  const hapsManifest = enc.encode(
+    JSON.stringify({
+      schema: 'haps.files.v1',
+      files: [
+        { path: 'game.json', cid: await put(manifestJson), size: manifestJson.byteLength, executable: false },
+        { path: 'game.wasm', cid: await put(wasmBytes), size: wasmBytes.byteLength, executable: false },
+        { path: 'assets/core.pak', cid: await put(coreBytes), size: coreBytes.byteLength, executable: false },
+        { path: 'assets/level1.pak', cid: await put(lazyBytes), size: lazyBytes.byteLength, executable: false },
+      ],
+    }),
+  )
+  const manifestCid = await put(hapsManifest)
+  const lazyHashHex = Buffer.from(await sha256(lazyBytes)).toString('hex')
+  const fetched: string[] = []
+
+  const read = async (hash: Uint8Array) => {
+    const hex = Buffer.from(hash).toString('hex')
+    fetched.push(hex)
+    const data = blobs.get(hex)
+    if (!data) throw Error('missing block')
+    return data
+  }
+
+  const files = await readHapsManifest(manifestCid, read, new AbortController().signal)
+  assert.equal(files.has('game.json'), true)
+  assert.equal(files.has('game.wasm'), true)
+  assert.equal(files.has('assets/core.pak'), true)
+  assert.equal(files.has('assets/level1.pak'), false)
+  assert.equal(fetched.includes(lazyHashHex), false, 'lazy asset must not be fetched at startup')
+
+  const lazy = getLazyAssets(files)
+  assert.ok(lazy)
+  const entry = lazy.get('assets/level1.pak')!
+  assert.equal(entry.size, lazyBytes.byteLength)
+
+  const slice = await entry.read(10, 6)
+  assert.equal(new TextDecoder().decode(slice), 'ABCDEF')
+  assert.equal(fetched.includes(lazyHashHex), true)
+
+  const prepared = await prepare(files)
+  assert.ok(prepared.sandbox.lazyAssets?.has('assets/level1.pak'))
+  assert.equal(new TextDecoder().decode(await prepared.sandbox.lazyAssets!.get('assets/level1.pak')!.read()), new TextDecoder().decode(lazyBytes))
+})
+
+test('permissions default disabled, persist per game, and use zero protocol jargon in copy', () => {
+  const storage = memoryStorage()
+  assert.deepEqual(getGamePermissions('game-a', storage), DEFAULT_GAME_PERMISSIONS)
+  assert.equal(permissionMask(getGamePermissions('game-a', storage)), 0)
+
+  const updated = setGamePermission('game-a', 'storageWrite', true, 'Space Craft', storage)
+  assert.equal(updated.networking, false)
+  assert.equal(updated.storageRead, false)
+  assert.equal(updated.storageWrite, true)
+  assert.equal(permissionMask(updated), IO_PERM_STORAGE_WRITE)
+
+  setGamePermission('game-a', 'networking', true, 'Space Craft', storage)
+  setGamePermission('game-a', 'storageRead', true, 'Space Craft', storage)
+  assert.equal(
+    permissionMask(getGamePermissions('game-a', storage)),
+    IO_PERM_NETWORKING | IO_PERM_STORAGE_READ | IO_PERM_STORAGE_WRITE,
+  )
+  assert.equal(listGamePermissions(storage).length, 1)
+  removeGamePermissions('game-a', storage)
+  assert.deepEqual(getGamePermissions('game-a', storage), DEFAULT_GAME_PERMISSIONS)
+
+  const forbidden = /\b(hashtree|fips|nostr|blossom|nhash|wasm|merkle|webrtc|cid)\b/i
+  const copyStrings = [
+    PACKAGE_STORAGE_COPY.label,
+    PACKAGE_STORAGE_COPY.summary,
+    PACKAGE_STORAGE_COPY.status,
+    ...Object.values(PERMISSION_COPY).flatMap((c) => [
+      c.label,
+      c.summary,
+      c.allowLabel,
+      c.promptTitle('Quake'),
+      c.promptBody('Quake'),
+    ]),
+  ]
+  for (const text of copyStrings) {
+    assert.equal(forbidden.test(text), false, `Found tech jargon in player-facing copy: ${text}`)
+  }
+})
+
+test('MemoryGameExtraStorage enforces per-game quota, deduplicates, and clears cleanly', async () => {
+  const store = new MemoryGameExtraStorage(1024)
+  const a = new Uint8Array(600).fill(7)
+  const first = await store.put('game-1', a)
+  assert.equal(first.usedBytes, 600)
+  assert.equal(first.addedBytes, 600)
+
+  // Identical payload deduplicates with zero extra quota consumed.
+  const dup = await store.put('game-1', a)
+  assert.equal(dup.usedBytes, 600)
+  assert.equal(dup.addedBytes, 0)
+  assert.equal(dup.hashHex, first.hashHex)
+
+  // Separate game has its own independent quota bucket.
+  const other = await store.put('game-2', new Uint8Array(900).fill(3))
+  assert.equal(other.usedBytes, 900)
+
+  // Exceeding game-1's 1024-byte quota throws GameStorageQuotaError.
+  await assert.rejects(() => store.put('game-1', new Uint8Array(500).fill(9)), GameStorageQuotaError)
+
+  const readBack = await store.get('game-1', first.hash)
+  assert.deepEqual(readBack, a)
+
+  await store.clear('game-1')
+  assert.equal((await store.usage('game-1')).usedBytes, 0)
+  assert.equal((await store.usage('game-2')).usedBytes, 900)
+})
+
+test('SandboxHostIo allows package-scoped lazy reads without prompting and gates storage read/write with quota', async () => {
+  const perms = { networking: false, storageRead: false, storageWrite: false }
+  const prompted: string[] = []
+  const delivered: Array<{ slot: number; bytes: Uint8Array }> = []
+  const lazyPayload = new TextEncoder().encode('LAZY-LEVEL-BYTES-0123456789')
+  const extraStorage = new MemoryGameExtraStorage(128)
+  const remotePayload = new TextEncoder().encode('REMOTE-SHARED-DATA')
+  const remoteHash = await sha256(remotePayload)
+
+  let allowPrompt = false
+  const io = new SandboxHostIo({
+    gameId: 'test-game',
+    eagerAssetCount: 1,
+    eagerBytes: 1000,
+    lazyAssetPaths: ['assets/track02.pak'],
+    lazyAssets: new Map([
+      [
+        'assets/track02.pak',
+        {
+          size: lazyPayload.byteLength,
+          digest: 'digest-track02',
+          async read(offset?: number, length?: number) {
+            if (offset === undefined && length === undefined) return lazyPayload
+            return lazyPayload.slice(offset ?? 0, (offset ?? 0) + (length ?? lazyPayload.byteLength))
+          },
+        },
+      ],
+    ]),
+    getPermissions: () => ({ ...perms }),
+    requestPermission: async (kind) => {
+      prompted.push(kind)
+      if (allowPrompt) perms[kind] = true
+      return allowPrompt
+    },
+    deliverAsset: async (slot, bytes) => {
+      delivered.push({ slot, bytes })
+      return true
+    },
+    externalRead: async (hash) => {
+      if (Buffer.from(hash).equals(Buffer.from(remoteHash))) return remotePayload
+      throw Error('not found')
+    },
+    extraStorage,
+  })
+
+  // 1. Package-scoped lazy full load (slot 2) works with ZERO permission prompts.
+  const slotBuf = new Uint8Array(4)
+  new DataView(slotBuf.buffer).setUint32(0, 2, true)
+  io.handleIoOut(encodeIoRequest(1, IO_OP_PKG_LOAD, slotBuf))
+  await flush()
+  assert.equal(prompted.length, 0)
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].slot, 2)
+  assert.deepEqual(delivered[0].bytes, lazyPayload)
+  const res1 = decodeIoIn(io.drainIoIn(4096)!)
+  assert.equal(res1[0].reqId, 1)
+  assert.equal(res1[0].status, IO_STATUS_OK)
+  assert.equal(new DataView(res1[0].payload.buffer).getUint32(0, true), lazyPayload.byteLength)
+
+  // 2. Package-scoped lazy byte-range read works without prompting and bounds-checks.
+  const rangeBuf = new Uint8Array(12)
+  const rv = new DataView(rangeBuf.buffer)
+  rv.setUint32(0, 2, true)
+  rv.setUint32(4, 5, true)
+  rv.setUint32(8, 5, true)
+  io.handleIoOut(encodeIoRequest(2, IO_OP_PKG_READ, rangeBuf))
+  rv.setUint32(4, 100, true) // out of bounds
+  io.handleIoOut(encodeIoRequest(3, IO_OP_PKG_READ, rangeBuf))
+  await flush()
+  assert.equal(prompted.length, 0)
+  const res23 = decodeIoIn(io.drainIoIn(4096)!)
+  const r2 = res23.find((r) => r.reqId === 2)!
+  const r3 = res23.find((r) => r.reqId === 3)!
+  assert.equal(r2.status, IO_STATUS_OK)
+  assert.equal(new TextDecoder().decode(r2.payload), 'LEVEL')
+  assert.equal(r3.status, IO_STATUS_INVALID)
+
+  // 3. Storage write denied by default when user declines prompt.
+  allowPrompt = false
+  io.handleIoOut(encodeIoRequest(4, IO_OP_STORAGE_WRITE, new Uint8Array(64).fill(1)))
+  await flush()
+  assert.deepEqual(prompted, ['storageWrite'])
+  assert.equal(decodeIoIn(io.drainIoIn(4096)!)[0].status, IO_STATUS_DENIED)
+
+  // 4. Storage write succeeds when allowed, returns SHA-256 hash, and enforces quota.
+  allowPrompt = true
+  const writeData = new Uint8Array(80).fill(42)
+  io.handleIoOut(encodeIoRequest(5, IO_OP_STORAGE_WRITE, writeData))
+  await flush()
+  const wRes = decodeIoIn(io.drainIoIn(4096)!)[0]
+  assert.equal(wRes.status, IO_STATUS_OK)
+  assert.equal(wRes.payload.byteLength, 32)
+  assert.deepEqual(wRes.payload, await sha256(writeData))
+
+  // Second 80-byte write exceeds 128-byte quota -> IO_STATUS_QUOTA.
+  io.handleIoOut(encodeIoRequest(6, IO_OP_STORAGE_WRITE, new Uint8Array(80).fill(99)))
+  await flush()
+  assert.equal(decodeIoIn(io.drainIoIn(4096)!)[0].status, IO_STATUS_QUOTA)
+
+  // 5. External storage read requires permission, then reads verified remote blob.
+  allowPrompt = false
+  const readReq = new Uint8Array(72)
+  readReq.set(remoteHash, 0)
+  new DataView(readReq.buffer).setUint32(64, 7, true) // offset
+  new DataView(readReq.buffer).setUint32(68, 6, true) // len -> "SHARED"
+  io.handleIoOut(encodeIoRequest(7, IO_OP_STORAGE_READ, readReq))
+  await flush()
+  assert.equal(decodeIoIn(io.drainIoIn(4096)!)[0].status, IO_STATUS_DENIED)
+
+  allowPrompt = true
+  io.handleIoOut(encodeIoRequest(8, IO_OP_STORAGE_READ, readReq))
+  await flush()
+  const rRes = decodeIoIn(io.drainIoIn(4096)!)[0]
+  assert.equal(rRes.status, IO_STATUS_OK)
+  assert.equal(new TextDecoder().decode(rRes.payload), 'SHARED')
+
+  // 6. Status op reports granted permission mask.
+  io.handleIoOut(encodeIoRequest(9, IO_OP_STATUS))
+  const sRes = decodeIoIn(io.drainIoIn(4096)!)[0]
+  assert.equal(sRes.status, IO_STATUS_OK)
+  assert.equal(new DataView(sRes.payload.buffer).getUint32(0, true), IO_PERM_STORAGE_READ | IO_PERM_STORAGE_WRITE)
+  io.dispose()
+})
+
+test('abi header validates io_in/io_out slabs and showActivity defaults false', () => {
+  const mem = new ArrayBuffer(4096)
+  const view = new DataView(mem)
+  const bytes = new Uint8Array(mem)
+  view.setUint32(0, ABI_MAGIC, true)
+  view.setUint32(4, ABI_VERSION, true)
+  view.setUint32(8, 128, true) // input
+  view.setUint32(12, 256, true) // scene
+  view.setUint32(100, 512, true) // io_in_ptr
+  view.setUint32(104, 256, true) // io_in_cap
+  view.setUint32(112, 768, true) // io_out_ptr
+  view.setUint32(116, 256, true) // io_out_cap
+
+  const header = readHeader(view, 0)
+  assert.equal(header.ioInPtr, 512)
+  assert.equal(header.ioInCap, 256)
+  assert.equal(header.ioOutPtr, 768)
+  assert.equal(header.ioOutCap, 256)
+
+  const { slab } = packIoIn([{ reqId: 11, status: IO_STATUS_OK, op: IO_OP_STATUS, payload: new Uint8Array([1, 2, 3, 4]) }], 256)
+  writeIoInSlab(view, bytes, 0, header.ioInPtr, header.ioInCap, slab)
+  assert.equal(view.getUint32(108, true), 16)
+
+  const reqSlab = encodeIoRequest(22, IO_OP_PKG_LOAD, new Uint8Array([2, 0, 0, 0]))
+  bytes.set(new Uint8Array(reqSlab), header.ioOutPtr)
+  const parsed = parseIoOut(readIoOutSlab(view, bytes, header.ioOutPtr, reqSlab.byteLength, header.ioOutCap)!)
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0].reqId, 22)
+  assert.equal(parsed[0].op, IO_OP_PKG_LOAD)
+  assert.equal(ABI_HEADER_BYTES, 128)
+
+  const st = memoryStorage()
+  assert.equal(DEFAULT_GAMES_SETTINGS.showActivity, false)
+  assert.equal(readGamesSettings(st).showActivity, false)
+  assert.equal(writeGamesSettings({ showActivity: true }, st).showActivity, true)
+  assert.equal(readGamesSettings(st).showActivity, true)
+})

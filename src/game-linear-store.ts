@@ -245,6 +245,11 @@ export function setShowOverlayHint(showOverlayHint: boolean): void {
   emit()
 }
 
+export function setShowActivity(showActivity: boolean): void {
+  settingsState = writeGamesSettings({ showActivity })
+  emit()
+}
+
 export function setMouseSensitivity(value: number): void {
   settingsState = writeGamesSettings({ mouseSensitivity: value })
   emit()

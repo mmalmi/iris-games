@@ -431,6 +431,7 @@ impl Settings {
             }
             "sound" => next.muted = !next.muted,
             "fps" => next.show_fps = !next.show_fps,
+            "activity" => next.show_activity = !next.show_activity,
             "hud_chat" => next.hud_chat = !next.hud_chat,
             "overlay_hint" => next.show_overlay_hint = !next.show_overlay_hint,
             "show_players" => next.show_players = !next.show_players,
@@ -604,14 +605,18 @@ mod tests {
         let legacy = Settings::open(dir.path(), true)?;
         assert!(legacy.prefs.muted);
         assert!(!legacy.prefs.show_fps);
+        assert!(!legacy.prefs.show_activity);
         assert_eq!(legacy.prefs.mouse_sensitivity, DEFAULT_MOUSE_SENSITIVITY);
         s.apply("fps")?;
         assert!(s.prefs.show_fps);
+        s.apply("activity")?;
+        assert!(s.prefs.show_activity);
         assert!(s.prefs.show_players);
         s.apply("show_players")?;
         assert!(!s.prefs.show_players);
         let reloaded_fps = Settings::open(dir.path(), true)?;
         assert!(reloaded_fps.prefs.show_fps);
+        assert!(reloaded_fps.prefs.show_activity);
         assert!(!reloaded_fps.prefs.show_players);
         Ok(())
     }

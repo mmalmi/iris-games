@@ -10,6 +10,7 @@ pub struct Frame {
     pub cues: Vec<Cue>,
     pub pcm: Vec<i16>,
     pub net: Vec<u8>,
+    pub io_out: Vec<u8>,
     pub rate: u32,
 }
 
@@ -24,6 +25,7 @@ impl Frame {
         self.cues.clear();
         self.pcm.clear();
         self.net.clear();
+        self.io_out.clear();
         self.rate = 0;
     }
 }

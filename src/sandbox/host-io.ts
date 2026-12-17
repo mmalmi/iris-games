@@ -1,0 +1,388 @@
+import { decryptObject, hashEquals, HashTree, sha256 } from '@hashtree/core'
+import type { LazyAssetSource } from '../haps-files.ts'
+import {
+  IO_OP_PKG_LOAD,
+  IO_OP_PKG_READ,
+  IO_OP_STATUS,
+  IO_OP_STORAGE_READ,
+  IO_OP_STORAGE_WRITE,
+  IO_STATUS_DENIED,
+  IO_STATUS_ERROR,
+  IO_STATUS_INVALID,
+  IO_STATUS_NOT_FOUND,
+  IO_STATUS_OK,
+  IO_STATUS_QUOTA,
+  MAX_IO_PAYLOAD,
+  packIoIn,
+  parseIoOut,
+  type IoRequest,
+  type IoResponse,
+} from './abi.ts'
+import {
+  GameStorageQuotaError,
+  getSharedGameExtraStorage,
+  type GameExtraStorage,
+} from './game-storage.ts'
+import { permissionMask, type GamePermissions, type PermissionKind } from './permissions.ts'
+
+export type ExternalBlobReader = (hash: Uint8Array, limit: number, signal: AbortSignal) => Promise<Uint8Array>
+
+export interface HostIoStats {
+  packageLoadedBytes: number
+  packageTotalBytes: number
+  lazyLoadedBytes: number
+  lazyTotalBytes: number
+  externalReadBytes: number
+  extraWrittenBytes: number
+  extraUsedBytes: number
+  extraQuotaBytes: number
+}
+
+export interface SandboxHostIoOptions {
+  gameId: string
+  eagerAssetCount: number
+  eagerBytes: number
+  lazyAssetPaths: readonly string[]
+  lazyAssets?: ReadonlyMap<string, LazyAssetSource>
+  getPermissions: () => GamePermissions
+  requestPermission: (kind: PermissionKind) => Promise<boolean>
+  deliverAsset: (slot: number, bytes: Uint8Array) => Promise<boolean>
+  externalRead?: ExternalBlobReader
+  extraStorage?: GameExtraStorage
+  onStatsChange?: (stats: HostIoStats) => void
+}
+
+const MAX_IN_FLIGHT = 4
+const MAX_QUEUED_RESPONSES = 64
+const SINGLE_BLOCK_LIMIT = 2 * 1024 * 1024
+
+function allZero(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.length; i++) if (bytes[i] !== 0) return false
+  return true
+}
+
+function u32Bytes(value: number): Uint8Array {
+  const buf = new ArrayBuffer(4)
+  new DataView(buf).setUint32(0, value >>> 0, true)
+  return new Uint8Array(buf)
+}
+
+function statusPayload(perms: GamePermissions, usedBytes: number, quotaBytes: number): Uint8Array {
+  const buf = new ArrayBuffer(12)
+  const view = new DataView(buf)
+  view.setUint32(0, permissionMask(perms), true)
+  view.setUint32(4, Math.ceil(usedBytes / 1024) >>> 0, true)
+  view.setUint32(8, Math.floor(quotaBytes / 1024) >>> 0, true)
+  return new Uint8Array(buf)
+}
+
+/**
+ * Host-side dispatcher for zero-import wasm-v1 io_out / io_in requests:
+ * - Package-scoped lazy reads (`IO_OP_PKG_LOAD`, `IO_OP_PKG_READ`) are always allowed.
+ * - External content-addressed reads (`IO_OP_STORAGE_READ`) require `storageRead`.
+ * - Quota-limited local writes (`IO_OP_STORAGE_WRITE`) require `storageWrite`.
+ */
+export class SandboxHostIo {
+  private readonly opts: SandboxHostIoOptions
+  private readonly storage: GameExtraStorage
+  private readonly responses: IoResponse[] = []
+  private readonly loadedLazySlots = new Set<number>()
+  private readonly abort = new AbortController()
+  private inFlight = 0
+  private disposed = false
+  private stats: HostIoStats
+
+  constructor(opts: SandboxHostIoOptions) {
+    this.opts = opts
+    this.storage = opts.extraStorage ?? getSharedGameExtraStorage()
+    let lazyTotalBytes = 0
+    if (opts.lazyAssets) {
+      for (const path of opts.lazyAssetPaths) {
+        lazyTotalBytes += opts.lazyAssets.get(path)?.size ?? 0
+      }
+    }
+    this.stats = {
+      packageLoadedBytes: opts.eagerBytes,
+      packageTotalBytes: opts.eagerBytes + lazyTotalBytes,
+      lazyLoadedBytes: 0,
+      lazyTotalBytes,
+      externalReadBytes: 0,
+      extraWrittenBytes: 0,
+      extraUsedBytes: 0,
+      extraQuotaBytes: this.storage.quotaBytes,
+    }
+    void this.refreshUsage()
+  }
+
+  getStats(): HostIoStats {
+    return { ...this.stats }
+  }
+
+  async refreshUsage(): Promise<HostIoStats> {
+    try {
+      const usage = await this.storage.usage(this.opts.gameId)
+      if (!this.disposed) {
+        this.stats.extraUsedBytes = usage.usedBytes
+        this.stats.extraQuotaBytes = usage.quotaBytes
+        this.emitStats()
+      }
+    } catch {
+      /* Ignore storage probe error. */
+    }
+    return this.getStats()
+  }
+
+  private emitStats() {
+    this.opts.onStatsChange?.(this.getStats())
+  }
+
+  private enqueue(res: IoResponse) {
+    if (this.disposed) return
+    if (this.responses.length >= MAX_QUEUED_RESPONSES) this.responses.shift()
+    this.responses.push(res)
+  }
+
+  drainIoIn(maxBytes: number): ArrayBuffer | undefined {
+    if (this.responses.length === 0 || maxBytes < 12) return undefined
+    const { slab, taken } = packIoIn(this.responses, maxBytes)
+    if (taken > 0) this.responses.splice(0, taken)
+    return slab
+  }
+
+  handleIoOut(slab: ArrayBuffer): void {
+    if (this.disposed || slab.byteLength === 0) return
+    const requests = parseIoOut(slab)
+    for (const req of requests) {
+      if (this.inFlight >= MAX_IN_FLIGHT && req.op !== IO_OP_STATUS) {
+        this.enqueue({ reqId: req.reqId, status: IO_STATUS_ERROR, op: req.op })
+        continue
+      }
+      this.dispatch(req)
+    }
+  }
+
+  private resolveLazySlot(slot: number): { path: string; source: LazyAssetSource } | null {
+    const idx = slot - this.opts.eagerAssetCount - 1
+    if (idx < 0 || idx >= this.opts.lazyAssetPaths.length) return null
+    const path = this.opts.lazyAssetPaths[idx]
+    const source = this.opts.lazyAssets?.get(path)
+    return source ? { path, source } : null
+  }
+
+  private dispatch(req: IoRequest) {
+    if (req.op === IO_OP_STATUS) {
+      this.enqueue({
+        reqId: req.reqId,
+        status: IO_STATUS_OK,
+        op: req.op,
+        payload: statusPayload(this.opts.getPermissions(), this.stats.extraUsedBytes, this.stats.extraQuotaBytes),
+      })
+      return
+    }
+
+    this.inFlight++
+    void this.runAsync(req).finally(() => {
+      this.inFlight = Math.max(0, this.inFlight - 1)
+    })
+  }
+
+  private async runAsync(req: IoRequest): Promise<void> {
+    try {
+      if (req.op === IO_OP_PKG_LOAD) {
+        await this.handlePkgLoad(req)
+      } else if (req.op === IO_OP_PKG_READ) {
+        await this.handlePkgRead(req)
+      } else if (req.op === IO_OP_STORAGE_READ) {
+        await this.handleStorageRead(req)
+      } else if (req.op === IO_OP_STORAGE_WRITE) {
+        await this.handleStorageWrite(req)
+      } else {
+        this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      }
+    } catch (err) {
+      if (this.disposed) return
+      if (err instanceof GameStorageQuotaError) {
+        this.stats.extraUsedBytes = err.usedBytes
+        this.emitStats()
+        this.enqueue({ reqId: req.reqId, status: IO_STATUS_QUOTA, op: req.op })
+        return
+      }
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_ERROR, op: req.op })
+    }
+  }
+
+  private async handlePkgLoad(req: IoRequest): Promise<void> {
+    if (req.payload.byteLength !== 4) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      return
+    }
+    const slot = new DataView(req.payload.buffer, req.payload.byteOffset, 4).getUint32(0, true)
+    const entry = this.resolveLazySlot(slot)
+    if (!entry) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op })
+      return
+    }
+    const sig = AbortSignal.any([this.abort.signal, AbortSignal.timeout(30_000)])
+    const bytes = await entry.source.read(undefined, undefined, sig)
+    if (this.disposed) return
+    if (!this.loadedLazySlots.has(slot)) {
+      this.loadedLazySlots.add(slot)
+      this.stats.lazyLoadedBytes += bytes.byteLength
+      this.stats.packageLoadedBytes = this.opts.eagerBytes + this.stats.lazyLoadedBytes
+      this.emitStats()
+    }
+    const ok = await this.opts.deliverAsset(slot, bytes)
+    if (this.disposed) return
+    this.enqueue({
+      reqId: req.reqId,
+      status: ok ? IO_STATUS_OK : IO_STATUS_ERROR,
+      op: req.op,
+      payload: ok ? u32Bytes(bytes.byteLength) : undefined,
+    })
+  }
+
+  private async handlePkgRead(req: IoRequest): Promise<void> {
+    if (req.payload.byteLength !== 12) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      return
+    }
+    const view = new DataView(req.payload.buffer, req.payload.byteOffset, 12)
+    const slot = view.getUint32(0, true)
+    const offset = view.getUint32(4, true)
+    const len = view.getUint32(8, true)
+    const entry = this.resolveLazySlot(slot)
+    if (!entry) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op })
+      return
+    }
+    if (len > MAX_IO_PAYLOAD || offset > entry.source.size || offset + len > entry.source.size) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      return
+    }
+    const sig = AbortSignal.any([this.abort.signal, AbortSignal.timeout(30_000)])
+    const slice = await entry.source.read(offset, len, sig)
+    if (this.disposed) return
+    if (!this.loadedLazySlots.has(slot)) {
+      this.stats.lazyLoadedBytes = Math.min(this.stats.lazyTotalBytes, this.stats.lazyLoadedBytes + slice.byteLength)
+      this.stats.packageLoadedBytes = this.opts.eagerBytes + this.stats.lazyLoadedBytes
+      this.emitStats()
+    }
+    this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: slice })
+  }
+
+  private async ensurePermission(kind: PermissionKind): Promise<boolean> {
+    if (this.opts.getPermissions()[kind]) return true
+    return this.opts.requestPermission(kind)
+  }
+
+  private async handleStorageRead(req: IoRequest): Promise<void> {
+    if (req.payload.byteLength !== 72) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      return
+    }
+    const allowed = await this.ensurePermission('storageRead')
+    if (this.disposed) return
+    if (!allowed) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_DENIED, op: req.op })
+      return
+    }
+    const hash = req.payload.slice(0, 32)
+    const key = req.payload.slice(32, 64)
+    const view = new DataView(req.payload.buffer, req.payload.byteOffset + 64, 8)
+    const offset = view.getUint32(0, true)
+    const len = view.getUint32(4, true)
+    if (len === 0 || len > MAX_IO_PAYLOAD) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      return
+    }
+
+    // Check the game's own local extra storage first (fast, zero network traffic).
+    const local = await this.storage.get(this.opts.gameId, hash)
+    if (local) {
+      const end = Math.min(local.byteLength, offset + len)
+      const slice = offset < local.byteLength ? local.slice(offset, end) : new Uint8Array(0)
+      this.stats.externalReadBytes += slice.byteLength
+      this.emitStats()
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: slice })
+      return
+    }
+
+    if (!this.opts.externalRead) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op })
+      return
+    }
+
+    const sig = AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)])
+    const hasKey = !allZero(key)
+    const readBlock = this.opts.externalRead
+    // Support both raw single-block blobs and chunked tree files via bounded verified reads.
+    let data: Uint8Array | null = null
+    if (hasKey) {
+      let lookups = 16
+      const readonly = async (): Promise<never> => {
+        throw Error('Read-only storage.')
+      }
+      const tree = new HashTree({
+        store: {
+          has: readonly,
+          put: readonly,
+          delete: readonly,
+          async get(blockHash) {
+            sig.throwIfAborted()
+            if (--lookups < 0) throw Error('Too many blocks.')
+            const raw = await readBlock(blockHash, SINGLE_BLOCK_LIMIT + 64, sig)
+            if (!hashEquals(await sha256(raw), blockHash)) throw Error('Corrupt block.')
+            return raw
+          },
+        },
+      })
+      try {
+        data = await tree.readFileRange({ hash, key }, offset, offset + len)
+      } catch {
+        const raw = await readBlock(hash, MAX_IO_PAYLOAD + 64, sig)
+        if (!hashEquals(await sha256(raw), hash)) throw Error('Corrupt block.')
+        const plain = await decryptObject(raw, key)
+        data = offset < plain.byteLength ? plain.slice(offset, Math.min(plain.byteLength, offset + len)) : new Uint8Array(0)
+      }
+    } else {
+      const raw = await readBlock(hash, SINGLE_BLOCK_LIMIT, sig)
+      if (!hashEquals(await sha256(raw), hash)) throw Error('Corrupt block.')
+      data = offset < raw.byteLength ? raw.slice(offset, Math.min(raw.byteLength, offset + len)) : new Uint8Array(0)
+    }
+
+    if (this.disposed) return
+    if (!data) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op })
+      return
+    }
+    this.stats.externalReadBytes += data.byteLength
+    this.emitStats()
+    this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: data })
+  }
+
+  private async handleStorageWrite(req: IoRequest): Promise<void> {
+    if (req.payload.byteLength === 0 || req.payload.byteLength > MAX_IO_PAYLOAD) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      return
+    }
+    const allowed = await this.ensurePermission('storageWrite')
+    if (this.disposed) return
+    if (!allowed) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_DENIED, op: req.op })
+      return
+    }
+    const res = await this.storage.put(this.opts.gameId, req.payload)
+    if (this.disposed) return
+    this.stats.extraWrittenBytes += req.payload.byteLength
+    this.stats.extraUsedBytes = res.usedBytes
+    this.stats.extraQuotaBytes = res.quotaBytes
+    this.emitStats()
+    this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: res.hash })
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.abort.abort()
+    this.responses.length = 0
+  }
+}

@@ -355,6 +355,38 @@
         files.set(path, new Uint8Array(await aRes.arrayBuffer()))
       }
     }
+    if (Array.isArray(manifest.lazyAssets) && manifest.lazyAssets.length > 0) {
+      const { attachLazyAssets } = await import('./haps-files')
+      const lazy = new Map<string, import('./haps-files').LazyAssetSource>()
+      for (const path of manifest.lazyAssets) {
+        const head = await fetch('./sandbox/' + path, { method: 'HEAD', credentials: 'omit' })
+        let size = Number(head.headers.get('content-length') || '0')
+        let cached: Uint8Array | undefined
+        if (!head.ok || !size) {
+          const full = await fetch('./sandbox/' + path, { credentials: 'omit' })
+          if (!full.ok) throw Error('Missing lazy asset: ' + path)
+          cached = new Uint8Array(await full.arrayBuffer())
+          size = cached.byteLength
+        }
+        lazy.set(path, {
+          size,
+          digest: `dev:${path}:${size}`,
+          async read(offset?: number, length?: number, signal?: AbortSignal) {
+            if (!cached) {
+              const r = await fetch('./sandbox/' + path, { credentials: 'omit', signal })
+              if (!r.ok) throw Error('Missing lazy asset: ' + path)
+              cached = new Uint8Array(await r.arrayBuffer())
+            }
+            if (offset === undefined && length === undefined) return cached
+            const start = offset ?? 0
+            const len = length ?? cached.byteLength - start
+            if (start < 0 || len < 0 || start + len > cached.byteLength) throw Error('Out-of-bounds package read.')
+            return cached.slice(start, start + len)
+          },
+        })
+      }
+      attachLazyAssets(files, lazy)
+    }
     const prepared = await (await import('./game-import')).prepare(files)
     if (!prepared.sandbox) throw Error('Invalid sandbox project.')
     return prepared.sandbox

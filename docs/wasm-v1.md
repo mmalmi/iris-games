@@ -8,7 +8,8 @@ Iris runs your module in a browser worker or the native player’s WebAssembly i
 - `game.wasm` (≤ 4 MiB) uses numeric WebAssembly with zero imports, no start function, one bounded unshared 32-bit memory and at most one bounded funcref table (≤ 4096 entries). See [module checks](../src/wasm-policy.ts).
 - Optional `memoryMiB` in `game.json` sets the linear memory limit in MiB. Use an integer from 1 to 512. Omitting it keeps the 128 MiB default. Both the initial and maximum sizes declared in `game.wasm` must fit. Unbounded memory is rejected.
 - `assets` lists up to 32 unique relative paths under `assets/` such as `assets/tiles.png` for in-game runtime textures and data (not store covers or screenshots). Use lowercase letters, digits, underscores and hyphens, with `.png`, `.webp` or `.pak` extensions (path ≤ 128 characters). Each `.png`/`.webp` image is ≤ 32 MiB (keep dimensions ≤ 2048×2048 pixels and total decoded RGBA ≤ 64 MiB across all game textures for native player compatibility), each `.pak` binary pack is ≤ 256 MiB (and ≤ `memoryMiB`), and the whole game is ≤ 512 MiB including the manifest and module. Slots start at 1 in list order.
-- All payload files must be non-executable, and only `game.json`, `game.wasm` and declared `assets` may appear inside `stage/`. Keep source, JavaScript, `haps.toml`, `listings/` and store artwork outside the payload.
+- Optional `lazyAssets` lists up to 64 additional unique asset paths (disjoint from `assets`) inside the signed game package that stay unloaded until requested by the game via host I/O. Slots immediately follow `assets` (`assets.length + 1 ..= assets.length + lazyAssets.length`). Package-scoped lazy reads are always allowed without extra permissions.
+- All payload files must be non-executable, and only `game.json`, `game.wasm` and declared `assets`/`lazyAssets` may appear inside `stage/`. Keep source, JavaScript, `haps.toml`, `listings/` and store artwork outside the payload.
 
 ```json
 {
@@ -19,7 +20,7 @@ Iris runs your module in a browser worker or the native player’s WebAssembly i
 }
 ```
 
-Optional [manifest fields](../src/sandbox/spec.ts) include `controls` for rebinding, `assets`, `pointerLock` and `multiplayer` (both default to false), `touchControls` (`none`, `dpad`, `fps`), `netMode` (`host`, `mesh`, `elected`) and `maxPlayers` (integer `2`–`64`, capped at `9` in `mesh` mode). The first mode in each list is the default.
+Optional [manifest fields](../src/sandbox/spec.ts) include `controls` for rebinding, `assets`, `lazyAssets`, `pointerLock` and `multiplayer` (both default to false), `touchControls` (`none`, `dpad`, `fps`), `netMode` (`host`, `mesh`, `elected`) and `maxPlayers` (integer `2`–`64`, capped at `9` in `mesh` mode). The first mode in each list is the default.
 
 Each WebAssembly page is 64 KiB. For example, `"memoryMiB": 192` allows up to 3072 pages. For Rust, use `-C link-arg=--max-memory=201326592` to set that maximum in bytes. The game allocates its initial pages at launch and can grow up to its declared maximum. This setting applies only to linear memory. Each pack has to fit in the module’s memory alongside the running game. For large games, split the data into packs and reuse the allocation between calls to `load_asset`. The total download size does not set the memory budget.
 
@@ -48,6 +49,8 @@ All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 | 68, 72, 76 | net_out_ptr, net_out_cap, net_out_len | 256 KiB |
 | 80, 84 | save_ptr, save_cap | 4 MiB |
 | 88, 92, 96 | pcm_ptr, pcm_frames, pcm_rate | 8192 stereo i16 frames, 8000–48000 Hz |
+| 100, 104, 108 | io_in_ptr, io_in_cap, io_in_len | 256 KiB host I/O response slab |
+| 112, 116, 120 | io_out_ptr, io_out_cap, io_out_len | 256 KiB host I/O request slab |
 
 ## InputState
 
@@ -94,3 +97,4 @@ Upload meshes once, then write draw calls each frame. Use column-major matrices.
 - **Quit** returns to the previous Iris Games view or the store. If `flags & 32` is set, return `STEP_QUIT` (16) on the same step as a new key press or click confirming Quit. Iris ignores requests without fresh input. Leave a working in-game menu on players without this flag.
 - **Multiplayer** roles are 0 solo, 1 host, 2 client and 3 mesh. Read the current role each step. When `flags & 16` is set, return `STEP_OPEN_MULTIPLAYER` (8) on a fresh press to let the player choose a connection.
 - **Network frames** start with a `u16` peer ID (65535 broadcasts), two `u8` fields (incoming kind and flags, outgoing reliable and channel), `u16` payload length and two zero bytes. Append up to 65000 payload bytes and pad to a multiple of four. Incoming kinds are 0 data, 1 join and 2 leave.
+- **Host I/O frames** (`io_out` requests and `io_in` responses) use a 12-byte header padded to 4 bytes: `u32 req_id`, `u16 op` (or `status` in `io_in`: 0 ok, 1 not found, 2 denied, 3 invalid, 4 quota exceeded, 5 error), `u16 flags` (or echoed `op` in `io_in`), `u32 payload_len`, followed by `payload_len` bytes (≤ 240 KiB). Ops: `1` load full `lazyAssets` slot via `alloc_asset`/`load_asset` (`u32 slot`), `2` read byte range of a `lazyAssets` slot (`u32 slot, u32 offset, u32 len`), `3` read external content-addressed storage (`[u8; 32] hash, [u8; 32] key, u32 offset, u32 len` — requires Storage Read permission, off by default), `4` write local extra storage (`raw bytes` — requires Storage Write permission, off by default, 32 MiB per-game quota, returns `[u8; 32] hash`), and `5` query status (`u32 perm_mask, u32 used_kib, u32 quota_kib`). Package-scoped ops (`1`, `2`, `5`) are always allowed.

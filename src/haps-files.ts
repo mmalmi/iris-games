@@ -9,11 +9,32 @@ import {
   toHex,
 } from '@hashtree/core'
 import { gameTarget, parseCid } from './haps-address.ts'
-import { sandboxFileLimit, sandboxLimits } from './sandbox/spec.ts'
+import { parseSandbox, sandboxFileLimit, sandboxLimits } from './sandbox/spec.ts'
+
+export type LazyAssetSource = {
+  size: number
+  digest: string
+  read(offset?: number, length?: number, signal?: AbortSignal): Promise<Uint8Array>
+}
+
+const lazyAssetRegistry = new WeakMap<Map<string, Uint8Array>, Map<string, LazyAssetSource>>()
+
+export function attachLazyAssets(
+  files: Map<string, Uint8Array>,
+  lazy: Map<string, LazyAssetSource>,
+): Map<string, Uint8Array> {
+  if (lazy.size > 0) lazyAssetRegistry.set(files, lazy)
+  return files
+}
+
+export function getLazyAssets(files: Map<string, Uint8Array>): Map<string, LazyAssetSource> | undefined {
+  return lazyAssetRegistry.get(files)
+}
 
 const SINGLE_CHUNK_LIMIT = 2 * 1024 * 1024
 // Allow a tree root and a partial chunk per file plus local catalog metadata.
-export const hapsFileLimit = sandboxLimits.total / SINGLE_CHUNK_LIMIT + 2 * (sandboxLimits.assets + 2) + 32
+export const hapsFileLimit =
+  sandboxLimits.total / SINGLE_CHUNK_LIMIT + 2 * (sandboxLimits.assets + sandboxLimits.lazyAssets + 2) + 32
 const jsonLimit = 16 * 1024
 const decoder = new TextDecoder('utf-8', { fatal: true })
 export type LoadProgress = {
@@ -116,6 +137,46 @@ async function readHapsFileObject(
   return out
 }
 
+async function readHapsFileRange(
+  cid: ReturnType<typeof parseCid>,
+  size: number,
+  offset: number,
+  length: number,
+  read: Read,
+  signal: AbortSignal,
+): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > size) {
+    throw Error('Out-of-bounds package read.')
+  }
+  if (length === 0) return new Uint8Array(0)
+  if (size <= SINGLE_CHUNK_LIMIT) {
+    const full = await object(cid, size, read, signal)
+    return full.slice(offset, offset + length)
+  }
+  signal.throwIfAborted()
+  const chunkLimit = SINGLE_CHUNK_LIMIT + 64
+  let lookups = Math.ceil(length / SINGLE_CHUNK_LIMIT) * 2 + 32
+  const readonly = async (): Promise<never> => {
+    throw Error('Read-only Haps file.')
+  }
+  const tree = new HashTree({
+    store: {
+      has: readonly,
+      put: readonly,
+      delete: readonly,
+      async get(hash) {
+        signal.throwIfAborted()
+        if (--lookups < 0) throw Error('Too many Haps file blocks.')
+        return checked(hash, await read(hash, chunkLimit, signal), chunkLimit)
+      },
+    },
+  })
+  const slice = await tree.readFileRange(cid, offset, offset + length)
+  signal.throwIfAborted()
+  if (!slice || slice.byteLength !== length) throw Error('Incomplete package range read.')
+  return slice
+}
+
 export async function readHapsJson(cid: string, read: Read, signal: AbortSignal): Promise<unknown> {
   return JSON.parse(decoder.decode(await object(parseCid(cid), jsonLimit, read, signal)))
 }
@@ -125,6 +186,7 @@ export async function readHapsFiles(
   read: Read,
   signal: AbortSignal,
   onProgress?: (progress: LoadProgress) => void,
+  lazyRead?: Read,
 ) {
   const release = content(event)
   const spec = release.package
@@ -140,7 +202,7 @@ export async function readHapsFiles(
   )
     throw Error('Select a self-contained Iris game.')
 
-  return readHapsManifest(release.manifest, read, signal, onProgress)
+  return readHapsManifest(release.manifest, read, signal, onProgress, lazyRead)
 }
 
 export async function readHapsManifest(
@@ -148,6 +210,7 @@ export async function readHapsManifest(
   read: Read,
   signal: AbortSignal,
   onProgress?: (progress: LoadProgress) => void,
+  lazyRead?: Read,
 ) {
   const manifest = await readHapsJson(cid, read, signal)
   if (!record(manifest) || manifest.schema !== 'haps.files.v1' || !Array.isArray(manifest.files))
@@ -157,8 +220,9 @@ export async function readHapsManifest(
   if (!paths.includes('game.json') || !paths.includes('game.wasm')) {
     throw Error('Incomplete game manifest.')
   }
-  if (manifest.files.length > sandboxLimits.assets + 2) throw Error('Too many files in game manifest.')
-  const files = new Map<string, { cid: ReturnType<typeof parseCid>; size: number }>()
+  const maxFiles = sandboxLimits.assets + sandboxLimits.lazyAssets + 2
+  if (manifest.files.length > maxFiles) throw Error('Too many files in game manifest.')
+  const files = new Map<string, { cid: ReturnType<typeof parseCid>; rawCid: string; size: number }>()
   let totalSize = 0
   for (const file of manifest.files) {
     if (
@@ -175,20 +239,66 @@ export async function readHapsManifest(
     if (!limit || file.size > limit) throw Error('Invalid game file in Haps package.')
     totalSize += file.size
     if (totalSize > sandboxLimits.total) throw Error('Game package exceeds size limit.')
-    files.set(file.path, { cid: parseCid(file.cid), size: file.size })
+    files.set(file.path, { cid: parseCid(file.cid), rawCid: String(file.cid), size: file.size })
   }
-  // Validate the entire, exact file set before asking for any payload blocks.
-  const total = totalSize
-  const filesTotal = files.size
-  let loaded = 0
-  let filesDone = 0
-  onProgress?.({ phase: 'download', loaded: 0, total, filesDone: 0, filesTotal })
+
+  // Read game.json first so package-scoped lazyAssets stay unloaded until requested.
   const entries = new Map<string, Uint8Array>()
-  const pending = files.entries()
+  const jsonMeta = files.get('game.json')!
+  const jsonBytes = await readHapsFileObject(jsonMeta.cid, jsonMeta.size, read, signal)
+  if (jsonBytes.length !== jsonMeta.size) throw Error('Incomplete game file.')
+  entries.set('game.json', jsonBytes)
+
+  let lazyPaths = new Set<string>()
+  try {
+    const spec = parseSandbox(decoder.decode(jsonBytes))
+    lazyPaths = new Set(spec.lazyAssets)
+  } catch {
+    // Keep downstream validation behavior intact for malformed game.json fixtures.
+  }
+
+  const eagerEntries: Array<[string, { cid: ReturnType<typeof parseCid>; rawCid: string; size: number }]> = []
+  const lazyMap = new Map<string, LazyAssetSource>()
+  const onDemandRead = lazyRead ?? read
+  for (const [name, meta] of files) {
+    if (name === 'game.json') continue
+    if (lazyPaths.has(name)) {
+      let cachedSmall: Uint8Array | undefined
+      lazyMap.set(name, {
+        size: meta.size,
+        digest: meta.rawCid,
+        async read(offset?: number, length?: number, reqSignal?: AbortSignal) {
+          const sig = reqSignal ?? AbortSignal.timeout(30_000)
+          if (offset === undefined && length === undefined) {
+            if (cachedSmall) return cachedSmall
+            const bytes = await readHapsFileObject(meta.cid, meta.size, onDemandRead, sig)
+            if (bytes.length !== meta.size) throw Error('Incomplete game file.')
+            if (meta.size <= SINGLE_CHUNK_LIMIT) cachedSmall = bytes
+            return bytes
+          }
+          const start = offset ?? 0
+          const len = length ?? meta.size - start
+          if (cachedSmall && start >= 0 && len >= 0 && start + len <= cachedSmall.byteLength) {
+            return cachedSmall.slice(start, start + len)
+          }
+          return readHapsFileRange(meta.cid, meta.size, start, len, onDemandRead, sig)
+        },
+      })
+    } else {
+      eagerEntries.push([name, meta])
+    }
+  }
+
+  const total = jsonMeta.size + eagerEntries.reduce((sum, [, meta]) => sum + meta.size, 0)
+  const filesTotal = 1 + eagerEntries.length
+  let loaded = jsonMeta.size
+  let filesDone = 1
+  onProgress?.({ phase: 'download', loaded, total, filesDone, filesTotal })
+  const pending = eagerEntries.values()
   async function loadFiles() {
-    for (const [name, { cid, size }] of pending) {
+    for (const [name, { cid: fileCid, size }] of pending) {
       let fileSeen = 0
-      const bytes = await readHapsFileObject(cid, size, read, signal, (delta) => {
+      const bytes = await readHapsFileObject(fileCid, size, read, signal, (delta) => {
         const next = Math.min(size, fileSeen + delta)
         loaded += next - fileSeen
         fileSeen = next
@@ -203,7 +313,7 @@ export async function readHapsManifest(
   }
   await Promise.all([loadFiles(), loadFiles()])
   onProgress?.({ phase: 'verify', loaded: total, total, filesDone: filesTotal, filesTotal })
-  return entries
+  return attachLazyAssets(entries, lazyMap)
 }
 
 export function hapsBlockPath(hash: Uint8Array) {

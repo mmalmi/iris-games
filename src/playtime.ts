@@ -62,6 +62,8 @@ export interface GamesSettings {
   hudChat: boolean
   /** On by default: keep the subtle Shift+Tab overlay hint visible in the top-left on desktop. */
   showOverlayHint: boolean
+  /** Opt-in: show the compact CPU, memory, network, and storage activity monitor during play. */
+  showActivity: boolean
   /** Host multiplier applied to relative mouse look deltas for pointer-lock games on this device. */
   mouseSensitivity: number
 }
@@ -80,6 +82,7 @@ export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   micDeviceId: '',
   hudChat: true,
   showOverlayHint: true,
+  showActivity: false,
   mouseSensitivity: DEFAULT_MOUSE_SENSITIVITY,
 })
 
@@ -241,6 +244,10 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         typeof parsed?.showOverlayHint === 'boolean'
           ? parsed.showOverlayHint
           : DEFAULT_GAMES_SETTINGS.showOverlayHint,
+      showActivity:
+        typeof parsed?.showActivity === 'boolean'
+          ? parsed.showActivity
+          : DEFAULT_GAMES_SETTINGS.showActivity,
       mouseSensitivity: sanitizeMouseSensitivity(parsed?.mouseSensitivity),
     }
   } catch {
@@ -280,6 +287,8 @@ export function writeGamesSettings(
     hudChat: typeof patch.hudChat === 'boolean' ? patch.hudChat : prev.hudChat,
     showOverlayHint:
       typeof patch.showOverlayHint === 'boolean' ? patch.showOverlayHint : prev.showOverlayHint,
+    showActivity:
+      typeof patch.showActivity === 'boolean' ? patch.showActivity : prev.showActivity,
     mouseSensitivity:
       patch.mouseSensitivity !== undefined
         ? sanitizeMouseSensitivity(patch.mouseSensitivity)

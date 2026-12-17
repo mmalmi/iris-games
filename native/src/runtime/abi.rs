@@ -39,7 +39,13 @@ pub(super) fn header(mem: &[u8], at: usize) -> Result<[u32; 32]> {
     ensure!(h[0] == 0x5741534d && h[1] == 1, "Invalid wasm-v1 header");
     span(mem, h[2], 128, 4)?;
     span(mem, h[3], 128, 4)?;
-    for (index, max) in [(14, 256 * 1024), (17, 256 * 1024), (20, 4 * 1024 * 1024)] {
+    for (index, max) in [
+        (14, 256 * 1024),
+        (17, 256 * 1024),
+        (20, 4 * 1024 * 1024),
+        (25, 256 * 1024),
+        (28, 256 * 1024),
+    ] {
         ensure!(h[index + 1] <= max, "Game buffer capacity exceeds limit");
         span(mem, h[index], h[index + 1] as usize, 4)?;
     }
@@ -132,6 +138,18 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
         take(&mut packets, len.next_multiple_of(4))?;
     }
     frame.net.extend_from_slice(net);
+    ensure!(h[30] <= h[29], "Host IO outbox overflow");
+    let io_out = span(mem, h[28], h[30] as usize, 4)?;
+    let mut io_packets = io_out;
+    let mut io_count = 0;
+    while !io_packets.is_empty() {
+        let hdr = take(&mut io_packets, 12)?;
+        let len = word(hdr, 8) as usize;
+        io_count += 1;
+        ensure!(len <= 240 * 1024 && io_count <= 32, "Invalid host IO frame");
+        take(&mut io_packets, len.next_multiple_of(4))?;
+    }
+    frame.io_out.extend_from_slice(io_out);
     if h[23] > 0 {
         ensure!(
             h[23] <= 8192 && (8000..=48000).contains(&h[24]),
