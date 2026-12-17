@@ -175,6 +175,7 @@ test('Resume dock preserves shared world links, can be dismissed, and clears aut
     const worldUrl = await worldInput.inputValue()
     const worldHash = new URL(worldUrl).hash
     await mp.getByRole('button', { name: 'Close' }).click()
+    await expect(canvas).toHaveAttribute('data-state', 'ready')
     await expect(canvas).toHaveAttribute('data-world', 'elected')
     await expect(canvas).toHaveAttribute('data-net', 'hosting')
 
