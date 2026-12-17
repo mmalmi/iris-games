@@ -233,7 +233,7 @@ test('the store can invite an Iris contact without publishing anything or puttin
       if (
         type === 'REQ' &&
         Array.isArray(filter?.kinds) &&
-        (filter.kinds.every((k: number) => k === 32267 || k === 37195) ||
+        (filter.kinds.every((k: number) => k === 32267 || k === 37195 || k === 7) ||
           (filter.kinds.every((k: number) => k === 0) && filter.authors?.every((a: string) => a === starCatch.author)))
       ) {
         if (filter.kinds.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))

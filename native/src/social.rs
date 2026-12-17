@@ -36,6 +36,16 @@ pub const OVERMUTE_THRESHOLD: f64 = 3.0;
 pub const MAX_VISIBLE_FOLLOW_DISTANCE: u32 = 5;
 pub const PUBLISHER_DIVERSITY_DECAY: f64 = 0.72;
 pub const DUPLICATE_TITLE_FACTOR: f64 = 0.5;
+pub const LIKE_SCORE_WEIGHT: f64 = 1.6;
+pub const LIKE_SCORE_CAP: f64 = 6.4;
+
+/// Logarithmic, capped popularity boost from verified in-graph likes (matches `popularityLift` on web).
+pub fn popularity_lift(like_count: usize) -> f64 {
+    if like_count == 0 {
+        return 0.0;
+    }
+    LIKE_SCORE_CAP.min((1.0 + like_count as f64).log2() * LIKE_SCORE_WEIGHT)
+}
 
 const SNAPSHOT_PUBLISHER: &str = "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0";
 const SNAPSHOT_DIRECTORY: &str = "social-graph";
@@ -164,6 +174,30 @@ impl StoreSocialFilter {
         distance <= MAX_VISIBLE_FOLLOW_DISTANCE
     }
 
+    /// Strict in-graph, non-muted, non-overmuted check for reaction/like authors (no official bypass).
+    pub fn is_like_author_allowed_hex(&self, author: &str) -> bool {
+        if !is_valid_pubkey(author) {
+            return false;
+        }
+        if self.viewer_hex.as_deref() == Some(author) {
+            return true;
+        }
+        if self.muted_by_owner.contains(author) {
+            return false;
+        }
+        if author == self.effective_root_hex {
+            return true;
+        }
+        if self.root_follows.contains(author) || self.viewer_follows.contains(author) {
+            return true;
+        }
+        if self.graph.is_overmuted(author, OVERMUTE_THRESHOLD) {
+            return false;
+        }
+        let distance = self.graph.get_follow_distance(author);
+        distance <= MAX_VISIBLE_FOLLOW_DISTANCE
+    }
+
     fn is_deprioritized_hex(&self, author: &str) -> bool {
         if self.viewer_hex.as_deref() == Some(author) || author == self.effective_root_hex {
             return false;
@@ -216,6 +250,18 @@ impl StoreSocialFilter {
 
     /// Compute the same Hot ranking score used by `sortStoreGames(..., { sort: 'hot' })` on web.
     pub fn hot_score(&self, author_hex: &str, updated_at: u64, has_cover: bool, now: u64) -> f64 {
+        self.hot_score_with_likes(author_hex, updated_at, has_cover, now, 0)
+    }
+
+    /// Compute the Hot ranking score including verified in-graph like popularity lift.
+    pub fn hot_score_with_likes(
+        &self,
+        author_hex: &str,
+        updated_at: u64,
+        has_cover: bool,
+        now: u64,
+        like_count: usize,
+    ) -> f64 {
         let trust = self.trust_score_hex(author_hex);
         let age_days = if updated_at > 0 {
             now.saturating_sub(updated_at) as f64 / DAY_SECS
@@ -228,7 +274,12 @@ impl StoreSocialFilter {
             0.6
         };
         let polish = if has_cover { 0.35 } else { 0.0 };
-        trust * 2.4 + freshness + polish
+        let popularity = if self.is_deprioritized_hex(author_hex) {
+            0.0
+        } else {
+            popularity_lift(like_count)
+        };
+        trust * 2.4 + freshness + polish + popularity
     }
 }
 
@@ -833,6 +884,14 @@ mod tests {
             max_visible_follow_distance: u32,
             publisher_diversity_decay: f64,
             duplicate_title_factor: f64,
+            like_score_weight: f64,
+            like_score_cap: f64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PopularityLiftCase {
+            likes: usize,
+            expected: f64,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -919,6 +978,7 @@ mod tests {
             share_invites: Vec<ShareInvite>,
             session_wire: SessionWire,
             diversity: DiversityCase,
+            popularity_lift: Vec<PopularityLiftCase>,
             session_chat: SessionChatVector,
             session_voice: SessionVoiceVector,
             voice_mesh: VoiceMeshVector,
@@ -947,6 +1007,15 @@ mod tests {
             DUPLICATE_TITLE_FACTOR,
             vectors.constants.duplicate_title_factor
         );
+        assert_eq!(LIKE_SCORE_WEIGHT, vectors.constants.like_score_weight);
+        assert_eq!(LIKE_SCORE_CAP, vectors.constants.like_score_cap);
+        for row in &vectors.popularity_lift {
+            assert!(
+                (popularity_lift(row.likes) - row.expected).abs() < 1e-9,
+                "likes={}",
+                row.likes
+            );
+        }
 
         for row in &vectors.valid_links {
             let parsed = crate::address::Address::parse(&row.input)

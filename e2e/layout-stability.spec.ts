@@ -247,19 +247,19 @@ test('copy buttons retain their width and sibling alignment when clicked', async
     await page.evaluate(() => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts ?? []),
   ).toHaveLength(2)
 
-  // Game listing Save/Saved toggle retains width and Invite alignment.
-  const saveBtn = page.getByRole('button', { name: 'Save', exact: true })
+  // Game listing Favorite/Favorited toggle retains width and Invite alignment.
+  const favoriteBtn = page.getByRole('button', { name: 'Favorite', exact: true })
   const inviteBtn = page.getByRole('button', { name: 'Invite', exact: true })
-  await expect(saveBtn).toBeVisible()
+  await expect(favoriteBtn).toBeVisible()
   await expect(inviteBtn).toBeVisible()
-  const saveBefore = (await saveBtn.boundingBox())!
+  const favBefore = (await favoriteBtn.boundingBox())!
   const inviteListingBefore = (await inviteBtn.boundingBox())!
-  await saveBtn.click()
-  const savedBtn = page.getByRole('button', { name: 'Saved', exact: true })
-  await expect(savedBtn).toBeVisible()
-  const saveAfter = (await savedBtn.boundingBox())!
+  await favoriteBtn.click()
+  const favoritedBtn = page.getByRole('button', { name: 'Favorited', exact: true })
+  await expect(favoritedBtn).toBeVisible()
+  const favAfter = (await favoritedBtn.boundingBox())!
   const inviteListingAfter = (await inviteBtn.boundingBox())!
-  expect(Math.abs(saveAfter.width - saveBefore.width)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(favAfter.width - favBefore.width)).toBeLessThanOrEqual(0.5)
   expect(Math.abs(inviteListingAfter.x - inviteListingBefore.x)).toBeLessThanOrEqual(0.5)
 
   // Profile page Copy profile link button retains width when clicked.

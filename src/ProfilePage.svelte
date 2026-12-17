@@ -65,6 +65,7 @@
   import { chatAddress } from './friends'
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
   import { discoverAuthorGames, isListingImage } from './haps'
+  import { gameLikes, watchGameLikes } from './game-likes'
   import { profilePath } from './haps-address'
   import { followAuthorStreams } from './live/directory'
   import { isPresenceEnabled } from './playtime'
@@ -270,6 +271,11 @@
   const isFallbackName = $derived(Boolean(validPubkey && !hasExplicitPublisherName(profile, fallbackPublisher)))
   const npub = $derived(validPubkey ? npubEncode(validPubkey) : '')
   const isSelf = $derived(Boolean(viewer && validPubkey && viewer === validPubkey))
+
+  $effect(() => {
+    if (!authorGames.length) return
+    return watchGameLikes(authorGames)
+  })
 
   const following = $derived.by(() => {
     void $publisherDirectory.version
@@ -604,6 +610,7 @@
           {#each authorGames as game (game.key)}
             {@const listingHref = buildListingHref({ author: game.author, name: game.packageName })}
             {@const isSaved = saved.includes(game.url)}
+            {@const likeCount = $gameLikes.byKey.get(game.key)?.count ?? 0}
             <article>
               <a
                 class="tile"
@@ -663,6 +670,7 @@
                   <div class="tags">
                     <span>{game.genre}</span>
                     <span>{game.mode}</span>
+                    {#if likeCount > 0}<span class="likes" title="Public likes in your network"><Icon name="saved" size={11} />{likeCount}</span>{/if}
                   </div>
                 </div>
               </a>
@@ -670,10 +678,11 @@
                 type="button"
                 class="save"
                 aria-pressed={isSaved}
-                aria-label={(isSaved ? 'Unsave ' : 'Save ') + game.name}
+                aria-label={(isSaved ? 'Unfavorite ' : 'Favorite ') + game.name}
+                title={isSaved ? 'Remove private favorite' : 'Favorite privately on this device'}
                 onclick={() => onToggleSave(game)}
               >
-                <Icon name={isSaved ? 'saved' : 'heart'} />
+                <Icon name={isSaved ? 'star' : 'starOutline'} />
               </button>
             </article>
           {/each}
@@ -1127,11 +1136,19 @@
     color: #bbbfd8;
     cursor: pointer;
   }
+  .tags span.likes {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: #ff87a716;
+    color: #ff9cb6;
+    font-variant-numeric: tabular-nums;
+  }
   .save:hover {
     background: #ffffff14;
   }
   .save[aria-pressed='true'] {
-    color: #ff87a7;
+    color: #ffd45e;
   }
   .empty {
     margin: 6px 0;

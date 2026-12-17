@@ -11,6 +11,7 @@ import {
   buildCommentLikeDraft,
   gameCommentAnchor,
 } from '../src/comments'
+import { buildGameLikeDraft, gameLikeCoordinate } from '../src/game-likes'
 import { listingPath } from '../src/haps-address'
 import { PUBLIC_SOCIAL_ROOT } from '../src/publisher-trust'
 import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
@@ -282,8 +283,41 @@ test('game listing comments filter out overmuted/out-of-graph users and likes, s
   expect(postedReply!.tags).toContainEqual(['k', '1111'])
   expect(postedReply!.tags).toContainEqual(['p', alicePk])
 
-  // Like Carol's comment -> count becomes 1, kind 7 published.
+  // Like the game itself -> first public like shows one-time confirmation dialog.
+  const gameLikeBtn = page.getByTestId('game-like-button')
+  await expect(gameLikeBtn).toBeVisible()
+  await expect(gameLikeBtn).toHaveAttribute('title', 'Public Nostr like')
+  await gameLikeBtn.click()
+  const confirmDialog = page.getByTestId('public-like-confirm')
+  await expect(confirmDialog).toBeVisible()
+  await expect(confirmDialog).toContainText('Likes are public on Nostr')
+  await confirmDialog.getByRole('button', { name: 'Like publicly', exact: true }).click()
+  await expect(confirmDialog).toHaveCount(0)
+  await expect(gameLikeBtn).toHaveAttribute('aria-pressed', 'true')
+  await expect(gameLikeBtn).toContainText('1')
+
+  const expectedGameCoord = gameLikeCoordinate(pubPk, game.name)
+  const postedGameLike = publishedEvents.find(
+    (e) =>
+      e.kind === REACTION_KIND &&
+      e.tags.some((t) => t[0] === 'a' && t[1] === expectedGameCoord) &&
+      e.tags.some((t) => t[0] === 'k' && t[1] === '32267'),
+  )
+  expect(postedGameLike).toBeTruthy()
+  expect(postedGameLike!.content).toBe('+')
+
+  // Unlike the game -> NIP-09 kind 5 referencing the game like event.
+  await gameLikeBtn.click()
+  await expect(gameLikeBtn).toHaveAttribute('aria-pressed', 'false')
+  await expect(gameLikeBtn).toContainText('Like')
+  const postedGameUnlike = publishedEvents.find(
+    (e) => e.kind === DELETION_KIND && e.tags.some((t) => t[0] === 'e' && t[1] === postedGameLike!.id),
+  )
+  expect(postedGameUnlike).toBeTruthy()
+
+  // Like Carol's comment -> already acknowledged public likes above, so NO confirmation dialog reappears!
   await carolLikeBtn.click()
+  await expect(page.getByTestId('public-like-confirm')).toHaveCount(0)
   await expect(carolLikeBtn).toHaveAttribute('aria-pressed', 'true')
   await expect(carolLikeBtn).toContainText('1')
   const postedLike = publishedEvents.find(
@@ -304,4 +338,97 @@ test('game listing comments filter out overmuted/out-of-graph users and likes, s
   expect(postedUnlike!.tags).toContainEqual(['k', '7'])
 
   expect(errors).toEqual([])
+})
+
+test('store Hot and For you feeds rank in-graph liked games higher while ignoring overmuted/out-of-graph bot likes', async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  const now = Math.floor(Date.now() / 1000)
+  const devSk = generateSecretKey()
+  const devPk = getPublicKey(devSk)
+  const fan1Sk = generateSecretKey()
+  const fan1Pk = getPublicKey(fan1Sk)
+  const fan2Sk = generateSecretKey()
+  const fan2Pk = getPublicKey(fan2Sk)
+  const fan3Sk = generateSecretKey()
+  const fan3Pk = getPublicKey(fan3Sk)
+  const outsiderSk = generateSecretKey()
+
+  const newerUnliked = await buildPublishedWasmGame({
+    key: devSk,
+    name: 'newer-unliked',
+    title: 'Newer Unliked',
+    description: 'Newer game with only bot likes.',
+    createdAt: now - 30,
+  })
+  const olderLoved = await buildPublishedWasmGame({
+    key: devSk,
+    name: 'older-loved',
+    title: 'Older Loved',
+    description: 'Older game loved by friends in the social graph.',
+    createdAt: now - 86_400 * 7,
+  })
+
+  const graph = new SocialGraph(PUBLIC_SOCIAL_ROOT)
+  graph.addFollower(PUBLIC_SOCIAL_ROOT, devPk)
+  graph.addFollower(PUBLIC_SOCIAL_ROOT, fan1Pk)
+  graph.addFollower(PUBLIC_SOCIAL_ROOT, fan2Pk)
+  graph.addFollower(PUBLIC_SOCIAL_ROOT, fan3Pk)
+
+  const relayEvents: Event[] = [
+    newerUnliked.listingEvent,
+    olderLoved.listingEvent,
+    // 3 valid in-graph likes on Older Loved
+    finalizeEvent(buildGameLikeDraft({ author: devPk, packageName: olderLoved.name }, now - 100), fan1Sk),
+    finalizeEvent(buildGameLikeDraft({ author: devPk, packageName: olderLoved.name }, now - 90), fan2Sk),
+    finalizeEvent(buildGameLikeDraft({ author: devPk, packageName: olderLoved.name }, now - 80), fan3Sk),
+    // 1 outsider bot like on Newer Unliked -> must NOT count or boost!
+    finalizeEvent(buildGameLikeDraft({ author: devPk, packageName: newerUnliked.name }, now - 20), outsiderSk),
+  ]
+
+  await seedGraph(page, graph)
+  await offlineGamesOrigin(context, baseURL!, [newerUnliked, olderLoved])
+  await context.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw))
+      if (msg[0] === 'REQ') {
+        const [, subId, ...filters] = msg
+        const sent = new Set<string>()
+        for (const ev of relayEvents) {
+          if (sent.has(ev.id)) continue
+          if (filters.some((f: Record<string, unknown>) => matchesFilter(ev, f))) {
+            sent.add(ev.id)
+            ws.send(JSON.stringify(['EVENT', subId, ev]))
+          }
+        }
+        ws.send(JSON.stringify(['EOSE', subId]))
+      }
+    })
+  })
+
+  await page.goto(gamesOrigin + '/')
+  const titles = () => page.locator('.grid article h3').allTextContents()
+  await expect(page.getByRole('link', { name: 'Older Loved', exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Newer Unliked', exact: true })).toBeVisible()
+
+  // Older Loved displays its 3 in-graph likes pill; Newer Unliked shows no like pill (bot ignored).
+  const lovedCard = page.locator('.grid article', { has: page.getByRole('link', { name: 'Older Loved', exact: true }) })
+  const unlikedCard = page.locator('.grid article', { has: page.getByRole('link', { name: 'Newer Unliked', exact: true }) })
+  await expect(lovedCard.locator('.tags .likes')).toHaveText('3')
+  await expect(unlikedCard.locator('.tags .likes')).toHaveCount(0)
+
+  // In both For you and Hot, Older Loved (3 in-graph likes) ranks ahead of Newer Unliked (0 valid likes).
+  await expect.poll(async () => {
+    const list = await titles()
+    return list.indexOf('Older Loved') < list.indexOf('Newer Unliked')
+  }).toBe(true)
+
+  await page.getByRole('button', { name: 'Hot', exact: true }).click()
+  await expect.poll(async () => {
+    const list = await titles()
+    return list.indexOf('Older Loved') < list.indexOf('Newer Unliked')
+  }).toBe(true)
 })

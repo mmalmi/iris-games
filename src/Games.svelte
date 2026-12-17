@@ -65,6 +65,7 @@
     noteGameSearch,
     syncGamePersonal,
   } from './game-linear-store'
+  import { gameLikes, watchGameLikes } from './game-likes'
   import { canShortcut } from './shortcuts'
   import { pushHistoryEntry } from './nav-scroll'
   import type { Launch } from './game-import'
@@ -605,6 +606,9 @@
       catalogAbort?.abort()
       peerGamesSub?.close()
       peerGamesSub = undefined
+      stopWatchingGameLikes?.()
+      stopWatchingGameLikes = undefined
+      watchedLikesKey = ''
       if (presenceActive && !hasBackgroundGame) {
         presenceActive = false
         void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})
@@ -709,12 +713,30 @@
       : hero
         ? { name: hero.name, link: heroLink }
         : { name: 'Iris Games', link: new URL(gameLibrary, location.href).href })
+  let stopWatchingGameLikes: (() => void) | undefined
+  let watchedLikesKey = ''
+  $: if (!hidden && allGames.length) {
+    const nextKey = allGames
+      .map((g) => g.key)
+      .sort()
+      .join(',')
+    if (nextKey !== watchedLikesKey) {
+      watchedLikesKey = nextKey
+      stopWatchingGameLikes?.()
+      stopWatchingGameLikes = watchGameLikes(allGames)
+    }
+  } else if (hidden && stopWatchingGameLikes) {
+    stopWatchingGameLikes()
+    stopWatchingGameLikes = undefined
+    watchedLikesKey = ''
+  }
   $: sortedGames = sortStoreGames(allGames, {
     sort,
     shelfAuthor: shelf.author,
     relationship: (author) => relationshipFor($publisherDirectory, author),
     playtimeFor: (key) => $gamePersonal.history[key],
     personalScoreFor: (key) => $gamePersonal.scores.get(key),
+    likesFor: (key) => $gameLikes.byKey.get(key)?.count ?? 0,
     query,
   })
   $: filtered = sortedGames.filter(
@@ -1119,7 +1141,7 @@
         <div class="tabs">
           <button aria-pressed={!savedOnly} onclick={() => (savedOnly = false)}>All games</button>
           <button aria-pressed={savedOnly} onclick={() => (savedOnly = true)}
-            ><Icon name="saved" size={16} />Saved</button
+            ><Icon name="star" size={16} />Favorites</button
           >
           {#if discovering}
             <span class="discovering" aria-live="polite">Discovering…</span>
@@ -1186,6 +1208,8 @@
       <div class="grid">
         {#each filtered as game (game.key)}
           {@const playedLabel = formatPlaytime($gamePersonal.history[game.key]?.playSeconds ?? 0)}
+          {@const likeCount = $gameLikes.byKey.get(game.key)?.count ?? 0}
+          {@const isFavorited = saved.includes(game.url)}
           {@const gameListingHref = listingHref({ author: game.author, name: game.packageName })}
           <article>
             <a
@@ -1225,16 +1249,18 @@
                 {/if}
                 <div class="tags">
                   <span>{game.genre}</span><span>{game.mode}</span>
+                  {#if likeCount > 0}<span class="likes" title="Public likes in your network"><Icon name="saved" size={11} />{likeCount}</span>{/if}
                   {#if playedLabel}<span class="played">{playedLabel}</span>{/if}
                 </div>
               </div>
             </a>
             <button
               class="save"
-              aria-pressed={saved.includes(game.url)}
-              aria-label={(saved.includes(game.url) ? 'Unsave ' : 'Save ') + game.name}
+              aria-pressed={isFavorited}
+              aria-label={(isFavorited ? 'Unfavorite ' : 'Favorite ') + game.name}
+              title={isFavorited ? 'Remove private favorite' : 'Favorite privately on this device'}
               onclick={() => toggle(game)}
-              ><Icon name={saved.includes(game.url) ? 'saved' : 'heart'} /></button
+              ><Icon name={isFavorited ? 'star' : 'starOutline'} /></button
             >
           </article>
         {:else}
@@ -1242,7 +1268,7 @@
             {query.trim()
               ? 'No matching games.'
               : savedOnly
-                ? 'Tap a heart to save a game on this device.'
+                ? 'Tap a star to favorite a game on this device.'
                 : discovering || !catalogSynced
                   ? 'Discovering games…'
                   : 'No games found yet.'}
@@ -1943,6 +1969,15 @@
     color: var(--lime);
     box-shadow: inset 0 0 0 1px #d5ff782b;
   }
+  .tags span.likes {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: #ff87a716;
+    color: #ff9cb6;
+    box-shadow: inset 0 0 0 1px #ff87a733;
+    font-variant-numeric: tabular-nums;
+  }
   .save {
     position: absolute;
     right: 11px;
@@ -1956,7 +1991,7 @@
     background: #ffffff10;
   }
   .save[aria-pressed='true'] {
-    color: #ff87a7;
+    color: #ffd45e;
   }
   .empty {
     grid-column: 1/-1;

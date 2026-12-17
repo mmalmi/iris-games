@@ -9,9 +9,13 @@ use crate::{
     store::Reader,
 };
 use anyhow::{Context, Result, bail, ensure};
-use nostr::{Event, Filter, Kind, PublicKey, Timestamp, nips::nip19::ToBech32};
+use nostr::{Alphabet, Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp, nips::nip19::ToBech32};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, sync::atomic::Ordering};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::atomic::Ordering,
+};
 
 const TARGET: &str = "iris-game-v1";
 struct Listing {
@@ -49,6 +53,35 @@ fn selects_one_pinned_cover_from_a_gallery() {
     ])
     .unwrap();
     assert_eq!(cover(&tags), Some([0xab; 32]));
+}
+
+#[test]
+fn card_includes_version_and_updated_at() {
+    let keys = nostr::Keys::generate();
+    let head = json!({
+        "schema": "haps.package-head.v1",
+        "description": "Catch stars.",
+        "payload": "htree://nhash1abc",
+        "releases": [{
+            "version": "1.2.3",
+            "id": "aa".repeat(32),
+            "cid": "bb".repeat(32),
+            "target": TARGET,
+        }]
+    });
+    let event = nostr::EventBuilder::new(Kind::from(32267), head.to_string())
+        .tags([
+            nostr::Tag::parse(["d", "star-catch"]).unwrap(),
+            nostr::Tag::parse(["name", "Star Catch"]).unwrap(),
+            nostr::Tag::parse(["haps_head", "1"]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::from(1_797_153_200))
+        .sign_with_keys(&keys)
+        .unwrap();
+    let listing = Listing::select(event, "star-catch".into(), None).unwrap();
+    let card = listing.card("Iris Games", None);
+    assert_eq!(card["version"], "1.2.3");
+    assert_eq!(card["updatedAt"], 1_797_153_200u64);
 }
 
 impl Listing {
@@ -99,7 +132,7 @@ impl Listing {
             .or_else(|| tag(&self.event, "summary"))
             .filter(|s| label(s, 500))
             .unwrap_or("");
-        json!({"title":title,"cover":cover,"publisher":publisher,"objective":description,"path":format!("{}/{}",self.event.pubkey.to_bech32().unwrap(),self.name),"version":self.release["version"]})
+        json!({"title":title,"cover":cover,"publisher":publisher,"objective":description,"path":format!("{}/{}",self.event.pubkey.to_bech32().unwrap(),self.name),"version":self.release["version"],"updatedAt":self.event.created_at.as_secs()})
     }
     async fn pin(&self, reader: &Reader) -> Result<String> {
         let event: Event = serde_json::from_value(
@@ -161,6 +194,117 @@ async fn discover(r: &Reader, a: &Address) -> Vec<Listing> {
         .collect()
 }
 
+fn is_positive_like_content(content: &str) -> bool {
+    matches!(
+        content.trim(),
+        "" | "+" | "❤️" | "❤" | "♥" | "👍" | "🤙" | "🔥"
+    )
+}
+
+fn game_like_coordinate(author_hex: &str, name: &str) -> String {
+    format!("32267:{author_hex}:{name}")
+}
+
+fn extract_like_coordinate<'a>(event: &'a Event, known: &HashSet<String>) -> Option<&'a str> {
+    if event.kind.as_u16() != 7 || !is_positive_like_content(&event.content) {
+        return None;
+    }
+    if event
+        .tags
+        .iter()
+        .any(|t| t.as_slice().first().is_some_and(|k| k == "k") && t.content() == Some("1111"))
+    {
+        return None;
+    }
+    event
+        .tags
+        .iter()
+        .filter(|t| t.as_slice().first().is_some_and(|k| k == "a"))
+        .filter_map(|t| t.content())
+        .filter(|coord| known.contains(*coord))
+        .next_back()
+}
+
+async fn discover_like_counts(
+    r: &Reader,
+    games: &[Listing],
+    social_filter: &social::StoreSocialFilter,
+) -> HashMap<String, usize> {
+    if games.is_empty() {
+        return HashMap::new();
+    }
+    let coords: Vec<String> = games
+        .iter()
+        .map(|g| game_like_coordinate(&g.event.pubkey.to_hex(), &g.name))
+        .take(80)
+        .collect();
+    let known: HashSet<String> = coords.iter().cloned().collect();
+    let filter = Filter::new()
+        .kind(Kind::from(7))
+        .custom_tags(SingleLetterTag::lowercase(Alphabet::A), coords)
+        .limit(500);
+    let raw_likes: Vec<(String, Event)> = r
+        .query(filter)
+        .await
+        .into_iter()
+        .filter_map(|ev| {
+            let author_hex = ev.pubkey.to_hex();
+            if !social_filter.is_like_author_allowed_hex(&author_hex) {
+                return None;
+            }
+            let coord = extract_like_coordinate(&ev, &known)?.to_owned();
+            ev.verify().ok()?;
+            Some((coord, ev))
+        })
+        .collect();
+    if raw_likes.is_empty() {
+        return HashMap::new();
+    }
+    let reaction_ids: Vec<String> = raw_likes
+        .iter()
+        .map(|(_, ev)| ev.id.to_hex())
+        .take(120)
+        .collect();
+    let del_filter = Filter::new()
+        .kind(Kind::from(5))
+        .custom_tags(SingleLetterTag::lowercase(Alphabet::E), reaction_ids)
+        .limit(200);
+    let mut tombstones: HashMap<(String, String), u64> = HashMap::new();
+    for ev in r.query(del_filter).await {
+        if ev.kind.as_u16() != 5 || ev.verify().is_err() {
+            continue;
+        }
+        let author_hex = ev.pubkey.to_hex();
+        let at = ev.created_at.as_secs();
+        for tag in ev.tags.iter() {
+            if tag.as_slice().first().is_some_and(|k| k == "e")
+                && let Some(target_id) = tag.content()
+            {
+                tombstones
+                    .entry((author_hex.clone(), target_id.to_owned()))
+                    .and_modify(|prev| *prev = (*prev).max(at))
+                    .or_insert(at);
+            }
+        }
+    }
+    let mut unique: HashMap<String, HashSet<String>> = HashMap::new();
+    for (coord, ev) in raw_likes {
+        let author_hex = ev.pubkey.to_hex();
+        let id_hex = ev.id.to_hex();
+        if tombstones
+            .get(&(author_hex.clone(), id_hex))
+            .is_some_and(|&del_at| del_at >= ev.created_at.as_secs())
+        {
+            continue;
+        }
+        unique.entry(coord).or_default().insert(author_hex);
+    }
+    unique
+        .into_iter()
+        .map(|(coord, likers)| (coord, likers.len()))
+        .collect()
+}
+
 pub async fn resolve(
     r: &Reader,
     a: Address,
@@ -177,17 +321,22 @@ pub async fn resolve(
             social::load_store_filter(discovery_dir, viewer)
         );
         found.retain(|g| social_filter.is_store_author_allowed(g.event.pubkey));
+        let like_counts = discover_like_counts(r, &found, &social_filter).await;
         let now = Timestamp::now().as_secs();
         let mut ranked = social::diversify_by_publisher(
             found,
             |g| g.event.pubkey.to_hex(),
             |g| g.title().to_owned(),
             |g| {
-                social_filter.hot_score(
-                    &g.event.pubkey.to_hex(),
+                let author_hex = g.event.pubkey.to_hex();
+                let coord = game_like_coordinate(&author_hex, &g.name);
+                let likes = like_counts.get(&coord).copied().unwrap_or(0);
+                social_filter.hot_score_with_likes(
+                    &author_hex,
                     g.event.created_at.as_secs(),
                     cover(&g.event.tags).is_some(),
                     now,
+                    likes,
                 )
             },
             |g| g.event.created_at.as_secs(),

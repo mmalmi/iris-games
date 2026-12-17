@@ -6,7 +6,9 @@
     "overmuteThreshold": 3,
     "maxVisibleFollowDistance": 5,
     "publisherDiversityDecay": 0.72,
-    "duplicateTitleFactor": 0.5
+    "duplicateTitleFactor": 0.5,
+    "likeScoreWeight": 1.6,
+    "likeScoreCap": 6.4
   },
   "validLinks": [
     {
@@ -154,6 +156,14 @@
       "spam-6"
     ]
   },
+  "popularityLift": [
+    { "likes": 0, "expected": 0.0 },
+    { "likes": 1, "expected": 1.6 },
+    { "likes": 3, "expected": 3.2 },
+    { "likes": 7, "expected": 4.8 },
+    { "likes": 15, "expected": 6.4 },
+    { "likes": 100, "expected": 6.4 }
+  ],
   "sessionChat": {
     "tagHex": "42424242424242424242424242424242",
     "id": "0123456789abcdef",

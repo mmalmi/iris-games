@@ -119,7 +119,7 @@ test('store sort pills switch between For you, Hot, Latest and Most played with 
   await page.getByRole('searchbox').fill('voxel')
   await expect(recent).toHaveCount(0)
   await page.getByRole('searchbox').clear()
-  await page.getByRole('button', { name: 'Saved', exact: true }).click()
+  await page.getByRole('button', { name: 'Favorites', exact: true }).click()
   await expect(recent).toHaveCount(0)
   await page.getByRole('button', { name: 'All games' }).click()
   await expect(recent).toBeVisible()

@@ -47,6 +47,7 @@ export interface SortStoreGamesOptions {
   relationship: (author: string) => PublisherRelationship
   playtimeFor?: (key: string) => PlaytimeHint | undefined
   personalScoreFor?: (key: string) => number | undefined
+  likesFor?: (key: string) => number
   query?: string
   now?: number
 }
@@ -168,6 +169,13 @@ export function mergeStoreGames(
 const DAY = 86_400
 export const PUBLISHER_DIVERSITY_DECAY = 0.72
 export const DUPLICATE_TITLE_FACTOR = 0.5
+export const LIKE_SCORE_WEIGHT = 1.6
+export const LIKE_SCORE_CAP = 6.4
+
+export function popularityLift(likeCount: number): number {
+  if (!Number.isFinite(likeCount) || likeCount <= 0) return 0
+  return Math.min(LIKE_SCORE_CAP, Math.log2(1 + likeCount) * LIKE_SCORE_WEIGHT)
+}
 
 export function normalizeGameTitle(title: string): string {
   return title
@@ -192,12 +200,14 @@ export function hotScore(
   updatedAt: number,
   hasCover: boolean,
   now: number,
+  likeCount = 0,
 ): number {
   const trust = trustScore(rel, isOfficial)
   const ageDays = updatedAt > 0 ? Math.max(0, (now - updatedAt) / DAY) : 30
   const freshness = updatedAt > 0 ? 3.2 * Math.pow(0.5, ageDays / 14) : 0.6
   const polish = hasCover ? 0.35 : 0
-  return trust * 2.4 + freshness + polish
+  const popularity = isDeprioritized(rel) ? 0 : popularityLift(likeCount)
+  return trust * 2.4 + freshness + polish + popularity
 }
 
 function lexicalMatch(game: StoreGame, terms: readonly string[]): number {
@@ -353,20 +363,24 @@ export function sortStoreGames(games: readonly StoreGame[], options: SortStoreGa
     const updatedAt = game.updatedAt ?? 0
     const ageDays = updatedAt > 0 ? Math.max(0, (now - updatedAt) / DAY) : 30
     const lexical = lexicalMatch(game, terms)
+    const likeCount = options.likesFor?.(game.key) ?? 0
 
     if (options.sort === 'hot') {
-      const score = hotScore(rel, isOfficial, updatedAt, Boolean(game.cover || game.images.length), now) + lexical * 6
+      const score =
+        hotScore(rel, isOfficial, updatedAt, Boolean(game.cover || game.images.length), now, likeCount) +
+        lexical * 6
       return { game, index, score, updatedAt }
     }
 
-    // `for-you`: Web-of-Trust + freshness + local Bayesian Ridge gaming-history lift.
+    // `for-you`: Web-of-Trust + freshness + in-graph popularity + local Bayesian Ridge gaming-history lift.
     const freshness = updatedAt > 0 ? 2.0 * Math.pow(0.5, ageDays / 21) : 0.45
+    const popularity = isDeprioritized(rel) ? 0 : popularityLift(likeCount) * 0.85
     let personal = 0
     if (!isDeprioritized(rel) && options.personalScoreFor) {
       const raw = options.personalScoreFor(game.key)
       if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) personal = Math.min(1, raw)
     }
-    const score = trust * 2.2 + freshness + personal * 7.5 + lexical * 8
+    const score = trust * 2.2 + freshness + popularity + personal * 7.5 + lexical * 8
     return { game, index, score, updatedAt }
   })
 

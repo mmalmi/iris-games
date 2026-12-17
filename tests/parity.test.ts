@@ -31,8 +31,11 @@ import { searchAddress } from '../src/search-address.ts'
 import { OFFICIAL_PUBLISHER, shelf } from '../src/shelf.ts'
 import {
   DUPLICATE_TITLE_FACTOR,
+  LIKE_SCORE_CAP,
+  LIKE_SCORE_WEIGHT,
   PUBLISHER_DIVERSITY_DECAY,
   diversifyRankedItems,
+  popularityLift,
 } from '../src/store-catalog.ts'
 
 interface ParityVectors {
@@ -44,6 +47,8 @@ interface ParityVectors {
     maxVisibleFollowDistance: number
     publisherDiversityDecay: number
     duplicateTitleFactor: number
+    likeScoreWeight: number
+    likeScoreCap: number
   }
   validLinks: {
     input: string
@@ -73,6 +78,7 @@ interface ParityVectors {
     items: { id: string; author: string; title: string; score: number; updatedAt: number }[]
     expectedOrder: string[]
   }
+  popularityLift: { likes: number; expected: number }[]
   sessionChat: {
     tagHex: string
     id: string
@@ -115,6 +121,11 @@ test('web constants match shared web/native parity vectors', () => {
   assert.equal(MAX_VISIBLE_FOLLOW_DISTANCE, vectors.constants.maxVisibleFollowDistance)
   assert.equal(PUBLISHER_DIVERSITY_DECAY, vectors.constants.publisherDiversityDecay)
   assert.equal(DUPLICATE_TITLE_FACTOR, vectors.constants.duplicateTitleFactor)
+  assert.equal(LIKE_SCORE_WEIGHT, vectors.constants.likeScoreWeight)
+  assert.equal(LIKE_SCORE_CAP, vectors.constants.likeScoreCap)
+  for (const row of vectors.popularityLift) {
+    assert.ok(Math.abs(popularityLift(row.likes) - row.expected) < 1e-9, `likes=${row.likes}`)
+  }
 })
 
 test('web link parser and share-invite formatter match shared web/native parity vectors', () => {

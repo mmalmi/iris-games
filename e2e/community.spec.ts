@@ -69,9 +69,9 @@ test('store filters locally, remembers favorites, has no public store chat, and 
   await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await page.keyboard.press('Escape')
-  await button(page, 'Save Star Catch').click()
+  await button(page, 'Favorite Star Catch').click()
   await page.reload()
-  await button(page, 'Saved').click()
+  await button(page, 'Favorites').click()
   await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Play featured game' })).toHaveAttribute(
     'href',
@@ -83,8 +83,8 @@ test('store filters locally, remembers favorites, has no public store chat, and 
   await button(page, 'Choose a friend').click()
   await expect(button(page, 'Sign in')).toBeVisible()
   await page.keyboard.press('Escape')
-  await button(page, 'Unsave Star Catch').click()
-  await expect(page.getByRole('status')).toContainText('save a game')
+  await button(page, 'Unfavorite Star Catch').click()
+  await expect(page.getByRole('status')).toContainText('favorite a game')
   expect(unexpectedHttp).toEqual([])
 })
 

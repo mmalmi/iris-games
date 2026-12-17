@@ -165,6 +165,7 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   // Clicking the Add game tab (not a dropdown) opens /create inside the app with Open game folder & zero overflow.
   await page.goto('/')
   await expect(page).toHaveTitle('Iris Games — Play browser games with friends')
+  await expect(page.getByRole('heading', { level: 1, name: 'Iris Games' })).toBeVisible()
   expect(await page.evaluate(() => ({
     h1s: document.querySelectorAll('h1').length,
     canonicals: [...document.querySelectorAll('link[rel="canonical"]')].map((el) => el.getAttribute('href')),
@@ -374,7 +375,7 @@ test('saved legacy ?game= bookmarks migrate to hash routes', async ({ page }) =>
     localStorage.setItem('iris-games.saved', JSON.stringify([legacyUrl]))
   }, './?game=' + starCatch.npub + '/' + starCatch.name)
   await page.goto('/')
-  await page.getByRole('button', { name: 'Saved', exact: true }).click()
+  await page.getByRole('button', { name: 'Favorites', exact: true }).click()
   await expect(page.getByRole('link', { name: 'Star Catch', exact: true })).toBeVisible()
 })
 

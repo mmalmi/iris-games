@@ -65,6 +65,8 @@
     cacheDiscoveredListings,
     discoverGames,
     downloadGame,
+    formatListingDateTime,
+    formatListingUpdated,
     isListingImage,
     isNewerListing,
     plainSummary,
@@ -89,6 +91,13 @@
   import { shelf } from './shelf'
   import { coverStyle, formatGameTitle, mergeStoreGames, type StoreGame } from './store-catalog'
   import { formatDuration, formatLastPlayed } from './playtime'
+  import {
+    acknowledgePublicLike,
+    gameLikes,
+    needsPublicLikeConfirm,
+    toggleGameLike,
+    watchGameLikes,
+  } from './game-likes'
   import { gamePersonal, noteGameAction } from './game-linear-store'
   import {
     accessLabel,
@@ -217,6 +226,68 @@
   const playEntry = $derived(resolvedGame ? $gamePersonal.history[resolvedGame.key] : undefined)
   const trackingEnabled = $derived($gamePersonal.settings.playtimeTracking)
   const isSaved = $derived(resolvedGame ? saved.includes(resolvedGame.url) : false)
+  const gameLikeInfo = $derived(resolvedGame ? $gameLikes.byKey.get(resolvedGame.key) : undefined)
+  const gameLikeCount = $derived(gameLikeInfo?.count ?? 0)
+  const isGameLiked = $derived(Boolean(gameLikeInfo?.likedByViewer))
+  const gameLikeBusy = $derived(resolvedGame ? $gameLikes.busyKeys.has(resolvedGame.key) : false)
+  let likeError = $state('')
+  let confirmPublicLikeOpen = $state(false)
+  let confirmLikeDialog = $state<HTMLDialogElement | undefined>(undefined)
+
+  $effect(() => {
+    if (!confirmPublicLikeOpen || !confirmLikeDialog) return
+    if (!confirmLikeDialog.open) confirmLikeDialog.showModal()
+  })
+
+  function closeConfirmPublicLike() {
+    confirmPublicLikeOpen = false
+    if (confirmLikeDialog?.open) confirmLikeDialog.close()
+  }
+
+  $effect(() => {
+    const targetAuthor = publisherPubkey
+    const targetName = resolvedGame?.packageName
+    likeError = ''
+    confirmPublicLikeOpen = false
+    if (!targetAuthor || !targetName) return
+    return watchGameLikes([{ author: targetAuthor, packageName: targetName }])
+  })
+
+  async function performGameLike() {
+    if (!resolvedGame || !publisherPubkey || !viewer || gameLikeBusy) return
+    likeError = ''
+    try {
+      await toggleGameLike(
+        {
+          author: publisherPubkey,
+          packageName: resolvedGame.packageName,
+          eventId: resolvedGame.listing?.headId,
+        },
+        viewer,
+      )
+    } catch (e) {
+      likeError = e instanceof Error ? e.message : 'Could not update like.'
+    }
+  }
+
+  function handleGameLikeClick() {
+    if (!resolvedGame || !publisherPubkey || gameLikeBusy) return
+    if (!viewer) {
+      onSignIn?.()
+      return
+    }
+    if (!isGameLiked && needsPublicLikeConfirm(viewer)) {
+      confirmPublicLikeOpen = true
+      return
+    }
+    void performGameLike()
+  }
+
+  function confirmAndLikePublicly() {
+    if (viewer) acknowledgePublicLike(viewer)
+    closeConfirmPublicLike()
+    void performGameLike()
+  }
   const sessionGameKey = $derived.by(() => {
     if (address) return `${address.author}/${address.name}`
     if (resolvedGame) return `${resolvedGame.author}/${resolvedGame.packageName}`
@@ -333,6 +404,17 @@
   const aboutText = $derived(
     resolvedGame?.about || resolvedGame?.description || 'Play directly in your browser on Iris Games.',
   )
+
+  const versionLabel = $derived(resolvedGame?.version ? 'v' + resolvedGame.version : '')
+  const updatedAt = $derived(resolvedGame?.updatedAt ?? resolvedGame?.listing?.updatedAt ?? 0)
+  const updatedLabel = $derived(updatedAt > 0 ? formatListingUpdated(updatedAt) : '')
+  const updatedIso = $derived(
+    updatedAt > 0 && Number.isFinite(updatedAt) ? new Date(updatedAt * 1000).toISOString() : '',
+  )
+  const updatedTooltip = $derived.by(() => {
+    const formatted = updatedAt > 0 ? formatListingDateTime(updatedAt) : ''
+    return formatted ? `Last updated ${formatted}` : ''
+  })
 
   const showSummaryLead = $derived.by(() => {
     const summary = resolvedGame?.description?.trim() ?? ''
@@ -818,7 +900,6 @@
                 fallback={resolvedGame.publisher}
                 favorite={$userRelations.favorites.has(resolvedGame.author)}
                 size={22}
-                suffix={resolvedGame.version ? 'v' + resolvedGame.version : ''}
               />
             </a>
           {:else}
@@ -829,7 +910,6 @@
               fallback={resolvedGame.publisher}
               favorite={$userRelations.favorites.has(resolvedGame.author)}
               size={22}
-              suffix={resolvedGame.version ? 'v' + resolvedGame.version : ''}
             />
           {/if}
           {#if canTipCreator}
@@ -856,8 +936,23 @@
           {/if}
         </div>
         <div class="tags">
-          <span>{resolvedGame.genre}</span>
-          <span>{resolvedGame.mode}</span>
+          <span class="tag-pill">{resolvedGame.genre}</span>
+          {#if resolvedGame.mode && resolvedGame.mode !== versionLabel}
+            <span class="tag-pill">{resolvedGame.mode}</span>
+          {/if}
+          {#if versionLabel || updatedLabel}
+            <span class="release-meta" data-testid="game-release-meta">
+              {#if versionLabel}
+                <span class="version-label">{versionLabel}</span>
+              {/if}
+              {#if versionLabel && updatedLabel}
+                <span class="meta-sep" aria-hidden="true">·</span>
+              {/if}
+              {#if updatedLabel && updatedIso}
+                <time class="updated-date" datetime={updatedIso} title={updatedTooltip}>{updatedLabel}</time>
+              {/if}
+            </span>
+          {/if}
         </div>
 
         <div class="actions">
@@ -884,20 +979,40 @@
             </a>
           {/if}
 
+          {#if publisherPubkey && resolvedGame.packageName}
+            <button
+              type="button"
+              class="secondary like-btn"
+              class:liked={isGameLiked}
+              aria-pressed={isGameLiked}
+              aria-label={isGameLiked
+                ? `Unlike ${resolvedGame.name}${gameLikeCount ? ` (${gameLikeCount})` : ''}`
+                : `Like ${resolvedGame.name}${gameLikeCount ? ` (${gameLikeCount})` : ''}`}
+              title={isGameLiked ? 'Remove public like' : 'Public Nostr like'}
+              disabled={gameLikeBusy}
+              data-testid="game-like-button"
+              onclick={handleGameLikeClick}
+            >
+              <Icon name={isGameLiked ? 'saved' : 'heart'} size={17} />
+              <span>{gameLikeCount > 0 ? gameLikeCount : 'Like'}</span>
+            </button>
+          {/if}
+
           <button
             type="button"
-            class="secondary save-btn"
-            class:saved={isSaved}
+            class="secondary favorite-btn"
+            class:favorited={isSaved}
             aria-pressed={isSaved}
+            title={isSaved ? 'Remove private favorite' : 'Favorite privately on this device'}
             onclick={() => onToggleSave(resolvedGame)}
           >
             <CopyLabel
               copied={isSaved}
-              icon="heart"
-              copiedIcon="saved"
+              icon="starOutline"
+              copiedIcon="star"
               iconSize={17}
-              label="Save"
-              copiedLabel="Saved"
+              label="Favorite"
+              copiedLabel="Favorited"
             />
           </button>
 
@@ -913,6 +1028,9 @@
             Invite
           </button>
         </div>
+        {#if likeError}
+          <p class="like-error" role="alert">{likeError}</p>
+        {/if}
       </div>
     </section>
 
@@ -1229,6 +1347,37 @@
       {/if}
     </dialog>
   {/if}
+
+  {#if confirmPublicLikeOpen}
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+    <dialog
+      class="launch-dialog confirm-like-dialog"
+      bind:this={confirmLikeDialog}
+      onclick={(e) => {
+        if (e.target === confirmLikeDialog) closeConfirmPublicLike()
+      }}
+      oncancel={(e) => {
+        e.preventDefault()
+        closeConfirmPublicLike()
+      }}
+      aria-label="Likes are public on Nostr"
+      data-testid="public-like-confirm"
+    >
+      <header class="launch-head">
+        <h2>Likes are public on Nostr</h2>
+        <button type="button" class="launch-close" aria-label="Close" onclick={closeConfirmPublicLike}>
+          <Icon name="close" size={16} />
+        </button>
+      </header>
+      <p class="launch-status">
+        Your like is published as a signed public Nostr event visible to others. Use <strong>Favorite</strong> (★) to bookmark privately on this device.
+      </p>
+      <div class="confirm-actions">
+        <button type="button" class="secondary" onclick={closeConfirmPublicLike}>Cancel</button>
+        <button type="button" class="primary" onclick={confirmAndLikePublicly}>Like publicly</button>
+      </div>
+    </dialog>
+  {/if}
 </div>
 
 {#if publisherPubkey && resolvedGame && tipModalOpen}
@@ -1419,12 +1568,34 @@
     gap: 8px;
     flex-wrap: wrap;
   }
-  .tags span {
+  .tag-pill {
     background: #ffffff0c;
     padding: 5px 12px;
     font-size: 13px;
     border-radius: 999px;
     color: #dadaee;
+  }
+  .release-meta {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    column-gap: 6px;
+    row-gap: 2px;
+    padding-left: 2px;
+    font-size: 13.5px;
+    color: var(--soft);
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .version-label {
+    color: #c8cbe4;
+    font-weight: 520;
+  }
+  .meta-sep {
+    opacity: 0.55;
+  }
+  .updated-date {
+    color: var(--soft);
   }
 
   .actions {
@@ -1475,13 +1646,43 @@
   .secondary:hover {
     background: #ffffff1f;
   }
-  .save-btn {
-    min-width: 102px;
+  .like-btn {
+    min-width: 90px;
+    font-variant-numeric: tabular-nums;
   }
-  .secondary.saved {
+  .like-btn:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+  .secondary.liked {
     color: #ff87a7;
     box-shadow: inset 0 0 0 1px #ff87a74d;
     background: #ff87a714;
+  }
+  .favorite-btn {
+    min-width: 128px;
+  }
+  .secondary.favorited {
+    color: #ffd45e;
+    box-shadow: inset 0 0 0 1px #ffd45e4d;
+    background: #ffd45e14;
+  }
+  .like-error {
+    margin: 4px 0 0;
+    font-size: 13.5px;
+    color: #ff8c9e;
+  }
+  .confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 6px;
+  }
+  .confirm-actions .primary,
+  .confirm-actions .secondary {
+    height: 40px;
+    padding: 0 18px;
+    font-size: 14.5px;
   }
   .launch-dialog {
     box-sizing: border-box;
