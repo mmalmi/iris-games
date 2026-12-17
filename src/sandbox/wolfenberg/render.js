@@ -245,7 +245,7 @@ class Studio {
       .sort((a, b) => a.dist - b.dist)
     for (let i = 0; i < Math.min(12, lights.length); ++i) {
       const { a, b, c, color, kind } = lights[i]
-      const power = (kind === 0 ? 46500 : kind === 3 ? 30000 : 64000) * strength
+      const power = (kind === 0 ? 32900 : kind === 3 ? 17700 : 39500) * strength
       const [blue, green, red] = rgba(color)
       values.set([a, b, c, kind === 0 ? 265 : 370], 24 + 4 * i)
       values.set([power * red * red, power * green * green, power * blue * blue, kind], 72 + 4 * i)

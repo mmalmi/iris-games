@@ -135,18 +135,18 @@ fn shade(n:vec3f,v:vec3f,l:vec3f,rough:f32,metal:f32,albedo:vec3f) -> vec3f {
     let ground=id==119u;
     let mask=f.paint;
     let base=t.rgb*mask.rgb;
-    let fog=vec3f(.029,.059,.082);
+    let fog=vec3f(.037,.046,.054);
     if(id==7u){
-        let sky=pow(t.rgb,vec3f(1.72))*vec3f(.48,.65,.71);
-        return vec4f(sky+fog*.12,6000);
+        let sky=pow(t.rgb,vec3f(1.72))*vec3f(.54,.57,.56);
+        return vec4f(mix(sky,vec3f(dot(sky,vec3f(.21,.72,.07))),.34)+fog*.14,6000);
     }
     if (translucent) {
         var glow=base*base;
         var alpha=mask.a*t.a;
         if (id==12u) {glow*=1.32;alpha*=.54;}
         if (id==116u) {glow*=2.0;alpha*=.11;}
-        if (id==10u) {glow*=1.4;alpha*=.29;}
-        if (id==117u || id==11u) {glow*=1.4;alpha*=.32;}
+        if (id==10u) {glow*=1.1;alpha*=.22;}
+        if (id==117u || id==11u) {glow*=1.1;alpha*=.21;}
         if (id==20u) {glow*=vec3f(.54,.82,1.04);alpha*=.5;}
         if (id==21u) {glow*=.46;}
         if (id==17u || id==22u) {glow*=2.6;}
@@ -157,11 +157,11 @@ fn shade(n:vec3f,v:vec3f,l:vec3f,rough:f32,metal:f32,albedo:vec3f) -> vec3f {
         // Glass, with a bright centre and a cooler, grimy edge under the frame.
         let border=max(abs(uv.x-.5),abs(uv.y-.5))*2.;
         let flecks=.965+.07*noise(floor(p.xz*1.9)+p.y);
-        let lamp=mask.r>.54 && mask.g>.20;
-        let energy=select(1.22,3.8,lamp);
-        var col=mask.rgb*mask.rgb*energy*flecks*(1.12-.72*pow(border,4.));
-        if(mask.g>.39 && mask.b<.32){col+=vec3f(1.22,.67,.24)*(1.-border*border);}
-        if(mask.b>mask.r){col*=1.95;}
+        let glass=mask.rgb*mask.rgb*flecks*(.68-.45*pow(border,4.));
+        // A small flame behind the pane. Cold and shuttered windows stay dark.
+        let wick=vec2f(uv.x-.5,uv.y-.54)*vec2f(10.,5.);
+        let fuel=smoothstep(.72,.93,mask.r)*smoothstep(.45,.69,mask.g);
+        let col=glass+vec3f(2.6,1.66,.62)*fuel*exp(-dot(wick,wick));
         return vec4f(col,dist);
     }
     var n=normalize(f.normal+vec3f(.00001));
@@ -175,10 +175,10 @@ fn shade(n:vec3f,v:vec3f,l:vec3f,rough:f32,metal:f32,albedo:vec3f) -> vec3f {
     if (ground) {
         n=vec3f(0,0,1);
         wet=clamp(1.62-t.a*1.42,.15,1.);
-        albedo=pow(t.rgb,vec3f(1.9))*vec3f(.19,.235,.28)*(.95-.48*wet);
-        rough=mix(.42,.14,wet);
+        albedo=pow(t.rgb,vec3f(1.9))*vec3f(.23,.24,.25)*(.95-.48*wet);
+        rough=mix(.57,.24,wet);
     } else if (texId==1u) {
-        albedo=pow(t.rgb,vec3f(1.7))*(mask.rgb*.52+.062);
+        albedo=pow(t.rgb,vec3f(1.7))*(mask.rgb*.57+.08);
         rough=select(.59,.28,iron);
         metal=select(.055,.62,iron);
     } else if (id==121u || id==122u) {
@@ -208,8 +208,8 @@ fn shade(n:vec3f,v:vec3f,l:vec3f,rough:f32,metal:f32,albedo:vec3f) -> vec3f {
     let ao=select(.55+.45*smoothstep(-3.,29.,p.z),clamp(mask.b*2.7,.28,1.),ground);
     let shadeMoon=select(visibility(p,n),1.,overlay);
     let rim=pow(1.-clamp(dot(n,v),.0,1.),4.);
-    var color=albedo*(vec3f(.035,.047,.068)+vec3f(.075,.12,.17)*sky)*ao;
-    color+=shade(n,v,sun,rough,metal,albedo)*vec3f(.9,1.28,1.69)*shadeMoon*ao;
+    var color=albedo*(vec3f(.049,.052,.059)+vec3f(.106,.118,.139)*sky)*ao;
+    color+=shade(n,v,sun,rough,metal,albedo)*vec3f(1.02,1.18,1.34)*shadeMoon*ao;
     color+=rim*blue*(.013+metal*.16)*sky;
     if (overlay) {
         color+=shade(n,v,normalize(vec3f(.6,.1,.95)),.33,metal,albedo)*vec3f(.65,.94,1.22);
@@ -233,8 +233,8 @@ fn shade(n:vec3f,v:vec3f,l:vec3f,rough:f32,metal:f32,albedo:vec3f) -> vec3f {
         let pano=vec2f(q.x,q.y*scene.focus.w);
         let warp=n.xy*vec2f(.046,.22)/(1.+dist*.004);
         let mirror=textureSampleLevel(reflection,linear,clamp(pano+warp,vec2f(.005),vec2f(.995)),rough*6.).rgb;
-        let fresnel=.28+.73*pow(1.-clamp(dot(v,n),0.,1.),2.);
-        color=mix(color,mirror*1.24,clamp(fresnel*(.41+wet),.07,.87));
+        let fresnel=.11+.49*pow(1.-clamp(dot(v,n),0.,1.),2.);
+        color=mix(color,mirror,clamp(fresnel*(.25+wet),.03,.42));
     }
     if(id==8u) {color+=albedo*.24;}
     if(!overlay){
@@ -248,7 +248,7 @@ fn shade(n:vec3f,v:vec3f,l:vec3f,rough:f32,metal:f32,albedo:vec3f) -> vec3f {
                 let along=clamp(dot(toLamp,-v),0.,dist);
                 let delta=toLamp+v*along;
                 let fall=dot(delta,delta);
-                color+=scene.power[i].rgb*(.00018/(fall+65.)+.00000026/(1.+fall*.00074))*smoothstep(0.,70.,along);
+                color+=scene.power[i].rgb*(.00012/(fall+79.)+.00000017/(1.+fall*.00074))*smoothstep(0.,70.,along);
             }
         }
     }

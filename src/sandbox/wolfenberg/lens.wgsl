@@ -18,7 +18,7 @@ struct Screen {
     for(var i=0;i<4;i++) {
         let v=vec2f(f32(i&1),f32(i>>1))*2.-1.;
         let c=textureSampleLevel(source,linear,f.uv+v*d,0).rgb;
-        sum+=max(vec3f(0),c-.47);
+        sum+=max(vec3f(0),c-.68);
     }
     return vec4f(min(vec3f(6),sum*.25),1);
 }
@@ -48,11 +48,7 @@ fn glow(uv:vec2f,level:f32) -> vec3f {
     }
     c*=1.-.076*occlusion;
     let glowRgb=.16*glow(tc,.7)+.21*glow(tc,2.)+.31*glow(tc,3.8)+.39*glow(tc,5.);
-    c+=glowRgb*.55;
-    // Modest horizontal diffraction from very bright emitters.
-    for(var i=-4;i<=4;i++) {
-        c+=.005*textureSampleLevel(bloom,linear,tc+vec2f(.012*f32(i),0),1.).rgb;
-    }
+    c+=glowRgb*.26;
     let r=tc-.5;
     c*=.89-.86*dot(r,r);
     c=max(vec3f(0),c-.003);

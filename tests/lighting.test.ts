@@ -7,6 +7,7 @@ test('ordinary games and other binaries of the same size use the standard render
   assert.equal(supportsLighting(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])), false)
   assert.equal(supportsLighting(new Uint8Array(1008517)), false)
   assert.equal(supportsLighting(new Uint8Array(1219866)), false)
+  assert.equal(supportsLighting(new Uint8Array(1218619)), false)
 })
 
 test('lighting reduces resolution after sustained slow frames and recovers gradually', () => {

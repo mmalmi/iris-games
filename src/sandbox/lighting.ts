@@ -6,6 +6,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 const wolfenberg = new Map([
   [1008517, '74896734c0c62d2839450d899506137bf46ce162b93035ea08a580787730352e'],
   [1219866, '4698bf195b611bae7defa49d1be24f5bb61a565e2036b233433d2745d365d2a3'],
+  [1218619, '421706eab146e8d9b16c5dddd484422bf65f906a7b161b6252fcbeacdb6e8ac1'],
 ])
 
 export function supportsLighting(wasm: Uint8Array) {
