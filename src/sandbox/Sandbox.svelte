@@ -130,6 +130,7 @@
   import { SandboxRuntime, type SandboxBinaryAsset } from './runtime'
   import { effectiveMaxPlayers } from './spec'
   import { SandboxAudio, SandboxRenderer } from './renderer'
+  import { supportsLighting } from './lighting.ts'
   import {
     AuthRejectedError,
     AuthRequiredError,
@@ -3747,7 +3748,6 @@
     }
 
     try {
-      renderer = new SandboxRenderer(glCanvas, hudCanvas)
       audio = new SandboxAudio()
     } catch (err) {
       canvasResizeObserver?.disconnect()
@@ -3759,6 +3759,16 @@
 
     void (async () => {
       try {
+        let Renderer = SandboxRenderer
+        if ('gpu' in navigator && supportsLighting(bundle.wasm)) {
+          try {
+            Renderer = (await import('./wolfenberg/render.js')).WolfenbergRenderer
+          } catch {
+            // A missing optional chunk must not prevent ordinary WebGL play.
+          }
+          if (cancelled) return
+        }
+        renderer = new Renderer(glCanvas, hudCanvas)
         const assetCount = bundle.spec.assets.length
         binaryAssets = []
         let eagerBytes = bundle.wasm.byteLength

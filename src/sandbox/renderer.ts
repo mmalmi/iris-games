@@ -508,7 +508,7 @@ export class SandboxAudio {
 }
 
 export class SandboxRenderer {
-  private glCanvas: HTMLCanvasElement
+  protected glCanvas: HTMLCanvasElement
   private gl: WebGL2RenderingContext | null = null
   private hud: CanvasRenderingContext2D
   private nativeFillText: CanvasRenderingContext2D['fillText']
@@ -526,7 +526,7 @@ export class SandboxRenderer {
   private meshProg!: WebGLProgram
   private skyVao!: WebGLVertexArrayObject
   private meshes = new Map<number, GpuMesh>()
-  private textures = new Map<number, GpuTex>()
+  protected textures = new Map<number, GpuTex>()
   private uSkyTop!: WebGLUniformLocation
   private uSkyHorizon!: WebGLUniformLocation
   private uViewProj!: WebGLUniformLocation
@@ -1014,7 +1014,7 @@ export class SandboxRenderer {
     return recyclable
   }
 
-  private drawScene(scene: SceneData, drawsBuf: ArrayBuffer | undefined, drawsCount: number) {
+  protected drawScene(scene: SceneData, drawsBuf: ArrayBuffer | undefined, drawsCount: number) {
     const gl = this.gl!
     this.glStateMode = 'scene'
     const [sr, sg, sb, sa] = unpackRgba(scene.skyHorizon)
