@@ -384,13 +384,18 @@ export function removeCachedListing(author: string, name: string): Listing[] {
 export { P2P_NOSTR_SOURCE_ID }
 
 const MAX_RELEASE_SOURCE_CACHE = 60
-const releaseSourceCache = new Map<string, HapsSourceInfo>()
+const releaseSourceCache = new Map<string, HapsSourceInfo | null>()
 
 function releaseSourceKey(author: string, name: string, releaseId: string): string {
   return `${author}/${name}:${releaseId}`
 }
 
-function writeCachedReleaseSource(author: string, name: string, releaseId: string, source: HapsSourceInfo): void {
+function writeCachedReleaseSource(
+  author: string,
+  name: string,
+  releaseId: string,
+  source: HapsSourceInfo | null,
+): void {
   const key = releaseSourceKey(author, name, releaseId)
   releaseSourceCache.delete(key)
   releaseSourceCache.set(key, source)
@@ -404,30 +409,25 @@ export function getCachedReleaseSource(
   author: string,
   name: string,
   releaseId: string | undefined,
-): HapsSourceInfo | undefined {
+): HapsSourceInfo | null | undefined {
   if (!releaseId) return undefined
   const key = releaseSourceKey(author, name, releaseId)
-  const cached = releaseSourceCache.get(key)
-  if (!cached) return undefined
+  if (!releaseSourceCache.has(key)) return undefined
+  const cached = releaseSourceCache.get(key) ?? null
   releaseSourceCache.delete(key)
   releaseSourceCache.set(key, cached)
   return cached
 }
 
-export async function downloadGame(
-  game: Listing,
-  signal: AbortSignal,
-  onProgress?: (progress: LoadProgress) => void,
-) {
-  onProgress?.({ phase: 'discover' })
+async function createAuthorScopedRemoteBlock(author: string, signal: AbortSignal) {
   // Stale-while-revalidate lookup of the game author's BUD-03 kind 10063 read servers:
   // 0ms when cached, <= 350ms head-start when cold, and late-arriving servers still rescue misses.
-  const authorLookup = await resolveAuthorBlossomReadServers(game.author, { signal })
+  const authorLookup = await resolveAuthorBlossomReadServers(author, { signal })
   let currentAuthorServers = authorLookup.initial
   void authorLookup.settled.then((servers) => {
     if (servers.length > 0) currentAuthorServers = servers
   })
-  const scopedRemoteBlock = async (
+  return async (
     hash: Uint8Array,
     limit: number,
     reqSignal: AbortSignal,
@@ -450,10 +450,9 @@ export async function downloadGame(
       throw err
     }
   }
-  const read = hapsPayloadReader(game.payload, scopedRemoteBlock, signal)
-  const lazyRead = hapsPayloadReader(game.payload, scopedRemoteBlock, new AbortController().signal)
-  const event =
-    'cid' in game.release ? ((await readHapsJson(game.release.cid, read, signal)) as Event) : game.release
+}
+
+function verifyReleaseMetadata(game: Listing, event: Event) {
   const data = JSON.parse(event.content)
   if (
     event.kind !== 30078 ||
@@ -465,8 +464,45 @@ export async function downloadGame(
     data.package?.target !== gameTarget
   )
     throw Error('Game and listing differ.')
-  const source = parseHapsSource(data.package?.source)
-  if (source) writeCachedReleaseSource(game.author, game.name, game.release.id, source)
+  const source = parseHapsSource(data.package?.source) ?? null
+  writeCachedReleaseSource(game.author, game.name, game.release.id, source)
+  return { data, source }
+}
+
+/**
+ * Resolve optional pinned Git source metadata (`package.source`) from a game's
+ * signed kind-30078 release JSON without downloading the file manifest, WASM, or assets.
+ */
+export async function resolveReleaseSource(
+  game: Listing,
+  signal: AbortSignal,
+): Promise<HapsSourceInfo | null> {
+  const cached = getCachedReleaseSource(game.author, game.name, game.release.id)
+  if (cached !== undefined) return cached
+  const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(6000)])
+  const event =
+    'cid' in game.release
+      ? ((await readHapsJson(
+          game.release.cid,
+          hapsPayloadReader(game.payload, await createAuthorScopedRemoteBlock(game.author, reqSignal), reqSignal),
+          reqSignal,
+        )) as Event)
+      : game.release
+  return verifyReleaseMetadata(game, event).source
+}
+
+export async function downloadGame(
+  game: Listing,
+  signal: AbortSignal,
+  onProgress?: (progress: LoadProgress) => void,
+) {
+  onProgress?.({ phase: 'discover' })
+  const scopedRemoteBlock = await createAuthorScopedRemoteBlock(game.author, signal)
+  const read = hapsPayloadReader(game.payload, scopedRemoteBlock, signal)
+  const lazyRead = hapsPayloadReader(game.payload, scopedRemoteBlock, new AbortController().signal)
+  const event =
+    'cid' in game.release ? ((await readHapsJson(game.release.cid, read, signal)) as Event) : game.release
+  const { data, source } = verifyReleaseMetadata(game, event)
   const files = await readHapsFiles(event, read, signal, onProgress, lazyRead)
   const nhash = manifestHash(data.manifest)
   remember(nhash, game.payload)

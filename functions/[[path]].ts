@@ -250,7 +250,7 @@ async function handlePreviewRequest(context: PagesContext): Promise<Response> {
   }
 
   if (respondMarkdown && (route.kind === 'listing-markdown' || route.kind === 'listing' || route.kind === 'play')) {
-    const meta = await resolveLinkPreview(route)
+    const meta = await resolveLinkPreview(route, { includeReleaseSource: true })
     const canonical =
       meta.canonical || GAMES_ORIGIN + listingPath({ author: route.author, name: route.name })
     const markdown = meta.markdownBody ?? buildMinimalGameMarkdown(route.author, route.name)

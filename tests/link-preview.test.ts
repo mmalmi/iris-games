@@ -5,6 +5,7 @@ import { npubEncode } from 'nostr-tools/nip19'
 import {
   DEFAULT_OG_IMAGE,
   NOSTR_API_ORIGIN,
+  RELEASE_CDN_ORIGIN,
   buildMinimalGameMarkdown,
   isInteractiveBrowserNavigation,
   parsePreviewRequest,
@@ -15,6 +16,7 @@ import {
 } from '../src/link-preview.ts'
 import { INDEX_ROBOTS, NOINDEX_ROBOTS, STORE_TITLE } from '../src/seo.ts'
 import { onRequestGet, onRequestHead } from '../functions/[[path]].ts'
+import { buildPublishedWasmGame } from './wasm-fixture.ts'
 
 function makeGameEvent(
   sk: Uint8Array,
@@ -345,10 +347,11 @@ test('resolveLinkPreview produces agent-readable Markdown and noscript metadata 
   assert.equal(htmlMeta.alternateMarkdown, `/${npub}/aurora-star.md`)
   assert.ok(htmlMeta.noscriptHtml?.includes('Aurora &lt;Star&gt;'))
   assert.ok(htmlMeta.noscriptHtml?.includes(`https://git.iris.to/#/${npub}/aurora-star`))
-  assert.ok(htmlMeta.noscriptHtml?.includes(`https://appstore.iris.to/#/${npub}/aurora-star`))
+  assert.equal(htmlMeta.noscriptHtml?.includes('appstore.iris.to'), false)
   assert.ok(htmlMeta.noscriptHtml?.includes('https://games.iris.to/create.md'))
   assert.ok(htmlMeta.markdownBody?.includes('# Aurora <Star>'))
   assert.ok(htmlMeta.markdownBody?.includes(`Source repository: https://git.iris.to/#/${npub}/aurora-star (\`${repo}\`)`))
+  assert.equal(htmlMeta.markdownBody?.includes('appstore.iris.to'), false)
   assert.ok(htmlMeta.markdownBody?.includes('https://games.iris.to/create.md'))
   assert.ok(htmlMeta.markdownBody?.includes('## How to play'))
 
@@ -358,8 +361,40 @@ test('resolveLinkPreview produces agent-readable Markdown and noscript metadata 
   )
   assert.equal(mdMeta.canonical, `https://games.iris.to/${npub}/aurora-star`)
   assert.ok(mdMeta.markdownBody?.includes('## Package metadata'))
+  assert.equal(mdMeta.markdownBody?.includes('appstore.iris.to'), false)
 
-  // Disallowed author on .md route must never include unverified third-party text.
+  // Signed release package.source is resolved for .md briefs even when kind 32267 omits a repository tag.
+  const rev = 'd'.repeat(40)
+  const published = await buildPublishedWasmGame({
+    name: 'wolf-remix',
+    title: 'Wolf Remix',
+    description: 'Retro hallway shooter.',
+    source: { git: `htree://${npub}/wolf-remix`, rev },
+  })
+  const releaseFetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.startsWith(`${NOSTR_API_ORIGIN}/v1/addr/32267/`)) {
+      return new Response(JSON.stringify({ allowed: true, event: published.listingEvent, profile: null }), {
+        status: 200,
+      })
+    }
+    const hex = url.match(new RegExp(`^${RELEASE_CDN_ORIGIN.replaceAll('.', '\\.')}/([a-f0-9]{64})\\.bin$`))?.[1]
+    if (hex) {
+      const bytes = await published.getBlock(hex)
+      if (bytes) return new Response(Buffer.from(bytes), { status: 200 })
+    }
+    return new Response('not found', { status: 404 })
+  }) as unknown as typeof globalThis.fetch
+
+  const resolvedMd = await resolveLinkPreview(
+    { kind: 'listing-markdown', author: published.author, name: published.name },
+    { fetch: releaseFetch },
+  )
+  assert.ok(resolvedMd.markdownBody?.includes(`https://git.iris.to/#/${npub}/wolf-remix`))
+  assert.ok(resolvedMd.markdownBody?.includes(`Source commit: \`${rev}\` (https://git.iris.to/#/${npub}/wolf-remix?commit=${rev})`))
+  assert.equal(resolvedMd.markdownBody?.includes('appstore.iris.to'), false)
+
+  // Disallowed author on .md route must never include unverified third-party text or appstore links.
   const deniedFetch = (async () =>
     new Response(JSON.stringify({ allowed: false, event: gameEv, profile: profileEv }), {
       status: 200,
@@ -372,7 +407,7 @@ test('resolveLinkPreview produces agent-readable Markdown and noscript metadata 
   assert.equal(deniedMd.robots, NOINDEX_ROBOTS)
   assert.equal(deniedMd.markdownBody, buildMinimalGameMarkdown(pk, 'aurora-star'))
   assert.equal(deniedMd.markdownBody?.includes('Catch northern lights'), false)
-  assert.ok(deniedMd.markdownBody?.includes(`https://appstore.iris.to/#/${npub}/aurora-star`))
+  assert.equal(deniedMd.markdownBody?.includes('appstore.iris.to'), false)
   assert.ok(deniedMd.markdownBody?.includes('https://games.iris.to/create.md'))
 })
 

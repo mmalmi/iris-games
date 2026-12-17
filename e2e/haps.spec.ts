@@ -319,7 +319,7 @@ test('gallery modal preloads only prev and next screenshots at lightbox size thr
   await expect.poll(() => lightboxRequestsFor(1).length).toBeGreaterThanOrEqual(1)
   await expect.poll(() => lightboxRequestsFor(3).length).toBeGreaterThanOrEqual(1)
   expect(lightboxRequestsFor(2)).toHaveLength(0)
-  expect(requests.some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(false)
+  expect(requests.some((r) => /^https:\/\/cdn\.iris\.to\/.*\.(?:png|webp|jpg|jpeg)$/i.test(r))).toBe(false)
 
   // Moving to next (index 1) reuses preloaded shot 1 without a new network fetch and preloads shot 2.
   const shot1CountBefore = lightboxRequestsFor(1).length
@@ -337,7 +337,7 @@ test('gallery modal preloads only prev and next screenshots at lightbox size thr
   await expect(dialog).toContainText('4 / 4')
   await expect(dialog.locator('img.lightbox-img')).toHaveAttribute('src', new RegExp(`${encodedShots[3]}$`))
   expect(lightboxRequestsFor(3).length).toBe(shot3CountBefore)
-  expect(requests.some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(false)
+  expect(requests.some((r) => /^https:\/\/cdn\.iris\.to\/.*\.(?:png|webp|jpg|jpeg)$/i.test(r))).toBe(false)
 
   await page.getByRole('button', { name: 'Close preview' }).click()
   await expect(dialog).toHaveCount(0)

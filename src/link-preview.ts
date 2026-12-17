@@ -1,13 +1,16 @@
+import { toHex } from '@hashtree/core'
 import { npubEncode } from 'nostr-tools/nip19'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
-import { appstorePackageUrl, sourceLinks } from './game-source.ts'
+import { parseHapsSource, sourceLinks, type HapsSourceInfo } from './game-source.ts'
 import {
+  gameTarget,
   listingPath,
   parsePathRoute,
   playPath,
   profilePath,
   type ParsedPathRoute,
 } from './haps-address.ts'
+import { hapsPayloadReader, readHapsJson } from './haps-files.ts'
 import { formatGameTitle, isListingImage, plainSummary, selectGames, type Listing } from './haps-listing.ts'
 import {
   explicitPublisherName,
@@ -29,6 +32,7 @@ import { shelf } from './shelf.ts'
 export const DEFAULT_OG_IMAGE = `${GAMES_ORIGIN}/og-image.png`
 export const DEFAULT_OG_IMAGE_ALT = 'Iris Games — Play, hang out, and stream games with friends in your browser'
 export const NOSTR_API_ORIGIN = 'https://api.iris.to'
+export const RELEASE_CDN_ORIGIN = 'https://cdn.iris.to'
 
 const IMGPROXY_URL = 'https://imgproxy.iris.to'
 const IMGPROXY_KEY_HEX = 'f66233cb160ea07078ff28099bfa3e3e654bc10aa4a745e12176c433d79b8996'
@@ -71,7 +75,9 @@ export interface PreviewCache {
 export interface PreviewDeps {
   fetch?: typeof globalThis.fetch
   apiOrigin?: string
+  cdnOrigin?: string
   timeoutMs?: number
+  includeReleaseSource?: boolean
   now?: () => number
   signImage?: (src: string, options: { width: number; height?: number; square?: boolean }) => Promise<string>
 }
@@ -248,12 +254,11 @@ function escapeHtml(value: string): string {
     .replaceAll("'", '&#39;')
 }
 
-/** Safe Markdown fallback containing only route-validated package pointers (no unverified content). */
+/** Safe Markdown fallback containing only route-validated links (no unverified content). */
 export function buildMinimalGameMarkdown(author: string, name: string): string {
   const npub = npubEncode(author)
   const listingUrl = GAMES_ORIGIN + listingPath({ author, name })
   const playUrl = GAMES_ORIGIN + playPath({ author, name })
-  const packageUrl = appstorePackageUrl({ author, name })
   return [
     `# ${formatGameTitle(name)}`,
     '',
@@ -261,7 +266,6 @@ export function buildMinimalGameMarkdown(author: string, name: string): string {
     '',
     `- Play: ${playUrl}`,
     `- Listing: ${listingUrl}`,
-    ...(packageUrl ? [`- Haps package: ${packageUrl}`] : []),
     '',
     '## Package metadata',
     '',
@@ -271,11 +275,6 @@ export function buildMinimalGameMarkdown(author: string, name: string): string {
     '## Remix with an AI coding agent',
     '',
     `- Build guide and \`wasm-v1\` reference: ${GAMES_ORIGIN}/create.md`,
-    ...(packageUrl
-      ? [
-          `- Check the signed Haps release on ${packageUrl} for a declared \`package.source\` Git repository; if none is declared, recreate and extend the game using \`create.md\`.`,
-        ]
-      : []),
     '- Test keyboard and touch controls locally; publish or share source only when asked.',
     '',
   ].join('\n')
@@ -290,14 +289,14 @@ function buildGameMarkdownBrief(input: {
   listing: Listing
   listingUrl: string
   playUrl: string
-  packageUrl: string
-  sourceUrl?: string
+  source?: { git: string; rev?: string }
 }): string {
   const npub = npubEncode(input.author)
   const bylineParts = [
     input.publisher ? `By ${input.publisher} (\`${npub}\`)` : `Publisher: \`${npub}\``,
     `Version \`${input.listing.version}\``,
   ]
+  const resolvedLinks = input.source ? sourceLinks(input.source) : {}
   const about = input.listing.about?.trim() ?? ''
   const showAbout = Boolean(about && plainSummary(about, 200) !== plainSummary(input.description, 200))
   const lines = [
@@ -311,9 +310,19 @@ function buildGameMarkdownBrief(input: {
     '',
     `- Play: ${input.playUrl}`,
     `- Listing: ${input.listingUrl}`,
-    ...(input.packageUrl ? [`- Haps package: ${input.packageUrl}`] : []),
-    ...(input.sourceUrl && input.listing.repository
-      ? [`- Source repository: ${input.sourceUrl} (\`${input.listing.repository}\`)`]
+    ...(resolvedLinks.repo && input.source
+      ? [
+          resolvedLinks.repo !== input.source.git
+            ? `- Source repository: ${resolvedLinks.repo} (\`${input.source.git}\`)`
+            : `- Source repository: ${resolvedLinks.repo}`,
+        ]
+      : []),
+    ...(input.source?.rev
+      ? [
+          resolvedLinks.commit
+            ? `- Source commit: \`${input.source.rev}\` (${resolvedLinks.commit})`
+            : `- Source commit: \`${input.source.rev}\``,
+        ]
       : []),
     '',
   ]
@@ -332,9 +341,9 @@ function buildGameMarkdownBrief(input: {
     '## Remix with an AI coding agent',
     '',
     `- Build guide and \`wasm-v1\` reference: ${GAMES_ORIGIN}/create.md`,
-    input.sourceUrl
-      ? `- Fork or inspect the declared source repository above (or verify the signed release's \`package.source\` on ${input.packageUrl}) before building your remix.`
-      : `- Check the signed release's \`package.source\` on ${input.packageUrl} for a declared Git repository; if none is declared, recreate and extend the concept using \`create.md\`.`,
+    resolvedLinks.repo
+      ? '- Fork or inspect the declared source repository above before building your remix.'
+      : '- No public source repository is declared on this release; recreate and extend the concept using `create.md`.',
     '- Test keyboard and touch controls locally; publish or share source only when asked.',
     '',
   )
@@ -348,7 +357,6 @@ function buildGameNoscriptHtml(input: {
   version: string
   playUrl: string
   mdPath: string
-  packageUrl: string
   sourceUrl?: string
 }): string {
   const metaParts = [
@@ -359,9 +367,6 @@ function buildGameNoscriptHtml(input: {
     `<li><a href="${escapeHtml(input.playUrl)}" style="color: #d5ff78">Play ${escapeHtml(input.gameTitle)}</a></li>`,
     ...(input.sourceUrl
       ? [`<li><a href="${escapeHtml(input.sourceUrl)}" style="color: #d5ff78">Source repository</a></li>`]
-      : []),
-    ...(input.packageUrl
-      ? [`<li><a href="${escapeHtml(input.packageUrl)}" style="color: #d5ff78">Haps package</a></li>`]
       : []),
     `<li><a href="${escapeHtml(input.mdPath)}" style="color: #d5ff78">Plain-text brief (Markdown)</a></li>`,
   ]
@@ -407,6 +412,7 @@ export async function buildGamePreviewMeta(input: {
   isPlay: boolean
   listing: Listing | undefined
   publisherProfile?: PublisherProfile | null
+  releaseSource?: HapsSourceInfo | null
   allowed: boolean
   signImage?: PreviewDeps['signImage']
 }): Promise<PreviewMeta> {
@@ -417,8 +423,9 @@ export async function buildGamePreviewMeta(input: {
   const listingCanonical = GAMES_ORIGIN + listingRelPath
   const playUrl = GAMES_ORIGIN + playPath({ author: input.author, name: input.name })
   const ogUrl = input.isPlay ? playUrl : listingCanonical
-  const packageUrl = appstorePackageUrl({ author: input.author, name: input.name })
-  const sourceUrl = input.listing.repository ? sourceLinks({ git: input.listing.repository }).repo : undefined
+  const resolvedSource =
+    input.releaseSource ?? (input.listing.repository ? { git: input.listing.repository } : undefined)
+  const sourceUrl = resolvedSource ? sourceLinks(resolvedSource).repo : undefined
   const mdPath = `${listingRelPath}.md`
   const gameTitle = cleanSingleLine(input.listing.title || formatGameTitle(input.name), 96) || formatGameTitle(input.name)
   const publisher = explicitPublisherName(
@@ -471,7 +478,6 @@ export async function buildGamePreviewMeta(input: {
       version: input.listing.version,
       playUrl,
       mdPath,
-      packageUrl,
       sourceUrl,
     }),
     markdownBody: buildGameMarkdownBrief({
@@ -483,8 +489,7 @@ export async function buildGamePreviewMeta(input: {
       listing: input.listing,
       listingUrl: listingCanonical,
       playUrl,
-      packageUrl,
-      sourceUrl,
+      source: resolvedSource,
     }),
   }
 }
@@ -613,6 +618,55 @@ interface AuthorEventsApiResponse {
   events?: unknown
 }
 
+async function resolveReleaseSourceFromCdn(
+  listing: Listing,
+  deps: PreviewDeps,
+  signal?: AbortSignal,
+): Promise<HapsSourceInfo | null> {
+  if (!('cid' in listing.release)) return null
+  const fetchImpl = deps.fetch ?? globalThis.fetch
+  const cdnOrigin = (deps.cdnOrigin ?? RELEASE_CDN_ORIGIN).replace(/\/+$/, '')
+  const timeoutMs = Math.min(deps.timeoutMs ?? DEFAULT_API_TIMEOUT_MS, 2000)
+  const reqSignal = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+    : AbortSignal.timeout(timeoutMs)
+
+  const readBlock = async (hash: Uint8Array, limit: number, blockSignal: AbortSignal): Promise<Uint8Array> => {
+    const res = await fetchImpl(`${cdnOrigin}/${toHex(hash)}.bin`, { signal: blockSignal })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    if (!bytes.length || bytes.length > limit) throw new Error('Invalid block size')
+    return bytes
+  }
+
+  try {
+    const reader = hapsPayloadReader(listing.payload, readBlock, reqSignal)
+    const rawEvent = (await readHapsJson(listing.release.cid, reader, reqSignal)) as Event
+    if (
+      !rawEvent ||
+      rawEvent.kind !== 30078 ||
+      rawEvent.id !== listing.release.id ||
+      rawEvent.pubkey !== listing.author ||
+      !verifyEvent(rawEvent)
+    ) {
+      return null
+    }
+    const body = JSON.parse(rawEvent.content) as {
+      package?: { name?: unknown; version?: unknown; target?: unknown; source?: unknown }
+    }
+    if (
+      body.package?.name !== listing.name ||
+      body.package?.version !== listing.version ||
+      body.package?.target !== gameTarget
+    ) {
+      return null
+    }
+    return parseHapsSource(body.package?.source) ?? null
+  } catch {
+    return null
+  }
+}
+
 export async function resolveLinkPreview(
   route: PreviewRoute,
   deps: PreviewDeps = {},
@@ -671,12 +725,18 @@ export async function resolveLinkPreview(
       }
     }
 
+    const releaseSource =
+      matchedListing && (isMarkdownRoute || deps.includeReleaseSource)
+        ? await resolveReleaseSourceFromCdn(matchedListing, deps, signal)
+        : null
+
     return buildGamePreviewMeta({
       author: route.author,
       name: route.name,
       isPlay: route.kind === 'play',
       listing: matchedListing,
       publisherProfile,
+      releaseSource,
       allowed: true,
       signImage: deps.signImage,
     })

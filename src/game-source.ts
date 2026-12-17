@@ -1,5 +1,4 @@
 import { decode, npubEncode } from 'nostr-tools/nip19'
-import { IRIS_GIT_OWNER } from './site-links.ts'
 
 export type HapsSourceInfo = {
   git: string
@@ -12,8 +11,6 @@ export type SourceLinks = {
 }
 
 const MAX_SOURCE_URL_BYTES = 2048
-const NAME_PATTERN = /^[a-z0-9_-]{1,100}$/
-const HEX_PUBKEY_PATTERN = /^[0-9a-f]{64}$/
 const GIT_REV_PATTERN = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/
 const CONTROL_OR_SPACE_PATTERN = /[\p{Cc}\p{Bidi_Control}\s]/u
 
@@ -132,20 +129,6 @@ export function sourceLinks(source: { git: string; rev?: string }): SourceLinks 
   return { repo: git, commit }
 }
 
-/** Public Iris App Store URL for a Haps package (shows releases, audits, and declared source). */
-export function appstorePackageUrl(
-  address: { author: string; name: string },
-  currentUrl?: Pick<URL, 'protocol' | 'hostname' | 'port'>,
-): string {
-  if (!HEX_PUBKEY_PATTERN.test(address.author) || !NAME_PATTERN.test(address.name)) return ''
-  const path = `/#/${npubEncode(address.author)}/${address.name}`
-  if (currentUrl && currentUrl.hostname.endsWith('.iris.localhost')) {
-    const port = currentUrl.port ? ':' + currentUrl.port : ''
-    return `${currentUrl.protocol}//appstore.${IRIS_GIT_OWNER}.iris.localhost${port}${path}`
-  }
-  return `https://appstore.iris.to${path}`
-}
-
 function cleanPromptTitle(value: string): string {
   return value
     .replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')
@@ -160,7 +143,6 @@ export function buildRemixPrompt(options: {
   title: string
   listingUrl: string
   createGuideUrl?: string
-  packageUrl?: string
   source?: { git: string; rev?: string }
 }): string {
   const title = cleanPromptTitle(options.title) || 'this game'
@@ -173,22 +155,21 @@ export function buildRemixPrompt(options: {
       : undefined
 
   if (parsedGit) {
-    const revSuffix = rev ? ` (commit ${rev.slice(0, 12)})` : ''
+    const links = sourceLinks({ git: parsedGit, rev })
+    const repoRef =
+      links.repo && links.repo !== parsedGit
+        ? `${links.repo} (${parsedGit}${rev ? `, commit ${rev.slice(0, 12)}` : ''})`
+        : `${parsedGit}${rev ? ` (commit ${rev.slice(0, 12)})` : ''}`
     return (
       `Use ${guide} to remix "${title}" (${listing}). ` +
-      `Start from its source repository ${parsedGit}${revSuffix} and build a new wasm-v1 game for Iris Games. ` +
+      `Start from its source repository ${repoRef} and build a new wasm-v1 game for Iris Games. ` +
       `Test keyboard and touch controls locally, and publish or share source only if I ask. ` +
       `Changes I want: `
     )
   }
 
-  const packageHint = options.packageUrl
-    ? `Check the game link and Haps package (${options.packageUrl}) for any declared source repository first; otherwise recreate and build on the idea from scratch.`
-    : `Check the game link for any declared source repository first; otherwise recreate and build on the idea from scratch.`
-
   return (
     `Use ${guide} to remix "${title}" (${listing}) into a new wasm-v1 game for Iris Games. ` +
-    `${packageHint} ` +
     `Test keyboard and touch controls locally, and publish or share source only if I ask. ` +
     `Changes I want: `
   )

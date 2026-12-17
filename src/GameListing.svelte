@@ -73,11 +73,11 @@
     isNewerListing,
     plainSummary,
     removeCachedListing,
+    resolveReleaseSource,
     subscribeGameListing,
     type LoadProgress,
   } from './haps'
   import {
-    appstorePackageUrl,
     buildRemixPrompt,
     sourceLinks,
   } from './game-source'
@@ -387,15 +387,6 @@
     return new URL(resolvedGame.url, location.href).href
   })
 
-  const packageUrl = $derived.by(() => {
-    if (!publisherPubkey || !resolvedGame?.packageName) return ''
-    try {
-      return appstorePackageUrl({ author: publisherPubkey, name: resolvedGame.packageName }, new URL(location.href))
-    } catch {
-      return appstorePackageUrl({ author: publisherPubkey, name: resolvedGame.packageName })
-    }
-  })
-
   const resolvedSource = $derived.by(() => {
     void releaseSourceVersion
     if (!resolvedGame) return undefined
@@ -423,9 +414,25 @@
       title: resolvedGame.name,
       listingUrl,
       createGuideUrl,
-      packageUrl: packageUrl || undefined,
       source: resolvedSource,
     })
+  })
+
+  $effect(() => {
+    const listing = resolvedGame?.listing
+    if (!listing || listing.repository || resolvedGame?.repository) return
+    if (getCachedReleaseSource(listing.author, listing.name, listing.release.id) !== undefined) return
+    const controller = new AbortController()
+    void resolveReleaseSource(listing, controller.signal)
+      .then((found) => {
+        if (!controller.signal.aborted && found) releaseSourceVersion++
+      })
+      .catch(() => {
+        /* Source metadata lookup is optional and best-effort. */
+      })
+    return () => {
+      controller.abort()
+    }
   })
 
   const aboutText = $derived(
@@ -1237,23 +1244,12 @@
             href={sourceWebUrl}
             target="_blank"
             rel="noopener noreferrer"
-            title="View source repository"
+            title={sourceWebUrl.startsWith('https://git.iris.to/')
+              ? 'View source on Iris Git'
+              : 'View source repository'}
             data-testid="game-source-link"
           >
             Source
-            <Icon name="external" size={14} />
-          </a>
-        {/if}
-        {#if packageUrl}
-          <a
-            class="link-chip"
-            href={packageUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={sourceWebUrl ? 'View Haps package and releases' : 'View Haps package, releases, and source'}
-            data-testid="game-package-link"
-          >
-            Package
             <Icon name="external" size={14} />
           </a>
         {/if}
