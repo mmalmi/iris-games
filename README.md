@@ -47,7 +47,7 @@ The [native player for desktop and Android](native/README.md) shares this reposi
 
 ## Build and verification
 
-The reference build uses Node 26.13.1 and pnpm 10.28.2. No Rust toolchain or native graphics SDK is required. Use `pnpm-lock.yaml`, including the integrity pins for Iris Kit, the social graph, and Hashtree. The browser test runner uses Chromium from the pinned Playwright package.
+Use Node 26.15.1 and pnpm 10.28.2 for web builds and local previews. Earlier Node 26 releases are affected by [CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability). No Rust toolchain or native graphics SDK is required. Use `pnpm-lock.yaml`, including the integrity pins for Iris Kit, the social graph, and Hashtree. The browser test runner uses Chromium from the pinned Playwright package.
 
 ```sh
 pnpm install --frozen-lockfile
