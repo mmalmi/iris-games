@@ -455,6 +455,34 @@ test('in-game voicechat shows live mic level and speaking indicators across HUD,
       timeout: 8_000,
     })
 
+    // 5b. Host mutes guest2 in the Players overlay -> suppresses guest2's speaking indicator & chat locally (not Nostr mute), unmute restores it!
+    await guest2.keyboard.press('t')
+    await guest2.getByLabel('Chat message').fill('hello before mute')
+    await guest2.getByLabel('Chat message').press('Enter')
+    await guest2.keyboard.press('Escape')
+    await expect(host.getByTestId('hud-chat')).toContainText('hello before mute', { timeout: 8_000 })
+
+    await host.keyboard.press('Shift+Tab')
+    const muteButtons = host.getByTestId('overlay-players-card').getByTestId('overlay-mute-player')
+    await expect(muteButtons).toHaveCount(2, { timeout: 8_000 })
+    // Mute both remote guests so guest2's open mic + chat are silenced locally.
+    await muteButtons.nth(0).click()
+    await muteButtons.nth(1).click()
+    await expect(muteButtons.nth(0)).toHaveAttribute('aria-pressed', 'true')
+    await expect(muteButtons.nth(1)).toHaveAttribute('aria-pressed', 'true')
+    await host.keyboard.press('Escape')
+    await expect(host.getByTestId('session-roster').locator('.roster-player .speaking-tag')).toHaveCount(0, {
+      timeout: 5_000,
+    })
+    await expect(host.getByTestId('hud-chat')).not.toContainText('hello before mute')
+
+    // Unmute both players -> messages & speaking resume cleanly.
+    await host.keyboard.press('Shift+Tab')
+    await muteButtons.nth(0).click()
+    await muteButtons.nth(1).click()
+    await host.keyboard.press('Escape')
+    await expect(host.getByTestId('hud-chat')).toContainText('hello before mute', { timeout: 5_000 })
+
     // 6. Fresh player with voiceSpeak pre-enabled in PTT mode does NOT acquire mic on join; pressing V arms it on demand.
     const pttCtx = await voiceBrowser.newContext({ permissions: ['microphone'] })
     const promptCtx = await voiceBrowser.newContext()

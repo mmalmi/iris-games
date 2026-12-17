@@ -40,6 +40,7 @@
     setShowOverlayHint,
     setShowPlaying,
     setShowPresence,
+    setAutoMuteOvermuted,
     setVoiceListen,
     setVoiceSpeak,
   } from './game-linear-store'
@@ -111,6 +112,7 @@
   const notificationsEnabled = $derived($gamePersonal.settings.desktopNotifications)
   const p2pEnabled = $derived($gamePersonal.settings.p2pSharing)
   const voiceListenEnabled = $derived($gamePersonal.settings.voiceListen)
+  const autoMuteOvermutedEnabled = $derived($gamePersonal.settings.autoMuteOvermuted)
   const voiceSpeakEnabled = $derived($gamePersonal.settings.voiceSpeak)
   const micMode = $derived($gamePersonal.settings.micMode)
   const micDeviceId = $derived($gamePersonal.settings.micDeviceId)
@@ -376,6 +378,11 @@
   function toggleVoiceListen(e: Event) {
     const target = e.currentTarget as HTMLInputElement
     setVoiceListen(target.checked)
+  }
+
+  function toggleAutoMuteOvermuted(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setAutoMuteOvermuted(target.checked)
   }
 
   function toggleVoiceSpeak(e: Event) {
@@ -892,6 +899,28 @@
               aria-label="Listen to in-game voice"
               checked={voiceListenEnabled}
               onchange={toggleVoiceListen}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Auto-mute overmuted players</strong>
+            <span class="sub">
+              Automatically mute in-game voice and chat from players widely muted in your social graph. You can still unmute anyone per session.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Auto-mute overmuted players"
+              data-testid="settings-auto-mute-overmuted"
+              checked={autoMuteOvermutedEnabled}
+              onchange={toggleAutoMuteOvermuted}
             />
             <span class="slider" aria-hidden="true"></span>
           </span>

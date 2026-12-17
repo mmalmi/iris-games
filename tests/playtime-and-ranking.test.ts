@@ -511,6 +511,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
     desktopNotifications: true,
     p2pSharing: true,
     voiceListen: true,
+    autoMuteOvermuted: true,
     voiceSpeak: false,
     micMode: 'ptt',
     micDeviceId: '',
@@ -522,6 +523,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
   writeGamesSettings(
     {
       voiceListen: false,
+      autoMuteOvermuted: false,
       voiceSpeak: true,
       micMode: 'open',
       micDeviceId: 'usb-mic-1',
@@ -532,6 +534,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
     storage,
   )
   assert.equal(readGamesSettings(storage).voiceListen, false)
+  assert.equal(readGamesSettings(storage).autoMuteOvermuted, false)
   assert.equal(readGamesSettings(storage).voiceSpeak, true)
   assert.equal(readGamesSettings(storage).micMode, 'open')
   assert.equal(readGamesSettings(storage).micDeviceId, 'usb-mic-1')
@@ -545,6 +548,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
   writeGamesSettings(
     {
       voiceListen: true,
+      autoMuteOvermuted: true,
       voiceSpeak: false,
       micMode: 'ptt',
       micDeviceId: '',

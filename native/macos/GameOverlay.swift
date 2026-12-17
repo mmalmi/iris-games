@@ -78,8 +78,13 @@ final class GameSession: ObservableObject {
   @Published var sensitivity: Float = 1
   @Published var fps = 0
   @Published var chatMessages: [PlayerView.ChatMessage] = []
+  var allChatMessages: [PlayerView.ChatMessage] = []
   @Published var chatUnread = 0
   @Published var chatSeq: UInt64 = 0
+  @Published var mutedPeers: Set<Int> = []
+  @Published var mutedPubkeys: Set<String> = []
+  @Published var unmutedPeers: Set<Int> = []
+  @Published var unmutedPubkeys: Set<String> = []
   @Published var wantsPointerLock = false
   @Published var pointerCaptured = false
   @Published var windowFocused = true
@@ -90,6 +95,68 @@ final class GameSession: ObservableObject {
 
   let game: Game
   init(_ game: Game) { self.game = game }
+
+  func peerPubkey(_ peerId: Int, fallback: String? = nil) -> String? {
+    fallback ?? status?.roster.first(where: { $0.peerId == peerId })?.pubkey
+  }
+
+  func peerOvermuted(_ peerId: Int, pubkey: String?) -> Bool {
+    if let rows = status?.playerRows {
+      if let match = rows.first(where: { !$0.isSelf && $0.peerId == peerId }) {
+        return match.overmuted == true
+      }
+    }
+    return false
+  }
+
+  func isPeerMuted(peerId: Int, pubkey: String?, overmuted: Bool? = nil, autoMuteOvermuted: Bool) -> Bool {
+    let resolvedPubkey = peerPubkey(peerId, fallback: pubkey)
+    if mutedPeers.contains(peerId) { return true }
+    if let resolvedPubkey, mutedPubkeys.contains(resolvedPubkey) { return true }
+    let isOvermuted = overmuted ?? peerOvermuted(peerId, pubkey: resolvedPubkey)
+    if autoMuteOvermuted && isOvermuted {
+      if unmutedPeers.contains(peerId) { return false }
+      if let resolvedPubkey, unmutedPubkeys.contains(resolvedPubkey) { return false }
+      return true
+    }
+    return false
+  }
+
+  func toggleMutePeer(peerId: Int, pubkey: String?, overmuted: Bool, autoMuteOvermuted: Bool) {
+    let resolvedPubkey = peerPubkey(peerId, fallback: pubkey)
+    let currentlyMuted = isPeerMuted(
+      peerId: peerId, pubkey: resolvedPubkey, overmuted: overmuted, autoMuteOvermuted: autoMuteOvermuted)
+    if currentlyMuted {
+      mutedPeers.remove(peerId)
+      if let resolvedPubkey { mutedPubkeys.remove(resolvedPubkey) }
+      if autoMuteOvermuted && overmuted {
+        unmutedPeers.insert(peerId)
+        if let resolvedPubkey { unmutedPubkeys.insert(resolvedPubkey) }
+      }
+    } else {
+      unmutedPeers.remove(peerId)
+      if let resolvedPubkey { unmutedPubkeys.remove(resolvedPubkey) }
+      mutedPeers.insert(peerId)
+      if let resolvedPubkey { mutedPubkeys.insert(resolvedPubkey) }
+      voice.dropPeer(UInt16(clamping: peerId))
+    }
+    refreshVisibleChat(autoMuteOvermuted: autoMuteOvermuted)
+  }
+
+  func refreshVisibleChat(autoMuteOvermuted: Bool) {
+    chatMessages = allChatMessages.filter { msg in
+      msg.mine
+        || !isPeerMuted(
+          peerId: msg.peerId, pubkey: msg.pubkey, autoMuteOvermuted: autoMuteOvermuted)
+    }
+  }
+
+  func clearPeerMutes() {
+    mutedPeers.removeAll()
+    mutedPubkeys.removeAll()
+    unmutedPeers.removeAll()
+    unmutedPubkeys.removeAll()
+  }
 
   var needsClickToPlay: Bool { (wantsPointerLock && !pointerCaptured) || !windowFocused }
 
@@ -518,6 +585,14 @@ struct GameOverlay: View {
                 Circle().fill(overlayAccent).frame(width: 8, height: 8)
               }
             }
+            if session.status != nil {
+              tool(
+                settings.prefs.voice_listen ? "Mute incoming voice chat" : "Listen to voice chat",
+                settings.prefs.voice_listen ? "headphones" : "speaker.slash.circle.fill"
+              ) {
+                settings.update("voice_listen")
+              }
+            }
             tool(
               muted ? "Turn sound on" : "Mute",
               muted ? "speaker.slash.fill" : "speaker.wave.2.fill", toggleSound)
@@ -890,6 +965,7 @@ struct HudTopRightView: View {
   private func rosterRow(
     _ player: PlayerView.SessionPlayer,
     speaking: Bool,
+    muted: Bool,
     trailingCount: Int?,
     showFriendsIcon: Bool
   ) -> some View {
@@ -902,21 +978,26 @@ struct HudTopRightView: View {
           .lineLimit(1)
           .truncationMode(.tail)
         Spacer(minLength: 0)
-        if speaking {
+        if muted {
+          Image(systemName: "speaker.slash.fill")
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(Color(red: 0.99, green: 0.65, blue: 0.65))
+        } else if speaking {
           Image(systemName: "mic.fill")
             .font(.system(size: 10.5, weight: .bold))
             .foregroundStyle(overlayAccent)
         }
       }
+      .opacity(muted ? 0.65 : 1)
       .padding(.horizontal, 3)
       .frame(height: 26)
       .background(
-        speaking ? overlayAccent.opacity(0.14) : Color.clear,
+        (!muted && speaking) ? overlayAccent.opacity(0.14) : Color.clear,
         in: RoundedRectangle(cornerRadius: 7)
       )
       .overlay(
         RoundedRectangle(cornerRadius: 7)
-          .stroke(speaking ? overlayAccent.opacity(0.45) : Color.clear, lineWidth: 1)
+          .stroke((!muted && speaking) ? overlayAccent.opacity(0.45) : Color.clear, lineWidth: 1)
       )
 
       if let count = trailingCount, count > 0 {
@@ -958,15 +1039,23 @@ struct HudTopRightView: View {
                   rosterRow(
                     me,
                     speaking: voice.localTalking,
+                    muted: false,
                     trailingCount: nil,
                     showFriendsIcon: false
                   )
                 }
                 if !peerRows.isEmpty {
                   ForEach(Array(peerRows.enumerated()), id: \.offset) { idx, peer in
+                    let peerMuted = session.isPeerMuted(
+                      peerId: peer.peerId,
+                      pubkey: peer.pubkey,
+                      overmuted: peer.overmuted == true,
+                      autoMuteOvermuted: settings.prefs.auto_mute_overmuted
+                    )
                     rosterRow(
                       peer,
-                      speaking: peer.speaking == true,
+                      speaking: !peerMuted && peer.speaking == true,
+                      muted: peerMuted,
                       trailingCount: idx == 0 ? hiddenPeers : nil,
                       showFriendsIcon: idx == 0 && hiddenPeers == 0
                     )

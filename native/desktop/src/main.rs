@@ -290,6 +290,7 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         Hit::HudChat => lib.settings.apply("hud_chat")?,
         Hit::OverlayHint => lib.settings.apply("overlay_hint")?,
         Hit::VoiceListen => lib.settings.apply("voice_listen")?,
+        Hit::AutoMuteOvermuted => lib.settings.apply("auto_mute_overmuted")?,
         Hit::VoiceSpeak => lib.settings.apply("voice_speak")?,
         Hit::MicMode => lib.settings.apply("mic_mode")?,
         Hit::CycleMic | Hit::TestMic => unreachable!("mic handled by window"),
@@ -1212,7 +1213,14 @@ fn main() -> Result<()> {
                             && let Some(hud_action) = g.ui.hud_hit(x, y)
                         {
                             match hud_action {
-                                Action::VoiceSpeak => {
+                                Action::ToggleMutePeer(peer_id) => {
+                                if g.ui
+                                    .toggle_mute_peer(peer_id, lib.settings.prefs.auto_mute_overmuted)
+                                {
+                                    voice.drop_peer(peer_id);
+                                }
+                            }
+                            Action::VoiceSpeak => {
                                 let turning_on = !lib.settings.prefs.voice_speak;
                                 if let Err(err) = lib.settings.apply("voice_speak") {
                                     g.ui.toast(err.to_string());
@@ -1294,6 +1302,13 @@ fn main() -> Result<()> {
                             Action::CycleMic => {
                                 if let Err(err) = cycle_mic(&sdl, &mut lib, &mut voice) {
                                     g.ui.toast(err.to_string());
+                                }
+                            }
+                            Action::ToggleMutePeer(peer_id) => {
+                                if g.ui
+                                    .toggle_mute_peer(peer_id, lib.settings.prefs.auto_mute_overmuted)
+                                {
+                                    voice.drop_peer(peer_id);
                                 }
                             }
                             Action::VoiceSpeak => {
@@ -1572,7 +1587,19 @@ fn main() -> Result<()> {
                 for (bytes, seq, ts_ms) in voice.drain_outbound() {
                     active.player.send_voice(&bytes, seq, ts_ms);
                 }
-                let incoming = active.player.drain_voice();
+                let auto_mute = lib.settings.prefs.auto_mute_overmuted;
+                let incoming: Vec<_> = active
+                    .player
+                    .drain_voice()
+                    .into_iter()
+                    .filter(|pkt| {
+                        let pk = status
+                            .as_ref()
+                            .and_then(|s| s.peers.iter().find(|p| p.peer_id == pkt.peer_id))
+                            .and_then(|p| p.pubkey.as_deref());
+                        !active.ui.is_peer_muted(pkt.peer_id, pk, None, auto_mute)
+                    })
+                    .collect();
                 if !incoming.is_empty() {
                     voice.receive_packets(incoming);
                 }

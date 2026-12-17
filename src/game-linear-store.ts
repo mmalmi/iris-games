@@ -219,6 +219,11 @@ export function setVoiceListen(enabled: boolean): void {
   emit()
 }
 
+export function setAutoMuteOvermuted(enabled: boolean): void {
+  settingsState = writeGamesSettings({ autoMuteOvermuted: enabled })
+  emit()
+}
+
 export function setVoiceSpeak(enabled: boolean): void {
   settingsState = writeGamesSettings({ voiceSpeak: enabled })
   emit()

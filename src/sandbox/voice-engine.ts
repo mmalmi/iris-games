@@ -61,6 +61,7 @@ export interface SessionVoiceEngine {
   /** Reserve 40ms Opus frames under heavy gameplay bandwidth congestion; default 20ms. */
   setLowBandwidthMode?(enabled: boolean): void
   receive(packet: SessionVoicePacket): void
+  dropPeer?(peerId: number): void
   unlock(): void
   close(): void
 }
@@ -657,6 +658,18 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
         state.decoder = undefined
       }
+    },
+
+    dropPeer(peerId: number) {
+      const state = peers.get(peerId)
+      if (state) {
+        if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
+        playWorklet?.port.postMessage({ slot: state.slot, reset: true })
+        peers.delete(peerId)
+      }
+      const prevSize = activeSpeakers.size
+      const removed = activeSpeakers.delete(peerId)
+      emitSpeakersIfChanged(prevSize, removed)
     },
 
     unlock() {

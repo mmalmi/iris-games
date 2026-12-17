@@ -20,6 +20,7 @@ struct Preferences: Decodable {
   var show_overlay_hint = true
   var show_players = true
   var voice_listen = true
+  var auto_mute_overmuted = true
   var voice_speak = false
   var mic_mode = "ptt"
   var mic_device_id = ""
@@ -341,6 +342,11 @@ struct SettingsView: View {
             "Listen to in-game voice",
             isOn: Binding(
               get: { settings.prefs.voice_listen }, set: { _ in settings.update("voice_listen") }))
+          Toggle(
+            "Auto-mute overmuted players",
+            isOn: Binding(
+              get: { settings.prefs.auto_mute_overmuted },
+              set: { _ in settings.update("auto_mute_overmuted") }))
           Toggle(
             "Enable microphone in multiplayer",
             isOn: Binding(

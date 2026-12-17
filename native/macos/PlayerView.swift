@@ -283,12 +283,15 @@ final class PlayerView: NSView {
     var id: Int { peerId }
   }
   struct SessionPlayer: Decodable, Equatable {
+    let peerId: Int
+    let pubkey: String?
     let name: String
     let isSelf, isHost, checked: Bool
     let rttMs: Int?
     let direct: Bool?
     let avatar: String?
     let speaking: Bool?
+    let overmuted: Bool?
   }
   struct ChatMessage: Decodable, Identifiable, Equatable {
     let id: String

@@ -837,6 +837,14 @@ final class VoiceEngine: ObservableObject {
     }
   }
 
+  func dropPeer(_ peerId: UInt16) {
+    audioQueue.async { [weak self] in
+      guard let self else { return }
+      self.peers.removeValue(forKey: peerId)
+      self.playbackOutput?.removePeer(peerId)
+    }
+  }
+
   private func ensurePlaybackOutputLocked() -> VoicePlaybackOutput? {
     if let out = playbackOutput {
       out.setMuted(!listenEnabled)

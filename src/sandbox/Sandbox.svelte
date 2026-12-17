@@ -261,6 +261,10 @@
   let voiceEngine: SessionVoiceEngine | undefined
   let voiceEngineLoading: Promise<SessionVoiceEngine | undefined> | undefined
   let speakingPeers = new Set<number>()
+  let mutedPeerIds = new Set<number>()
+  let mutedPeerPubkeys = new Set<string>()
+  let unmutedPeerIds = new Set<number>()
+  let unmutedPeerPubkeys = new Set<string>()
   let localTalking = false
   let voicePlaybackBlocked = false
   let voiceError = ''
@@ -269,6 +273,7 @@
   let voicePromptInFlight = false
   let windowFocused = typeof document === 'undefined' ? true : document.hasFocus()
   $: voiceListen = $gamePersonal.settings.voiceListen
+  $: autoMuteOvermuted = $gamePersonal.settings.autoMuteOvermuted
   $: voiceSpeakSetting = $gamePersonal.settings.voiceSpeak
   $: micMode = $gamePersonal.settings.micMode
   $: micDeviceId = $gamePersonal.settings.micDeviceId
@@ -1431,6 +1436,10 @@
     voicePermissionPending = false
     voicePromptInFlight = false
     if (speakingPeers.size > 0) speakingPeers = new Set()
+    if (mutedPeerIds.size > 0) mutedPeerIds = new Set()
+    if (mutedPeerPubkeys.size > 0) mutedPeerPubkeys = new Set()
+    if (unmutedPeerIds.size > 0) unmutedPeerIds = new Set()
+    if (unmutedPeerPubkeys.size > 0) unmutedPeerPubkeys = new Set()
   }
 
   async function ensureSessionVoice(): Promise<SessionVoiceEngine | undefined> {
@@ -1505,14 +1514,69 @@
     }
   }
 
+  function isPeerAutoOvermuted(pubkey?: string, dir = $publisherDirectory, autoMute = autoMuteOvermuted): boolean {
+    if (!autoMute || !pubkey || pubkey === effectiveViewer) return false
+    return relationshipFor(dir, pubkey).overmuted
+  }
+
+  function isPeerMutedInGame(
+    peerId: number,
+    pubkey: string | undefined,
+    mutedIds = mutedPeerIds,
+    mutedPks = mutedPeerPubkeys,
+    unmutedIds = unmutedPeerIds,
+    unmutedPks = unmutedPeerPubkeys,
+    dir = $publisherDirectory,
+    autoMute = autoMuteOvermuted,
+  ): boolean {
+    if (mutedIds.has(peerId) || (pubkey && mutedPks.has(pubkey))) return true
+    if (isPeerAutoOvermuted(pubkey, dir, autoMute)) {
+      return !(unmutedIds.has(peerId) || (pubkey && unmutedPks.has(pubkey)))
+    }
+    return false
+  }
+
+  function togglePeerMute(peerId: number, pubkey?: string) {
+    const currentlyMuted = isPeerMutedInGame(peerId, pubkey)
+    const nextMutedIds = new Set(mutedPeerIds)
+    const nextMutedPks = new Set(mutedPeerPubkeys)
+    const nextUnmutedIds = new Set(unmutedPeerIds)
+    const nextUnmutedPks = new Set(unmutedPeerPubkeys)
+    if (currentlyMuted) {
+      nextMutedIds.delete(peerId)
+      if (pubkey) nextMutedPks.delete(pubkey)
+      if (isPeerAutoOvermuted(pubkey)) {
+        nextUnmutedIds.add(peerId)
+        if (pubkey) nextUnmutedPks.add(pubkey)
+      }
+    } else {
+      nextUnmutedIds.delete(peerId)
+      if (pubkey) nextUnmutedPks.delete(pubkey)
+      nextMutedIds.add(peerId)
+      if (pubkey) nextMutedPks.add(pubkey)
+      voiceEngine?.dropPeer?.(peerId)
+      if (speakingPeers.has(peerId)) {
+        const nextSpeaking = new Set(speakingPeers)
+        nextSpeaking.delete(peerId)
+        speakingPeers = nextSpeaking
+      }
+    }
+    mutedPeerIds = nextMutedIds
+    mutedPeerPubkeys = nextMutedPks
+    unmutedPeerIds = nextUnmutedIds
+    unmutedPeerPubkeys = nextUnmutedPks
+  }
+
   function handleIncomingSessionVoice(packet: SessionVoicePacket) {
     if (!voiceListen || !inMultiplayer) return
+    const peerPubkey = connectedPeers.find((p) => p.peerId === packet.peerId)?.pubkey
+    if (isPeerMutedInGame(packet.peerId, peerPubkey)) return
     if (voiceEngine) {
       voiceEngine.receive(packet)
       return
     }
     void ensureSessionVoice().then((engine) => {
-      if (engine && voiceListen) engine.receive(packet)
+      if (engine && voiceListen && !isPeerMutedInGame(packet.peerId, peerPubkey)) engine.receive(packet)
     })
   }
 
@@ -1555,6 +1619,10 @@
   function clearSessionChat() {
     chatMessages = []
     guestNames = new Map()
+    if (mutedPeerIds.size > 0) mutedPeerIds = new Set()
+    if (mutedPeerPubkeys.size > 0) mutedPeerPubkeys = new Set()
+    if (unmutedPeerIds.size > 0) unmutedPeerIds = new Set()
+    if (unmutedPeerPubkeys.size > 0) unmutedPeerPubkeys = new Set()
     clearChatUnread()
   }
 
@@ -1574,22 +1642,37 @@
     return msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`)
   }
 
-  $: sessionChatLines = chatMessages.map(
-    (msg): SessionChatLine => ({
-      id: msg.id,
-      name: msg.pubkey
-        ? publisherLabel(
-            msg.pubkey,
-            $publisherDirectory.profiles.get(msg.pubkey) ?? null,
-            msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`),
-          )
-        : msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`),
-      pubkey: msg.pubkey,
-      text: msg.text,
-      mine: msg.mine,
-      ...(msg.undelivered ? { undelivered: true } : {}),
-    }),
-  )
+  $: sessionChatLines = chatMessages
+    .filter(
+      (msg) =>
+        msg.mine ||
+        !isPeerMutedInGame(
+          msg.peerId,
+          msg.pubkey,
+          mutedPeerIds,
+          mutedPeerPubkeys,
+          unmutedPeerIds,
+          unmutedPeerPubkeys,
+          $publisherDirectory,
+          autoMuteOvermuted,
+        ),
+    )
+    .map(
+      (msg): SessionChatLine => ({
+        id: msg.id,
+        name: msg.pubkey
+          ? publisherLabel(
+              msg.pubkey,
+              $publisherDirectory.profiles.get(msg.pubkey) ?? null,
+              msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`),
+            )
+          : msg.name || (msg.isHost ? 'Host' : `Guest ${msg.peerId}`),
+        pubkey: msg.pubkey,
+        text: msg.text,
+        mine: msg.mine,
+        ...(msg.undelivered ? { undelivered: true } : {}),
+      }),
+    )
 
   function handleChatDeliveryFailed(id: string) {
     let changed = false
@@ -1611,6 +1694,7 @@
       guestNames = new Map(guestNames).set(msg.peerId, msg.name)
     }
     chatMessages = [...chatMessages.slice(-(MAX_CHAT_HISTORY - 1)), msg]
+    if (!msg.mine && isPeerMutedInGame(msg.peerId, msg.pubkey)) return
     const senderName = resolveChatSenderName(msg)
     const chatVisible = !minimized && Boolean(social?.isChatOpen())
     if (!isAppInForeground()) {
@@ -3767,10 +3851,22 @@
       sentFriendRequests,
       incomingFriendRequests,
     )}
+    {@const peerMuted = isPeerMutedInGame(
+      p.peerId,
+      p.pubkey,
+      mutedPeerIds,
+      mutedPeerPubkeys,
+      unmutedPeerIds,
+      unmutedPeerPubkeys,
+      $publisherDirectory,
+      autoMuteOvermuted,
+    )}
+    {@const peerSpeaking = !peerMuted && speakingPeers.has(p.peerId)}
     <div
       class="overlay-player-row"
       class:requested={reqState === 'incoming'}
-      class:speaking={speakingPeers.has(p.peerId)}
+      class:speaking={peerSpeaking}
+      class:muted-player={peerMuted}
       data-testid="overlay-player-row"
     >
       <button
@@ -3789,7 +3885,7 @@
           size={28}
           suffix={p.isHost ? 'Host' : ''}
         />
-        {#if speakingPeers.has(p.peerId)}
+        {#if peerSpeaking}
           <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={14} /></span>
         {/if}
         {#if reqState === 'incoming'}<span class="request-label">Friend request</span>{/if}
@@ -3845,12 +3941,43 @@
           />
         </button>
       {/if}
+      {#if p.pubkey !== effectiveViewer}
+        <button
+          type="button"
+          class="mini-btn peer-mute-btn"
+          class:is-muted={peerMuted}
+          data-testid="overlay-mute-player"
+          aria-pressed={peerMuted}
+          aria-label={peerMuted ? 'Unmute player in game' : 'Mute player in game'}
+          title={peerMuted
+            ? 'Muted in this game (voice & chat) — click to unmute'
+            : 'Mute player’s in-game voice and chat'}
+          onclick={() => togglePeerMute(p.peerId, p.pubkey)}
+        >
+          <Icon name={peerMuted ? 'muted' : 'sound'} size={15} />
+        </button>
+      {/if}
     </div>
   {/each}
   {#each connectedPeers.filter((p) => !p.pubkey) as p (p.peerId)}
-    <div class="overlay-player-row anonymous" class:speaking={speakingPeers.has(p.peerId)}>
+    {@const peerMuted = isPeerMutedInGame(
+      p.peerId,
+      undefined,
+      mutedPeerIds,
+      mutedPeerPubkeys,
+      unmutedPeerIds,
+      unmutedPeerPubkeys,
+      $publisherDirectory,
+    )}
+    {@const peerSpeaking = !peerMuted && speakingPeers.has(p.peerId)}
+    <div
+      class="overlay-player-row anonymous"
+      class:speaking={peerSpeaking}
+      class:muted-player={peerMuted}
+      data-testid="overlay-player-row"
+    >
       <Icon name="user" size={18} /><bdi>{guestLabel(p, guestNames)}</bdi>
-      {#if speakingPeers.has(p.peerId)}
+      {#if peerSpeaking}
         <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={13} /></span>
       {/if}
       {#if hasLinkStats(p)}
@@ -3862,6 +3989,20 @@
       {:else}
         <span class="guest-tag">Guest profile</span>
       {/if}
+      <button
+        type="button"
+        class="mini-btn peer-mute-btn"
+        class:is-muted={peerMuted}
+        data-testid="overlay-mute-player"
+        aria-pressed={peerMuted}
+        aria-label={peerMuted ? 'Unmute player in game' : 'Mute player in game'}
+        title={peerMuted
+          ? 'Muted in this game (voice & chat) — click to unmute'
+          : 'Mute player’s in-game voice and chat'}
+        onclick={() => togglePeerMute(p.peerId)}
+      >
+        <Icon name={peerMuted ? 'muted' : 'sound'} size={15} />
+      </button>
     </div>
   {/each}
   {#if netPeers > connectedPeers.length}
@@ -3910,13 +4051,13 @@
   {#if showFps && fps && !minimized}
     <span class="fps-counter" data-testid="fps-counter">{fps} FPS{#if inMultiplayer && hasLinkStats(netLinkStats)}{#if netLinkStats.rttMs !== undefined}<span class="net-sep">·</span><span class="lat-{latencyTone(netLinkStats.rttMs)}" data-testid="hud-rtt">{netLinkStats.rttMs} ms</span>{/if}{#if netLinkStats.direct !== undefined}<span class="net-sep">·</span><span class={netLinkStats.direct ? 'link-direct' : 'link-relay'} data-testid="hud-link">{netLinkStats.direct ? 'Direct' : 'Relay'}</span>{/if}{/if}</span>
   {/if}
+  {#if showActivity && !minimized}
+    <ActivityMonitor stats={activityStats} belowFps={showFps && Boolean(fps)} overlayOpen={overlayFocused} {touchMode} />
+  {/if}
 
   {#if overlayFocused && !minimized}
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
     <div class="overlay-scrim" data-testid="iris-overlay-scrim" onclick={() => closeOverlay(true)}></div>
-  {/if}
-  {#if showActivity && !minimized}
-    <ActivityMonitor stats={activityStats} belowFps={showFps && Boolean(fps)} overlayOpen={overlayFocused} {touchMode} />
   {/if}
 
   <div
@@ -4269,11 +4410,22 @@
             {/if}
           </div>
           {#each visiblePeers as p, i (p.peerId)}
+            {@const peerMuted = isPeerMutedInGame(
+              p.peerId,
+              p.pubkey,
+              mutedPeerIds,
+              mutedPeerPubkeys,
+              unmutedPeerIds,
+              unmutedPeerPubkeys,
+              $publisherDirectory,
+            )}
+            {@const peerSpeaking = !peerMuted && speakingPeers.has(p.peerId)}
             <div class="roster-row">
               {#if p.pubkey}
                 <button
                   class="roster-player"
-                  class:speaking={speakingPeers.has(p.peerId)}
+                  class:speaking={peerSpeaking}
+                  class:muted-player={peerMuted}
                   tabindex="-1"
                   disabled={pointerLocked}
                   onclick={() => p.pubkey && openPlayerProfile(p.pubkey)}
@@ -4284,13 +4436,18 @@
                     relationship={relationshipFor($publisherDirectory, p.pubkey)}
                     size={20}
                   />
-                  {#if speakingPeers.has(p.peerId)}
+                  {#if peerMuted}
+                    <span class="muted-tag" aria-label="Muted"><Icon name="muted" size={12} /></span>
+                  {:else if peerSpeaking}
                     <span class="speaking-tag" aria-label="Speaking"><Icon name="mic" size={12} /></span>
                   {/if}
                 </button>
               {:else}
-                <span class="roster-player" class:speaking={speakingPeers.has(p.peerId)}
-                  ><Icon name="user" size={20} /><bdi>{guestLabel(p, guestNames)}</bdi>{#if speakingPeers.has(p.peerId)}<span
+                <span class="roster-player" class:speaking={peerSpeaking} class:muted-player={peerMuted}
+                  ><Icon name="user" size={20} /><bdi>{guestLabel(p, guestNames)}</bdi>{#if peerMuted}<span
+                      class="muted-tag"
+                      aria-label="Muted"><Icon name="muted" size={12} /></span
+                    >{:else if peerSpeaking}<span
                       class="speaking-tag"
                       aria-label="Speaking"><Icon name="mic" size={12} /></span
                     >{/if}</span
@@ -5627,6 +5784,27 @@
     border-color: transparent;
     background: #d5ff78;
     color: #101222;
+  }
+  .peer-mute-btn {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    color: #cfd5ec;
+  }
+  .peer-mute-btn.is-muted {
+    border-color: #f8717166;
+    background: #f8717126;
+    color: #fca5a5;
+  }
+  .overlay-player-row.muted-player > :not(.peer-mute-btn),
+  .roster-player.muted-player {
+    opacity: 0.65;
+  }
+  .muted-tag {
+    display: inline-flex;
+    align-items: center;
+    color: #fca5a5;
+    flex: none;
   }
   .mini-tag {
     flex: none;

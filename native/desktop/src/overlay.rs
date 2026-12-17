@@ -100,6 +100,7 @@ pub enum Action {
     Session(usize),
     Pin,
     ShowPlayers,
+    ToggleMutePeer(u16),
     Leave,
     HudChat,
     OverlayHint,
@@ -117,9 +118,14 @@ pub struct Overlay {
     pub players: Vec<PlayerRow>,
     players_updated: Option<Instant>,
     pub chat_messages: Vec<ChatMessage>,
+    pub all_chat_messages: Vec<ChatMessage>,
     pub chat_seq: u64,
     pub chat_unread: usize,
     pub chat_draft: String,
+    pub muted_peers: std::collections::HashSet<u16>,
+    pub muted_pubkeys: std::collections::HashSet<String>,
+    pub unmuted_peers: std::collections::HashSet<u16>,
+    pub unmuted_pubkeys: std::collections::HashSet<String>,
     pub access: Access,
     pub limit: u16,
     pub max: u16,
@@ -190,9 +196,14 @@ impl Overlay {
             players: Vec::new(),
             players_updated: None,
             chat_messages: Vec::new(),
+            all_chat_messages: Vec::new(),
             chat_seq: 0,
             chat_unread: 0,
             chat_draft: String::new(),
+            muted_peers: std::collections::HashSet::new(),
+            muted_pubkeys: std::collections::HashSet::new(),
+            unmuted_peers: std::collections::HashSet::new(),
+            unmuted_pubkeys: std::collections::HashSet::new(),
             access: Access::Link,
             limit: max,
             max,
@@ -208,6 +219,100 @@ impl Overlay {
 
     pub fn open(&self) -> bool {
         self.page != Page::Hidden
+    }
+
+    pub fn is_peer_muted(
+        &self,
+        peer_id: u16,
+        pubkey: Option<&str>,
+        overmuted: Option<bool>,
+        auto_mute_overmuted: bool,
+    ) -> bool {
+        if self.muted_peers.contains(&peer_id) {
+            return true;
+        }
+        if let Some(pk) = pubkey
+            && self.muted_pubkeys.contains(pk)
+        {
+            return true;
+        }
+        let is_overmuted = overmuted.unwrap_or_else(|| {
+            pubkey.is_some_and(iris_games::social::is_overmuted_cached)
+        });
+        if auto_mute_overmuted && is_overmuted {
+            if self.unmuted_peers.contains(&peer_id) {
+                return false;
+            }
+            if let Some(pk) = pubkey
+                && self.unmuted_pubkeys.contains(pk)
+            {
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn toggle_mute_peer(&mut self, peer_id: u16, auto_mute_overmuted: bool) -> bool {
+        let (pubkey, overmuted) = self
+            .players
+            .iter()
+            .find(|p| !p.is_self && p.peer_id == peer_id)
+            .map(|p| (p.pubkey.clone(), p.overmuted))
+            .unwrap_or((None, false));
+        let currently_muted = self.is_peer_muted(
+            peer_id,
+            pubkey.as_deref(),
+            Some(overmuted),
+            auto_mute_overmuted,
+        );
+        if currently_muted {
+            self.muted_peers.remove(&peer_id);
+            if let Some(pk) = pubkey.as_deref() {
+                self.muted_pubkeys.remove(pk);
+            }
+            if auto_mute_overmuted && overmuted {
+                self.unmuted_peers.insert(peer_id);
+                if let Some(pk) = pubkey {
+                    self.unmuted_pubkeys.insert(pk);
+                }
+            }
+        } else {
+            self.unmuted_peers.remove(&peer_id);
+            if let Some(pk) = pubkey.as_deref() {
+                self.unmuted_pubkeys.remove(pk);
+            }
+            self.muted_peers.insert(peer_id);
+            if let Some(pk) = pubkey {
+                self.muted_pubkeys.insert(pk);
+            }
+        }
+        self.refresh_visible_chat(auto_mute_overmuted);
+        !currently_muted
+    }
+
+    pub fn refresh_visible_chat(&mut self, auto_mute_overmuted: bool) {
+        self.chat_messages = self
+            .all_chat_messages
+            .iter()
+            .filter(|m| {
+                m.mine
+                    || !self.is_peer_muted(
+                        m.peer_id,
+                        m.pubkey.as_deref(),
+                        None,
+                        auto_mute_overmuted,
+                    )
+            })
+            .cloned()
+            .collect();
+    }
+
+    pub fn clear_peer_mutes(&mut self) {
+        self.muted_peers.clear();
+        self.muted_pubkeys.clear();
+        self.unmuted_peers.clear();
+        self.unmuted_pubkeys.clear();
     }
 
     pub fn show(&mut self, page: Page) {
@@ -796,18 +901,42 @@ impl Painter<'_, '_> {
             let rows = ((y + h - top - 48.) / 32.).floor().max(1.) as usize;
             let end = self.ui.players.len().saturating_sub(rows);
             self.ui.offset = self.ui.offset.min(end);
-            for (i, player) in self
-                .ui
-                .players
-                .iter()
-                .skip(self.ui.offset)
-                .take(rows)
-                .enumerate()
-            {
+            let start = self.ui.offset;
+            let count_visible = self.ui.players.len().saturating_sub(start).min(rows);
+            for i in 0..count_visible {
+                let idx = start + i;
                 let t = top + i as f32 * 32.;
-                if player.avatar.is_some() {
+                let (
+                    peer_id,
+                    is_self,
+                    is_host,
+                    checked,
+                    speaking,
+                    overmuted,
+                    rtt_ms,
+                    direct,
+                    has_avatar,
+                    name,
+                    pubkey,
+                ) = {
+                    let player = &self.ui.players[idx];
+                    (
+                        player.peer_id,
+                        player.is_self,
+                        player.is_host,
+                        player.checked,
+                        player.speaking,
+                        player.overmuted,
+                        player.rtt_ms,
+                        player.direct,
+                        player.avatar.is_some(),
+                        player.name.clone(),
+                        player.pubkey.clone(),
+                    )
+                };
+                if has_avatar {
                     self.p.hud.push(Hud::Sprite {
-                        texture: PLAYER_FACE_BASE + (self.ui.offset + i) as u32,
+                        texture: PLAYER_FACE_BASE + idx as u32,
                         xywh: [x, t, 24., 24.],
                         uv: [0., 0., 1., 1.],
                         color: WHITE,
@@ -817,7 +946,7 @@ impl Painter<'_, '_> {
                     self.p.card([x + 9., t + 5., 6., 6.], MUTED, 3);
                     self.p.card([x + 5., t + 13., 14., 6.], MUTED, 3);
                 }
-                if player.checked {
+                if checked {
                     self.p.card([x + 13., t + 13., 13., 13.], 0xffed7629, 6);
                     for j in 0..6 {
                         let dy = if j < 2 { j } else { 4 - j };
@@ -826,11 +955,29 @@ impl Painter<'_, '_> {
                     }
                 }
                 let mut end_x = right - if end > 0 { 44. } else { 0. };
-                if player.is_host {
+                let peer_muted = !is_self
+                    && self.ui.is_peer_muted(
+                        peer_id,
+                        pubkey.as_deref(),
+                        Some(overmuted),
+                        lib.settings.prefs.auto_mute_overmuted,
+                    );
+                if !is_self {
+                    let mw = if peer_muted { 60. } else { 52. };
+                    end_x -= mw + 6.;
+                    self.button(
+                        ToggleMutePeer(peer_id),
+                        [end_x, t - 2., mw, 28.],
+                        if peer_muted { "Muted" } else { "Mute" },
+                        "",
+                        peer_muted,
+                    );
+                }
+                if is_host {
                     end_x -= 38.;
                     self.p.text(end_x, t + 5., 13., MUTED, "Host", 38.);
                 }
-                if let Some(stat) = format_link_stat(player.rtt_ms, player.direct) {
+                if let Some(stat) = format_link_stat(rtt_ms, direct) {
                     let stat_w = (stat
                         .chars()
                         .map(|ch| self.p.font.metrics(ch, 12.).advance_width)
@@ -842,21 +989,27 @@ impl Painter<'_, '_> {
                         end_x,
                         t + 5.,
                         12.,
-                        latency_color(player.rtt_ms, player.direct),
+                        latency_color(rtt_ms, direct),
                         &stat,
                         stat_w,
                     );
                 }
-                if player.is_self && player.name != "You" {
+                if is_self && name != "You" {
                     end_x -= 34.;
                     self.p.text(end_x, t + 5., 13., LIME, "You", 34.);
                 }
-                if player.speaking || (player.is_self && local_talking) {
+                if !peer_muted && (speaking || (is_self && local_talking)) {
                     end_x -= 40.;
                     self.p.strong(end_x, t + 5., 12., LIME, "MIC", 38.);
                 }
-                self.p
-                    .text(x + 33., t + 4., 15., WHITE, &player.name, end_x - x - 38.);
+                self.p.text(
+                    x + 33.,
+                    t + 4.,
+                    15.,
+                    if peer_muted { MUTED } else { WHITE },
+                    &name,
+                    (end_x - x - 38.).max(24.),
+                );
             }
             if end > 0 {
                 self.button(Scroll(-1), [right - 38., top, 38., 32.], "↑", "", false);
@@ -1362,7 +1515,15 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 let hidden = total_peers.saturating_sub(visible_peers);
                 for (idx, player) in ui.players.iter().take(visible).enumerate() {
                     let ry = rect[1] + 4. + idx as f32 * row_h;
-                    let speaking = player.speaking || (player.is_self && ctx.voice.local_talking);
+                    let peer_muted = !player.is_self
+                        && ui.is_peer_muted(
+                            player.peer_id,
+                            player.pubkey.as_deref(),
+                            Some(player.overmuted),
+                            lib.settings.prefs.auto_mute_overmuted,
+                        );
+                    let speaking =
+                        !peer_muted && (player.speaking || (player.is_self && ctx.voice.local_talking));
                     if speaking {
                         p.card([rect[0] + 4., ry, card_w - 8., row_h - 2.], 0x2678ffd5, 7);
                     }
@@ -1386,7 +1547,10 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                         p.strong(rect[0] + card_w - 28., ry + 5., 11., MUTED, &tag, 24.);
                         text_max -= 26.;
                     }
-                    if speaking {
+                    if peer_muted {
+                        p.card([rect[0] + card_w - 15., ry + 9., 6., 6.], BAD, 3);
+                        text_max -= 12.;
+                    } else if speaking {
                         p.card([rect[0] + card_w - 15., ry + 9., 6., 6.], LIME, 3);
                         text_max -= 12.;
                     }
@@ -1394,7 +1558,13 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                         ax + 24.,
                         ry + 5.,
                         12.,
-                        if player.is_self { 0xfff9e9e5 } else { WHITE },
+                        if peer_muted {
+                            MUTED
+                        } else if player.is_self {
+                            0xfff9e9e5
+                        } else {
+                            WHITE
+                        },
                         &player.name,
                         text_max.max(24.),
                     );
@@ -1521,15 +1691,27 @@ impl Game {
         panel: &mut crate::notices::Panel,
     ) {
         if status.chat_seq != self.ui.chat_seq {
-            let old_ids: std::collections::HashSet<String> =
-                self.ui.chat_messages.iter().map(|m| m.id.clone()).collect();
+            let old_ids: std::collections::HashSet<String> = self
+                .ui
+                .all_chat_messages
+                .iter()
+                .map(|m| m.id.clone())
+                .collect();
             let (seq, msgs) = self.player.chat_messages();
+            let auto_mute = lib.settings.prefs.auto_mute_overmuted;
             let remote_new = msgs
                 .iter()
-                .filter(|m| !m.mine && !old_ids.contains(&m.id))
+                .filter(|m| {
+                    !m.mine
+                        && !old_ids.contains(&m.id)
+                        && !self
+                            .ui
+                            .is_peer_muted(m.peer_id, m.pubkey.as_deref(), None, auto_mute)
+                })
                 .count();
             self.ui.chat_seq = seq;
-            self.ui.chat_messages = msgs;
+            self.ui.all_chat_messages = msgs;
+            self.ui.refresh_visible_chat(auto_mute);
             if remote_new > 0 && self.ui.page != Page::Chat {
                 self.ui.chat_unread = self.ui.chat_unread.saturating_add(remote_new);
                 if focused && !lib.settings.prefs.hud_chat {
@@ -1601,6 +1783,10 @@ impl Game {
             Action::ShowPlayers => {
                 lib.settings.apply("show_players")?;
             }
+            Action::ToggleMutePeer(peer_id) => {
+                self.ui
+                    .toggle_mute_peer(peer_id, lib.settings.prefs.auto_mute_overmuted);
+            }
             Action::Sound => {
                 lib.settings.apply("sound")?;
                 if lib.settings.prefs.muted {
@@ -1633,7 +1819,9 @@ impl Game {
                     if self.player.send_chat(&text, display).is_some() {
                         let (seq, msgs) = self.player.chat_messages();
                         self.ui.chat_seq = seq;
-                        self.ui.chat_messages = msgs;
+                        self.ui.all_chat_messages = msgs;
+                        self.ui
+                            .refresh_visible_chat(lib.settings.prefs.auto_mute_overmuted);
                         self.ui.chat_draft.clear();
                     } else {
                         self.ui.toast("Could not send message.");
@@ -1707,8 +1895,10 @@ impl Game {
                 self.player.stop_host()?;
                 self._sleep_guard = None;
                 self.ui.pinned = false;
+                self.ui.all_chat_messages.clear();
                 self.ui.chat_messages.clear();
                 self.ui.chat_unread = 0;
+                self.ui.clear_peer_mutes();
                 self.ui.chat_seq = 0;
                 self.last_count = None;
                 self.ui.show(Page::Multiplayer);

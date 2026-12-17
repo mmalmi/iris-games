@@ -35,8 +35,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       guard let self else { return }
       self.friends.show(self.settings, key: key)
     }
-    prefsSub = settings.$prefs.sink { [weak self] _ in
-      DispatchQueue.main.async { self?.syncVoice() }
+    prefsSub = settings.$prefs.sink { [weak self] prefs in
+      DispatchQueue.main.async {
+        self?.syncVoice()
+        self?.session?.refreshVisibleChat(autoMuteOvermuted: prefs.auto_mute_overmuted)
+      }
     }
     settings.onMessage = { [weak self] key in
       guard let self else { return }
@@ -387,14 +390,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private func syncChat(status: PlayerView.Multiplayer) {
     guard let session, let player else { return }
     let nextSeq = status.chatSeq ?? 0
-    guard nextSeq != session.chatSeq || (session.chatMessages.isEmpty && nextSeq > 0) else {
+    guard nextSeq != session.chatSeq || (session.allChatMessages.isEmpty && nextSeq > 0) else {
       return
     }
-    let oldIds = Set(session.chatMessages.map(\.id))
+    let oldIds = Set(session.allChatMessages.map(\.id))
     let (seq, messages) = player.chatMessages()
     session.chatSeq = seq
-    session.chatMessages = messages
-    let remoteNew = messages.filter { !$0.mine && !oldIds.contains($0.id) }
+    session.allChatMessages = messages
+    let autoMute = settings.prefs.auto_mute_overmuted
+    session.refreshVisibleChat(autoMuteOvermuted: autoMute)
+    let remoteNew = messages.filter { msg in
+      !msg.mine && !oldIds.contains(msg.id)
+        && !session.isPeerMuted(
+          peerId: msg.peerId, pubkey: msg.pubkey, autoMuteOvermuted: autoMute)
+    }
     if !remoteNew.isEmpty && !(overlay != nil && session.page == .chat) {
       session.chatUnread += remoteNew.count
       if !settings.prefs.hud_chat {
@@ -446,9 +455,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
           self.session?.pinned = false
           self.session?.micActivated = false
           self.session?.voice.stop()
+          self.session?.allChatMessages = []
           self.session?.chatMessages = []
           self.session?.chatUnread = 0
           self.session?.chatSeq = 0
+          self.session?.clearPeerMutes()
           self.notices.endSession()
           self.window.title = game.manifest.title
           return nil
@@ -469,7 +480,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let msg {
           let (seq, all) = player.chatMessages()
           session.chatSeq = seq
-          session.chatMessages = all.isEmpty ? session.chatMessages + [msg] : all
+          session.allChatMessages = all.isEmpty ? session.allChatMessages + [msg] : all
+          session.refreshVisibleChat(autoMuteOvermuted: self.settings.prefs.auto_mute_overmuted)
         }
         return err
       },
@@ -757,8 +769,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     view.onPtt = { [weak self] held in
       self?.activatePtt(held)
     }
-    view.onVoicePacket = { [weak session] peerId, seq, data in
-      session?.voice.receivePacket(peerId: peerId, seq: seq, data: data)
+    view.onVoicePacket = { [weak self, weak session] peerId, seq, data in
+      guard let self, let session else { return }
+      let peerKey = session.status?.roster.first(where: { $0.peerId == Int(peerId) })?.pubkey
+      if session.isPeerMuted(
+        peerId: Int(peerId),
+        pubkey: peerKey,
+        autoMuteOvermuted: self.settings.prefs.auto_mute_overmuted
+      ) {
+        return
+      }
+      session.voice.receivePacket(peerId: peerId, seq: seq, data: data)
     }
     view.onPointerState = { [weak session] wants, captured, focused in
       session?.wantsPointerLock = wants

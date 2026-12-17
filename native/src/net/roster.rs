@@ -27,11 +27,15 @@ pub struct Avatar {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerRow {
+    pub peer_id: u16,
+    #[serde(skip_serializing)]
+    pub pubkey: Option<String>,
     pub name: String,
     pub is_self: bool,
     pub is_host: bool,
     pub checked: bool,
     pub speaking: bool,
+    pub overmuted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,27 +305,42 @@ impl Roster {
         let authors = self.collect_authors(status);
         let mut cache = self.cache.lock().unwrap();
         let make_row = |cache: &Cache,
+                        peer_id: u16,
                         key: Option<PublicKey>,
                         name: String,
-                        is_self,
-                        is_host,
-                        speaking,
+                        is_self: bool,
+                        is_host: bool,
+                        speaking: bool,
                         rtt_ms: Option<u32>,
                         direct: Option<bool>| {
             let profile = key.and_then(|k| cache.profiles.get(&k));
+            let pubkey = key.map(|k| k.to_hex());
+            let overmuted = !is_self
+                && pubkey
+                    .as_deref()
+                    .is_some_and(crate::social::is_overmuted_cached);
             PlayerRow {
+                peer_id,
+                pubkey,
                 name: profile.and_then(|p| p.name.clone()).unwrap_or(name),
                 is_self,
                 is_host,
                 checked: is_self && key.is_some(),
                 speaking,
+                overmuted,
                 rtt_ms,
                 direct,
                 avatar: profile.and_then(|p| p.avatar.clone()),
             }
         };
+        let local_peer_id: u16 = if status.role == 1 {
+            0
+        } else {
+            (status.peer_id & 0xffff) as u16
+        };
         let mut rows = vec![make_row(
             &cache,
+            local_peer_id,
             self.own,
             self.own
                 .map(names::fallback)
@@ -360,6 +379,7 @@ impl Roster {
                 .and_then(|s| PublicKey::from_hex(s).ok());
             rows.push(make_row(
                 &cache,
+                peer.peer_id,
                 key,
                 peer.name.clone(),
                 false,

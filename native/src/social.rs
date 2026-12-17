@@ -198,6 +198,13 @@ impl StoreSocialFilter {
         distance <= MAX_VISIBLE_FOLLOW_DISTANCE
     }
 
+    pub fn is_overmuted_hex(&self, author: &str) -> bool {
+        if self.viewer_hex.as_deref() == Some(author) || author == self.effective_root_hex {
+            return false;
+        }
+        self.graph.is_overmuted(author, OVERMUTE_THRESHOLD)
+    }
+
     fn is_deprioritized_hex(&self, author: &str) -> bool {
         if self.viewer_hex.as_deref() == Some(author) || author == self.effective_root_hex {
             return false;
@@ -435,6 +442,31 @@ fn write_cached_snapshot(path: &Path, bytes: &[u8]) {
     }
 }
 
+static CACHED_OVERMUTE: std::sync::OnceLock<std::sync::RwLock<Option<StoreSocialFilter>>> =
+    std::sync::OnceLock::new();
+
+fn overmute_cache() -> &'static std::sync::RwLock<Option<StoreSocialFilter>> {
+    CACHED_OVERMUTE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// Instant non-blocking check against the latest loaded social graph snapshot.
+/// Returns true only for accounts widely overmuted in the social graph (never self).
+pub fn is_overmuted_cached(pubkey_hex: &str) -> bool {
+    let Ok(guard) = overmute_cache().read() else {
+        return false;
+    };
+    guard
+        .as_ref()
+        .is_some_and(|filter| filter.is_overmuted_hex(pubkey_hex))
+}
+
+#[cfg(test)]
+fn set_cached_social_filter_for_tests(filter: Option<StoreSocialFilter>) {
+    if let Ok(mut guard) = overmute_cache().write() {
+        *guard = filter;
+    }
+}
+
 /// Load the cached/bootstrapped public social graph + live kind 3/10000 overlay for store filtering.
 pub async fn load_store_filter(cache_dir: &Path, viewer: Option<PublicKey>) -> StoreSocialFilter {
     let cache_path = cache_dir.join(SNAPSHOT_CACHE_FILE);
@@ -469,7 +501,19 @@ pub async fn load_store_filter(cache_dir: &Path, viewer: Option<PublicKey>) -> S
         SocialGraph::new(PUBLIC_SOCIAL_ROOT)
     };
 
-    StoreSocialFilter::from_graph(graph, viewer, &live_events)
+    let filter = StoreSocialFilter::from_graph(graph, viewer, &live_events);
+    if let Ok(mut guard) = overmute_cache().write() {
+        // Keep a snapshot for instant in-game overmuted auto-mute checks without network I/O.
+        let cached_graph = read_cached_snapshot(&cache_path)
+            .map(|(g, _)| g)
+            .unwrap_or_else(|| SocialGraph::new(PUBLIC_SOCIAL_ROOT));
+        *guard = Some(StoreSocialFilter::from_graph(
+            cached_graph,
+            viewer,
+            &live_events,
+        ));
+    }
+    filter
 }
 
 async fn fetch_public_snapshot(root: &str) -> Result<(SocialGraph, Vec<u8>)> {
@@ -801,6 +845,12 @@ mod tests {
         assert!(!filter.is_store_author_allowed(stranger.public_key()));
         assert!(!filter.is_store_author_allowed(muted.public_key()));
         assert!(!filter.is_store_author_allowed(overmuted.public_key()));
+
+        set_cached_social_filter_for_tests(Some(filter));
+        assert!(is_overmuted_cached(&overmuted.public_key().to_hex()));
+        assert!(!is_overmuted_cached(&viewer.public_key().to_hex()));
+        assert!(!is_overmuted_cached(&hop1.public_key().to_hex()));
+        set_cached_social_filter_for_tests(None);
     }
 
     #[test]

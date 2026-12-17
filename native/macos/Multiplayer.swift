@@ -175,6 +175,14 @@ struct MultiplayerView: View {
       LazyVStack(alignment: .leading, spacing: 9) {
         ForEach(players.indices, id: \.self) { i in
           let player = players[i]
+          let peerMuted =
+            !player.isSelf
+            && session.isPeerMuted(
+              peerId: player.peerId,
+              pubkey: player.pubkey,
+              overmuted: player.overmuted == true,
+              autoMuteOvermuted: settings.prefs.auto_mute_overmuted
+            )
           HStack(spacing: 10) {
             Group {
               if let encoded = player.avatar, let data = Data(base64Encoded: encoded),
@@ -194,15 +202,48 @@ struct MultiplayerView: View {
                   .accessibilityLabel("Your profile")
               }
             }
-            Text(player.name).font(.callout).lineLimit(1)
+            .opacity(peerMuted ? 0.6 : 1)
+            Text(player.name).font(.callout).lineLimit(1).opacity(peerMuted ? 0.6 : 1)
             if player.isSelf && player.name != "You" { pill("You", accent: true) }
-            SpeakingBadge(
-              voice: session.voice, isSelf: player.isSelf, peerSpeaking: player.speaking == true)
+            if !peerMuted {
+              SpeakingBadge(
+                voice: session.voice, isSelf: player.isSelf, peerSpeaking: player.speaking == true)
+            }
             Spacer(minLength: 0)
             if player.rttMs != nil || player.direct != nil {
               LinkStatLabel(rttMs: player.rttMs, direct: player.direct, size: 11.5)
             }
             if player.isHost { pill("Host") }
+            if !player.isSelf {
+              Button {
+                session.toggleMutePeer(
+                  peerId: player.peerId,
+                  pubkey: player.pubkey,
+                  overmuted: player.overmuted == true,
+                  autoMuteOvermuted: settings.prefs.auto_mute_overmuted
+                )
+              } label: {
+                Image(systemName: peerMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                  .font(.system(size: 12, weight: .semibold))
+                  .foregroundStyle(peerMuted ? Color(red: 0.99, green: 0.65, blue: 0.65) : .white.opacity(0.8))
+                  .frame(width: 28, height: 28)
+                  .background(
+                    peerMuted ? Color.red.opacity(0.2) : Color.white.opacity(0.08),
+                    in: Circle()
+                  )
+                  .overlay(
+                    Circle().stroke(
+                      peerMuted ? Color.red.opacity(0.45) : Color.white.opacity(0.14),
+                      lineWidth: 1)
+                  )
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel(peerMuted ? "Unmute \(player.name)" : "Mute \(player.name)")
+              .help(
+                peerMuted
+                  ? "Muted in this game (voice & chat) — click to unmute"
+                  : "Mute player’s in-game voice and chat")
+            }
           }
         }
       }

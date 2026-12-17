@@ -52,6 +52,8 @@ export interface GamesSettings {
   p2pSharing: boolean
   /** On by default: hear other players' voice chat in multiplayer sessions. */
   voiceListen: boolean
+  /** On by default: automatically mute in-game voice and chat from players overmuted in your social graph. */
+  autoMuteOvermuted: boolean
   /** Opt-in: transmit your microphone in multiplayer voice chat sessions. */
   voiceSpeak: boolean
   /** Microphone activation mode across in-game voice, streams, and calls: push to talk or always on. */
@@ -77,6 +79,7 @@ export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   desktopNotifications: true,
   p2pSharing: true,
   voiceListen: true,
+  autoMuteOvermuted: true,
   voiceSpeak: false,
   micMode: 'ptt',
   micDeviceId: '',
@@ -229,6 +232,10 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         typeof parsed?.voiceListen === 'boolean'
           ? parsed.voiceListen
           : DEFAULT_GAMES_SETTINGS.voiceListen,
+      autoMuteOvermuted:
+        typeof parsed?.autoMuteOvermuted === 'boolean'
+          ? parsed.autoMuteOvermuted
+          : DEFAULT_GAMES_SETTINGS.autoMuteOvermuted,
       voiceSpeak:
         typeof parsed?.voiceSpeak === 'boolean'
           ? parsed.voiceSpeak
@@ -278,6 +285,10 @@ export function writeGamesSettings(
       typeof patch.p2pSharing === 'boolean' ? patch.p2pSharing : prev.p2pSharing,
     voiceListen:
       typeof patch.voiceListen === 'boolean' ? patch.voiceListen : prev.voiceListen,
+    autoMuteOvermuted:
+      typeof patch.autoMuteOvermuted === 'boolean'
+        ? patch.autoMuteOvermuted
+        : prev.autoMuteOvermuted,
     voiceSpeak:
       typeof patch.voiceSpeak === 'boolean' ? patch.voiceSpeak : prev.voiceSpeak,
     micMode:

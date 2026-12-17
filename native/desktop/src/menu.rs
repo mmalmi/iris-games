@@ -37,6 +37,7 @@ pub enum Hit {
     HudChat,
     OverlayHint,
     VoiceListen,
+    AutoMuteOvermuted,
     VoiceSpeak,
     MicMode,
     CycleMic,
@@ -187,6 +188,11 @@ fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
         (Hit::SensitivityUp, [width - 38., 317., 34., 30.], "+"),
         (Hit::CycleMic, [0., 356., width - 134., 36.], "Microphone"),
         (Hit::TestMic, [width - 124., 356., 124., 36.], "Test mic"),
+        (
+            Hit::AutoMuteOvermuted,
+            [0., 398., width, 36.],
+            "Auto-mute overmuted players",
+        ),
     ];
     if prefs.profiles.len() > 1 || (prefs.account().is_none() && !prefs.profiles.is_empty()) {
         rows.push((
@@ -590,6 +596,7 @@ impl Layout {
                     | Hit::HudChat
                     | Hit::OverlayHint
                     | Hit::VoiceListen
+                    | Hit::AutoMuteOvermuted
                     | Hit::VoiceSpeak => 52.,
                     Hit::MicMode => 92.,
                     Hit::CycleMic => width * 0.58,
@@ -614,6 +621,7 @@ impl Layout {
                     | Hit::HudChat
                     | Hit::OverlayHint
                     | Hit::VoiceListen
+                    | Hit::AutoMuteOvermuted
                     | Hit::VoiceSpeak => {
                         let on = match hit {
                             Hit::Sound => !prefs.muted,
@@ -621,6 +629,7 @@ impl Layout {
                             Hit::HudChat => prefs.hud_chat,
                             Hit::OverlayHint => prefs.show_overlay_hint,
                             Hit::VoiceListen => prefs.voice_listen,
+                            Hit::AutoMuteOvermuted => prefs.auto_mute_overmuted,
                             Hit::VoiceSpeak => prefs.voice_speak,
                             _ => false,
                         };
@@ -667,7 +676,7 @@ impl Layout {
                 }
             }
             if mic_test.active {
-                let meter_y = 400.;
+                let meter_y = 442.;
                 p.pill([x, meter_y, w, 7.], 0x26ffffff);
                 let lv = mic_test.level.clamp(0.0, 1.0);
                 if lv > 0.01 {
@@ -687,7 +696,7 @@ impl Layout {
                     );
                 }
             } else if let Some(err) = mic_test.error {
-                p.text(x, 400., 13., BAD, err, w);
+                p.text(x, 442., 13., BAD, err, w);
             }
             let hint = if lib.notice.is_empty() {
                 lib.settings

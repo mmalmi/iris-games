@@ -538,6 +538,12 @@ impl VoiceEngine {
         st.outbound.drain(..).collect()
     }
 
+    pub fn drop_peer(&mut self, peer_id: u16) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.peers.remove(&peer_id);
+        }
+    }
+
     pub fn receive_packets(&mut self, packets: Vec<VoicePacket>) {
         let now = Instant::now();
         let Ok(mut st) = self.shared.lock() else {
