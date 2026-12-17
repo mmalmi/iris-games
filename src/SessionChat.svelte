@@ -7,6 +7,7 @@
     pubkey?: string
     text: string
     mine: boolean
+    undelivered?: boolean
   }
 
   export interface SessionChatBinding {
@@ -237,7 +238,7 @@
 
 <div class="log" role="log" bind:this={log}>
   {#each messages as line (line.id)}
-    <div class:mine={line.mine}>
+    <div class:mine={line.mine} class:failed={line.undelivered}>
       {#if line.pubkey && onOpenProfile && !line.mine}
         <button
           type="button"
@@ -252,6 +253,9 @@
         <b>{line.name}</b>
       {/if}
       <span dir="auto">{line.text}</span>
+      {#if line.undelivered}
+        <em class="undelivered" data-testid="chat-undelivered">Not delivered</em>
+      {/if}
     </div>
   {:else}
     <p>
@@ -287,7 +291,7 @@
   </button>
 </form>
 
-{#if error}<p class="err" role="alert">{error}</p>{/if}
+{#if error}<p class="err" role="alert">{error}</p>{:else if messages.at(-1)?.undelivered}<p class="err" role="status" data-testid="chat-delivery-hint">Message wasn’t acknowledged — the host or other players may be on an older version.</p>{/if}
 
 <p class="note">
   Private to current players in this game. Clears when the session ends.
@@ -444,6 +448,15 @@
   }
   .log .mine b {
     color: #eef3ff;
+  }
+  .log .failed > span {
+    opacity: 0.65;
+  }
+  .undelivered {
+    margin-left: 6px;
+    font-style: normal;
+    font-size: 12px;
+    color: #ffb8c5;
   }
   .sender-link {
     max-width: 100%;

@@ -100,6 +100,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
   let micCtx: AudioContext | undefined
   let micSource: MediaStreamAudioSourceNode | undefined
   let micWorklet: AudioWorkletNode | undefined
+  let micSink: GainNode | undefined
   let encoder: AudioEncoder | undefined
   let outboundStarting = false
   let lowBandwidthMode = false
@@ -200,6 +201,12 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     micWorklet?.port.close()
     micWorklet?.disconnect()
     micWorklet = undefined
+    try {
+      micSink?.disconnect()
+    } catch {
+      /* ignore */
+    }
+    micSink = undefined
     if (encoder && encoder.state !== 'closed') encoder.close()
     encoder = undefined
     const ctx = micCtx
@@ -427,14 +434,20 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
       const tap = (micWorklet = new AudioWorkletNode(ctx, 'game-samples', {
         channelCount: 1,
         channelCountMode: 'explicit',
-        numberOfOutputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
       }))
+      const sink = (micSink = ctx.createGain())
+      sink.gain.value = 0
+      tap.connect(sink)
+      sink.connect(ctx.destination)
       tap.port.onmessage = ({ data: { pcm, at, rms } }) => {
         if (closed || !encoder || !micCtx) return
         tap.port.postMessage(null)
         if (!speakEnabled) return
         const nowMs = performance.now()
         const rawLevel = normalizeMicRms(rms)
+        const prevLevel = smoothLevel
         smoothLevel = rawLevel >= smoothLevel ? rawLevel : smoothLevel * 0.72 + rawLevel * 0.28
         if (rms >= SIGNAL_DETECT_RMS) {
           everHeardSignal = true
@@ -450,7 +463,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         } else if (!everHeardSignal && micStartedAt > 0 && nowMs - micStartedAt >= OPEN_SILENCE_WARN_MS) {
           noSignalWarn = true
         }
-        if (nowMs - lastLevelEmitAt >= LEVEL_EMIT_INTERVAL_MS || (rawLevel > 0.02 && smoothLevel < 0.02)) {
+        if (nowMs - lastLevelEmitAt >= LEVEL_EMIT_INTERVAL_MS || (rawLevel > 0.02 && prevLevel < 0.02)) {
           lastLevelEmitAt = nowMs
           setMicConsumerSignal('voice', smoothLevel < 0.01 ? 0 : smoothLevel, noSignalWarn)
         }

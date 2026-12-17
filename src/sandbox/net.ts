@@ -137,6 +137,7 @@ export type NetCallbacks = {
   onFriendRequest?(fromPubkey: string): void
   onFriendAccepted?(fromPubkey: string): void
   onChat?(msg: SessionChatMessage): void
+  onChatDeliveryFailed?(id: string): void
   onVoice?(packet: SessionVoicePacket): void
 }
 
@@ -1419,6 +1420,7 @@ export class SandboxNet implements NetSession {
         ...(cleanName ? { name: cleanName } : {}),
       })
       if (!pkt) return null
+      this.chatQueue.trackLocal(id, this.addrToPeer.size)
       for (const addr of this.addrToPeer.keys()) {
         this.sendChatPacket(addr, id, pkt, now)
       }
@@ -1440,6 +1442,7 @@ export class SandboxNet implements NetSession {
         ...(cleanName ? { name: cleanName } : {}),
       })
       if (!pkt) return null
+      this.chatQueue.trackLocal(id, 1)
       this.sendChatPacket(this.hostAddr, id, pkt, now)
       return {
         id,
@@ -1525,7 +1528,11 @@ export class SandboxNet implements NetSession {
     if (this.closed || !this.link) return
     const now = performance.now()
     this.codec.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
-    this.chatQueue.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
+    this.chatQueue.pollRetransmits(
+      now,
+      (addr, pkt) => this.link?.send(addr, pkt),
+      (id) => this.callbacks.onChatDeliveryFailed?.(id),
+    )
 
     if (this.role === ROLE_HOST) {
       for (const [addr, challenge] of this.pendingAuth) {
@@ -2011,15 +2018,19 @@ export class SandboxNet implements NetSession {
       const decoded = decodeChatPacket(body)
       if (!decoded) return
       const ack = encodeChatAck(this.tag, decoded.id)
-      if (this.chatQueue.hasSeen(this.hostAddr, decoded.id)) {
+      const senderPeerId = decoded.peerId ?? 0
+      if (senderPeerId === this.assignedPeerId) {
         if (ack) this.link?.send(this.hostAddr, ack)
         return
       }
-      if (!this.chatQueue.allowInbound(this.hostAddr, now)) return
-      this.chatQueue.markSeen(this.hostAddr, decoded.id)
+      const scope = `${this.hostAddr}:${senderPeerId}`
+      if (this.chatQueue.hasSeen(scope, decoded.id)) {
+        if (ack) this.link?.send(this.hostAddr, ack)
+        return
+      }
+      if (!this.chatQueue.allowInbound(scope, now)) return
+      this.chatQueue.markSeen(scope, decoded.id)
       if (ack) this.link?.send(this.hostAddr, ack)
-      const senderPeerId = decoded.peerId ?? 0
-      if (senderPeerId === this.assignedPeerId) return
       const rosterEntry = this.clientRoster.get(senderPeerId)
       const isHost = senderPeerId === 0
       this.callbacks.onChat?.({

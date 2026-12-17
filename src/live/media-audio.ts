@@ -26,6 +26,7 @@ export function createAudioMixerTap(
   const bitrate = options?.bitrate ?? 48000
   let context: AudioContext | undefined
   let node: AudioWorkletNode | undefined
+  let sink: GainNode | undefined
   let encoder: AudioEncoder | undefined
   let gameStream: MediaStream | undefined
   let micStream: MediaStream | undefined
@@ -132,6 +133,12 @@ export function createAudioMixerTap(
     node?.port.close()
     node?.disconnect()
     node = undefined
+    try {
+      sink?.disconnect()
+    } catch {
+      /* ignore */
+    }
+    sink = undefined
     if (encoder && encoder.state !== 'closed') encoder.close()
     encoder = undefined
     const ctx = context
@@ -169,8 +176,13 @@ export function createAudioMixerTap(
       const tap = (node = new AudioWorkletNode(ctx, 'game-samples', {
         channelCount: 1,
         channelCountMode: 'explicit',
-        numberOfOutputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
       }))
+      sink = ctx.createGain()
+      sink.gain.value = 0
+      tap.connect(sink)
+      sink.connect(ctx.destination)
       tap.port.onmessage = ({ data: { pcm, at, rms } }) => {
         if (closed || !encoder || !context) return
         tap.port.postMessage(null)

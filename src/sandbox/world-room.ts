@@ -714,6 +714,7 @@ export type MeshCallbacks = {
   onPeersChanged?(count: number, peers: ConnectedPeer[]): void
   onRemoteCheckpoint?(payload: WorldCheckpointPayload): void
   onChat?(msg: SessionChatMessage): void
+  onChatDeliveryFailed?(id: string): void
   onVoice?(packet: SessionVoicePacket): void
 }
 
@@ -837,6 +838,7 @@ export class SandboxMeshNet implements NetSession {
     })
     if (!pkt) return null
     const now = performance.now()
+    this.chatQueue.trackLocal(id, this.addrToPeer.size)
     for (const addr of this.addrToPeer.keys()) {
       this.chatQueue.trackSend(addr, id, pkt, now)
       this.link.send(addr, pkt)
@@ -1103,7 +1105,11 @@ export class SandboxMeshNet implements NetSession {
     if (this.closed || !this.link) return
     const now = performance.now()
     this.codec.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
-    this.chatQueue.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
+    this.chatQueue.pollRetransmits(
+      now,
+      (addr, pkt) => this.link?.send(addr, pkt),
+      (id) => this.callbacks.onChatDeliveryFailed?.(id),
+    )
 
     if (now - this.lastHeartbeat >= PRESENCE_HEARTBEAT_MS) {
       this.sendHere()
@@ -1238,6 +1244,7 @@ export type ElectedCallbacks = {
   onRoleChanged(role: number, detail?: string): void
   onPeersChanged?(count: number, peers: ConnectedPeer[]): void
   onChat?(msg: SessionChatMessage): void
+  onChatDeliveryFailed?(id: string): void
   onVoice?(packet: SessionVoicePacket): void
 }
 
@@ -1599,6 +1606,7 @@ export class SandboxElectedNet implements NetSession {
         ...(cleanName ? { name: cleanName } : {}),
       })
       if (!pkt) return null
+      this.chatQueue.trackLocal(id, this.addrToPeer.size)
       for (const addr of this.addrToPeer.keys()) {
         this.sendChatPacket(addr, id, pkt, now)
       }
@@ -1619,6 +1627,7 @@ export class SandboxElectedNet implements NetSession {
         ...(cleanName ? { name: cleanName } : {}),
       })
       if (!pkt) return null
+      this.chatQueue.trackLocal(id, 1)
       this.sendChatPacket(this.hostAddr, id, pkt, now)
       return {
         id,
@@ -2008,15 +2017,19 @@ export class SandboxElectedNet implements NetSession {
       const decoded = decodeChatPacket(body)
       if (!decoded) return
       const ack = encodeChatAck(this.channel.fipsTag, decoded.id)
-      if (this.chatQueue.hasSeen(this.hostAddr, decoded.id)) {
+      const senderPeerId = decoded.peerId ?? 0
+      if (senderPeerId === this.assignedPeerId) {
         if (ack) this.link?.send(this.hostAddr, ack)
         return
       }
-      if (!this.chatQueue.allowInbound(this.hostAddr, now)) return
-      this.chatQueue.markSeen(this.hostAddr, decoded.id)
+      const scope = `${this.hostAddr}:${senderPeerId}`
+      if (this.chatQueue.hasSeen(scope, decoded.id)) {
+        if (ack) this.link?.send(this.hostAddr, ack)
+        return
+      }
+      if (!this.chatQueue.allowInbound(scope, now)) return
+      this.chatQueue.markSeen(scope, decoded.id)
       if (ack) this.link?.send(this.hostAddr, ack)
-      const senderPeerId = decoded.peerId ?? 0
-      if (senderPeerId === this.assignedPeerId) return
       const isHost = senderPeerId === 0
       this.callbacks.onChat?.({
         id: decoded.id,
@@ -2059,7 +2072,11 @@ export class SandboxElectedNet implements NetSession {
     if (this.closed || !this.link) return
     const now = performance.now()
     this.codec.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
-    this.chatQueue.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
+    this.chatQueue.pollRetransmits(
+      now,
+      (addr, pkt) => this.link?.send(addr, pkt),
+      (id) => this.callbacks.onChatDeliveryFailed?.(id),
+    )
 
     if (now - this.lastHeartbeat >= PRESENCE_HEARTBEAT_MS) {
       this.sendHere()

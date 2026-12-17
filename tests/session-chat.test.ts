@@ -6,6 +6,7 @@ import { SandboxNet, type RawLink } from '../src/sandbox/net.ts'
 import {
   MAX_CHAT_NAME,
   MAX_CHAT_TEXT,
+  SessionChatQueue,
   TYPE_CHAT,
   TYPE_CHAT_ACK,
   decodeChatAck,
@@ -498,6 +499,68 @@ describe('unsigned FIPS session chat', () => {
       peerC.close()
       peerB.close()
       peerA.close()
+    }
+  })
+
+  it('reports delivery failure when a host drops TYPE_CHAT without acknowledging (e.g. older native host)', async () => {
+    const queue = new SessionChatQueue()
+    const tag = new Uint8Array(16).fill(0x55)
+    const pkt = encodeChatPacket(tag, { id: 'abcdef0123456789', text: 'hello older host' })!
+    queue.trackLocal('abcdef0123456789', 1)
+    queue.trackSend('hostaddr', 'abcdef0123456789', pkt, 0)
+
+    const failed: string[] = []
+    let retransmits = 0
+    for (let t = 400; t <= 4000; t += 400) {
+      queue.pollRetransmits(
+        t,
+        () => {
+          retransmits++
+        },
+        (id) => failed.push(id),
+      )
+    }
+    assert.equal(retransmits, 8)
+    assert.deepEqual(failed, ['abcdef0123456789'])
+
+    // Multi-peer broadcast only fails if zero peers acknowledge.
+    const pkt2 = encodeChatPacket(tag, { id: 'fedcba9876543210', text: 'hello room' })!
+    queue.trackLocal('fedcba9876543210', 2)
+    queue.trackSend('peer1', 'fedcba9876543210', pkt2, 5000)
+    queue.trackSend('peer2', 'fedcba9876543210', pkt2, 5000)
+    queue.onAck('peer1', 'fedcba9876543210')
+    for (let t = 5400; t <= 9000; t += 400) {
+      queue.pollRetransmits(t, () => {}, (id) => failed.push(id))
+    }
+    assert.deepEqual(failed, ['abcdef0123456789'])
+  })
+
+  it('isolates client inbound chat rate limits per sender so one burst does not block other players', async () => {
+    const { makeLink } = createInMemoryFipsHub()
+    const aliceChats: SessionChatMessage[] = []
+    const host = new SandboxNet(ROLE_HOST, { onStatus() {} })
+    const alice = new SandboxNet(ROLE_CLIENT, { onStatus() {}, onChat: (m) => aliceChats.push(m) })
+    const bob = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+
+    try {
+      const target = await host.host(4242, { access: 'link', createLink: makeLink('02' + '1'.repeat(64)) })
+      await alice.join(target, { createLink: makeLink('02' + '2'.repeat(64)) })
+      await bob.join(target, { createLink: makeLink('02' + '3'.repeat(64)) })
+      await waitUntil(() => host.peerCount === 2 && alice.isConnected && bob.isConnected)
+
+      // Bob exhausts his own 10-message burst bucket.
+      for (let i = 0; i < 10; i++) {
+        assert.ok(bob.sendChat(`bob burst ${i}`, 'Bob'))
+      }
+      await waitUntil(() => aliceChats.filter((m) => m.name === 'Bob').length === 10)
+
+      // Host's message must still arrive immediately on Alice in its own sender bucket.
+      assert.ok(host.sendChat('host gets through', 'Host'))
+      await waitUntil(() => aliceChats.some((m) => m.text === 'host gets through'))
+    } finally {
+      bob.close()
+      alice.close()
+      host.close()
     }
   })
 })

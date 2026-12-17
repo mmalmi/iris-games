@@ -20,6 +20,7 @@
     pubkey?: string
     text: string
     mine?: boolean
+    undelivered?: boolean
   }
 </script>
 
@@ -262,9 +263,10 @@
       {#if visibleHudChat.length > 0}
         <div class="hud-chat-lines" aria-live="polite">
           {#each visibleHudChat as line (line.id)}
-            <div class="hud-chat-line" class:mine={line.mine} data-testid="hud-chat-line">
+            <div class="hud-chat-line" class:mine={line.mine} class:failed={line.undelivered} data-testid="hud-chat-line">
               <strong dir="auto">{line.name}</strong>
               <span dir="auto">{line.text}</span>
+              {#if line.undelivered}<em class="hud-chat-failed">not delivered</em>{/if}
             </div>
           {/each}
         </div>
@@ -670,6 +672,15 @@
   }
   .hud-chat-line span {
     color: #dce2f8;
+  }
+  .hud-chat-line.failed span {
+    opacity: 0.68;
+  }
+  .hud-chat-failed {
+    margin-left: 5px;
+    font-style: normal;
+    font-size: 11px;
+    color: #ffb8c5;
   }
   .hud-chat-foot {
     display: inline-flex;

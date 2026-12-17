@@ -1325,8 +1325,21 @@
       pubkey: msg.pubkey,
       text: msg.text,
       mine: msg.mine,
+      ...(msg.undelivered ? { undelivered: true } : {}),
     }),
   )
+
+  function handleChatDeliveryFailed(id: string) {
+    let changed = false
+    const next = chatMessages.map((m) => {
+      if (m.id === id && m.mine && !m.undelivered) {
+        changed = true
+        return { ...m, undelivered: true }
+      }
+      return m
+    })
+    if (changed) chatMessages = next
+  }
 
   function handleIncomingSessionChat(msg: SessionChatMessage) {
     if (msg.pubkey) watchPublishers([msg.pubkey])
@@ -1757,6 +1770,7 @@
             void applyRemoteMeshCheckpoint(payload)
           },
           onChat: handleIncomingSessionChat,
+          onChatDeliveryFailed: handleChatDeliveryFailed,
           onVoice: handleIncomingSessionVoice,
         })
         const store = new WorldCheckpointStore(target, meshNet.channel, 'mesh')
@@ -1809,6 +1823,7 @@
             peerNotifier.updateWorldPeerCount(count, netStatus)
           },
           onChat: handleIncomingSessionChat,
+          onChatDeliveryFailed: handleChatDeliveryFailed,
           onVoice: handleIncomingSessionVoice,
         })
         const store = new WorldCheckpointStore(target, electedNet.channel, 'elected')
@@ -1942,6 +1957,7 @@
       onFriendRequest: handleIncomingFriendRequest,
       onFriendAccepted: handleFriendAccepted,
       onChat: handleIncomingSessionChat,
+      onChatDeliveryFailed: handleChatDeliveryFailed,
       onVoice: handleIncomingSessionVoice,
     })
     net = clientNet
@@ -2200,6 +2216,7 @@
       onFriendRequest: handleIncomingFriendRequest,
       onFriendAccepted: handleFriendAccepted,
       onChat: handleIncomingSessionChat,
+      onChatDeliveryFailed: handleChatDeliveryFailed,
       onVoice: handleIncomingSessionVoice,
     })
     net = hostNet

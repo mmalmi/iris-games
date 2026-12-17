@@ -26,6 +26,7 @@ export interface SessionChatMessage {
   name: string
   text: string
   mine: boolean
+  undelivered?: boolean
   createdAt: number
 }
 
@@ -137,9 +138,15 @@ export function decodeChatAck(body: Uint8Array): string | null {
 
 interface PendingChat {
   targetAddr: string
+  id: string
   packet: Uint8Array
   sentAt: number
   retries: number
+}
+
+interface LocalDeliveryState {
+  remaining: number
+  acked: boolean
 }
 
 interface RateBucket {
@@ -153,8 +160,18 @@ interface RateBucket {
  */
 export class SessionChatQueue {
   private pending = new Map<string, PendingChat>()
+  private localDeliveries = new Map<string, LocalDeliveryState>()
   private seen = new Set<string>()
   private rates = new Map<string, RateBucket>()
+
+  trackLocal(id: string, targetCount: number) {
+    if (targetCount <= 0) return
+    if (!this.localDeliveries.has(id) && this.localDeliveries.size >= MAX_PENDING) {
+      const oldest = this.localDeliveries.keys().next().value
+      if (oldest !== undefined) this.localDeliveries.delete(oldest)
+    }
+    this.localDeliveries.set(id, { remaining: targetCount, acked: false })
+  }
 
   trackSend(targetAddr: string, id: string, packet: Uint8Array, now: number) {
     const key = `${targetAddr}:${id}`
@@ -162,19 +179,36 @@ export class SessionChatQueue {
       const oldest = this.pending.keys().next().value
       if (oldest !== undefined) this.pending.delete(oldest)
     }
-    this.pending.set(key, { targetAddr, packet, sentAt: now, retries: 0 })
+    this.pending.set(key, { targetAddr, id, packet, sentAt: now, retries: 0 })
   }
 
   onAck(fromAddr: string, id: string) {
-    this.pending.delete(`${fromAddr}:${id}`)
+    if (!this.pending.delete(`${fromAddr}:${id}`)) return
+    const local = this.localDeliveries.get(id)
+    if (local) {
+      local.acked = true
+      this.localDeliveries.delete(id)
+    }
   }
 
-  pollRetransmits(now: number, send: (addr: string, packet: Uint8Array) => void) {
+  pollRetransmits(
+    now: number,
+    send: (addr: string, packet: Uint8Array) => void,
+    onUndelivered?: (id: string) => void,
+  ) {
     if (this.pending.size === 0) return
     for (const [key, item] of this.pending) {
       if (now - item.sentAt < RETRANSMIT_MS) continue
       if (item.retries >= MAX_RETRIES) {
         this.pending.delete(key)
+        const local = this.localDeliveries.get(item.id)
+        if (local) {
+          local.remaining--
+          if (local.remaining <= 0) {
+            this.localDeliveries.delete(item.id)
+            if (!local.acked) onUndelivered?.(item.id)
+          }
+        }
         continue
       }
       item.sentAt = now
@@ -217,16 +251,29 @@ export class SessionChatQueue {
     return true
   }
 
-  dropPeer(addr: string) {
+  dropPeer(addr: string, onUndelivered?: (id: string) => void) {
     const prefix = addr + ':'
-    for (const key of this.pending.keys()) {
-      if (key.startsWith(prefix)) this.pending.delete(key)
+    for (const [key, item] of this.pending) {
+      if (key.startsWith(prefix)) {
+        this.pending.delete(key)
+        const local = this.localDeliveries.get(item.id)
+        if (local) {
+          local.remaining--
+          if (local.remaining <= 0) {
+            this.localDeliveries.delete(item.id)
+            if (!local.acked) onUndelivered?.(item.id)
+          }
+        }
+      }
     }
-    this.rates.delete(addr)
+    for (const key of this.rates.keys()) {
+      if (key === addr || key.startsWith(prefix)) this.rates.delete(key)
+    }
   }
 
   clear() {
     this.pending.clear()
+    this.localDeliveries.clear()
     this.seen.clear()
     this.rates.clear()
   }
