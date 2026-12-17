@@ -13,7 +13,8 @@ use super::voice_mesh::{
     decode_peer_directory, encode_peer_directory, is_voice_media_packet, peer_identity_from_xonly,
 };
 use super::{
-    ControlOut, Inbox, MAX_MESH_PEERS, MAX_MESSAGE, MAX_PEERS, PORT, PeerInfo, Status,
+    ControlOut, HOST_RESTARTED_MSG, HOST_SILENCE_RECONNECT_SECS, Inbox, MAX_MESH_PEERS,
+    MAX_MESSAGE, MAX_PEERS, PORT, PeerInfo, Status, TYPE_REJOIN,
     world::{World, parse_peer},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -26,7 +27,7 @@ use rand::RngCore;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU16, Ordering},
+    atomic::{AtomicBool, AtomicU16, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -45,6 +46,9 @@ const ROSTER: u8 = 16;
 
 const AUTH_NONCE_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING_AUTH: usize = 64;
+const REJOIN_COOLDOWN: Duration = Duration::from_secs(1);
+const REJOIN_STALE: Duration = Duration::from_secs(5);
+const MAX_REJOIN_TRACKED: usize = 64;
 const ANNOUNCE_HEARTBEAT: Duration = Duration::from_secs(45);
 const ANNOUNCE_DEBOUNCE: Duration = Duration::from_millis(500);
 const SPEAKING_BADGE_TTL: Duration = Duration::from_millis(380);
@@ -54,6 +58,7 @@ pub(super) struct RoomOptions {
     pub max_players: Arc<AtomicU16>,
     pub keys: Option<Keys>,
     pub publisher: Option<Publisher>,
+    pub preserve_on_drop: Arc<AtomicBool>,
 }
 
 struct Peer {
@@ -137,6 +142,7 @@ pub(super) struct Room<'a> {
     next_id: u16,
     started: Instant,
     last_hello: Option<Instant>,
+    last_host_refresh: Option<Instant>,
     last_snapshot: Option<Instant>,
     world: Option<World>,
     last_dial: Option<Instant>,
@@ -148,9 +154,11 @@ pub(super) struct Room<'a> {
     own_peer_proof: Option<(Vec<u8>, Instant, u8)>,
     allowed: Option<AllowedPeers>,
     pending_auth: HashMap<[u8; 32], (String, Instant)>,
+    rejoin_sent: HashMap<[u8; 32], Instant>,
     last_auth_proof: Option<Vec<u8>>,
     client_roster: BTreeMap<u16, PeerInfo>,
     publisher: Option<Publisher>,
+    preserve_on_drop: Arc<AtomicBool>,
     last_announce: Option<Instant>,
     announce_dirty: Option<Instant>,
 }
@@ -209,6 +217,7 @@ impl<'a> Room<'a> {
             next_id: 1,
             started: Instant::now(),
             last_hello: None,
+            last_host_refresh: None,
             last_snapshot: None,
             world,
             last_dial: None,
@@ -220,9 +229,11 @@ impl<'a> Room<'a> {
             own_peer_proof: None,
             allowed,
             pending_auth: HashMap::new(),
+            rejoin_sent: HashMap::new(),
             last_auth_proof: None,
             client_roster: BTreeMap::new(),
             publisher: options.publisher,
+            preserve_on_drop: options.preserve_on_drop,
             last_announce: None,
             announce_dirty: None,
         }
@@ -463,6 +474,7 @@ impl<'a> Room<'a> {
     }
 
     async fn admit_host_peer(&mut self, key: PeerIdentity, pubkey: Option<String>) -> Result<()> {
+        self.rejoin_sent.remove(&key.pubkey_bytes());
         let existing = self
             .peers
             .iter()
@@ -954,10 +966,42 @@ impl<'a> Room<'a> {
             }
             return self.admit_host_peer(key, Some(pubkey)).await;
         }
-        let Some(index) = index else { return Ok(()) };
+        let Some(index) = index else {
+            if self.host.is_none()
+                && self.world.is_none()
+                && matches!(kind, PING | codec::DATA | codec::FRAGMENT | TYPE_CHAT)
+            {
+                let raw = key.pubkey_bytes();
+                let should_send = self
+                    .rejoin_sent
+                    .get(&raw)
+                    .is_none_or(|t| t.elapsed() >= REJOIN_COOLDOWN);
+                if should_send {
+                    if self.rejoin_sent.len() >= MAX_REJOIN_TRACKED {
+                        self.rejoin_sent.retain(|_, t| t.elapsed() <= REJOIN_STALE);
+                        if self.rejoin_sent.len() >= MAX_REJOIN_TRACKED
+                            && let Some(&oldest) = self
+                                .rejoin_sent
+                                .iter()
+                                .min_by_key(|(_, t)| **t)
+                                .map(|(k, _)| k)
+                        {
+                            self.rejoin_sent.remove(&oldest);
+                        }
+                    }
+                    self.rejoin_sent.insert(raw, Instant::now());
+                    self.control(key, TYPE_REJOIN, &[]).await;
+                }
+            }
+            return Ok(());
+        };
         self.peers[index].seen = Instant::now();
         match kind {
             LEAVE => self.remove(index).await?,
+            TYPE_REJOIN if self.host.is_some() && self.world.is_none() => {
+                self.peers.clear();
+                bail!("{HOST_RESTARTED_MSG}");
+            }
             PING => {
                 let echo = &body[..body.len().min(8)];
                 self.control(key, PONG, echo).await;
@@ -1524,6 +1568,9 @@ impl<'a> Room<'a> {
             self.status.send_modify(|s| s.max_players = current_max);
             self.announce_dirty = Some(Instant::now());
         }
+        if self.host.is_none() && self.world.is_none() {
+            self.rejoin_sent.retain(|_, t| t.elapsed() <= REJOIN_STALE);
+        }
         if self.host.is_none() && self.world.is_none() && self.publisher.is_some() {
             let dirty_ready = self
                 .announce_dirty
@@ -1580,6 +1627,15 @@ impl<'a> Room<'a> {
                 {
                     self.send_ping(0).await;
                 }
+                if self.world.is_none()
+                    && self.peers[0].seen.elapsed() >= Duration::from_secs(3)
+                    && self
+                        .last_host_refresh
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                {
+                    self.last_host_refresh = Some(Instant::now());
+                    let _ = self.endpoint.refresh_peer_paths(vec![host]).await;
+                }
             }
         } else if self.world.as_ref().is_none_or(|w| w.elected) {
             for i in 0..self.peers.len() {
@@ -1593,6 +1649,13 @@ impl<'a> Room<'a> {
         }
         for i in (0..self.peers.len()).rev() {
             let peer = &mut self.peers[i];
+            if self.host.is_some()
+                && self.world.is_none()
+                && peer.seen.elapsed() > Duration::from_secs(HOST_SILENCE_RECONNECT_SECS)
+            {
+                self.peers.clear();
+                bail!("{HOST_RESTARTED_MSG}");
+            }
             let timeout = match &self.world {
                 Some(w) if !w.elected => 12,
                 Some(_) if self.host.is_some() => 7,
@@ -1664,6 +1727,15 @@ impl<'a> Room<'a> {
     }
 
     pub async fn close(&mut self) {
+        let preserve_host = self.host.is_none()
+            && self.world.is_none()
+            && self.preserve_on_drop.load(Ordering::Relaxed);
+        if preserve_host {
+            // Preserve the persisted host session across app restart without
+            // kicking guests or marking the Nostr open listing ended.
+            self.publisher.take();
+            return;
+        }
         let now_ms = self.now_ms();
         let leave_acts = self.voice_mesh.close_packets(now_ms);
         self.execute_voice_actions(leave_acts).await;

@@ -1021,6 +1021,15 @@ mod tests {
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
+        struct HostResumeVector {
+            rejoin_type: u8,
+            session_ttl_ms: u64,
+            silence_reconnect_ms: u64,
+            tag_hex: String,
+            expected_rejoin_packet_hex: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Vectors {
             constants: Constants,
             valid_links: Vec<ValidLink>,
@@ -1032,6 +1041,7 @@ mod tests {
             session_chat: SessionChatVector,
             session_voice: SessionVoiceVector,
             voice_mesh: VoiceMeshVector,
+            host_resume: HostResumeVector,
         }
 
         let vectors: Vectors =
@@ -1100,6 +1110,7 @@ mod tests {
                 title: wire.title.clone(),
                 game_link: Some(wire.game_link.clone()),
                 keys: Some(Keys::generate()),
+                ..crate::net::HostOptions::default()
             },
             wire.peer.clone(),
             wire.secret.clone(),
@@ -1202,6 +1213,20 @@ mod tests {
             hex::encode(crate::net::voice_mesh::compute_room_tag(&m.tag_hex)),
             m.expected_room_tag8_hex
         );
+
+        let hr = &vectors.host_resume;
+        assert_eq!(crate::net::TYPE_REJOIN, hr.rejoin_type);
+        assert_eq!(
+            crate::net::host_session::HOST_SESSION_TTL_MS,
+            hr.session_ttl_ms
+        );
+        assert_eq!(
+            crate::net::HOST_SILENCE_RECONNECT_SECS * 1000,
+            hr.silence_reconnect_ms
+        );
+        let hr_tag: [u8; 16] = hex::decode(&hr.tag_hex).unwrap().try_into().unwrap();
+        let hr_pkt = crate::net::encode_rejoin_packet(&hr_tag);
+        assert_eq!(hex::encode(hr_pkt), hr.expected_rejoin_packet_hex);
     }
 
     #[test]

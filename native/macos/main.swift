@@ -836,6 +836,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       finish(error)
       return
     }
+    if activeMode.hasPrefix("#join=") && error == "Host restarted. Reconnecting…" {
+      switchMode(game, mode: activeMode)
+      return
+    }
     let failedMode = activeMode
     finish(nil)
     presentSessionIssue(game: game, reason: error, failedMode: failedMode)

@@ -298,6 +298,7 @@ fn host_enforces_max_players_and_exchanges_peer_proofs() {
             title: "Test".into(),
             game_link: None,
             keys: Some(host_keys.clone()),
+            ..HostOptions::default()
         },
         loopback_udp(&addr),
     )
@@ -561,4 +562,113 @@ fn browser_interop() {
             wait(|| session.status().role == 1 && session.status().connected);
         }
     }
+}
+
+#[test]
+fn restarted_host_keeps_invite_and_triggers_guest_rejoin_over_udp() {
+        fn loopback_udp(addr: &str) -> Config {
+            let mut config = base_config();
+            config.transports.udp = TransportInstances::Single(UdpConfig {
+                bind_addr: Some(addr.to_owned()),
+                public: Some(false),
+                accept_connections: Some(true),
+                advertise_on_nostr: Some(false),
+                ..Default::default()
+            });
+            config
+        }
+        let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let mut host1 = Session::start_host(
+            SEED,
+            HostOptions {
+                preserve_on_drop: true,
+                ..HostOptions::default()
+            },
+            loopback_udp(&addr),
+        )
+        .unwrap();
+        wait(|| host1.status().connected || host1.status().error.is_some());
+        assert_eq!(host1.status().error, None);
+        let link = host1.status().invite;
+        let creds = host1.host_credentials.clone().expect("host credentials");
+        let fips_secret: [u8; 32] = hex::decode(&creds.fips_secret_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let key = parse_invite(&link).unwrap().0;
+
+        let mut cfg1 = loopback_udp("127.0.0.1:0");
+        cfg1.peers
+            .push(PeerConfig::for_peer_with_address(key, "udp", addr.clone()));
+        let mut client1 = Session::start_join(&link, JoinOptions::default(), cfg1).unwrap();
+        wait(|| joined(&client1) && joined(&host1));
+        assert_eq!(next(&mut host1)[2], 1);
+        assert_eq!(next(&mut client1)[2], 1);
+
+        // Soft drop host1 (app restart): client1 must NOT receive LEAVE immediately.
+        drop(host1);
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(
+            client1.status().connected && client1.status().error.is_none(),
+            "soft host restart should not send TYPE_LEAVE"
+        );
+
+        // Host2 restarts with the exact same FIPS key and room secret.
+        let mut host2 = Session::start_host(
+            SEED,
+            HostOptions {
+                resume: Some(HostResumeCredentials {
+                    fips_secret_key: fips_secret,
+                    room_secret: creds.room_secret,
+                    anon_publisher_secret: None,
+                    started_at: creds.started_at,
+                }),
+                preserve_on_drop: true,
+                ..HostOptions::default()
+            },
+            loopback_udp(&addr),
+        )
+        .unwrap();
+        wait(|| host2.status().connected || host2.status().error.is_some());
+        assert_eq!(host2.status().invite, link);
+
+        // Existing client sends packets/pings -> restarted host replies with TYPE_REJOIN.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while client1.status().error.is_none() && Instant::now() < deadline {
+            let _ = client1.send(&payload(0, false, 7));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            client1.status().error.as_deref(),
+            Some(HOST_RESTARTED_MSG),
+            "client should receive HOST_RESTARTED_MSG from restarted host"
+        );
+        drop(client1);
+
+        // Client rejoins using the exact same invite link and exchanges game data.
+        let mut cfg2 = loopback_udp("127.0.0.1:0");
+        cfg2.peers
+            .push(PeerConfig::for_peer_with_address(key, "udp", addr));
+        let mut client2 = Session::start_join(&link, JoinOptions::default(), cfg2).unwrap();
+        wait(|| joined(&client2) && joined(&host2));
+        assert_eq!(next(&mut host2)[2], 1);
+        assert_eq!(next(&mut client2)[2], 1);
+        client2.send(&payload(0, false, 99)).unwrap();
+        assert_eq!(next(&mut host2), payload(1, false, 99));
+
+        // Explicit Stop hosting DOES send LEAVE and closes client2 promptly.
+        host2.stop_explicit();
+        drop(host2);
+        wait(|| client2.status().error.is_some());
+        assert!(
+            client2
+                .status()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Disconnected")),
+        );
 }

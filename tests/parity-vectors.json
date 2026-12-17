@@ -191,5 +191,12 @@
     "addrHex": "1111111111111111111111111111111111111111111111111111111111111111",
     "expectedPeerDirectoryHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a140003001111111111111111111111111111111111111111111111111111111111111111",
     "expectedRoomTag8Hex": "3498b08419231f48"
+  },
+  "hostResume": {
+    "rejoinType": 21,
+    "sessionTtlMs": 86400000,
+    "silenceReconnectMs": 6000,
+    "tagHex": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+    "expectedRejoinPacketHex": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b15"
   }
 }

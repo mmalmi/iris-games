@@ -1525,7 +1525,10 @@ fn main() -> Result<()> {
                     let _ = prev.player.save();
                     docked = false;
                 }
-                let mut join = if !next.mode.is_empty() {
+                let saved_dir = lib.settings.prefs.saves(&saves);
+                let mut join = if !next.mode.is_empty()
+                    || iris_games::net::host_session::has_saved(&saved_dir, &next.package.id)
+                {
                     iris_games::net::JoinOptions::for_settings(&lib.settings)
                 } else {
                     Default::default()
@@ -1769,13 +1772,20 @@ fn main() -> Result<()> {
                     && failed.multiplayer
                     && (failed.mode.starts_with("#join=") || failed.mode.starts_with("#world="))
                 {
-                    lib.report_session_issue(
-                        failed.id,
-                        failed.title,
-                        failed.link,
-                        failed.mode,
-                        err.to_string(),
-                    );
+                    if failed.mode.starts_with("#join=")
+                        && err.to_string() == iris_games::net::HOST_RESTARTED_MSG
+                        && let Ok(rejoined) = lib.relaunch(&failed.id, failed.mode.clone())
+                    {
+                        launch = Some(rejoined);
+                    } else {
+                        lib.report_session_issue(
+                            failed.id,
+                            failed.title,
+                            failed.link,
+                            failed.mode,
+                            err.to_string(),
+                        );
+                    }
                 } else {
                     lib.notice = format!("Game stopped. {err}");
                 }

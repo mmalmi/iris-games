@@ -4,7 +4,10 @@ use crate::{
     audio::Mixer,
     catalog,
     frame::{Frame, Texture},
-    net::{ChatMessage, HostOptions, JoinOptions, Session, Status, VoicePacket},
+    net::{
+        Access, ChatMessage, HostOptions, JoinOptions, Session, Status, VoicePacket,
+        host_session::{self, HOST_SESSION_TTL_MS, HostLease, StoredHostSession},
+    },
     package::Package,
     runtime::Runtime,
     store::Reader,
@@ -103,6 +106,8 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
 
 pub struct Player {
     package: Option<Package>,
+    package_id: String,
+    saves_dir: PathBuf,
     lazy_assets: BTreeMap<u32, Vec<u8>>,
     extra_storage: BTreeMap<[u8; 32], Vec<u8>>,
     extra_storage_bytes: usize,
@@ -110,6 +115,9 @@ pub struct Player {
     engine: Option<Runtime>,
     save_path: PathBuf,
     network: Option<Session>,
+    host_lease: Option<HostLease>,
+    host_record: Option<StoredHostSession>,
+    resumed_host_save: bool,
     seed: u32,
     multiplayer: bool,
     net_mode: String,
@@ -119,12 +127,37 @@ pub struct Player {
     dirty: bool,
     pub mixer: std::sync::Arc<std::sync::Mutex<Mixer>>,
 }
+
+fn build_host_record(
+    session: &Session,
+    access: Access,
+    max_players: u16,
+    seed: u32,
+    game_link: Option<String>,
+) -> Option<StoredHostSession> {
+    let creds = session.host_credentials.as_ref()?;
+    let now = host_session::now_ms().max(1);
+    Some(StoredHostSession {
+        fips_secret_key: creds.fips_secret_key.clone(),
+        room_secret: creds.room_secret.clone(),
+        access: access.as_str().to_owned(),
+        max_players: max_players.clamp(2, 64),
+        seed,
+        anon_publisher_secret: creds.anon_publisher_secret.clone(),
+        game_link,
+        started_at: creds.started_at,
+        updated_at: now,
+        expires_at: now.saturating_add(HOST_SESSION_TTL_MS),
+    })
+}
+
 impl Player {
     pub fn new(package: Package, saves: &Path, mode: &str) -> Result<Self> {
         Self::new_with(package, saves, mode, JoinOptions::default())
     }
     pub fn new_with(package: Package, saves: &Path, mode: &str, join: JoinOptions) -> Result<Self> {
-        let seed = rand::random();
+        let mut seed = rand::random();
+        let package_id = package.id.clone();
         let info = &package.manifest;
         let multiplayer = info.multiplayer;
         let net_mode = info.net_mode.clone();
@@ -134,8 +167,45 @@ impl Player {
             .unwrap_or(ceiling)
             .min(ceiling)
             .clamp(2, 64);
+        let mut host_lease = None;
+        let mut host_record = None;
+        let mut resumed_host_save = false;
         let network = if mode.is_empty() {
-            None
+            if multiplayer
+                && net_mode == "host"
+                && let Some(saved) =
+                    host_session::load(saves, &package_id, host_session::now_ms())
+                && let Some(access) = saved.parsed_access()
+                && (!access.requires_auth() || join.keys.is_some())
+                && let Some(lease) = HostLease::try_acquire(saves, &package_id)
+            {
+                seed = saved.seed;
+                let resumed_max = saved.max_players.clamp(2, max_players);
+                let link = join.game_link.clone().or_else(|| saved.game_link.clone());
+                let session = Session::host_with(
+                    seed,
+                    HostOptions {
+                        access,
+                        max_players: resumed_max,
+                        title: info.title.clone(),
+                        game_link: link.clone(),
+                        keys: join.keys,
+                        resume: saved.to_resume_credentials(),
+                        preserve_on_drop: true,
+                    },
+                )?;
+                if let Some(rec) =
+                    build_host_record(&session, access, resumed_max, seed, link)
+                {
+                    let _ = host_session::save(saves, &package_id, &rec);
+                    host_record = Some(rec);
+                }
+                host_lease = Some(lease);
+                resumed_host_save = true;
+                Some(session)
+            } else {
+                None
+            }
         } else {
             ensure!(multiplayer, "This game is single player");
             let elected = net_mode != "mesh";
@@ -148,31 +218,64 @@ impl Player {
             } else if net_mode != "host" {
                 Session::world_with((mode != "host").then_some(mode), elected, join)?
             } else if mode == "host" || mode == "host-open" {
-                Session::host_with(
+                let lease = HostLease::try_acquire(saves, &package_id);
+                let saved = lease
+                    .as_ref()
+                    .and_then(|_| host_session::load(saves, &package_id, host_session::now_ms()));
+                if let Some(ref s) = saved {
+                    seed = s.seed;
+                    resumed_host_save = true;
+                }
+                let access = if mode == "host-open" {
+                    Access::Open
+                } else {
+                    saved
+                        .as_ref()
+                        .and_then(StoredHostSession::parsed_access)
+                        .filter(|a| !a.requires_auth() || join.keys.is_some())
+                        .unwrap_or(Access::Link)
+                };
+                let effective_max = saved
+                    .as_ref()
+                    .map_or(max_players, |s| s.max_players.clamp(2, max_players));
+                let link = join
+                    .game_link
+                    .clone()
+                    .or_else(|| saved.as_ref().and_then(|s| s.game_link.clone()));
+                let session = Session::host_with(
                     seed,
                     HostOptions {
-                        access: if mode == "host-open" {
-                            crate::net::Access::Open
-                        } else {
-                            crate::net::Access::Link
-                        },
-                        max_players,
+                        access,
+                        max_players: effective_max,
                         title: info.title.clone(),
-                        game_link: join.game_link,
+                        game_link: link.clone(),
                         keys: join.keys,
+                        resume: saved.as_ref().and_then(StoredHostSession::to_resume_credentials),
+                        preserve_on_drop: lease.is_some(),
                     },
-                )?
+                )?;
+                if lease.is_some()
+                    && let Some(rec) =
+                        build_host_record(&session, access, effective_max, seed, link)
+                {
+                    let _ = host_session::save(saves, &package_id, &rec);
+                    host_record = Some(rec);
+                }
+                host_lease = lease;
+                session
             } else {
                 Session::join_with(mode, join)?
             })
         };
-        let save_path = saves.join(&package.id);
+        let save_path = saves.join(&package_id);
         let permissions = GamePermissions {
             networking: network.is_some(),
             ..GamePermissions::default()
         };
         let mut player = Self {
             package: Some(package),
+            package_id,
+            saves_dir: saves.to_path_buf(),
             lazy_assets: BTreeMap::new(),
             extra_storage: BTreeMap::new(),
             extra_storage_bytes: 0,
@@ -180,6 +283,9 @@ impl Player {
             engine: None,
             save_path,
             network,
+            host_lease,
+            host_record,
+            resumed_host_save,
             seed,
             multiplayer,
             net_mode,
@@ -209,18 +315,57 @@ impl Player {
         ensure!(self.network.is_none(), "Multiplayer is already active");
         options.max_players = options.max_players.clamp(2, self.max_players);
         self.save()?;
+        let lease = HostLease::try_acquire(&self.saves_dir, &self.package_id);
+        if lease.is_some()
+            && options.resume.is_none()
+            && let Some(saved) =
+                host_session::load(&self.saves_dir, &self.package_id, host_session::now_ms())
+        {
+            options.resume = saved.to_resume_credentials();
+        }
+        options.preserve_on_drop = lease.is_some();
+        let access = options.access;
+        let max_players = options.max_players;
+        let game_link = options.game_link.clone();
+        let session = Session::host_with(self.seed, options)?;
+        if lease.is_some()
+            && let Some(rec) =
+                build_host_record(&session, access, max_players, self.seed, game_link)
+        {
+            let _ = host_session::save(&self.saves_dir, &self.package_id, &rec);
+            self.host_record = Some(rec);
+            self.resumed_host_save = true;
+        }
+        self.host_lease = lease;
         self.permissions.networking = true;
-        self.network = Some(Session::host_with(self.seed, options)?);
+        self.network = Some(session);
+        let _ = self.save();
         Ok(())
     }
-    pub fn set_max_players(&self, limit: u16) -> Result<()> {
+    pub fn set_max_players(&mut self, limit: u16) -> Result<()> {
+        let clamped = limit.clamp(2, self.max_players);
         let net = self.network.as_ref().context("Multiplayer is not active")?;
-        net.set_max_players(limit.clamp(2, self.max_players));
+        net.set_max_players(clamped);
+        if let Some(rec) = self.host_record.as_mut() {
+            let now = host_session::now_ms().max(1);
+            rec.max_players = clamped;
+            rec.updated_at = now;
+            rec.expires_at = now.saturating_add(HOST_SESSION_TTL_MS);
+            let _ = host_session::save(&self.saves_dir, &self.package_id, rec);
+        }
         Ok(())
     }
     pub fn kick_peer(&self, peer_id: u16) -> Result<()> {
         let net = self.network.as_ref().context("Multiplayer is not active")?;
         net.kick_peer(peer_id)
+    }
+    fn clear_host_persistence(&mut self) {
+        if self.host_lease.is_some() || self.host_record.is_some() {
+            host_session::clear(&self.saves_dir, &self.package_id);
+            self.host_record = None;
+            self.host_lease = None;
+            self.resumed_host_save = false;
+        }
     }
     pub fn stop_host(&mut self) -> Result<()> {
         let Some(status) = self.status() else {
@@ -230,18 +375,35 @@ impl Player {
             !status.world && status.role == 1,
             "Only a host session can return to solo directly"
         );
+        if let Some(net) = &self.network {
+            net.stop_explicit();
+        }
         self.network = None;
+        self.clear_host_persistence();
         Ok(())
+    }
+    fn read_save_file(path: &Path) -> Result<Option<Vec<u8>>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let file = std::fs::File::open(path)?;
+        let mut data = vec![];
+        use std::io::Read;
+        file.take(4 * 1024 * 1024 + 1).read_to_end(&mut data)?;
+        ensure!(data.len() <= 4 * 1024 * 1024, "Oversized save");
+        Ok(Some(data))
     }
     fn start(&mut self, seed: u32, role: u32) -> Result<()> {
         // A shared room must not receive the player's local single-player save.
-        let save = if role == 0 && self.save_path.try_exists()? {
-            let file = std::fs::File::open(&self.save_path)?;
-            let mut data = vec![];
-            use std::io::Read;
-            file.take(4 * 1024 * 1024 + 1).read_to_end(&mut data)?;
-            ensure!(data.len() <= 4 * 1024 * 1024, "Oversized save");
-            Some(data)
+        // Only a solo game reads the private save; a resumed host session reads
+        // its own isolated `.host.save` file.
+        let save = if role == 0 {
+            Self::read_save_file(&self.save_path)?
+        } else if role == 1 && self.resumed_host_save {
+            Self::read_save_file(&host_session::host_save_path(
+                &self.saves_dir,
+                &self.package_id,
+            ))?
         } else {
             None
         };
@@ -266,7 +428,11 @@ impl Player {
     pub fn set_permissions(&mut self, permissions: GamePermissions) {
         self.permissions = permissions;
         if !permissions.networking {
+            if let Some(net) = &self.network {
+                net.stop_explicit();
+            }
             self.network = None;
+            self.clear_host_persistence();
         }
     }
 
@@ -526,8 +692,35 @@ impl Player {
         }
         Ok(())
     }
+    fn write_save_file(path: &Path, bytes: &[u8]) -> Result<()> {
+        let dir = path.parent().context("Missing save folder")?;
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(bytes)?;
+        file.persist(path)?;
+        Ok(())
+    }
     pub fn save(&mut self) -> Result<()> {
-        if self.network.is_some() || self.is_stepping() {
+        if self.is_stepping() {
+            return Ok(());
+        }
+        if self.network.is_some() {
+            if let Some(rec) = self.host_record.as_mut() {
+                let now = host_session::now_ms().max(1);
+                rec.updated_at = now;
+                rec.expires_at = now.saturating_add(HOST_SESSION_TTL_MS);
+                let _ = host_session::save(&self.saves_dir, &self.package_id, rec);
+                let data = match &mut self.engine {
+                    Some(w) => w.save()?,
+                    None => None,
+                };
+                if let Some(bytes) = data {
+                    let target = host_session::host_save_path(&self.saves_dir, &self.package_id);
+                    Self::write_save_file(&target, &bytes)?;
+                }
+                self.last_save = Instant::now();
+                self.dirty = false;
+            }
             return Ok(());
         }
         let data = match &mut self.engine {
@@ -535,11 +728,7 @@ impl Player {
             None => None,
         };
         if let Some(bytes) = data {
-            let dir = self.save_path.parent().context("Missing save folder")?;
-            std::fs::create_dir_all(dir)?;
-            let mut file = tempfile::NamedTempFile::new_in(dir)?;
-            file.write_all(&bytes)?;
-            file.persist(&self.save_path)?;
+            Self::write_save_file(&self.save_path, &bytes)?;
         }
         self.last_save = Instant::now();
         self.dirty = false;
@@ -758,6 +947,91 @@ mod tests {
         assert_eq!(f4.scene[0], 11);
         assert_eq!(f4.scene[1] & 0xffff, IO_STATUS_OK as u32);
         assert_eq!(f4.scene[2], 32);
+        Ok(())
+    }
+
+    #[test]
+    fn host_session_persists_key_seed_and_save_across_restart_and_clears_on_stop() -> Result<()> {
+        // Save buffer at 768 (4 bytes). On step, when role == 1 and save word is 0, write "HOST".
+        // Expose save word in scene[0] and init seed in scene[1].
+        let module = guest(
+            r#"(i32.store (i32.const 80) (i32.const 768))
+               (i32.store (i32.const 84) (i32.const 4))
+               (i32.store (i32.const 260) (local.get 0))"#,
+            r#"(if (i32.and (i32.eq (i32.load (i32.const 192)) (i32.const 1))
+                            (i32.eqz (i32.load (i32.const 768))))
+                 (then (i32.store (i32.const 768) (i32.const 0x54534f48))))
+               (i32.store (i32.const 256) (i32.load (i32.const 768)))"#,
+            r#"(func (export "load_save") (param i32) (result i32) i32.const 1)
+               (func (export "write_save") (result i32) i32.const 4)"#,
+        );
+        let files = BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"KeepHost","objective":"Test","multiplayer":true}"#
+                    .to_vec(),
+            ),
+            ("game.wasm".into(), module),
+        ]);
+        let saves = tempfile::tempdir()?;
+        let pkg1 = Package::from_files(files.clone())?;
+        let pkg_id = pkg1.id.clone();
+        let solo_save = saves.path().join(&pkg_id);
+        std::fs::write(&solo_save, b"solo")?;
+
+        let input = [0u8; 128];
+        let mut p1 = Player::new(pkg1, saves.path(), "")?;
+        p1.host_live()?;
+        let invite1 = p1.status().expect("hosting").invite;
+        let seed1 = p1.status().expect("hosting").seed;
+        p1.set_max_players(10)?;
+        p1.step(&input, 16.0)?;
+        p1.save()?;
+        // Solo save stays untouched; isolated host save & session files exist.
+        assert_eq!(std::fs::read(&solo_save)?, b"solo");
+        assert!(host_session::host_session_path(saves.path(), &pkg_id).exists());
+        assert_eq!(
+            std::fs::read(host_session::host_save_path(saves.path(), &pkg_id))?,
+            b"solo"
+        );
+
+        // App restart: drop p1 WITHOUT calling stop_host().
+        drop(p1);
+        assert!(host_session::has_saved(saves.path(), &pkg_id));
+
+        // Reopen game normally (mode == "") -> automatically resumes hosting with same invite, seed, cap.
+        let pkg2 = Package::from_files(files.clone())?;
+        let mut p2 = Player::new(pkg2, saves.path(), "")?;
+        let st2 = p2.status().expect("auto-resumed host");
+        assert_eq!(st2.role, 1);
+        assert_eq!(st2.invite, invite1);
+        assert_eq!(st2.seed, seed1);
+        assert_eq!(st2.max_players, 10);
+
+        // Concurrent second instance on the same saves dir cannot steal the active host lease.
+        let pkg_concurrent = Package::from_files(files.clone())?;
+        let p_concurrent = Player::new(pkg_concurrent, saves.path(), "")?;
+        assert!(
+            p_concurrent.status().is_none(),
+            "concurrent instance must not steal an active host lease"
+        );
+        drop(p_concurrent);
+
+        // Explicit Stop hosting clears persisted host session and host save, keeping solo save intact.
+        p2.stop_host()?;
+        assert!(!host_session::has_saved(saves.path(), &pkg_id));
+        assert!(!host_session::host_save_path(saves.path(), &pkg_id).exists());
+        assert_eq!(std::fs::read(&solo_save)?, b"solo");
+        drop(p2);
+
+        // Reopening after Stop hosting boots in solo mode, and hosting again creates a fresh invite.
+        let pkg3 = Package::from_files(files)?;
+        let mut p3 = Player::new(pkg3, saves.path(), "")?;
+        assert!(p3.status().is_none());
+        p3.host_live()?;
+        let invite3 = p3.status().expect("fresh host").invite;
+        assert_ne!(invite3, invite1);
+        p3.stop_host()?;
         Ok(())
     }
 }

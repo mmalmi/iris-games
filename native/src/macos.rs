@@ -111,7 +111,8 @@ unsafe extern "C" fn iris_open(
             pkg.id == expected,
             "Game files changed. Import the folder again."
         );
-        let keys = if !mode.is_empty()
+        let keys = if (!mode.is_empty()
+            || crate::net::host_session::has_saved(Path::new(saves), &pkg.id))
             && let Some(s) = unsafe { settings.as_ref() }
         {
             match s.signing_keys() {
@@ -371,6 +372,7 @@ unsafe extern "C" fn iris_host(
             title,
             game_link,
             keys,
+            ..HostOptions::default()
         })
     }))
 }

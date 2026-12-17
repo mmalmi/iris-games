@@ -7,6 +7,8 @@ export type PlayerStatePatch = {
   muted?: boolean
   toggleMute?: (() => void) | null
   sessionState?: PlayerSessionState
+  hosting?: boolean
+  gameId?: string
 }
 
 let activePlayerRunning = false

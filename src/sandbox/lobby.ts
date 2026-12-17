@@ -1,3 +1,4 @@
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays as relays } from '../relays.ts'
 import { publishPublicNostr, queryPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
@@ -58,6 +59,8 @@ export type SessionAnnouncementInput = {
 
 const FIPS_PEER_RE = /^0[23][0-9a-f]{64}$/
 const SECRET_RE = /^(?:[0-9a-f]{2}){16,32}$/
+const ANON_SK_RE = /^[0-9a-f]{64}$/
+const ZERO_ANON_SK = '0'.repeat(64)
 const GAME_KEY_RE = /^(?:[0-9a-f]{64}\/[a-z0-9][a-z0-9._-]{0,63}|nhash1[a-z0-9]{16,180})$/
 
 function singleTag(tags: string[][], key: string): string | undefined {
@@ -507,6 +510,7 @@ export class SessionPublisher {
   private input: Omit<SessionAnnouncementInput, 'players' | 'ended' | 'nowSec' | 'anonymous'>
   private signer: AuthSigner
   private anonymous: boolean
+  private anonSecretKey?: string
   private players = 1
   private timer?: ReturnType<typeof setInterval>
   private debounce?: ReturnType<typeof setTimeout>
@@ -515,6 +519,7 @@ export class SessionPublisher {
   constructor(
     input: Omit<SessionAnnouncementInput, 'players' | 'ended' | 'nowSec' | 'anonymous'>,
     signer?: AuthSigner,
+    options?: { anonSecretKey?: string },
   ) {
     this.input = input
     if (signer) {
@@ -524,7 +529,18 @@ export class SessionPublisher {
       if (input.access !== 'open') {
         throw Error('Sign in to host a follows or friends-of-friends session.')
       }
-      const sk = generateSecretKey()
+      let sk: Uint8Array | undefined
+      if (options?.anonSecretKey && ANON_SK_RE.test(options.anonSecretKey) && options.anonSecretKey !== ZERO_ANON_SK) {
+        try {
+          const candidate = hexToBytes(options.anonSecretKey)
+          getPublicKey(candidate)
+          sk = candidate
+        } catch {
+          sk = undefined
+        }
+      }
+      if (!sk) sk = generateSecretKey()
+      this.anonSecretKey = bytesToHex(sk)
       this.signer = {
         pubkey: getPublicKey(sk),
         signEvent: (draft) => finalizeEvent(draft, sk),
@@ -535,6 +551,10 @@ export class SessionPublisher {
 
   get hostPubkey() {
     return this.signer.pubkey
+  }
+
+  get anonSecretKeyHex(): string | undefined {
+    return this.anonSecretKey
   }
 
   async start(): Promise<void> {
@@ -562,6 +582,13 @@ export class SessionPublisher {
     this.debounce = setTimeout(() => {
       if (!this.stopped) void this.publish(false).catch(() => {})
     }, 500)
+  }
+
+  detach(): void {
+    if (this.stopped) return
+    this.stopped = true
+    clearInterval(this.timer)
+    clearTimeout(this.debounce)
   }
 
   async stop(): Promise<void> {

@@ -12,24 +12,36 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU16, Ordering},
+    atomic::{AtomicBool, AtomicU16, Ordering},
 };
 use tokio::sync::{mpsc, watch};
 
 pub mod announce;
 pub mod chat;
 mod codec;
+pub mod host_session;
 mod room;
 pub mod roster;
 pub mod voice;
 pub mod voice_mesh;
 mod world;
-pub use announce::{Access, HostOptions, JoinOptions};
+pub use announce::{Access, HostOptions, HostResumeCredentials, JoinOptions};
 pub use chat::ChatMessage;
 pub use voice::VoicePacket;
 use world::World;
 #[cfg(test)]
 mod tests;
+
+pub const TYPE_REJOIN: u8 = 21;
+pub const HOST_SILENCE_RECONNECT_SECS: u64 = 6;
+pub const HOST_RESTARTED_MSG: &str = "Host restarted. Reconnecting…";
+
+pub fn encode_rejoin_packet(tag: &[u8; 16]) -> [u8; 17] {
+    let mut out = [0u8; 17];
+    out[..16].copy_from_slice(tag);
+    out[16] = TYPE_REJOIN;
+    out
+}
 
 const PORT: u16 = 39514;
 const MAX_PEERS: usize = 63;
@@ -101,8 +113,18 @@ pub(crate) enum ControlOut {
     KickPeer(u16),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct HostCredentialsSnapshot {
+    pub fips_secret_key: String,
+    pub room_secret: String,
+    pub anon_publisher_secret: Option<String>,
+    pub started_at: u64,
+}
+
 pub struct Session {
     pub(crate) roster: roster::Roster,
+    pub(crate) host_credentials: Option<HostCredentialsSnapshot>,
+    preserve_on_drop: Arc<AtomicBool>,
     status: watch::Receiver<Status>,
     status_tx: watch::Sender<Status>,
     inbox: Arc<Mutex<Inbox>>,
@@ -215,6 +237,10 @@ impl Session {
         self.status_tx.send_modify(|s| s.max_players = clamped);
     }
 
+    pub fn stop_explicit(&self) {
+        self.preserve_on_drop.store(false, Ordering::Relaxed);
+    }
+
     fn start_world(
         identity: Identity,
         world: World,
@@ -251,6 +277,7 @@ impl Session {
             max_players: Arc::new(AtomicU16::new(max_players)),
             keys: options.keys,
             publisher: None,
+            preserve_on_drop: Arc::new(AtomicBool::new(false)),
         };
         Self::launch(
             identity,
@@ -259,6 +286,7 @@ impl Session {
             world.tag,
             Some(world),
             room_opts,
+            None,
             config,
         )
     }
@@ -275,14 +303,44 @@ impl Session {
         if options.access.requires_auth() && options.keys.is_none() {
             bail!("Sign in in Settings to host a follows or friends-of-friends session.");
         }
-        let identity = Identity::generate();
-        let mut secret_bytes = [0; 24];
-        rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
-        let secret = hex::encode(secret_bytes);
+        let identity = options
+            .resume
+            .as_ref()
+            .and_then(|r| Identity::from_secret_bytes(&r.fips_secret_key).ok())
+            .unwrap_or_else(Identity::generate);
+        let secret = options
+            .resume
+            .as_ref()
+            .map(|r| r.room_secret.as_str())
+            .filter(|s| {
+                (32..=64).contains(&s.len())
+                    && s.len().is_multiple_of(2)
+                    && s.bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let mut secret_bytes = [0; 24];
+                rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
+                hex::encode(secret_bytes)
+            });
         let peer_full = identity.pubkey_full().to_string();
         let token = crate::address::encode_join_token(&peer_full, &secret)?;
         let invite = format!("#join={token}");
         let publisher = announce::Publisher::new(&options, peer_full, secret.clone())?;
+        let started_at = publisher
+            .as_ref()
+            .map(announce::Publisher::started_at)
+            .or_else(|| options.resume.as_ref().map(|r| r.started_at).filter(|&t| t > 0))
+            .unwrap_or_else(|| nostr::Timestamp::now().as_secs());
+        let host_credentials = HostCredentialsSnapshot {
+            fips_secret_key: hex::encode(identity.keypair().secret_key().secret_bytes()),
+            room_secret: secret.clone(),
+            anon_publisher_secret: publisher
+                .as_ref()
+                .and_then(announce::Publisher::anon_secret_hex),
+            started_at,
+        };
         let digest = Sha256::digest(format!("iris-games/p2p/v1/{secret}"));
         let mut tag = [0; 16];
         tag.copy_from_slice(&digest[..16]);
@@ -316,8 +374,18 @@ impl Session {
             max_players: Arc::new(AtomicU16::new(max_players)),
             keys: options.keys,
             publisher,
+            preserve_on_drop: Arc::new(AtomicBool::new(options.preserve_on_drop)),
         };
-        Self::launch(identity, status, None, tag, None, room_opts, config)
+        Self::launch(
+            identity,
+            status,
+            None,
+            tag,
+            None,
+            room_opts,
+            Some(host_credentials),
+            config,
+        )
     }
 
     fn start_join(fragment: &str, options: JoinOptions, config: Config) -> Result<Self> {
@@ -351,6 +419,7 @@ impl Session {
             max_players: Arc::new(AtomicU16::new(64)),
             keys: options.keys,
             publisher: None,
+            preserve_on_drop: Arc::new(AtomicBool::new(false)),
         };
         Self::launch(
             identity,
@@ -359,10 +428,12 @@ impl Session {
             tag,
             None,
             room_opts,
+            None,
             config,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch(
         identity: Identity,
         initial: Status,
@@ -370,9 +441,11 @@ impl Session {
         tag: [u8; 16],
         world: Option<World>,
         room_opts: room::RoomOptions,
+        host_credentials: Option<HostCredentialsSnapshot>,
         config: Config,
     ) -> Result<Self> {
         let max_players = room_opts.max_players.clone();
+        let preserve_on_drop = room_opts.preserve_on_drop.clone();
         let local_secret = identity.keypair().secret_key().secret_bytes();
         let local_xonly = identity.pubkey_bytes();
         let local_full = identity.pubkey_full().to_string();
@@ -445,6 +518,8 @@ impl Session {
             })?;
         Ok(Self {
             roster,
+            host_credentials,
+            preserve_on_drop,
             status,
             status_tx,
             inbox,

@@ -15,6 +15,11 @@
     saveActiveSession,
     type ActiveSessionRecord,
   } from './active-session'
+  import {
+    HOST_SESSION_STORAGE_PREFIX,
+    clearStoredHostSession,
+    readStoredHostSession,
+  } from './sandbox/host-session'
   import { gameLibrary } from './entries'
   import type { GameInput, LaunchMeta, PreparedSandbox } from './game-import'
   import {
@@ -63,6 +68,8 @@
     muted: boolean
     toggleMute: (() => void) | null
     sessionState: PlayerSessionState
+    hosting?: boolean
+    gameId?: string
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     component: Component<any>
     props: Record<string, unknown>
@@ -92,7 +99,17 @@
   let updateError = $state('')
   let latestListing = $state.raw<Listing | null>(null)
   let updateAbort: AbortController | null = null
-  let savedSession = $state.raw<ActiveSessionRecord | null>(readActiveSession())
+
+  function readVerifiedActiveSession(): ActiveSessionRecord | null {
+    const session = readActiveSession()
+    if (session?.kind === 'host' && session.gameId && !readStoredHostSession(session.gameId)) {
+      clearActiveSession()
+      return null
+    }
+    return session
+  }
+
+  let savedSession = $state.raw<ActiveSessionRecord | null>(readVerifiedActiveSession())
   const showResumeDock = $derived(
     Boolean(!activePlayer && savedSession && isDockableMenuRoute(currentRoute)),
   )
@@ -121,7 +138,12 @@
 
   function persistActivePlayer(player: PlayerSpec | null) {
     if (!player || player.local || player.kind !== 'sandbox' || player.sessionState !== 'active') return
-    const saved = saveActiveSession({ url: player.url, title: player.title })
+    const saved = saveActiveSession({
+      url: player.url,
+      title: player.title,
+      kind: player.hosting ? 'host' : undefined,
+      gameId: player.gameId,
+    })
     if (saved) savedSession = saved
   }
 
@@ -131,7 +153,7 @@
   }
 
   function resumeSavedSession() {
-    const session = readActiveSession()
+    const session = readVerifiedActiveSession()
     if (!session) {
       savedSession = null
       return
@@ -140,6 +162,9 @@
   }
 
   function dismissSavedSession() {
+    if (savedSession?.kind === 'host' && savedSession.gameId) {
+      clearStoredHostSession(savedSession.gameId)
+    }
     clearSavedSession()
   }
 
@@ -161,7 +186,7 @@
       return
     }
     const timer = setTimeout(() => {
-      savedSession = readActiveSession()
+      savedSession = readVerifiedActiveSession()
     }, Math.min(remaining, 2_147_483_647))
     return () => clearTimeout(timer)
   })
@@ -731,6 +756,13 @@
       update({ sessionState: patch.sessionState })
       sessionChanged = true
     }
+    if (patch.hosting !== undefined && patch.hosting !== Boolean(next.hosting)) {
+      update({ hosting: patch.hosting })
+      sessionChanged = true
+    }
+    if (patch.gameId !== undefined && patch.gameId !== next.gameId) {
+      update({ gameId: patch.gameId })
+    }
     if (patch.url !== undefined && !next.local) {
       const resolved = isSameOriginUrl(patch.url, location.origin, location.href)
       if (resolved) {
@@ -826,12 +858,16 @@
       if (document.visibilityState === 'hidden') {
         persistActivePlayer(activePlayer)
       } else if (!activePlayer) {
-        savedSession = readActiveSession()
+        savedSession = readVerifiedActiveSession()
       }
     }
     const onStorage = (e: StorageEvent) => {
-      if (e.key === null || e.key === ACTIVE_SESSION_STORAGE_KEY) {
-        savedSession = readActiveSession()
+      if (
+        e.key === null ||
+        e.key === ACTIVE_SESSION_STORAGE_KEY ||
+        e.key.startsWith(HOST_SESSION_STORAGE_PREFIX)
+      ) {
+        savedSession = readVerifiedActiveSession()
       }
     }
     window.addEventListener('popstate', onPopstate)

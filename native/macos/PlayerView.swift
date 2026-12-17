@@ -345,6 +345,7 @@ final class PlayerView: NSView {
       return
     }
     player = p
+    online = !mode.isEmpty || currentStatus() != nil
     let clock = displayLink(target: self, selector: #selector(tick(_:)))
     display = clock
     clock.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)

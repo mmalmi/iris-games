@@ -9,6 +9,8 @@ import {
   PUBLIC_SOCIAL_ROOT,
 } from '../src/publisher-trust.ts'
 import { buildSessionEvent, selectSessions } from '../src/sandbox/lobby.ts'
+import { HOST_SESSION_TTL_MS } from '../src/sandbox/host-session.ts'
+import { HOST_SILENCE_RECONNECT_MS, TYPE_REJOIN, wrapPacket } from '../src/sandbox/net.ts'
 import {
   TYPE_CHAT,
   TYPE_CHAT_ACK,
@@ -106,6 +108,13 @@ interface ParityVectors {
     addrHex: string
     expectedPeerDirectoryHex: string
     expectedRoomTag8Hex: string
+  }
+  hostResume: {
+    rejoinType: number
+    sessionTtlMs: number
+    silenceReconnectMs: number
+    tagHex: string
+    expectedRejoinPacketHex: string
   }
 }
 
@@ -229,4 +238,12 @@ test('web session chat and voice wire formats match shared web/native parity vec
   assert.equal(dirDec.remove, false)
   assert.deepEqual(dirDec.entries, [{ peerId: m.peerId, addr: m.addrHex }])
   assert.equal(Buffer.from(computeRoomTag(m.tagHex)).toString('hex'), m.expectedRoomTag8Hex)
+
+  const hr = vectors.hostResume
+  assert.equal(TYPE_REJOIN, hr.rejoinType)
+  assert.equal(HOST_SESSION_TTL_MS, hr.sessionTtlMs)
+  assert.equal(HOST_SILENCE_RECONNECT_MS, hr.silenceReconnectMs)
+  const hrTag = Uint8Array.from(Buffer.from(hr.tagHex, 'hex'))
+  const hrPkt = wrapPacket(hrTag, TYPE_REJOIN)
+  assert.equal(Buffer.from(hrPkt).toString('hex'), hr.expectedRejoinPacketHex)
 })

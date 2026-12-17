@@ -177,13 +177,14 @@ unsafe extern "C" fn ig_open(
         );
         let link = game_link(root, id);
         let title = pkg.manifest.title.clone();
+        let saves = root.join("Saves");
         let options = JoinOptions {
             game_link: link.clone(),
-            keys: (!mode.is_empty())
+            keys: (!mode.is_empty() || crate::net::host_session::has_saved(&saves, id))
                 .then(crate::android_friends::signing_keys)
                 .flatten(),
         };
-        let player = Player::new_with(pkg, &root.join("Saves"), mode, options)?;
+        let player = Player::new_with(pkg, &saves, mode, options)?;
         let font = [
             "/system/fonts/Roboto-Regular.ttf",
             "/system/fonts/RobotoStatic-Regular.ttf",
@@ -240,6 +241,7 @@ unsafe extern "C" fn ig_host(game: *mut Game, action: *const c_char, limit: u16)
                     title: game.title.clone(),
                     game_link: game.link.clone(),
                     keys: crate::android_friends::signing_keys(),
+                    ..HostOptions::default()
                 })
             }
         }

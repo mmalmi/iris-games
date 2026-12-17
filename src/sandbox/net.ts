@@ -1,5 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2.js'
-import { bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js'
+import { bytesToHex, hexToBytes, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js'
 import type { FipsIdentity } from '@fips/core'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { isHexPubkey, type SessionAccess, type SessionAdmission } from '../publisher-trust.ts'
@@ -65,12 +65,23 @@ export type AuthSigner = {
   signEvent(draft: EventTemplate): Event | Promise<Event>
 }
 
+export type HostCredentials = {
+  fipsSecretKey: string
+  roomSecret: string
+}
+
+export type CloseOptions = {
+  sendLeave?: boolean
+}
+
 export type HostOptions = {
   access?: SessionAccess
   maxPlayers?: number
   maxConnections?: number
   signer?: AuthSigner
   checkPeer?: (guestPubkey: string) => SessionAdmission
+  fipsSecretKey?: string
+  roomSecret?: string
   createLink?: (onPacket: (fromAddr: string, data: Uint8Array) => void) => RawLink & { peerFull: string }
 }
 
@@ -128,7 +139,7 @@ export type NetSession = {
   getVoiceMetrics?(): SessionVoiceMeshMetrics | undefined
   getLinkStats?(): NetLinkStats
   kickPeer?(peerId: number): boolean
-  close(): void
+  close(options?: CloseOptions): void
 }
 
 export type NetCallbacks = {
@@ -140,6 +151,7 @@ export type NetCallbacks = {
   onChat?(msg: SessionChatMessage): void
   onChatDeliveryFailed?(id: string): void
   onVoice?(packet: SessionVoicePacket): void
+  onHostRestarted?(): void
 }
 
 const PORT = 39514
@@ -154,6 +166,7 @@ const MAX_SEEN_IDS = 8192
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
 export const PEER_TIMEOUT_MS = 14_000
+export const HOST_SILENCE_RECONNECT_MS = 6_000
 export const JOIN_SLOW_MS = 3_000
 export const JOIN_TIMEOUT_MS = 60_000
 const AUTH_NONCE_TTL_MS = 30_000
@@ -177,6 +190,14 @@ const TYPE_FRIEND_REQ = 13
 const TYPE_FRIEND_ACCEPT = 14
 const TYPE_PEER_LEFT = 15
 const TYPE_ROSTER = 16
+export const TYPE_REJOIN = 21
+
+const REJOIN_COOLDOWN_MS = 1000
+const REJOIN_STALE_MS = 5000
+const MAX_REJOIN_TRACKED = 64
+const SECRET_KEY_HEX_RE = /^[0-9a-f]{64}$/
+const ROOM_SECRET_HEX_RE = /^(?:[0-9a-f]{2}){16,32}$/
+const ZERO_SECRET_HEX = '0'.repeat(64)
 
 const MAX_SEEN_FRIEND_EVENTS = 256
 
@@ -674,15 +695,25 @@ export async function createFipsLink(
   onPacket: (fromAddr: string, data: Uint8Array) => void,
   signal: AbortSignal,
   maxConnections = MAX_PEERS,
+  secretKey?: Uint8Array,
 ): Promise<RawLink & { peerFull: string }> {
-  const [{ FipsNode, generateIdentity, toHex }, { WebSocketTransport }, { WebRtcTransport }] =
+  const [{ FipsNode, generateIdentity, identityFromSecretKey, toHex }, { WebSocketTransport }, { WebRtcTransport }] =
     await Promise.all([
       import('@fips/core'),
       import('@fips/transport-websocket'),
       import('@fips/transport-webrtc'),
     ])
 
-  const identity = await generateIdentity()
+  let identity: FipsIdentity
+  if (secretKey && secretKey.byteLength === 32) {
+    try {
+      identity = await identityFromSecretKey(secretKey.slice())
+    } catch {
+      identity = await generateIdentity()
+    }
+  } else {
+    identity = await generateIdentity()
+  }
   // identity.publicKey is already a 33-byte compressed secp256k1 key (66 hex chars: 02/03 + xOnly).
   // FipsNode peerId is the 32-byte x-only hex (64 chars).
   const peerFull = toHex(identity.publicKey)
@@ -922,6 +953,9 @@ export class SandboxNet implements NetSession {
   private hostProof?: Event
   private checkPeer?: (guestPubkey: string) => SessionAdmission
   private pendingAuth = new Map<string, { nonce: string; createdAt: number }>()
+  private rejoinSentAt = new Map<string, number>()
+  private hostFipsSecretKey?: string
+  private hostRoomSecret?: string
   private addrToPeer = new Map<
     string,
     { peerId: number; seen: number; pubkey?: string; proof?: Event; ping: PingTracker; direct?: boolean }
@@ -971,6 +1005,16 @@ export class SandboxNet implements NetSession {
 
   get isConnected() {
     return this.role === ROLE_HOST ? !this.closed && !!this.link : this.connected
+  }
+
+  getHostCredentials(): HostCredentials | undefined {
+    if (this.role !== ROLE_HOST || this.closed || !this.hostFipsSecretKey || !this.hostRoomSecret) {
+      return undefined
+    }
+    return {
+      fipsSecretKey: this.hostFipsSecretKey,
+      roomSecret: this.hostRoomSecret,
+    }
   }
 
   getConnectedPeers(): ConnectedPeer[] {
@@ -1275,7 +1319,16 @@ export class SandboxNet implements NetSession {
     this.hostProof = undefined
     this.checkPeer = options?.checkPeer
     this.callbacks.onStatus('connecting')
-    const secret = bytesToHex(randomBytes(24))
+    const secret =
+      options?.roomSecret && ROOM_SECRET_HEX_RE.test(options.roomSecret)
+        ? options.roomSecret
+        : bytesToHex(randomBytes(24))
+    const suppliedSecretKey =
+      options?.fipsSecretKey &&
+      SECRET_KEY_HEX_RE.test(options.fipsSecretKey) &&
+      options.fipsSecretKey !== ZERO_SECRET_HEX
+        ? hexToBytes(options.fipsSecretKey)
+        : undefined
     this.tag = roomTag(secret)
     this.tagHex = bytesToHex(this.tag)
 
@@ -1288,8 +1341,15 @@ export class SandboxNet implements NetSession {
           (from, data) => this.onPacket(from, data),
           this.abort.signal,
           maxConn,
+          suppliedSecretKey,
         )
     this.link = fips
+    this.hostRoomSecret = secret
+    this.hostFipsSecretKey = fips.identity
+      ? bytesToHex(fips.identity.secretKey)
+      : suppliedSecretKey
+        ? bytesToHex(suppliedSecretKey)
+        : undefined
     this.link.setDirectListener?.((addr, direct) => this.onDirectChange(addr, direct))
     this.initVoiceMesh(true, 0)
     if (this.hostSigner) {
@@ -1544,6 +1604,9 @@ export class SandboxNet implements NetSession {
       for (const [addr, challenge] of this.pendingAuth) {
         if (now - challenge.createdAt > AUTH_NONCE_TTL_MS) this.pendingAuth.delete(addr)
       }
+      for (const [addr, sentAt] of this.rejoinSentAt) {
+        if (now - sentAt > REJOIN_STALE_MS) this.rejoinSentAt.delete(addr)
+      }
       let removed = false
       let linkUpdated = false
       for (const [addr, peer] of this.addrToPeer) {
@@ -1580,6 +1643,11 @@ export class SandboxNet implements NetSession {
           this.link.send(this.hostAddr, this.lastAuthProof)
         }
       } else {
+        if (this.callbacks.onHostRestarted && now - this.lastHostSeen > HOST_SILENCE_RECONNECT_MS) {
+          this.close({ sendLeave: false })
+          this.callbacks.onHostRestarted()
+          return
+        }
         if (now - this.lastHostSeen > PEER_TIMEOUT_MS) {
           this.close()
           this.callbacks.onStatus('closed', 'Disconnected from host.')
@@ -1612,6 +1680,7 @@ export class SandboxNet implements NetSession {
   }
 
   private admitPeer(fromAddr: string, now: number, pubkey?: string) {
+    this.rejoinSentAt.delete(fromAddr)
     let peer = this.addrToPeer.get(fromAddr)
     let isNew = false
     if (!peer) {
@@ -1752,7 +1821,25 @@ export class SandboxNet implements NetSession {
       this.admitPeer(fromAddr, now, event.pubkey)
       return
     }
-    if (!peer) return
+    if (!peer) {
+      if (
+        type === TYPE_PING ||
+        type === TYPE_UNRELIABLE ||
+        type === TYPE_REL_FRAG ||
+        type === TYPE_CHAT
+      ) {
+        const last = this.rejoinSentAt.get(fromAddr) ?? -Infinity
+        if (now - last >= REJOIN_COOLDOWN_MS) {
+          if (this.rejoinSentAt.size >= MAX_REJOIN_TRACKED) {
+            const oldest = this.rejoinSentAt.keys().next().value
+            if (oldest !== undefined) this.rejoinSentAt.delete(oldest)
+          }
+          this.rejoinSentAt.set(fromAddr, now)
+          this.link?.send(fromAddr, wrapPacket(this.tag, TYPE_REJOIN))
+        }
+      }
+      return
+    }
     peer.seen = now
 
     if (type === TYPE_LEAVE) {
@@ -2053,6 +2140,14 @@ export class SandboxNet implements NetSession {
     } else if (type === TYPE_LEAVE) {
       this.close()
       this.callbacks.onStatus('closed', 'Host ended the session.')
+    } else if (type === TYPE_REJOIN) {
+      if (!this.connected) return
+      this.close({ sendLeave: false })
+      if (this.callbacks.onHostRestarted) {
+        this.callbacks.onHostRestarted()
+      } else {
+        this.callbacks.onStatus('closed', 'Host restarted.')
+      }
     } else if (type === TYPE_PING) {
       if (this.connected) {
         this.link?.send(this.hostAddr, wrapPacket(this.tag, TYPE_PONG, pongEchoBody(body)))
@@ -2190,7 +2285,7 @@ export class SandboxNet implements NetSession {
     return true
   }
 
-  close() {
+  close(options?: CloseOptions) {
     if (this.closed) return
     this.closed = true
     this.connected = false
@@ -2203,16 +2298,21 @@ export class SandboxNet implements NetSession {
     this.voicePeerIdToAddr.clear()
     this.voicePeerAddrs.clear()
     this.link?.setDirectListener?.(undefined)
+    const sendLeave = options?.sendLeave !== false
     if (this.link) {
-      const bye = wrapPacket(this.tag, TYPE_LEAVE)
-      if (this.role === ROLE_HOST) {
-        for (const addr of this.addrToPeer.keys()) this.link.send(addr, bye)
-      } else if (this.hostAddr) {
-        this.link.send(this.hostAddr, bye)
+      if (sendLeave) {
+        const bye = wrapPacket(this.tag, TYPE_LEAVE)
+        if (this.role === ROLE_HOST) {
+          for (const addr of this.addrToPeer.keys()) this.link.send(addr, bye)
+        } else if (this.hostAddr) {
+          this.link.send(this.hostAddr, bye)
+        }
       }
       this.link.close()
       this.link = undefined
     }
+    this.hostFipsSecretKey = undefined
+    this.hostRoomSecret = undefined
     this.hostPing = createPingTracker()
     this.hostDirect = undefined
     this.addrToPeer.clear()
@@ -2221,6 +2321,7 @@ export class SandboxNet implements NetSession {
     this.chatQueue.clear()
     this.emitPeersChanged()
     this.pendingAuth.clear()
+    this.rejoinSentAt.clear()
     this.lastAuthProof = undefined
     this.rejectJoin = undefined
   }

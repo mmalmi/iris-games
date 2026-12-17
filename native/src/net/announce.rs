@@ -65,12 +65,22 @@ impl Access {
 }
 
 #[derive(Clone, Debug)]
+pub struct HostResumeCredentials {
+    pub fips_secret_key: [u8; 32],
+    pub room_secret: String,
+    pub anon_publisher_secret: Option<[u8; 32]>,
+    pub started_at: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct HostOptions {
     pub access: Access,
     pub max_players: u16,
     pub title: String,
     pub game_link: Option<String>,
     pub keys: Option<Keys>,
+    pub resume: Option<HostResumeCredentials>,
+    pub preserve_on_drop: bool,
 }
 
 impl Default for HostOptions {
@@ -81,6 +91,8 @@ impl Default for HostOptions {
             title: String::new(),
             game_link: None,
             keys: None,
+            resume: None,
+            preserve_on_drop: false,
         }
     }
 }
@@ -445,7 +457,13 @@ impl Publisher {
                     options.access == Access::Open,
                     "Sign in in Settings to host a follows or friends-of-friends session."
                 );
-                (Keys::generate(), true)
+                let reused = options
+                    .resume
+                    .as_ref()
+                    .and_then(|r| r.anon_publisher_secret)
+                    .and_then(|bytes| nostr::SecretKey::from_slice(&bytes).ok())
+                    .map(Keys::new);
+                (reused.unwrap_or_else(Keys::generate), true)
             }
         };
         let Some(link) = options.game_link.as_deref().filter(|s| !s.is_empty()) else {
@@ -460,6 +478,12 @@ impl Publisher {
         };
         let game_key = format!("{}/{name}", author.to_hex());
         let game_query = format!("?game={}", addr.path());
+        let started_at = options
+            .resume
+            .as_ref()
+            .map(|r| r.started_at)
+            .filter(|&ts| ts > 0)
+            .unwrap_or_else(|| Timestamp::now().as_secs());
         Ok(Some(Self {
             keys,
             anonymous,
@@ -469,8 +493,17 @@ impl Publisher {
             game_query,
             peer,
             secret,
-            started_at: Timestamp::now().as_secs(),
+            started_at,
         }))
+    }
+
+    pub fn anon_secret_hex(&self) -> Option<String> {
+        self.anonymous
+            .then(|| self.keys.secret_key().to_secret_hex())
+    }
+
+    pub fn started_at(&self) -> u64 {
+        self.started_at
     }
 
     pub fn build_event(
@@ -636,6 +669,7 @@ mod tests {
             title: "Quake".into(),
             game_link: Some(format!("https://games.iris.to/{npub}/quake/play")),
             keys: None,
+            ..HostOptions::default()
         };
         let pub_ = Publisher::new(&opts, peer.clone(), secret.clone())
             .unwrap()

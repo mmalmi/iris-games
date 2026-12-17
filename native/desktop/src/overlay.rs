@@ -1919,6 +1919,7 @@ impl Game {
                     title: self.title.clone(),
                     game_link: (!self.link.is_empty()).then(|| self.link.clone()),
                     keys,
+                    ..iris_games::net::HostOptions::default()
                 })?;
                 self._sleep_guard = Some(crate::power::SleepGuard::acquire());
                 self.ui.show(Page::Multiplayer);

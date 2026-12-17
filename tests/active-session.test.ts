@@ -102,6 +102,27 @@ test('persists active sessions with per-kind expiry and clears expired or corrup
   assert.equal(activeSessionLabel(world.kind), 'Resume shared world')
   assert.ok(readActiveSession(storage, t0 + ACTIVE_SESSION_TTL_MS.solo + 1))
 
+  // Hosted sessions keep the 24h TTL, preserve gameId, and never masquerade as host on a #join= URL.
+  const hosted = saveActiveSession(
+    { url: samplePlay, title: 'Star Catch', kind: 'host', gameId: 'game-abc-123' },
+    storage,
+    t0,
+  )
+  assert.ok(hosted)
+  assert.equal(hosted.kind, 'host')
+  assert.equal(hosted.gameId, 'game-abc-123')
+  assert.equal(hosted.expiresAt, t0 + ACTIVE_SESSION_TTL_MS.host)
+  assert.equal(activeSessionLabel(hosted.kind), 'Resume hosting')
+  assert.deepEqual(readActiveSession(storage, t0 + 1000), hosted)
+
+  const joinNotHost = saveActiveSession(
+    { url: sampleJoin, title: 'Star Catch', kind: 'host', gameId: 'game-abc-123' },
+    storage,
+    t0,
+  )
+  assert.ok(joinNotHost)
+  assert.equal(joinNotHost.kind, 'join')
+
   // Tampered far-future expiresAt is clamped to the kind TTL.
   storage.setItem(
     ACTIVE_SESSION_STORAGE_KEY,

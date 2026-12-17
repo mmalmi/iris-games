@@ -703,6 +703,22 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         long handle = 0;
         try (Sound sound = new Sound()) {
             handle = Native.open(surface,getFilesDir().getAbsolutePath(),id,mode);
+            if (mode.isEmpty()) {
+                byte[] initialBytes = Native.status(handle, false);
+                String initial = initialBytes != null ? new String(initialBytes, StandardCharsets.UTF_8).trim() : "";
+                if (initial.startsWith("{")) {
+                    JSONObject initialInfo = new JSONObject(initial);
+                    if (initialInfo.optBoolean("hosting")) {
+                        mode = "host";
+                        runOnUiThread(() -> {
+                            refresh(initialInfo);
+                            syncVoice();
+                            updateHudOverlays();
+                            updatePacing();
+                        });
+                    }
+                }
+            }
             long previous = 0, lastStatus = 0;
             long lastChatSeq = 0;
             int[] voiceMeta = new int[3];
@@ -834,7 +850,13 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 }
             }
         } catch (Exception | LinkageError e) {
-            if (mode != null && (mode.startsWith("#join=") || mode.startsWith("#world="))) {
+            if (mode != null && mode.startsWith("#join=")
+                    && "Host restarted. Reconnecting…".equals(safeReason(e))) {
+                final String rejoinMode = mode;
+                runOnUiThread(() -> {
+                    if (!isDestroyed() && !isFinishing()) restartWithMode(rejoinMode);
+                });
+            } else if (mode != null && (mode.startsWith("#join=") || mode.startsWith("#world="))) {
                 sessionFailed(safeReason(e));
             } else {
                 failed("The game stopped. Check the game files or connection and try again.");

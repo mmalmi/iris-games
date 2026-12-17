@@ -59,6 +59,14 @@
   import ActivityMonitor, { type ActivitySnapshot } from './ActivityMonitor.svelte'
   import PermissionsModal from './PermissionsModal.svelte'
   import { getSharedGameExtraStorage } from './game-storage'
+  import {
+    acquireHostSessionLease,
+    clearStoredHostSession,
+    readStoredHostSession,
+    saveStoredHostSession,
+    type HostSessionLease,
+    type StoredHostSession,
+  } from './host-session'
   import { SandboxHostIo, type HostIoStats } from './host-io'
   import {
     DEFAULT_GAME_STORAGE_QUOTA_BYTES,
@@ -364,12 +372,15 @@
       : ready
         ? ('active' as const)
         : ('loading' as const)
+  $: isDirectHost = Boolean(!worldTarget && netRole === ROLE_HOST && netStatus === 'hosting')
   $: onPlayerState?.({
     title: bundle.spec.title,
     dockable: ready && sessionState === 'active',
     muted,
     toggleMute: !failure ? toggleMute : null,
     sessionState,
+    hosting: isDirectHost,
+    gameId: bundle.gameId,
   })
   $: if (minimized !== prevMinimized) {
     prevMinimized = minimized
@@ -663,8 +674,52 @@
     hostMaxPlayersCustomized = true
     if (net instanceof SandboxNet) net.setMaxPlayers(clamped)
     publisher?.setMaxPlayers(clamped)
+    persistCurrentHostSession()
   }
   let hostListed = false
+  let hostLease: HostSessionLease | null = null
+  let hostSessionStartedAt = 0
+  let hostAnonPublisherSecret: string | undefined = undefined
+  let pendingResumeHost: StoredHostSession | undefined = undefined
+  let unloading = false
+
+  function releaseHostLease() {
+    hostLease?.release()
+    hostLease = null
+  }
+
+  function persistCurrentHostSession() {
+    if (
+      worldTarget ||
+      !(net instanceof SandboxNet) ||
+      netRole !== ROLE_HOST ||
+      netStatus !== 'hosting' ||
+      !hostLease
+    ) {
+      return
+    }
+    const creds = net.getHostCredentials()
+    if (!creds) return
+    saveStoredHostSession(bundle.gameId, {
+      fipsSecretKey: creds.fipsSecretKey,
+      roomSecret: creds.roomSecret,
+      access: activeAccess,
+      maxPlayers: activeMaxPlayers,
+      seed: currentSeed,
+      ...(hostAnonPublisherSecret ? { anonPublisherSecret: hostAnonPublisherSecret } : {}),
+      startedAt: hostSessionStartedAt || Math.floor(Date.now() / 1000),
+    })
+  }
+
+  function clearCurrentHostSession() {
+    pendingResumeHost = undefined
+    hostSessionStartedAt = 0
+    hostAnonPublisherSecret = undefined
+    if (hostLease) {
+      clearStoredHostSession(bundle.gameId)
+      releaseHostLease()
+    }
+  }
   let hostBusyNote = ''
   let openSessionsList: OpenSession[] = []
   let loadingSessions = false
@@ -2161,6 +2216,7 @@
     peerNotifier.stop()
     closeSessionVoice()
     clearSessionChat()
+    clearCurrentHostSession()
     net?.close()
     void publisher?.stop()
     publisher = undefined
@@ -2328,7 +2384,11 @@
     }
   }
 
-  async function joinTargetNow(target: JoinTarget) {
+  async function joinTargetNow(
+    target: JoinTarget,
+    connectingLabel = 'Connecting to host…',
+    timeoutMs?: number,
+  ) {
     ensureNetworkingAllowedByUserAction()
     const attempt = ++joinSeq
     clearSlowJoin()
@@ -2337,6 +2397,7 @@
     const signal = joinAbort.signal
     hostAbort?.abort()
     worldAbort?.abort()
+    clearCurrentHostSession()
     pendingJoinTarget = target
     lastJoinTarget = target
     pendingWorldTarget = undefined
@@ -2346,7 +2407,7 @@
     failure = ''
     ready = false
     stopRuntime()
-    loadLabel = 'Connecting to host…'
+    loadLabel = connectingLabel
     loadPercent = undefined
     slowJoinTimer = setTimeout(() => {
       slowJoinTimer = undefined
@@ -2399,6 +2460,10 @@
       onChat: handleIncomingSessionChat,
       onChatDeliveryFailed: handleChatDeliveryFailed,
       onVoice: handleIncomingSessionVoice,
+      onHostRestarted() {
+        if (attempt !== joinSeq || net !== clientNet || cancelled) return
+        void joinTargetNow(target, 'Host restarted — reconnecting…', 10_000)
+      },
     })
     net = clientNet
     try {
@@ -2408,7 +2473,10 @@
         sessionViewerPubkey = signer.pubkey
         setViewer(signer.pubkey)
       }
-      const { seed } = await clientNet.join(target, { signer })
+      const { seed } = await clientNet.join(target, {
+        signer,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      })
       if (signal.aborted || attempt !== joinSeq || cancelled) return
       clearSlowJoin()
       pendingJoinTarget = undefined
@@ -2477,6 +2545,7 @@
     const prevNet = net
     net = undefined
     prevNet?.close()
+    clearCurrentHostSession()
     pendingJoinTarget = undefined
     lastJoinTarget = undefined
     pendingWorldTarget = undefined
@@ -2546,6 +2615,7 @@
     const prevNet = net
     net = undefined
     prevNet?.close()
+    clearCurrentHostSession()
     pendingJoinTarget = undefined
     lastJoinTarget = undefined
     pendingWorldTarget = undefined
@@ -2580,9 +2650,13 @@
     })
   }
 
-  async function startHosting(): Promise<boolean> {
+  async function startHosting(resume?: StoredHostSession): Promise<boolean> {
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return false
-    ensureNetworkingAllowedByUserAction()
+    if (resume) {
+      if (!gamePermissions.networking) return false
+    } else {
+      ensureNetworkingAllowedByUserAction()
+    }
     joinSeq += 1
     clearSlowJoin()
     joinAbort?.abort()
@@ -2597,8 +2671,14 @@
     hostAbort?.abort()
     hostAbort = new AbortController()
     const signal = hostAbort.signal
-    const chosenAccess = hostAccess
-    const chosenMaxPlayers = clampHostMaxPlayers(hostMaxPlayers)
+    const reused = resume ?? pendingResumeHost
+    if (resume) {
+      hostAccess = resume.access
+      hostMaxPlayers = clampHostMaxPlayers(resume.maxPlayers)
+      hostMaxPlayersCustomized = true
+    }
+    const chosenAccess = resume ? resume.access : hostAccess
+    const chosenMaxPlayers = clampHostMaxPlayers(resume ? resume.maxPlayers : hostMaxPlayers)
     const needsNostr = chosenAccess === 'follows' || chosenAccess === 'fof'
 
     let signer: AuthSigner | undefined
@@ -2637,6 +2717,15 @@
       setViewer(signer.pubkey)
     }
 
+    if (!hostLease) {
+      hostLease = await acquireHostSessionLease(bundle.gameId)
+      if (signal.aborted || cancelled) {
+        releaseHostLease()
+        return false
+      }
+    }
+    const credentials = hostLease ? reused : undefined
+
     peerNotifier.stop()
     closeSessionVoice()
     clearSessionChat()
@@ -2644,6 +2733,7 @@
     await publisher?.stop()
     publisher = undefined
     hostListed = false
+    hostAnonPublisherSecret = undefined
     connectedPeers = []
     netLinkStats = {}
     resetSessionFriends()
@@ -2678,7 +2768,12 @@
         maxConnections: Math.max(1, gameMaxPlayers - 1),
         signer,
         checkPeer,
+        fipsSecretKey: credentials?.fipsSecretKey,
+        roomSecret: credentials?.roomSecret,
       })
+      const startedAt = credentials?.startedAt ?? Math.floor(Date.now() / 1000)
+      hostSessionStartedAt = startedAt
+      pendingResumeHost = undefined
       inviteUrl = buildInvite(target)
       if (chosenAccess !== 'link') {
         const gameKey = sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
@@ -2695,10 +2790,14 @@
                 maxPlayers: chosenMaxPlayers,
                 peer: target.peer,
                 secret: target.secret,
-                startedAt: Math.floor(Date.now() / 1000),
+                startedAt,
               },
               signer,
+              credentials?.anonPublisherSecret
+                ? { anonSecretKey: credentials.anonPublisherSecret }
+                : undefined,
             )
+            hostAnonPublisherSecret = publisher.anonSecretKeyHex
             await publisher.start()
             hostListed = true
           } catch {
@@ -2708,17 +2807,21 @@
           }
         }
       }
+      persistCurrentHostSession()
       hostBusyNote = ''
       flash(
-        chosenAccess === 'link'
-          ? 'Hosting multiplayer.'
-          : `Hosting ${accessLabel(chosenAccess).toLowerCase()} session.`,
+        resume
+          ? 'Resumed hosting.'
+          : chosenAccess === 'link'
+            ? 'Hosting multiplayer.'
+            : `Hosting ${accessLabel(chosenAccess).toLowerCase()} session.`,
       )
       return true
     } catch (err) {
       peerNotifier.stop()
       closeSessionVoice()
       setPttHeld(false)
+      releaseHostLease()
       net?.close()
       net = undefined
       netRole = ROLE_SOLO
@@ -2743,6 +2846,7 @@
     peerNotifier.stop()
     closeSessionVoice()
     clearSessionChat()
+    clearCurrentHostSession()
     net?.close()
     net = undefined
     const wasWorld = Boolean(worldTarget)
@@ -3770,11 +3874,47 @@
             snapshotSave = await hashtreeSaves.readByHash(saveHash, createBlossomAdapter())
             if (cancelled) return
           }
-          loadLabel = 'Generating world…'
-          loadPercent = 75
-          const defaultSeed = 1337
-          await bootRuntime(defaultSeed, ROLE_SOLO, snapshotSave)
-          if (snapshotSave) flash('Loaded world snapshot.')
+          const savedHost =
+            bundle.spec.multiplayer && !saveHash && gamePermissions.networking
+              ? readStoredHostSession(bundle.gameId)
+              : null
+          let resumedLease: HostSessionLease | null = null
+          if (savedHost) {
+            resumedLease = await acquireHostSessionLease(bundle.gameId)
+            if (!resumedLease && !cancelled) {
+              // Brief retry in case the reloading tab's Web Lock release is still settling.
+              await new Promise((r) => setTimeout(r, 120))
+              if (!cancelled) resumedLease = await acquireHostSessionLease(bundle.gameId)
+            }
+          }
+          if (cancelled) {
+            resumedLease?.release()
+            return
+          }
+          if (savedHost && resumedLease) {
+            hostLease = resumedLease
+            loadLabel = 'Resuming hosted session…'
+            loadPercent = 75
+            netRole = ROLE_HOST
+            await bootRuntime(savedHost.seed || 1337, ROLE_HOST)
+            if (cancelled) {
+              releaseHostLease()
+              return
+            }
+            const resumed = await startHosting(savedHost)
+            if (cancelled) return
+            if (!resumed) {
+              pendingResumeHost = savedHost
+              netRole = ROLE_SOLO
+              releaseHostLease()
+            }
+          } else {
+            loadLabel = 'Generating world…'
+            loadPercent = 75
+            const defaultSeed = 1337
+            await bootRuntime(defaultSeed, ROLE_SOLO, snapshotSave)
+            if (snapshotSave) flash('Loaded world snapshot.')
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -3829,6 +3969,7 @@
       }
       if (document.visibilityState === 'hidden' && !pendingRestore) {
         setPttHeld(false)
+        persistCurrentHostSession()
         if (worldStore && worldTarget) {
           void persistWorldCheckpoint()
         } else if (netRole !== ROLE_CLIENT) {
@@ -3839,6 +3980,9 @@
       }
     }
     const onPageHide = () => {
+      unloading = true
+      const preserveHost = Boolean(!worldTarget && netRole === ROLE_HOST && netStatus === 'hosting')
+      if (preserveHost) persistCurrentHostSession()
       if (!pendingRestore) {
         if (worldStore && worldTarget) {
           void persistWorldCheckpoint()
@@ -3851,8 +3995,14 @@
       peerNotifier.stop()
       closeSessionVoice()
       setPttHeld(false)
-      net?.close()
-      void publisher?.stop()
+      if (preserveHost) {
+        net?.close({ sendLeave: false })
+        publisher?.detach()
+      } else {
+        net?.close()
+        void publisher?.stop()
+      }
+      releaseHostLease()
     }
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
@@ -3887,7 +4037,13 @@
       hostAbort?.abort()
       joinAbort?.abort()
       worldAbort?.abort()
-      void publisher?.stop()
+      if (unloading) {
+        publisher?.detach()
+        releaseHostLease()
+      } else {
+        void publisher?.stop()
+        clearCurrentHostSession()
+      }
       void syncEscapeKeyboardLock(false)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
@@ -3904,7 +4060,7 @@
       peerNotifier.stop()
       closeSessionVoice()
       setPttHeld(false)
-      net?.close()
+      net?.close(unloading ? { sendLeave: false } : undefined)
       pendingRestore?.stop()
       runtime?.stop()
       renderer?.dispose()

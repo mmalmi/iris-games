@@ -3,11 +3,12 @@ import { GAMES_ORIGIN, classifyRoute, isCreatePath } from './router.ts'
 
 export const ACTIVE_SESSION_STORAGE_KEY = 'iris-games.activeSession.v1'
 
-export type ActiveSessionKind = 'solo' | 'join' | 'world'
+export type ActiveSessionKind = 'solo' | 'host' | 'join' | 'world'
 
 export const ACTIVE_SESSION_TTL_MS: Record<ActiveSessionKind, number> = {
   join: 30 * 60 * 1000,
   solo: 2 * 60 * 60 * 1000,
+  host: 24 * 60 * 60 * 1000,
   world: 24 * 60 * 60 * 1000,
 }
 
@@ -15,6 +16,7 @@ export type ActiveSessionRecord = {
   url: string
   title: string
   kind: ActiveSessionKind
+  gameId?: string
   updatedAt: number
   expiresAt: number
 }
@@ -24,6 +26,15 @@ export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 const WORLD_SECRET_RE = /^[0-9a-f]{32,64}$/
 const MAX_URL_LEN = 1024
 const MAX_TITLE_LEN = 80
+const MAX_GAME_ID_LEN = 200
+
+function cleanGameId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || trimmed !== value || trimmed.length > MAX_GAME_ID_LEN) return undefined
+  if (/[\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(trimmed)) return undefined
+  return trimmed
+}
 
 function defaultStorage(): StorageLike | null {
   try {
@@ -97,24 +108,29 @@ export function normalizeActiveSessionTarget(
 
 export function activeSessionLabel(kind: ActiveSessionKind): string {
   if (kind === 'world') return 'Resume shared world'
+  if (kind === 'host') return 'Resume hosting'
   if (kind === 'join') return 'Resume multiplayer'
   return 'Resume game'
 }
 
 export function saveActiveSession(
-  input: { url: string; title: string },
+  input: { url: string; title: string; kind?: ActiveSessionKind; gameId?: string },
   storage: StorageLike | null = defaultStorage(),
   now = Date.now(),
 ): ActiveSessionRecord | null {
   if (!Number.isFinite(now) || now <= 0) return null
   const normalized = normalizeActiveSessionTarget(input.url)
   if (!normalized) return null
+  const kind: ActiveSessionKind =
+    normalized.kind === 'solo' && input.kind === 'host' ? 'host' : normalized.kind
+  const gameId = cleanGameId(input.gameId)
   const record: ActiveSessionRecord = {
     url: normalized.url,
     title: cleanTitle(input.title),
-    kind: normalized.kind,
+    kind,
+    ...(gameId ? { gameId } : {}),
     updatedAt: Math.floor(now),
-    expiresAt: Math.floor(now) + ACTIVE_SESSION_TTL_MS[normalized.kind],
+    expiresAt: Math.floor(now) + ACTIVE_SESSION_TTL_MS[kind],
   }
   try {
     storage?.setItem(ACTIVE_SESSION_STORAGE_KEY, JSON.stringify(record))
@@ -175,8 +191,11 @@ export function readActiveSession(
     clearActiveSession(storage)
     return null
   }
+  const kind: ActiveSessionKind =
+    normalized.kind === 'solo' && row.kind === 'host' ? 'host' : normalized.kind
+  const gameId = cleanGameId(row.gameId)
 
-  const ttl = ACTIVE_SESSION_TTL_MS[normalized.kind]
+  const ttl = ACTIVE_SESSION_TTL_MS[kind]
   const maxExpiresAt = Math.min(row.updatedAt + ttl, now + ttl)
   const expiresAt = Math.min(row.expiresAt, maxExpiresAt)
   if (expiresAt <= now) {
@@ -187,7 +206,8 @@ export function readActiveSession(
   return {
     url: normalized.url,
     title: cleanTitle(row.title),
-    kind: normalized.kind,
+    kind,
+    ...(gameId ? { gameId } : {}),
     updatedAt: Math.floor(row.updatedAt),
     expiresAt: Math.floor(expiresAt),
   }
