@@ -217,6 +217,10 @@ impl Player {
         net.set_max_players(limit.clamp(2, self.max_players));
         Ok(())
     }
+    pub fn kick_peer(&self, peer_id: u16) -> Result<()> {
+        let net = self.network.as_ref().context("Multiplayer is not active")?;
+        net.kick_peer(peer_id)
+    }
     pub fn stop_host(&mut self) -> Result<()> {
         let Some(status) = self.status() else {
             return Ok(());

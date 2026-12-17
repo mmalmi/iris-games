@@ -1567,6 +1567,20 @@
     unmutedPeerPubkeys = nextUnmutedPks
   }
 
+  $: canKickPeers = net instanceof SandboxNet && netRole === ROLE_HOST && !worldTarget
+
+  function kickPeer(peerId: number) {
+    if (!canKickPeers || peerId <= 0) return
+    if (!net?.kickPeer?.(peerId)) return
+    voiceEngine?.dropPeer?.(peerId)
+    if (speakingPeers.has(peerId)) {
+      const nextSpeaking = new Set(speakingPeers)
+      nextSpeaking.delete(peerId)
+      speakingPeers = nextSpeaking
+    }
+    flash('Player disconnected.')
+  }
+
   function handleIncomingSessionVoice(packet: SessionVoicePacket) {
     if (!voiceListen || !inMultiplayer) return
     const peerPubkey = connectedPeers.find((p) => p.peerId === packet.peerId)?.pubkey
@@ -3957,6 +3971,18 @@
           <Icon name={peerMuted ? 'muted' : 'sound'} size={15} />
         </button>
       {/if}
+      {#if canKickPeers && p.peerId > 0}
+        <button
+          type="button"
+          class="mini-btn peer-kick-btn"
+          data-testid="overlay-kick-player"
+          aria-label="Kick player"
+          title="Disconnect player from session"
+          onclick={() => kickPeer(p.peerId)}
+        >
+          Kick
+        </button>
+      {/if}
     </div>
   {/each}
   {#each connectedPeers.filter((p) => !p.pubkey) as p (p.peerId)}
@@ -3968,6 +3994,7 @@
       unmutedPeerIds,
       unmutedPeerPubkeys,
       $publisherDirectory,
+      autoMuteOvermuted,
     )}
     {@const peerSpeaking = !peerMuted && speakingPeers.has(p.peerId)}
     <div
@@ -4003,6 +4030,18 @@
       >
         <Icon name={peerMuted ? 'muted' : 'sound'} size={15} />
       </button>
+      {#if canKickPeers && p.peerId > 0}
+        <button
+          type="button"
+          class="mini-btn peer-kick-btn"
+          data-testid="overlay-kick-player"
+          aria-label="Kick player"
+          title="Disconnect player from session"
+          onclick={() => kickPeer(p.peerId)}
+        >
+          Kick
+        </button>
+      {/if}
     </div>
   {/each}
   {#if netPeers > connectedPeers.length}
@@ -4418,6 +4457,7 @@
               unmutedPeerIds,
               unmutedPeerPubkeys,
               $publisherDirectory,
+              autoMuteOvermuted,
             )}
             {@const peerSpeaking = !peerMuted && speakingPeers.has(p.peerId)}
             <div class="roster-row">
@@ -5796,7 +5836,16 @@
     background: #f8717126;
     color: #fca5a5;
   }
-  .overlay-player-row.muted-player > :not(.peer-mute-btn),
+  .peer-kick-btn {
+    border-color: #f8717140;
+    color: #fca5a5;
+  }
+  .peer-kick-btn:hover {
+    border-color: #f8717188;
+    background: #f8717126;
+    color: #fecaca;
+  }
+  .overlay-player-row.muted-player > :not(.peer-mute-btn):not(.peer-kick-btn),
   .roster-player.muted-player {
     opacity: 0.65;
   }

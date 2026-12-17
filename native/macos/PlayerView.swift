@@ -456,6 +456,12 @@ final class PlayerView: NSView {
     let limit = UInt16(max(2, min(64, maxPlayers)))
     return iris_set_max_players(player, limit).map(takeString)
   }
+  func kickPeer(_ peerId: Int) -> String? {
+    guard let player, peerId > 0, peerId <= Int(UInt16.max) else { return nil }
+    if let failure = iris_kick_peer(player, UInt16(peerId)) { return takeString(failure) }
+    if let status = currentStatus() { onStatus?(status) }
+    return nil
+  }
   func stopHosting() -> String? {
     guard let player else { return nil }
     if let failure = iris_disconnect(player) { return takeString(failure) }

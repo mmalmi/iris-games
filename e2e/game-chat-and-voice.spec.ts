@@ -639,3 +639,63 @@ test('touch viewport shows HUD chat and live touch mic indicator pill', async ({
     await seed.close()
   }
 })
+
+test('host can kick a player from the Shift+Tab players list while guests cannot', async ({ browser, baseURL }) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const game = await buildPublishedWasmGame({
+    name: 'kick-arena',
+    title: 'Kick Arena',
+    description: 'Host kick verification.',
+    multiplayer: true,
+    maxPlayers: 4,
+  })
+  const relay = createInMemoryRelay([game.listingEvent])
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
+  try {
+    await Promise.all([
+      wireGameContext(hostCtx, game, seed.url, relay),
+      wireGameContext(guestCtx, game, seed.url, relay),
+    ])
+    const host = await hostCtx.newPage()
+    const guest = await guestCtx.newPage()
+
+    await host.goto(baseURL + game.playPath)
+    await expect(host.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+    await host.keyboard.press('Shift+Tab')
+    await button(host, 'Multiplayer').click()
+    await button(host, 'Host online').click()
+    const inviteInput = host.getByLabel('Invite link')
+    await expect(inviteInput).toBeVisible({ timeout: 15_000 })
+    const inviteHref = await inviteInput.inputValue()
+    await host.keyboard.press('Escape')
+    await expect(inviteInput).toBeHidden()
+
+    await guest.goto(inviteHref)
+    await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+
+    // Guest opens Shift+Tab overlay -> sees Host row and Mute, but never Kick.
+    await guest.keyboard.press('Shift+Tab')
+    const guestPlayers = guest.locator('.overlay-players-list')
+    await expect(guestPlayers.getByTestId('overlay-player-row')).toHaveCount(1, { timeout: 10_000 })
+    await expect(guestPlayers.getByTestId('overlay-kick-player')).toHaveCount(0)
+    await guest.keyboard.press('Escape')
+
+    // Host opens Shift+Tab overlay -> kicks the guest cleanly.
+    await host.keyboard.press('Shift+Tab')
+    const hostPlayers = host.locator('.overlay-players-list')
+    await expect(hostPlayers.getByTestId('overlay-player-row')).toHaveCount(1, { timeout: 10_000 })
+    const kickBtn = hostPlayers.getByTestId('overlay-kick-player')
+    await expect(kickBtn).toBeVisible()
+    await kickBtn.click()
+
+    // Guest is removed on host (which stays hosting) and immediately disconnected on guest.
+    await expect(hostPlayers.getByTestId('overlay-player-row')).toHaveCount(0, { timeout: 10_000 })
+    await expect(host.locator('canvas[data-sandbox]')).toHaveAttribute('data-net', 'hosting')
+    await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-net', 'closed', { timeout: 10_000 })
+  } finally {
+    await hostCtx.close()
+    await guestCtx.close()
+    await seed.close()
+  }
+})

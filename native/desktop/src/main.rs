@@ -1220,6 +1220,13 @@ fn main() -> Result<()> {
                                     voice.drop_peer(peer_id);
                                 }
                             }
+                            Action::KickPeer(peer_id) => {
+                                voice.drop_peer(peer_id);
+                                match g.player.kick_peer(peer_id) {
+                                    Ok(()) => g.ui.toast("Player disconnected."),
+                                    Err(err) => g.ui.toast(err.to_string()),
+                                }
+                            }
                             Action::VoiceSpeak => {
                                 let turning_on = !lib.settings.prefs.voice_speak;
                                 if let Err(err) = lib.settings.apply("voice_speak") {
@@ -1309,6 +1316,13 @@ fn main() -> Result<()> {
                                     .toggle_mute_peer(peer_id, lib.settings.prefs.auto_mute_overmuted)
                                 {
                                     voice.drop_peer(peer_id);
+                                }
+                            }
+                            Action::KickPeer(peer_id) => {
+                                voice.drop_peer(peer_id);
+                                match g.player.kick_peer(peer_id) {
+                                    Ok(()) => g.ui.toast("Player disconnected."),
+                                    Err(err) => g.ui.toast(err.to_string()),
                                 }
                             }
                             Action::VoiceSpeak => {

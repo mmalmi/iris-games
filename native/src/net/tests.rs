@@ -226,6 +226,51 @@ fn native_udp_round_trip() {
 }
 
 #[test]
+fn host_can_kick_peer_over_udp_and_client_cannot_kick() {
+    fn loopback_udp(addr: &str) -> Config {
+        let mut config = base_config();
+        config.transports.udp = TransportInstances::Single(UdpConfig {
+            bind_addr: Some(addr.to_owned()),
+            public: Some(false),
+            accept_connections: Some(true),
+            advertise_on_nostr: Some(false),
+            ..Default::default()
+        });
+        config
+    }
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let mut host = Session::start(SEED, None, loopback_udp(&addr)).unwrap();
+    wait(|| host.status().connected || host.status().error.is_some());
+    assert_eq!(host.status().error, None);
+    let link = host.status().invite;
+    let key = parse_invite(&link).unwrap().0;
+    let mut config = loopback_udp("127.0.0.1:0");
+    config
+        .peers
+        .push(PeerConfig::for_peer_with_address(key, "udp", addr));
+    let mut client = Session::start(0, Some(&link), config).unwrap();
+    wait(|| joined(&client) && joined(&host));
+    assert_eq!(next(&mut host), [1, 0, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(next(&mut client), [0, 0, 1, 0, 0, 0, 0, 0]);
+
+    assert!(client.kick_peer(0).is_err());
+    assert!(client.kick_peer(1).is_err());
+    assert!(host.kick_peer(0).is_err());
+
+    host.kick_peer(1).unwrap();
+    assert_eq!(next(&mut host), [1, 0, 2, 0, 0, 0, 0, 0]);
+    wait(|| host.status().peer_count == 0 && !client.status().connected);
+    assert!(host.status().connected);
+    assert_eq!(host.status().peer_count, 0);
+    assert!(!client.status().connected);
+    assert!(client.status().error.is_some());
+}
+
+#[test]
 fn host_enforces_max_players_and_exchanges_peer_proofs() {
     fn loopback_udp(addr: &str) -> Config {
         let mut config = base_config();

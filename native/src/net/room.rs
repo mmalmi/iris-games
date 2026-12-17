@@ -664,6 +664,19 @@ impl<'a> Room<'a> {
                 self.execute_voice_actions(acts).await;
                 return;
             }
+            ControlOut::KickPeer(peer_id) => {
+                if self.host.is_none()
+                    && self.world.is_none()
+                    && peer_id > 0
+                    && let Some(index) = self.peers.iter().position(|p| p.id == peer_id)
+                {
+                    let peer_key = self.peers[index].key;
+                    self.pending_auth.remove(&peer_key.pubkey_bytes());
+                    self.control(peer_key, LEAVE, &[]).await;
+                    let _ = self.remove(index).await;
+                }
+                return;
+            }
             _ => {}
         }
         if self.peers.is_empty() {
@@ -707,7 +720,9 @@ impl<'a> Room<'a> {
                 let acts = self.voice_mesh.send_voice(&bytes, timestamp_ms, now_ms);
                 self.execute_voice_actions(acts).await;
             }
-            ControlOut::VoiceListen(_) | ControlOut::VoiceSpeakArmed(_) => {}
+            ControlOut::VoiceListen(_)
+            | ControlOut::VoiceSpeakArmed(_)
+            | ControlOut::KickPeer(_) => {}
         }
     }
 
@@ -1272,6 +1287,8 @@ impl<'a> Room<'a> {
         }
         ensure!(self.host.is_none(), "Disconnected from host.");
         self.announce_dirty = Some(Instant::now());
+        self.broadcast_peer_directory_entry(peer.id, peer.key.pubkey_bytes(), true)
+            .await;
         for other in &self.peers {
             self.control(other.key, PEER_LEFT, &peer.id.to_le_bytes())
                 .await;

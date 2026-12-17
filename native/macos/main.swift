@@ -442,6 +442,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       },
       onCreateWorld: { [weak self] in self?.switchMode(game, mode: "world") },
       onSetMaxPlayers: { [weak player] limit in player?.setMaxPlayers(limit) },
+      onKickPeer: { [weak player] peerId in player?.kickPeer(peerId) },
       onJoinToken: { [weak self] in self?.switchMode(game, mode: $0) },
       onJoinLink: { [weak self] link in
         self?.finish()

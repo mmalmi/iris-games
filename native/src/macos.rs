@@ -381,6 +381,12 @@ unsafe extern "C" fn iris_set_max_players(window: *mut Window, max_players: u16)
     }))
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn iris_kick_peer(window: *mut Window, peer_id: u16) -> Text {
+    error(guard(|| {
+        unsafe { &mut *window }.player.kick_peer(peer_id)
+    }))
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn iris_disconnect(window: *mut Window) -> Text {
     error(guard(|| unsafe { &mut *window }.player.stop_host()))
 }

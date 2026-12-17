@@ -127,6 +127,7 @@ export type NetSession = {
   setVoiceBackground?(background: boolean): void
   getVoiceMetrics?(): SessionVoiceMeshMetrics | undefined
   getLinkStats?(): NetLinkStats
+  kickPeer?(peerId: number): boolean
   close(): void
 }
 
@@ -2160,6 +2161,33 @@ export class SandboxNet implements NetSession {
       const packets = this.codec.encode(this.tag, addr, channel, payload, now)
       for (const pkt of packets) this.link?.send(addr, pkt)
     }
+  }
+
+  kickPeer(peerId: number): boolean {
+    if (this.closed || !this.link || this.role !== ROLE_HOST || peerId <= 0) return false
+    const addr = this.peerToAddr.get(peerId)
+    if (!addr) return false
+    const peer = this.addrToPeer.get(addr)
+    if (!peer) return false
+    const link = this.link
+    link.send(addr, wrapPacket(this.tag, TYPE_LEAVE))
+    this.addrToPeer.delete(addr)
+    this.peerToAddr.delete(peer.peerId)
+    this.pendingAuth.delete(addr)
+    this.codec.dropPeer(addr)
+    this.chatQueue.dropPeer(addr)
+    this.voiceMesh?.removePeer(addr)
+    this.broadcastPeerDirectoryEntry(peer.peerId, addr, true)
+    this.inbox.push({ peerId: peer.peerId, kind: NET_LEAVE })
+    this.broadcastPeerLeft(peer.peerId)
+    this.emitPeersChanged()
+    // Let the TYPE_LEAVE datagram flush before tearing down any direct WebRTC channel.
+    setTimeout(() => {
+      if (!this.closed && this.link === link && !this.addrToPeer.has(addr)) {
+        link.closeDirect?.(addr)
+      }
+    }, 50)
+    return true
   }
 
   close() {

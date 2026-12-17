@@ -98,6 +98,7 @@ pub(crate) enum ControlOut {
     },
     VoiceListen(bool),
     VoiceSpeakArmed(bool),
+    KickPeer(u16),
 }
 
 pub struct Session {
@@ -587,6 +588,19 @@ impl Session {
 
     pub fn set_voice_speak_armed(&self, armed: bool) {
         let _ = self.control_tx.try_send(ControlOut::VoiceSpeakArmed(armed));
+    }
+
+    pub fn kick_peer(&self, peer_id: u16) -> Result<()> {
+        ensure!(peer_id > 0, "Cannot kick host.");
+        let status = self.status.borrow();
+        ensure!(
+            status.role == 1 && !status.world && status.connected,
+            "Only the host can kick players."
+        );
+        self.control_tx
+            .try_send(ControlOut::KickPeer(peer_id))
+            .map_err(|_| anyhow::anyhow!("Multiplayer control queue unavailable."))?;
+        Ok(())
     }
 }
 

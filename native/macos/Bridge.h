@@ -19,6 +19,7 @@ int32_t iris_pop_voice(void *player, uint16_t *peer_id, uint32_t *seq, uint32_t 
 char *iris_host(void *player, const void *settings, const char *access, uint16_t max_players,
                 const char *title, const char *game_link);
 char *iris_set_max_players(void *player, uint16_t max_players);
+char *iris_kick_peer(void *player, uint16_t peer_id);
 char *iris_disconnect(void *player);
 char *iris_parse_invite(const char *input, const char *current_link);
 char *iris_close(void *player);

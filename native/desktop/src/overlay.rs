@@ -101,6 +101,7 @@ pub enum Action {
     Pin,
     ShowPlayers,
     ToggleMutePeer(u16),
+    KickPeer(u16),
     Leave,
     HudChat,
     OverlayHint,
@@ -963,6 +964,17 @@ impl Painter<'_, '_> {
                         lib.settings.prefs.auto_mute_overmuted,
                     );
                 if !is_self {
+                    if hosting && peer_id > 0 {
+                        let kw = 48.;
+                        end_x -= kw + 6.;
+                        self.button(
+                            KickPeer(peer_id),
+                            [end_x, t - 2., kw, 28.],
+                            "Kick",
+                            "",
+                            false,
+                        );
+                    }
                     let mw = if peer_muted { 60. } else { 52. };
                     end_x -= mw + 6.;
                     self.button(
@@ -1786,6 +1798,10 @@ impl Game {
             Action::ToggleMutePeer(peer_id) => {
                 self.ui
                     .toggle_mute_peer(peer_id, lib.settings.prefs.auto_mute_overmuted);
+            }
+            Action::KickPeer(peer_id) => {
+                self.player.kick_peer(peer_id)?;
+                self.ui.toast("Player disconnected.");
             }
             Action::Sound => {
                 lib.settings.apply("sound")?;

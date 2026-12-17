@@ -78,6 +78,7 @@ struct MultiplayerView: View {
   let onHost: (String, Int) -> String?
   let onCreateWorld: () -> Void
   let onSetMaxPlayers: (Int) -> String?
+  let onKickPeer: (Int) -> String?
   let onJoinToken: (String) -> Void
   let onJoinLink: (String) -> Void
   let onDisconnect: () -> String?
@@ -157,8 +158,112 @@ struct MultiplayerView: View {
       )
   }
 
+  private func rosterRow(_ player: PlayerView.SessionPlayer, canKick: Bool) -> some View {
+    let peerMuted =
+      !player.isSelf
+      && session.isPeerMuted(
+        peerId: player.peerId,
+        pubkey: player.pubkey,
+        overmuted: player.overmuted == true,
+        autoMuteOvermuted: settings.prefs.auto_mute_overmuted
+      )
+    return HStack(spacing: 10) {
+      Group {
+        if let encoded = player.avatar, let data = Data(base64Encoded: encoded),
+          let image = NSImage(data: data)
+        {
+          Image(nsImage: image).resizable()
+        } else {
+          Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.secondary)
+        }
+      }
+      .frame(width: 26, height: 26)
+      .overlay(alignment: .bottomTrailing) {
+        if player.checked {
+          Image(systemName: "checkmark.circle.fill").font(.system(size: 12, weight: .bold))
+            .symbolRenderingMode(.palette).foregroundStyle(.white, Color.blue)
+            .background(.blue, in: Circle()).offset(x: 2, y: 1)
+            .accessibilityLabel("Your profile")
+        }
+      }
+      .opacity(peerMuted ? 0.6 : 1)
+      Text(player.name).font(.callout).lineLimit(1).opacity(peerMuted ? 0.6 : 1)
+      if player.isSelf && player.name != "You" { pill("You", accent: true) }
+      if !peerMuted {
+        SpeakingBadge(
+          voice: session.voice, isSelf: player.isSelf, peerSpeaking: player.speaking == true)
+      }
+      Spacer(minLength: 0)
+      if player.rttMs != nil || player.direct != nil {
+        LinkStatLabel(rttMs: player.rttMs, direct: player.direct, size: 11.5)
+      }
+      if player.isHost { pill("Host") }
+      if !player.isSelf {
+        rosterMuteButton(player: player, peerMuted: peerMuted)
+        if canKick && player.peerId > 0 {
+          rosterKickButton(player: player)
+        }
+      }
+    }
+  }
+
+  private func rosterMuteButton(player: PlayerView.SessionPlayer, peerMuted: Bool) -> some View {
+    Button {
+      session.toggleMutePeer(
+        peerId: player.peerId,
+        pubkey: player.pubkey,
+        overmuted: player.overmuted == true,
+        autoMuteOvermuted: settings.prefs.auto_mute_overmuted
+      )
+    } label: {
+      Image(systemName: peerMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(peerMuted ? Color(red: 0.99, green: 0.65, blue: 0.65) : .white.opacity(0.8))
+        .frame(width: 28, height: 28)
+        .background(
+          peerMuted ? Color.red.opacity(0.2) : Color.white.opacity(0.08),
+          in: Circle()
+        )
+        .overlay(
+          Circle().stroke(
+            peerMuted ? Color.red.opacity(0.45) : Color.white.opacity(0.14),
+            lineWidth: 1)
+        )
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(peerMuted ? "Unmute \(player.name)" : "Mute \(player.name)")
+    .help(
+      peerMuted
+        ? "Muted in this game (voice & chat) — click to unmute"
+        : "Mute player’s in-game voice and chat")
+  }
+
+  private func rosterKickButton(player: PlayerView.SessionPlayer) -> some View {
+    Button {
+      if player.peerId > 0, player.peerId <= Int(UInt16.max) {
+        session.voice.dropPeer(UInt16(player.peerId))
+      }
+      if let err = onKickPeer(player.peerId) {
+        error = err
+      }
+    } label: {
+      Image(systemName: "person.fill.xmark")
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(Color(red: 0.99, green: 0.65, blue: 0.65))
+        .frame(width: 28, height: 28)
+        .background(Color.red.opacity(0.14), in: Circle())
+        .overlay(
+          Circle().stroke(Color.red.opacity(0.35), lineWidth: 1)
+        )
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Kick \(player.name)")
+    .help("Disconnect \(player.name) from session")
+  }
+
   private func rosterView(_ players: [PlayerView.SessionPlayer]) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
+    let canKick = session.status?.role == 1 && session.status?.world != true
+    return VStack(alignment: .leading, spacing: 6) {
       HStack {
         Text("Players").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
         Spacer()
@@ -174,77 +279,7 @@ struct MultiplayerView: View {
       }
       LazyVStack(alignment: .leading, spacing: 9) {
         ForEach(players.indices, id: \.self) { i in
-          let player = players[i]
-          let peerMuted =
-            !player.isSelf
-            && session.isPeerMuted(
-              peerId: player.peerId,
-              pubkey: player.pubkey,
-              overmuted: player.overmuted == true,
-              autoMuteOvermuted: settings.prefs.auto_mute_overmuted
-            )
-          HStack(spacing: 10) {
-            Group {
-              if let encoded = player.avatar, let data = Data(base64Encoded: encoded),
-                let image = NSImage(data: data)
-              {
-                Image(nsImage: image).resizable()
-              } else {
-                Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.secondary)
-              }
-            }
-            .frame(width: 26, height: 26)
-            .overlay(alignment: .bottomTrailing) {
-              if player.checked {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 12, weight: .bold))
-                  .symbolRenderingMode(.palette).foregroundStyle(.white, Color.blue)
-                  .background(.blue, in: Circle()).offset(x: 2, y: 1)
-                  .accessibilityLabel("Your profile")
-              }
-            }
-            .opacity(peerMuted ? 0.6 : 1)
-            Text(player.name).font(.callout).lineLimit(1).opacity(peerMuted ? 0.6 : 1)
-            if player.isSelf && player.name != "You" { pill("You", accent: true) }
-            if !peerMuted {
-              SpeakingBadge(
-                voice: session.voice, isSelf: player.isSelf, peerSpeaking: player.speaking == true)
-            }
-            Spacer(minLength: 0)
-            if player.rttMs != nil || player.direct != nil {
-              LinkStatLabel(rttMs: player.rttMs, direct: player.direct, size: 11.5)
-            }
-            if player.isHost { pill("Host") }
-            if !player.isSelf {
-              Button {
-                session.toggleMutePeer(
-                  peerId: player.peerId,
-                  pubkey: player.pubkey,
-                  overmuted: player.overmuted == true,
-                  autoMuteOvermuted: settings.prefs.auto_mute_overmuted
-                )
-              } label: {
-                Image(systemName: peerMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                  .font(.system(size: 12, weight: .semibold))
-                  .foregroundStyle(peerMuted ? Color(red: 0.99, green: 0.65, blue: 0.65) : .white.opacity(0.8))
-                  .frame(width: 28, height: 28)
-                  .background(
-                    peerMuted ? Color.red.opacity(0.2) : Color.white.opacity(0.08),
-                    in: Circle()
-                  )
-                  .overlay(
-                    Circle().stroke(
-                      peerMuted ? Color.red.opacity(0.45) : Color.white.opacity(0.14),
-                      lineWidth: 1)
-                  )
-              }
-              .buttonStyle(.plain)
-              .accessibilityLabel(peerMuted ? "Unmute \(player.name)" : "Mute \(player.name)")
-              .help(
-                peerMuted
-                  ? "Muted in this game (voice & chat) — click to unmute"
-                  : "Mute player’s in-game voice and chat")
-            }
-          }
+          rosterRow(players[i], canKick: canKick)
         }
       }
       .padding(10)
