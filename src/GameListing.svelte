@@ -68,6 +68,7 @@
     downloadGame,
     formatListingDateTime,
     formatListingUpdated,
+    getCachedReleaseSource,
     isListingImage,
     isNewerListing,
     plainSummary,
@@ -75,6 +76,12 @@
     subscribeGameListing,
     type LoadProgress,
   } from './haps'
+  import {
+    appstorePackageUrl,
+    buildRemixPrompt,
+    sourceLinks,
+  } from './game-source'
+  import { guideLinks } from './site-links'
   import {
     listingPath,
     playHash,
@@ -200,8 +207,9 @@
     dragging: false,
   })
   let lightboxCarousel = $state<SwipeCarousel<string> | undefined>(undefined)
-  let copiedKind = $state<'' | 'listing' | 'play'>('')
+  let copiedKind = $state<'' | 'listing' | 'play' | 'remix'>('')
   let copyTimer: ReturnType<typeof setTimeout> | undefined
+  let releaseSourceVersion = $state(0)
   let openSessions = $state<OpenSession[]>(
     untrack(() => {
       const initialKey = address
@@ -377,6 +385,47 @@
   const directPlayUrl = $derived.by(() => {
     if (!resolvedGame) return ''
     return new URL(resolvedGame.url, location.href).href
+  })
+
+  const packageUrl = $derived.by(() => {
+    if (!publisherPubkey || !resolvedGame?.packageName) return ''
+    try {
+      return appstorePackageUrl({ author: publisherPubkey, name: resolvedGame.packageName }, new URL(location.href))
+    } catch {
+      return appstorePackageUrl({ author: publisherPubkey, name: resolvedGame.packageName })
+    }
+  })
+
+  const resolvedSource = $derived.by(() => {
+    void releaseSourceVersion
+    if (!resolvedGame) return undefined
+    const releaseId = resolvedGame.listing?.release.id
+    const cached =
+      publisherPubkey && releaseId
+        ? getCachedReleaseSource(publisherPubkey, resolvedGame.packageName, releaseId)
+        : undefined
+    if (cached) return cached
+    const repo = resolvedGame.repository ?? resolvedGame.listing?.repository
+    return repo ? { git: repo } : undefined
+  })
+
+  const sourceWebUrl = $derived(resolvedSource ? (sourceLinks(resolvedSource).repo ?? '') : '')
+
+  const remixPrompt = $derived.by(() => {
+    if (!resolvedGame || !listingUrl) return ''
+    let createGuideUrl: string | undefined
+    try {
+      createGuideUrl = guideLinks(new URL(location.href)).markdown || undefined
+    } catch {
+      createGuideUrl = undefined
+    }
+    return buildRemixPrompt({
+      title: resolvedGame.name,
+      listingUrl,
+      createGuideUrl,
+      packageUrl: packageUrl || undefined,
+      source: resolvedSource,
+    })
   })
 
   const aboutText = $derived(
@@ -734,7 +783,8 @@
       }
       progressLabel = 'Opening ' + (targetListing.title || formatGameTitle(targetListing.name)) + '…'
       noteGameAction(viewer, active, 'open')
-      const { files } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))
+      const { files, source } = await downloadGame(targetListing, signal, (p) => handleProgress(request, p))
+      if (source) releaseSourceVersion++
       signal.throwIfAborted()
       await play(files, playHref(targetListing), { listing: targetListing })
       if (activeLaunch === request) launchModalOpen = false
@@ -754,7 +804,7 @@
     }
   }
 
-  async function copyUrl(kind: 'listing' | 'play', value: string) {
+  async function copyUrl(kind: 'listing' | 'play' | 'remix', value: string) {
     if (!value) return
     try {
       await navigator.clipboard.writeText(value)
@@ -1163,6 +1213,49 @@
         </button>
         {#if nativePlayUrl}
           <a class="link-chip" href={nativePlayUrl} title="Requires the Iris Games app">Open in app</a>
+        {/if}
+        {#if remixPrompt}
+          <button
+            type="button"
+            class="link-chip"
+            title="Copy a prompt for your AI agent to remix this game"
+            data-testid="game-remix-button"
+            onclick={() => copyUrl('remix', remixPrompt)}
+          >
+            <CopyLabel
+              copied={copiedKind === 'remix'}
+              icon="spark"
+              iconSize={15}
+              label="Remix with AI"
+              copiedLabel="Prompt copied"
+            />
+          </button>
+        {/if}
+        {#if sourceWebUrl}
+          <a
+            class="link-chip"
+            href={sourceWebUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="View source repository"
+            data-testid="game-source-link"
+          >
+            Source
+            <Icon name="external" size={14} />
+          </a>
+        {/if}
+        {#if packageUrl}
+          <a
+            class="link-chip"
+            href={packageUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={sourceWebUrl ? 'View Haps package and releases' : 'View Haps package, releases, and source'}
+            data-testid="game-package-link"
+          >
+            Package
+            <Icon name="external" size={14} />
+          </a>
         {/if}
       </div>
     </section>

@@ -30,6 +30,7 @@ export type StoreGame = {
   mode: string
   description: string
   about?: string
+  repository?: string
   version?: string
   updatedAt?: number
   listing?: Listing
@@ -125,6 +126,7 @@ export function mergeStoreGames(
         ...existing,
         images: item.images.length ? item.images : existing.images,
         about: item.about ?? existing.about,
+        repository: item.repository ?? existing.repository,
         version: existing.version ?? item.version,
         updatedAt: item.updatedAt,
       })
@@ -147,6 +149,7 @@ export function mergeStoreGames(
       mode,
       description: item.description,
       about: item.about,
+      ...(item.repository ? { repository: item.repository } : {}),
       version: item.version,
       updatedAt: item.updatedAt,
       listing: item,

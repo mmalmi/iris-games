@@ -100,3 +100,5 @@ owner=$(htree user | awk 'NR==1 {print $1}')
 git ls-remote --exit-code "htree://$owner/my-game" "refs/heads/$(git branch --show-current)"
 echo "https://git.iris.to/#/$owner/my-game"
 ```
+
+To make your game easy to inspect or remix from its package metadata, commit and push your source first, then include the pinned `htree://$owner/my-game` repository and commit in `haps.toml` (see the [Haps publishing guide](https://appstore.iris.to/publish/#browser-games)) before publishing.

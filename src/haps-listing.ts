@@ -1,4 +1,5 @@
 import type { Event } from 'nostr-tools/pure'
+import { parseSourceRepoUrl } from './game-source.ts'
 import {
   compareVersions,
   gameQuery,
@@ -16,6 +17,7 @@ export type Listing = GameAddress & {
   about?: string
   icon?: string
   images: string[]
+  repository?: string
   payload: string
   release: Pointer | Event
   updatedAt: number
@@ -41,6 +43,7 @@ export function isNewerListing(candidate: Listing, current: Listing | undefined)
       candidate.description !== current.description ||
       candidate.about !== current.about ||
       candidate.icon !== current.icon ||
+      candidate.repository !== current.repository ||
       candidate.images.length !== current.images.length ||
       candidate.images.some((img, i) => img !== current.images[i])
     )
@@ -241,6 +244,7 @@ function listing(event: Event, version?: string): Listing | undefined {
   const about = cleanMarkdown(rawLongDescription ?? (rawHeadDescription || rawSummary), 4096) || undefined
   const rawIcon = singleTag(event.tags, 'icon')
   const icon = rawIcon && isListingImage(rawIcon) ? rawIcon : undefined
+  const repository = parseSourceRepoUrl(singleTag(event.tags, 'repository'))
   const images = [
     ...new Set(event.tags.filter((t) => t[0] === 'image' && isListingImage(t[1])).map((t) => t[1])),
   ].slice(0, 8)
@@ -252,6 +256,7 @@ function listing(event: Event, version?: string): Listing | undefined {
     about,
     icon,
     images,
+    ...(repository ? { repository } : {}),
     release,
     payload: head.payload,
     updatedAt: event.created_at,

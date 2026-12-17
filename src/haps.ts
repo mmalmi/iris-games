@@ -1,5 +1,6 @@
 import { verifyEvent, type Event } from 'nostr-tools/pure'
 import type { Filter } from 'nostr-tools/filter'
+import { parseHapsSource, parseSourceRepoUrl, type HapsSourceInfo } from './game-source.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 import {
   gameTarget,
@@ -341,6 +342,7 @@ function isStoredListing(item: unknown): item is Listing {
     typeof row.updatedAt === 'number' &&
     Number.isFinite(row.updatedAt) &&
     (row.icon === undefined || isListingImage(row.icon)) &&
+    (row.repository === undefined || parseSourceRepoUrl(row.repository) !== undefined) &&
     Array.isArray(row.images) &&
     row.images.every((img) => isListingImage(img)) &&
     Boolean(row.release && typeof row.release === 'object' && typeof row.release.id === 'string')
@@ -380,6 +382,37 @@ export function removeCachedListing(author: string, name: string): Listing[] {
 }
 
 export { P2P_NOSTR_SOURCE_ID }
+
+const MAX_RELEASE_SOURCE_CACHE = 60
+const releaseSourceCache = new Map<string, HapsSourceInfo>()
+
+function releaseSourceKey(author: string, name: string, releaseId: string): string {
+  return `${author}/${name}:${releaseId}`
+}
+
+function writeCachedReleaseSource(author: string, name: string, releaseId: string, source: HapsSourceInfo): void {
+  const key = releaseSourceKey(author, name, releaseId)
+  releaseSourceCache.delete(key)
+  releaseSourceCache.set(key, source)
+  if (releaseSourceCache.size > MAX_RELEASE_SOURCE_CACHE) {
+    const oldest = releaseSourceCache.keys().next().value
+    if (oldest !== undefined) releaseSourceCache.delete(oldest)
+  }
+}
+
+export function getCachedReleaseSource(
+  author: string,
+  name: string,
+  releaseId: string | undefined,
+): HapsSourceInfo | undefined {
+  if (!releaseId) return undefined
+  const key = releaseSourceKey(author, name, releaseId)
+  const cached = releaseSourceCache.get(key)
+  if (!cached) return undefined
+  releaseSourceCache.delete(key)
+  releaseSourceCache.set(key, cached)
+  return cached
+}
 
 export async function downloadGame(
   game: Listing,
@@ -432,10 +465,12 @@ export async function downloadGame(
     data.package?.target !== gameTarget
   )
     throw Error('Game and listing differ.')
+  const source = parseHapsSource(data.package?.source)
+  if (source) writeCachedReleaseSource(game.author, game.name, game.release.id, source)
   const files = await readHapsFiles(event, read, signal, onProgress, lazyRead)
   const nhash = manifestHash(data.manifest)
   remember(nhash, game.payload)
-  return { files, nhash }
+  return { files, nhash, ...(source ? { source } : {}) }
 }
 
 // A Haps catalog can contain many games. Keep the last working transport

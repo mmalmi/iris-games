@@ -1,5 +1,6 @@
 import { npubEncode } from 'nostr-tools/nip19'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
+import { appstorePackageUrl, sourceLinks } from './game-source.ts'
 import {
   listingPath,
   parsePathRoute,
@@ -7,7 +8,7 @@ import {
   profilePath,
   type ParsedPathRoute,
 } from './haps-address.ts'
-import { formatGameTitle, isListingImage, selectGames, type Listing } from './haps-listing.ts'
+import { formatGameTitle, isListingImage, plainSummary, selectGames, type Listing } from './haps-listing.ts'
 import {
   explicitPublisherName,
   isHexPubkey,
@@ -40,7 +41,9 @@ const DEFAULT_API_TIMEOUT_MS = 2500
 const BOT_UA_RE =
   /bot|crawl|spider|slurp|facebookexternalhit|facebot|twitterbot|discordbot|telegrambot|slackbot|whatsapp|signal|linkedinbot|embedly|vkshare|pinterest|applebot|googlebot|bingbot|duckduckbot|yandex|baiduspider|mastodon|misskey|pleroma|nostr|curl|wget|httpie|undici|node-fetch|python-requests|go-http-client|cfnetwork|preview|unfurl|meta-externalagent|oai-searchbot|claudebot|gptbot/i
 
-export type PreviewRoute = ParsedPathRoute
+export type PreviewRoute =
+  | ParsedPathRoute
+  | { kind: 'listing-markdown'; author: string; name: string }
 
 export interface PreviewMeta {
   title: string
@@ -55,6 +58,9 @@ export interface PreviewMeta {
   isDefaultImage: boolean
   status: number
   cacheMaxAge: number
+  alternateMarkdown?: string
+  noscriptHtml?: string
+  markdownBody?: string
 }
 
 export interface PreviewCache {
@@ -164,6 +170,14 @@ export async function signImgProxyUrl(
 }
 
 export function parsePreviewRequest(url: URL): PreviewRoute | null {
+  if (url.pathname.startsWith('/npub1') && url.pathname.endsWith('.md')) {
+    if (url.search) return { kind: 'invalid' }
+    const inner = parsePathRoute(url.pathname.slice(0, -3), '')
+    if (inner?.kind === 'listing') {
+      return { kind: 'listing-markdown', author: inner.author, name: inner.name }
+    }
+    return { kind: 'invalid' }
+  }
   return parsePathRoute(url.pathname, url.search)
 }
 
@@ -175,9 +189,45 @@ export function isInteractiveBrowserNavigation(headers: Headers): boolean {
   return true
 }
 
-export function previewCacheKey(url: URL, route: PreviewRoute): string {
+function acceptQuality(accept: string, targetTypes: readonly string[]): number {
+  let best = 0
+  for (const part of accept.split(',')) {
+    const pieces = part.split(';').map((s) => s.trim())
+    const type = pieces[0]?.toLowerCase()
+    if (!type || !targetTypes.includes(type)) continue
+    let q = 1
+    for (let i = 1; i < pieces.length; i++) {
+      const m = /^q\s*=\s*([0-9.]+)$/i.exec(pieces[i]!)
+      if (!m) continue
+      const parsed = Number(m[1])
+      q = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : 0
+    }
+    if (q > best) best = q
+  }
+  return best
+}
+
+/** True when a non-browser client explicitly requests `text/markdown` via `Accept`. */
+export function wantsMarkdownResponse(headers: Headers): boolean {
+  if (isInteractiveBrowserNavigation(headers)) return false
+  const accept = headers.get('accept') ?? ''
+  if (!accept.toLowerCase().includes('text/markdown')) return false
+  const mdQ = acceptQuality(accept, ['text/markdown'])
+  if (mdQ <= 0) return false
+  const htmlQ = acceptQuality(accept, ['text/html', 'application/xhtml+xml'])
+  return mdQ >= htmlQ
+}
+
+export function previewCacheKey(
+  url: URL,
+  route: PreviewRoute,
+  format: 'html' | 'markdown' = 'html',
+): string {
   if (route.kind === 'profile') {
     return `${url.origin}${profilePath({ author: route.author })}`
+  }
+  if (route.kind === 'listing-markdown' || (format === 'markdown' && (route.kind === 'listing' || route.kind === 'play'))) {
+    return `${url.origin}${listingPath({ author: route.author, name: route.name })}.md`
   }
   if (route.kind === 'listing') {
     return `${url.origin}${listingPath({ author: route.author, name: route.name })}`
@@ -187,6 +237,143 @@ export function previewCacheKey(url: URL, route: PreviewRoute): string {
     return `${url.origin}${playPath({ author: route.author, name: route.name })}${version}`
   }
   return `${url.origin}/__invalid`
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+}
+
+/** Safe Markdown fallback containing only route-validated package pointers (no unverified content). */
+export function buildMinimalGameMarkdown(author: string, name: string): string {
+  const npub = npubEncode(author)
+  const listingUrl = GAMES_ORIGIN + listingPath({ author, name })
+  const playUrl = GAMES_ORIGIN + playPath({ author, name })
+  const packageUrl = appstorePackageUrl({ author, name })
+  return [
+    `# ${formatGameTitle(name)}`,
+    '',
+    '## Links',
+    '',
+    `- Play: ${playUrl}`,
+    `- Listing: ${listingUrl}`,
+    ...(packageUrl ? [`- Haps package: ${packageUrl}`] : []),
+    '',
+    '## Package metadata',
+    '',
+    `- Address: \`${npub}/${name}\``,
+    '- Target: `iris-game-v1`',
+    '',
+    '## Remix with an AI coding agent',
+    '',
+    `- Build guide and \`wasm-v1\` reference: ${GAMES_ORIGIN}/create.md`,
+    ...(packageUrl
+      ? [
+          `- Check the signed Haps release on ${packageUrl} for a declared \`package.source\` Git repository; if none is declared, recreate and extend the game using \`create.md\`.`,
+        ]
+      : []),
+    '- Test keyboard and touch controls locally; publish or share source only when asked.',
+    '',
+  ].join('\n')
+}
+
+function buildGameMarkdownBrief(input: {
+  author: string
+  name: string
+  gameTitle: string
+  publisher: string
+  description: string
+  listing: Listing
+  listingUrl: string
+  playUrl: string
+  packageUrl: string
+  sourceUrl?: string
+}): string {
+  const npub = npubEncode(input.author)
+  const bylineParts = [
+    input.publisher ? `By ${input.publisher} (\`${npub}\`)` : `Publisher: \`${npub}\``,
+    `Version \`${input.listing.version}\``,
+  ]
+  const about = input.listing.about?.trim() ?? ''
+  const showAbout = Boolean(about && plainSummary(about, 200) !== plainSummary(input.description, 200))
+  const lines = [
+    `# ${input.gameTitle}`,
+    '',
+    bylineParts.join(' · '),
+    '',
+    input.description,
+    '',
+    '## Links',
+    '',
+    `- Play: ${input.playUrl}`,
+    `- Listing: ${input.listingUrl}`,
+    ...(input.packageUrl ? [`- Haps package: ${input.packageUrl}`] : []),
+    ...(input.sourceUrl && input.listing.repository
+      ? [`- Source repository: ${input.sourceUrl} (\`${input.listing.repository}\`)`]
+      : []),
+    '',
+  ]
+  if (showAbout) {
+    lines.push('## About', '', about, '')
+  }
+  lines.push(
+    '## Package metadata',
+    '',
+    `- Address: \`${npub}/${input.name}\``,
+    '- Target: `iris-game-v1`',
+    `- Version: \`${input.listing.version}\``,
+    `- Payload: \`${input.listing.payload}\``,
+    `- Release event: \`${input.listing.release.id}\``,
+    '',
+    '## Remix with an AI coding agent',
+    '',
+    `- Build guide and \`wasm-v1\` reference: ${GAMES_ORIGIN}/create.md`,
+    input.sourceUrl
+      ? `- Fork or inspect the declared source repository above (or verify the signed release's \`package.source\` on ${input.packageUrl}) before building your remix.`
+      : `- Check the signed release's \`package.source\` on ${input.packageUrl} for a declared Git repository; if none is declared, recreate and extend the concept using \`create.md\`.`,
+    '- Test keyboard and touch controls locally; publish or share source only when asked.',
+    '',
+  )
+  return lines.join('\n')
+}
+
+function buildGameNoscriptHtml(input: {
+  gameTitle: string
+  publisher: string
+  description: string
+  version: string
+  playUrl: string
+  mdPath: string
+  packageUrl: string
+  sourceUrl?: string
+}): string {
+  const metaParts = [
+    input.publisher ? `By ${input.publisher}` : '',
+    input.version ? `v${input.version}` : '',
+  ].filter(Boolean)
+  const items = [
+    `<li><a href="${escapeHtml(input.playUrl)}" style="color: #d5ff78">Play ${escapeHtml(input.gameTitle)}</a></li>`,
+    ...(input.sourceUrl
+      ? [`<li><a href="${escapeHtml(input.sourceUrl)}" style="color: #d5ff78">Source repository</a></li>`]
+      : []),
+    ...(input.packageUrl
+      ? [`<li><a href="${escapeHtml(input.packageUrl)}" style="color: #d5ff78">Haps package</a></li>`]
+      : []),
+    `<li><a href="${escapeHtml(input.mdPath)}" style="color: #d5ff78">Plain-text brief (Markdown)</a></li>`,
+  ]
+  return [
+    '<main style="max-width: 46rem; margin: 4rem auto; padding: 1.5rem; font-family: system-ui, sans-serif; line-height: 1.6">',
+    `<h1>${escapeHtml(input.gameTitle)}</h1>`,
+    ...(metaParts.length ? [`<p>${escapeHtml(metaParts.join(' · '))}</p>`] : []),
+    `<p>${escapeHtml(input.description)}</p>`,
+    `<ul>${items.join('')}</ul>`,
+    `<p>Want to remix this game with an AI agent? Share this link with the <a href="${GAMES_ORIGIN}/create.md" style="color: #d5ff78">Iris Games create guide</a>.</p>`,
+    '</main>',
+  ].join('')
 }
 
 export function buildDefaultPreviewMeta(options?: {
@@ -226,10 +413,13 @@ export async function buildGamePreviewMeta(input: {
   if (!input.allowed || !input.listing) {
     return buildDefaultPreviewMeta({ cacheMaxAge: 120 })
   }
-  const listingCanonical = GAMES_ORIGIN + listingPath({ author: input.author, name: input.name })
-  const ogUrl = input.isPlay
-    ? GAMES_ORIGIN + playPath({ author: input.author, name: input.name })
-    : listingCanonical
+  const listingRelPath = listingPath({ author: input.author, name: input.name })
+  const listingCanonical = GAMES_ORIGIN + listingRelPath
+  const playUrl = GAMES_ORIGIN + playPath({ author: input.author, name: input.name })
+  const ogUrl = input.isPlay ? playUrl : listingCanonical
+  const packageUrl = appstorePackageUrl({ author: input.author, name: input.name })
+  const sourceUrl = input.listing.repository ? sourceLinks({ git: input.listing.repository }).repo : undefined
+  const mdPath = `${listingRelPath}.md`
   const gameTitle = cleanSingleLine(input.listing.title || formatGameTitle(input.name), 96) || formatGameTitle(input.name)
   const publisher = explicitPublisherName(
     input.publisherProfile,
@@ -273,6 +463,29 @@ export async function buildGamePreviewMeta(input: {
     isDefaultImage,
     status: 200,
     cacheMaxAge: 300,
+    alternateMarkdown: mdPath,
+    noscriptHtml: buildGameNoscriptHtml({
+      gameTitle,
+      publisher,
+      description,
+      version: input.listing.version,
+      playUrl,
+      mdPath,
+      packageUrl,
+      sourceUrl,
+    }),
+    markdownBody: buildGameMarkdownBrief({
+      author: input.author,
+      name: input.name,
+      gameTitle,
+      publisher,
+      description,
+      listing: input.listing,
+      listingUrl: listingCanonical,
+      playUrl,
+      packageUrl,
+      sourceUrl,
+    }),
   }
 }
 
@@ -416,17 +629,29 @@ export async function resolveLinkPreview(
 
   const nowSec = Math.floor((deps.now ?? Date.now)() / 1000)
 
-  if (route.kind === 'listing' || route.kind === 'play') {
+  if (route.kind === 'listing' || route.kind === 'play' || route.kind === 'listing-markdown') {
+    const isMarkdownRoute = route.kind === 'listing-markdown'
+    const listingCanonical = GAMES_ORIGIN + listingPath({ author: route.author, name: route.name })
     const data = await fetchNostrApiJson<AddrApiResponse>(
       `/v1/addr/32267/${route.author}/${encodeURIComponent(route.name)}`,
       deps,
       signal,
     )
     if (!data) {
-      return buildDefaultPreviewMeta({ cacheMaxAge: 15 })
+      return isMarkdownRoute
+        ? {
+            ...buildDefaultPreviewMeta({ canonical: listingCanonical, robots: NOINDEX_ROBOTS, cacheMaxAge: 15 }),
+            markdownBody: buildMinimalGameMarkdown(route.author, route.name),
+          }
+        : buildDefaultPreviewMeta({ cacheMaxAge: 15 })
     }
     if (data.allowed !== true) {
-      return buildDefaultPreviewMeta({ cacheMaxAge: 120 })
+      return isMarkdownRoute
+        ? {
+            ...buildDefaultPreviewMeta({ canonical: listingCanonical, robots: NOINDEX_ROBOTS, cacheMaxAge: 120 }),
+            markdownBody: buildMinimalGameMarkdown(route.author, route.name),
+          }
+        : buildDefaultPreviewMeta({ cacheMaxAge: 120 })
     }
     const gameEv = verifyCandidateEvent(data.event, 32267, route.author, nowSec)
     const profileEv = verifyCandidateEvent(data.profile, 0, route.author, nowSec)
@@ -438,6 +663,13 @@ export async function resolveLinkPreview(
         })[0]
       : undefined
     const publisherProfile = profileEv ? parseProfileEvent(profileEv) : null
+
+    if (isMarkdownRoute && !matchedListing) {
+      return {
+        ...buildDefaultPreviewMeta({ canonical: listingCanonical, robots: NOINDEX_ROBOTS, cacheMaxAge: 120 }),
+        markdownBody: buildMinimalGameMarkdown(route.author, route.name),
+      }
+    }
 
     return buildGamePreviewMeta({
       author: route.author,

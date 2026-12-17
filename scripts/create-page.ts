@@ -421,6 +421,7 @@ export function buildCreateOutputs(
 ## Play
 
 - [Iris Games store](${GAMES_ORIGIN}/): Browse and play community games in your browser, join open multiplayer lobbies, or watch live streams.
+- Inspect or remix a published game: append \`.md\` to its listing URL (or send \`Accept: text/markdown\`) for a plain-text package brief with its Haps address, declared source repository, and remix guidance.
 
 ## Create and publish a game
 

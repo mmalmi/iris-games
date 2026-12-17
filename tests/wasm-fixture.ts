@@ -198,6 +198,8 @@ export async function buildPublishedWasmGame(options?: {
   memoryMiB?: number
   icon?: string
   images?: string[]
+  repository?: string
+  source?: { git: string; rev: string }
   createdAt?: number
   tags?: string[][]
 }): Promise<PublishedWasmGame> {
@@ -219,7 +221,11 @@ export async function buildPublishedWasmGame(options?: {
     touchControls: options?.touchControls,
     memoryMiB: options?.memoryMiB,
   })
-  const { blocks, release, put } = await catalog(files, { name, version })
+  const { blocks, release, put } = await catalog(files, {
+    name,
+    version,
+    ...(options?.source ? { source: options.source } : {}),
+  })
   const releaseEvent = finalizeEvent(
     {
       kind: 30078,
@@ -240,6 +246,7 @@ export async function buildPublishedWasmGame(options?: {
     ['t', 'iris-game'],
     ['haps_head', '1'],
     ...(options?.icon ? [['icon', options.icon]] : []),
+    ...(options?.repository ? [['repository', options.repository]] : []),
     ...(options?.images ?? []).map((img) => ['image', img]),
     ...(options?.tags ?? []),
   ]

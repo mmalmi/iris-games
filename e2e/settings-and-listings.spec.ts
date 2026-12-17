@@ -549,3 +549,124 @@ Play **solo** or *co-op* over FIPS.
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
   expect(external).toEqual([])
 })
+
+test('game listings expose unobtrusive Remix with AI, Source, and Package links without extra network fetches', async ({
+  page,
+  baseURL,
+}) => {
+  const rev = 'c'.repeat(40)
+  const plainGame = await buildPublishedWasmGame({
+    name: 'plain-hop',
+    title: 'Plain Hop',
+    description: 'Jump across clouds.',
+    source: {
+      git: `htree://${(await buildPublishedWasmGame({ name: 'owner-helper' })).npub}/plain-hop`,
+      rev,
+    },
+  })
+  const sourceRepo = `htree://${plainGame.npub}/open-catch`
+  const openGame = await buildPublishedWasmGame({
+    key: plainGame.key,
+    name: 'open-catch',
+    title: 'Open Catch',
+    description: 'Open-source star catching.',
+    repository: `https://git.iris.to/#/${plainGame.npub}/open-catch`,
+    source: { git: sourceRepo, rev },
+  })
+  await seedPublicGraphAuthors(page, [plainGame.author])
+
+  const external: string[] = []
+  const copied: string[] = []
+  await page.addInitScript(() => {
+    const writes: string[] = []
+    ;(window as unknown as { __copiedTexts: string[] }).__copiedTexts = writes
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          writes.push(text)
+        },
+      },
+    })
+  })
+
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter.kinds?.includes(32267)) {
+        const want = filter['#d'] as string[] | undefined
+        if (!want || want.includes(plainGame.name)) {
+          ws.send(JSON.stringify(['EVENT', id, plainGame.listingEvent]))
+        }
+        if (!want || want.includes(openGame.name)) {
+          ws.send(JSON.stringify(['EVENT', id, openGame.listingEvent]))
+        }
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.route(/^https:\/\/(?:cdn\.iris\.to|blossom\.primal\.net)\//, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/(?:cdn\.iris\.to|blossom\.primal\.net)\/([a-f0-9]{64})\.bin$/)?.[1]
+    const bytes = hex ? ((await plainGame.getBlock(hex)) ?? (await openGame.getBlock(hex))) : null
+    if (!bytes) return r.abort()
+    return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+  })
+  page.on('request', (r) => {
+    if (!r.url().startsWith(baseURL + '/')) {
+      external.push(r.url())
+    }
+  })
+
+  // Listing without a repository tag shows Remix with AI + Package (no Source link and zero Blossom fetches).
+  await page.goto(plainGame.listingPath)
+  const plainAbout = page.getByRole('region', { name: 'About this game' })
+  await expect(plainAbout.getByTestId('game-source-link')).toHaveCount(0)
+  const plainPackage = plainAbout.getByTestId('game-package-link')
+  await expect(plainPackage).toHaveAttribute('href', `https://appstore.iris.to/#/${plainGame.npub}/plain-hop`)
+  await expect(plainPackage).toHaveAttribute('target', '_blank')
+  await expect(plainPackage).toHaveAttribute('rel', 'noopener noreferrer')
+
+  const plainRemix = plainAbout.getByTestId('game-remix-button')
+  await expect(plainRemix).toContainText('Remix with AI')
+  await plainRemix.click()
+  await expect(plainRemix).toContainText('Prompt copied')
+  copied.push(...(await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts)))
+  expect(copied[0]).toContain('https://games.iris.to/create.md')
+  expect(copied[0]).toContain(`https://appstore.iris.to/#/${plainGame.npub}/plain-hop`)
+  expect(copied[0]).toContain('Plain Hop')
+  expect(external).toEqual([])
+
+  // Listing with a validated repository tag shows direct Source link alongside Package, and embeds repo in Remix prompt.
+  await page.goto(openGame.listingPath)
+  const openAbout = page.getByRole('region', { name: 'About this game' })
+  const openSource = openAbout.getByTestId('game-source-link')
+  await expect(openSource).toHaveAttribute('href', `https://git.iris.to/#/${openGame.npub}/open-catch`)
+  await expect(openSource).toHaveAttribute('target', '_blank')
+  await expect(openSource).toHaveAttribute('rel', 'noopener noreferrer')
+  await openAbout.getByTestId('game-remix-button').click()
+  const allCopied = await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts)
+  expect(allCopied.at(-1)).toContain(sourceRepo)
+  expect(allCopied.at(-1)).toContain('Open Catch')
+  expect(external).toEqual([])
+
+  // Playing a game whose signed release declares package.source caches that verified source for the listing page.
+  await page.goto(plainGame.listingPath)
+  await page.getByRole('button', { name: 'Play Plain Hop' }).click()
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+  await page.keyboard.press('Shift+Tab')
+  await page.getByRole('link', { name: 'Games', exact: true }).click()
+  await page.getByRole('button', { name: 'Close Plain Hop' }).click()
+  await page.locator('article', { hasText: 'Plain Hop' }).getByRole('link', { name: 'Plain Hop' }).click()
+  await expect(page.getByTestId('game-source-link')).toHaveAttribute('href', /^https:\/\/git\.iris\.to\/#\/npub1.+\/plain-hop$/)
+  await page.getByTestId('game-remix-button').click()
+  const afterPlayCopied = await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts)
+  expect(afterPlayCopied.at(-1)).toContain(`commit ${rev.slice(0, 12)}`)
+
+  // Zero horizontal overflow on narrow mobile viewport (360px).
+  await page.setViewportSize({ width: 360, height: 680 })
+  await page.goto(openGame.listingPath)
+  await expect(page.getByTestId('game-source-link')).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+})

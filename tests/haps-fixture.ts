@@ -3,7 +3,13 @@ import { hapsBlockPath } from '../src/haps-files.ts'
 
 export const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 export const event = (value: unknown) => ({ kind: 30078, content: JSON.stringify(value) })
-const defaultSpec = { name: 'game', version: '1.0.0', target: 'iris-game-v1', commands: {} }
+const defaultSpec: {
+  name: string
+  version: string
+  target: string
+  commands: Record<string, string>
+  source?: { git: string; rev: string }
+} = { name: 'game', version: '1.0.0', target: 'iris-game-v1', commands: {} }
 
 export async function catalog(
   files: Record<string, Uint8Array> = {
