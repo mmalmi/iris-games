@@ -192,9 +192,13 @@ impl Session {
     }
 
     pub fn world(fragment: Option<&str>, elected: bool) -> Result<Self> {
+        Self::world_with(fragment, elected, JoinOptions::default())
+    }
+
+    pub fn world_with(fragment: Option<&str>, elected: bool, options: JoinOptions) -> Result<Self> {
         let identity = Identity::generate();
         let world = World::new(fragment, elected, identity.pubkey_full().to_string())?;
-        Self::start_world(identity, world, game_config())
+        Self::start_world(identity, world, options, game_config())
     }
 
     pub fn set_max_players(&self, limit: u16) {
@@ -203,7 +207,12 @@ impl Session {
         self.status_tx.send_modify(|s| s.max_players = clamped);
     }
 
-    fn start_world(identity: Identity, world: World, config: Config) -> Result<Self> {
+    fn start_world(
+        identity: Identity,
+        world: World,
+        options: JoinOptions,
+        config: Config,
+    ) -> Result<Self> {
         let max_players = if world.elected { 64 } else { 9 };
         let status = Status {
             role: if world.elected { 0 } else { 3 },
@@ -232,7 +241,7 @@ impl Session {
         let room_opts = room::RoomOptions {
             access: Access::Link,
             max_players: Arc::new(AtomicU16::new(max_players)),
-            keys: None,
+            keys: options.keys,
             publisher: None,
         };
         Self::launch(
@@ -441,7 +450,13 @@ impl Session {
     }
 
     pub fn status(&self) -> Status {
-        self.status.borrow().clone()
+        let mut status = self.status.borrow().clone();
+        if status.chat_seq > 0 {
+            status.chat_seq = status
+                .chat_seq
+                .saturating_add(self.roster.profile_revision());
+        }
+        status
     }
 
     pub fn receive(&mut self, capacity: usize) -> Vec<u8> {
@@ -468,9 +483,22 @@ impl Session {
         if clean_text.is_empty() {
             return None;
         }
-        let clean_name = display_name
-            .map(chat::sanitize_chat_name)
-            .filter(|s| !s.is_empty());
+        let clean_name = self
+            .roster
+            .own_name(&status)
+            .map(|s| chat::sanitize_chat_name(&s))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                display_name
+                    .map(chat::sanitize_chat_name)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.roster
+                    .own_fallback()
+                    .map(|s| chat::sanitize_chat_name(&s))
+                    .filter(|s| !s.is_empty())
+            });
         let id = chat::random_chat_id();
         let created_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -499,7 +527,7 @@ impl Session {
         let msg = ChatMessage {
             id,
             peer_id,
-            pubkey: None,
+            pubkey: self.roster.own_hex(),
             is_host,
             name: clean_name.unwrap_or(fallback),
             text: clean_text,
@@ -511,8 +539,20 @@ impl Session {
         Some(msg)
     }
 
+    pub fn resolve_hud(&self, hud: &mut [crate::frame::Hud]) {
+        self.roster.resolve_hud(&self.status.borrow(), hud);
+    }
+
     pub fn chat_messages(&self) -> (u64, Vec<ChatMessage>) {
-        self.chat_log.lock().unwrap().snapshot()
+        let (seq, mut messages) = self.chat_log.lock().unwrap().snapshot();
+        self.roster
+            .enrich_chat(&self.status.borrow(), &mut messages);
+        let effective_seq = if seq > 0 {
+            seq.saturating_add(self.roster.profile_revision())
+        } else {
+            0
+        };
+        (effective_seq, messages)
     }
 
     pub fn send_voice(&self, opus_bytes: &[u8], _seq: u32, timestamp_ms: u32) {

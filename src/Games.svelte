@@ -979,6 +979,7 @@
           onToggleSave={toggle}
           onInvite={inviteForGame}
           onOpenProfile={(pk: string) => openProfileByAddress(pk)}
+          onSignIn={() => social.show('login')}
           onListingUpdate={(listing: Listing) => mergeDiscoveredListings([listing], catalogAbort?.signal)}
         />
       {:else if listingLoadError}

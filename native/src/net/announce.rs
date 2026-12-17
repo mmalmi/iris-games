@@ -93,8 +93,15 @@ pub struct JoinOptions {
 
 impl JoinOptions {
     pub fn for_settings(settings: &crate::settings::Settings) -> Self {
+        let keys = match settings.signing_keys() {
+            Ok(keys) => keys,
+            Err(e) => {
+                eprintln!("iris-games: signing_keys unavailable for session: {e}");
+                None
+            }
+        };
         Self {
-            keys: settings.signing_keys().ok().flatten(),
+            keys,
             game_link: None,
         }
     }

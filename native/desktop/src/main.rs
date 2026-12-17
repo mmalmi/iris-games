@@ -1438,6 +1438,7 @@ fn main() -> Result<()> {
             renderer.clear_game();
             redraw = true;
         }
+        redraw |= lib.settings.poll_profile_names();
         redraw |= lib.settings.friends.poll();
         if let Some(sender) = lib.settings.friends.incoming() {
             if !focused || !visible {

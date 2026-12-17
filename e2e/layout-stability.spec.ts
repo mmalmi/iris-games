@@ -1,5 +1,8 @@
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { expect, test, type Page } from '@playwright/test'
-import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { build } from 'vite'
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
 import { listingPath, profilePath } from '../src/haps-address'
 import { buildSessionEvent, SESSION_TAG, sessionGameKeyFromSearch } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
@@ -545,6 +548,253 @@ test('store, listing, profile, and settings avoid layout shifts across desktop a
       } finally {
         await ctx.close()
       }
+    }
+  }
+})
+
+test('follow, favorite, load friends, and save profile buttons keep fixed geometry across text states', async ({
+  browser,
+  baseURL,
+}) => {
+  const gamesOrigin = 'https://games.iris.to'
+  const loginOrigin = 'https://login.iris.to'
+  const headers = await readFile('dist/_headers', 'utf8')
+  const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
+  if (!csp) throw new Error('Missing production CSP')
+  const built = await build({
+    configFile: false,
+    publicDir: false,
+    logLevel: 'error',
+    build: {
+      write: false,
+      lib: { entry: fileURLToPath(import.meta.resolve('@iris/identity/sharedLogin')), formats: ['es'] },
+    },
+  })
+  if (!Array.isArray(built)) throw new Error('Expected in-memory Kit bundle')
+  const kitCode = built[0].output[0].code
+  const bridgeHtml = `<!doctype html><script type="module">
+    import { createSharedLoginBridgeHost, createSharedLoginVault } from '/identity.js'
+    const vault = createSharedLoginVault({
+      readState: async () => JSON.parse(sessionStorage.getItem('test-vault')) || { identities: [] },
+      writeState: async value => sessionStorage.setItem('test-vault', JSON.stringify(value)),
+    })
+    createSharedLoginBridgeHost({ vault, allowedOrigins: ['${gamesOrigin}'] }).start()
+  </script>`
+
+  const now = Math.floor(Date.now() / 1000)
+  const viewerSk = generateSecretKey()
+  const viewerPk = getPublicKey(viewerSk)
+  const authorSk = generateSecretKey()
+  const authorPk = getPublicKey(authorSk)
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch stars.',
+    createdAt: now,
+    key: authorSk,
+  })
+  const authorProfile = finalizeEvent(
+    {
+      kind: 0,
+      created_at: now,
+      tags: [],
+      content: JSON.stringify({ display_name: 'Aurora Studio', about: 'Arcade builder.' }),
+    },
+    authorSk,
+  )
+  const viewerProfile = finalizeEvent(
+    {
+      kind: 0,
+      created_at: now,
+      tags: [],
+      content: JSON.stringify({ display_name: 'Alice', about: 'Player bio.' }),
+    },
+    viewerSk,
+  )
+
+  const expectSameBox = (
+    actual: { x: number; y: number; width: number; height: number },
+    expected: { x: number; y: number; width: number; height: number },
+  ) => {
+    expect(Math.abs(actual.width - expected.width)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(actual.height - expected.height)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(actual.x - expected.x)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(actual.y - expected.y)).toBeLessThanOrEqual(0.5)
+  }
+
+  for (const viewport of [
+    { width: 1170, height: 760 },
+    { width: 390, height: 844 },
+  ]) {
+    const ctx = await browser.newContext({ viewport, serviceWorkers: 'block' })
+    try {
+      const page = await ctx.newPage()
+      await seedPublicGraphAuthors(page, [viewerPk, authorPk])
+      await page.exposeFunction('__signDelayed', async (draft: Parameters<typeof finalizeEvent>[0]) => {
+        await new Promise((r) => setTimeout(r, 220))
+        return finalizeEvent(draft, viewerSk)
+      })
+      await page.addInitScript((pubkey: string) => {
+        if (location.hostname === 'games.iris.to') {
+          Object.assign(window, {
+            nostr: {
+              getPublicKey: async () => pubkey,
+              signEvent: async (draft: unknown) =>
+                (window as unknown as { __signDelayed: (d: unknown) => Promise<unknown> }).__signDelayed(draft),
+            },
+          })
+        }
+      }, viewerPk)
+      await ctx.route('**/*', async (route) => {
+        const url = new URL(route.request().url())
+        if (url.origin === gamesOrigin) {
+          const response = await ctx.request.get(baseURL! + url.pathname + url.search, { maxRedirects: 0 })
+          return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
+        }
+        if (url.href === loginOrigin + '/bridge.html') {
+          return route.fulfill({ contentType: 'text/html', body: bridgeHtml })
+        }
+        if (url.href === loginOrigin + '/identity.js') {
+          return route.fulfill({ contentType: 'text/javascript', body: kitCode })
+        }
+        return route.abort()
+      })
+      const storedEvents: Event[] = [starCatch.listingEvent, authorProfile, viewerProfile]
+      await ctx.routeWebSocket('**/*', (ws) => {
+        if (ws.url().includes('/fips')) return ws.close()
+        ws.onMessage((raw) => {
+          if (typeof raw !== 'string') return
+          const [op, a, ...rest] = JSON.parse(raw)
+          if (op === 'REQ') {
+            const filters = rest as Array<{ kinds?: number[]; authors?: string[] }>
+            const delay = filters.some((f) => f.kinds?.includes(3)) ? 260 : 20
+            setTimeout(() => {
+              try {
+                for (const ev of storedEvents) {
+                  if (
+                    filters.some(
+                      (f) =>
+                        (!f.kinds || f.kinds.includes(ev.kind)) &&
+                        (!f.authors || f.authors.includes(ev.pubkey)),
+                    )
+                  ) {
+                    ws.send(JSON.stringify(['EVENT', a, ev]))
+                  }
+                }
+                ws.send(JSON.stringify(['EOSE', a]))
+              } catch {
+                /* Socket closed. */
+              }
+            }, delay)
+          } else if (op === 'EVENT') {
+            const ev = a as Event
+            const ok = verifyEvent(ev)
+            if (ok) storedEvents.push(ev)
+            setTimeout(() => {
+              try {
+                ws.send(JSON.stringify(['OK', ev.id, ok, ok ? '' : 'bad sig']))
+              } catch {
+                /* Socket closed. */
+              }
+            }, 180)
+          }
+        })
+      })
+
+      await page.goto(gamesOrigin + '/?games')
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+      await page.getByRole('button', { name: 'Sign in with extension', exact: true }).click()
+      await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
+
+      // 1. ProfileCard modal: Follow -> Updating… -> Following -> Updating… -> Follow
+      const publisherTrigger = page.locator(`article [data-publisher="${authorPk}"]`).first()
+      await expect(publisherTrigger).toBeVisible()
+      await publisherTrigger.click()
+      const card = page.getByTestId('profile-card')
+      await expect(card).toBeVisible()
+      const cardFollow = card.getByTestId('profile-follow')
+      const cardMsg = card.getByTestId('profile-message')
+      await expect(cardFollow).toHaveText('Follow')
+      const cardFollowBefore = (await cardFollow.boundingBox())!
+      const cardMsgBefore = (await cardMsg.boundingBox())!
+
+      await cardFollow.click()
+      await expect(cardFollow).toHaveText('Updating…')
+      expectSameBox((await cardFollow.boundingBox())!, cardFollowBefore)
+      expectSameBox((await cardMsg.boundingBox())!, cardMsgBefore)
+
+      await expect(cardFollow).toHaveText('Following', { timeout: 10_000 })
+      expectSameBox((await cardFollow.boundingBox())!, cardFollowBefore)
+      expectSameBox((await cardMsg.boundingBox())!, cardMsgBefore)
+
+      await cardFollow.click()
+      await expect(cardFollow).toHaveText('Follow', { timeout: 10_000 })
+      expectSameBox((await cardFollow.boundingBox())!, cardFollowBefore)
+      expectSameBox((await cardMsg.boundingBox())!, cardMsgBefore)
+
+      // 2. ProfilePage: Follow & Favorite keep siblings AND Published games anchored.
+      await card.getByTestId('profile-page-link').click()
+      const pageFollow = page.getByTestId('profile-page-follow')
+      const pageFav = page.getByTestId('profile-page-favorite')
+      const gamesSection = page.locator('section[aria-label="Published games"]')
+      const irisLink = page.locator('.profile-hero .actions a').last()
+      await expect(pageFollow).toHaveText('Follow')
+      await expect(pageFav).toHaveText('Favorite')
+      await expect(gamesSection).toBeVisible()
+
+      const pFollowBefore = (await pageFollow.boundingBox())!
+      const pFavBefore = (await pageFav.boundingBox())!
+      const pIrisBefore = (await irisLink.boundingBox())!
+      const pGamesBefore = (await gamesSection.boundingBox())!
+
+      await pageFollow.click()
+      await expect(pageFollow).toHaveText('Updating…')
+      expectSameBox((await pageFollow.boundingBox())!, pFollowBefore)
+      expectSameBox((await pageFav.boundingBox())!, pFavBefore)
+      expectSameBox((await irisLink.boundingBox())!, pIrisBefore)
+      expect(Math.abs((await gamesSection.boundingBox())!.y - pGamesBefore.y)).toBeLessThanOrEqual(0.5)
+
+      await expect(pageFollow).toHaveText('Following', { timeout: 10_000 })
+      expectSameBox((await pageFollow.boundingBox())!, pFollowBefore)
+      expectSameBox((await pageFav.boundingBox())!, pFavBefore)
+      expectSameBox((await irisLink.boundingBox())!, pIrisBefore)
+      expect(Math.abs((await gamesSection.boundingBox())!.y - pGamesBefore.y)).toBeLessThanOrEqual(0.5)
+
+      await pageFav.click()
+      await expect(pageFav).toHaveText('Favorited')
+      expectSameBox((await pageFav.boundingBox())!, pFavBefore)
+      expectSameBox((await irisLink.boundingBox())!, pIrisBefore)
+      expect(Math.abs((await gamesSection.boundingBox())!.y - pGamesBefore.y)).toBeLessThanOrEqual(0.5)
+
+      // 3. Friends modal: Load friends -> Loading… keeps button width fixed.
+      await page.getByRole('button', { name: 'Friends', exact: true }).click()
+      const loadBtn = page.getByRole('dialog').getByRole('button', { name: 'Load friends' })
+      await expect(loadBtn).toBeVisible()
+      const loadBefore = (await loadBtn.boundingBox())!
+      await loadBtn.click()
+      const loadingBtn = page.getByRole('dialog').locator('.load-btn')
+      if (await loadingBtn.isVisible()) {
+        const loadDuring = await loadingBtn.boundingBox()
+        if (loadDuring) expectSameBox(loadDuring, loadBefore)
+      }
+      await page.keyboard.press('Escape')
+
+      // 4. Settings ProfileEditor: Save profile -> Saving… keeps button width fixed.
+      await page.goto(gamesOrigin + '/?settings')
+      const aboutInput = page.getByTestId('profile-editor-about')
+      const saveBtn = page.getByTestId('profile-editor-save')
+      await expect(aboutInput).toBeVisible()
+      await aboutInput.fill('Updated bio for layout check.')
+      await expect(saveBtn).toBeEnabled()
+      await saveBtn.scrollIntoViewIfNeeded()
+      const saveBefore = (await saveBtn.boundingBox())!
+      await saveBtn.click()
+      await expect(saveBtn).toHaveText('Saving…')
+      expectSameBox((await saveBtn.boundingBox())!, saveBefore)
+      await expect(saveBtn).toHaveText('Save profile', { timeout: 10_000 })
+      expectSameBox((await saveBtn.boundingBox())!, saveBefore)
+    } finally {
+      await ctx.close()
     }
   }
 })

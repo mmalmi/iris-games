@@ -35,6 +35,7 @@
   } from '@iris/svelte-ui/imgproxy'
   import { resolveLightningEndpoint, type TipSummary } from '@iris/svelte-ui/tips'
   import CopyLabel from './CopyLabel.svelte'
+  import GameComments from './GameComments.svelte'
   import Icon from './Icon.svelte'
   import { directoryRelays } from './relays'
   import {
@@ -124,6 +125,7 @@
     onToggleSave: (game: StoreGame) => void
     onInvite: (game: StoreGame) => void
     onOpenProfile?: (pubkey: string, fallbackName?: string) => void
+    onSignIn?: () => void
     onListingUpdate?: (listing: Listing) => void
   }
 
@@ -139,6 +141,7 @@
     onToggleSave,
     onInvite,
     onOpenProfile,
+    onSignIn,
     onListingUpdate,
   }: Props = $props()
 
@@ -1104,6 +1107,18 @@
           {/each}
         </div>
       </section>
+    {/if}
+
+    {#if publisherPubkey && resolvedGame.packageName}
+      <GameComments
+        publisher={publisherPubkey}
+        packageName={resolvedGame.packageName}
+        version={resolvedGame.version}
+        releaseId={resolvedGame.listing?.release.id ?? ''}
+        {viewer}
+        {onOpenProfile}
+        {onSignIn}
+      />
     {/if}
   {/if}
 

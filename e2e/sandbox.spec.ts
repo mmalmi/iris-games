@@ -1757,8 +1757,23 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     const card = guestPage.getByTestId('profile-card')
     await expect(card).toBeVisible()
     await expect(card).toContainText('Voxel builder')
+    await card.getByTestId('profile-add-friend').waitFor({ state: 'visible' })
+    const addFriendBefore = (await card.getByTestId('profile-add-friend').boundingBox())!
+    const followBefore = (await card.getByTestId('profile-follow').boundingBox())!
+    const messageBefore = (await card.getByTestId('profile-message').boundingBox())!
     await card.getByTestId('profile-add-friend').click()
     await expect(card.getByTestId('profile-friend-sent')).toBeVisible()
+    const sentAfter = (await card.getByTestId('profile-friend-sent').boundingBox())!
+    const followAfter = (await card.getByTestId('profile-follow').boundingBox())!
+    const messageAfter = (await card.getByTestId('profile-message').boundingBox())!
+    expect(Math.abs(sentAfter.width - addFriendBefore.width)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(sentAfter.height - addFriendBefore.height)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(sentAfter.x - addFriendBefore.x)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(sentAfter.y - addFriendBefore.y)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(followAfter.x - followBefore.x)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(followAfter.width - followBefore.width)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(messageAfter.x - messageBefore.x)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(messageAfter.y - messageBefore.y)).toBeLessThanOrEqual(0.5)
     await guestPage.keyboard.press('Shift+Tab')
     await expect(card).not.toBeVisible()
 
@@ -1819,8 +1834,16 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     await expect(third.locator('canvas[data-sandbox]')).toHaveAttribute('data-net', 'connected', { timeout: 15000 })
     await third.keyboard.press('Shift+Tab')
     const bob = third.getByTestId('overlay-players-card').getByTestId('overlay-player-row').filter({ hasText: 'Bob' })
+    const overlayAddBefore = (await bob.getByTestId('overlay-add-friend').boundingBox())!
+    const overlayRowBefore = (await bob.boundingBox())!
     await bob.getByTestId('overlay-add-friend').click()
     await expect(bob.getByTestId('overlay-request-sent')).toBeVisible()
+    const overlaySentAfter = (await bob.getByTestId('overlay-request-sent').boundingBox())!
+    const overlayRowAfter = (await bob.boundingBox())!
+    expect(Math.abs(overlaySentAfter.width - overlayAddBefore.width)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(overlaySentAfter.height - overlayAddBefore.height)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(overlaySentAfter.x - overlayAddBefore.x)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(overlayRowAfter.height - overlayRowBefore.height)).toBeLessThanOrEqual(0.5)
     const ignored = playersCard.getByTestId('overlay-player-row').filter({ hasText: 'Friend request' })
     await ignored.getByRole('button', { name: 'Ignore' }).click()
     await expect(ignored).toHaveCount(0)

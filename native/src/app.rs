@@ -90,13 +90,13 @@ impl Player {
             ensure!(multiplayer, "This game is single player");
             let elected = net_mode != "mesh";
             Some(if mode == "world" {
-                Session::world(None, elected)?
+                Session::world_with(None, elected, join)?
             } else if mode.starts_with("#world=") {
-                Session::world(Some(mode), elected)?
+                Session::world_with(Some(mode), elected, join)?
             } else if mode.starts_with("#join=") {
                 Session::join_with(mode, join)?
             } else if net_mode != "host" {
-                Session::world((mode != "host").then_some(mode), elected)?
+                Session::world_with((mode != "host").then_some(mode), elected, join)?
             } else if mode == "host" || mode == "host-open" {
                 Session::host_with(
                     seed,
@@ -283,7 +283,8 @@ impl Player {
                 frame,
             )?;
         if let Some(net) = &mut self.network {
-            net.send(&frame.net)?
+            net.send(&frame.net)?;
+            net.resolve_hud(&mut frame.hud);
         }
         if !self.pending.is_empty() {
             self.pending.append(&mut frame.textures);

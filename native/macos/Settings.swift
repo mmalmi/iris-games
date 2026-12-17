@@ -40,6 +40,8 @@ final class GameSettings: ObservableObject {
   var openFriends: ((String?) -> Void)?
   var onMessage: ((String) -> Void)?
   private var polling: Timer?
+  private var profilePoll: Timer?
+  private var profilePollTicks = 0
 
   @discardableResult func social(_ command: String) -> Bool {
     guard let handle, let value = iris_friends_update(handle, command) else { return false }
@@ -80,11 +82,36 @@ final class GameSettings: ObservableObject {
     }
     var failure: UnsafeMutablePointer<CChar>?
     handle = iris_settings_open(Library.store.path, &failure)
-    if let failure { error = takeString(failure) } else { update("") }
+    if let failure { error = takeString(failure) } else {
+      update("")
+      scheduleProfileNameRefresh()
+    }
   }
   deinit {
     polling?.invalidate()
+    profilePoll?.invalidate()
     if let handle { iris_settings_close(handle) }
+  }
+
+  private func scheduleProfileNameRefresh() {
+    guard handle != nil, !prefs.profiles.isEmpty else { return }
+    profilePoll?.invalidate()
+    profilePollTicks = 0
+    profilePoll = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] timer in
+      guard let self else {
+        timer.invalidate()
+        return
+      }
+      self.profilePollTicks += 1
+      let before = self.prefs.profiles.map(\.name)
+      self.update("")
+      let after = self.prefs.profiles.map(\.name)
+      if after != before || self.profilePollTicks >= 12 {
+        timer.invalidate()
+        self.profilePoll = nil
+      }
+    }
+    profilePoll?.tolerance = 0.2
   }
 
   var rawHandle: UnsafeMutableRawPointer? { handle }
@@ -105,6 +132,9 @@ final class GameSettings: ObservableObject {
       || self.prefs.requests != prefs.requests
     self.prefs = prefs
     if changed {
+      if action.hasPrefix("import:") || action.hasPrefix("select:") {
+        scheduleProfileNameRefresh()
+      }
       polling?.invalidate()
       polling = nil
       social("read")

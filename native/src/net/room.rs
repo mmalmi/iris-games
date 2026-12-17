@@ -145,6 +145,7 @@ pub(super) struct Room<'a> {
     last_max_players: u16,
     keys: Option<Keys>,
     host_proof: Option<Event>,
+    own_peer_proof: Option<(Vec<u8>, Instant, u8)>,
     allowed: Option<AllowedPeers>,
     pending_auth: HashMap<[u8; 32], (String, Instant)>,
     last_auth_proof: Option<Vec<u8>>,
@@ -175,7 +176,7 @@ impl<'a> Room<'a> {
         let is_mobile = cfg!(target_os = "android") || cfg!(target_os = "ios");
         let is_game_host = host.is_none() && world.as_ref().is_none_or(|w| w.elected);
         let voice_mesh = VoiceMesh::new(&tag_hex, local_secret, local_xonly, is_game_host, is_mobile);
-        let host_proof = if host.is_none() && world.is_none() {
+        let host_proof = if host.is_none() && world.as_ref().is_none_or(|w| w.elected) {
             options
                 .keys
                 .as_ref()
@@ -216,6 +217,7 @@ impl<'a> Room<'a> {
             last_max_players,
             keys: options.keys,
             host_proof,
+            own_peer_proof: None,
             allowed,
             pending_auth: HashMap::new(),
             last_auth_proof: None,
@@ -250,7 +252,7 @@ impl<'a> Room<'a> {
     fn sync_roster(&self) {
         let host_rtt = self.peers.first().and_then(|p| p.rtt_ms);
         let host_direct = self.peers.first().and_then(|p| p.direct);
-        let peers = if self.host.is_some() && self.world.is_none() {
+        let peers = if self.host.is_some() {
             self.client_roster
                 .values()
                 .cloned()
@@ -500,7 +502,7 @@ impl<'a> Room<'a> {
                 .await;
         }
         self.send_peer_directory_to(key).await;
-        if self.world.is_none() {
+        if self.world.as_ref().is_none_or(|w| w.elected) {
             self.send_roster_to(key).await;
             self.broadcast_roster().await;
         }
@@ -752,6 +754,13 @@ impl<'a> Room<'a> {
                 }
                 if kind == HELLO || index.is_none() {
                     self.control(key, WELCOME, local.as_bytes()).await;
+                    if let Some(keys) = &self.keys
+                        && let Ok(ev) =
+                            sign_identity_proof(keys, &self.tag_hex, "peer", &self.local_addr, None)
+                        && let Ok(pkt) = encode_peer_proof(0, &ev)
+                    {
+                        self.control(key, PEER_PROOF, &pkt).await;
+                    }
                 }
                 return Ok(());
             }
@@ -825,7 +834,6 @@ impl<'a> Room<'a> {
                         self.voice_peer_ids.insert(0, host.pubkey_bytes());
                         self.execute_voice_actions(acts).await;
                         if let Some(keys) = &self.keys
-                            && self.world.is_none()
                             && let Ok(ev) = sign_identity_proof(
                                 keys,
                                 &self.tag_hex,
@@ -836,6 +844,7 @@ impl<'a> Room<'a> {
                             && let Ok(pkt) = encode_peer_proof(assigned, &ev)
                         {
                             self.control(host, PEER_PROOF, &pkt).await;
+                            self.own_peer_proof = Some((pkt, Instant::now(), 3));
                         }
                         // Offer a direct path only to an authenticated host, after admission.
                         self.try_direct().await;
@@ -945,7 +954,6 @@ impl<'a> Room<'a> {
             }
             ROSTER
                 if self.host.is_some()
-                    && self.world.is_none()
                     && body.len() <= MAX_PEERS * 2
                     && body.len().is_multiple_of(2) =>
             {
@@ -989,7 +997,7 @@ impl<'a> Room<'a> {
                     self.execute_voice_actions(acts).await;
                 }
             }
-            PEER_LEFT if self.host.is_some() && self.world.is_none() && body.len() >= 2 => {
+            PEER_LEFT if self.host.is_some() && body.len() >= 2 => {
                 let pid = half(body);
                 if let Some(xonly) = self.voice_peer_ids.remove(&pid) {
                     self.voice_direct_targets
@@ -1002,7 +1010,7 @@ impl<'a> Room<'a> {
                     self.sync_roster();
                 }
             }
-            PEER_PROOF if self.world.is_none() => {
+            PEER_PROOF => {
                 if let Some(host) = self.host {
                     let host_addr = xonly_addr(host);
                     let pid = if body.len() >= 2 {
@@ -1018,27 +1026,34 @@ impl<'a> Room<'a> {
                         is_host.then_some(host_addr.as_str()),
                         (!is_host).then_some(host_addr.as_str()),
                     ) {
-                        self.client_roster.insert(
-                            pid,
-                            PeerInfo {
-                                peer_id: pid,
-                                name: peer_display_name(pid, Some(&pk), is_host),
-                                pubkey: Some(pk),
-                                is_host,
-                                rtt_ms: None,
-                                direct: None,
-                            },
-                        );
-                        self.sync_roster();
+                        let unchanged = self.client_roster.get(&pid).is_some_and(|existing| {
+                            existing.pubkey.as_deref() == Some(pk.as_str())
+                        });
+                        if !unchanged {
+                            self.client_roster.insert(
+                                pid,
+                                PeerInfo {
+                                    peer_id: pid,
+                                    name: peer_display_name(pid, Some(&pk), is_host),
+                                    pubkey: Some(pk),
+                                    is_host,
+                                    rtt_ms: None,
+                                    direct: None,
+                                },
+                            );
+                            self.sync_roster();
+                        }
                     }
                 } else {
+                    let is_mesh = self.world.as_ref().is_some_and(|w| !w.elected);
                     let peer_addr = xonly_addr(key);
+                    let expected_host = (!is_mesh).then_some(self.local_addr.as_str());
                     if let Some((_, pk, ev)) = decode_peer_proof(
                         body,
                         &self.tag_hex,
                         "peer",
                         Some(&peer_addr),
-                        Some(&self.local_addr),
+                        expected_host,
                     ) {
                         let peer = &mut self.peers[index];
                         if peer
@@ -1048,14 +1063,24 @@ impl<'a> Room<'a> {
                         {
                             return Ok(());
                         }
+                        let changed = peer.proof.as_ref().is_none_or(|prev| prev.id != ev.id);
                         let pid = peer.id;
                         peer.pubkey = Some(pk);
                         peer.proof = Some(ev.clone());
-                        self.sync_roster();
-                        if let Ok(pkt) = encode_peer_proof(pid, &ev) {
-                            for other in &self.peers {
-                                if other.key.pubkey_bytes() != key.pubkey_bytes() {
-                                    self.control(other.key, PEER_PROOF, &pkt).await;
+                        if changed {
+                            self.sync_roster();
+                            if !is_mesh {
+                                if let Some(host_proof) = &self.host_proof
+                                    && let Ok(hpkt) = encode_peer_proof(0, host_proof)
+                                {
+                                    self.control(key, PEER_PROOF, &hpkt).await;
+                                }
+                                if let Ok(pkt) = encode_peer_proof(pid, &ev) {
+                                    for other in &self.peers {
+                                        if other.key.pubkey_bytes() != key.pubkey_bytes() {
+                                            self.control(other.key, PEER_PROOF, &pkt).await;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1228,6 +1253,10 @@ impl<'a> Room<'a> {
         if elected_host {
             self.broadcast_peer_directory_entry(peer.id, peer.key.pubkey_bytes(), true)
                 .await;
+            for other in &self.peers {
+                self.control(other.key, PEER_LEFT, &peer.id.to_le_bytes())
+                    .await;
+            }
         }
         if let Some(world) = &mut self.world {
             world.lost(peer.key);
@@ -1418,6 +1447,15 @@ impl<'a> Room<'a> {
         self.try_direct().await;
         self.next_id = 1;
         self.host = winner;
+        self.client_roster.clear();
+        self.own_peer_proof = None;
+        self.host_proof = if hosting {
+            self.keys.as_ref().and_then(|k| {
+                sign_identity_proof(k, &self.tag_hex, "host", &self.local_addr, None).ok()
+            })
+        } else {
+            None
+        };
         let now_ms = self.now_ms();
         let mut acts = self.voice_mesh.set_local_role(hosting, 0, now_ms);
         if let Some(h) = winner {
@@ -1501,11 +1539,28 @@ impl<'a> Room<'a> {
                         self.control(host, HELLO, body).await;
                     }
                 }
-            } else if self.peers[0]
-                .last_ping
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
-            {
-                self.send_ping(0).await;
+            } else {
+                if let Some((pkt, sent_at, remaining)) = self.own_peer_proof.clone() {
+                    let delay_ms = match remaining {
+                        3 => 800,
+                        2 => 1600,
+                        _ => 2400,
+                    };
+                    if sent_at.elapsed() >= Duration::from_millis(delay_ms) {
+                        self.control(host, PEER_PROOF, &pkt).await;
+                        if remaining <= 1 {
+                            self.own_peer_proof = None;
+                        } else {
+                            self.own_peer_proof = Some((pkt, Instant::now(), remaining - 1));
+                        }
+                    }
+                }
+                if self.peers[0]
+                    .last_ping
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                {
+                    self.send_ping(0).await;
+                }
             }
         } else if self.world.as_ref().is_none_or(|w| w.elected) {
             for i in 0..self.peers.len() {

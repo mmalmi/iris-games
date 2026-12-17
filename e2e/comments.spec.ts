@@ -1,0 +1,322 @@
+import { expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { build } from 'vite'
+import { SocialGraph } from 'nostr-social-graph'
+import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from 'nostr-tools/pure'
+import {
+  COMMENT_KIND,
+  DELETION_KIND,
+  REACTION_KIND,
+  buildCommentDraft,
+  buildCommentLikeDraft,
+  gameCommentAnchor,
+} from '../src/comments'
+import { listingPath } from '../src/haps-address'
+import { PUBLIC_SOCIAL_ROOT } from '../src/publisher-trust'
+import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
+
+const gamesOrigin = 'https://games.iris.to'
+const loginOrigin = 'https://login.iris.to'
+
+const bridge = `<!doctype html><script type="module">
+  import { createSharedLoginBridgeHost, createSharedLoginVault } from '/identity.js'
+  const vault = createSharedLoginVault({
+    readState: async () => JSON.parse(sessionStorage.getItem('test-vault')) || { identities: [] },
+    writeState: async value => sessionStorage.setItem('test-vault', JSON.stringify(value)),
+  })
+  createSharedLoginBridgeHost({ vault, allowedOrigins: ['${gamesOrigin}'] }).start()
+</script>`
+
+async function kitBundle() {
+  const result = await build({
+    configFile: false,
+    publicDir: false,
+    logLevel: 'error',
+    build: {
+      write: false,
+      lib: { entry: fileURLToPath(import.meta.resolve('@iris/identity/sharedLogin')), formats: ['es'] },
+    },
+  })
+  if (!Array.isArray(result)) throw new Error('Expected an in-memory Kit bundle')
+  return result[0].output[0].code
+}
+
+async function seedGraph(page: Page, graph: SocialGraph) {
+  const bytes = Array.from(await graph.toBinary())
+  await page.addInitScript((raw: number[]) => {
+    try {
+      const req = indexedDB.open('iris-games-social-graph', 1)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        const store = db.objectStoreNames.contains('snapshots')
+          ? req.transaction!.objectStore('snapshots')
+          : db.createObjectStore('snapshots')
+        store.put(new Uint8Array(raw), 'current')
+      }
+      req.onsuccess = () => req.result.close()
+    } catch {
+      /* Ignore opaque origins. */
+    }
+  }, bytes)
+}
+
+async function offlineGamesOrigin(context: BrowserContext, baseURL: string, games: PublishedWasmGame[] = []) {
+  const headers = await readFile('dist/_headers', 'utf8')
+  const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
+  if (!csp) throw new Error('Missing production CSP')
+  const kit = await kitBundle()
+  await context.route('**/*', async (route) => {
+    const url = new URL(route.request().url())
+    const hex = url.href.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (hex) {
+      for (const g of games) {
+        const bytes = await g.getBlock(hex)
+        if (bytes) {
+          return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+        }
+      }
+      return route.abort()
+    }
+    if (url.origin === gamesOrigin) {
+      const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
+      return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
+    }
+    if (url.href === loginOrigin + '/bridge.html') {
+      return route.fulfill({ contentType: 'text/html', body: bridge })
+    }
+    if (url.href === loginOrigin + '/identity.js') {
+      return route.fulfill({ contentType: 'text/javascript', body: kit })
+    }
+    return route.abort()
+  })
+}
+
+function matchesFilter(event: Event, filter: Record<string, unknown>): boolean {
+  const kinds = filter.kinds as number[] | undefined
+  if (kinds && !kinds.includes(event.kind)) return false
+  const authors = filter.authors as string[] | undefined
+  if (authors && !authors.includes(event.pubkey)) return false
+  for (const [key, rawValues] of Object.entries(filter)) {
+    if (!key.startsWith('#') || !Array.isArray(rawValues)) continue
+    const tagName = key.slice(1)
+    const wanted = new Set(rawValues as string[])
+    if (!event.tags.some((t) => t[0] === tagName && wanted.has(t[1]))) return false
+  }
+  return true
+}
+
+test('game listing comments filter out overmuted/out-of-graph users and likes, sort Top/Newest, and support posting, replying, liking, and unliking', async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  const errors: string[] = []
+  page.on('pageerror', (err) => errors.push(err.message))
+
+  const now = Math.floor(Date.now() / 1000)
+  const game = await buildPublishedWasmGame({
+    name: 'sky-glider',
+    title: 'Sky Glider',
+    description: 'Glide across floating islands.',
+    createdAt: now - 3600,
+  })
+  const pubSk = game.key
+  const pubPk = game.author
+
+  const aliceSk = generateSecretKey()
+  const alicePk = getPublicKey(aliceSk)
+  const bobSk = generateSecretKey()
+  const bobPk = getPublicKey(bobSk)
+  const carolSk = generateSecretKey()
+  const carolPk = getPublicKey(carolSk)
+  const overmutedSk = generateSecretKey()
+  const overmutedPk = getPublicKey(overmutedSk)
+  const outsiderSk = generateSecretKey()
+  const muterSks = [generateSecretKey(), generateSecretKey(), generateSecretKey(), generateSecretKey()]
+  const muterPks = muterSks.map((sk) => getPublicKey(sk))
+
+  const graph = new SocialGraph(PUBLIC_SOCIAL_ROOT)
+  graph.addFollower(PUBLIC_SOCIAL_ROOT, pubPk)
+  graph.addFollower(PUBLIC_SOCIAL_ROOT, alicePk)
+  for (const muterPk of muterPks) graph.addFollower(PUBLIC_SOCIAL_ROOT, muterPk)
+  graph.handleEvent(
+    [
+      finalizeEvent(
+        { kind: 3, created_at: now - 600, tags: [['p', bobPk], ['p', overmutedPk]], content: '' },
+        aliceSk,
+      ),
+      finalizeEvent({ kind: 3, created_at: now - 600, tags: [['p', carolPk]], content: '' }, bobSk),
+      ...muterSks.map((sk) =>
+        finalizeEvent({ kind: 10000, created_at: now - 600, tags: [['p', overmutedPk]], content: '' }, sk),
+      ),
+    ],
+    true,
+  )
+
+  const anchor = gameCommentAnchor(pubPk, game.name)
+  const cAlice = finalizeEvent(buildCommentDraft(anchor, 'Smooth glider physics on desktop.', undefined, game.version, now - 300), aliceSk)
+  const cBob = finalizeEvent(buildCommentDraft(anchor, 'Best trick: dive before updrafts!', undefined, game.version, now - 200), bobSk)
+  const cCarol = finalizeEvent(buildCommentDraft(anchor, 'Just tried this, super relaxing.', undefined, game.version, now - 30), carolSk)
+  const cPubReply = finalizeEvent(
+    buildCommentDraft(anchor, 'Glad you found the updraft boost!', { id: cBob.id, pubkey: bobPk }, '', now - 120),
+    pubSk,
+  )
+  const cOvermuted = finalizeEvent(buildCommentDraft(anchor, 'OVERMUTED SPAM MESSAGE', undefined, game.version, now - 20), overmutedSk)
+  const cOutsider = finalizeEvent(buildCommentDraft(anchor, 'OUTSIDER BOT MESSAGE', undefined, game.version, now - 10), outsiderSk)
+
+  // Likes: 2 valid in-graph likes on Bob's comment; 2 invalid (overmuted + outsider) likes on Carol's comment.
+  const lBob1 = finalizeEvent(buildCommentLikeDraft({ id: cBob.id, pubkey: bobPk }, now - 150), aliceSk)
+  const lBob2 = finalizeEvent(buildCommentLikeDraft({ id: cBob.id, pubkey: bobPk }, now - 140), carolSk)
+  const lCarolOvermuted = finalizeEvent(buildCommentLikeDraft({ id: cCarol.id, pubkey: carolPk }, now - 15), overmutedSk)
+  const lCarolOutsider = finalizeEvent(buildCommentLikeDraft({ id: cCarol.id, pubkey: carolPk }, now - 12), outsiderSk)
+
+  const profileEvents: Event[] = [
+    finalizeEvent({ kind: 0, created_at: now - 500, tags: [], content: JSON.stringify({ name: 'Sky Studio' }) }, pubSk),
+    finalizeEvent({ kind: 0, created_at: now - 500, tags: [], content: JSON.stringify({ name: 'Alice' }) }, aliceSk),
+    finalizeEvent({ kind: 0, created_at: now - 500, tags: [], content: JSON.stringify({ name: 'Bob' }) }, bobSk),
+    finalizeEvent({ kind: 0, created_at: now - 500, tags: [], content: JSON.stringify({ name: 'Carol' }) }, carolSk),
+  ]
+
+  const relayEvents: Event[] = [
+    game.listingEvent,
+    ...profileEvents,
+    cAlice,
+    cBob,
+    cCarol,
+    cPubReply,
+    cOvermuted,
+    cOutsider,
+    lBob1,
+    lBob2,
+    lCarolOvermuted,
+    lCarolOutsider,
+  ]
+  const publishedEvents: Event[] = []
+
+  await seedGraph(page, graph)
+  await offlineGamesOrigin(context, baseURL!, [game])
+
+  await context.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw))
+      const [type] = msg
+      if (type === 'REQ') {
+        const [, subId, ...filters] = msg
+        const sent = new Set<string>()
+        for (const ev of relayEvents) {
+          if (sent.has(ev.id)) continue
+          if (filters.some((f: Record<string, unknown>) => matchesFilter(ev, f))) {
+            sent.add(ev.id)
+            ws.send(JSON.stringify(['EVENT', subId, ev]))
+          }
+        }
+        ws.send(JSON.stringify(['EOSE', subId]))
+      } else if (type === 'EVENT') {
+        const [, ev] = msg as [string, Event]
+        if (!relayEvents.some((e) => e.id === ev.id)) {
+          relayEvents.push(ev)
+          publishedEvents.push(ev)
+        }
+        ws.send(JSON.stringify(['OK', ev.id, true, '']))
+      }
+    })
+  })
+
+  await page.goto(gamesOrigin + listingPath({ author: pubPk, name: game.name }))
+
+  const commentsSection = page.getByTestId('game-comments')
+  await expect(commentsSection).toBeVisible()
+  await expect(commentsSection.getByTestId('comments-count')).toHaveText('4')
+
+  // Overmuted and out-of-graph spam comments must never render.
+  await expect(commentsSection).not.toContainText('OVERMUTED SPAM MESSAGE')
+  await expect(commentsSection).not.toContainText('OUTSIDER BOT MESSAGE')
+
+  // Bob's comment shows 2 valid likes + Publisher reply; Carol's comment shows 0 likes (bot/overmuted likes ignored).
+  const bobLikeBtn = commentsSection.getByTestId(`comment-like-${cBob.id}`)
+  const carolLikeBtn = commentsSection.getByTestId(`comment-like-${cCarol.id}`)
+  await expect(bobLikeBtn).toContainText('2')
+  await expect(carolLikeBtn).not.toContainText('1')
+  await expect(carolLikeBtn).not.toContainText('2')
+  await expect(commentsSection).toContainText('Glad you found the updraft boost!')
+
+  // Top sort order: Bob (2 likes) -> Alice (0 likes, direct follow) -> Carol (0 likes, hop 3).
+  const topIds = async () =>
+    commentsSection
+      .locator('.thread-list > .comment-card')
+      .evaluateAll((els) => els.map((el) => el.getAttribute('data-comment-id')))
+
+  await expect.poll(topIds).toEqual([cBob.id, cAlice.id, cCarol.id])
+
+  // Switch to Newest sort: Carol -> Bob -> Alice.
+  await commentsSection.getByRole('button', { name: 'Newest', exact: true }).click()
+  await expect.poll(topIds).toEqual([cCarol.id, cBob.id, cAlice.id])
+
+  // Switch back to Top.
+  await commentsSection.getByRole('button', { name: 'Top', exact: true }).click()
+  await expect.poll(topIds).toEqual([cBob.id, cAlice.id, cCarol.id])
+
+  // Sign in via shared Iris login prompt inside the comments card.
+  await commentsSection.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await page.getByRole('button', { name: 'Create profile', exact: true }).click()
+  await page.getByLabel('What’s your name?').fill('Nova')
+  await page.getByRole('button', { name: 'Create profile', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
+
+  // Post a top-level comment.
+  await commentsSection.getByPlaceholder('Write a comment…').fill('Love the mountain wind audio!')
+  await commentsSection.getByRole('button', { name: 'Comment', exact: true }).click()
+  await expect(commentsSection).toContainText('Love the mountain wind audio!')
+  await expect(commentsSection.getByTestId('comments-count')).toHaveText('5')
+
+  const postedTop = publishedEvents.find((e) => e.kind === COMMENT_KIND && e.content === 'Love the mountain wind audio!')
+  expect(postedTop).toBeTruthy()
+  expect(postedTop!.tags).toContainEqual(['A', anchor.coordinate])
+  expect(postedTop!.tags).toContainEqual(['K', '32267'])
+  expect(postedTop!.tags).toContainEqual(['P', pubPk])
+  expect(postedTop!.tags).toContainEqual(['a', anchor.coordinate])
+  expect(postedTop!.tags).toContainEqual(['k', '32267'])
+  expect(postedTop!.tags).toContainEqual(['p', pubPk])
+  expect(postedTop!.tags).toContainEqual(['i', game.name])
+  expect(postedTop!.tags).toContainEqual(['v', game.version])
+
+  // Reply to Alice's comment.
+  const aliceCard = commentsSection.locator(`.comment-card[data-comment-id="${cAlice.id}"]`)
+  await aliceCard.getByRole('button', { name: 'Reply', exact: true }).click()
+  await aliceCard.getByPlaceholder('Write a reply…').fill('Works great with gamepad too!')
+  await aliceCard.getByRole('button', { name: 'Reply', exact: true }).last().click()
+  await expect(aliceCard).toContainText('Works great with gamepad too!')
+
+  const postedReply = publishedEvents.find(
+    (e) => e.kind === COMMENT_KIND && e.content === 'Works great with gamepad too!',
+  )
+  expect(postedReply).toBeTruthy()
+  expect(postedReply!.tags).toContainEqual(['e', cAlice.id])
+  expect(postedReply!.tags).toContainEqual(['k', '1111'])
+  expect(postedReply!.tags).toContainEqual(['p', alicePk])
+
+  // Like Carol's comment -> count becomes 1, kind 7 published.
+  await carolLikeBtn.click()
+  await expect(carolLikeBtn).toHaveAttribute('aria-pressed', 'true')
+  await expect(carolLikeBtn).toContainText('1')
+  const postedLike = publishedEvents.find(
+    (e) => e.kind === REACTION_KIND && e.tags.some((t) => t[0] === 'e' && t[1] === cCarol.id),
+  )
+  expect(postedLike).toBeTruthy()
+  expect(postedLike!.content).toBe('+')
+  expect(postedLike!.tags).toContainEqual(['k', '1111'])
+
+  // Unlike Carol's comment -> count drops back to 0, NIP-09 kind 5 published referencing the kind 7 event.
+  await carolLikeBtn.click()
+  await expect(carolLikeBtn).toHaveAttribute('aria-pressed', 'false')
+  await expect(carolLikeBtn).not.toContainText('1')
+  const postedUnlike = publishedEvents.find(
+    (e) => e.kind === DELETION_KIND && e.tags.some((t) => t[0] === 'e' && t[1] === postedLike!.id),
+  )
+  expect(postedUnlike).toBeTruthy()
+  expect(postedUnlike!.tags).toContainEqual(['k', '7'])
+
+  expect(errors).toEqual([])
+})

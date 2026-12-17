@@ -206,16 +206,19 @@ pub fn fallback(key: PublicKey) -> String {
     )
 }
 
+pub(crate) fn is_valid_display_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    label(trimmed, 50)
+        && !trimmed.to_lowercase().contains("npub1")
+        && !trimmed.to_lowercase().contains("nhash1")
+        && !(trimmed.len() == 64 && trimmed.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 pub(crate) fn display(value: &serde_json::Value) -> Option<String> {
-    ["display_name", "name"]
+    ["display_name", "displayName", "name", "username"]
         .into_iter()
         .filter_map(|field| value[field].as_str().map(str::trim))
-        .find(|name| {
-            label(name, 50)
-                && !name.to_lowercase().contains("npub1")
-                && !name.to_lowercase().contains("nhash1")
-                && !(name.len() == 64 && name.bytes().all(|c| c.is_ascii_hexdigit()))
-        })
+        .find(|name| is_valid_display_name(name))
         .map(str::to_owned)
 }
 
@@ -247,6 +250,14 @@ fn uses_a_name_in_place_of_a_key() {
     assert_eq!(
         display(&serde_json::json!({"display_name":"npub1abcdef","name":"Maya"})).as_deref(),
         Some("Maya")
+    );
+    assert_eq!(
+        display(&serde_json::json!({"displayName":"Sirius"})).as_deref(),
+        Some("Sirius")
+    );
+    assert_eq!(
+        display(&serde_json::json!({"username":"mira"})).as_deref(),
+        Some("mira")
     );
     assert_eq!(display(&serde_json::json!({"name":"81".repeat(32)})), None);
     assert_eq!(

@@ -183,9 +183,20 @@ impl Atlas {
                         glyphs.push(self.glyph(queue, ch, px)?);
                     }
                     let width: f32 = glyphs.iter().map(|g| g.metrics.advance_width).sum();
+                    // Peer-name HUD labels (`flags >> 2 != 0`) fit within 9x font size per wasm-v1.
+                    let horiz = if flags >> 2 != 0 {
+                        let max_w = size.clamp(8., 96.) * 9. * scale;
+                        if width > max_w && width > 0. {
+                            max_w / width
+                        } else {
+                            1.
+                        }
+                    } else {
+                        1.
+                    };
                     let offset = match align {
-                        1 => width * 0.5,
-                        2 => width,
+                        1 => width * horiz * 0.5,
+                        2 => width * horiz,
                         _ => 0.,
                     };
                     let mut line = |dx: f32, dy: f32, rgba: u32| -> Result<()> {
@@ -194,16 +205,16 @@ impl Atlas {
                             let m = glyph.metrics;
                             if m.width > 0 && m.height > 0 {
                                 let rect = [
-                                    (cursor + m.xmin as f32).round(),
+                                    (cursor + m.xmin as f32 * horiz).round(),
                                     ((y + dy) * scale + baseline - m.ymin as f32 - m.height as f32)
                                         .round(),
-                                    m.width as f32,
+                                    (m.width as f32 * horiz).max(1.),
                                     m.height as f32,
                                 ]
                                 .map(|v| v / scale);
                                 batch.push(TEXT_ATLAS, rect, glyph.uv, rgba)?;
                             }
-                            cursor += m.advance_width;
+                            cursor += m.advance_width * horiz;
                         }
                         Ok(())
                     };

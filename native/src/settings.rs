@@ -8,9 +8,10 @@ use nostr::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 #[cfg(not(target_os = "android"))]
 use zeroize::Zeroizing;
@@ -134,7 +135,17 @@ impl Preferences {
         let mut prefs: Self = serde_json::from_reader(file.take(8193))?;
         ensure!(prefs.profiles.len() <= MAX_PROFILES, "Invalid profile list");
         for profile in &mut prefs.profiles {
-            *profile = Profile::new(PublicKey::from_bech32(&profile.npub)?)?;
+            let key = PublicKey::from_bech32(&profile.npub)?;
+            let existing = profile.name.trim();
+            let name = if crate::names::is_valid_display_name(existing) {
+                existing.to_owned()
+            } else {
+                crate::names::fallback(key)
+            };
+            *profile = Profile {
+                npub: key.to_bech32()?,
+                name,
+            };
         }
         ensure!(
             prefs.selected.is_none() || prefs.account().is_some(),
@@ -162,7 +173,7 @@ impl Preferences {
 // Use an isolated, memory-only vault for smoke tests and disposable UI profiles.
 // Never fall back to writing secrets in a preferences file.
 enum Vault {
-    System,
+    System(Mutex<HashMap<String, Keys>>),
     Temporary(HashMap<String, Keys>),
 }
 
@@ -172,20 +183,27 @@ fn entry(npub: &str) -> Result<keyring::Entry> {
 }
 
 impl Vault {
+    fn is_temporary(&self) -> bool {
+        matches!(self, Self::Temporary(_))
+    }
+
     fn put(&mut self, npub: &str, keys: Keys) -> Result<()> {
         match self {
             Self::Temporary(map) => {
                 map.insert(npub.into(), keys);
             }
             #[cfg(not(target_os = "android"))]
-            Self::System => {
+            Self::System(cache) => {
                 let password = Zeroizing::new(keys.secret_key().to_bech32()?);
                 entry(npub)?
                     .set_password(&password)
                     .context("Unlock your system keychain to save a profile")?;
+                if let Ok(guard) = cache.get_mut() {
+                    guard.insert(npub.into(), keys);
+                }
             }
             #[cfg(target_os = "android")]
-            Self::System => {
+            Self::System(_) => {
                 let _ = (npub, keys);
                 bail!("System keychain is unavailable on this platform");
             }
@@ -197,16 +215,31 @@ impl Vault {
         let keys = match self {
             Self::Temporary(map) => map.get(npub).cloned().context("Missing profile")?,
             #[cfg(not(target_os = "android"))]
-            Self::System => {
-                let raw = Zeroizing::new(
-                    entry(npub)?
-                        .get_password()
-                        .context("Unlock your keychain or sign in again")?,
-                );
-                Keys::new(SecretKey::from_bech32(&raw).context("Invalid saved key")?)
+            Self::System(cache) => {
+                if let Ok(guard) = cache.lock()
+                    && let Some(cached) = guard.get(npub)
+                {
+                    cached.clone()
+                } else {
+                    let raw = Zeroizing::new(
+                        entry(npub)?
+                            .get_password()
+                            .context("Unlock your keychain or sign in again")?,
+                    );
+                    let parsed =
+                        Keys::new(SecretKey::from_bech32(&raw).context("Invalid saved key")?);
+                    ensure!(
+                        parsed.public_key().to_bech32()? == npub,
+                        "Saved key does not match this profile"
+                    );
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.insert(npub.into(), parsed.clone());
+                    }
+                    parsed
+                }
             }
             #[cfg(target_os = "android")]
-            Self::System => {
+            Self::System(_) => {
                 let _ = npub;
                 bail!("System keychain is unavailable on this platform");
             }
@@ -224,6 +257,8 @@ pub struct Settings {
     pub prefs: Preferences,
     pub friends: Friends,
     vault: Vault,
+    resolved_names: Arc<Mutex<HashMap<String, String>>>,
+    lookup_started: HashSet<String>,
     pub warning: Option<String>,
 }
 
@@ -234,7 +269,7 @@ impl Settings {
             if isolated {
                 Vault::Temporary(HashMap::new())
             } else {
-                Vault::System
+                Vault::System(Mutex::new(HashMap::new()))
             },
         )
     }
@@ -245,6 +280,8 @@ impl Settings {
             prefs: Preferences::load(root)?,
             friends: Friends::default(),
             vault,
+            resolved_names: Arc::new(Mutex::new(HashMap::new())),
+            lookup_started: HashSet::new(),
             warning: None,
         };
         if cfg!(target_os = "android") {
@@ -260,7 +297,87 @@ impl Settings {
             settings.prefs.show_presence = false;
             settings.warning = Some(e.to_string());
         }
+        settings.spawn_profile_name_lookup();
         Ok(settings)
+    }
+
+    fn spawn_profile_name_lookup(&mut self) {
+        if self.vault.is_temporary() || self.prefs.profiles.is_empty() {
+            return;
+        }
+        let mut targets = Vec::new();
+        for profile in &self.prefs.profiles {
+            if self.lookup_started.contains(&profile.npub) {
+                continue;
+            }
+            if let Ok(pk) = PublicKey::from_bech32(&profile.npub) {
+                self.lookup_started.insert(profile.npub.clone());
+                targets.push((profile.npub.clone(), pk));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let resolved = self.resolved_names.clone();
+        let _ = std::thread::Builder::new()
+            .name("iris-profile-names".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let authors: Vec<PublicKey> = targets.iter().map(|(_, pk)| *pk).collect();
+                let events = rt.block_on(crate::net::announce::query_social_lists(&authors, &[0]));
+                let mut found = HashMap::new();
+                for event in events {
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.content)
+                    else {
+                        continue;
+                    };
+                    if let Some(name) = crate::names::display(&value)
+                        && let Ok(npub) = event.pubkey.to_bech32()
+                    {
+                        found.insert(npub, name);
+                    }
+                }
+                if !found.is_empty()
+                    && let Ok(mut guard) = resolved.lock()
+                {
+                    guard.extend(found);
+                }
+            });
+    }
+
+    pub fn poll_profile_names(&mut self) -> bool {
+        let pending = {
+            let Ok(mut guard) = self.resolved_names.lock() else {
+                return false;
+            };
+            if guard.is_empty() {
+                return false;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let mut changed = false;
+        for profile in &mut self.prefs.profiles {
+            if let Some(name) = pending.get(&profile.npub)
+                && crate::names::is_valid_display_name(name)
+                && profile.name != *name
+            {
+                profile.name = name.clone();
+                changed = true;
+            }
+        }
+        if changed
+            && std::fs::create_dir_all(&self.root).is_ok()
+            && let Ok(file) = tempfile::NamedTempFile::new_in(&self.root)
+            && serde_json::to_writer(&file, &self.prefs).is_ok()
+        {
+            let _ = file.persist(self.root.join("settings.json"));
+        }
+        changed
     }
 
     fn select_friends_account(&mut self) -> Result<()> {
@@ -270,6 +387,7 @@ impl Settings {
                 .set_account(PublicKey::from_bech32(key)?, &self.root);
         }
         self.friends.configure(&self.prefs);
+        self.spawn_profile_name_lookup();
         Ok(())
     }
 
@@ -277,6 +395,7 @@ impl Settings {
         let keys = self.signing_keys()?.context("Sign in to go online.")?;
         self.friends.start(keys)?;
         self.friends.configure(&self.prefs);
+        self.spawn_profile_name_lookup();
         Ok(())
     }
 
@@ -395,6 +514,7 @@ impl Settings {
             self.friends.start(keys)?;
         }
         self.friends.configure(&self.prefs);
+        self.spawn_profile_name_lookup();
         Ok(())
     }
 }
@@ -482,6 +602,23 @@ mod tests {
         assert!(s.prefs.show_fps);
         let reloaded_fps = Settings::open(dir.path(), true)?;
         assert!(reloaded_fps.prefs.show_fps);
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_profile_names_persist_across_reload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = Settings::open(dir.path(), true)?;
+        s.apply("create")?;
+        let npub = s.prefs.selected.clone().unwrap();
+        s.resolved_names
+            .lock()
+            .unwrap()
+            .insert(npub.clone(), "Sirius".into());
+        assert!(s.poll_profile_names());
+        assert_eq!(s.prefs.account().unwrap().name, "Sirius");
+        let reloaded = Settings::open(dir.path(), true)?;
+        assert_eq!(reloaded.prefs.account().unwrap().name, "Sirius");
         Ok(())
     }
 }

@@ -1,7 +1,7 @@
 //! Presentation-only session identities. Keep the authenticated peer roster used
 //! by messaging separate from these rows, which also include the local player.
-use super::{Status, announce::query_social_lists};
-use crate::names;
+use super::{Status, announce::query_social_lists, chat::ChatMessage};
+use crate::{frame::Hud, names};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -63,6 +63,7 @@ struct Cache {
     authors: Vec<PublicKey>,
     last: Option<Instant>,
     fetching: bool,
+    revision: u64,
 }
 
 impl Cache {
@@ -70,8 +71,8 @@ impl Cache {
     fn update(&mut self, events: Vec<nostr::Event>) {
         for event in events {
             let version = (event.created_at, std::cmp::Reverse(event.id));
-            if event.tags.len() > 32
-                || event.content.len() > 16384
+            if event.tags.len() > 4096
+                || event.content.len() > 65_536
                 || event.created_at.as_secs() > Timestamp::now().as_secs() + 300
                 || self
                     .profiles
@@ -89,11 +90,19 @@ impl Cache {
                 .get(&event.pubkey)
                 .filter(|p| p.source == source)
                 .and_then(|p| p.avatar.clone());
+            let name = names::display(&value);
+            let prev_name = self
+                .profiles
+                .get(&event.pubkey)
+                .and_then(|p| p.name.as_deref());
+            if prev_name != name.as_deref() {
+                self.revision = self.revision.saturating_add(1);
+            }
             self.profiles.insert(
                 event.pubkey,
                 Profile {
                     version,
-                    name: names::display(&value),
+                    name,
                     source,
                     avatar,
                 },
@@ -117,8 +126,169 @@ impl Roster {
         }
     }
 
-    // Called only while the host's session list is visible. No relay or image
-    // request for anonymous players. Session shutdown drops the runtime.
+    pub(crate) fn profile_revision(&self) -> u64 {
+        self.cache.lock().unwrap().revision
+    }
+
+    pub(crate) fn own_hex(&self) -> Option<String> {
+        self.own.map(|k| k.to_hex())
+    }
+
+    pub(crate) fn own_fallback(&self) -> Option<String> {
+        self.own.map(names::fallback)
+    }
+
+    pub(crate) fn own_name(&self, status: &Status) -> Option<String> {
+        let key = self.own?;
+        let authors = self.collect_authors(status);
+        let mut cache = self.cache.lock().unwrap();
+        let resolved = cache.profiles.get(&key).and_then(|p| p.name.clone());
+        if resolved.is_none() {
+            Self::schedule_refresh(&mut cache, &self.runtime, &self.cache, authors);
+        }
+        resolved
+    }
+
+    fn collect_authors(&self, status: &Status) -> Vec<PublicKey> {
+        let mut authors = Vec::new();
+        if let Some(key) = self.own {
+            authors.push(key);
+        }
+        for peer in status.peers.iter().take(super::MAX_PEERS) {
+            if let Some(key) = peer
+                .pubkey
+                .as_deref()
+                .and_then(|s| PublicKey::from_hex(s).ok())
+            {
+                authors.push(key);
+            }
+        }
+        authors.sort_unstable();
+        authors.dedup();
+        authors
+    }
+
+    fn schedule_refresh(
+        cache: &mut Cache,
+        runtime: &tokio::runtime::Handle,
+        shared: &Arc<Mutex<Cache>>,
+        mut authors: Vec<PublicKey>,
+    ) {
+        authors.sort_unstable();
+        authors.dedup();
+        if authors.is_empty() || cache.fetching {
+            return;
+        }
+        let has_new_author = authors.iter().any(|a| !cache.authors.contains(a));
+        let retry_interval = if authors.iter().any(|a| !cache.profiles.contains_key(a)) {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(45)
+        };
+        let due = has_new_author || cache.last.is_none_or(|t| t.elapsed() >= retry_interval);
+        if !due {
+            return;
+        }
+        cache.fetching = true;
+        cache.last = Some(Instant::now());
+        cache.authors.clone_from(&authors);
+        cache.profiles.retain(|k, _| authors.contains(k));
+        let shared = shared.clone();
+        runtime.spawn(async move {
+            refresh(&shared, &authors).await;
+            shared.lock().unwrap().fetching = false;
+        });
+    }
+
+    // Resolve wasm-v1 HUD_TEXT peer name references (`flags = style | ((peer_id + 1) << 2)`)
+    // strictly on the host side after WASM finishes stepping. Games never see profile data.
+    pub(crate) fn resolve_hud(&self, status: &Status, hud: &mut [Hud]) {
+        if !status.connected {
+            return;
+        }
+        let authors = self.collect_authors(status);
+        let mut cache = self.cache.lock().unwrap();
+        Self::schedule_refresh(&mut cache, &self.runtime, &self.cache, authors);
+        let local_peer_id: u16 = if status.role == 1 {
+            0
+        } else {
+            (status.peer_id & 0xffff) as u16
+        };
+        for cmd in hud.iter_mut() {
+            let Hud::Text { flags, text, .. } = cmd else {
+                continue;
+            };
+            let peer_ref = *flags >> 2;
+            if peer_ref == 0 {
+                continue;
+            }
+            let peer_id = u16::from(peer_ref - 1);
+            let key = if peer_id == local_peer_id {
+                self.own
+            } else {
+                status
+                    .peers
+                    .iter()
+                    .find(|p| p.peer_id == peer_id)
+                    .and_then(|p| p.pubkey.as_deref())
+                    .and_then(|hex| PublicKey::from_hex(hex).ok())
+            };
+            if let Some(pk) = key {
+                let raw = cache
+                    .profiles
+                    .get(&pk)
+                    .and_then(|p| p.name.clone())
+                    .unwrap_or_else(|| names::fallback(pk));
+                *text = scoreboard_name(&raw);
+            }
+        }
+    }
+
+    pub(crate) fn enrich_chat(&self, status: &Status, messages: &mut [ChatMessage]) {
+        let mut authors = self.collect_authors(status);
+        for msg in messages.iter() {
+            if let Some(pk) = msg
+                .pubkey
+                .as_deref()
+                .and_then(|hex| PublicKey::from_hex(hex).ok())
+            {
+                authors.push(pk);
+            }
+        }
+        let mut cache = self.cache.lock().unwrap();
+        Self::schedule_refresh(&mut cache, &self.runtime, &self.cache, authors);
+        for msg in messages.iter_mut() {
+            let key = msg
+                .pubkey
+                .as_deref()
+                .and_then(|hex| PublicKey::from_hex(hex).ok())
+                .or_else(|| {
+                    if msg.mine {
+                        self.own
+                    } else {
+                        status
+                            .peers
+                            .iter()
+                            .find(|p| p.peer_id == msg.peer_id)
+                            .and_then(|p| p.pubkey.as_deref())
+                            .and_then(|hex| PublicKey::from_hex(hex).ok())
+                    }
+                });
+            let Some(pk) = key else {
+                continue;
+            };
+            if msg.pubkey.is_none() {
+                msg.pubkey = Some(pk.to_hex());
+            }
+            if let Some(resolved) = cache.profiles.get(&pk).and_then(|p| p.name.clone()) {
+                msg.name = resolved;
+            } else if msg.name.starts_with("Guest ") || msg.name == "Host" || msg.name == "You" {
+                msg.name = names::fallback(pk);
+            }
+        }
+    }
+
+    // No relay or image request for anonymous players. Session shutdown drops the runtime.
     pub(crate) fn rows(&self, status: &Status) -> Vec<PlayerRow> {
         if !status.connected {
             return Vec::new();
@@ -173,26 +343,18 @@ impl Roster {
                 peer.direct,
             ));
         }
-        authors.sort_unstable();
-        authors.dedup();
-        let delay = if cache.authors == authors { 45 } else { 4 };
-        if !authors.is_empty()
-            && !cache.fetching
-            && cache
-                .last
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(delay))
-        {
-            cache.fetching = true;
-            cache.last = Some(Instant::now());
-            cache.authors.clone_from(&authors);
-            cache.profiles.retain(|k, _| authors.contains(k));
-            let shared = self.cache.clone();
-            self.runtime.spawn(async move {
-                refresh(&shared, &authors).await;
-                shared.lock().unwrap().fetching = false;
-            });
-        }
+        Self::schedule_refresh(&mut cache, &self.runtime, &self.cache, authors);
         rows
+    }
+}
+
+fn scoreboard_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let prefix: String = chars.by_ref().take(15).collect();
+    if chars.next().is_some() && chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -418,5 +580,155 @@ mod tests {
         );
         status.connected = false;
         assert!(roster.rows(&status).is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_hud_and_chat_substitute_nostr_names_and_accept_many_kind0_tags() {
+        let own = Keys::generate();
+        let host = Keys::generate();
+        let status = Status {
+            role: 2,
+            connected: true,
+            peer_id: 11,
+            peer_count: 2,
+            max_players: 16,
+            peers: vec![
+                crate::net::PeerInfo {
+                    peer_id: 0,
+                    name: "Host".into(),
+                    pubkey: Some(host.public_key().to_hex()),
+                    is_host: true,
+                    rtt_ms: Some(18),
+                    direct: Some(true),
+                },
+                crate::net::PeerInfo {
+                    peer_id: 4,
+                    name: "Guest 4".into(),
+                    pubkey: None,
+                    is_host: false,
+                    rtt_ms: None,
+                    direct: None,
+                },
+            ],
+            access: "open".into(),
+            listed: false,
+            world: false,
+            world_mode: String::new(),
+            seed: 1,
+            invite: String::new(),
+            detail: String::new(),
+            rtt_ms: Some(18),
+            direct: Some(true),
+            speaking_peers: vec![],
+            chat_seq: 0,
+            error: None,
+        };
+        let roster = Roster::new(Some(own.public_key()), tokio::runtime::Handle::current());
+        let mut tags = Vec::new();
+        for i in 0..48 {
+            tags.push(nostr::Tag::parse(["i", &format!("site:{i}"), "proof"]).unwrap());
+        }
+        let own_ev = EventBuilder::new(
+            Kind::Metadata,
+            serde_json::json!({"display_name": "Martti"}).to_string(),
+        )
+        .tags(tags)
+        .custom_created_at(Timestamp::from(10))
+        .sign_with_keys(&own)
+        .unwrap();
+        let host_ev = EventBuilder::new(
+            Kind::Metadata,
+            serde_json::json!({"displayName": "Alice"}).to_string(),
+        )
+        .custom_created_at(Timestamp::from(10))
+        .sign_with_keys(&host)
+        .unwrap();
+        {
+            let mut cache = roster.cache.lock().unwrap();
+            cache.fetching = true;
+            cache.update(vec![own_ev, host_ev]);
+        }
+
+        let mut hud = vec![
+            Hud::Text {
+                x: 10.,
+                y: 10.,
+                size: 16.,
+                color: 0xffffffff,
+                align: 0,
+                flags: 1 | ((11 + 1) << 2),
+                text: "Guest 11".into(),
+            },
+            Hud::Text {
+                x: 10.,
+                y: 30.,
+                size: 16.,
+                color: 0xffffffff,
+                align: 0,
+                flags: 1 << 2,
+                text: "Host".into(),
+            },
+            Hud::Text {
+                x: 10.,
+                y: 50.,
+                size: 16.,
+                color: 0xffffffff,
+                align: 0,
+                flags: (4 + 1) << 2,
+                text: "Guest 4".into(),
+            },
+            Hud::Text {
+                x: 10.,
+                y: 70.,
+                size: 16.,
+                color: 0xffffffff,
+                align: 0,
+                flags: 3,
+                text: "Score 99".into(),
+            },
+        ];
+        roster.resolve_hud(&status, &mut hud);
+        let texts: Vec<&str> = hud
+            .iter()
+            .map(|h| match h {
+                Hud::Text { text, .. } => text.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(texts, vec!["Martti", "Alice", "Guest 4", "Score 99"]);
+
+        let mut chat = vec![
+            ChatMessage {
+                id: "111111111111".into(),
+                peer_id: 11,
+                pubkey: None,
+                is_host: false,
+                name: "Guest 11".into(),
+                text: "hi".into(),
+                mine: true,
+                created_at: 1,
+            },
+            ChatMessage {
+                id: "222222222222".into(),
+                peer_id: 0,
+                pubkey: None,
+                is_host: true,
+                name: "Host".into(),
+                text: "yo".into(),
+                mine: false,
+                created_at: 2,
+            },
+        ];
+        roster.enrich_chat(&status, &mut chat);
+        assert_eq!(chat[0].name, "Martti");
+        assert_eq!(
+            chat[0].pubkey.as_deref(),
+            Some(own.public_key().to_hex().as_str())
+        );
+        assert_eq!(chat[1].name, "Alice");
+        assert_eq!(
+            chat[1].pubkey.as_deref(),
+            Some(host.public_key().to_hex().as_str())
+        );
     }
 }

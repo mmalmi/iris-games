@@ -392,7 +392,7 @@ fn browser_interop() {
             let mut world =
                 World::new(Some(link), mode == "elected", id.pubkey_full().to_string()).unwrap();
             world.relays = vec![relay];
-            Session::start_world(id, world, config).unwrap()
+            Session::start_world(id, world, JoinOptions::default(), config).unwrap()
         } else if mode == "host" {
             Session::start(0, Some(&stdout.next().unwrap().unwrap()), config).unwrap()
         } else {

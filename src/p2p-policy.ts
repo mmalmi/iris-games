@@ -22,7 +22,9 @@ function readInitialP2PEnabled(): boolean {
 export const PUBLIC_P2P_NOSTR_KINDS = [
   0, // Profiles
   3, // Public follow lists
-  7, // Public live stream reactions
+  5, // Public NIP-09 deletions (comment/reaction unlikes)
+  7, // Public reactions (live stream reactions, comment likes)
+  1111, // Public NIP-22 game comments
   1311, // Public live stream chat messages
   10000, // Public mute lists
   10063, // Public BUD-03 Blossom server lists

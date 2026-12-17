@@ -87,6 +87,15 @@ export function isStoreAuthorAllowed(pubkey: string): boolean {
   return isPubkeyAllowedInGraph(graph, pubkey, currentViewer, effectiveRoot, shelf.author)
 }
 
+/**
+ * Read-only O(1) social-graph visibility check for comment authors and likers.
+ * Only admits the signed-in viewer, optional allowedAuthor (unless muted), or non-muted,
+ * non-overmuted accounts within MAX_VISIBLE_FOLLOW_DISTANCE of the active social graph root.
+ */
+export function isSocialGraphAuthorAllowed(pubkey: string, allowedAuthor?: string): boolean {
+  return isPubkeyAllowedInGraph(graph, pubkey, currentViewer, effectiveRoot, allowedAuthor)
+}
+
 export function relationshipFor(state: PublisherDirectoryState, pubkey: string): PublisherRelationship {
   return state.relationships.get(pubkey) ?? emptyRelationship(pubkey, state.viewer, state.publicGraph)
 }

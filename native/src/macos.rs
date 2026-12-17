@@ -114,7 +114,13 @@ unsafe extern "C" fn iris_open(
         let keys = if !mode.is_empty()
             && let Some(s) = unsafe { settings.as_ref() }
         {
-            s.signing_keys().ok().flatten()
+            match s.signing_keys() {
+                Ok(keys) => keys,
+                Err(e) => {
+                    eprintln!("iris-games: signing_keys unavailable for session: {e}");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -333,7 +339,13 @@ unsafe extern "C" fn iris_host(
         };
         let keys = match unsafe { settings.as_ref() } {
             Some(s) if access.requires_auth() => s.signing_keys()?,
-            Some(s) => s.signing_keys().ok().flatten(),
+            Some(s) => match s.signing_keys() {
+                Ok(keys) => keys,
+                Err(e) => {
+                    eprintln!("iris-games: signing_keys unavailable for host: {e}");
+                    None
+                }
+            },
             None => None,
         };
         win.player.host_live_with(HostOptions {
@@ -418,6 +430,7 @@ unsafe extern "C" fn iris_settings_update(handle: *mut Settings, command: *const
     let result = guard(|| {
         let settings = unsafe { handle.as_mut() }.context("Missing settings")?;
         let command = unsafe { string(command)? };
+        settings.poll_profile_names();
         if !command.is_empty() {
             settings.apply(command)?;
         }
