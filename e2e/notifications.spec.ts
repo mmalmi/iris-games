@@ -398,7 +398,8 @@ test('multiplayer host gets native notifications when a player joins or leaves w
 
     // Enable notifications explicitly via the button in Session Chat.
     await host.keyboard.press('Escape')
-    await host.keyboard.press('t')
+    await expect(inviteInput).toBeHidden()
+    await host.getByTestId('hud-chat').click()
     const enableBtn = host.getByTestId('enable-notifications-btn')
     await expect(enableBtn).toBeVisible()
     await enableBtn.click()

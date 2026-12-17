@@ -53,7 +53,7 @@ test('library, games and shared links stay on Games and load the player on deman
   })
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url())
-    const hex = url.href.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    const hex = url.href.match(/^https:\/\/(?:cdn\.iris\.to|blossom\.primal\.net)\/([a-f0-9]{64})\.bin$/)?.[1]
     if (hex) {
       const body = await starCatch.getBlock(hex)
       if (body) {

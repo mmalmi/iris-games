@@ -27,7 +27,7 @@ async function offlineGamesOrigin(context: BrowserContext, baseURL: string, game
   const kit = await loadSharedLoginBundle()
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
-    const hex = url.href.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    const hex = url.href.match(/^https:\/\/(?:cdn\.iris\.to|blossom\.primal\.net)\/([a-f0-9]{64})\.bin$/)?.[1]
     if (hex) {
       for (const g of games) {
         const bytes = await g.getBlock(hex)
@@ -111,14 +111,18 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
       ws.send(JSON.stringify(['EOSE', id]))
     })
   })
-  await page.route(/^https:\/\/cdn\.iris\.to\//, async (r) => {
-    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+  await page.route(/^https:\/\/(?:cdn\.iris\.to|blossom\.primal\.net)\//, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/(?:cdn\.iris\.to|blossom\.primal\.net)\/([a-f0-9]{64})\.bin$/)?.[1]
     const bytes = hex ? await starCatch.getBlock(hex) : null
     if (!bytes) return r.abort()
     return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
   })
   page.on('request', (r) => {
-    if (!r.url().startsWith(baseURL + '/') && !r.url().startsWith('https://cdn.iris.to/')) {
+    if (
+      !r.url().startsWith(baseURL + '/') &&
+      !r.url().startsWith('https://cdn.iris.to/') &&
+      !r.url().startsWith('https://blossom.primal.net/')
+    ) {
       external.push(r.url())
     }
   })
