@@ -60,8 +60,8 @@ importers:
         specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.48/iris-identity-0.6.4.tgz
         version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.48/iris-identity-0.6.4.tgz(nostr-social-graph@https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(typescript@5.9.3))(typescript@5.9.3)
       '@iris/live':
-        specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.60/iris-live-0.1.1.tgz
-        version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.60/iris-live-0.1.1.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-core-0.4.7.tgz)
+        specifier: https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz
+        version: https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-core-0.4.7.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz(typescript@5.9.3))(nostr-tools@2.26.1(typescript@5.9.3))
       '@iris/svelte-ui':
         specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.57/iris-svelte-ui-0.3.7.tgz
         version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.57/iris-svelte-ui-0.3.7.tgz(svelte@5.60.2)
@@ -336,11 +336,18 @@ packages:
     peerDependencies:
       nostr-social-graph: '*'
 
-  '@iris/live@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.60/iris-live-0.1.1.tgz':
-    resolution: {tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.60/iris-live-0.1.1.tgz}
-    version: 0.1.1
+  '@iris/live@https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz':
+    resolution: {tarball: https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz}
+    version: 0.2.0
     peerDependencies:
       '@hashtree/core': '>=0.1.8 <0.5.0'
+      '@hashtree/nostr': '>=0.2.0 <0.4.0'
+      nostr-tools: ^2.10.0
+    peerDependenciesMeta:
+      '@hashtree/nostr':
+        optional: true
+      nostr-tools:
+        optional: true
 
   '@iris/profile-events@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz':
     resolution: {tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz}
@@ -1049,9 +1056,12 @@ snapshots:
       - nostr-wasm
       - typescript
 
-  '@iris/live@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.60/iris-live-0.1.1.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-core-0.4.7.tgz)':
+  '@iris/live@https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-core-0.4.7.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz(typescript@5.9.3))(nostr-tools@2.26.1(typescript@5.9.3))':
     dependencies:
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-core-0.4.7.tgz
+    optionalDependencies:
+      '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz(typescript@5.9.3)
+      nostr-tools: 2.26.1(typescript@5.9.3)
 
   '@iris/profile-events@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz': {}
 
