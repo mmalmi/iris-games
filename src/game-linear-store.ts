@@ -229,6 +229,11 @@ export function setVoiceSpeak(enabled: boolean): void {
   emit()
 }
 
+export function setVoiceCompressor(enabled: boolean): void {
+  settingsState = writeGamesSettings({ voiceCompressor: enabled })
+  emit()
+}
+
 export function setMicMode(mode: MicMode): void {
   settingsState = writeGamesSettings({ micMode: mode })
   emit()

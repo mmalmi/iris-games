@@ -1,5 +1,7 @@
 //! Peer-to-peer multiplayer voice engine for SDL3 desktop using pure-Rust Opus (`mousiki`).
-use iris_games::net::voice::{MAX_VOICE_BYTES, VoicePacket};
+use iris_games::net::voice::{
+    MAX_VOICE_BYTES, VoiceCompressor, VoiceCompressorConfig, VoicePacket,
+};
 use mousiki::{Application, Bitrate, Channels, Decoder, Encoder, Signal};
 use sdl3::audio::{
     AudioCallback, AudioDevice, AudioFormat, AudioRecordingCallback, AudioSpec, AudioStream,
@@ -62,6 +64,7 @@ struct SharedState {
     speak: bool,
     test_only: bool,
     mic_mode_open: bool,
+    voice_compressor: bool,
     ptt_held: bool,
     ptt_pressed_at: Option<Instant>,
     ptt_released_at: Option<Instant>,
@@ -85,6 +88,7 @@ impl Default for SharedState {
             speak: false,
             test_only: false,
             mic_mode_open: false,
+            voice_compressor: true,
             ptt_held: false,
             ptt_pressed_at: None,
             ptt_released_at: None,
@@ -114,13 +118,16 @@ impl SharedState {
         self.local_talking = false;
     }
 
-    fn process_frame(&mut self, frame: &[f32], now: Instant) -> bool {
-        let mut sum = 0.0_f32;
-        for &s in frame {
-            sum += s * s;
-        }
-        let rms = (sum / frame.len().max(1) as f32).sqrt();
-        let raw = normalize_mic_rms(rms);
+    fn process_frame(&mut self, frame: &mut [f32], compressor: &mut VoiceCompressor, now: Instant) -> bool {
+        compressor.set_enabled(self.voice_compressor);
+        let stats = compressor.process_in_place(frame);
+        let rms = stats.input_rms;
+        let meter_rms = if self.voice_compressor && stats.voice_active {
+            stats.output_rms
+        } else {
+            rms
+        };
+        let raw = normalize_mic_rms(meter_rms);
         self.smooth_level = if raw >= self.smooth_level {
             raw
         } else {
@@ -158,11 +165,15 @@ impl SharedState {
             return false;
         }
         let should_send = if self.mic_mode_open {
-            if rms >= VAD_THRESHOLD {
-                self.last_voice_at = Some(now);
+            if stats.voice_active || rms >= VAD_THRESHOLD {
+                if stats.voice_active {
+                    self.last_voice_at = Some(now);
+                }
             }
-            self.last_voice_at
-                .is_some_and(|t| now.saturating_duration_since(t) <= VAD_HANGOVER)
+            stats.voice_active
+                || self
+                    .last_voice_at
+                    .is_some_and(|t| now.saturating_duration_since(t) <= VAD_HANGOVER)
         } else {
             self.ptt_held
                 || self
@@ -177,6 +188,7 @@ impl SharedState {
 struct CaptureSink {
     shared: Arc<Mutex<SharedState>>,
     encoder: Option<Encoder>,
+    compressor: VoiceCompressor,
     accum: Vec<f32>,
     opus_buf: Vec<u8>,
 }
@@ -198,9 +210,9 @@ impl AudioRecordingCallback<f32> for CaptureSink {
         }
         let now = Instant::now();
         while self.accum.len() >= FRAME_SAMPLES {
-            let frame: Vec<f32> = self.accum.drain(..FRAME_SAMPLES).collect();
+            let mut frame: Vec<f32> = self.accum.drain(..FRAME_SAMPLES).collect();
             let should_send = match self.shared.lock() {
-                Ok(mut st) => st.process_frame(&frame, now),
+                Ok(mut st) => st.process_frame(&mut frame, &mut self.compressor, now),
                 Err(_) => false,
             };
             if !should_send {
@@ -361,6 +373,7 @@ impl VoiceEngine {
         let listen = prefs.voice_listen;
         let speak = prefs.voice_speak;
         let mic_mode_open = prefs.mic_mode == "open";
+        let voice_compressor = prefs.voice_compressor;
         let device_name = prefs.mic_device_id.as_str();
         if smoke {
             self.mic_activated = false;
@@ -385,6 +398,7 @@ impl VoiceEngine {
             st.speak = capture_wanted;
             st.test_only = false;
             st.mic_mode_open = mic_mode_open;
+            st.voice_compressor = voice_compressor;
             if changed {
                 st.reset_signal_monitor(Instant::now());
             }
@@ -516,6 +530,10 @@ impl VoiceEngine {
         let sink = CaptureSink {
             shared: self.shared.clone(),
             encoder,
+            compressor: VoiceCompressor::new(VoiceCompressorConfig {
+                sample_rate: SAMPLE_RATE as u32,
+                ..Default::default()
+            }),
             accum: Vec::with_capacity(FRAME_SAMPLES * 2),
             opus_buf: vec![0u8; MAX_VOICE_BYTES],
         };
@@ -663,13 +681,15 @@ mod tests {
         };
         let t0 = Instant::now();
         st.reset_signal_monitor(t0);
-        let silent = [0.0_f32; FRAME_SAMPLES];
-        assert!(st.process_frame(&silent, t0 + Duration::from_millis(500)));
+        let mut comp = VoiceCompressor::new(VoiceCompressorConfig::default());
+        let mut silent = [0.0_f32; FRAME_SAMPLES];
+        assert!(st.process_frame(&mut silent, &mut comp, t0 + Duration::from_millis(500)));
         assert!(!st.no_signal);
-        assert!(st.process_frame(&silent, t0 + Duration::from_millis(1300)));
+        assert!(st.process_frame(&mut silent, &mut comp, t0 + Duration::from_millis(1300)));
         assert!(st.no_signal);
         // Any signal clears the zero-signal warning immediately.
-        assert!(st.process_frame(&pcm, t0 + Duration::from_millis(1320)));
+        let mut pcm_buf = pcm.clone();
+        assert!(st.process_frame(&mut pcm_buf, &mut comp, t0 + Duration::from_millis(1320)));
         assert!(!st.no_signal);
     }
 }

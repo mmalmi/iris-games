@@ -22,6 +22,7 @@ struct Preferences: Decodable {
   var voice_listen = true
   var auto_mute_overmuted = true
   var voice_speak = false
+  var voice_compressor = true
   var mic_mode = "ptt"
   var mic_device_id = ""
 }
@@ -357,8 +358,13 @@ struct SettingsView: View {
               get: { settings.prefs.mic_mode }, set: { settings.update("mic_mode:" + $0) })
           ) {
             Text("Push to talk (hold V)").tag("ptt")
-            Text("Always on").tag("open")
+            Text("Voice activity (auto)").tag("open")
           }
+          Toggle(
+            "Voice compressor",
+            isOn: Binding(
+              get: { settings.prefs.voice_compressor },
+              set: { _ in settings.update("voice_compressor") }))
           Picker(
             "Microphone",
             selection: Binding(
@@ -393,7 +399,7 @@ struct SettingsView: View {
           Text("Voice & mic")
         } footer: {
           Text(
-            "Private to current players in your game. Microphone access is only requested when you turn it on or hold V in multiplayer."
+            "Private to current players in your game. Voice activity transmits continuously when speech is detected. Voice compressor boosts quiet speech and softens loud peaks."
           )
         }
       }.formStyle(.grouped).toggleStyle(.switch)

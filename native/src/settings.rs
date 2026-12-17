@@ -100,6 +100,8 @@ pub struct Preferences {
     pub auto_mute_overmuted: bool,
     #[serde(default)]
     pub voice_speak: bool,
+    #[serde(default = "default_true")]
+    pub voice_compressor: bool,
     #[serde(default = "default_mic_mode")]
     pub mic_mode: String,
     #[serde(default)]
@@ -126,6 +128,7 @@ impl Default for Preferences {
             voice_listen: true,
             auto_mute_overmuted: true,
             voice_speak: false,
+            voice_compressor: true,
             mic_mode: "ptt".into(),
             mic_device_id: String::new(),
         }
@@ -441,6 +444,7 @@ impl Settings {
             "voice_listen" => next.voice_listen = !next.voice_listen,
             "auto_mute_overmuted" => next.auto_mute_overmuted = !next.auto_mute_overmuted,
             "voice_speak" => next.voice_speak = !next.voice_speak,
+            "voice_compressor" => next.voice_compressor = !next.voice_compressor,
             "mic_mode" => {
                 next.mic_mode = if next.mic_mode == "open" {
                     "ptt".into()
@@ -617,15 +621,19 @@ mod tests {
         assert!(s.prefs.show_activity);
         assert!(s.prefs.show_players);
         assert!(s.prefs.auto_mute_overmuted);
+        assert!(s.prefs.voice_compressor);
         s.apply("show_players")?;
         s.apply("auto_mute_overmuted")?;
+        s.apply("voice_compressor")?;
         assert!(!s.prefs.show_players);
         assert!(!s.prefs.auto_mute_overmuted);
+        assert!(!s.prefs.voice_compressor);
         let reloaded_fps = Settings::open(dir.path(), true)?;
         assert!(reloaded_fps.prefs.show_fps);
         assert!(reloaded_fps.prefs.show_activity);
         assert!(!reloaded_fps.prefs.show_players);
         assert!(!reloaded_fps.prefs.auto_mute_overmuted);
+        assert!(!reloaded_fps.prefs.voice_compressor);
         Ok(())
     }
 

@@ -429,6 +429,53 @@ unsafe extern "C" fn iris_mix(audio: *const Audio, pcm: *mut f32, frames: u32) {
 unsafe extern "C" fn iris_audio_free(audio: *mut Audio) {
     drop(unsafe { Box::from_raw(audio) })
 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_voice_dsp_new(sample_rate: u32) -> *mut crate::net::voice::VoiceCompressor {
+    let cfg = crate::net::voice::VoiceCompressorConfig {
+        sample_rate,
+        ..Default::default()
+    };
+    Box::into_raw(Box::new(crate::net::voice::VoiceCompressor::new(cfg)))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_voice_dsp_process(
+    dsp: *mut crate::net::voice::VoiceCompressor,
+    samples: *mut f32,
+    len: u32,
+    enabled: bool,
+    input_rms: *mut f32,
+    output_rms: *mut f32,
+    voice_active: *mut bool,
+) {
+    if dsp.is_null() || samples.is_null() || len == 0 {
+        return;
+    }
+    let comp = unsafe { &mut *dsp };
+    comp.set_enabled(enabled);
+    let slice = unsafe { std::slice::from_raw_parts_mut(samples, len as usize) };
+    let stats = comp.process_in_place(slice);
+    if !input_rms.is_null() {
+        unsafe { *input_rms = stats.input_rms };
+    }
+    if !output_rms.is_null() {
+        unsafe { *output_rms = stats.output_rms };
+    }
+    if !voice_active.is_null() {
+        unsafe { *voice_active = stats.voice_active };
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_voice_dsp_reset(dsp: *mut crate::net::voice::VoiceCompressor) {
+    if !dsp.is_null() {
+        unsafe { &mut *dsp }.reset();
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_voice_dsp_free(dsp: *mut crate::net::voice::VoiceCompressor) {
+    if !dsp.is_null() {
+        drop(unsafe { Box::from_raw(dsp) });
+    }
+}
 
 use crate::settings::Settings;
 

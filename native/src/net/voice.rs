@@ -3,6 +3,8 @@
 //! `[16B roomTag][1B TYPE_VOICE=19][2B peerId LE][4B seq LE][4B timestampMs LE][1..600B Opus]`
 use std::collections::VecDeque;
 
+pub use iris_calls::audio::{VoiceCompressor, VoiceCompressorConfig, VoiceFrameStats};
+
 pub const TYPE_VOICE: u8 = 19;
 pub const VOICE_HEADER_BYTES: usize = 10;
 pub const MAX_VOICE_BYTES: usize = 600;

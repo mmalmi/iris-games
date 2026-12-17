@@ -207,6 +207,7 @@
           onSelectMicDevice={sessionChat.onSelectMicDevice}
           onToggleVoiceListen={sessionChat.onToggleVoiceListen}
           onToggleVoiceSpeak={sessionChat.onToggleVoiceSpeak}
+          onToggleMicMode={sessionChat.onToggleMicMode}
           voiceError={sessionChat.voiceError}
         />
       {:catch}<p role="alert">Chat unavailable.</p>{/await}

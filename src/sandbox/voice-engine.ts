@@ -1,3 +1,4 @@
+import { VoiceCompressor } from '@iris/calls/audio'
 import type { MicMode } from '../playtime.ts'
 import {
   acquireMic,
@@ -45,6 +46,7 @@ function resampleMono(input: Float32Array, fromRate: number, toRate: number): Fl
 
 export interface SessionVoiceEngineOptions {
   send: (opusBytes: Uint8Array, seq: number, timestampMs: number) => void
+  compressor?: boolean
   onSpeakingChange?: (peerIds: ReadonlySet<number>) => void
   onLocalTalkingChange?: (talking: boolean) => void
   onPlaybackBlockedChange?: (blocked: boolean) => void
@@ -57,6 +59,7 @@ export interface SessionVoiceEngine {
   setListenEnabled(enabled: boolean): void
   setSpeakEnabled(enabled: boolean): Promise<boolean>
   setMicMode(mode: MicMode): void
+  setCompressor?(enabled: boolean): void
   setPttHeld(held: boolean): void
   /** Reserve 40ms Opus frames under heavy gameplay bandwidth congestion; default 20ms. */
   setLowBandwidthMode?(enabled: boolean): void
@@ -85,6 +88,11 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
   let listenEnabled = true
   let speakEnabled = false
   let micMode: MicMode = 'ptt'
+  let compressorEnabled = options.compressor ?? true
+  const compressor = new VoiceCompressor({
+    sampleRate: OPUS_CONFIG.sampleRate,
+    enabled: compressorEnabled,
+  })
   let pttHeld = false
   let pttPressedAt = 0
   let pttPeakRms = 0
@@ -442,21 +450,28 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
       sink.gain.value = 0
       tap.connect(sink)
       sink.connect(ctx.destination)
-      tap.port.onmessage = ({ data: { pcm, at, rms } }) => {
+      tap.port.onmessage = ({ data: { pcm, at } }) => {
         if (closed || !encoder || !micCtx) return
         tap.port.postMessage(null)
         if (!speakEnabled) return
         const nowMs = performance.now()
-        const rawLevel = normalizeMicRms(rms)
+        const pcm48 =
+          micCtx.sampleRate === OPUS_CONFIG.sampleRate
+            ? pcm
+            : resampleMono(pcm, micCtx.sampleRate, OPUS_CONFIG.sampleRate)
+        const stats = compressor.processInPlace(pcm48)
+        const rawRms = stats.inputRms
+        const meterRms = compressorEnabled && stats.voiceActive ? stats.outputRms : rawRms
+        const rawLevel = normalizeMicRms(meterRms)
         const prevLevel = smoothLevel
         smoothLevel = rawLevel >= smoothLevel ? rawLevel : smoothLevel * 0.72 + rawLevel * 0.28
-        if (rms >= SIGNAL_DETECT_RMS) {
+        if (rawRms >= SIGNAL_DETECT_RMS) {
           everHeardSignal = true
           noSignalWarn = false
         }
         if (micMode === 'ptt') {
           if (pttHeld) {
-            if (rms > pttPeakRms) pttPeakRms = rms
+            if (rawRms > pttPeakRms) pttPeakRms = rawRms
             if (pttPressedAt > 0 && nowMs - pttPressedAt >= PTT_SILENCE_WARN_MS && pttPeakRms < SIGNAL_DETECT_RMS) {
               noSignalWarn = true
             }
@@ -472,8 +487,10 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         if (micMode === 'ptt') {
           shouldSend = pttHeld || nowMs - pttReleasedAt <= PTT_HANGOVER_MS
         } else {
-          if (rms >= VAD_THRESHOLD) lastVoiceDetectedAt = nowMs
-          shouldSend = nowMs - lastVoiceDetectedAt <= VAD_HANGOVER_MS
+          if (stats.voiceActive || rawRms >= VAD_THRESHOLD) {
+            if (stats.voiceActive) lastVoiceDetectedAt = nowMs
+          }
+          shouldSend = stats.voiceActive || (lastVoiceDetectedAt > 0 && nowMs - lastVoiceDetectedAt <= VAD_HANGOVER_MS)
         }
         if (!shouldSend) {
           setLocalTalking(false)
@@ -482,10 +499,6 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         setLocalTalking(true)
         const age = micCtx.currentTime - at
         if (age > 0.1 || encoder.encodeQueueSize >= 4) return
-        const pcm48 =
-          micCtx.sampleRate === OPUS_CONFIG.sampleRate
-            ? pcm
-            : resampleMono(pcm, micCtx.sampleRate, OPUS_CONFIG.sampleRate)
         const samples = new AudioData({
           format: 'f32',
           sampleRate: OPUS_CONFIG.sampleRate,
@@ -504,6 +517,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         }
       }
       micSource.connect(tap)
+      compressor.reset()
       resetSignalMonitor()
       ensurePruneTimer()
       // Never block outbound startup on autoplay-suspended AudioContext; unlock() resumes on next gesture.
@@ -557,6 +571,11 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         noSignalWarn = false
         setMicConsumerSignal('voice', smoothLevel < 0.01 ? 0 : smoothLevel, false)
       }
+    },
+
+    setCompressor(enabled: boolean) {
+      compressorEnabled = enabled
+      compressor.setEnabled(enabled)
     },
 
     setPttHeld(held: boolean) {
@@ -673,7 +692,9 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     },
 
     unlock() {
-      if (playCtx && playCtx.state === 'suspended') {
+      if (listenEnabled && !playCtx) {
+        ensurePlayContext()
+      } else if (playCtx && playCtx.state === 'suspended') {
         void playCtx
           .resume()
           .then(() => {

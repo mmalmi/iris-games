@@ -320,10 +320,10 @@
           <button
             type="button"
             class="call-mode-btn"
-            title={micMode === 'ptt' ? 'Switch to Always on mic' : 'Switch to Push to talk'}
+            title={micMode === 'ptt' ? 'Switch to Voice activity mic' : 'Switch to Push to talk'}
             onclick={() => setMicMode(micMode === 'ptt' ? 'open' : 'ptt')}
           >
-            <StableLabel active={micMode === 'ptt' ? 'PTT' : 'Open'} states={['PTT', 'Open']} />
+            <StableLabel active={micMode === 'ptt' ? 'Hold V' : 'Voice auto'} states={['Hold V', 'Voice auto']} />
           </button>
         {/if}
         <button

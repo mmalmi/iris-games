@@ -513,6 +513,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
     voiceListen: true,
     autoMuteOvermuted: true,
     voiceSpeak: false,
+    voiceCompressor: true,
     micMode: 'ptt',
     micDeviceId: '',
     hudChat: true,
@@ -525,6 +526,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
       voiceListen: false,
       autoMuteOvermuted: false,
       voiceSpeak: true,
+      voiceCompressor: false,
       micMode: 'open',
       micDeviceId: 'usb-mic-1',
       hudChat: false,
@@ -536,6 +538,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
   assert.equal(readGamesSettings(storage).voiceListen, false)
   assert.equal(readGamesSettings(storage).autoMuteOvermuted, false)
   assert.equal(readGamesSettings(storage).voiceSpeak, true)
+  assert.equal(readGamesSettings(storage).voiceCompressor, false)
   assert.equal(readGamesSettings(storage).micMode, 'open')
   assert.equal(readGamesSettings(storage).micDeviceId, 'usb-mic-1')
   assert.equal(readGamesSettings(storage).hudChat, false)
@@ -550,6 +553,7 @@ test('local settings toggle playtime tracking, personalization, presence and cle
       voiceListen: true,
       autoMuteOvermuted: true,
       voiceSpeak: false,
+      voiceCompressor: true,
       micMode: 'ptt',
       micDeviceId: '',
       hudChat: true,

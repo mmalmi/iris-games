@@ -423,7 +423,7 @@ test('in-game voicechat shows live mic level and speaking indicators across HUD,
     await expect(host.getByTestId('overlay-players-card').getByTestId('overlay-self').locator('.speaking-tag')).toBeVisible({ timeout: 5_000 })
     await host.keyboard.up('KeyV')
 
-    // 4. Switch to Always-on (open) mic mode -> transmits automatically with HUD & remote speaking badges!
+    // 4. Switch to continuous Voice activity (open) mic mode -> transmits automatically with HUD & remote speaking badges!
     await host.getByTestId('overlay-voice-mode').click()
     await host.keyboard.press('Escape')
     await expect
@@ -432,6 +432,17 @@ test('in-game voicechat shows live mic level and speaking indicators across HUD,
     await expect(guest.getByTestId('session-roster').locator('.roster-player .speaking-tag')).toBeVisible({
       timeout: 8_000,
     })
+
+    // Session Chat also exposes the Hold V / Voice auto toggle directly.
+    await host.getByTestId('hud-chat').click()
+    const chatModeBtn = host.getByTestId('session-chat-mic-mode')
+    await expect(chatModeBtn).toBeVisible()
+    await expect(chatModeBtn).toHaveAttribute('aria-pressed', 'true')
+    await chatModeBtn.click()
+    await expect(chatModeBtn).toHaveAttribute('aria-pressed', 'false')
+    await chatModeBtn.click()
+    await expect(chatModeBtn).toHaveAttribute('aria-pressed', 'true')
+    await host.keyboard.press('Escape')
 
     // 5. Fresh player with voiceSpeak pre-enabled in Settings joins via invite link -> HUD mic indicator works automatically!
     const guest2 = await guest2Ctx.newPage()

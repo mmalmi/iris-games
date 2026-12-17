@@ -275,6 +275,7 @@
   $: voiceListen = $gamePersonal.settings.voiceListen
   $: autoMuteOvermuted = $gamePersonal.settings.autoMuteOvermuted
   $: voiceSpeakSetting = $gamePersonal.settings.voiceSpeak
+  $: voiceCompressor = $gamePersonal.settings.voiceCompressor
   $: micMode = $gamePersonal.settings.micMode
   $: micDeviceId = $gamePersonal.settings.micDeviceId
   $: hudChat = $gamePersonal.settings.hudChat
@@ -296,6 +297,7 @@
   $: if (voiceEngine) {
     voiceEngine.setListenEnabled(voiceListen)
     voiceEngine.setMicMode(micMode)
+    voiceEngine.setCompressor?.(voiceCompressor)
     voiceEngine.setPttHeld($mediaIndicator.pttHeld)
   }
   $: if (voiceMicWanted) {
@@ -835,7 +837,16 @@
   $: freezeGame = ready && paused && !minimized && !streaming && !net && netRole === ROLE_SOLO
   $: if (!freezeGame && suspendedAt !== undefined) ensureRenderLoop?.()
   let raf = 0
+  let bgTimer: ReturnType<typeof setInterval> | undefined
   let ensureRenderLoop: (() => void) | undefined
+  let syncBackgroundLoop: (() => void) | undefined
+  $: {
+    void freezeGame
+    void muted
+    void inMultiplayer
+    void streaming
+    syncBackgroundLoop?.()
+  }
 
   // Input state accumulated between worker steps
   let keysLo = 0
@@ -1451,6 +1462,7 @@
       .then(({ createSessionVoiceEngine }) => {
         if (net !== ownerNet || !inMultiplayer) return undefined
         const engine = createSessionVoiceEngine({
+          compressor: voiceCompressor,
           send: (opusBytes, seq, timestampMs) => {
             if (net === ownerNet) ownerNet.sendVoice?.(opusBytes, seq, timestampMs)
           },
@@ -1477,6 +1489,7 @@
         })
         engine.setListenEnabled(voiceListen)
         engine.setMicMode(micMode)
+        engine.setCompressor?.(voiceCompressor)
         engine.setPttHeld($mediaIndicator.pttHeld)
         voiceEngine = engine
         return engine
@@ -1625,6 +1638,16 @@
     setVoiceListen(!voiceListen)
   }
 
+  function toggleSessionMicMode() {
+    const next = micMode === 'ptt' ? 'open' : 'ptt'
+    setMicMode(next)
+    if (next === 'open' && voiceSpeakSetting) {
+      sessionMicActivated = true
+      voicePermissionPending = false
+      void syncSessionVoiceSpeak(true, true)
+    }
+  }
+
   function clearChatUnread() {
     unread = false
     closeNotificationsByTag(chatNotificationTag)
@@ -1756,6 +1779,7 @@
         onSelectMicDevice: setMicDeviceId,
         onToggleVoiceListen: toggleSessionVoiceListen,
         onToggleVoiceSpeak: toggleSessionVoiceSpeak,
+        onToggleMicMode: toggleSessionMicMode,
         voiceError,
       } satisfies SessionChatBinding)
     : undefined
@@ -2809,7 +2833,7 @@
         const nextPointerLock = bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
         if (nextPointerLock !== wantsPointerLock) wantsPointerLock = nextPointerLock
         if (!wantsPointerLock && document.pointerLockElement === glCanvas) document.exitPointerLock()
-        renderer?.render(frame, w, h, dpr, hudNames)
+        if (document.visibilityState !== 'hidden') renderer?.render(frame, w, h, dpr, hudNames)
         if (!ready) ready = true
         frameCount++
         if (glCanvas) glCanvas.dataset.frames = String(frameCount)
@@ -3175,7 +3199,10 @@
       return
     }
     audio?.unlock()
-    voiceEngine?.unlock()
+    if (voiceEngine) voiceEngine.unlock()
+    else if (inMultiplayer && voiceListen && !voiceEngineLoading) {
+      void ensureSessionVoice().then((e) => e?.unlock())
+    }
     if (setKey(e.code, true)) {
       // Some keyboards send only one event per toggle. Let the game see
       // that press for one step even if Caps Lock is bound to another action.
@@ -3207,7 +3234,10 @@
   function onMouseDown(e: MouseEvent) {
     if (paused || minimized || netModalOpen || showSessionIssue) return
     audio?.unlock()
-    voiceEngine?.unlock()
+    if (voiceEngine) voiceEngine.unlock()
+    else if (inMultiplayer && voiceListen && !voiceEngineLoading) {
+      void ensureSessionVoice().then((e) => e?.unlock())
+    }
     const bit = e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : 0
     if (!pointerLocked) {
       const rect = glCanvas.getBoundingClientRect()
@@ -3527,8 +3557,7 @@
         }
 
         let lastTime = performance.now() - 1000 / 60
-        const loop = (now: number) => {
-          raf = 0
+        const stepOnce = (now: number) => {
           if (cancelled || !runtime || failure) return
           if (freezeGame) {
             suspendedAt ??= now
@@ -3560,7 +3589,10 @@
                 blocked = true
               } else if (padActive && (gamepad.keysPressedLo || gamepad.mousePressed)) {
                 audio?.unlock()
-                voiceEngine?.unlock()
+                if (voiceEngine) voiceEngine.unlock()
+                else if (inMultiplayer && voiceListen && !voiceEngineLoading) {
+                  void ensureSessionVoice().then((e) => e?.unlock())
+                }
               }
             }
             const usePad = padActive && !blocked
@@ -3623,9 +3655,42 @@
             const ioIn = hostIo && runtime.ioInCap > 0 ? hostIo.drainIoIn(runtime.ioInCap) : undefined
             runtime.step(dt, input, inbox, ioIn)
           }
+        }
+        const loop = (now: number) => {
+          raf = 0
+          if (cancelled || !runtime || failure) return
+          if (freezeGame) {
+            suspendedAt ??= now
+            return
+          }
+          stepOnce(now)
           raf = requestAnimationFrame(loop)
         }
+        syncBackgroundLoop = () => {
+          const wantBg =
+            !cancelled &&
+            !freezeGame &&
+            !failure &&
+            Boolean(runtime) &&
+            document.visibilityState === 'hidden' &&
+            (!muted || inMultiplayer || streaming)
+          if (wantBg) {
+            if (bgTimer === undefined) {
+              bgTimer = setInterval(() => {
+                if (document.visibilityState !== 'hidden') {
+                  syncBackgroundLoop?.()
+                  return
+                }
+                stepOnce(performance.now())
+              }, 33)
+            }
+          } else if (bgTimer !== undefined) {
+            clearInterval(bgTimer)
+            bgTimer = undefined
+          }
+        }
         ensureRenderLoop = () => {
+          syncBackgroundLoop?.()
           if (cancelled || raf || !runtime || failure) return
           lastTime = performance.now() - 1000 / 60
           raf = requestAnimationFrame(loop)
@@ -3662,7 +3727,13 @@
     })()
 
     const onGestureUnlock = () => {
-      if (!minimized) voiceEngine?.unlock()
+      if (minimized) return
+      audio?.unlock()
+      if (voiceEngine) {
+        voiceEngine.unlock()
+      } else if (inMultiplayer && voiceListen && !voiceEngineLoading) {
+        void ensureSessionVoice().then((e) => e?.unlock())
+      }
     }
     const onBlur = () => {
       windowFocused = false
@@ -3689,6 +3760,10 @@
     }
     const onHide = () => {
       net?.setVoiceBackground?.(document.visibilityState !== 'visible')
+      syncBackgroundLoop?.()
+      if (document.visibilityState === 'visible') {
+        ensureRenderLoop?.()
+      }
       if (document.visibilityState === 'visible' && isAppInForeground()) {
         gamepadConnected = gamepad.probe()
         peerNotifier.dismissNotifications()
@@ -3742,6 +3817,10 @@
       playSession?.stop()
       playSession = undefined
       cancelAnimationFrame(raf)
+      if (bgTimer !== undefined) {
+        clearInterval(bgTimer)
+        bgTimer = undefined
+      }
       clearTimeout(saveTimer)
       clearTimeout(noticeTimer)
       clearTimeout(rtsLongTimer)
@@ -4341,17 +4420,19 @@
           <Icon name={voiceListen ? 'headphones' : 'headphonesOff'} size={18} />
           <span class="util-label"><CopyLabel copied={!voiceListen} label="Voice" copiedLabel="Deafened" /></span>
         </button>
-        {#if voiceSpeakSetting}
-          <button
-            class="utility"
-            data-testid="overlay-voice-mode"
-            aria-label="Switch microphone mode"
-            title={micMode === 'ptt' ? 'Push to talk (hold V) — click for Always on' : 'Always on — click for Push to talk'}
-            onclick={() => setMicMode(micMode === 'ptt' ? 'open' : 'ptt')}
-          >
-            <span class="util-label"><CopyLabel copied={micMode !== 'ptt'} label="PTT" copiedLabel="Open" /></span>
-          </button>
-        {/if}
+        <button
+          class="utility"
+          class:voice-on={micMode === 'open'}
+          data-testid="overlay-voice-mode"
+          aria-label="Switch microphone mode"
+          aria-pressed={micMode === 'open'}
+          title={micMode === 'ptt'
+            ? 'Push to talk (hold V) — click for continuous Voice activity'
+            : 'Continuous Voice activity — click for Push to talk (hold V)'}
+          onclick={toggleSessionMicMode}
+        >
+          <span class="util-label"><CopyLabel copied={micMode !== 'ptt'} label="Hold V" copiedLabel="Voice auto" /></span>
+        </button>
         {#if voiceError}
           <span class="overlay-voice-err" role="alert" data-testid="overlay-voice-error">{voiceError}</span>
         {/if}

@@ -292,6 +292,7 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         Hit::VoiceListen => lib.settings.apply("voice_listen")?,
         Hit::AutoMuteOvermuted => lib.settings.apply("auto_mute_overmuted")?,
         Hit::VoiceSpeak => lib.settings.apply("voice_speak")?,
+        Hit::VoiceCompressor => lib.settings.apply("voice_compressor")?,
         Hit::MicMode => lib.settings.apply("mic_mode")?,
         Hit::CycleMic | Hit::TestMic => unreachable!("mic handled by window"),
         Hit::SensitivityDown => {

@@ -41,6 +41,7 @@
     setShowPlaying,
     setShowPresence,
     setAutoMuteOvermuted,
+    setVoiceCompressor,
     setVoiceListen,
     setVoiceSpeak,
   } from './game-linear-store'
@@ -114,6 +115,7 @@
   const voiceListenEnabled = $derived($gamePersonal.settings.voiceListen)
   const autoMuteOvermutedEnabled = $derived($gamePersonal.settings.autoMuteOvermuted)
   const voiceSpeakEnabled = $derived($gamePersonal.settings.voiceSpeak)
+  const voiceCompressorEnabled = $derived($gamePersonal.settings.voiceCompressor)
   const micMode = $derived($gamePersonal.settings.micMode)
   const micDeviceId = $derived($gamePersonal.settings.micDeviceId)
   const hudChatEnabled = $derived($gamePersonal.settings.hudChat)
@@ -234,17 +236,22 @@
       analyser.fftSize = 1024
       src.connect(analyser)
       const samples = new Float32Array(analyser.fftSize)
+      const { VoiceCompressor } = await import('@iris/calls/audio')
+      const testCompressor = new VoiceCompressor({
+        sampleRate: ctx.sampleRate || 48_000,
+        enabled: voiceCompressorEnabled,
+      })
       const startedAt = performance.now()
       let heardSignal = false
       let smooth = 0
       const timer = setInterval(() => {
         analyser.getFloatTimeDomainData(samples)
-        let sumSq = 0
-        for (let i = 0; i < samples.length; i++) sumSq += samples[i] * samples[i]
-        const rms = Math.sqrt(sumSq / samples.length)
-        const level = normalizeMicRms(rms)
+        testCompressor.setEnabled(voiceCompressorEnabled)
+        const stats = testCompressor.processInPlace(samples)
+        const meterRms = voiceCompressorEnabled && stats.voiceActive ? stats.outputRms : stats.inputRms
+        const level = normalizeMicRms(meterRms)
         smooth = level >= smooth ? level : smooth * 0.72 + level * 0.28
-        if (rms >= 0.001) {
+        if (stats.inputRms >= 0.001) {
           heardSignal = true
           micTestNoSignal = false
         } else if (!heardSignal && performance.now() - startedAt >= 2500) {
@@ -388,6 +395,11 @@
   function toggleVoiceSpeak(e: Event) {
     const target = e.currentTarget as HTMLInputElement
     setVoiceSpeak(target.checked)
+  }
+
+  function toggleVoiceCompressor(e: Event) {
+    const target = e.currentTarget as HTMLInputElement
+    setVoiceCompressor(target.checked)
   }
 
   function changeMicMode(next: MicMode) {
@@ -955,7 +967,7 @@
             <span class="sub">
               {micMode === 'ptt'
                 ? 'Hold V (or hold the on-screen mic pill on touch) to transmit. Applies to voice chat, streams, and calls.'
-                : 'Transmits automatically whenever your mic is enabled in voice chat, streams, or calls.'}
+                : 'Continuous mic — transmits automatically when speech is detected (no push-to-talk needed). Applies to voice chat, streams, and calls.'}
             </span>
           </div>
           <div class="sort-control" role="group" aria-label="Microphone mode">
@@ -967,10 +979,32 @@
             <button
               type="button"
               aria-pressed={micMode === 'open'}
-              onclick={() => changeMicMode('open')}>Always on</button
+              onclick={() => changeMicMode('open')}>Voice activity</button
             >
           </div>
         </div>
+      </SettingsGroupItem>
+
+      <SettingsGroupItem>
+        <label class="row toggle-row">
+          <span class="row-copy">
+            <strong>Voice compressor</strong>
+            <span class="sub">
+              Automatically boosts quiet speech and softens loud peaks without amplifying background noise.
+            </span>
+          </span>
+          <span class="switch">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Voice compressor"
+              data-testid="settings-voice-compressor"
+              checked={voiceCompressorEnabled}
+              onchange={toggleVoiceCompressor}
+            />
+            <span class="slider" aria-hidden="true"></span>
+          </span>
+        </label>
       </SettingsGroupItem>
 
       <SettingsGroupItem isLast={true}>
@@ -1049,7 +1083,7 @@
           {:else if voiceSpeakEnabled}
             {voiceListenEnabled ? 'Listen & speak on' : 'Speak only (listening off)'} · {micMode === 'ptt'
               ? 'Push to talk (hold V)'
-              : 'Always on'}
+              : 'Voice activity'}
           {:else}
             Listen only · Speaking is off until you turn it on.
           {/if}

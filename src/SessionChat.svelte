@@ -26,6 +26,7 @@
     onSelectMicDevice?: (deviceId: string) => void
     onToggleVoiceListen?: () => void
     onToggleVoiceSpeak?: () => void
+    onToggleMicMode?: () => void
     voiceError?: string
   }
 </script>
@@ -68,6 +69,7 @@
   export let onSelectMicDevice: ((deviceId: string) => void) | undefined = undefined
   export let onToggleVoiceListen: (() => void) | undefined = undefined
   export let onToggleVoiceSpeak: (() => void) | undefined = undefined
+  export let onToggleMicMode: (() => void) | undefined = undefined
   export let voiceError = ''
 
   let input: HTMLInputElement | undefined
@@ -207,6 +209,21 @@
       >
         <Icon name={voiceListen ? 'headphones' : 'headphonesOff'} size={15} />
         <StableLabel active={voiceListen ? 'Listening' : 'Voice muted'} states={['Listening', 'Voice muted']} />
+      </button>
+    {/if}
+    {#if onToggleMicMode}
+      <button
+        type="button"
+        class="voice-btn"
+        class:on={micMode === 'open'}
+        data-testid="session-chat-mic-mode"
+        aria-pressed={micMode === 'open'}
+        title={micMode === 'ptt'
+          ? 'Push to talk (hold V) — click for continuous Voice activity'
+          : 'Continuous Voice activity — click for Push to talk (hold V)'}
+        onclick={onToggleMicMode}
+      >
+        <StableLabel active={micMode === 'ptt' ? 'Hold V' : 'Voice auto'} states={['Hold V', 'Voice auto']} />
       </button>
     {/if}
   </div>

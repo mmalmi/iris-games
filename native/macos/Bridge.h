@@ -29,6 +29,13 @@ void *iris_audio(void *player);
 void iris_mix(void *audio, float *stereo, uint32_t frames);
 void iris_audio_free(void *audio);
 
+// Shared voice dynamics (compressor + adaptive noise-floor VAD) from iris-calls.
+void *iris_voice_dsp_new(uint32_t sample_rate);
+void iris_voice_dsp_process(void *dsp, float *samples, uint32_t len, bool enabled,
+                            float *input_rms, float *output_rms, bool *voice_active);
+void iris_voice_dsp_reset(void *dsp);
+void iris_voice_dsp_free(void *dsp);
+
 // Main-thread only. One owner per application session.
 void *iris_settings_open(const char *root, char **error);
 char *iris_settings_update(void *settings, const char *command);

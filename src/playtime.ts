@@ -56,7 +56,9 @@ export interface GamesSettings {
   autoMuteOvermuted: boolean
   /** Opt-in: transmit your microphone in multiplayer voice chat sessions. */
   voiceSpeak: boolean
-  /** Microphone activation mode across in-game voice, streams, and calls: push to talk or always on. */
+  /** On by default: automatic voice leveler/compressor (boosts quiet speech, softens loud peaks). */
+  voiceCompressor: boolean
+  /** Microphone activation mode across in-game voice, streams, and calls: push to talk or voice activity. */
   micMode: MicMode
   /** Preferred browser audioinput deviceId (empty string = system default). */
   micDeviceId: string
@@ -81,6 +83,7 @@ export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   voiceListen: true,
   autoMuteOvermuted: true,
   voiceSpeak: false,
+  voiceCompressor: true,
   micMode: 'ptt',
   micDeviceId: '',
   hudChat: true,
@@ -240,6 +243,10 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         typeof parsed?.voiceSpeak === 'boolean'
           ? parsed.voiceSpeak
           : DEFAULT_GAMES_SETTINGS.voiceSpeak,
+      voiceCompressor:
+        typeof parsed?.voiceCompressor === 'boolean'
+          ? parsed.voiceCompressor
+          : DEFAULT_GAMES_SETTINGS.voiceCompressor,
       micMode:
         parsed?.micMode === 'open' || parsed?.micMode === 'ptt'
           ? parsed.micMode
@@ -291,6 +298,8 @@ export function writeGamesSettings(
         : prev.autoMuteOvermuted,
     voiceSpeak:
       typeof patch.voiceSpeak === 'boolean' ? patch.voiceSpeak : prev.voiceSpeak,
+    voiceCompressor:
+      typeof patch.voiceCompressor === 'boolean' ? patch.voiceCompressor : prev.voiceCompressor,
     micMode:
       patch.micMode === 'open' || patch.micMode === 'ptt' ? patch.micMode : prev.micMode,
     micDeviceId:

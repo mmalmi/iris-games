@@ -350,6 +350,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       speak: speakHardware,
       micMode: prefs.mic_mode,
       deviceUID: prefs.mic_device_id,
+      compressor: prefs.voice_compressor,
       allowPrompt: allowPrompt
     )
     player?.setVoiceState(

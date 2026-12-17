@@ -705,7 +705,7 @@ impl Painter<'_, '_> {
             Action::MicMode,
             [x + (bw + gap) * 2., top, w - (bw + gap) * 2., 30.],
             if prefs.mic_mode == "open" {
-                "Always on"
+                "Voice auto"
             } else {
                 "Hold V"
             },

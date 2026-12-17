@@ -518,10 +518,12 @@ final class VoiceEngine: ObservableObject {
 
   private var listenEnabled = true
   private var speakRequested = false
+  private var compressorEnabled = true
   private var micMode = "ptt"
   private var deviceUID = ""
   private var pttHeld = false
   private var generation = 0
+  private var voiceDsp: UnsafeMutableRawPointer? = iris_voice_dsp_new(UInt32(voiceSampleRate))
 
   private let audioQueue = DispatchQueue(label: "to.iris.games.voice-audio")
   private let stateLock = NSLock()
@@ -558,7 +560,8 @@ final class VoiceEngine: ObservableObject {
   private var pruneTimer: Timer?
 
   func configure(
-    listen: Bool, speak: Bool, micMode: String, deviceUID: String, allowPrompt: Bool = false
+    listen: Bool, speak: Bool, micMode: String, deviceUID: String, compressor: Bool = true,
+    allowPrompt: Bool = false
   ) {
     let prevDevice = self.deviceUID
     let prevMode = self.micMode
@@ -567,6 +570,9 @@ final class VoiceEngine: ObservableObject {
     self.speakRequested = speak
     self.micMode = micMode == "open" ? "open" : "ptt"
     self.deviceUID = deviceUID
+    stateLock.lock()
+    self.compressorEnabled = compressor
+    stateLock.unlock()
 
     audioQueue.async { [weak self] in
       guard let self else { return }
@@ -578,6 +584,7 @@ final class VoiceEngine: ObservableObject {
 
     if prevMode != self.micMode {
       stateLock.lock()
+      if let dsp = voiceDsp { iris_voice_dsp_reset(dsp) }
       resetSignalMonitorLocked()
       stateLock.unlock()
       DispatchQueue.main.async {
@@ -683,6 +690,7 @@ final class VoiceEngine: ObservableObject {
     pcmBuffer.removeAll(keepingCapacity: true)
     outSeq = 0
     streamStartAt = CACurrentMediaTime()
+    if let dsp = voiceDsp { iris_voice_dsp_reset(dsp) }
     resetSignalMonitorLocked()
     lastLocalTalking = false
     stateLock.unlock()
@@ -745,20 +753,36 @@ final class VoiceEngine: ObservableObject {
   private func processFrameLocked(
     _ frame: [Float], pcm48k: AVAudioFormat, opusFormat: AVAudioFormat, encoder: AVAudioConverter
   ) {
-    var sum: Float = 0
-    for s in frame { sum += s * s }
-    let rms = sqrt(sum / Float(frame.count))
+    var processed = frame
+    var rawRms: Float = 0
+    var outRms: Float = 0
+    var vadActive = false
+    if let dsp = voiceDsp {
+      processed.withUnsafeMutableBufferPointer { buf in
+        if let base = buf.baseAddress {
+          iris_voice_dsp_process(
+            dsp, base, UInt32(buf.count), compressorEnabled, &rawRms, &outRms, &vadActive)
+        }
+      }
+    } else {
+      var sum: Float = 0
+      for s in processed { sum += s * s }
+      rawRms = sqrt(sum / Float(processed.count))
+      outRms = rawRms
+      vadActive = rawRms >= vadThreshold
+    }
     let now = CACurrentMediaTime()
 
-    let rawLevel = normalizeMicRms(rms)
+    let meterRms = (compressorEnabled && vadActive) ? outRms : rawRms
+    let rawLevel = normalizeMicRms(meterRms)
     smoothLevel = rawLevel >= smoothLevel ? rawLevel : smoothLevel * 0.72 + rawLevel * 0.28
-    if rms >= signalDetectRms {
+    if rawRms >= signalDetectRms {
       everHeardSignal = true
       noSignalWarn = false
     }
     if micMode == "ptt" {
       if pttHeld {
-        if rms > pttPeakRms { pttPeakRms = rms }
+        if rawRms > pttPeakRms { pttPeakRms = rawRms }
         if pttPressedAt > 0 && now - pttPressedAt >= pttSilenceWarnSec
           && pttPeakRms < signalDetectRms
         {
@@ -784,8 +808,8 @@ final class VoiceEngine: ObservableObject {
     if micMode == "ptt" {
       shouldSend = pttHeld || (pttReleasedAt > 0 && now - pttReleasedAt <= pttHangoverSec)
     } else {
-      if rms >= vadThreshold { lastVoiceAt = now }
-      shouldSend = lastVoiceAt > 0 && now - lastVoiceAt <= vadHangoverSec
+      if vadActive { lastVoiceAt = now }
+      shouldSend = vadActive || (lastVoiceAt > 0 && now - lastVoiceAt <= vadHangoverSec)
     }
 
     if shouldSend != lastLocalTalking {
@@ -803,7 +827,7 @@ final class VoiceEngine: ObservableObject {
       let dst = pcm.floatChannelData?[0]
     else { return }
     pcm.frameLength = AVAudioFrameCount(voiceFrameSamples)
-    frame.withUnsafeBufferPointer { src in
+    processed.withUnsafeBufferPointer { src in
       if let base = src.baseAddress { dst.update(from: base, count: voiceFrameSamples) }
     }
     let outBuf = AVAudioCompressedBuffer(
@@ -982,6 +1006,10 @@ final class VoiceEngine: ObservableObject {
     if let eng = captureEngine {
       eng.inputNode.removeTap(onBus: 0)
       eng.stop()
+    }
+    if let dsp = voiceDsp {
+      iris_voice_dsp_free(dsp)
+      voiceDsp = nil
     }
     let pb = playbackOutput
     audioQueue.async {

@@ -355,12 +355,12 @@ struct SessionChatView: View {
           Button {
             settings.update("mic_mode")
           } label: {
-            Text(settings.prefs.mic_mode == "ptt" ? "Push to talk" : "Always on")
+            Text(settings.prefs.mic_mode == "ptt" ? "Hold V" : "Voice auto")
               .font(.system(size: 12, weight: .semibold))
               .padding(.horizontal, 10).padding(.vertical, 6)
           }
-          .buttonStyle(OverlayButton(round: true))
-          .help("Switch between push-to-talk (hold V) and always-on voice activation")
+          .buttonStyle(OverlayButton(selected: settings.prefs.mic_mode == "open", round: true))
+          .help("Switch between push-to-talk (hold V) and continuous voice activity")
         }
 
         HStack(spacing: 8) {
@@ -586,6 +586,29 @@ struct GameOverlay: View {
               }
             }
             if session.status != nil {
+              let micActive = settings.prefs.voice_speak && !session.voice.permissionNeeded
+              Button(action: toggleMic) {
+                Image(systemName: micActive ? "mic.fill" : "mic.slash.fill")
+                  .font(.system(size: 15, weight: .semibold))
+                  .frame(width: 36, height: 36)
+              }
+              .buttonStyle(OverlayButton(emphasized: micActive, round: true))
+              .accessibilityLabel(micActive ? "Turn microphone off" : "Turn microphone on")
+              .help(micActive ? "Turn microphone off" : "Enable microphone")
+              Button {
+                settings.update("mic_mode")
+              } label: {
+                Text(settings.prefs.mic_mode == "open" ? "Voice auto" : "Hold V")
+                  .font(.system(size: 12, weight: .bold, design: .rounded))
+                  .padding(.horizontal, 10)
+                  .frame(height: 36)
+              }
+              .buttonStyle(OverlayButton(selected: settings.prefs.mic_mode == "open", round: true))
+              .accessibilityLabel("Switch microphone mode")
+              .help(
+                settings.prefs.mic_mode == "open"
+                  ? "Continuous voice activity — click for Push to talk (hold V)"
+                  : "Push to talk (hold V) — click for continuous voice activity")
               tool(
                 settings.prefs.voice_listen ? "Mute incoming voice chat" : "Listen to voice chat",
                 settings.prefs.voice_listen ? "headphones" : "speaker.slash.circle.fill"

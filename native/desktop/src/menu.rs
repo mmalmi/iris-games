@@ -39,6 +39,7 @@ pub enum Hit {
     VoiceListen,
     AutoMuteOvermuted,
     VoiceSpeak,
+    VoiceCompressor,
     MicMode,
     CycleMic,
     TestMic,
@@ -190,8 +191,13 @@ fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
         (Hit::TestMic, [width - 124., 356., 124., 36.], "Test mic"),
         (
             Hit::AutoMuteOvermuted,
-            [0., 398., width, 36.],
-            "Auto-mute overmuted players",
+            [0., 398., half, 36.],
+            "Auto-mute overmuted",
+        ),
+        (
+            Hit::VoiceCompressor,
+            [right_col, 398., width - right_col, 36.],
+            "Voice compressor",
         ),
     ];
     if prefs.profiles.len() > 1 || (prefs.account().is_none() && !prefs.profiles.is_empty()) {
@@ -597,7 +603,8 @@ impl Layout {
                     | Hit::OverlayHint
                     | Hit::VoiceListen
                     | Hit::AutoMuteOvermuted
-                    | Hit::VoiceSpeak => 52.,
+                    | Hit::VoiceSpeak
+                    | Hit::VoiceCompressor => 52.,
                     Hit::MicMode => 92.,
                     Hit::CycleMic => width * 0.58,
                     _ => 18.,
@@ -622,7 +629,8 @@ impl Layout {
                     | Hit::OverlayHint
                     | Hit::VoiceListen
                     | Hit::AutoMuteOvermuted
-                    | Hit::VoiceSpeak => {
+                    | Hit::VoiceSpeak
+                    | Hit::VoiceCompressor => {
                         let on = match hit {
                             Hit::Sound => !prefs.muted,
                             Hit::Peers => !prefs.disable_peers,
@@ -631,6 +639,7 @@ impl Layout {
                             Hit::VoiceListen => prefs.voice_listen,
                             Hit::AutoMuteOvermuted => prefs.auto_mute_overmuted,
                             Hit::VoiceSpeak => prefs.voice_speak,
+                            Hit::VoiceCompressor => prefs.voice_compressor,
                             _ => false,
                         };
                         p.text(
@@ -644,7 +653,7 @@ impl Layout {
                     }
                     Hit::MicMode => {
                         let mode_label = if prefs.mic_mode == "open" {
-                            "Always on"
+                            "Voice auto"
                         } else {
                             "Hold V"
                         };
