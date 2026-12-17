@@ -23,7 +23,7 @@
     syncIndicatorMicMode,
   } from '../media-devices'
   import type { Session, Row } from './session'
-  import type { Broadcast } from './links'
+  import { isHashtreeBroadcast, type Broadcast } from './links'
   export let game = ''
   export let watch: Broadcast | undefined = undefined
   export let getCanvas: () => HTMLCanvasElement = () => screen
@@ -38,11 +38,12 @@
   export let onChat: ((msg: { pubkey: string; text: string }) => void) | undefined = undefined
   export let onOpenChange: ((open: boolean) => void) | undefined = undefined
   export let onFocusStream: (() => void) | undefined = undefined
-  let screen: HTMLCanvasElement, modal: HTMLDialogElement
+  let screen: HTMLCanvasElement, videoEl: HTMLVideoElement, modal: HTMLDialogElement
   let session: Session | undefined
   let controller: AbortController | undefined
   let rows: Row[] = []
   let listed = false,
+    saveReplay = false,
     identify = false,
     busy = false,
     playing = false,
@@ -61,6 +62,7 @@
   let camStream: MediaStream | undefined
   let stopCameraHandle: (() => void) | undefined
   let camPreviewEl: HTMLVideoElement | undefined
+  $: isHashtreeWatch = Boolean(watch && isHashtreeBroadcast(watch))
   $: micMode = $gamePersonal.settings.micMode
   $: syncIndicatorMicMode(micMode)
   $: micLive = micEnabled && (micMode === 'open' || $mediaIndicator.pttHeld)
@@ -211,6 +213,7 @@
     viewers = 0
     identify = false
     listed = false
+    saveReplay = false
   }
   onDestroy(() => stop())
   async function start() {
@@ -224,6 +227,7 @@
       signal.throwIfAborted()
       const current = await startSession({
         canvas: getCanvas(),
+        video: videoEl,
         game,
         watch,
         signal,
@@ -232,6 +236,7 @@
         micLive,
         camera: camStream,
         publicStream: listed,
+        saveReplay: listed && saveReplay,
         profile: identify ? account?.pubkey : undefined,
         update(value) {
           const last = value.at(-1)
@@ -303,7 +308,18 @@
       {:else}<button class="secondary" onclick={() => stop()}>Leave</button>{/if}
     </div>
     <div class="stage">
-      <canvas bind:this={screen} data-playing={playing} aria-label="Game stream"></canvas>
+      {#if isHashtreeWatch}
+        <video
+          bind:this={videoEl}
+          data-playing={playing}
+          controls={playing}
+          playsinline
+          muted={muted}
+          aria-label="Game stream"
+        ></video>
+      {:else}
+        <canvas bind:this={screen} data-playing={playing} aria-label="Game stream"></canvas>
+      {/if}
       {#if !playing}
         <div class="welcome">
           <div class="air"><Icon name="live" size={35} /></div>
@@ -313,9 +329,13 @@
           </h1>
           {#if !streaming}
             <p>
-              Connect directly to the player. {watch.secret
-                ? 'Anyone with this link can watch and read the encrypted chat.'
-                : 'Stream chat is public and can be saved.'} Peers may see your IP address.
+              {#if isHashtreeWatch}
+                Watch live over Hashtree and P2P. Stream chat is public and can be saved.
+              {:else}
+                Connect directly to the player. {watch.secret
+                  ? 'Anyone with this link can watch and read the encrypted chat.'
+                  : 'Stream chat is public and can be saved.'} Peers may see your IP address.
+              {/if}
             </p>
             {#if account}<label class="choice"
                 ><input type="checkbox" bind:checked={identify} /> Chat as {account.name ||
@@ -324,7 +344,7 @@
             <button class="accent" onclick={start}><Icon name="live" /> Watch stream</button>
           {/if}
         </div>
-      {:else}
+      {:else if !isHashtreeWatch}
         <button
           class="glass square listen"
           aria-label={muted ? 'Unmute stream' : 'Mute stream'}
@@ -364,7 +384,12 @@
   >
     <div class="row title">
       <h2>
-        {#if session}<span class="badge">Live</span> {viewers} watching{:else}Stream game{/if}
+        {#if session}
+          <span class="badge">Live</span>
+          {#if session.mode === 'p2p'}{viewers} watching{:else}Public{/if}
+        {:else}
+          Stream game
+        {/if}
       </h2>
       <button class="bare" aria-label="Close" onclick={hide}><Icon name="close" /></button>
     </div>
@@ -380,7 +405,13 @@
           ><CopyLabel {copied} icon="copy" iconSize={17} label="Copy" /></button
         >
       </div>
-      <p>{session.room.secret ? 'Link only' : 'Public'} · Close this panel to play.</p>
+      <p>
+        {session.room.secret
+          ? 'Link only'
+          : session.saveReplay
+            ? 'Public · Saving replay'
+            : 'Public'} · Close this panel to play.
+      </p>
       <div class="media-bar" role="group" aria-label="Stream media">
         <button
           type="button"
@@ -454,10 +485,18 @@
             bind:group={listed}
             disabled={busy}
           /><span
-            >Public<small>Publish a live announcement. Anyone can watch and save stream chat.</small></span
+            >Public<small
+              >Stream over Hashtree &amp; HLS with a public Nostr listing. Anyone can watch and chat.</small
+            ></span
           ></label
         >
       </div>
+      {#if listed}
+        <label class="choice"
+          ><input type="checkbox" bind:checked={saveReplay} disabled={busy} />Save replay to Hashtree when
+          stream ends</label
+        >
+      {/if}
       {#if account}
         <label class="choice"
           ><input type="checkbox" bind:checked={identify} disabled={busy} />Use {account.name ||
@@ -513,8 +552,13 @@
       {/if}
       {#if mediaIssue}<p class="media-err" role="alert">{mediaIssue}</p>{/if}
       <p>
-        Share gameplay and game sound with up to six viewers. Mic and camera stay off unless you turn them on.
-        Direct connections may reveal your IP address.
+        {#if listed}
+          Share gameplay and game sound publicly over Hashtree and HLS. Mic and camera stay off unless you
+          turn them on.
+        {:else}
+          Share gameplay and game sound directly over FIPS with up to six viewers. Mic and camera stay off
+          unless you turn them on. Direct connections may reveal your IP address.
+        {/if}
       </p>
       {#if issue}<p role="alert">{issue}</p>{/if}
       {#if busy}<button class="wide secondary" onclick={() => stop()}>Cancel connection</button>
@@ -746,7 +790,8 @@
     overflow: hidden;
     min-width: 0;
   }
-  canvas {
+  canvas,
+  .stage video {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -755,7 +800,8 @@
     object-fit: contain;
     cursor: default;
   }
-  canvas[data-playing='false'] {
+  canvas[data-playing='false'],
+  .stage video[data-playing='false'] {
     visibility: hidden;
   }
   .listen {

@@ -1,21 +1,46 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js'
+import { buildLiveActivityTemplate, isLiveUuid, liveTreeName } from '@iris/live/activity'
 import { npubEncode } from 'nostr-tools/nip19'
 import type { EventTemplate } from 'nostr-tools/pure'
 
 export const GAMES_SITE_URL = 'https://games.iris.to'
+const PEER_ID_RE = /^0[23][0-9a-f]{64}$/
+const LOWER_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export type Broadcast = {
   host: string
+  /** Lowercase UUID for public Hashtree/HLS streams, or compressed FIPS pubkey (`02`/`03`+64 hex) for FIPS/`@iris/calls` streams. */
   peer: string
   secret?: string
 }
 
+export function isFipsPeerId(value: string): boolean {
+  return PEER_ID_RE.test(value)
+}
+
+export function isHashtreeStreamId(value: string): boolean {
+  return LOWER_UUID_RE.test(value) && isLiveUuid(value)
+}
+
+export function isHashtreeBroadcast(room: Broadcast): boolean {
+  return room.secret === undefined && isHashtreeStreamId(room.peer)
+}
+
+export function broadcastTreeName(room: Broadcast): string | undefined {
+  return isHashtreeBroadcast(room) ? liveTreeName(room.peer) : undefined
+}
+
 // No endpoint, connection policy or player-controlled game data in an invite.
-// The fresh FIPS peer identifies one broadcast, even when a profile is reused.
+// Public Hashtree streams use a lowercase UUID (no secret); private/link-only
+// and legacy FIPS streams use a fresh compressed FIPS peer key.
 export function parseWatch(hash: string): Broadcast | undefined {
-  const match = /^#watch=([0-9a-f]{64})\.(0[23][0-9a-f]{64})(?:\.([0-9a-f]{64}))?$/.exec(hash)
-  if (match) return { host: match[1], peer: match[2], secret: match[3] }
+  const fips = /^#watch=([0-9a-f]{64})\.(0[23][0-9a-f]{64})(?:\.([0-9a-f]{64}))?$/.exec(hash)
+  if (fips) return { host: fips[1], peer: fips[2], secret: fips[3] }
+  const htree = /^#watch=([0-9a-f]{64})\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(
+    hash,
+  )
+  if (htree) return { host: htree[1], peer: htree[2] }
 }
 
 export function invite(room: Broadcast) {
@@ -52,6 +77,12 @@ export function mediaId(room: Broadcast) {
   return bytesToHex(sha256(utf8ToBytes('iris-games/media/v1/' + invite(room)))).slice(0, 32)
 }
 
+export interface AnnouncementOptions {
+  gatewayOrigin?: string
+  includeRecording?: boolean
+  relayHints?: readonly string[]
+}
+
 export function announcement(
   room: Broadcast,
   game: string,
@@ -59,23 +90,25 @@ export function announcement(
   started: number,
   updated: number,
   ended: boolean,
+  options?: AnnouncementOptions,
 ): EventTemplate {
   if (room.secret !== undefined) throw Error('Link-only broadcasts have no public announcement.')
   const base = canonicalGamesOrigin(origin)
   const watchUrl = base + '/' + invite(room)
   const hostProfileUrl = profileUrl(room.host, base)
-  const tags = [
-    ['d', room.peer],
-    ['title', game + ' · Iris Games'],
-    ['p', room.host, '', 'Host'],
-    ['starts', String(started)],
-    ['status', ended ? 'ended' : 'live'],
-    ['r', watchUrl],
-    ['r', hostProfileUrl],
-    ['summary', `Watch live: ${watchUrl}\nProfile: ${hostProfileUrl}`],
-    ['t', 'gaming'],
-    ['t', 'iris-games'],
-  ]
-  if (ended) tags.push(['ends', String(updated)])
-  return { kind: 30311, created_at: updated, tags, content: '' }
+  return buildLiveActivityTemplate({
+    id: room.peer,
+    pubkey: room.host,
+    title: game + ' · Iris Games',
+    summary: `Watch live: ${watchUrl}\nProfile: ${hostProfileUrl}`,
+    watchUrl,
+    startedAtMs: started * 1000,
+    endedAtMs: ended ? updated * 1000 : undefined,
+    createdAtSec: updated,
+    relayHints: options?.relayHints,
+    gatewayOrigin: isHashtreeBroadcast(room) ? options?.gatewayOrigin : undefined,
+    includeRecording: options?.includeRecording ?? false,
+    hashtags: ['gaming', 'iris-games'],
+    extraTags: [['r', hostProfileUrl]],
+  })
 }

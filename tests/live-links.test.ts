@@ -3,16 +3,33 @@ import { test } from 'node:test'
 import { npubEncode } from 'nostr-tools/nip19'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { Directory } from '../src/live/directory.ts'
-import { announcement, GAMES_SITE_URL, invite, mediaId, parseWatch, profileUrl } from '../src/live/links.ts'
+import {
+  announcement,
+  broadcastTreeName,
+  GAMES_SITE_URL,
+  invite,
+  isHashtreeBroadcast,
+  mediaId,
+  parseWatch,
+  profileUrl,
+} from '../src/live/links.ts'
 
 const key = generateSecretKey()
 const room = { host: getPublicKey(key), peer: '02' + getPublicKey(generateSecretKey()) }
+const uuidRoom = { host: getPublicKey(key), peer: '6dfa2dee-1c45-44bc-9ae0-e4017c328cdf' }
 const now = Math.floor(Date.now() / 1000)
 
-test('a watch link identifies one peer and carries no server or executable settings', () => {
+test('a watch link identifies a FIPS peer or public Hashtree UUID and carries no server settings', () => {
   const secret = 'ac'.repeat(32)
   const privateRoom = { ...room, secret }
   assert.deepEqual(parseWatch(invite(privateRoom)), privateRoom)
+  assert.deepEqual(parseWatch(invite(uuidRoom)), uuidRoom)
+  assert.equal(isHashtreeBroadcast(uuidRoom), true)
+  assert.equal(isHashtreeBroadcast(room), false)
+  assert.equal(isHashtreeBroadcast(privateRoom), false)
+  assert.equal(broadcastTreeName(uuidRoom), `videos/live-${uuidRoom.peer}`)
+  assert.equal(broadcastTreeName(privateRoom), undefined)
+  assert.equal(parseWatch(invite(uuidRoom) + '.' + secret), undefined)
   assert.equal(parseWatch(invite(room) + '?relay=wss://example.test/'), undefined)
   assert.equal(parseWatch(invite(room) + '.ab'), undefined)
   assert.notEqual(mediaId(privateRoom), mediaId(room))
@@ -20,35 +37,71 @@ test('a watch link identifies one peer and carries no server or executable setti
   assert.throws(() => announcement(privateRoom, 'game', GAMES_SITE_URL, now, now, false))
 })
 
-test('public announcements canonicalize to games.iris.to and link both the stream and host profile', () => {
-  const expectedWatch = `${GAMES_SITE_URL}/${invite(room)}`
-  const expectedProfile = `${GAMES_SITE_URL}/#/${npubEncode(room.host)}`
-  assert.equal(profileUrl(room.host, 'http://127.0.0.1:4173'), expectedProfile)
-  const draft = announcement(room, 'Pond Hop', 'http://127.0.0.1:4173', now, now, false)
+test('public announcements canonicalize to games.iris.to and include games.iris.to HLS URLs without video.iris.to', () => {
+  const expectedWatch = `${GAMES_SITE_URL}/${invite(uuidRoom)}`
+  const expectedProfile = `${GAMES_SITE_URL}/#/${npubEncode(uuidRoom.host)}`
+  assert.equal(profileUrl(uuidRoom.host, 'http://127.0.0.1:4173'), expectedProfile)
+  const liveDraft = announcement(uuidRoom, 'Pond Hop', 'http://127.0.0.1:4173', now, now, false, {
+    gatewayOrigin: GAMES_SITE_URL,
+    relayHints: ['wss://temp.iris.to/'],
+  })
   assert.deepEqual(
-    draft.tags.filter((t) => t[0] === 'r'),
+    liveDraft.tags.filter((t) => t[0] === 'r'),
     [
       ['r', expectedWatch],
       ['r', expectedProfile],
     ],
   )
-  const summary = draft.tags.find((t) => t[0] === 'summary')?.[1]
+  const summary = liveDraft.tags.find((t) => t[0] === 'summary')?.[1]
   assert.equal(summary, `Watch live: ${expectedWatch}\nProfile: ${expectedProfile}`)
+  assert.equal(
+    liveDraft.tags.find((t) => t[0] === 'streaming')?.[1],
+    `${GAMES_SITE_URL}/live/${uuidRoom.host}/${uuidRoom.peer}/index.m3u8`,
+  )
+  assert.equal(liveDraft.tags.find((t) => t[0] === 'recording'), undefined)
+  assert.ok(!JSON.stringify(liveDraft).includes('video.iris.to'))
+
+  const endedLiveOnly = announcement(uuidRoom, 'Pond Hop', GAMES_SITE_URL, now, now + 10, true, {
+    gatewayOrigin: GAMES_SITE_URL,
+    includeRecording: false,
+  })
+  assert.equal(endedLiveOnly.tags.find((t) => t[0] === 'streaming'), undefined)
+  assert.equal(endedLiveOnly.tags.find((t) => t[0] === 'recording'), undefined)
+
+  const endedWithReplay = announcement(uuidRoom, 'Pond Hop', GAMES_SITE_URL, now, now + 10, true, {
+    gatewayOrigin: GAMES_SITE_URL,
+    includeRecording: true,
+  })
+  assert.equal(
+    endedWithReplay.tags.find((t) => t[0] === 'recording')?.[1],
+    `${GAMES_SITE_URL}/live/${uuidRoom.host}/${uuidRoom.peer}/recording.m3u8`,
+  )
 })
-test('directory builds same-site links, ignores forged announcements and keeps ended streams closed', () => {
+
+test('directory accepts both UUID Hashtree and legacy peer-id streams, ignores forged events, and closes ended streams', () => {
   const directory = new Directory()
-  function update(time: number, ended = false) {
-    return finalizeEvent(announcement(room, 'Pond Hop', 'https://unrelated.invalid', now, time, ended), key)
+  function update(target: typeof room, time: number, ended = false) {
+    return finalizeEvent(
+      announcement(target, 'Pond Hop', 'https://unrelated.invalid', now, time, ended, {
+        gatewayOrigin: GAMES_SITE_URL,
+      }),
+      key,
+    )
   }
-  directory.receive(JSON.parse(JSON.stringify({ ...update(now), sig: '0'.repeat(128) })))
-  directory.receive(update(now - 3600))
+  directory.receive(JSON.parse(JSON.stringify({ ...update(room, now), sig: '0'.repeat(128) })))
+  directory.receive(update(room, now - 3600))
   assert.deepEqual(directory.streams(), [])
-  directory.receive(update(now))
+  directory.receive(update(room, now))
+  directory.receive(update(uuidRoom, now + 1))
   assert.deepEqual(
     directory.streams().map((row) => [row.title, row.link]),
-    [['Pond Hop', invite(room)]],
+    [
+      ['Pond Hop', invite(uuidRoom)],
+      ['Pond Hop', invite(room)],
+    ],
   )
-  directory.receive(update(now + 1, true))
-  directory.receive(update(now))
+  directory.receive(update(room, now + 2, true))
+  directory.receive(update(uuidRoom, now + 2, true))
+  directory.receive(update(uuidRoom, now + 1))
   assert.deepEqual(directory.streams(), [])
 })

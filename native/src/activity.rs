@@ -81,6 +81,22 @@ fn peer(s: &str) -> bool {
     s.len() == 66 && (s.starts_with("02") || s.starts_with("03")) && lower_hex(s)
 }
 
+fn uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes.iter().enumerate().all(|(i, b)| {
+            matches!(i, 8 | 13 | 18 | 23) || (b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
+fn stream_id(s: &str) -> bool {
+    peer(s) || uuid(s)
+}
+
 // Reader returns newest first with lower event IDs first on ties. Resolve
 // replaceable events before filtering clears, full sessions and expired rows.
 fn latest(mut events: Vec<Event>, kind: u16, now: u64) -> Vec<Event> {
@@ -198,8 +214,8 @@ pub(crate) fn session_url(e: &Event, now: u64) -> Option<String> {
 
 fn stream(e: &Event, now: u64) -> Option<(String, Row)> {
     let id = tag(e, "d")?;
-    if !peer(id)
-        || e.tags.len() > 20
+    if !stream_id(id)
+        || e.tags.len() > 32
         || !e.content.is_empty()
         || !topic(e, GAMES)
         || tag(e, "status")? != "live"
@@ -704,6 +720,27 @@ mod tests {
         assert_eq!(row.url, url);
         assert_eq!(row.title, "Star Catch");
         assert!(stream(&live, NOW + LIVE_TTL).is_none());
+
+        let uuid_id = "6dfa2dee-1c45-44bc-9ae0-e4017c328cdf";
+        let uuid_live = signed(
+            &keys,
+            30311,
+            NOW,
+            "",
+            &[
+                &["d", uuid_id],
+                &["t", GAMES],
+                &["status", "live"],
+                &["title", "Star Catch · Iris Games"],
+                &["streaming", "https://games.iris.to/live/x/y/index.m3u8"],
+            ],
+        );
+        let (uuid_room, uuid_row) = stream(&uuid_live, NOW).unwrap();
+        assert_eq!(uuid_room, format!("30311:{}:{uuid_id}", keys.public_key().to_hex()));
+        assert_eq!(
+            uuid_row.url,
+            format!("{ORIGIN}#watch={}.{uuid_id}", keys.public_key().to_hex())
+        );
         let latest = latest(vec![live, broadcast("ended")], 30311, NOW);
         assert!(latest.iter().all(|e| stream(e, NOW).is_none()));
         assert!(chat_filter(&BTreeMap::new(), NOW).is_none());

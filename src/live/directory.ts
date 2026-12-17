@@ -1,9 +1,9 @@
 import { onlineRoom } from '../relays.ts'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
-import { invite } from './links.ts'
+import { invite, isFipsPeerId, isHashtreeStreamId } from './links.ts'
 import { subscribePublicNostr } from '../nostr-bus.ts'
 
-export const relays = [onlineRoom, 'wss://relay.damus.io']
+export const relays = [onlineRoom, 'wss://relay.damus.io', 'wss://relay.primal.net']
 const now = () => Math.floor(Date.now() / 1000)
 const lifetime = 12 * 60
 export type LiveStreamListing = { link: string; host: string; title: string; time: number; live: boolean }
@@ -18,7 +18,7 @@ export class Directory {
       event.created_at < now() - lifetime ||
       event.created_at > now() + 60 ||
       !Array.isArray(event.tags) ||
-      event.tags.length > 20 ||
+      event.tags.length > 32 ||
       event.content !== '' ||
       !verifyEvent(event)
     )
@@ -28,7 +28,7 @@ export class Directory {
     const status = tag('status')
     if (
       !peer ||
-      !/^0[23][a-f0-9]{64}$/.test(peer) ||
+      (!isFipsPeerId(peer) && !isHashtreeStreamId(peer)) ||
       !event.tags.some((t) => t[0] === 't' && t[1] === 'iris-games') ||
       !['live', 'ended'].includes(status ?? '')
     )

@@ -8,7 +8,7 @@ import { verifyEvent, type Event } from 'nostr-tools/pure'
 import { WebSocket } from 'ws'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed.ts'
 import { makeWasmFiles } from '../tests/wasm-fixture.ts'
-import { GAMES_SITE_URL } from '../src/live/links.ts'
+import { GAMES_SITE_URL, isFipsPeerId, isHashtreeStreamId } from '../src/live/links.ts'
 
 // Disable LAN candidates so the loopback FIPS route carries the media.
 test.use({
@@ -97,23 +97,59 @@ async function isolate(context: BrowserContext, base: string, seed: string, rela
 }
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
-async function expectPlayback(page: Page) {
-  const canvas = page.locator('canvas[data-playing=true]')
-  await expect(canvas).toBeVisible({ timeout: 20000 })
-  const sample = () =>
-    canvas.evaluate((element: HTMLCanvasElement) => {
-      const ctx = element.getContext('2d')!
-      const { data } = ctx.getImageData(0, 0, element.width, element.height)
-      const pixels = new Uint32Array(data.buffer)
-      const values: number[] = []
-      for (let i = 0; i < pixels.length; i += 79) values.push(pixels[i])
-      return values
+async function expectPlayback(page: Page, mode: 'p2p' | 'hashtree') {
+  if (mode === 'p2p') {
+    const canvas = page.locator('canvas[data-playing=true]')
+    await expect(canvas).toBeVisible({ timeout: 20000 })
+    const sample = () =>
+      canvas.evaluate((element: HTMLCanvasElement) => {
+        const ctx = element.getContext('2d')!
+        const { data } = ctx.getImageData(0, 0, element.width, element.height)
+        const pixels = new Uint32Array(data.buffer)
+        const values: number[] = []
+        for (let i = 0; i < pixels.length; i += 79) values.push(pixels[i])
+        return values
+      })
+    const initial = await sample()
+    expect(new Set(initial).size).toBeGreaterThan(16)
+    await expect
+      .poll(async () => (await sample()).filter((value, i) => value !== initial[i]).length)
+      .toBeGreaterThan(8)
+    return
+  }
+
+  const video = page.locator('video[data-playing=true]')
+  await expect(video).toBeVisible({ timeout: 25000 })
+  const sampleVideo = () =>
+    video.evaluate((element: HTMLVideoElement) => {
+      if (!element.videoWidth || !element.videoHeight || element.readyState < 2) {
+        return { pixels: [] as number[], time: element.currentTime }
+      }
+      const probe = document.createElement('canvas')
+      probe.width = Math.min(160, element.videoWidth)
+      probe.height = Math.min(90, element.videoHeight)
+      const ctx = probe.getContext('2d')!
+      ctx.drawImage(element, 0, 0, probe.width, probe.height)
+      const { data } = ctx.getImageData(0, 0, probe.width, probe.height)
+      const words = new Uint32Array(data.buffer)
+      const pixels: number[] = []
+      for (let i = 0; i < words.length; i += 29) pixels.push(words[i])
+      return { pixels, time: element.currentTime }
     })
-  const initial = await sample()
-  expect(new Set(initial).size).toBeGreaterThan(16)
   await expect
-    .poll(async () => (await sample()).filter((value, i) => value !== initial[i]).length)
+    .poll(async () => new Set((await sampleVideo()).pixels).size, { timeout: 20000 })
     .toBeGreaterThan(8)
+  const initial = await sampleVideo()
+  await expect
+    .poll(
+      async () => {
+        const next = await sampleVideo()
+        const changed = next.pixels.filter((v, i) => v !== initial.pixels[i]).length
+        return changed > 4 || next.time > initial.time + 0.15
+      },
+      { timeout: 15000 },
+    )
+    .toBe(true)
 }
 
 for (const [visibility, game] of [
@@ -159,6 +195,7 @@ for (const [visibility, game] of [
         expect(url.origin).toBe(baseURL)
         const [host, peer, secret] = url.hash.slice('#watch='.length).split('.')
         expect(!!secret).toBe(privateStream)
+        expect(privateStream ? isFipsPeerId(peer) : isHashtreeStreamId(peer)).toBe(true)
         await button(page, 'Close').click()
         await expect(page.getByTestId('overlay-live-pill')).toBeVisible()
         const viewer = await guest.newPage()
@@ -180,9 +217,13 @@ for (const [visibility, game] of [
         }
         await button(viewer, 'Watch stream').click()
         await page.bringToFront()
-        await expectPlayback(viewer)
-        expect(viewerNetwork.sockets.filter((u) => u.includes('/fips')).length).toBeGreaterThan(fipsBeforeWatch)
-        expect(seed.connectedPeers().length).toBeGreaterThanOrEqual(Math.max(2, seedPeersBeforeWatch + 1))
+        await expectPlayback(viewer, privateStream ? 'p2p' : 'hashtree')
+        if (privateStream) {
+          expect(viewerNetwork.sockets.filter((u) => u.includes('/fips')).length).toBeGreaterThan(fipsBeforeWatch)
+          expect(seed.connectedPeers().length).toBeGreaterThanOrEqual(Math.max(2, seedPeersBeforeWatch + 1))
+        } else {
+          expect(seed.connectedPeers().length).toBeGreaterThanOrEqual(2)
+        }
         await page.keyboard.press('Shift+t')
         const message = 'Greetings from Star Catch'
         const input = page.getByLabel('Stream message')
@@ -219,6 +260,12 @@ for (const [visibility, game] of [
           expect(live.tags).toContainEqual(['d', peer])
           expect(live.tags).toContainEqual(['r', `${GAMES_SITE_URL}/${new URL(link).hash}`])
           expect(status('ended')!.created_at).toBeGreaterThan(live.created_at)
+          expect(status('ended')!.tags.some((t) => t[0] === 'recording')).toBe(false)
+          const roots = events().filter(
+            (e) => e.kind === 30064 && e.pubkey === host && e.tags.some((t) => t[0] === 'd' && t[1] === `videos/live-${peer}`),
+          )
+          expect(roots.length).toBeGreaterThanOrEqual(2)
+          expect(events().some((e) => e.kind === 34235)).toBe(false)
           const post = events().find((e) => e.kind === 1311)!
           expect(post.content).toBe(message)
           expect(post.tags).toContainEqual(['a', '30311:' + host + ':' + peer])
@@ -236,3 +283,65 @@ for (const [visibility, game] of [
     },
   )
 }
+
+test('Public broadcast with Save replay to Hashtree publishes finalized replay and NIP-71 event on end', async ({
+  browser,
+  page,
+  baseURL,
+}) => {
+  const failures: string[] = []
+  page.on('pageerror', (error) => failures.push(error.message))
+  const relay = new Relay()
+  const guest = await browser.newContext({ serviceWorkers: 'block' })
+  const seed = await startLocalFipsWebSocketSeed()
+  const dir = mkdtempSync(join(tmpdir(), 'iris-live-replay-'))
+  try {
+    const files = makeWasmFiles({ title: 'Star Catch', objective: 'Catch stars live.' })
+    writeFileSync(join(dir, 'game.json'), files['game.json'])
+    writeFileSync(join(dir, 'game.wasm'), files['game.wasm'])
+    const hostNetwork = await isolate(page.context(), baseURL!, seed.url, relay)
+    const viewerNetwork = await isolate(guest, baseURL!, seed.url, relay)
+    await page.goto('/#/settings')
+    await page.locator('input[webkitdirectory]').setInputFiles(dir)
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    relay.events.clear()
+    await page.keyboard.press('Shift+Tab')
+    await button(page, 'Stream game').click()
+    await page.getByRole('radio', { name: 'Public' }).check({ timeout: 4000 })
+    const replayBox = page.getByRole('checkbox', { name: /Save replay to Hashtree/ })
+    await replayBox.check()
+    await expect(replayBox).toBeChecked()
+    await button(page, 'Go live').click()
+    const field = page.getByLabel('Watch link')
+    await expect(field).toHaveValue(/^http:.*#watch=/)
+    const link = await field.inputValue()
+    const [host, peer] = new URL(link).hash.slice('#watch='.length).split('.')
+    expect(isHashtreeStreamId(peer)).toBe(true)
+    await button(page, 'Close').click()
+
+    const viewer = await guest.newPage()
+    viewer.on('pageerror', (error) => failures.push(error.message))
+    await viewer.goto(link)
+    await button(viewer, 'Watch stream').click()
+    await page.bringToFront()
+    await expectPlayback(viewer, 'hashtree')
+
+    await page.keyboard.press('Shift+t')
+    await button(page, 'End stream').click()
+
+    const events = () => [...relay.events.values()]
+    await expect.poll(() => events().some((e) => e.kind === 34235 && e.pubkey === host)).toBe(true)
+    const replay = events().find((e) => e.kind === 34235 && e.pubkey === host)!
+    expect(replay.tags).toContainEqual(['d', `videos/live-${peer}`])
+    expect(replay.tags.some((t) => t[0] === 'duration' && Number(t[1]) >= 1)).toBe(true)
+    expect(events().some((e) => e.kind === 30311 && e.tags.some((t) => t[0] === 'status' && t[1] === 'ended'))).toBe(
+      true,
+    )
+    expect([...hostNetwork.blocked, ...viewerNetwork.blocked]).toEqual([])
+    expect(failures).toEqual([])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+    await Promise.all([guest.close(), page.close()])
+    await seed.close()
+  }
+})

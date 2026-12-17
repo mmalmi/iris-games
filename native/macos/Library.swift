@@ -453,7 +453,7 @@ final class Library: ObservableObject {
     let input = query.trimmingCharacters(in: .whitespacesAndNewlines)
     if input.range(
       of:
-        #"^(?:https://)?games\.iris\.to/#watch=[0-9a-f]{64}\.0[23][0-9a-f]{64}(?:\.[0-9a-f]{64})?$"#,
+        #"^(?:https://)?games\.iris\.to/#watch=[0-9a-f]{64}\.(?:0[23][0-9a-f]{64}(?:\.[0-9a-f]{64})?|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"#,
       options: .regularExpression) != nil,
       let url = URL(string: input.hasPrefix("https://") ? input : "https://" + input)
     {

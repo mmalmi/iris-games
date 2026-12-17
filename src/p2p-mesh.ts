@@ -59,6 +59,12 @@ let startGeneration = 0
 let unsubActivity: (() => void) | null = null
 let unsubPeerEvents: (() => void) | null = null
 let refreshTimer: ReturnType<typeof setTimeout> | undefined
+type LiveStreamBlockProvider = (hash: Hash) => Promise<Uint8Array | null>
+let liveStreamBlockProvider: LiveStreamBlockProvider | null = null
+
+export function registerLiveStreamBlockProvider(provider: LiveStreamBlockProvider | null): void {
+  liveStreamBlockProvider = provider
+}
 
 const inboundLimiter = new PeerRequestRateLimiter()
 const inboundGate = new ConcurrencyGate(MAX_INBOUND_BLOB_CONCURRENCY)
@@ -208,10 +214,24 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
       localStore: blockStore,
       skipLocalLookup: true,
       skipLocalCacheWrite: true,
-      getUploadLimitBytesPerSecond: () => p2pActivity.getBudget().uploadLimitBytesPerSecond,
+      getUploadLimitBytesPerSecond: () =>
+        liveStreamBlockProvider ? 4 * 1024 * 1024 : p2pActivity.getBudget().uploadLimitBytesPerSecond,
       serveBlob: async (hash: Hash, peerId: string, signal: AbortSignal, _incomingHtl: number) => {
+        if (signal.aborted) return null
+        // Active public Hashtree broadcasts serve their own live video chunks over P2P even while playing.
+        const liveProvider = liveStreamBlockProvider
+        if (liveProvider) {
+          const liveData = await liveProvider(hash).catch(() => null)
+          if (liveData) {
+            emitStatus({
+              servedBlocks: statusState.servedBlocks + 1,
+              servedBytes: statusState.servedBytes + liveData.byteLength,
+            })
+            return liveData
+          }
+        }
         // Strictly local-only serving: never forward misses upstream, never serve during active gameplay/streams/hidden tabs.
-        if (signal.aborted || !p2pActivity.getBudget().canServeBlobs) {
+        if (!p2pActivity.getBudget().canServeBlobs) {
           return null
         }
         if (!inboundLimiter.allow(peerId)) {

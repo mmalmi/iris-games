@@ -110,9 +110,7 @@
           }}
         />
       {/if}
-      {#if session.videoChat}<a href={session.videoChat} target="_blank" rel="noopener noreferrer"
-          >Iris Video ↗</a
-        >
+      {#if session.isPublic}<small>Public</small>
       {:else}<small>Encrypted</small>{/if}
     </div>
   </div>
@@ -336,14 +334,9 @@
   form button {
     flex: none;
   }
-  small,
-  a {
+  small {
     margin: 0;
     color: #c7c9e2;
-    text-decoration: none;
     font-size: 14px;
-  }
-  a:hover {
-    color: white;
   }
 </style>

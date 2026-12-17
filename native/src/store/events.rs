@@ -51,11 +51,27 @@ fn peer(value: &str) -> bool {
     (value.starts_with("02") || value.starts_with("03")) && hex(value, 66)
 }
 
+fn uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes.iter().enumerate().all(|(i, b)| {
+            matches!(i, 8 | 13 | 18 | 23) || (b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
+fn stream_id(value: &str) -> bool {
+    peer(value) || uuid(value)
+}
+
 fn stream_address(value: &str) -> bool {
     value
         .strip_prefix("30311:")
         .and_then(|v| v.split_once(':'))
-        .is_some_and(|(host, key)| hex(host, 64) && peer(key))
+        .is_some_and(|(host, key)| hex(host, 64) && stream_id(key))
 }
 
 fn tag<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
@@ -145,7 +161,7 @@ fn admissible(event: &Event, now: u64) -> bool {
         }
         30311 => {
             age <= 12 * 60
-                && d.is_some_and(peer)
+                && d.is_some_and(stream_id)
                 && event.content.is_empty()
                 && matches!(tag(event, "status"), Some("live" | "ended"))
                 && hashtag(event, "iris-games")
