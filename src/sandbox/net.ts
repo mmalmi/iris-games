@@ -34,10 +34,15 @@ import {
   TYPE_VOICE,
   decodePeerDirectory,
   encodePeerDirectory,
+  isVoiceMediaPacket,
   type PeerDirectoryEntry,
   type SessionVoicePacket,
 } from './session-voice.ts'
-import { SessionVoiceMesh, type SessionVoiceMeshMetrics } from './voice-mesh.ts'
+import {
+  SessionVoiceMesh,
+  type SessionVoiceMeshMetrics,
+  type VoiceCongestionLevel,
+} from './voice-mesh.ts'
 
 export {
   SESSION_VOICE_PORT,
@@ -48,6 +53,7 @@ export {
   type SessionChatMessage,
   type SessionVoiceMeshMetrics,
   type SessionVoicePacket,
+  type VoiceCongestionLevel,
 }
 
 export type JoinTarget = { kind: 'fips'; peer: string; secret: string }
@@ -439,8 +445,177 @@ export type RawLink = {
   addDirectListener?(listener: (addr: string, direct: boolean) => void): () => void
   registerPort?(port: number, handler: (fromAddr: string, data: Uint8Array) => void): () => void
   sendPort?(dstAddr: string, port: number, data: Uint8Array): Promise<void>
+  setVoiceCongestionListener?(listener: ((level: VoiceCongestionLevel) => void) | undefined): void
   send(dstAddr: string, data: Uint8Array): void
   close(): void
+}
+
+interface QueuedVoiceSend {
+  dst: string
+  port: number
+  data: Uint8Array
+  resolve: () => void
+}
+
+/**
+ * Strict Gameplay > Voice outbound scheduler.
+ * - Game packets (`sendGame`) bypass immediately with zero queueing.
+ * - Voice packets (`sendVoice`) yield whenever game traffic is in-flight (`gameInFlight > 0`)
+ *   or voice concurrency reaches its cap (`maxVoiceInFlight = 4`).
+ * - Under game latency pressure or queue overflow, stale voice media (`IC04`/`IB01`) is dropped
+ *   immediately and congestion level steps 0 -> 1 -> 2 (4 -> 2 -> 1 active speakers).
+ */
+export class VoicePriorityScheduler {
+  private readonly maxVoiceInFlight: number
+  private readonly maxMediaQueue: number
+  private readonly maxControlQueue = 32
+  private readonly mediaQueue: QueuedVoiceSend[] = []
+  private readonly controlQueue: QueuedVoiceSend[] = []
+  private readonly dispatch: (dst: string, port: number, data: Uint8Array) => Promise<void>
+  private onCongestion?: (level: VoiceCongestionLevel) => void
+
+  private gameInFlight = 0
+  private voiceInFlight = 0
+  private congestion: VoiceCongestionLevel = 0
+  private pressureUntil = 0
+  private heavyUntil = 0
+  private droppedMedia = 0
+  private flushScheduled = false
+  private closed = false
+
+  constructor(
+    dispatch: (dst: string, port: number, data: Uint8Array) => Promise<void>,
+    options?: {
+      maxVoiceInFlight?: number
+      maxMediaQueue?: number
+      onCongestion?: (level: VoiceCongestionLevel) => void
+    },
+  ) {
+    this.dispatch = dispatch
+    this.maxVoiceInFlight = options?.maxVoiceInFlight ?? 4
+    this.maxMediaQueue = options?.maxMediaQueue ?? 8
+    this.onCongestion = options?.onCongestion
+  }
+
+  setCongestionListener(listener: ((level: VoiceCongestionLevel) => void) | undefined) {
+    this.onCongestion = listener
+    listener?.(this.congestion)
+  }
+
+  get congestionLevel(): VoiceCongestionLevel {
+    return this.congestion
+  }
+
+  get droppedMediaCount(): number {
+    return this.droppedMedia
+  }
+
+  private updateCongestion(now: number) {
+    let next: VoiceCongestionLevel = 0
+    if (now < this.heavyUntil) next = 2
+    else if (now < this.pressureUntil) next = 1
+    if (next !== this.congestion) {
+      this.congestion = next
+      this.onCongestion?.(next)
+    }
+  }
+
+  private bumpPressure(heavy: boolean, now: number) {
+    this.pressureUntil = Math.max(this.pressureUntil, now + 2000)
+    if (heavy) this.heavyUntil = Math.max(this.heavyUntil, now + 2000)
+    this.updateCongestion(now)
+  }
+
+  sendGame(dst: string, port: number, data: Uint8Array): Promise<void> {
+    if (this.closed) return Promise.resolve()
+    const t0 = performance.now()
+    this.gameInFlight++
+    if (this.gameInFlight >= 6) this.bumpPressure(false, t0)
+    const p = this.dispatch(dst, port, data)
+      .catch(() => {})
+      .finally(() => {
+        this.gameInFlight = Math.max(0, this.gameInFlight - 1)
+        const now = performance.now()
+        const dur = now - t0
+        if (dur >= 25) this.bumpPressure(true, now)
+        else if (dur >= 12) this.bumpPressure(false, now)
+        else this.updateCongestion(now)
+        if (this.gameInFlight === 0) this.scheduleFlush()
+      })
+    return p
+  }
+
+  sendVoice(dst: string, port: number, data: Uint8Array): Promise<void> {
+    if (this.closed) return Promise.resolve()
+    const now = performance.now()
+    this.updateCongestion(now)
+    const isMedia = isVoiceMediaPacket(data)
+
+    // Fast path when link is completely idle of game traffic and below voice concurrency cap.
+    if (this.gameInFlight === 0 && this.voiceInFlight < this.maxVoiceInFlight && this.controlQueue.length === 0 && (!isMedia || this.mediaQueue.length === 0)) {
+      return this.launchVoice(dst, port, data)
+    }
+
+    if (isMedia) {
+      const cap = Math.min(
+        this.maxMediaQueue,
+        this.congestion === 2 ? 2 : this.congestion === 1 ? 4 : this.maxMediaQueue,
+      )
+      if (this.mediaQueue.length >= cap) {
+        this.droppedMedia++
+        this.bumpPressure(this.droppedMedia % 4 === 0, now)
+        return Promise.resolve()
+      }
+      return new Promise<void>((resolve) => {
+        this.mediaQueue.push({ dst, port, data, resolve })
+        this.scheduleFlush()
+      })
+    }
+
+    if (this.controlQueue.length >= this.maxControlQueue) {
+      const dropped = this.controlQueue.shift()
+      dropped?.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      this.controlQueue.push({ dst, port, data, resolve })
+      this.scheduleFlush()
+    })
+  }
+
+  private launchVoice(dst: string, port: number, data: Uint8Array): Promise<void> {
+    this.voiceInFlight++
+    return this.dispatch(dst, port, data)
+      .catch(() => {})
+      .finally(() => {
+        this.voiceInFlight = Math.max(0, this.voiceInFlight - 1)
+        this.scheduleFlush()
+      })
+  }
+
+  private scheduleFlush() {
+    if (this.flushScheduled || this.closed) return
+    if (this.controlQueue.length === 0 && this.mediaQueue.length === 0) return
+    this.flushScheduled = true
+    queueMicrotask(() => {
+      this.flushScheduled = false
+      this.flush()
+    })
+  }
+
+  flush() {
+    if (this.closed || this.gameInFlight > 0) return
+    while (this.gameInFlight === 0 && this.voiceInFlight < this.maxVoiceInFlight) {
+      const item = this.controlQueue.shift() ?? this.mediaQueue.shift()
+      if (!item) break
+      void this.launchVoice(item.dst, item.port, item.data).finally(item.resolve)
+    }
+  }
+
+  close() {
+    this.closed = true
+    while (this.controlQueue.length) this.controlQueue.shift()!.resolve()
+    while (this.mediaQueue.length) this.mediaQueue.shift()!.resolve()
+  }
 }
 
 export function isMobileVoiceViewport(): boolean {
@@ -479,7 +654,14 @@ export function attachVoiceMesh(
     onVoice: options.onVoice,
   })
   const detachDirect = link.addDirectListener?.(() => mesh.refreshTopology())
-  return { mesh, detachDirect }
+  link.setVoiceCongestionListener?.((level) => mesh.setCongestionLevel(level))
+  return {
+    mesh,
+    detachDirect: () => {
+      link.setVoiceCongestionListener?.(undefined)
+      detachDirect?.()
+    },
+  }
 }
 
 export async function createFipsLink(
@@ -602,6 +784,15 @@ export async function createFipsLink(
     return dstAddr.length === 66 ? dstAddr : (knownFullKeys.get(dstAddr) ?? '02' + dstAddr)
   }
 
+  const scheduler = new VoicePriorityScheduler((dst, port, payload) => {
+    const pending = node
+      .sendDatagram({ dst, srcPort: port, dstPort: port, payload })
+      .catch(() => {})
+    inFlight.add(pending)
+    void pending.finally(() => inFlight.delete(pending))
+    return pending
+  })
+
   return {
     localAddr: peerHex,
     peerFull,
@@ -641,21 +832,18 @@ export async function createFipsLink(
     sendPort(dstAddr: string, port: number, data: Uint8Array) {
       if (closing) return Promise.resolve()
       const dst = resolveDst(dstAddr)
-      const pending = node
-        .sendDatagram({ dst, srcPort: port, dstPort: port, payload: data })
-        .catch(() => {})
-      inFlight.add(pending)
-      void pending.finally(() => inFlight.delete(pending))
-      return pending
+      if (port === SESSION_VOICE_PORT) {
+        return scheduler.sendVoice(dst, port, data)
+      }
+      return scheduler.sendGame(dst, port, data)
+    },
+    setVoiceCongestionListener(listener: ((level: VoiceCongestionLevel) => void) | undefined) {
+      scheduler.setCongestionListener(listener)
     },
     send(dstAddr: string, data: Uint8Array) {
       if (closing) return
       const dst = resolveDst(dstAddr)
-      const pending = node
-        .sendDatagram({ dst, srcPort: PORT, dstPort: PORT, payload: data })
-        .catch(() => {})
-      inFlight.add(pending)
-      void pending.finally(() => inFlight.delete(pending))
+      void scheduler.sendGame(dst, PORT, data)
     },
     tryDirect(targetPeerFull = hostPeerFull) {
       if (closing || !targetPeerFull || !/^0[23][0-9a-f]{64}$/.test(targetPeerFull)) return
@@ -679,6 +867,7 @@ export async function createFipsLink(
     close() {
       if (closing) return
       closing = true
+      scheduler.close()
       unregister()
       for (const unreg of extraUnregisters) unreg()
       extraUnregisters.clear()

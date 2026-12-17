@@ -35,6 +35,12 @@ const VALID_FLAGS_MASK: u8 = 0x07;
 const VOICE_CTRL_MAGIC: &[u8; 4] = b"IV01";
 const VOICE_CTRL_HEADER_BYTES: usize = 13;
 
+// Multi-speaker encrypted IC04 bundle framing (helper -> listener):
+// [4B "IB01"][1B count (2..8)][N * (2B len BE + raw IC04 datagram)]
+const VOICE_BUNDLE_MAGIC: &[u8; 4] = b"IB01";
+const MAX_VOICE_BUNDLE_BYTES: usize = 1150;
+const MAX_VOICE_BUNDLE_FRAMES: usize = 8;
+
 const CTRL_CAP: u8 = 1;
 const CTRL_SENDER_KEY: u8 = 2;
 const CTRL_KEY_ACK: u8 = 3;
@@ -45,11 +51,15 @@ const CTRL_FWD_DEMAND: u8 = 7;
 const CTRL_ORIGIN_COMMIT: u8 = 8;
 const CTRL_LEAVE: u8 = 9;
 const CTRL_KEY_RELAY: u8 = 10;
+const CTRL_HELPER_PING: u8 = 11;
+const CTRL_HELPER_PONG: u8 = 12;
 
 const CAP_FLAG_DIRECT: u8 = 0x01;
 const CAP_FLAG_MOBILE: u8 = 0x02;
 const CAP_FLAG_BACKGROUND: u8 = 0x04;
 const CAP_FLAG_LISTEN: u8 = 0x08;
+const CAP_FLAG_BUNDLE: u8 = 0x10;
+const CAP_FLAG_REPLY: u8 = 0x20;
 
 const MEDIA_KEY_INFO: &[u8] = b"iris-call-v4-media-key";
 const KEY_WRAP_INFO: &[u8] = b"iris-call-v4-key-wrap";
@@ -57,8 +67,14 @@ const ORIGIN_COMMIT_PREFIX: &[u8] = b"iris-call-v4-origin-commit:";
 
 const MESH_MAX_PEERS: usize = 4;
 const MAX_VOICE_MESH_PEERS: usize = 63;
-const MAX_HELPER_CONCURRENT_SPEAKERS: usize = 8;
+const HELPER_SPEAKERS_BY_CONGESTION: [usize; 3] = [4, 2, 1];
 const HELPER_SPEAKER_TTL_MS: u64 = 450;
+const HELPER_PING_INTERVAL_MS: u64 = 1_500;
+const HELPER_LIVENESS_TIMEOUT_MS: u64 = 3_500;
+const MAX_HELPER_EGRESS_PKTS_PER_100MS: u32 = 120;
+const MAX_ZERO_HELPER_DIRECT_TARGETS: usize = 4;
+const RECEIVER_TOP_N_SPEAKERS: usize = 4;
+const RECEIVER_ACTIVE_WINDOW_MS: u64 = 1_500;
 const UNHEALTHY_COOLDOWN_MS: u64 = 15_000;
 const KEY_REQ_COOLDOWN_MS: u64 = 500;
 const COMMIT_FLUSH_MS: u64 = 450;
@@ -68,6 +84,88 @@ const PENDING_DECRYPT_TTL_MS: u64 = 500;
 const PENDING_DECRYPT_MAX_PER_SENDER: usize = 4;
 const ACTIVE_SPEAK_WINDOW_MS: u64 = 5_000;
 const REMOTE_EPOCH_GRACE_MS: u64 = 3_000;
+
+/// True for sheddable voice media datagrams (`IC04` single frame or `IB01` multi-speaker bundle).
+pub fn is_voice_media_packet(packet: &[u8]) -> bool {
+    packet.len() >= 5 && (&packet[0..4] == b"IC04" || &packet[0..4] == VOICE_BUNDLE_MAGIC)
+}
+
+pub fn encode_voice_bundle(frames: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if frames.len() < 2 || frames.len() > MAX_VOICE_BUNDLE_FRAMES {
+        return None;
+    }
+    let mut total = 5usize;
+    for f in frames {
+        if f.is_empty() || f.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        total += 2 + f.len();
+    }
+    if total > MAX_VOICE_BUNDLE_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(VOICE_BUNDLE_MAGIC);
+    out.push(frames.len() as u8);
+    for f in frames {
+        out.extend_from_slice(&(f.len() as u16).to_be_bytes());
+        out.extend_from_slice(f);
+    }
+    Some(out)
+}
+
+pub fn decode_voice_bundle(packet: &[u8]) -> Option<Vec<&[u8]>> {
+    if packet.len() < 7
+        || packet.len() > MAX_VOICE_BUNDLE_BYTES
+        || &packet[0..4] != VOICE_BUNDLE_MAGIC
+    {
+        return None;
+    }
+    let count = usize::from(packet[4]);
+    if !(2..=MAX_VOICE_BUNDLE_FRAMES).contains(&count) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut off = 5usize;
+    for _ in 0..count {
+        if off + 2 > packet.len() {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([packet[off], packet[off + 1]]));
+        off += 2;
+        if len == 0 || off + len > packet.len() {
+            return None;
+        }
+        out.push(&packet[off..off + len]);
+        off += len;
+    }
+    if off != packet.len() {
+        return None;
+    }
+    Some(out)
+}
+
+fn quantize_uplink_kbps(uplink_kbps: u32, mobile: bool, is_game_host: bool) -> u32 {
+    if mobile {
+        4_000
+    } else if is_game_host {
+        10_000
+    } else if uplink_kbps >= 25_000 {
+        30_000
+    } else if uplink_kbps >= 8_000 {
+        10_000
+    } else {
+        4_000
+    }
+}
+
+pub fn voice_helper_pool_size(total_peers: usize, available_helpers: usize) -> usize {
+    if total_peers <= MESH_MAX_PEERS || available_helpers == 0 {
+        return 0;
+    }
+    let target = total_peers.div_ceil(8).clamp(4, 8);
+    available_helpers.min(target)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerDirectoryEntry {
@@ -510,42 +608,6 @@ fn score_capability(cap: &PeerCapability) -> i64 {
     uplink + fanout - penalty
 }
 
-#[inline]
-fn stable_hash_route(sender_tag: u32, peer_hex: &str) -> u32 {
-    let mut h: u32 = 2_166_136_261;
-    // Feed decimal digits of sender_tag without heap allocation.
-    let mut buf = [0u8; 10];
-    let mut n = sender_tag;
-    let mut len = 0usize;
-    if n == 0 {
-        buf[0] = b'0';
-        len = 1;
-    } else {
-        while n > 0 {
-            buf[len] = b'0' + (n % 10) as u8;
-            n /= 10;
-            len += 1;
-        }
-        buf[..len].reverse();
-    }
-    for &b in &buf[..len] {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(16_777_619);
-    }
-    h ^= u32::from(b':');
-    h = h.wrapping_mul(16_777_619);
-    for b in peer_hex.bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(16_777_619);
-    }
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85eb_ca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2_ae35);
-    h ^= h >> 16;
-    h
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopologyMode {
     Mesh,
@@ -559,16 +621,19 @@ struct PeerCapability {
     direct: bool,
     mobile: bool,
     background: bool,
+    bundle: bool,
     uplink_kbps: u32,
     max_fanout: u16,
     rtt_ms: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HelperRoute {
+#[derive(Clone, Debug)]
+struct ListenerShardAssignment {
     mode: TopologyMode,
-    primary: Option<[u8; 32]>,
-    standby: Option<[u8; 32]>,
+    pool: Vec<[u8; 32]>,
+    primary_helper: Option<[u8; 32]>,
+    commit_helper: Option<[u8; 32]>,
+    shards: Vec<Vec<[u8; 32]>>,
 }
 
 struct VoiceTopology {
@@ -620,50 +685,6 @@ impl VoiceTopology {
         });
         list
     }
-
-    fn mode(&self, now_ms: u64) -> TopologyMode {
-        if self.capabilities.len() <= MESH_MAX_PEERS {
-            return TopologyMode::Mesh;
-        }
-        if !self.eligible_helpers(now_ms).is_empty() {
-            TopologyMode::Assisted
-        } else {
-            TopologyMode::Mesh
-        }
-    }
-
-    fn route_for_sender(&self, sender_xonly: &[u8; 32], sender_tag: u32, now_ms: u64) -> HelperRoute {
-        if self.mode(now_ms) == TopologyMode::Mesh {
-            return HelperRoute {
-                mode: TopologyMode::Mesh,
-                primary: None,
-                standby: None,
-            };
-        }
-        let helpers: Vec<&PeerCapability> = self
-            .eligible_helpers(now_ms)
-            .into_iter()
-            .filter(|c| &c.xonly != sender_xonly)
-            .take(4)
-            .collect();
-        if helpers.is_empty() {
-            return HelperRoute {
-                mode: TopologyMode::Mesh,
-                primary: None,
-                standby: None,
-            };
-        }
-        let mut ranked: Vec<(u32, &PeerCapability)> = helpers
-            .into_iter()
-            .map(|c| (stable_hash_route(sender_tag, &c.peer_hex), c))
-            .collect();
-        ranked.sort_by(|(ha, a), (hb, b)| hb.cmp(ha).then_with(|| a.peer_hex.cmp(&b.peer_hex)));
-        HelperRoute {
-            mode: TopologyMode::Assisted,
-            primary: ranked.first().map(|(_, c)| c.xonly),
-            standby: ranked.get(1).map(|(_, c)| c.xonly),
-        }
-    }
 }
 
 struct RemoteKeySlot {
@@ -690,6 +711,12 @@ struct AdmittedPeer {
     peer_id: u16,
     sender_tag: u32,
     heard_direct: bool,
+    cap_received: bool,
+    last_heard_ms: u64,
+    last_helper_ping_ms: u64,
+    helper_ping_pending_since_ms: u64,
+    local_audio_energy: f32,
+    last_audio_decrypted_ms: u64,
     want_audio: bool,
     acked_epoch: u16,
     ecdh_shared: Option<[u8; 32]>,
@@ -811,14 +838,23 @@ pub enum VoiceAction {
 #[derive(Clone, Debug, Default)]
 pub struct VoiceMeshMetrics {
     pub mode_assisted: bool,
+    pub degraded_zero_helpers: bool,
     pub peer_count: usize,
     pub epoch: u16,
+    pub congestion_level: u8,
+    pub max_helper_speakers: usize,
     pub eligible_helpers: usize,
+    pub helper_pool_len: usize,
+    pub primary_helper: Option<[u8; 32]>,
+    pub standby_helper: Option<[u8; 32]>,
     pub uploaded_packets: u64,
     pub forwarded_packets: u64,
+    pub bundled_packets: u64,
+    pub shed_forwarded_packets: u64,
     pub received_packets: u64,
     pub origin_verified: u64,
     pub origin_forged: u64,
+    pub helper_failovers: u64,
 }
 
 pub struct VoiceMesh {
@@ -833,6 +869,9 @@ pub struct VoiceMesh {
     listen_enabled: bool,
     local_peer_id: u16,
     local_direct: bool,
+    congestion_level: u8,
+    last_advertised_fanout: u16,
+    authoritative_direct_peers: Option<HashSet<[u8; 32]>>,
 
     epoch: u16,
     local_secret_epoch: [u8; 32],
@@ -860,6 +899,12 @@ pub struct VoiceMesh {
     last_fwd_sub_sent: HashMap<[u8; 32], Vec<u32>>,
     last_fwd_sub_set: HashMap<[u8; 32], HashSet<u32>>,
     cached_upload_targets: Option<Vec<PeerIdentity>>,
+    pending_bundles: HashMap<[u8; 32], Vec<Vec<u8>>>,
+    batch_bundling: bool,
+    helper_egress_window_start_ms: u64,
+    helper_egress_window_count: u32,
+    helper_ping_seq: u32,
+    receiver_suppressed_tags: HashSet<u32>,
     pending_decrypt: HashMap<(u32, u16), VecDeque<PendingDecrypt>>,
     fwd_limiter: VoiceRateLimiter,
     rx_limiter: VoiceRateLimiter,
@@ -898,6 +943,9 @@ impl VoiceMesh {
             listen_enabled: true,
             local_peer_id: 0,
             local_direct: true,
+            congestion_level: 0,
+            last_advertised_fanout: u16::MAX,
+            authoritative_direct_peers: None,
             epoch: 1,
             local_secret_epoch: initial_secret,
             local_media_cipher: ChaCha20Poly1305::new((&initial_key).into()),
@@ -921,6 +969,12 @@ impl VoiceMesh {
             last_fwd_sub_sent: HashMap::new(),
             last_fwd_sub_set: HashMap::new(),
             cached_upload_targets: None,
+            pending_bundles: HashMap::new(),
+            batch_bundling: false,
+            helper_egress_window_start_ms: 0,
+            helper_egress_window_count: 0,
+            helper_ping_seq: 0,
+            receiver_suppressed_tags: HashSet::new(),
             pending_decrypt: HashMap::new(),
             fwd_limiter: VoiceRateLimiter::default(),
             rx_limiter: VoiceRateLimiter::default(),
@@ -937,11 +991,206 @@ impl VoiceMesh {
 
     pub fn metrics(&self, now_ms: u64) -> VoiceMeshMetrics {
         let mut m = self.metrics.clone();
-        m.mode_assisted = self.topology.mode(now_ms) == TopologyMode::Assisted;
+        let sharding = self.compute_sharding(now_ms);
+        m.mode_assisted = sharding.mode == TopologyMode::Assisted;
+        m.degraded_zero_helpers = self.peers.len() + 1 > MESH_MAX_PEERS && sharding.pool.is_empty();
         m.peer_count = self.peers.len();
         m.epoch = self.epoch;
+        m.congestion_level = self.congestion_level;
+        m.max_helper_speakers = self.max_helper_speakers();
         m.eligible_helpers = self.topology.eligible_helpers(now_ms).len();
+        m.helper_pool_len = sharding.pool.len();
+        m.primary_helper = sharding.primary_helper.or_else(|| sharding.pool.first().copied());
+        m.standby_helper = sharding.commit_helper.or_else(|| sharding.pool.get(1).copied());
         m
+    }
+
+    pub fn set_congestion_level(&mut self, level: u8) {
+        let clamped = level.min(2);
+        if self.congestion_level == clamped {
+            return;
+        }
+        self.congestion_level = clamped;
+        let cap = self.max_helper_speakers();
+        if self.fwd_active_speakers.len() > cap {
+            let mut entries: Vec<(u32, u64)> = self
+                .fwd_active_speakers
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            self.fwd_active_speakers.clear();
+            for (tag, ts) in entries.into_iter().take(cap) {
+                self.fwd_active_speakers.insert(tag, ts);
+            }
+        }
+    }
+
+    /// Update the authoritative set of locally direct-connected peers (e.g. direct UDP/WebRTC links).
+    /// Prevents stale `remoteCap.direct = true` from keeping a disconnected helper elected.
+    pub fn set_direct_peers(&mut self, direct: HashSet<[u8; 32]>, now_ms: u64) -> Vec<VoiceAction> {
+        let mut actions = Vec::new();
+        let mut dropped_any = false;
+        for (xonly, peer) in &mut self.peers {
+            let is_direct = direct.contains(xonly);
+            if peer.cap.direct && !is_direct {
+                dropped_any = true;
+                self.topology.mark_unhealthy(*xonly, now_ms);
+                self.helper_demand.remove(xonly);
+                self.metrics.helper_failovers += 1;
+            }
+            peer.cap.direct = is_direct;
+            self.topology.update(peer.cap.clone());
+        }
+        self.authoritative_direct_peers = Some(direct);
+        let local_cap = self.local_capability();
+        self.topology.update(local_cap);
+        self.cached_upload_targets = None;
+        if dropped_any {
+            self.sync_subscriptions(true, now_ms, &mut actions);
+            self.push_preferred_direct_dials(now_ms, &mut actions);
+        }
+        actions
+    }
+
+    fn max_helper_speakers(&self) -> usize {
+        let base = HELPER_SPEAKERS_BY_CONGESTION[usize::from(self.congestion_level.min(2))];
+        if self.is_game_host {
+            base.min(2)
+        } else {
+            base
+        }
+    }
+
+    fn has_non_host_eligible_helper(&self) -> bool {
+        self.peers.values().any(|p| {
+            p.peer_id != 0
+                && p.cap.direct
+                && !p.cap.mobile
+                && !p.cap.background
+                && p.cap.max_fanout >= 2
+        })
+    }
+
+    fn compute_sharding(&self, now_ms: u64) -> ListenerShardAssignment {
+        let total_peers = self.peers.len() + 1;
+        let eligible = self.topology.eligible_helpers(now_ms);
+        let k = voice_helper_pool_size(total_peers, eligible.len());
+        if total_peers <= MESH_MAX_PEERS || k == 0 {
+            return ListenerShardAssignment {
+                mode: TopologyMode::Mesh,
+                pool: Vec::new(),
+                primary_helper: None,
+                commit_helper: None,
+                shards: Vec::new(),
+            };
+        }
+        let pool: Vec<[u8; 32]> = eligible.iter().take(k).map(|c| c.xonly).collect();
+        let pool_set: HashSet<[u8; 32]> = pool.iter().copied().collect();
+        let mut non_pool: Vec<(String, [u8; 32])> = Vec::new();
+        if !pool_set.contains(&self.local_xonly) {
+            non_pool.push((self.local_peer_hex.clone(), self.local_xonly));
+        }
+        for p in self.peers.values() {
+            if !pool_set.contains(&p.xonly) {
+                non_pool.push((p.cap.peer_hex.clone(), p.xonly));
+            }
+        }
+        non_pool.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut shards: Vec<Vec<[u8; 32]>> = vec![Vec::new(); pool.len()];
+        let mut primary_helper = None;
+        let mut commit_helper = None;
+        for (idx, (_, listener)) in non_pool.into_iter().enumerate() {
+            let slot = idx % pool.len();
+            shards[slot].push(listener);
+            if listener == self.local_xonly {
+                primary_helper = Some(pool[slot]);
+                if pool.len() >= 2 {
+                    commit_helper = Some(pool[(slot + pool.len() - 1) % pool.len()]);
+                }
+            }
+        }
+        ListenerShardAssignment {
+            mode: TopologyMode::Assisted,
+            pool,
+            primary_helper,
+            commit_helper,
+            shards,
+        }
+    }
+
+    fn allow_helper_egress(&mut self, now_ms: u64) -> bool {
+        if now_ms.saturating_sub(self.helper_egress_window_start_ms) >= 100 {
+            self.helper_egress_window_start_ms = now_ms;
+            self.helper_egress_window_count = 0;
+        }
+        let budget = match self.congestion_level {
+            2 => MAX_HELPER_EGRESS_PKTS_PER_100MS / 4,
+            1 => MAX_HELPER_EGRESS_PKTS_PER_100MS / 2,
+            _ => MAX_HELPER_EGRESS_PKTS_PER_100MS,
+        };
+        if self.helper_egress_window_count >= budget {
+            self.metrics.shed_forwarded_packets += 1;
+            return false;
+        }
+        self.helper_egress_window_count += 1;
+        true
+    }
+
+    pub fn flush_helper_bundles(&mut self, now_ms: u64, actions: &mut Vec<VoiceAction>) {
+        if self.pending_bundles.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_bundles);
+        for (dst_xonly, frames) in pending {
+            let Some(dst_key) = self.peers.get(&dst_xonly).map(|p| p.key) else {
+                continue;
+            };
+            let mut i = 0usize;
+            while i < frames.len() {
+                if !self.allow_helper_egress(now_ms) {
+                    self.metrics.shed_forwarded_packets += (frames.len() - i).saturating_sub(1) as u64;
+                    break;
+                }
+                if frames.len() - i == 1 {
+                    self.metrics.forwarded_packets += 1;
+                    actions.push(VoiceAction::SendDatagram {
+                        to: dst_key,
+                        payload: frames[i].clone(),
+                    });
+                    i += 1;
+                    continue;
+                }
+                let mut batch_bytes = 5usize;
+                let mut end = i;
+                while end < frames.len()
+                    && end - i < MAX_VOICE_BUNDLE_FRAMES
+                    && batch_bytes + 2 + frames[end].len() <= MAX_VOICE_BUNDLE_BYTES
+                {
+                    batch_bytes += 2 + frames[end].len();
+                    end += 1;
+                }
+                if end - i >= 2
+                    && let Some(bundled) = encode_voice_bundle(&frames[i..end])
+                {
+                    self.metrics.forwarded_packets += 1;
+                    self.metrics.bundled_packets += 1;
+                    actions.push(VoiceAction::SendDatagram {
+                        to: dst_key,
+                        payload: bundled,
+                    });
+                    i = end;
+                    continue;
+                }
+                self.metrics.forwarded_packets += 1;
+                actions.push(VoiceAction::SendDatagram {
+                    to: dst_key,
+                    payload: frames[i].clone(),
+                });
+                i += 1;
+            }
+        }
     }
 
     pub fn peer_identities(&self) -> Vec<PeerIdentity> {
@@ -953,20 +1202,27 @@ impl VoiceMesh {
     }
 
     fn local_capability(&self) -> PeerCapability {
-        let can_forward = !self.mobile && !self.background;
+        let host_should_yield =
+            self.is_game_host && self.peers.len() >= 4 && self.has_non_host_eligible_helper();
+        let can_forward = !self.mobile && !self.background && !host_should_yield;
         PeerCapability {
             peer_hex: self.local_peer_hex.clone(),
             xonly: self.local_xonly,
             direct: self.local_direct,
             mobile: self.mobile,
             background: self.background,
-            uplink_kbps: if self.mobile {
-                4_000
-            } else if self.is_game_host {
-                15_000
-            } else {
-                30_000
-            },
+            bundle: true,
+            uplink_kbps: quantize_uplink_kbps(
+                if self.mobile {
+                    4_000
+                } else if self.is_game_host {
+                    10_000
+                } else {
+                    30_000
+                },
+                self.mobile,
+                self.is_game_host,
+            ),
             max_fanout: if can_forward {
                 MAX_VOICE_MESH_PEERS as u16
             } else {
@@ -1054,11 +1310,19 @@ impl VoiceMesh {
         let cap = PeerCapability {
             peer_hex: canonical_peer_hex(&xonly),
             xonly,
-            direct: true,
+            direct: self
+                .authoritative_direct_peers
+                .as_ref()
+                .is_none_or(|set| set.contains(&xonly)),
             mobile: false,
             background: false,
-            uplink_kbps: 15_000,
-            max_fanout: MAX_VOICE_MESH_PEERS as u16,
+            bundle: false,
+            uplink_kbps: if peer_id == 0 { 10_000 } else { 30_000 },
+            max_fanout: if peer_id == 0 {
+                0
+            } else {
+                MAX_VOICE_MESH_PEERS as u16
+            },
             rtt_ms: 20,
         };
         self.topology.update(cap.clone());
@@ -1071,6 +1335,12 @@ impl VoiceMesh {
                 peer_id,
                 sender_tag,
                 heard_direct: false,
+                cap_received: false,
+                last_heard_ms: now_ms,
+                last_helper_ping_ms: 0,
+                helper_ping_pending_since_ms: 0,
+                local_audio_energy: 0.0,
+                last_audio_decrypted_ms: 0,
                 want_audio: true,
                 acked_epoch: 0,
                 ecdh_shared: None,
@@ -1089,13 +1359,18 @@ impl VoiceMesh {
             },
         );
         let local_cap = self.local_capability();
+        let fanout_changed = self.is_game_host && local_cap.max_fanout != self.last_advertised_fanout;
         self.topology.update(local_cap);
         self.cached_upload_targets = None;
 
-        actions.push(VoiceAction::SendDatagram {
-            to: key,
-            payload: self.encode_cap_packet(),
-        });
+        if fanout_changed {
+            self.broadcast_cap(&mut actions);
+        } else {
+            actions.push(VoiceAction::SendDatagram {
+                to: key,
+                payload: self.encode_cap_packet(),
+            });
+        }
         if self.has_spoken && !self.epoch_dirty {
             self.push_sender_key_to(key, &xonly, &mut actions);
         }
@@ -1224,25 +1499,61 @@ impl VoiceMesh {
             wire.extend_from_slice(hash16);
         }
 
-        let route = self
-            .topology
-            .route_for_sender(&self.local_xonly, self.local_tag, now_ms);
-        if route.mode == TopologyMode::Assisted
-            && let Some(standby) = route.standby
-            && let Some(peer) = self.peers.get(&standby)
-        {
-            actions.push(VoiceAction::SendDatagram {
-                to: peer.key,
-                payload: wire,
-            });
+        let sharding = self.compute_sharding(now_ms);
+        if sharding.mode == TopologyMode::Assisted && !sharding.pool.is_empty() {
+            for &helper in &sharding.pool {
+                if helper != self.local_xonly
+                    && let Some(peer) = self.peers.get(&helper)
+                {
+                    actions.push(VoiceAction::SendDatagram {
+                        to: peer.key,
+                        payload: wire.clone(),
+                    });
+                }
+            }
+            if let Some(my_idx) = sharding.pool.iter().position(|&h| h == self.local_xonly) {
+                let target_idx = if sharding.pool.len() >= 2 {
+                    (my_idx + 1) % sharding.pool.len()
+                } else {
+                    0
+                };
+                for &dst in &sharding.shards[target_idx] {
+                    if let Some(peer) = self.peers.get(&dst) {
+                        actions.push(VoiceAction::SendDatagram {
+                            to: peer.key,
+                            payload: wire.clone(),
+                        });
+                    }
+                }
+            }
             return;
         }
-        for peer in self.peers.values() {
+        let targets: Vec<PeerIdentity> = if self.peers.len() + 1 > MESH_MAX_PEERS {
+            self.audio_upload_targets(now_ms)
+        } else {
+            self.peers.values().map(|p| p.key).collect()
+        };
+        for to in targets {
             actions.push(VoiceAction::SendDatagram {
-                to: peer.key,
+                to,
                 payload: wire.clone(),
             });
         }
+    }
+
+    pub fn on_datagram_batch(
+        &mut self,
+        packets: &[([u8; 32], &[u8])],
+        now_ms: u64,
+    ) -> Vec<VoiceAction> {
+        let mut actions = Vec::new();
+        self.batch_bundling = true;
+        for &(from_xonly, payload) in packets {
+            self.process_datagram(from_xonly, payload, now_ms, &mut actions);
+        }
+        self.batch_bundling = false;
+        self.flush_helper_bundles(now_ms, &mut actions);
+        actions
     }
 
     pub fn on_datagram(
@@ -1252,8 +1563,21 @@ impl VoiceMesh {
         now_ms: u64,
     ) -> Vec<VoiceAction> {
         let mut actions = Vec::new();
+        self.process_datagram(from_xonly, payload, now_ms, &mut actions);
+        actions
+    }
+
+    fn process_datagram(
+        &mut self,
+        from_xonly: [u8; 32],
+        payload: &[u8],
+        now_ms: u64,
+        actions: &mut Vec<VoiceAction>,
+    ) {
         let newly_heard = match self.peers.get_mut(&from_xonly) {
             Some(p) => {
+                p.last_heard_ms = now_ms;
+                p.helper_ping_pending_since_ms = 0;
                 if !p.heard_direct {
                     p.heard_direct = true;
                     true
@@ -1261,22 +1585,105 @@ impl VoiceMesh {
                     false
                 }
             }
-            None => return actions,
+            None => return,
         };
         if newly_heard {
-            self.sync_subscriptions(false, now_ms, &mut actions);
+            self.sync_subscriptions(false, now_ms, actions);
+        }
+        if payload.len() >= 7 && &payload[0..4] == VOICE_BUNDLE_MAGIC {
+            if let Some(frames) = decode_voice_bundle(payload) {
+                for frame in frames {
+                    if frame.len() > HEADER_V4 && &frame[0..4] == b"IC04" {
+                        self.handle_media(from_xonly, frame, now_ms, actions);
+                    }
+                }
+            }
+            return;
         }
         if payload.len() > HEADER_V4 && &payload[0..4] == b"IC04" {
-            self.handle_media(from_xonly, payload, now_ms, &mut actions);
-            return actions;
+            self.handle_media(from_xonly, payload, now_ms, actions);
+            return;
         }
         if payload.len() >= VOICE_CTRL_HEADER_BYTES
             && &payload[0..4] == VOICE_CTRL_MAGIC
             && payload[4..12] == self.room_tag
         {
-            self.handle_control(from_xonly, payload[12], &payload[13..], payload, now_ms, &mut actions);
+            self.handle_control(from_xonly, payload[12], &payload[13..], payload, now_ms, actions);
         }
-        actions
+    }
+
+    fn probe_helper_liveness(&mut self, now_ms: u64, actions: &mut Vec<VoiceAction>) -> bool {
+        let sharding = self.compute_sharding(now_ms);
+        if sharding.mode != TopologyMode::Assisted || sharding.pool.is_empty() {
+            return false;
+        }
+        let mut watched = BTreeSet::new();
+        if let Some(h) = sharding.primary_helper {
+            watched.insert(h);
+        }
+        if let Some(h) = sharding.commit_helper {
+            watched.insert(h);
+        }
+        if self.has_spoken && now_ms.saturating_sub(self.last_spoke_ms) <= ACTIVE_SPEAK_WINDOW_MS {
+            for &h in &sharding.pool {
+                if h != self.local_xonly {
+                    watched.insert(h);
+                }
+            }
+        }
+        let mut failed_over = false;
+        let mut pings_to_send = Vec::new();
+        for helper in watched {
+            let direct_missing = self
+                .authoritative_direct_peers
+                .as_ref()
+                .is_some_and(|set| !set.contains(&helper));
+            let Some(peer) = self.peers.get_mut(&helper) else {
+                continue;
+            };
+            if direct_missing {
+                peer.cap.direct = false;
+                let updated_cap = peer.cap.clone();
+                self.topology.update(updated_cap);
+                self.topology.mark_unhealthy(helper, now_ms);
+                self.helper_demand.remove(&helper);
+                self.metrics.helper_failovers += 1;
+                failed_over = true;
+                continue;
+            }
+            if peer.helper_ping_pending_since_ms > 0
+                && now_ms.saturating_sub(peer.helper_ping_pending_since_ms) >= HELPER_LIVENESS_TIMEOUT_MS
+            {
+                peer.helper_ping_pending_since_ms = 0;
+                self.topology.mark_unhealthy(helper, now_ms);
+                self.helper_demand.remove(&helper);
+                self.metrics.helper_failovers += 1;
+                failed_over = true;
+                continue;
+            }
+            if now_ms.saturating_sub(peer.last_heard_ms) >= HELPER_PING_INTERVAL_MS
+                && now_ms.saturating_sub(peer.last_helper_ping_ms) >= HELPER_PING_INTERVAL_MS
+            {
+                peer.last_helper_ping_ms = now_ms;
+                if peer.helper_ping_pending_since_ms == 0 {
+                    peer.helper_ping_pending_since_ms = now_ms;
+                }
+                self.helper_ping_seq = self.helper_ping_seq.wrapping_add(1);
+                pings_to_send.push((peer.key, self.helper_ping_seq));
+            }
+        }
+        for (to, seq) in pings_to_send {
+            actions.push(VoiceAction::SendDatagram {
+                to,
+                payload: self.encode_helper_ping(CTRL_HELPER_PING, seq),
+            });
+        }
+        if failed_over {
+            self.cached_upload_targets = None;
+            self.sync_subscriptions(true, now_ms, actions);
+            self.push_preferred_direct_dials(now_ms, actions);
+        }
+        failed_over
     }
 
     pub fn tick(&mut self, now_ms: u64) -> Vec<VoiceAction> {
@@ -1285,6 +1692,15 @@ impl VoiceMesh {
             return actions;
         }
         self.tick_count = self.tick_count.wrapping_add(1);
+
+        // 1. Fast silent-helper failover (~3.5s) on active primary + disjoint commit helpers.
+        self.probe_helper_liveness(now_ms, &mut actions);
+
+        // 2. Receiver-driven top-4 speaker overload reconciliation (zero cleartext VAD on wire).
+        let next_suppressed = self.compute_suppressed_loud_speakers(now_ms);
+        if next_suppressed != self.receiver_suppressed_tags {
+            self.sync_subscriptions(false, now_ms, &mut actions);
+        }
 
         if !self.pending_commit.is_empty()
             && now_ms.saturating_sub(self.last_commit_flush_ms) >= COMMIT_FLUSH_MS
@@ -1302,13 +1718,13 @@ impl VoiceMesh {
             !queue.is_empty()
         });
 
-        // Refresh active helper subscriptions (<=4 packets in assisted mode) and upstream demand every 4s,
-        // and send a lightweight capability keepalive every 12s (~16x lower idle control chatter at 64 players).
-        if self.tick_count.is_multiple_of(2) {
+        // Refresh active helper subscription (1 packet per leaf in assisted mode!) every ~4.5s,
+        // and send capability keepalive every ~12s.
+        if self.tick_count.is_multiple_of(3) {
             let cap = self.local_capability();
             self.topology.update(cap);
             self.cached_upload_targets = None;
-            if self.tick_count.is_multiple_of(6) {
+            if self.tick_count.is_multiple_of(8) {
                 self.broadcast_cap(&mut actions);
             }
             self.refresh_active_subscriptions(&mut actions);
@@ -1422,9 +1838,9 @@ impl VoiceMesh {
         }
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
-        let route = self
-            .topology
-            .route_for_sender(&self.local_xonly, self.local_tag, now_ms);
+        let sharding = self.compute_sharding(now_ms);
+        let degraded_zero_helpers =
+            self.peers.len() + 1 > MESH_MAX_PEERS && sharding.pool.is_empty();
 
         for &helper in &self.helper_demand {
             if let Some(p) = self.peers.get(&helper)
@@ -1433,19 +1849,45 @@ impl VoiceMesh {
                 out.push(p.key);
             }
         }
+        if degraded_zero_helpers {
+            // 0-helper guard: NEVER fall back to 63x full-mesh upload!
+            let cap = MAX_ZERO_HELPER_DIRECT_TARGETS.min(self.max_helper_speakers());
+            let mut candidates: Vec<&AdmittedPeer> = self
+                .peers
+                .values()
+                .filter(|p| p.want_audio && !seen.contains(&p.xonly))
+                .collect();
+            candidates.sort_by(|a, b| {
+                b.last_audio_decrypted_ms
+                    .cmp(&a.last_audio_decrypted_ms)
+                    .then_with(|| a.cap.peer_hex.cmp(&b.cap.peer_hex))
+            });
+            for p in candidates {
+                if out.len() >= cap {
+                    break;
+                }
+                seen.insert(p.xonly);
+                out.push(p.key);
+            }
+            self.cached_upload_targets = Some(out.clone());
+            return out;
+        }
         for p in self.peers.values() {
             if p.want_audio && seen.insert(p.xonly) {
                 out.push(p.key);
             }
         }
-        let _ = route;
         self.cached_upload_targets = Some(out.clone());
         out
     }
 
-    fn encode_cap_packet(&self) -> Vec<u8> {
+    fn encode_cap_packet_flags(&mut self, is_reply: bool) -> Vec<u8> {
         let cap = self.local_capability();
-        let mut flags = 0u8;
+        self.last_advertised_fanout = cap.max_fanout;
+        let mut flags = CAP_FLAG_BUNDLE;
+        if is_reply {
+            flags |= CAP_FLAG_REPLY;
+        }
         if cap.direct {
             flags |= CAP_FLAG_DIRECT;
         }
@@ -1470,7 +1912,11 @@ impl VoiceMesh {
         out
     }
 
-    fn broadcast_cap(&self, actions: &mut Vec<VoiceAction>) {
+    fn encode_cap_packet(&mut self) -> Vec<u8> {
+        self.encode_cap_packet_flags(false)
+    }
+
+    fn broadcast_cap(&mut self, actions: &mut Vec<VoiceAction>) {
         if self.peers.is_empty() {
             return;
         }
@@ -1489,7 +1935,7 @@ impl VoiceMesh {
         }
         self.peers
             .values()
-            .find(|p| p.peer_id == 0 && p.heard_direct && p.cap.max_fanout >= 2)
+            .find(|p| p.peer_id == 0 && p.heard_direct)
             .map(|p| p.xonly)
     }
 
@@ -1611,9 +2057,65 @@ impl VoiceMesh {
         out
     }
 
+    fn encode_helper_ping(&self, ctrl_type: u8, seq: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VOICE_CTRL_HEADER_BYTES + 4);
+        out.extend_from_slice(VOICE_CTRL_MAGIC);
+        out.extend_from_slice(&self.room_tag);
+        out.push(ctrl_type);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out
+    }
+
+    fn compute_suppressed_loud_speakers(&self, now_ms: u64) -> HashSet<u32> {
+        let cap = RECEIVER_TOP_N_SPEAKERS.min(self.max_helper_speakers());
+        let mut active: Vec<&AdmittedPeer> = self
+            .peers
+            .values()
+            .filter(|p| {
+                p.last_audio_decrypted_ms > 0
+                    && now_ms.saturating_sub(p.last_audio_decrypted_ms) <= RECEIVER_ACTIVE_WINDOW_MS
+            })
+            .collect();
+        let mut suppressed = HashSet::new();
+        if active.len() <= cap {
+            return suppressed;
+        }
+        active.sort_by(|a, b| {
+            b.local_audio_energy
+                .total_cmp(&a.local_audio_energy)
+                .then_with(|| b.last_audio_decrypted_ms.cmp(&a.last_audio_decrypted_ms))
+                .then_with(|| a.sender_tag.cmp(&b.sender_tag))
+        });
+        for p in active.into_iter().skip(cap) {
+            suppressed.insert(p.sender_tag);
+        }
+        suppressed
+    }
+
     fn sync_subscriptions(&mut self, force: bool, now_ms: u64, actions: &mut Vec<VoiceAction>) {
         let mut by_helper: HashMap<[u8; 32], Vec<u32>> = HashMap::new();
+        let sharding = self.compute_sharding(now_ms);
+        let is_self_pool_helper =
+            sharding.mode == TopologyMode::Assisted && sharding.pool.contains(&self.local_xonly);
+        let degraded_zero_helpers =
+            self.peers.len() + 1 > MESH_MAX_PEERS && sharding.pool.is_empty();
         let fallback = self.fallback_helper_xonly();
+        self.receiver_suppressed_tags = self.compute_suppressed_loud_speakers(now_ms);
+
+        let mut allowed_degraded_direct = HashSet::new();
+        if degraded_zero_helpers && self.listen_enabled {
+            let cap = MAX_ZERO_HELPER_DIRECT_TARGETS.min(self.max_helper_speakers());
+            let mut ranked: Vec<&AdmittedPeer> = self.peers.values().collect();
+            ranked.sort_by(|a, b| {
+                b.last_audio_decrypted_ms
+                    .cmp(&a.last_audio_decrypted_ms)
+                    .then_with(|| a.cap.peer_hex.cmp(&b.cap.peer_hex))
+            });
+            for p in ranked.into_iter().take(cap) {
+                allowed_degraded_direct.insert(p.xonly);
+            }
+        }
+
         let peer_list: Vec<([u8; 32], PeerIdentity, u32, bool)> = self
             .peers
             .values()
@@ -1621,23 +2123,26 @@ impl VoiceMesh {
             .collect();
 
         for (peer_xonly, peer_key, sender_tag, heard_direct) in peer_list {
-            let route = self.topology.route_for_sender(&peer_xonly, sender_tag, now_ms);
-            let helper = route
-                .primary
-                .filter(|&h| {
-                    self.listen_enabled
-                        && route.mode == TopologyMode::Assisted
-                        && h != self.local_xonly
-                        && h != peer_xonly
-                        && self.peers.contains_key(&h)
-                })
-                .or_else(|| {
-                    if self.listen_enabled && !heard_direct {
-                        fallback.filter(|&fb| fb != peer_xonly)
-                    } else {
-                        None
-                    }
-                });
+            let suppressed = self.receiver_suppressed_tags.contains(&sender_tag);
+            let helper = if self.listen_enabled
+                && !suppressed
+                && sharding.mode == TopologyMode::Assisted
+                && !is_self_pool_helper
+                && let Some(primary) = sharding.primary_helper
+                && primary != peer_xonly
+                && self.peers.contains_key(&primary)
+            {
+                Some(primary)
+            } else if self.listen_enabled
+                && !suppressed
+                && sharding.mode == TopologyMode::Mesh
+                && !degraded_zero_helpers
+                && !heard_direct
+            {
+                fallback.filter(|&fb| fb != peer_xonly)
+            } else {
+                None
+            };
             if let Some(h) = helper {
                 by_helper.entry(h).or_default().push(sender_tag);
                 let key_str = format!("via:{}", hex::encode(&h[..8]));
@@ -1654,7 +2159,9 @@ impl VoiceMesh {
                     });
                 }
             } else {
-                let want = self.listen_enabled;
+                let want = self.listen_enabled
+                    && !suppressed
+                    && (!degraded_zero_helpers || allowed_degraded_direct.contains(&peer_xonly));
                 let key_str = if want { "direct:1" } else { "direct:0" }.to_owned();
                 if force
                     || self
@@ -1729,8 +2236,8 @@ impl VoiceMesh {
         if self.peers.is_empty() {
             return;
         }
-        let mode = self.topology.mode(now_ms);
-        if mode == TopologyMode::Mesh && self.peers.len() <= 3 {
+        let sharding = self.compute_sharding(now_ms);
+        if sharding.mode == TopologyMode::Mesh && self.peers.len() <= 3 {
             for p in self.peers.values() {
                 if self.local_peer_hex < p.cap.peer_hex {
                     actions.push(VoiceAction::TryDirect(p.key));
@@ -1738,18 +2245,22 @@ impl VoiceMesh {
             }
             return;
         }
-        let top_helpers: Vec<[u8; 32]> = self
-            .topology
-            .eligible_helpers(now_ms)
-            .into_iter()
-            .take(5)
-            .map(|c| c.xonly)
-            .collect();
-        let self_is_helper = top_helpers.contains(&self.local_xonly);
-        for helper in top_helpers {
-            if helper == self.local_xonly {
-                continue;
+        let mut targets = BTreeSet::new();
+        if let Some(h) = sharding.primary_helper {
+            targets.insert(h);
+        }
+        if let Some(h) = sharding.commit_helper {
+            targets.insert(h);
+        }
+        let self_is_helper = sharding.pool.contains(&self.local_xonly);
+        if self.has_spoken || self_is_helper {
+            for &h in &sharding.pool {
+                if h != self.local_xonly {
+                    targets.insert(h);
+                }
             }
+        }
+        for helper in targets {
             if let Some(p) = self.peers.get(&helper)
                 && (!self_is_helper || self.local_peer_hex < p.cap.peer_hex)
             {
@@ -1765,7 +2276,7 @@ impl VoiceMesh {
         }
         self.fwd_active_speakers
             .retain(|_, seen| now_ms.saturating_sub(*seen) <= HELPER_SPEAKER_TTL_MS);
-        if self.fwd_active_speakers.len() >= MAX_HELPER_CONCURRENT_SPEAKERS {
+        if self.fwd_active_speakers.len() >= self.max_helper_speakers() {
             return false;
         }
         self.fwd_active_speakers.insert(sender_tag, now_ms);
@@ -1871,18 +2382,32 @@ impl VoiceMesh {
                 .peers
                 .get(&from_xonly)
                 .is_some_and(|p| self.fwd_limiter.allow(&p.cap.peer_hex, now_ms));
-            if allowed
-                && self.helper_allow_speaker(sender_tag, now_ms)
-                && let Some(subs) = self.fwd_routes.get(&sender_tag)
-            {
-                for &dst_xonly in subs {
+            if allowed && self.helper_allow_speaker(sender_tag, now_ms) {
+                let subs: Vec<[u8; 32]> = self
+                    .fwd_routes
+                    .get(&sender_tag)
+                    .map(|s| s.iter().copied().collect())
+                    .unwrap_or_default();
+                for dst_xonly in subs {
                     if dst_xonly == from_xonly {
                         continue;
                     }
-                    if let Some(dst_peer) = self.peers.get(&dst_xonly) {
+                    let Some((dst_key, can_bundle)) =
+                        self.peers.get(&dst_xonly).map(|p| (p.key, p.cap.bundle))
+                    else {
+                        continue;
+                    };
+                    if self.batch_bundling && can_bundle {
+                        let q = self.pending_bundles.entry(dst_xonly).or_default();
+                        if q.len() < MAX_VOICE_BUNDLE_FRAMES * 2 {
+                            q.push(payload.to_vec());
+                        } else {
+                            self.metrics.shed_forwarded_packets += 1;
+                        }
+                    } else if self.allow_helper_egress(now_ms) {
                         self.metrics.forwarded_packets += 1;
                         actions.push(VoiceAction::SendDatagram {
-                            to: dst_peer.key,
+                            to: dst_key,
                             payload: payload.to_vec(),
                         });
                     }
@@ -1941,6 +2466,7 @@ impl VoiceMesh {
             &header,
             ciphertext,
             &media_cipher,
+            now_ms,
             actions,
         );
     }
@@ -1978,6 +2504,7 @@ impl VoiceMesh {
         header: &CallV4Header,
         ciphertext: &[u8],
         media_cipher: &ChaCha20Poly1305,
+        now_ms: u64,
         actions: &mut Vec<VoiceAction>,
     ) {
         let Some(plaintext) = open_frame_with_cipher(media_cipher, header, ciphertext) else {
@@ -1993,6 +2520,8 @@ impl VoiceMesh {
             return;
         }
         sender.last_media_via = Some(from_xonly);
+        sender.last_audio_decrypted_ms = now_ms;
+        sender.local_audio_energy = sender.local_audio_energy * 0.7 + (plaintext.len() as f32) * 0.3;
         sender.observe_frame(
             header.key_epoch,
             header.seq,
@@ -2012,7 +2541,7 @@ impl VoiceMesh {
         &self,
         from_xonly: &[u8; 32],
         sender_tag: u32,
-        sender_xonly: &[u8; 32],
+        _sender_xonly: &[u8; 32],
         now_ms: u64,
     ) -> bool {
         if self
@@ -2022,10 +2551,8 @@ impl VoiceMesh {
         {
             return true;
         }
-        let route = self
-            .topology
-            .route_for_sender(sender_xonly, sender_tag, now_ms);
-        route.primary == Some(*from_xonly) || route.standby == Some(*from_xonly)
+        let sharding = self.compute_sharding(now_ms);
+        sharding.primary_helper == Some(*from_xonly) || sharding.pool.contains(from_xonly)
     }
 
     fn handle_control(
@@ -2042,24 +2569,45 @@ impl VoiceMesh {
                 let flags = body[0];
                 let uplink = u16::from_be_bytes([body[1], body[2]]);
                 let max_fanout = body[3];
-                let rtt_ms = u16::from_be_bytes([body[4], body[5]]);
                 let listen = (flags & CAP_FLAG_LISTEN) != 0;
-                let cap = if let Some(p) = self.peers.get_mut(&from_xonly) {
-                    p.cap.direct = (flags & CAP_FLAG_DIRECT) != 0;
+                let remote_peer_id = u16::from_le_bytes([body[6], body[7]]);
+                let direct_override = self
+                    .authoritative_direct_peers
+                    .as_ref()
+                    .map(|set| set.contains(&from_xonly));
+                let (cap, was_first_cap, from_key) = if let Some(p) = self.peers.get_mut(&from_xonly) {
+                    let first = !p.cap_received;
+                    p.cap_received = true;
+                    p.cap.direct = direct_override.unwrap_or((flags & CAP_FLAG_DIRECT) != 0);
                     p.cap.mobile = (flags & CAP_FLAG_MOBILE) != 0;
                     p.cap.background = (flags & CAP_FLAG_BACKGROUND) != 0;
-                    p.cap.uplink_kbps = u32::from(uplink);
+                    p.cap.bundle = (flags & CAP_FLAG_BUNDLE) != 0;
+                    p.cap.uplink_kbps =
+                        quantize_uplink_kbps(u32::from(uplink), p.cap.mobile, remote_peer_id == 0);
                     p.cap.max_fanout = u16::from(max_fanout).min(MAX_VOICE_MESH_PEERS as u16);
-                    p.cap.rtt_ms = u32::from(rtt_ms).clamp(1, 2000);
+                    p.cap.rtt_ms = 20;
                     if !listen {
                         p.want_audio = false;
                     }
-                    p.cap.clone()
+                    (p.cap.clone(), first, p.key)
                 } else {
                     return;
                 };
                 self.topology.update(cap);
+                let local_cap = self.local_capability();
+                let host_fanout_changed =
+                    self.is_game_host && local_cap.max_fanout != self.last_advertised_fanout;
+                self.topology.update(local_cap);
                 self.cached_upload_targets = None;
+                if host_fanout_changed {
+                    self.broadcast_cap(actions);
+                } else if was_first_cap && (flags & CAP_FLAG_REPLY) == 0 {
+                    let reply_pkt = self.encode_cap_packet_flags(true);
+                    actions.push(VoiceAction::SendDatagram {
+                        to: from_key,
+                        payload: reply_pkt,
+                    });
+                }
                 self.sync_subscriptions(false, now_ms, actions);
                 self.push_preferred_direct_dials(now_ms, actions);
             }
@@ -2104,6 +2652,7 @@ impl VoiceMesh {
                                 &item.header,
                                 &item.ciphertext,
                                 &media_cipher,
+                                now_ms,
                                 actions,
                             );
                         }
@@ -2274,16 +2823,21 @@ impl VoiceMesh {
                     self.sync_subscriptions(true, now_ms, actions);
                 }
 
-                let route = self
-                    .topology
-                    .route_for_sender(&sender_xonly, sender_tag, now_ms);
+                let sharding = self.compute_sharding(now_ms);
                 if from_xonly == sender_xonly
-                    && route.mode == TopologyMode::Assisted
-                    && route.standby == Some(self.local_xonly)
+                    && sharding.mode == TopologyMode::Assisted
                     && !self.background
+                    && let Some(my_idx) = sharding.pool.iter().position(|&h| h == self.local_xonly)
                 {
-                    for dst in self.peers.values() {
-                        if dst.xonly != sender_xonly {
+                    let target_idx = if sharding.pool.len() >= 2 {
+                        (my_idx + 1) % sharding.pool.len()
+                    } else {
+                        0
+                    };
+                    for &dst_xonly in &sharding.shards[target_idx] {
+                        if dst_xonly != sender_xonly
+                            && let Some(dst) = self.peers.get(&dst_xonly)
+                        {
                             actions.push(VoiceAction::SendDatagram {
                                 to: dst.key,
                                 payload: raw_payload.to_vec(),
@@ -2295,6 +2849,21 @@ impl VoiceMesh {
             CTRL_LEAVE if body.is_empty() => {
                 let mut leave_actions = self.remove_peer(&from_xonly, now_ms);
                 actions.append(&mut leave_actions);
+            }
+            CTRL_HELPER_PING if body.len() == 4 => {
+                let seq = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                if let Some(peer) = self.peers.get(&from_xonly) {
+                    actions.push(VoiceAction::SendDatagram {
+                        to: peer.key,
+                        payload: self.encode_helper_ping(CTRL_HELPER_PONG, seq),
+                    });
+                }
+            }
+            CTRL_HELPER_PONG if body.len() == 4 => {
+                if let Some(peer) = self.peers.get_mut(&from_xonly) {
+                    peer.last_heard_ms = now_ms;
+                    peer.helper_ping_pending_since_ms = 0;
+                }
             }
             CTRL_KEY_RELAY if body.len() == 82 => {
                 let other_xonly: [u8; 32] = match body[0..32].try_into() {
@@ -2337,6 +2906,7 @@ impl VoiceMesh {
                                     &item.header,
                                     &item.ciphertext,
                                     &media_cipher,
+                                    now_ms,
                                     actions,
                                 );
                             }
@@ -2372,9 +2942,10 @@ mod tests {
         (VoiceMesh::new(room, sk, xonly, is_host, mobile), xonly)
     }
 
-    fn route_all(
+    fn route_all_with_drops(
         meshes: &mut HashMap<[u8; 32], VoiceMesh>,
         initial: Vec<([u8; 32], Vec<VoiceAction>)>,
+        dropped: &HashSet<[u8; 32]>,
         now_ms: u64,
     ) -> HashMap<[u8; 32], Vec<VoicePacket>> {
         let mut queue: VecDeque<([u8; 32], VoiceAction)> = VecDeque::new();
@@ -2387,13 +2958,16 @@ mod tests {
         let mut hops = 0;
         while let Some((src, action)) = queue.pop_front() {
             hops += 1;
-            assert!(hops < 200_000, "unexpected routing loop");
+            assert!(hops < 400_000, "unexpected routing loop");
             match action {
                 VoiceAction::DeliverVoice(pkt) => {
                     delivered.entry(src).or_default().push(pkt);
                 }
                 VoiceAction::SendDatagram { to, payload } => {
                     let dst = to.pubkey_bytes();
+                    if dropped.contains(&src) || dropped.contains(&dst) {
+                        continue;
+                    }
                     if let Some(target) = meshes.get_mut(&dst) {
                         for next in target.on_datagram(src, &payload, now_ms) {
                             queue.push_back((dst, next));
@@ -2406,8 +2980,16 @@ mod tests {
         delivered
     }
 
+    fn route_all(
+        meshes: &mut HashMap<[u8; 32], VoiceMesh>,
+        initial: Vec<([u8; 32], Vec<VoiceAction>)>,
+        now_ms: u64,
+    ) -> HashMap<[u8; 32], Vec<VoicePacket>> {
+        route_all_with_drops(meshes, initial, &HashSet::new(), now_ms)
+    }
+
     #[test]
-    fn scales_64_player_voice_mesh_with_sharded_helpers_deafen_and_revocation() {
+    fn scales_64_player_10_shouter_voice_mesh_with_listener_sharding_bundling_and_guards() {
         let room = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
         let mut meshes = HashMap::new();
         let mut order = Vec::new();
@@ -2431,12 +3013,18 @@ mod tests {
         }
         route_all(&mut meshes, init, 1000);
 
+        // All 64 peers converge on assisted mode and an 8-helper non-host pool.
+        let host = order[0].1;
+        let m0 = meshes[&host].metrics(1000);
+        assert!(m0.mode_assisted);
+        assert_eq!(m0.helper_pool_len, 8, "64 peers with 19 desktops should use 8 balanced helpers");
+
         // Peer 30 deafens -> receives 0 audio packets.
         let deaf_peer = order[30].1;
         let deaf_acts = meshes.get_mut(&deaf_peer).unwrap().set_listen_enabled(false, 1100);
         route_all(&mut meshes, vec![(deaf_peer, deaf_acts)], 1100);
 
-        // Mobile peer 25 speaks 1 Opus frame -> uploads O(1) (only 1 packet to its helper!)
+        // Mobile peer 25 speaks 1 Opus frame -> uploads O(K=8) to helper pool (NOT 63!),
         // and delivers to all 62 listening peers (excluding self + deaf peer 30).
         let speaker = order[25].1;
         let before_upload = meshes[&speaker].metrics(1200).uploaded_packets;
@@ -2445,8 +3033,7 @@ mod tests {
         let delivered = route_all(&mut meshes, vec![(speaker, speak_acts)], 1200);
 
         let after_upload = meshes[&speaker].metrics(1200).uploaded_packets;
-        assert_eq!(after_upload - before_upload, 1, "speaker must upload exactly 1 packet in assisted mode");
-        assert!(meshes[&speaker].metrics(1200).mode_assisted);
+        assert_eq!(after_upload - before_upload, 8, "speaker uploads O(K=8) to helper pool, not 63x");
         assert_eq!(delivered.len(), 62, "all 62 listening peers should receive audio");
         assert!(!delivered.contains_key(&speaker));
         assert!(!delivered.contains_key(&deaf_peer));
@@ -2456,21 +3043,85 @@ mod tests {
             assert_eq!(pkts[0].bytes, opus);
         }
 
-        // Game host (peer 0) must NOT have forwarded voice since >=4 non-host desktops exist!
-        assert_eq!(meshes[&order[0].1].metrics(1200).forwarded_packets, 0);
+        // Game host (peer 0) forwarded ZERO voice packets!
+        assert_eq!(meshes[&host].metrics(1200).forwarded_packets, 0);
 
-        // Idle 4s tick on a listening leaf in a 64-player room sends O(helpers) (<= 5 packets:
-        // top 4 helpers + 5th fallback when one of top 4 speaks), never an O(N) 63-peer storm.
+        // 10 simultaneous shouters hit a helper in a single batch -> helper caps at 4 speakers
+        // AND bundles their encrypted IC04 frames into 1 IB01 datagram per assigned listener (<=7 listeners)!
+        let primary_helper = meshes[&order[26].1].metrics(1300).primary_helper.unwrap();
+        let before_fwd = meshes[&primary_helper].metrics(1300).forwarded_packets;
+        let before_bundled = meshes[&primary_helper].metrics(1300).bundled_packets;
+        let mut batch_pkts: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+        for s_idx in 40..50 {
+            let s_x = order[s_idx].1;
+            let acts = meshes.get_mut(&s_x).unwrap().send_voice(&opus, 1300, 1300);
+            let mut key_acts = Vec::new();
+            for a in acts {
+                match a {
+                    VoiceAction::SendDatagram { to, payload }
+                        if to.pubkey_bytes() == primary_helper && is_voice_media_packet(&payload) =>
+                    {
+                        batch_pkts.push((s_x, payload));
+                    }
+                    other => key_acts.push(other),
+                }
+            }
+            route_all(&mut meshes, vec![(s_x, key_acts)], 1300);
+        }
+        let batch_refs: Vec<([u8; 32], &[u8])> = batch_pkts
+            .iter()
+            .map(|(src, p)| (*src, p.as_slice()))
+            .collect();
+        let helper_acts = meshes
+            .get_mut(&primary_helper)
+            .unwrap()
+            .on_datagram_batch(&batch_refs, 1300);
+        let fwd_delta = meshes[&primary_helper].metrics(1300).forwarded_packets - before_fwd;
+        let bundled_delta = meshes[&primary_helper].metrics(1300).bundled_packets - before_bundled;
+        assert!(bundled_delta >= 1, "expected multi-speaker IB01 bundling on helper");
+        assert!(
+            fwd_delta <= 8,
+            "10 shouters on 1 helper must bundle into <= 8 datagrams (1 per listener in shard), got {fwd_delta}"
+        );
+        // Downstream shard listeners unpack IB01 bundle cleanly and decrypt <= 4 capped speakers!
+        let delivered_bundle = route_all(&mut meshes, vec![(primary_helper, helper_acts)], 1300);
+        let shard_listeners: Vec<_> = delivered_bundle
+            .iter()
+            .filter(|&(&peer, _)| peer != primary_helper)
+            .collect();
+        assert!(
+            !shard_listeners.is_empty(),
+            "listeners in helper shard should decode bundled IB01 frames"
+        );
+        for (_, pkts) in shard_listeners {
+            assert!(
+                pkts.len() <= 4,
+                "helper concurrent speaker cap must bound <= 4 forwarded voices, got {}",
+                pkts.len()
+            );
+        }
+
+        // Adaptive gameplay congestion steps helper speaker cap 4 -> 2 -> 1!
+        let h_mesh = meshes.get_mut(&primary_helper).unwrap();
+        h_mesh.set_congestion_level(1);
+        assert_eq!(h_mesh.metrics(1400).max_helper_speakers, 2);
+        h_mesh.set_congestion_level(2);
+        assert_eq!(h_mesh.metrics(1400).max_helper_speakers, 1);
+        h_mesh.set_congestion_level(0);
+        assert_eq!(h_mesh.metrics(1400).max_helper_speakers, 4);
+
+        // Idle refresh tick on a listening leaf sends <= 2 packets (1 helper sub + 0..1 direct).
         let leaf = order[26].1;
-        let _ = meshes.get_mut(&leaf).unwrap().tick(3000); // odd tick
-        let refresh_acts = meshes.get_mut(&leaf).unwrap().tick(5000); // even 4s tick
+        let _ = meshes.get_mut(&leaf).unwrap().tick(1500);
+        let _ = meshes.get_mut(&leaf).unwrap().tick(2000);
+        let refresh_acts = meshes.get_mut(&leaf).unwrap().tick(2500); // 3rd tick
         let refresh_sends = refresh_acts
             .iter()
             .filter(|a| matches!(a, VoiceAction::SendDatagram { .. }))
             .count();
         assert!(
-            refresh_sends <= 5,
-            "expected <= 5 helper refresh datagrams on 4s tick, got {refresh_sends}"
+            refresh_sends <= 4,
+            "expected <= 4 refresh datagrams on idle leaf tick, got {refresh_sends}"
         );
 
         // Verify peer directory chunking encodes/decodes all 64 peers cleanly within MTU.
@@ -2488,5 +3139,83 @@ mod tests {
             decoded_all.extend(dec.entries);
         }
         assert_eq!(decoded_all, dir_entries);
+    }
+
+    #[test]
+    fn handles_silent_single_helper_drop_and_multi_helper_zero_helper_guard() {
+        let room = "b2c3d4e5f60718293a4b5c6d7e8f9011";
+        let mut meshes = HashMap::new();
+        let mut order = Vec::new();
+        // 12 peers: peer 0 host, peers 1..3 non-host desktops (3 helpers), peers 4..11 mobiles.
+        for i in 0..12 {
+            let (m, xonly) = make_mesh(room, i == 0, i >= 4);
+            order.push((i as u16, xonly));
+            meshes.insert(xonly, m);
+        }
+        let mut init = Vec::new();
+        for &(pid_a, x_a) in &order {
+            let mesh = meshes.get_mut(&x_a).unwrap();
+            let mut acts = mesh.set_local_role(pid_a == 0, pid_a, 1000);
+            for &(pid_b, x_b) in &order {
+                if x_a != x_b {
+                    acts.extend(mesh.admit_peer(pid_b, x_b, 1000));
+                }
+            }
+            init.push((x_a, acts));
+        }
+        route_all(&mut meshes, init, 1000);
+
+        let leaf = order[6].1;
+        let speaker = order[7].1;
+        let orig_primary = meshes[&leaf].metrics(1000).primary_helper.unwrap();
+        assert_ne!(orig_primary, order[0].1, "game host excluded while non-host helpers exist");
+
+        // 1. Silent 1-helper crash (no CTRL_LEAVE, blackholes all pings/media).
+        let mut dropped = HashSet::new();
+        dropped.insert(orig_primary);
+
+        // At t=2600 (+1.6s): leaf sends CTRL_HELPER_PING (no reply from dead helper).
+        let p_acts = meshes.get_mut(&leaf).unwrap().tick(2600);
+        route_all_with_drops(&mut meshes, vec![(leaf, p_acts)], &dropped, 2600);
+        assert_eq!(meshes[&leaf].metrics(2600).primary_helper, Some(orig_primary));
+
+        // At t=6200 (+3.6s after ping): fast silent-helper failover marks dead helper unhealthy and promotes next helper!
+        let f_acts = meshes.get_mut(&leaf).unwrap().tick(6200);
+        route_all_with_drops(&mut meshes, vec![(leaf, f_acts)], &dropped, 6200);
+        let new_primary = meshes[&leaf].metrics(6200).primary_helper.unwrap();
+        assert_ne!(new_primary, orig_primary, "must fail over away from silent crashed helper within ~3.5s");
+        assert!(meshes[&leaf].metrics(6200).helper_failovers >= 1);
+
+        // Voice from speaker still delivers cleanly to leaf via new healthy helper!
+        let opus = [0xf8u8, 7, 8, 9, 10];
+        let s_acts = meshes.get_mut(&speaker).unwrap().send_voice(&opus, 6300, 6300);
+        let del = route_all_with_drops(&mut meshes, vec![(speaker, s_acts)], &dropped, 6300);
+        assert!(del.get(&leaf).is_some_and(|v| v.len() == 1 && v[0].bytes == opus));
+
+        // 2. Multi-helper drop: ALL remaining non-host helpers silently crash too -> 0-helper guard!
+        for i in 1..4 {
+            dropped.insert(order[i].1);
+        }
+        // Drive liveness ticks across remaining peers to observe multi-helper drops -> 0 helpers left!
+        for t in [7800u64, 11400, 13000, 16600] {
+            let mut batch = Vec::new();
+            for &(_, x) in &order {
+                if !dropped.contains(&x) {
+                    batch.push((x, meshes.get_mut(&x).unwrap().tick(t)));
+                }
+            }
+            route_all_with_drops(&mut meshes, batch, &dropped, t);
+        }
+        let degraded = meshes[&speaker].metrics(16600);
+        assert!(degraded.degraded_zero_helpers, "expected 0-helper degraded guard after all helpers drop");
+
+        // Speaker MUST NOT explode to N-1 full mesh when 0 helpers remain — capped at <= 4 targets!
+        let before_u = meshes[&speaker].metrics(16700).uploaded_packets;
+        let _ = meshes.get_mut(&speaker).unwrap().send_voice(&opus, 16700, 16700);
+        let delta_u = meshes[&speaker].metrics(16700).uploaded_packets - before_u;
+        assert!(
+            delta_u <= MAX_ZERO_HELPER_DIRECT_TARGETS as u64,
+            "0-helper guard must cap direct upload <= {MAX_ZERO_HELPER_DIRECT_TARGETS}, got {delta_u}"
+        );
     }
 }

@@ -19,6 +19,12 @@ const RATE_REFILL_PER_SEC = 75
 export const VOICE_CTRL_MAGIC = Uint8Array.from([0x49, 0x56, 0x30, 0x31]) // "IV01"
 export const VOICE_CTRL_HEADER_BYTES = 13
 
+// Multi-speaker encrypted IC04 bundle framing on SESSION_VOICE_PORT (helper -> listener):
+// [4B "IB01"][1B count (2..8)][N * (2B len BE + raw IC04 datagram)]
+export const VOICE_BUNDLE_MAGIC = Uint8Array.from([0x49, 0x42, 0x30, 0x31]) // "IB01"
+export const MAX_VOICE_BUNDLE_BYTES = 1150
+export const MAX_VOICE_BUNDLE_FRAMES = 8
+
 export const CTRL_CAP = 1
 export const CTRL_SENDER_KEY = 2
 export const CTRL_KEY_ACK = 3
@@ -29,11 +35,15 @@ export const CTRL_FWD_DEMAND = 7
 export const CTRL_ORIGIN_COMMIT = 8
 export const CTRL_LEAVE = 9
 export const CTRL_KEY_RELAY = 10
+export const CTRL_HELPER_PING = 11
+export const CTRL_HELPER_PONG = 12
 
 export const CAP_FLAG_DIRECT = 0x01
 export const CAP_FLAG_MOBILE = 0x02
 export const CAP_FLAG_BACKGROUND = 0x04
 export const CAP_FLAG_LISTEN = 0x08
+export const CAP_FLAG_BUNDLE = 0x10
+export const CAP_FLAG_REPLY = 0x20
 
 export interface SessionVoicePacket {
   peerId: number
@@ -59,6 +69,8 @@ export type VoiceControlMessage =
       mobile: boolean
       background: boolean
       listen: boolean
+      bundle?: boolean
+      reply?: boolean
       uplinkKbps: number
       maxFanout: number
       rttMs: number
@@ -73,6 +85,8 @@ export type VoiceControlMessage =
   | { type: typeof CTRL_ORIGIN_COMMIT; commit: OriginCommitMessage }
   | { type: typeof CTRL_LEAVE }
   | { type: typeof CTRL_KEY_RELAY; peerXOnly: Uint8Array; epoch: number; wrapped: Uint8Array }
+  | { type: typeof CTRL_HELPER_PING; seq: number }
+  | { type: typeof CTRL_HELPER_PONG; seq: number }
 
 /**
  * Encode an ephemeral, unsigned FIPS voice frame (legacy wire vector / parity):
@@ -187,6 +201,72 @@ export function decodePeerDirectory(body: Uint8Array): PeerDirectoryPacket | nul
   return { remove: flags === 1, entries }
 }
 
+export function isVoiceBundlePacket(packet: Uint8Array): boolean {
+  return (
+    packet.byteLength >= 7 &&
+    packet[0] === 0x49 &&
+    packet[1] === 0x42 &&
+    packet[2] === 0x30 &&
+    packet[3] === 0x31
+  )
+}
+
+/** True for sheddable voice audio packets (`IC04` single frame or `IB01` multi-speaker bundle). */
+export function isVoiceMediaPacket(packet: Uint8Array): boolean {
+  if (packet.byteLength < 5) return false
+  // "IC04" or "IB01"
+  if (packet[0] !== 0x49) return false
+  return (
+    (packet[1] === 0x43 && packet[2] === 0x30 && packet[3] === 0x34) ||
+    (packet[1] === 0x42 && packet[2] === 0x30 && packet[3] === 0x31)
+  )
+}
+
+/**
+ * Pack 2..8 intact encrypted IC04 datagrams from different speakers into one MTU-safe `IB01` datagram.
+ * Helper remains 100% blind (zero re-encryption); receivers unpack and verify SFrame + BIP-340 normally.
+ */
+export function encodeVoiceBundle(frames: readonly Uint8Array[]): Uint8Array | null {
+  if (frames.length < 2 || frames.length > MAX_VOICE_BUNDLE_FRAMES) return null
+  let total = 5
+  for (const f of frames) {
+    if (f.byteLength === 0 || f.byteLength > 0xffff) return null
+    total += 2 + f.byteLength
+  }
+  if (total > MAX_VOICE_BUNDLE_BYTES) return null
+  const out = new Uint8Array(total)
+  out.set(VOICE_BUNDLE_MAGIC, 0)
+  out[4] = frames.length
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
+  let off = 5
+  for (const f of frames) {
+    view.setUint16(off, f.byteLength, false)
+    off += 2
+    out.set(f, off)
+    off += f.byteLength
+  }
+  return out
+}
+
+export function decodeVoiceBundle(packet: Uint8Array): Uint8Array[] | null {
+  if (!isVoiceBundlePacket(packet) || packet.byteLength > MAX_VOICE_BUNDLE_BYTES) return null
+  const count = packet[4]
+  if (count < 2 || count > MAX_VOICE_BUNDLE_FRAMES) return null
+  const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength)
+  const out: Uint8Array[] = []
+  let off = 5
+  for (let i = 0; i < count; i++) {
+    if (off + 2 > packet.byteLength) return null
+    const len = view.getUint16(off, false)
+    off += 2
+    if (len === 0 || off + len > packet.byteLength) return null
+    out.push(packet.subarray(off, off + len))
+    off += len
+  }
+  if (off !== packet.byteLength) return null
+  return out
+}
+
 export function isVoiceControlPacket(packet: Uint8Array): boolean {
   return (
     packet.byteLength >= VOICE_CTRL_HEADER_BYTES &&
@@ -215,7 +295,9 @@ export function encodeVoiceControl(roomTag8: Uint8Array, msg: VoiceControlMessag
         (msg.direct ? CAP_FLAG_DIRECT : 0) |
         (msg.mobile ? CAP_FLAG_MOBILE : 0) |
         (msg.background ? CAP_FLAG_BACKGROUND : 0) |
-        (msg.listen ? CAP_FLAG_LISTEN : 0)
+        (msg.listen ? CAP_FLAG_LISTEN : 0) |
+        (msg.bundle ? CAP_FLAG_BUNDLE : 0) |
+        (msg.reply ? CAP_FLAG_REPLY : 0)
       view.setUint8(0, flags)
       view.setUint16(1, Math.max(0, Math.min(0xffff, Math.round(msg.uplinkKbps))), false)
       view.setUint8(3, Math.max(0, Math.min(0xff, Math.floor(msg.maxFanout))))
@@ -289,6 +371,12 @@ export function encodeVoiceControl(roomTag8: Uint8Array, msg: VoiceControlMessag
     }
     case CTRL_LEAVE:
       return allocVoiceCtrl(roomTag8, CTRL_LEAVE, 0)
+    case CTRL_HELPER_PING:
+    case CTRL_HELPER_PONG: {
+      const out = allocVoiceCtrl(roomTag8, msg.type, 4)
+      new DataView(out.buffer, out.byteOffset + VOICE_CTRL_HEADER_BYTES, 4).setUint32(0, msg.seq >>> 0, false)
+      return out
+    }
     case CTRL_KEY_RELAY: {
       if (
         msg.peerXOnly.byteLength !== 32 ||
@@ -332,6 +420,8 @@ export function decodeVoiceControl(
         mobile: (flags & CAP_FLAG_MOBILE) !== 0,
         background: (flags & CAP_FLAG_BACKGROUND) !== 0,
         listen: (flags & CAP_FLAG_LISTEN) !== 0,
+        bundle: (flags & CAP_FLAG_BUNDLE) !== 0,
+        ...(flags & CAP_FLAG_REPLY ? { reply: true } : {}),
         uplinkKbps: view.getUint16(1, false),
         maxFanout: view.getUint8(3),
         rttMs: view.getUint16(4, false),
@@ -397,6 +487,14 @@ export function decodeVoiceControl(
     }
     case CTRL_LEAVE:
       return body.byteLength === 0 ? { type: CTRL_LEAVE } : null
+    case CTRL_HELPER_PING:
+    case CTRL_HELPER_PONG: {
+      if (body.byteLength !== 4) return null
+      return {
+        type,
+        seq: new DataView(body.buffer, body.byteOffset, 4).getUint32(0, false),
+      }
+    }
     case CTRL_KEY_RELAY: {
       if (body.byteLength !== 82) return null
       const epoch = new DataView(body.buffer, body.byteOffset + 32, 2).getUint16(0, false)

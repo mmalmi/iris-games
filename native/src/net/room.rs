@@ -10,7 +10,7 @@ use super::codec::{self, Codec, half, packet};
 use super::voice::{MAX_VOICE_INBOX, VoicePacket};
 use super::voice_mesh::{
     PeerDirectoryEntry, SESSION_VOICE_PORT, TYPE_PEER_DIRECTORY, VoiceAction, VoiceMesh,
-    decode_peer_directory, encode_peer_directory, peer_identity_from_xonly,
+    decode_peer_directory, encode_peer_directory, is_voice_media_packet, peer_identity_from_xonly,
 };
 use super::{
     ControlOut, Inbox, MAX_MESH_PEERS, MAX_MESSAGE, MAX_PEERS, PORT, PeerInfo, Status,
@@ -124,6 +124,8 @@ pub(super) struct Room<'a> {
     voice_peer_ids: HashMap<u16, [u8; 32]>,
     voice_direct_targets: Vec<PeerIdentity>,
     last_voice_tick: Instant,
+    game_pressure_until: Option<Instant>,
+    game_heavy_until: Option<Instant>,
     speaking_peers: HashMap<u16, Instant>,
     epoch_start: Instant,
     tag: [u8; 16],
@@ -193,6 +195,8 @@ impl<'a> Room<'a> {
             voice_peer_ids: HashMap::new(),
             voice_direct_targets: Vec::new(),
             last_voice_tick: Instant::now(),
+            game_pressure_until: None,
+            game_heavy_until: None,
             speaking_peers: HashMap::new(),
             epoch_start: Instant::now(),
             tag,
@@ -385,11 +389,42 @@ impl<'a> Room<'a> {
         }
     }
 
-    async fn execute_voice_actions(&mut self, actions: Vec<VoiceAction>) {
+    fn sync_voice_congestion(&mut self, now: Instant) {
+        let level = if self.game_heavy_until.is_some_and(|until| now < until) {
+            2
+        } else if self.game_pressure_until.is_some_and(|until| now < until) {
+            1
+        } else {
+            0
+        };
+        self.voice_mesh.set_congestion_level(level);
+    }
+
+    fn note_game_pressure(&mut self, heavy: bool, now: Instant) {
+        let until = now + Duration::from_secs(2);
+        self.game_pressure_until = Some(until);
+        if heavy {
+            self.game_heavy_until = Some(until);
+        }
+        self.sync_voice_congestion(now);
+    }
+
+    async fn execute_voice_actions_prioritized(
+        &mut self,
+        actions: Vec<VoiceAction>,
+        game_waiting: impl Fn() -> bool,
+    ) {
         let mut need_direct_update = false;
+        let mut shed_media = 0u32;
         for action in actions {
             match action {
                 VoiceAction::SendDatagram { to, payload } => {
+                    // Gameplay > Voice: shed voice media (`IC04`/`IB01`) immediately when game frames are queued,
+                    // while preserving tiny `IV01` voice control/key packets.
+                    if is_voice_media_packet(&payload) && game_waiting() {
+                        shed_media += 1;
+                        continue;
+                    }
                     let _ = self
                         .endpoint
                         .send_datagram(to, SESSION_VOICE_PORT, SESSION_VOICE_PORT, payload)
@@ -412,9 +447,17 @@ impl<'a> Room<'a> {
                 }
             }
         }
+        if shed_media > 0 {
+            self.note_game_pressure(shed_media >= 4, Instant::now());
+        }
         if need_direct_update {
             self.try_direct().await;
         }
+    }
+
+    async fn execute_voice_actions(&mut self, actions: Vec<VoiceAction>) {
+        self.execute_voice_actions_prioritized(actions, || false)
+            .await;
     }
 
     async fn admit_host_peer(&mut self, key: PeerIdentity, pubkey: Option<String>) -> Result<()> {
@@ -497,38 +540,71 @@ impl<'a> Room<'a> {
         let mut timer = tokio::time::interval(Duration::from_millis(100));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            // Strict gameplay > audio precedence via `biased;` select order:
+            // 1. Shutdown
+            // 2. Outbound WASM game frames (draining queued game frames before yielding)
+            // 3. Inbound multiplayer game packets on PORT
+            // 4. Session timer (heartbeats, reliable game acks/retransmits, voice liveness)
+            // 5. Outbound chat / local voice TX
+            // 6. Inbound voice datagrams on SESSION_VOICE_PORT (batched & bundled, preempted by game TX)
             tokio::select! {
+                biased;
                 _ = &mut stop => break,
-                _ = timer.tick() => self.tick().await?,
                 frame = outgoing.recv() => match frame {
                     None => break,
-                    Some(bytes) => self.send(&bytes).await?,
-                },
-                cmd = control_rx.recv() => match cmd {
-                    None => {}
-                    Some(cmd) => self.handle_control_out(cmd).await,
+                    Some(bytes) => {
+                        let t0 = Instant::now();
+                        self.send(&bytes).await?;
+                        let mut burst = 1usize;
+                        while burst < 16 {
+                            match outgoing.try_recv() {
+                                Ok(more) => {
+                                    self.send(&more).await?;
+                                    burst += 1;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let elapsed_ms = t0.elapsed().as_millis();
+                        if elapsed_ms >= 25 {
+                            self.note_game_pressure(true, Instant::now());
+                        } else if elapsed_ms >= 12 || burst >= 8 {
+                            self.note_game_pressure(false, Instant::now());
+                        }
+                    }
                 },
                 n = receiver.recv_batch_into(&mut batch, 32) => {
                     n.context("Multiplayer service stopped.")?;
                     for message in batch.drain(..) {
-                        if message.source_port==PORT && message.destination_port==PORT {
-                            self.dispatch(message.source_peer,message.data.as_slice()).await?;
+                        if message.source_port == PORT && message.destination_port == PORT {
+                            self.dispatch(message.source_peer, message.data.as_slice()).await?;
                         }
                     }
                 },
-                vn = voice_receiver.recv_batch_into(&mut voice_batch, 32) => {
+                _ = timer.tick() => self.tick().await?,
+                cmd = control_rx.recv() => match cmd {
+                    None => {}
+                    Some(cmd) => self.handle_control_out(cmd).await,
+                },
+                vn = voice_receiver.recv_batch_into(&mut voice_batch, 16) => {
                     vn.context("Voice mesh service stopped.")?;
                     let now_ms = self.now_ms();
-                    for message in voice_batch.drain(..) {
-                        if message.source_port == SESSION_VOICE_PORT && message.destination_port == SESSION_VOICE_PORT {
-                            let acts = self.voice_mesh.on_datagram(
-                                message.source_peer.pubkey_bytes(),
-                                message.data.as_slice(),
-                                now_ms,
-                            );
-                            self.execute_voice_actions(acts).await;
+                    let mut refs: Vec<([u8; 32], &[u8])> = Vec::with_capacity(voice_batch.len());
+                    for message in &voice_batch {
+                        if message.source_port == SESSION_VOICE_PORT
+                            && message.destination_port == SESSION_VOICE_PORT
+                        {
+                            // Drop stale voice media before parsing if game frames are queued.
+                            if !outgoing.is_empty() && is_voice_media_packet(message.data.as_slice()) {
+                                self.note_game_pressure(false, Instant::now());
+                                continue;
+                            }
+                            refs.push((message.source_peer.pubkey_bytes(), message.data.as_slice()));
                         }
                     }
+                    let acts = self.voice_mesh.on_datagram_batch(&refs, now_ms);
+                    voice_batch.clear();
+                    self.execute_voice_actions_prioritized(acts, || !outgoing.is_empty()).await;
                 }
             }
         }
@@ -1367,7 +1443,8 @@ impl<'a> Room<'a> {
     async fn tick(&mut self) -> Result<()> {
         self.tick_world().await?;
         let now_ms = self.now_ms();
-        if self.last_voice_tick.elapsed() >= Duration::from_secs(2) {
+        self.sync_voice_congestion(Instant::now());
+        if self.last_voice_tick.elapsed() >= Duration::from_millis(1500) {
             self.last_voice_tick = Instant::now();
             let acts = self.voice_mesh.tick(now_ms);
             self.execute_voice_actions(acts).await;

@@ -16,7 +16,7 @@ import {
   syncIndicatorMicMode,
 } from '../src/media-devices.ts'
 import { NET_DATA, ROLE_CLIENT, ROLE_HOST } from '../src/sandbox/abi.ts'
-import { SandboxNet, type RawLink } from '../src/sandbox/net.ts'
+import { SandboxNet, VoicePriorityScheduler, type RawLink } from '../src/sandbox/net.ts'
 import {
   CTRL_CAP,
   CTRL_FWD_SUB,
@@ -172,6 +172,7 @@ describe('IC04 P2P mesh & assisted multiplayer voice chat', () => {
       mobile: false,
       background: false,
       listen: true,
+      bundle: true,
       uplinkKbps: 30_000,
       maxFanout: 63,
       rttMs: 20,
@@ -185,6 +186,7 @@ describe('IC04 P2P mesh & assisted multiplayer voice chat', () => {
       mobile: false,
       background: false,
       listen: true,
+      bundle: true,
       uplinkKbps: 30_000,
       maxFanout: 63,
       rttMs: 20,
@@ -357,37 +359,36 @@ describe('IC04 P2P mesh & assisted multiplayer voice chat', () => {
       // Allow capability & subscription microtasks to settle.
       await new Promise((r) => setTimeout(r, 40))
 
-      // Verify all 64 peers converged on assisted mode and the exact same top-4 non-host desktop helpers.
+      // Verify all 64 peers converged on assisted mode and the exact same 8 non-host desktop helpers.
       const hostPeer = peerList[0].canonical
-      const topHelpers0 = meshes[0].metrics().eligibleHelpers.slice(0, 4)
-      assert.equal(topHelpers0.length, 4)
-      assert.ok(!topHelpers0.includes(hostPeer), 'game host should be deprioritized below >=4 desktop clients')
+      const pool0 = meshes[0].metrics().helperPool
+      assert.equal(pool0.length, 8)
+      assert.ok(!pool0.includes(hostPeer), 'game host must be excluded from assisted helper pool')
       for (let i = 0; i < N; i++) {
         const m = meshes[i].metrics()
         assert.equal(m.mode, 'assisted')
-        assert.deepEqual(m.eligibleHelpers.slice(0, 4), topHelpers0)
+        assert.deepEqual(m.helperPool, pool0)
       }
 
       // Peer 40 deafens -> must receive ZERO audio packets.
       meshes[40].setListenEnabled(false)
       await new Promise((r) => setTimeout(r, 20))
 
-      // Mobile leaf peer 25 sends 20 Opus frames (400ms burst within 25-frame rate bucket).
+      // Mobile leaf peer 25 sends 12 Opus frames -> uploads O(K=8) to balanced helper pool (NOT 63x!).
       const speakerIdx = 25
-      const FRAMES = 20
+      const FRAMES = 12
       const beforeUpload = meshes[speakerIdx].metrics().uploadedPackets
       const t0 = performance.now()
       const opusFrame = new Uint8Array(60).fill(0xf8)
       for (let f = 0; f < FRAMES; f++) {
-        meshes[speakerIdx].sendVoice(opusFrame, f, 1000 + f * 20)
+        meshes[speakerIdx].sendVoice(opusFrame, f, 1000 + f * 40)
       }
-      meshes[speakerIdx].flushOriginCommit()
       await waitUntil(() => (received.get(0)?.length ?? 0) === FRAMES && (received.get(63)?.length ?? 0) === FRAMES)
+      meshes[speakerIdx].flushOriginCommit()
       const elapsedMs = performance.now() - t0
 
-      // O(1) speaker upload: 20 frames -> exactly 20 uploaded media packets (1x, NOT 63x = 1260!).
       const uploadedDelta = meshes[speakerIdx].metrics().uploadedPackets - beforeUpload
-      assert.equal(uploadedDelta, FRAMES, 'active speaker must upload O(1) (1x to primary helper), not 63x')
+      assert.equal(uploadedDelta, FRAMES * pool0.length, 'active speaker must upload O(K=8) to helper pool, not 63x')
 
       // All 62 listening peers received all 20 frames; self (25) and deaf peer (40) received 0.
       for (let i = 0; i < N; i++) {
@@ -400,9 +401,9 @@ describe('IC04 P2P mesh & assisted multiplayer voice chat', () => {
       }
 
       // Game host forwarded ZERO voice packets!
-      assert.equal(meshes[0].metrics().forwarderStats?.outPackets ?? 0, 0)
+      assert.equal(meshes[0].metrics().forwardedPackets, 0)
 
-      // Origin commitments verified across listeners via standby relay!
+      // Origin commitments verified across listeners via disjoint helper relay!
       await waitUntil(() => meshes[0].metrics().originVerified > 0 && meshes[63].metrics().originVerified > 0)
       assert.equal(meshes[0].metrics().originForged, 0)
 
@@ -417,8 +418,123 @@ describe('IC04 P2P mesh & assisted multiplayer voice chat', () => {
       await new Promise((r) => setTimeout(r, 20))
       assert.equal(received.get(63)!.length, countBeforeRevoke, 'removed peer must not decrypt post-revocation audio')
 
-      // Sanity check performance: 1s of 64-player encrypted voice + blind forwarding + commit verify runs fast in JS.
-      assert.ok(elapsedMs < 3000, `64-player 1s voice pipeline took too long: ${elapsedMs.toFixed(1)}ms`)
+      assert.ok(elapsedMs < 3000, `64-player voice pipeline took too long: ${elapsedMs.toFixed(1)}ms`)
+    } finally {
+      for (const m of meshes) m.close()
+    }
+  })
+
+  it('enforces gameplay > audio precedence, fast silent 1-helper + multi-helper failover, and 0-helper guard', async () => {
+    // 1. VoicePriorityScheduler guarantees game traffic always dispatches first and sheds stale voice media under backpressure.
+    const orderLog: string[] = []
+    const blockers: Array<() => void> = []
+    const levels: number[] = []
+    const sched = new VoicePriorityScheduler(
+      async (_dst, port, data) => {
+        orderLog.push(port === 39514 ? 'game' : data[0] === 0x49 && data[1] === 0x43 ? 'voice-media' : 'voice-ctrl')
+        await new Promise<void>((r) => blockers.push(r))
+      },
+      { maxVoiceInFlight: 2, maxMediaQueue: 2, onCongestion: (l) => levels.push(l) },
+    )
+    const ic04 = Uint8Array.from([0x49, 0x43, 0x30, 0x34, 1, 2, 3])
+    const iv01 = Uint8Array.from([0x49, 0x56, 0x30, 0x31, 1, 2, 3])
+    void sched.sendGame('p1', 39514, Uint8Array.from([1]))
+    // While game is in-flight, submit 6 voice media frames + 1 voice control packet + another game packet.
+    for (let i = 0; i < 6; i++) void sched.sendVoice('p1', 39515, ic04)
+    void sched.sendVoice('p1', 39515, iv01)
+    void sched.sendGame('p1', 39514, Uint8Array.from([2]))
+    assert.deepEqual(orderLog, ['game', 'game'], 'game packets must dispatch immediately while voice yields')
+    assert.ok(sched.droppedMediaCount >= 4, 'excess stale voice media must be shed immediately under congestion')
+    assert.ok(levels.some((l) => l >= 1), 'congestion pressure must notify voice mesh to step speakers 4 -> 2 -> 1')
+    while (blockers.length) blockers.shift()!()
+    await new Promise((r) => setTimeout(r, 10))
+    while (blockers.length) blockers.shift()!()
+    assert.equal(orderLog[2], 'voice-ctrl', 'voice control must flush ahead of queued voice media')
+    sched.close()
+
+    // 2. Fast silent 1-helper drop (~3.5s) + multi-helper drop -> 0-helper guard (never 63x full mesh!).
+    const N = 10
+    const roomId = 'dd'.repeat(16)
+    const identities = await deterministicIdentities(N)
+    const handlers = new Map<string, (from: string, payload: Uint8Array) => void>()
+    const droppedPeers = new Set<string>()
+    const directAll = new Set(identities.map((id) => canonicalVoicePeer(toHex(id.publicKey))))
+    const received = new Map<number, SessionVoicePacket[]>()
+    const meshes: SessionVoiceMesh[] = []
+
+    for (let i = 0; i < N; i++) {
+      const id = identities[i]
+      const myPeer = canonicalVoicePeer(toHex(id.publicKey))
+      received.set(i, [])
+      meshes.push(
+        new SessionVoiceMesh({
+          roomId,
+          identity: id,
+          isGameHost: i === 0,
+          localPeerId: i,
+          mobile: i >= 4,
+          getDirectPeers: () => directAll,
+          registerHandler: (fn) => {
+            handlers.set(myPeer, fn)
+            return () => handlers.delete(myPeer)
+          },
+          sendDatagram: async (dst, payload) => {
+            const target = canonicalVoicePeer(dst)
+            if (droppedPeers.has(myPeer) || droppedPeers.has(target)) return
+            const copy = payload.slice()
+            queueMicrotask(() => handlers.get(target)?.(myPeer, copy))
+          },
+          onVoice: (pkt) => received.get(i)!.push(pkt),
+        }),
+      )
+    }
+    try {
+      const peers = identities.map((id, idx) => ({
+        peerId: idx,
+        addr: toHex(id.xOnlyPubkey),
+        canonical: canonicalVoicePeer(toHex(id.publicKey)),
+      }))
+      for (let i = 0; i < N; i++) {
+        for (let j = 0; j < N; j++) {
+          if (i !== j) meshes[i].admitPeer(peers[j].peerId, peers[j].addr)
+        }
+      }
+      await new Promise((r) => setTimeout(r, 30))
+
+      const leafIdx = 5
+      const speakerIdx = 6
+      const origPrimary = meshes[leafIdx].metrics().primaryHelper!
+      assert.ok(origPrimary && origPrimary !== peers[0].canonical)
+
+      // Silent 1-helper drop (no CTRL_LEAVE, blackholes pings/media).
+      droppedPeers.add(origPrimary)
+      const baseNow = performance.now() + 2000
+      meshes[leafIdx].tick(baseNow) // sends CTRL_HELPER_PING
+      meshes[leafIdx].tick(baseNow + 3600) // ~3.6s timeout -> markHelperUnhealthy & failover!
+      await new Promise((r) => setTimeout(r, 20))
+
+      const nextPrimary = meshes[leafIdx].metrics(baseNow + 3600).primaryHelper!
+      assert.notEqual(nextPrimary, origPrimary, 'must fail over from silent crashed helper in ~3.5s')
+      assert.ok(meshes[leafIdx].metrics(baseNow + 3600).helperFailovers >= 1)
+
+      // Audio still flows through new helper!
+      meshes[speakerIdx].sendVoice(Uint8Array.from([0xf8, 4, 5, 6]), 0, 5000)
+      await waitUntil(() => (received.get(leafIdx)?.length ?? 0) === 1)
+
+      // Multi-helper drop: kill ALL remaining non-host helpers -> 0-helper degraded guard!
+      for (let i = 1; i < 4; i++) {
+        droppedPeers.add(peers[i].canonical)
+        directAll.delete(peers[i].canonical)
+      }
+      for (let i = 0; i < N; i++) {
+        if (!droppedPeers.has(peers[i].canonical)) meshes[i].refreshTopology(baseNow + 4000)
+      }
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(meshes[speakerIdx].metrics(baseNow + 4000).degradedZeroHelpers, true)
+      const beforeU = meshes[speakerIdx].metrics(baseNow + 4000).uploadedPackets
+      meshes[speakerIdx].sendVoice(Uint8Array.from([0xf8, 9, 9, 9]), 1, 5100)
+      const deltaU = meshes[speakerIdx].metrics(baseNow + 4000).uploadedPackets - beforeU
+      assert.ok(deltaU <= 4, `0-helper guard must cap direct fan-out <= 4, got ${deltaU}`)
     } finally {
       for (const m of meshes) m.close()
     }
@@ -475,13 +591,13 @@ describe('IC04 P2P mesh & assisted multiplayer voice chat', () => {
       }
       await new Promise((r) => setTimeout(r, 30))
 
-      // Alice (peer 5, mobile) sends frames 0 and 2 via primary helper, while primary helper
+      // Alice (peer 5, mobile) sends frames 0 and 2 via listener 4's primary helper, while that helper
       // injects an uncommitted forged frame at seq 1 (valid key-holder forging inside commit span [0, 2]).
       const aliceIdx = 5
       const alicePeer = peers[aliceIdx].canonical
       const aliceTag = senderTagFromPeer(alicePeer)
-      const primaryPeer = meshes[aliceIdx].metrics().primaryHelper!
-      const standbyPeer = meshes[aliceIdx].metrics().standbyHelper!
+      const primaryPeer = meshes[4].metrics().primaryHelper!
+      const standbyPeer = meshes[4].metrics().standbyHelper!
       assert.ok(primaryPeer && standbyPeer && primaryPeer !== standbyPeer)
 
       meshes[aliceIdx].sendVoice(Uint8Array.from([0xf8, 1, 2, 3]), 0, 1000)
@@ -505,9 +621,10 @@ describe('IC04 P2P mesh & assisted multiplayer voice chat', () => {
       const forgedPkt = encodeCallV4({ ...forgedHdr, payload: forgedCipher })[0]
       handlers.get(peers[4].canonical)?.(primaryPeer, forgedPkt)
 
-      // Alice now sends real seq 1 (dropped) and seq 2, then flushes signed origin commit via standby helper!
+      // Alice now sends real seq 1 (dropped) and seq 2, then flushes signed origin commit via disjoint helper!
       meshes[aliceIdx].sendVoice(Uint8Array.from([0xf8, 4, 5, 6]), 1, 1020)
       meshes[aliceIdx].sendVoice(Uint8Array.from([0xf8, 7, 8, 9]), 2, 1040)
+      await waitUntil(() => (received.get(4)?.length ?? 0) >= 3)
       meshes[aliceIdx].flushOriginCommit()
 
       await waitUntil(() => forgeries.some((f) => f.listener === 4 && f.helper === primaryPeer))

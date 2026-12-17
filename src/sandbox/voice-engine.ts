@@ -12,7 +12,9 @@ import {
 import { MAX_VOICE_BYTES, type SessionVoicePacket } from './session-voice.ts'
 
 const OPUS_CONFIG = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1 } as const
-const VOICE_BITRATE = 24000
+// 40 ms / 16 kbps speech Opus (25 pkt/s) halves packet rate vs 20 ms while keeping voice crisp.
+const VOICE_BITRATE = 16000
+const VOICE_FRAME_DURATION_US = 40000
 const MAX_ACTIVE_SPEAKERS = 8
 const SPEAKER_IDLE_MS = 5000
 const SPEAKING_BADGE_MS = 380
@@ -56,6 +58,8 @@ export interface SessionVoiceEngine {
   setSpeakEnabled(enabled: boolean): Promise<boolean>
   setMicMode(mode: MicMode): void
   setPttHeld(held: boolean): void
+  /** Reserve 40ms Opus frames under heavy gameplay bandwidth congestion; default 20ms. */
+  setLowBandwidthMode?(enabled: boolean): void
   receive(packet: SessionVoicePacket): void
   unlock(): void
   close(): void
@@ -98,6 +102,8 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
   let micWorklet: AudioWorkletNode | undefined
   let encoder: AudioEncoder | undefined
   let outboundStarting = false
+  let lowBandwidthMode = false
+  let supportsExtendedOpus = false
   let outSeq = 0
 
   // Inbound state
@@ -348,13 +354,16 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
       const baseConfig = { ...OPUS_CONFIG, bitrate: VOICE_BITRATE }
       const dtxConfig = {
         ...baseConfig,
-        opus: { signal: 'voice', usedtx: true, frameDuration: 20000 },
+        opus: { signal: 'voice', usedtx: true, frameDuration: VOICE_FRAME_DURATION_US },
       }
       if (!globalThis.AudioEncoder) {
         throw new Error('Voice chat needs a browser with Opus encoding.')
       }
       let encConfig: AudioEncoderConfig = dtxConfig
-      if (!(await AudioEncoder.isConfigSupported(dtxConfig).catch(() => ({ supported: false }))).supported) {
+      if ((await AudioEncoder.isConfigSupported(dtxConfig).catch(() => ({ supported: false }))).supported) {
+        supportsExtendedOpus = true
+      } else {
+        supportsExtendedOpus = false
         if (!(await AudioEncoder.isConfigSupported(baseConfig)).supported) {
           throw new Error('Voice chat needs a browser with Opus encoding.')
         }
@@ -544,6 +553,23 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         pttPeakRms = 0
       } else {
         pttReleasedAt = performance.now()
+      }
+    },
+
+    setLowBandwidthMode(enabled: boolean) {
+      if (closed || lowBandwidthMode === enabled) return
+      lowBandwidthMode = enabled
+      if (encoder && encoder.state === 'configured' && supportsExtendedOpus) {
+        try {
+          const reconfig = {
+            ...OPUS_CONFIG,
+            bitrate: enabled ? 12000 : VOICE_BITRATE,
+            opus: { signal: 'voice', usedtx: true, frameDuration: VOICE_FRAME_DURATION_US },
+          }
+          encoder.configure(reconfig)
+        } catch {
+          /* Keep active encoder config if dynamic reconfigure is unsupported. */
+        }
       }
     },
 

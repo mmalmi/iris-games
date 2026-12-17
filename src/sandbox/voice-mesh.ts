@@ -27,6 +27,8 @@ import {
   CTRL_CAP,
   CTRL_FWD_DEMAND,
   CTRL_FWD_SUB,
+  CTRL_HELPER_PING,
+  CTRL_HELPER_PONG,
   CTRL_KEY_ACK,
   CTRL_KEY_RELAY,
   CTRL_KEY_REQ,
@@ -34,18 +36,30 @@ import {
   CTRL_ORIGIN_COMMIT,
   CTRL_SENDER_KEY,
   CTRL_SUB,
+  MAX_VOICE_BUNDLE_BYTES,
+  MAX_VOICE_BUNDLE_FRAMES,
   MAX_VOICE_BYTES,
   VoiceRateLimiter,
+  decodeVoiceBundle,
   decodeVoiceControl,
+  encodeVoiceBundle,
   encodeVoiceControl,
+  isVoiceBundlePacket,
   isVoiceControlPacket,
   type SessionVoicePacket,
   type VoiceControlMessage,
 } from './session-voice.ts'
 
 export const MAX_VOICE_MESH_PEERS = 63
-const MAX_HELPER_CONCURRENT_SPEAKERS = 8
+export type VoiceCongestionLevel = 0 | 1 | 2
+const HELPER_SPEAKERS_BY_CONGESTION: readonly [number, number, number] = [4, 2, 1]
 const HELPER_SPEAKER_TTL_MS = 450
+const HELPER_PING_INTERVAL_MS = 1500
+const HELPER_LIVENESS_TIMEOUT_MS = 3500
+const MAX_HELPER_EGRESS_PKTS_PER_100MS = 120
+const MAX_ZERO_HELPER_DIRECT_TARGETS = 4
+const RECEIVER_TOP_N_SPEAKERS = 4
+const RECEIVER_ACTIVE_WINDOW_MS = 1500
 const KEY_REQ_COOLDOWN_MS = 500
 const COMMIT_FLUSH_MS = 450
 const COMMIT_FLUSH_BATCH = 24
@@ -53,7 +67,16 @@ const COMMIT_MAX_PER_SEC = 8
 const PENDING_DECRYPT_TTL_MS = 500
 const PENDING_DECRYPT_MAX_PER_SENDER = 4
 const ACTIVE_SPEAK_WINDOW_MS = 5000
-const TICK_INTERVAL_MS = 2000
+const TICK_INTERVAL_MS = 1500
+
+/** Quantize uplink into shared discrete tiers so all 64 peers converge on the exact same helper pool. */
+export function quantizeHelperUplinkKbps(uplinkKbps: number, mobile: boolean, isGameHost: boolean): number {
+  if (mobile) return 4_000
+  if (isGameHost) return 10_000
+  if (uplinkKbps >= 25_000) return 30_000
+  if (uplinkKbps >= 8_000) return 10_000
+  return 4_000
+}
 
 export function canonicalVoicePeer(addr: string): string {
   const clean = addr.trim().toLowerCase()
@@ -62,18 +85,33 @@ export function canonicalVoicePeer(addr: string): string {
   return ''
 }
 
+/** Dynamic helper pool size scaling with room size (4..8 helpers for 5..64 players). */
+export function voiceHelperPoolSize(totalPeers: number, availableHelpers: number): number {
+  if (totalPeers <= 4 || availableHelpers <= 0) return 0
+  const target = Math.max(4, Math.min(8, Math.ceil(totalPeers / 8)))
+  return Math.min(availableHelpers, target)
+}
+
 export interface SessionVoiceMeshMetrics {
   mode: CallTopologyMode
+  degradedZeroHelpers: boolean
   peerCount: number
   epoch: number
+  congestionLevel: VoiceCongestionLevel
+  maxHelperSpeakers: number
   eligibleHelpers: string[]
+  helperPool: string[]
   primaryHelper?: string
   standbyHelper?: string
   uploadedPackets: number
   uploadedBytes: number
+  forwardedPackets: number
+  bundledPackets: number
+  shedForwardedPackets: number
   receivedPackets: number
   originVerified: number
   originForged: number
+  helperFailovers: number
   forwarderStats: CallForwarderStats | null
 }
 
@@ -94,7 +132,7 @@ export interface SessionVoiceMeshOptions {
   onVoice: (packet: SessionVoicePacket) => void
   /** Called if a helper tampers with or injects forged frames caught by BIP-340 origin commitments. */
   onOriginForgery?: (senderPeer: string, helperPeer?: string) => void
-  /** Game hosts advertise lower helper priority so non-host foreground desktop peers absorb fan-out first. */
+  /** Game hosts avoid helper forwarding whenever any non-host foreground desktop peer is available. */
   isGameHost?: boolean
   mobile?: boolean
   background?: boolean
@@ -110,6 +148,12 @@ interface AdmittedVoicePeer {
   senderTag: number
   joinedAt: number
   heardDirect: boolean
+  capReceived: boolean
+  lastHeardAt: number
+  lastHelperPingAt: number
+  helperPingPendingSince: number
+  localAudioEnergy: number
+  lastAudioDecryptedAt: number
   wantAudio: boolean
   ackedKeyEpoch: number
   cachedWrapEpoch: number
@@ -123,6 +167,7 @@ interface AdmittedVoicePeer {
     direct: boolean
     mobile: boolean
     background: boolean
+    bundle: boolean
     uplinkKbps: number
     maxFanout: number
     rttMs: number
@@ -135,14 +180,27 @@ interface PendingDecryptFrame {
   frame: CallV4Frame
 }
 
+interface ListenerShardAssignment {
+  mode: CallTopologyMode
+  pool: string[]
+  /** Assigned downstream audio helper for a given listener (if non-pool leaf). */
+  primaryHelper?: string
+  /** Disjoint helper relaying signed BIP-340 origin commits for cross-verification. */
+  commitHelper?: string
+  /** Shards of non-pool listeners indexed by pool index (0..pool.length-1). */
+  shards: string[][]
+}
+
 /**
- * Pure-P2P scalable IC04 voice mesh + depth-2 sharded participant forwarding for Iris Games.
+ * Pure-P2P scalable IC04 voice mesh + balanced listener-sharded helper forwarding for Iris Games.
  *
  * - <= 4 players: 1-hop direct P2P WebRTC/FIPS mesh.
- * - 5..64 players: deterministic Rendezvous (HRW) sharding across up to 4 foreground desktop helpers.
- * - Per-epoch ChaCha20-Poly1305 SFrame E2EE with lazy key distribution and coalesced revocation.
- * - Standby-relayed compact binary BIP-340 Schnorr origin commits keep speaker upload O(1) (~44 kbps).
- * - Receiver-driven audio subscriptions: deafened clients receive zero voice packets.
+ * - 5..64 players: dynamically sized helper pool (4..8 non-host foreground desktops) with
+ *   balanced listener sharding so every helper serves strictly ~N/K listeners (<=15 at 64 players / 4 helpers).
+ * - Gameplay-first adaptive speaker cap: 4 -> 2 -> 1 simultaneous forwarded voices under congestion.
+ * - Game host excluded from assisted forwarding whenever any non-host foreground desktop exists.
+ * - Blind multi-speaker `IB01` encrypted frame bundling on helper -> listener cuts packet rate up to 4x.
+ * - Disjoint-helper BIP-340 Schnorr origin commits detect helper forgery and fail over cleanly.
  */
 export class SessionVoiceMesh {
   readonly roomId: string
@@ -174,14 +232,22 @@ export class SessionVoiceMesh {
   private readonly lastFwdSubSent = new Map<string, string>()
   private readonly lastFwdSubTags = new Map<string, Set<number>>()
   private readonly pendingDecrypt = new Map<string, PendingDecryptFrame[]>() // "senderTag:epoch" -> frames
+  private readonly pendingBundles = new Map<string, Uint8Array[]>() // dstPeer -> queued IC04 frames
+  private bundleFlushScheduled = false
+  private helperEgressWindowStart = 0
+  private helperEgressWindowCount = 0
+  private helperPingSeq = 0
+  private receiverSuppressedTags = new Set<number>()
+
   private cachedUploadTargets: string[] | null = null
-  private cachedRoutes = new Map<string, { mode: CallTopologyMode; primary?: string; standby?: string }>()
+  private cachedShard: ListenerShardAssignment | null = null
 
   private isGameHost: boolean
   private mobile: boolean
   private background: boolean
   private listenEnabled: boolean
   private localPeerId: number
+  private congestionLevel: VoiceCongestionLevel = 0
   private readonly uplinkKbps: number
   private readonly maxFanout: number
 
@@ -198,9 +264,13 @@ export class SessionVoiceMesh {
   // Metrics
   private uploadedPackets = 0
   private uploadedBytes = 0
+  private forwardedPackets = 0
+  private bundledPackets = 0
+  private shedForwardedPackets = 0
   private receivedPackets = 0
   private originVerified = 0
   private originForged = 0
+  private helperFailovers = 0
 
   constructor(options: SessionVoiceMeshOptions) {
     this.roomId = options.roomId
@@ -219,8 +289,11 @@ export class SessionVoiceMesh {
     this.background = options.background ?? false
     this.listenEnabled = options.listenEnabled ?? true
     this.localPeerId = options.localPeerId ?? 0
-    this.uplinkKbps =
-      options.uplinkKbps ?? (this.mobile ? 4_000 : this.isGameHost ? 15_000 : 30_000)
+    this.uplinkKbps = quantizeHelperUplinkKbps(
+      options.uplinkKbps ?? (this.mobile ? 4_000 : this.isGameHost ? 10_000 : 30_000),
+      this.mobile,
+      this.isGameHost,
+    )
     this.maxFanout = options.maxFanout ?? (this.mobile ? 0 : MAX_VOICE_MESH_PEERS)
 
     this.keyRing = new SenderKeyRing(this.roomTag)
@@ -234,7 +307,7 @@ export class SessionVoiceMesh {
     if (!this.mobile) {
       this.forwarder = new CallForwarder({
         roomTag: this.roomTag,
-        sendDatagram: (dst, payload) => this.sendDatagramFn(dst, payload),
+        sendDatagram: (dst, payload) => this.enqueueHelperForward(dst, payload),
         onUpstreamDemand: (senderTag, tracks) => {
           const sender = this.tagToPeer.get(senderTag >>> 0)
           if (sender && !this.closed) {
@@ -258,34 +331,187 @@ export class SessionVoiceMesh {
 
   private invalidateRoutingCache() {
     this.cachedUploadTargets = null
-    this.cachedRoutes.clear()
+    this.cachedShard = null
   }
 
-  private routeForSenderCached(peer: string, senderTag: number, now?: number) {
-    if (now === undefined) {
-      const hit = this.cachedRoutes.get(peer)
-      if (hit) return hit
-      const route = this.topology.routeForSender(peer, senderTag)
-      this.cachedRoutes.set(peer, route)
-      return route
+  private hasNonHostEligibleHelper(): boolean {
+    for (const entry of this.admitted.values()) {
+      if (
+        entry.peerId !== 0 &&
+        entry.remoteCap.direct &&
+        !entry.remoteCap.mobile &&
+        !entry.remoteCap.background &&
+        entry.remoteCap.maxFanout >= 2
+      ) {
+        return true
+      }
     }
-    const route = this.topology.routeForSender(peer, senderTag, now)
-    this.cachedRoutes.set(peer, route)
-    return route
+    return false
+  }
+
+  private maxHelperSpeakers(): number {
+    const base = HELPER_SPEAKERS_BY_CONGESTION[this.congestionLevel]
+    // Last-resort game host fallback caps even tighter to protect game tick budget.
+    return this.isGameHost ? Math.min(base, 2) : base
   }
 
   private localCapability(): PeerCapability {
     const directCount = this.getDirectPeers ? this.getDirectPeers().size : this.admitted.size
-    const canForward = !this.mobile && !this.background && this.maxFanout >= 2
+    // Game host avoids being drafted as an assisted voice helper whenever any non-host desktop exists.
+    const hostShouldYield = this.isGameHost && this.admitted.size >= 4 && this.hasNonHostEligibleHelper()
+    const canForward = !this.mobile && !this.background && !hostShouldYield && this.maxFanout >= 2
     return {
       peer: this.localPeer,
       direct: this.getDirectPeers ? directCount > 0 || this.admitted.size === 0 : true,
       rttMs: 20,
-      uplinkKbps: this.mobile ? 4_000 : this.isGameHost ? Math.min(this.uplinkKbps, 15_000) : this.uplinkKbps,
+      uplinkKbps: quantizeHelperUplinkKbps(this.uplinkKbps, this.mobile, this.isGameHost),
       mobile: this.mobile,
       background: this.background,
       maxFanout: canForward ? this.maxFanout : 0,
     }
+  }
+
+  /**
+   * Computes deterministic balanced listener sharding across the top K (4..8) helpers.
+   * Every non-pool listener is assigned to exactly one primary helper (strictly ~N/K listeners per helper)
+   * and receives cross-checked BIP-340 origin commits from a disjoint helper in the pool.
+   */
+  private computeSharding(now?: number): ListenerShardAssignment {
+    if (now === undefined && this.cachedShard) return this.cachedShard
+    const totalPeers = this.admitted.size + 1
+    const eligible = this.topology.eligibleHelpers(now)
+    const k = voiceHelperPoolSize(totalPeers, eligible.length)
+    if (totalPeers <= 4 || k === 0) {
+      const meshRes: ListenerShardAssignment = { mode: 'mesh', pool: [], shards: [] }
+      if (now === undefined) this.cachedShard = meshRes
+      return meshRes
+    }
+    const pool = eligible.slice(0, k)
+    const poolSet = new Set(pool)
+    const nonPool: string[] = []
+    if (!poolSet.has(this.localPeer)) nonPool.push(this.localPeer)
+    for (const peer of this.admitted.keys()) {
+      if (!poolSet.has(peer)) nonPool.push(peer)
+    }
+    nonPool.sort()
+
+    const shards: string[][] = Array.from({ length: pool.length }, () => [])
+    let primaryHelper: string | undefined
+    let commitHelper: string | undefined
+    for (let i = 0; i < nonPool.length; i++) {
+      const listener = nonPool[i]
+      const slot = i % pool.length
+      shards[slot].push(listener)
+      if (listener === this.localPeer) {
+        primaryHelper = pool[slot]
+        if (pool.length >= 2) {
+          commitHelper = pool[(slot + pool.length - 1) % pool.length]
+        }
+      }
+    }
+    const res: ListenerShardAssignment = {
+      mode: 'assisted',
+      pool,
+      primaryHelper,
+      commitHelper,
+      shards,
+    }
+    if (now === undefined) this.cachedShard = res
+    return res
+  }
+
+  private allowHelperEgress(now: number): boolean {
+    if (now - this.helperEgressWindowStart >= 100) {
+      this.helperEgressWindowStart = now
+      this.helperEgressWindowCount = 0
+    }
+    const budget =
+      this.congestionLevel === 2
+        ? Math.floor(MAX_HELPER_EGRESS_PKTS_PER_100MS / 4)
+        : this.congestionLevel === 1
+          ? Math.floor(MAX_HELPER_EGRESS_PKTS_PER_100MS / 2)
+          : MAX_HELPER_EGRESS_PKTS_PER_100MS
+    if (this.helperEgressWindowCount >= budget) {
+      this.shedForwardedPackets++
+      return false
+    }
+    this.helperEgressWindowCount++
+    return true
+  }
+
+  private enqueueHelperForward(dst: string, payload: Uint8Array): Promise<void> {
+    if (this.closed) return Promise.resolve()
+    const entry = this.admitted.get(dst)
+    // Bundle intact encrypted IC04 frames when targeting a bundle-capable listener.
+    if (entry?.remoteCap.bundle && isCallV4Packet(payload)) {
+      let q = this.pendingBundles.get(dst)
+      if (!q) {
+        q = []
+        this.pendingBundles.set(dst, q)
+      }
+      if (q.length >= MAX_VOICE_BUNDLE_FRAMES * 2) {
+        this.shedForwardedPackets++
+        return Promise.resolve()
+      }
+      q.push(payload)
+      if (!this.bundleFlushScheduled) {
+        this.bundleFlushScheduled = true
+        queueMicrotask(() => this.flushHelperBundles())
+      }
+      return Promise.resolve()
+    }
+    if (!this.allowHelperEgress(performance.now())) return Promise.resolve()
+    this.forwardedPackets++
+    return this.sendDatagramFn(dst, payload)
+  }
+
+  /** Flush queued multi-speaker frames per listener, bundling 2..8 frames into one `IB01` datagram. */
+  flushHelperBundles() {
+    this.bundleFlushScheduled = false
+    if (this.closed || this.pendingBundles.size === 0) {
+      this.pendingBundles.clear()
+      return
+    }
+    const now = performance.now()
+    for (const [dst, frames] of this.pendingBundles) {
+      let i = 0
+      while (i < frames.length) {
+        if (!this.allowHelperEgress(now)) {
+          this.shedForwardedPackets += frames.length - i - 1
+          break
+        }
+        if (frames.length - i === 1) {
+          this.forwardedPackets++
+          void this.sendDatagramFn(dst, frames[i]).catch(() => {})
+          i++
+          continue
+        }
+        let batchBytes = 5
+        let end = i
+        while (
+          end < frames.length &&
+          end - i < MAX_VOICE_BUNDLE_FRAMES &&
+          batchBytes + 2 + frames[end].byteLength <= MAX_VOICE_BUNDLE_BYTES
+        ) {
+          batchBytes += 2 + frames[end].byteLength
+          end++
+        }
+        if (end - i >= 2) {
+          const bundled = encodeVoiceBundle(frames.slice(i, end))
+          if (bundled) {
+            this.forwardedPackets++
+            this.bundledPackets++
+            void this.sendDatagramFn(dst, bundled).catch(() => {})
+            i = end
+            continue
+          }
+        }
+        this.forwardedPackets++
+        void this.sendDatagramFn(dst, frames[i]).catch(() => {})
+        i++
+      }
+    }
+    this.pendingBundles.clear()
   }
 
   private ensureTimer() {
@@ -300,21 +526,59 @@ export class SessionVoiceMesh {
     }
   }
 
-  metrics(): SessionVoiceMeshMetrics {
-    const route = this.topology.routeForSender(this.localPeer, this.localTag)
+  metrics(now?: number): SessionVoiceMeshMetrics {
+    const sharding = this.computeSharding(now)
+    const degradedZeroHelpers = this.admitted.size + 1 > 4 && sharding.pool.length === 0
     return {
-      mode: this.topology.mode(),
+      mode: sharding.mode,
+      degradedZeroHelpers,
       peerCount: this.admitted.size,
       epoch: this.keyRing.currentEpoch,
-      eligibleHelpers: this.topology.eligibleHelpers(),
-      primaryHelper: route.primary,
-      standbyHelper: route.standby,
+      congestionLevel: this.congestionLevel,
+      maxHelperSpeakers: this.maxHelperSpeakers(),
+      eligibleHelpers: this.topology.eligibleHelpers(now),
+      helperPool: sharding.pool,
+      primaryHelper: sharding.primaryHelper ?? sharding.pool[0],
+      standbyHelper: sharding.commitHelper ?? sharding.pool[1],
       uploadedPackets: this.uploadedPackets,
       uploadedBytes: this.uploadedBytes,
+      forwardedPackets: this.forwardedPackets,
+      bundledPackets: this.bundledPackets,
+      shedForwardedPackets: this.shedForwardedPackets,
       receivedPackets: this.receivedPackets,
       originVerified: this.originVerified,
       originForged: this.originForged,
+      helperFailovers: this.helperFailovers,
       forwarderStats: this.forwarder?.stats() ?? null,
+    }
+  }
+
+  /**
+   * Optional local E2EE audio energy report from the local decoder (zero cleartext VAD on wire).
+   * Helps receiver-driven top-4 speaker selection rank the loudest/clearest voices during overload.
+   */
+  reportLocalVoiceEnergy(peerId: number, energy: number, now = performance.now()) {
+    for (const entry of this.admitted.values()) {
+      if (entry.peerId === peerId) {
+        entry.localAudioEnergy = Math.max(0, energy)
+        entry.lastAudioDecryptedAt = now
+        break
+      }
+    }
+  }
+
+  /** Step concurrent forwarded speakers 4 -> 2 -> 1 under gameplay congestion before gameplay suffers. */
+  setCongestionLevel(level: VoiceCongestionLevel) {
+    if (this.closed || this.congestionLevel === level) return
+    this.congestionLevel = level
+    const cap = this.maxHelperSpeakers()
+    if (this.helperActiveSpeakers.size > cap) {
+      // Keep the most recently active speakers and shed the rest immediately.
+      const entries = [...this.helperActiveSpeakers.entries()].sort((a, b) => b[1] - a[1])
+      this.helperActiveSpeakers.clear()
+      for (let i = 0; i < Math.min(cap, entries.length); i++) {
+        this.helperActiveSpeakers.set(entries[i][0], entries[i][1])
+      }
     }
   }
 
@@ -344,6 +608,7 @@ export class SessionVoiceMesh {
     if (background) {
       this.forwarder?.clear()
       this.helperActiveSpeakers.clear()
+      this.pendingBundles.clear()
     }
     this.refreshTopology()
   }
@@ -371,6 +636,12 @@ export class SessionVoiceMesh {
       senderTag: tag,
       joinedAt: now,
       heardDirect: false,
+      capReceived: false,
+      lastHeardAt: now,
+      lastHelperPingAt: 0,
+      helperPingPendingSince: 0,
+      localAudioEnergy: 0,
+      lastAudioDecryptedAt: 0,
       wantAudio: true,
       ackedKeyEpoch: 0,
       cachedWrapEpoch: 0,
@@ -382,29 +653,40 @@ export class SessionVoiceMesh {
         direct: !this.getDirectPeers || this.getDirectPeers().has(peer),
         mobile: false,
         background: false,
-        uplinkKbps: 15_000,
-        maxFanout: MAX_VOICE_MESH_PEERS,
+        bundle: false,
+        uplinkKbps: peerId === 0 ? 10_000 : 30_000,
+        maxFanout: peerId === 0 ? 0 : MAX_VOICE_MESH_PEERS,
         rttMs: 20,
       },
     }
     this.admitted.set(peer, entry)
     this.tagToPeer.set(tag, peer)
     this.originVerifier.registerSender(tag, xOnly)
-    this.topology.updateCapability(this.localCapability())
     this.topology.updateCapability({
       peer,
       ...entry.remoteCap,
     })
+    const prevLocalFanout = this.localCapMaxFanout()
+    this.topology.updateCapability(this.localCapability())
     this.invalidateRoutingCache()
 
     this.ensureTimer()
-    this.sendControl(peer, this.capMessage())
+    if (this.isGameHost && this.localCapMaxFanout() !== prevLocalFanout) {
+      this.broadcastCapability()
+    } else {
+      this.sendControl(peer, this.capMessage())
+    }
     if (this.hasSpoken && !this.epochDirty) {
       this.sendSenderKeyTo(peer)
     }
     this.syncSubscriptions()
     this.dialPreferredDirect(now)
     return true
+  }
+
+  private lastAdvertisedFanout = -1
+  private localCapMaxFanout(): number {
+    return this.localCapability().maxFanout
   }
 
   removePeer(addr: string) {
@@ -418,6 +700,7 @@ export class SessionVoiceMesh {
     this.lastDirectSubSent.delete(peer)
     this.lastFwdSubSent.delete(peer)
     this.lastFwdSubTags.delete(peer)
+    this.pendingBundles.delete(peer)
     this.forwarder?.removeSubscriber(peer)
     this.helperActiveSpeakers.delete(entry.senderTag)
     this.fwdLimiter.drop(peer)
@@ -442,6 +725,7 @@ export class SessionVoiceMesh {
 
     if (this.admitted.size > 0) {
       this.topology.updateCapability(this.localCapability())
+      this.invalidateRoutingCache()
       this.syncSubscriptions(true)
       this.dialPreferredDirect(performance.now())
     } else {
@@ -449,12 +733,12 @@ export class SessionVoiceMesh {
     }
   }
 
-  refreshTopology() {
+  refreshTopology(now = performance.now()) {
     if (this.closed) return
     const directSet = this.getDirectPeers?.()
-    this.topology.updateCapability(this.localCapability())
     for (const entry of this.admitted.values()) {
-      const isDirect = directSet ? directSet.has(entry.peer) || entry.remoteCap.direct : entry.remoteCap.direct
+      // Never let stale remoteCap.direct keep a helper elected after local WebRTC disconnects!
+      const isDirect = directSet ? directSet.has(entry.peer) : entry.remoteCap.direct
       this.topology.updateCapability({
         peer: entry.peer,
         direct: isDirect,
@@ -465,15 +749,16 @@ export class SessionVoiceMesh {
         maxFanout: entry.remoteCap.maxFanout,
       })
     }
+    this.topology.updateCapability(this.localCapability())
     this.invalidateRoutingCache()
     this.broadcastCapability()
-    this.syncSubscriptions()
-    this.dialPreferredDirect(performance.now())
+    this.syncSubscriptions(false, now)
+    this.dialPreferredDirect(now)
   }
 
   /**
-   * Encrypt one Opus frame with current SFrame epoch key and upload in O(1) via assigned
-   * helper (assisted mode, >= 5 peers) or directly to listening peers (1-hop mesh, <= 4 peers).
+   * Encrypt one Opus frame with current SFrame epoch key and upload in O(K) via balanced
+   * helper pool (assisted mode, 5..64 peers) or directly to listening peers (1-hop mesh, <= 4 peers).
    */
   sendVoice(opusBytes: Uint8Array, _seq?: number, timestampMs = Date.now()): void {
     if (this.closed || !opusBytes || opusBytes.byteLength === 0 || opusBytes.byteLength > MAX_VOICE_BYTES) {
@@ -532,14 +817,31 @@ export class SessionVoiceMesh {
     const wire = encodeVoiceControl(this.roomTag, { type: CTRL_ORIGIN_COMMIT, commit })
     if (!wire) return
 
-    const route = this.topology.routeForSender(this.localPeer, this.localTag, now)
-    if (route.mode === 'assisted' && route.standby && this.admitted.has(route.standby)) {
-      // Send BIP-340 Schnorr-signed commit to standby helper (guaranteed !== primary)
-      // so speaker upload stays O(1) even in a 64-player room while catching primary forgery.
-      void this.sendDatagramFn(route.standby, wire).catch(() => {})
+    const sharding = this.computeSharding(now)
+    if (sharding.mode === 'assisted' && sharding.pool.length > 0) {
+      for (const helper of sharding.pool) {
+        if (helper !== this.localPeer && this.admitted.has(helper)) {
+          void this.sendDatagramFn(helper, wire).catch(() => {})
+        }
+      }
+      const myIdx = sharding.pool.indexOf(this.localPeer)
+      if (myIdx >= 0 && sharding.pool.length >= 2) {
+        const nextShard = sharding.shards[(myIdx + 1) % sharding.pool.length]
+        for (const dst of nextShard) {
+          if (this.admitted.has(dst)) {
+            void this.sendDatagramFn(dst, wire).catch(() => {})
+          }
+        }
+      } else if (sharding.pool.length === 1 && myIdx === 0) {
+        for (const dst of sharding.shards[0]) {
+          if (this.admitted.has(dst)) void this.sendDatagramFn(dst, wire).catch(() => {})
+        }
+      }
       return
     }
-    for (const peer of this.admitted.keys()) {
+    // 0-helper degraded mode in large rooms: send compact binary commits ONLY to bounded upload targets (never 63x!).
+    const commitTargets = this.admitted.size + 1 > 4 ? this.audioUploadTargets() : [...this.admitted.keys()]
+    for (const peer of commitTargets) {
       void this.sendDatagramFn(peer, wire).catch(() => {})
     }
   }
@@ -559,7 +861,6 @@ export class SessionVoiceMesh {
   }
 
   private rotateAndDistributeKey(now: number) {
-    // Flush any pending commit from the previous epoch so commit batches stay single-epoch.
     this.flushOriginCommit(now)
     this.epochDirty = false
     this.keyRing.rotateLocalEpoch()
@@ -573,46 +874,52 @@ export class SessionVoiceMesh {
 
   private audioUploadTargets(): string[] {
     if (this.cachedUploadTargets) return this.cachedUploadTargets
-    const targets = new Set<string>()
-    const route = this.routeForSenderCached(this.localPeer, this.localTag)
-
-    // Any helper actively demanding our audio track (receiver-driven).
+    const out: string[] = []
+    const seen = new Set<string>()
     for (const [helper, want] of this.forwarderDemand) {
-      if (want && this.admitted.has(helper)) targets.add(helper)
+      if (want && this.admitted.has(helper) && !seen.has(helper)) {
+        seen.add(helper)
+        out.push(helper)
+      }
     }
-    // Any peer directly subscribed to us (1-hop mesh or brief transition before assisted switch).
+    const sharding = this.computeSharding()
+    const degradedZeroHelpers = this.admitted.size + 1 > 4 && sharding.pool.length === 0
+    if (degradedZeroHelpers) {
+      // 0-helper guard: NEVER fall back to 63x full-mesh upload!
+      // Cap direct fan-out to top <= 4 listening peers (preferring recently heard/active peers).
+      const directCap = Math.min(MAX_ZERO_HELPER_DIRECT_TARGETS, this.maxHelperSpeakers())
+      const candidates = [...this.admitted.values()]
+        .filter((e) => e.wantAudio && !seen.has(e.peer))
+        .sort((a, b) => (b.lastAudioDecryptedAt - a.lastAudioDecryptedAt) || (a.peer < b.peer ? -1 : 1))
+      for (const entry of candidates) {
+        if (out.length >= directCap) break
+        seen.add(entry.peer)
+        out.push(entry.peer)
+      }
+      this.cachedUploadTargets = out
+      return out
+    }
     for (const entry of this.admitted.values()) {
-      if (entry.wantAudio) targets.add(entry.peer)
-    }
-
-    let result: string[]
-    // In assisted mode, once our primary helper is actively demanding audio, upload ONLY to
-    // demanded helpers + peers not routed via primary (strictly O(1) in steady state!).
-    if (route.mode === 'assisted' && route.primary && this.forwarderDemand.get(route.primary)) {
-      const out: string[] = []
-      for (const [helper, want] of this.forwarderDemand) {
-        if (want && this.admitted.has(helper)) out.push(helper)
+      if (entry.wantAudio && !seen.has(entry.peer)) {
+        seen.add(entry.peer)
+        out.push(entry.peer)
       }
-      // Keep direct delivery to any peer still subscribed directly (e.g. primary itself or peer mid-transition).
-      for (const entry of this.admitted.values()) {
-        if (entry.wantAudio && !out.includes(entry.peer)) out.push(entry.peer)
-      }
-      result = out
-    } else {
-      result = [...targets]
     }
-    this.cachedUploadTargets = result
-    return result
+    this.cachedUploadTargets = out
+    return out
   }
 
-  private capMessage(): VoiceControlMessage {
+  private capMessage(reply = false): VoiceControlMessage {
     const cap = this.localCapability()
+    this.lastAdvertisedFanout = cap.maxFanout
     return {
       type: CTRL_CAP,
       direct: cap.direct,
       mobile: cap.mobile,
       background: cap.background,
       listen: this.listenEnabled,
+      bundle: true,
+      ...(reply ? { reply: true } : {}),
       uplinkKbps: cap.uplinkKbps,
       maxFanout: cap.maxFanout,
       rttMs: cap.rttMs,
@@ -632,7 +939,7 @@ export class SessionVoiceMesh {
   private fallbackHelperPeer(): string | undefined {
     if (this.isGameHost) return undefined
     for (const entry of this.admitted.values()) {
-      if (entry.peerId === 0 && entry.heardDirect && entry.remoteCap.maxFanout >= 2) {
+      if (entry.peerId === 0 && entry.heardDirect) {
         return entry.peer
       }
     }
@@ -683,25 +990,68 @@ export class SessionVoiceMesh {
     if (wire) void this.sendDatagramFn(dst, wire).catch(() => {})
   }
 
-  private syncSubscriptions(force = false) {
+  /**
+   * Receiver-driven top-N speaker overload filter computed strictly from local decrypted E2EE activity
+   * (zero cleartext VAD bits on the wire). Returns set of active noisy tags to suppress when > topN shout at once.
+   */
+  private computeSuppressedLoudSpeakers(now: number): Set<number> {
+    const cap = Math.min(RECEIVER_TOP_N_SPEAKERS, this.maxHelperSpeakers())
+    const active: AdmittedVoicePeer[] = []
+    for (const entry of this.admitted.values()) {
+      if (entry.lastAudioDecryptedAt > 0 && now - entry.lastAudioDecryptedAt <= RECEIVER_ACTIVE_WINDOW_MS) {
+        active.push(entry)
+      }
+    }
+    const suppressed = new Set<number>()
+    if (active.length <= cap) return suppressed
+    active.sort((a, b) => {
+      if (b.localAudioEnergy !== a.localAudioEnergy) return b.localAudioEnergy - a.localAudioEnergy
+      if (b.lastAudioDecryptedAt !== a.lastAudioDecryptedAt) return b.lastAudioDecryptedAt - a.lastAudioDecryptedAt
+      return a.senderTag - b.senderTag
+    })
+    for (let i = cap; i < active.length; i++) {
+      suppressed.add(active[i].senderTag)
+    }
+    return suppressed
+  }
+
+  private syncSubscriptions(force = false, now = performance.now()) {
     if (this.closed) return
     const byHelper = new Map<string, number[]>()
-
+    const sharding = this.computeSharding(now)
+    const isSelfPoolHelper = sharding.mode === 'assisted' && sharding.pool.includes(this.localPeer)
+    const degradedZeroHelpers = this.admitted.size + 1 > 4 && sharding.pool.length === 0
     const fallback = this.fallbackHelperPeer()
+    this.receiverSuppressedTags = this.computeSuppressedLoudSpeakers(now)
+
+    // In 0-helper degraded mode, subscribe directly to at most MAX_ZERO_HELPER_DIRECT_TARGETS active peers.
+    const allowedDegradedDirect = new Set<string>()
+    if (degradedZeroHelpers && this.listenEnabled) {
+      const cap = Math.min(MAX_ZERO_HELPER_DIRECT_TARGETS, this.maxHelperSpeakers())
+      const ranked = [...this.admitted.values()].sort(
+        (a, b) => (b.lastAudioDecryptedAt - a.lastAudioDecryptedAt) || (a.peer < b.peer ? -1 : 1),
+      )
+      for (const e of ranked.slice(0, cap)) allowedDegradedDirect.add(e.peer)
+    }
+
     for (const entry of this.admitted.values()) {
-      const route = this.topology.routeForSender(entry.peer, entry.senderTag)
+      const suppressed = this.receiverSuppressedTags.has(entry.senderTag)
       let helper: string | undefined
       if (
         this.listenEnabled &&
-        route.mode === 'assisted' &&
-        route.primary &&
-        route.primary !== this.localPeer &&
-        route.primary !== entry.peer &&
-        this.admitted.has(route.primary)
+        !suppressed &&
+        sharding.mode === 'assisted' &&
+        !isSelfPoolHelper &&
+        sharding.primaryHelper &&
+        sharding.primaryHelper !== entry.peer &&
+        this.admitted.has(sharding.primaryHelper)
       ) {
-        helper = route.primary
+        helper = sharding.primaryHelper
       } else if (
         this.listenEnabled &&
+        !suppressed &&
+        sharding.mode === 'mesh' &&
+        !degradedZeroHelpers &&
         !entry.heardDirect &&
         fallback &&
         fallback !== entry.peer
@@ -722,7 +1072,10 @@ export class SessionVoiceMesh {
           this.sendControl(entry.peer, { type: CTRL_SUB, wantAudio: false })
         }
       } else {
-        const want = this.listenEnabled
+        const want =
+          this.listenEnabled &&
+          !suppressed &&
+          (!degradedZeroHelpers || allowedDegradedDirect.has(entry.peer))
         const key = want ? 'direct:1' : 'direct:0'
         if (force || this.lastDirectSubSent.get(entry.peer) !== key) {
           this.lastDirectSubSent.set(entry.peer, key)
@@ -752,7 +1105,7 @@ export class SessionVoiceMesh {
     }
   }
 
-  /** Lightweight O(helpers) periodic refresh (<=4 packets in assisted mode) instead of O(N) blasts. */
+  /** Lightweight O(helpers) refresh (1 helper packet for a leaf in assisted mode!). */
   private refreshActiveSubscriptions() {
     if (this.closed || !this.listenEnabled) return
     for (const [helper, tagSet] of this.lastFwdSubTags) {
@@ -769,11 +1122,10 @@ export class SessionVoiceMesh {
 
   private dialPreferredDirect(now: number) {
     if (this.closed || !this.tryDirect || this.admitted.size === 0) return
-    const mode = this.topology.mode(now)
+    const sharding = this.computeSharding(now)
     const directSet = this.getDirectPeers?.()
 
-    if (mode === 'mesh' && this.admitted.size <= 3) {
-      // <= 4 total players: full 1-hop direct P2P WebRTC mesh.
+    if (sharding.mode === 'mesh' && this.admitted.size <= 3) {
       for (const entry of this.admitted.values()) {
         if (directSet?.has(entry.peer)) continue
         if (this.localPeer < entry.peer || now - entry.joinedAt >= 2000) {
@@ -783,24 +1135,20 @@ export class SessionVoiceMesh {
       return
     }
 
-    // >= 5 players: dial ONLY top-5 helpers (top-4 + 5th fallback when a top-4 helper speaks), never all 63 peers.
-    const helpers = this.topology.eligibleHelpers(now).filter((p) => p !== this.localPeer).slice(0, 5)
-    if (helpers.length > 0) {
-      for (const helper of helpers) {
-        if (directSet?.has(helper) || !this.admitted.has(helper)) continue
-        const isSelfHelper = this.topology.eligibleHelpers(now).slice(0, 5).includes(this.localPeer)
-        if (!isSelfHelper || this.localPeer < helper) {
-          this.tryDirect(helper)
-        }
+    // Assisted mode: a leaf dials its primary + disjoint commit helper (and full pool only when speaking).
+    const targets = new Set<string>()
+    if (sharding.primaryHelper) targets.add(sharding.primaryHelper)
+    if (sharding.commitHelper) targets.add(sharding.commitHelper)
+    if (this.hasSpoken || sharding.pool.includes(this.localPeer)) {
+      for (const h of sharding.pool) {
+        if (h !== this.localPeer) targets.add(h)
       }
-      return
     }
-
-    // NAT bootstrap fallback: 0 direct helpers yet in a >= 5 player room — probe only the 4 lowest peers.
-    const bootstrap = [...this.admitted.keys()].sort().slice(0, 4)
-    for (const peer of bootstrap) {
-      if (!directSet?.has(peer) && this.localPeer < peer) {
-        this.tryDirect(peer)
+    const isSelfHelper = sharding.pool.includes(this.localPeer)
+    for (const helper of targets) {
+      if (directSet?.has(helper) || !this.admitted.has(helper)) continue
+      if (!isSelfHelper || this.localPeer < helper) {
+        this.tryDirect(helper)
       }
     }
   }
@@ -813,40 +1161,47 @@ export class SessionVoiceMesh {
     for (const [tag, seenAt] of this.helperActiveSpeakers) {
       if (now - seenAt > HELPER_SPEAKER_TTL_MS) this.helperActiveSpeakers.delete(tag)
     }
-    if (this.helperActiveSpeakers.size >= MAX_HELPER_CONCURRENT_SPEAKERS) return false
+    if (this.helperActiveSpeakers.size >= this.maxHelperSpeakers()) return false
     this.helperActiveSpeakers.set(senderTag, now)
     return true
   }
 
-  private onDatagram(fromPeer: string, payload: Uint8Array) {
+  private onDatagram(fromPeer: string, payload: Uint8Array, now = performance.now()) {
     const admitted = this.admitted.get(fromPeer)
     if (!admitted) return
+    admitted.lastHeardAt = now
+    admitted.helperPingPendingSince = 0
     if (!admitted.heardDirect) {
       admitted.heardDirect = true
-      this.syncSubscriptions()
+      this.syncSubscriptions(false, now)
     }
 
+    if (isVoiceBundlePacket(payload)) {
+      const frames = decodeVoiceBundle(payload)
+      if (!frames) return
+      for (const framePkt of frames) {
+        if (isCallV4Packet(framePkt)) this.handleMediaDatagram(fromPeer, framePkt, now)
+      }
+      return
+    }
     if (isCallV4Packet(payload)) {
-      this.handleMediaDatagram(fromPeer, payload)
+      this.handleMediaDatagram(fromPeer, payload, now)
       return
     }
     if (!isVoiceControlPacket(payload)) return
     const msg = decodeVoiceControl(payload, this.roomTag)
     if (!msg) return
-    this.handleControl(fromPeer, admitted, msg, payload)
+    this.handleControl(fromPeer, admitted, msg, payload, now)
   }
 
-  private handleMediaDatagram(fromPeer: string, payload: Uint8Array) {
+  private handleMediaDatagram(fromPeer: string, payload: Uint8Array, now = performance.now()) {
     const header = peekCallV4Header(payload)
     if (!header || !roomTagsEqual(header.roomTag, this.roomTag)) return
     if ((header.flags & FLAG_ENCRYPTED) === 0 || header.trackId !== TRACK_AUDIO) return
 
-    const now = performance.now()
     const senderTag = header.senderTag >>> 0
 
-    // 1. Blind depth-2 forwarding when this desktop peer acts as an active helper.
-    // Only check forwarder rate/speaker limits when this packet is actually a direct ingress
-    // from the sender with active downstream subscribers on our forwarder.
+    // 1. Blind depth-2 forwarding when this foreground desktop peer acts as an active helper.
     if (
       this.forwarder &&
       !this.background &&
@@ -865,7 +1220,7 @@ export class SessionVoiceMesh {
     const senderEntry = this.admitted.get(senderPeer)
     if (!senderEntry) return
 
-    if (fromPeer !== senderPeer && !this.isAuthorizedForwarder(fromPeer, senderTag, senderPeer)) {
+    if (fromPeer !== senderPeer && !this.isAuthorizedForwarder(fromPeer, senderTag)) {
       return
     }
     if (!this.rxLimiter.allow(senderPeer, now)) return
@@ -925,6 +1280,10 @@ export class SessionVoiceMesh {
     if (!this.receiver.acceptVerified(frame)) return
 
     senderEntry.lastMediaVia = fromPeer
+    const now = performance.now()
+    senderEntry.lastAudioDecryptedAt = now
+    // Local E2EE byte-energy heuristic (never leaves device / zero cleartext VAD on wire).
+    senderEntry.localAudioEnergy = senderEntry.localAudioEnergy * 0.7 + plaintext.byteLength * 0.3
     this.originVerifier.observeFrame(frame, frame.payload, fromPeer)
     this.receivedPackets++
     this.onVoice({
@@ -935,11 +1294,11 @@ export class SessionVoiceMesh {
     })
   }
 
-  private isAuthorizedForwarder(fromPeer: string, senderTag: number, senderPeer: string): boolean {
+  private isAuthorizedForwarder(fromPeer: string, senderTag: number): boolean {
     const subscribed = this.lastFwdSubTags.get(fromPeer)
     if (subscribed?.has(senderTag)) return true
-    const route = this.routeForSenderCached(senderPeer, senderTag)
-    return route.primary === fromPeer || route.standby === fromPeer
+    const sharding = this.computeSharding()
+    return fromPeer === sharding.primaryHelper || sharding.pool.includes(fromPeer)
   }
 
   private handleControl(
@@ -947,23 +1306,35 @@ export class SessionVoiceMesh {
     entry: AdmittedVoicePeer,
     msg: VoiceControlMessage,
     rawPayload: Uint8Array,
+    now = performance.now(),
   ) {
-    const now = performance.now()
     switch (msg.type) {
       case CTRL_CAP: {
+        const wasFirstCap = !entry.capReceived
+        entry.capReceived = true
         const directSet = this.getDirectPeers?.()
         entry.remoteCap = {
-          direct: msg.direct || (directSet ? directSet.has(fromPeer) : false),
+          // When getDirectPeers is provided, local WebRTC connectivity is authoritative (no stale direct!).
+          direct: directSet ? directSet.has(fromPeer) : msg.direct,
           mobile: msg.mobile,
           background: msg.background,
-          uplinkKbps: Math.min(100_000, msg.uplinkKbps),
+          bundle: Boolean(msg.bundle),
+          uplinkKbps: quantizeHelperUplinkKbps(msg.uplinkKbps, msg.mobile, msg.peerId === 0),
           maxFanout: Math.min(MAX_VOICE_MESH_PEERS, msg.maxFanout),
-          rttMs: Math.max(1, Math.min(2000, msg.rttMs)),
+          rttMs: 20,
         }
         if (!msg.listen) entry.wantAudio = false
         this.topology.updateCapability({ peer: fromPeer, ...entry.remoteCap })
+        const prevFanout = this.lastAdvertisedFanout
+        const localCap = this.localCapability()
+        this.topology.updateCapability(localCap)
         this.invalidateRoutingCache()
-        this.syncSubscriptions()
+        if (this.isGameHost && localCap.maxFanout !== prevFanout) {
+          this.broadcastCapability()
+        } else if (wasFirstCap && !msg.reply) {
+          this.sendControl(fromPeer, this.capMessage(true))
+        }
+        this.syncSubscriptions(false, now)
         this.dialPreferredDirect(now)
         break
       }
@@ -1034,9 +1405,6 @@ export class SessionVoiceMesh {
         }
         if (++senderEntry.commitWindowCount > COMMIT_MAX_PER_SEC) return
 
-        // If we are the standby helper receiving directly from the sender, verify Schnorr signature
-        // before relaying the signed commit to all other admitted peers.
-        const route = this.topology.routeForSender(senderPeer, senderTag, now)
         const verdict = this.originVerifier.verifyCommit(msg.commit)
         if (verdict.invalidSignature) return
 
@@ -1053,9 +1421,16 @@ export class SessionVoiceMesh {
           this.onOriginForgery?.(senderPeer, badHelper)
         }
 
-        if (fromPeer === senderPeer && route.mode === 'assisted' && route.standby === this.localPeer && !this.background) {
-          for (const dst of this.admitted.keys()) {
-            if (dst !== senderPeer) {
+        // If we are helper H_i in the pool receiving directly from senderPeer, relay the verified
+        // BIP-340 commit ONLY to Shard((i + 1) % K) — balanced O(N/K) and disjoint from audio helper!
+        const sharding = this.computeSharding(now)
+        const myIdx = sharding.pool.indexOf(this.localPeer)
+        if (fromPeer === senderPeer && sharding.mode === 'assisted' && myIdx >= 0 && !this.background) {
+          const targetShard = sharding.pool.length >= 2
+            ? sharding.shards[(myIdx + 1) % sharding.pool.length]
+            : sharding.shards[0]
+          for (const dst of targetShard) {
+            if (dst !== senderPeer && this.admitted.has(dst)) {
               void this.sendDatagramFn(dst, rawPayload).catch(() => {})
             }
           }
@@ -1066,11 +1441,19 @@ export class SessionVoiceMesh {
         this.removePeer(fromPeer)
         break
       }
+      case CTRL_HELPER_PING: {
+        this.sendControl(fromPeer, { type: CTRL_HELPER_PONG, seq: msg.seq })
+        break
+      }
+      case CTRL_HELPER_PONG: {
+        entry.lastHeardAt = now
+        entry.helperPingPendingSince = 0
+        break
+      }
       case CTRL_KEY_RELAY: {
         const otherPeer = canonicalVoicePeer(bytesToHex(msg.peerXOnly))
         const otherEntry = this.admitted.get(otherPeer)
         if (!otherEntry || otherPeer === this.localPeer) return
-        // Try unwrapping first (we are the recipient receiving a relayed key from sender=otherPeer).
         const secret = unwrapSenderKey(
           this.identity.secretKey,
           otherPeer,
@@ -1083,7 +1466,6 @@ export class SessionVoiceMesh {
           this.drainPendingDecrypt(otherEntry, msg.epoch, now)
           return
         }
-        // Otherwise we are the blind helper relaying sender=fromPeer's encrypted key to target=otherPeer.
         if (this.forwarder && !this.background && !this.mobile && otherPeer !== fromPeer) {
           this.sendControl(otherPeer, {
             type: CTRL_KEY_RELAY,
@@ -1097,28 +1479,104 @@ export class SessionVoiceMesh {
     }
   }
 
-  private tick() {
+  /**
+   * Probes active helpers (primary audio helper + disjoint standby/commit helper) every 1.5s.
+   * Any silent helper that fails to answer within 3.5s (or loses local direct WebRTC) is marked
+   * unhealthy immediately for fast ~3.5s failover (covering both 1-helper and multi-helper drops).
+   */
+  private probeHelperLiveness(now: number): boolean {
+    const sharding = this.computeSharding(now)
+    if (sharding.mode !== 'assisted' || sharding.pool.length === 0) return false
+    const directSet = this.getDirectPeers?.()
+    const watched = new Set<string>()
+    if (sharding.primaryHelper) watched.add(sharding.primaryHelper)
+    if (sharding.commitHelper) watched.add(sharding.commitHelper)
+    // Active speakers also watch the helper pool they upload to!
+    if (this.hasSpoken && now - this.lastSpokeAt <= ACTIVE_SPEAK_WINDOW_MS) {
+      for (const h of sharding.pool) {
+        if (h !== this.localPeer) watched.add(h)
+      }
+    }
+
+    let failedOver = false
+    for (const helper of watched) {
+      const entry = this.admitted.get(helper)
+      if (!entry) continue
+      // 1. Immediate local WebRTC disconnect failover (never wait for stale remoteCap.direct).
+      if (directSet && !directSet.has(helper)) {
+        entry.remoteCap.direct = false
+        this.topology.updateCapability({ peer: helper, ...entry.remoteCap })
+        this.topology.markHelperUnhealthy(helper, now)
+        this.forwarderDemand.delete(helper)
+        this.helperFailovers++
+        failedOver = true
+        continue
+      }
+      // 2. Fast ~3.5s silent-helper timeout (e.g. frozen tab / blackholed NAT / crashed peer).
+      if (
+        entry.helperPingPendingSince > 0 &&
+        now - entry.helperPingPendingSince >= HELPER_LIVENESS_TIMEOUT_MS
+      ) {
+        entry.helperPingPendingSince = 0
+        this.topology.markHelperUnhealthy(helper, now)
+        this.forwarderDemand.delete(helper)
+        this.helperFailovers++
+        failedOver = true
+        continue
+      }
+      // 3. Send compact 17-byte liveness ping if helper has been quiet >= 1.5s.
+      if (
+        now - entry.lastHeardAt >= HELPER_PING_INTERVAL_MS &&
+        now - entry.lastHelperPingAt >= HELPER_PING_INTERVAL_MS
+      ) {
+        entry.lastHelperPingAt = now
+        if (entry.helperPingPendingSince === 0) entry.helperPingPendingSince = now
+        this.sendControl(helper, { type: CTRL_HELPER_PING, seq: ++this.helperPingSeq >>> 0 })
+      }
+    }
+    if (failedOver) {
+      this.invalidateRoutingCache()
+      this.syncSubscriptions(true, now)
+      this.dialPreferredDirect(now)
+    }
+    return failedOver
+  }
+
+  /** Periodic self-heal + helper liveness tick (runs every 1.5s; callable directly in deterministic tests). */
+  tick(now = performance.now()) {
     if (this.closed || this.admitted.size === 0) return
     this.tickCount++
-    const now = performance.now()
 
-    // Flush any remaining pending origin commitments after speaker goes silent.
+    // 1. Fast silent-helper failover (~3.5s) on active primary & standby/commit helpers.
+    this.probeHelperLiveness(now)
+
+    // 2. Receiver-driven top-4 speaker overload reconciliation (zero cleartext VAD on wire).
+    const nextSuppressed = this.computeSuppressedLoudSpeakers(now)
+    let suppressedChanged = nextSuppressed.size !== this.receiverSuppressedTags.size
+    if (!suppressedChanged) {
+      for (const t of nextSuppressed) {
+        if (!this.receiverSuppressedTags.has(t)) { suppressedChanged = true; break }
+      }
+    }
+    if (suppressedChanged) {
+      this.syncSubscriptions(false, now)
+    }
+
     if (this.originSigner.pendingCount > 0 && now - this.lastCommitFlushAt >= COMMIT_FLUSH_MS) {
       this.flushOriginCommit(now)
     }
 
-    // Expire stale buffered decrypt frames.
     for (const [key, list] of this.pendingDecrypt) {
       while (list.length && now - list[0].at > PENDING_DECRYPT_TTL_MS) list.shift()
       if (list.length === 0) this.pendingDecrypt.delete(key)
     }
 
-    // Refresh active helper subscriptions (<=4 packets in assisted mode) and upstream demand every 4s,
-    // and send a lightweight capability keepalive every 12s (~16x lower idle control chatter at 64 players).
-    if (this.tickCount % 2 === 0) {
+    // Refresh active helper subscription (1 packet per leaf in assisted mode!) every ~4.5s,
+    // and send capability keepalive every ~12s.
+    if (this.tickCount % 3 === 0) {
       this.topology.updateCapability(this.localCapability())
       this.invalidateRoutingCache()
-      if (this.tickCount % 6 === 0) {
+      if (this.tickCount % 8 === 0) {
         this.broadcastCapability()
       }
       this.refreshActiveSubscriptions()
@@ -1143,6 +1601,7 @@ export class SessionVoiceMesh {
 
   close() {
     if (this.closed) return
+    this.flushHelperBundles()
     this.flushOriginCommit()
     const leaveWire = encodeVoiceControl(this.roomTag, { type: CTRL_LEAVE })
     if (leaveWire) {
@@ -1161,10 +1620,12 @@ export class SessionVoiceMesh {
     this.lastFwdSubSent.clear()
     this.lastFwdSubTags.clear()
     this.pendingDecrypt.clear()
+    this.pendingBundles.clear()
     this.helperActiveSpeakers.clear()
     this.fwdLimiter.clear()
     this.rxLimiter.clear()
     this.forwarder?.clear()
     this.keyRing.clear()
+    this.invalidateRoutingCache()
   }
 }
