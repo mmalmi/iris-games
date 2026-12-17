@@ -18,7 +18,7 @@
   import { readSavedViewer } from '../publisher-directory'
   import CopyLabel from '../CopyLabel.svelte'
   import Icon from '../Icon.svelte'
-  import OverlayAlerts from '../OverlayAlerts.svelte'
+  import OverlayAlerts, { type StreamHudMessage } from '../OverlayAlerts.svelte'
   import ProgressBar from '../ProgressBar.svelte'
   import Publisher from '../Publisher.svelte'
   import StableLabel, { type StableLabelState } from '../StableLabel.svelte'
@@ -403,6 +403,8 @@
     }
   }
   let streaming = false
+  let showStreamChatOverlay = true
+  let streamChatMessages: StreamHudMessage[] = []
   let audioStream: MediaStream | undefined
   let muted = false
   let failure = ''
@@ -2092,7 +2094,9 @@
   function handleStreamChat({ pubkey, text }: { pubkey: string; text: string }) {
     watchPublishers([pubkey])
     void fetchPublisherContext([pubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(() => {})
-    alertsRef?.pushToast({ kind: 'stream', pubkey, body: text })
+    if (!showStreamChatOverlay) {
+      alertsRef?.pushToast({ kind: 'stream', pubkey, body: text })
+    }
   }
 
   function openNetModal(tab: 'host' | 'world' | 'sessions' = 'host') {
@@ -4793,6 +4797,8 @@
         bind:streaming
         bind:viewers={streamViewers}
         bind:unread={streamUnread}
+        bind:showChatOverlay={showStreamChatOverlay}
+        bind:chatMessages={streamChatMessages}
         disabled={minimized}
         onChat={handleStreamChat}
         onFocusStream={() => {
@@ -4828,6 +4834,8 @@
       {streaming}
       viewers={streamViewers}
       {streamUnread}
+      streamChatOverlay={showStreamChatOverlay}
+      {streamChatMessages}
       chatUnread={unread}
       pendingFriendRequests={incomingFriendRequests.size}
       notice={noticeText}
@@ -4841,6 +4849,10 @@
       {voicePermissionPending}
       onOpenOverlay={openOverlay}
       onOpenLive={() => liveRef?.open()}
+      onOpenLiveChat={() => liveRef?.openChat()}
+      onCloseStreamChat={() => {
+        showStreamChatOverlay = false
+      }}
       onOpenChat={() => social?.show('chat')}
       onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
       onOpenFriendRequest={() => openOverlay()}

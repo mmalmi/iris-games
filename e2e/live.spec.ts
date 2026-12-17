@@ -198,6 +198,7 @@ for (const [visibility, game] of [
         expect(privateStream ? isFipsPeerId(peer) : isHashtreeStreamId(peer)).toBe(true)
         await button(page, 'Close').click()
         await expect(page.getByTestId('overlay-live-pill')).toBeVisible()
+        await expect(page.getByTestId('stream-hud-chat')).toBeVisible()
         const viewer = await guest.newPage()
         viewer.on('pageerror', (error) => failures.push(error.message))
         if (!privateStream) {
@@ -244,6 +245,21 @@ for (const [visibility, game] of [
         }
         await button(viewer, 'React ❤️').click()
         await expect(button(page, 'React ❤️')).toContainText('1')
+        // Closing the stream dialog shows recent stream chat live in the overlay by default,
+        // and the close button dismisses it cleanly (re-toggleable from the Stream dialog).
+        await button(page, 'Close').click()
+        const streamHud = page.getByTestId('stream-hud-chat')
+        await expect(streamHud).toBeVisible()
+        await expect(streamHud.getByTestId('stream-hud-chat-line').first()).toContainText(message)
+        if (process.env.CAPTURE_SHOTS && !privateStream) {
+          await page.screenshot({ path: `${process.env.CAPTURE_SHOTS}/stream-hud-chat-overlay.png` })
+        }
+        await page.getByTestId('stream-hud-chat-close').click()
+        await expect(streamHud).toBeHidden()
+        await page.keyboard.press('Shift+t')
+        const overlayToggle = page.getByRole('checkbox', { name: 'Show chat in overlay' })
+        await expect(overlayToggle).not.toBeChecked()
+        await overlayToggle.check()
         await button(page, 'End stream').click()
         await expect(viewer.getByText('Stream ended', { exact: true })).toBeVisible()
         const events = () => [...relay.events.values()]

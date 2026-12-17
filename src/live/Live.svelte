@@ -23,6 +23,7 @@
     syncIndicatorMicMode,
   } from '../media-devices'
   import type { Session, Row } from './session'
+  import type { StreamHudMessage } from '../OverlayAlerts.svelte'
   import { isHashtreeBroadcast, type Broadcast } from './links'
   export let game = ''
   export let watch: Broadcast | undefined = undefined
@@ -33,6 +34,8 @@
   export let streaming = false
   export let viewers = 0
   export let unread = false
+  export let showChatOverlay = true
+  export let chatMessages: StreamHudMessage[] = []
   export let disabled = false
   export let showLabel = false
   export let onChat: ((msg: { pubkey: string; text: string }) => void) | undefined = undefined
@@ -67,6 +70,17 @@
   $: syncIndicatorMicMode(micMode)
   $: micLive = micEnabled && (micMode === 'open' || $mediaIndicator.pttHeld)
   $: streaming = !!session || busy
+  $: chatMessages = session
+    ? rows.slice(-8).map((row) => ({
+        id: row.id,
+        pubkey: row.pubkey,
+        text: row.text,
+        mine: row.pubkey === session!.me,
+        isHost: row.pubkey === session!.room.host,
+        tipSats: row.tip?.amountSats,
+        anonymous: row.tip?.anonymous,
+      }))
+    : []
   $: session?.setAudio(audio)
   $: session?.setMic(micStream, micLive)
   $: session?.setMicLive(micLive)
@@ -214,6 +228,8 @@
     identify = false
     listed = false
     saveReplay = false
+    showChatOverlay = true
+    chatMessages = []
   }
   onDestroy(() => stop())
   async function start() {
@@ -412,6 +428,9 @@
             ? 'Public · Saving stream'
             : 'Public'} · Close this panel to play.
       </p>
+      <label class="choice"
+        ><input type="checkbox" bind:checked={showChatOverlay} />Show chat in overlay</label
+      >
       <div class="media-bar" role="group" aria-label="Stream media">
         <button
           type="button"
