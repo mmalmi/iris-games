@@ -141,6 +141,7 @@ pub struct Player {
     loader: lazy::Loader,
     extra_storage: BTreeMap<[u8; 32], Vec<u8>>,
     extra_storage_bytes: usize,
+    storage_write_sink: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     permissions: GamePermissions,
     engine: Option<Runtime>,
     save_path: PathBuf,
@@ -320,6 +321,7 @@ impl Player {
             loader: lazy::Loader::default(),
             extra_storage: BTreeMap::new(),
             extra_storage_bytes: 0,
+            storage_write_sink: None,
             permissions,
             engine: None,
             save_path,
@@ -494,6 +496,14 @@ impl Player {
         }
     }
 
+    /// Attach a non-blocking background sink for `IO_OP_STORAGE_WRITE` blobs (e.g.
+    /// opt-in server gameplay trajectory recording). Enables `storage_write` permission
+    /// and forwards chunks via `try_send` so host ticks never stall and RAM stays bounded.
+    pub fn enable_storage_write_sink(&mut self, tx: std::sync::mpsc::SyncSender<Vec<u8>>) {
+        self.permissions.storage_write = true;
+        self.storage_write_sink = Some(tx);
+    }
+
     fn handle_io_out(&mut self, io_out: &[u8]) -> Result<()> {
         let Some(engine) = self.engine.as_mut() else {
             return Ok(());
@@ -639,6 +649,11 @@ impl Player {
                     }
                     use sha2::{Digest, Sha256};
                     let hash: [u8; 32] = Sha256::digest(payload).into();
+                    if let Some(sink) = &self.storage_write_sink {
+                        let _ = sink.try_send(payload.to_vec());
+                        push_io_response(&mut responses, cap, req_id, IO_STATUS_OK, op, &hash);
+                        continue;
+                    }
                     if !self.extra_storage.contains_key(&hash) {
                         if self.extra_storage_bytes + payload.len() > DEFAULT_EXTRA_QUOTA_BYTES {
                             push_io_response(&mut responses, cap, req_id, IO_STATUS_QUOTA, op, &[]);
@@ -1238,6 +1253,46 @@ mod tests {
         let invite3 = p3.status().expect("fresh host").invite;
         assert_ne!(invite3, invite1);
         p3.stop_host()?;
+        Ok(())
+    }
+
+    #[test]
+    fn storage_write_sink_forwards_nonblocking_without_growing_memory() -> Result<()> {
+        let saves = tempfile::tempdir()?;
+        let module = guest(
+            r#"(i32.store (i32.const 112) (i32.const 2560))
+               (i32.store (i32.const 116) (i32.const 256))"#,
+            "",
+            "",
+        );
+        let pkg = Package::from_files(BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"SinkTest","objective":"Test"}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module),
+        ]))?;
+        let mut player = Player::new(pkg, saves.path(), "")?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+        player.enable_storage_write_sink(tx);
+
+        // Build one IO_OP_STORAGE_WRITE frame carrying "QTRJ1234"
+        let payload = b"QTRJ1234";
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&IO_OP_STORAGE_WRITE.to_le_bytes());
+        frame.extend_from_slice(&0u16.to_le_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+
+        // Send 4 frames into a channel of capacity 2: must NEVER block and must NOT grow extra_storage!
+        for _ in 0..4 {
+            player.handle_io_out(&frame)?;
+        }
+        assert_eq!(player.extra_storage_bytes, 0);
+        assert_eq!(rx.try_recv().unwrap(), payload);
+        assert_eq!(rx.try_recv().unwrap(), payload);
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 }

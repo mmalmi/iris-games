@@ -15,14 +15,16 @@ use iris_games::{
     package::Package,
 };
 use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TICK_INTERVAL: Duration = Duration::from_micros(16_667);
 const SAVE_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 const STATUS_LOG_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
+const DEFAULT_RECORD_MAX_MB: u64 = 512;
 
 const KEY_DOWN_LO: u32 = 1 << 17;
 const KEY_RIGHT_LO: u32 = 1 << 19;
@@ -36,6 +38,8 @@ struct ParsedHostConfig {
     mode: Option<String>,
     game_link: Option<String>,
     max_players: Option<u16>,
+    record_dir: Option<PathBuf>,
+    record_max_mb: Option<u64>,
     has_game_spectate: bool,
 }
 
@@ -111,6 +115,12 @@ fn parse_host_config(text: &str) -> ParsedHostConfig {
                     out.max_players = Some(n.clamp(2, 64));
                 }
             }
+            "record_dir" => out.record_dir = Some(PathBuf::from(val)),
+            "record_max_mb" => {
+                if let Ok(n) = val.parse::<u64>() {
+                    out.record_max_mb = Some(n.clamp(1, 65_536));
+                }
+            }
             "spectate" | "host_spectate" | "dedicated" => {
                 out.has_game_spectate = true;
             }
@@ -127,6 +137,8 @@ struct Args {
     mode: String,
     game_link: Option<String>,
     max_players: Option<u16>,
+    record_dir: Option<PathBuf>,
+    record_max_mb: u64,
     config_path: Option<PathBuf>,
     config_bytes: Option<Vec<u8>>,
     quake_spectate: bool,
@@ -140,6 +152,8 @@ fn parse_args() -> Result<Args> {
     let mut mode: Option<String> = None;
     let mut game_link: Option<String> = None;
     let mut max_players: Option<u16> = None;
+    let mut record_dir: Option<PathBuf> = None;
+    let mut record_max_mb: Option<u64> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut quake_spectate = false;
     let mut max_frames: Option<u64> = None;
@@ -196,6 +210,20 @@ fn parse_args() -> Result<Args> {
                 let n: u16 = raw.parse().context("Invalid --max-players value")?;
                 max_players = Some(n.clamp(2, 64));
             }
+            "--record-dir" => {
+                record_dir = Some(PathBuf::from(
+                    it.next().context("Missing value for --record-dir")?,
+                ));
+            }
+            "--record-max-mb" => {
+                let raw = it
+                    .next()
+                    .context("Missing value for --record-max-mb")?
+                    .to_string_lossy()
+                    .into_owned();
+                let n: u64 = raw.parse().context("Invalid --record-max-mb value")?;
+                record_max_mb = Some(n.clamp(1, 65_536));
+            }
             "--quake-spectate" => {
                 quake_spectate = true;
             }
@@ -209,7 +237,7 @@ fn parse_args() -> Result<Args> {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: iris-games-host [--config <FILE>] --package <DIR> --saves <DIR> [--package-id <ID>] [--mode host|host-open] [--max-players <N>] [--game-link <URL>] [--quake-spectate] [--max-frames <N>]"
+                    "Usage: iris-games-host [--config <FILE>] --package <DIR> --saves <DIR> [--package-id <ID>] [--mode host|host-open] [--max-players <N>] [--game-link <URL>] [--record-dir <DIR>] [--record-max-mb <N>] [--quake-spectate] [--max-frames <N>]"
                 );
                 std::process::exit(0);
             }
@@ -246,6 +274,12 @@ fn parse_args() -> Result<Args> {
         if max_players.is_none() {
             max_players = parsed.max_players;
         }
+        if record_dir.is_none() {
+            record_dir = parsed.record_dir;
+        }
+        if record_max_mb.is_none() {
+            record_max_mb = parsed.record_max_mb;
+        }
         cfg_has_spectate = parsed.has_game_spectate;
         config_bytes = Some(raw.into_bytes());
     }
@@ -262,12 +296,87 @@ fn parse_args() -> Result<Args> {
         mode,
         game_link,
         max_players,
+        record_dir,
+        record_max_mb: record_max_mb.unwrap_or(DEFAULT_RECORD_MAX_MB),
         config_path,
         config_bytes,
         // Avoid double-toggling spectate when server config already specifies it.
         quake_spectate: quake_spectate && !cfg_has_spectate,
         max_frames,
     })
+}
+
+fn existing_dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn spawn_record_writer(
+    dir: PathBuf,
+    cap_bytes: u64,
+) -> Result<(mpsc::SyncSender<Vec<u8>>, std::thread::JoinHandle<()>)> {
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("Could not create record dir {}", dir.display()))?;
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
+    let handle = std::thread::Builder::new()
+        .name("record-writer".into())
+        .spawn(move || {
+            let mut total_bytes = existing_dir_bytes(&dir);
+            let mut chunks: u64 = 0;
+            let mut cap_warned = false;
+            while let Ok(blob) = rx.recv() {
+                let len = blob.len() as u64;
+                if total_bytes.saturating_add(len) > cap_bytes {
+                    if !cap_warned {
+                        cap_warned = true;
+                        eprintln!(
+                            "iris-games-host: recording cap reached ({} / {} bytes) in {}; skipping further writes",
+                            total_bytes,
+                            cap_bytes,
+                            dir.display()
+                        );
+                    }
+                    continue;
+                }
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let ext = if blob.starts_with(b"QTRJ") {
+                    "qtrj"
+                } else {
+                    "bin"
+                };
+                chunks += 1;
+                let tmp = dir.join(format!(".tmp-{now_ms}-{chunks:05}.{ext}"));
+                let final_path = dir.join(format!("{now_ms}-{chunks:05}.{ext}"));
+                if let Err(err) = std::fs::write(&tmp, &blob)
+                    .and_then(|()| std::fs::rename(&tmp, &final_path))
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    eprintln!("iris-games-host: recording write failed: {err}");
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(len);
+                if chunks == 1 || chunks % 10 == 0 {
+                    eprintln!(
+                        "iris-games-host: recorded chunk #{chunks} ({len} B, total {:.1} MiB / {:.0} MiB) -> {}",
+                        total_bytes as f64 / (1024.0 * 1024.0),
+                        cap_bytes as f64 / (1024.0 * 1024.0),
+                        final_path.display()
+                    );
+                }
+            }
+        })
+        .context("Could not spawn record-writer thread")?;
+    Ok((tx, handle))
 }
 
 fn write_u32(buf: &mut [u8; 128], offset: usize, value: u32) {
@@ -300,6 +409,19 @@ fn main() -> Result<()> {
     if let Some(limit) = args.max_players {
         let _ = player.set_max_players(limit);
     }
+    let record_writer = if let Some(ref dir) = args.record_dir {
+        let cap_bytes = args.record_max_mb.saturating_mul(1024 * 1024);
+        let (tx, handle) = spawn_record_writer(dir.clone(), cap_bytes)?;
+        player.enable_storage_write_sink(tx);
+        eprintln!(
+            "iris-games-host: async recording sink enabled dir={} cap_mb={}",
+            dir.display(),
+            args.record_max_mb
+        );
+        Some(handle)
+    } else {
+        None
+    };
     let mut frame = Frame::default();
 
     // Optional legacy Quake Dedicated Server (Spectating) toggle sequence when no server config sets `spectate`:
@@ -414,6 +536,10 @@ fn main() -> Result<()> {
         }
     }
 
+    drop(player);
+    if let Some(handle) = record_writer {
+        let _ = handle.join();
+    }
     Ok(())
 }
 
@@ -432,6 +558,8 @@ mod tests {
             spectate 1
             bot_minplayers 5
             bot_skill 1
+            record_dir /var/lib/iris-games-host/recordings
+            record_max_mb 256
         "#;
         let parsed = parse_host_config(cfg);
         assert_eq!(parsed.mode.as_deref(), Some("host-open"));
@@ -440,6 +568,30 @@ mod tests {
             parsed.game_link.as_deref(),
             Some("https://games.iris.to/npub1585q/quake/play")
         );
+        assert_eq!(
+            parsed.record_dir,
+            Some(PathBuf::from("/var/lib/iris-games-host/recordings"))
+        );
+        assert_eq!(parsed.record_max_mb, Some(256));
         assert!(parsed.has_game_spectate);
+    }
+
+    #[test]
+    fn record_writer_persists_qtrj_chunks_and_enforces_disk_cap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (tx, handle) = spawn_record_writer(dir.path().to_path_buf(), 20)?;
+        tx.send(b"QTRJ12345678".to_vec()).unwrap(); // 12 B -> ok
+        tx.send(b"QTRJabcdefgh".to_vec()).unwrap(); // +12 B = 24 B > 20 B cap -> skipped
+        drop(tx);
+        handle.join().unwrap();
+
+        let files: Vec<PathBuf> = std::fs::read_dir(dir.path())?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].extension().and_then(|s| s.to_str()), Some("qtrj"));
+        assert_eq!(std::fs::read(&files[0])?, b"QTRJ12345678");
+        Ok(())
     }
 }
