@@ -1,22 +1,24 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
+  import { SHARED_LOGIN_REMOTE_SIGNER_PERMISSIONS } from '@iris/identity/sharedLogin'
   import AccountSwitcher, { type AccountSwitcherAccount } from '@iris/svelte-ui/AccountSwitcher.svelte'
   import Avatar from '@iris/svelte-ui/Avatar.svelte'
   import Name from '@iris/svelte-ui/Name.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import { getProfileDisplayName, getProfileName } from '@iris/svelte-ui/profile'
-  import { iris, supported, type Account } from './accounts'
+  import { iris, normalizeSecretKeyInput, supported, type Account } from './accounts'
   import { gamesOrigin } from './entries'
   import { fetchPublisherContext, publisherDirectory, watchPublishers } from './publisher-directory'
 
   interface Props {
     current?: Account
     select: (account: Account) => void
+    onSignOut?: () => void | Promise<void>
     back: () => void
     allowGuestEdit?: boolean
   }
 
-  let { current, select, back, allowGuestEdit = true }: Props = $props()
+  let { current, select, onSignOut, back, allowGuestEdit = true }: Props = $props()
 
   // Route external profile pictures through Iris imgproxy only (matches CSP img-src).
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
@@ -33,7 +35,7 @@
   let extensionAvailable = $state(false)
   const controller = new AbortController()
   const { signal } = controller
-  const signupRequestId = crypto.randomUUID()
+  let signupRequestId = ''
   onDestroy(() => controller.abort())
   onMount(() => {
     if (supported) void refresh()
@@ -45,6 +47,13 @@
     return undefined
   }
 
+  function removeConfirmMessage(account: Account): string {
+    if (!account.method || account.method === 'nsec') {
+      return 'Remove this profile from Iris Login in this browser? Make sure your secret key is backed up first.'
+    }
+    return 'Remove this profile from Iris Login in this browser?'
+  }
+
   const switcherAccounts = $derived<AccountSwitcherAccount[]>(
     profiles.map((p) => {
       const profile = $publisherDirectory.profiles.get(p.pubkey) ?? null
@@ -54,7 +63,10 @@
         badge: accountBadge(p.method),
         avatarKey: p.pubkey,
         current: p.pubkey === current?.pubkey,
-        removable: false,
+        removable: true,
+        removeConfirmMessage: removeConfirmMessage(p),
+        manageHref: iris.getBackupUrl(p.npub),
+        manageLabel: !p.method || p.method === 'nsec' ? 'Backup' : 'Manage',
       }
     }),
   )
@@ -79,16 +91,21 @@
     }
   }
 
-  async function run(action: () => Promise<Account | null | undefined>) {
-    if (busy) return
+  async function run(action: () => Promise<Account | null | undefined>): Promise<boolean> {
+    if (busy) return false
     busy = true
     error = keyError = ''
     try {
       const account = await action()
       if (account === null) throw new Error()
-      if (account && !signal.aborted) select(account)
+      if (account && !signal.aborted) {
+        select(account)
+        return true
+      }
+      return false
     } catch {
       error = 'Could not sign in. Please try again.'
+      return false
     } finally {
       busy = false
     }
@@ -109,21 +126,53 @@
   }
   async function remote() {
     const { requestBrowserSigner } = await import('@iris/identity/browserSigner')
-    const session = await requestBrowserSigner({ name: 'Iris Games', signal })
+    const session = await requestBrowserSigner({
+      name: 'Iris Games',
+      permissions: SHARED_LOGIN_REMOTE_SIGNER_PERMISSIONS,
+      signal,
+    })
     if (session) return iris.importRemoteSigner(session, { signal })
   }
-  async function importKey(value: string) {
-    if (busy) return
+  async function importKey(value: string): Promise<boolean> {
+    if (busy) return false
     error = ''
-    key = ''
-    if (!value.trim().startsWith('nsec1')) {
-      keyError = 'Enter a secret key starting with nsec1.'
-      return
+    keyError = ''
+    const normalized = normalizeSecretKeyInput(value)
+    if (!normalized) {
+      keyError = 'Enter a secret key (nsec1… or 64-character hex).'
+      return false
     }
-    await run(() => iris.importNsec(value.trim(), { signal }))
+    const ok = await run(() => iris.importNsec(normalized, { signal }))
+    if (ok) {
+      key = ''
+      return true
+    }
     if (error) {
       keyError = 'Check your secret key and try again.'
       error = ''
+    }
+    return false
+  }
+  async function handleRemove(item: AccountSwitcherAccount) {
+    if (busy) return
+    error = ''
+    const wasActive = item.id === current?.pubkey
+    let removed = false
+    try {
+      removed = await iris.removeAccount(item.id, { signal })
+    } catch {
+      removed = false
+    }
+    if (!removed) {
+      if (!signal.aborted) error = 'Could not remove this profile. Please try again.'
+      return
+    }
+    if (wasActive) {
+      await iris.signOut({ localOnly: true }).catch(() => {})
+      if (!signal.aborted) await onSignOut?.()
+    }
+    if (!signal.aborted) {
+      await refresh()
     }
   }
 </script>
@@ -142,7 +191,16 @@
     <form
       onsubmit={(e) => {
         e.preventDefault()
-        void run(() => iris.createAccount({ name: name.trim(), signupRequestId, signal }))
+        const requestId = signupRequestId || (signupRequestId = crypto.randomUUID())
+        void run(async () => {
+          const created = await iris.createAccount({ name: name.trim(), signupRequestId: requestId, signal })
+          if (created) {
+            signupRequestId = ''
+            creating = false
+            name = ''
+          }
+          return created
+        })
       }}
     >
       <label
@@ -170,14 +228,22 @@
     <fieldset disabled={busy}>
       <AccountSwitcher
         accounts={switcherAccounts}
+        confirmRemove={true}
         onSelect={(p) => choose(p.id)}
+        onRemove={handleRemove}
         onCreateProfile={() => {
           creating = true
+          signupRequestId = crypto.randomUUID()
+          name = ''
           error = keyError = key = ''
         }}
         {extensionAvailable}
-        onExtensionLogin={() => run(() => iris.registerExtension(undefined, { signal }))}
-        onRemoteSignerLogin={() => run(remote)}
+        onExtensionLogin={() => {
+          void run(() => iris.registerExtension(undefined, { signal }))
+        }}
+        onRemoteSignerLogin={() => {
+          void run(remote)
+        }}
         actionError={error}
         addFormCollapsible
         addToggleLabel="Sign in with a key"
@@ -275,9 +341,6 @@
   .account :global(.account-list:empty),
   .account :global(.account-row-actions:empty) {
     display: none;
-  }
-  .account :global(.account-row) {
-    grid-template-columns: minmax(0, 1fr);
   }
   .account :global(.account-row-avatar) {
     width: 32px;

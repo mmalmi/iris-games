@@ -102,6 +102,9 @@
           account = next
           close()
         }}
+        onSignOut={() => {
+          account = undefined
+        }}
         back={close}
         allowGuestEdit={false}
       />

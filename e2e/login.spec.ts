@@ -362,3 +362,65 @@ test('sign-in resolves Nostr profile names with extension badge and View profile
   await expect.poll(() => new URL(page.url()).pathname).toBe(`/${extNpub}`)
   expect(activity.unexpected).toEqual([])
 })
+
+test('hex secret key import preserves invalid input, links backup, and removes profiles only after confirmation', async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  const { generateSecretKey, getPublicKey } = await import('nostr-tools/pure')
+  const { npubEncode } = await import('nostr-tools/nip19')
+  const activity = await offlineOrigins(context, baseURL!)
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const sk = generateSecretKey()
+  const hexKey = Buffer.from(sk).toString('hex')
+  const npub = npubEncode(getPublicKey(sk))
+
+  await page.goto(catalog)
+  await button('Sign in').click()
+  await button('Create profile').click()
+  await page.getByLabel('What’s your name?').fill('First')
+  await button('Create profile').click()
+  await expect(button('Your profile')).toBeVisible()
+
+  await button('Your profile').click()
+  await button('Sign in with a key').click()
+  const keyInput = page.getByLabel('Secret key', { exact: true })
+  await keyInput.fill('not-a-valid-key')
+  await page.getByRole('dialog').getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(keyInput).toHaveValue('not-a-valid-key')
+  await expect(page.getByRole('dialog')).toContainText(/64-character hex/i)
+
+  await keyInput.fill(hexKey)
+  await page.getByRole('dialog').getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(button('Your profile')).toBeVisible()
+
+  await button('Your profile').click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).not.toContainText(/nostr/i)
+  const backupLinks = dialog.getByRole('link', { name: 'Backup', exact: true })
+  await expect(backupLinks).toHaveCount(2)
+  await expect(dialog.locator(`a[href="${login}/#backup=${encodeURIComponent(npub)}"]`)).toBeVisible()
+
+  // Remove inactive "First" profile with inline confirmation
+  const firstRow = dialog.getByTestId('account-item').filter({ hasText: 'First' })
+  await firstRow.getByTestId('remove-account').click()
+  await expect(firstRow.getByTestId('confirm-remove-account')).toBeVisible()
+  await firstRow.getByTestId('cancel-remove-account').click()
+  await expect(firstRow).toBeVisible()
+
+  await firstRow.getByTestId('remove-account').click()
+  await firstRow.getByTestId('confirm-remove-account').click()
+  await expect(dialog.getByTestId('account-item')).toHaveCount(1)
+  await expect(dialog.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible()
+
+  // Remove active profile signs out cleanly
+  const activeRow = dialog.getByTestId('account-item').first()
+  await activeRow.getByTestId('remove-account').click()
+  await activeRow.getByTestId('confirm-remove-account').click()
+  await expect(dialog.getByTestId('account-item')).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: 'Sign out', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(button('Sign in')).toBeVisible()
+  expect(activity.unexpected).toEqual([])
+})

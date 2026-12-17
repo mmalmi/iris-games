@@ -271,6 +271,10 @@
             if (standaloneLogin) close()
             else show('friends')
           }}
+          onSignOut={() => {
+            account = undefined
+            editingProfile = false
+          }}
           back={() => (standaloneLogin ? close() : show('friends'))}
           allowGuestEdit={false}
         />
