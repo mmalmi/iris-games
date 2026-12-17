@@ -65,7 +65,6 @@
     type CommentSort,
   } from './comments'
   import { profileHref } from './entries'
-  import { acknowledgePublicLike, needsPublicLikeConfirm } from './game-likes'
   import { publishPublicNostr, subscribePublicNostr } from './nostr-bus'
   import { resolveBrowserSigner } from './presence'
   import {
@@ -85,6 +84,7 @@
     version?: string
     releaseId?: string
     viewer: string | null
+    viewerName?: string
     onOpenProfile?: (pubkey: string, fallbackName?: string) => void
     onSignIn?: () => void
   }
@@ -95,6 +95,7 @@
     version = '',
     releaseId = '',
     viewer,
+    viewerName = '',
     onOpenProfile,
     onSignIn,
   }: Props = $props()
@@ -133,20 +134,8 @@
   let replyDraft = $state('')
   let posting = $state(false)
   let likingIds = $state.raw<Set<string>>(new Set())
-  let pendingConfirmComment = $state<ParsedComment | null>(null)
-  let confirmDialog = $state<HTMLDialogElement | undefined>(undefined)
   let error = $state('')
   const ownReactionTime = new Map<string, number>()
-
-  $effect(() => {
-    if (!pendingConfirmComment || !confirmDialog) return
-    if (!confirmDialog.open) confirmDialog.showModal()
-  })
-
-  function closeConfirmDialog() {
-    pendingConfirmComment = null
-    if (confirmDialog?.open) confirmDialog.close()
-  }
 
   function syncFromBucket(key: string) {
     const bucket = readBucket(key)
@@ -289,8 +278,9 @@
 
   // Watch and fetch profiles ONLY for visible, in-graph comment authors (never for filtered spam).
   const visibleAuthorKey = $derived.by(() => {
-    const authors = [...new Set(visibleComments.map((c) => c.pubkey))].sort()
-    return authors.join(',')
+    const authors = new Set(visibleComments.map((c) => c.pubkey))
+    if (viewer) authors.add(viewer)
+    return [...authors].sort().join(',')
   })
   $effect(() => {
     if (!visibleAuthorKey) return
@@ -455,17 +445,6 @@
     )
   })
 
-  const viewerHasLikedAnyComment = $derived.by(() => {
-    for (const summary of likeMap.values()) {
-      if (summary.likedByViewer) return true
-    }
-    return false
-  })
-
-  $effect(() => {
-    if (viewer && viewerHasLikedAnyComment) acknowledgePublicLike(viewer)
-  })
-
   const threads = $derived.by(() => {
     const dir = $publisherDirectory
     const gameAuthor = anchor?.pubkey
@@ -504,7 +483,7 @@
     try {
       const signer = await resolveBrowserSigner(viewer)
       if (!signer) {
-        throw new Error('Sign in with Nostr to comment.')
+        throw new Error('Sign in to comment.')
       }
       const draftEvent = buildCommentDraft(anchor, text, parent, parent ? '' : version)
       const signed = await signer.signEvent(draftEvent)
@@ -535,26 +514,6 @@
     }
   }
 
-  function handleLikeClick(comment: ParsedComment) {
-    if (!viewer) {
-      onSignIn?.()
-      return
-    }
-    const alreadyLiked = Boolean(likeMap.get(comment.id)?.likedByViewer)
-    if (!alreadyLiked && needsPublicLikeConfirm(viewer, viewerHasLikedAnyComment)) {
-      pendingConfirmComment = comment
-      return
-    }
-    void toggleLike(comment)
-  }
-
-  function confirmCommentLike() {
-    const target = pendingConfirmComment
-    if (viewer) acknowledgePublicLike(viewer)
-    closeConfirmDialog()
-    if (target) void toggleLike(target)
-  }
-
   async function toggleLike(comment: ParsedComment) {
     if (!viewer) {
       onSignIn?.()
@@ -571,7 +530,7 @@
     try {
       const signer = await resolveBrowserSigner(viewer)
       if (!signer) {
-        throw new Error('Sign in with Nostr to like comments.')
+        throw new Error('Sign in to like comments.')
       }
       const summary = likeMap.get(comment.id)
       if (summary?.likedByViewer && summary.viewerReactions.length > 0) {
@@ -605,7 +564,6 @@
           throw new Error('No relay accepted the like. Try again in a moment.')
         }
         ownReactionTime.set(reactKey, signed.created_at)
-        acknowledgePublicLike(viewer)
         const parsed = parseCommentLike(signed)
         if (parsed) {
           mutateBucket(key, (bucket) => {
@@ -647,10 +605,10 @@
     aria-label={liked
       ? `Unlike comment${count ? ` (${count})` : ''}`
       : `Like comment${count ? ` (${count})` : ''}`}
-    title={liked ? 'Remove public like' : 'Public Nostr like'}
+    title={liked ? 'Remove public like' : 'Public like'}
     disabled={busy}
     data-testid={`comment-like-${comment.id}`}
-    onclick={() => handleLikeClick(comment)}
+    onclick={() => toggleLike(comment)}
   >
     <Icon name={liked ? 'saved' : 'heart'} size={14} />
     {#if count > 0}<span class="like-count">{count}</span>{/if}
@@ -711,7 +669,15 @@
           onkeydown={(e) => handleComposerKey(e, draft)}
         ></textarea>
         <div class="composer-bar">
-          <span class="composer-hint">Public Nostr comment</span>
+          <div class="composer-author" data-testid="comment-composer-author">
+            <Publisher
+              pubkey={viewer}
+              profile={$publisherDirectory.profiles.get(viewer)}
+              fallback={viewerName}
+              own
+              size={22}
+            />
+          </div>
           <button type="submit" class="post-btn" disabled={posting || !draft.trim()}>
             {posting ? 'Posting…' : 'Comment'}
           </button>
@@ -885,37 +851,6 @@
       </ul>
     {/if}
   </section>
-
-  {#if pendingConfirmComment}
-    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
-    <dialog
-      class="confirm-dialog"
-      bind:this={confirmDialog}
-      onclick={(e) => {
-        if (e.target === confirmDialog) closeConfirmDialog()
-      }}
-      oncancel={(e) => {
-        e.preventDefault()
-        closeConfirmDialog()
-      }}
-      aria-label="Likes are public on Nostr"
-      data-testid="public-like-confirm"
-    >
-      <div class="confirm-head">
-        <h3>Likes are public on Nostr</h3>
-        <button type="button" class="confirm-close" aria-label="Close" onclick={closeConfirmDialog}>
-          <Icon name="close" size={16} />
-        </button>
-      </div>
-      <p class="confirm-body">
-        Your like is published as a signed public Nostr event visible to others.
-      </p>
-      <div class="confirm-actions">
-        <button type="button" class="cancel-btn" onclick={closeConfirmDialog}>Cancel</button>
-        <button type="button" class="post-btn" onclick={confirmCommentLike}>Like publicly</button>
-      </div>
-    </dialog>
-  {/if}
 {/if}
 
 <style>
@@ -1060,11 +995,15 @@
   .reply-bar {
     justify-content: flex-end;
   }
-  .composer-hint {
-    font-size: 12.5px;
-    color: #8f94b8;
+  .composer-author {
+    min-width: 0;
+    padding: 3px 4px 3px 0;
+    color: var(--soft);
+    font-size: 13.5px;
+    --pub-ring: #15172b;
   }
   .post-btn {
+    flex: none;
     height: 34px;
     padding: 0 16px;
     background: var(--lime);
@@ -1228,58 +1167,6 @@
     clip: rect(0, 0, 0, 0);
     white-space: nowrap;
     border: 0;
-  }
-  .confirm-dialog {
-    box-sizing: border-box;
-    background: #14162d;
-    border: 1px solid #ffffff24;
-    border-radius: 22px;
-    color: #fff;
-    width: min(385px, 90vw);
-    margin: clamp(16px, 12dvh, 96px) auto auto;
-    padding: 20px 22px;
-    font: inherit;
-  }
-  .confirm-dialog::backdrop {
-    background: #03041ab8;
-    backdrop-filter: blur(8px);
-  }
-  .confirm-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-  .confirm-head h3 {
-    margin: 0;
-    font-size: 19px;
-    letter-spacing: -0.02em;
-  }
-  .confirm-close {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    border: 0;
-    background: #ffffff0b;
-    color: #fff;
-    cursor: pointer;
-  }
-  .confirm-close:hover {
-    background: #ffffff1a;
-  }
-  .confirm-body {
-    margin: 14px 0 18px;
-    color: #d7d9ee;
-    font-size: 14.5px;
-    line-height: 1.5;
-  }
-  .confirm-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
   }
   @media (max-width: 640px) {
     .comments-panel {

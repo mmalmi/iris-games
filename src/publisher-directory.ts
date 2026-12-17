@@ -701,7 +701,7 @@ export async function prepareHostSocialGraph(
     return () => ({ allowed: true })
   }
   if (!isHexPubkey(hostPubkey)) {
-    throw Error('Sign in with Nostr to host a social-graph session.')
+    throw Error('Sign in to host a social-graph session.')
   }
   setViewer(hostPubkey)
   let loaded = await ensureGraph()

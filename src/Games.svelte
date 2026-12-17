@@ -993,6 +993,7 @@
           address={listingAddress}
           game={activeListingGame}
           viewer={activeViewer}
+          viewerName={account?.name ?? pendingAccount?.name ?? ''}
           {saved}
           play={playLocal}
           onResumeGame={resumeGame}

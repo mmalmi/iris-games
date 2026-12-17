@@ -92,9 +92,7 @@
   import { coverStyle, formatGameTitle, mergeStoreGames, type StoreGame } from './store-catalog'
   import { formatDuration, formatLastPlayed } from './playtime'
   import {
-    acknowledgePublicLike,
     gameLikes,
-    needsPublicLikeConfirm,
     toggleGameLike,
     watchGameLikes,
   } from './game-likes'
@@ -120,6 +118,7 @@
     address: ListingAddress | null
     game: StoreGame | undefined
     viewer: string | null
+    viewerName?: string
     saved: readonly string[]
     play: Launch
     onResumeGame?: (match: {
@@ -142,6 +141,7 @@
     address,
     game,
     viewer,
+    viewerName = '',
     saved,
     play,
     onResumeGame,
@@ -231,30 +231,21 @@
   const isGameLiked = $derived(Boolean(gameLikeInfo?.likedByViewer))
   const gameLikeBusy = $derived(resolvedGame ? $gameLikes.busyKeys.has(resolvedGame.key) : false)
   let likeError = $state('')
-  let confirmPublicLikeOpen = $state(false)
-  let confirmLikeDialog = $state<HTMLDialogElement | undefined>(undefined)
-
-  $effect(() => {
-    if (!confirmPublicLikeOpen || !confirmLikeDialog) return
-    if (!confirmLikeDialog.open) confirmLikeDialog.showModal()
-  })
-
-  function closeConfirmPublicLike() {
-    confirmPublicLikeOpen = false
-    if (confirmLikeDialog?.open) confirmLikeDialog.close()
-  }
 
   $effect(() => {
     const targetAuthor = publisherPubkey
     const targetName = resolvedGame?.packageName
     likeError = ''
-    confirmPublicLikeOpen = false
     if (!targetAuthor || !targetName) return
     return watchGameLikes([{ author: targetAuthor, packageName: targetName }])
   })
 
-  async function performGameLike() {
-    if (!resolvedGame || !publisherPubkey || !viewer || gameLikeBusy) return
+  async function handleGameLikeClick() {
+    if (!resolvedGame || !publisherPubkey || gameLikeBusy) return
+    if (!viewer) {
+      onSignIn?.()
+      return
+    }
     likeError = ''
     try {
       await toggleGameLike(
@@ -268,25 +259,6 @@
     } catch (e) {
       likeError = e instanceof Error ? e.message : 'Could not update like.'
     }
-  }
-
-  function handleGameLikeClick() {
-    if (!resolvedGame || !publisherPubkey || gameLikeBusy) return
-    if (!viewer) {
-      onSignIn?.()
-      return
-    }
-    if (!isGameLiked && needsPublicLikeConfirm(viewer)) {
-      confirmPublicLikeOpen = true
-      return
-    }
-    void performGameLike()
-  }
-
-  function confirmAndLikePublicly() {
-    if (viewer) acknowledgePublicLike(viewer)
-    closeConfirmPublicLike()
-    void performGameLike()
   }
   const sessionGameKey = $derived.by(() => {
     if (address) return `${address.author}/${address.name}`
@@ -988,7 +960,7 @@
               aria-label={isGameLiked
                 ? `Unlike ${resolvedGame.name}${gameLikeCount ? ` (${gameLikeCount})` : ''}`
                 : `Like ${resolvedGame.name}${gameLikeCount ? ` (${gameLikeCount})` : ''}`}
-              title={isGameLiked ? 'Remove public like' : 'Public Nostr like'}
+              title={isGameLiked ? 'Remove public like' : 'Public like'}
               disabled={gameLikeBusy}
               data-testid="game-like-button"
               onclick={handleGameLikeClick}
@@ -1234,6 +1206,7 @@
         version={resolvedGame.version}
         releaseId={resolvedGame.listing?.release.id ?? ''}
         {viewer}
+        {viewerName}
         {onOpenProfile}
         {onSignIn}
       />
@@ -1345,37 +1318,6 @@
       {#if !busy && launchMessage}
         <button type="button" class="primary launch-retry" onclick={launchHaps}>Try again</button>
       {/if}
-    </dialog>
-  {/if}
-
-  {#if confirmPublicLikeOpen}
-    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
-    <dialog
-      class="launch-dialog confirm-like-dialog"
-      bind:this={confirmLikeDialog}
-      onclick={(e) => {
-        if (e.target === confirmLikeDialog) closeConfirmPublicLike()
-      }}
-      oncancel={(e) => {
-        e.preventDefault()
-        closeConfirmPublicLike()
-      }}
-      aria-label="Likes are public on Nostr"
-      data-testid="public-like-confirm"
-    >
-      <header class="launch-head">
-        <h2>Likes are public on Nostr</h2>
-        <button type="button" class="launch-close" aria-label="Close" onclick={closeConfirmPublicLike}>
-          <Icon name="close" size={16} />
-        </button>
-      </header>
-      <p class="launch-status">
-        Your like is published as a signed public Nostr event visible to others. Use <strong>Favorite</strong> (★) to bookmark privately on this device.
-      </p>
-      <div class="confirm-actions">
-        <button type="button" class="secondary" onclick={closeConfirmPublicLike}>Cancel</button>
-        <button type="button" class="primary" onclick={confirmAndLikePublicly}>Like publicly</button>
-      </div>
     </dialog>
   {/if}
 </div>
@@ -1673,18 +1615,6 @@
     margin: 4px 0 0;
     font-size: 13.5px;
     color: #ff8c9e;
-  }
-  .confirm-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 10px;
-    margin-top: 6px;
-  }
-  .confirm-actions .primary,
-  .confirm-actions .secondary {
-    height: 40px;
-    padding: 0 18px;
-    font-size: 14.5px;
   }
   .launch-dialog {
     box-sizing: border-box;

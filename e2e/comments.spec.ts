@@ -251,6 +251,10 @@ test('game listing comments filter out overmuted/out-of-graph users and likes, s
   await page.getByRole('button', { name: 'Create profile', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
 
+  // Composer shows the signed-in author's avatar and name (without Nostr jargon).
+  await expect(commentsSection.getByTestId('comment-composer-author')).toContainText('Nova')
+  await expect(commentsSection).not.toContainText(/nostr/i)
+
   // Post a top-level comment.
   await commentsSection.getByPlaceholder('Write a comment…').fill('Love the mountain wind audio!')
   await commentsSection.getByRole('button', { name: 'Comment', exact: true }).click()
@@ -283,16 +287,12 @@ test('game listing comments filter out overmuted/out-of-graph users and likes, s
   expect(postedReply!.tags).toContainEqual(['k', '1111'])
   expect(postedReply!.tags).toContainEqual(['p', alicePk])
 
-  // Like the game itself -> first public like shows one-time confirmation dialog.
+  // Like the game itself -> likes immediately with no confirmation popup.
   const gameLikeBtn = page.getByTestId('game-like-button')
   await expect(gameLikeBtn).toBeVisible()
-  await expect(gameLikeBtn).toHaveAttribute('title', 'Public Nostr like')
+  await expect(gameLikeBtn).toHaveAttribute('title', 'Public like')
   await gameLikeBtn.click()
-  const confirmDialog = page.getByTestId('public-like-confirm')
-  await expect(confirmDialog).toBeVisible()
-  await expect(confirmDialog).toContainText('Likes are public on Nostr')
-  await confirmDialog.getByRole('button', { name: 'Like publicly', exact: true }).click()
-  await expect(confirmDialog).toHaveCount(0)
+  await expect(page.getByTestId('public-like-confirm')).toHaveCount(0)
   await expect(gameLikeBtn).toHaveAttribute('aria-pressed', 'true')
   await expect(gameLikeBtn).toContainText('1')
 
@@ -315,7 +315,7 @@ test('game listing comments filter out overmuted/out-of-graph users and likes, s
   )
   expect(postedGameUnlike).toBeTruthy()
 
-  // Like Carol's comment -> already acknowledged public likes above, so NO confirmation dialog reappears!
+  // Like Carol's comment directly without a confirmation dialog.
   await carolLikeBtn.click()
   await expect(page.getByTestId('public-like-confirm')).toHaveCount(0)
   await expect(carolLikeBtn).toHaveAttribute('aria-pressed', 'true')

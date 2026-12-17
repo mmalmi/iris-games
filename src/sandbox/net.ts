@@ -98,8 +98,8 @@ export class AuthRequiredError extends Error {
   constructor(access: 'follows' | 'fof') {
     super(
       access === 'follows'
-        ? 'Sign in with Nostr to join this follows-only session.'
-        : 'Sign in with Nostr to join this friends-of-friends session.',
+        ? 'Sign in to join this follows-only session.'
+        : 'Sign in to join this friends-of-friends session.',
     )
     this.name = 'AuthRequiredError'
     this.access = access

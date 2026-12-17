@@ -571,7 +571,7 @@
         {:else if actionNotice}
           <span class="privacy-note notice" role="status">{actionNotice}</span>
         {:else}
-          <span class="privacy-note">{isSelf ? 'Your public Nostr profile' : 'Follow is public · Favorite is private'}</span>
+          <span class="privacy-note">{isSelf ? 'Your public profile' : 'Follow is public · Favorite is private'}</span>
         {/if}
         <div class="foot-links">
           {#if profilePageHref}

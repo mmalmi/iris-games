@@ -380,7 +380,7 @@
           {#if loading}
             Loading profile…
           {:else}
-            Public Nostr profile
+            Public profile
           {/if}
         </span>
         <div class="actions">

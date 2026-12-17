@@ -23,7 +23,6 @@ const FUTURE_SLACK = 300
 const GAME_LISTING_KIND_STR = String(GAME_LISTING_KIND)
 const COMMENT_KIND_STR = String(COMMENT_KIND)
 const POSITIVE_LIKE_CONTENT = new Set(['', '+', '❤️', '❤', '♥', '👍', '🤙', '🔥'])
-export const PUBLIC_LIKE_ACK_KEY = 'iris-games.public-like-ack.v1'
 const MAX_RAW_GAME_LIKES = 4000
 const MAX_RAW_GAME_DELETIONS = 2000
 const MAX_WATCHED_COORDS = 120
@@ -227,46 +226,6 @@ let deletionsIdKey = ''
 let likesTimer: ReturnType<typeof setTimeout> | undefined
 let deletionsTimer: ReturnType<typeof setTimeout> | undefined
 let dirSubscribed = false
-let viewerSeenPublicLike = false
-
-function readAckedPubkeys(): Set<string> {
-  try {
-    const raw = globalThis.localStorage?.getItem(PUBLIC_LIKE_ACK_KEY)
-    if (!raw) return new Set()
-    const parsed = JSON.parse(raw)
-    if (Array.isArray(parsed)) {
-      return new Set(parsed.filter((v): v is string => isHexPubkey(v)))
-    }
-  } catch {
-    /* Storage optional. */
-  }
-  return new Set()
-}
-
-export function acknowledgePublicLike(viewer: string | null): void {
-  if (!viewer || !isHexPubkey(viewer)) return
-  if (viewer === currentViewer) viewerSeenPublicLike = true
-  try {
-    const set = readAckedPubkeys()
-    if (set.has(viewer)) return
-    set.add(viewer)
-    globalThis.localStorage?.setItem(PUBLIC_LIKE_ACK_KEY, JSON.stringify([...set].slice(-16)))
-  } catch {
-    /* Storage optional. */
-  }
-}
-
-export function hasAcknowledgedPublicLike(viewer: string | null, extraKnownLiked = false): boolean {
-  if (!viewer || !isHexPubkey(viewer)) return false
-  if (extraKnownLiked) return true
-  if (viewer === currentViewer && viewerSeenPublicLike) return true
-  return readAckedPubkeys().has(viewer)
-}
-
-export function needsPublicLikeConfirm(viewer: string | null, extraKnownLiked = false): boolean {
-  if (!viewer || !isHexPubkey(viewer)) return false
-  return !hasAcknowledgedPublicLike(viewer, extraKnownLiked)
-}
 
 const emptyState = (): GameLikesState => ({
   byKey: new Map(),
@@ -285,14 +244,6 @@ function recomputeAndEmit() {
     (pk) => isSocialGraphAuthorAllowed(pk),
     currentViewer,
   )
-  if (currentViewer) {
-    for (const summary of byCoordinate.values()) {
-      if (summary.likedByViewer) {
-        acknowledgePublicLike(currentViewer)
-        break
-      }
-    }
-  }
   stateVersion++
   gameLikes.set({
     byKey,
@@ -309,7 +260,6 @@ function ensureDirectorySubscription() {
   let lastGraphVersion = -1
   let lastViewer: string | null | undefined = undefined
   publisherDirectory.subscribe((dir) => {
-    if (dir.viewer !== currentViewer) viewerSeenPublicLike = false
     currentViewer = dir.viewer
     if (dir.graphVersion !== lastGraphVersion || dir.viewer !== lastViewer) {
       lastGraphVersion = dir.graphVersion
@@ -467,7 +417,7 @@ export function watchGameLikes(targets: ReadonlyArray<{ author: string; packageN
 /** Publish a NIP-25 like or NIP-09 unlike for a game listing. */
 export async function toggleGameLike(target: GameLikeTarget, viewer: string): Promise<'liked' | 'unliked'> {
   ensureDirectorySubscription()
-  if (!isHexPubkey(viewer)) throw new Error('Sign in with Nostr to like games.')
+  if (!isHexPubkey(viewer)) throw new Error('Sign in to like games.')
   const coordinate = gameLikeCoordinate(target.author, target.packageName)
   const gameKey = `${target.author.toLowerCase()}/${target.packageName.trim()}`
   if (busyKeys.has(gameKey)) {
@@ -483,7 +433,7 @@ export async function toggleGameLike(target: GameLikeTarget, viewer: string): Pr
       import('./nostr-bus.ts'),
     ])
     const signer = await resolveBrowserSigner(viewer)
-    if (!signer) throw new Error('Sign in with Nostr to like games.')
+    if (!signer) throw new Error('Sign in to like games.')
 
     const tombstones = buildDeletionTombstones(rawDeletions.values())
     const { byCoordinate } = summarizeGameLikes(
@@ -517,7 +467,6 @@ export async function toggleGameLike(target: GameLikeTarget, viewer: string): Pr
       const res = await publishPublicNostr(signed, { relays: directoryRelays, includeP2P: true })
       if (!res.accepted) throw new Error('No relay accepted the like. Try again in a moment.')
       ownReactionTime.set(reactKey, signed.created_at)
-      acknowledgePublicLike(viewer)
       ingestLikeEvent(signed)
       return 'liked'
     }
@@ -541,6 +490,5 @@ export function resetGameLikesForTests(): void {
   ownReactionTime.clear()
   watchedRefCounts.clear()
   busyKeys.clear()
-  viewerSeenPublicLike = false
   recomputeAndEmit()
 }
