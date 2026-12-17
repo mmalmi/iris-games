@@ -59,6 +59,7 @@ pub(super) struct RoomOptions {
     pub keys: Option<Keys>,
     pub publisher: Option<Publisher>,
     pub preserve_on_drop: Arc<AtomicBool>,
+    pub voice_enabled: bool,
 }
 
 struct Peer {
@@ -183,7 +184,9 @@ impl<'a> Room<'a> {
         let tag_hex = hex::encode(tag);
         let is_mobile = cfg!(target_os = "android") || cfg!(target_os = "ios");
         let is_game_host = host.is_none() && world.as_ref().is_none_or(|w| w.elected);
-        let voice_mesh = VoiceMesh::new(&tag_hex, local_secret, local_xonly, is_game_host, is_mobile);
+        let mut voice_mesh =
+            VoiceMesh::new(&tag_hex, local_secret, local_xonly, is_game_host, is_mobile);
+        voice_mesh.set_initial_active(options.voice_enabled, false);
         let host_proof = if host.is_none() && world.as_ref().is_none_or(|w| w.elected) {
             options
                 .keys
@@ -604,6 +607,10 @@ impl<'a> Room<'a> {
                 },
                 vn = voice_receiver.recv_batch_into(&mut voice_batch, 16) => {
                     vn.context("Voice mesh service stopped.")?;
+                    if !self.voice_mesh.is_active() {
+                        voice_batch.clear();
+                        continue;
+                    }
                     let now_ms = self.now_ms();
                     let mut refs: Vec<([u8; 32], &[u8])> = Vec::with_capacity(voice_batch.len());
                     for message in &voice_batch {
@@ -674,13 +681,29 @@ impl<'a> Room<'a> {
         let now_ms = self.now_ms();
         match cmd {
             ControlOut::VoiceListen(enabled) => {
+                let was_active = self.voice_mesh.is_active();
                 let acts = self.voice_mesh.set_listen_enabled(enabled, now_ms);
                 self.execute_voice_actions(acts).await;
+                let now_active = self.voice_mesh.is_active();
+                if !now_active && !self.voice_direct_targets.is_empty() {
+                    self.voice_direct_targets.clear();
+                }
+                if was_active != now_active {
+                    self.try_direct().await;
+                }
                 return;
             }
             ControlOut::VoiceSpeakArmed(armed) => {
+                let was_active = self.voice_mesh.is_active();
                 let acts = self.voice_mesh.set_speak_armed(armed, now_ms);
                 self.execute_voice_actions(acts).await;
+                let now_active = self.voice_mesh.is_active();
+                if !now_active && !self.voice_direct_targets.is_empty() {
+                    self.voice_direct_targets.clear();
+                }
+                if was_active != now_active {
+                    self.try_direct().await;
+                }
                 return;
             }
             ControlOut::KickPeer(peer_id) => {
@@ -1430,29 +1453,31 @@ impl<'a> Room<'a> {
             })
             .collect::<Vec<_>>();
         // Authorize direct paths for admitted voice-mesh peers/helpers without duplicating game peers.
-        for vp in self.voice_mesh.peer_identities() {
-            if self
-                .peers
-                .iter()
-                .any(|p| p.key.pubkey_bytes() == vp.pubkey_bytes())
-            {
-                continue;
+        if self.voice_mesh.is_active() {
+            for vp in self.voice_mesh.peer_identities() {
+                if self
+                    .peers
+                    .iter()
+                    .any(|p| p.key.pubkey_bytes() == vp.pubkey_bytes())
+                {
+                    continue;
+                }
+                let direct_udp = links.iter().any(|link| {
+                    link.connected
+                        && link.pubkey_bytes() == vp.pubkey_bytes()
+                        && link.transport_type.as_deref() == Some("udp")
+                });
+                let initiate = self
+                    .voice_direct_targets
+                    .iter()
+                    .any(|t| t.pubkey_bytes() == vp.pubkey_bytes());
+                let mut config = PeerConfig::new(vp.npub(), "webrtc", vp.pubkey_full().to_string());
+                if !initiate || direct_udp {
+                    config.connect_policy = ConnectPolicy::Manual;
+                    config.auto_reconnect = false;
+                }
+                peers.push(config);
             }
-            let direct_udp = links.iter().any(|link| {
-                link.connected
-                    && link.pubkey_bytes() == vp.pubkey_bytes()
-                    && link.transport_type.as_deref() == Some("udp")
-            });
-            let initiate = self
-                .voice_direct_targets
-                .iter()
-                .any(|t| t.pubkey_bytes() == vp.pubkey_bytes());
-            let mut config = PeerConfig::new(vp.npub(), "webrtc", vp.pubkey_full().to_string());
-            if !initiate || direct_udp {
-                config.connect_policy = ConnectPolicy::Manual;
-                config.auto_reconnect = false;
-            }
-            peers.push(config);
         }
         // Removing a world peer must also stop background direct retries.
         let _ = self.endpoint.update_peers(peers).await;
@@ -1551,11 +1576,13 @@ impl<'a> Room<'a> {
     async fn tick(&mut self) -> Result<()> {
         self.tick_world().await?;
         let now_ms = self.now_ms();
-        self.sync_voice_congestion(Instant::now());
-        if self.last_voice_tick.elapsed() >= Duration::from_millis(1500) {
-            self.last_voice_tick = Instant::now();
-            let acts = self.voice_mesh.tick(now_ms);
-            self.execute_voice_actions(acts).await;
+        if self.voice_mesh.is_active() {
+            self.sync_voice_congestion(Instant::now());
+            if self.last_voice_tick.elapsed() >= Duration::from_millis(1500) {
+                self.last_voice_tick = Instant::now();
+                let acts = self.voice_mesh.tick(now_ms);
+                self.execute_voice_actions(acts).await;
+            }
         }
         let chat_retries = self.chat_queue.poll_retransmits(now_ms);
         for (target_addr, pkt) in chat_retries {

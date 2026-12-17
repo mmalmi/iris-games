@@ -33,7 +33,7 @@ use world::World;
 mod tests;
 
 pub const TYPE_REJOIN: u8 = 21;
-pub const HOST_SILENCE_RECONNECT_SECS: u64 = 6;
+pub const HOST_SILENCE_RECONNECT_SECS: u64 = 10;
 pub const HOST_RESTARTED_MSG: &str = "Host restarted. Reconnecting…";
 
 pub fn encode_rejoin_packet(tag: &[u8; 16]) -> [u8; 17] {
@@ -138,20 +138,36 @@ pub struct Session {
 
 #[derive(Default)]
 struct Inbox {
-    packets: VecDeque<Vec<u8>>,
+    packets: VecDeque<(bool, Vec<u8>)>,
     bytes: usize,
+    unreliable_packets: usize,
+    unreliable_bytes: usize,
 }
 
 impl Inbox {
+    fn evict_oldest_unreliable(&mut self) -> bool {
+        if let Some(pos) = self.packets.iter().position(|(reliable, _)| !*reliable)
+            && let Some((_, removed)) = self.packets.remove(pos)
+        {
+            self.bytes -= removed.len();
+            self.unreliable_bytes -= removed.len();
+            self.unreliable_packets -= 1;
+            return true;
+        }
+        false
+    }
+
     fn push(&mut self, peer: u16, kind: u8, channel: u8, body: &[u8]) -> Result<()> {
         let size = (8 + body.len()).next_multiple_of(4);
+        ensure!(body.len() <= MAX_MESSAGE, "Multiplayer inbox exceeded its limit.");
+        while (self.bytes + size > 4 * MAX_FRAME || self.packets.len() >= MAX_INBOX_PACKETS)
+            && self.evict_oldest_unreliable()
+        {}
         ensure!(
-            body.len() <= MAX_MESSAGE
-                && self.bytes + size <= 4 * MAX_FRAME
-                && self.packets.len() < MAX_INBOX_PACKETS,
+            self.bytes + size <= 4 * MAX_FRAME && self.packets.len() < MAX_INBOX_PACKETS,
             "Multiplayer inbox exceeded its limit."
         );
-        self.push_unchecked(peer, kind, channel, body, size);
+        self.push_unchecked(true, peer, kind, channel, body, size);
         Ok(())
     }
 
@@ -160,13 +176,26 @@ impl Inbox {
             return;
         }
         let size = (8 + body.len()).next_multiple_of(4);
-        if self.bytes + size > 4 * MAX_FRAME || self.packets.len() >= MAX_INBOX_PACKETS {
+        // Reserve half of the inbox budget for reliable messages and join/leave events.
+        if self.unreliable_bytes + size > 2 * MAX_FRAME
+            || self.unreliable_packets >= MAX_INBOX_PACKETS / 2
+            || self.bytes + size > 4 * MAX_FRAME
+            || self.packets.len() >= MAX_INBOX_PACKETS
+        {
             return;
         }
-        self.push_unchecked(peer, kind, channel, body, size);
+        self.push_unchecked(false, peer, kind, channel, body, size);
     }
 
-    fn push_unchecked(&mut self, peer: u16, kind: u8, channel: u8, body: &[u8], size: usize) {
+    fn push_unchecked(
+        &mut self,
+        reliable: bool,
+        peer: u16,
+        kind: u8,
+        channel: u8,
+        body: &[u8],
+        size: usize,
+    ) {
         let mut bytes = vec![0; size];
         bytes[..2].copy_from_slice(&peer.to_le_bytes());
         bytes[2] = kind;
@@ -174,12 +203,16 @@ impl Inbox {
         bytes[4..6].copy_from_slice(&(body.len() as u16).to_le_bytes());
         bytes[8..8 + body.len()].copy_from_slice(body);
         self.bytes += size;
-        self.packets.push_back(bytes);
+        if !reliable {
+            self.unreliable_bytes += size;
+            self.unreliable_packets += 1;
+        }
+        self.packets.push_back((reliable, bytes));
     }
 
     fn drain(&mut self, capacity: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        while let Some(packet) = self.packets.front() {
+        while let Some((_, packet)) = self.packets.front() {
             if packet.len() > capacity {
                 // A packet too large for this title must not starve smaller ones.
             } else if out.len() + packet.len() > capacity {
@@ -187,8 +220,12 @@ impl Inbox {
             } else {
                 out.extend_from_slice(packet);
             }
-            self.bytes -= packet.len();
-            self.packets.pop_front();
+            let (reliable, removed) = self.packets.pop_front().unwrap();
+            self.bytes -= removed.len();
+            if !reliable {
+                self.unreliable_bytes -= removed.len();
+                self.unreliable_packets -= 1;
+            }
         }
         out
     }
@@ -278,6 +315,7 @@ impl Session {
             keys: options.keys,
             publisher: None,
             preserve_on_drop: Arc::new(AtomicBool::new(false)),
+            voice_enabled: options.voice_enabled,
         };
         Self::launch(
             identity,
@@ -375,6 +413,7 @@ impl Session {
             keys: options.keys,
             publisher,
             preserve_on_drop: Arc::new(AtomicBool::new(options.preserve_on_drop)),
+            voice_enabled: options.voice_enabled,
         };
         Self::launch(
             identity,
@@ -420,6 +459,7 @@ impl Session {
             keys: options.keys,
             publisher: None,
             preserve_on_drop: Arc::new(AtomicBool::new(false)),
+            voice_enabled: options.voice_enabled,
         };
         Self::launch(
             identity,
@@ -452,7 +492,7 @@ impl Session {
         let local_addr = local_full.get(2..).unwrap_or(&local_full).to_owned();
         let (sender, status) = watch::channel(initial);
         let status_tx = sender.clone();
-        let (outbox, outgoing) = mpsc::channel(64);
+        let (outbox, outgoing) = mpsc::channel(256);
         let (control_tx, control_rx) = mpsc::channel(128);
         let (stop, closed) = tokio::sync::oneshot::channel();
         let inbox = Arc::new(Mutex::new(Inbox::default()));
@@ -551,10 +591,12 @@ impl Session {
             return Ok(());
         }
         ensure!(bytes.len() <= MAX_FRAME, "Multiplayer frame too large.");
-        if self.outbox.try_send(bytes.to_vec()).is_err() {
-            bail!("Multiplayer send queue unavailable.");
+        match self.outbox.try_send(bytes.to_vec()) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                bail!("Multiplayer send queue unavailable.")
+            }
         }
-        Ok(())
     }
 
     pub fn send_chat(&self, text: &str, display_name: Option<&str>) -> Option<ChatMessage> {

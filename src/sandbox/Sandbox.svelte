@@ -110,6 +110,7 @@
   } from '../publisher-directory'
   import {
     INPUT_HUD_PEER_TOKENS,
+    INPUT_SKIP_RENDER,
     INPUT_TEX_INDEXED,
     INPUT_MULTIPLAYER_MENU,
     KEY_HI,
@@ -2475,6 +2476,8 @@
       },
     })
     net = clientNet
+    clientNet.setVoiceListen(voiceListen)
+    clientNet.setVoiceSpeakArmed(Boolean(voiceSpeakSetting && ($mediaIndicator.micActive || micMode === 'ptt')))
     try {
       const signer = await resolveAuthSigner(signal)
       if (signal.aborted || attempt !== joinSeq || cancelled) return
@@ -2770,6 +2773,8 @@
       onVoice: handleIncomingSessionVoice,
     })
     net = hostNet
+    hostNet.setVoiceListen(voiceListen)
+    hostNet.setVoiceSpeakArmed(Boolean(voiceSpeakSetting && ($mediaIndicator.micActive || micMode === 'ptt')))
     try {
       const target = await hostNet.host(currentSeed, {
         access: chosenAccess,
@@ -3824,7 +3829,8 @@
               (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0) |
               (onQuit && !blocked ? INPUT_QUIT : 0) |
               INPUT_HUD_PEER_TOKENS |
-              INPUT_TEX_INDEXED
+              INPUT_TEX_INDEXED |
+              (document.visibilityState === 'hidden' ? INPUT_SKIP_RENDER : 0)
             inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
             inputPacket.keysHi = blocked ? 0 : keysHi
             inputPacket.keysPressedLo = blocked ? 0 : (pressedLo | (usePad ? gamepad.keysPressedLo : 0)) >>> 0

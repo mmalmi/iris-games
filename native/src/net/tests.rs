@@ -62,15 +62,55 @@ fn fixed_transport_settings_validate_without_public_advertising_or_transit() {
 
 #[test]
 fn unreliable_inbox_overflow_drops_gracefully_without_failing_session() {
+    assert_eq!(HOST_SILENCE_RECONNECT_SECS, 10);
     let mut inbox = Inbox::default();
     let body = [7u8; 256];
     for _ in 0..MAX_INBOX_PACKETS + 64 {
         inbox.push_unreliable(1, 0, 0, &body);
     }
-    assert!(inbox.packets.len() <= MAX_INBOX_PACKETS);
-    assert!(inbox.bytes <= 4 * MAX_FRAME);
+    assert!(inbox.packets.len() <= MAX_INBOX_PACKETS / 2);
+    assert!(inbox.bytes <= 2 * MAX_FRAME);
     let drained = inbox.drain(MAX_FRAME);
     assert!(!drained.is_empty());
+}
+
+#[test]
+fn unreliable_inbox_flood_never_evicts_or_errors_reliable_messages() {
+    let mut inbox = Inbox::default();
+    let reliable_map = [0xabu8; 1024];
+    inbox.push(0, 0, 3, &reliable_map).unwrap();
+
+    // Flood with thousands of unreliable snapshots exceeding the unreliable quota.
+    let snap = [0x55u8; 512];
+    for _ in 0..MAX_INBOX_PACKETS * 2 {
+        inbox.push_unreliable(0, 0, 5, &snap);
+    }
+
+    // Subsequent reliable packets must still succeed even under full unreliable pressure.
+    let reliable_precache = [0xcdu8; 4096];
+    inbox.push(0, 0, 4, &reliable_precache).unwrap();
+
+    let mut all = Vec::new();
+    loop {
+        let chunk = inbox.drain(MAX_FRAME);
+        if chunk.is_empty() {
+            break;
+        }
+        all.extend_from_slice(&chunk);
+    }
+    let mut off = 0usize;
+    let mut seen_channels = Vec::new();
+    while off + 8 <= all.len() {
+        let chan = all[off + 3];
+        let len = u16::from_le_bytes([all[off + 4], all[off + 5]]) as usize;
+        seen_channels.push((chan, len));
+        off += (8 + len).next_multiple_of(4);
+    }
+    assert!(seen_channels.contains(&(3, 1024)), "initial reliable MSG_MAP preserved");
+    assert!(
+        seen_channels.contains(&(4, 4096)),
+        "subsequent reliable MSG_PRECACHES preserved under unreliable flood"
+    );
 }
 
 #[test]

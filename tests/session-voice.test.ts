@@ -936,4 +936,99 @@ describe('voice playback jitter buffer, reorder queue, and resampler', () => {
     // 440 Hz @ 48 kHz max sample delta is 0.3 * 2*pi*440/48000 ≈ 0.0173
     assert.ok(maxJump < 0.025, `unexpected resampling boundary discontinuity: ${maxJump}`)
   })
+
+  it('eliminates timers, helper forwarding, and control packets when voice chat is turned off', async () => {
+    const [silentId, activeId] = await deterministicIdentities(2)
+    const silentAddr = toHex(silentId.xOnlyPubkey)
+    const activeAddr = toHex(activeId.xOnlyPubkey)
+    const silentPeer = canonicalVoicePeer(toHex(silentId.publicKey))
+    const activePeer = canonicalVoicePeer(toHex(activeId.publicKey))
+    const sentBySilent: Uint8Array[] = []
+    const dialedBySilent: string[] = []
+    const receivedBySilent: SessionVoicePacket[] = []
+    let deliverToSilent: ((from: string, data: Uint8Array) => void) | undefined
+    let deliverToActive: ((from: string, data: Uint8Array) => void) | undefined
+
+    const silentMesh = new SessionVoiceMesh({
+      roomId: 'voice-off-zero-overhead-room',
+      identity: silentId,
+      localPeerId: 2,
+      listenEnabled: false,
+      speakArmed: false,
+      sendDatagram: async (_peer, payload) => {
+        sentBySilent.push(payload)
+        deliverToActive?.(silentPeer, payload)
+      },
+      registerHandler: (handler) => {
+        deliverToSilent = handler
+        return () => {
+          deliverToSilent = undefined
+        }
+      },
+      tryDirect: (peer) => {
+        dialedBySilent.push(peer)
+      },
+      onVoice: (pkt) => receivedBySilent.push(pkt),
+    })
+
+    const activeMesh = new SessionVoiceMesh({
+      roomId: 'voice-off-zero-overhead-room',
+      identity: activeId,
+      localPeerId: 1,
+      listenEnabled: true,
+      speakArmed: false,
+      sendDatagram: async (_peer, payload) => {
+        deliverToSilent?.(activePeer, payload)
+      },
+      registerHandler: (handler) => {
+        deliverToActive = handler
+        return () => {
+          deliverToActive = undefined
+        }
+      },
+      onVoice: () => {},
+    })
+
+    try {
+      assert.equal(silentMesh.isActive, false)
+      silentMesh.admitPeer(1, activeAddr)
+      activeMesh.admitPeer(2, silentAddr)
+      silentMesh.tick(2000)
+      silentMesh.tick(4000)
+      silentMesh.tick(6000)
+      activeMesh.sendVoice(Uint8Array.from([0xf8, 1, 2, 3]), 1, 1000)
+
+      // Zero packets sent, zero WebRTC dials, zero timer scheduled, zero packets decrypted while voice is OFF.
+      assert.equal(sentBySilent.length, 0)
+      assert.equal(dialedBySilent.length, 0)
+      assert.equal(receivedBySilent.length, 0)
+      assert.equal((silentMesh as unknown as { timer?: unknown }).timer, undefined)
+      assert.ok(!silentMesh.metrics().eligibleHelpers.includes(silentPeer))
+
+      // Re-enabling voice listen joins the mesh cleanly and receives subsequent Opus packets.
+      silentMesh.setListenEnabled(true)
+      assert.equal(silentMesh.isActive, true)
+      assert.ok((silentMesh as unknown as { timer?: unknown }).timer !== undefined)
+      assert.ok(sentBySilent.length > 0)
+
+      const opus = Uint8Array.from([0xf8, 7, 8, 9, 10])
+      activeMesh.sendVoice(opus, 2, 1100)
+      await waitUntil(() => receivedBySilent.length === 1)
+      assert.deepEqual(receivedBySilent[0].bytes, opus)
+
+      // Turning voice OFF again clears timer and stops all subsequent ticks/traffic.
+      const beforeOff = sentBySilent.length
+      silentMesh.setListenEnabled(false)
+      assert.equal(silentMesh.isActive, false)
+      assert.equal((silentMesh as unknown as { timer?: unknown }).timer, undefined)
+      const afterOff = sentBySilent.length
+      assert.ok(afterOff > beforeOff, 'should emit CTRL_CAP/CTRL_SUB teardown on deactivate')
+      silentMesh.tick(9000)
+      silentMesh.tick(12000)
+      assert.equal(sentBySilent.length, afterOff)
+    } finally {
+      silentMesh.close()
+      activeMesh.close()
+    }
+  })
 })

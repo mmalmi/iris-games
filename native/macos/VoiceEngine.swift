@@ -94,6 +94,35 @@ private func applyInputDevice(uid: String, to engine: AVAudioEngine) {
   )
 }
 
+func defaultOutputRequiresMicPrompt() -> Bool {
+  // On macOS, opening any CoreAudio output unit/IOProc on a default output device
+  // that also exposes input streams (e.g. virtual loopback drivers such as BlackHole)
+  // causes coreaudiod to fire a synchronous kTCCServiceMicrophone prompt when mic
+  // permission is .notDetermined — even for strictly output-only playback.
+  guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
+    return false
+  }
+  var devAddr = AudioObjectPropertyAddress(
+    mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+    mScope: kAudioObjectPropertyScopeGlobal,
+    mElement: kAudioObjectPropertyElementMain
+  )
+  var devID: AudioDeviceID = 0
+  var devSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+  guard
+    AudioObjectGetPropertyData(
+      AudioObjectID(kAudioObjectSystemObject), &devAddr, 0, nil, &devSize, &devID) == noErr,
+    devID != 0
+  else { return false }
+  var inAddr = AudioObjectPropertyAddress(
+    mSelector: kAudioDevicePropertyStreams,
+    mScope: kAudioDevicePropertyScopeInput,
+    mElement: kAudioObjectPropertyElementMain
+  )
+  var inSize: UInt32 = 0
+  return AudioObjectGetPropertyDataSize(devID, &inAddr, 0, nil, &inSize) == noErr && inSize > 0
+}
+
 private func requestMicrophoneAccess(_ completion: @escaping (Bool) -> Void) {
   switch AVCaptureDevice.authorizationStatus(for: .audio) {
   case .authorized:
@@ -358,6 +387,7 @@ private final class VoicePlaybackOutput {
   private var retainedSelf: Unmanaged<VoicePlaybackOutput>?
 
   init?(muted: Bool) {
+    if defaultOutputRequiresMicPrompt() { return nil }
     volume = muted ? 0 : 1
     var desc = AudioComponentDescription(
       componentType: kAudioUnitType_Output,
@@ -663,6 +693,8 @@ final class VoiceEngine: ObservableObject {
   private var lastVoiceAt: CFTimeInterval = 0
   private var smoothLevel: Float = 0
   private var lastLevelEmitAt: CFTimeInterval = 0
+  private var lastEmittedLevel: Float = -1
+  private var lastEmittedNoSignal = false
   private var noSignalWarn = false
   private var lastLocalTalking = false
 
@@ -750,6 +782,8 @@ final class VoiceEngine: ObservableObject {
     pttPeakRms = 0
     noSignalWarn = false
     smoothLevel = 0
+    lastEmittedLevel = -1
+    lastEmittedNoSignal = false
   }
 
   private func startCapture(deviceUID: String, allowPrompt: Bool) {
@@ -924,10 +958,14 @@ final class VoiceEngine: ObservableObject {
       lastLevelEmitAt = now
       let levelVal = smoothLevel < 0.01 ? 0 : smoothLevel
       let warnVal = noSignalWarn
-      DispatchQueue.main.async { [weak self] in
-        guard let self, self.speaking else { return }
-        self.micLevel = levelVal
-        self.micNoSignal = warnVal
+      if abs(levelVal - lastEmittedLevel) >= 0.005 || warnVal != lastEmittedNoSignal {
+        lastEmittedLevel = levelVal
+        lastEmittedNoSignal = warnVal
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.speaking else { return }
+          self.micLevel = levelVal
+          self.micNoSignal = warnVal
+        }
       }
     }
 

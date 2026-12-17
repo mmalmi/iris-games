@@ -7,6 +7,10 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
+[[bin]]
+name = "iris-games-host"
+path = "src/bin/iris-games-host.rs"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

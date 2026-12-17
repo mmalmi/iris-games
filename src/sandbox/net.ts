@@ -166,7 +166,7 @@ const MAX_SEEN_IDS = 8192
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
 export const PEER_TIMEOUT_MS = 14_000
-export const HOST_SILENCE_RECONNECT_MS = 6_000
+export const HOST_SILENCE_RECONNECT_MS = 10_000
 export const JOIN_SLOW_MS = 3_000
 export const JOIN_TIMEOUT_MS = 60_000
 const AUTH_NONCE_TTL_MS = 30_000
@@ -658,6 +658,7 @@ export function attachVoiceMesh(
     isGameHost: boolean
     localPeerId?: number
     listenEnabled: boolean
+    speakArmed?: boolean
     background: boolean
     onVoice: (packet: SessionVoicePacket) => void
   },
@@ -671,6 +672,7 @@ export function attachVoiceMesh(
     mobile: isMobileVoiceViewport(),
     background: options.background,
     listenEnabled: options.listenEnabled,
+    speakArmed: options.speakArmed,
     sendDatagram: (dst, payload) => link.sendPort!(dst, SESSION_VOICE_PORT, payload),
     registerHandler: (handler) => link.registerPort!(SESSION_VOICE_PORT, handler),
     getDirectPeers: link.getDirectPeers ? () => link.getDirectPeers!() : undefined,
@@ -937,6 +939,7 @@ export class SandboxNet implements NetSession {
   private voicePeerIdToAddr = new Map<number, string>()
   private voicePeerAddrs = new Set<string>()
   private inbox: NetInMessage[] = []
+  private unreliableInbox = new WeakSet<NetInMessage>()
   private link?: RawLink & { peerFull?: string; tryDirect?: (targetPeerFull?: string) => void }
   private tag: Uint8Array = new Uint8Array(16)
   private timer?: ReturnType<typeof setInterval>
@@ -1384,7 +1387,7 @@ export class SandboxNet implements NetSession {
       : await createFipsLink(
           true,
           target.peer,
-          (key) => key === this.hostAddr || this.voicePeerAddrs.has(key),
+          (key) => key === this.hostAddr || ((this.voiceListen || this.voiceSpeakArmed) && this.voicePeerAddrs.has(key)),
           (from, data) => this.onPacket(from, data),
           this.abort.signal,
           isMobileVoiceViewport() ? 8 : MAX_PEERS,
@@ -1534,13 +1537,13 @@ export class SandboxNet implements NetSession {
       isGameHost,
       localPeerId,
       listenEnabled: this.voiceListen,
+      speakArmed: this.voiceSpeakArmed,
       background: this.voiceBackground,
       onVoice: (pkt) => this.callbacks.onVoice?.(pkt),
     })
     if (!attached) return
     this.voiceMesh = attached.mesh
     this.detachVoiceDirect = attached.detachDirect
-    if (this.voiceSpeakArmed) this.voiceMesh.setSpeakArmed(true)
   }
 
   private sendPeerDirectoryTo(dstAddr: string) {
@@ -2178,9 +2181,14 @@ export class SandboxNet implements NetSession {
   }
 
   private pushInbox(msg: NetInMessage, reliable: boolean) {
+    if (!reliable) {
+      if (this.inbox.length >= MAX_INBOX >> 1) return
+      this.unreliableInbox.add(msg)
+      this.inbox.push(msg)
+      return
+    }
     if (this.inbox.length >= MAX_INBOX) {
-      if (!reliable) return
-      const dropIdx = this.inbox.findIndex((m) => m.kind === NET_DATA)
+      const dropIdx = this.inbox.findIndex((m) => this.unreliableInbox.has(m))
       if (dropIdx >= 0) this.inbox.splice(dropIdx, 1)
     }
     this.inbox.push(msg)

@@ -526,6 +526,7 @@ pub struct VoiceMesh {
     mobile: bool,
     background: bool,
     listen_enabled: bool,
+    speak_armed: bool,
     local_peer_id: u16,
     local_direct: bool,
     congestion_level: u8,
@@ -600,6 +601,7 @@ impl VoiceMesh {
             mobile,
             background: false,
             listen_enabled: true,
+            speak_armed: false,
             local_peer_id: 0,
             local_direct: true,
             congestion_level: 0,
@@ -705,7 +707,7 @@ impl VoiceMesh {
         let local_cap = self.local_capability();
         self.topology.update(local_cap);
         self.cached_upload_targets = None;
-        if dropped_any {
+        if dropped_any && self.is_active() {
             self.sync_subscriptions(true, now_ms, &mut actions);
             self.push_preferred_direct_dials(now_ms, &mut actions);
         }
@@ -860,10 +862,22 @@ impl VoiceMesh {
         self.peers.contains_key(xonly)
     }
 
+    pub fn is_active(&self) -> bool {
+        self.listen_enabled || self.speak_armed
+    }
+
+    pub fn set_initial_active(&mut self, listen: bool, speak_armed: bool) {
+        self.listen_enabled = listen;
+        self.speak_armed = speak_armed;
+        let cap = self.local_capability();
+        self.topology.update(cap);
+        self.cached_upload_targets = None;
+    }
+
     fn local_capability(&self) -> PeerCapability {
         let host_should_yield =
             self.is_game_host && self.peers.len() >= 4 && self.has_non_host_eligible_helper();
-        let can_forward = !self.mobile && !self.background && !host_should_yield;
+        let can_forward = self.is_active() && !self.mobile && !self.background && !host_should_yield;
         PeerCapability {
             peer_hex: self.local_peer_hex.clone(),
             xonly: self.local_xonly,
@@ -913,23 +927,73 @@ impl VoiceMesh {
         self.refresh_topology(now_ms)
     }
 
+    fn clear_inactive_state(&mut self) {
+        self.fwd_sub_wants.clear();
+        self.fwd_routes.clear();
+        self.fwd_upstream.clear();
+        self.fwd_active_speakers.clear();
+        self.pending_bundles.clear();
+        self.pending_decrypt.clear();
+        self.receiver_suppressed_tags.clear();
+    }
+
     pub fn set_listen_enabled(&mut self, enabled: bool, now_ms: u64) -> Vec<VoiceAction> {
         if self.listen_enabled == enabled {
             return Vec::new();
         }
+        let was_active = self.is_active();
         self.listen_enabled = enabled;
+        let now_active = self.is_active();
+        let cap = self.local_capability();
+        self.topology.update(cap);
+        self.cached_upload_targets = None;
         let mut actions = Vec::new();
+        if !now_active {
+            if was_active {
+                self.clear_inactive_state();
+                self.broadcast_cap(&mut actions);
+                self.sync_subscriptions(true, now_ms, &mut actions);
+            }
+            return actions;
+        }
         self.broadcast_cap(&mut actions);
         self.sync_subscriptions(true, now_ms, &mut actions);
+        if !was_active {
+            self.push_preferred_direct_dials(now_ms, &mut actions);
+        }
         actions
     }
 
     pub fn set_speak_armed(&mut self, armed: bool, now_ms: u64) -> Vec<VoiceAction> {
-        if !armed {
+        if self.speak_armed == armed {
             return Vec::new();
         }
+        let was_active = self.is_active();
+        self.speak_armed = armed;
+        let now_active = self.is_active();
         let mut actions = Vec::new();
-        self.ensure_sender_key_ready(now_ms, &mut actions);
+        if !now_active {
+            let cap = self.local_capability();
+            self.topology.update(cap);
+            self.cached_upload_targets = None;
+            if was_active {
+                self.clear_inactive_state();
+                self.broadcast_cap(&mut actions);
+                self.sync_subscriptions(true, now_ms, &mut actions);
+            }
+            return actions;
+        }
+        if !was_active {
+            let cap = self.local_capability();
+            self.topology.update(cap);
+            self.cached_upload_targets = None;
+            self.broadcast_cap(&mut actions);
+            self.sync_subscriptions(true, now_ms, &mut actions);
+            self.push_preferred_direct_dials(now_ms, &mut actions);
+        }
+        if armed {
+            self.ensure_sender_key_ready(now_ms, &mut actions);
+        }
         actions
     }
 
@@ -1022,6 +1086,10 @@ impl VoiceMesh {
         self.topology.update(local_cap);
         self.cached_upload_targets = None;
 
+        if !self.is_active() {
+            return actions;
+        }
+
         if fanout_changed {
             self.broadcast_cap(&mut actions);
         } else {
@@ -1058,7 +1126,8 @@ impl VoiceMesh {
         self.topology.remove(xonly);
 
         if self.has_spoken {
-            if !self.peers.is_empty()
+            if self.is_active()
+                && !self.peers.is_empty()
                 && now_ms.saturating_sub(self.last_spoke_ms) <= ACTIVE_SPEAK_WINDOW_MS
             {
                 self.rotate_and_distribute_key(now_ms, &mut actions);
@@ -1069,7 +1138,9 @@ impl VoiceMesh {
         if !self.peers.is_empty() {
             let local_cap = self.local_capability();
             self.topology.update(local_cap);
-            self.sync_subscriptions(true, now_ms, &mut actions);
+            if self.is_active() {
+                self.sync_subscriptions(true, now_ms, &mut actions);
+            }
         }
         actions
     }
@@ -1206,6 +1277,9 @@ impl VoiceMesh {
         now_ms: u64,
     ) -> Vec<VoiceAction> {
         let mut actions = Vec::new();
+        if !self.is_active() || packets.is_empty() {
+            return actions;
+        }
         self.batch_bundling = true;
         for &(from_xonly, payload) in packets {
             self.process_datagram(from_xonly, payload, now_ms, &mut actions);
@@ -1222,6 +1296,9 @@ impl VoiceMesh {
         now_ms: u64,
     ) -> Vec<VoiceAction> {
         let mut actions = Vec::new();
+        if !self.is_active() {
+            return actions;
+        }
         self.process_datagram(from_xonly, payload, now_ms, &mut actions);
         actions
     }
@@ -1347,7 +1424,7 @@ impl VoiceMesh {
 
     pub fn tick(&mut self, now_ms: u64) -> Vec<VoiceAction> {
         let mut actions = Vec::new();
-        if self.peers.is_empty() {
+        if !self.is_active() || self.peers.is_empty() {
             return actions;
         }
         self.tick_count = self.tick_count.wrapping_add(1);
@@ -1418,16 +1495,18 @@ impl VoiceMesh {
 
     pub fn close_packets(&mut self, now_ms: u64) -> Vec<VoiceAction> {
         let mut actions = Vec::new();
-        self.flush_origin_commit(now_ms, &mut actions);
-        let mut leave = Vec::with_capacity(VOICE_CTRL_HEADER_BYTES);
-        leave.extend_from_slice(VOICE_CTRL_MAGIC);
-        leave.extend_from_slice(&self.room_tag);
-        leave.push(CTRL_LEAVE);
-        for peer in self.peers.values() {
-            actions.push(VoiceAction::SendDatagram {
-                to: peer.key,
-                payload: leave.clone(),
-            });
+        if self.is_active() {
+            self.flush_origin_commit(now_ms, &mut actions);
+            let mut leave = Vec::with_capacity(VOICE_CTRL_HEADER_BYTES);
+            leave.extend_from_slice(VOICE_CTRL_MAGIC);
+            leave.extend_from_slice(&self.room_tag);
+            leave.push(CTRL_LEAVE);
+            for peer in self.peers.values() {
+                actions.push(VoiceAction::SendDatagram {
+                    to: peer.key,
+                    payload: leave.clone(),
+                });
+            }
         }
         self.peers.clear();
         self.tag_to_peer.clear();
@@ -1448,6 +1527,10 @@ impl VoiceMesh {
         let mut actions = Vec::new();
         let cap = self.local_capability();
         self.topology.update(cap);
+        self.cached_upload_targets = None;
+        if !self.is_active() {
+            return actions;
+        }
         self.broadcast_cap(&mut actions);
         self.sync_subscriptions(false, now_ms, &mut actions);
         self.push_preferred_direct_dials(now_ms, &mut actions);
@@ -2876,6 +2959,76 @@ mod tests {
         assert!(
             delta_u <= MAX_ZERO_HELPER_DIRECT_TARGETS as u64,
             "0-helper guard must cap direct upload <= {MAX_ZERO_HELPER_DIRECT_TARGETS}, got {delta_u}"
+        );
+    }
+
+    #[test]
+    fn inactive_voice_mesh_emits_zero_overhead_and_resumes_cleanly() {
+        let room = "c3d4e5f60718293a4b5c6d7e8f901122";
+        let (mut silent, silent_x) = make_mesh(room, false, false);
+        let (mut active, active_x) = make_mesh(room, false, false);
+        silent.set_initial_active(false, false);
+
+        assert!(!silent.is_active());
+        assert_eq!(silent.local_capability().max_fanout, 0);
+
+        // Admitting peers, ticking, receiving incoming datagrams, and closing emit zero actions while voice is OFF.
+        assert!(silent.admit_peer(1, active_x, 1000).is_empty());
+        assert!(silent.tick(2500).is_empty());
+        assert!(silent.tick(4000).is_empty());
+        assert!(silent.tick(5500).is_empty());
+        let active_admit = active.admit_peer(2, silent_x, 1000);
+        for act in &active_admit {
+            if let VoiceAction::SendDatagram { payload, .. } = act {
+                assert!(silent.on_datagram(active_x, payload, 1100).is_empty());
+            }
+        }
+        let opus = [0xf8u8, 1, 2, 3, 4];
+        let speak_acts = active.send_voice(&opus, 1200, 1200);
+        let batch: Vec<([u8; 32], &[u8])> = speak_acts
+            .iter()
+            .filter_map(|a| match a {
+                VoiceAction::SendDatagram { payload, .. } => Some((active_x, payload.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert!(silent.on_datagram_batch(&batch, 1200).is_empty());
+
+        // Turning voice listen back ON rejoins the mesh and receives live Opus audio cleanly.
+        let mut meshes = HashMap::from([(silent_x, silent), (active_x, active)]);
+        let resume_acts = meshes
+            .get_mut(&silent_x)
+            .unwrap()
+            .set_listen_enabled(true, 1300);
+        assert!(meshes[&silent_x].is_active());
+        assert!(meshes[&silent_x].local_capability().max_fanout > 0);
+        assert!(!resume_acts.is_empty());
+        route_all(&mut meshes, vec![(silent_x, resume_acts)], 1300);
+
+        let opus2 = [0xf8u8, 9, 8, 7, 6];
+        let speak_acts2 = meshes
+            .get_mut(&active_x)
+            .unwrap()
+            .send_voice(&opus2, 1400, 1400);
+        let delivered = route_all(&mut meshes, vec![(active_x, speak_acts2)], 1400);
+        assert_eq!(delivered.get(&silent_x).map(Vec::len), Some(1));
+        assert_eq!(delivered[&silent_x][0].bytes, opus2);
+
+        // Turning voice OFF again notifies peers once and then emits zero packets on subsequent ticks/close.
+        let off_acts = meshes
+            .get_mut(&silent_x)
+            .unwrap()
+            .set_listen_enabled(false, 1500);
+        assert!(!meshes[&silent_x].is_active());
+        assert_eq!(meshes[&silent_x].local_capability().max_fanout, 0);
+        assert!(!off_acts.is_empty());
+        assert!(meshes.get_mut(&silent_x).unwrap().tick(3000).is_empty());
+        assert!(
+            meshes
+                .get_mut(&silent_x)
+                .unwrap()
+                .close_packets(3100)
+                .is_empty()
         );
     }
 }

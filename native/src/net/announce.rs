@@ -81,6 +81,7 @@ pub struct HostOptions {
     pub keys: Option<Keys>,
     pub resume: Option<HostResumeCredentials>,
     pub preserve_on_drop: bool,
+    pub voice_enabled: bool,
 }
 
 impl Default for HostOptions {
@@ -93,14 +94,26 @@ impl Default for HostOptions {
             keys: None,
             resume: None,
             preserve_on_drop: false,
+            voice_enabled: true,
         }
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct JoinOptions {
     pub keys: Option<Keys>,
     pub game_link: Option<String>,
+    pub voice_enabled: bool,
+}
+
+impl Default for JoinOptions {
+    fn default() -> Self {
+        Self {
+            keys: None,
+            game_link: None,
+            voice_enabled: true,
+        }
+    }
 }
 
 impl JoinOptions {
@@ -115,6 +128,7 @@ impl JoinOptions {
         Self {
             keys,
             game_link: None,
+            voice_enabled: settings.prefs.voice_listen || settings.prefs.voice_speak,
         }
     }
 }

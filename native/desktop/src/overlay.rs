@@ -1919,6 +1919,7 @@ impl Game {
                     title: self.title.clone(),
                     game_link: (!self.link.is_empty()).then(|| self.link.clone()),
                     keys,
+                    voice_enabled: lib.settings.prefs.voice_listen || lib.settings.prefs.voice_speak,
                     ..iris_games::net::HostOptions::default()
                 })?;
                 self._sleep_guard = Some(crate::power::SleepGuard::acquire());

@@ -14,6 +14,7 @@ import {
   HUD_RECT,
   HUD_TEXT,
   INPUT_BYTES,
+  INPUT_SKIP_RENDER,
   INPUT_TEX_INDEXED,
   MAX_NET_OUT_FRAMES,
   MAX_NET_PACKET,
@@ -2227,5 +2228,75 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       ]),
       { rttMs: 19, direct: true },
     )
+  })
+
+  it('preserves reliable join/map messages when unreliable snapshots flood the inbox and exposes INPUT_SKIP_RENDER', async () => {
+    assert.equal(INPUT_SKIP_RENDER, 256)
+    const hostAddr = 'cc'.repeat(32)
+    const clientAddr = 'dd'.repeat(32)
+    let hostOnPacket: ((from: string, data: Uint8Array) => void) | undefined
+    let clientOnPacket: ((from: string, data: Uint8Array) => void) | undefined
+
+    const host = new SandboxNet(ROLE_HOST, { onStatus() {} })
+    const client = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+    try {
+      const target = await host.host(456, {
+        createLink(onPacket) {
+          hostOnPacket = onPacket
+          return {
+            localAddr: hostAddr,
+            peerFull: '02' + hostAddr,
+            send(_dst, data) {
+              const copy = new Uint8Array(data)
+              clientOnPacket?.(hostAddr, copy)
+            },
+            close() {},
+          }
+        },
+      })
+      await client.join(target, {
+        createLink(onPacket) {
+          clientOnPacket = onPacket
+          return {
+            localAddr: clientAddr,
+            peerFull: '02' + clientAddr,
+            send(_dst, data) {
+              const copy = new Uint8Array(data)
+              hostOnPacket?.(clientAddr, copy)
+            },
+            close() {},
+          }
+        },
+      })
+
+      // Send a reliable map packet (channel 3), then flood >4500 unreliable snapshots (channel 5)
+      // before client drains its inbox (simulating slow WASM boot).
+      host.sendOutbox([
+        { target: 1, reliable: true, channel: 3, payload: Uint8Array.from([0xaa, 0xbb, 0xcc, 0xdd]) },
+      ])
+      const snap = new Uint8Array(16).fill(0x55)
+      for (let i = 0; i < 4500; i++) {
+        host.sendOutbox([{ target: 1, reliable: false, channel: 5, payload: snap }])
+      }
+      // Send a second reliable precache packet (channel 4) after the flood.
+      host.sendOutbox([
+        { target: 1, reliable: true, channel: 4, payload: Uint8Array.from([0x11, 0x22, 0x33]) },
+      ])
+
+      const drained = []
+      for (let batch = client.drainInbox(65_536); batch.length > 0; batch = client.drainInbox(65_536)) {
+        drained.push(...batch)
+      }
+      const reliableChannels = drained.filter((m) => m.kind === NET_DATA && (m.flags === 3 || m.flags === 4))
+      assert.equal(reliableChannels.length, 2, 'reliable MSG_MAP and MSG_PRECACHES must never be evicted by unreliable bursts')
+      assert.equal(reliableChannels[0].flags, 3)
+      assert.deepEqual(Array.from(reliableChannels[0].payload ?? []), [0xaa, 0xbb, 0xcc, 0xdd])
+      assert.equal(reliableChannels[1].flags, 4)
+      assert.deepEqual(Array.from(reliableChannels[1].payload ?? []), [0x11, 0x22, 0x33])
+      assert.ok(drained.some((m) => m.kind === NET_JOIN), 'NET_JOIN must remain intact')
+    } finally {
+      host.close()
+      client.close()
+    }
   })
 })

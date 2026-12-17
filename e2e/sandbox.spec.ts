@@ -3402,6 +3402,477 @@ test('multiplayer WASM gameplay renders live pixels, exchanges fragmented reliab
       .toBeGreaterThan(guestFrames + 10)
     await expect(guestCanvas).toHaveAttribute('data-net', 'connected')
     await expect(hostCanvas).toHaveAttribute('data-peers', '1')
+
+    // Closing the guest must cleanly deliver NET_LEAVE to the host and keep the host rendering smoothly.
+    await guestPage.close()
+    await expect(hostCanvas).toHaveAttribute('data-peers', '0', { timeout: 15_000 })
+    const hostFramesAfterLeave = Number(await hostCanvas.getAttribute('data-frames'))
+    await expect
+      .poll(async () => Number(await hostCanvas.getAttribute('data-frames')))
+      .toBeGreaterThan(hostFramesAfterLeave + 5)
+  } finally {
+    await Promise.all([hostCtx.close(), guestCtx.close()])
+    await seed.close()
+  }
+})
+
+/**
+ * Minimal wasm-v1 multiplayer module exercising the fast TEX_INDEXED fullscreen screen-quad path:
+ * - Asserts InputState.flags includes INPUT_TEX_INDEXED (128)
+ * - Uploads a 6-vertex fullscreen screen quad (meshId=1, texId=1, MESH_UNLIT) once
+ * - Uploads a 4x4 TEX_NEAREST|TEX_INDEXED (flags=9) palette-indexed framebuffer every frame
+ *   whose palette[1] color transitions across live FIPS multiplayer states:
+ *     solo/waiting -> red (220, 40, 40)
+ *     peer joined / reliable welcome received -> green (40, 210, 80)
+ *     live guest input received -> blue (45, 110, 235)
+ *     peer left (NET_LEAVE) -> amber (230, 175, 40)
+ */
+function buildIndexedScreenQuadMultiplayerWasm(): Uint8Array {
+  const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  const uleb = (n: number) => {
+    const out: number[] = []
+    let v = n >>> 0
+    do {
+      let b = v & 0x7f
+      v >>>= 7
+      if (v) b |= 0x80
+      out.push(b)
+    } while (v)
+    return out
+  }
+  const sleb = (n: number) => {
+    const out: number[] = []
+    let v = n | 0
+    while (true) {
+      const b = v & 0x7f
+      v >>= 7
+      const done = (v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)
+      out.push(done ? b : b | 0x80)
+      if (done) break
+    }
+    return out
+  }
+  const section = (id: number, body: number[]) => bytes.push(id, ...uleb(body.length), ...body)
+  const str = (s: string) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))]
+  const i32Const = (n: number) => [0x41, ...sleb(n)]
+  const i32Load = (offset: number) => [0x28, 2, ...uleb(offset)]
+  const i32Load8U = (offset: number) => [0x2d, 0, ...uleb(offset)]
+  const i32Load16U = (offset: number) => [0x2f, 1, ...uleb(offset)]
+  const i32Store = (offset: number) => [0x36, 2, ...uleb(offset)]
+  const i32Store8 = (offset: number) => [0x3a, 0, ...uleb(offset)]
+  const i32Store16 = (offset: number) => [0x3b, 1, ...uleb(offset)]
+
+  // Prebuilt 6-vertex fullscreen screen quad matching renderer.ts isScreenQuad() at mem[2048] (216 bytes)
+  const quadBuf = new ArrayBuffer(6 * 36)
+  const qf = new Float32Array(quadBuf)
+  const qu = new Uint8Array(quadBuf)
+  const corners: [number, number][] = [
+    [-1, -1],
+    [1, -1],
+    [1, 1],
+    [-1, -1],
+    [1, 1],
+    [-1, 1],
+  ]
+  for (let i = 0; i < 6; i++) {
+    const [x, y] = corners[i]
+    const foff = i * 9
+    qf[foff] = x
+    qf[foff + 1] = y
+    qf[foff + 2] = 0
+    qf[foff + 3] = 0
+    qf[foff + 4] = 0
+    qf[foff + 5] = 1
+    qf[foff + 6] = (x + 1) / 2
+    qf[foff + 7] = (1 - y) / 2
+    const boff = i * 36 + 32
+    qu[boff] = 255
+    qu[boff + 1] = 255
+    qu[boff + 2] = 255
+    qu[boff + 3] = 255
+  }
+  // Identity 4x4 matrix (64 bytes) for Scene draw op at mem[2304]
+  const idMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+  // 4x4 indexed pixel buffer (16 bytes of index=1) at mem[2400] (loaded right after palette at mem[2560+1024])
+  const idxPixels = new Uint8Array(16).fill(1)
+
+  // Types: 0=(i32,i32)->i32, 1=(f32)->i32, 2=()->i32, 3=(i32)->i32
+  section(1, [
+    4,
+    0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+    0x60, 1, 0x7d, 1, 0x7f,
+    0x60, 0, 1, 0x7f,
+    0x60, 1, 0x7f, 1, 0x7f,
+  ])
+  section(3, [4, 0, 1, 2, 3])
+  section(5, [1, 1, 4, 8])
+  section(7, [
+    5,
+    ...str('memory'), 2, 0,
+    ...str('init'), 0, 0,
+    ...str('step'), 0, 1,
+    ...str('write_save'), 0, 2,
+    ...str('load_save'), 0, 3,
+  ])
+
+  // Memory layout:
+  //   16: meshUploaded (i32)
+  //   20: phase (0=red, 1=green, 2=blue, 3=amber)
+  //   64: AbiHeader (128B)
+  //  256: InputState (128B)
+  //  512: SceneData (120B)
+  //  640: DrawOp (80B: meshId, texId, flags, tint, 16-float model matrix at 656)
+  // 1024: mesh_ops (24B)
+  // 1088: tex_ops (16B)
+  // 2048: quad vertices (216B)
+  // 2560: indexed texture payload (1024B palette + 16B indices)
+  // 4096: net_in (8192B)
+  // 16384: net_out (8192B)
+  // 32768: save (1024B)
+  const initCode: number[] = [
+    0,
+    ...i32Const(16), ...i32Const(0), ...i32Store(0),
+    ...i32Const(20), ...i32Const(0), ...i32Store(0),
+    // AbiHeader at 64 (exact offsets from abi.ts readHeader)
+    ...i32Const(64), ...i32Const(0x5741534d), ...i32Store(0),
+    ...i32Const(64), ...i32Const(1), ...i32Store(4),
+    ...i32Const(64), ...i32Const(256), ...i32Store(8), // input_ptr
+    ...i32Const(64), ...i32Const(512), ...i32Store(12), // scene_ptr
+    ...i32Const(64), ...i32Const(1024), ...i32Store(16), // mesh_ops_ptr
+    ...i32Const(64), ...i32Const(1088), ...i32Store(24), // tex_ops_ptr
+    ...i32Const(64), ...i32Const(640), ...i32Store(32), // draws_ptr
+    ...i32Const(64), ...i32Const(1), ...i32Store(36), // draws_count = 1
+    ...i32Const(64), ...i32Const(4096), ...i32Store(56), // net_in_ptr
+    ...i32Const(64), ...i32Const(8192), ...i32Store(60), // net_in_cap
+    ...i32Const(64), ...i32Const(16384), ...i32Store(68), // net_out_ptr
+    ...i32Const(64), ...i32Const(8192), ...i32Store(72), // net_out_cap
+    ...i32Const(64), ...i32Const(32768), ...i32Store(80), // save_ptr
+    ...i32Const(64), ...i32Const(1024), ...i32Store(84), // save_cap
+    // Mesh upload op at 1024 (28 bytes): op=1, texId=1, meshId=1, flags=4 (MESH_UNLIT), vertPtr=2048, vertCount=6, idxPtr=0, idxCount=0
+    ...i32Const(1024), ...i32Const(1), ...i32Store16(0),
+    ...i32Const(1024), ...i32Const(1), ...i32Store16(2),
+    ...i32Const(1024), ...i32Const(1), ...i32Store(4),
+    ...i32Const(1024), ...i32Const(4), ...i32Store(8),
+    ...i32Const(1024), ...i32Const(2048), ...i32Store(12),
+    ...i32Const(1024), ...i32Const(6), ...i32Store(16),
+    ...i32Const(1024), ...i32Const(0), ...i32Store(20),
+    ...i32Const(1024), ...i32Const(0), ...i32Store(24),
+    // Tex upload op at 1088 (16 bytes): op=1, texId=1, w=4, h=4, flags=9 (TEX_NEAREST|TEX_INDEXED), dataPtr=2560
+    ...i32Const(1088), ...i32Const(1), ...i32Store16(0),
+    ...i32Const(1088), ...i32Const(1), ...i32Store16(2),
+    ...i32Const(1088), ...i32Const(4), ...i32Store16(4),
+    ...i32Const(1088), ...i32Const(4), ...i32Store16(6),
+    ...i32Const(1088), ...i32Const(9), ...i32Store(8),
+    ...i32Const(1088), ...i32Const(2560), ...i32Store(12),
+    // DrawItem at 640 (80 bytes): meshId=1 (u32), dFlags=2 (DRAW_UNLIT), tint=0xffffffff, texOverride=1, model=identity (at 656..719)
+    ...i32Const(640), ...i32Const(1), ...i32Store(0),
+    ...i32Const(640), ...i32Const(2), ...i32Store(4),
+    ...i32Const(640), ...i32Const(0xffffffff | 0), ...i32Store(8),
+    ...i32Const(640), ...i32Const(1), ...i32Store(12),
+    ...i32Const(64),
+    0x0b,
+  ]
+
+  // Locals: 1=role, 2=off, 3=netInLen, 4=peerId, 5=kind, 6=chan, 7=plen, 8=outLen, 9=palColor
+  const stepCode: number[] = [
+    1, 9, 0x7f,
+    // Upload fullscreen quad mesh once
+    ...i32Const(16), ...i32Load(0), 0x45, // eqz
+    0x04, 0x40,
+      ...i32Const(16), ...i32Const(1), ...i32Store(0),
+      ...i32Const(64), ...i32Const(28), ...i32Store(20), // mesh_ops_len = 28
+    0x05,
+      ...i32Const(64), ...i32Const(0), ...i32Store(20),
+    0x0b,
+
+    // role = InputState.netRole
+    ...i32Const(256), ...i32Load(64), 0x21, 1,
+    ...i32Const(0), 0x21, 8,
+    ...i32Const(64), ...i32Load(64), 0x21, 3,
+    ...i32Const(0), 0x21, 2,
+    0x02, 0x40,
+      0x03, 0x40,
+        0x20, 2, ...i32Const(8), 0x6a, 0x20, 3, 0x4b,
+        0x0d, 1,
+        ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load16U(0), 0x21, 4,
+        ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load8U(2), 0x21, 5,
+        ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load8U(3), 0x21, 6,
+        ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load16U(4), 0x21, 7,
+
+        // Host on NET_JOIN (role == 1 && kind == 1): phase = 1 (green), send reliable hello chan=3
+        0x20, 1, ...i32Const(1), 0x46,
+        0x20, 5, ...i32Const(1), 0x46, 0x71,
+        0x04, 0x40,
+          ...i32Const(20), ...i32Const(1), ...i32Store(0),
+          ...i32Const(16384), 0x20, 4, ...i32Store16(0),
+          ...i32Const(16384), ...i32Const(1), ...i32Store8(2),
+          ...i32Const(16384), ...i32Const(3), ...i32Store8(3),
+          ...i32Const(16384), ...i32Const(4), ...i32Store16(4),
+          ...i32Const(16384), ...i32Const(0), ...i32Store16(6),
+          ...i32Const(16384), ...i32Const(0x77), ...i32Store8(8),
+          ...i32Const(12), 0x21, 8,
+        0x0b,
+
+        // Host on NET_LEAVE (role == 1 && kind == 2): phase = 3 (amber)
+        0x20, 1, ...i32Const(1), 0x46,
+        0x20, 5, ...i32Const(2), 0x46, 0x71,
+        0x04, 0x40,
+          ...i32Const(20), ...i32Const(3), ...i32Store(0),
+        0x0b,
+
+        // Guest on reliable hello (role == 2 && kind == 0 && chan == 3): phase = 1 (green)
+        0x20, 1, ...i32Const(2), 0x46,
+        0x20, 5, ...i32Const(0), 0x46, 0x71,
+        0x20, 6, ...i32Const(3), 0x46, 0x71,
+        0x04, 0x40,
+          ...i32Const(20), ...i32Const(1), ...i32Store(0),
+        0x0b,
+
+        // Host on guest unreliable ping (role == 1 && kind == 0 && chan == 9): phase = 2 (blue)
+        0x20, 1, ...i32Const(1), 0x46,
+        0x20, 5, ...i32Const(0), 0x46, 0x71,
+        0x20, 6, ...i32Const(9), 0x46, 0x71,
+        0x04, 0x40,
+          ...i32Const(20), ...i32Const(2), ...i32Store(0),
+        0x0b,
+
+        0x20, 2, ...i32Const(11), 0x20, 7, 0x6a, ...i32Const(-4), 0x71, 0x6a, 0x21, 2,
+        0x0c, 0,
+      0x0b,
+    0x0b,
+
+    // Guest holding KeyW after welcome: phase = 2 (blue), send unreliable packet on chan=9
+    0x20, 1, ...i32Const(2), 0x46,
+    ...i32Const(20), ...i32Load(0), ...i32Const(1), 0x4e, 0x71, // phase >= 1
+    ...i32Const(256), ...i32Load(16), ...i32Const(1), 0x71, 0x71, // KeyW held
+    0x04, 0x40,
+      ...i32Const(20), ...i32Const(2), ...i32Store(0),
+      0x20, 8, ...i32Const(0), 0x46,
+      0x04, 0x40,
+        ...i32Const(16384), ...i32Const(0), ...i32Store16(0),
+        ...i32Const(16384), ...i32Const(0), ...i32Store8(2),
+        ...i32Const(16384), ...i32Const(9), ...i32Store8(3),
+        ...i32Const(16384), ...i32Const(4), ...i32Store16(4),
+        ...i32Const(16384), ...i32Const(0), ...i32Store16(6),
+        ...i32Const(16384), ...i32Const(0x99), ...i32Store8(8),
+        ...i32Const(12), 0x21, 8,
+      0x0b,
+    0x0b,
+
+    ...i32Const(64), 0x20, 8, ...i32Store(76), // header.net_out_len
+
+    // Pick RGBA (little-endian u32) for palette[1] only if INPUT_TEX_INDEXED (128) is advertised!
+    // Default (if missing INPUT_TEX_INDEXED): magenta (255, 0, 255) so test fails loudly.
+    ...i32Const(0xffff00ff | 0), 0x21, 9,
+    ...i32Const(256), ...i32Load(12), ...i32Const(128), 0x71,
+    0x04, 0x40,
+      // phase 0 -> red (220, 40, 40)
+      ...i32Const(0xff2828dc | 0), 0x21, 9,
+      // phase 1 -> green (40, 210, 80)
+      ...i32Const(20), ...i32Load(0), ...i32Const(1), 0x46,
+      0x04, 0x40, ...i32Const(0xff50d228 | 0), 0x21, 9, 0x0b,
+      // phase 2 -> blue (45, 110, 235)
+      ...i32Const(20), ...i32Load(0), ...i32Const(2), 0x46,
+      0x04, 0x40, ...i32Const(0xffeb6e2d | 0), 0x21, 9, 0x0b,
+      // phase 3 -> amber (230, 175, 40)
+      ...i32Const(20), ...i32Load(0), ...i32Const(3), 0x46,
+      0x04, 0x40, ...i32Const(0xff28afe6 | 0), 0x21, 9, 0x0b,
+    0x0b,
+    ...i32Const(2560), 0x20, 9, ...i32Store(4), // palette[1] = palColor
+    ...i32Const(64), ...i32Const(16), ...i32Store(28), // header.tex_ops_len = 16
+    ...i32Const(64), ...i32Const(1), ...i32Store(36), // header.draws_count = 1
+    ...i32Const(1),
+    0x0b,
+  ]
+
+  const writeSaveCode: number[] = [0, ...i32Const(0), 0x0b]
+  const loadSaveCode: number[] = [0, ...i32Const(1), 0x0b]
+  section(10, [
+    4,
+    ...uleb(initCode.length), ...initCode,
+    ...uleb(stepCode.length), ...stepCode,
+    ...uleb(writeSaveCode.length), ...writeSaveCode,
+    ...uleb(loadSaveCode.length), ...loadSaveCode,
+  ])
+  section(11, [
+    4,
+    0, ...i32Const(512), 0x0b, ...uleb(idMat.byteLength), ...Array.from(new Uint8Array(idMat.buffer)),
+    0, ...i32Const(656), 0x0b, ...uleb(idMat.byteLength), ...Array.from(new Uint8Array(idMat.buffer)),
+    0, ...i32Const(2048), 0x0b, ...uleb(quadBuf.byteLength), ...Array.from(new Uint8Array(quadBuf)),
+    0, ...i32Const(2560 + 1024), 0x0b, ...uleb(idxPixels.length), ...Array.from(idxPixels),
+  ])
+  return new Uint8Array(bytes)
+}
+
+test('multiplayer TEX_INDEXED screen-quad renders live palette updates across FIPS join, gameplay, and peer leave', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const key = generateSecretKey()
+  const manifest = {
+    engine: 'wasm-v1',
+    title: 'Indexed Arena',
+    controls: [{ action: 'Ping host', key: 'KeyW' }],
+    objective: 'Verify TEX_INDEXED fullscreen screen-quad rendering across live FIPS multiplayer lifecycle.',
+    multiplayer: true,
+    assets: [],
+  }
+  const files = {
+    'game.json': json(manifest),
+    'game.wasm': buildIndexedScreenQuadMultiplayerWasm(),
+  }
+  const { blocks, release, put } = await catalog(files)
+  const pkg = release.package
+  const created_at = Math.floor(Date.now() / 1000)
+  const releaseEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at,
+      tags: [['d', `haps/release/${pkg.name}/1.0.0/iris-game-v1`]],
+      content: JSON.stringify(release),
+    },
+    key,
+  )
+  const cid = await put(json(releaseEvent))
+  const { payload, store } = await upload(blocks)
+  const head = finalizeEvent(
+    {
+      kind: 32267,
+      created_at,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Indexed Arena'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: 'TEX_INDEXED screen-quad multiplayer test.',
+        card: cid,
+        releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    key,
+  )
+  const pin = gameQuery({ author: releaseEvent.pubkey, name: pkg.name })
+
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
+  try {
+    const wire = async (page: Page) => {
+      page.on('pageerror', (err) => {
+        throw err
+      })
+      await page.routeWebSocket('**/*', (ws) => {
+        const url = new URL(ws.url()).href
+        if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+        if (new URL(url).pathname === '/fips') return void ws.close()
+        ws.onMessage((message) => {
+          const [type, id] = JSON.parse(String(message))
+          if (type !== 'REQ') return
+          ws.send(JSON.stringify(['EVENT', id, head]))
+          ws.send(JSON.stringify(['EOSE', id]))
+        })
+      })
+      await page.route(/^https:/, async (r) => {
+        const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+        if (!hex) return r.abort()
+        const bytes =
+          blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+          (await store.get(fromHex(hex)))
+        if (!bytes) return r.abort()
+        return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+      })
+    }
+
+    const hostPage = await hostCtx.newPage()
+    const guestPage = await guestCtx.newPage()
+    await Promise.all([wire(hostPage), wire(guestPage)])
+
+    const readCenterWebglPixel = (page: Page) =>
+      page.locator('canvas[data-sandbox]').evaluate(
+        (el: HTMLCanvasElement) =>
+          new Promise<{ r: number; g: number; b: number; antialias: boolean | undefined; frames: number; w: number; h: number }>((resolve) => {
+            requestAnimationFrame(() => {
+              const frames = Number(el.getAttribute('data-frames') || 0)
+              if (frames < 1) {
+                resolve({ r: 0, g: 0, b: 0, antialias: undefined, frames, w: el.width, h: el.height })
+                return
+              }
+              const gl = el.getContext('webgl2')
+              const attrs = gl?.getContextAttributes()
+              const tmp = document.createElement('canvas')
+              tmp.width = 4
+              tmp.height = 4
+              const ctx = tmp.getContext('2d')!
+              ctx.drawImage(el, 0, 0, el.width, el.height, 0, 0, 4, 4)
+              const px = ctx.getImageData(2, 2, 1, 1).data
+              resolve({ r: px[0], g: px[1], b: px[2], antialias: attrs?.antialias, frames, w: el.width, h: el.height })
+            })
+          }),
+      )
+
+    await hostPage.goto(baseURL! + '/' + pin)
+    const hostCanvas = hostPage.locator('canvas[data-sandbox]')
+    await expect(hostCanvas).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+
+    // Solo/initial phase 0 -> red (220, 40, 40) with lazy antialias=false WebGL2 context.
+    await expect
+      .poll(async () => {
+        const p = await readCenterWebglPixel(hostPage)
+        return p.r > 190 && p.g < 70 && p.b < 70 && p.antialias === false ? 'ok' : JSON.stringify(p)
+      }, { timeout: 5_000 })
+      .toBe('ok')
+
+    await hostPage.keyboard.press('Shift+Tab')
+    await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
+    const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
+    await mp.getByRole('button', { name: 'Host online', exact: true }).click()
+    const inviteInput = mp.getByLabel('Invite link')
+    await expect(inviteInput).toHaveValue(/[&#?]join=[A-Za-z0-9_-]{76}$/, { timeout: 15_000 })
+    const inviteUrl = await inviteInput.inputValue()
+    await mp.getByRole('button', { name: 'Close' }).click()
+
+    await guestPage.goto(inviteUrl)
+    const guestCanvas = guestPage.locator('canvas[data-sandbox]')
+    await expect(guestCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20_000 })
+    await expect(guestCanvas).toHaveAttribute('data-net', 'connected', { timeout: 15_000 })
+    await expect(hostCanvas).toHaveAttribute('data-peers', '1', { timeout: 15_000 })
+
+    // Phase 1 (NET_JOIN + reliable hello) -> both host and guest render green (40, 210, 80).
+    for (const page of [hostPage, guestPage]) {
+      await expect
+        .poll(async () => {
+          const p = await readCenterWebglPixel(page)
+          return p.g > 180 && p.r < 70
+        }, { timeout: 10_000 })
+        .toBe(true)
+    }
+
+    // Phase 2 (guest KeyW -> unreliable chan 9) -> both render blue (45, 110, 235).
+    await guestPage.keyboard.down('KeyW')
+    for (const page of [guestPage, hostPage]) {
+      await expect
+        .poll(async () => {
+          const p = await readCenterWebglPixel(page)
+          return p.b > 200 && p.r < 80
+        }, { timeout: 10_000 })
+        .toBe(true)
+    }
+    await guestPage.keyboard.up('KeyW')
+
+    // Phase 3 (guest closes -> NET_LEAVE) -> host renders amber (230, 175, 40) and drops peers to 0.
+    await guestPage.close()
+    await expect(hostCanvas).toHaveAttribute('data-peers', '0', { timeout: 15_000 })
+    await expect
+      .poll(async () => {
+        const p = await readCenterWebglPixel(hostPage)
+        return p.r > 200 && p.g > 140 && p.b < 80
+      }, { timeout: 10_000 })
+      .toBe(true)
   } finally {
     await Promise.all([hostCtx.close(), guestCtx.close()])
     await seed.close()

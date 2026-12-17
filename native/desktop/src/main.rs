@@ -120,6 +120,7 @@ struct Game {
     fps_start: Option<Instant>,
     fps_frames: u32,
     fps: u32,
+    last_voice_state: Option<(bool, bool)>,
 }
 
 impl Game {
@@ -178,6 +179,7 @@ impl Game {
             fps_start: None,
             fps_frames: 0,
             fps: 0,
+            last_voice_state: None,
         })
     }
 
@@ -214,6 +216,7 @@ impl Game {
         locked: bool,
         mouse_sensitivity: f32,
         pad: Option<&sdl3::gamepad::Gamepad>,
+        skip_render: bool,
     ) -> Result<()> {
         let now = Instant::now();
         let dt = (now.duration_since(self.last).as_secs_f32() * 1000.).clamp(1., 100.);
@@ -229,9 +232,14 @@ impl Game {
             scale,
             pad,
         );
+        let mut flags = u32::from_le_bytes(packet[12..16].try_into().unwrap());
         if self.ui.open() {
-            packet[12..16].copy_from_slice(&16u32.to_le_bytes());
+            flags = if self.multiplayer { 16 } else { 0 };
         }
+        if skip_render {
+            flags |= iris_games::app::INPUT_SKIP_RENDER;
+        }
+        packet[12..16].copy_from_slice(&flags.to_le_bytes());
         self.player.step_into(&packet, dt, &mut self.frame)
     }
 }
@@ -1609,13 +1617,14 @@ fn main() -> Result<()> {
             let online = status.is_some();
             voice.sync_session(&sdl, smoke, online, &lib.settings.prefs);
             if online && !smoke {
-                active
-                    .player
-                    .set_voice_listen(lib.settings.prefs.voice_listen);
-                active.player.set_voice_speak_armed(
-                    lib.settings.prefs.voice_speak
-                        && (voice.is_capturing() || lib.settings.prefs.mic_mode != "open"),
-                );
+                let voice_listen = lib.settings.prefs.voice_listen;
+                let voice_speak_armed = lib.settings.prefs.voice_speak
+                    && (voice.is_capturing() || lib.settings.prefs.mic_mode != "open");
+                if active.last_voice_state != Some((voice_listen, voice_speak_armed)) {
+                    active.last_voice_state = Some((voice_listen, voice_speak_armed));
+                    active.player.set_voice_listen(voice_listen);
+                    active.player.set_voice_speak_armed(voice_speak_armed);
+                }
                 for (bytes, seq, ts_ms) in voice.drain_outbound() {
                     active.player.send_voice(&bytes, seq, ts_ms);
                 }
@@ -1672,6 +1681,7 @@ fn main() -> Result<()> {
                     lib.settings.prefs.mouse_sensitivity,
                     pad.as_ref()
                         .filter(|_| focused && visible && !active.ui.open()),
+                    render_w == 0 || render_h == 0,
                 )
             };
             let mut waiting = false;
@@ -1914,6 +1924,7 @@ fn main() -> Result<()> {
                             false,
                             lib.settings.prefs.mouse_sensitivity,
                             None,
+                            true,
                         ) {
                             let _ = game.take();
                             docked = false;

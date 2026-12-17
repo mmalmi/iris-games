@@ -39,6 +39,7 @@ const DEFAULT_EXTRA_QUOTA_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_EXTRA_QUOTA_KIB: u32 = (DEFAULT_EXTRA_QUOTA_BYTES / 1024) as u32;
 const INPUT_HUD_PEER_TOKENS: u32 = 1 << 6;
 const INPUT_TEX_INDEXED: u32 = 1 << 7;
+pub const INPUT_SKIP_RENDER: u32 = 1 << 8;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GamePermissions {
@@ -194,6 +195,7 @@ impl Player {
                         keys: join.keys,
                         resume: saved.to_resume_credentials(),
                         preserve_on_drop: true,
+                        voice_enabled: join.voice_enabled,
                     },
                 )?;
                 if let Some(rec) =
@@ -258,6 +260,7 @@ impl Player {
                         keys: join.keys,
                         resume: saved.as_ref().and_then(StoredHostSession::to_resume_credentials),
                         preserve_on_drop: lease.is_some(),
+                        voice_enabled: join.voice_enabled,
                     },
                 )?;
                 if lease.is_some()

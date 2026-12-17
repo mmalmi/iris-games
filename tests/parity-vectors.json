@@ -195,7 +195,7 @@
   "hostResume": {
     "rejoinType": 21,
     "sessionTtlMs": 86400000,
-    "silenceReconnectMs": 6000,
+    "silenceReconnectMs": 10000,
     "tagHex": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
     "expectedRejoinPacketHex": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b15"
   }

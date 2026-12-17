@@ -87,6 +87,7 @@ export const INPUT_MULTIPLAYER_MENU = 1 << 4
 export const INPUT_QUIT = 1 << 5
 export const INPUT_HUD_PEER_TOKENS = 1 << 6
 export const INPUT_TEX_INDEXED = 1 << 7
+export const INPUT_SKIP_RENDER = 1 << 8
 
 const HUD_PEER_TOKEN_RE = /\x1e(\d{1,5}):([^\x1e\x1f]*)\x1f/g
 

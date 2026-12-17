@@ -137,6 +137,7 @@ export interface SessionVoiceMeshOptions {
   mobile?: boolean
   background?: boolean
   listenEnabled?: boolean
+  speakArmed?: boolean
   localPeerId?: number
   uplinkKbps?: number
   maxFanout?: number
@@ -246,6 +247,7 @@ export class SessionVoiceMesh {
   private mobile: boolean
   private background: boolean
   private listenEnabled: boolean
+  private speakArmed: boolean
   private localPeerId: number
   private congestionLevel: VoiceCongestionLevel = 0
   private readonly uplinkKbps: number
@@ -288,6 +290,7 @@ export class SessionVoiceMesh {
     this.mobile = options.mobile ?? false
     this.background = options.background ?? false
     this.listenEnabled = options.listenEnabled ?? true
+    this.speakArmed = options.speakArmed ?? false
     this.localPeerId = options.localPeerId ?? 0
     this.uplinkKbps = quantizeHelperUplinkKbps(
       options.uplinkKbps ?? (this.mobile ? 4_000 : this.isGameHost ? 10_000 : 30_000),
@@ -355,11 +358,17 @@ export class SessionVoiceMesh {
     return this.isGameHost ? Math.min(base, 2) : base
   }
 
+  get isActive(): boolean {
+    return this.listenEnabled || this.speakArmed
+  }
+
   private localCapability(): PeerCapability {
     const directCount = this.getDirectPeers ? this.getDirectPeers().size : this.admitted.size
     // Game host avoids being drafted as an assisted voice helper whenever any non-host desktop exists.
+    // Peers with voice chat turned completely off never forward or act as helpers.
     const hostShouldYield = this.isGameHost && this.admitted.size >= 4 && this.hasNonHostEligibleHelper()
-    const canForward = !this.mobile && !this.background && !hostShouldYield && this.maxFanout >= 2
+    const canForward =
+      this.isActive && !this.mobile && !this.background && !hostShouldYield && this.maxFanout >= 2
     return {
       peer: this.localPeer,
       direct: this.getDirectPeers ? directCount > 0 || this.admitted.size === 0 : true,
@@ -515,12 +524,12 @@ export class SessionVoiceMesh {
   }
 
   private ensureTimer() {
-    if (this.timer || this.closed || this.admitted.size === 0) return
+    if (this.timer || this.closed || !this.isActive || this.admitted.size === 0) return
     this.timer = setInterval(() => this.tick(), TICK_INTERVAL_MS)
   }
 
   private stopTimerIfIdle() {
-    if (this.timer && (this.closed || this.admitted.size === 0)) {
+    if (this.timer && (this.closed || !this.isActive || this.admitted.size === 0)) {
       clearInterval(this.timer)
       this.timer = undefined
     }
@@ -592,14 +601,57 @@ export class SessionVoiceMesh {
 
   setListenEnabled(enabled: boolean) {
     if (this.closed || this.listenEnabled === enabled) return
+    const wasActive = this.isActive
     this.listenEnabled = enabled
+    const nowActive = this.isActive
+    this.topology.updateCapability(this.localCapability())
+    this.invalidateRoutingCache()
+    if (!nowActive) {
+      if (wasActive) {
+        this.forwarder?.clear()
+        this.helperActiveSpeakers.clear()
+        this.pendingBundles.clear()
+        this.pendingDecrypt.clear()
+        this.broadcastCapability()
+        this.syncSubscriptions(true)
+      }
+      this.stopTimerIfIdle()
+      return
+    }
+    this.ensureTimer()
     this.broadcastCapability()
     this.syncSubscriptions(true)
+    if (!wasActive) this.dialPreferredDirect(performance.now())
   }
 
   setSpeakArmed(armed: boolean) {
-    if (this.closed || !armed) return
-    this.ensureSenderKeyReady(performance.now())
+    if (this.closed || this.speakArmed === armed) return
+    const wasActive = this.isActive
+    this.speakArmed = armed
+    const nowActive = this.isActive
+    if (!nowActive) {
+      this.topology.updateCapability(this.localCapability())
+      this.invalidateRoutingCache()
+      if (wasActive) {
+        this.forwarder?.clear()
+        this.helperActiveSpeakers.clear()
+        this.pendingBundles.clear()
+        this.pendingDecrypt.clear()
+        this.broadcastCapability()
+        this.syncSubscriptions(true)
+      }
+      this.stopTimerIfIdle()
+      return
+    }
+    if (!wasActive) {
+      this.topology.updateCapability(this.localCapability())
+      this.invalidateRoutingCache()
+      this.ensureTimer()
+      this.broadcastCapability()
+      this.syncSubscriptions(true)
+      this.dialPreferredDirect(performance.now())
+    }
+    if (armed) this.ensureSenderKeyReady(performance.now())
   }
 
   setBackground(background: boolean) {
@@ -670,6 +722,8 @@ export class SessionVoiceMesh {
     this.topology.updateCapability(this.localCapability())
     this.invalidateRoutingCache()
 
+    if (!this.isActive) return true
+
     this.ensureTimer()
     if (this.isGameHost && this.localCapMaxFanout() !== prevLocalFanout) {
       this.broadcastCapability()
@@ -716,7 +770,7 @@ export class SessionVoiceMesh {
 
     if (this.hasSpoken) {
       const now = performance.now()
-      if (this.admitted.size > 0 && now - this.lastSpokeAt <= ACTIVE_SPEAK_WINDOW_MS) {
+      if (this.isActive && this.admitted.size > 0 && now - this.lastSpokeAt <= ACTIVE_SPEAK_WINDOW_MS) {
         this.rotateAndDistributeKey(now)
       } else {
         this.epochDirty = true
@@ -726,8 +780,10 @@ export class SessionVoiceMesh {
     if (this.admitted.size > 0) {
       this.topology.updateCapability(this.localCapability())
       this.invalidateRoutingCache()
-      this.syncSubscriptions(true)
-      this.dialPreferredDirect(performance.now())
+      if (this.isActive) {
+        this.syncSubscriptions(true)
+        this.dialPreferredDirect(performance.now())
+      }
     } else {
       this.stopTimerIfIdle()
     }
@@ -751,6 +807,7 @@ export class SessionVoiceMesh {
     }
     this.topology.updateCapability(this.localCapability())
     this.invalidateRoutingCache()
+    if (!this.isActive) return
     this.broadcastCapability()
     this.syncSubscriptions(false, now)
     this.dialPreferredDirect(now)
@@ -1167,6 +1224,7 @@ export class SessionVoiceMesh {
   }
 
   private onDatagram(fromPeer: string, payload: Uint8Array, now = performance.now()) {
+    if (!this.isActive) return
     const admitted = this.admitted.get(fromPeer)
     if (!admitted) return
     admitted.lastHeardAt = now
@@ -1544,7 +1602,7 @@ export class SessionVoiceMesh {
 
   /** Periodic self-heal + helper liveness tick (runs every 1.5s; callable directly in deterministic tests). */
   tick(now = performance.now()) {
-    if (this.closed || this.admitted.size === 0) return
+    if (this.closed || !this.isActive || this.admitted.size === 0) return
     this.tickCount++
 
     // 1. Fast silent-helper failover (~3.5s) on active primary & standby/commit helpers.
@@ -1601,12 +1659,14 @@ export class SessionVoiceMesh {
 
   close() {
     if (this.closed) return
-    this.flushHelperBundles()
-    this.flushOriginCommit()
-    const leaveWire = encodeVoiceControl(this.roomTag, { type: CTRL_LEAVE })
-    if (leaveWire) {
-      for (const peer of this.admitted.keys()) {
-        void this.sendDatagramFn(peer, leaveWire).catch(() => {})
+    if (this.isActive) {
+      this.flushHelperBundles()
+      this.flushOriginCommit()
+      const leaveWire = encodeVoiceControl(this.roomTag, { type: CTRL_LEAVE })
+      if (leaveWire) {
+        for (const peer of this.admitted.keys()) {
+          void this.sendDatagramFn(peer, leaveWire).catch(() => {})
+        }
       }
     }
     this.closed = true

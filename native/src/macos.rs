@@ -125,12 +125,15 @@ unsafe extern "C" fn iris_open(
         } else {
             None
         };
+        let voice_enabled = unsafe { settings.as_ref() }
+            .map_or(true, |s| s.prefs.voice_listen || s.prefs.voice_speak);
         let player = Player::new_with(
             pkg,
             Path::new(saves),
             mode,
             JoinOptions {
                 keys,
+                voice_enabled,
                 ..JoinOptions::default()
             },
         )?;
@@ -366,12 +369,15 @@ unsafe extern "C" fn iris_host(
             },
             None => None,
         };
+        let voice_enabled = unsafe { settings.as_ref() }
+            .map_or(true, |s| s.prefs.voice_listen || s.prefs.voice_speak);
         win.player.host_live_with(HostOptions {
             access,
             max_players,
             title,
             game_link,
             keys,
+            voice_enabled,
             ..HostOptions::default()
         })
     }))

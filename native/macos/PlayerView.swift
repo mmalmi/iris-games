@@ -216,6 +216,7 @@ final class PlayerView: NSView {
   private var lastDisplayLinkWall: CFTimeInterval = 0
   private var audio: GameAudioOutput?
   private var audioAttempted = false
+  private var nextAudioRetry: CFTimeInterval = 0
   private var last: CFTimeInterval?
   private var elapsed = 0.0
   private var held: UInt64 = 0, pressed: UInt64 = 0, previousPad: UInt64 = 0
@@ -355,6 +356,7 @@ final class PlayerView: NSView {
     sampledFrames = 0
     lastFps = 0
     audioAttempted = false
+    nextAudioRetry = 0
     window?.makeFirstResponder(self)
   }
   private func enableBackgroundStepping() {
@@ -671,6 +673,7 @@ final class PlayerView: NSView {
     inputWords[1] = UInt32(bounds.height)
     inputWords[2] = Float(scale).bitPattern
     let mpFlag: UInt32 = game.manifest.multiplayer ? 16 : 0
+    let skipRenderFlag: UInt32 = visible ? 0 : 256
     if active {
       inputWords[3] = 4 | (captured ? 1 : 0) | mpFlag | 32
       let keys = held | pad.keys
@@ -689,7 +692,7 @@ final class PlayerView: NSView {
       inputWords[14] = pad.x.bitPattern
       inputWords[15] = pad.y.bitPattern
     } else {
-      inputWords[3] = mpFlag
+      inputWords[3] = mpFlag | skipRenderFlag
     }
     previousPad = pad.keys
     previousTriggers = pad.buttons
@@ -718,9 +721,15 @@ final class PlayerView: NSView {
     reportPointerState()
     if active && (stepFlags & 16) != 0 { onExit?(nil); return }
     if active && (stepFlags & 8) != 0 && game.manifest.multiplayer { onMultiplayer?() }
-    if hasAudio && !audioAttempted {
-      audioAttempted = true
-      audio = startAudio(player, muted: muted)
+    if hasAudio && visible && !muted && audio == nil && !audioAttempted && now >= nextAudioRetry {
+      if defaultOutputRequiresMicPrompt() {
+        // Defer opening a duplex/loopback default output while mic TCC is undecided
+        // so launching/playing a game never pops an unwanted microphone dialog.
+        nextAudioRetry = now + 1.0
+      } else {
+        audioAttempted = true
+        audio = startAudio(player, muted: muted)
+      }
     }
   }
   private func sampleFps(at now: CFTimeInterval) {

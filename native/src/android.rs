@@ -192,6 +192,7 @@ unsafe extern "C" fn ig_open(
             keys: (!mode.is_empty() || crate::net::host_session::has_saved(&saves, id))
                 .then(crate::android_friends::signing_keys)
                 .flatten(),
+            ..JoinOptions::default()
         };
         let player = Player::new_with(pkg, &saves, mode, options)?;
         let font = [
