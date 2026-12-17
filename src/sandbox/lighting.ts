@@ -9,6 +9,7 @@ const wolfenberg = new Map([
   [1218619, '421706eab146e8d9b16c5dddd484422bf65f906a7b161b6252fcbeacdb6e8ac1'],
   [1219224, 'ed53064313fefe8d3855124d1d00d1f384dfc48fc3f9e15bb2660c2dee9890c4'],
   [1222398, 'f198f5fa5ecd15928ce14217f7cd2d9d84eaebf733b5906633b8c77b2dee802e'],
+  [1229150, '371de6e5b7db9f120df85de0266cfd9056cdb86798423f60684fb24bb62260bd'],
 ])
 
 export function supportsLighting(wasm: Uint8Array) {
