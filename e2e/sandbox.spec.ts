@@ -2343,16 +2343,6 @@ test('gamepad input has zero idle polling overhead and maps left stick + buttons
     ...i32Const(64),
     0x0b,
   ]
-  const inlineTokenBytes = Array.from(new TextEncoder().encode('\x1e1:Guest 1\x1f tagged \x1e0:Host\x1f'))
-  const inlineTextOp = (addr: number, y: number) => [
-    ...i32Const(addr), ...i32Const((3 << 24) | 3), ...i32Store(0), // HUD_TEXT, align=0, flags=3 (bold+shadow)
-    ...i32Const(addr), ...i32Const(0x42000000), ...i32Store(4), // x = 32
-    ...i32Const(addr), ...i32Const(y), ...i32Store(8),
-    ...i32Const(addr), ...i32Const(0x41800000), ...i32Store(12), // size = 16
-    ...i32Const(addr), ...i32Const(-1), ...i32Store(16),
-    ...i32Const(addr), ...i32Const(1200), ...i32Store(20),
-    ...i32Const(addr), ...i32Const(inlineTokenBytes.length), ...i32Store(24),
-  ]
   const stepCode: number[] = [
     0,
     // Count Space rising edges at mem[16000]
@@ -2826,7 +2816,6 @@ test('in-game HUD, inline peer tokens, and overlay chat show Nostr profile names
   const seed = await startLocalFipsWebSocketSeed()
   const relay = createLiveMockRelay()
   const hostSk = generateSecretKey()
-  const hostPk = getPublicKey(hostSk)
   const guestSk = generateSecretKey()
   const guestPk = getPublicKey(guestSk)
   const guestCool = coolName(guestPk)
