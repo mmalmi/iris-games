@@ -452,7 +452,7 @@ impl Library {
     // Reload only the installed content that was already running. A different
     // package (even one with the same title) must go through the library.
     pub fn relaunch(&self, id: &str, mode: String) -> Result<Launch> {
-        let package = Package::open(&self.root.join(id))?;
+        let package = Package::open_installed(&self.root.join(id))?;
         ensure!(package.id == id, "Installed game content has changed");
         Ok(Launch {
             package,
@@ -486,7 +486,7 @@ impl Library {
         let package = if issue.id.is_empty() {
             builtin()?
         } else {
-            let pkg = Package::open(&self.root.join(&issue.id))?;
+            let pkg = Package::open_installed(&self.root.join(&issue.id))?;
             ensure!(pkg.id == issue.id, "Installed game content has changed");
             pkg
         };
@@ -616,7 +616,7 @@ impl Library {
                 id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
                 "Invalid game id"
             );
-            let package = Package::open(&self.root.join(id))?;
+            let package = Package::open_installed(&self.root.join(id))?;
             ensure!(package.id == id, "Game has changed");
             let mode = match data["session"].as_str() {
                 Some(s) if s.starts_with("#join=") || s.starts_with("#world=") => s,
@@ -706,7 +706,7 @@ impl Library {
         let package = if item.path.is_empty() {
             builtin()?
         } else {
-            let pkg = Package::open(&self.root.join(&item.path))?;
+            let pkg = Package::open_installed(&self.root.join(&item.path))?;
             ensure!(pkg.id == item.path, "Installed game content has changed");
             pkg
         };

@@ -106,7 +106,7 @@ unsafe extern "C" fn iris_open(
                 string(expected)?,
             )
         };
-        let pkg = Package::open(Path::new(root))?;
+        let pkg = Package::open_installed(Path::new(root))?;
         ensure!(
             pkg.id == expected,
             "Game files changed. Import the folder again."

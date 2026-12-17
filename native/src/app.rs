@@ -8,7 +8,7 @@ use crate::{
         Access, ChatMessage, HostOptions, JoinOptions, Session, Status, VoicePacket,
         host_session::{self, HOST_SESSION_TTL_MS, HostLease, StoredHostSession},
     },
-    package::Package,
+    package::{LazyAsset, LazyAssets, Package},
     runtime::Runtime,
     store::Reader,
 };
@@ -21,6 +21,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+mod lazy;
 
 const IO_OP_PKG_LOAD: u16 = 1;
 const IO_OP_PKG_READ: u16 = 2;
@@ -69,6 +70,32 @@ fn push_io_response(out: &mut Vec<u8>, cap: usize, req_id: u32, status: u16, op:
     out.resize(out.len() + (total - 12 - payload.len()), 0);
 }
 
+fn package_reply(
+    engine: &mut Runtime,
+    out: &mut Vec<u8>,
+    cap: usize,
+    id: u32,
+    op: u16,
+    slot: u32,
+    bytes: Option<&[u8]>,
+) -> Result<()> {
+    match bytes {
+        Some(data) if op == IO_OP_PKG_READ => {
+            push_io_response(out, cap, id, IO_STATUS_OK, op, data)
+        }
+        Some(data) if engine.deliver_asset(slot, data)? => push_io_response(
+            out,
+            cap,
+            id,
+            IO_STATUS_OK,
+            op,
+            &(data.len() as u32).to_le_bytes(),
+        ),
+        _ => push_io_response(out, cap, id, IO_STATUS_ERROR, op, &[]),
+    }
+    Ok(())
+}
+
 pub fn resolve(input: &str, library: &Path) -> Result<Value> {
     let address = if input == "#/activity" {
         None
@@ -110,7 +137,8 @@ pub struct Player {
     package: Option<Package>,
     package_id: String,
     saves_dir: PathBuf,
-    lazy_assets: BTreeMap<u32, Vec<u8>>,
+    lazy_assets: LazyAssets,
+    loader: lazy::Loader,
     extra_storage: BTreeMap<[u8; 32], Vec<u8>>,
     extra_storage_bytes: usize,
     permissions: GamePermissions,
@@ -288,7 +316,8 @@ impl Player {
             package: Some(package),
             package_id,
             saves_dir: saves.to_path_buf(),
-            lazy_assets: BTreeMap::new(),
+            lazy_assets: LazyAssets::default(),
+            loader: lazy::Loader::default(),
             extra_storage: BTreeMap::new(),
             extra_storage_bytes: 0,
             permissions,
@@ -440,7 +469,6 @@ impl Player {
         let package = self.package.as_ref().context("Game already started")?;
         let source = package.source();
         let (assets, textures) = package.assets()?;
-        self.lazy_assets = package.lazy_assets_map();
         self.pending = textures;
         self.engine = Some(Runtime::with_memory_limit(
             source,
@@ -451,7 +479,7 @@ impl Player {
             package.manifest.memory_mib,
         )?);
         // The guest owns the loaded packs now. Keep only lazy assets and the running instance.
-        self.package = None;
+        self.lazy_assets = self.package.take().unwrap().into_lazy_assets();
         Ok(())
     }
 
@@ -467,14 +495,22 @@ impl Player {
     }
 
     fn handle_io_out(&mut self, io_out: &[u8]) -> Result<()> {
-        if io_out.is_empty() {
-            return Ok(());
-        }
         let Some(engine) = self.engine.as_mut() else {
             return Ok(());
         };
         let cap = engine.io_in_cap();
         let mut responses = Vec::new();
+        if let Some((request, bytes)) = self.loader.poll() {
+            package_reply(
+                engine,
+                &mut responses,
+                cap,
+                request.id,
+                request.op,
+                request.slot,
+                bytes.as_deref(),
+            )?;
+        }
         let mut off = 0;
         while off + 12 <= io_out.len() {
             let req_id = u32::from_le_bytes(io_out[off..off + 4].try_into().unwrap());
@@ -494,51 +530,76 @@ impl Player {
                     body[8..12].copy_from_slice(&DEFAULT_EXTRA_QUOTA_KIB.to_le_bytes());
                     push_io_response(&mut responses, cap, req_id, IO_STATUS_OK, op, &body);
                 }
-                IO_OP_PKG_LOAD => {
-                    if payload.len() != 4 {
+                IO_OP_PKG_LOAD | IO_OP_PKG_READ => {
+                    let load = op == IO_OP_PKG_LOAD;
+                    if payload.len() != if load { 4 } else { 12 } {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
                         continue;
                     }
                     let slot = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                    let Some(bytes) = self.lazy_assets.get(&slot) else {
+                    let Some(asset) = self.lazy_assets.slots.get(&slot) else {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_NOT_FOUND, op, &[]);
                         continue;
                     };
-                    let ok = engine.deliver_asset(slot, bytes)?;
-                    if ok {
-                        push_io_response(
-                            &mut responses,
-                            cap,
-                            req_id,
-                            IO_STATUS_OK,
-                            op,
-                            &(bytes.len() as u32).to_le_bytes(),
-                        );
+                    let size = match asset {
+                        LazyAsset::Local(data) => data.len(),
+                        LazyAsset::Haps(_, size) => *size,
+                    };
+                    let range = if load {
+                        0..size
                     } else {
-                        push_io_response(&mut responses, cap, req_id, IO_STATUS_ERROR, op, &[]);
-                    }
-                }
-                IO_OP_PKG_READ => {
-                    if payload.len() != 12 {
-                        push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
-                        continue;
-                    }
-                    let slot = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                    let start = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-                    let read_len = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
-                    let Some(bytes) = self.lazy_assets.get(&slot) else {
-                        push_io_response(&mut responses, cap, req_id, IO_STATUS_NOT_FOUND, op, &[]);
-                        continue;
+                        let start = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                        let len = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+                        if len > 240 * 1024
+                            || start > size
+                            || len > size - start
+                            || (12 + len).next_multiple_of(4) > cap
+                        {
+                            push_io_response(
+                                &mut responses,
+                                cap,
+                                req_id,
+                                IO_STATUS_INVALID,
+                                op,
+                                &[],
+                            );
+                            continue;
+                        }
+                        start..start + len
                     };
-                    let Some(slice) = start
-                        .checked_add(read_len)
-                        .filter(|_| read_len <= 240 * 1024)
-                        .and_then(|end| bytes.get(start..end))
-                    else {
-                        push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
-                        continue;
-                    };
-                    push_io_response(&mut responses, cap, req_id, IO_STATUS_OK, op, slice);
+                    match asset {
+                        LazyAsset::Local(bytes) => {
+                            package_reply(
+                                engine,
+                                &mut responses,
+                                cap,
+                                req_id,
+                                op,
+                                slot,
+                                Some(&bytes[range]),
+                            )?;
+                        }
+                        LazyAsset::Haps(cid, _) => {
+                            let request = lazy::Request {
+                                id: req_id,
+                                op,
+                                slot,
+                                cid: cid.clone(),
+                                size,
+                                range,
+                            };
+                            if !self.loader.request(&self.lazy_assets, request) {
+                                push_io_response(
+                                    &mut responses,
+                                    cap,
+                                    req_id,
+                                    IO_STATUS_ERROR,
+                                    op,
+                                    &[],
+                                );
+                            }
+                        }
+                    }
                 }
                 IO_OP_STORAGE_READ => {
                     if payload.len() != 72 {
@@ -707,7 +768,7 @@ impl Player {
         } else {
             crate::net::roster::strip_hud_peer_tokens(&mut frame.hud);
         }
-        if !frame.io_out.is_empty() {
+        if !self.is_stepping() && (!frame.io_out.is_empty() || self.loader.busy()) {
             let io_out = std::mem::take(&mut frame.io_out);
             self.handle_io_out(&io_out)?;
         }
@@ -902,6 +963,68 @@ mod tests {
             "expected live return to ROLE_SOLO"
         );
         assert_eq!(after.scene[0] >> 8, (hosted_word >> 8) + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn installed_lazy_assets_reach_the_guest_from_verified_cache() -> Result<()> {
+        let module = guest(
+            r#"(i32.store (i32.const 100) (i32.const 2048))
+               (i32.store (i32.const 104) (i32.const 256))"#,
+            r#"(if (i32.load (i32.const 108)) (then
+                (memory.copy (i32.const 256) (i32.const 2048) (i32.const 16))))"#,
+            r#"(func (export "alloc_asset") (param i32) (result i32) i32.const 4096)
+               (func (export "load_asset") (param i32 i32 i32) (result i32)
+                 (i32.store (i32.const 272) (local.get 0))
+                 (i32.store (i32.const 276) (i32.load (local.get 1)))
+                 i32.const 1)"#,
+        );
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let library = root.join("Library");
+        std::fs::write(root.join("settings.json"), r#"{"disable_peers":true}"#)?;
+        let bytes = b"ABCD1234";
+        let cid = hex::encode(hashtree_core::sha256(bytes));
+        let package = Package::from_haps(
+            BTreeMap::from([
+                ("game.json".into(), br#"{"engine":"wasm-v1","title":"A","objective":"B","lazyAssets":["assets/map.pak"]}"#.to_vec()),
+                ("game.wasm".into(), module),
+            ]),
+            BTreeMap::from([("assets/map.pak".into(), (cid.clone(),bytes.len()))]),
+            None,
+            None,
+        )?;
+        package.install(&library)?;
+        let pkg = Package::open_installed(&library.join(&package.id))?;
+        let mut player = Player::new(pkg, &root.join("Saves"), "")?;
+        let input = [0; 128];
+        player.step(&input, 16.)?;
+        assert!(!player.loader.busy());
+        let bucket = root.join("Blocks").join(&cid[..2]);
+        std::fs::create_dir_all(&bucket)?;
+        std::fs::write(bucket.join(&cid), bytes)?;
+        // Submit both ops, then run ordinary frames with no other I/O.
+        let words: [u32; 10] = [7, 2, 12, 1, 4, 4, 8, 1, 4, 1];
+        player.handle_io_out(bytemuck::cast_slice(&words))?;
+        let mut replies = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let frame = player.step(&input, 16.)?;
+            if frame.scene[0] != 0 && replies.last() != Some(&frame.scene[0]) {
+                replies.push(frame.scene[0]);
+                assert_eq!(frame.scene[1] & 0xffff, IO_STATUS_OK as u32);
+                if frame.scene[0] == 7 {
+                    assert_eq!(frame.scene[3].to_le_bytes(), *b"1234");
+                } else {
+                    assert_eq!(frame.scene[3], 8);
+                    assert_eq!(frame.scene[4], 1);
+                    assert_eq!(frame.scene[5].to_le_bytes(), *b"ABCD");
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(replies, [7, 8]);
         Ok(())
     }
 

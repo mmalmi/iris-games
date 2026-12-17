@@ -8,6 +8,10 @@ In the [web player](https://games.iris.to/), open **Settings** for the desktop a
 
 Get the desktop player from Iris App Store. Haps handles installation and updates on Mac (Apple Silicon and Intel), Linux (x64 and ARM64) and Windows (x64). Zapstore handles Android (ARM64). The player has no separate background updater. The Mac app is ad hoc signed and has no Apple notarization. The Windows executable has no Authenticode signature. Review the [security notes](AUDIT.md) before installation.
 
+Store games can declare up to 64 optional files in `lazyAssets`. The native player installs the manifest, module and startup assets, then requests optional content from Hashtree as the game needs it. A later chapter may need a connection if its data is absent from the verified block cache. Folder imports still include every file and work offline.
+
+The web and native players use the same content ID for a pinned game with deferred files. Older complete installations keep their existing IDs and saves. Installing the same release with deferred files can create a separate entry if the old player hashed all the bytes up front.
+
 ## Desktop profiles and settings
 
 On first launch Iris Games starts in guest mode without touching the system keychain. Nothing is published. The desktop and browser profile lists are separate.

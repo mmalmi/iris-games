@@ -4,7 +4,7 @@
 use crate::{
     address::Address,
     haps,
-    package::{Package, label, valid_name},
+    package::{label, valid_name},
     social,
     store::Reader,
 };
@@ -495,9 +495,9 @@ pub async fn resolve(
             json!({"title":title,"path":a.path(),"games":games.iter().zip(covers).map(|(g,c)|g.card(&names[&g.event.pubkey],c)).collect::<Vec<_>>()}),
         );
     }
-    let (pin, files) = if let Some(pin) = &a.pin {
-        let files = haps::files(r, pin, None).await?;
-        (pin.clone(), files)
+    let (pin, pkg) = if let Some(pin) = &a.pin {
+        let pkg = haps::package(r, pin, None, None).await?;
+        (pin.clone(), pkg)
     } else {
         let Some(game) = games.pop() else {
             bail!("Game release unavailable")
@@ -509,10 +509,15 @@ pub async fn resolve(
         }) {
             r.allow_public_blocks();
         }
-        let files = haps::files(r, &pin, Some(&game.payload)).await?;
-        (pin, files)
+        let pkg = haps::package(
+            r,
+            &pin,
+            Some(&game.payload),
+            Some(game.event.pubkey.to_hex()),
+        )
+        .await?;
+        (pin, pkg)
     };
-    let pkg = Package::from_files(files)?;
     pkg.install(library)?;
     let link = if a.name.is_some() && a.pin.is_none() {
         format!("https://games.iris.to/{}/play", a.path())

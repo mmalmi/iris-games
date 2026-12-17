@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     io::{Cursor, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const MB: usize = 1024 * 1024;
@@ -70,12 +70,12 @@ pub struct Manifest {
     #[serde(default)]
     pub controls: Vec<Control>,
     #[serde(default)]
-    assets: Vec<String>,
+    pub(crate) assets: Vec<String>,
     #[serde(default)]
     pub lazy_assets: Vec<String>,
 }
 impl Manifest {
-    fn limit(&self, path: &str) -> usize {
+    pub(crate) fn limit(&self, path: &str) -> usize {
         let limit = file_limit(path);
         if path.ends_with(".pak") {
             limit.min(usize::from(self.memory_mib) * MB)
@@ -124,6 +124,33 @@ pub struct Package {
     pub id: String,
     pub manifest: Manifest,
     files: Files,
+    lazy: Option<LazyManifest>,
+    library_root: Option<PathBuf>,
+}
+
+// Native installation metadata only. Never read this file from a user
+// import, or interpret a guest-supplied path or URL as a delivery source.
+const LAZY_INDEX: &str = ".iris-lazy.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LazyManifest {
+    files: BTreeMap<String, (String, usize)>,
+    payload: Option<String>,
+    author: Option<String>,
+}
+
+pub(crate) enum LazyAsset {
+    Local(Vec<u8>),
+    Haps(String, usize),
+}
+
+#[derive(Default)]
+pub(crate) struct LazyAssets {
+    pub slots: BTreeMap<u32, LazyAsset>,
+    pub payload: Option<String>,
+    pub author: Option<nostr::PublicKey>,
+    pub root: Option<PathBuf>,
 }
 
 pub(crate) fn label(s: &str, limit: usize) -> bool {
@@ -189,37 +216,103 @@ pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
 
 impl Package {
     pub fn from_files(files: Files) -> Result<Self> {
+        Self::build(files, None)
+    }
+
+    pub(crate) fn from_haps(
+        files: Files,
+        lazy: BTreeMap<String, (String, usize)>,
+        payload: Option<String>,
+        author: Option<String>,
+    ) -> Result<Self> {
+        if lazy.is_empty() {
+            return Self::from_files(files);
+        }
+        Self::build(
+            files,
+            Some(LazyManifest {
+                files: lazy,
+                payload,
+                author,
+            }),
+        )
+    }
+
+    fn build(files: Files, lazy: Option<LazyManifest>) -> Result<Self> {
         let spec = manifest(files.get("game.json").context("Missing game.json")?)?;
+        let deferred = lazy.as_ref().map_or(0, |l| l.files.len());
         ensure!(
-            (files.len() == 1)
-                || (spec.engine == "wasm-v1"
-                    && files.len() == spec.assets.len() + spec.lazy_assets.len() + 2
+            (files.len() == 1 && lazy.is_none())
+                || (files.len() + deferred == spec.assets.len() + spec.lazy_assets.len() + 2
                     && files.contains_key("game.wasm")
                     && spec.assets.iter().all(|s| files.contains_key(s))
-                    && spec.lazy_assets.iter().all(|s| files.contains_key(s))),
+                    && spec.lazy_assets.iter().all(|s| match &lazy {
+                        None => files.contains_key(s),
+                        Some(index) => index.files.contains_key(s) && !files.contains_key(s),
+                    })),
             "Game files differ from the manifest"
         );
-        let mut digest = Sha256::new();
-        let mut total = 0;
-        for (name, data) in &files {
-            total += data.len();
-            let limit = spec.limit(name);
+        // The signed package identity matches web's sandboxGameId. Hash
+        // the literal CID for unloaded files, the bytes for local imports.
+        let mut parts = BTreeMap::new();
+        let mut remaining = MAX_TOTAL;
+        if let Some(index) = &lazy {
             ensure!(
-                !data.is_empty() && data.len() <= limit && total <= MAX_TOTAL,
+                deferred == spec.lazy_assets.len() && deferred > 0,
+                "Invalid lazy index"
+            );
+            if let Some(payload) = &index.payload {
+                crate::address::pin(
+                    payload
+                        .strip_prefix("htree://")
+                        .context("Invalid catalog")?,
+                )?;
+            }
+            if let Some(author) = &index.author {
+                nostr::PublicKey::from_hex(author)?;
+            }
+            for (name, (cid, size)) in &index.files {
+                crate::haps::cid(cid)?;
+                ensure!(
+                    (1..=spec.limit(name).min(remaining)).contains(size),
+                    "Invalid lazy asset size"
+                );
+                remaining -= size;
+                parts.insert(name, Sha256::digest(cid.as_bytes()));
+            }
+        }
+        for (name, data) in &files {
+            ensure!(
+                (1..=spec.limit(name).min(remaining)).contains(&data.len()),
                 "Empty or oversized game file"
             );
+            remaining -= data.len();
+            parts.insert(name, Sha256::digest(data));
+        }
+        let mut digest = Sha256::new();
+        for (name, hash) in parts {
             digest.update(name.as_bytes());
             digest.update([0]);
-            digest.update(Sha256::digest(data));
+            digest.update(hash);
         }
         Ok(Self {
             id: hex::encode(digest.finalize()),
             manifest: spec,
             files,
+            lazy,
+            library_root: None,
         })
     }
 
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_dir(root, false)
+    }
+
+    pub fn open_installed(root: &Path) -> Result<Self> {
+        Self::open_dir(root, true)
+    }
+
+    fn open_dir(root: &Path, installed: bool) -> Result<Self> {
         let dir =
             Dir::open_ambient_dir(root, ambient_authority()).context("Select a game folder")?;
         let read = |path: &str, max: usize| -> Result<Vec<u8>> {
@@ -237,28 +330,66 @@ impl Package {
         };
         let json = read("game.json", 4096).context("Choose a folder containing game.json")?;
         let spec = manifest(&json)?;
+        let lazy = if installed && !spec.lazy_assets.is_empty() && dir.try_exists(LAZY_INDEX)? {
+            Some(serde_json::from_slice::<LazyManifest>(&read(
+                LAZY_INDEX,
+                32 * 1024,
+            )?)?)
+        } else {
+            None
+        };
         let wasm = read("game.wasm", MAX_MODULE).context("Missing or oversized game.wasm")?;
         let mut remaining = MAX_TOTAL - json.len() - wasm.len();
         let mut files = BTreeMap::from([("game.json".into(), json), ("game.wasm".into(), wasm)]);
-        for path in spec.assets.iter().chain(spec.lazy_assets.iter()) {
+        let local = spec.lazy_assets.iter().filter(|_| lazy.is_none());
+        for path in spec.assets.iter().chain(local) {
             let bytes = read(path, remaining.min(spec.limit(path)))
                 .context("Could not read the declared assets")?;
             remaining -= bytes.len();
             files.insert(path.clone(), bytes);
         }
-        Self::from_files(files)
+        let mut package = Self::build(files, lazy)?;
+        if package.lazy.is_some() {
+            ensure!(
+                root.file_name().and_then(|s| s.to_str()) == Some(&package.id),
+                "Installed game content has changed"
+            );
+            package.library_root = root.parent().and_then(Path::parent).map(Path::to_owned);
+        }
+        Ok(package)
     }
 
     pub fn source(&self) -> &[u8] {
         &self.files["game.wasm"]
     }
 
-    pub fn lazy_assets_map(&self) -> BTreeMap<u32, Vec<u8>> {
+    pub(crate) fn lazy_slot(&self, slot: u32) -> Option<&str> {
         let base = self.manifest.assets.len() as u32 + 1;
-        let mut out = BTreeMap::new();
-        for (i, path) in self.manifest.lazy_assets.iter().enumerate() {
-            if let Some(bytes) = self.files.get(path) {
-                out.insert(base + i as u32, bytes.clone());
+        self.manifest
+            .lazy_assets
+            .get(slot.checked_sub(base)? as usize)
+            .map(String::as_str)
+    }
+
+    pub(crate) fn into_lazy_assets(mut self) -> LazyAssets {
+        let mut out = LazyAssets::default();
+        let mut lazy = self.lazy.take();
+        out.root = self.library_root.take();
+        if let Some(index) = &mut lazy {
+            out.payload = index.payload.take();
+            out.author = index
+                .author
+                .as_deref()
+                .and_then(|s| nostr::PublicKey::from_hex(s).ok());
+        }
+        for slot in 1..=(self.manifest.assets.len() + self.manifest.lazy_assets.len()) as u32 {
+            let Some(name) = self.lazy_slot(slot).map(String::from) else {
+                continue;
+            };
+            if let Some((cid, size)) = lazy.as_mut().and_then(|index| index.files.remove(&name)) {
+                out.slots.insert(slot, LazyAsset::Haps(cid, size));
+            } else if let Some(bytes) = self.files.remove(&name) {
+                out.slots.insert(slot, LazyAsset::Local(bytes));
             }
         }
         out
@@ -300,6 +431,7 @@ impl Package {
         crate::runtime::policy::check(self.source(), self.manifest.memory_mib)?;
         std::fs::create_dir_all(library)?;
         let dest = library.join(&self.id);
+        let index = self.lazy.as_ref().map(serde_json::to_vec).transpose()?;
         if dest.exists() {
             // Compare an existing installation without allocating a second package.
             let dir = Dir::open_ambient_dir(&dest, ambient_authority())?;
@@ -319,6 +451,13 @@ impl Package {
                     );
                 }
             }
+            if let Some(index) = index {
+                // A republished catalog may wrap the same immutable game.
+                // Refresh routing metadata only after checking eager files.
+                let mut file = tempfile::NamedTempFile::new_in(&dest)?;
+                std::io::Write::write_all(&mut file, &index)?;
+                file.persist(dest.join(LAZY_INDEX))?;
+            }
             return Ok(());
         }
         let staging = tempfile::tempdir_in(library)?;
@@ -326,6 +465,9 @@ impl Package {
             let file = staging.path().join(path);
             std::fs::create_dir_all(file.parent().unwrap())?;
             std::fs::write(file, data)?;
+        }
+        if let Some(index) = index {
+            std::fs::write(staging.path().join(LAZY_INDEX), index)?;
         }
         std::fs::rename(staging.path(), dest)?;
         Ok(())

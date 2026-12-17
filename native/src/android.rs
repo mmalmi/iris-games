@@ -179,7 +179,7 @@ unsafe extern "C" fn ig_open(
     let result = guard(|| {
         let (root, id, mode) = unsafe { (Path::new(string(root)?), string(id)?, string(mode)?) };
         ensure!(valid_id(id), "Invalid game identifier");
-        let pkg = Package::open(&root.join("Library").join(id))?;
+        let pkg = Package::open_installed(&root.join("Library").join(id))?;
         ensure!(
             pkg.id == id,
             "The game files changed. Install this game again."

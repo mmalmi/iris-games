@@ -1,7 +1,7 @@
 //! Read a pinned Haps package directly or through its outer catalog directory.
 //! Only a hash and byte limit ever reach the host's network reader.
 use crate::{
-    package::{MAX_TOTAL, file_limit},
+    package::{MAX_TOTAL, Package, file_limit, manifest},
     store::Reader,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -11,7 +11,8 @@ use hashtree_core::{
     nhash_encode_full, sha256, tree_walk::child_cid,
 };
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -23,7 +24,7 @@ const CHUNK: usize = 2 * MB;
 const JSON: usize = 16 * 1024;
 const PARALLEL: usize = 8;
 
-fn cid(text: &str) -> Result<Cid> {
+pub(crate) fn cid(text: &str) -> Result<Cid> {
     ensure!(
         text.len() <= 131 && !text.bytes().any(|b| b.is_ascii_uppercase()),
         "Invalid Haps content ID"
@@ -53,13 +54,14 @@ pub async fn json(reader: &Reader, id: &str, payload: &str) -> Result<serde_json
     Ok(serde_json::from_slice(&data)?)
 }
 
-pub async fn files(
+pub(crate) async fn package(
     reader: &Reader,
     nhash: &str,
     payload: Option<&str>,
-) -> Result<BTreeMap<String, Vec<u8>>> {
+    author: Option<String>,
+) -> Result<Package> {
     Catalog::new(|h, limit| reader.get(h, limit), payload)?
-        .files(nhash)
+        .package(nhash, payload, author)
         .await
 }
 
@@ -78,7 +80,7 @@ struct Entry {
 }
 
 // Check the entire file set before making the first request for a game byte.
-fn entries(data: &[u8]) -> Result<BTreeMap<String, (Cid, usize)>> {
+fn entries(data: &[u8]) -> Result<BTreeMap<String, (String, usize)>> {
     let manifest: Manifest = serde_json::from_slice(data)?;
     ensure!(
         manifest.schema == "haps.files.v1" && (2..=98).contains(&manifest.files.len()),
@@ -93,10 +95,9 @@ fn entries(data: &[u8]) -> Result<BTreeMap<String, (Cid, usize)>> {
             "Invalid game file"
         );
         remaining -= file.size;
+        cid(&file.cid)?;
         ensure!(
-            entries
-                .insert(file.path, (cid(&file.cid)?, file.size))
-                .is_none(),
+            entries.insert(file.path, (file.cid, file.size)).is_none(),
             "Repeated game file"
         );
     }
@@ -117,14 +118,21 @@ fn plaintext(cid: &Cid, raw: Vec<u8>) -> Result<Vec<u8>> {
 // Both the outer catalog and the inner Haps asset can be split into chunks.
 // Walk iteratively, account for repeated links, and never reserve a buffer
 // based on a subtree's untrusted size. A literal chunk may resemble a tree.
-async fn assemble<R, F>(root: Cid, size: usize, read: R) -> Result<Vec<u8>>
+async fn assemble<R, F>(root: Cid, size: usize, range: Range<usize>, read: R) -> Result<Vec<u8>>
 where
     R: Fn(Hash, usize) -> F,
     F: Future<Output = Result<Vec<u8>>>,
 {
+    ensure!(
+        range.start <= range.end && range.end <= size,
+        "Invalid Haps range"
+    );
+    if range.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut left = size.div_ceil(CHUNK) * 2 + 32;
-    let mut pending = vec![(root, size, LinkType::Blob)];
-    let mut out = Vec::with_capacity(size);
+    let mut pending = vec![(root, size, LinkType::Blob, 0usize)];
+    let mut out = Vec::with_capacity(range.len());
     let max_chunk = (CHUNK + 64).min(size + 28);
     while let Some(first) = pending.pop() {
         ensure!(left != 0, "Too many Haps file chunks");
@@ -146,20 +154,21 @@ where
         }
 
         let mut fetched = stream::iter(batch.iter().cloned().enumerate())
-            .map(|(idx, (id, len, kind))| {
+            .map(|(idx, (id, len, kind, start))| {
                 let fut = read(id.hash, max_chunk);
                 async move {
                     let bytes = plaintext(&id, fut.await?)?;
-                    Ok::<_, anyhow::Error>((idx, id, len, kind, bytes))
+                    Ok::<_, anyhow::Error>((idx, id, len, kind, start, bytes))
                 }
             })
             .buffered(PARALLEL);
 
         while let Some(item) = fetched.next().await {
-            let (idx, id, len, kind, bytes) = item?;
+            let (idx, id, len, kind, start, bytes) = item?;
             if kind == LinkType::Blob && bytes.len() == len {
-                ensure!(out.len() + len <= size, "Oversized game file");
-                out.extend_from_slice(&bytes);
+                let part = &bytes[range.start.saturating_sub(start)..len.min(range.end - start)];
+                ensure!(out.len() + part.len() <= range.len(), "Oversized game file");
+                out.extend_from_slice(part);
                 continue;
             }
             // Unexpected tree node inside a batch: push unconsumed batch items back in order.
@@ -180,20 +189,26 @@ where
                     "Invalid Haps chunk size"
                 );
                 remaining -= link.size as usize;
-                pending.push((child_cid(&id, link), link.size as usize, link.link_type));
+                // Validate every link, but fetch only subtrees intersecting
+                // the requested range. All offsets are bounded by size.
+                let at = start + remaining;
+                if at < range.end && at + link.size as usize > range.start {
+                    pending.push((child_cid(&id, link), link.size as usize, link.link_type, at));
+                }
             }
             ensure!(remaining == 0, "Incomplete Haps file tree");
             break;
         }
     }
-    ensure!(out.len() == size, "Incomplete game file");
+    ensure!(out.len() == range.len(), "Incomplete game file");
     Ok(out)
 }
 
-struct Catalog<R> {
+pub(crate) struct Catalog<R> {
     read: R,
     root: Option<Cid>,
     dirs: Mutex<HashMap<Hash, Arc<OnceCell<Vec<u8>>>>>,
+    ranges: Mutex<VecDeque<(Hash, Vec<u8>)>>,
     remaining: AtomicUsize,
     lookups: AtomicUsize,
     slots: Semaphore,
@@ -204,7 +219,7 @@ where
     R: Fn(Hash, usize) -> F,
     F: Future<Output = Result<Vec<u8>>>,
 {
-    fn new(read: R, payload: Option<&str>) -> Result<Self> {
+    pub(crate) fn new(read: R, payload: Option<&str>) -> Result<Self> {
         let root = payload
             .map(|s| pin(s.strip_prefix("htree://").context("Invalid Haps catalog")?))
             .transpose()?;
@@ -212,6 +227,7 @@ where
             read,
             root,
             dirs: Mutex::new(HashMap::new()),
+            ranges: Mutex::new(VecDeque::new()),
             remaining: AtomicUsize::new(MAX_TOTAL + 32 * MB),
             lookups: AtomicUsize::new(4096),
             slots: Semaphore::new(PARALLEL),
@@ -305,7 +321,7 @@ where
         };
         let (file, size) = self.locate(root, hash).await?;
         ensure!((1..=limit).contains(&size), "Invalid catalog file length");
-        let data = assemble(file, size, |h, n| self.fetch(h, n, false)).await?;
+        let data = assemble(file, size, 0..size, |h, n| self.fetch(h, n, false)).await?;
         // Directory membership alone does not authenticate the inner Haps object.
         ensure!(sha256(&data) == hash, "Invalid Haps catalog block");
         Ok(data)
@@ -318,28 +334,96 @@ where
         Ok(bytes)
     }
 
-    async fn files(&self, nhash: &str) -> Result<BTreeMap<String, Vec<u8>>> {
-        let manifest = self.object(&pin(nhash)?, JSON).await?;
-        let file_entries: Vec<(String, (Cid, usize))> = entries(&manifest)?.into_iter().collect();
+    // A guest may consume a 2 MiB block in many 240 KiB reads. Reuse the
+    // authenticated tree and adjacent blocks without charging the download
+    // budget for every slice. Whole-file loads do not populate this cache.
+    async fn range_block(&self, hash: Hash, limit: usize) -> Result<Vec<u8>> {
+        if let Some((_, data)) = self.ranges.lock().await.iter().find(|(h, _)| *h == hash) {
+            ensure!(data.len() <= limit, "Oversized Haps block");
+            return Ok(data.clone());
+        }
+        let data = self.block(hash, limit).await?;
+        let mut recent = self.ranges.lock().await;
+        if recent.len() >= 4 {
+            recent.pop_front();
+        }
+        recent.push_back((hash, data.clone()));
+        Ok(data)
+    }
+
+    pub(crate) async fn file(
+        &self,
+        raw: &str,
+        size: usize,
+        range: Range<usize>,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            range.start <= range.end && range.end <= size,
+            "Invalid Haps range"
+        );
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id = cid(raw)?;
+        let partial = range != (0..size);
+        let read = |hash, limit| async move {
+            if partial {
+                self.range_block(hash, limit).await
+            } else {
+                self.block(hash, limit).await
+            }
+        };
+        if size > CHUNK {
+            return assemble(id, size, range, read).await;
+        }
+        let overhead = if id.key.is_some() { 28 } else { 0 };
+        let data = plaintext(&id, read(id.hash, size + overhead).await?)?;
+        ensure!(data.len() == size, "Incomplete game file");
+        if !partial {
+            return Ok(data);
+        }
+        Ok(data.get(range).context("Invalid Haps range")?.to_vec())
+    }
+
+    async fn package(
+        &self,
+        nhash: &str,
+        payload: Option<&str>,
+        author: Option<String>,
+    ) -> Result<Package> {
+        let mut file_entries = entries(&self.object(&pin(nhash)?, JSON).await?)?;
+        let (id, size) = file_entries
+            .remove("game.json")
+            .context("Missing game.json")?;
+        let json = self.file(&id, size, 0..size).await?;
+        let spec = manifest(&json)?;
+        let mut deferred = BTreeMap::new();
+        for path in &spec.lazy_assets {
+            let entry = file_entries.remove(path).context("Missing lazy asset")?;
+            ensure!(entry.1 <= spec.limit(path), "Oversized lazy asset");
+            deferred.insert(path.clone(), entry);
+        }
+        ensure!(
+            file_entries.len() == spec.assets.len() + 1
+                && spec.assets.iter().all(|p| file_entries
+                    .get(p)
+                    .is_some_and(|(_, len)| *len <= spec.limit(p))),
+            "Game files differ from the manifest"
+        );
         let results = stream::iter(file_entries)
             .map(|(name, (id, size))| async move {
-                let data = if size <= CHUNK {
-                    self.object(&id, size).await?
-                } else {
-                    assemble(id, size, |h, n| self.block(h, n)).await?
-                };
-                ensure!(data.len() == size, "Incomplete game file");
+                let data = self.file(&id, size, 0..size).await?;
                 Ok::<_, anyhow::Error>((name, data))
             })
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await;
-        let mut files = BTreeMap::new();
+        let mut files = BTreeMap::from([("game.json".into(), json)]);
         for item in results {
             let (name, data) = item?;
             files.insert(name, data);
         }
-        Ok(files)
+        Package::from_haps(files, deferred, payload.map(String::from), author)
     }
 }
 
@@ -395,12 +479,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lazy_install_reopen_and_encrypted_chunk_range() -> Result<()> {
+        let storage = Arc::new(MemoryStore::new());
+        let tree = HashTree::new(HashTreeConfig::new(storage.clone()).with_chunk_size(CHUNK));
+        let mut files = vec![];
+        let mut data = vec![1; CHUNK];
+        data.extend(vec![2; CHUNK]);
+        data.extend(vec![3; 100]);
+        for (path, bytes) in [
+            ("game.json", br#"{"engine":"wasm-v1","title":"A","objective":"B","lazyAssets":["assets/chapter.pak"]}"#.to_vec()),
+            ("game.wasm", crate::runtime::tests::guest("", "", "")),
+            ("assets/chapter.pak", data.clone()),
+        ] {
+            let (cid, size) = tree.put_file(&bytes).await?;
+            files.push(json!({"path":path,"size":size,"executable":false,"cid":cid.to_string()}));
+        }
+        let chapter = files[2]["cid"].as_str().unwrap().to_owned();
+        let manifest = serde_json::to_vec(&json!({"schema":"haps.files.v1","files":files}))?;
+        let (id, _) = tree.put_file(&manifest).await?;
+        let nhash = manifest_hash(&id.to_string())?;
+        let reads = AtomicUsize::new(0);
+        let catalog = Catalog::new(
+            |hash, _limit| {
+                let store = storage.clone();
+                reads.fetch_add(1, Ordering::SeqCst);
+                async move { store.get(&hash).await?.context("missing test block") }
+            },
+            None,
+        )?;
+        let package = catalog.package(&nhash, None, None).await?;
+        let temp = tempfile::tempdir()?;
+        let library = temp.path().join("Library");
+        package.install(&library)?;
+        let dest = library.join(&package.id);
+        assert!(!dest.join("assets/chapter.pak").exists());
+        assert!(
+            Package::open(&dest).is_err(),
+            "imports cannot use installation metadata"
+        );
+        let restored = Package::open_installed(&dest)?;
+        assert_eq!(restored.id, package.id);
+        assert_eq!(restored.lazy_slot(1), Some("assets/chapter.pak"));
+        assert_eq!(
+            reads.swap(0, Ordering::SeqCst),
+            3,
+            "only manifest, JSON and WASM"
+        );
+        let bytes = catalog
+            .file(&chapter, data.len(), CHUNK - 2..CHUNK + 2)
+            .await?;
+        assert_eq!(bytes, [1, 1, 2, 2]);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "tree and two intersecting chunks only"
+        );
+        assert_eq!(
+            catalog.file(&chapter, data.len(), CHUNK..CHUNK + 2).await?,
+            [2, 2]
+        );
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "adjacent range reuses verified blocks"
+        );
+        assert!(
+            catalog
+                .file(&chapter, data.len(), data.len()..data.len() + 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            catalog.file(&chapter, data.len(), 0..data.len()).await?,
+            data
+        );
+        let index = dest.join(".iris-lazy.json");
+        let text = std::fs::read_to_string(&index)?;
+        std::fs::write(&index, text.replace(&chapter, &"00".repeat(32)))?;
+        assert!(
+            Package::open_installed(&dest).is_err(),
+            "CID substitution changes the ID"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn encrypted_catalog_and_chunked_asset_round_trip() -> Result<()> {
         let storage = Arc::new(MemoryStore::new());
         let tree = HashTree::new(HashTreeConfig::new(storage.clone()));
         let mut files = vec![];
         for (path, data) in [
-            ("game.json", b"{}".to_vec()),
+            (
+                "game.json",
+                br#"{"engine":"wasm-v1","title":"A","objective":"B","assets":["assets/map.pak"]}"#
+                    .to_vec(),
+            ),
             ("game.wasm", vec![1; 10]),
             ("assets/map.pak", vec![2; CHUNK + 100]),
         ] {
@@ -414,8 +587,10 @@ mod tests {
             let store = storage.clone();
             async move { store.get(&hash).await?.context("missing test block") }
         };
-        let direct = Catalog::new(read, None)?.files(&nhash).await?;
-        assert_eq!(direct["assets/map.pak"], vec![2; CHUNK + 100]);
+        let direct = Catalog::new(read, None)?
+            .package(&nhash, None, None)
+            .await?;
+        assert_eq!(direct.assets()?.0[0].1, vec![2; CHUNK + 100]);
 
         // Outer catalog chunks a Haps block that was already encrypted.
         let raw = storage.get(&id.hash).await?.unwrap();
@@ -448,7 +623,11 @@ mod tests {
         let pak = vec![7u8; CHUNK * 2 + 1234];
         let mut files = vec![];
         for (path, data) in [
-            ("game.json", b"{}".to_vec()),
+            (
+                "game.json",
+                br#"{"engine":"wasm-v1","title":"A","objective":"B","assets":["assets/pak0.pak"]}"#
+                    .to_vec(),
+            ),
             ("game.wasm", vec![1; 10]),
             ("assets/pak0.pak", pak.clone()),
         ] {
@@ -500,9 +679,9 @@ mod tests {
             async move { store.get(&hash).await?.context("missing test block") }
         };
         let catalog = Catalog::new(read, Some(&payload))?;
-        let loaded = catalog.files(&nhash).await?;
-        assert_eq!(loaded["assets/pak0.pak"], pak);
-        assert_eq!(loaded["game.wasm"], vec![1; 10]);
+        let loaded = catalog.package(&nhash, Some(&payload), None).await?;
+        assert_eq!(loaded.assets()?.0[0].1, pak);
+        assert_eq!(loaded.source(), vec![1; 10]);
         Ok(())
     }
 }
