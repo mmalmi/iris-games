@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readHapsManifest } from '../src/haps-files.ts'
+import { prepare } from '../src/game-import.ts'
 import test from 'node:test'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { withHashParam, type SessionParamKey } from '../src/haps-address.ts'
@@ -41,6 +44,13 @@ import {
 } from '../src/store-catalog.ts'
 
 interface ParityVectors {
+  lazyPackage: {
+    manifest: string
+    wasmHex: string
+    assets: Record<string, string>
+    deferred: { slot: number; path: string; bytes: string }[]
+    gameId: string
+  }
   constants: {
     publicSocialRoot: string
     officialPublisher: string
@@ -121,6 +131,40 @@ interface ParityVectors {
 const vectors: ParityVectors = JSON.parse(
   readFileSync(new URL('./parity-vectors.json', import.meta.url), 'utf8'),
 )
+
+test('signed lazy game has the native ID and slot order without fetching later chapters', async () => {
+  const v = vectors.lazyPackage
+  const blocks = new Map<string, Uint8Array>()
+  const put = (bytes: Uint8Array) => {
+    const cid = createHash('sha256').update(bytes).digest('hex')
+    blocks.set(cid, bytes)
+    return cid
+  }
+  const files = new Map<string, Uint8Array>([
+    ['game.json', Buffer.from(v.manifest)],
+    ['game.wasm', Buffer.from(v.wasmHex, 'hex')],
+  ])
+  for (const [path, text] of Object.entries(v.assets)) files.set(path, Buffer.from(text))
+  for (const { path, bytes } of v.deferred) files.set(path, Buffer.from(bytes))
+  const entries = Array.from(files, ([path, data]) => ({
+    path, size: data.length, cid: put(data), executable: false,
+  }))
+  const root = put(Buffer.from(JSON.stringify({ schema: 'haps.files.v1', files: entries })))
+  const fetched = new Set<string>()
+  const pkg = await readHapsManifest(root, async hash => {
+    const key = Buffer.from(hash).toString('hex')
+    fetched.add(key)
+    return blocks.get(key)!
+  }, new AbortController().signal)
+  const { sandbox } = await prepare(pkg)
+  assert.equal(sandbox.gameId, v.gameId)
+  for (const { slot, path } of v.deferred) {
+    assert.equal(fetched.has(entries.find(e => e.path === path)!.cid), false)
+    assert.equal(sandbox.spec.lazyAssets[slot - sandbox.spec.assets.length - 1], path)
+  }
+  for (const { path, bytes } of v.deferred)
+    assert.equal(new TextDecoder().decode(await sandbox.lazyAssets!.get(path)!.read()), bytes)
+})
 
 test('web constants match shared web/native parity vectors', () => {
   assert.equal(PUBLIC_SOCIAL_ROOT, vectors.constants.publicSocialRoot)

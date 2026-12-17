@@ -11,6 +11,8 @@ mod covers;
 pub mod frame;
 pub mod friends;
 pub mod haps;
+#[cfg(test)]
+mod lazy_parity;
 pub mod lobby;
 #[cfg(target_os = "macos")]
 mod macos;

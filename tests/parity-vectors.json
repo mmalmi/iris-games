@@ -1,4 +1,24 @@
 {
+  "lazyPackage": {
+    "manifest": "{\"engine\":\"wasm-v1\",\"title\":\"Parity\",\"objective\":\"Play both chapters\",\"assets\":[\"assets/base.pak\"],\"lazyAssets\":[\"assets/yard.pak\",\"assets/crypt.pak\"]}",
+    "wasmHex": "0061736d01000000",
+    "assets": {
+      "assets/base.pak": "base"
+    },
+    "deferred": [
+      {
+        "slot": 2,
+        "path": "assets/yard.pak",
+        "bytes": "train"
+      },
+      {
+        "slot": 3,
+        "path": "assets/crypt.pak",
+        "bytes": "skeleton"
+      }
+    ],
+    "gameId": "54f231eed38662ada6174eb7eebb21a645238f264e4a2e7c50cdd7e60b6093d2"
+  },
   "constants": {
     "publicSocialRoot": "4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0",
     "officialPublisher": "a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235",
