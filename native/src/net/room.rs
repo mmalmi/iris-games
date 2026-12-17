@@ -551,6 +551,8 @@ impl<'a> Room<'a> {
         }
         let mut batch = Vec::new();
         let mut voice_batch = Vec::new();
+        // Only shed voice media when game TX is genuinely backlogged (not for 1 normal 60 Hz frame).
+        const VOICE_SHED_GAME_QUEUE_DEPTH: usize = 8;
         let mut timer = tokio::time::interval(Duration::from_millis(100));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -608,8 +610,10 @@ impl<'a> Room<'a> {
                         if message.source_port == SESSION_VOICE_PORT
                             && message.destination_port == SESSION_VOICE_PORT
                         {
-                            // Drop stale voice media before parsing if game frames are queued.
-                            if !outgoing.is_empty() && is_voice_media_packet(message.data.as_slice()) {
+                            // Drop stale voice media only when outbound game frames are genuinely backlogged.
+                            if outgoing.len() >= VOICE_SHED_GAME_QUEUE_DEPTH
+                                && is_voice_media_packet(message.data.as_slice())
+                            {
                                 self.note_game_pressure(false, Instant::now());
                                 continue;
                             }
@@ -618,7 +622,10 @@ impl<'a> Room<'a> {
                     }
                     let acts = self.voice_mesh.on_datagram_batch(&refs, now_ms);
                     voice_batch.clear();
-                    self.execute_voice_actions_prioritized(acts, || !outgoing.is_empty()).await;
+                    self.execute_voice_actions_prioritized(acts, || {
+                        outgoing.len() >= VOICE_SHED_GAME_QUEUE_DEPTH
+                    })
+                    .await;
                 }
             }
         }

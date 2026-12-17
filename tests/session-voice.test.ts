@@ -1,6 +1,8 @@
 import { strict as assert } from 'node:assert'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 import { performance } from 'node:perf_hooks'
+import vm from 'node:vm'
 import { get } from 'svelte/store'
 import { identityFromSecretKey, toHex, type FipsIdentity } from '@fips/core'
 import { FLAG_ENCRYPTED, TRACK_AUDIO, encodeCallV4, senderTagFromPeer } from '@iris/calls/protocolV4'
@@ -36,6 +38,7 @@ import {
   type SessionVoicePacket,
 } from '../src/sandbox/session-voice.ts'
 import { SessionVoiceMesh, canonicalVoicePeer } from '../src/sandbox/voice-mesh.ts'
+import { MonoResampler, SeqReorderQueue } from '../src/sandbox/voice-engine.ts'
 import {
   SandboxElectedNet,
   SandboxMeshNet,
@@ -794,5 +797,143 @@ describe('IC04 P2P mesh & assisted multiplayer voice chat', () => {
       if (origNav) Object.defineProperty(globalThis, 'navigator', origNav)
       else Reflect.deleteProperty(globalThis, 'navigator')
     }
+  })
+})
+
+function loadVoicePlaybackProcessor() {
+  const src = readFileSync(new URL('../src/sandbox/voice-playback-worklet.js', import.meta.url), 'utf8')
+  let ProcessorCtor: (new () => {
+    port: { onmessage?: (ev: { data: unknown }) => void }
+    process: (inputs: Float32Array[][], outputs: Float32Array[][]) => boolean
+  }) | undefined
+  class MockAudioWorkletProcessor {
+    port: { onmessage?: (ev: { data: unknown }) => void } = {}
+  }
+  const sandbox = {
+    AudioWorkletProcessor: MockAudioWorkletProcessor,
+    Float32Array,
+    Math,
+    Array,
+    registerProcessor(_name: string, ctor: typeof ProcessorCtor) {
+      ProcessorCtor = ctor
+    },
+  }
+  vm.runInNewContext(src, sandbox)
+  assert.ok(ProcessorCtor, 'voice-mixer processor registered')
+  return new ProcessorCtor()
+}
+
+function measureWorkletSilenceGaps(packetMs: number, jitterMs: number[], value = 0.25) {
+  const proc = loadVoicePlaybackProcessor()
+  const pktSamples = Math.round(packetMs * 48)
+  const arrivals = jitterMs
+    .map((j, i) => ({ tMs: i * packetMs + j, samples: pktSamples }))
+    .sort((a, b) => a.tMs - b.tMs)
+  let nextArr = 0
+  let started = false
+  let curZeroRun = 0
+  const gapsMs: number[] = []
+  let maxStepOnUnderrun = 0
+  let prevOut = 0
+  const out = new Float32Array(128)
+  const totalQuanta = Math.ceil(((arrivals[arrivals.length - 1]?.tMs ?? 0) + 120) * 48 / 128)
+  for (let q = 0; q < totalQuanta; q++) {
+    const tEndMs = ((q + 1) * 128) / 48
+    while (nextArr < arrivals.length && arrivals[nextArr].tMs <= tEndMs) {
+      const pcm = new Float32Array(arrivals[nextArr++].samples)
+      pcm.fill(value)
+      proc.port.onmessage?.({ data: { slot: 0, pcm } })
+    }
+    proc.process([], [[out]])
+    for (let i = 0; i < out.length; i++) {
+      const s = out[i]
+      if (!started && Math.abs(s) > 0.01) started = true
+      if (started) {
+        const step = Math.abs(s - prevOut)
+        if (Math.abs(s) < 1e-4) {
+          curZeroRun++
+        } else {
+          if (curZeroRun >= 16) gapsMs.push(+(curZeroRun / 48).toFixed(1))
+          curZeroRun = 0
+        }
+        if (step > maxStepOnUnderrun) maxStepOnUnderrun = step
+      }
+      prevOut = s
+    }
+  }
+  return { started, gapsMs, maxStepOnUnderrun }
+}
+
+describe('voice playback jitter buffer, reorder queue, and resampler', () => {
+  it('eliminates mid-speech silence gaps for 40ms and 20ms packets under Wi-Fi jitter', () => {
+    const jitter40 = Array.from({ length: 40 }, (_, i) => ((i * 7 + (i % 3) * 5) % 19))
+    const res40 = measureWorkletSilenceGaps(40, jitter40)
+    assert.equal(res40.started, true)
+    assert.deepEqual(res40.gapsMs, [], '40ms browser packets with 0..18ms jitter should have zero gaps')
+
+    const jitter20 = Array.from({ length: 60 }, (_, i) => ((i * 11 + (i % 4) * 5) % 25))
+    const res20 = measureWorkletSilenceGaps(20, jitter20)
+    assert.equal(res20.started, true)
+    assert.deepEqual(res20.gapsMs, [], '20ms packets with 0..24ms jitter should have zero gaps')
+  })
+
+  it('de-clicks extreme underruns and adaptively expands jitter cushion for subsequent spikes', () => {
+    // Normal stream, then a single 95ms Wi-Fi stall, then repeated 45ms jitter spikes
+    const jitter = Array.from({ length: 60 }, (_, i) => {
+      if (i < 15) return 0
+      if (i === 15) return 95
+      return (i % 2 === 0 ? 45 : 0) + 95
+    })
+    const res = measureWorkletSilenceGaps(20, jitter, 0.4)
+    assert.equal(res.started, true)
+    // Smooth 3ms fade-out / 2ms fade-in prevents a hard 0.4 -> 0 digital click step.
+    assert.ok(res.maxStepOnUnderrun < 0.05, `expected de-clicked step < 0.05, got ${res.maxStepOnUnderrun}`)
+    // After adapting to the initial stall, the repeated 45ms jitter swings stop breaking audio.
+    assert.ok(res.gapsMs.length <= 2, `expected adaptive recovery, got gaps: ${JSON.stringify(res.gapsMs)}`)
+  })
+
+  it('flushes short single-packet utterances instead of leaving them stuck in prebuffer', () => {
+    const res = measureWorkletSilenceGaps(20, [0])
+    assert.equal(res.started, true)
+  })
+
+  it('reorders adjacent out-of-order packets and flushes past genuine packet loss', () => {
+    const q = new SeqReorderQueue<number>(4, 45)
+    assert.deepEqual(q.push(1, 1, 0).items, [1])
+    assert.deepEqual(q.push(2, 2, 20).items, [2])
+    // Packet 4 arrives before packet 3
+    assert.deepEqual(q.push(4, 4, 40).items, [])
+    assert.equal(q.pendingSize, 1)
+    // Packet 3 arrives 8ms later -> delivers [3, 4] in exact order
+    assert.deepEqual(q.push(3, 3, 48).items, [3, 4])
+    assert.equal(q.pendingSize, 0)
+    // Packet 5 is genuinely lost; packet 6 arrives at 60ms and flushes after 45ms wait
+    assert.deepEqual(q.push(6, 6, 60).items, [])
+    assert.deepEqual(q.flushExpired(90), [])
+    assert.deepEqual(q.flushExpired(110), [6])
+    assert.equal(q.pendingSize, 0)
+  })
+
+  it('resamples 44.1 kHz to 48 kHz continuously across chunk boundaries without clicks', () => {
+    const resampler = new MonoResampler()
+    const all: number[] = []
+    let sample = 0
+    for (let c = 0; c < 20; c++) {
+      const chunk = new Float32Array(960)
+      for (let i = 0; i < chunk.length; i++) {
+        chunk[i] = Math.sin((sample++ * 2 * Math.PI * 440) / 44100) * 0.3
+      }
+      const out = resampler.process(chunk, 44100, 48000)
+      for (let i = 0; i < out.length; i++) all.push(out[i])
+    }
+    const expected = Math.round((20 * 960 * 48000) / 44100)
+    assert.ok(Math.abs(all.length - expected) <= 2, `length ${all.length} vs expected ${expected}`)
+    let maxJump = 0
+    for (let i = 1; i < all.length; i++) {
+      const jump = Math.abs(all[i] - all[i - 1])
+      if (jump > maxJump) maxJump = jump
+    }
+    // 440 Hz @ 48 kHz max sample delta is 0.3 * 2*pi*440/48000 ≈ 0.0173
+    assert.ok(maxJump < 0.025, `unexpected resampling boundary discontinuity: ${maxJump}`)
   })
 })

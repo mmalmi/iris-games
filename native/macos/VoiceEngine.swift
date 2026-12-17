@@ -165,13 +165,13 @@ private func makePcm48kMonoFormat() -> AVAudioFormat {
   )!
 }
 
-private func makeOpusFormat() -> AVAudioFormat? {
+private func makeOpusFormat(framesPerPacket: UInt32 = UInt32(voiceFrameSamples)) -> AVAudioFormat? {
   var asbd = AudioStreamBasicDescription(
     mSampleRate: voiceSampleRate,
     mFormatID: kAudioFormatOpus,
     mFormatFlags: 0,
     mBytesPerPacket: 0,
-    mFramesPerPacket: UInt32(voiceFrameSamples),
+    mFramesPerPacket: framesPerPacket,
     mBytesPerFrame: 0,
     mChannelsPerFrame: 1,
     mBitsPerChannel: 0,
@@ -302,15 +302,53 @@ final class MicTester: ObservableObject {
 // (even on duplex/loopback default outputs such as BlackHole or AirPods).
 private final class VoicePlaybackOutput {
   private static let maxSlots = 8
-  private static let ringCapacity = 19_200  // 400 ms @ 48 kHz
-  private static let maxBuffered = 9_600  // cap latency at 200 ms per peer
+  private static let ringCapacity = 24_000  // 500 ms @ 48 kHz
+  private static let minPrebuffer = 2_880  // 60 ms base jitter floor (40 ms cushion for 20 ms frames)
+  private static let extraJitterHeadroom = 1_920  // +40 ms beyond frame size (80 ms base for 40 ms frames)
+  private static let maxAdaptiveExtra = 3_840  // up to +80 ms adaptive cushion
+  private static let adaptiveStep = 960  // +20 ms bump on mid-speech underrun
+  private static let cleanRelaxSamples = 192_000  // 4 s clean audio relaxes adaptive cushion
+  private static let relaxStep = 480
+  private static let maxLagExtra = 3_840  // +80 ms headroom above target before trimming
+  private static let speechGapSamples = 24_000  // 500 ms separates sentence pause from jitter underrun
+  private static let fadeOutSamples = 144  // 3 ms smooth fade to zero on underrun
+  private static let fadeInSamples = 96  // 2 ms smooth fade in on recovery
 
   private struct Slot {
     var peerId: UInt16?
     var readIdx = 0
     var writeIdx = 0
     var count = 0
+    var primed = false
+    var lastFrameSamples = 960
+    var adaptiveExtra = 0
+    var cleanSamples = 0
+    var silentSamples = VoicePlaybackOutput.speechGapSamples + 1
+    var holdSamples = 0
+    var lastSample: Float = 0
+    var fadeOutRem = 0
+    var fadeInRem = 0
     var buffer = [Float](repeating: 0, count: ringCapacity)
+
+    var targetPrebuffer: Int {
+      let base = max(VoicePlaybackOutput.minPrebuffer, lastFrameSamples + VoicePlaybackOutput.extraJitterHeadroom)
+      return min(VoicePlaybackOutput.ringCapacity / 2, base + adaptiveExtra)
+    }
+
+    mutating func resetStream() {
+      readIdx = 0
+      writeIdx = 0
+      count = 0
+      primed = false
+      lastFrameSamples = 960
+      adaptiveExtra = 0
+      cleanSamples = 0
+      silentSamples = VoicePlaybackOutput.speechGapSamples + 1
+      holdSamples = 0
+      lastSample = 0
+      fadeOutRem = 0
+      fadeInRem = 0
+    }
   }
 
   private var lock = os_unfair_lock()
@@ -405,18 +443,33 @@ private final class VoicePlaybackOutput {
     if slotIdx == nil {
       for i in 0..<Self.maxSlots where slots[i].peerId == nil {
         slots[i].peerId = peerId
-        slots[i].readIdx = 0
-        slots[i].writeIdx = 0
-        slots[i].count = 0
+        slots[i].resetStream()
         slotIdx = i
         break
       }
     }
     guard let idx = slotIdx else { return }
+    if count >= 480 && count <= 5_760 {
+      slots[idx].lastFrameSamples = count
+    }
+    if !slots[idx].primed && slots[idx].count == 0 {
+      if slots[idx].silentSamples > 0 && slots[idx].silentSamples <= Self.speechGapSamples {
+        slots[idx].adaptiveExtra = min(Self.maxAdaptiveExtra, slots[idx].adaptiveExtra + Self.adaptiveStep)
+        slots[idx].cleanSamples = 0
+        slots[idx].fadeInRem = Self.fadeInSamples
+      } else {
+        slots[idx].adaptiveExtra = max(0, slots[idx].adaptiveExtra - Self.adaptiveStep)
+        slots[idx].fadeInRem = Self.fadeInSamples
+      }
+    }
+    slots[idx].silentSamples = 0
+
     let cap = Self.ringCapacity
-    // Drop oldest samples if buffer exceeds max latency cap.
-    if slots[idx].count + count > Self.maxBuffered {
-      let drop = min(slots[idx].count, slots[idx].count + count - Self.maxBuffered)
+    let target = slots[idx].targetPrebuffer
+    let maxBuf = min(cap - count, target + Self.maxLagExtra)
+    // Drop oldest samples if buffer exceeds max latency cap, keeping `target` buffered.
+    if slots[idx].count + count > maxBuf {
+      let drop = min(slots[idx].count, max(0, slots[idx].count + count - target))
       slots[idx].readIdx = (slots[idx].readIdx + drop) % cap
       slots[idx].count -= drop
     }
@@ -429,15 +482,25 @@ private final class VoicePlaybackOutput {
     }
     slots[idx].writeIdx = w
     slots[idx].count += toWrite
+    if !slots[idx].primed && slots[idx].count >= target {
+      slots[idx].primed = true
+      slots[idx].holdSamples = 0
+    }
+  }
+
+  func resetPeer(_ peerId: UInt16) {
+    os_unfair_lock_lock(&lock)
+    for i in 0..<Self.maxSlots where slots[i].peerId == peerId {
+      slots[i].resetStream()
+    }
+    os_unfair_lock_unlock(&lock)
   }
 
   func removePeer(_ peerId: UInt16) {
     os_unfair_lock_lock(&lock)
     for i in 0..<Self.maxSlots where slots[i].peerId == peerId {
       slots[i].peerId = nil
-      slots[i].readIdx = 0
-      slots[i].writeIdx = 0
-      slots[i].count = 0
+      slots[i].resetStream()
     }
     os_unfair_lock_unlock(&lock)
   }
@@ -446,9 +509,7 @@ private final class VoicePlaybackOutput {
     os_unfair_lock_lock(&lock)
     for i in 0..<Self.maxSlots {
       slots[i].peerId = nil
-      slots[i].readIdx = 0
-      slots[i].writeIdx = 0
-      slots[i].count = 0
+      slots[i].resetStream()
     }
     os_unfair_lock_unlock(&lock)
   }
@@ -459,16 +520,75 @@ private final class VoicePlaybackOutput {
     let gain = volume
     if gain > 0 {
       let cap = Self.ringCapacity
-      for s in 0..<Self.maxSlots where slots[s].peerId != nil && slots[s].count > 0 {
+      for s in 0..<Self.maxSlots where slots[s].peerId != nil {
+        if !slots[s].primed {
+          if slots[s].fadeOutRem > 0 {
+            let fn = min(frames, slots[s].fadeOutRem)
+            for i in 0..<fn {
+              let g = Float(slots[s].fadeOutRem - 1) / Float(Self.fadeOutSamples)
+              out[i] += slots[s].lastSample * g
+              slots[s].fadeOutRem -= 1
+            }
+            if slots[s].fadeOutRem == 0 { slots[s].lastSample = 0 }
+          }
+          if slots[s].count == 0 {
+            slots[s].holdSamples = 0
+            if slots[s].silentSamples <= Self.speechGapSamples {
+              slots[s].silentSamples += frames
+            }
+            continue
+          }
+          slots[s].holdSamples += frames
+          if slots[s].holdSamples >= slots[s].targetPrebuffer + 960 {
+            slots[s].primed = true
+            slots[s].holdSamples = 0
+          } else {
+            continue
+          }
+        }
+        if slots[s].count == 0 {
+          slots[s].primed = false
+          slots[s].fadeOutRem = abs(slots[s].lastSample) > 1e-4 ? Self.fadeOutSamples : 0
+          slots[s].silentSamples += frames
+          continue
+        }
         let take = min(frames, slots[s].count)
         var r = slots[s].readIdx
         for i in 0..<take {
-          out[i] += slots[s].buffer[r]
+          var sample = slots[s].buffer[r]
           r += 1
           if r == cap { r = 0 }
+          if slots[s].fadeInRem > 0 {
+            let g = 1.0 - Float(slots[s].fadeInRem) / Float(Self.fadeInSamples)
+            sample *= g
+            slots[s].fadeInRem -= 1
+          }
+          out[i] += sample
+          slots[s].lastSample = sample
         }
         slots[s].readIdx = r
         slots[s].count -= take
+        if slots[s].count == 0 {
+          slots[s].primed = false
+          let tail = frames - take
+          if abs(slots[s].lastSample) > 1e-4 {
+            slots[s].fadeOutRem = Self.fadeOutSamples
+            let fn = min(tail, slots[s].fadeOutRem)
+            for i in 0..<fn {
+              let g = Float(slots[s].fadeOutRem - 1) / Float(Self.fadeOutSamples)
+              out[take + i] += slots[s].lastSample * g
+              slots[s].fadeOutRem -= 1
+            }
+            if slots[s].fadeOutRem == 0 { slots[s].lastSample = 0 }
+          }
+          slots[s].silentSamples += tail
+        } else {
+          slots[s].cleanSamples += take
+          if slots[s].adaptiveExtra > 0 && slots[s].cleanSamples >= Self.cleanRelaxSamples {
+            slots[s].cleanSamples = 0
+            slots[s].adaptiveExtra = max(0, slots[s].adaptiveExtra - Self.relaxStep)
+          }
+        }
       }
     }
     os_unfair_lock_unlock(&lock)
@@ -547,16 +667,23 @@ final class VoiceEngine: ObservableObject {
   private var lastLocalTalking = false
 
   // Playback state (confined to audioQueue)
+  private static let reorderMaxPending = 4
+  private static let reorderMaxWaitSec: CFTimeInterval = 0.045
+
   private final class PeerStream {
     let decoder: AVAudioConverter
-    var lastSeq: UInt32?
+    let opusFormat: AVAudioFormat
+    var nextSeq: UInt32?
+    var pending: [UInt32: (Data, CFTimeInterval)] = [:]
     var lastPacketAt: CFTimeInterval = 0
-    init(decoder: AVAudioConverter) {
+    init(decoder: AVAudioConverter, opusFormat: AVAudioFormat) {
       self.decoder = decoder
+      self.opusFormat = opusFormat
     }
   }
   private var playbackOutput: VoicePlaybackOutput?
   private var peers: [UInt16: PeerStream] = [:]
+  private var reorderSweepScheduled = false
   private var pruneTimer: Timer?
 
   func configure(
@@ -881,7 +1008,11 @@ final class VoiceEngine: ObservableObject {
   }
 
   private func decodeAndPlayLocked(peerId: UInt16, seq: UInt32, data: Data) {
-    guard let out = ensurePlaybackOutputLocked(), let opusFormat = makeOpusFormat() else { return }
+    // Variable frames-per-packet (0) allows CoreAudio's Opus decoder to handle both
+    // 20 ms native frames and 40 ms WebCodecs frames (and live switches between them).
+    guard let out = ensurePlaybackOutputLocked(),
+      let opusFormat = makeOpusFormat(framesPerPacket: 0)
+    else { return }
     let pcm48k = makePcm48kMonoFormat()
     let now = CACurrentMediaTime()
 
@@ -889,31 +1020,149 @@ final class VoiceEngine: ObservableObject {
     if let existing = peers[peerId] {
       stream = existing
     } else {
-      if peers.count >= 8, let oldest = peers.min(by: { $0.value.lastPacketAt < $1.value.lastPacketAt })?.key {
+      if peers.count >= 8,
+        let oldest = peers.min(by: { $0.value.lastPacketAt < $1.value.lastPacketAt })?.key
+      {
         peers.removeValue(forKey: oldest)
         out.removePeer(oldest)
       }
       guard let dec = AVAudioConverter(from: opusFormat, to: pcm48k) else { return }
-      let created = PeerStream(decoder: dec)
+      let created = PeerStream(decoder: dec, opusFormat: opusFormat)
       peers[peerId] = created
       stream = created
     }
 
-    if let lastSeq = stream.lastSeq {
-      if seq <= lastSeq {
-        let gap = lastSeq &- seq
-        if gap > 8 || now - stream.lastPacketAt > 1.5 {
-          stream.decoder.reset()
+    var ready: [Data] = []
+    let idleReset: Bool
+    if let nextSeq = stream.nextSeq {
+      let diff = Int32(bitPattern: seq &- nextSeq)
+      idleReset = (now - stream.lastPacketAt > 1.2) || (nextSeq > 32 && seq < 16 && diff < -16)
+    } else {
+      idleReset = false
+    }
+
+    if stream.nextSeq == nil || idleReset {
+      stream.pending.removeAll(keepingCapacity: true)
+      if idleReset {
+        stream.decoder.reset()
+        out.resetPeer(peerId)
+      }
+      stream.nextSeq = seq &+ 1
+      stream.lastPacketAt = now
+      ready.append(data)
+    } else if let nextSeq = stream.nextSeq {
+      let diff = Int32(bitPattern: seq &- nextSeq)
+      if diff < 0 {
+        return
+      }
+      stream.lastPacketAt = now
+      if diff == 0 {
+        ready.append(data)
+        stream.nextSeq = nextSeq &+ 1
+        drainContiguousLocked(stream: stream, into: &ready)
+      } else if diff > Int32(Self.reorderMaxPending) {
+        flushAllPendingLocked(stream: stream, into: &ready)
+        ready.append(data)
+        stream.nextSeq = seq &+ 1
+      } else {
+        if stream.pending[seq] == nil {
+          stream.pending[seq] = (data, now)
+        }
+        if stream.pending.count >= Self.reorderMaxPending {
+          advanceAndDrainLocked(stream: stream, into: &ready)
         } else {
-          return
+          flushExpiredLocked(stream: stream, now: now, into: &ready)
         }
       }
     }
-    stream.lastSeq = seq
-    stream.lastPacketAt = now
 
+    if !stream.pending.isEmpty {
+      scheduleReorderSweepLocked()
+    }
+
+    for pktData in ready {
+      decodeSinglePacketLocked(
+        peerId: peerId, stream: stream, pcm48k: pcm48k, out: out, data: pktData)
+    }
+  }
+
+  private func drainContiguousLocked(stream: PeerStream, into ready: inout [Data]) {
+    while let nextSeq = stream.nextSeq, let entry = stream.pending.removeValue(forKey: nextSeq) {
+      ready.append(entry.0)
+      stream.nextSeq = nextSeq &+ 1
+    }
+  }
+
+  private func advanceAndDrainLocked(stream: PeerStream, into ready: inout [Data]) {
+    guard let base = stream.nextSeq, !stream.pending.isEmpty else { return }
+    var minDiff = Int32.max
+    var minSeq = base
+    for seq in stream.pending.keys {
+      let diff = Int32(bitPattern: seq &- base)
+      if diff >= 0 && diff < minDiff {
+        minDiff = diff
+        minSeq = seq
+      }
+    }
+    stream.nextSeq = minSeq
+    drainContiguousLocked(stream: stream, into: &ready)
+  }
+
+  private func flushExpiredLocked(
+    stream: PeerStream, now: CFTimeInterval, into ready: inout [Data]
+  ) {
+    guard !stream.pending.isEmpty else { return }
+    let earliest = stream.pending.values.map(\.1).min() ?? now
+    if now - earliest >= Self.reorderMaxWaitSec {
+      advanceAndDrainLocked(stream: stream, into: &ready)
+    }
+  }
+
+  private func flushAllPendingLocked(stream: PeerStream, into ready: inout [Data]) {
+    guard let base = stream.nextSeq, !stream.pending.isEmpty else { return }
+    let ordered = stream.pending.sorted {
+      Int32(bitPattern: $0.key &- base) < Int32(bitPattern: $1.key &- base)
+    }
+    stream.pending.removeAll(keepingCapacity: true)
+    for (_, entry) in ordered {
+      ready.append(entry.0)
+    }
+  }
+
+  private func scheduleReorderSweepLocked() {
+    guard !reorderSweepScheduled else { return }
+    reorderSweepScheduled = true
+    audioQueue.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+      guard let self else { return }
+      self.reorderSweepScheduled = false
+      guard self.listenEnabled, let out = self.playbackOutput else { return }
+      let now = CACurrentMediaTime()
+      let pcm48k = makePcm48kMonoFormat()
+      var anyPending = false
+      for (peerId, stream) in self.peers {
+        var ready: [Data] = []
+        self.flushExpiredLocked(stream: stream, now: now, into: &ready)
+        for pktData in ready {
+          self.decodeSinglePacketLocked(
+            peerId: peerId, stream: stream, pcm48k: pcm48k, out: out, data: pktData)
+        }
+        if !stream.pending.isEmpty { anyPending = true }
+      }
+      if anyPending {
+        self.scheduleReorderSweepLocked()
+      }
+    }
+  }
+
+  private func decodeSinglePacketLocked(
+    peerId: UInt16,
+    stream: PeerStream,
+    pcm48k: AVAudioFormat,
+    out: VoicePlaybackOutput,
+    data: Data
+  ) {
     let inBuf = AVAudioCompressedBuffer(
-      format: opusFormat, packetCapacity: 1, maximumPacketSize: max(600, data.count))
+      format: stream.opusFormat, packetCapacity: 1, maximumPacketSize: max(600, data.count))
     inBuf.packetCount = 1
     inBuf.byteLength = UInt32(data.count)
     data.withUnsafeBytes { raw in
@@ -922,7 +1171,7 @@ final class VoiceEngine: ObservableObject {
     inBuf.packetDescriptions?[0] = AudioStreamPacketDescription(
       mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(data.count))
 
-    guard let outPcm = AVAudioPCMBuffer(pcmFormat: pcm48k, frameCapacity: 2880) else { return }
+    guard let outPcm = AVAudioPCMBuffer(pcmFormat: pcm48k, frameCapacity: 5_760) else { return }
     var fed = false
     var decErr: NSError?
     let st = stream.decoder.convert(to: outPcm, error: &decErr) { _, outStatus in

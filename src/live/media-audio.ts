@@ -265,13 +265,13 @@ export function gameAudio() {
     try {
       if (!context || context.state !== 'running' || frame.numberOfFrames > 5760) return
       const now = context.currentTime
-      if (next > now + 0.15) return
+      if (next > now + 0.22) return
       const buffer = context.createBuffer(1, frame.numberOfFrames, frame.sampleRate)
       frame.copyTo(buffer.getChannelData(0), { planeIndex: 0, format: 'f32-planar' })
       const source = context.createBufferSource()
       source.buffer = buffer
       source.connect(context.destination)
-      next = next < now ? now + 0.025 : next
+      next = next < now ? now + 0.06 : next
       source.start(next)
       next += buffer.duration
     } finally {

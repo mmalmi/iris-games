@@ -8,7 +8,7 @@ use sdl3::audio::{
     AudioStreamWithCallback,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -23,7 +23,19 @@ const SIGNAL_DETECT_RMS: f32 = 0.001;
 const PTT_SILENCE_WARN: Duration = Duration::from_millis(1200);
 const OPEN_SILENCE_WARN: Duration = Duration::from_millis(3000);
 const MAX_OUTBOUND_QUEUE: usize = 16;
-const MAX_PEER_PCM_SAMPLES: usize = 9_600; // 200 ms jitter buffer cap
+const MIN_PREBUFFER_SAMPLES: usize = 2_880; // 60 ms base jitter floor (40 ms cushion for 20 ms frames)
+const EXTRA_JITTER_HEADROOM: usize = 1_920; // +40 ms beyond frame size (80 ms base for 40 ms frames)
+const MAX_ADAPTIVE_EXTRA: usize = 3_840; // up to +80 ms adaptive cushion
+const ADAPTIVE_STEP_SAMPLES: usize = 960; // +20 ms bump on mid-speech underrun
+const CLEAN_RELAX_SAMPLES: usize = 192_000; // 4 s glitch-free playback relaxes adaptive cushion
+const RELAX_STEP_SAMPLES: usize = 480;
+const MAX_LAG_EXTRA_SAMPLES: usize = 3_840; // +80 ms headroom above target before trimming
+const MAX_PEER_PCM_SAMPLES: usize = 11_520; // 240 ms hard cap
+const SPEECH_GAP_SAMPLES: usize = 24_000; // 500 ms separates pause from jitter underrun
+const FADE_OUT_SAMPLES: usize = 144; // 3 ms fade-out on underrun
+const FADE_IN_SAMPLES: usize = 96; // 2 ms fade-in on recovery
+const REORDER_MAX_PENDING: usize = 4;
+const REORDER_MAX_WAIT: Duration = Duration::from_millis(45);
 const IDLE_PEER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn normalize_mic_rms(rms: f32) -> f32 {
@@ -52,11 +64,273 @@ pub fn list_mic_devices(sdl: &sdl3::Sdl) -> Vec<String> {
     names
 }
 
+struct PeerJitterBuffer {
+    pcm: VecDeque<f32>,
+    primed: bool,
+    last_frame_samples: usize,
+    adaptive_extra: usize,
+    clean_samples: usize,
+    silent_samples: usize,
+    hold_samples: usize,
+    last_sample: f32,
+    fade_out_rem: usize,
+    fade_in_rem: usize,
+}
+
+impl PeerJitterBuffer {
+    fn new() -> Self {
+        Self {
+            pcm: VecDeque::with_capacity(FRAME_SAMPLES * 8),
+            primed: false,
+            last_frame_samples: FRAME_SAMPLES,
+            adaptive_extra: 0,
+            clean_samples: 0,
+            silent_samples: SPEECH_GAP_SAMPLES + 1,
+            hold_samples: 0,
+            last_sample: 0.0,
+            fade_out_rem: 0,
+            fade_in_rem: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pcm.clear();
+        self.primed = false;
+        self.last_frame_samples = FRAME_SAMPLES;
+        self.adaptive_extra = 0;
+        self.clean_samples = 0;
+        self.silent_samples = SPEECH_GAP_SAMPLES + 1;
+        self.hold_samples = 0;
+        self.last_sample = 0.0;
+        self.fade_out_rem = 0;
+        self.fade_in_rem = 0;
+    }
+
+    fn target_prebuffer(&self) -> usize {
+        let base = MIN_PREBUFFER_SAMPLES.max(self.last_frame_samples + EXTRA_JITTER_HEADROOM);
+        (base + self.adaptive_extra).min(MAX_PEER_PCM_SAMPLES - FRAME_SAMPLES)
+    }
+
+    fn push_pcm(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        if (480..=5_760).contains(&samples.len()) {
+            self.last_frame_samples = samples.len();
+        }
+        if !self.primed && self.pcm.is_empty() {
+            if self.silent_samples > 0 && self.silent_samples <= SPEECH_GAP_SAMPLES {
+                self.adaptive_extra =
+                    (self.adaptive_extra + ADAPTIVE_STEP_SAMPLES).min(MAX_ADAPTIVE_EXTRA);
+                self.clean_samples = 0;
+                self.fade_in_rem = FADE_IN_SAMPLES;
+            } else {
+                self.adaptive_extra = self.adaptive_extra.saturating_sub(ADAPTIVE_STEP_SAMPLES);
+                self.fade_in_rem = FADE_IN_SAMPLES;
+            }
+        }
+        self.silent_samples = 0;
+
+        let target = self.target_prebuffer();
+        let max_buf = (target + MAX_LAG_EXTRA_SAMPLES).min(MAX_PEER_PCM_SAMPLES);
+        if self.pcm.len() + samples.len() > max_buf {
+            let drop = (self.pcm.len() + samples.len())
+                .saturating_sub(target)
+                .min(self.pcm.len());
+            self.pcm.drain(..drop);
+        }
+        for &s in samples {
+            if self.pcm.len() >= MAX_PEER_PCM_SAMPLES {
+                self.pcm.pop_front();
+            }
+            self.pcm.push_back(s);
+        }
+        if !self.primed && self.pcm.len() >= target {
+            self.primed = true;
+            self.hold_samples = 0;
+        }
+    }
+
+    fn mix_into(&mut self, out: &mut [f32]) {
+        let count = out.len();
+        if !self.primed {
+            if self.fade_out_rem > 0 {
+                let fn_len = count.min(self.fade_out_rem);
+                for sample in &mut out[..fn_len] {
+                    let g = (self.fade_out_rem - 1) as f32 / FADE_OUT_SAMPLES as f32;
+                    *sample += self.last_sample * g;
+                    self.fade_out_rem -= 1;
+                }
+                if self.fade_out_rem == 0 {
+                    self.last_sample = 0.0;
+                }
+            }
+            if self.pcm.is_empty() {
+                self.hold_samples = 0;
+                if self.silent_samples <= SPEECH_GAP_SAMPLES {
+                    self.silent_samples = self.silent_samples.saturating_add(count);
+                }
+                return;
+            }
+            self.hold_samples = self.hold_samples.saturating_add(count);
+            if self.hold_samples >= self.target_prebuffer() + FRAME_SAMPLES {
+                self.primed = true;
+                self.hold_samples = 0;
+            } else {
+                return;
+            }
+        }
+        if self.pcm.is_empty() {
+            self.primed = false;
+            self.fade_out_rem = if self.last_sample.abs() > 1e-4 {
+                FADE_OUT_SAMPLES
+            } else {
+                0
+            };
+            self.silent_samples = self.silent_samples.saturating_add(count);
+            return;
+        }
+        let take = count.min(self.pcm.len());
+        for sample in &mut out[..take] {
+            if let Some(mut v) = self.pcm.pop_front() {
+                if self.fade_in_rem > 0 {
+                    let g = 1.0 - (self.fade_in_rem as f32 / FADE_IN_SAMPLES as f32);
+                    v *= g;
+                    self.fade_in_rem -= 1;
+                }
+                *sample += v;
+                self.last_sample = v;
+            }
+        }
+        if self.pcm.is_empty() {
+            self.primed = false;
+            let tail = count - take;
+            if self.last_sample.abs() > 1e-4 {
+                self.fade_out_rem = FADE_OUT_SAMPLES;
+                let fn_len = tail.min(self.fade_out_rem);
+                for sample in &mut out[take..take + fn_len] {
+                    let g = (self.fade_out_rem - 1) as f32 / FADE_OUT_SAMPLES as f32;
+                    *sample += self.last_sample * g;
+                    self.fade_out_rem -= 1;
+                }
+                if self.fade_out_rem == 0 {
+                    self.last_sample = 0.0;
+                }
+            }
+            self.silent_samples = self.silent_samples.saturating_add(tail);
+        } else {
+            self.clean_samples = self.clean_samples.saturating_add(take);
+            if self.adaptive_extra > 0 && self.clean_samples >= CLEAN_RELAX_SAMPLES {
+                self.clean_samples = 0;
+                self.adaptive_extra = self.adaptive_extra.saturating_sub(RELAX_STEP_SAMPLES);
+            }
+        }
+    }
+}
+
 struct PeerDecoder {
     decoder: Decoder,
-    last_seq: Option<u32>,
+    next_seq: Option<u32>,
+    pending: BTreeMap<u32, (Vec<u8>, Instant)>,
     last_at: Instant,
-    pcm: VecDeque<f32>,
+    jitter: PeerJitterBuffer,
+}
+
+impl PeerDecoder {
+    fn drain_contiguous(&mut self, out: &mut Vec<(Option<Vec<u8>>, usize)>) {
+        while let Some(next_seq) = self.next_seq {
+            let Some((bytes, _)) = self.pending.remove(&next_seq) else {
+                break;
+            };
+            out.push((Some(bytes), 0));
+            self.next_seq = Some(next_seq.wrapping_add(1));
+        }
+    }
+
+    fn advance_and_drain(&mut self, out: &mut Vec<(Option<Vec<u8>>, usize)>) {
+        let Some(base) = self.next_seq else {
+            return;
+        };
+        let Some((&min_seq, _)) = self
+            .pending
+            .iter()
+            .filter(|&(&s, _)| s.wrapping_sub(base) as i32 >= 0)
+            .min_by_key(|&(&s, _)| s.wrapping_sub(base) as i32)
+        else {
+            return;
+        };
+        let missed = (min_seq.wrapping_sub(base) as i32).clamp(0, 2) as usize;
+        if missed > 0 {
+            out.push((None, missed));
+        }
+        self.next_seq = Some(min_seq);
+        self.drain_contiguous(out);
+    }
+
+    fn flush_expired(&mut self, now: Instant, out: &mut Vec<(Option<Vec<u8>>, usize)>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let earliest = self.pending.values().map(|(_, at)| *at).min().unwrap_or(now);
+        if now.saturating_duration_since(earliest) >= REORDER_MAX_WAIT {
+            self.advance_and_drain(out);
+        }
+    }
+
+    fn push_packet(
+        &mut self,
+        seq: u32,
+        bytes: Vec<u8>,
+        now: Instant,
+        out: &mut Vec<(Option<Vec<u8>>, usize)>,
+    ) {
+        let idle_reset = self.next_seq.is_some_and(|next_seq| {
+            let diff = seq.wrapping_sub(next_seq) as i32;
+            now.saturating_duration_since(self.last_at) > Duration::from_millis(1200)
+                || (next_seq > 32 && seq < 16 && diff < -16)
+        });
+        if self.next_seq.is_none() || idle_reset {
+            self.pending.clear();
+            if idle_reset {
+                let _ = self.decoder.reset_state();
+                self.jitter.reset();
+            }
+            self.next_seq = Some(seq.wrapping_add(1));
+            self.last_at = now;
+            out.push((Some(bytes), 0));
+            return;
+        }
+        let next_seq = self.next_seq.unwrap();
+        let diff = seq.wrapping_sub(next_seq) as i32;
+        if diff < 0 {
+            return;
+        }
+        self.last_at = now;
+        if diff == 0 {
+            out.push((Some(bytes), 0));
+            self.next_seq = Some(next_seq.wrapping_add(1));
+            self.drain_contiguous(out);
+            return;
+        }
+        if diff > REORDER_MAX_PENDING as i32 {
+            let mut ordered: Vec<(u32, Vec<u8>)> =
+                self.pending.iter().map(|(&k, (v, _))| (k, v.clone())).collect();
+            self.pending.clear();
+            ordered.sort_by_key(|(k, _)| k.wrapping_sub(next_seq) as i32);
+            for (_, v) in ordered {
+                out.push((Some(v), 0));
+            }
+            out.push((Some(bytes), 0));
+            self.next_seq = Some(seq.wrapping_add(1));
+            return;
+        }
+        self.pending.entry(seq).or_insert((bytes, now));
+        if self.pending.len() >= REORDER_MAX_PENDING {
+            self.advance_and_drain(out);
+        } else {
+            self.flush_expired(now, out);
+        }
+    }
 }
 
 struct SharedState {
@@ -259,12 +533,7 @@ impl AudioCallback<f32> for PlaybackSink {
                 && st.listen
             {
                 for peer in st.peers.values_mut() {
-                    let take = count.min(peer.pcm.len());
-                    for sample in &mut chunk[..take] {
-                        if let Some(v) = peer.pcm.pop_front() {
-                            *sample += v;
-                        }
-                    }
+                    peer.jitter.mix_into(chunk);
                 }
                 for sample in chunk.iter_mut() {
                     *sample = sample.clamp(-1.0, 1.0);
@@ -571,7 +840,8 @@ impl VoiceEngine {
         if !st.listen {
             return;
         }
-        let mut pcm_scratch = [0.0_f32; 2880];
+        let mut pcm_scratch = [0.0_f32; 5_760];
+        let mut ready: Vec<(Option<Vec<u8>>, usize)> = Vec::new();
         for pkt in packets {
             if pkt.bytes.is_empty() || pkt.bytes.len() > MAX_VOICE_BYTES {
                 continue;
@@ -584,35 +854,55 @@ impl VoiceEngine {
                     };
                     v.insert(PeerDecoder {
                         decoder,
-                        last_seq: None,
+                        next_seq: None,
+                        pending: BTreeMap::new(),
                         last_at: now,
-                        pcm: VecDeque::with_capacity(FRAME_SAMPLES * 4),
+                        jitter: PeerJitterBuffer::new(),
                     })
                 }
             };
-            if let Some(last_seq) = entry.last_seq
-                && pkt.seq <= last_seq
-            {
-                let gap = last_seq.wrapping_sub(pkt.seq);
-                if gap > 8
-                    || now.saturating_duration_since(entry.last_at) > Duration::from_millis(1500)
-                {
-                    let _ = entry.decoder.reset_state();
+            ready.clear();
+            entry.push_packet(pkt.seq, pkt.bytes, now, &mut ready);
+            for (opt_bytes, plc_frames) in ready.drain(..) {
+                if let Some(bytes) = opt_bytes {
+                    if let Ok(samples) = entry.decoder.decode_float(&bytes, &mut pcm_scratch, false)
+                    {
+                        entry.jitter.push_pcm(&pcm_scratch[..samples]);
+                    }
                 } else {
-                    continue;
+                    let plc_len = entry.jitter.last_frame_samples.clamp(480, 2_880);
+                    for _ in 0..plc_frames {
+                        if let Ok(samples) =
+                            entry.decoder.decode_float(&[], &mut pcm_scratch[..plc_len], false)
+                        {
+                            entry.jitter.push_pcm(&pcm_scratch[..samples]);
+                        }
+                    }
                 }
             }
-            entry.last_seq = Some(pkt.seq);
-            entry.last_at = now;
-            if let Ok(samples) = entry
-                .decoder
-                .decode_float(&pkt.bytes, &mut pcm_scratch, false)
-            {
-                for &s in &pcm_scratch[..samples] {
-                    if entry.pcm.len() >= MAX_PEER_PCM_SAMPLES {
-                        entry.pcm.pop_front();
+        }
+        // Flush any expired out-of-order packets even on ticks with zero new inbound traffic.
+        for entry in st.peers.values_mut() {
+            if entry.pending.is_empty() {
+                continue;
+            }
+            ready.clear();
+            entry.flush_expired(now, &mut ready);
+            for (opt_bytes, plc_frames) in ready.drain(..) {
+                if let Some(bytes) = opt_bytes {
+                    if let Ok(samples) = entry.decoder.decode_float(&bytes, &mut pcm_scratch, false)
+                    {
+                        entry.jitter.push_pcm(&pcm_scratch[..samples]);
                     }
-                    entry.pcm.push_back(s);
+                } else {
+                    let plc_len = entry.jitter.last_frame_samples.clamp(480, 2_880);
+                    for _ in 0..plc_frames {
+                        if let Ok(samples) =
+                            entry.decoder.decode_float(&[], &mut pcm_scratch[..plc_len], false)
+                        {
+                            entry.jitter.push_pcm(&pcm_scratch[..samples]);
+                        }
+                    }
                 }
             }
         }
@@ -692,5 +982,97 @@ mod tests {
         let mut pcm_buf = pcm.clone();
         assert!(st.process_frame(&mut pcm_buf, &mut comp, t0 + Duration::from_millis(1320)));
         assert!(!st.no_signal);
+    }
+
+    #[test]
+    fn jitter_buffer_eliminates_display_tick_and_wifi_silence_gaps_and_adapts() {
+        let simulate = |packet_ms: usize, jitter_ms: &[usize], quantize_60hz: bool| -> (bool, Vec<f32>, f32) {
+            let mut jb = PeerJitterBuffer::new();
+            let pkt_samples = packet_ms * 48;
+            let mut arrivals: Vec<(f64, usize)> = jitter_ms
+                .iter()
+                .enumerate()
+                .map(|(i, &j)| {
+                    let net_ms = (i * packet_ms + j) as f64;
+                    let t_ms = if quantize_60hz {
+                        (net_ms / (1000.0 / 60.0)).ceil() * (1000.0 / 60.0)
+                    } else {
+                        net_ms
+                    };
+                    (t_ms, pkt_samples)
+                })
+                .collect();
+            arrivals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut next_arr = 0usize;
+            let mut started = false;
+            let mut cur_zero = 0usize;
+            let mut gaps_ms = Vec::new();
+            let mut prev = 0.0_f32;
+            let mut max_step = 0.0_f32;
+            let mut out = [0.0_f32; 512];
+            let last_ms = arrivals.last().map_or(0.0, |a| a.0) + 120.0;
+            let total_cbs = ((last_ms * 48.0) / 512.0).ceil() as usize;
+            let frame_pcm = vec![0.3_f32; pkt_samples];
+            for cb in 0..total_cbs {
+                let t_end_ms = ((cb + 1) * 512) as f64 / 48.0;
+                while next_arr < arrivals.len() && arrivals[next_arr].0 <= t_end_ms {
+                    jb.push_pcm(&frame_pcm);
+                    next_arr += 1;
+                }
+                out.fill(0.0);
+                jb.mix_into(&mut out);
+                for &s in &out {
+                    if !started && s.abs() > 0.01 {
+                        started = true;
+                    }
+                    if started {
+                        max_step = max_step.max((s - prev).abs());
+                        if s.abs() < 1e-4 {
+                            cur_zero += 1;
+                        } else {
+                            if cur_zero >= 16 {
+                                gaps_ms.push(cur_zero as f32 / 48.0);
+                            }
+                            cur_zero = 0;
+                        }
+                    }
+                    prev = s;
+                }
+            }
+            (started, gaps_ms, max_step)
+        };
+
+        // 20 ms packets behind 60 Hz display-tick polling + 0..12 ms Wi-Fi jitter (previously produced ~10 ms silences).
+        let jitter20: Vec<usize> = (0..50).map(|i| (i * 7 + (i % 3) * 4) % 13).collect();
+        let (started20, gaps20, _) = simulate(20, &jitter20, true);
+        assert!(started20);
+        assert!(gaps20.is_empty(), "unexpected 20ms silence gaps: {gaps20:?}");
+
+        // 40 ms browser packets + 0..18 ms Wi-Fi jitter.
+        let jitter40: Vec<usize> = (0..40).map(|i| (i * 7 + (i % 3) * 5) % 19).collect();
+        let (started40, gaps40, _) = simulate(40, &jitter40, true);
+        assert!(started40);
+        assert!(gaps40.is_empty(), "unexpected 40ms silence gaps: {gaps40:?}");
+
+        // Extreme 95 ms stall de-clicks smoothly and adapts so subsequent 45 ms jitter swings stop breaking audio.
+        let stall: Vec<usize> = (0..60)
+            .map(|i| {
+                if i < 15 {
+                    0
+                } else if i == 15 {
+                    95
+                } else {
+                    95 + if i % 2 == 0 { 45 } else { 0 }
+                }
+            })
+            .collect();
+        let (started_stall, gaps_stall, max_step) = simulate(20, &stall, false);
+        assert!(started_stall);
+        assert!(max_step < 0.05, "expected smooth de-click ramp, got max_step={max_step}");
+        assert!(
+            gaps_stall.len() <= 2,
+            "expected adaptive recovery after stall, got gaps={gaps_stall:?}"
+        );
     }
 }

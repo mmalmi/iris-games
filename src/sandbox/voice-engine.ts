@@ -13,9 +13,13 @@ import {
 import { MAX_VOICE_BYTES, type SessionVoicePacket } from './session-voice.ts'
 
 const OPUS_CONFIG = { codec: 'opus', sampleRate: 48000, numberOfChannels: 1 } as const
-// 40 ms / 16 kbps speech Opus (25 pkt/s) halves packet rate vs 20 ms while keeping voice crisp.
-const VOICE_BITRATE = 16000
-const VOICE_FRAME_DURATION_US = 40000
+// 20 ms / 20 kbps speech Opus aligns 1:1 with the 960-sample capture worklet, minimizes
+// packet-loss blast radius, and stays compatible with all native decoders; 40 ms / 12 kbps
+// is reserved for setLowBandwidthMode(true) under heavy congestion.
+const VOICE_BITRATE = 20000
+const VOICE_LOW_BITRATE = 12000
+const VOICE_FRAME_DURATION_US = 20000
+const VOICE_LOW_FRAME_DURATION_US = 40000
 const MAX_ACTIVE_SPEAKERS = 8
 const SPEAKER_IDLE_MS = 5000
 const SPEAKING_BADGE_MS = 380
@@ -26,22 +30,182 @@ const SIGNAL_DETECT_RMS = 0.001
 const PTT_SILENCE_WARN_MS = 1200
 const OPEN_SILENCE_WARN_MS = 3000
 const LEVEL_EMIT_INTERVAL_MS = 65
+const REORDER_MAX_PENDING = 4
+const REORDER_MAX_WAIT_MS = 45
 
-function resampleMono(input: Float32Array, fromRate: number, toRate: number): Float32Array {
-  if (!Number.isFinite(fromRate) || fromRate <= 0 || fromRate === toRate) return input
-  const outLen = Math.max(1, Math.round((input.length * toRate) / fromRate))
-  const out = new Float32Array(outLen)
-  const ratio = fromRate / toRate
-  const last = input.length - 1
-  for (let i = 0; i < outLen; i++) {
-    const pos = i * ratio
-    const idx = Math.floor(pos)
-    const frac = pos - idx
-    const a = input[idx < last ? idx : last]
-    const b = input[idx + 1 < last ? idx + 1 : last]
-    out[i] = a + (b - a) * frac
+/**
+ * Stateful fractional-phase mono resampler.
+ * Preserves phase across consecutive capture frames so non-48 kHz mics (e.g. 44.1 kHz
+ * USB/Bluetooth headsets) never produce boundary clicks every 20 ms.
+ */
+export class MonoResampler {
+  private prevSample = 0
+  private hasPrev = false
+  private phase = 0
+  private lastFromRate = 0
+  private lastToRate = 0
+
+  reset(): void {
+    this.prevSample = 0
+    this.hasPrev = false
+    this.phase = 0
+    this.lastFromRate = 0
+    this.lastToRate = 0
   }
-  return out
+
+  process(input: Float32Array, fromRate: number, toRate: number): Float32Array {
+    if (!Number.isFinite(fromRate) || fromRate <= 0 || fromRate === toRate || input.length === 0) {
+      return input
+    }
+    if (this.lastFromRate !== fromRate || this.lastToRate !== toRate) {
+      this.reset()
+      this.lastFromRate = fromRate
+      this.lastToRate = toRate
+    }
+    const step = fromRate / toRate
+    const n = input.length
+    let pos = this.phase
+    const maxOut = Math.ceil((n + 1) / step) + 2
+    const out = new Float32Array(Math.max(1, maxOut))
+    let written = 0
+    if (!this.hasPrev) {
+      while (pos < n - 1) {
+        const idx = Math.floor(pos)
+        const frac = pos - idx
+        out[written++] = input[idx] + (input[idx + 1] - input[idx]) * frac
+        pos += step
+      }
+      this.phase = pos - (n - 1)
+      this.prevSample = input[n - 1]
+      this.hasPrev = true
+      return written === out.length ? out : out.subarray(0, written)
+    }
+    const prev = this.prevSample
+    while (pos < n) {
+      const idx = Math.floor(pos)
+      const frac = pos - idx
+      const a = idx === 0 ? prev : input[idx - 1]
+      const b = input[idx]
+      out[written++] = a + (b - a) * frac
+      pos += step
+    }
+    this.phase = pos - n
+    this.prevSample = input[n - 1]
+    return written === out.length ? out : out.subarray(0, written)
+  }
+}
+
+/**
+ * Small bounded per-peer sequence reorder buffer.
+ * Recovers slightly out-of-order UDP/WebRTC packets within `maxWaitMs` instead of
+ * permanently dropping late-by-1 frames and causing 20-40 ms audio gaps.
+ */
+export class SeqReorderQueue<T> {
+  private nextSeq: number | undefined
+  private lastActivityMs = 0
+  private readonly pending = new Map<number, { item: T; atMs: number }>()
+  private readonly maxPending: number
+  private readonly maxWaitMs: number
+  private readonly idleResetMs: number
+
+  constructor(maxPending = REORDER_MAX_PENDING, maxWaitMs = REORDER_MAX_WAIT_MS, idleResetMs = 1200) {
+    this.maxPending = maxPending
+    this.maxWaitMs = maxWaitMs
+    this.idleResetMs = idleResetMs
+  }
+
+  get pendingSize(): number {
+    return this.pending.size
+  }
+
+  reset(): void {
+    this.nextSeq = undefined
+    this.lastActivityMs = 0
+    this.pending.clear()
+  }
+
+  push(seq: number, item: T, nowMs: number): { items: T[]; reset: boolean } {
+    const s = seq >>> 0
+    const idleReset =
+      this.nextSeq !== undefined &&
+      (nowMs - this.lastActivityMs > this.idleResetMs ||
+        (this.nextSeq > 32 && s < 16 && ((s - this.nextSeq) | 0) < -16))
+    if (this.nextSeq === undefined || idleReset) {
+      this.pending.clear()
+      this.nextSeq = (s + 1) >>> 0
+      this.lastActivityMs = nowMs
+      return { items: [item], reset: idleReset }
+    }
+    const diff = (s - this.nextSeq) | 0
+    if (diff < 0) {
+      return { items: [], reset: false }
+    }
+    this.lastActivityMs = nowMs
+    if (diff === 0) {
+      const out: T[] = [item]
+      this.nextSeq = (this.nextSeq + 1) >>> 0
+      this.drainContiguous(out)
+      return { items: out, reset: false }
+    }
+    if (diff > this.maxPending) {
+      const out = this.flushAllPending()
+      out.push(item)
+      this.nextSeq = (s + 1) >>> 0
+      return { items: out, reset: false }
+    }
+    if (!this.pending.has(s)) {
+      this.pending.set(s, { item, atMs: nowMs })
+    }
+    if (this.pending.size >= this.maxPending) {
+      return { items: this.advanceAndDrain(), reset: false }
+    }
+    return { items: this.flushExpired(nowMs), reset: false }
+  }
+
+  flushExpired(nowMs: number): T[] {
+    if (this.pending.size === 0 || this.nextSeq === undefined) return []
+    let earliestAt = Infinity
+    for (const entry of this.pending.values()) {
+      if (entry.atMs < earliestAt) earliestAt = entry.atMs
+    }
+    if (nowMs - earliestAt < this.maxWaitMs) return []
+    return this.advanceAndDrain()
+  }
+
+  private drainContiguous(out: T[]): void {
+    while (this.nextSeq !== undefined) {
+      const next = this.pending.get(this.nextSeq)
+      if (!next) break
+      this.pending.delete(this.nextSeq)
+      out.push(next.item)
+      this.nextSeq = (this.nextSeq + 1) >>> 0
+    }
+  }
+
+  private advanceAndDrain(): T[] {
+    if (this.pending.size === 0 || this.nextSeq === undefined) return []
+    let minDiff = Infinity
+    let minSeq = this.nextSeq
+    for (const seq of this.pending.keys()) {
+      const diff = (seq - this.nextSeq) | 0
+      if (diff >= 0 && diff < minDiff) {
+        minDiff = diff
+        minSeq = seq
+      }
+    }
+    this.nextSeq = minSeq >>> 0
+    const out: T[] = []
+    this.drainContiguous(out)
+    return out
+  }
+
+  private flushAllPending(): T[] {
+    if (this.pending.size === 0 || this.nextSeq === undefined) return []
+    const base = this.nextSeq
+    const ordered = [...this.pending.entries()].sort((a, b) => ((a[0] - base) | 0) - ((b[0] - base) | 0))
+    this.pending.clear()
+    return ordered.map(([, v]) => v.item)
+  }
 }
 
 export interface SessionVoiceEngineOptions {
@@ -72,7 +236,7 @@ export interface SessionVoiceEngine {
 interface PeerDecoderState {
   slot: number
   decoder?: AudioDecoder
-  lastSeq?: number
+  reorder: SeqReorderQueue<SessionVoicePacket>
   nextPlayTime: number
   lastPacketMs: number
 }
@@ -115,6 +279,8 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
   let lowBandwidthMode = false
   let supportsExtendedOpus = false
   let outSeq = 0
+  let encodedSamples = 0
+  const captureResampler = new MonoResampler()
 
   // Inbound state
   let playCtx: AudioContext | undefined
@@ -125,6 +291,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
   const peers = new Map<number, PeerDecoderState>()
   const activeSpeakers = new Set<number>()
   let pruneTimer: ReturnType<typeof setInterval> | undefined
+  let reorderTimer: ReturnType<typeof setInterval> | undefined
 
   function allocSlot(): number {
     let used = 0
@@ -229,6 +396,10 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
   function teardownInbound() {
     setPlaybackBlocked(false)
     playWorkletLoading = false
+    if (reorderTimer) {
+      clearInterval(reorderTimer)
+      reorderTimer = undefined
+    }
     try {
       playWorklet?.port.postMessage('close')
     } catch {
@@ -272,13 +443,13 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         return
       }
       const now = playCtx.currentTime
-      if (state.nextPlayTime > now + 0.18) return
+      if (state.nextPlayTime > now + 0.22) return
       const buffer = playCtx.createBuffer(1, frame.numberOfFrames, frame.sampleRate)
       frame.copyTo(buffer.getChannelData(0), { planeIndex: 0, format: 'f32-planar' })
       const source = playCtx.createBufferSource()
       source.buffer = buffer
       source.connect(playCtx.destination)
-      state.nextPlayTime = state.nextPlayTime < now ? now + 0.03 : state.nextPlayTime
+      state.nextPlayTime = state.nextPlayTime < now ? now + 0.06 : state.nextPlayTime
       source.start(state.nextPlayTime)
       state.nextPlayTime += buffer.duration
     } finally {
@@ -352,6 +523,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     try {
       micSource = micCtx.createMediaStreamSource(stream)
       micSource.connect(micWorklet)
+      captureResampler.reset()
       resetSignalMonitor()
       if (micCtx.state === 'suspended') void micCtx.resume().catch(() => {})
     } catch {
@@ -367,10 +539,14 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     if (outboundStarting) return true
     outboundStarting = true
     try {
-      const baseConfig = { ...OPUS_CONFIG, bitrate: VOICE_BITRATE }
+      const baseConfig = { ...OPUS_CONFIG, bitrate: lowBandwidthMode ? VOICE_LOW_BITRATE : VOICE_BITRATE }
       const dtxConfig = {
         ...baseConfig,
-        opus: { signal: 'voice', usedtx: true, frameDuration: VOICE_FRAME_DURATION_US },
+        opus: {
+          signal: 'voice',
+          usedtx: true,
+          frameDuration: lowBandwidthMode ? VOICE_LOW_FRAME_DURATION_US : VOICE_FRAME_DURATION_US,
+        },
       }
       if (!globalThis.AudioEncoder) {
         throw new Error('Voice chat needs a browser with Opus encoding.')
@@ -458,7 +634,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         const pcm48 =
           micCtx.sampleRate === OPUS_CONFIG.sampleRate
             ? pcm
-            : resampleMono(pcm, micCtx.sampleRate, OPUS_CONFIG.sampleRate)
+            : captureResampler.process(pcm, micCtx.sampleRate, OPUS_CONFIG.sampleRate)
         const stats = compressor.processInPlace(pcm48)
         const rawRms = stats.inputRms
         const meterRms = compressorEnabled && stats.voiceActive ? stats.outputRms : rawRms
@@ -498,14 +674,16 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         }
         setLocalTalking(true)
         const age = micCtx.currentTime - at
-        if (age > 0.1 || encoder.encodeQueueSize >= 4) return
+        if (age > 0.25 || encoder.encodeQueueSize >= 8) return
+        const timestampUs = Math.round((encodedSamples * 1_000_000) / OPUS_CONFIG.sampleRate)
+        encodedSamples += pcm48.length
         const samples = new AudioData({
           format: 'f32',
           sampleRate: OPUS_CONFIG.sampleRate,
           numberOfChannels: 1,
           numberOfFrames: pcm48.length,
           data: pcm48,
-          timestamp: Math.round((nowMs - age * 1000 - 20) * 1000),
+          timestamp: timestampUs,
         })
         try {
           encoder.encode(samples)
@@ -517,6 +695,8 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         }
       }
       micSource.connect(tap)
+      encodedSamples = 0
+      captureResampler.reset()
       compressor.reset()
       resetSignalMonitor()
       ensurePruneTimer()
@@ -534,6 +714,34 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
       return false
     } finally {
       outboundStarting = false
+    }
+  }
+
+  function decodePacket(state: PeerDecoderState, pkt: SessionVoicePacket) {
+    if (closed || !listenEnabled) return
+    try {
+      if (!state.decoder || state.decoder.state === 'closed') {
+        const peerState = state
+        state.decoder = new AudioDecoder({
+          output: (frame) => playDecoded(peerState, frame),
+          error: () => {
+            peerState.decoder = undefined
+          },
+        })
+        state.decoder.configure(OPUS_CONFIG)
+      }
+      if (state.decoder.decodeQueueSize < 8) {
+        state.decoder.decode(
+          new EncodedAudioChunk({
+            type: 'key',
+            timestamp: pkt.timestampMs * 1000,
+            data: pkt.bytes,
+          }),
+        )
+      }
+    } catch {
+      if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
+      state.decoder = undefined
     }
   }
 
@@ -596,8 +804,12 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         try {
           const reconfig = {
             ...OPUS_CONFIG,
-            bitrate: enabled ? 12000 : VOICE_BITRATE,
-            opus: { signal: 'voice', usedtx: true, frameDuration: VOICE_FRAME_DURATION_US },
+            bitrate: enabled ? VOICE_LOW_BITRATE : VOICE_BITRATE,
+            opus: {
+              signal: 'voice',
+              usedtx: true,
+              frameDuration: enabled ? VOICE_LOW_FRAME_DURATION_US : VOICE_FRAME_DURATION_US,
+            },
           }
           encoder.configure(reconfig)
         } catch {
@@ -633,18 +845,30 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
             activeSpeakers.delete(oldestId)
           }
         }
-        state = { slot: allocSlot(), nextPlayTime: 0, lastPacketMs: now }
+        state = { slot: allocSlot(), reorder: new SeqReorderQueue(), nextPlayTime: 0, lastPacketMs: now }
         peers.set(packet.peerId, state)
       }
-      const resetWindow =
-        state.lastSeq !== undefined &&
-        (now - state.lastPacketMs > 1200 || (state.lastSeq > 32 && packet.seq < 16))
-      if (state.lastSeq !== undefined && ((packet.seq - state.lastSeq) | 0) <= 0 && !resetWindow) return
+      const { items: readyPackets, reset: resetWindow } = state.reorder.push(packet.seq, packet, now)
       if (resetWindow) {
         state.nextPlayTime = 0
         playWorklet?.port.postMessage({ slot: state.slot, reset: true })
       }
-      state.lastSeq = packet.seq
+      if (state.reorder.pendingSize > 0 && !reorderTimer) {
+        reorderTimer = setInterval(() => {
+          const tickNow = performance.now()
+          let anyPending = false
+          for (const peerState of peers.values()) {
+            const flushed = peerState.reorder.flushExpired(tickNow)
+            for (const pkt of flushed) decodePacket(peerState, pkt)
+            if (peerState.reorder.pendingSize > 0) anyPending = true
+          }
+          if (!anyPending && reorderTimer) {
+            clearInterval(reorderTimer)
+            reorderTimer = undefined
+          }
+        }, 20)
+      }
+      if (readyPackets.length === 0) return
       state.lastPacketMs = now
       if (ctx.state !== 'running') setPlaybackBlocked(true)
       const prevSize = activeSpeakers.size
@@ -652,31 +876,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
       activeSpeakers.add(packet.peerId)
       emitSpeakersIfChanged(prevSize, added)
       ensurePruneTimer()
-
-      try {
-        if (!state.decoder || state.decoder.state === 'closed') {
-          const peerState = state
-          state.decoder = new AudioDecoder({
-            output: (frame) => playDecoded(peerState, frame),
-            error: () => {
-              peerState.decoder = undefined
-            },
-          })
-          state.decoder.configure(OPUS_CONFIG)
-        }
-        if (state.decoder.decodeQueueSize < 6) {
-          state.decoder.decode(
-            new EncodedAudioChunk({
-              type: 'key',
-              timestamp: packet.timestampMs * 1000,
-              data: packet.bytes,
-            }),
-          )
-        }
-      } catch {
-        if (state.decoder && state.decoder.state !== 'closed') state.decoder.close()
-        state.decoder = undefined
-      }
+      for (const pkt of readyPackets) decodePacket(state, pkt)
     },
 
     dropPeer(peerId: number) {
