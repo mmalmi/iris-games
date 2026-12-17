@@ -6,7 +6,7 @@
 
 Games and their shared links open directly on games.iris.to. A game opened from a folder runs in the current tab and its files stay on your device.
 
-For a standalone 3D WebGL + Rust Rapier planet physics reference app, see [Iris Worlds on Iris Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-worlds).
+For a spherical 3D planet sandbox `wasm-v1` reference game, see [Iris Worlds on Iris Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-worlds).
 
 ## Play with friends
 
