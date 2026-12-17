@@ -37,6 +37,21 @@ const BLOSSOM_SERVER_LIST_KIND: u16 = 10063;
 const MAX_AUTHOR_BLOSSOM_SERVERS: usize = 6;
 const MIRROR_HEDGE_DELAY: Duration = Duration::from_millis(150);
 
+fn display_mirror_host(raw: &str) -> String {
+    if let Ok(parsed) = Url::parse(raw) {
+        if let Some(host) = parsed.host_str() {
+            return match parsed.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            };
+        }
+    }
+    raw.trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
 fn is_private_or_reserved_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     a == 0
@@ -394,30 +409,105 @@ impl Reader {
         *guard = servers;
     }
 
-    async fn fetch_from_host(&self, host: &str, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {
+    async fn fetch_from_host(
+        &self,
+        host: &str,
+        hash: [u8; 32],
+        limit: usize,
+    ) -> std::result::Result<Vec<u8>, String> {
         let hash_hex = hex::encode(hash);
+        let mut last_error: Option<String> = None;
         for suffix in [".bin", ""] {
             let link = format!("{host}/{hash_hex}{suffix}");
-            let Ok(mut response) = self.http.get(link).send().await else {
-                break;
+            let mut response = match self.http.get(link).send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    last_error = Some(if err.is_timeout() {
+                        "timeout".to_string()
+                    } else if err.is_connect() {
+                        "unreachable".to_string()
+                    } else {
+                        "network error".to_string()
+                    });
+                    break;
+                }
             };
             if !response.status().is_success() {
+                last_error = Some(format!("HTTP {}", response.status().as_u16()));
                 continue;
             }
             let mut out = Vec::new();
             let mut failed = false;
-            while let Ok(Some(part)) = response.chunk().await {
-                if out.len() + part.len() > limit {
-                    failed = true;
-                    break;
+            loop {
+                match response.chunk().await {
+                    Ok(Some(part)) => {
+                        if out.len() + part.len() > limit {
+                            last_error = Some("size limit exceeded".to_string());
+                            failed = true;
+                            break;
+                        }
+                        out.extend_from_slice(&part);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        last_error = Some(if err.is_timeout() {
+                            "timeout".to_string()
+                        } else {
+                            "download interrupted".to_string()
+                        });
+                        failed = true;
+                        break;
+                    }
                 }
-                out.extend_from_slice(&part);
             }
-            if !failed && !out.is_empty() && Sha256::digest(&out)[..] == hash {
-                return Some(out);
+            if !failed {
+                if out.is_empty() {
+                    last_error = Some("empty response".to_string());
+                } else if Sha256::digest(&out)[..] == hash {
+                    return Ok(out);
+                } else {
+                    last_error = Some("hash mismatch".to_string());
+                }
             }
         }
-        None
+        Err(last_error.unwrap_or_else(|| "unavailable".to_string()))
+    }
+
+    async fn mirror_from_hosts(
+        &self,
+        hosts: Vec<String>,
+        hash: [u8; 32],
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let mut in_flight = FuturesUnordered::new();
+        for (idx, host) in hosts.into_iter().enumerate() {
+            let delay = MIRROR_HEDGE_DELAY.saturating_mul(idx as u32);
+            in_flight.push(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let outcome = self.fetch_from_host(&host, hash, limit).await;
+                (host, outcome)
+            });
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+        while let Some((host, result)) = in_flight.next().await {
+            match result {
+                Ok(bytes) => return Ok(bytes),
+                Err(reason) => {
+                    let label = display_mirror_host(&host);
+                    log::warn!("Blossom mirror {label} failed: {reason}");
+                    failures.push(format!("{label}: {reason}"));
+                }
+            }
+        }
+        if failures.is_empty() {
+            bail!("Game block unavailable");
+        }
+        let summary = failures.join(", ");
+        log::warn!("All Blossom mirrors failed: {summary}");
+        bail!("Game block unavailable (Blossom mirrors failed: {summary})")
     }
 
     /// Fetch from configured + author BUD-03 Blossom mirrors with staggered hedged concurrency
@@ -433,24 +523,7 @@ impl Reader {
                 }
             }
         }
-
-        let mut in_flight = FuturesUnordered::new();
-        for (idx, host) in hosts.into_iter().enumerate() {
-            let delay = MIRROR_HEDGE_DELAY.saturating_mul(idx as u32);
-            in_flight.push(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                self.fetch_from_host(&host, hash, limit).await
-            });
-        }
-
-        while let Some(result) = in_flight.next().await {
-            if let Some(bytes) = result {
-                return Ok(bytes);
-            }
-        }
-        bail!("Game block unavailable")
+        self.mirror_from_hosts(hosts, hash, limit).await
     }
     pub async fn get(&self, hash: [u8; 32], limit: usize) -> Result<Vec<u8>> {
         ensure!(limit <= 32 * 1024 * 1024 + 64, "Oversized block request");
@@ -742,5 +815,70 @@ mod tests {
             super::select_latest_blossom_servers(&[older, stranger, newer], author.public_key()),
             vec!["https://new.example.com".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn mirror_failure_diagnostics_report_each_failed_host_and_succeed_quietly_on_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_http_server(
+            status: &'static str,
+            body: Vec<u8>,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                }
+            });
+            (format!("http://127.0.0.1:{}", addr.port()), handle)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let reader = super::Reader::open(&dir.path().join("events"), false)
+            .await
+            .unwrap();
+        let payload = b"verified-mirror-fallback-block".to_vec();
+        let hash: [u8; 32] = Sha256::digest(&payload).into();
+
+        let (url_404, h1) = spawn_http_server("404 Not Found", Vec::new()).await;
+        let (url_503, h2) = spawn_http_server("503 Service Unavailable", Vec::new()).await;
+        let err = reader
+            .mirror_from_hosts(vec![url_404.clone(), url_503.clone()], hash, 1024)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Blossom mirrors failed:"),
+            "expected failure detail, got: {err}"
+        );
+        assert!(err.contains("HTTP 404"), "expected HTTP 404 in: {err}");
+        assert!(err.contains("HTTP 503"), "expected HTTP 503 in: {err}");
+        h1.abort();
+        h2.abort();
+
+        // When one mirror fails and another succeeds, mirror_from_hosts returns Ok quietly.
+        let (url_fail, h3) = spawn_http_server("503 Service Unavailable", Vec::new()).await;
+        let (url_ok, h4) = spawn_http_server("200 OK", payload.clone()).await;
+        let fetched = reader
+            .mirror_from_hosts(vec![url_fail, url_ok], hash, 1024)
+            .await
+            .unwrap();
+        assert_eq!(fetched, payload);
+        h3.abort();
+        h4.abort();
+        reader.close().await;
     }
 }

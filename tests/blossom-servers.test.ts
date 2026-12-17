@@ -151,6 +151,16 @@ test('remoteBlock uses scoped author Blossom servers without leaking them global
       extraBlossomServers: [authorUrl],
     })
     assert.deepEqual(Buffer.from(fetched), Buffer.from(payload))
+
+    // When all tried Blossom servers fail (404), the error lists the tried server host.
+    const missingHash = await sha256(new TextEncoder().encode('missing-block-for-diagnostics'))
+    await assert.rejects(
+      () =>
+        remoteBlock(missingHash, 1024, controller.signal, undefined, {
+          extraBlossomServers: [authorUrl],
+        }),
+      new RegExp(`Blossom servers tried: 127\\.0\\.0\\.1:${addr.port}`),
+    )
   } finally {
     setBlossomServersOverride(undefined)
     await new Promise<void>((resolve) => server.close(() => resolve()))

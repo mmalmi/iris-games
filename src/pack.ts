@@ -259,6 +259,19 @@ export interface RemoteBlockOptions {
   extraBlossomServers?: readonly string[]
 }
 
+function formatDownloadFailure(extraBlossomServers?: readonly string[]): string {
+  const tried = normalizeBlossomUrls([...getBlossomServers(), ...(extraBlossomServers ?? [])])
+  if (tried.length === 0) return 'Game download failed.'
+  const hosts = tried.map((url) => {
+    try {
+      return new URL(url).host
+    } catch {
+      return url.replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+    }
+  })
+  return `Game download failed (Blossom servers tried: ${hosts.join(', ')}).`
+}
+
 export async function remoteBlock(
   hash: Uint8Array,
   limit: number,
@@ -295,7 +308,7 @@ export async function remoteBlock(
     })
   } catch {
     signal.throwIfAborted()
-    throw Error('Game download failed.')
+    throw Error(formatDownloadFailure(options?.extraBlossomServers))
   }
 
   signal.throwIfAborted()
@@ -306,7 +319,7 @@ export async function remoteBlock(
     return result.data
   }
 
-  throw Error('Game download failed.')
+  throw Error(formatDownloadFailure(options?.extraBlossomServers))
 }
 
 /** Read-only Store adapter checking local cache and direct 1-hop P2P peers (without Blossom HTTP). */
