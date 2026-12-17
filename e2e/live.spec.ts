@@ -284,7 +284,7 @@ for (const [visibility, game] of [
   )
 }
 
-test('Public broadcast with Save replay to Hashtree publishes finalized replay and NIP-71 event on end', async ({
+test('Public broadcast with Save stream publishes finalized replay and NIP-71 event on end', async ({
   browser,
   page,
   baseURL,
@@ -308,7 +308,7 @@ test('Public broadcast with Save replay to Hashtree publishes finalized replay a
     await page.keyboard.press('Shift+Tab')
     await button(page, 'Stream game').click()
     await page.getByRole('radio', { name: 'Public' }).check({ timeout: 4000 })
-    const replayBox = page.getByRole('checkbox', { name: /Save replay to Hashtree/ })
+    const replayBox = page.getByRole('checkbox', { name: 'Save stream', exact: true })
     await replayBox.check()
     await expect(replayBox).toBeChecked()
     await button(page, 'Go live').click()

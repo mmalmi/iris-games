@@ -330,7 +330,7 @@
           {#if !streaming}
             <p>
               {#if isHashtreeWatch}
-                Watch live over Hashtree and P2P. Stream chat is public and can be saved.
+                Watch the live stream. Stream chat is public and can be saved.
               {:else}
                 Connect directly to the player. {watch.secret
                   ? 'Anyone with this link can watch and read the encrypted chat.'
@@ -409,7 +409,7 @@
         {session.room.secret
           ? 'Link only'
           : session.saveReplay
-            ? 'Public · Saving replay'
+            ? 'Public · Saving stream'
             : 'Public'} · Close this panel to play.
       </p>
       <div class="media-bar" role="group" aria-label="Stream media">
@@ -485,16 +485,13 @@
             bind:group={listed}
             disabled={busy}
           /><span
-            >Public<small
-              >Stream over Hashtree &amp; HLS with a public Nostr listing. Anyone can watch and chat.</small
-            ></span
+            >Public<small>Listed publicly. Anyone can watch and chat.</small></span
           ></label
         >
       </div>
       {#if listed}
         <label class="choice"
-          ><input type="checkbox" bind:checked={saveReplay} disabled={busy} />Save replay to Hashtree when
-          stream ends</label
+          ><input type="checkbox" bind:checked={saveReplay} disabled={busy} />Save stream</label
         >
       {/if}
       {#if account}
@@ -553,11 +550,10 @@
       {#if mediaIssue}<p class="media-err" role="alert">{mediaIssue}</p>{/if}
       <p>
         {#if listed}
-          Share gameplay and game sound publicly over Hashtree and HLS. Mic and camera stay off unless you
-          turn them on.
+          Share gameplay and game sound publicly. Mic and camera stay off unless you turn them on.
         {:else}
-          Share gameplay and game sound directly over FIPS with up to six viewers. Mic and camera stay off
-          unless you turn them on. Direct connections may reveal your IP address.
+          Share gameplay and game sound directly with up to six viewers. Mic and camera stay off unless
+          you turn them on. Direct connections may reveal your IP address.
         {/if}
       </p>
       {#if issue}<p role="alert">{issue}</p>{/if}
