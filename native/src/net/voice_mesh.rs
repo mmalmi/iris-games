@@ -5,32 +5,32 @@
 //! parity-independent FIPS ECDH sender-key wrapping, BIP-340 Schnorr origin commits,
 //! HRW `CallTopology` helper sharding, blind `CallForwarder`, and `IV01` binary control).
 use super::voice::{MAX_VOICE_BYTES, VoicePacket, VoiceRateLimiter};
-use chacha20poly1305::{
-    ChaCha20Poly1305, KeyInit, Nonce,
-    aead::{AeadInPlace, Tag},
-};
 use fips_core::PeerIdentity;
-use hmac::{Hmac, Mac};
+pub use iris_calls::crypto::{
+    derive_media_key, open_frame, seal_frame, unwrap_sender_key_bytes as unwrap_sender_key,
+    wrap_sender_key_bytes as wrap_sender_key,
+};
+use iris_calls::crypto::{
+    FrameCipher, commit_digest_raw, fips_ecdh_xonly as fips_ecdh, frame_digest16,
+    unwrap_sender_key_with_shared, wrap_sender_key_with_shared,
+};
+pub use iris_calls::wire::{
+    CallV4Header, canonical_peer_from_xonly as canonical_peer_hex, compute_room_tag,
+    sender_tag_from_xonly,
+};
+use iris_calls::wire::{
+    CallV4Frame, CHUNK_V4, FLAG_ENCRYPTED, HEADER_V4, TRACK_AUDIO, encode_frame, peek_header,
+};
 use nostr::secp256k1::{
-    All, Keypair, Message, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey,
-    ecdh::shared_secret_point, schnorr::Signature,
+    All, Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey, schnorr::Signature,
 };
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-
-type HmacSha256 = Hmac<Sha256>;
 
 pub const SESSION_VOICE_PORT: u16 = 39515;
 pub const TYPE_PEER_DIRECTORY: u8 = 20;
 pub const PEER_DIRECTORY_MAX_ENTRIES: usize = 24;
 pub const PEER_DIRECTORY_ENTRY_BYTES: usize = 34;
-
-const HEADER_V4: usize = 36;
-const CHUNK_V4: usize = 1100;
-const TRACK_AUDIO: u8 = 1;
-const FLAG_ENCRYPTED: u8 = 0x04;
-const VALID_FLAGS_MASK: u8 = 0x07;
 
 const VOICE_CTRL_MAGIC: &[u8; 4] = b"IV01";
 const VOICE_CTRL_HEADER_BYTES: usize = 13;
@@ -60,10 +60,6 @@ const CAP_FLAG_BACKGROUND: u8 = 0x04;
 const CAP_FLAG_LISTEN: u8 = 0x08;
 const CAP_FLAG_BUNDLE: u8 = 0x10;
 const CAP_FLAG_REPLY: u8 = 0x20;
-
-const MEDIA_KEY_INFO: &[u8] = b"iris-call-v4-media-key";
-const KEY_WRAP_INFO: &[u8] = b"iris-call-v4-key-wrap";
-const ORIGIN_COMMIT_PREFIX: &[u8] = b"iris-call-v4-origin-commit:";
 
 const MESH_MAX_PEERS: usize = 4;
 const MAX_VOICE_MESH_PEERS: usize = 63;
@@ -231,355 +227,24 @@ pub fn decode_peer_directory(body: &[u8]) -> Option<PeerDirectoryPacket> {
     })
 }
 
-pub fn compute_room_tag(room_id: &str) -> [u8; 8] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"iris-call-v4-room:");
-    hasher.update(room_id.as_bytes());
-    let digest = hasher.finalize();
-    let mut tag = [0u8; 8];
-    tag.copy_from_slice(&digest[..8]);
-    tag
-}
-
-#[inline]
-pub fn sender_tag_from_xonly(xonly: &[u8; 32]) -> u32 {
-    u32::from_be_bytes([xonly[0], xonly[1], xonly[2], xonly[3]])
-}
-
-pub fn canonical_peer_hex(xonly: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(66);
-    out.push_str("02");
-    out.push_str(&hex::encode(xonly));
-    out
-}
-
 pub fn peer_identity_from_xonly(xonly: &[u8; 32]) -> Option<PeerIdentity> {
     let full = canonical_peer_hex(xonly);
     full.parse().ok().map(PeerIdentity::from_pubkey_full)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CallV4Header {
-    pub room_tag: [u8; 8],
-    pub sender_tag: u32,
-    pub track_id: u8,
-    pub flags: u8,
-    pub key_epoch: u16,
-    pub seq: u32,
-    pub timestamp_us: u64,
-}
-
-fn build_aad(h: &CallV4Header) -> [u8; 32] {
-    let mut aad = [0u8; 32];
-    aad[0..4].copy_from_slice(b"IC04");
-    aad[4..12].copy_from_slice(&h.room_tag);
-    aad[12..16].copy_from_slice(&h.sender_tag.to_be_bytes());
-    aad[16] = h.track_id;
-    aad[17] = h.flags & VALID_FLAGS_MASK;
-    aad[18..20].copy_from_slice(&h.key_epoch.to_be_bytes());
-    aad[20..24].copy_from_slice(&h.seq.to_be_bytes());
-    aad[24..32].copy_from_slice(&h.timestamp_us.to_be_bytes());
-    aad
-}
-
-fn peek_v4_header(packet: &[u8]) -> Option<(CallV4Header, u16, u16)> {
-    if packet.len() <= HEADER_V4 || packet.len() > HEADER_V4 + CHUNK_V4 {
-        return None;
-    }
-    if &packet[0..4] != b"IC04" {
-        return None;
-    }
-    let track_id = packet[16];
-    let flags = packet[17];
-    if !(1..=4).contains(&track_id) || (flags & !VALID_FLAGS_MASK) != 0 {
-        return None;
-    }
-    let frag_index = u16::from_be_bytes([packet[32], packet[33]]);
-    let frag_count = u16::from_be_bytes([packet[34], packet[35]]);
-    if frag_count == 0 || frag_index >= frag_count {
-        return None;
-    }
-    let mut room_tag = [0u8; 8];
-    room_tag.copy_from_slice(&packet[4..12]);
-    let header = CallV4Header {
-        room_tag,
-        sender_tag: u32::from_be_bytes([packet[12], packet[13], packet[14], packet[15]]),
-        track_id,
-        flags,
-        key_epoch: u16::from_be_bytes([packet[18], packet[19]]),
-        seq: u32::from_be_bytes([packet[20], packet[21], packet[22], packet[23]]),
-        timestamp_us: u64::from_be_bytes(packet[24..32].try_into().ok()?),
-    };
-    Some((header, frag_index, frag_count))
 }
 
 fn encode_v4_single_packet(header: &CallV4Header, ciphertext: &[u8]) -> Option<Vec<u8>> {
     if ciphertext.is_empty() || ciphertext.len() > CHUNK_V4 {
         return None;
     }
-    let aad = build_aad(header);
-    let mut out = Vec::with_capacity(HEADER_V4 + ciphertext.len());
-    out.extend_from_slice(&aad);
-    out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(ciphertext);
-    Some(out)
-}
-
-#[inline]
-fn media_counter(track_id: u8, key_epoch: u16, seq: u32) -> u64 {
-    (u64::from(track_id) << 56) | (u64::from(key_epoch) << 40) | u64::from(seq)
-}
-
-#[inline]
-fn noise_nonce(counter: u64) -> Nonce {
-    let mut bytes = [0u8; 12];
-    bytes[4..12].copy_from_slice(&counter.to_le_bytes());
-    *Nonce::from_slice(&bytes)
-}
-
-fn hkdf_sha256_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
-    let mut extract = <HmacSha256 as Mac>::new_from_slice(if salt.is_empty() {
-        &[0u8; 32]
+    let mut packets = encode_frame(&CallV4Frame {
+        header: *header,
+        payload: ciphertext.to_vec(),
+    });
+    if packets.len() == 1 {
+        packets.pop()
     } else {
-        salt
-    })
-    .expect("HMAC accepts any key length");
-    extract.update(ikm);
-    let prk = extract.finalize().into_bytes();
-
-    let mut expand = <HmacSha256 as Mac>::new_from_slice(&prk).expect("HMAC key");
-    expand.update(info);
-    expand.update(&[1u8]);
-    let okm = expand.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&okm);
-    out
-}
-
-pub fn derive_media_key(sender_secret: &[u8; 32], room_tag: &[u8; 8]) -> [u8; 32] {
-    hkdf_sha256_32(sender_secret, room_tag, MEDIA_KEY_INFO)
-}
-
-fn aead_seal_with_cipher(
-    cipher: &ChaCha20Poly1305,
-    counter: u64,
-    plaintext: &[u8],
-    aad: &[u8],
-) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(plaintext.len() + 16);
-    buf.extend_from_slice(plaintext);
-    let tag = cipher
-        .encrypt_in_place_detached(&noise_nonce(counter), aad, &mut buf)
-        .ok()?;
-    buf.extend_from_slice(tag.as_slice());
-    Some(buf)
-}
-
-fn aead_seal(key: &[u8; 32], counter: u64, plaintext: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
-    aead_seal_with_cipher(&ChaCha20Poly1305::new(key.into()), counter, plaintext, aad)
-}
-
-fn aead_open_with_cipher(
-    cipher: &ChaCha20Poly1305,
-    counter: u64,
-    ciphertext: &[u8],
-    aad: &[u8],
-) -> Option<Vec<u8>> {
-    if ciphertext.len() <= 16 {
-        return None;
+        None
     }
-    let split = ciphertext.len() - 16;
-    let mut buf = ciphertext[..split].to_vec();
-    let tag = Tag::<ChaCha20Poly1305>::from_slice(&ciphertext[split..]);
-    cipher
-        .decrypt_in_place_detached(&noise_nonce(counter), aad, &mut buf, tag)
-        .ok()?;
-    Some(buf)
-}
-
-fn aead_open(key: &[u8; 32], counter: u64, ciphertext: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
-    aead_open_with_cipher(&ChaCha20Poly1305::new(key.into()), counter, ciphertext, aad)
-}
-
-fn seal_frame_with_cipher(
-    cipher: &ChaCha20Poly1305,
-    header: &CallV4Header,
-    plaintext: &[u8],
-) -> Option<Vec<u8>> {
-    let aad = build_aad(header);
-    aead_seal_with_cipher(
-        cipher,
-        media_counter(header.track_id, header.key_epoch, header.seq),
-        plaintext,
-        &aad,
-    )
-}
-
-fn open_frame_with_cipher(
-    cipher: &ChaCha20Poly1305,
-    header: &CallV4Header,
-    ciphertext: &[u8],
-) -> Option<Vec<u8>> {
-    let aad = build_aad(header);
-    aead_open_with_cipher(
-        cipher,
-        media_counter(header.track_id, header.key_epoch, header.seq),
-        ciphertext,
-        &aad,
-    )
-}
-
-pub fn seal_frame(
-    media_key: &[u8; 32],
-    header: &CallV4Header,
-    plaintext: &[u8],
-) -> Option<Vec<u8>> {
-    let aad = build_aad(header);
-    aead_seal(
-        media_key,
-        media_counter(header.track_id, header.key_epoch, header.seq),
-        plaintext,
-        &aad,
-    )
-}
-
-pub fn open_frame(
-    media_key: &[u8; 32],
-    header: &CallV4Header,
-    ciphertext: &[u8],
-) -> Option<Vec<u8>> {
-    let aad = build_aad(header);
-    aead_open(
-        media_key,
-        media_counter(header.track_id, header.key_epoch, header.seq),
-        ciphertext,
-        &aad,
-    )
-}
-
-fn fips_ecdh(secret_key: &[u8; 32], peer_xonly: &[u8; 32]) -> Option<[u8; 32]> {
-    let sk = SecretKey::from_slice(secret_key).ok()?;
-    let mut compressed = [0u8; 33];
-    compressed[0] = 0x02;
-    compressed[1..33].copy_from_slice(peer_xonly);
-    let pk = PublicKey::from_slice(&compressed).ok()?;
-    let point = shared_secret_point(&pk, &sk);
-    let digest = Sha256::digest(&point[..32]);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    Some(out)
-}
-
-fn wrap_info(sender_xonly: &[u8; 32], recipient_xonly: &[u8; 32]) -> Vec<u8> {
-    let mut info = Vec::with_capacity(KEY_WRAP_INFO.len() + 64);
-    info.extend_from_slice(KEY_WRAP_INFO);
-    info.extend_from_slice(sender_xonly);
-    info.extend_from_slice(recipient_xonly);
-    info
-}
-
-fn wrap_aad(
-    room_tag: &[u8; 8],
-    epoch: u16,
-    sender_xonly: &[u8; 32],
-    recipient_xonly: &[u8; 32],
-) -> [u8; 74] {
-    let mut aad = [0u8; 74];
-    aad[0..8].copy_from_slice(room_tag);
-    aad[8..10].copy_from_slice(&epoch.to_be_bytes());
-    aad[10..42].copy_from_slice(sender_xonly);
-    aad[42..74].copy_from_slice(recipient_xonly);
-    aad
-}
-
-fn wrap_sender_key_with_shared(
-    shared: &[u8; 32],
-    local_xonly: &[u8; 32],
-    recipient_xonly: &[u8; 32],
-    room_tag: &[u8; 8],
-    epoch: u16,
-    sender_secret: &[u8; 32],
-) -> Option<[u8; 48]> {
-    if epoch == 0 {
-        return None;
-    }
-    let wrap_key = hkdf_sha256_32(shared, room_tag, &wrap_info(local_xonly, recipient_xonly));
-    let aad = wrap_aad(room_tag, epoch, local_xonly, recipient_xonly);
-    let sealed = aead_seal(&wrap_key, u64::from(epoch), sender_secret, &aad)?;
-    sealed.try_into().ok()
-}
-
-pub fn wrap_sender_key(
-    local_secret: &[u8; 32],
-    local_xonly: &[u8; 32],
-    recipient_xonly: &[u8; 32],
-    room_tag: &[u8; 8],
-    epoch: u16,
-    sender_secret: &[u8; 32],
-) -> Option<[u8; 48]> {
-    if epoch == 0 {
-        return None;
-    }
-    let shared = fips_ecdh(local_secret, recipient_xonly)?;
-    wrap_sender_key_with_shared(
-        &shared,
-        local_xonly,
-        recipient_xonly,
-        room_tag,
-        epoch,
-        sender_secret,
-    )
-}
-
-fn unwrap_sender_key_with_shared(
-    shared: &[u8; 32],
-    local_xonly: &[u8; 32],
-    sender_xonly: &[u8; 32],
-    room_tag: &[u8; 8],
-    epoch: u16,
-    wrapped: &[u8; 48],
-) -> Option<[u8; 32]> {
-    if epoch == 0 {
-        return None;
-    }
-    let wrap_key = hkdf_sha256_32(shared, room_tag, &wrap_info(sender_xonly, local_xonly));
-    let aad = wrap_aad(room_tag, epoch, sender_xonly, local_xonly);
-    let opened = aead_open(&wrap_key, u64::from(epoch), wrapped, &aad)?;
-    opened.try_into().ok()
-}
-
-pub fn unwrap_sender_key(
-    local_secret: &[u8; 32],
-    local_xonly: &[u8; 32],
-    sender_xonly: &[u8; 32],
-    room_tag: &[u8; 8],
-    epoch: u16,
-    wrapped: &[u8; 48],
-) -> Option<[u8; 32]> {
-    if epoch == 0 {
-        return None;
-    }
-    let shared = fips_ecdh(local_secret, sender_xonly)?;
-    unwrap_sender_key_with_shared(
-        &shared,
-        local_xonly,
-        sender_xonly,
-        room_tag,
-        epoch,
-        wrapped,
-    )
-}
-
-fn frame_digest16(header: &CallV4Header, ciphertext: &[u8]) -> [u8; 16] {
-    let aad = build_aad(header);
-    let mut hasher = Sha256::new();
-    hasher.update(aad);
-    hasher.update(ciphertext);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
 }
 
 fn commit_digest(
@@ -588,17 +253,11 @@ fn commit_digest(
     epoch: u16,
     entries: &[(u32, [u8; 16])],
 ) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(ORIGIN_COMMIT_PREFIX);
-    hasher.update(room_tag);
-    hasher.update(format!(":{sender_tag}:").as_bytes());
-    for (seq, hash16) in entries {
-        hasher.update(format!("{TRACK_AUDIO}:{epoch}:{seq}:{};", hex::encode(hash16)).as_bytes());
-    }
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    let tuples: Vec<(u8, u16, u32, [u8; 16])> = entries
+        .iter()
+        .map(|&(seq, hash16)| (TRACK_AUDIO, epoch, seq, hash16))
+        .collect();
+    commit_digest_raw(room_tag, sender_tag, &tuples)
 }
 
 fn score_capability(cap: &PeerCapability) -> i64 {
@@ -689,7 +348,7 @@ impl VoiceTopology {
 
 struct RemoteKeySlot {
     epoch: u16,
-    cipher: ChaCha20Poly1305,
+    cipher: FrameCipher,
     installed_ms: u64,
 }
 
@@ -737,7 +396,7 @@ struct AdmittedPeer {
 impl AdmittedPeer {
     fn install_remote_key(&mut self, epoch: u16, secret: [u8; 32], room_tag: &[u8; 8], now_ms: u64) {
         let key = derive_media_key(&secret, room_tag);
-        let cipher = ChaCha20Poly1305::new((&key).into());
+        let cipher = FrameCipher::new(&key);
         if let Some(slot) = self.remote_keys.iter_mut().find(|s| s.epoch == epoch) {
             slot.cipher = cipher;
             slot.installed_ms = now_ms;
@@ -752,7 +411,7 @@ impl AdmittedPeer {
         }
     }
 
-    fn remote_media_cipher(&mut self, epoch: u16, now_ms: u64) -> Option<ChaCha20Poly1305> {
+    fn remote_media_cipher(&mut self, epoch: u16, now_ms: u64) -> Option<FrameCipher> {
         while self.remote_keys.len() > 1
             && now_ms.saturating_sub(self.remote_keys[0].installed_ms) > REMOTE_EPOCH_GRACE_MS
         {
@@ -875,7 +534,7 @@ pub struct VoiceMesh {
 
     epoch: u16,
     local_secret_epoch: [u8; 32],
-    local_media_cipher: ChaCha20Poly1305,
+    local_media_cipher: FrameCipher,
     secp: Secp256k1<All>,
     local_keypair: Option<Keypair>,
     has_spoken: bool,
@@ -948,7 +607,7 @@ impl VoiceMesh {
             authoritative_direct_peers: None,
             epoch: 1,
             local_secret_epoch: initial_secret,
-            local_media_cipher: ChaCha20Poly1305::new((&initial_key).into()),
+            local_media_cipher: FrameCipher::new(&initial_key),
             secp,
             local_keypair,
             has_spoken: false,
@@ -1446,7 +1105,7 @@ impl VoiceMesh {
             seq,
             timestamp_us: u64::from(timestamp_ms) * 1000,
         };
-        let Some(sealed) = seal_frame_with_cipher(&self.local_media_cipher, &header, opus_bytes) else {
+        let Some(sealed) = self.local_media_cipher.seal(&header, opus_bytes) else {
             return actions;
         };
         self.pending_commit
@@ -1817,7 +1476,7 @@ impl VoiceMesh {
         self.epoch = self.epoch.saturating_add(1).max(1);
         rand::rngs::OsRng.fill_bytes(&mut self.local_secret_epoch);
         let key = derive_media_key(&self.local_secret_epoch, &self.room_tag);
-        self.local_media_cipher = ChaCha20Poly1305::new((&key).into());
+        self.local_media_cipher = FrameCipher::new(&key);
         let targets: Vec<(PeerIdentity, [u8; 32])> = self
             .peers
             .values_mut()
@@ -2356,14 +2015,15 @@ impl VoiceMesh {
         now_ms: u64,
         actions: &mut Vec<VoiceAction>,
     ) {
-        let Some((header, frag_index, frag_count)) = peek_v4_header(payload) else {
+        let Some(parsed) = peek_header(payload) else {
             return;
         };
+        let header = parsed.header;
         if header.room_tag != self.room_tag
             || (header.flags & FLAG_ENCRYPTED) == 0
             || header.track_id != TRACK_AUDIO
-            || frag_index != 0
-            || frag_count != 1
+            || parsed.frag_index != 0
+            || parsed.frag_count != 1
         {
             return;
         }
@@ -2503,11 +2163,11 @@ impl VoiceMesh {
         from_xonly: [u8; 32],
         header: &CallV4Header,
         ciphertext: &[u8],
-        media_cipher: &ChaCha20Poly1305,
+        media_cipher: &FrameCipher,
         now_ms: u64,
         actions: &mut Vec<VoiceAction>,
     ) {
-        let Some(plaintext) = open_frame_with_cipher(media_cipher, header, ciphertext) else {
+        let Some(plaintext) = media_cipher.open(header, ciphertext) else {
             return;
         };
         if plaintext.is_empty() || plaintext.len() > MAX_VOICE_BYTES {
@@ -2643,7 +2303,7 @@ impl VoiceMesh {
                 });
                 if let Some(buffered) = self.pending_decrypt.remove(&(sender_tag, epoch)) {
                     let media_key = derive_media_key(&secret, &self.room_tag);
-                    let media_cipher = ChaCha20Poly1305::new((&media_key).into());
+                    let media_cipher = FrameCipher::new(&media_key);
                     for item in buffered {
                         if now_ms.saturating_sub(item.at_ms) <= PENDING_DECRYPT_TTL_MS {
                             self.deliver_verified_frame(
@@ -2897,7 +2557,7 @@ impl VoiceMesh {
                     };
                     if let Some(buffered) = self.pending_decrypt.remove(&(sender_tag, epoch)) {
                         let media_key = derive_media_key(&secret, &self.room_tag);
-                        let media_cipher = ChaCha20Poly1305::new((&media_key).into());
+                        let media_cipher = FrameCipher::new(&media_key);
                         for item in buffered {
                             if now_ms.saturating_sub(item.at_ms) <= PENDING_DECRYPT_TTL_MS {
                                 self.deliver_verified_frame(

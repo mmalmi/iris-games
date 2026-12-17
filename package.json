@@ -26,7 +26,7 @@
     "@hashtree/mesh": "https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-mesh-0.3.6.tgz",
     "@hashtree/nostr": "https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-0.2.18.tgz",
     "@hashtree/nostr-pubsub": "https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz",
-    "@iris/calls": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.52/iris-calls-0.1.4.tgz",
+    "@iris/calls": "https://github.com/mmalmi/iris-calls/releases/download/v0.1.0/iris-calls-0.1.5.tgz",
     "@iris/identity": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.48/iris-identity-0.6.4.tgz",
     "@iris/svelte-ui": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.51/iris-svelte-ui-0.3.2.tgz",
     "@iris/wallet": "https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.49/iris-wallet-0.2.2.tgz",

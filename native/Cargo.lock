@@ -2205,6 +2205,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "iris-calls"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d8a2629480bd5afa711bc99841bb3c8ee80d2a66cbe240b65f3941f75c93b8f"
+dependencies = [
+ "chacha20poly1305",
+ "hmac 0.12.1",
+ "rand 0.8.8",
+ "secp256k1 0.30.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "iris-games"
 version = "0.1.5"
 dependencies = [
@@ -2221,6 +2236,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "image",
+ "iris-calls",
  "keyring",
  "log",
  "nostr",
