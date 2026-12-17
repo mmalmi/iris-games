@@ -84,8 +84,90 @@ fn card_includes_version_and_updated_at() {
     assert_eq!(card["updatedAt"], 1_797_153_200u64);
 }
 
+fn is_deleted_listing_event(event: &Event) -> bool {
+    if event.kind != Kind::from(32267) || event.content.len() > 16_384 || event.tags.len() > 100 {
+        return false;
+    }
+    if tag(event, "d").is_none_or(|d| d.is_empty()) {
+        return false;
+    }
+    if event.tags.iter().any(|t| {
+        t.as_slice().first().is_some_and(|k| k == "deleted")
+            && t.content().is_none_or(|v| v != "0" && v != "false")
+    }) {
+        return true;
+    }
+    let trimmed = event.content.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
+        return true;
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Null) => true,
+        Ok(Value::Object(map)) => {
+            map.get("deleted") == Some(&Value::Bool(true))
+                || (map.get("schema").and_then(Value::as_str) == Some("haps.package-head.v1")
+                    && map
+                        .get("releases")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty))
+        }
+        _ => false,
+    }
+}
+
+fn is_newer_addressable(candidate: &Event, current: &Event) -> bool {
+    candidate.created_at > current.created_at
+        || (candidate.created_at == current.created_at && candidate.id < current.id)
+}
+
+fn select_latest_listings(
+    events: impl IntoIterator<Item = Event>,
+    version: Option<&str>,
+    limit: usize,
+) -> Vec<Listing> {
+    let mut latest: HashMap<(PublicKey, String), Event> = HashMap::new();
+    for event in events {
+        if event.kind != Kind::from(32267)
+            || event.content.len() > 16_384
+            || event.tags.len() > 100
+        {
+            continue;
+        }
+        let Some(name) = tag(&event, "d").map(ToOwned::to_owned) else {
+            continue;
+        };
+        if name.is_empty() || name.len() > 100 || !valid_name(&name) {
+            continue;
+        }
+        let key = (event.pubkey, name);
+        if latest
+            .get(&key)
+            .is_none_or(|old| is_newer_addressable(&event, old))
+        {
+            latest.insert(key, event);
+        }
+    }
+    let mut ordered: Vec<(String, Event)> = latest
+        .into_iter()
+        .map(|((_, name), event)| (name, event))
+        .collect();
+    ordered.sort_by(|a, b| {
+        b.1.created_at
+            .cmp(&a.1.created_at)
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    ordered
+        .into_iter()
+        .filter_map(|(name, event)| Listing::select(event, name, version))
+        .take(limit)
+        .collect()
+}
+
 impl Listing {
     fn select(event: Event, name: String, version: Option<&str>) -> Option<Self> {
+        if is_deleted_listing_event(&event) {
+            return None;
+        }
         let head: Value = serde_json::from_str(&event.content).ok()?;
         let payload = head["payload"].as_str()?.to_owned();
         let pointers = head["releases"].as_array()?;
@@ -178,20 +260,65 @@ async fn discover(r: &Reader, a: &Address) -> Vec<Listing> {
         Some(name) => filter.identifier(name),
         None => filter.hashtag("iris-game"),
     };
-    let mut seen = HashSet::new();
-    r.query(filter)
-        .await
-        .into_iter()
-        .filter_map(|event| {
-            let name = tag(&event, "d")?.to_owned();
-            if name.len() > 100 || !valid_name(&name) || !seen.insert((event.pubkey, name.clone()))
-            {
-                return None;
-            }
-            Listing::select(event, name, a.version.as_deref())
-        })
-        .take(limit)
-        .collect()
+    select_latest_listings(r.query(filter).await, a.version.as_deref(), limit)
+}
+
+#[test]
+fn newer_null_or_deleted_replacement_hides_older_listing() {
+    let keys = nostr::Keys::generate();
+    let head = json!({
+        "schema": "haps.package-head.v1",
+        "description": "Catch stars.",
+        "payload": "htree://nhash1abc",
+        "releases": [{
+            "version": "1.2.3",
+            "id": "aa".repeat(32),
+            "cid": "bb".repeat(32),
+            "target": TARGET,
+        }]
+    });
+    let live = nostr::EventBuilder::new(Kind::from(32267), head.to_string())
+        .tags([
+            nostr::Tag::parse(["d", "wolfenberg"]).unwrap(),
+            nostr::Tag::parse(["name", "Wolfenberg"]).unwrap(),
+            nostr::Tag::parse(["haps_head", "1"]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::from(100))
+        .sign_with_keys(&keys)
+        .unwrap();
+
+    for (content, extra_tag) in [
+        ("", None),
+        ("null", None),
+        ("{}", None),
+        (r#"{"deleted":true}"#, None),
+        (r#"{"schema":"haps.package-head.v1","releases":[]}"#, None),
+        ("kept", Some(["deleted", "1"])),
+    ] {
+        let mut tags = vec![nostr::Tag::parse(["d", "wolfenberg"]).unwrap()];
+        if let Some(t) = extra_tag {
+            tags.push(nostr::Tag::parse(t).unwrap());
+        }
+        let tombstone = nostr::EventBuilder::new(Kind::from(32267), content)
+            .tags(tags)
+            .custom_created_at(Timestamp::from(200))
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert!(is_deleted_listing_event(&tombstone));
+        // Tombstone hides the older listing regardless of relay arrival order.
+        assert!(select_latest_listings([live.clone(), tombstone.clone()], None, 40).is_empty());
+        assert!(select_latest_listings([tombstone, live.clone()], None, 40).is_empty());
+    }
+
+    // A newer republished listing supersedes an older tombstone.
+    let older_tombstone = nostr::EventBuilder::new(Kind::from(32267), "")
+        .tags([nostr::Tag::parse(["d", "wolfenberg"]).unwrap()])
+        .custom_created_at(Timestamp::from(50))
+        .sign_with_keys(&keys)
+        .unwrap();
+    let recovered = select_latest_listings([older_tombstone, live], None, 40);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].name, "wolfenberg");
 }
 
 fn is_positive_like_content(content: &str) -> bool {

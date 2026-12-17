@@ -178,7 +178,32 @@ function singleTag(tags: string[][], key: string): string | undefined {
   return matches.length === 1 && typeof matches[0][1] === 'string' ? matches[0][1] : undefined
 }
 
+/** True when a kind-32267 replaceable event explicitly represents a null/deleted tombstone. */
+export function isDeletedListingEvent(event: Event): boolean {
+  if (event.kind !== 32267 || event.content.length > 16384 || event.tags.length > 100) return false
+  const names = event.tags.filter((tag) => tag[0] === 'd')
+  if (names.length !== 1 || !names[0][1]) return false
+  if (event.tags.some((t) => t[0] === 'deleted' && t[1] !== '0' && t[1] !== 'false')) return true
+  const trimmed = event.content.trim()
+  if (!trimmed || trimmed === 'null' || trimmed === '{}') return true
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (parsed === null) return true
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>
+      if (rec.deleted === true) return true
+      if (rec.schema === 'haps.package-head.v1' && Array.isArray(rec.releases) && rec.releases.length === 0) {
+        return true
+      }
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
 function listing(event: Event, version?: string): Listing | undefined {
+  if (isDeletedListingEvent(event)) return
   const head = JSON.parse(event.content)
   if (
     head?.schema !== 'haps.package-head.v1' ||

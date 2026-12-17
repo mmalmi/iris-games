@@ -11,6 +11,7 @@ import {
   formatListingDate,
   formatListingDateTime,
   formatListingUpdated,
+  isDeletedListingEvent,
   isListingImage,
   isNewerListing,
   isNewerPlayableRelease,
@@ -25,6 +26,7 @@ export {
   formatListingDate,
   formatListingDateTime,
   formatListingUpdated,
+  isDeletedListingEvent,
   isListingImage,
   isNewerListing,
   isNewerPlayableRelease,
@@ -166,6 +168,15 @@ export async function discoverGames(
     },
   )
   const matches = selectGames(events, address)
+  if (address && !address.version && !matches.length) {
+    const hasAddressMatch = events.some(
+      (ev) =>
+        ev.kind === 32267 &&
+        ev.pubkey === address.author &&
+        ev.tags.some((t) => t[0] === 'd' && t[1] === address.name),
+    )
+    if (hasAddressMatch) removeCachedListing(address.author, address.name)
+  }
   // Seed verified public listings into the P2P feed when idle so peers without relays can discover them.
   if (!address && matches.length) {
     const matchedKeys = new Set(matches.map((m) => m.author + '/' + m.name))
@@ -248,7 +259,7 @@ export function subscribePeerGames(
 }
 export interface SubscribeGameListingHandlers {
   onListing: (listing: Listing, info: { live: boolean }) => void
-  onRemoved?: () => void
+  onRemoved?: (info: { updatedAt: number; live: boolean }) => void
   onEose?: (status: { complete: boolean; anySourceCompleted: boolean }) => void
 }
 
@@ -285,15 +296,14 @@ export function subscribeGameListing(
           return
         }
         latestEvent = event
+        const live = !info.cached && info.source !== HASHTREE_INDEX_SOURCE_ID
         const matched = selectGames([event], address)[0]
         if (matched) {
           hadListing = true
-          handlers.onListing(matched, {
-            live: !info.cached && info.source !== HASHTREE_INDEX_SOURCE_ID,
-          })
-        } else if (hadListing) {
+          handlers.onListing(matched, { live })
+        } else if (hadListing || isDeletedListingEvent(event)) {
           hadListing = false
-          handlers.onRemoved?.()
+          handlers.onRemoved?.({ updatedAt: event.created_at, live })
         }
       },
       onEose: handlers.onEose,
@@ -360,6 +370,13 @@ export function cacheDiscoveredListings(incoming: readonly Listing[]): Listing[]
   const { listings, changed } = mergeListings(existing, incoming)
   if (changed) writeCachedListings(listings)
   return listings
+}
+
+export function removeCachedListing(author: string, name: string): Listing[] {
+  const existing = readCachedListings()
+  const filtered = existing.filter((item) => !(item.author === author && item.name === name))
+  if (filtered.length !== existing.length) writeCachedListings(filtered)
+  return filtered
 }
 
 export { P2P_NOSTR_SOURCE_ID }

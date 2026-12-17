@@ -24,6 +24,7 @@
     isNewerListing,
     isNewerPlayableRelease,
     listingReleaseKey,
+    removeCachedListing,
     subscribeGameListing,
     type Listing,
   } from './haps'
@@ -219,6 +220,13 @@
                   dismissedUpdateKey = ''
                 }
               }
+            }
+          },
+          onRemoved(info) {
+            if (closed || untrack(() => activePlayer?.id) !== playerId) return
+            if (info.updatedAt >= currentListing.updatedAt) {
+              availableUpdate = null
+              removeCachedListing(currentListing.author, currentListing.name)
             }
           },
         },

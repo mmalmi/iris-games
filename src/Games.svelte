@@ -32,6 +32,7 @@
     isListingImage,
     mergeListings,
     readCachedListings,
+    removeCachedListing,
     subscribePeerGames,
     writeCachedListings,
     type Listing,
@@ -435,6 +436,14 @@
     watchPublishers(authors)
     void ensureGraph()
     if (changed) requestCatalogProfiles(authors, signal)
+  }
+  function removeDiscoveredListing(author: string, name: string) {
+    const next = discovered.filter((item) => !(item.author === author && item.name === name))
+    if (next.length !== discovered.length) {
+      discovered = next
+      writeCachedListings(next)
+    }
+    removeCachedListing(author, name)
   }
   $: if (latestListing) {
     mergeDiscoveredListings([latestListing], catalogAbort?.signal)
@@ -1004,6 +1013,7 @@
           onOpenProfile={(pk: string) => openProfileByAddress(pk)}
           onSignIn={() => social.show('login')}
           onListingUpdate={(listing: Listing) => mergeDiscoveredListings([listing], catalogAbort?.signal)}
+          onListingRemove={removeDiscoveredListing}
         />
       {:else if listingLoadError}
         <p role="alert">Couldn’t load this game listing. Refresh to try again.</p>

@@ -70,6 +70,7 @@
     isListingImage,
     isNewerListing,
     plainSummary,
+    removeCachedListing,
     subscribeGameListing,
     type LoadProgress,
   } from './haps'
@@ -135,6 +136,7 @@
     onOpenProfile?: (pubkey: string, fallbackName?: string) => void
     onSignIn?: () => void
     onListingUpdate?: (listing: Listing) => void
+    onListingRemove?: (author: string, name: string) => void
   }
 
   let {
@@ -152,6 +154,7 @@
     onOpenProfile,
     onSignIn,
     onListingUpdate,
+    onListingRemove,
   }: Props = $props()
 
   const imgProxy = { ...DEFAULT_IMGPROXY_SETTINGS, enabled: true, fallbackToOriginal: false }
@@ -175,6 +178,7 @@
     untrack(() => (address ? readCachedListing(`${address.author}/${address.name}`) : undefined)),
   )
   let loadingListing = $state(false)
+  let removedListing = $state(false)
   let listingSynced = $state(false)
   let loadError = $state('')
   let busy = $state(false)
@@ -209,6 +213,7 @@
   )
 
   const resolvedGame = $derived.by((): StoreGame | undefined => {
+    if (removedListing) return undefined
     const propListing = game?.listing
     const liveListing = fetchedListing
     if (liveListing && (!propListing || isNewerListing(liveListing, propListing))) {
@@ -413,6 +418,7 @@
     }
     const cacheKey = `${target.author}/${target.name}`
     const cached = readCachedListing(cacheKey)
+    removedListing = false
     fetchedListing = cached
     const hasInitial = Boolean(untrack(() => game) || cached)
     loadingListing = !hasInitial
@@ -436,6 +442,7 @@
           onListing(found, info) {
             if (controller.signal.aborted) return
             if (info.live) listingSynced = true
+            removedListing = false
             loadError = ''
             loadingListing = false
             const current = untrack(() => fetchedListing ?? game?.listing)
@@ -446,6 +453,20 @@
                 cacheDiscoveredListings([found])
                 onListingUpdate?.(found)
               }
+            }
+          },
+          onRemoved(info) {
+            if (controller.signal.aborted) return
+            const current = untrack(() => fetchedListing ?? game?.listing)
+            if (!current || info.updatedAt >= current.updatedAt) {
+              fetchedListing = undefined
+              removedListing = true
+              listingCache.delete(cacheKey)
+              removeCachedListing(target.author, target.name)
+              onListingRemove?.(target.author, target.name)
+              listingSynced = true
+              loadingListing = false
+              loadError = 'This game couldn’t be found.'
             }
           },
           onEose() {

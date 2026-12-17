@@ -23,6 +23,7 @@ import {
   formatListingDate,
   formatListingDateTime,
   formatListingUpdated,
+  isDeletedListingEvent,
   isNewerListing,
   isNewerPlayableRelease,
   listingReleaseKey,
@@ -285,4 +286,67 @@ test('formatListingUpdated renders clean relative times under 14 days and calend
 
   assert.equal(formatListingDateTime(0), '')
   assert.ok(formatListingDateTime(prevYearTs).includes('2025'))
+})
+
+test('null, empty, or deleted kind-32267 replacements hide older listings regardless of arrival order', () => {
+  const head = {
+    schema: 'haps.package-head.v1',
+    description: 'Stealth fortress.',
+    payload: 'htree://nhash1abc',
+    releases: [{ version: '0.2.0', id: '11'.repeat(32), cid: '22'.repeat(32), target: 'iris-game-v1' }],
+  }
+  const live: Event = {
+    id: 'aa'.repeat(32),
+    pubkey: address.author,
+    created_at: 100,
+    kind: 32267,
+    tags: [
+      ['d', 'wolfenberg'],
+      ['name', 'Wolfenberg'],
+      ['t', 'iris-game'],
+      ['haps_head', '1'],
+    ],
+    content: JSON.stringify(head),
+    sig: '00'.repeat(64),
+  }
+  const tombstones: Event[] = [
+    { ...live, id: 'b1'.repeat(32), created_at: 200, tags: [['d', 'wolfenberg']], content: '' },
+    { ...live, id: 'b2'.repeat(32), created_at: 200, tags: [['d', 'wolfenberg']], content: 'null' },
+    { ...live, id: 'b3'.repeat(32), created_at: 200, tags: [['d', 'wolfenberg']], content: '{}' },
+    { ...live, id: 'b4'.repeat(32), created_at: 200, tags: [['d', 'wolfenberg']], content: '{"deleted":true}' },
+    {
+      ...live,
+      id: 'b5'.repeat(32),
+      created_at: 200,
+      tags: [['d', 'wolfenberg'], ['haps_head', '1']],
+      content: JSON.stringify({ schema: 'haps.package-head.v1', releases: [] }),
+    },
+    {
+      ...live,
+      id: 'b6'.repeat(32),
+      created_at: 200,
+      tags: [['d', 'wolfenberg'], ['deleted', '1']],
+      content: JSON.stringify(head),
+    },
+  ]
+
+  assert.equal(isDeletedListingEvent(live), false)
+  for (const tomb of tombstones) {
+    assert.equal(isDeletedListingEvent(tomb), true)
+    assert.deepEqual(selectGames([live, tomb]), [])
+    assert.deepEqual(selectGames([tomb, live]), [])
+    assert.deepEqual(selectGames([live, tomb], { author: address.author, name: 'wolfenberg' }), [])
+  }
+
+  // An older tombstone does not hide a newer republished listing.
+  const olderTomb: Event = {
+    ...live,
+    id: 'c1'.repeat(32),
+    created_at: 50,
+    tags: [['d', 'wolfenberg']],
+    content: '',
+  }
+  const republished = selectGames([olderTomb, live])
+  assert.equal(republished.length, 1)
+  assert.equal(republished[0].name, 'wolfenberg')
 })
