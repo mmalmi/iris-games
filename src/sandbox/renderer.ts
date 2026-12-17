@@ -547,7 +547,6 @@ export class SandboxRenderer {
   private boundPalTex: WebGLTexture | null = null
   private lastViewportW = 0
   private lastViewportH = 0
-  private modelMat = new Float32Array(16)
   private opaquePass: number[] = []
   private translucentPass: number[] = []
   private overlayPass: number[] = []
@@ -1036,7 +1035,8 @@ export class SandboxRenderer {
 
     if (!drawsBuf || drawsCount === 0) return
 
-    const view = new DataView(drawsBuf)
+    const u32 = new Uint32Array(drawsBuf, 0, drawsCount * (DRAW_BYTES / 4))
+    const f32 = new Float32Array(drawsBuf, 0, drawsCount * (DRAW_BYTES / 4))
     const fogOn = (scene.flags & 1) !== 0
     const sunLen = Math.hypot(scene.sunDir[0], scene.sunDir[1], scene.sunDir[2]) || 1
     const [sunR, sunG, sunB] = unpackRgba(scene.sunColor)
@@ -1062,17 +1062,21 @@ export class SandboxRenderer {
     overlay.length = 0
 
     for (let i = 0; i < drawsCount; i++) {
-      const off = i * DRAW_BYTES
-      const meshId = view.getUint32(off, true)
-      const mesh = this.meshes.get(meshId)
+      const base = i * 20
+      const mesh = this.meshes.get(u32[base])
       if (!mesh || mesh.vertexCount === 0) continue
-      const dFlags = view.getUint32(off + 4, true)
+      const dFlags = u32[base + 1]
       if (dFlags & DRAW_OVERLAY) overlay.push(i)
       else if ((dFlags & DRAW_TRANSLUCENT) || (mesh.flags & MESH_TRANSLUCENT)) translucent.push(i)
       else opaque.push(i)
     }
 
-    const modelMat = this.modelMat
+    const inv255 = 1 / 255
+    const fallbackTex = this.textures.get(0)!
+    let lastVao: WebGLVertexArrayObject | null = null
+    let lastCull: boolean | null = null
+    let lastFlags = -1
+    let lastTint = -1
     const runPass = (list: number[], pass: 'opaque' | 'translucent' | 'overlay') => {
       if (!list.length) return
       if (pass === 'overlay') {
@@ -1091,17 +1095,16 @@ export class SandboxRenderer {
         gl.disable(gl.BLEND)
       }
 
-      for (const idx of list) {
-        const off = idx * DRAW_BYTES
-        const meshId = view.getUint32(off, true)
-        const mesh = this.meshes.get(meshId)!
-        const dFlags = view.getUint32(off + 4, true)
-        const tint = view.getUint32(off + 8, true)
-        const texOverride = view.getUint32(off + 12, true)
-        for (let k = 0; k < 16; k++) modelMat[k] = view.getFloat32(off + 16 + k * 4, true)
+      const passFog = fogOn && pass !== 'overlay' ? 4 : 0
+      for (let j = 0; j < list.length; j++) {
+        const base = list[j] * 20
+        const mesh = this.meshes.get(u32[base])!
+        const dFlags = u32[base + 1]
+        const tint = (u32[base + 2] || 0xffffffff) >>> 0
+        const texOverride = u32[base + 3]
 
         const texId = texOverride || mesh.texId
-        const tex = this.textures.get(texId) ?? this.textures.get(0)!
+        const tex = this.textures.get(texId) ?? fallbackTex
         if (tex.glTex !== this.boundTex) {
           gl.activeTexture(gl.TEXTURE0)
           gl.bindTexture(gl.TEXTURE_2D, tex.glTex)
@@ -1120,23 +1123,43 @@ export class SandboxRenderer {
         const doubleSided = (dFlags & DRAW_DOUBLE_SIDED) !== 0 || (mesh.flags & MESH_DOUBLE_SIDED) !== 0
         const lines = (dFlags & DRAW_LINES) !== 0 || (mesh.flags & MESH_LINES) !== 0
 
-        if (doubleSided || lines) gl.disable(gl.CULL_FACE)
-        else {
-          gl.enable(gl.CULL_FACE)
-          gl.cullFace(gl.BACK)
+        const cull = !(doubleSided || lines)
+        if (cull !== lastCull) {
+          if (cull) {
+            gl.enable(gl.CULL_FACE)
+            gl.cullFace(gl.BACK)
+          } else {
+            gl.disable(gl.CULL_FACE)
+          }
+          lastCull = cull
         }
 
         const shaderFlags =
           (cutout ? 1 : 0) |
           (unlit ? 2 : 0) |
-          (fogOn && pass !== 'overlay' ? 4 : 0) |
+          passFog |
           (indexed ? 8 : 0) |
           (indexed && tex.packedIndexed ? 16 : 0)
-        gl.uniform1i(this.uFlags, shaderFlags)
-        gl.uniform4fv(this.uTint, unpackRgba(tint || 0xffffffff))
-        gl.uniformMatrix4fv(this.uModel, false, modelMat)
+        if (shaderFlags !== lastFlags) {
+          gl.uniform1i(this.uFlags, shaderFlags)
+          lastFlags = shaderFlags
+        }
+        if (tint !== lastTint) {
+          gl.uniform4f(
+            this.uTint,
+            (tint & 0xff) * inv255,
+            ((tint >>> 8) & 0xff) * inv255,
+            ((tint >>> 16) & 0xff) * inv255,
+            ((tint >>> 24) & 0xff) * inv255,
+          )
+          lastTint = tint
+        }
+        gl.uniformMatrix4fv(this.uModel, false, f32.subarray(base + 4, base + 20))
 
-        gl.bindVertexArray(mesh.vao)
+        if (mesh.vao !== lastVao) {
+          gl.bindVertexArray(mesh.vao)
+          lastVao = mesh.vao
+        }
         const mode = lines ? gl.LINES : gl.TRIANGLES
         if (mesh.ibo && mesh.indexCount > 0) {
           gl.drawElements(mode, mesh.indexCount, gl.UNSIGNED_INT, 0)

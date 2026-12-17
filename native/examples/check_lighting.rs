@@ -19,8 +19,12 @@ fn main() {
         ("shadow", None, TextureFormat::Rgba16Float),
         ("localShadow", None, TextureFormat::Rgba16Float),
         ("vertex", Some("fragment"), TextureFormat::Rgba16Float),
+        ("vertex", Some("mirrorFragment"), TextureFormat::Rgba16Float),
+        ("vertex", Some("skyFragment"), TextureFormat::Rgba16Float),
+        ("vertex", Some("mistFragment"), TextureFormat::Rgba16Float),
         ("screen", Some("copy"), TextureFormat::Rgba8Unorm),
         ("screen", Some("copy"), TextureFormat::Rgba16Float),
+        ("screen", Some("tent"), TextureFormat::Rgba16Float),
         ("screen", Some("bright"), TextureFormat::Rgba16Float),
         ("screen", Some("lens"), TextureFormat::Bgra8Unorm),
     ] {

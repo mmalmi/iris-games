@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { supportsLighting } from '../src/sandbox/lighting.ts'
 import { RenderScale } from '../src/sandbox/wolfenberg/scale.ts'
@@ -8,6 +9,20 @@ test('ordinary games and other binaries of the same size use the standard render
   assert.equal(supportsLighting(new Uint8Array(1008517)), false)
   assert.equal(supportsLighting(new Uint8Array(1219866)), false)
   assert.equal(supportsLighting(new Uint8Array(1218619)), false)
+  assert.equal(supportsLighting(new Uint8Array(1219224)), false)
+})
+
+test('Wolfenberg WebGPU pipeline preserves compatibility and render-pass optimizations', () => {
+  const renderJs = readFileSync(new URL('../src/sandbox/wolfenberg/render.js', import.meta.url), 'utf8')
+  const worldWgsl = readFileSync(new URL('../src/sandbox/wolfenberg/world.wgsl', import.meta.url), 'utf8')
+  const lensWgsl = readFileSync(new URL('../src/sandbox/wolfenberg/lens.wgsl', import.meta.url), 'utf8')
+  assert.match(renderJs, /240 \* 270 \* 6/, 'keeps legacy freight paving detection')
+  assert.match(renderJs, /120 \* 135 \* 6/, 'supports optimized freight paving detection')
+  assert.match(renderJs, /zTarget\(this\.z,\s*'discard'\)/, 'discards transient scene depth')
+  assert.match(renderJs, /setViewport\(0,\s*0,\s*this\.w,\s*this\.h,\s*0,\s*0\.02\)/, 'merges overlay in main pass')
+  assert.match(worldWgsl, /for\(var i=0u;i<12u;i\+\+\)/, 'keeps statically unrollable light loop')
+  assert.match(worldWgsl, /for\(var i=0u;i<8u;i\+\+\)/, 'keeps statically unrollable mist loop')
+  assert.match(lensWgsl, /if \(z<5000\.\)/, 'skips SSAO on sky pixels')
 })
 
 test('lighting reduces resolution after sustained slow frames and recovers gradually', () => {
