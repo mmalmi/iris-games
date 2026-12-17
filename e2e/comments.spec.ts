@@ -1,7 +1,6 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
-import { build } from 'vite'
+import { loadSharedLoginBundle } from './fixtures/sharedLoginBundle'
 import { SocialGraph } from 'nostr-social-graph'
 import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from 'nostr-tools/pure'
 import {
@@ -28,20 +27,6 @@ const bridge = `<!doctype html><script type="module">
   createSharedLoginBridgeHost({ vault, allowedOrigins: ['${gamesOrigin}'] }).start()
 </script>`
 
-async function kitBundle() {
-  const result = await build({
-    configFile: false,
-    publicDir: false,
-    logLevel: 'error',
-    build: {
-      write: false,
-      lib: { entry: fileURLToPath(import.meta.resolve('@iris/identity/sharedLogin')), formats: ['es'] },
-    },
-  })
-  if (!Array.isArray(result)) throw new Error('Expected an in-memory Kit bundle')
-  return result[0].output[0].code
-}
-
 async function seedGraph(page: Page, graph: SocialGraph) {
   const bytes = Array.from(await graph.toBinary())
   await page.addInitScript((raw: number[]) => {
@@ -65,7 +50,7 @@ async function offlineGamesOrigin(context: BrowserContext, baseURL: string, game
   const headers = await readFile('dist/_headers', 'utf8')
   const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
   if (!csp) throw new Error('Missing production CSP')
-  const kit = await kitBundle()
+  const kit = await loadSharedLoginBundle()
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
     const hex = url.href.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]

@@ -1,8 +1,7 @@
 import { expect, test, type BrowserContext } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
-import { build } from 'vite'
+import { loadSharedLoginBundle } from './fixtures/sharedLoginBundle'
 import { SocialGraph } from 'nostr-social-graph'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
@@ -29,25 +28,11 @@ const bridge = `<!doctype html><script type="module">
   createSharedLoginBridgeHost({ vault, allowedOrigins: ['${gamesOrigin}'] }).start()
 </script>`
 
-async function kitBundle() {
-  const result = await build({
-    configFile: false,
-    publicDir: false,
-    logLevel: 'error',
-    build: {
-      write: false,
-      lib: { entry: fileURLToPath(import.meta.resolve('@iris/identity/sharedLogin')), formats: ['es'] },
-    },
-  })
-  if (!Array.isArray(result)) throw new Error('Expected an in-memory Kit bundle')
-  return result[0].output[0].code
-}
-
 async function offlineGames(context: BrowserContext, baseURL: string) {
   const headers = await readFile('dist/_headers', 'utf8')
   const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
   if (!csp) throw new Error('Missing production CSP')
-  const kit = await kitBundle()
+  const kit = await loadSharedLoginBundle()
   const unexpected: string[] = []
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())

@@ -4,8 +4,7 @@ import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 import { expect, test, type BrowserContext } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
-import { build } from 'vite'
+import { loadSharedLoginBundle } from './fixtures/sharedLoginBundle'
 
 const catalog = 'https://games.iris.to'
 const login = 'https://login.iris.to'
@@ -22,26 +21,12 @@ const bridge = `<!doctype html><script type="module">
   createSharedLoginBridgeHost({ vault, allowedOrigins: ['${catalog}'] }).start()
 </script>`
 
-async function kitBundle() {
-  const result = await build({
-    configFile: false,
-    publicDir: false,
-    logLevel: 'error',
-    build: {
-      write: false,
-      lib: { entry: fileURLToPath(import.meta.resolve('@iris/identity/sharedLogin')), formats: ['es'] },
-    },
-  })
-  if (!Array.isArray(result)) throw new Error('Expected an in-memory Kit bundle')
-  return result[0].output[0].code
-}
-
 async function offlineOrigins(context: BrowserContext, baseURL: string) {
   expect(new URL(baseURL).hostname).toBe('127.0.0.1')
   const headers = await readFile('dist/_headers', 'utf8')
   const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
   if (!csp) throw new Error('Missing production content security policy')
-  const kit = await kitBundle()
+  const kit = await loadSharedLoginBundle()
   const activity = { visits: 0, unexpected: [] as string[] }
   const allowedRelays = new Set([
     'wss://vault.iris.to/',

@@ -1,7 +1,6 @@
 import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
 import { expect, test, type Page } from '@playwright/test'
-import { build } from 'vite'
+import { loadSharedLoginBundle } from './fixtures/sharedLoginBundle'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
 import { listingPath, profilePath } from '../src/haps-address'
 import { buildSessionEvent, SESSION_TAG, sessionGameKeyFromSearch } from '../src/sandbox/lobby'
@@ -561,17 +560,7 @@ test('follow, favorite, load friends, and save profile buttons keep fixed geomet
   const headers = await readFile('dist/_headers', 'utf8')
   const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
   if (!csp) throw new Error('Missing production CSP')
-  const built = await build({
-    configFile: false,
-    publicDir: false,
-    logLevel: 'error',
-    build: {
-      write: false,
-      lib: { entry: fileURLToPath(import.meta.resolve('@iris/identity/sharedLogin')), formats: ['es'] },
-    },
-  })
-  if (!Array.isArray(built)) throw new Error('Expected in-memory Kit bundle')
-  const kitCode = built[0].output[0].code
+  const kitCode = await loadSharedLoginBundle()
   const bridgeHtml = `<!doctype html><script type="module">
     import { createSharedLoginBridgeHost, createSharedLoginVault } from '/identity.js'
     const vault = createSharedLoginVault({

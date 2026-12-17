@@ -1,8 +1,7 @@
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
 import { expect, test, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test'
-import { build } from 'vite'
+import { loadSharedLoginBundle } from './fixtures/sharedLoginBundle'
 import { npubEncode } from 'nostr-tools/nip19'
 import { matchFilters, type Filter } from 'nostr-tools/filter'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
@@ -31,25 +30,6 @@ const bridge = `<!doctype html><script type="module">
   })
   createSharedLoginBridgeHost({ vault, allowedOrigins: ['${gamesOrigin}'] }).start()
 </script>`
-
-let cachedKitBundle: Promise<string> | undefined
-function kitBundle(): Promise<string> {
-  if (!cachedKitBundle) {
-    cachedKitBundle = build({
-      configFile: false,
-      publicDir: false,
-      logLevel: 'error',
-      build: {
-        write: false,
-        lib: { entry: fileURLToPath(import.meta.resolve('@iris/identity/sharedLogin')), formats: ['es'] },
-      },
-    }).then((result) => {
-      if (!Array.isArray(result)) throw new Error('Expected an in-memory Kit bundle')
-      return result[0].output[0].code
-    })
-  }
-  return cachedKitBundle
-}
 
 class MemoryRelay {
   readonly events: Event[] = []
@@ -116,7 +96,7 @@ async function wireOrigin(
   const headers = await readFile('dist/_headers', 'utf8')
   const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
   if (!csp) throw new Error('Missing production CSP')
-  const kit = await kitBundle()
+  const kit = await loadSharedLoginBundle()
   await context.route('**/*', async (route) => {
     const url = new URL(route.request().url())
     if (url.origin === gamesOrigin) {

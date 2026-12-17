@@ -310,6 +310,7 @@ for (const netMode of ['mesh', 'elected'] as const) {
       await mpA.getByRole('button', { name: 'Close' }).click()
 
       await pageB.goto(worldUrl)
+      await expect(pageA.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
       await expect(pageB.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
       await expect(pageA.locator('canvas[data-sandbox]')).toHaveAttribute('data-peers', '1', { timeout: 15_000 })
       await expect(pageB.locator('canvas[data-sandbox]')).toHaveAttribute('data-peers', '1', { timeout: 15_000 })
