@@ -172,6 +172,20 @@ fn windowColor(p:vec3f,uv:vec2f,mask:vec4f) -> vec3f {
     return vec4f(glow,alpha);
 }
 
+// The Mauser and FG42 use a constant atlas sample on the optical faces.
+// Keep the retaining rings metallic. Reflect a cool horizon in the curved glass.
+fn scopeGlass(id:u32,uv:vec2f) -> bool {
+    let rifle=id==33u || id==42u || id==127u || id==129u;
+    return rifle && all(abs(uv-vec2f(.73,.62))<vec2f(.00001));
+}
+fn scopeReflection(n:vec3f,v:vec3f,paint:vec3f) -> vec3f {
+    let r=reflect(-v,n);
+    let fresnel=.042+.958*pow(1.-clamp(dot(n,v),0.,1.),5.);
+    let sky=smoothstep(.02,.48,r.z);
+    let skyColor=mix(vec3f(.012,.023,.044),vec3f(.34,.68,1.),sky);
+    return skyColor*fresnel+paint*paint*.13;
+}
+
 // Lightweight shading for blurred puddle reflections (mip-sampled on rough wet stone).
 @fragment fn mirrorFragment(f:Fragment) -> @location(0) vec4f {
     let id=f.info.x;
@@ -195,6 +209,7 @@ fn windowColor(p:vec3f,uv:vec2f,mask:vec4f) -> vec3f {
     var albedo=pow(max(vec3f(.012),base),vec3f(1.64))*1.28;
     let iron=texId==1u && uv.x<.5 && uv.y>.5;
     let weapon=texId==3u && uv.x>.5 && uv.y>.5;
+    let glass=scopeGlass(id,uv);
     if (texId==1u) {
         albedo=pow(t.rgb,vec3f(1.7))*(mask.rgb*.57+.08);
         rough=select(.59,.28,iron);
@@ -202,6 +217,9 @@ fn windowColor(p:vec3f,uv:vec2f,mask:vec4f) -> vec3f {
     } else if (id==121u || id==122u) {
         albedo=mask.rgb*.48+.012;
         rough=.32;metal=.7;
+    } else if (glass) {
+        albedo=vec3f(.009,.021,.036);
+        rough=.16;
     } else if (weapon) {
         albedo=pow(max(base,vec3f(.018)),vec3f(1.25))*.75+vec3f(.024);
         metal=.7;
@@ -238,6 +256,7 @@ fn windowColor(p:vec3f,uv:vec2f,mask:vec4f) -> vec3f {
             color+=(shadeFast(n,v,l,a2,k,gv,f0,diff)+albedo*.017)*flux*ao;
         }
     }
+    if(glass) {color+=scopeReflection(n,v,mask.rgb);}
     if(id==8u) {color+=albedo*.24;}
     let density=.00087+exp(-max(0.,p.z)*.012)*.00054;
     let fFog=1.-exp(-dist*density);
@@ -273,6 +292,7 @@ fn windowColor(p:vec3f,uv:vec2f,mask:vec4f) -> vec3f {
     var albedo=pow(max(vec3f(.012),base),vec3f(1.64))*1.28;
     let iron=texId==1u && uv.x<.5 && uv.y>.5;
     let weapon=texId==3u && uv.x>.5 && uv.y>.5;
+    let glass=scopeGlass(id,uv);
     if (ground) {
         n=vec3f(0,0,1);
         wet=clamp(1.62-t.a*1.42,.15,1.);
@@ -285,12 +305,15 @@ fn windowColor(p:vec3f,uv:vec2f,mask:vec4f) -> vec3f {
     } else if (id==121u || id==122u) {
         albedo=mask.rgb*.48+.012;
         rough=.32;metal=.7;
+    } else if (glass) {
+        albedo=vec3f(.009,.021,.036);
+        rough=.16;
     } else if (weapon || overlay) {
         albedo=pow(max(base,vec3f(.018)),vec3f(1.25))*.75+vec3f(.024);
         metal=select(.2,.7,weapon);
         rough=select(.54,.29,weapon);
     }
-    if ((ground||texId==1u||texId==3u) && dist<1400.) {
+    if (!glass && (ground||texId==1u||texId==3u) && dist<1400.) {
         // Texture-space slope transformed by the cotangent frame of the real mesh.
         // Use isotropic trilinear for finite differences; primary sample keeps 4x anisotropy.
         let size=vec2f(textureDimensions(surface));
@@ -357,6 +380,7 @@ fn windowColor(p:vec3f,uv:vec2f,mask:vec4f) -> vec3f {
         let fresnel=.11+.49*omv2;
         color=mix(color,mirror,clamp(fresnel*(.25+wet),.03,.42));
     }
+    if(glass) {color+=scopeReflection(n,v,mask.rgb);}
     if(id==8u) {color+=albedo*.24;}
     if(!overlay){
         let density=.00087+exp(-max(0.,p.z)*.012)*.00054;
