@@ -80,3 +80,22 @@ test('CLI checks and exports wasm-v1 sandbox projects and rejects invalid module
   assert.throws(() => sandboxProject(dir), /game\.wasm/)
   assert.notEqual(cli('check', dir).status, 0)
 })
+
+test('CLI prints package format and full reference markdown and rejects extra args', () => {
+  const format = cli('format')
+  assert.equal(format.status, 0, format.stderr)
+  assert.ok(format.stdout.includes('# Iris Games package format'))
+  assert.ok(format.stdout.includes('## Files and limits'))
+  assert.ok(format.stdout.includes('## Store listing and images'))
+  assert.ok(format.stdout.includes('haps.listing.v1'))
+  assert.equal(format.stdout.includes('## Required exports'), false)
+
+  const reference = cli('reference')
+  assert.equal(reference.status, 0, reference.stderr)
+  assert.ok(reference.stdout.includes('# Create and publish a game on Iris Games'))
+  assert.ok(reference.stdout.includes('### Store listing and images'))
+  assert.ok(reference.stdout.includes('## Required exports'))
+
+  assert.notEqual(cli('format', 'extra').status, 0)
+  assert.notEqual(cli('reference', 'extra').status, 0)
+})

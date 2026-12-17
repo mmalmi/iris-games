@@ -182,6 +182,53 @@ export function normalizeMarkdownLinks(markdown: string): string {
   })
 }
 
+export function extractMarkdownSection(markdown: string, heading: string): string {
+  const lines = markdown.replaceAll('\r\n', '\n').split('\n')
+  const match = /^(#{1,6})\s+(.+)$/.exec(heading.trim())
+  if (!match) throw Error(`Expected a Markdown heading, got: ${heading}`)
+  const targetLevel = match[1].length
+  const targetText = match[2].trim()
+  let inFence = false
+  let start = -1
+  let end = lines.length
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    const h = /^(#{1,6})\s+(.+)$/.exec(trimmed)
+    if (!h) continue
+    const level = h[1].length
+    const text = h[2].trim()
+    if (start === -1) {
+      if (level === targetLevel && text === targetText) start = i
+    } else if (level <= targetLevel) {
+      end = i
+      break
+    }
+  }
+  if (start === -1) throw Error(`Missing Markdown section: ${heading}`)
+  return lines.slice(start, end).join('\n').trim()
+}
+
+export function createPackageFormatMarkdown(
+  gamesMd = readFileSync('docs/games.md', 'utf8'),
+  wasmAbiMd = readFileSync('docs/wasm-v1.md', 'utf8'),
+): string {
+  const filesAndLimits = normalizeMarkdownLinks(extractMarkdownSection(wasmAbiMd, '## Files and limits'))
+  const listingAndImages = normalizeMarkdownLinks(
+    extractMarkdownSection(gamesMd, '### Store listing and images').replace(/^### /, '## '),
+  )
+  return (
+    `# Iris Games package format\n\n` +
+    `${filesAndLimits}\n\n` +
+    `${listingAndImages}\n\n` +
+    `Run \`pnpm games reference\` or read ${CREATE_URL}.md for the full guide and wasm-v1 ABI.\n`
+  )
+}
+
 export function createGuideData(
   gamesMd = readFileSync('docs/games.md', 'utf8'),
   wasmAbiMd = readFileSync('docs/wasm-v1.md', 'utf8'),
@@ -378,7 +425,7 @@ export function buildCreateOutputs(
 ## Create and publish a game
 
 - [Create a game](${CREATE_URL}): Build a wasm-v1 game, test it locally and optionally publish with Haps and share source on Iris Git.
-- [Markdown guide](${GAMES_ORIGIN}/create.md): The same steps and wasm-v1 reference, with links to the Star Catch starter.
+- [Markdown guide](${GAMES_ORIGIN}/create.md): Package format, store listing cover/screenshots, build/test steps, and wasm-v1 reference, with links to the Star Catch starter.
 - [Generic wasm-v1 Sandbox ABI](${GAMES_ORIGIN}/docs/wasm-v1.md): Binary ABI header, keyboard/mouse/touch/gamepad input, memory/asset limits, WebGL draw calls, HUD, audio, FIPS P2P networking, and encrypted Hashtree saves.
 
 ## Related Iris tools (no GitHub account required)

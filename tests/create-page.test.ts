@@ -6,6 +6,7 @@ import { listingPath, playPath } from '../src/haps-address.ts'
 import {
   buildCreateOutputs,
   createGuideData,
+  createPackageFormatMarkdown,
   extractBundleHeadTags,
   extractCreatePreloadTags,
   renderMarkdown,
@@ -58,6 +59,12 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
     'Gamepads',
     'HUD_RECT',
     'STEP_OPEN_MULTIPLAYER',
+    'Store listing and images',
+    'haps.listing.v1',
+    'cdn.iris.to',
+    'maxPlayers',
+    'pnpm games format',
+    'pnpm games reference',
   ]) {
     assert.ok(html.includes(token), `create.html missing ${token}`)
     assert.ok(md.includes(token), `create.md missing ${token}`)
@@ -126,6 +133,29 @@ test('renderMarkdown escapes raw HTML and rewrites relative repo links to git.ir
   )
   assert.equal(rewriteDocHref('wasm-v1.md', 'html'), '#wasm-v1-abi')
   assert.equal(rewriteDocHref('wasm-v1.md', 'markdown'), 'https://games.iris.to/docs/wasm-v1.md')
+})
+
+test('createPackageFormatMarkdown extracts payload and store listing artwork format without broken links', () => {
+  const format = createPackageFormatMarkdown()
+  for (const token of [
+    '# Iris Games package format',
+    '## Files and limits',
+    '## Store listing and images',
+    'game.json',
+    'game.wasm',
+    'maxPlayers',
+    'haps.listing.v1',
+    'icon',
+    'first `image`',
+    'https://cdn.iris.to/<sha256>.png',
+    '2048×2048',
+    'pnpm games reference',
+  ]) {
+    assert.ok(format.includes(token), `format markdown missing ${token}`)
+  }
+  assert.equal(format.includes('](../'), false)
+  assert.equal(format.includes('github.com'), false)
+  assert.equal(format.includes('## Required exports'), false)
 })
 
 test('the guide ships the Star Catch starter and keeps publishing opt-in', () => {

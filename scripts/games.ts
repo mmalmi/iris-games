@@ -1,5 +1,6 @@
 import { constants, copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
+import { createGuideData, createPackageFormatMarkdown } from './create-page.ts'
 import { packHaps } from './haps-pack.ts'
 import { sandboxProject } from './game-pack.ts'
 
@@ -8,8 +9,11 @@ pnpm games check <projectDir>
 pnpm games export <projectDir> [outputDir]
 pnpm games pack <projectDir> <catalogDir>
 pnpm games dev <projectDir>
+pnpm games format
+pnpm games reference
 
 Supports wasm-v1 sandbox packages (game.json + game.wasm + optional assets).
+Use format for the package layout and store artwork rules, or reference for the full guide and wasm-v1 ABI.
 Pack uses the Haps CLI and your local publisher key. It never publishes.
 The export destination defaults to <projectDir>/dist. Use a fresh directory for each export.`
 
@@ -21,6 +25,12 @@ async function fresh(path: string) {
 async function main() {
   const [command, project, dest, ...rest] = process.argv.slice(2)
   if (!command || command === '--help' || command === '-h') return console.log(usage)
+  if (command === 'format' || command === 'reference') {
+    if (project !== undefined || dest !== undefined || rest.length) throw Error(usage)
+    process.chdir(resolve(import.meta.dirname, '..'))
+    process.stdout.write(command === 'format' ? createPackageFormatMarkdown() : createGuideData().combinedMarkdown)
+    return
+  }
   if (
     !['new', 'check', 'export', 'dev', 'pack'].includes(command) ||
     !project ||

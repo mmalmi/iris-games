@@ -24,13 +24,21 @@
     }
   }
 
+  const hapsPublishBase = HAPS_GUIDE.split('#')[0]
+
   onMount(() => {
     applyPageMeta(CREATE_META)
+    const publishBase = links.publish.split('#')[0]
     for (const link of guide.querySelectorAll('a')) {
       if (link.href === createUrl) link.href = links.create
-      if (link.href === HAPS_GUIDE) {
-        link.href = links.publish
-        if (links.hosted) link.target = '_top'
+      if (link.href === HAPS_GUIDE || link.href.startsWith(hapsPublishBase + '#')) {
+        if (links.hosted) {
+          link.href = links.publish
+          link.target = '_top'
+        } else {
+          const hash = link.href.includes('#') ? link.href.slice(link.href.indexOf('#')) : ''
+          link.href = publishBase + hash
+        }
       }
     }
     followAnchor()

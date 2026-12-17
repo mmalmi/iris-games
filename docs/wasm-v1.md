@@ -7,8 +7,8 @@ Iris runs your module in a browser worker or the native player’s WebAssembly i
 - `game.json` (≤ 4 KiB) requires `engine`, `title` (1–48 characters) and `objective` (1–120). Unknown fields fail validation.
 - `game.wasm` (≤ 4 MiB) uses numeric WebAssembly with zero imports, no start function, one bounded unshared 32-bit memory and at most one bounded funcref table (≤ 4096 entries). See [module checks](../src/wasm-policy.ts).
 - Optional `memoryMiB` in `game.json` sets the linear memory limit in MiB. Use an integer from 1 to 512. Omitting it keeps the 128 MiB default. Both the initial and maximum sizes declared in `game.wasm` must fit. Unbounded memory is rejected.
-- `assets` lists up to 32 unique relative paths such as `assets/tiles.png`. Use lowercase letters, digits, underscores and hyphens, with `.png`, `.webp` or `.pak` extensions. Each image is ≤ 32 MiB, each binary pack is ≤ 256 MiB and the whole game is ≤ 512 MiB including the manifest and module. Slots start at 1 in list order.
-- All payload files must be non-executable. Keep source, JavaScript and `haps.toml` outside the payload.
+- `assets` lists up to 32 unique relative paths under `assets/` such as `assets/tiles.png` for in-game runtime textures and data (not store covers or screenshots). Use lowercase letters, digits, underscores and hyphens, with `.png`, `.webp` or `.pak` extensions (path ≤ 128 characters). Each `.png`/`.webp` image is ≤ 32 MiB (keep dimensions ≤ 2048×2048 pixels and total decoded RGBA ≤ 64 MiB across all game textures for native player compatibility), each `.pak` binary pack is ≤ 256 MiB (and ≤ `memoryMiB`), and the whole game is ≤ 512 MiB including the manifest and module. Slots start at 1 in list order.
+- All payload files must be non-executable, and only `game.json`, `game.wasm` and declared `assets` may appear inside `stage/`. Keep source, JavaScript, `haps.toml`, `listings/` and store artwork outside the payload.
 
 ```json
 {
@@ -19,11 +19,11 @@ Iris runs your module in a browser worker or the native player’s WebAssembly i
 }
 ```
 
-Optional [manifest fields](../src/sandbox/spec.ts) include `controls` for rebinding, `assets`, `pointerLock` and `multiplayer` (both default to false), `touchControls` (`none`, `dpad`, `fps`) and `netMode` (`host`, `mesh`, `elected`). The first mode in each list is the default.
+Optional [manifest fields](../src/sandbox/spec.ts) include `controls` for rebinding, `assets`, `pointerLock` and `multiplayer` (both default to false), `touchControls` (`none`, `dpad`, `fps`), `netMode` (`host`, `mesh`, `elected`) and `maxPlayers` (integer `2`–`64`, capped at `9` in `mesh` mode). The first mode in each list is the default.
 
 Each WebAssembly page is 64 KiB. For example, `"memoryMiB": 192` allows up to 3072 pages. For Rust, use `-C link-arg=--max-memory=201326592` to set that maximum in bytes. The game allocates its initial pages at launch and can grow up to its declared maximum. This setting applies only to linear memory. Each pack has to fit in the module’s memory alongside the running game. For large games, split the data into packs and reuse the allocation between calls to `load_asset`. The total download size does not set the memory budget.
 
-Run `pnpm games check <folder>` before staging a game. Haps packages the staged files for `iris-game-v1`. The Iris Games CLI and players check the module against `game.json`. Keep `memoryMiB` out of `haps.toml`.
+Run `pnpm games check <folder>` before staging a game, `pnpm games format` to print the package and store artwork format, or `pnpm games reference` for this full guide and ABI reference. Haps packages the staged files for `iris-game-v1`. The Iris Games CLI and players check the module against `game.json`. Keep `memoryMiB` out of `haps.toml`.
 
 ## Required exports
 

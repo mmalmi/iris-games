@@ -40,6 +40,53 @@ Use the publisher and package name from Haps. Test the **play URL** in a fresh b
 - **Play** `https://games.iris.to/<npub>/<name>/play`
 - **Store page** `https://games.iris.to/<npub>/<name>`
 
+### Store listing and images
+
+Keep store artwork and listing files outside `stage/`. The `iris-game-v1` payload in `stage/` may contain only `game.json`, `game.wasm` and declared in-game `assets/`; any extra file in `stage/` fails package validation. Store text and images live on the signed Haps `kind 32267` listing instead (conventionally tracked in `listings/<name>.json` with files in `listings/media/`).
+
+```text
+my-game/
+├── haps.toml                  # target = "iris-game-v1" (outside stage/)
+├── stage/                     # runtime payload only: game.json, game.wasm, declared assets/
+└── listings/                  # optional store metadata and artwork (outside stage/)
+    ├── my-game.json           # haps.listing.v1 metadata
+    └── media/
+        ├── icon.png           # optional square cover tile (512×512 recommended)
+        └── hero.png           # first image = hero banner, link preview and native cover
+```
+
+There is no separate `cover` or `hero` field in the listing schema. Iris Games reads these signed `kind 32267` listing fields:
+
+- `icon` — optional square or portrait **card cover** (`512×512` recommended, cropped to fill web store cards and the game page cover tile). If omitted, the web store falls back to the first `image`.
+- `images` (signed as ordered `image` tags, up to 8 unique) — the **first `image`** is the main showcase image: it appears in the web homepage hero carousel, Open Graph/social link previews, web card cover fallback, and **native desktop and Android store cards** (native ignores `icon`). Use a 16:9 landscape screenshot (e.g. `1280×720`) first, followed by additional screenshots for the store gallery.
+- `name`, `summary` and `description` — optional display title (≤ 120 chars shown on web), short summary (≤ 200 chars; defaults to `haps.toml` `description`) and full Markdown About text (≤ 4096 chars).
+
+Host every store image as an immutable SHA-256 blob at `https://cdn.iris.to/<sha256>.png` or `.webp`, where `<sha256>` is the lowercase SHA-256 hex digest of the exact file bytes. Keep each image ≤ 2 MiB and ≤ 2048×2048 pixels so both web and native players decode it (web also accepts `.jpg`/`.jpeg`, `upload.iris.to` and `cdn.zapstore.dev`, but native covers require `cdn.iris.to` `.png` or `.webp`).
+
+```json
+{
+  "schema": "haps.listing.v1",
+  "channel": "haps",
+  "publisher": "<64-hex-pubkey>",
+  "id": "my-game",
+  "name": "My Game",
+  "summary": "Short one-line pitch for store cards.",
+  "description": "Full **Markdown** description for the game page.",
+  "icon": {
+    "file": "media/icon.png",
+    "url": "https://cdn.iris.to/<sha256>.png"
+  },
+  "images": [
+    {
+      "file": "media/hero.png",
+      "url": "https://cdn.iris.to/<sha256>.png"
+    }
+  ]
+}
+```
+
+Follow [Update listing text and artwork](https://appstore.iris.to/publish/#update-listing-text-and-artwork-for-an-existing-release) to upload the reviewed image files and sign the listing update against the published package head. Later Haps releases carry those tags forward automatically.
+
 ### Share source on Iris Git (optional)
 
 After setting up Haps, replace `my-game` with your repository name. For a new public [Iris Git](https://git.iris.to/agents.html) repository, review your Git author details and add any extra source files and assets before committing.
