@@ -4,7 +4,7 @@ import { isListingImage } from './haps.ts'
 import { profileHash, profilePath } from './haps-address.ts'
 import { usesPathRoutes } from './site-links.ts'
 
-const SOCIAL_ORIGIN = 'https://iris.to'
+const SOCIAL_ORIGIN = 'https://social.iris.to'
 const markdown = new MarkdownIt({ html: false, linkify: true, maxNesting: 32 })
 
 const TAGS = [
@@ -74,7 +74,7 @@ function parseNostrLink(raw: string): (MarkdownLink & { label: string; mention: 
     }
     if (decoded.type === 'note' || decoded.type === 'nevent' || decoded.type === 'naddr') {
       return {
-        href: `${SOCIAL_ORIGIN}/#/${bech32}`,
+        href: `${SOCIAL_ORIGIN}/${bech32}`,
         external: true,
         label: `${bech32.slice(0, 11)}…${bech32.slice(-6)}`,
         mention: false,

@@ -10,6 +10,7 @@
     createGamesTipSigner,
     gamesSharedWallet,
     loadGamesExchangeRates,
+    readCachedGamesExchangeRates,
     signAnonymousTip,
     watchGamesTipReceipt,
   } from '../tips'
@@ -22,7 +23,7 @@
     busy = false,
     error = ''
   let tipOpen = false
-  let tipRates: ExchangeRateSnapshot | null = null
+  let tipRates: ExchangeRateSnapshot | null = readCachedGamesExchangeRates()
   let log: HTMLDivElement
   let input: HTMLInputElement
 

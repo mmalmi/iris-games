@@ -129,7 +129,7 @@ Avoid linking game.rs or relay.primal.net; link https://games.iris.to/create
     `/${npub}`,
     `/${npub}`,
     `/${npubEncode(pubB)}`,
-    `https://iris.to/#/${note}`,
+    `https://social.iris.to/${note}`,
     'https://games.iris.to/create',
   ])
   assert.deepEqual(collectMentionPubkeys(tree), [pubA])

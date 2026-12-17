@@ -44,6 +44,7 @@
     gameTipCoordinate,
     gamesSharedWallet,
     loadGamesExchangeRates,
+    readCachedGamesExchangeRates,
     signAnonymousTip,
     watchGamesTipReceipt,
     watchTipSummary,
@@ -306,7 +307,7 @@
   })
 
   let tipModalOpen = $state(false)
-  let tipRates = $state<ExchangeRateSnapshot | null>(null)
+  let tipRates = $state<ExchangeRateSnapshot | null>(readCachedGamesExchangeRates())
   let tipSummary = $state<TipSummary>({ totalSats: 0, tipCount: 0, receipts: [] })
   let tipWatcher: { close: () => void; recordLocalTip: (amountSats: number) => void } | null = null
 

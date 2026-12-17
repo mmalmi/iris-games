@@ -25,10 +25,15 @@ export const gamesSharedWallet = createSharedWalletAppHelper()
 const rateClient = createExchangeRateClient({ cacheKey: 'iris-games:btc-exchange-rates:v1' })
 let cachedRates: ExchangeRateSnapshot | null = null
 
-export async function loadGamesExchangeRates(): Promise<ExchangeRateSnapshot | null> {
+export function readCachedGamesExchangeRates(): ExchangeRateSnapshot | null {
   const existing = cachedRates ?? rateClient.readCachedRates()
+  if (existing) cachedRates = existing
+  return existing
+}
+
+export async function loadGamesExchangeRates(): Promise<ExchangeRateSnapshot | null> {
+  const existing = readCachedGamesExchangeRates()
   if (existing && !existing.stale) {
-    cachedRates = existing
     return existing
   }
   const fresh = await rateClient.getRates()

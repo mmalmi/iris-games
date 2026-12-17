@@ -57,6 +57,7 @@
     createGamesTipSigner,
     gamesSharedWallet,
     loadGamesExchangeRates,
+    readCachedGamesExchangeRates,
     signAnonymousTip,
     watchGamesTipReceipt,
     watchTipSummary,
@@ -135,7 +136,7 @@
   let authorLiveStreams = $state<LiveStreamListing[]>(initialProfileCache?.streams ?? [])
   let editing = $state(false)
   let tipModalOpen = $state(false)
-  let tipRates = $state<ExchangeRateSnapshot | null>(null)
+  let tipRates = $state<ExchangeRateSnapshot | null>(readCachedGamesExchangeRates())
   let tipSummary = $state<TipSummary>({ totalSats: 0, tipCount: 0, receipts: [] })
   let tipWatcher: { close: () => void; recordLocalTip: (amountSats: number) => void } | null = null
   let actionError = $state('')
@@ -309,7 +310,7 @@
   })
 
   const canDirectMessage = $derived(Boolean(viewer && validPubkey && !isSelf && effectivePresence?.fipsPeer && onMessage))
-  const socialUrl = $derived(npub ? `https://iris.to/#/${npub}` : '')
+  const socialUrl = $derived(npub ? `https://social.iris.to/${npub}` : '')
 
   const authorGames = $derived.by((): StoreGame[] => {
     if (!validPubkey) return []

@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
 import { loadSharedLoginBundle } from './fixtures/sharedLoginBundle'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
+import { npubEncode } from 'nostr-tools/nip19'
 import { listingPath, profilePath } from '../src/haps-address'
 import { buildSessionEvent, SESSION_TAG, sessionGameKeyFromSearch } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
@@ -721,12 +722,17 @@ test('follow, favorite, load friends, and save profile buttons keep fixed geomet
       expectSameBox((await cardFollow.boundingBox())!, cardFollowBefore)
       expectSameBox((await cardMsg.boundingBox())!, cardMsgBefore)
 
+      // Verify Iris Social links on ProfileCard and ProfilePage target social.iris.to
+      const expectedSocialUrl = `https://social.iris.to/${npubEncode(authorPk)}`
+      await expect(card.locator('a.social-link[target="_blank"]')).toHaveAttribute('href', expectedSocialUrl)
+
       // 2. ProfilePage: Follow & Favorite keep siblings AND Published games anchored.
       await card.getByTestId('profile-page-link').click()
       const pageFollow = page.getByTestId('profile-page-follow')
       const pageFav = page.getByTestId('profile-page-favorite')
       const gamesSection = page.locator('section[aria-label="Published games"]')
       const irisLink = page.locator('.profile-hero .actions a').last()
+      await expect(irisLink).toHaveAttribute('href', expectedSocialUrl)
       await expect(pageFollow).toHaveText('Follow')
       await expect(pageFav).toHaveText('Favorite')
       await expect(gamesSection).toBeVisible()
@@ -782,6 +788,293 @@ test('follow, favorite, load friends, and save profile buttons keep fixed geomet
       expectSameBox((await saveBtn.boundingBox())!, saveBefore)
       await expect(saveBtn).toHaveText('Save profile', { timeout: 10_000 })
       expectSameBox((await saveBtn.boundingBox())!, saveBefore)
+    } finally {
+      await ctx.close()
+    }
+  }
+})
+
+const BECH32_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
+const BECH32_GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+
+function makeTestBolt11(amountPart: string, paymentHashHex = 'ab'.repeat(32)): string {
+  const bytesToWords = (bytes: Uint8Array) => {
+    let acc = 0
+    let bits = 0
+    const out: number[] = []
+    for (const b of bytes) {
+      acc = (acc << 8) | b
+      bits += 8
+      while (bits >= 5) {
+        bits -= 5
+        out.push((acc >>> bits) & 31)
+      }
+    }
+    if (bits > 0) out.push((acc << (5 - bits)) & 31)
+    return out
+  }
+  const hrp = `lnbc${amountPart}`
+  const hashBytes = Uint8Array.from(paymentHashHex.match(/../g)!.map((h) => parseInt(h, 16)))
+  const hashWords = bytesToWords(hashBytes)
+  const pTag = BECH32_CHARSET.indexOf('p')
+  const words = [
+    0, 0, 0, 0, 0, 0, 1,
+    pTag, Math.floor(hashWords.length / 32), hashWords.length % 32, ...hashWords,
+    ...new Array<number>(104).fill(0),
+  ]
+  const expand = [
+    ...[...hrp].map((c) => c.charCodeAt(0) >> 5),
+    0,
+    ...[...hrp].map((c) => c.charCodeAt(0) & 31),
+  ]
+  let chk = 1
+  for (const v of [...expand, ...words, 0, 0, 0, 0, 0, 0]) {
+    const top = chk >>> 25
+    chk = ((chk & 0x1ff_ffff) << 5) ^ v
+    for (let i = 0; i < 5; i += 1) if ((top >>> i) & 1) chk ^= BECH32_GEN[i]
+  }
+  const mod = chk ^ 1
+  const checksum = Array.from({ length: 6 }, (_, i) => (mod >>> (5 * (5 - i))) & 31)
+  return `${hrp}1${[...words, ...checksum].map((w) => BECH32_CHARSET[w]).join('')}`
+}
+
+test('TipModal keeps stable geometry with zero layout shift across async rates, shared wallet, options, and invoice views', async ({
+  browser,
+  baseURL,
+}) => {
+  const now = Math.floor(Date.now() / 1000)
+  const authorSk = generateSecretKey()
+  const authorPk = getPublicKey(authorSk)
+  const starCatch = await buildPublishedWasmGame({
+    name: 'star-catch',
+    title: 'Star Catch',
+    description: 'Catch stars.',
+    createdAt: now,
+    key: authorSk,
+  })
+  const profileEvent = finalizeEvent(
+    {
+      kind: 0,
+      created_at: now,
+      tags: [],
+      content: JSON.stringify({
+        name: 'Aurora Studio',
+        about: 'Arcade builder.',
+        picture: `https://cdn.iris.to/${'c'.repeat(64)}.png`,
+        lud16: 'aurora@getalby.com',
+      }),
+    },
+    authorSk,
+  )
+
+  for (const viewport of [
+    { width: 1170, height: 760 },
+    { width: 390, height: 844 },
+  ]) {
+    const ctx = await browser.newContext({ viewport })
+    const page = await ctx.newPage()
+    try {
+      await installClsObserver(page)
+      await seedPublicGraphAuthors(page, [authorPk])
+      await page.addInitScript(() => {
+        localStorage.setItem('iris:shared-wallet:enabled', '1')
+      })
+
+      await page.route('https://wallet.iris.to/bridge.html**', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `<!doctype html><script>
+            window.addEventListener('message', (ev) => {
+              const d = ev.data;
+              if (!d || d.protocol !== 'iris-wallet-v1' || !d.id) return;
+              if (d.method === 'ping') {
+                ev.source.postMessage({ protocol: 'iris-wallet-v1', id: d.id, ok: true, result: { pong: true } }, ev.origin);
+              } else if (d.method === 'getSnapshot') {
+                setTimeout(() => {
+                  ev.source.postMessage({
+                    protocol: 'iris-wallet-v1',
+                    id: d.id,
+                    ok: true,
+                    result: {
+                      snapshot: {
+                        walletId: 'default', walletName: 'Main', initialized: true, active: true,
+                        spendableBits: 500, reservedBits: 0, totalBits: 500,
+                        balances: [], mints: [], history: [], updatedAt: Date.now()
+                      }
+                    }
+                  }, ev.origin);
+                }, 250);
+              }
+            });
+          </script>`,
+        }),
+      )
+      await page.route('**imgproxy**', async (route) => {
+        await new Promise((r) => setTimeout(r, 80))
+        await route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG })
+      })
+      await page.route('https://cdn.iris.to/**', (route) =>
+        route.fulfill({ status: 200, contentType: 'image/png', body: TINY_PNG }),
+      )
+      await page.route('https://api.coinbase.com/**', async (route) => {
+        await new Promise((r) => setTimeout(r, 180))
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            data: {
+              currency: 'BTC',
+              rates: { USD: '100000', EUR: '92000', GBP: '79000', CAD: '136000', AUD: '150000', JPY: '15000000', CHF: '88000' },
+            },
+          }),
+        })
+      })
+      await page.route('https://api.kraken.com/**', async (route) => {
+        await new Promise((r) => setTimeout(r, 180))
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: [],
+            result: {
+              XXBTZUSD: { c: ['100000.0', '1'] },
+              XXBTZEUR: { c: ['92000.0', '1'] },
+              XXBTZGBP: { c: ['79000.0', '1'] },
+              XXBTZCAD: { c: ['136000.0', '1'] },
+              XXBTZAUD: { c: ['150000.0', '1'] },
+              XXBTZJPY: { c: ['15000000.0', '1'] },
+              XBTCHF: { c: ['88000.0', '1'] },
+            },
+          }),
+        })
+      })
+      await page.route('https://getalby.com/.well-known/lnurlp/aurora', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            callback: 'https://getalby.com/lnurlp/aurora/callback',
+            minSendable: 1000,
+            maxSendable: 100000000000,
+            metadata: '[["text/plain","Tip Aurora"]]',
+            tag: 'payRequest',
+            allowsNostr: true,
+            nostrPubkey: authorPk,
+            commentAllowed: 200,
+          }),
+        }),
+      )
+      await page.route('https://getalby.com/lnurlp/aurora/callback**', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ pr: makeTestBolt11('10u') }),
+        }),
+      )
+      await page.routeWebSocket('**/*', (ws) => {
+        if (ws.url().includes('/fips')) return ws.close()
+        ws.onMessage((raw) => {
+          const msg = JSON.parse(String(raw))
+          if (msg[0] !== 'REQ') return
+          const [, id, ...filters] = msg
+          for (const f of filters) {
+            const kinds = Array.isArray(f?.kinds) ? f.kinds : []
+            if (kinds.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
+            if (kinds.includes(0)) ws.send(JSON.stringify(['EVENT', id, profileEvent]))
+          }
+          ws.send(JSON.stringify(['EOSE', id]))
+        })
+      })
+
+      await page.goto(baseURL + listingPath({ author: authorPk, name: starCatch.name }))
+      const tipBtn = page.getByTestId('game-tip-button')
+      await expect(tipBtn).toBeVisible()
+
+      // Reset CLS observer and start sampling TipModal geometry before opening.
+      await page.evaluate(() => {
+        const win = window as unknown as {
+          __clsEntries?: Array<{ value: number; hadRecentInput: boolean }>
+          __tipRects?: Array<{ x: number; y: number; w: number; h: number }>
+          __tipTimer?: number
+        }
+        win.__clsEntries = []
+        win.__tipRects = []
+        win.__tipTimer = window.setInterval(() => {
+          const d = document.querySelector('[data-testid="tip-modal"]')
+          if (!d) return
+          const r = d.getBoundingClientRect()
+          const next = { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }
+          const prev = win.__tipRects!.at(-1)
+          if (!prev || prev.x !== next.x || prev.y !== next.y || prev.w !== next.w || prev.h !== next.h) {
+            win.__tipRects!.push(next)
+          }
+        }, 16)
+      })
+
+      await tipBtn.click()
+      const modal = page.getByTestId('tip-modal')
+      await expect(modal).toBeVisible()
+      await expect(page.getByTestId('tip-modal-conversion')).toContainText('1,000 sats')
+      await expect(page.getByTestId('tip-modal-wallet-bar')).toContainText('500 sats')
+      await page.waitForTimeout(150)
+
+      const openRects = await page.evaluate(() => {
+        const win = window as unknown as {
+          __tipRects?: Array<{ x: number; y: number; w: number; h: number }>
+          __tipTimer?: number
+        }
+        window.clearInterval(win.__tipTimer)
+        return win.__tipRects ?? []
+      })
+      expect(openRects.length).toBe(1)
+      expect(await unexpectedCls(page)).toBeLessThanOrEqual(0.001)
+
+      const dialogOpen = (await modal.boundingBox())!
+      expect(dialogOpen.x).toBeGreaterThanOrEqual(12)
+      expect(dialogOpen.x + dialogOpen.width).toBeLessThanOrEqual(viewport.width - 12)
+
+      // Note input stays cleanly inside its container (border-box sizing).
+      const noteWrap = (await page.locator('.iris-tip-note-wrap').boundingBox())!
+      const noteInput = (await page.getByTestId('tip-modal-comment').boundingBox())!
+      expect(noteInput.x + noteInput.width).toBeLessThanOrEqual(noteWrap.x + noteWrap.width + 0.5)
+
+      // Unit toggle keeps identical x and width between USD and sats.
+      const unitToggle = page.getByTestId('tip-modal-unit-toggle')
+      const toggleBefore = (await unitToggle.boundingBox())!
+      await unitToggle.click()
+      await expect(unitToggle).toContainText('sats')
+      const toggleSats = (await unitToggle.boundingBox())!
+      expect(Math.abs(toggleSats.x - toggleBefore.x)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(toggleSats.width - toggleBefore.width)).toBeLessThanOrEqual(0.5)
+      await unitToggle.click()
+      await expect(unitToggle).toContainText('USD')
+
+      // Opening options and switching visibility keeps dialog top anchored and visibility height stable.
+      await page.getByTestId('tip-modal-options-toggle').click()
+      await expect(page.getByTestId('tip-modal-options')).toBeVisible()
+      const dialogOptions = (await modal.boundingBox())!
+      expect(Math.abs(dialogOptions.y - dialogOpen.y)).toBeLessThanOrEqual(1)
+
+      await page.getByTestId('tip-visibility-direct').click()
+      const dialogDirect = (await modal.boundingBox())!
+      expect(Math.abs(dialogDirect.y - dialogOpen.y)).toBeLessThanOrEqual(1)
+      expect(Math.abs(dialogDirect.height - dialogOptions.height)).toBeLessThanOrEqual(1)
+
+      await page.getByTestId('tip-visibility-anonymous').click()
+      await page.getByTestId('tip-modal-options-toggle').click()
+
+      // Submitting to the invoice QR view and returning keeps the dialog top edge anchored.
+      await page.getByTestId('tip-modal-submit').click()
+      await expect(page.getByTestId('tip-modal-invoice')).toBeVisible()
+      const dialogInvoice = (await modal.boundingBox())!
+      expect(Math.abs(dialogInvoice.y - dialogOpen.y)).toBeLessThanOrEqual(1)
+      expect(dialogInvoice.x + dialogInvoice.width).toBeLessThanOrEqual(viewport.width - 12)
+
+      await page.getByRole('button', { name: /Change amount/ }).click()
+      await expect(page.getByTestId('tip-modal-submit')).toBeVisible()
+      const dialogBack = (await modal.boundingBox())!
+      expect(Math.abs(dialogBack.y - dialogOpen.y)).toBeLessThanOrEqual(1)
     } finally {
       await ctx.close()
     }

@@ -193,7 +193,7 @@
     return games.filter((g) => g.author === validPubkey).slice(0, 6)
   })
 
-  const socialUrl = $derived(npub ? `https://iris.to/#/${npub}` : '')
+  const socialUrl = $derived(npub ? `https://social.iris.to/${npub}` : '')
   const profilePageHref = $derived(validPubkey ? profileHref({ author: validPubkey }) : '')
 
   function closeCard() {
