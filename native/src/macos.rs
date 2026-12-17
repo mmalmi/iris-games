@@ -393,6 +393,40 @@ unsafe extern "C" fn iris_disconnect(window: *mut Window) -> Text {
     error(guard(|| unsafe { &mut *window }.player.stop_host()))
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn iris_deactivate_host_autostart(window: *mut Window) {
+    let _ = guard(|| {
+        unsafe { &mut *window }.player.deactivate_host_autostart();
+        Ok(())
+    });
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_autostart_host(
+    saves: *const c_char,
+    installed_ids: *const c_char,
+    settings: *const Settings,
+) -> Text {
+    let found = guard(|| {
+        let saves = Path::new(unsafe { string(saves)? });
+        let installed_raw = unsafe { string(installed_ids)? };
+        let installed: std::collections::HashSet<&str> = installed_raw
+            .lines()
+            .filter(|id| !id.is_empty())
+            .collect();
+        Ok(crate::net::host_session::take_autostart_matching(
+            saves,
+            crate::net::host_session::now_ms(),
+            |id| installed.contains(id),
+            || {
+                unsafe { settings.as_ref() }
+                    .is_some_and(|s| s.signing_keys().ok().flatten().is_some())
+            },
+        ))
+    })
+    .ok()
+    .flatten();
+    found.map_or(ptr::null_mut(), owned)
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn iris_parse_invite(input: *const c_char, current_link: *const c_char) -> Text {
     let response = guard(|| {
         let input = unsafe { string(input)? };

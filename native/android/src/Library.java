@@ -56,6 +56,7 @@ public final class Library extends Activity {
     private String starter;
     private int generation;
     private boolean store;
+    private boolean checkAutostart;
     private static final int PICK_FOLDER = 1;
 
     @Override public void onCreate(Bundle state) {
@@ -72,6 +73,10 @@ public final class Library extends Activity {
         setContentView(scroll);
         if (Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, this::back);
+        boolean hasLink = state == null
+            && Intent.ACTION_VIEW.equals(getIntent().getAction())
+            && getIntent().getDataString() != null;
+        checkAutostart = state == null && !hasLink;
         loadLibrary();
         if (state == null) handleLink(getIntent());
     }
@@ -303,9 +308,15 @@ public final class Library extends Activity {
         lookup("");
     }
     private void loadLibrary() {
+        final boolean probeAutostart = checkAutostart;
         run(false, "Couldn’t open your library.", () -> {
             if (starter == null) starter = new Imports(this, null).install().getString("id");
-            return Imports.request(this, "library", "");
+            JSONObject data = Imports.request(this, "library", "");
+            if (probeAutostart) {
+                String autoId = Imports.request(this, "autostart", "").optString("id", "");
+                if (!autoId.isEmpty()) data.put("autostartId", autoId);
+            }
+            return data;
         });
     }
     private void lookup(String address) {
@@ -374,6 +385,22 @@ public final class Library extends Activity {
             }
         }
         pushNav(browse, data);
+        if (!browse && checkAutostart) {
+            checkAutostart = false;
+            String autoId = data.optString("autostartId", "");
+            if (!autoId.isEmpty()) {
+                JSONArray games = data.optJSONArray("games");
+                if (games != null) {
+                    for (int i = 0; i < games.length(); i++) {
+                        JSONObject item = games.optJSONObject(i);
+                        if (item != null && autoId.equals(item.optString("id"))) {
+                            play(item, "");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
     private void renderList(boolean browse, JSONObject data) throws Exception {
         header(browse);

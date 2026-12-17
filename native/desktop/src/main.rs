@@ -878,6 +878,18 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    if !smoke && launch.is_none() && !lib.busy() {
+        let saved_dir = lib.settings.prefs.saves(&saves);
+        if let Some(id) = iris_games::net::host_session::take_autostart_matching(
+            &saved_dir,
+            iris_games::net::host_session::now_ms(),
+            |id| lib.has_installed(id),
+            || lib.settings.signing_keys().ok().flatten().is_some(),
+        ) && let Ok(next) = lib.relaunch_installed(&id, String::new())
+        {
+            launch = Some(next);
+        }
+    }
     let mut events = sdl.event_pump()?;
     let pads = sdl.gamepad().ok();
     let first_pad = || {
@@ -1467,6 +1479,7 @@ fn main() -> Result<()> {
             docked = false;
             voice.stop_all();
             if let Some(mut g) = game.take() {
+                g.player.deactivate_host_autostart();
                 let result = g.player.save();
                 if let Err(e) = result {
                     lib.notice = e.to_string()
@@ -1522,6 +1535,7 @@ fn main() -> Result<()> {
             } else {
                 voice.stop_all();
                 if docked && let Some(mut prev) = game.take() {
+                    prev.player.deactivate_host_autostart();
                     let _ = prev.player.save();
                     docked = false;
                 }
@@ -1958,6 +1972,7 @@ fn main() -> Result<()> {
         if quit_game {
             voice.stop_all();
             if let Some(mut g) = game.take() {
+                g.player.deactivate_host_autostart();
                 let result = g.player.save();
                 lib.home()?;
                 if let Err(e) = result {

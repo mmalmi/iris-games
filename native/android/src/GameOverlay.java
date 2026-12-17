@@ -213,7 +213,7 @@ final class GameOverlay extends FrameLayout {
         divider.setBackgroundColor(0x33ffffff);
         box.addView(divider,MATCH,ui.dp(1));
         ui.gap(box, 12);
-        box.addView(action("Return to library",android.R.drawable.ic_menu_revert,false,game::finish),MATCH,WRAP);
+        box.addView(action("Return to library",android.R.drawable.ic_menu_revert,false,game::leaveToLibrary),MATCH,WRAP);
         return box;
     }
     private String key(String raw) {

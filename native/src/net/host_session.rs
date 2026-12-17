@@ -16,6 +16,7 @@ use std::{
 pub const HOST_SESSION_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_HOST_SESSION_FILE_BYTES: u64 = 4096;
 const MAX_GAME_LINK_LEN: usize = 512;
+const MAX_HOST_SCAN_ENTRIES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +30,8 @@ pub struct StoredHostSession {
     pub anon_publisher_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub game_link: Option<String>,
+    #[serde(default)]
+    pub autostart: bool,
     pub started_at: u64,
     pub updated_at: u64,
     pub expires_at: u64,
@@ -252,4 +255,194 @@ pub fn clear(saves: &Path, package_id: &str) {
     }
     let _ = fs::remove_file(host_session_path(saves, package_id));
     let _ = fs::remove_file(host_save_path(saves, package_id));
+}
+
+pub fn set_autostart(saves: &Path, package_id: &str, autostart: bool) {
+    if !is_safe_id(package_id) {
+        return;
+    }
+    if let Some(mut rec) = load(saves, package_id, now_ms())
+        && rec.autostart != autostart
+    {
+        rec.autostart = autostart;
+        let _ = save(saves, package_id, &rec);
+    }
+}
+
+/// Finds the most recently updated unexpired persisted host session marked
+/// `autostart == true` that passes `is_installed`, is unlocked, and (when
+/// `access.requires_auth()`) has signing keys available (`has_keys` is called
+/// lazily at most once). Clears `autostart` on disk before returning so a
+/// startup failure or crash cannot cause an infinite launch loop; successful
+/// host resume sets `autostart` back to `true`.
+pub fn take_autostart_matching(
+    saves: &Path,
+    now: u64,
+    mut is_installed: impl FnMut(&str) -> bool,
+    mut has_keys: impl FnMut() -> bool,
+) -> Option<String> {
+    let entries = fs::read_dir(saves).ok()?;
+    let mut checked_keys: Option<bool> = None;
+    let mut best: Option<(String, StoredHostSession)> = None;
+    for entry in entries.take(MAX_HOST_SCAN_ENTRIES).flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(package_id) = name_str.strip_suffix(".host.json") else {
+            continue;
+        };
+        if !is_safe_id(package_id) || !is_installed(package_id) {
+            continue;
+        }
+        let Some(rec) = load(saves, package_id, now) else {
+            continue;
+        };
+        if !rec.autostart {
+            continue;
+        }
+        let Some(access) = rec.parsed_access() else {
+            continue;
+        };
+        if access.requires_auth() {
+            let ok = *checked_keys.get_or_insert_with(&mut has_keys);
+            if !ok {
+                continue;
+            }
+        }
+        let Some(lease) = HostLease::try_acquire(saves, package_id) else {
+            continue;
+        };
+        drop(lease);
+        let replace = match best.as_ref() {
+            None => true,
+            Some((best_id, best_rec)) => {
+                rec.updated_at > best_rec.updated_at
+                    || (rec.updated_at == best_rec.updated_at && package_id > best_id.as_str())
+            }
+        };
+        if replace {
+            best = Some((package_id.to_owned(), rec));
+        }
+    }
+    let (package_id, mut rec) = best?;
+    rec.autostart = false;
+    let _ = save(saves, &package_id, &rec);
+    Some(package_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record(access: &str, autostart: bool, updated_at: u64) -> StoredHostSession {
+        let id = Identity::generate();
+        StoredHostSession {
+            fips_secret_key: hex::encode(id.keypair().secret_key().secret_bytes()),
+            room_secret: "aa".repeat(24),
+            access: access.to_owned(),
+            max_players: 16,
+            seed: 42,
+            anon_publisher_secret: None,
+            game_link: None,
+            autostart,
+            started_at: 1_700_000_000,
+            updated_at,
+            expires_at: updated_at + HOST_SESSION_TTL_MS,
+        }
+    }
+
+    #[test]
+    fn take_autostart_picks_newest_installed_and_respects_auth_and_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_100_000u64;
+
+        // Legacy record without autostart defaults to false.
+        let legacy = sample_record("open", false, now);
+        save(dir.path(), "legacy_game", &legacy).unwrap();
+
+        // Older autostart game.
+        save(
+            dir.path(),
+            "game_old",
+            &sample_record("open", true, now - 5_000),
+        )
+        .unwrap();
+        // Newer autostart game, but uninstalled.
+        save(
+            dir.path(),
+            "game_uninstalled",
+            &sample_record("open", true, now - 1_000),
+        )
+        .unwrap();
+        // Newest autostart game requiring auth.
+        save(
+            dir.path(),
+            "game_follows",
+            &sample_record("follows", true, now),
+        )
+        .unwrap();
+
+        // Without keys, skips `game_follows` and uninstalled `game_uninstalled`, picks `game_old`.
+        let mut key_checks = 0;
+        let picked = take_autostart_matching(
+            dir.path(),
+            now + 100,
+            |id| id != "game_uninstalled",
+            || {
+                key_checks += 1;
+                false
+            },
+        );
+        assert_eq!(picked.as_deref(), Some("game_old"));
+        assert_eq!(key_checks, 1, "keys should be checked lazily once");
+        // `game_old` now has autostart=false to prevent crash loops, while key stays saved.
+        let reloaded = load(dir.path(), "game_old", now + 100).unwrap();
+        assert!(!reloaded.autostart);
+
+        // With keys, `game_follows` is picked (unless locked).
+        let lease = HostLease::try_acquire(dir.path(), "game_follows").unwrap();
+        assert_eq!(
+            take_autostart_matching(dir.path(), now + 100, |id| id != "game_uninstalled", || true),
+            None
+        );
+        drop(lease);
+        assert_eq!(
+            take_autostart_matching(dir.path(), now + 100, |id| id != "game_uninstalled", || true)
+                .as_deref(),
+            Some("game_follows")
+        );
+        // Once taken, nothing installed is left to autostart.
+        assert_eq!(
+            take_autostart_matching(dir.path(), now + 100, |id| id != "game_uninstalled", || true),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_json_without_autostart_field_deserializes_as_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_700_000_100_000u64;
+        let id = Identity::generate();
+        let raw = serde_json::json!({
+            "fipsSecretKey": hex::encode(id.keypair().secret_key().secret_bytes()),
+            "roomSecret": "bb".repeat(24),
+            "access": "open",
+            "maxPlayers": 32,
+            "seed": 1,
+            "startedAt": 1_700_000_000u64,
+            "updatedAt": now,
+            "expiresAt": now + HOST_SESSION_TTL_MS,
+        });
+        fs::write(host_session_path(dir.path(), "oldpkg"), raw.to_string()).unwrap();
+        let loaded = load(dir.path(), "oldpkg", now + 10).unwrap();
+        assert!(!loaded.autostart);
+        assert_eq!(
+            take_autostart_matching(dir.path(), now + 10, |_| true, || true),
+            None
+        );
+    }
 }

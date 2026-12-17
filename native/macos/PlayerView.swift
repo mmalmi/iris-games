@@ -494,7 +494,7 @@ final class PlayerView: NSView {
     reportPointerState()
   }
   deinit { disableBackgroundStepping() }
-  @discardableResult func stop() -> String? {
+  @discardableResult func stop(clearAutostart: Bool = false) -> String? {
     display?.invalidate()
     display = nil
     disableBackgroundStepping()
@@ -503,6 +503,7 @@ final class PlayerView: NSView {
     audio = nil
     guard let p = player else { return nil }
     player = nil
+    if clearAutostart { iris_deactivate_host_autostart(p) }
     return iris_close(p).map(takeString)
   }
   func clearInput() {

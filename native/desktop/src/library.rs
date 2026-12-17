@@ -461,6 +461,24 @@ impl Library {
         })
     }
 
+    pub fn has_installed(&self, id: &str) -> bool {
+        self.root.join(id).join("game.json").is_file()
+            || builtin().is_ok_and(|pkg| pkg.id == id)
+    }
+
+    pub fn relaunch_installed(&self, id: &str, mode: String) -> Result<Launch> {
+        if let Ok(pkg) = builtin()
+            && pkg.id == id
+        {
+            return Ok(Launch {
+                package: pkg,
+                mode,
+                link: String::new(),
+            });
+        }
+        self.relaunch(id, mode)
+    }
+
     pub fn issue_launch(&mut self, mode: String) -> Result<Option<Launch>> {
         let Some(issue) = self.issue.take() else {
             return Ok(None);

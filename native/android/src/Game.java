@@ -54,6 +54,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     private int width, height;
     private long pending;
     private volatile boolean menu, foreground;
+    private volatile boolean clearAutostartOnClose;
     volatile boolean showingPlayers;
 
     @Override public void onCreate(Bundle state) {
@@ -328,6 +329,10 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         updateHudOverlays();
     }
     String gameTitle() { return title; }
+    void leaveToLibrary() {
+        clearAutostartOnClose = true;
+        finish();
+    }
     boolean online() { return !mode.isEmpty(); }
     boolean world() { return session.optBoolean("world"); }
     String invite() { return session.isNull("invite") ? null : session.optString("invite"); }
@@ -694,7 +699,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
             ui.gap(box, 8);
             box.addView(ui.button("Play solo", false, () -> { dialog.dismiss(); restartWithMode(""); }), MATCH, WRAP);
             ui.gap(box, 8);
-            box.addView(ui.button("Back to library", false, () -> { dialog.dismiss(); finish(); }), MATCH, WRAP);
+            box.addView(ui.button("Back to library", false, () -> { dialog.dismiss(); leaveToLibrary(); }), MATCH, WRAP);
             dialog.show();
             if (multiplayer) loadSessions(sessionsBox,dialog::dismiss);
         });
@@ -816,6 +821,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                     });
                 }
                 if ((flags & 16) != 0 && foreground && !menu) {
+                    clearAutostartOnClose = true;
                     running = false;
                     runOnUiThread(() -> {
                         if (!isDestroyed() && !isFinishing()) finish();
@@ -863,6 +869,10 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
             }
         } finally {
             if (handle != 0) {
+                if (clearAutostartOnClose) {
+                    try { Native.host(handle, "deactivate", 0); }
+                    catch (RuntimeException ignored) {}
+                }
                 try { Native.close(handle); }
                 catch (RuntimeException e) { failed("Couldn’t save this game."); }
             }

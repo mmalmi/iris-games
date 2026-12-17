@@ -130,8 +130,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     {
       model.play(game)
     } else if pendingURL == nil {
-      model.openStore()
+      if let game = autostartHostGame() {
+        model.play(game)
+      } else {
+        model.openStore()
+      }
     }
+  }
+
+  private func autostartHostGame() -> Game? {
+    var saves = Library.store.appendingPathComponent("Saves")
+    if let account = settings.prefs.account { saves.appendPathComponent(account.npub) }
+    let known = model.games.map(\.id).joined(separator: "\n")
+    guard let raw = iris_autostart_host(saves.path, known, settings.rawHandle) else { return nil }
+    let id = takeString(raw)
+    return model.games.first(where: { $0.id == id })
   }
 
   private func showLibrary() {
@@ -580,7 +593,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   private func switchMode(_ game: Game, mode: String) {
     endSession()
-    let saveError = player?.stop()
+    let saveError = player?.stop(clearAutostart: true)
     player = nil
     model.active = game
     launch(game, mode)
@@ -741,7 +754,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       docked = false
       model.hasDockedGame = false
       endSession()
-      _ = existing.stop()
+      _ = existing.stop(clearAutostart: true)
       player = nil
     }
     let view = PlayerView(frame: window.contentView?.bounds ?? libraryRoot.bounds)
@@ -912,7 +925,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     docked = false
     model.hasDockedGame = false
     endSession()
-    let saveError = player?.stop()
+    let saveError = player?.stop(clearAutostart: true)
     player = nil
     activeMode = ""
     model.active = nil

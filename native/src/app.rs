@@ -146,6 +146,7 @@ fn build_host_record(
         seed,
         anon_publisher_secret: creds.anon_publisher_secret.clone(),
         game_link,
+        autostart: true,
         started_at: creds.started_at,
         updated_at: now,
         expires_at: now.saturating_add(HOST_SESSION_TTL_MS),
@@ -211,12 +212,16 @@ impl Player {
             ensure!(multiplayer, "This game is single player");
             let elected = net_mode != "mesh";
             Some(if mode == "world" {
+                host_session::set_autostart(saves, &package_id, false);
                 Session::world_with(None, elected, join)?
             } else if mode.starts_with("#world=") {
+                host_session::set_autostart(saves, &package_id, false);
                 Session::world_with(Some(mode), elected, join)?
             } else if mode.starts_with("#join=") {
+                host_session::set_autostart(saves, &package_id, false);
                 Session::join_with(mode, join)?
             } else if net_mode != "host" {
+                host_session::set_autostart(saves, &package_id, false);
                 Session::world_with((mode != "host").then_some(mode), elected, join)?
             } else if mode == "host" || mode == "host-open" {
                 let lease = HostLease::try_acquire(saves, &package_id);
@@ -265,6 +270,7 @@ impl Player {
                 host_lease = lease;
                 session
             } else {
+                host_session::set_autostart(saves, &package_id, false);
                 Session::join_with(mode, join)?
             })
         };
@@ -359,6 +365,17 @@ impl Player {
     pub fn kick_peer(&self, peer_id: u16) -> Result<()> {
         let net = self.network.as_ref().context("Multiplayer is not active")?;
         net.kick_peer(peer_id)
+    }
+    /// Clears the autostart flag when the user explicitly leaves the game back
+    /// to the library (without stopping hosting). The session key remains saved
+    /// for manual resume, while app restart will not auto-open this game.
+    pub fn deactivate_host_autostart(&mut self) {
+        if let Some(rec) = self.host_record.as_mut()
+            && rec.autostart
+        {
+            rec.autostart = false;
+            let _ = host_session::save(&self.saves_dir, &self.package_id, rec);
+        }
     }
     fn clear_host_persistence(&mut self) {
         if self.host_lease.is_some() || self.host_record.is_some() {
@@ -998,11 +1015,30 @@ mod tests {
             b"solo"
         );
 
-        // App restart: drop p1 WITHOUT calling stop_host().
+        // App restart: drop p1 WITHOUT calling stop_host() or deactivate_host_autostart().
         drop(p1);
         assert!(host_session::has_saved(saves.path(), &pkg_id));
+        // Startup scan picks up the active host game and flips autostart=false to prevent crash loops.
+        let picked = host_session::take_autostart_matching(
+            saves.path(),
+            host_session::now_ms(),
+            |id| id == pkg_id,
+            || false,
+        );
+        assert_eq!(picked.as_deref(), Some(pkg_id.as_str()));
+        assert_eq!(
+            host_session::take_autostart_matching(
+                saves.path(),
+                host_session::now_ms(),
+                |id| id == pkg_id,
+                || false,
+            ),
+            None,
+            "second startup scan without successful launch must not crash-loop"
+        );
 
-        // Reopen game normally (mode == "") -> automatically resumes hosting with same invite, seed, cap.
+        // Reopen game normally (mode == "") -> automatically resumes hosting with same invite, seed, cap,
+        // and re-arms autostart=true.
         let pkg2 = Package::from_files(files.clone())?;
         let mut p2 = Player::new(pkg2, saves.path(), "")?;
         let st2 = p2.status().expect("auto-resumed host");
@@ -1010,6 +1046,17 @@ mod tests {
         assert_eq!(st2.invite, invite1);
         assert_eq!(st2.seed, seed1);
         assert_eq!(st2.max_players, 10);
+        // Active lease blocks a concurrent startup scan from picking this game.
+        assert_eq!(
+            host_session::take_autostart_matching(
+                saves.path(),
+                host_session::now_ms(),
+                |id| id == pkg_id,
+                || false,
+            ),
+            None,
+            "active host lease must block concurrent autostart"
+        );
 
         // Concurrent second instance on the same saves dir cannot steal the active host lease.
         let pkg_concurrent = Package::from_files(files.clone())?;
@@ -1020,12 +1067,33 @@ mod tests {
         );
         drop(p_concurrent);
 
+        // Explicit exit back to Library clears autostart while preserving the saved session key.
+        p2.deactivate_host_autostart();
+        p2.save()?;
+        drop(p2);
+        assert!(host_session::has_saved(saves.path(), &pkg_id));
+        assert_eq!(
+            host_session::take_autostart_matching(
+                saves.path(),
+                host_session::now_ms(),
+                |id| id == pkg_id,
+                || false,
+            ),
+            None,
+            "explicitly leaving game to library must not autostart on next app launch"
+        );
+
+        // Manually reopening the game still resumes hosting on the same key and re-enables autostart.
+        let pkg2b = Package::from_files(files.clone())?;
+        let mut p2b = Player::new(pkg2b, saves.path(), "")?;
+        assert_eq!(p2b.status().expect("manual resume").invite, invite1);
+
         // Explicit Stop hosting clears persisted host session and host save, keeping solo save intact.
-        p2.stop_host()?;
+        p2b.stop_host()?;
         assert!(!host_session::has_saved(saves.path(), &pkg_id));
         assert!(!host_session::host_save_path(saves.path(), &pkg_id).exists());
         assert_eq!(std::fs::read(&solo_save)?, b"solo");
-        drop(p2);
+        drop(p2b);
 
         // Reopening after Stop hosting boots in solo mode, and hosting again creates a fresh invite.
         let pkg3 = Package::from_files(files)?;

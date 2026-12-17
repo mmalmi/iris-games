@@ -116,6 +116,15 @@ unsafe extern "C" fn ig_request(
         match op {
             "friends" => crate::android_friends::command(root, input),
             "library" => library(root),
+            "autostart" => {
+                let id = crate::net::host_session::take_autostart_matching(
+                    &root.join("Saves"),
+                    crate::net::host_session::now_ms(),
+                    |id| valid_id(id) && root.join("Library").join(id).join("game.json").is_file(),
+                    || crate::android_friends::signing_keys().is_some(),
+                );
+                Ok(json!({"id": id}))
+            }
             "resolve" => {
                 let result = resolve(input, &root.join("Library"))?;
                 if let Some(id) = result["id"].as_str().filter(|id| valid_id(id))
@@ -228,6 +237,10 @@ unsafe extern "C" fn ig_host(game: *mut Game, action: *const c_char, limit: u16)
         let game = unsafe { &mut *game };
         match unsafe { string(action)? } {
             "stop" => game.player.stop_host(),
+            "deactivate" => {
+                game.player.deactivate_host_autostart();
+                Ok(())
+            }
             "limit" => game.player.set_max_players(limit),
             action => {
                 let access = Access::parse(action)?;
