@@ -1920,10 +1920,24 @@ test('unreachable invite host lets players play solo, open the game page, or go 
     expect(new URL(guestPage.url()).pathname).toBe(play)
     expect(new URL(guestPage.url()).hash).toBe('')
 
-    // 2. When host is unreachable after timeout, user can go to the game page or Iris Games without a stuck mini-player.
+    // 2. After 3s waiting on an unreachable host, connecting card reveals Open sessions while still trying;
+    // after the 60s timeout it transitions cleanly to the alert screen without a stuck mini-player.
+    await mobilePage.clock.install()
     await mobilePage.goto(deadInvite)
+    const mobileStatus = mobilePage.getByRole('status')
+    await expect(mobileStatus).toContainText('Connecting to host', { timeout: 10000 })
+    await expect(mobileStatus).not.toContainText('Open sessions')
+
+    await mobilePage.clock.fastForward(3500)
+    await expect(mobileStatus).toContainText('Connecting to host')
+    await expect(mobileStatus).toContainText(/Still trying to reach the host/i)
+    await expect(mobileStatus).toContainText('Open sessions')
+    await expect(mobileStatus).toContainText('No other open sessions right now.')
+    expect(await mobilePage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+
+    await mobilePage.clock.fastForward(60_000)
     const mobileAlert = mobilePage.getByRole('alert')
-    await expect(mobileAlert).toContainText(/not reachable anymore/i, { timeout: 20000 })
+    await expect(mobileAlert).toContainText(/not reachable anymore/i, { timeout: 10000 })
     await expect(mobileAlert.getByRole('button', { name: 'Play solo' })).toBeVisible()
     await expect(mobileAlert.getByRole('button', { name: 'Try again' })).toBeVisible()
     await expect(mobileAlert.getByRole('link', { name: 'Game page' })).toBeVisible()
@@ -2109,13 +2123,19 @@ test('full or unreachable session offers live open sessions and 1-click Host ope
     hasTouch: true,
     isMobile: true,
   })
+  const lateCtx = await browser.newContext({
+    viewport: { width: 360, height: 740 },
+    hasTouch: true,
+    isMobile: true,
+  })
   try {
-    const [host1Page, host2Page, player1Page, player2Page, listingPage] = await Promise.all([
+    const [host1Page, host2Page, player1Page, player2Page, listingPage, latePage] = await Promise.all([
       host1Ctx.newPage(),
       host2Ctx.newPage(),
       player1Ctx.newPage(),
       player2Ctx.newPage(),
       listingCtx.newPage(),
+      lateCtx.newPage(),
     ])
     await Promise.all([
       wirePage(host1Page),
@@ -2123,6 +2143,7 @@ test('full or unreachable session offers live open sessions and 1-click Host ope
       wirePage(player1Page),
       wirePage(player2Page),
       wirePage(listingPage),
+      wirePage(latePage),
     ])
 
     // 1. Host 1 starts an Open session capped at 2 players; Player 1 fills it (2/2).
@@ -2179,6 +2200,23 @@ test('full or unreachable session offers live open sessions and 1-click Host ope
     await expect(player2Canvas).toHaveAttribute('data-net', 'connected')
     await expect(host2Canvas).toHaveAttribute('data-peers', '1')
 
+    // 4b. A late clicker on a dead/old #join= link sees Host 2's live Open session after ~3s while still connecting,
+    // and can click straight into Host 2 without waiting for the 60s timeout.
+    const staleInvite = `${baseURL}${play}#join=${encodeJoinToken('02' + 'cd'.repeat(32), 'ef'.repeat(24))}`
+    await latePage.goto(staleInvite)
+    const lateStatus = latePage.getByRole('status')
+    await expect(lateStatus).toContainText('Connecting to host', { timeout: 10000 })
+    await expect(lateStatus).toContainText(/Still trying to reach the host/i, { timeout: 8000 })
+    await expect(lateStatus).toContainText('2 / 4 players', { timeout: 8000 })
+    expect(await latePage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
+    await lateStatus.getByRole('button', { name: /2 \/ 4 players/ }).click()
+    const lateCanvas = latePage.locator('canvas[data-sandbox]')
+    await expect(lateCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20000 })
+    await expect(lateCanvas).toHaveAttribute('data-role', 'client')
+    await expect(lateCanvas).toHaveAttribute('data-net', 'connected')
+    await expect(host2Canvas).toHaveAttribute('data-peers', '2')
+    await latePage.close()
+
     // 5. Stop Host 2 -> Player 2 sees host-ended recovery with 1-click Host open game -> boots as live open host!
     await mp2.getByRole('button', { name: 'Stop hosting' }).click()
     const endedAlert = player2Page.getByRole('alert')
@@ -2204,6 +2242,7 @@ test('full or unreachable session offers live open sessions and 1-click Host ope
       player1Ctx.close(),
       player2Ctx.close(),
       listingCtx.close(),
+      lateCtx.close(),
     ])
     await seed.close()
   }

@@ -153,7 +153,8 @@ const MAX_SEEN_IDS = 8192
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
 export const PEER_TIMEOUT_MS = 14_000
-export const JOIN_TIMEOUT_MS = 12_000
+export const JOIN_SLOW_MS = 3_000
+export const JOIN_TIMEOUT_MS = 60_000
 const AUTH_NONCE_TTL_MS = 30_000
 const MAX_PENDING_AUTH = 64
 const AUTH_KIND = 22242
@@ -1330,7 +1331,10 @@ export class SandboxNet implements NetSession {
     this.link.setDirectListener?.((addr, direct) => this.onDirectChange(addr, direct))
     this.initVoiceMesh(false, 0)
 
-    this.lastHostSeen = performance.now()
+    const joinNow = performance.now()
+    this.lastHostSeen = joinNow
+    this.joinStartedAt = joinNow
+    this.lastPing = joinNow
     this.startLoop()
 
     return new Promise((resolve, reject) => {
@@ -1398,6 +1402,7 @@ export class SandboxNet implements NetSession {
   }
 
   private lastPing = 0
+  private joinStartedAt = 0
   private sendChatPacket(addr: string, id: string, pkt: Uint8Array, now: number) {
     this.chatQueue.trackSend(addr, id, pkt, now)
     this.link?.send(addr, pkt)
@@ -1565,7 +1570,8 @@ export class SandboxNet implements NetSession {
       if (removed || linkUpdated) this.emitPeersChanged()
     } else if (this.role === ROLE_CLIENT) {
       if (!this.connected) {
-        if (!this.authInFlight && !this.authProofSent && now - this.lastPing >= 500) {
+        const helloInterval = now - this.joinStartedAt < 10_000 ? 500 : 2_000
+        if (!this.authInFlight && !this.authProofSent && now - this.lastPing >= helloInterval) {
           this.lastPing = now
           this.link.send(this.hostAddr, wrapPacket(this.tag, TYPE_HELLO))
         } else if (this.authProofSent && this.lastAuthProof && now - this.lastPing >= 1200) {

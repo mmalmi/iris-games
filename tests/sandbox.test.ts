@@ -45,10 +45,14 @@ import { SocialGraph } from 'nostr-social-graph'
 import {
   AuthRejectedError,
   AuthRequiredError,
+  JOIN_SLOW_MS,
+  JOIN_TIMEOUT_MS,
   MAX_MESH_PEERS,
   MAX_PEERS,
   ReliableCodec,
   SandboxNet,
+  TYPE_HELLO,
+  TYPE_WELCOME,
   acceptPongProbe,
   createPingTracker,
   encodePingBody,
@@ -56,6 +60,7 @@ import {
   parseJoin,
   roomTag,
   summarizeLinkStats,
+  wrapPacket,
 } from '../src/sandbox/net.ts'
 import { SESSION_MAX_PLAYERS } from '../src/sandbox/lobby.ts'
 import { ROLE_CLIENT, ROLE_HOST, ROLE_MESH } from '../src/sandbox/abi.ts'
@@ -1981,6 +1986,9 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       close() {},
     })
 
+    assert.equal(JOIN_SLOW_MS, 3_000)
+    assert.equal(JOIN_TIMEOUT_MS, 60_000)
+
     // 1. Unreachable host rejects after timeoutMs with a clear status + error.
     const statuses: Array<{ status: string; detail?: string }> = []
     const timedOut = new SandboxNet(ROLE_CLIENT, {
@@ -1995,7 +2003,41 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
     assert.equal(statuses.at(-1)?.status, 'error')
     assert.match(statuses.at(-1)?.detail ?? '', /not reachable anymore/i)
 
-    // 2. Closing while connecting aborts immediately without waiting for timeout or emitting error status.
+    // 2. Late host reply still succeeds after multiple HELLO retries.
+    let helloCount = 0
+    let onLatePacket: ((from: string, data: Uint8Array) => void) | undefined
+    const lateClient = new SandboxNet(ROLE_CLIENT, { onStatus() {} })
+    try {
+      const joined = await lateClient.join(deadTarget, {
+        timeoutMs: 5_000,
+        createLink(onPacket) {
+          onLatePacket = onPacket
+          return {
+            localAddr: '11'.repeat(32),
+            send(_dst, data) {
+              if (data[16] === TYPE_HELLO) {
+                helloCount += 1
+                if (helloCount >= 3) {
+                  const body = new Uint8Array(6)
+                  const view = new DataView(body.buffer)
+                  view.setUint16(0, 2, true)
+                  view.setInt32(2, 4242, true)
+                  onLatePacket?.(deadTarget.peer.slice(2), wrapPacket(roomTag(deadTarget.secret), TYPE_WELCOME, body))
+                }
+              }
+            },
+            close() {},
+          }
+        },
+      })
+      assert.equal(joined.peerId, 2)
+      assert.equal(joined.seed, 4242)
+      assert.ok(helloCount >= 3, 'client should keep retrying HELLO until late WELCOME arrives')
+    } finally {
+      lateClient.close()
+    }
+
+    // 3. Closing while connecting aborts immediately without waiting for timeout or emitting error status.
     const abortStatuses: Array<{ status: string; detail?: string }> = []
     const canceled = new SandboxNet(ROLE_CLIENT, {
       onStatus(status, detail) {

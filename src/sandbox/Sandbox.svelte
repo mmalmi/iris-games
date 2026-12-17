@@ -108,6 +108,7 @@
   import {
     AuthRejectedError,
     AuthRequiredError,
+    JOIN_SLOW_MS,
     SandboxNet,
     parseJoin,
     type AuthSigner,
@@ -132,6 +133,7 @@
     accessLabel,
     canonicalGameQueryFromSearch,
     discoverOpenSessions,
+    getCachedOpenSessions,
     rankOpenSessions,
     sessionGameKeyFromSearch,
     subscribeOpenSessions,
@@ -477,6 +479,8 @@
   let publisher: SessionPublisher | undefined
   let pendingJoinTarget: JoinTarget | undefined
   let lastJoinTarget: JoinTarget | undefined
+  let slowJoin = false
+  let slowJoinTimer: ReturnType<typeof setTimeout> | undefined
   let pendingWorldTarget: WorldTarget | undefined
   let joinAuthError = ''
   let joinNeedsSignIn = false
@@ -525,10 +529,13 @@
     (pk) => relationshipFor($publisherDirectory, pk),
     { isFavorite: (pk) => $userRelations.favorites.has(pk) },
   )
-  $: issueGameKey =
-    showSessionIssue && bundle.spec.multiplayer
-      ? sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
-      : undefined
+  $: showSlowJoinSessions = Boolean(
+    isJoiningSession && slowJoin && pendingJoinTarget && bundle.spec.multiplayer,
+  )
+  $: needFallbackSessions = Boolean(bundle.spec.multiplayer && (showSessionIssue || showSlowJoinSessions))
+  $: issueGameKey = needFallbackSessions
+    ? sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
+    : undefined
   $: issueOpenSessions = rankOpenSessions(
     issueSessionsList.filter(
       (s) => s.players < s.maxPlayers && (!lastJoinTarget || s.peer !== lastJoinTarget.peer),
@@ -536,7 +543,7 @@
     (pk) => relationshipFor($publisherDirectory, pk),
     { isFavorite: (pk) => $userRelations.favorites.has(pk) },
   )
-  $: if (showSessionIssue && bundle.spec.multiplayer && issueGameKey) {
+  $: if (needFallbackSessions && issueGameKey) {
     if (issueSessionsKey !== issueGameKey || !issueSessionsSub) {
       startIssueSessions(issueGameKey)
     }
@@ -1584,6 +1591,12 @@
     pause(false)
   }
 
+  function clearSlowJoin() {
+    clearTimeout(slowJoinTimer)
+    slowJoinTimer = undefined
+    slowJoin = false
+  }
+
   function stopIssueSessions() {
     issueSessionsSub?.close()
     issueSessionsSub = undefined
@@ -1602,23 +1615,28 @@
     const signal = issueSessionsProfiles.signal
     void hydrateCached()
     void ensureGraph()
+    const applySessions = (found: readonly OpenSession[]) => {
+      issueSessionsList = [...found]
+      const hosts: string[] = []
+      const unseen: string[] = []
+      for (const s of found) {
+        if (s.anonymous) continue
+        if (!hosts.includes(s.host)) hosts.push(s.host)
+        if (!issueRequestedHosts.has(s.host)) {
+          issueRequestedHosts.add(s.host)
+          unseen.push(s.host)
+        }
+      }
+      if (hosts.length) watchPublishers(hosts)
+      if (unseen.length) void fetchPublisherContext(unseen, signal).catch(() => {})
+    }
+    const cached = getCachedOpenSessions(gameKey)
+    if (cached.length) applySessions(cached)
     issueSessionsSub = subscribeOpenSessions(
       (found, state) => {
         if (signal.aborted) return
-        issueSessionsList = found
+        applySessions(found)
         issueSessionsLoading = state.loading
-        const hosts: string[] = []
-        const unseen: string[] = []
-        for (const s of found) {
-          if (s.anonymous) continue
-          if (!hosts.includes(s.host)) hosts.push(s.host)
-          if (!issueRequestedHosts.has(s.host)) {
-            issueRequestedHosts.add(s.host)
-            unseen.push(s.host)
-          }
-        }
-        if (hosts.length) watchPublishers(hosts)
-        if (unseen.length) void fetchPublisherContext(unseen, signal).catch(() => {})
       },
       gameKey,
     )
@@ -1712,6 +1730,7 @@
   async function joinWorldNow(target: WorldTarget, updateHash = false) {
     const attempt = ++joinSeq
     const mode = preferredWorldMode()
+    clearSlowJoin()
     joinAbort?.abort()
     hostAbort?.abort()
     worldAbort?.abort()
@@ -1904,6 +1923,7 @@
 
   async function joinTargetNow(target: JoinTarget) {
     const attempt = ++joinSeq
+    clearSlowJoin()
     joinAbort?.abort()
     joinAbort = new AbortController()
     const signal = joinAbort.signal
@@ -1920,6 +1940,12 @@
     stopRuntime()
     loadLabel = 'Connecting to host…'
     loadPercent = undefined
+    slowJoinTimer = setTimeout(() => {
+      slowJoinTimer = undefined
+      if (!signal.aborted && attempt === joinSeq && !cancelled && pendingJoinTarget && netStatus === 'connecting') {
+        slowJoin = true
+      }
+    }, JOIN_SLOW_MS)
     peerNotifier.stop()
     closeSessionVoice()
     clearSessionChat()
@@ -1976,6 +2002,7 @@
       }
       const { seed } = await clientNet.join(target, { signer })
       if (signal.aborted || attempt !== joinSeq || cancelled) return
+      clearSlowJoin()
       pendingJoinTarget = undefined
       loadLabel = 'Generating world…'
       loadPercent = 82
@@ -1991,6 +2018,7 @@
         clientNet.close()
         return
       }
+      clearSlowJoin()
       inviteUrl = ''
       inviteCopied = false
       peerNotifier.stop()
@@ -2029,6 +2057,7 @@
     void maybeRequestNotificationPermission()
     const hadClientOrNoRuntime = !runtime || !ready || netRole === ROLE_CLIENT || Boolean(worldTarget)
     const attempt = ++joinSeq
+    clearSlowJoin()
     joinAbort?.abort()
     hostAbort?.abort()
     worldAbort?.abort()
@@ -2097,6 +2126,7 @@
 
   function playSoloInstead() {
     joinSeq += 1
+    clearSlowJoin()
     joinAbort?.abort()
     hostAbort?.abort()
     worldAbort?.abort()
@@ -2148,6 +2178,7 @@
     if (!bundle.spec.multiplayer || netStatus === 'connecting') return false
     void maybeRequestNotificationPermission()
     joinSeq += 1
+    clearSlowJoin()
     joinAbort?.abort()
     pendingJoinTarget = undefined
     lastJoinTarget = undefined
@@ -3315,6 +3346,7 @@
       clearTimeout(saveTimer)
       clearTimeout(noticeTimer)
       clearTimeout(rtsLongTimer)
+      clearSlowJoin()
       sessionsAbort?.abort()
       stopIssueSessions()
       hostAbort?.abort()
@@ -3345,6 +3377,47 @@
     }
   })
 </script>
+
+{#snippet fallbackSessions(spaced = false)}
+  <div class="issue-sessions" class:spaced>
+    <div class="issue-sessions-head">
+      <span class="sublabel">Open sessions</span>
+      {#if issueOpenSessions.length}
+        <span class="badge">{issueOpenSessions.length}</span>
+      {/if}
+    </div>
+    {#if issueSessionsLoading && !issueOpenSessions.length}
+      <p class="issue-sessions-note">Looking for open sessions…</p>
+    {:else if issueOpenSessions.length}
+      <div class="sessions-list issue-sessions-list">
+        {#each issueOpenSessions as s (s.id)}
+          <button type="button" class="session-row" onclick={() => joinOpenSession(s)}>
+            <div class="session-info">
+              <div class="session-top">
+                {#if s.anonymous}
+                  <strong>Browser host</strong>
+                {:else}
+                  <Publisher
+                    pubkey={s.host}
+                    profile={$publisherDirectory.profiles.get(s.host)}
+                    relationship={relationshipFor($publisherDirectory, s.host)}
+                    favorite={$userRelations.favorites.has(s.host)}
+                    size={20}
+                  />
+                {/if}
+                <span class="badge" class:social={s.access !== 'open'}>{accessLabel(s.access)}</span>
+              </div>
+              <span class="session-sub">{s.players} / {s.maxPlayers} players</span>
+            </div>
+            <span class="join-tag">Join</span>
+          </button>
+        {/each}
+      </div>
+    {:else}
+      <p class="issue-sessions-note">No other open sessions right now.</p>
+    {/if}
+  </div>
+{/snippet}
 
 {#snippet localPlayer(compact = false)}
   {#if effectiveViewer}
@@ -3906,44 +3979,7 @@
         <h2>{bundle.spec.title}</h2>
         <p>{joinAuthError || clientClosedReason}</p>
         {#if bundle.spec.multiplayer && issueGameKey}
-          <div class="issue-sessions">
-            <div class="issue-sessions-head">
-              <span class="sublabel">Open sessions</span>
-              {#if issueOpenSessions.length}
-                <span class="badge">{issueOpenSessions.length}</span>
-              {/if}
-            </div>
-            {#if issueSessionsLoading && !issueOpenSessions.length}
-              <p class="issue-sessions-note">Looking for open sessions…</p>
-            {:else if issueOpenSessions.length}
-              <div class="sessions-list issue-sessions-list">
-                {#each issueOpenSessions as s (s.id)}
-                  <button type="button" class="session-row" onclick={() => joinOpenSession(s)}>
-                    <div class="session-info">
-                      <div class="session-top">
-                        {#if s.anonymous}
-                          <strong>Browser host</strong>
-                        {:else}
-                          <Publisher
-                            pubkey={s.host}
-                            profile={$publisherDirectory.profiles.get(s.host)}
-                            relationship={relationshipFor($publisherDirectory, s.host)}
-                            favorite={$userRelations.favorites.has(s.host)}
-                            size={20}
-                          />
-                        {/if}
-                        <span class="badge" class:social={s.access !== 'open'}>{accessLabel(s.access)}</span>
-                      </div>
-                      <span class="session-sub">{s.players} / {s.maxPlayers} players</span>
-                    </div>
-                    <span class="join-tag">Join</span>
-                  </button>
-                {/each}
-              </div>
-            {:else}
-              <p class="issue-sessions-note">No other open sessions right now.</p>
-            {/if}
-          </div>
+          {@render fallbackSessions()}
         {/if}
         <div class="row">
           {#if joinNeedsSignIn}
@@ -3985,14 +4021,23 @@
     </div>
   {:else if !ready}
     <div class="overlay" role="status">
-      <div class="card">
+      <div class="card" class:issue-card={showSlowJoinSessions}>
         <h2>{bundle.spec.title}</h2>
-        <p>{bundle.spec.objective}</p>
+        <p>
+          {showSlowJoinSessions
+            ? 'Still trying to reach the host. The session may have ended.'
+            : bundle.spec.objective}
+        </p>
         <ProgressBar label={loadLabel} value={loadPercent} />
+        {#if showSlowJoinSessions && issueGameKey}
+          {@render fallbackSessions(true)}
+        {/if}
         {#if isJoiningSession}
           <div class="row">
             {#if bundle.spec.multiplayer}
-              <button class="secondary" onclick={() => void hostOwnSession()}>Host open game</button>
+              <button class={showSlowJoinSessions ? 'primary' : 'secondary'} onclick={() => void hostOwnSession()}
+                >Host open game</button
+              >
             {/if}
             <button class="secondary" onclick={playSoloInstead}>Play solo</button>
           </div>
@@ -5402,6 +5447,9 @@
     background: #ffffff07;
     border: 1px solid #ffffff14;
     text-align: left;
+  }
+  .issue-sessions.spaced {
+    margin-top: 16px;
   }
   .issue-sessions-head {
     display: flex;
