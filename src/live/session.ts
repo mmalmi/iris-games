@@ -39,6 +39,7 @@ type Options = {
   signal: AbortSignal
   watch?: Broadcast
   game?: string
+  gameUrl?: string
   profile?: string
   publicStream?: boolean
   saveReplay?: boolean
@@ -47,6 +48,7 @@ type Options = {
   ready(): void
   ended(message: string): void
   notice(message: string): void
+  onModeChange?(mode: 'live' | 'replay'): void
 }
 
 // This module is loaded only after Go live or Watch. No game module has
@@ -201,11 +203,13 @@ export async function startSession(options: Options) {
           ready: options.ready,
           ended: options.ended,
           notice: options.notice,
+          onModeChange: options.onModeChange,
         })
       } else {
         htreeBroadcast = await startHashtreeBroadcast({
           room,
           game: game!,
+          gameUrl: options.gameUrl,
           signer,
           canvas,
           audio: options.audio,

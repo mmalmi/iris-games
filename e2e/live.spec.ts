@@ -8,7 +8,7 @@ import { verifyEvent, type Event } from 'nostr-tools/pure'
 import { WebSocket } from 'ws'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed.ts'
 import { makeWasmFiles } from '../tests/wasm-fixture.ts'
-import { GAMES_SITE_URL, isFipsPeerId, isHashtreeStreamId } from '../src/live/links.ts'
+import { GAMES_SITE_URL, isFipsPeerId, isHashtreeStreamId, parseWatch } from '../src/live/links.ts'
 
 // Disable LAN candidates so the loopback FIPS route carries the media.
 test.use({
@@ -193,11 +193,15 @@ for (const [visibility, game] of [
         const link = await field.inputValue()
         const url = new URL(link)
         expect(url.origin).toBe(baseURL)
-        const [host, peer, secret] = url.hash.slice('#watch='.length).split('.')
+        expect(url.hash).toMatch(/^#watch=npub1/)
+        const parsed = parseWatch(url.hash)
+        expect(parsed).toBeTruthy()
+        const { host, peer, secret } = parsed!
         expect(!!secret).toBe(privateStream)
         expect(privateStream ? isFipsPeerId(peer) : isHashtreeStreamId(peer)).toBe(true)
         await button(page, 'Close').click()
         await expect(page.getByTestId('overlay-live-pill')).toBeVisible()
+        await expect(page.getByTestId('stream-hud-chat')).toBeVisible()
         const viewer = await guest.newPage()
         viewer.on('pageerror', (error) => failures.push(error.message))
         if (!privateStream) {
@@ -239,11 +243,32 @@ for (const [visibility, game] of [
           'title',
           /\d/,
         )
+        const chatUserRow = viewer.getByTestId('stream-chat-user-row').first()
+        await expect(chatUserRow).toBeVisible()
+        await expect(chatUserRow).toHaveAttribute('href', /npub1/)
+        await expect(chatUserRow.locator('[data-publisher]')).toBeVisible()
         if (process.env.CAPTURE_SHOTS && !privateStream) {
           await viewer.screenshot({ path: `${process.env.CAPTURE_SHOTS}/stream-chat-desktop.png` })
         }
         await button(viewer, 'React ❤️').click()
         await expect(button(page, 'React ❤️')).toContainText('1')
+        // Closing the stream dialog shows recent stream chat live in the overlay by default
+        // (with reusable Publisher mini-avatar row), and clicking × dismisses it cleanly.
+        await button(page, 'Close').click()
+        const streamHud = page.getByTestId('stream-hud-chat')
+        await expect(streamHud).toBeVisible()
+        const hudLine = streamHud.getByTestId('stream-hud-chat-line').first()
+        await expect(hudLine).toContainText(message)
+        await expect(hudLine.locator('[data-publisher]')).toBeVisible()
+        if (process.env.CAPTURE_SHOTS && !privateStream) {
+          await page.screenshot({ path: `${process.env.CAPTURE_SHOTS}/stream-hud-chat-overlay.png` })
+        }
+        await page.getByTestId('stream-hud-chat-close').click()
+        await expect(streamHud).toBeHidden()
+        await page.keyboard.press('Shift+t')
+        const overlayToggle = page.getByRole('checkbox', { name: 'Show chat in overlay' })
+        await expect(overlayToggle).not.toBeChecked()
+        await overlayToggle.check()
         await button(page, 'End stream').click()
         await expect(viewer.getByText('Stream ended', { exact: true })).toBeVisible()
         const events = () => [...relay.events.values()]
@@ -284,7 +309,7 @@ for (const [visibility, game] of [
   )
 }
 
-test('Public broadcast with Save replay to Hashtree publishes finalized replay and NIP-71 event on end', async ({
+test('Public broadcast with Save stream publishes finalized replay and NIP-71 event on end', async ({
   browser,
   page,
   baseURL,
@@ -308,14 +333,16 @@ test('Public broadcast with Save replay to Hashtree publishes finalized replay a
     await page.keyboard.press('Shift+Tab')
     await button(page, 'Stream game').click()
     await page.getByRole('radio', { name: 'Public' }).check({ timeout: 4000 })
-    const replayBox = page.getByRole('checkbox', { name: /Save replay to Hashtree/ })
+    const replayBox = page.getByRole('checkbox', { name: 'Save stream', exact: true })
     await replayBox.check()
     await expect(replayBox).toBeChecked()
     await button(page, 'Go live').click()
     const field = page.getByLabel('Watch link')
     await expect(field).toHaveValue(/^http:.*#watch=/)
     const link = await field.inputValue()
-    const [host, peer] = new URL(link).hash.slice('#watch='.length).split('.')
+    expect(new URL(link).hash).toMatch(/^#watch=npub1/)
+    const parsedReplay = parseWatch(new URL(link).hash)!
+    const { host, peer } = parsedReplay
     expect(isHashtreeStreamId(peer)).toBe(true)
     await button(page, 'Close').click()
 
@@ -333,6 +360,20 @@ test('Public broadcast with Save replay to Hashtree publishes finalized replay a
     await expect.poll(() => events().some((e) => e.kind === 34235 && e.pubkey === host)).toBe(true)
     const replay = events().find((e) => e.kind === 34235 && e.pubkey === host)!
     expect(replay.tags).toContainEqual(['d', `videos/live-${peer}`])
+    const endedActivity = events().find(
+      (e) => e.kind === 30311 && e.pubkey === host && e.tags.some((t) => t[0] === 'status' && t[1] === 'ended'),
+    )!
+    expect(endedActivity.tags.find((t) => t[0] === 'summary')?.[1]).toContain('https://video.iris.to/#/npub1')
+    expect(endedActivity.tags.find((t) => t[0] === 'summary')?.[1]).toContain('https://games.iris.to')
+
+    // Reopening the #watch=<npub>.<uuid> link AFTER the stream ended plays the saved replay!
+    const replayViewer = await guest.newPage()
+    replayViewer.on('pageerror', (error) => failures.push(error.message))
+    await replayViewer.goto(link)
+    await button(replayViewer, 'Watch stream').click()
+    await expectPlayback(replayViewer, 'hashtree')
+    await expect(replayViewer.locator('.badge')).toHaveText('Replay')
+    await replayViewer.close()
     expect(replay.tags.some((t) => t[0] === 'duration' && Number(t[1]) >= 1)).toBe(true)
     expect(events().some((e) => e.kind === 30311 && e.tags.some((t) => t[0] === 'status' && t[1] === 'ended'))).toBe(
       true,

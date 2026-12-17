@@ -23,19 +23,25 @@
     syncIndicatorMicMode,
   } from '../media-devices'
   import type { Session, Row } from './session'
+  import type { StreamHudMessage } from '../OverlayAlerts.svelte'
   import { isHashtreeBroadcast, type Broadcast } from './links'
   export let game = ''
+  export let gameUrl = ''
   export let watch: Broadcast | undefined = undefined
   export let getCanvas: () => HTMLCanvasElement = () => screen
   export let pause: (value: boolean) => void = () => {}
   export let account: Account | undefined = undefined
   export let audio: MediaStream | undefined = undefined
   export let streaming = false
+  export let streamPublic = false
   export let viewers = 0
   export let unread = false
+  export let showChatOverlay = true
+  export let chatMessages: StreamHudMessage[] = []
   export let disabled = false
   export let showLabel = false
   export let onChat: ((msg: { pubkey: string; text: string }) => void) | undefined = undefined
+  export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   export let onOpenChange: ((open: boolean) => void) | undefined = undefined
   export let onFocusStream: (() => void) | undefined = undefined
   let screen: HTMLCanvasElement, videoEl: HTMLVideoElement, modal: HTMLDialogElement
@@ -50,6 +56,7 @@
     muted = true,
     copied = false,
     opened = false
+  let watchMode: 'live' | 'replay' = 'live'
   let issue = '',
     note = '',
     mediaIssue = '',
@@ -67,6 +74,18 @@
   $: syncIndicatorMicMode(micMode)
   $: micLive = micEnabled && (micMode === 'open' || $mediaIndicator.pttHeld)
   $: streaming = !!session || busy
+  $: streamPublic = Boolean(session?.isPublic)
+  $: chatMessages = session
+    ? rows.slice(-8).map((row) => ({
+        id: row.id,
+        pubkey: row.pubkey,
+        text: row.text,
+        mine: row.pubkey === session!.me,
+        isHost: row.pubkey === session!.room.host,
+        tipSats: row.tip?.amountSats,
+        anonymous: row.tip?.anonymous,
+      }))
+    : []
   $: session?.setAudio(audio)
   $: session?.setMic(micStream, micLive)
   $: session?.setMicLive(micLive)
@@ -214,6 +233,9 @@
     identify = false
     listed = false
     saveReplay = false
+    showChatOverlay = true
+    chatMessages = []
+    watchMode = 'live'
   }
   onDestroy(() => stop())
   async function start() {
@@ -229,6 +251,7 @@
         canvas: getCanvas(),
         video: videoEl,
         game,
+        gameUrl,
         watch,
         signal,
         audio,
@@ -274,6 +297,9 @@
         notice(message) {
           if (!signal.aborted) note = message
         },
+        onModeChange(mode) {
+          if (!signal.aborted) watchMode = mode
+        },
       })
       if (!signal.aborted) session = current
     } catch (error) {
@@ -303,7 +329,7 @@
   <section class="theater">
     <div class="top">
       <a href={gameLibrary}><Icon name="back" /> Games</a>
-      {#if playing}<div class="badge">Live</div>{/if}
+      {#if playing}<div class="badge" class:replay={watchMode === 'replay'}>{watchMode === 'replay' ? 'Replay' : 'Live'}</div>{/if}
       {#if !streaming}<Profile bind:account />
       {:else}<button class="secondary" onclick={() => stop()}>Leave</button>{/if}
     </div>
@@ -330,7 +356,7 @@
           {#if !streaming}
             <p>
               {#if isHashtreeWatch}
-                Watch live over Hashtree and P2P. Stream chat is public and can be saved.
+                Watch the live stream. Stream chat is public and can be saved.
               {:else}
                 Connect directly to the player. {watch.secret
                   ? 'Anyone with this link can watch and read the encrypted chat.'
@@ -355,7 +381,7 @@
         >
       {/if}
     </div>
-    {#if session}<aside><Chat bind:this={chat} {rows} {session} /></aside>{/if}
+    {#if session}<aside><Chat bind:this={chat} {rows} {session} {onOpenProfile} /></aside>{/if}
   </section>
 {:else}
   <button
@@ -409,9 +435,12 @@
         {session.room.secret
           ? 'Link only'
           : session.saveReplay
-            ? 'Public · Saving replay'
+            ? 'Public · Saving stream'
             : 'Public'} · Close this panel to play.
       </p>
+      <label class="choice"
+        ><input type="checkbox" bind:checked={showChatOverlay} />Show chat in overlay</label
+      >
       <div class="media-bar" role="group" aria-label="Stream media">
         <button
           type="button"
@@ -461,7 +490,7 @@
       {/if}
       {#if mediaIssue}<p class="media-err" role="alert">{mediaIssue}</p>{/if}
       {#if note}<p role="status">{note}</p>{/if}
-      <div class="thread"><Chat bind:this={chat} {session} {rows} /></div>
+      <div class="thread"><Chat bind:this={chat} {session} {rows} {onOpenProfile} /></div>
       <button class="wide end" onclick={() => stop()}>End stream</button>
     {:else}
       <div class="options">
@@ -485,16 +514,13 @@
             bind:group={listed}
             disabled={busy}
           /><span
-            >Public<small
-              >Stream over Hashtree &amp; HLS with a public Nostr listing. Anyone can watch and chat.</small
-            ></span
+            >Public<small>Listed publicly. Anyone can watch and chat.</small></span
           ></label
         >
       </div>
       {#if listed}
         <label class="choice"
-          ><input type="checkbox" bind:checked={saveReplay} disabled={busy} />Save replay to Hashtree when
-          stream ends</label
+          ><input type="checkbox" bind:checked={saveReplay} disabled={busy} />Save stream</label
         >
       {/if}
       {#if account}
@@ -553,11 +579,10 @@
       {#if mediaIssue}<p class="media-err" role="alert">{mediaIssue}</p>{/if}
       <p>
         {#if listed}
-          Share gameplay and game sound publicly over Hashtree and HLS. Mic and camera stay off unless you
-          turn them on.
+          Share gameplay and game sound publicly. Mic and camera stay off unless you turn them on.
         {:else}
-          Share gameplay and game sound directly over FIPS with up to six viewers. Mic and camera stay off
-          unless you turn them on. Direct connections may reveal your IP address.
+          Share gameplay and game sound directly with up to six viewers. Mic and camera stay off unless
+          you turn them on. Direct connections may reveal your IP address.
         {/if}
       </p>
       {#if issue}<p role="alert">{issue}</p>{/if}
@@ -594,6 +619,9 @@
     display: inline-flex;
     vertical-align: middle;
     text-transform: uppercase;
+  }
+  .badge.replay {
+    background: #2b3556 !important;
   }
   .studio h2 {
     display: flex;

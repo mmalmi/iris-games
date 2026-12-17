@@ -35,10 +35,10 @@ Make a short performance test part of the release gate. Choose a representative 
 
 To publish, follow [Publish a browser game with Haps](https://appstore.iris.to/publish/#browser-games) with your tested `stage` folder. Publish only with the creator’s approval.
 
-Use the publisher and package name from Haps. Test the **play URL** in a fresh browser session and give the player that link first.
+Use the publisher and package name from Haps. Open the **game page** in a fresh browser session, launch the game and test the controls, and give the player that game page link first. Avoid sharing `#/<nhash>` links as the main URL — they freeze a single build and do not render link previews.
 
-- **Play** `https://games.iris.to/<npub>/<name>/play`
-- **Store page** `https://games.iris.to/<npub>/<name>`
+- **Game page** `https://games.iris.to/<npub>/<name>`
+- **Direct play** `https://games.iris.to/<npub>/<name>/play`
 
 ### Store listing and images
 

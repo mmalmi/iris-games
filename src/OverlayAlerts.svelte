@@ -22,6 +22,16 @@
     mine?: boolean
     undelivered?: boolean
   }
+
+  export interface StreamHudMessage {
+    id: string
+    pubkey?: string
+    text: string
+    mine?: boolean
+    isHost?: boolean
+    tipSats?: number
+    anonymous?: boolean
+  }
 </script>
 
 <script lang="ts">
@@ -29,12 +39,21 @@
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
   import StableLabel from './StableLabel.svelte'
-  import { appAssetPath } from './site-links'
+  import { appAssetPath, usesPathRoutes } from './site-links'
   import { friendChatStore } from './friend-chat'
   import { gamePersonal } from './game-linear-store'
+  import { profileHash, profilePath } from './haps-address'
   import { mediaIndicator, setPttHeld } from './media-devices'
   import Publisher from './Publisher.svelte'
-  import { fetchPublisherContext, publisherDirectory, watchPublishers } from './publisher-directory'
+  import { coolName, publisherLabel } from './profile-name'
+  import {
+    ensureGraph,
+    fetchPublisherContext,
+    publisherDirectory,
+    relationshipFor,
+    watchPublishers,
+  } from './publisher-directory'
+  import { userRelations } from './user-relations'
 
   interface ToastItem {
     id: number
@@ -56,8 +75,11 @@
   export let hudChatMessages: readonly HudChatMessage[] = []
   export let ready = true
   export let streaming = false
+  export let streamPublic = false
   export let viewers = 0
   export let streamUnread = false
+  export let streamChatOverlay = true
+  export let streamChatMessages: readonly StreamHudMessage[] = []
   export let chatUnread = false
   export let pendingFriendRequests = 0
   export let notice = ''
@@ -71,6 +93,9 @@
   export let voicePermissionPending = false
   export let onOpenOverlay: () => void = () => {}
   export let onOpenLive: () => void = () => {}
+  export let onOpenLiveChat: () => void = () => {}
+  export let onCloseStreamChat: () => void = () => {}
+  export let onOpenProfile: ((pubkey: string, fallbackName?: string) => void) | undefined = undefined
   export let onOpenChat: () => void = () => {}
   export let onOpenFriends: (pubkey?: string) => void = () => {}
   export let onOpenFriendRequest: (pubkey?: string) => void = () => {}
@@ -86,6 +111,9 @@
   let hudChatQuiet = true
   let hudChatQuietTimer: ReturnType<typeof setTimeout> | undefined
   let lastHudChatKey = ''
+  let streamChatQuiet = true
+  let streamChatQuietTimer: ReturnType<typeof setTimeout> | undefined
+  let lastStreamChatKey = ''
   let lastSeenDmId = $friendChatStore.lastIncoming?.id ?? ''
 
   $: visibleHudChat = hudChatMessages.slice(-3)
@@ -104,6 +132,65 @@
     } else {
       hudChatQuiet = true
     }
+  }
+
+  $: visibleStreamChat = streamChatMessages.slice(-4)
+  $: streamChatKey =
+    visibleStreamChat.length > 0
+      ? `${streamChatMessages.length}:${visibleStreamChat[visibleStreamChat.length - 1].id}`
+      : ''
+  $: if (streamChatKey !== lastStreamChatKey) {
+    lastStreamChatKey = streamChatKey
+    clearTimeout(streamChatQuietTimer)
+    if (streamChatKey) {
+      streamChatQuiet = false
+      streamChatQuietTimer = setTimeout(() => {
+        streamChatQuiet = true
+      }, 10_000)
+    } else {
+      streamChatQuiet = true
+    }
+  }
+
+  let lastStreamAuthorKey = ''
+  $: if (streamPublic) {
+    const authors = [
+      ...new Set(visibleStreamChat.map((line) => (line.anonymous ? '' : line.pubkey || '')).filter(Boolean)),
+    ]
+    const key = authors.join(',')
+    if (key !== lastStreamAuthorKey) {
+      lastStreamAuthorKey = key
+      if (authors.length) {
+        watchPublishers(authors)
+        void ensureGraph()
+        void fetchPublisherContext(authors, AbortSignal.timeout(4500), { includeViewerLists: false }).catch(
+          () => {},
+        )
+      }
+    }
+  } else {
+    lastStreamAuthorKey = ''
+  }
+
+  function streamProfileHref(pubkey: string): string {
+    return usesPathRoutes() ? profilePath({ author: pubkey }) : profileHash({ author: pubkey })
+  }
+
+  function handleStreamAuthorClick(event: MouseEvent, line: StreamHudMessage) {
+    if (pointerLocked || !line.pubkey || line.anonymous) return
+    if (!onOpenProfile) return
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return
+    event.preventDefault()
+    const profile = $publisherDirectory.profiles.get(line.pubkey) ?? null
+    onOpenProfile(line.pubkey, publisherLabel(line.pubkey, profile))
+  }
+
+  function streamSenderName(line: StreamHudMessage): string {
+    if (line.anonymous || !line.pubkey) return 'Anonymous'
+    if (line.mine) return 'You'
+    if (line.isHost) return 'Host'
+    const profile = $publisherDirectory.profiles.get(line.pubkey) ?? null
+    return profile?.display_name || profile?.name || coolName(line.pubkey)
   }
 
   $: {
@@ -206,10 +293,13 @@
 
   onDestroy(() => {
     clearTimeout(hudChatQuietTimer)
+    clearTimeout(streamChatQuietTimer)
     for (const t of toasts) clearTimeout(t.timer)
   })
 
   $: hudChatActive = inMultiplayer && ready && hudChat
+  $: streamChatActive = streaming && ready && streamChatOverlay
+  $: visibleStreamUnread = streamUnread && !streamChatActive
   $: visibleChatUnread = chatUnread && !hudChatActive
   $: totalUnread = $friendChatStore.totalUnread + pendingFriendRequests + (visibleChatUnread ? 1 : 0)
   $: onlyChatUnread = pendingFriendRequests === 0 && $friendChatStore.totalUnread === 0 && visibleChatUnread
@@ -301,13 +391,13 @@
         <button
           type="button"
           class="touch-trigger"
-          class:alert={totalUnread > 0 || streaming || streamUnread}
+          class:alert={totalUnread > 0 || streaming || visibleStreamUnread}
           aria-label="Iris overlay"
           data-testid="touch-overlay-trigger"
           onclick={onOpenOverlay}
         >
           <img alt="" src={appAssetPath('games.svg')} width="20" height="20" />
-          {#if totalUnread > 0 || streamUnread}
+          {#if totalUnread > 0 || visibleStreamUnread}
             <span class="trigger-dot" aria-hidden="true"></span>
           {:else if streaming}
             <span class="trigger-dot live" aria-hidden="true"></span>
@@ -358,7 +448,7 @@
           <span class="live-dot" aria-hidden="true"></span>
           <span>LIVE</span>
           {#if viewers > 0}<span class="meta">· {viewers}</span>{/if}
-          {#if streamUnread}<span class="unread-dot" aria-hidden="true"></span>{/if}
+          {#if visibleStreamUnread}<span class="unread-dot" aria-hidden="true"></span>{/if}
           {#if !touchMode}<kbd>Shift+Tab</kbd>{/if}
         </button>
       {/if}
@@ -540,6 +630,97 @@
         </button>
       {/if}
     </div>
+
+    {#if streamChatActive}
+      <div
+        class="stream-hud-chat"
+        class:touch={touchMode}
+        class:quiet={streamChatQuiet && !streamUnread}
+        class:locked={pointerLocked}
+        data-testid="stream-hud-chat"
+        aria-label="Stream chat overlay"
+      >
+        <div class="stream-hud-head">
+          <button
+            type="button"
+            class="stream-hud-open"
+            tabindex="-1"
+            disabled={pointerLocked}
+            aria-label={touchMode ? 'Open stream chat' : 'Open stream chat (Shift+T)'}
+            onclick={onOpenLiveChat}
+          >
+            <Icon name="chat" size={14} />
+            <span>Stream chat</span>
+            {#if !touchMode}<kbd>Shift+T</kbd>{/if}
+          </button>
+          <button
+            type="button"
+            class="stream-hud-close"
+            tabindex="-1"
+            disabled={pointerLocked}
+            data-testid="stream-hud-chat-close"
+            aria-label="Close stream chat overlay"
+            title="Hide stream chat"
+            onclick={onCloseStreamChat}
+          >
+            <Icon name="close" size={13} />
+          </button>
+        </div>
+        {#if visibleStreamChat.length > 0}
+          <div class="stream-hud-body" aria-live="polite">
+            <div class="hud-chat-lines">
+              {#each visibleStreamChat as line (line.id)}
+                {#if line.pubkey && !line.anonymous}
+                  <a
+                    class="stream-hud-line-row"
+                    class:mine={line.mine}
+                    class:tip={Boolean(line.tipSats)}
+                    href={streamProfileHref(line.pubkey)}
+                    tabindex="-1"
+                    data-testid="stream-hud-chat-line"
+                    onclick={(e) => handleStreamAuthorClick(e, line)}
+                  >
+                    <Publisher
+                      pubkey={line.pubkey}
+                      profile={$publisherDirectory.profiles.get(line.pubkey)}
+                      relationship={relationshipFor($publisherDirectory, line.pubkey)}
+                      own={Boolean(line.mine)}
+                      favorite={$userRelations.favorites.has(line.pubkey)}
+                      suffix={line.isHost && !line.mine ? 'Host' : ''}
+                      size={18}
+                    />
+                    <span class="stream-hud-line-msg">
+                      {#if line.tipSats}
+                        <span class="stream-hud-tip">⚡ {line.tipSats.toLocaleString()}</span>
+                      {/if}
+                      {#if line.text}<span dir="auto">{line.text}</span>{/if}
+                    </span>
+                  </a>
+                {:else}
+                  <button
+                    type="button"
+                    class="stream-hud-line-row"
+                    class:tip={Boolean(line.tipSats)}
+                    tabindex="-1"
+                    disabled={pointerLocked}
+                    data-testid="stream-hud-chat-line"
+                    onclick={onOpenLiveChat}
+                  >
+                    <strong dir="auto">{streamSenderName(line)}</strong>
+                    <span class="stream-hud-line-msg">
+                      {#if line.tipSats}
+                        <span class="stream-hud-tip">⚡ {line.tipSats.toLocaleString()}</span>
+                      {/if}
+                      {#if line.text}<span dir="auto">{line.text}</span>{/if}
+                    </span>
+                  </button>
+                {/if}
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
+    {/if}
 
     {#if notice}
       <div class="overlay-toast info-toast" role="status" data-testid="overlay-notice">
@@ -1026,6 +1207,142 @@
     font-weight: 600;
     font-family: inherit;
     line-height: 1.3;
+  }
+  .stream-hud-chat {
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: min(280px, calc(100vw - 28px));
+    padding: 8px 10px;
+    border-radius: 16px;
+    border: 1px solid #ff4f5e42;
+    background: #10152ade;
+    color: #e6ebff;
+    box-shadow: 0 8px 24px #0000004d;
+    transition: opacity 220ms ease, border-color 160ms ease, background 160ms ease;
+  }
+  .stream-hud-chat.touch {
+    width: min(230px, calc(100vw - 28px));
+    padding: 7px 9px;
+  }
+  .stream-hud-chat.quiet {
+    opacity: 0.78;
+  }
+  .stream-hud-chat:hover:not(.locked) {
+    opacity: 1;
+    background: #10152aeb;
+    border-color: #ff4f5e78;
+  }
+  .stream-hud-chat.locked {
+    pointer-events: none;
+  }
+  .stream-hud-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .stream-hud-open,
+  .stream-hud-close,
+  .stream-hud-body {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+    margin: 0;
+    cursor: pointer;
+    box-shadow: none;
+    height: auto;
+    min-height: 0;
+  }
+  .stream-hud-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #eef3ff;
+    min-width: 0;
+  }
+  .stream-hud-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    color: #b7c0e3;
+    flex: none;
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .stream-hud-close:hover:not(:disabled) {
+    background: #ffffff1a;
+    color: white;
+  }
+  .stream-hud-body {
+    width: 100%;
+    text-align: left;
+  }
+  .stream-hud-line-row {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    width: 100%;
+    padding: 4px 6px;
+    margin: 0 -6px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: #e6ebff;
+    font: inherit;
+    font-size: 12.5px;
+    line-height: 1.35;
+    text-align: left;
+    text-decoration: none;
+    cursor: pointer;
+    box-shadow: none;
+    height: auto;
+    min-height: 0;
+    transition: background 140ms ease;
+  }
+  .stream-hud-line-row:hover {
+    background: #ffffff14;
+  }
+  .stream-hud-line-row :global(.publisher) {
+    font-size: 12px;
+    font-weight: 620;
+    color: #d5ff78;
+    --pub-ring: #10152a;
+  }
+  .stream-hud-line-row.mine :global(.publisher) {
+    color: #ffffff;
+  }
+  .stream-hud-line-row.tip :global(.publisher) {
+    color: #fbbf24;
+  }
+  .stream-hud-line-msg {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    padding-left: 25px;
+    color: #dce2f8;
+  }
+  .stream-hud-tip {
+    display: inline-flex;
+    align-items: center;
+    margin-right: 5px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: #f59e0b38;
+    color: #fbbf24;
+    font-size: 11px;
+    font-weight: 700;
   }
   @keyframes fade-in {
     from {

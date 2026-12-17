@@ -77,7 +77,7 @@ async function main() {
   if (command === 'pack') {
     await fresh(output)
     const link = await packHaps(dir, resolved.files, output)
-    console.log('Packed locally. After publishing, play at ' + link)
+    console.log('Packed locally. After publishing, open ' + link)
     return
   }
   if (command !== 'check') {

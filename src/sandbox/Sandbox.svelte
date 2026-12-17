@@ -18,7 +18,7 @@
   import { readSavedViewer } from '../publisher-directory'
   import CopyLabel from '../CopyLabel.svelte'
   import Icon from '../Icon.svelte'
-  import OverlayAlerts from '../OverlayAlerts.svelte'
+  import OverlayAlerts, { type StreamHudMessage } from '../OverlayAlerts.svelte'
   import ProgressBar from '../ProgressBar.svelte'
   import Publisher from '../Publisher.svelte'
   import StableLabel, { type StableLabelState } from '../StableLabel.svelte'
@@ -217,10 +217,11 @@
     lastUpdateError = ''
   }
   let prevMinimized = minimized
+  let canonicalGameUrl = STORE_URL
   $: if (!minimized) {
     const desc = bundle.spec.objective || STORE_DESCRIPTION
     const parsedRoute = parseHashRoute(location.hash) ?? parsePathRoute(location.pathname, location.search)
-    const canonical =
+    canonicalGameUrl =
       parsedRoute?.kind === 'play'
         ? GAMES_ORIGIN + listingPath({ author: parsedRoute.author, name: parsedRoute.name })
         : STORE_URL
@@ -229,7 +230,7 @@
         ? GAMES_ORIGIN + playPath({ author: parsedRoute.author, name: parsedRoute.name })
         : STORE_URL
     applyPageMeta({
-      canonical,
+      canonical: canonicalGameUrl,
       description: desc,
       robots: NOINDEX_ROBOTS,
       ogTitle: `${bundle.spec.title} · Iris Games`,
@@ -403,6 +404,9 @@
     }
   }
   let streaming = false
+  let streamPublic = false
+  let showStreamChatOverlay = true
+  let streamChatMessages: StreamHudMessage[] = []
   let audioStream: MediaStream | undefined
   let muted = false
   let failure = ''
@@ -2090,9 +2094,13 @@
   }
 
   function handleStreamChat({ pubkey, text }: { pubkey: string; text: string }) {
-    watchPublishers([pubkey])
-    void fetchPublisherContext([pubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(() => {})
-    alertsRef?.pushToast({ kind: 'stream', pubkey, body: text })
+    if (streamPublic) {
+      watchPublishers([pubkey])
+      void fetchPublisherContext([pubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(() => {})
+    }
+    if (!showStreamChatOverlay) {
+      alertsRef?.pushToast({ kind: 'stream', pubkey, body: text })
+    }
   }
 
   function openNetModal(tab: 'host' | 'world' | 'sessions' = 'host') {
@@ -4786,15 +4794,26 @@
         showLabel
         bind:this={liveRef}
         game={bundle.spec.title}
+        gameUrl={canonicalGameUrl}
         getCanvas={() => glCanvas}
         {account}
         audio={audioStream}
         {pause}
         bind:streaming
+        bind:streamPublic
         bind:viewers={streamViewers}
         bind:unread={streamUnread}
+        bind:showChatOverlay={showStreamChatOverlay}
+        bind:chatMessages={streamChatMessages}
         disabled={minimized}
         onChat={handleStreamChat}
+        onOpenProfile={(pk, fallback) => {
+          liveRef?.close()
+          openPlayerProfile(
+            pk,
+            fallback || publisherLabel(pk, $publisherDirectory.profiles.get(pk) ?? null),
+          )
+        }}
         onFocusStream={() => {
           if (minimized) onExpandPlayer?.()
           closeAllOverlayModals(false)
@@ -4826,8 +4845,11 @@
       hudChatMessages={sessionChatLines}
       {ready}
       {streaming}
+      {streamPublic}
       viewers={streamViewers}
       {streamUnread}
+      streamChatOverlay={showStreamChatOverlay}
+      {streamChatMessages}
       chatUnread={unread}
       pendingFriendRequests={incomingFriendRequests.size}
       notice={noticeText}
@@ -4841,6 +4863,12 @@
       {voicePermissionPending}
       onOpenOverlay={openOverlay}
       onOpenLive={() => liveRef?.open()}
+      onOpenLiveChat={() => liveRef?.openChat()}
+      onCloseStreamChat={() => {
+        showStreamChatOverlay = false
+      }}
+      onOpenProfile={(pk, fallback) =>
+        openPlayerProfile(pk, fallback || publisherLabel(pk, $publisherDirectory.profiles.get(pk) ?? null))}
       onOpenChat={() => social?.show('chat')}
       onOpenFriends={(pk) => (pk ? social?.openDirectMessage(pk) : social?.show('friends'))}
       onOpenFriendRequest={() => openOverlay()}
