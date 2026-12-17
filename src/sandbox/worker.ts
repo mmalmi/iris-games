@@ -17,6 +17,7 @@ import {
   readPcm,
   readScene,
   readTexOps,
+  takePooledBuffer,
   writeInput,
   writeIoInSlab,
   writeNetInSlab,
@@ -43,7 +44,14 @@ type InitRequest = {
   save?: Uint8Array
   assets?: SandboxBinaryAsset[]
 }
-type StepRequest = { type: 'step'; dtMs: number; input: InputPacket; netIn?: ArrayBuffer; ioIn?: ArrayBuffer }
+type StepRequest = {
+  type: 'step'
+  dtMs: number
+  input: InputPacket
+  netIn?: ArrayBuffer
+  ioIn?: ArrayBuffer
+  recycle?: ArrayBuffer[]
+}
 type SaveRequest = { type: 'save' }
 type LoadSaveRequest = { type: 'loadSave'; data: Uint8Array }
 type DeliverAssetRequest = { type: 'deliverAsset'; reqId: number; slot: number; bytes: Blob }
@@ -55,13 +63,25 @@ let exportsObj: GameExports | undefined
 let headerBase = 0
 const MAX_STEP_CREDIT_MS = 2500 // ms burst allowance for world/level generation on mobile
 let credit = MAX_STEP_CREDIT_MS
+let cachedMemBuf: ArrayBuffer | undefined
+let cachedMemView: DataView | undefined
+let cachedMemBytes: Uint8Array | undefined
+const MAX_POOL_BUFFERS = 6
+const bufferPool: ArrayBuffer[] = []
 
 function memView() {
   const buf = exportsObj!.memory.buffer
-  return { view: new DataView(buf), bytes: new Uint8Array(buf) }
+  if (buf !== cachedMemBuf) {
+    cachedMemBuf = buf
+    cachedMemView = new DataView(buf)
+    cachedMemBytes = new Uint8Array(buf)
+  }
+  return { view: cachedMemView!, bytes: cachedMemBytes! }
 }
 
 async function handleInit(req: InitRequest) {
+  cachedMemBuf = cachedMemView = cachedMemBytes = undefined
+  bufferPool.length = 0
   checkModule(req.wasm, 'game', req.memoryMiB)
   const module = new WebAssembly.Module(req.wasm as BufferSource)
   const instance = new WebAssembly.Instance(module, {})
@@ -124,6 +144,15 @@ async function handleDeliverAsset(req: DeliverAssetRequest) {
 
 function handleStep(req: StepRequest) {
   if (!exportsObj) throw Error('Not initialized')
+  if (req.recycle?.length) {
+    for (let i = 0; i < req.recycle.length; i++) {
+      const buf = req.recycle[i]
+      if (buf instanceof ArrayBuffer && buf.byteLength > 0) {
+        if (bufferPool.length >= MAX_POOL_BUFFERS) bufferPool.shift()
+        bufferPool.push(buf)
+      }
+    }
+  }
   const dt = Math.max(0, Math.min(100, Number.isFinite(req.dtMs) ? req.dtMs : 16.67))
   credit = Math.min(MAX_STEP_CREDIT_MS, credit + 16)
 
@@ -163,7 +192,7 @@ function handleStep(req: StepRequest) {
 
   const transfer: Transferable[] = []
   const meshOps = readMeshOps(view, bytes, header.meshOpsPtr, header.meshOpsLen, transfer)
-  const texOps = readTexOps(view, bytes, header.texOpsPtr, header.texOpsLen, transfer)
+  const texOps = readTexOps(view, bytes, header.texOpsPtr, header.texOpsLen, transfer, bufferPool)
   const netOut =
     header.netOutCap > 0
       ? readNetOutSlab(view, bytes, header.netOutPtr, header.netOutLen, header.netOutCap)
@@ -176,7 +205,7 @@ function handleStep(req: StepRequest) {
       : undefined
   if (ioOut) transfer.push(ioOut)
 
-  const { pcm, pcmRate } = readPcm(view, bytes, header.pcmPtr, header.pcmFrames, header.pcmRate, transfer)
+  const { pcm, pcmRate } = readPcm(view, bytes, header.pcmPtr, header.pcmFrames, header.pcmRate, transfer, bufferPool)
 
   let scene: FramePacket['scene']
   let draws: ArrayBuffer | undefined
@@ -191,7 +220,8 @@ function handleStep(req: StepRequest) {
     if (drawsCount > 0) {
       const byteLen = drawsCount * DRAW_BYTES
       checkSlice(view.byteLength, header.drawsPtr, byteLen, 4)
-      draws = bytes.slice(header.drawsPtr, header.drawsPtr + byteLen).buffer
+      draws = takePooledBuffer(bufferPool, byteLen)
+      new Uint8Array(draws).set(bytes.subarray(header.drawsPtr, header.drawsPtr + byteLen))
       transfer.push(draws)
     }
     hudOps = readHudOps(view, bytes, header.hudPtr, header.hudLen)

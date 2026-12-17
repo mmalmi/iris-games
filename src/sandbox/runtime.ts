@@ -19,7 +19,10 @@ export class SandboxRuntime {
   private worker?: Worker
   private cancelInit?: (error: Error) => void
   private pending = false
+  private pendingSince = 0
   private deadline?: ReturnType<typeof setTimeout>
+  private watchdog?: ReturnType<typeof setInterval>
+  private recycleQueue: ArrayBuffer[] = []
   private saving?: Promise<Uint8Array | null>
   private saveWaiter?: (bytes: Uint8Array | null) => void
   private loadWaiters: Array<(ok: boolean) => void> = []
@@ -65,6 +68,7 @@ export class SandboxRuntime {
           this.clearDeadline()
           this.cancelInit = undefined
           this.attachHandlers(worker)
+          this.startWatchdog(worker)
           resolve()
         } else if (data?.type === 'error') {
           this.fail(data.message || 'Game init failed')
@@ -86,8 +90,8 @@ export class SandboxRuntime {
     worker.onmessage = ({ data }: MessageEvent) => {
       if (this.disposed || this.worker !== worker) return
       if (data?.type === 'frame') {
-        this.clearDeadline()
         this.pending = false
+        this.pendingSince = 0
         const frame = data.frame as FramePacket
         if (typeof frame.memoryBytes === 'number' && frame.memoryBytes > 0) {
           this._memoryBytes = frame.memoryBytes
@@ -131,10 +135,21 @@ export class SandboxRuntime {
     return this._memoryBytes
   }
 
+  recycleBuffers(buffers: ArrayBuffer[]) {
+    if (!this.worker || this.disposed) return
+    for (let i = 0; i < buffers.length; i++) {
+      const buf = buffers[i]
+      if (!buf || buf.byteLength === 0) continue
+      if (this.recycleQueue.includes(buf)) continue
+      if (this.recycleQueue.length >= 6) this.recycleQueue.shift()
+      this.recycleQueue.push(buf)
+    }
+  }
+
   step(dtMs: number, input: InputPacket, netIn?: NetInMessage[] | ArrayBuffer, ioIn?: ArrayBuffer) {
     if (!this.worker || this.busy) return false
     this.pending = true
-    this.deadline = setTimeout(() => this.fail('Game simulation timed out.'), 3000)
+    this.pendingSince = performance.now()
     const slab =
       netIn instanceof ArrayBuffer
         ? netIn.byteLength > 0
@@ -147,7 +162,20 @@ export class SandboxRuntime {
     const transfer: Transferable[] = []
     if (slab) transfer.push(slab)
     if (ioSlab) transfer.push(ioSlab)
-    this.worker.postMessage({ type: 'step', dtMs, input, netIn: slab, ioIn: ioSlab }, transfer)
+    let recycle: ArrayBuffer[] | undefined
+    if (this.recycleQueue.length > 0) {
+      recycle = []
+      for (let i = 0; i < this.recycleQueue.length; i++) {
+        const buf = this.recycleQueue[i]
+        if (buf.byteLength > 0) {
+          recycle.push(buf)
+          transfer.push(buf)
+        }
+      }
+      this.recycleQueue.length = 0
+      if (recycle.length === 0) recycle = undefined
+    }
+    this.worker.postMessage({ type: 'step', dtMs, input, netIn: slab, ioIn: ioSlab, recycle }, transfer)
     return true
   }
 
@@ -197,6 +225,22 @@ export class SandboxRuntime {
     })
   }
 
+  private startWatchdog(worker: Worker) {
+    this.clearWatchdog()
+    this.watchdog = setInterval(() => {
+      if (this.worker === worker && this.pending && this.pendingSince > 0 && performance.now() - this.pendingSince > 3000) {
+        this.fail('Game simulation timed out.')
+      }
+    }, 1000)
+  }
+
+  private clearWatchdog() {
+    if (this.watchdog !== undefined) {
+      clearInterval(this.watchdog)
+      this.watchdog = undefined
+    }
+  }
+
   private clearDeadline() {
     if (this.deadline !== undefined) {
       clearTimeout(this.deadline)
@@ -217,10 +261,13 @@ export class SandboxRuntime {
     this.cancelInit = undefined
     this.disposed = true
     this.pending = false
+    this.pendingSince = 0
+    this.recycleQueue.length = 0
     this._netInCap = 0
     this._ioInCap = 0
     this._memoryBytes = 0
     this.clearDeadline()
+    this.clearWatchdog()
     this.saveWaiter?.(null)
     this.saveWaiter = undefined
     for (const waiter of this.loadWaiters.splice(0)) waiter(false)

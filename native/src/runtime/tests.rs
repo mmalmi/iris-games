@@ -397,3 +397,51 @@ fn suspended_step_preserves_elapsed_dt_for_next_step() -> Result<()> {
     assert_eq!(f32::from_bits(next.scene[0]), expected);
     Ok(())
 }
+
+#[test]
+fn indexed_texture_upload_expands_palette_and_validates_flags() -> Result<()> {
+    // Upload a 2x1 TEX_NEAREST | TEX_INDEXED (9) texture at offset 1024 (palette 1024..2048, indices 2048..2050).
+    let code = guest(
+        "",
+        r#"
+        (i32.store (i32.const 24) (i32.const 512))
+        (i32.store (i32.const 28) (i32.const 16))
+        (i32.store (i32.const 512) (i32.const 0x00010001))
+        (i32.store (i32.const 516) (i32.const 0x00010002))
+        (i32.store (i32.const 520) (i32.const 9))
+        (i32.store (i32.const 524) (i32.const 1024))
+        (i32.store (i32.const 1036) (i32.const 0xff332211))
+        (i32.store (i32.const 1044) (i32.const 0xffccbb00))
+        (i32.store8 (i32.const 2048) (i32.const 3))
+        (i32.store8 (i32.const 2049) (i32.const 5))
+        "#,
+        "",
+    );
+    let mut game = run(&code)?;
+    let frame = game.step(&[0; 128], 16.0, |_| vec![])?;
+    assert_eq!(frame.textures.len(), 1);
+    let tex = &frame.textures[0];
+    assert_eq!((tex.id, tex.width, tex.height, tex.flags), (1, 2, 1, 1));
+    assert_eq!(tex.rgba, vec![0x11, 0x22, 0x33, 0xff, 0x00, 0xbb, 0xcc, 0xff]);
+
+    // Reject TEX_INDEXED without TEX_NEAREST (8) or with TEX_MIPMAP (13).
+    for bad_flags in [8u32, 13u32] {
+        let bad = guest(
+            "",
+            &format!(
+                r#"
+                (i32.store (i32.const 24) (i32.const 512))
+                (i32.store (i32.const 28) (i32.const 16))
+                (i32.store (i32.const 512) (i32.const 0x00010001))
+                (i32.store (i32.const 516) (i32.const 0x00010002))
+                (i32.store (i32.const 520) (i32.const {bad_flags}))
+                (i32.store (i32.const 524) (i32.const 1024))
+                "#
+            ),
+            "",
+        );
+        let mut g = run(&bad)?;
+        assert!(g.step(&[0; 128], 16.0, |_| vec![]).is_err(), "{bad_flags}");
+    }
+    Ok(())
+}

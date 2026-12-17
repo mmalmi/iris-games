@@ -14,6 +14,7 @@ import {
   HUD_RECT,
   HUD_TEXT,
   INPUT_BYTES,
+  INPUT_TEX_INDEXED,
   MAX_NET_OUT_FRAMES,
   MAX_NET_PACKET,
   MESH_OP_DELETE,
@@ -21,6 +22,9 @@ import {
   NET_BROADCAST,
   NET_DATA,
   NET_JOIN,
+  TEX_INDEXED,
+  TEX_MIPMAP,
+  TEX_NEAREST,
   TEX_OP_UPLOAD,
   VERTEX_BYTES,
   forEachNetOut,
@@ -34,6 +38,7 @@ import {
   readPcm,
   readScene,
   readTexOps,
+  takePooledBuffer,
   writeInput,
   writeNetIn,
   writeNetInSlab,
@@ -1920,6 +1925,75 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       const emptyPost = posted.at(-1)!
       assert.equal(emptyPost.data.netIn, undefined)
       assert.deepEqual(emptyPost.transfer, [])
+
+      // Recycled frame buffers deduplicate and ride along on the next step transfer list.
+      const texBuf = new ArrayBuffer(64)
+      const drawBuf = new ArrayBuffer(80)
+      const emptyBuf = new ArrayBuffer(0)
+      runtime.recycleBuffers([texBuf, texBuf, emptyBuf, drawBuf])
+      workerInstance!.onmessage!({
+        data: {
+          type: 'frame',
+          frame: { stepFlags: 0, drawsCount: 0, meshOps: [], texOps: [], hudOps: [], audioCues: [] },
+        },
+      })
+      assert.equal(runtime.step(16, input, []), true)
+      const recycledPost = posted.at(-1)!
+      assert.deepEqual(recycledPost.data.recycle, [texBuf, drawBuf])
+      assert.deepEqual(recycledPost.transfer, [texBuf, drawBuf])
+
+      // Pooled ABI reads reuse exact-size buffers without reallocating.
+      const mem = new ArrayBuffer(512)
+      const view = new DataView(mem)
+      const bytes = new Uint8Array(mem)
+      view.setUint16(0, TEX_OP_UPLOAD, true)
+      view.setUint16(2, 1, true)
+      view.setUint16(4, 2, true)
+      view.setUint16(6, 2, true)
+      view.setUint32(8, 1, true)
+      view.setUint32(12, 64, true)
+      bytes.set([10, 20, 30, 40, 50, 60, 70, 80, 1, 2, 3, 4, 5, 6, 7, 8], 64)
+      const exactTex = new ArrayBuffer(16)
+      const mismatched = new ArrayBuffer(32)
+      const pool: ArrayBuffer[] = [mismatched, exactTex]
+      const transfer: Transferable[] = []
+      const ops = readTexOps(view, bytes, 0, 16, transfer, pool)
+      assert.equal(ops.length, 1)
+      assert.equal(ops[0].rgba, exactTex)
+      assert.deepEqual(Array.from(new Uint8Array(ops[0].rgba)), [10, 20, 30, 40, 50, 60, 70, 80, 1, 2, 3, 4, 5, 6, 7, 8])
+      assert.equal(transfer[0], exactTex)
+      assert.deepEqual(pool, [mismatched])
+      assert.equal(takePooledBuffer(pool, 32), mismatched)
+      assert.equal(pool.length, 0)
+
+      // Indexed textures (TEX_NEAREST | TEX_INDEXED) transfer 1024-byte palette + w*h indices and reject mipmaps / non-nearest.
+      assert.equal(INPUT_TEX_INDEXED, 128)
+      assert.equal(TEX_INDEXED, 8)
+      const idxMem = new ArrayBuffer(2048)
+      const idxView = new DataView(idxMem)
+      const idxBytes = new Uint8Array(idxMem)
+      idxView.setUint16(0, TEX_OP_UPLOAD, true)
+      idxView.setUint16(2, 1, true)
+      idxView.setUint16(4, 3, true)
+      idxView.setUint16(6, 2, true)
+      idxView.setUint32(8, TEX_NEAREST | TEX_INDEXED, true)
+      idxView.setUint32(12, 64, true)
+      idxBytes.set([11, 22, 33, 255], 64 + 7 * 4) // palette entry 7
+      idxBytes.set([7, 0, 7, 1, 2, 7], 64 + 1024)
+      const idxPool = [new ArrayBuffer(1024 + 6)]
+      const idxTransfer: Transferable[] = []
+      const idxOps = readTexOps(idxView, idxBytes, 0, 16, idxTransfer, idxPool)
+      assert.equal(idxOps.length, 1)
+      assert.equal(idxOps[0].rgba.byteLength, 1024 + 6)
+      assert.equal(idxOps[0].flags, TEX_NEAREST | TEX_INDEXED)
+      assert.equal(new Uint8Array(idxOps[0].rgba)[7 * 4 + 1], 22)
+      assert.equal(new Uint8Array(idxOps[0].rgba)[1024], 7)
+      assert.equal(idxPool.length, 0)
+      // Reject TEX_INDEXED without TEX_NEAREST or with TEX_MIPMAP.
+      idxView.setUint32(8, TEX_INDEXED, true)
+      assert.throws(() => readTexOps(idxView, idxBytes, 0, 16, []), /Invalid texture upload/)
+      idxView.setUint32(8, TEX_NEAREST | TEX_MIPMAP | TEX_INDEXED, true)
+      assert.throws(() => readTexOps(idxView, idxBytes, 0, 16, []), /Invalid texture upload/)
 
       runtime.stop()
       assert.equal(runtime.netInCap, 0)

@@ -57,7 +57,7 @@ All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 | Byte offsets | Fields | Type and meaning |
 | --- | --- | --- |
 | 0, 4, 8 | width, height, dpr | Two u32 CSS pixel counts, then f32 pixel ratio |
-| 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu, 32 quit supported, 64 inline HUD peer tokens supported |
+| 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu, 32 quit supported, 64 inline HUD peer tokens supported, 128 indexed textures (`TEX_INDEXED`) supported |
 | 16, 20 | keys_lo, keys_hi | u32 held keys |
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | u32 new presses. Space is mask 16 in the low word. Caps Lock uses bit 23 in the high word on each toggle |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | f32 mouse input |
@@ -91,6 +91,7 @@ Upload meshes once, then write draw calls each frame. Use column-major matrices.
 
 - **Vertex** (36 bytes) contains eight `f32` values (position xyz, normal xyz, texture uv) and a `u32` color. Indices are `u32`.
 - **DrawCall** (80 bytes) contains four `u32` values (mesh ID, flags, tint, texture override) and a 16-element `f32` model matrix. Flag masks are 1 translucent, 2 unlit, 4 double-sided, 8 overlay, 16 alpha cutout and 32 lines.
+- **Indexed textures** (`TEX_INDEXED`, flag mask 8): when `InputState.flags & 128` is set, a texture upload may combine `TEX_NEAREST | TEX_INDEXED` (without `TEX_MIPMAP`) and point to `1024 + width * height` bytes consisting of a 256-entry RGBA8 palette (`1024` bytes) followed by `width * height` 8-bit palette indices. Fall back to RGBA8 (`width * height * 4` bytes) on older players without flag 128.
 
 ## Optional exports and multiplayer
 

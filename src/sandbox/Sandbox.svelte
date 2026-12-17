@@ -110,6 +110,7 @@
   } from '../publisher-directory'
   import {
     INPUT_HUD_PEER_TOKENS,
+    INPUT_TEX_INDEXED,
     INPUT_MULTIPLAYER_MENU,
     KEY_HI,
     KEY_LO,
@@ -238,6 +239,14 @@
 
   let glCanvas: HTMLCanvasElement
   let hudCanvas: HTMLCanvasElement
+  let canvasW = 0
+  let canvasH = 0
+  function currentCanvasSize() {
+    return {
+      w: canvasW || glCanvas?.clientWidth || window.innerWidth,
+      h: canvasH || glCanvas?.clientHeight || window.innerHeight,
+    }
+  }
   let hostDialog: HTMLDialogElement
   let controlsDialog: HTMLDialogElement
   let savesDialog: HTMLDialogElement
@@ -2959,14 +2968,26 @@
   function createRuntime() {
     const game = new SandboxRuntime({
       frame(frame: FramePacket) {
-        const w = glCanvas.clientWidth || window.innerWidth
-        const h = glCanvas.clientHeight || window.innerHeight
+        const { w, h } = currentCanvasSize()
         const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
         // The manifest allows capture. The game decides when it needs it.
         const nextPointerLock = bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
         if (nextPointerLock !== wantsPointerLock) wantsPointerLock = nextPointerLock
         if (!wantsPointerLock && document.pointerLockElement === glCanvas) document.exitPointerLock()
-        if (document.visibilityState !== 'hidden') renderer?.render(frame, w, h, dpr, hudNames)
+        if (document.visibilityState !== 'hidden') {
+          try {
+            const recyclable = renderer?.render(frame, w, h, dpr, hudNames)
+            if (recyclable?.length) game.recycleBuffers(recyclable)
+          } catch (err) {
+            if (game === runtime) {
+              failure = err instanceof Error ? err.message : 'Renderer failed.'
+              game.stop()
+            }
+            return
+          }
+        } else if (frame.draws) {
+          game.recycleBuffers([frame.draws])
+        }
         if (!ready) ready = true
         frameCount++
         if (glCanvas) glCanvas.dataset.frames = String(frameCount)
@@ -3645,10 +3666,22 @@
       (window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window)
     gamepadConnected = gamepad.probe()
 
+    let canvasResizeObserver: ResizeObserver | undefined
+    const syncCanvasSize = () => {
+      canvasW = glCanvas?.clientWidth || 0
+      canvasH = glCanvas?.clientHeight || 0
+    }
+    syncCanvasSize()
+    if (typeof ResizeObserver !== 'undefined' && glCanvas) {
+      canvasResizeObserver = new ResizeObserver(syncCanvasSize)
+      canvasResizeObserver.observe(glCanvas)
+    }
+
     try {
       renderer = new SandboxRenderer(glCanvas, hudCanvas)
       audio = new SandboxAudio()
     } catch (err) {
+      canvasResizeObserver?.disconnect()
       failure = err instanceof Error ? err.message : 'Renderer failed to initialize.'
       return
     }
@@ -3717,6 +3750,29 @@
         }
 
         let lastTime = performance.now() - 1000 / 60
+        const inputPacket: InputPacket = {
+          width: 0,
+          height: 0,
+          dpr: 1,
+          flags: 0,
+          keysLo: 0,
+          keysHi: 0,
+          keysPressedLo: 0,
+          keysPressedHi: 0,
+          mouseDx: 0,
+          mouseDy: 0,
+          mouseX: 0,
+          mouseY: 0,
+          wheelY: 0,
+          mouseButtons: 0,
+          touchMoveX: 0,
+          touchMoveY: 0,
+          netRole: ROLE_SOLO,
+          netPeerId: 0,
+          netPeerCount: 0,
+          netConnected: 0,
+          timeMs: 0,
+        }
         const stepOnce = (now: number) => {
           if (cancelled || !runtime || failure) return
           if (freezeGame) {
@@ -3736,8 +3792,7 @@
             // and starve PCM on slow displays and after missed refreshes.
             const dt = Math.min(100, Math.max(1, now - lastTime))
             lastTime = now
-            const w = glCanvas.clientWidth || window.innerWidth
-            const h = glCanvas.clientHeight || window.innerHeight
+            const { w, h } = currentCanvasSize()
             const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
             let blocked = paused || minimized || netModalOpen || showSessionIssue
             let padActive = false
@@ -3759,37 +3814,36 @@
             const lookScale = bundle.spec.pointerLock ? mouseSensitivity : 1
             const outTouchX = blocked ? 0 : moveTouchId !== -1 ? touchMoveX : usePad ? gamepad.moveX : touchMoveX
             const outTouchY = blocked ? 0 : moveTouchId !== -1 ? touchMoveY : usePad ? gamepad.moveY : touchMoveY
-            const input: InputPacket = {
-              width: Math.round(w),
-              height: Math.round(h),
-              dpr,
-              flags:
-                (pointerLocked ? 1 : 0) |
-                (touchMode ? 2 : 0) |
-                (!blocked ? 4 : 0) |
-                (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0) |
-                (onQuit && !blocked ? INPUT_QUIT : 0) |
-                INPUT_HUD_PEER_TOKENS,
-              keysLo: blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0,
-              keysHi: blocked ? 0 : keysHi,
-              keysPressedLo: blocked ? 0 : (pressedLo | (usePad ? gamepad.keysPressedLo : 0)) >>> 0,
-              keysPressedHi: blocked ? 0 : pressedHi,
-              mouseDx: blocked ? 0 : mouseDx * lookScale + (usePad ? gamepad.lookDx : 0),
-              mouseDy: blocked ? 0 : mouseDy * lookScale + (usePad ? gamepad.lookDy : 0),
-              mouseX,
-              mouseY,
-              wheelY: blocked ? 0 : wheelY,
-              mouseButtons: blocked
-                ? 0
-                : (mouseHeld | mousePressed | (usePad ? gamepad.mouseHeld | gamepad.mousePressed : 0)) >>> 0,
-              touchMoveX: outTouchX,
-              touchMoveY: outTouchY,
-              netRole,
-              netPeerId: net?.peerId ?? 0,
-              netPeerCount: net?.peerCount ?? 0,
-              netConnected: net?.isConnected ? 1 : 0,
-              timeMs: now - startTime,
-            }
+            inputPacket.width = Math.round(w)
+            inputPacket.height = Math.round(h)
+            inputPacket.dpr = dpr
+            inputPacket.flags =
+              (pointerLocked ? 1 : 0) |
+              (touchMode ? 2 : 0) |
+              (!blocked ? 4 : 0) |
+              (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0) |
+              (onQuit && !blocked ? INPUT_QUIT : 0) |
+              INPUT_HUD_PEER_TOKENS |
+              INPUT_TEX_INDEXED
+            inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
+            inputPacket.keysHi = blocked ? 0 : keysHi
+            inputPacket.keysPressedLo = blocked ? 0 : (pressedLo | (usePad ? gamepad.keysPressedLo : 0)) >>> 0
+            inputPacket.keysPressedHi = blocked ? 0 : pressedHi
+            inputPacket.mouseDx = blocked ? 0 : mouseDx * lookScale + (usePad ? gamepad.lookDx : 0)
+            inputPacket.mouseDy = blocked ? 0 : mouseDy * lookScale + (usePad ? gamepad.lookDy : 0)
+            inputPacket.mouseX = mouseX
+            inputPacket.mouseY = mouseY
+            inputPacket.wheelY = blocked ? 0 : wheelY
+            inputPacket.mouseButtons = blocked
+              ? 0
+              : (mouseHeld | mousePressed | (usePad ? gamepad.mouseHeld | gamepad.mousePressed : 0)) >>> 0
+            inputPacket.touchMoveX = outTouchX
+            inputPacket.touchMoveY = outTouchY
+            inputPacket.netRole = netRole
+            inputPacket.netPeerId = net?.peerId ?? 0
+            inputPacket.netPeerCount = net?.peerCount ?? 0
+            inputPacket.netConnected = net?.isConnected ? 1 : 0
+            inputPacket.timeMs = now - startTime
             pressedLo = pressedHi = mousePressed = 0
             if (releaseCapsLock) {
               releaseCapsLock = false
@@ -3814,7 +3868,7 @@
               for (const msg of inbox) actRxBytes += 8 + (msg.payload?.byteLength ?? 0)
             }
             const ioIn = hostIo && runtime.ioInCap > 0 ? hostIo.drainIoIn(runtime.ioInCap) : undefined
-            runtime.step(dt, input, inbox, ioIn)
+            runtime.step(dt, inputPacket, inbox, ioIn)
           }
         }
         const loop = (now: number) => {
@@ -4063,6 +4117,7 @@
       net?.close(unloading ? { sendLeave: false } : undefined)
       pendingRestore?.stop()
       runtime?.stop()
+      canvasResizeObserver?.disconnect()
       renderer?.dispose()
       audio?.dispose()
     }

@@ -38,6 +38,7 @@ const IO_STATUS_ERROR: u16 = 5;
 const DEFAULT_EXTRA_QUOTA_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_EXTRA_QUOTA_KIB: u32 = (DEFAULT_EXTRA_QUOTA_BYTES / 1024) as u32;
 const INPUT_HUD_PEER_TOKENS: u32 = 1 << 6;
+const INPUT_TEX_INDEXED: u32 = 1 << 7;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GamePermissions {
@@ -625,7 +626,9 @@ impl Player {
     }
     pub fn step_into(&mut self, input: &[u8; 128], dt: f32, frame: &mut Frame) -> Result<()> {
         let mut bytes = *input;
-        let mut flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) | INPUT_HUD_PEER_TOKENS;
+        let mut flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap())
+            | INPUT_HUD_PEER_TOKENS
+            | INPUT_TEX_INDEXED;
         if !self.multiplayer {
             flags &= !(1 << 4);
         }

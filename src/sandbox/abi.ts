@@ -66,6 +66,7 @@ export const DRAW_LINES = 1 << 5
 export const TEX_NEAREST = 1 << 0
 export const TEX_REPEAT = 1 << 1
 export const TEX_MIPMAP = 1 << 2
+export const TEX_INDEXED = 1 << 3
 
 export const HUD_RECT = 1
 export const HUD_SPRITE = 2
@@ -85,6 +86,7 @@ export const INPUT_WORLD_ONLY_LOAD = 1 << 3
 export const INPUT_MULTIPLAYER_MENU = 1 << 4
 export const INPUT_QUIT = 1 << 5
 export const INPUT_HUD_PEER_TOKENS = 1 << 6
+export const INPUT_TEX_INDEXED = 1 << 7
 
 const HUD_PEER_TOKEN_RE = /\x1e(\d{1,5}):([^\x1e\x1f]*)\x1f/g
 
@@ -352,6 +354,24 @@ const utf8 = new TextDecoder('utf-8', { fatal: false })
 
 export function align4(n: number) {
   return (n + 3) & ~3
+}
+
+export function takePooledBuffer(pool: ArrayBuffer[] | undefined, byteLen: number): ArrayBuffer {
+  if (pool) {
+    for (let i = pool.length - 1; i >= 0; i--) {
+      const buf = pool[i]
+      if (buf.byteLength === byteLen) {
+        pool[i] = pool[pool.length - 1]
+        pool.pop()
+        return buf
+      }
+      if (buf.byteLength === 0) {
+        pool[i] = pool[pool.length - 1]
+        pool.pop()
+      }
+    }
+  }
+  return new ArrayBuffer(byteLen)
 }
 
 export function checkSlice(memLen: number, ptr: number, len: number, align = 1) {
@@ -839,6 +859,7 @@ export function readTexOps(
   ptr: number,
   len: number,
   transfer: Transferable[],
+  pool?: ArrayBuffer[],
 ): TexUpload[] {
   if (len === 0) return []
   if (len > 4096) throw Error('Texture op buffer too large')
@@ -853,6 +874,7 @@ export function readTexOps(
     const height = view.getUint16(ptr + offset + 6, true)
     const flags = view.getUint32(ptr + offset + 8, true)
     const rgbaPtr = view.getUint32(ptr + offset + 12, true)
+    const indexed = (flags & TEX_INDEXED) !== 0
     if (
       op !== TEX_OP_UPLOAD ||
       texId === 0 ||
@@ -860,13 +882,15 @@ export function readTexOps(
       width === 0 ||
       height === 0 ||
       width > MAX_TEXTURE_DIM ||
-      height > MAX_TEXTURE_DIM
+      height > MAX_TEXTURE_DIM ||
+      (indexed && ((flags & TEX_NEAREST) === 0 || (flags & TEX_MIPMAP) !== 0))
     ) {
       throw Error('Invalid texture upload')
     }
-    const byteLen = width * height * 4
+    const byteLen = indexed ? 1024 + width * height : width * height * 4
     checkSlice(view.byteLength, rgbaPtr, byteLen, 1)
-    const rgba = bytes.slice(rgbaPtr, rgbaPtr + byteLen).buffer
+    const rgba = takePooledBuffer(pool, byteLen)
+    new Uint8Array(rgba).set(bytes.subarray(rgbaPtr, rgbaPtr + byteLen))
     transfer.push(rgba)
     ops.push({ texId, width, height, flags, rgba })
     offset += 16
@@ -961,13 +985,15 @@ export function readPcm(
   frames: number,
   rate: number,
   transfer: Transferable[],
+  pool?: ArrayBuffer[],
 ): { pcm?: ArrayBuffer; pcmRate?: number } {
   if (frames === 0) return {}
   if (frames > MAX_PCM_FRAMES) throw Error('PCM frame count exceeded limit')
   if (rate < 8000 || rate > 48000) throw Error('Invalid PCM sample rate')
   const byteLen = frames * 4 // stereo i16 (2 channels * 2 bytes)
   checkSlice(view.byteLength, ptr, byteLen, 2)
-  const pcm = bytes.slice(ptr, ptr + byteLen).buffer
+  const pcm = takePooledBuffer(pool, byteLen)
+  new Uint8Array(pcm).set(bytes.subarray(ptr, ptr + byteLen))
   transfer.push(pcm)
   return { pcm, pcmRate: rate }
 }

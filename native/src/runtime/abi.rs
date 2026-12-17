@@ -62,10 +62,10 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
     );
     // Command limits alone do not account for overlapping or repeated uploads.
     let mut budget = 64 * 1024 * 1024;
-    let mut copy = |ptr, len, align| -> Result<Vec<u8>> {
-        ensure!(len <= budget, "Frame upload budget exceeded");
-        budget -= len;
-        Ok(span(mem, ptr, len, align)?.to_vec())
+    let take_budget = |budget: &mut usize, len: usize| -> Result<()> {
+        ensure!(len <= *budget, "Frame upload budget exceeded");
+        *budget -= len;
+        Ok(())
     };
     let mut ops = span(mem, h[4], h[5] as usize, 4)?;
     while !ops.is_empty() {
@@ -82,8 +82,12 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
                     texture < 64 && vc <= 131072 && ic <= 393216,
                     "Invalid mesh upload"
                 );
-                let vertices = copy(vp, vc as usize * 36, 4)?;
-                let indices = copy(ip, ic as usize * 4, 4)?;
+                let vlen = vc as usize * 36;
+                take_budget(&mut budget, vlen)?;
+                let vertices = span(mem, vp, vlen, 4)?.to_vec();
+                let ilen = ic as usize * 4;
+                take_budget(&mut budget, ilen)?;
+                let indices = span(mem, ip, ilen, 4)?.to_vec();
                 ensure!(
                     indices
                         .as_chunks::<4>()
@@ -104,24 +108,44 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
             _ => bail!("Unknown mesh operation"),
         });
     }
+    const TEX_NEAREST: u32 = 1 << 0;
+    const TEX_MIPMAP: u32 = 1 << 2;
+    const TEX_INDEXED: u32 = 1 << 3;
     let mut ops = span(mem, h[6], h[7] as usize, 4)?;
     while !ops.is_empty() {
         ensure!(frame.textures.len() < 16, "Too many texture uploads");
         let [op, size, flags, ptr] = words(take(&mut ops, 16)?);
         let (id, width, height) = (op >> 16, size & 0xffff, size >> 16);
+        let indexed = flags & TEX_INDEXED != 0;
         ensure!(
             op & 0xffff == 1
                 && (1..64).contains(&id)
                 && (1..=2048).contains(&width)
-                && (1..=2048).contains(&height),
+                && (1..=2048).contains(&height)
+                && (!indexed || (flags & TEX_NEAREST != 0 && flags & TEX_MIPMAP == 0)),
             "Invalid texture upload"
         );
-        let rgba = copy(ptr, (width * height * 4) as usize, 1)?;
+        let (out_flags, rgba) = if indexed {
+            let pixels = (width * height) as usize;
+            let rgba_len = pixels * 4;
+            take_budget(&mut budget, rgba_len)?;
+            let src = span(mem, ptr, 1024 + pixels, 1)?;
+            let pal = src[..1024].as_chunks::<4>().0;
+            let mut expanded = vec![0u8; rgba_len];
+            for (dst, &idx) in expanded.as_chunks_mut::<4>().0.iter_mut().zip(&src[1024..]) {
+                *dst = pal[idx as usize];
+            }
+            (flags & !TEX_INDEXED, expanded)
+        } else {
+            let rgba_len = (width * height * 4) as usize;
+            take_budget(&mut budget, rgba_len)?;
+            (flags, span(mem, ptr, rgba_len, 1)?.to_vec())
+        };
         frame.textures.push(Texture {
             id,
             width,
             height,
-            flags,
+            flags: out_flags,
             rgba,
         });
     }
