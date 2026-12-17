@@ -114,6 +114,16 @@ async function fixture(
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }
+      if (filter.kinds[0] === 1111) {
+        expect(filter.kinds).toEqual([1111])
+        if (filter['#A']) {
+          expect(filter['#A']).toContain(`32267:${event.pubkey}:${pkg.name}`)
+        } else {
+          expect(filter['#E']).toEqual([event.id])
+        }
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
       if (filter.kinds[0] === 30078) {
         expect(filter.authors).toEqual([event.pubkey])
         if (filter['#d'][0] === 'haps/release/game/0.8.0/iris-game-v1') {
