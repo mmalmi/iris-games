@@ -213,6 +213,7 @@ final class PlayerView: NSView {
   private var backgroundTimer: Timer?
   private var backgroundActivity: NSObjectProtocol?
   private var lastStepWall: CFTimeInterval = 0
+  private var lastDisplayLinkWall: CFTimeInterval = 0
   private var audio: GameAudioOutput?
   private var audioAttempted = false
   private var last: CFTimeInterval?
@@ -365,11 +366,15 @@ final class PlayerView: NSView {
       )
     }
     if backgroundTimer == nil {
-      lastStepWall = CACurrentMediaTime()
+      let wall = CACurrentMediaTime()
+      lastStepWall = wall
+      lastDisplayLinkWall = wall
       let fallback = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
         guard let self, self.online, self.player != nil else { return }
         let now = CACurrentMediaTime()
-        if now - self.lastStepWall >= 0.015 {
+        // Only step from the fallback timer once CADisplayLink has actually paused
+        // (e.g. minimized or occluded window) so visible sessions never double-step.
+        if now - self.lastDisplayLinkWall >= 0.035 && now - self.lastStepWall >= 0.015 {
           self.step(at: now)
         }
       }
@@ -610,7 +615,9 @@ final class PlayerView: NSView {
   }
 
   @objc private func tick(_ link: CADisplayLink) {
-    step(at: link.timestamp)
+    let now = CACurrentMediaTime()
+    lastDisplayLinkWall = now
+    step(at: now)
   }
 
   private func step(at now: CFTimeInterval) {

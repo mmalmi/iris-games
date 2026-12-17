@@ -30,8 +30,24 @@
   let chatRef: { focusInput?: () => void } | undefined
   let chatPromise: Promise<typeof import('./SessionChat.svelte')> | undefined
   let signInPromise: Promise<typeof import('./SignIn.svelte')> | undefined
-  $: if (chatStarted && sessionChat) chatPromise ??= import('./SessionChat.svelte')
-  $: if (active && panel === 'login') signInPromise ??= import('./SignIn.svelte')
+  let chatLoadFailed = false
+  let signInLoadFailed = false
+  function loadChat() {
+    chatLoadFailed = false
+    chatPromise = import('./SessionChat.svelte').catch((err) => {
+      chatLoadFailed = true
+      throw err
+    })
+  }
+  function loadSignIn() {
+    signInLoadFailed = false
+    signInPromise = import('./SignIn.svelte').catch((err) => {
+      signInLoadFailed = true
+      throw err
+    })
+  }
+  $: if (chatStarted && sessionChat && !chatPromise) loadChat()
+  $: if (active && panel === 'login' && !signInPromise) loadSignIn()
   let active = false,
     chatStarted = false,
     standaloneLogin = false,
@@ -98,8 +114,10 @@
     panel = tab
     editingProfile = false
     if (tab === 'friends') restore()
+    if (tab === 'login' && signInLoadFailed) loadSignIn()
     if (tab === 'chat') {
       chatStarted = true
+      if (chatLoadFailed) loadChat()
       sessionChat?.onClearUnread?.()
       void tick().then(() => chatRef?.focusInput?.())
     }
@@ -210,7 +228,7 @@
           onToggleMicMode={sessionChat.onToggleMicMode}
           voiceError={sessionChat.voiceError}
         />
-      {:catch}<p role="alert">Chat unavailable.</p>{/await}
+      {:catch}<p role="alert">Chat unavailable. Reload after your game if Iris Games updated.</p>{/await}
     </div>
   {/if}
   {#if active}

@@ -109,6 +109,7 @@ pub struct Runtime {
     credit: Duration,
     frame_fuel: u64,
     pointer_lock: u32,
+    pending_dt: f32,
     paused: Option<(TypedResumableCallOutOfFuel<u32>, u64, u32)>,
 }
 
@@ -218,6 +219,7 @@ impl Runtime {
             credit: BURST,
             frame_fuel: (SLICE * 64 + pack_budget / 2).min(SLICE * 512),
             pointer_lock: 0,
+            pending_dt: 0.0,
             paused: None,
         })
     }
@@ -300,8 +302,16 @@ impl Runtime {
         frame: &mut Frame,
     ) -> Result<()> {
         let start = Instant::now();
+        let incoming_dt = if dt.is_finite() {
+            dt.clamp(0.0, 100.0)
+        } else {
+            16.67
+        };
         let (mut call, mut fuel, allowed_actions) =
             if let Some((pending, fuel, allowed_actions)) = self.paused.take() {
+                // Preserve elapsed wall time across yielded slices so slow frames
+                // do not run authoritative simulation clocks in slow motion.
+                self.pending_dt = (self.pending_dt + incoming_dt).min(200.0);
                 self.store.set_fuel(SLICE.min(fuel))?;
                 (pending.resume(&mut self.store)?, fuel, allowed_actions)
             } else {
@@ -336,15 +346,13 @@ impl Runtime {
                     mem[self.header + offset..self.header + offset + 4].fill(0);
                 }
                 self.credit = (self.credit + PER_FRAME).min(BURST);
-                let dt = if dt.is_finite() {
-                    dt.clamp(0.0, 100.0)
-                } else {
-                    16.67
-                };
+                let total_dt = incoming_dt + self.pending_dt;
+                let step_dt = total_dt.min(100.0);
+                self.pending_dt = (total_dt - step_dt).min(100.0);
                 self.store.set_fuel(SLICE)?;
                 (
                     self.step
-                        .call_resumable(&mut self.store, dt)
+                        .call_resumable(&mut self.store, step_dt)
                         .context("Game step failed")?,
                     self.frame_fuel,
                     allowed_actions,

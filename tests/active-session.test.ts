@@ -12,6 +12,11 @@ import {
   type StorageLike,
 } from '../src/active-session.ts'
 import { encodeJoinToken, listingHash, manifestHash, nhashHash, playHash } from '../src/haps-address.ts'
+import {
+  isActivePlayerRunning,
+  setActivePlayerRunning,
+  shouldReloadOnPreloadError,
+} from '../src/player-host.ts'
 
 function memoryStorage(): StorageLike & { data: Map<string, string> } {
   const data = new Map<string, string>()
@@ -115,4 +120,20 @@ test('persists active sessions with per-kind expiry and clears expired or corrup
   saveActiveSession({ url: samplePlay, title: 'Star Catch' }, storage, t0)
   clearActiveSession(storage)
   assert.equal(storage.data.has(ACTIVE_SESSION_STORAGE_KEY), false)
+})
+
+test('preloadError recovery never reloads while a game player is active', () => {
+  const storage = memoryStorage()
+  const t0 = 1_700_000_000_000
+
+  setActivePlayerRunning(true)
+  assert.equal(isActivePlayerRunning(), true)
+  assert.equal(shouldReloadOnPreloadError(storage, t0), false)
+  assert.equal(storage.data.size, 0)
+
+  setActivePlayerRunning(false)
+  assert.equal(isActivePlayerRunning(), false)
+  assert.equal(shouldReloadOnPreloadError(storage, t0), true)
+  assert.equal(shouldReloadOnPreloadError(storage, t0 + 5_000), false)
+  assert.equal(shouldReloadOnPreloadError(storage, t0 + 15_001), true)
 })

@@ -28,7 +28,7 @@
     subscribeGameListing,
     type Listing,
   } from './haps'
-  import type { PlayerSessionState, PlayerStatePatch } from './player-host'
+  import { setActivePlayerRunning, type PlayerSessionState, type PlayerStatePatch } from './player-host'
   import {
     classifyRoute,
     isCreatePath,
@@ -174,6 +174,11 @@
         })
         .catch(() => {})
     }
+  })
+
+  $effect(() => {
+    setActivePlayerRunning(Boolean(activePlayer))
+    return () => setActivePlayerRunning(false)
   })
 
   $effect(() => {

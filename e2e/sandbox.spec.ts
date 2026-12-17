@@ -444,7 +444,7 @@ test('save imports must fit both limits and be accepted before replacing a game'
 // Observe the packets that reach the game, including taps between rendered frames.
 async function observeInput(page: Page) {
   return page.evaluateHandle(() => {
-    const stats = { frames: 0, primary: 0, clicks: 0, caps: 0, forward: 0, flushes: 0, unlockedFlushes: 0 }
+    const stats = { frames: 0, primary: 0, clicks: 0, caps: 0, forward: 0, flushes: 0, unlockedFlushes: 0, lastKeysLo: 0 }
     const flush = WebGL2RenderingContext.prototype.flush
     WebGL2RenderingContext.prototype.flush = function () {
       if (this.canvas === document.pointerLockElement) stats.flushes++
@@ -456,6 +456,7 @@ async function observeInput(page: Page) {
       if (data?.type === 'step') {
         const input: InputPacket = data.input
         stats.frames++
+        stats.lastKeysLo = input.keysLo
         if (input.mouseButtons & 1) stats.primary++
         if (input.mouseButtons & 256) stats.clicks++
         if (input.keysPressedHi & (1 << 23)) stats.caps++
@@ -2980,6 +2981,427 @@ test('in-game HUD, inline peer tokens, and overlay chat show Nostr profile names
     await guestPage.getByLabel('Show players in game').uncheck()
     await guestPage.keyboard.press('Shift+Tab')
     await expect(guestPage.locator('canvas.hud')).toHaveAttribute('data-feed', 'Guest 1 tagged Host')
+  } finally {
+    await Promise.all([hostCtx.close(), guestCtx.close()])
+    await seed.close()
+  }
+})
+
+test('dropped Shift or Control keyup self-heals on next input without affecting remapped keys', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  const input = await observeInput(page)
+  const keysLo = () => input.evaluate((s) => s.lastKeysLo)
+
+  // Simulate ShiftLeft keydown whose keyup is lost (e.g. window blur or OS shortcut).
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ShiftLeft', key: 'Shift', shiftKey: true }))
+  })
+  await expect.poll(() => keysLo().then((k) => Boolean(k & (1 << 5)))).toBe(true)
+
+  // Next gameplay key with shiftKey=false immediately reconciles Shift off while keeping KeyW active.
+  await page.keyboard.down('KeyW')
+  await expect.poll(() => keysLo().then((k) => ({ w: Boolean(k & 1), shift: Boolean(k & (1 << 5)) }))).toEqual({
+    w: true,
+    shift: false,
+  })
+  await page.keyboard.up('KeyW')
+
+  // Simulate ControlLeft keydown with lost keyup; mousemove with ctrlKey=false clears it immediately.
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ControlLeft', key: 'Control', ctrlKey: true }))
+  })
+  await expect.poll(() => keysLo().then((k) => Boolean(k & (1 << 6)))).toBe(true)
+  await page.mouse.move(320, 260)
+  await expect.poll(() => keysLo().then((k) => Boolean(k & (1 << 6)))).toBe(false)
+
+  // Opening and closing Shift+Tab overlay never leaves Shift stuck in gameplay.
+  await page.keyboard.press('Shift+Tab')
+  await expect(page.getByTestId('iris-overlay-bar')).toBeVisible()
+  await page.keyboard.press('Shift+Tab')
+  await expect(page.getByTestId('iris-overlay-bar')).toBeHidden()
+  await page.keyboard.down('KeyW')
+  await expect.poll(() => keysLo().then((k) => ({ w: Boolean(k & 1), shift: Boolean(k & (1 << 5)) }))).toEqual({
+    w: true,
+    shift: false,
+  })
+  await page.keyboard.up('KeyW')
+})
+
+// Hand-assembled zero-import wasm-v1 multiplayer gameplay module:
+// - Host sends a 2600-byte fragmented reliable burst (channel 7, markers 0xAB..0xCD) on NET_JOIN.
+// - Guest validates the full reassembled burst, sets state bit 0, and sends unreliable KeyW input
+//   frames (channel 9, marker 0x55) to the host while KeyW is held.
+// - Host receives guest's unreliable movement packets, sets state bit 1, and increments movement counter.
+// - Both render animated sky + HUD state indicator rect encoding stateBits (R), movement (G), and frame (B).
+function buildMultiplayerGameplayWasm(): Uint8Array {
+  const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  const uleb = (n: number) => {
+    const out: number[] = []
+    do {
+      let b = n & 0x7f
+      n >>>= 7
+      if (n !== 0) b |= 0x80
+      out.push(b)
+    } while (n !== 0)
+    return out
+  }
+  const sleb = (n: number) => {
+    const out: number[] = []
+    for (;;) {
+      let b = n & 0x7f
+      n >>= 7
+      const done = (n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)
+      if (!done) b |= 0x80
+      out.push(b)
+      if (done) break
+    }
+    return out
+  }
+  const section = (id: number, body: number[]) => bytes.push(id, ...uleb(body.length), ...body)
+  const str = (s: string) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))]
+  const i32Const = (v: number) => [0x41, ...sleb(v)]
+  const i32Load = (offset: number) => [0x28, 2, ...uleb(offset)]
+  const i32Load8U = (offset: number) => [0x2d, 0, ...uleb(offset)]
+  const i32Load16U = (offset: number) => [0x2f, 1, ...uleb(offset)]
+  const i32Store = (offset: number) => [0x36, 2, ...uleb(offset)]
+  const i32Store8 = (offset: number) => [0x3a, 0, ...uleb(offset)]
+  const i32Store16 = (offset: number) => [0x3b, 1, ...uleb(offset)]
+
+  // Types: 0 = (i32, i32) -> i32; 1 = (f32) -> i32; 2 = () -> i32; 3 = (i32) -> i32
+  section(1, [
+    4,
+    0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+    0x60, 1, 0x7d, 1, 0x7f,
+    0x60, 0, 1, 0x7f,
+    0x60, 1, 0x7f, 1, 0x7f,
+  ])
+  section(3, [4, 0, 1, 2, 3])
+  section(5, [1, 1, 4, 8])
+  section(7, [
+    5,
+    ...str('memory'), 2, 0,
+    ...str('init'), 0, 0,
+    ...str('step'), 0, 1,
+    ...str('write_save'), 0, 2,
+    ...str('load_save'), 0, 3,
+  ])
+
+  const initCode: number[] = [
+    0,
+    // mem[16] = role, mem[20] = stateBits = 0, mem[24] = frame = 0, mem[28] = moveCount = 0
+    ...i32Const(16), 0x20, 1, ...i32Store(0),
+    ...i32Const(20), ...i32Const(0), ...i32Store(0),
+    ...i32Const(24), ...i32Const(0), ...i32Store(0),
+    ...i32Const(28), ...i32Const(0), ...i32Store(0),
+    // AbiHeader at 64
+    ...i32Const(64), ...i32Const(0x5741534d), ...i32Store(0),
+    ...i32Const(64), ...i32Const(1), ...i32Store(4),
+    ...i32Const(64), ...i32Const(256), ...i32Store(8),
+    ...i32Const(64), ...i32Const(512), ...i32Store(12),
+    ...i32Const(64), ...i32Const(1024), ...i32Store(40),
+    ...i32Const(64), ...i32Const(4096), ...i32Store(56),
+    ...i32Const(64), ...i32Const(8192), ...i32Store(60),
+    ...i32Const(64), ...i32Const(16384), ...i32Store(68),
+    ...i32Const(64), ...i32Const(8192), ...i32Store(72),
+    ...i32Const(64), ...i32Const(32768), ...i32Store(80),
+    ...i32Const(64), ...i32Const(1024), ...i32Store(84),
+    // Scene sky flags
+    ...i32Const(512), ...i32Const(2), ...i32Store(76),
+    ...i32Const(512), ...i32Const(0xffcc6622 | 0), ...i32Store(100),
+    ...i32Const(512), ...i32Const(0xffffcc99 | 0), ...i32Store(104),
+    ...i32Const(64),
+    0x0b,
+  ]
+
+  // Locals in step(dt):
+  // 1: role (i32), 2: off (i32), 3: netInLen (i32), 4: peerId (i32), 5: kind (i32),
+  // 6: chan (i32), 7: plen (i32), 8: outLen (i32), 9: frame (i32)
+  const stepCode: number[] = [
+    1, 9, 0x7f,
+    // frame = mem[24] + 1; mem[24] = frame
+    ...i32Const(24), ...i32Load(0), ...i32Const(1), 0x6a, 0x22, 9,
+    ...i32Const(24), 0x20, 9, ...i32Store(0), 0x1a,
+    // role = InputState.netRole (256+64)
+    ...i32Const(256), ...i32Load(64), 0x21, 1,
+    // outLen = 0; netInLen = header.net_in_len (64+64); off = 0
+    ...i32Const(0), 0x21, 8,
+    ...i32Const(64), ...i32Load(64), 0x21, 3,
+    ...i32Const(0), 0x21, 2,
+    // loop over net_in frames
+    0x02, 0x40, // block
+      0x03, 0x40, // loop
+        // if off + 8 > netInLen break
+        0x20, 2, ...i32Const(8), 0x6a, 0x20, 3, 0x4b, // i32.gt_u
+        0x0d, 1, // br_if 1 (break block)
+        // base = 4096 + off
+        ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load16U(0), 0x21, 4, // peerId
+        ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load8U(2), 0x21, 5, // kind
+        ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load8U(3), 0x21, 6, // chan
+        ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load16U(4), 0x21, 7, // plen
+
+        // Host on NET_JOIN (role == 1 && kind == 1): emit 2600-byte reliable burst (channel 7, 0xAB..0xCD)
+        0x20, 1, ...i32Const(1), 0x46, // role == 1
+        0x20, 5, ...i32Const(1), 0x46, // kind == 1
+        0x71, // and
+        0x04, 0x40, // if
+          ...i32Const(16384), 0x20, 4, ...i32Store16(0), // target = peerId
+          ...i32Const(16384), ...i32Const(1), ...i32Store8(2), // reliable = 1
+          ...i32Const(16384), ...i32Const(7), ...i32Store8(3), // channel = 7
+          ...i32Const(16384), ...i32Const(2600), ...i32Store16(4), // len = 2600
+          ...i32Const(16384), ...i32Const(0), ...i32Store16(6), // reserved
+          ...i32Const(16384), ...i32Const(0xab), ...i32Store8(8), // payload[0] = 0xAB
+          ...i32Const(16384), ...i32Const(0xcd), ...i32Store8(2607), // payload[2599] = 0xCD
+          ...i32Const(2608), 0x21, 8, // outLen = 2608
+        0x0b,
+
+        // Guest on NET_DATA (role == 2 && kind == 0 && chan == 7 && plen == 2600): verify 0xAB and 0xCD
+        0x20, 1, ...i32Const(2), 0x46,
+        0x20, 5, ...i32Const(0), 0x46, 0x71,
+        0x20, 6, ...i32Const(7), 0x46, 0x71,
+        0x20, 7, ...i32Const(2600), 0x46, 0x71,
+        0x04, 0x40,
+          ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load8U(8), ...i32Const(0xab), 0x46,
+          ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load8U(2607), ...i32Const(0xcd), 0x46,
+          0x71,
+          0x04, 0x40,
+            ...i32Const(20), ...i32Const(20), ...i32Load(0), ...i32Const(1), 0x72, ...i32Store(0),
+          0x0b,
+        0x0b,
+
+        // Host on NET_DATA (role == 1 && kind == 0 && chan == 9 && plen == 4 && payload[0] == 0x55)
+        0x20, 1, ...i32Const(1), 0x46,
+        0x20, 5, ...i32Const(0), 0x46, 0x71,
+        0x20, 6, ...i32Const(9), 0x46, 0x71,
+        0x20, 7, ...i32Const(4), 0x46, 0x71,
+        0x04, 0x40,
+          ...i32Const(4096), 0x20, 2, 0x6a, ...i32Load8U(8), ...i32Const(0x55), 0x46,
+          0x04, 0x40,
+            ...i32Const(20), ...i32Const(20), ...i32Load(0), ...i32Const(2), 0x72, ...i32Store(0),
+            ...i32Const(28), ...i32Const(28), ...i32Load(0), ...i32Const(1), 0x6a, ...i32Store(0),
+          0x0b,
+        0x0b,
+
+        // off += (8 + plen + 3) & ~3
+        0x20, 2, ...i32Const(11), 0x20, 7, 0x6a, ...i32Const(-4), 0x71, 0x6a, 0x21, 2,
+        0x0c, 0, // br 0 (continue loop)
+      0x0b,
+    0x0b,
+
+    // Guest: when stateBits & 1 && KeyW held (keysLo & 1), mark local move (bit 2), bump moveCount, send unreliable pkt
+    0x20, 1, ...i32Const(2), 0x46,
+    ...i32Const(20), ...i32Load(0), ...i32Const(1), 0x71, 0x71,
+    ...i32Const(256), ...i32Load(16), ...i32Const(1), 0x71, 0x71,
+    0x04, 0x40,
+      ...i32Const(20), ...i32Const(20), ...i32Load(0), ...i32Const(4), 0x72, ...i32Store(0),
+      ...i32Const(28), ...i32Const(28), ...i32Load(0), ...i32Const(1), 0x6a, ...i32Store(0),
+      0x20, 8, ...i32Const(0), 0x46,
+      0x04, 0x40,
+        ...i32Const(16384), ...i32Const(0), ...i32Store16(0), // target = host (0)
+        ...i32Const(16384), ...i32Const(0), ...i32Store8(2), // reliable = 0
+        ...i32Const(16384), ...i32Const(9), ...i32Store8(3), // channel = 9
+        ...i32Const(16384), ...i32Const(4), ...i32Store16(4), // len = 4
+        ...i32Const(16384), ...i32Const(0), ...i32Store16(6), // reserved
+        ...i32Const(16384), ...i32Const(0x55), ...i32Store8(8), // payload[0] = 0x55
+        ...i32Const(12), 0x21, 8,
+      0x0b,
+    0x0b,
+
+    // header.net_out_len = outLen
+    ...i32Const(64), 0x20, 8, ...i32Store(76),
+
+    // Animate sky gradient smoothly with frame
+    ...i32Const(512),
+    ...i32Const(0xff990000 | 0),
+    0x20, 9, ...i32Const(0xff), 0x71, ...i32Const(8), 0x74, 0x72,
+    ...i32Const(0x33), 0x72,
+    ...i32Store(100),
+
+    // HUD_RECT at (20, 120, 140, 40) encoding:
+    // R = 0x20 + ((stateBits & 7) << 5)
+    // G = 0x40 + ((moveCount & 0x3f) << 1)
+    // B = 0x40 + (frame & 0x7f)
+    // A = 0xff
+    ...i32Const(1024), ...i32Const(1), ...i32Store(0),
+    ...i32Const(1024), ...i32Const(0x41a00000), ...i32Store(4), // x = 20
+    ...i32Const(1024), ...i32Const(0x42f00000), ...i32Store(8), // y = 120
+    ...i32Const(1024), ...i32Const(0x430c0000), ...i32Store(12), // w = 140
+    ...i32Const(1024), ...i32Const(0x42200000), ...i32Store(16), // h = 40
+    ...i32Const(1024),
+    ...i32Const(0xff000000 | 0),
+    // R
+    ...i32Const(0x20),
+    ...i32Const(20), ...i32Load(0), ...i32Const(7), 0x71, ...i32Const(5), 0x74,
+    0x6a, 0x72,
+    // G << 8
+    ...i32Const(0x40),
+    ...i32Const(28), ...i32Load(0), ...i32Const(0x3f), 0x71, ...i32Const(1), 0x74,
+    0x6a, ...i32Const(8), 0x74, 0x72,
+    // B << 16
+    ...i32Const(0x40),
+    0x20, 9, ...i32Const(0x7f), 0x71,
+    0x6a, ...i32Const(16), 0x74, 0x72,
+    ...i32Store(20),
+    ...i32Const(64), ...i32Const(24), ...i32Store(44),
+
+    ...i32Const(1),
+    0x0b,
+  ]
+
+  const writeSaveCode: number[] = [0, ...i32Const(0), 0x0b]
+  const loadSaveCode: number[] = [0, ...i32Const(1), 0x0b]
+  section(10, [
+    4,
+    ...uleb(initCode.length), ...initCode,
+    ...uleb(stepCode.length), ...stepCode,
+    ...uleb(writeSaveCode.length), ...writeSaveCode,
+    ...uleb(loadSaveCode.length), ...loadSaveCode,
+  ])
+  return new Uint8Array(bytes)
+}
+
+test('multiplayer WASM gameplay renders live pixels, exchanges fragmented reliable bursts and unreliable state updates across host and guest', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const key = generateSecretKey()
+  const manifest = {
+    engine: 'wasm-v1',
+    title: 'Arena Net',
+    controls: [{ action: 'Move forward', key: 'KeyW' }],
+    objective: 'Verify fragmented reliable join burst and live gameplay input loop.',
+    multiplayer: true,
+    assets: [],
+  }
+  const files = {
+    'game.json': json(manifest),
+    'game.wasm': buildMultiplayerGameplayWasm(),
+  }
+  const { blocks, release, put } = await catalog(files)
+  const pkg = release.package
+  const created_at = Math.floor(Date.now() / 1000)
+  const releaseEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at,
+      tags: [['d', `haps/release/${pkg.name}/1.0.0/iris-game-v1`]],
+      content: JSON.stringify(release),
+    },
+    key,
+  )
+  const cid = await put(json(releaseEvent))
+  const { payload, store } = await upload(blocks)
+  const head = finalizeEvent(
+    {
+      kind: 32267,
+      created_at,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Arena Net'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: 'Multiplayer gameplay loop E2E fixture.',
+        card: cid,
+        releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    key,
+  )
+  const pin = gameQuery({ author: releaseEvent.pubkey, name: pkg.name })
+
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
+  try {
+    const wire = async (page: Page) => {
+      page.on('pageerror', (err) => {
+        throw err
+      })
+      await page.routeWebSocket('**/*', (ws) => {
+        const url = new URL(ws.url()).href
+        if (url === 'wss://fips1.iris.to/fips') return void bridgeFipsSeed(ws, seed.url)
+        if (new URL(url).pathname === '/fips') return void ws.close()
+        ws.onMessage((message) => {
+          const [type, id] = JSON.parse(String(message))
+          if (type !== 'REQ') return
+          ws.send(JSON.stringify(['EVENT', id, head]))
+          ws.send(JSON.stringify(['EOSE', id]))
+        })
+      })
+      await page.route(/^https:/, async (r) => {
+        const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+        if (!hex) return r.abort()
+        const bytes =
+          blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+          (await store.get(fromHex(hex)))
+        if (!bytes) return r.abort()
+        return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
+      })
+    }
+
+    const hostPage = await hostCtx.newPage()
+    const guestPage = await guestCtx.newPage()
+    await Promise.all([wire(hostPage), wire(guestPage)])
+
+    const readHudState = (page: Page) =>
+      page.locator('canvas.hud').evaluate((el: HTMLCanvasElement) => {
+        const ctx = el.getContext('2d')!
+        const dpr = window.devicePixelRatio || 1
+        const px = ctx.getImageData(Math.round(50 * dpr), Math.round(140 * dpr), 1, 1).data
+        return { r: px[0], g: px[1], b: px[2], a: px[3] }
+      })
+
+    await hostPage.goto(baseURL! + '/' + pin)
+    const hostCanvas = hostPage.locator('canvas[data-sandbox]')
+    await expect(hostCanvas).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+
+    // Verify live rendering on host before hosting.
+    const hostPx0 = await readHudState(hostPage)
+    expect(hostPx0.a).toBe(255)
+    expect(hostPx0.r).toBe(0x20)
+    await expect.poll(async () => (await readHudState(hostPage)).b).not.toBe(hostPx0.b)
+
+    await hostPage.keyboard.press('Shift+Tab')
+    await hostPage.getByRole('button', { name: 'Multiplayer' }).click()
+    const mp = hostPage.getByRole('dialog', { name: 'Multiplayer' })
+    await mp.getByRole('button', { name: 'Host online', exact: true }).click()
+    const inviteInput = mp.getByLabel('Invite link')
+    await expect(inviteInput).toHaveValue(/[&#?]join=[A-Za-z0-9_-]{76}$/, { timeout: 15_000 })
+    const inviteUrl = await inviteInput.inputValue()
+    await mp.getByRole('button', { name: 'Close' }).click()
+
+    await guestPage.goto(inviteUrl)
+    const guestCanvas = guestPage.locator('canvas[data-sandbox]')
+    await expect(guestCanvas).toHaveAttribute('data-state', 'ready', { timeout: 20_000 })
+    await expect(guestCanvas).toHaveAttribute('data-net', 'connected', { timeout: 15_000 })
+    await expect(hostCanvas).toHaveAttribute('data-peers', '1', { timeout: 15_000 })
+
+    // Guest must receive and validate the entire 2600-byte fragmented reliable burst (stateBits |= 1 -> R = 0x40).
+    await expect.poll(async () => (await readHudState(guestPage)).r, { timeout: 10_000 }).toBe(0x40)
+
+    // Holding KeyW on guest renders local movement (stateBits |= 4 -> R = 0xC0) and delivers unreliable input to host (stateBits |= 2 -> R = 0x60).
+    await guestPage.keyboard.down('KeyW')
+    await expect.poll(async () => (await readHudState(guestPage)).r, { timeout: 10_000 }).toBe(0xc0)
+    await expect.poll(async () => (await readHudState(hostPage)).r, { timeout: 10_000 }).toBe(0x60)
+    await expect.poll(async () => (await readHudState(hostPage)).g, { timeout: 10_000 }).toBeGreaterThan(0x44)
+    await guestPage.keyboard.up('KeyW')
+
+    // Confirm both players remain smoothly advancing frames and stay connected after active gameplay.
+    const hostFrames = Number(await hostCanvas.getAttribute('data-frames'))
+    const guestFrames = Number(await guestCanvas.getAttribute('data-frames'))
+    await expect.poll(async () => Number(await hostCanvas.getAttribute('data-frames'))).toBeGreaterThan(hostFrames + 10)
+    await expect
+      .poll(async () => Number(await guestCanvas.getAttribute('data-frames')))
+      .toBeGreaterThan(guestFrames + 10)
+    await expect(guestCanvas).toHaveAttribute('data-net', 'connected')
+    await expect(hostCanvas).toHaveAttribute('data-peers', '1')
   } finally {
     await Promise.all([hostCtx.close(), guestCtx.close()])
     await seed.close()

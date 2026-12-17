@@ -710,3 +710,103 @@ test('host can kick a player from the Shift+Tab players list while guests cannot
     await seed.close()
   }
 })
+
+test('stale lazy chunks on T chat or voice unlock never reload or drop an active multiplayer game', async ({
+  browser,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const game = await buildPublishedWasmGame({
+    name: 'chat-stale-chunk',
+    title: 'Chat Stale Chunk',
+    description: 'Stale chunk regression guard.',
+    multiplayer: true,
+    maxPlayers: 4,
+  })
+  const relay = createInMemoryRelay([game.listingEvent])
+  const hostCtx = await browser.newContext()
+  const guestCtx = await browser.newContext()
+  try {
+    await Promise.all([
+      wireGameContext(hostCtx, game, seed.url, relay),
+      wireGameContext(guestCtx, game, seed.url, relay),
+    ])
+    const host = await hostCtx.newPage()
+    const guest = await guestCtx.newPage()
+
+    await host.goto(baseURL + game.playPath)
+    await expect(host.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+    await host.keyboard.press('Shift+Tab')
+    await button(host, 'Multiplayer').click()
+    await button(host, 'Host online').click()
+    const inviteInput = host.getByLabel('Invite link')
+    await expect(inviteInput).toBeVisible({ timeout: 15_000 })
+    const inviteHref = await inviteInput.inputValue()
+    await host.keyboard.press('Escape')
+    await expect(inviteInput).toBeHidden()
+
+    await guest.goto(inviteHref)
+    await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+    await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-net', 'connected', { timeout: 15_000 })
+    await expect(host.locator('canvas[data-sandbox]')).toHaveAttribute('data-peers', '1', { timeout: 15_000 })
+
+    // Mark the live page instance so any unexpected reload is caught immediately.
+    await guest.evaluate(() => {
+      ;(window as unknown as Record<string, boolean>).__irisNoReload = true
+    })
+
+    // Simulate a fresh deployment replacing hashed lazy chunks while the player is in-game.
+    const blockLazyChunks = (route: import('@playwright/test').Route) =>
+      route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not found' })
+    await guest.route('**/assets/SessionChat-*.js', blockLazyChunks)
+    await guest.route('**/assets/voice-engine-*.js', blockLazyChunks)
+    await guest.route('**/assets/SignIn-*.js', blockLazyChunks)
+
+    // Gesture unlock attempts lazy voice-engine import; pressing T attempts lazy SessionChat import.
+    await guest.locator('canvas[data-sandbox]').click()
+    await guest.keyboard.press('KeyT')
+
+    const chatDialog = guest.locator('dialog[open]')
+    await expect(chatDialog).toBeVisible({ timeout: 10_000 })
+    await expect(chatDialog.getByRole('alert')).toContainText('Chat unavailable', { timeout: 10_000 })
+
+    // Neither preload failure may reload the page or disconnect the player.
+    expect(await guest.evaluate(() => Boolean((window as unknown as Record<string, boolean>).__irisNoReload))).toBe(true)
+    await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-net', 'connected')
+    await expect(host.locator('canvas[data-sandbox]')).toHaveAttribute('data-peers', '1')
+
+    // Opening Shift+Tab -> Sign in with a stale SignIn chunk also stays non-destructive.
+    await guest.keyboard.press('Escape')
+    await expect(chatDialog).toBeHidden()
+    await guest.keyboard.press('Shift+Tab')
+    const overlayBar = guest.getByTestId('iris-overlay-bar')
+    await expect(overlayBar).toBeVisible()
+    await overlayBar.locator('button.profile').click()
+    const signInDialog = guest.locator('dialog[open]')
+    await expect(signInDialog.getByRole('alert')).toContainText('Couldn’t load sign-in', { timeout: 10_000 })
+    expect(await guest.evaluate(() => Boolean((window as unknown as Record<string, boolean>).__irisNoReload))).toBe(true)
+    await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-net', 'connected')
+    await expect(host.locator('canvas[data-sandbox]')).toHaveAttribute('data-peers', '1')
+
+    // Closing overlay and clearing the stale-chunk block lets the next T press recover cleanly.
+    await guest.keyboard.press('Escape')
+    await expect(signInDialog).toBeHidden()
+    if (await overlayBar.isVisible()) await guest.keyboard.press('Shift+Tab')
+    await expect(overlayBar).toBeHidden()
+    await guest.unroute('**/assets/SessionChat-*.js', blockLazyChunks)
+    await guest.unroute('**/assets/voice-engine-*.js', blockLazyChunks)
+    await guest.unroute('**/assets/SignIn-*.js', blockLazyChunks)
+
+    await guest.keyboard.press('KeyT')
+    await expect(chatField(guest)).toBeVisible({ timeout: 10_000 })
+    await chatField(guest).fill('still connected')
+    await guest.getByRole('button', { name: 'Send', exact: true }).click()
+    await host.keyboard.press('KeyT')
+    await expect(host.getByRole('log')).toContainText('still connected', { timeout: 10_000 })
+    expect(await guest.evaluate(() => Boolean((window as unknown as Record<string, boolean>).__irisNoReload))).toBe(true)
+  } finally {
+    await hostCtx.close()
+    await guestCtx.close()
+    await seed.close()
+  }
+})

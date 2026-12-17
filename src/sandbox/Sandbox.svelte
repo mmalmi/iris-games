@@ -1499,6 +1499,12 @@
         voiceEngine = engine
         return engine
       })
+      .catch(() => {
+        if (net === ownerNet) {
+          voiceError = 'Voice unavailable. Reload after your game if Iris Games updated.'
+        }
+        return undefined
+      })
       .finally(() => {
         voiceEngineLoading = undefined
       })
@@ -3092,8 +3098,32 @@
     return false
   }
 
+  function modifierRemapped(left: string, right: string) {
+    if (keyOverrides[left] || keyOverrides[right]) return true
+    for (const target of Object.values(keyOverrides)) {
+      if (target === left || target === right) return true
+    }
+    return false
+  }
+
+  function reconcileModifiers(e: KeyboardEvent | MouseEvent) {
+    const code = 'code' in e ? e.code : ''
+    if (!e.shiftKey && code !== 'ShiftLeft' && code !== 'ShiftRight' && !modifierRemapped('ShiftLeft', 'ShiftRight')) {
+      keysLo &= ~(1 << KEY_LO.ShiftLeft)
+    }
+    if (
+      !e.ctrlKey &&
+      code !== 'ControlLeft' &&
+      code !== 'ControlRight' &&
+      !modifierRemapped('ControlLeft', 'ControlRight')
+    ) {
+      keysLo &= ~(1 << KEY_LO.ControlLeft)
+    }
+  }
+
   function onKeyDown(e: KeyboardEvent) {
     if (minimized) return
+    reconcileModifiers(e)
     voiceEngine?.unlock()
     if (e.code === 'CapsLock') {
       if (e.repeat) return
@@ -3251,10 +3281,12 @@
       return
     }
     setKey(e.code, false)
+    reconcileModifiers(e)
   }
 
   function onMouseDown(e: MouseEvent) {
     if (paused || minimized || netModalOpen || showSessionIssue) return
+    reconcileModifiers(e)
     audio?.unlock()
     if (voiceEngine) voiceEngine.unlock()
     else if (inMultiplayer && voiceListen && !voiceEngineLoading) {
@@ -3287,6 +3319,7 @@
 
   function onMouseMove(e: MouseEvent) {
     if (paused || minimized || netModalOpen || showSessionIssue) return
+    reconcileModifiers(e)
     const rect = glCanvas.getBoundingClientRect()
     mouseX = e.clientX - rect.left
     mouseY = e.clientY - rect.top
@@ -5314,6 +5347,13 @@
         social?.openDirectMessage(pk)
       }}
     />
+  {:catch}
+    <dialog open aria-label="Player profile" class="modal">
+      <p role="alert">Couldn’t load profile. Reload after your game if Iris Games updated.</p>
+      <div class="modal-actions">
+        <button type="button" onclick={closePlayerProfile}>Close</button>
+      </div>
+    </dialog>
   {/await}
 {/if}
 

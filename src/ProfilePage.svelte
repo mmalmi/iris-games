@@ -593,6 +593,8 @@
               }}
               onCancel={() => (editing = false)}
             />
+          {:catch}
+            <p role="alert">Couldn’t load profile editor.</p>
           {/await}
         </div>
       {/if}

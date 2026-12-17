@@ -1326,8 +1326,10 @@ impl<'a> Room<'a> {
                             .endpoint
                             .send_datagram(peer.key, PORT, PORT, pkt.clone())
                             .await;
-                    } else {
-                        for packet in peer.codec.encode(&self.tag, reliable, channel, payload)? {
+                    } else if let Ok(packets) =
+                        peer.codec.encode(&self.tag, reliable, channel, payload)
+                    {
+                        for packet in packets {
                             // Datagram send is best effort. Reliable frames remain in the codec until ACK.
                             let _ = self
                                 .endpoint
@@ -1601,12 +1603,7 @@ impl<'a> Room<'a> {
                 self.remove(i).await?;
                 continue;
             }
-            let Ok(retries) = peer.codec.poll() else {
-                self.control(self.peers[i].key, LEAVE, &[]).await;
-                self.remove(i).await?;
-                continue;
-            };
-            for packet in retries {
+            for packet in peer.codec.poll() {
                 let _ = self
                     .endpoint
                     .send_datagram(peer.key, PORT, PORT, packet)

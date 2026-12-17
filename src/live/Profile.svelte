@@ -215,6 +215,8 @@
           allowGuestEdit={false}
         />
         {#if account}<button class="secondary wide signout" onclick={logout}>Sign out</button>{/if}
+      {:catch}
+        <p role="alert">Couldn’t load sign-in. Reload after your game if Iris Games updated.</p>
       {/await}
     {/if}
   {/if}

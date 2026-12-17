@@ -112,7 +112,7 @@ impl Codec {
         if self.seen.contains_key(&id) {
             return Some((ack, None));
         }
-        if self.incoming.len() >= 16 && !self.incoming.contains_key(&id) {
+        if self.incoming.len() >= 128 && !self.incoming.contains_key(&id) {
             return None;
         }
         let assembly = self.incoming.entry(id).or_insert_with(|| Assembly {
@@ -138,25 +138,25 @@ impl Codec {
         ))
     }
 
-    pub fn poll(&mut self) -> Result<Vec<Vec<u8>>> {
+    pub fn poll(&mut self) -> Vec<Vec<u8>> {
         self.seen
             .retain(|_, when| when.elapsed() < Duration::from_secs(30));
         self.incoming
-            .retain(|_, a| a.created.elapsed() < Duration::from_secs(10));
+            .retain(|_, a| a.created.elapsed() < Duration::from_secs(12));
         let mut retries = Vec::new();
-        for (when, attempts, packet) in self.pending.values_mut() {
+        self.pending.retain(|_, (when, attempts, packet)| {
             if when.elapsed() < RETRY {
-                continue;
+                return true;
             }
-            ensure!(
-                *attempts < MAX_TRIES,
-                "Reliable multiplayer delivery timed out."
-            );
+            if *attempts >= MAX_TRIES {
+                return false;
+            }
             *when = Instant::now();
             *attempts += 1;
             retries.push(packet.clone());
-        }
-        Ok(retries)
+            true
+        });
+        retries
     }
 }
 
@@ -185,5 +185,43 @@ mod tests {
         let mut malformed = chunks.last().unwrap().clone();
         malformed.extend_from_slice(&[0; 1]);
         assert!(receiver.accept(&malformed[17..]).is_none());
+    }
+
+    #[test]
+    fn expired_reliable_fragments_prune_without_failing_peer() {
+        let mut sender = Codec::default();
+        let chunks = sender.encode(&[9; 16], true, 1, b"hello").unwrap();
+        assert_eq!(chunks.len(), 1);
+        let expired = Instant::now() - RETRY - Duration::from_millis(50);
+        for (when, attempts, _) in sender.pending.values_mut() {
+            *when = expired;
+            *attempts = MAX_TRIES;
+        }
+        let retries = sender.poll();
+        assert!(retries.is_empty());
+        assert!(sender.pending.is_empty());
+    }
+
+    #[test]
+    fn receiver_handles_high_concurrency_fragment_bursts_like_web() {
+        let mut sender = Codec::default();
+        let mut receiver = Codec::default();
+        let tag = [5u8; 16];
+        let payload = vec![0x42u8; MTU + 64];
+        let mut second_halves = Vec::new();
+        for i in 0..32u8 {
+            let chunks = sender.encode(&tag, true, i, &payload).unwrap();
+            assert_eq!(chunks.len(), 2);
+            // Deliver only the first fragment of 32 concurrent messages (> old cap of 16).
+            let (_, completed) = receiver.accept(&chunks[0][17..]).unwrap();
+            assert!(completed.is_none());
+            second_halves.push((i, chunks[1].clone()));
+        }
+        assert_eq!(receiver.incoming.len(), 32);
+        for (channel, chunk) in second_halves {
+            let (_, completed) = receiver.accept(&chunk[17..]).unwrap();
+            assert_eq!(completed, Some((channel, payload.clone())));
+        }
+        assert!(receiver.incoming.is_empty());
     }
 }

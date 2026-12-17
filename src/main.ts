@@ -2,15 +2,14 @@ import { entryRoute } from './site-links'
 import './fonts.css'
 import { mount } from 'svelte'
 import Shell from './Shell.svelte'
+import { shouldReloadOnPreloadError } from './player-host'
 import { classifyRoute } from './router'
 
-// Recover once if a newer deployment replaced hashed dynamic chunks while this tab stayed open.
+// Recover once if a newer deployment replaced hashed dynamic chunks while browsing the store.
+// Never reload mid-game — let in-game lazy panels fall back cleanly without dropping sessions.
 window.addEventListener('vite:preloadError', (event) => {
   try {
-    const key = 'iris-games.chunk-reload'
-    const last = Number(sessionStorage.getItem(key) || '0')
-    if (Date.now() - last < 15_000) return
-    sessionStorage.setItem(key, String(Date.now()))
+    if (!shouldReloadOnPreloadError(sessionStorage)) return
     event.preventDefault()
     location.reload()
   } catch {

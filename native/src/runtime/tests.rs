@@ -364,3 +364,36 @@ fn quit_and_menu_flags_require_fresh_host_input() -> Result<()> {
     assert_eq!(final_flags, 1 | STEP_QUIT);
     Ok(())
 }
+
+#[test]
+fn suspended_step_preserves_elapsed_dt_for_next_step() -> Result<()> {
+    // Store each step's dt argument as f32 bits in scene[0] (offset 256).
+    // When input[0] != 0, burn enough fuel to yield once under Duration::ZERO.
+    let code = guest(
+        "",
+        r#"(local $count i32)
+           (i32.store (i32.const 256) (i32.reinterpret_f32 (local.get 0)))
+           (if (i32.load8_u (i32.const 128)) (then
+               (local.set $count (i32.const 5000000))
+               (loop $work (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))))"#,
+        "",
+    );
+    let mut game = run(&code)?;
+    let yielded = game.step_for(&[1; 128], 16.0, |_| vec![], Duration::ZERO)?;
+    assert_eq!(yielded.flags, 0);
+    assert!(game.is_stepping());
+
+    // Resume passes 30 ms of wall time; that dt must not be dropped.
+    let mut resume_dt_sum = 0.0f32;
+    while game.is_stepping() {
+        let frame = game.step(&[0; 128], 30.0, |_| vec![])?;
+        resume_dt_sum += 30.0;
+        if !game.is_stepping() {
+            assert_eq!(f32::from_bits(frame.scene[0]), 16.0);
+        }
+    }
+    let next = game.step(&[0; 128], 16.0, |_| vec![])?;
+    let expected = (resume_dt_sum + 16.0).min(100.0);
+    assert_eq!(f32::from_bits(next.scene[0]), expected);
+    Ok(())
+}
