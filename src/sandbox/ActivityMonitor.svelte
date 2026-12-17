@@ -89,8 +89,7 @@
     padding: 7px 10px;
     border-radius: 9px;
     border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(10, 12, 18, 0.72);
-    backdrop-filter: blur(8px);
+    background: rgba(10, 12, 18, 0.84);
     color: rgba(244, 246, 252, 0.92);
     font: 600 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-variant-numeric: tabular-nums;

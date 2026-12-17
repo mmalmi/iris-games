@@ -599,13 +599,12 @@
     min-height: 0;
     padding: 5px 10px;
     border-radius: 999px;
-    background: #10152a9e;
+    background: #10152ad6;
     border: 1px solid #ffffff1c;
     color: #d6dcf5;
     font: 550 12.5px/1.2 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
     white-space: nowrap;
-    backdrop-filter: blur(8px);
-    opacity: 0.66;
+    opacity: 0.72;
     cursor: pointer;
     pointer-events: auto;
     transition: opacity 160ms ease, border-color 160ms ease, background 160ms ease;
@@ -646,9 +645,8 @@
     padding: 6px 12px;
     border-radius: 999px;
     border: 1px solid #ffffff1c;
-    background: #10152acc;
+    background: #10152ae0;
     color: #e6ebff;
-    backdrop-filter: blur(10px);
     box-shadow: 0 8px 24px #0000003d;
     font: 500 13px/1.35 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
     white-space: normal;
@@ -768,9 +766,8 @@
   .overlay-toast {
     pointer-events: auto;
     border: 1px solid #ffffff26;
-    background: #10152ae0;
+    background: #10152aeb;
     color: white;
-    backdrop-filter: blur(12px);
     box-shadow: 0 8px 24px #0000004d;
     font: inherit;
   }

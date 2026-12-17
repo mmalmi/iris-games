@@ -1,4 +1,4 @@
-import { appAssetPath } from '../site-links'
+import { appAssetPath } from '../site-links.ts'
 import {
   DRAW_ALPHA_CUTOUT,
   DRAW_BYTES,
@@ -47,6 +47,7 @@ type GpuTex = {
   palTex?: WebGLTexture
   lastPal?: Uint8Array
   indexed?: boolean
+  packedIndexed?: boolean
   width: number
   height: number
   flags?: number
@@ -153,6 +154,25 @@ void main() {
   fragColor = texelFetch(uPal, ivec2(idx, 0), 0);
 }`
 
+// Four 8-bit palette indices packed per RGBA8 texel so WebGL uploads stay 4-byte aligned
+// and use native 32-bit GPU texture uploads (4x fewer texels for the driver to swizzle).
+const BLIT_INDEXED_PACKED_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform sampler2D uPal;
+out vec4 fragColor;
+void main() {
+  ivec2 sz = textureSize(uTex, 0);
+  int fullW = sz.x * 4;
+  int px = clamp(int(vUv.x * float(fullW)), 0, fullW - 1);
+  int py = clamp(int(vUv.y * float(sz.y)), 0, sz.y - 1);
+  vec4 p = texelFetch(uTex, ivec2(px >> 2, py), 0);
+  int lane = px & 3;
+  float r = lane == 0 ? p.r : lane == 1 ? p.g : lane == 2 ? p.b : p.a;
+  fragColor = texelFetch(uPal, ivec2(int(r * 255.0 + 0.5), 0), 0);
+}`
+
 const SKY_VS = `#version 300 es
 out vec2 vUv;
 void main() {
@@ -217,9 +237,22 @@ uniform int uFlags;
 out vec4 fragColor;
 
 void main() {
-  vec4 tex = (uFlags & 8) != 0
-    ? texelFetch(uPal, ivec2(int(texture(uTex, vUv).r * 255.0 + 0.5), 0), 0)
-    : texture(uTex, vUv);
+  vec4 tex;
+  if ((uFlags & 16) != 0) {
+    ivec2 sz = textureSize(uTex, 0);
+    int fullW = sz.x * 4;
+    vec2 uv = clamp(vUv, 0.0, 0.999999);
+    int px = clamp(int(uv.x * float(fullW)), 0, fullW - 1);
+    int py = clamp(int(uv.y * float(sz.y)), 0, sz.y - 1);
+    vec4 p = texelFetch(uTex, ivec2(px >> 2, py), 0);
+    int lane = px & 3;
+    float r = lane == 0 ? p.r : lane == 1 ? p.g : lane == 2 ? p.b : p.a;
+    tex = texelFetch(uPal, ivec2(int(r * 255.0 + 0.5), 0), 0);
+  } else if ((uFlags & 8) != 0) {
+    tex = texelFetch(uPal, ivec2(int(texture(uTex, vUv).r * 255.0 + 0.5), 0), 0);
+  } else {
+    tex = texture(uTex, vUv);
+  }
   vec4 base = tex * vColor * uTint;
   if ((uFlags & 1) != 0 && base.a < 0.45) discard;
 
@@ -330,7 +363,7 @@ export class SandboxAudio {
       this.master.connect(this.ctx.destination)
       this.pcmWorkletState = 'idle'
     }
-    if (this.ctx.state === 'suspended') void this.ctx.resume()
+    if (this.ctx.state === 'suspended') void this.ctx.resume().catch(() => {})
     return this.ctx
   }
 
@@ -346,7 +379,7 @@ export class SandboxAudio {
       this.ensure()
       return
     }
-    if (this.ctx) void this.ctx.suspend()
+    if (this.ctx) void this.ctx.suspend().catch(() => {})
   }
 
   capture() {
@@ -371,7 +404,7 @@ export class SandboxAudio {
     const ctx = this.ctx
     if (!ctx || !this.master) return
     if (ctx.state === 'suspended') {
-      void ctx.resume()
+      void ctx.resume().catch(() => {})
       return
     }
     if (ctx.state !== 'running') return
@@ -427,7 +460,7 @@ export class SandboxAudio {
     const ctx = this.ctx
     if (!ctx || !this.master) return
     if (ctx.state === 'suspended') {
-      void ctx.resume()
+      void ctx.resume().catch(() => {})
       return
     }
     if (ctx.state !== 'running') return
@@ -469,7 +502,7 @@ export class SandboxAudio {
     this.pcmNode?.disconnect()
     this.pcmNode = undefined
     this.pcmWorkletState = 'idle'
-    void this.ctx?.close()
+    void this.ctx?.close().catch(() => {})
     this.ctx = this.master = this.noiseBuf = undefined
   }
 }
@@ -480,6 +513,7 @@ export class SandboxRenderer {
   private hud: CanvasRenderingContext2D
   private nativeFillText: CanvasRenderingContext2D['fillText']
   private hudDirty = false
+  private hudHidden = false
   private lastHudOps: HudCommand[] = []
   private lastHudW = 0
   private lastHudH = 0
@@ -488,6 +522,7 @@ export class SandboxRenderer {
   private skyProg!: WebGLProgram
   private blitProg!: WebGLProgram
   private blitIndexedProg!: WebGLProgram
+  private blitIndexedPackedProg!: WebGLProgram
   private meshProg!: WebGLProgram
   private skyVao!: WebGLVertexArrayObject
   private meshes = new Map<number, GpuMesh>()
@@ -506,7 +541,8 @@ export class SandboxRenderer {
   private uFogColor!: WebGLUniformLocation
   private uFogRange!: WebGLUniformLocation
   private uFlags!: WebGLUniformLocation
-  private glStateMode: 'none' | 'blit' | 'blit-indexed' | 'scene' = 'none'
+  private glStateMode: 'none' | 'blit' | 'blit-indexed' | 'blit-indexed-packed' | 'scene' = 'none'
+  private unpackAlignment = 4
   private boundTex: WebGLTexture | null = null
   private boundPalTex: WebGLTexture | null = null
   private lastViewportW = 0
@@ -525,6 +561,15 @@ export class SandboxRenderer {
     this.glCanvas = glCanvas
     this.hud = hud
     this.nativeFillText = hud.fillText
+    hudCanvas.style.display = 'none'
+    this.hudHidden = true
+  }
+
+  private setUnpackAlignment(gl: WebGL2RenderingContext, align: 1 | 4) {
+    if (this.unpackAlignment !== align) {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, align)
+      this.unpackAlignment = align
+    }
   }
 
   private ensureGl(antialias: boolean): WebGL2RenderingContext {
@@ -541,6 +586,7 @@ export class SandboxRenderer {
     this.skyProg = compileProgram(gl, SKY_VS, SKY_FS)
     this.blitProg = compileProgram(gl, BLIT_VS, BLIT_FS)
     this.blitIndexedProg = compileProgram(gl, BLIT_VS, BLIT_INDEXED_FS)
+    this.blitIndexedPackedProg = compileProgram(gl, BLIT_VS, BLIT_INDEXED_PACKED_FS)
     this.meshProg = compileProgram(gl, MESH_VS, MESH_FS)
     this.skyVao = gl.createVertexArray()!
 
@@ -564,9 +610,12 @@ export class SandboxRenderer {
     gl.useProgram(this.blitIndexedProg)
     gl.uniform1i(gl.getUniformLocation(this.blitIndexedProg, 'uTex'), 0)
     gl.uniform1i(gl.getUniformLocation(this.blitIndexedProg, 'uPal'), 1)
+    gl.useProgram(this.blitIndexedPackedProg)
+    gl.uniform1i(gl.getUniformLocation(this.blitIndexedPackedProg, 'uTex'), 0)
+    gl.uniform1i(gl.getUniformLocation(this.blitIndexedPackedProg, 'uPal'), 1)
     gl.useProgram(null)
 
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+    this.unpackAlignment = 4
 
     // Slot 0: solid white fallback texture.
     const white = new Uint8Array([255, 255, 255, 255])
@@ -613,6 +662,7 @@ export class SandboxRenderer {
     gl.activeTexture(gl.TEXTURE0)
     gl.bindTexture(gl.TEXTURE_2D, tex)
     this.boundTex = tex
+    this.setUnpackAlignment(gl, 4)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
@@ -634,11 +684,15 @@ export class SandboxRenderer {
     const existing = this.textures.get(slot)
     const indexed = (flags & TEX_INDEXED) !== 0
     const mipmap = (flags & TEX_MIPMAP) !== 0
+    const repeat = (flags & TEX_REPEAT) !== 0
+    const nearest = (flags & TEX_NEAREST) !== 0
+    const packedIndexed = indexed && !mipmap && !repeat && nearest && (width & 3) === 0
     if (
       existing &&
       existing.width === width &&
       existing.height === height &&
       existing.flags === flags &&
+      Boolean(existing.packedIndexed) === packedIndexed &&
       !mipmap &&
       (!indexed || Boolean(existing.palTex))
     ) {
@@ -650,7 +704,13 @@ export class SandboxRenderer {
       if (indexed) {
         const pal = rgba.subarray(0, 1024)
         const indices = rgba.subarray(1024, 1024 + width * height)
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, indices)
+        if (packedIndexed) {
+          this.setUnpackAlignment(gl, 4)
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width >> 2, height, gl.RGBA, gl.UNSIGNED_BYTE, indices)
+        } else {
+          this.setUnpackAlignment(gl, (width & 3) === 0 ? 4 : 1)
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, indices)
+        }
         if (!existing.lastPal || !palettesEqual(existing.lastPal, pal)) {
           existing.lastPal ??= new Uint8Array(1024)
           existing.lastPal.set(pal)
@@ -659,10 +719,12 @@ export class SandboxRenderer {
             gl.bindTexture(gl.TEXTURE_2D, existing.palTex!)
             this.boundPalTex = existing.palTex!
           }
+          this.setUnpackAlignment(gl, 4)
           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, pal)
           gl.activeTexture(gl.TEXTURE0)
         }
       } else {
+        this.setUnpackAlignment(gl, 4)
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba)
       }
       if (neededByHudSprite) existing.usedAsHudSprite = true
@@ -694,25 +756,43 @@ export class SandboxRenderer {
     if (indexed) {
       const pal = rgba.subarray(0, 1024)
       const indices = rgba.subarray(1024, 1024 + width * height)
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, indices)
+      if (packedIndexed) {
+        this.setUnpackAlignment(gl, 4)
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width >> 2, height)
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width >> 2, height, gl.RGBA, gl.UNSIGNED_BYTE, indices)
+      } else {
+        this.setUnpackAlignment(gl, (width & 3) === 0 ? 4 : 1)
+        if (!mipmap) {
+          gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R8, width, height)
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, indices)
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, indices)
+        }
+      }
       palTex = gl.createTexture()!
       lastPal = new Uint8Array(1024)
       lastPal.set(pal)
       gl.activeTexture(gl.TEXTURE1)
       gl.bindTexture(gl.TEXTURE_2D, palTex)
       this.boundPalTex = palTex
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, pal)
+      this.setUnpackAlignment(gl, 4)
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 256, 1)
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, pal)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
       gl.activeTexture(gl.TEXTURE0)
     } else {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba)
+      this.setUnpackAlignment(gl, 4)
+      if (!mipmap) {
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height)
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba)
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba)
+      }
     }
 
-    const nearest = (flags & TEX_NEAREST) !== 0
-    const repeat = (flags & TEX_REPEAT) !== 0
     const wrap = repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap)
@@ -734,6 +814,7 @@ export class SandboxRenderer {
       palTex,
       lastPal,
       indexed,
+      packedIndexed,
       width,
       height,
       flags,
@@ -835,16 +916,31 @@ export class SandboxRenderer {
   }
 
   private drawScreenBlit(gl: WebGL2RenderingContext, tex: GpuTex) {
-    const mode = tex.indexed && tex.palTex ? 'blit-indexed' : 'blit'
+    const mode =
+      tex.indexed && tex.palTex
+        ? tex.packedIndexed
+          ? 'blit-indexed-packed'
+          : 'blit-indexed'
+        : 'blit'
     if (this.glStateMode !== mode) {
-      if (this.glStateMode !== 'blit' && this.glStateMode !== 'blit-indexed') {
+      if (
+        this.glStateMode !== 'blit' &&
+        this.glStateMode !== 'blit-indexed' &&
+        this.glStateMode !== 'blit-indexed-packed'
+      ) {
         gl.disable(gl.DEPTH_TEST)
         gl.disable(gl.CULL_FACE)
         gl.disable(gl.BLEND)
         gl.depthMask(false)
         gl.bindVertexArray(this.skyVao)
       }
-      gl.useProgram(mode === 'blit-indexed' ? this.blitIndexedProg : this.blitProg)
+      gl.useProgram(
+        mode === 'blit-indexed-packed'
+          ? this.blitIndexedPackedProg
+          : mode === 'blit-indexed'
+            ? this.blitIndexedProg
+            : this.blitProg,
+      )
       this.glStateMode = mode
     }
     if (this.boundTex !== tex.glTex) {
@@ -852,7 +948,7 @@ export class SandboxRenderer {
       gl.bindTexture(gl.TEXTURE_2D, tex.glTex)
       this.boundTex = tex.glTex
     }
-    if (mode === 'blit-indexed' && this.boundPalTex !== tex.palTex!) {
+    if (mode !== 'blit' && this.boundPalTex !== tex.palTex!) {
       gl.activeTexture(gl.TEXTURE1)
       gl.bindTexture(gl.TEXTURE_2D, tex.palTex!)
       this.boundPalTex = tex.palTex!
@@ -1030,7 +1126,12 @@ export class SandboxRenderer {
           gl.cullFace(gl.BACK)
         }
 
-        const shaderFlags = (cutout ? 1 : 0) | (unlit ? 2 : 0) | (fogOn && pass !== 'overlay' ? 4 : 0) | (indexed ? 8 : 0)
+        const shaderFlags =
+          (cutout ? 1 : 0) |
+          (unlit ? 2 : 0) |
+          (fogOn && pass !== 'overlay' ? 4 : 0) |
+          (indexed ? 8 : 0) |
+          (indexed && tex.packedIndexed ? 16 : 0)
         gl.uniform1i(this.uFlags, shaderFlags)
         gl.uniform4fv(this.uTint, unpackRgba(tint || 0xffffffff))
         gl.uniformMatrix4fv(this.uModel, false, modelMat)
@@ -1061,11 +1162,12 @@ export class SandboxRenderer {
     names: ReadonlyMap<number, string> | undefined,
     updatedTexIds: Set<number> | null,
   ): boolean {
+    if (!ops.length) return this.hudDirty || !this.hudHidden
     const ctx = this.hud
+    if (this.hudHidden) return true
     const pw = Math.max(1, Math.round(width * dpr))
     const ph = Math.max(1, Math.round(height * dpr))
     if (ctx.canvas.width !== pw || ctx.canvas.height !== ph) return true
-    if (!ops.length) return this.hudDirty
     if (ctx.fillText !== this.nativeFillText) return true
     if (
       width !== this.lastHudW ||
@@ -1086,6 +1188,23 @@ export class SandboxRenderer {
 
   private drawHud(ops: HudCommand[], width: number, height: number, dpr: number, names?: ReadonlyMap<number, string>) {
     const ctx = this.hud
+    if (!ops.length) {
+      this.lastHudOps = []
+      if (this.hudDirty) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx.clearRect(0, 0, width, height)
+        this.hudDirty = false
+      }
+      if (!this.hudHidden) {
+        ctx.canvas.style.display = 'none'
+        this.hudHidden = true
+      }
+      return
+    }
+    if (this.hudHidden) {
+      ctx.canvas.style.display = ''
+      this.hudHidden = false
+    }
     const pw = Math.max(1, Math.round(width * dpr))
     const ph = Math.max(1, Math.round(height * dpr))
     const resized = ctx.canvas.width !== pw || ctx.canvas.height !== ph
@@ -1098,15 +1217,6 @@ export class SandboxRenderer {
     this.lastHudH = height
     this.lastHudDpr = dpr
     this.lastHudNames = names
-    if (!ops.length) {
-      this.lastHudOps = []
-      if (this.hudDirty) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-        ctx.clearRect(0, 0, width, height)
-        this.hudDirty = false
-      }
-      return
-    }
     this.lastHudOps = ops
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, width, height)
@@ -1180,6 +1290,7 @@ export class SandboxRenderer {
     gl.deleteProgram(this.skyProg)
     gl.deleteProgram(this.blitProg)
     gl.deleteProgram(this.blitIndexedProg)
+    gl.deleteProgram(this.blitIndexedPackedProg)
     gl.deleteProgram(this.meshProg)
     this.gl = null
     this.boundTex = null

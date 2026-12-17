@@ -387,7 +387,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     encoder = undefined
     const ctx = micCtx
     micCtx = undefined
-    void ctx?.close()
+    void ctx?.close().catch(() => {})
     if (releaseHardware) {
       releaseMic('voice')
     }
@@ -420,7 +420,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     playCtx = undefined
     if (ctx) {
       ctx.onstatechange = null
-      void ctx.close()
+      void ctx.close().catch(() => {})
     }
   }
 

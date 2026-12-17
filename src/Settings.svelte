@@ -265,7 +265,7 @@
           src.disconnect()
         } catch {}
         for (const t of stream.getTracks()) t.stop()
-        void ctx.close()
+        void ctx.close().catch(() => {})
       }
     } catch (err) {
       micTesting = false

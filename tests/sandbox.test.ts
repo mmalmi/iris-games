@@ -2299,4 +2299,58 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       client.close()
     }
   })
+
+  it('handles Firefox AudioContext resume rejection on dispose and keeps backdrop-filter off in-game overlays', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { SandboxAudio } = await import('../src/sandbox/renderer.ts')
+
+    let unhandled: unknown = null
+    const onUnhandled = (err: unknown) => {
+      unhandled = err
+    }
+    process.on('unhandledRejection', onUnhandled)
+    const prevAudioContext = (globalThis as Record<string, unknown>).AudioContext
+    let rejectResume: ((err: Error) => void) | undefined
+    class FakeAudioContext {
+      state = 'suspended'
+      destination = {}
+      createGain() {
+        return { gain: { value: 1 }, connect() {}, disconnect() {} }
+      }
+      resume() {
+        return new Promise<void>((_, reject) => {
+          rejectResume = reject
+        })
+      }
+      suspend() {
+        return Promise.reject(new DOMException('Closed before suspend completed', 'InvalidStateError'))
+      }
+      close() {
+        this.state = 'closed'
+        rejectResume?.(new DOMException('Closed before resume completed', 'InvalidStateError'))
+        return Promise.resolve()
+      }
+    }
+    ;(globalThis as Record<string, unknown>).AudioContext = FakeAudioContext
+    try {
+      const audio = new SandboxAudio()
+      audio.unlock()
+      audio.setEnabled(false)
+      audio.dispose()
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(unhandled, null, 'AudioContext resume/suspend/close rejections must be caught')
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      ;(globalThis as Record<string, unknown>).AudioContext = prevAudioContext
+    }
+
+    for (const rel of ['src/OverlayAlerts.svelte', 'src/sandbox/ActivityMonitor.svelte']) {
+      const css = readFileSync(new URL('../' + rel, import.meta.url), 'utf8')
+      assert.equal(
+        /backdrop-filter\s*:\s*blur\(/i.test(css),
+        false,
+        `${rel} must not use backdrop-filter: blur() over live WebGL canvases`,
+      )
+    }
+  })
 })

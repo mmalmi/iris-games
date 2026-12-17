@@ -3505,9 +3505,11 @@
   function onMouseMove(e: MouseEvent) {
     if (paused || minimized || netModalOpen || showSessionIssue) return
     reconcileModifiers(e)
-    const rect = glCanvas.getBoundingClientRect()
-    mouseX = e.clientX - rect.left
-    mouseY = e.clientY - rect.top
+    if (!pointerLocked) {
+      const rect = glCanvas.getBoundingClientRect()
+      mouseX = e.clientX - rect.left
+      mouseY = e.clientY - rect.top
+    }
     if (pointerLocked || mouseHeld & 1) {
       mouseDx += e.movementX
       mouseDy += e.movementY

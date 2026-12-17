@@ -143,7 +143,7 @@ export function createAudioMixerTap(
     encoder = undefined
     const ctx = context
     context = undefined
-    void ctx?.close()
+    void ctx?.close().catch(() => {})
   }
 
   function close() {
@@ -257,7 +257,7 @@ export function gameAudio() {
   function mute() {
     if (decoder && decoder.state !== 'closed') decoder.close()
     decoder = undefined
-    void context?.close()
+    void context?.close().catch(() => {})
     context = undefined
     next = 0
   }
