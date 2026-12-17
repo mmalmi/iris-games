@@ -452,6 +452,7 @@ unsafe extern "C" fn iris_voice_dsp_process(
     }
     let comp = unsafe { &mut *dsp };
     comp.set_enabled(enabled);
+    comp.set_noise_suppression(enabled);
     let slice = unsafe { std::slice::from_raw_parts_mut(samples, len as usize) };
     let stats = comp.process_in_place(slice);
     if !input_rms.is_null() {

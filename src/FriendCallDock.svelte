@@ -323,7 +323,7 @@
             title={micMode === 'ptt' ? 'Switch to Voice activity mic' : 'Switch to Push to talk'}
             onclick={() => setMicMode(micMode === 'ptt' ? 'open' : 'ptt')}
           >
-            <StableLabel active={micMode === 'ptt' ? 'Hold V' : 'Voice auto'} states={['Hold V', 'Voice auto']} />
+            <StableLabel active={micMode === 'ptt' ? 'Push to talk' : 'Voice auto'} states={['Push to talk', 'Voice auto']} />
           </button>
         {/if}
         <button

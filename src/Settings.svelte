@@ -988,16 +988,16 @@
       <SettingsGroupItem>
         <label class="row toggle-row">
           <span class="row-copy">
-            <strong>Voice compressor</strong>
+            <strong>Voice cleanup</strong>
             <span class="sub">
-              Automatically boosts quiet speech and softens loud peaks without amplifying background noise.
+              Reduces background noise, boosts quiet speech, and softens loud peaks.
             </span>
           </span>
           <span class="switch">
             <input
               type="checkbox"
               role="switch"
-              aria-label="Voice compressor"
+              aria-label="Voice cleanup"
               data-testid="settings-voice-compressor"
               checked={voiceCompressorEnabled}
               onchange={toggleVoiceCompressor}

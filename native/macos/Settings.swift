@@ -361,7 +361,7 @@ struct SettingsView: View {
             Text("Voice activity (auto)").tag("open")
           }
           Toggle(
-            "Voice compressor",
+            "Voice cleanup",
             isOn: Binding(
               get: { settings.prefs.voice_compressor },
               set: { _ in settings.update("voice_compressor") }))
@@ -399,7 +399,7 @@ struct SettingsView: View {
           Text("Voice & mic")
         } footer: {
           Text(
-            "Private to current players in your game. Voice activity transmits continuously when speech is detected. Voice compressor boosts quiet speech and softens loud peaks."
+            "Private to current players in your game. Voice activity transmits continuously when speech is detected. Voice cleanup reduces background noise, boosts quiet speech, and softens loud peaks."
           )
         }
       }.formStyle(.grouped).toggleStyle(.switch)

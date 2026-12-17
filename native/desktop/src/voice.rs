@@ -120,6 +120,7 @@ impl SharedState {
 
     fn process_frame(&mut self, frame: &mut [f32], compressor: &mut VoiceCompressor, now: Instant) -> bool {
         compressor.set_enabled(self.voice_compressor);
+        compressor.set_noise_suppression(self.voice_compressor);
         let stats = compressor.process_in_place(frame);
         let rms = stats.input_rms;
         let meter_rms = if self.voice_compressor && stats.voice_active {

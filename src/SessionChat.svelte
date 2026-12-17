@@ -223,7 +223,7 @@
           : 'Continuous Voice activity — click for Push to talk (hold V)'}
         onclick={onToggleMicMode}
       >
-        <StableLabel active={micMode === 'ptt' ? 'Hold V' : 'Voice auto'} states={['Hold V', 'Voice auto']} />
+        <StableLabel active={micMode === 'ptt' ? 'Push to talk' : 'Voice auto'} states={['Push to talk', 'Voice auto']} />
       </button>
     {/if}
   </div>

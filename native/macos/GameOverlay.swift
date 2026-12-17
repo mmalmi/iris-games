@@ -355,7 +355,7 @@ struct SessionChatView: View {
           Button {
             settings.update("mic_mode")
           } label: {
-            Text(settings.prefs.mic_mode == "ptt" ? "Hold V" : "Voice auto")
+            Text(settings.prefs.mic_mode == "ptt" ? "Push to talk" : "Voice auto")
               .font(.system(size: 12, weight: .semibold))
               .padding(.horizontal, 10).padding(.vertical, 6)
           }
@@ -598,7 +598,7 @@ struct GameOverlay: View {
               Button {
                 settings.update("mic_mode")
               } label: {
-                Text(settings.prefs.mic_mode == "open" ? "Voice auto" : "Hold V")
+                Text(settings.prefs.mic_mode == "open" ? "Voice auto" : "Push to talk")
                   .font(.system(size: 12, weight: .bold, design: .rounded))
                   .padding(.horizontal, 10)
                   .frame(height: 36)

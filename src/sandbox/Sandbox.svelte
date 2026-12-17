@@ -4454,7 +4454,7 @@
             : 'Continuous Voice activity — click for Push to talk (hold V)'}
           onclick={toggleSessionMicMode}
         >
-          <span class="util-label"><CopyLabel copied={micMode !== 'ptt'} label="Hold V" copiedLabel="Voice auto" /></span>
+          <span class="util-label"><CopyLabel copied={micMode !== 'ptt'} label="Push to talk" copiedLabel="Voice auto" /></span>
         </button>
         {#if voiceError}
           <span class="overlay-voice-err" role="alert" data-testid="overlay-voice-error">{voiceError}</span>

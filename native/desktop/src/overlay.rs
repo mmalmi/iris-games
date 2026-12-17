@@ -707,7 +707,7 @@ impl Painter<'_, '_> {
             if prefs.mic_mode == "open" {
                 "Voice auto"
             } else {
-                "Hold V"
+                "Push to talk"
             },
             "",
             false,

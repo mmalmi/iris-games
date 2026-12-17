@@ -197,7 +197,7 @@ fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
         (
             Hit::VoiceCompressor,
             [right_col, 398., width - right_col, 36.],
-            "Voice compressor",
+            "Voice cleanup",
         ),
     ];
     if prefs.profiles.len() > 1 || (prefs.account().is_none() && !prefs.profiles.is_empty()) {
@@ -605,7 +605,7 @@ impl Layout {
                     | Hit::AutoMuteOvermuted
                     | Hit::VoiceSpeak
                     | Hit::VoiceCompressor => 52.,
-                    Hit::MicMode => 92.,
+                    Hit::MicMode => 106.,
                     Hit::CycleMic => width * 0.58,
                     _ => 18.,
                 };
@@ -655,15 +655,15 @@ impl Layout {
                         let mode_label = if prefs.mic_mode == "open" {
                             "Voice auto"
                         } else {
-                            "Hold V"
+                            "Push to talk"
                         };
                         p.text(
-                            right_x - 86.,
+                            right_x - 98.,
                             t + (height - 17.) / 2.,
                             14.,
                             MINT,
                             mode_label,
-                            78.,
+                            92.,
                         );
                     }
                     Hit::CycleMic => {
