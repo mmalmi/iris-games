@@ -183,6 +183,24 @@
       "spam-6"
     ]
   },
+  "featured": {
+    "hot": [
+      { "name": "No banner" },
+      { "name": "First Light", "hero": "a" },
+      { "name": "FIRST-LIGHT!", "hero": "b" },
+      { "name": "Orbit", "hero": "c" },
+      { "name": "Pond", "hero": "d" },
+      { "name": "Summit", "hero": "e" },
+      { "name": "Horizon", "hero": "f" }
+    ],
+    "cases": [
+      { "now": 0, "expected": ["First Light", "Orbit", "Pond"] },
+      { "now": 86399, "expected": ["First Light", "Orbit", "Pond"] },
+      { "now": 86400, "expected": ["First Light", "Orbit", "Summit"] },
+      { "now": 172800, "expected": ["First Light", "Orbit", "Horizon"] },
+      { "now": 259200, "expected": ["First Light", "Orbit", "Pond"] }
+    ]
+  },
   "popularityLift": [
     { "likes": 0, "expected": 0.0 },
     { "likes": 1, "expected": 1.6 },

@@ -55,6 +55,7 @@
     coverStyle,
     mergeStoreGames,
     parseStoreSort,
+    selectFeaturedGames,
     sortStoreGames,
     type StoreGame,
     type StoreSort,
@@ -627,9 +628,9 @@
       window.removeEventListener('pageshow', onReturn)
     }
   })
-  let index = 0,
-    query = '',
-    savedOnly = false
+  let selectedHeroKey = ''
+  let query = ''
+  let savedOnly = false
   const sortKey = 'iris-games.sort.v1'
   let sort: StoreSort = 'for-you'
   try {
@@ -708,19 +709,21 @@
     inviteOverride && !baseChoices.some((c) => c.link === inviteOverride!.link)
       ? [inviteOverride, ...baseChoices]
       : baseChoices
-  $: heroGames = allGames.filter((g) => Boolean(g.hero))
-  $: hero = heroGames.length ? heroGames[index % heroGames.length] : allGames[0]
-  $: heroLink = hero
-    ? (baseChoices.find((c) => c.name === hero.name)?.link ??
-      baseChoices[0]?.link ??
-      new URL(gameLibrary, location.href).href)
-    : new URL(gameLibrary, location.href).href
+  $: ranking = {
+    shelfAuthor: shelf.author,
+    relationship: (author: string) => relationshipFor($publisherDirectory, author),
+    likesFor: (key: string) => $gameLikes.byKey.get(key)?.count ?? 0,
+  }
+  $: hotGames = sortStoreGames(allGames, { ...ranking, sort: 'hot' })
+  $: heroGames = selectFeaturedGames(hotGames)
+  $: heroIndex = Math.max(0, heroGames.findIndex((g) => g.key === selectedHeroKey))
+  $: hero = heroGames[heroIndex] ?? allGames[0]
   $: activeSocialTarget =
     inviteOverride ??
     (view === 'listing' && activeListingGame
       ? { name: activeListingGame.name, link: new URL(activeListingGame.url, location.href).href }
       : hero
-        ? { name: hero.name, link: heroLink }
+        ? { name: hero.name, link: new URL(hero.url, location.href).href }
         : { name: 'Iris Games', link: new URL(gameLibrary, location.href).href })
   let stopWatchingGameLikes: (() => void) | undefined
   let watchedLikesKey = ''
@@ -739,15 +742,15 @@
     stopWatchingGameLikes = undefined
     watchedLikesKey = ''
   }
-  $: sortedGames = sortStoreGames(allGames, {
-    sort,
-    shelfAuthor: shelf.author,
-    relationship: (author) => relationshipFor($publisherDirectory, author),
-    playtimeFor: (key) => $gamePersonal.history[key],
-    personalScoreFor: (key) => $gamePersonal.scores.get(key),
-    likesFor: (key) => $gameLikes.byKey.get(key)?.count ?? 0,
-    query,
-  })
+  $: sortedGames = sort === 'hot' && !query.trim()
+    ? hotGames
+    : sortStoreGames(allGames, {
+        ...ranking,
+        sort,
+        playtimeFor: (key) => $gamePersonal.history[key],
+        personalScoreFor: (key) => $gamePersonal.scores.get(key),
+        query,
+      })
   $: filtered = sortedGames.filter(
     (g) =>
       (!savedOnly || saved.includes(g.url)) &&
@@ -1037,13 +1040,13 @@
     <section class="hero" aria-label="Featured games" aria-roledescription="carousel">
       <SwipeCarousel
         items={heroGames}
-        index={heroGames.length ? index % heroGames.length : 0}
+        index={heroIndex}
         keyOf={(g) => g.key}
         testId="featured-carousel"
         class="hero-carousel"
         slideClass="hero-slide"
         keyboardNav
-        onIndexChange={(next) => (index = next)}
+        onIndexChange={(next) => (selectedHeroKey = heroGames[next].key)}
       >
         {#snippet slide(entry)}
           {@const item = entry.item}
@@ -1666,7 +1669,7 @@
     pointer-events: none;
     background:
       linear-gradient(0deg, #07091b5c, transparent 25%),
-      linear-gradient(90deg, #090b21eb, #0c102598 34%, transparent 65%);
+      linear-gradient(90deg, #090b21f5, #0c1025c4 34%, transparent 65%);
   }
   .hero-link {
     position: absolute;
@@ -1708,20 +1711,30 @@
     letter-spacing: 0.14em;
     font-weight: 670;
   }
-  h2 {
+  .copy h2,
+  .copy p {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+  .copy h2 {
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
     font-size: clamp(52px, 5.6vw, 78px);
     font-weight: 710;
     line-height: 1.04;
     letter-spacing: -0.055em;
     margin: 15px 0 13px;
-    text-wrap: balance;
   }
   .copy p {
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
     color: #e0e1ef;
-    max-width: 330px;
+    max-width: 400px;
     font-size: clamp(17px, 1.55vw, 20px);
     line-height: 1.4;
-    text-wrap: balance;
   }
   .cta {
     margin-top: 30px;
@@ -2187,8 +2200,8 @@
     .hero :global(.hero-slide):before {
       background:
         linear-gradient(0deg, #07091b5c, transparent 25%),
-        linear-gradient(0deg, #0b0e22 16%, #0b0e22c2 35%, transparent 75%),
-        linear-gradient(50deg, #0b0e22b0, transparent 65%);
+        linear-gradient(0deg, #0b0e22 16%, #0b0e22ce 42%, transparent 83%),
+        linear-gradient(50deg, #0b0e22cc, transparent 80%);
     }
     .copy {
       margin: 0 0 22px 6%;
@@ -2227,7 +2240,7 @@
     .dot.current:after {
       width: 13px;
     }
-    h2 {
+    .copy h2 {
       font-size: 44px;
       margin: 9px 0;
     }

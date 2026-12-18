@@ -440,6 +440,7 @@ pub async fn resolve(
     discovery_dir: &Path,
 ) -> Result<Value> {
     let untargeted_store = !a.play && a.author.is_none() && a.name.is_none() && a.pin.is_none();
+    let now = Timestamp::now().as_secs();
     let mut games = if a.pin.is_some() {
         vec![]
     } else if untargeted_store {
@@ -449,7 +450,6 @@ pub async fn resolve(
         );
         found.retain(|g| social_filter.is_store_author_allowed(g.event.pubkey));
         let like_counts = discover_like_counts(r, &found, &social_filter).await;
-        let now = Timestamp::now().as_secs();
         let mut ranked = social::diversify_by_publisher(
             found,
             |g| g.event.pubkey.to_hex(),
@@ -474,7 +474,18 @@ pub async fn resolve(
         discover(r, &a).await
     };
     if !a.play {
-        let art = games.iter().map(|g| cover(&g.event.tags)).collect();
+        let art: Vec<_> = games.iter().map(|g| cover(&g.event.tags)).collect();
+        let featured = if untargeted_store {
+            social::featured_indices(
+                games
+                    .iter()
+                    .zip(&art)
+                    .map(|(g, img)| (g.title(), img.is_some())),
+                now,
+            )
+        } else {
+            Vec::new()
+        };
         let profiles = crate::names::profiles(
             r,
             games
@@ -483,7 +494,7 @@ pub async fn resolve(
                 .chain(a.author)
                 .collect(),
         );
-        let (names, covers) = tokio::join!(profiles, crate::covers::load(r, art));
+        let (names, covers) = tokio::join!(profiles, crate::covers::load(r, art, &featured));
         let title = if a.name.is_some() {
             "Game details"
         } else if let Some(key) = a.author {

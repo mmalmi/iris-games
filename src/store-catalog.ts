@@ -187,6 +187,28 @@ export function normalizeGameTitle(title: string): string {
     .trim()
 }
 
+// Start with the unfiltered, publisher-diversified Hot order. Grow the carousel
+// slowly with the catalog and let every remaining title take a turn at discovery.
+export function selectFeaturedGames<T extends Pick<StoreGame, 'name' | 'hero'>>(
+  hot: readonly T[],
+  now = Math.floor(Date.now() / 1_000),
+): T[] {
+  const titles = new Set<string>()
+  const candidates = hot.filter((game) => {
+    if (!game.hero) return false
+    const title = normalizeGameTitle(game.name) || game.name
+    if (titles.has(title)) return false
+    titles.add(title)
+    return true
+  })
+  if (candidates.length <= 2) return candidates
+  const count = Math.min(5, Math.ceil(Math.sqrt(candidates.length)))
+  const picks = candidates.slice(0, count - 1)
+  const day = Math.floor(now / DAY)
+  picks.push(candidates[picks.length + (day % (candidates.length - picks.length))])
+  return picks
+}
+
 export function trustScore(rel: PublisherRelationship, isOfficial: boolean): number {
   if (isDeprioritized(rel)) return -8
   let score = 0

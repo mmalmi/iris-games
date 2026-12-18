@@ -340,7 +340,7 @@ test('game listing comments filter out overmuted/out-of-graph users and likes, s
   expect(errors).toEqual([])
 })
 
-test('store Hot and For you feeds rank in-graph liked games higher while ignoring overmuted/out-of-graph bot likes', async ({
+test('Featured, Hot and For you rank in-graph liked games higher while ignoring out-of-graph likes', async ({
   context,
   page,
   baseURL,
@@ -361,13 +361,22 @@ test('store Hot and For you feeds rank in-graph liked games higher while ignorin
     name: 'newer-unliked',
     title: 'Newer Unliked',
     description: 'Newer game with only bot likes.',
+    images: [`https://cdn.iris.to/${'aa'.repeat(32)}.png`],
     createdAt: now - 30,
+  })
+  const third = await buildPublishedWasmGame({
+    key: devSk,
+    name: 'another-game',
+    title: 'Another Game',
+    images: [`https://cdn.iris.to/${'bb'.repeat(32)}.png`],
+    createdAt: now - 3600,
   })
   const olderLoved = await buildPublishedWasmGame({
     key: devSk,
     name: 'older-loved',
     title: 'Older Loved',
     description: 'Older game loved by friends in the social graph.',
+    images: [`https://cdn.iris.to/${'cc'.repeat(32)}.png`],
     createdAt: now - 86_400 * 7,
   })
 
@@ -380,6 +389,7 @@ test('store Hot and For you feeds rank in-graph liked games higher while ignorin
   const relayEvents: Event[] = [
     newerUnliked.listingEvent,
     olderLoved.listingEvent,
+    third.listingEvent,
     // 3 valid in-graph likes on Older Loved
     finalizeEvent(buildGameLikeDraft({ author: devPk, packageName: olderLoved.name }, now - 100), fan1Sk),
     finalizeEvent(buildGameLikeDraft({ author: devPk, packageName: olderLoved.name }, now - 90), fan2Sk),
@@ -389,7 +399,7 @@ test('store Hot and For you feeds rank in-graph liked games higher while ignorin
   ]
 
   await seedGraph(page, graph)
-  await offlineGamesOrigin(context, baseURL!, [newerUnliked, olderLoved])
+  await offlineGamesOrigin(context, baseURL!, [newerUnliked, olderLoved, third])
   await context.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
@@ -419,6 +429,10 @@ test('store Hot and For you feeds rank in-graph liked games higher while ignorin
   const unlikedCard = page.locator('.grid article', { has: page.getByRole('link', { name: 'Newer Unliked', exact: true }) })
   await expect(lovedCard.locator('.tags .likes')).toHaveText('3')
   await expect(unlikedCard.locator('.tags .likes')).toHaveCount(0)
+  await expect(page.locator('.grid article')).toHaveCount(3)
+  const featured = page.getByTestId('featured-carousel')
+  await expect(featured.getByRole('button', { name: /^Feature / })).toHaveCount(2)
+  await expect(page.getByTestId('featured-carousel-active').locator('h2')).toHaveText('Older Loved')
 
   // In both For you and Hot, Older Loved (3 in-graph likes) ranks ahead of Newer Unliked (0 valid likes).
   await expect.poll(async () => {
@@ -431,4 +445,9 @@ test('store Hot and For you feeds rank in-graph liked games higher while ignorin
     const list = await titles()
     return list.indexOf('Older Loved') < list.indexOf('Newer Unliked')
   }).toBe(true)
+
+  await page.getByRole('button', { name: 'Latest', exact: true }).click()
+  await page.getByRole('searchbox').fill('Newer Unliked')
+  await expect(page.locator('.grid article h3')).toHaveText('Newer Unliked')
+  await expect(page.getByTestId('featured-carousel-active').locator('h2')).toHaveText('Older Loved')
 })

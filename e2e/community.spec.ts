@@ -262,8 +262,8 @@ test('the narrow store keeps search and the featured game actions on one line', 
   const heroShot = `https://cdn.iris.to/${'cd'.repeat(32)}.png`
   const starCatch = await buildPublishedWasmGame({
     name: 'star-catch',
-    title: 'Star Catch',
-    description: 'Catch falling stars.',
+    title: 'Star Catch and the Lost Constellations of the Northern Sky',
+    description: 'Catch falling stars and rebuild each constellation before sunrise. '.repeat(3),
     images: [heroShot],
   })
   await seedPublicGraphAuthors(page, [starCatch.author])
@@ -284,6 +284,9 @@ test('the narrow store keeps search and the featured game actions on one line', 
   const play = page.getByRole('link', { name: 'Play featured game' })
   await expect(play).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
+  const active = page.getByTestId('featured-carousel-active')
+  await expect(active.locator('.feature')).toBeInViewport({ ratio: 1 })
+  await expect(play).toBeInViewport({ ratio: 1 })
   const lines = await play.evaluate((el) => {
     const range = document.createRange()
     range.selectNodeContents(el.lastChild!)

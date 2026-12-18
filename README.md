@@ -4,6 +4,8 @@
 
 [Iris Games](https://games.iris.to) is a static game store and browser sandbox for Haps game packages. Press **/** to search by title, genre or publisher, use the star to favorite a game privately on this device, and use the heart on a game page to send a public Nostr like (counted from non-overmuted accounts in your social graph and used to rank **Hot** and **For you**). Under the search bar, **Recently played** lists up to 12 games from your local play history, newest first. It hides during a search, in **Favorites** and when playtime tracking is off. The store discovers community Haps packages automatically; use **Add game** to open a local game folder. The library loads a player only when you choose a game. [Create a game](https://games.iris.to/create) (source: [docs/games.md](docs/games.md) and [docs/wasm-v1.md](docs/wasm-v1.md)) with a coding agent or your own tools.
 
+**Featured** shows up to five distinct titles with banner art, drawn from **Hot** before search or filters. The number of picks grows with the catalog. With three or more eligible titles, the last spot rotates daily through the remaining games. All titles stay in the library.
+
 Games and their shared links open directly on games.iris.to. A game opened from a folder runs in the current tab and its files stay on your device.
 
 For a spherical 3D planet sandbox `wasm-v1` reference game, see [Iris Worlds on Iris Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-worlds).

@@ -42,6 +42,7 @@ import {
   PUBLISHER_DIVERSITY_DECAY,
   diversifyRankedItems,
   popularityLift,
+  selectFeaturedGames,
 } from '../src/store-catalog.ts'
 
 interface ParityVectors {
@@ -91,6 +92,10 @@ interface ParityVectors {
   diversity: {
     items: { id: string; author: string; title: string; score: number; updatedAt: number }[]
     expectedOrder: string[]
+  }
+  featured: {
+    hot: { name: string; hero?: string }[]
+    cases: { now: number; expected: string[] }[]
   }
   popularityLift: { likes: number; expected: number }[]
   sessionChat: {
@@ -241,6 +246,24 @@ test('web publisher/title diversity ordering matches shared web/native parity ve
     })),
   )
   assert.deepEqual(ordered, vectors.diversity.expectedOrder)
+})
+
+test('featured picks keep distinct illustrated Hot titles and rotate the last slot each UTC day', () => {
+  const { hot, cases } = vectors.featured
+  for (const { now, expected } of cases) {
+    assert.deepEqual(selectFeaturedGames(hot, now).map((g) => g.name), expected)
+  }
+})
+
+test('featured fits small catalogs and caps large ones without changing the library', () => {
+  const games = Array.from({ length: 40 }, (_, i) => ({ name: String(i), hero: 'art-' + i }))
+  for (const n of [0, 1, 2]) {
+    assert.deepEqual(selectFeaturedGames(games.slice(0, n), 86400), games.slice(0, n))
+  }
+  assert.deepEqual(selectFeaturedGames([{ name: 'No art' }]), [])
+  assert.equal(selectFeaturedGames(games.slice(0, 14)).length, 4)
+  assert.equal(selectFeaturedGames(games).length, 5)
+  assert.equal(games.length, 40)
 })
 
 test('web session chat and voice wire formats match shared web/native parity vectors', () => {

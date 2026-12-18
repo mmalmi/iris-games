@@ -36,9 +36,23 @@ fn thumbnail(data: &[u8]) -> Option<String> {
     Some(STANDARD.encode(png.into_inner()))
 }
 
-pub(crate) async fn load(reader: &Reader, hashes: Vec<Option<[u8; 32]>>) -> Vec<Option<String>> {
+// Prioritize the web carousel's picks within the same thumbnail budget.
+// Return every result at its original index so the full store keeps its Hot order.
+fn cover_order(count: usize, featured: &[usize]) -> impl Iterator<Item = usize> + '_ {
+    featured
+        .iter()
+        .copied()
+        .chain((0..count).filter(|i| !featured.contains(i)))
+        .take(10)
+}
+
+pub(crate) async fn load(
+    reader: &Reader,
+    hashes: Vec<Option<[u8; 32]>>,
+    featured: &[usize],
+) -> Vec<Option<String>> {
     let mut results = vec![None; hashes.len()];
-    let mut requests = stream::iter(hashes.into_iter().take(10).enumerate())
+    let mut requests = stream::iter(cover_order(hashes.len(), featured).map(|i| (i, hashes[i])))
         .map(|(i, hash)| async move {
             let data = reader.get(hash?, 2 * 1024 * 1024).await.ok()?;
             Some((i, thumbnail(&data)?))
@@ -53,6 +67,15 @@ pub(crate) async fn load(reader: &Reader, hashes: Vec<Option<[u8; 32]>>) -> Vec<
     })
     .await;
     results
+}
+
+#[test]
+fn featured_covers_share_the_existing_budget_without_duplicates() {
+    assert_eq!(
+        cover_order(20, &[0, 2, 15]).collect::<Vec<_>>(),
+        [0, 2, 15, 1, 3, 4, 5, 6, 7, 8]
+    );
+    assert_eq!(cover_order(2, &[]).collect::<Vec<_>>(), [0, 1]);
 }
 
 #[test]

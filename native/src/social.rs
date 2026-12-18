@@ -401,6 +401,34 @@ pub fn diversify_by_publisher<T>(
     output
 }
 
+/// Select distinct illustrated games in Hot order, matching selectFeaturedGames on web.
+pub fn featured_indices<'a>(hot: impl Iterator<Item = (&'a str, bool)>, now: u64) -> Vec<usize> {
+    let mut titles = HashSet::new();
+    let mut candidates: Vec<usize> = hot
+        .enumerate()
+        .filter_map(|(index, (title, has_art))| {
+            if !has_art {
+                return None;
+            }
+            let normalized = normalize_title(title);
+            let key = if normalized.is_empty() {
+                title.to_owned()
+            } else {
+                normalized
+            };
+            titles.insert(key).then_some(index)
+        })
+        .collect();
+    if candidates.len() > 2 {
+        let count = 5.min((candidates.len() as f64).sqrt().ceil() as usize);
+        let day = (now / DAY_SECS as u64) as usize;
+        let pool = &mut candidates[count - 1..];
+        pool.swap(0, day % pool.len());
+        candidates.truncate(count);
+    }
+    candidates
+}
+
 fn to_graph_event(ev: &Event) -> NostrEvent {
     NostrEvent {
         created_at: ev.created_at.as_secs(),
@@ -986,6 +1014,21 @@ mod tests {
             expected_order: Vec<String>,
         }
         #[derive(Deserialize)]
+        struct FeaturedGame {
+            name: String,
+            hero: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct FeaturedCase {
+            now: u64,
+            expected: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct Featured {
+            hot: Vec<FeaturedGame>,
+            cases: Vec<FeaturedCase>,
+        }
+        #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct SessionChatVector {
             tag_hex: String,
@@ -1037,6 +1080,7 @@ mod tests {
             share_invites: Vec<ShareInvite>,
             session_wire: SessionWire,
             diversity: DiversityCase,
+            featured: Featured,
             popularity_lift: Vec<PopularityLiftCase>,
             session_chat: SessionChatVector,
             session_voice: SessionVoiceVector,
@@ -1139,6 +1183,16 @@ mod tests {
         );
         let ids: Vec<String> = ordered.into_iter().map(|r| r.id).collect();
         assert_eq!(ids, vectors.diversity.expected_order);
+
+        let hot = &vectors.featured.hot;
+        for case in vectors.featured.cases {
+            let picks = featured_indices(
+                hot.iter().map(|g| (g.name.as_str(), g.hero.is_some())),
+                case.now,
+            );
+            let names: Vec<_> = picks.iter().map(|&i| hot[i].name.as_str()).collect();
+            assert_eq!(names, case.expected);
+        }
 
         let c = &vectors.session_chat;
         let chat_tag: [u8; 16] = hex::decode(&c.tag_hex).unwrap().try_into().unwrap();
