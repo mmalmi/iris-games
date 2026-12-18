@@ -17,6 +17,7 @@ test('ordinary games and other binaries of the same size use the standard render
   assert.equal(supportsLighting(new Uint8Array(1220991)), false)
   assert.equal(supportsLighting(new Uint8Array(1222963)), false)
   assert.equal(supportsLighting(new Uint8Array(1269203)), false)
+  assert.equal(supportsLighting(new Uint8Array(1273900)), false)
 })
 
 test('Wolfenberg WebGPU pipeline preserves compatibility and render-pass optimizations', () => {
