@@ -143,10 +143,19 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
     if (!bytes) return route.abort()
     return route.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
   })
+  const gameFeeds = new Set<(event: ReturnType<typeof makeSession>) => void>()
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
+    const feeds = new Map<string, (event: ReturnType<typeof makeSession>) => void>()
+    ws.onClose(() => {
+      for (const feed of feeds.values()) gameFeeds.delete(feed)
+    })
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
+      if (type === 'CLOSE' && feeds.has(id)) {
+        gameFeeds.delete(feeds.get(id)!)
+        feeds.delete(id)
+      }
       if (type !== 'REQ') return
       if (filter.kinds?.includes(32267)) {
         ws.send(JSON.stringify(['EVENT', id, game.listingEvent]))
@@ -154,6 +163,11 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
         filter.kinds?.includes(30078) &&
         (filter['#t']?.includes(SESSION_TAG) || filter['#t']?.includes(`iris-game:${gameKey}`))
       ) {
+        if (filter['#t'].includes(`iris-game:${gameKey}`)) {
+          const send = (event: ReturnType<typeof makeSession>) => ws.send(JSON.stringify(['EVENT', id, event]))
+          feeds.set(id, send)
+          gameFeeds.add(send)
+        }
         for (const ev of sessionEvents) ws.send(JSON.stringify(['EVENT', id, ev]))
       } else if (filter.kinds?.includes(0)) {
         for (const author of filter.authors ?? []) {
@@ -178,6 +192,7 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
 
   await sessionsBtn.click()
   const dialog = page.getByRole('dialog', { name: 'Open sessions' })
+  await expect(dialog.getByRole('heading')).toHaveText('Open sessions 7')
   await expect(dialog.locator('.row strong')).toHaveText([
     'Follow Room',
     'FoF Strong Room',
@@ -205,7 +220,10 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('button', { name: 'Multiplayer' }).click()
   const mpDialog = page.getByRole('dialog', { name: 'Multiplayer' })
-  await mpDialog.getByRole('tab', { name: 'Open sessions' }).click()
+  const sessionsTab = mpDialog.getByRole('tab', { name: 'Open sessions' })
+  // The badge is visible from Host and excludes both the muted host and the other game.
+  await expect(sessionsTab).toHaveText('Open sessions 6')
+  await sessionsTab.click()
   await expect(mpDialog.locator('.session-row .pub-name')).toHaveText([
     'Follow Alice',
     'FoF Strong',
@@ -214,6 +232,21 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
     'Stranger Eve',
     guestName,
   ])
+
+  // A full room drops off the badge and list without a refresh, even on a narrow screen.
+  await page.setViewportSize({ width: 320, height: 680 })
+  const guestRoom = sessionEvents.find((e) => e.pubkey === getPublicKey(anonSk))!
+  const full = finalizeEvent({
+    kind: guestRoom.kind, created_at: nowSec + 1, content: guestRoom.content,
+    tags: guestRoom.tags.map((t) => t[0] === 'players' ? ['players', '4', '4'] : t),
+  }, anonSk)
+  for (const send of gameFeeds) send(full)
+  await expect(sessionsTab).toHaveText('Open sessions 5')
+  await expect(mpDialog.locator('.session-row')).toHaveCount(5)
+  expect(await sessionsTab.evaluate((el) => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBe(true)
+  await mpDialog.getByRole('button', { name: 'Close' }).click()
+  await expect.poll(() => gameFeeds.size).toBe(0)
+  await page.setViewportSize({ width: 1280, height: 800 })
 
   // 3. Changing viewers reverses the publisher groups without transferring a badge to a host.
   await page.addInitScript(
@@ -225,6 +258,7 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
   await page.goto('/')
   await page.getByRole('navigation').getByRole('button', { name: 'Open sessions' }).click()
   const signedDialog = page.getByRole('dialog', { name: 'Open sessions' })
+  await expect(signedDialog.getByRole('heading')).toHaveText('Open sessions 7')
   await expect(signedDialog.locator('.row strong')).toHaveText([
     'Other Game',
     'Stranger Room',

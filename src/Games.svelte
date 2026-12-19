@@ -6,6 +6,7 @@
   import Icon from './Icon.svelte'
   import SwipeCarousel from './SwipeCarousel.svelte'
   import OpenSessions from './sandbox/OpenSessions.svelte'
+  import SessionCount from './sandbox/SessionCount.svelte'
   import RecentlyPlayed from './RecentlyPlayed.svelte'
   import Community from './Community.svelte'
   import ProfileCard from './ProfileCard.svelte'
@@ -877,7 +878,7 @@
             onclick={() => openSessions.show()}
           >
             Open sessions
-            {#if sessionCount}<span class="session-count">{sessionCount}</span>{/if}
+            <SessionCount count={sessionCount} floating />
           </button>
         {/if}
         <button class="live" aria-label="Live streams" onclick={() => (live = true)}
@@ -1491,26 +1492,6 @@
   }
   .sessions {
     position: relative;
-  }
-  .session-count {
-    position: absolute;
-    top: 13px;
-    right: -17px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 18px;
-    height: 18px;
-    padding: 0 5px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 700;
-    line-height: 1;
-    color: #101222;
-    background: var(--lime);
-    box-shadow: 0 0 0 2px #0d0e1b;
-    pointer-events: none;
-    z-index: 1;
   }
   .live :global(svg) {
     color: #ff7499;
@@ -2139,10 +2120,6 @@
       order: 1;
       justify-content: space-between;
       gap: 4px;
-    }
-    .session-count {
-      top: 3px;
-      right: -16px;
     }
     header .rail:has(.add, .sessions) .tools {
       margin-left: auto;

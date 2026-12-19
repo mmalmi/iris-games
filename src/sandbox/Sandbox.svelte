@@ -21,6 +21,7 @@
   import OverlayAlerts, { type StreamHudMessage } from '../OverlayAlerts.svelte'
   import ProgressBar from '../ProgressBar.svelte'
   import Publisher from '../Publisher.svelte'
+  import SessionCount from './SessionCount.svelte'
   import SessionHost from './SessionHost.svelte'
   import StableLabel, { type StableLabelState } from '../StableLabel.svelte'
   import Live from '../live/Live.svelte'
@@ -159,7 +160,6 @@
     SessionPublisher,
     accessLabel,
     canonicalGameQueryFromSearch,
-    discoverOpenSessions,
     getCachedOpenSessions,
     rankOpenSessions,
     sessionGameKeyFromSearch,
@@ -294,6 +294,7 @@
   let voicePermissionPending = false
   let voicePromptInFlight = false
   let windowFocused = typeof document === 'undefined' ? true : document.hasFocus()
+  let pageVisible = typeof document === 'undefined' || !document.hidden
   $: voiceListen = $gamePersonal.settings.voiceListen
   $: autoMuteOvermuted = $gamePersonal.settings.autoMuteOvermuted
   $: voiceSpeakSetting = $gamePersonal.settings.voiceSpeak
@@ -740,13 +741,10 @@
   let openSessionsList: OpenSession[] = []
   let loadingSessions = false
   let sessionsMessage = ''
-  let sessionsAbort: AbortController | undefined
-  let issueSessionsList: OpenSession[] = []
-  let issueSessionsLoading = false
-  let issueSessionsSub: { close: () => void } | undefined
-  let issueSessionsProfiles: AbortController | undefined
-  let issueSessionsKey = ''
-  const issueRequestedHosts = new Set<string>()
+  let sessionsSub: { close: () => void } | undefined
+  let sessionsProfiles: AbortController | undefined
+  let subscribedGameKey = ''
+  const requestedSessionHosts = new Set<string>()
   let hostingOwn = false
   let hostAbort: AbortController | undefined
   let joinAbort: AbortController | undefined
@@ -808,23 +806,19 @@
     isJoiningSession && slowJoin && pendingJoinTarget && bundle.spec.multiplayer,
   )
   $: needFallbackSessions = Boolean(bundle.spec.multiplayer && (showSessionIssue || showSlowJoinSessions))
-  $: issueGameKey = needFallbackSessions
+  // Keep the tab count and the list on one game-scoped subscription, also used during join recovery.
+  $: browsingSessions = pageVisible && !minimized && netModalOpen && netRole === ROLE_SOLO && !worldTarget
+  $: sessionsGameKey = needFallbackSessions || browsingSessions
     ? sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
     : undefined
-  $: issueOpenSessions = rankOpenSessions(
-    issueSessionsList.filter(
-      (s) => s.players < s.maxPlayers && (!lastJoinTarget || s.peer !== lastJoinTarget.peer),
-    ),
-    (pk) => relationshipFor($publisherDirectory, pk),
-    { isFavorite: (pk) => $userRelations.favorites.has(pk) },
-  )
-  $: if (needFallbackSessions && issueGameKey) {
-    if (issueSessionsKey !== issueGameKey || !issueSessionsSub) {
-      startIssueSessions(issueGameKey)
-    }
-  } else if (issueSessionsSub) {
-    stopIssueSessions()
-    issueSessionsList = []
+  $: issueOpenSessions = rankedOpenSessions.filter((s) => s.peer !== lastJoinTarget?.peer)
+  $: if (sessionsGameKey) {
+    if (subscribedGameKey !== sessionsGameKey || !sessionsSub) startOpenSessions(sessionsGameKey)
+  } else if (sessionsSub) {
+    stopOpenSessions()
+  }
+  $: if (sessionsProfiles && (needFallbackSessions || (browsingSessions && netTab === 'sessions'))) {
+    loadSessionHosts(openSessionsList, sessionsProfiles.signal)
   }
   $: authenticatedPeers = connectedPeers.filter(
     (p): p is ConnectedPeer & { pubkey: string } => Boolean(p.pubkey),
@@ -1400,7 +1394,6 @@
   function closeAllOverlayModals(refocus = true) {
     if (netModalOpen) {
       netModalOpen = false
-      sessionsAbort?.abort()
       hostDialog?.close()
     }
     if (controlsModalOpen) {
@@ -2117,12 +2110,10 @@
     }
     pause(true)
     hostDialog?.showModal()
-    if (netTab === 'sessions') void refreshOpenSessions()
   }
 
   function closeNetModal() {
     netModalOpen = false
-    sessionsAbort?.abort()
     hostDialog?.close()
     pause(false)
   }
@@ -2133,75 +2124,48 @@
     slowJoin = false
   }
 
-  function stopIssueSessions() {
-    issueSessionsSub?.close()
-    issueSessionsSub = undefined
-    issueSessionsProfiles?.abort()
-    issueSessionsProfiles = undefined
-    issueRequestedHosts.clear()
-    issueSessionsKey = ''
-    issueSessionsLoading = false
-  }
-
-  function startIssueSessions(gameKey: string) {
-    stopIssueSessions()
-    issueSessionsKey = gameKey
-    issueSessionsLoading = true
-    issueSessionsProfiles = new AbortController()
-    const signal = issueSessionsProfiles.signal
-    void hydrateCached()
-    void ensureGraph()
-    const applySessions = (found: readonly OpenSession[]) => {
-      issueSessionsList = [...found]
-      const hosts: string[] = []
-      const unseen: string[] = []
-      for (const s of found) {
-        if (s.anonymous) continue
-        if (!hosts.includes(s.host)) hosts.push(s.host)
-        if (!issueRequestedHosts.has(s.host)) {
-          issueRequestedHosts.add(s.host)
-          unseen.push(s.host)
-        }
-      }
-      if (hosts.length) watchPublishers(hosts)
-      if (unseen.length) void fetchPublisherContext(unseen, signal).catch(() => {})
-    }
-    const cached = getCachedOpenSessions(gameKey)
-    if (cached.length) applySessions(cached)
-    issueSessionsSub = subscribeOpenSessions(
-      (found, state) => {
-        if (signal.aborted) return
-        applySessions(found)
-        issueSessionsLoading = state.loading
-      },
-      gameKey,
-    )
-  }
-
-  async function refreshOpenSessions() {
-    sessionsAbort?.abort()
-    sessionsAbort = new AbortController()
-    const signal = sessionsAbort.signal
-    loadingSessions = true
+  function stopOpenSessions() {
+    sessionsSub?.close()
+    sessionsSub = undefined
+    sessionsProfiles?.abort()
+    sessionsProfiles = undefined
+    requestedSessionHosts.clear()
+    subscribedGameKey = ''
+    openSessionsList = []
+    loadingSessions = false
     sessionsMessage = ''
+  }
+
+  function loadSessionHosts(sessions: OpenSession[], signal: AbortSignal) {
+    const unseen: string[] = []
+    for (const { host, anonymous } of sessions) {
+      if (anonymous || requestedSessionHosts.has(host)) continue
+      requestedSessionHosts.add(host)
+      unseen.push(host)
+    }
+    if (unseen.length) void fetchPublisherContext(unseen, signal).catch(() => {})
+  }
+
+  function startOpenSessions(gameKey: string) {
+    stopOpenSessions()
+    subscribedGameKey = gameKey
+    loadingSessions = true
+    sessionsProfiles = new AbortController()
     void hydrateCached()
     void ensureGraph()
-    try {
-      const gameKey = sessionGameKeyFromSearch(location.search, location.hash, location.pathname)
-      const found = (await discoverOpenSessions(signal, gameKey)).filter((s) => s.players < s.maxPlayers)
-      if (signal.aborted) return
-      const hosts = [...new Set(found.filter((s) => !s.anonymous).map((s) => s.host))]
-      if (hosts.length) watchPublishers(hosts)
-      openSessionsList = found
-      if (hosts.length || $publisherDirectory.viewer) {
-        void fetchPublisherContext(hosts, signal).catch(() => {})
-      }
-      sessionsMessage = found.length ? '' : 'No open sessions for this game yet.'
-    } catch {
-      if (!signal.aborted) sessionsMessage = 'Couldn’t check open sessions.'
-    } finally {
-      if (!signal.aborted) loadingSessions = false
+    const applySessions = (found: OpenSession[]) => {
+      openSessionsList = found.filter((s) => s.players < s.maxPlayers)
+      watchPublishers(openSessionsList.filter((s) => !s.anonymous).map((s) => s.host))
     }
+    applySessions(getCachedOpenSessions(gameKey))
+    const replaying = openSessionsList.length > 0
+    sessionsSub = subscribeOpenSessions((found, state) => {
+      // Avoid flashing partial counts as the relay replays a cached list.
+      if (state.loading && replaying) return
+      applySessions(found)
+      loadingSessions = state.loading
+      sessionsMessage = state.error
+    }, gameKey)
   }
 
   async function persistWorldCheckpoint() {
@@ -4094,6 +4058,7 @@
       gamepadConnected = gamepad.probe()
     }
     const onHide = () => {
+      pageVisible = !document.hidden
       net?.setVoiceBackground?.(document.visibilityState !== 'visible')
       syncBackgroundLoop?.()
       if (document.visibilityState === 'visible') {
@@ -4170,8 +4135,7 @@
       clearTimeout(noticeTimer)
       clearTimeout(rtsLongTimer)
       clearSlowJoin()
-      sessionsAbort?.abort()
-      stopIssueSessions()
+      stopOpenSessions()
       hostAbort?.abort()
       joinAbort?.abort()
       worldAbort?.abort()
@@ -4216,7 +4180,7 @@
         <span class="badge">{issueOpenSessions.length}</span>
       {/if}
     </div>
-    {#if issueSessionsLoading && !issueOpenSessions.length}
+    {#if loadingSessions && !issueOpenSessions.length}
       <p class="issue-sessions-note">Looking for open sessions…</p>
     {:else if issueOpenSessions.length}
       <div class="sessions-list issue-sessions-list">
@@ -4974,7 +4938,7 @@
       <div class="card" class:issue-card={bundle.spec.multiplayer}>
         <h2>{bundle.spec.title}</h2>
         <p>{joinAuthError || clientClosedReason}</p>
-        {#if bundle.spec.multiplayer && issueGameKey}
+        {#if bundle.spec.multiplayer && sessionsGameKey}
           {@render fallbackSessions()}
         {/if}
         <div class="row">
@@ -5025,7 +4989,7 @@
             : bundle.spec.objective}
         </p>
         <ProgressBar label={loadLabel} value={loadPercent} />
-        {#if showSlowJoinSessions && issueGameKey}
+        {#if showSlowJoinSessions && sessionsGameKey}
           {@render fallbackSessions(true)}
         {/if}
         {#if isJoiningSession}
@@ -5164,7 +5128,6 @@
   bind:this={hostDialog}
   onclose={() => {
     netModalOpen = false
-    sessionsAbort?.abort()
     pause(false)
   }}
   aria-label="Multiplayer"
@@ -5309,11 +5272,10 @@
         role="tab"
         aria-selected={netTab === 'sessions'}
         class:active={netTab === 'sessions'}
-        onclick={() => {
-          netTab = 'sessions'
-          void refreshOpenSessions()
-        }}>Open sessions</button
+        onclick={() => (netTab = 'sessions')}
       >
+        Open sessions <SessionCount count={rankedOpenSessions.length} />
+      </button>
     </div>
     <div class="mp-panel">
       {#if netTab === 'world'}
@@ -5434,7 +5396,11 @@
       {:else}
         <div class="sessions-head">
           <span class="sublabel">Open {bundle.spec.title} worlds</span>
-          <button class="link-btn refresh-btn" disabled={loadingSessions} onclick={refreshOpenSessions}>
+          <button
+            class="link-btn refresh-btn"
+            disabled={loadingSessions || !sessionsGameKey}
+            onclick={() => sessionsGameKey && startOpenSessions(sessionsGameKey)}
+          >
             <StableLabel active={loadingSessions ? 'Checking…' : 'Refresh'} states={refreshSessionsStates} />
           </button>
         </div>
@@ -6699,6 +6665,10 @@
     margin-bottom: 14px;
   }
   .mp-tabs button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
     flex: 1;
     height: 36px;
     border: 0;
@@ -6709,6 +6679,18 @@
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
+  }
+  .mp-tabs button:last-child {
+    flex: 1.3;
+  }
+  @media (max-width: 400px) {
+    .mp-tabs button {
+      font-size: 12px;
+      padding: 0 2px;
+    }
+    .mp-tabs button:first-child {
+      flex: 0.7;
+    }
   }
   .mp-tabs button.active {
     background: #232746;

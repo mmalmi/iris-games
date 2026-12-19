@@ -1,7 +1,7 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays as relays } from '../relays.ts'
-import { publishPublicNostr, queryPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
+import { publishPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
 import { encodeJoinToken, gameQuery, parseAddress, playHash, playPath, withHashParam } from '../haps-address.ts'
 import { usesPathRoutes } from '../site-links.ts'
 import {
@@ -307,37 +307,6 @@ export function rankOpenSessions(
         a.session.id.localeCompare(b.session.id),
     )
     .map((entry) => entry.session)
-}
-
-export async function discoverOpenSessions(
-  signal: AbortSignal,
-  filterGameKey?: string,
-): Promise<OpenSession[]> {
-  signal.throwIfAborted()
-  const nowSec = Math.floor(Date.now() / 1000)
-  let budget = 240
-  const { events } = await queryPublicNostr(
-    [
-      {
-        kinds: [SESSION_KIND],
-        '#t': [filterGameKey ? `iris-game:${filterGameKey}` : SESSION_TAG],
-        since: nowSec - SESSION_TTL_SEC - 30,
-        limit: 60,
-      },
-    ],
-    {
-      signal,
-      timeoutMs: 4500,
-      maxEvents: 120,
-      includeIndex: false,
-      includeP2P: true,
-      beforeVerify(ev) {
-        return --budget >= 0 && Boolean(validSessionEventKey(ev as Event, Math.floor(Date.now() / 1000)))
-      },
-    },
-  )
-  signal.throwIfAborted()
-  return selectSessions(events, Math.floor(Date.now() / 1000), filterGameKey)
 }
 
 export type OpenSessionsState = {

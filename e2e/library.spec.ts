@@ -466,12 +466,16 @@ test('the store streams open sessions live, keeps the count across listings, and
 
   await button.click()
   const dialog = page.getByRole('dialog', { name: 'Open sessions' })
+  const heading = dialog.getByRole('heading', { name: 'Open sessions' })
+  await expect(heading).toHaveText('Open sessions 2')
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
   await expect(dialog.getByRole('link')).toHaveCount(2)
   const subsBeforeLive = sessionSubCount
 
   // Live ended events update the open dialog and header count immediately over the already-open WebSocket.
   pushLive(announcement('1', 1, now + 1, true), announcement('2', 2, now + 1, true))
   await expect(dialog).toContainText('No open multiplayer sessions')
+  await expect(heading).toHaveText('Open sessions')
   await dialog.getByRole('button', { name: 'Close' }).click()
   await expect(button).toHaveText('Open sessions')
   expect(sessionSubCount).toBe(subsBeforeLive)
@@ -506,6 +510,7 @@ test('the store streams open sessions live, keeps the count across listings, and
   pushLive(announcement('7', 1, browserNowSec + 1))
   await expect(button).toContainText('2')
   await expect(refresh).toHaveText('1 new')
+  await expect(heading).toHaveText('Open sessions 2')
   await expect(dialog.locator('.row strong')).toHaveText(['Star Room 6'])
   await refresh.click()
   const titles = ['Star Room 7', 'Star Room 6']
@@ -517,6 +522,7 @@ test('the store streams open sessions live, keeps the count across listings, and
   await expect(dialog.locator('.row strong')).toHaveText(titles)
   pushLive(announcement('7', 3, browserNowSec + 3, false, browserNowSec + 1))
   await expect(dialog.locator('.row strong')).toHaveText(['Star Room 6'])
+  await expect(heading).toHaveText('Open sessions 1')
   await dialog.getByRole('button', { name: 'Close' }).click()
   await expect(button).toContainText('1')
   expect(sessionSubCount).toBeGreaterThan(subsBeforeLive)

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Icon from '../Icon.svelte'
+  import SessionCount from './SessionCount.svelte'
   import SessionHost from './SessionHost.svelte'
   import StableLabel from '../StableLabel.svelte'
   import {
@@ -158,7 +159,7 @@
 <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <dialog bind:this={dialog} onclick={onDialogClick} onclose={close} aria-label="Open sessions">
   <header>
-    <h2>Open sessions</h2>
+    <h2>Open sessions <SessionCount {count} /></h2>
     <div class="actions">
       <button
         class="refresh-btn"
@@ -250,6 +251,7 @@
     backdrop-filter: blur(8px);
   }
   header,
+  h2,
   .actions,
   .top,
   .meta,
@@ -260,7 +262,11 @@
     gap: 8px;
   }
   header {
+    flex-wrap: wrap;
     justify-content: space-between;
+  }
+  .actions {
+    margin-left: auto;
   }
   h2 {
     margin: 0;
@@ -366,6 +372,18 @@
     }
     button {
       padding: 8px 10px;
+    }
+  }
+  @media (max-width: 360px) {
+    h2 {
+      font-size: 17px;
+      gap: 5px;
+    }
+    .refresh-btn {
+      min-width: 66px;
+    }
+    button {
+      padding: 8px;
     }
   }
 </style>
