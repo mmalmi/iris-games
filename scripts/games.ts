@@ -77,7 +77,8 @@ async function main() {
   if (command === 'pack') {
     await fresh(output)
     const link = await packHaps(dir, resolved.files, output)
-    console.log('Packed locally. After publishing, open ' + link)
+    console.log('Packed locally. After publishing, open ' + link + ' in a fresh browser profile.')
+    console.log('Check the version, press Play and verify a control works before sharing that page. If blocked, report the error without a link. Never share a #/nhash link.')
     return
   }
   if (command !== 'check') {

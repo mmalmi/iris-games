@@ -86,6 +86,12 @@ test('buildRemixPrompt includes direct Git source when available and never links
   assert.ok(withSource.includes(`https://git.iris.to/#/${npub}/star-catch`))
   assert.ok(withSource.includes(`htree://${npub}/star-catch`))
   assert.ok(withSource.includes(`commit ${rev.slice(0, 12)}`))
+  for (const prompt of [withSource, withoutSource]) {
+    assert.ok(prompt.includes('https://games.iris.to/<npub>/<name>'))
+    assert.match(prompt, /fresh browser profile.*press Play.*input/i)
+    assert.match(prompt, /never share.*#\/nhash/i)
+    assert.match(prompt, /without a link/i)
+  }
   assert.equal(withSource.includes('appstore.iris.to'), false)
 })
 

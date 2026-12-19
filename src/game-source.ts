@@ -138,6 +138,12 @@ function cleanPromptTitle(value: string): string {
     .slice(0, 100)
 }
 
+export const PUBLISHED_GAME_CHECK =
+  'After publishing, open `https://games.iris.to/<npub>/<name>` using the signing publisher and package name in a fresh browser profile. ' +
+  'Check the version, press Play and verify that a real input changes gameplay. A relay acknowledgement or visible listing is insufficient. ' +
+  'Only then share the game page first and report the version, input and result. Never share a `#/nhash` link. If the page fails, do not substitute `/play`. ' +
+  'Fix failures and retest. If you cannot verify play, report the blocker without a link.'
+
 /** Build a ready-to-paste coding agent prompt for remixing a published Iris game. */
 export function buildRemixPrompt(options: {
   title: string
@@ -154,23 +160,19 @@ export function buildRemixPrompt(options: {
       ? options.source.rev.trim().toLowerCase()
       : undefined
 
+  let start = `Use ${guide} to remix "${title}" (${listing}) into a new wasm-v1 game for Iris Games. `
   if (parsedGit) {
     const links = sourceLinks({ git: parsedGit, rev })
     const repoRef =
       links.repo && links.repo !== parsedGit
         ? `${links.repo} (${parsedGit}${rev ? `, commit ${rev.slice(0, 12)}` : ''})`
         : `${parsedGit}${rev ? ` (commit ${rev.slice(0, 12)})` : ''}`
-    return (
-      `Use ${guide} to remix "${title}" (${listing}). ` +
-      `Start from its source repository ${repoRef} and build a new wasm-v1 game for Iris Games. ` +
-      `Test keyboard and touch controls locally, and publish or share source only if I ask. ` +
-      `Changes I want: `
-    )
+    start += `Start from its source repository ${repoRef}. `
   }
 
   return (
-    `Use ${guide} to remix "${title}" (${listing}) into a new wasm-v1 game for Iris Games. ` +
+    start +
     `Test keyboard and touch controls locally, and publish or share source only if I ask. ` +
-    `Changes I want: `
+    `${PUBLISHED_GAME_CHECK} Changes I want: `
   )
 }

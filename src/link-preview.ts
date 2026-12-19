@@ -1,7 +1,7 @@
 import { toHex } from '@hashtree/core'
 import { npubEncode } from 'nostr-tools/nip19'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
-import { parseHapsSource, sourceLinks, type HapsSourceInfo } from './game-source.ts'
+import { parseHapsSource, PUBLISHED_GAME_CHECK, sourceLinks, type HapsSourceInfo } from './game-source.ts'
 import {
   gameTarget,
   listingPath,
@@ -264,8 +264,8 @@ export function buildMinimalGameMarkdown(author: string, name: string): string {
     '',
     '## Links',
     '',
-    `- Play: ${playUrl}`,
     `- Listing: ${listingUrl}`,
+    `- Play: ${playUrl}`,
     '',
     '## Package metadata',
     '',
@@ -275,7 +275,8 @@ export function buildMinimalGameMarkdown(author: string, name: string): string {
     '## Remix with an AI coding agent',
     '',
     `- Build guide and \`wasm-v1\` reference: ${GAMES_ORIGIN}/create.md`,
-    '- Test keyboard and touch controls locally; publish or share source only when asked.',
+    '- Test keyboard and touch controls locally. Publish or share source only when asked.',
+    `- ${PUBLISHED_GAME_CHECK}`,
     '',
   ].join('\n')
 }
@@ -308,8 +309,8 @@ function buildGameMarkdownBrief(input: {
     '',
     '## Links',
     '',
-    `- Play: ${input.playUrl}`,
     `- Listing: ${input.listingUrl}`,
+    `- Play: ${input.playUrl}`,
     ...(resolvedLinks.repo && input.source
       ? [
           resolvedLinks.repo !== input.source.git
@@ -344,7 +345,8 @@ function buildGameMarkdownBrief(input: {
     resolvedLinks.repo
       ? '- Fork or inspect the declared source repository above before building your remix.'
       : '- No public source repository is declared on this release; recreate and extend the concept using `create.md`.',
-    '- Test keyboard and touch controls locally; publish or share source only when asked.',
+    '- Test keyboard and touch controls locally. Publish or share source only when asked.',
+    `- ${PUBLISHED_GAME_CHECK}`,
     '',
   )
   return lines.join('\n')

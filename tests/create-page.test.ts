@@ -184,7 +184,7 @@ test('the guide ships the Star Catch starter and keeps publishing opt-in', () =>
   assert.match(guide, /performance test part of the release gate/)
 })
 
-test('the guide gives players the game page link first and matches the current game routes', () => {
+test('the guide requires a live playtest before sharing the publisher game page', () => {
   const { agentPrompt, combinedMarkdown, guideHtml } = createGuideData()
   const game = { author: 'ab'.repeat(32), name: 'my-game' }
   const routes = [listingPath(game), playPath(game)]
@@ -198,9 +198,18 @@ test('the guide gives players the game page link first and matches the current g
       examples.match(/https:\/\/games\.iris\.to\/npub1[^<`\s]+/g),
       routes.map((route) => 'https://games.iris.to' + route),
     )
-    assert.doesNotMatch(guide, /\?game=|\?listing=|\?nhash=/)
+    assert.doesNotMatch(guide, /\?game=|\?listing=|\?nhash=|games\.iris\.to\/#/)
+    assert.match(guide, /canvas\[data-sandbox\]/)
+    assert.match(guide, /data-frames/)
   }
-  assert.match(agentPrompt, /test the game page/)
+  const index = new TextDecoder().decode(buildCreateOutputs().get('llms.txt'))
+  for (const text of [combinedMarkdown, guideHtml, agentPrompt, index]) {
+    const plain = text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replace(/<\/?strong>|\*\*/g, '')
+    assert.ok(plain.includes('https://games.iris.to/<npub>/<name>'))
+    assert.match(plain, /fresh browser profile[\s\S]*version[\s\S]*press Play[\s\S]*input/i)
+    assert.match(plain, /never share[\s\S]*#\/nhash/i)
+    assert.match(plain, /without a link/i)
+  }
   assert.match(agentPrompt, /ZIP only on request/)
 })
 

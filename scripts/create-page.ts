@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { PUBLISHED_GAME_CHECK } from '../src/game-source.ts'
 import { HAPS_GUIDE, IRIS_GIT_OWNER } from '../src/site-links.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
@@ -240,7 +241,12 @@ export function createGuideData(
     '\n\n---\n\n' +
     normalizeMarkdownLinks(wasmAbiMd.trimEnd()) +
     '\n'
-  const agentPrompt = `Use ${CREATE_URL}.md to build my game for Iris Games. Test keyboard and touch controls and explain how to play. Measure and optimize frame time, CPU, memory, bandwidth, storage and release size. Include idle use. Gate each release on a short, repeatable performance test with clear pass limits. Publish the game or share its source only if I ask. After publishing, test the game page and give me that link first. Otherwise, give me a working local preview URL or show me how to open the stage folder. Create a ZIP only on request. My game idea is `
+  const agentPrompt =
+    `Use ${CREATE_URL}.md to build my game for Iris Games. Test keyboard and touch controls and explain how to play. ` +
+    'Measure and optimize frame time, CPU, memory, bandwidth, storage and release size. Include idle use. ' +
+    'Gate each release on a short, repeatable performance test with clear pass limits. ' +
+    'Publish the game or share its source only if I ask. Otherwise, give me a working local preview URL or show me how to open the stage folder. ' +
+    `Create a ZIP only on request. ${PUBLISHED_GAME_CHECK} My game idea is `
   return {
     guideHtml,
     abiHtml,
@@ -424,6 +430,8 @@ export function buildCreateOutputs(
 - Inspect or remix a published game: append \`.md\` to its listing URL (or send \`Accept: text/markdown\`) for a plain-text package brief with its Haps address, declared source repository, and remix guidance.
 
 ## Create and publish a game
+
+${PUBLISHED_GAME_CHECK}
 
 - [Create a game](${CREATE_URL}): Build a wasm-v1 game, test it locally and optionally publish with Haps and share source on Iris Git.
 - [Markdown guide](${GAMES_ORIGIN}/create.md): Package format, store listing cover/screenshots, build/test steps, and wasm-v1 reference, with links to the Star Catch starter.

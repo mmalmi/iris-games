@@ -91,7 +91,10 @@ test('library, games and shared links stay on Games and load the player on deman
   expect(downloads).toEqual([])
   await page.getByRole('button', { name: 'Play Star Catch' }).click()
   await expect(page).toHaveURL(catalog + starCatch.playPath)
-  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+  const sandbox = page.locator('canvas[data-sandbox]')
+  await expect(sandbox).toHaveAttribute('data-state', 'ready')
+  const frames = Number(await sandbox.getAttribute('data-frames'))
+  await expect.poll(async () => Number(await sandbox.getAttribute('data-frames'))).toBeGreaterThan(frames)
   expect(downloads.length).toBeGreaterThan(0)
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('link', { name: 'Games', exact: true }).click()
@@ -353,6 +356,13 @@ test('corrupted remote Haps blocks are refused without launching a player', asyn
   await page.reload()
   await expect(page.getByRole('dialog', { name: 'Open game' }).getByRole('status')).toContainText('Couldn’t open')
   await expect(page.locator('canvas')).toHaveCount(0)
+
+  // The signed listing still resolves even though its remote payload is broken.
+  await page.goto(catalog + starCatch.listingPath)
+  await expect(page.getByTestId('game-release-meta')).toContainText(starCatch.version)
+  await page.getByRole('button', { name: 'Play Star Catch' }).click()
+  await expect(page.getByRole('status').filter({ hasText: 'Couldn’t open' })).toBeVisible()
+  await expect(page.locator('canvas[data-sandbox]')).toHaveCount(0)
 })
 
 test('saved legacy ?game= bookmarks migrate to hash routes', async ({ page }) => {

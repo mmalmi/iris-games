@@ -43,10 +43,20 @@ For additional local data, request storage permissions through the [wasm-v1 stor
 
 To publish, follow [Publish a browser game with Haps](https://appstore.iris.to/publish/#browser-games) with your tested `stage` folder. Publish only with the creator’s approval.
 
-Use the publisher and package name from Haps. Open the **game page** in a fresh browser session, launch the game and test the controls, and give the player that game page link first. Avoid sharing `#/<nhash>` links as the main URL — they freeze a single build and do not render link previews.
+### Verify the public game before sharing
 
-- **Game page** `https://games.iris.to/<npub>/<name>`
-- **Direct play** `https://games.iris.to/<npub>/<name>/play`
+Use the **game page** `https://games.iris.to/<npub>/<name>`. Replace the placeholders with the Haps signing publisher’s npub and the package name from `haps.toml`. The catalog host and display title can differ. **Never share a `#/nhash` link**, even if a tool prints one or the pinned build works. It bypasses publisher discovery and stays on one build.
+
+1. Open that exact page in a **fresh browser profile** with no local game files or cached downloads. Confirm the title and published version. A relay acknowledgement only confirms delivery of an announcement.
+2. **Press Play** on the page. The listing can appear even when the game download fails. Wait for playable frames. In browser automation, check that `canvas[data-sandbox]` has `data-state="ready"` and its `data-frames` count increases.
+3. Try a real input and observe its effect, such as a jump or a score change. Only then give the player the game page first and report the version, input and result. If requested, test the direct launch URL `https://games.iris.to/<npub>/<name>/play` separately before sharing it.
+
+**If verification fails, withhold the link.** Never substitute a pinned build or direct launch URL.
+
+- **“This game couldn’t be found” or an old version.** Check the signing publisher and package name. Verify that the [directory relays](../src/relays.ts) return the signed listing (kind 32267, `d` = package name) with the intended release.
+- **The listing loads but Play fails.** Check the player error and whether the release, manifest, WASM and assets are publicly downloadable.
+
+Fix the issue and repeat the test from a fresh profile. If blocked or unable to run a browser, report the failed step and exact error without a link.
 
 ### Store listing and images
 
