@@ -54,6 +54,7 @@
     type PermissionKind,
   } from './sandbox/permissions'
   import { getSharedGameExtraStorage, type GameStorageUsage } from './sandbox/game-storage'
+  import type { LocalSave } from './sandbox/storage'
   import type { MicMode } from './playtime'
   import { syncMessagePolicy } from './friend-chat'
   import {
@@ -163,6 +164,51 @@
   let micTestError = $state('')
   let micTestStop: (() => void) | null = null
   let p2pStatus = $state<P2PMeshStatus | null>(null)
+  let localSaves = $state<LocalSave[]>([])
+  let removeKey = $state('')
+  let saveNotice = $state('')
+  let removing = $state(false)
+
+  async function refreshSaves(owner: string | null) {
+    try {
+      const { hashtreeSaves } = await import('./sandbox/storage')
+      const rows = await hashtreeSaves.listLocal(owner ?? undefined)
+      if (owner === viewer) localSaves = rows
+    } catch {
+      if (owner === viewer) saveNotice = 'Local saves are unavailable.'
+    }
+  }
+
+  $effect(() => {
+    localSaves = []
+    removeKey = ''
+    saveNotice = ''
+    void refreshSaves(viewer)
+  })
+
+  async function removeLocalSave(entry: LocalSave) {
+    if (removing) return
+    removing = true
+    const owner = viewer
+    try {
+      const { hashtreeSaves } = await import('./sandbox/storage')
+      if (owner !== viewer) return
+      await hashtreeSaves.releaseLocal(entry, owner ?? undefined)
+      saveNotice = 'Removed from this device.'
+    } catch (error) {
+      saveNotice = error instanceof Error ? error.message : 'Could not delete the save.'
+    } finally {
+      removing = false
+      removeKey = ''
+      await refreshSaves(viewer)
+    }
+  }
+
+  function saveName(entry: LocalSave) {
+    if (entry.root.title) return entry.root.title
+    return entry.slot.match(/^pkg:[^/]+\/([^:]+)/)?.[1] ?? 'Local game'
+  }
+
   let cacheStats = $state<BlockCacheStats | null>(null)
   let cacheCleared = $state(false)
   let cacheTimer: ReturnType<typeof setTimeout> | undefined
@@ -439,7 +485,6 @@
 
   async function handleResetGamePermissions(gameId: string) {
     removeGamePermissions(gameId)
-    await getSharedGameExtraStorage().clear(gameId)
     await refreshGamePermissions()
   }
 
@@ -830,6 +875,37 @@
         </label>
       </SettingsGroupItem>
     </SettingsGroup>
+
+    {#if localSaves.length || saveNotice}
+      <SettingsGroup title="Local saves">
+        <SettingsGroupItem isLast={!localSaves.length}>
+          <div class="row-copy">
+            <span class="sub">Deleting a local save leaves cloud copies intact. Close the game first to prevent another autosave.</span>
+            {#if saveNotice}<span role="status">{saveNotice}</span>{/if}
+          </div>
+        </SettingsGroupItem>
+        {#each localSaves as entry, idx (entry.key)}
+          <SettingsGroupItem isLast={idx === localSaves.length - 1}>
+            <div class="row local-save">
+              <div class="row-copy">
+                <strong dir="auto">{saveName(entry)}</strong>
+                <span class="sub">
+                  {entry.root.pinOf ? 'Pinned' : entry.slot.includes(':world:') ? 'Shared world' : entry.slot.endsWith(':host') ? 'Hosted game' : 'Solo'}
+                  · {new Date(entry.root.updatedAt * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
+                  {#if entry.root.size} · {formatBytes(entry.root.size)}{/if}
+                </span>
+              </div>
+              {#if removeKey === entry.key}
+                <button class="danger-btn" disabled={removing} onclick={() => removeLocalSave(entry)}>Confirm delete</button>
+                <button class="ghost-btn" disabled={removing} onclick={() => removeKey = ''}>Cancel</button>
+              {:else}
+                <button class="ghost-btn" disabled={removing} onclick={() => removeKey = entry.key}>{entry.root.pinOf ? 'Unpin' : 'Delete'}</button>
+              {/if}
+            </div>
+          </SettingsGroupItem>
+        {/each}
+      </SettingsGroup>
+    {/if}
 
     <SettingsGroup title="Game permissions">
       <SettingsGroupItem isLast={permissionRows.length === 0}>
@@ -1582,6 +1658,11 @@
   }
   .stat-value.lime {
     color: var(--lime);
+  }
+  .local-save { flex-wrap: wrap; }
+  .local-save .row-copy { flex: 1 1 160px; overflow-wrap: anywhere; }
+  @media (max-width: 440px) {
+    .local-save:has(.danger-btn) .row-copy { flex-basis: 100%; }
   }
   .clear-wrap {
     display: flex;

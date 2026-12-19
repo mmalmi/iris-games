@@ -16,6 +16,7 @@ import { directoryRelays } from '../relays.ts'
 import { extractHashParam } from '../haps-address.ts'
 import { createP2POnlyReadStore } from '../pack.ts'
 import { resolveOwnBlossomServers, type BlossomServerEntry } from '../blossom-servers.ts'
+import { collectBlocks, commitIndexedRoot, MemoryRoots, readIndex, type LocalRoot, type StagedFile } from './local-roots.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
 
 export function checkSaveSize(size: number) {
@@ -32,6 +33,7 @@ export type SaveSigner = {
 export type SaveRecord = {
   nhash: string
   cid: CID
+  staged: MemoryStore
   size: number
   updatedAt: number
   /** Blossom servers that accepted/confirmed this save push. */
@@ -165,18 +167,12 @@ export class IdbStore implements Store {
     }
   }
 
-  async setRoot(key: string, nhash: string, updatedAt: number): Promise<void> {
-    try {
-      const db = await this.db()
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(ROOTS_STORE, 'readwrite')
-        tx.objectStore(ROOTS_STORE).put({ nhash, updatedAt }, key)
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => reject(tx.error)
-      })
-    } catch {
-      /* Storage optional. */
-    }
+  async roots() {
+    return readIndex((await this.db()).transaction(ROOTS_STORE, 'readonly'))
+  }
+
+  async commit(key: string, file?: StagedFile, expected?: string) {
+    return commitIndexedRoot(await this.db(), key, file, expected)
   }
 }
 
@@ -277,44 +273,52 @@ export async function createBlossomAdapterForUser(
   return createNonBlockingMultiWriteStore(signer, servers, options?.onUploadProgress)
 }
 
+export type LocalSave = { key: string; slot: string; root: LocalRoot }
+
 export class HashtreeSaveStorage {
   readonly local: Store
-  private roots: Map<string, { nhash: string; updatedAt: number }> | undefined
-  private idb?: IdbStore
+  private readonly memory = new MemoryRoots()
+  private readonly idb?: IdbStore
 
   constructor(store?: Store) {
-    if (store) {
-      this.local = store
-      this.roots = new Map()
-    } else if (typeof indexedDB !== 'undefined') {
-      this.idb = new IdbStore()
-      this.local = this.idb
-    } else {
-      this.local = new MemoryStore()
-      this.roots = new Map()
-    }
+    if (!store && typeof indexedDB !== 'undefined') this.idb = new IdbStore()
+    this.local = store ?? this.idb ?? new MemoryStore()
   }
 
-  private async readRoot(slot: string, pubkey?: string) {
+  private readRoot(slot: string, pubkey?: string) {
     const key = saveRootKey(slot, pubkey)
-    return this.idb ? this.idb.getRoot(key) : this.roots?.get(key)
+    return this.idb ? this.idb.getRoot(key) : this.memory.index.get(key)
   }
 
-  private async writeRoot(slot: string, nhash: string, updatedAt: number, pubkey?: string) {
-    const key = saveRootKey(slot, pubkey)
-    if (this.idb) await this.idb.setRoot(key, nhash, updatedAt)
-    else this.roots?.set(key, { nhash, updatedAt })
+  private commit(key: string, file?: StagedFile, expected?: string) {
+    return this.idb ? this.idb.commit(key, file, expected) : this.memory.commit(this.local, key, file, expected)
   }
 
-  // Write encrypted CHK Hashtree blocks into local IDB store and update local root pointer.
-  async save(slot: string, bytes: Uint8Array, pubkey?: string): Promise<SaveRecord> {
+  async listLocal(pubkey?: string): Promise<LocalSave[]> {
+    const prefix = saveRootKey('', pubkey)
+    const index = this.idb ? await this.idb.roots() : this.memory.index
+    return Array.from(index, ([key, root]) => ({ key, root, slot: key.slice(prefix.length) }))
+      .filter(s => s.key.startsWith(prefix) && /^(pkg|id):/.test(s.slot) && !!s.root?.nhash)
+      .sort((a, b) => b.root.updatedAt - a.root.updatedAt)
+  }
+
+  async releaseLocal(save: LocalSave, pubkey?: string) {
+    if (save.key !== saveRootKey(save.slot, pubkey) || !/^(pkg|id):/.test(save.slot)) throw Error('Profile changed.')
+    await this.commit(save.key, undefined, save.root.nhash)
+  }
+
+  async save(slot: string, bytes: Uint8Array, pubkey?: string, options: { pin?: boolean; title?: string } = {}): Promise<SaveRecord> {
     checkSaveSize(bytes.byteLength)
-    const tree = new HashTree({ store: this.local })
-    const { cid } = await tree.putFile(bytes)
+    const staged = new MemoryStore({ copyOnRead: false })
+    const { cid } = await new HashTree({ store: staged }).putFile(bytes)
     const nhash = nhashEncode(cid)
     const updatedAt = Math.floor(Date.now() / 1000)
-    await this.writeRoot(slot, nhash, updatedAt, pubkey)
-    return { nhash, cid, size: bytes.byteLength, updatedAt }
+    const key = saveRootKey(slot, pubkey)
+    const root: LocalRoot = { nhash, updatedAt, size: bytes.byteLength, title: options.title }
+    if (options.pin) root.pinOf = slot
+    await this.commit(options.pin ? key + ':pin:' + toHex(cid.hash) : key, { root, blocks: await collectBlocks(staged) })
+    // An overlapping autosave can replace this root while a cloud push is in flight.
+    return { nhash, cid, staged, size: bytes.byteLength, updatedAt }
   }
 
   // Load local CHK-encrypted Hashtree save from local IDB store.
@@ -322,7 +326,12 @@ export class HashtreeSaveStorage {
     const root = await this.readRoot(slot, pubkey)
     if (!root) return undefined
     const bytes = await this.readByHash(root.nhash)
-    return bytes ? { bytes, nhash: root.nhash } : undefined
+    if (bytes) return { bytes, nhash: root.nhash }
+    // A concurrent tab may have replaced and collected the previous file.
+    const current = await this.readRoot(slot, pubkey)
+    if (!current || current.nhash === root.nhash) return undefined
+    const newer = await this.readByHash(current.nhash)
+    return newer ? { bytes: newer, nhash: current.nhash } : undefined
   }
 
   // Read an encrypted save by nhash from local store, optionally falling back to
@@ -358,7 +367,7 @@ export class HashtreeSaveStorage {
           }
         },
       }))
-    const tree = new HashTree({ store: this.local })
+    const tree = new HashTree({ store: record.staged })
     await tree.push(record.cid, targetRemote)
     if (confirmedServers.size > 0) {
       record.blossomServers = [...confirmedServers]
@@ -428,12 +437,14 @@ export class HashtreeSaveStorage {
     const plain = await signer.nip44Decrypt(signer.pubkey, latest.content)
     const parsed = JSON.parse(plain) as { v?: number; nhash?: string; updatedAt?: number }
     if (parsed?.v !== 1 || typeof parsed.nhash !== 'string') throw Error('Invalid cloud save pointer.')
-    const bytes = await this.readByHash(parsed.nhash, targetRemote)
+    // Stage remote blocks separately. A rejected restore must not add
+    // untracked data to the local save bucket.
+    const staged = new HashtreeSaveStorage(new MemoryStore())
+    const source = new FallbackStore({ primary: staged.local, fallbacks: [this.local, targetRemote] })
+    const bytes = await staged.readByHash(parsed.nhash, source)
     if (!bytes) throw Error('Could not fetch encrypted save blocks from Blossom.')
-    const updatedAt = parsed.updatedAt ?? latest.created_at
-    const nhash = parsed.nhash
     // Keep the existing root until the game accepts the complete snapshot.
-    return { bytes, commit: () => this.writeRoot(slot, nhash, updatedAt, signer.pubkey) }
+    return { bytes, commit: () => this.save(slot, bytes, signer.pubkey) }
   }
 }
 

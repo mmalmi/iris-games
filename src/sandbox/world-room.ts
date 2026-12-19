@@ -503,7 +503,7 @@ export class WorldCheckpointStore {
     if (this.remoteSync) {
       if (opts.signer || !inline) {
         try {
-          const tree = new HashTree({ store: hashtreeSaves.local })
+          const tree = new HashTree({ store: record.staged })
           await tree.push(record.cid, await createBlossomAdapterForUser(opts.signer))
         } catch {
           // Best-effort Blossom mirror when inline payload is already present.

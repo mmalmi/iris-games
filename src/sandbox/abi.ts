@@ -28,6 +28,9 @@ export const IO_OP_PKG_READ = 2
 export const IO_OP_STORAGE_READ = 3
 export const IO_OP_STORAGE_WRITE = 4
 export const IO_OP_STATUS = 5
+export const IO_OP_RETAIN = 6
+export const IO_OP_RELEASE = 7
+export const IO_OP_RESOLVE = 8
 
 export const IO_STATUS_OK = 0
 export const IO_STATUS_NOT_FOUND = 1

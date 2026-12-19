@@ -1,8 +1,9 @@
-import { hashEquals, sha256, toHex } from '@hashtree/core'
+import { fromHex, hashEquals, sha256, toHex } from '@hashtree/core'
 import { DEFAULT_GAME_STORAGE_QUOTA_BYTES } from './permissions.ts'
 
 const DB_NAME = 'iris-games-extra-storage'
 const BLOBS_STORE = 'blobs'
+const BUCKETS = 'buckets'
 
 export interface GameStorageUsage {
   usedBytes: number
@@ -42,286 +43,254 @@ function recordKey(gameId: string, hashHex: string): string {
   return `${gameId}:${hashHex}`
 }
 
+type Bucket = {
+  sizes: Map<string, number>
+  roots: Map<string, string[]>
+  usedBytes: number
+}
+
+function emptyBucket(): Bucket {
+  return { sizes: new Map(), roots: new Map(), usedBytes: 0 }
+}
+
 function openExtraStorageDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1)
+    const req = indexedDB.open(DB_NAME, 2)
     req.onupgradeneeded = () => {
       const db = req.result
+      const buckets = db.createObjectStore(BUCKETS)
       if (!db.objectStoreNames.contains(BLOBS_STORE)) {
         const store = db.createObjectStore(BLOBS_STORE, { keyPath: 'key' })
         store.createIndex('byGame', 'gameId', { unique: false })
+        return
+      }
+      // Build the small size index once. V1 standalone writes stay intact.
+      const all = new Map<string, Bucket>()
+      const scan = req.transaction!.objectStore(BLOBS_STORE).openCursor()
+      scan.onsuccess = () => {
+        const cursor = scan.result
+        if (!cursor) {
+          for (const [game, bucket] of all) buckets.put(bucket, game)
+          return
+        }
+        const { gameId, hashHex, size } = cursor.value as StoredBlobRecord
+        const bucket = all.get(gameId) ?? emptyBucket()
+        bucket.sizes.set(hashHex, size)
+        bucket.usedBytes += size
+        all.set(gameId, bucket)
+        cursor.continue()
       }
     }
-    req.onsuccess = () => resolve(req.result)
+    req.onsuccess = () => {
+      const db = req.result
+      db.onversionchange = () => db.close()
+      resolve(db)
+    }
+    req.onblocked = () => reject(Error('Close older Iris Games tabs and try again.'))
     req.onerror = () => reject(req.error)
   })
 }
 
-export interface GameExtraStorage {
-  readonly quotaBytes: number
-  put(gameId: string, bytes: Uint8Array): Promise<GameStorageWriteResult>
-  get(gameId: string, hash: Uint8Array): Promise<Uint8Array | null>
-  usage(gameId: string): Promise<GameStorageUsage>
-  clear(gameId: string): Promise<void>
-  listUsage(): Promise<Map<string, GameStorageUsage>>
+export const MAX_ROOT_BLOCKS = 4096
+export const MAX_ROOT_NAMES = 128
+export const MAX_ROOT_REFERENCES = 16384
+
+export function validRootName(name: string) {
+  return /^[A-Za-z0-9._-]{1,64}$/.test(name)
 }
 
-/**
- * In-memory per-game quota storage (used in unit tests and when IndexedDB is unavailable).
- */
-export class MemoryGameExtraStorage implements GameExtraStorage {
-  readonly quotaBytes: number
-  private readonly records = new Map<string, StoredBlobRecord>()
+type Changes = { put: (row: StoredBlobRecord) => void; remove: (key: string) => void }
+type Edit<T> = (bucket: Bucket, changes: Changes) => T
 
+export abstract class GameExtraStorage {
+  readonly quotaBytes: number
   constructor(quotaBytes = DEFAULT_GAME_STORAGE_QUOTA_BYTES) {
     this.quotaBytes = quotaBytes
   }
 
+  protected abstract edit<T>(gameId: string, update: Edit<T>): Promise<T>
+  protected abstract read(key: string): Promise<StoredBlobRecord | undefined>
+  protected abstract index(gameId?: string): Promise<Map<string, Bucket>>
+
   async put(gameId: string, bytes: Uint8Array): Promise<GameStorageWriteResult> {
-    if (!gameId || bytes.byteLength === 0) throw Error('Invalid storage write.')
+    if (!gameId || !bytes.byteLength) throw Error('Invalid storage write.')
     const copy = new Uint8Array(bytes)
     const hash = await sha256(copy)
     const hashHex = toHex(hash)
-    const key = recordKey(gameId, hashHex)
-    const existing = this.records.get(key)
-    const current = await this.usage(gameId)
-    if (existing) {
-      existing.updatedAt = Date.now()
-      return {
-        hash,
-        hashHex,
-        usedBytes: current.usedBytes,
-        quotaBytes: this.quotaBytes,
-        addedBytes: 0,
+    return this.edit(gameId, (bucket, changes) => {
+      const addedBytes = bucket.sizes.has(hashHex) ? 0 : copy.length
+      if (bucket.usedBytes + addedBytes > this.quotaBytes) {
+        throw new GameStorageQuotaError(bucket.usedBytes, this.quotaBytes)
       }
-    }
-    if (current.usedBytes + copy.byteLength > this.quotaBytes) {
-      throw new GameStorageQuotaError(current.usedBytes, this.quotaBytes)
-    }
-    this.records.set(key, {
-      key,
-      gameId,
-      hashHex,
-      size: copy.byteLength,
-      bytes: copy,
-      updatedAt: Date.now(),
+      if (addedBytes) {
+        changes.put({
+          key: recordKey(gameId, hashHex), gameId, hashHex, bytes: copy, size: copy.length, updatedAt: Date.now(),
+        })
+        bucket.sizes.set(hashHex, addedBytes)
+        bucket.usedBytes += addedBytes
+      }
+      return { hash, hashHex, addedBytes, usedBytes: bucket.usedBytes, quotaBytes: this.quotaBytes }
     })
-    return {
-      hash,
-      hashHex,
-      usedBytes: current.usedBytes + copy.byteLength,
-      quotaBytes: this.quotaBytes,
-      addedBytes: copy.byteLength,
-    }
   }
 
-  async get(gameId: string, hash: Uint8Array): Promise<Uint8Array | null> {
-    const rec = this.records.get(recordKey(gameId, toHex(hash)))
-    if (!rec) return null
-    if (!hashEquals(await sha256(rec.bytes), hash)) return null
+  async get(gameId: string, hash: Uint8Array) {
+    const rec = await this.read(recordKey(gameId, toHex(hash)))
+    if (!rec || !hashEquals(await sha256(rec.bytes), hash)) return null
     return new Uint8Array(rec.bytes)
   }
 
-  async usage(gameId: string): Promise<GameStorageUsage> {
-    let usedBytes = 0
-    let itemCount = 0
-    for (const rec of this.records.values()) {
-      if (rec.gameId === gameId) {
-        usedBytes += rec.size
-        itemCount++
+  async resolve(gameId: string, name: string) {
+    const root = (await this.index(gameId)).get(gameId)?.roots.get(name)
+    return root ? fromHex(root[0]) : null
+  }
+
+  // The host treats the manifest as opaque hashes. A game supplies the full
+  // dependency set for each root, including encrypted child blocks.
+  async retain(gameId: string, name: string, hashes: Uint8Array[]) {
+    if (!hashes.length || hashes.length > MAX_ROOT_BLOCKS || hashes.some(h => h.length !== 32)) {
+      throw Error('Invalid manifest.')
+    }
+    return this.replace(gameId, name, [...new Set(hashes.map(h => toHex(h)))])
+  }
+
+  async release(gameId: string, name: string) {
+    return this.replace(gameId, name)
+  }
+
+  private replace(gameId: string, name: string, next?: string[]) {
+    if (!gameId || !validRootName(name)) throw Error('Invalid root name.')
+    return this.edit(gameId, (bucket, changes) => {
+      const previous = bucket.roots.get(name)
+      if (next ? next.some(h => !bucket.sizes.has(h)) : !previous) return false
+      const keep = new Set(next)
+      let count = next?.length ?? 0
+      for (const [other, hashes] of bucket.roots) {
+        if (other === name) continue
+        count += hashes.length
+        for (const hash of hashes) keep.add(hash)
       }
-    }
-    return { usedBytes, quotaBytes: this.quotaBytes, itemCount }
+      if (count > MAX_ROOT_REFERENCES || (next && !previous && bucket.roots.size >= MAX_ROOT_NAMES)) {
+        throw new GameStorageQuotaError(bucket.usedBytes, this.quotaBytes)
+      }
+      if (next) bucket.roots.set(name, next)
+      else bucket.roots.delete(name)
+      // Only a previously claimed block can become garbage. Loose writes,
+      // including uploads still being staged, must survive unrelated edits.
+      for (const hash of previous ?? []) {
+        if (keep.has(hash)) continue
+        bucket.usedBytes -= bucket.sizes.get(hash)!
+        bucket.sizes.delete(hash)
+        changes.remove(recordKey(gameId, hash))
+      }
+      return true
+    })
   }
 
-  async clear(gameId: string): Promise<void> {
-    for (const [key, rec] of this.records.entries()) {
-      if (rec.gameId === gameId) this.records.delete(key)
-    }
+  private stats(bucket: Bucket): GameStorageUsage {
+    return { usedBytes: bucket.usedBytes, quotaBytes: this.quotaBytes, itemCount: bucket.sizes.size }
   }
 
-  async listUsage(): Promise<Map<string, GameStorageUsage>> {
-    const out = new Map<string, GameStorageUsage>()
-    for (const rec of this.records.values()) {
-      const cur = out.get(rec.gameId) ?? { usedBytes: 0, quotaBytes: this.quotaBytes, itemCount: 0 }
-      cur.usedBytes += rec.size
-      cur.itemCount++
-      out.set(rec.gameId, cur)
-    }
-    return out
+  async usage(gameId: string) {
+    return this.stats((await this.index(gameId)).get(gameId) ?? emptyBucket())
+  }
+
+  async listUsage() {
+    const result = new Map<string, GameStorageUsage>()
+    for (const [game, bucket] of await this.index()) result.set(game, this.stats(bucket))
+    return result
+  }
+
+  async clear(gameId: string) {
+    await this.edit(gameId, (bucket, changes) => {
+      for (const hash of bucket.sizes.keys()) changes.remove(recordKey(gameId, hash))
+      bucket.sizes.clear()
+      bucket.roots.clear()
+      bucket.usedBytes = 0
+    })
   }
 }
 
-/**
- * Local-only per-game content-addressed storage backed by IndexedDB with strict quota enforcement.
- */
-export class IdbGameExtraStorage implements GameExtraStorage {
-  readonly quotaBytes: number
+export class MemoryGameExtraStorage extends GameExtraStorage {
+  private readonly records = new Map<string, StoredBlobRecord>()
+  private readonly buckets = new Map<string, Bucket>()
+
+  protected async edit<T>(gameId: string, update: Edit<T>) {
+    const bucket = this.buckets.get(gameId) ?? emptyBucket()
+    const result = update(bucket, {
+      put: row => this.records.set(row.key, row),
+      remove: key => this.records.delete(key),
+    })
+    if (bucket.sizes.size) this.buckets.set(gameId, bucket)
+    else this.buckets.delete(gameId)
+    return result
+  }
+
+  protected async read(key: string) { return this.records.get(key) }
+  protected async index() { return this.buckets }
+}
+
+export class IdbGameExtraStorage extends GameExtraStorage {
   private dbPromise?: Promise<IDBDatabase>
-  private fallback?: MemoryGameExtraStorage
 
-  constructor(quotaBytes = DEFAULT_GAME_STORAGE_QUOTA_BYTES) {
-    this.quotaBytes = quotaBytes
+  private db() {
+    return this.dbPromise ??= openExtraStorageDb().catch(err => {
+      this.dbPromise = undefined
+      throw err
+    })
   }
 
-  private async db(): Promise<IDBDatabase | null> {
-    if (typeof indexedDB === 'undefined') return null
-    if (!this.dbPromise) {
-      this.dbPromise = openExtraStorageDb().catch(() => {
-        this.dbPromise = undefined
-        throw Error('IndexedDB unavailable')
-      })
-    }
-    try {
-      return await this.dbPromise
-    } catch {
-      return null
-    }
-  }
-
-  private mem(): MemoryGameExtraStorage {
-    this.fallback ??= new MemoryGameExtraStorage(this.quotaBytes)
-    return this.fallback
-  }
-
-  async put(gameId: string, bytes: Uint8Array): Promise<GameStorageWriteResult> {
-    if (!gameId || bytes.byteLength === 0) throw Error('Invalid storage write.')
+  protected async edit<T>(gameId: string, update: Edit<T>) {
     const db = await this.db()
-    if (!db) return this.mem().put(gameId, bytes)
-
-    const copy = new Uint8Array(bytes)
-    const hash = await sha256(copy)
-    const hashHex = toHex(hash)
-    const key = recordKey(gameId, hashHex)
-
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(BLOBS_STORE, 'readwrite')
-      const store = tx.objectStore(BLOBS_STORE)
-      const index = store.index('byGame')
-      const allReq = index.getAll(IDBKeyRange.only(gameId))
-      allReq.onerror = () => reject(allReq.error)
-      allReq.onsuccess = () => {
-        const rows = (allReq.result as StoredBlobRecord[]) ?? []
-        let usedBytes = 0
-        let existing: StoredBlobRecord | undefined
-        for (const row of rows) {
-          usedBytes += row.size
-          if (row.key === key) existing = row
-        }
-        if (existing) {
-          existing.updatedAt = Date.now()
-          const putReq = store.put(existing)
-          putReq.onerror = () => reject(putReq.error)
-          tx.oncomplete = () =>
-            resolve({
-              hash,
-              hashHex,
-              usedBytes,
-              quotaBytes: this.quotaBytes,
-              addedBytes: 0,
-            })
-          return
-        }
-        if (usedBytes + copy.byteLength > this.quotaBytes) {
+    return new Promise<T>((resolve, reject) => {
+      const tx = db.transaction([BLOBS_STORE, BUCKETS], 'readwrite')
+      const blobs = tx.objectStore(BLOBS_STORE)
+      const buckets = tx.objectStore(BUCKETS)
+      const request = buckets.get(gameId)
+      let result: T
+      tx.oncomplete = () => resolve(result)
+      tx.onabort = () => reject(tx.error ?? Error('Storage update cancelled.'))
+      request.onsuccess = () => {
+        const bucket = (request.result as Bucket | undefined) ?? emptyBucket()
+        try {
+          result = update(bucket, { put: row => blobs.put(row), remove: key => blobs.delete(key) })
+          if (bucket.sizes.size) buckets.put(bucket, gameId)
+          else buckets.delete(gameId)
+        } catch (error) {
           tx.abort()
-          reject(new GameStorageQuotaError(usedBytes, this.quotaBytes))
-          return
-        }
-        const putReq = store.put({
-          key,
-          gameId,
-          hashHex,
-          size: copy.byteLength,
-          bytes: copy,
-          updatedAt: Date.now(),
-        } satisfies StoredBlobRecord)
-        putReq.onerror = () => reject(putReq.error)
-        tx.oncomplete = () =>
-          resolve({
-            hash,
-            hashHex,
-            usedBytes: usedBytes + copy.byteLength,
-            quotaBytes: this.quotaBytes,
-            addedBytes: copy.byteLength,
-          })
-      }
-      tx.onerror = () => reject(tx.error)
-    })
-  }
-
-  async get(gameId: string, hash: Uint8Array): Promise<Uint8Array | null> {
-    const db = await this.db()
-    if (!db) return this.mem().get(gameId, hash)
-    const key = recordKey(gameId, toHex(hash))
-    const rec = await new Promise<StoredBlobRecord | undefined>((resolve, reject) => {
-      const tx = db.transaction(BLOBS_STORE, 'readonly')
-      const req = tx.objectStore(BLOBS_STORE).get(key)
-      req.onsuccess = () => resolve(req.result as StoredBlobRecord | undefined)
-      req.onerror = () => reject(req.error)
-    })
-    if (!rec?.bytes) return null
-    const bytes = rec.bytes instanceof Uint8Array ? rec.bytes : new Uint8Array(rec.bytes)
-    if (!hashEquals(await sha256(bytes), hash)) return null
-    return new Uint8Array(bytes)
-  }
-
-  async usage(gameId: string): Promise<GameStorageUsage> {
-    const db = await this.db()
-    if (!db) return this.mem().usage(gameId)
-    const rows = await new Promise<StoredBlobRecord[]>((resolve, reject) => {
-      const tx = db.transaction(BLOBS_STORE, 'readonly')
-      const req = tx.objectStore(BLOBS_STORE).index('byGame').getAll(IDBKeyRange.only(gameId))
-      req.onsuccess = () => resolve((req.result as StoredBlobRecord[]) ?? [])
-      req.onerror = () => reject(req.error)
-    })
-    let usedBytes = 0
-    for (const row of rows) usedBytes += row.size
-    return { usedBytes, quotaBytes: this.quotaBytes, itemCount: rows.length }
-  }
-
-  async clear(gameId: string): Promise<void> {
-    const db = await this.db()
-    if (!db) return this.mem().clear(gameId)
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(BLOBS_STORE, 'readwrite')
-      const store = tx.objectStore(BLOBS_STORE)
-      const cursorReq = store.index('byGame').openCursor(IDBKeyRange.only(gameId))
-      cursorReq.onerror = () => reject(cursorReq.error)
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result
-        if (cursor) {
-          cursor.delete()
-          cursor.continue()
+          reject(error)
         }
       }
-      tx.oncomplete = () => resolve()
-      tx.onerror = () => reject(tx.error)
     })
   }
 
-  async listUsage(): Promise<Map<string, GameStorageUsage>> {
+  protected async read(key: string) {
     const db = await this.db()
-    if (!db) return this.mem().listUsage()
-    const rows = await new Promise<StoredBlobRecord[]>((resolve, reject) => {
-      const tx = db.transaction(BLOBS_STORE, 'readonly')
-      const req = tx.objectStore(BLOBS_STORE).getAll()
-      req.onsuccess = () => resolve((req.result as StoredBlobRecord[]) ?? [])
+    return new Promise<StoredBlobRecord | undefined>((resolve, reject) => {
+      const req = db.transaction(BLOBS_STORE).objectStore(BLOBS_STORE).get(key)
+      req.onsuccess = () => resolve(req.result)
       req.onerror = () => reject(req.error)
     })
-    const out = new Map<string, GameStorageUsage>()
-    for (const row of rows) {
-      const cur = out.get(row.gameId) ?? { usedBytes: 0, quotaBytes: this.quotaBytes, itemCount: 0 }
-      cur.usedBytes += row.size
-      cur.itemCount++
-      out.set(row.gameId, cur)
-    }
-    return out
+  }
+
+  protected async index(gameId?: string) {
+    const db = await this.db()
+    return new Promise<Map<string, Bucket>>((resolve, reject) => {
+      const tx = db.transaction(BUCKETS)
+      const req = tx.objectStore(BUCKETS).openCursor(gameId)
+      const result = new Map<string, Bucket>()
+      tx.onabort = () => reject(tx.error)
+      req.onsuccess = () => {
+        const cursor = req.result
+        if (!cursor) return resolve(result)
+        result.set(cursor.key as string, cursor.value)
+        cursor.continue()
+      }
+    })
   }
 }
 
-let sharedExtraStorage: IdbGameExtraStorage | undefined
+let sharedExtraStorage: GameExtraStorage | undefined
 
-export function getSharedGameExtraStorage(): IdbGameExtraStorage {
-  sharedExtraStorage ??= new IdbGameExtraStorage()
-  return sharedExtraStorage
+export function getSharedGameExtraStorage(): GameExtraStorage {
+  return sharedExtraStorage ??= typeof indexedDB === 'undefined' ? new MemoryGameExtraStorage() : new IdbGameExtraStorage()
 }

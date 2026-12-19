@@ -2354,3 +2354,35 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
     }
   })
 })
+
+describe('local save retention', () => {
+  it('shares encrypted chunks across profiles and pins and rejects a stale deletion', async () => {
+    const local = new MemoryStore()
+    const storage = new HashtreeSaveStorage(local)
+    const bytes = new Uint8Array(3 * 1024 * 1024).fill(17)
+    const slot = 'pkg:publisher/demo'
+    const original = await storage.save(slot, bytes, 'one')
+    const [stale] = await storage.listLocal('one')
+    assert.ok(local.size > 1)
+    await storage.save(slot, bytes, 'two')
+    const before = local.size
+    await storage.save(slot, bytes, 'one', { pin: true })
+    assert.equal(local.size, before)
+    const changed = bytes.slice()
+    changed[0] = 67
+    await storage.save(slot, changed, 'one')
+    await assert.rejects(storage.releaseLocal(stale, 'one'))
+    const saved = await storage.listLocal('one')
+    const pin = saved.find(s => s.root.pinOf)!
+    await assert.rejects(storage.releaseLocal(pin, 'two'))
+    await storage.releaseLocal(pin, 'one')
+    assert.deepEqual((await storage.loadLocal(slot, 'two'))?.bytes, bytes)
+    await storage.releaseLocal((await storage.listLocal('two'))[0], 'two')
+    assert.equal(await local.has(original.cid.hash), false)
+    assert.deepEqual((await storage.loadLocal(slot, 'one'))?.bytes, changed)
+    await storage.releaseLocal((await storage.listLocal('one'))[0], 'one')
+    assert.equal(local.size, 0)
+    // An earlier snapshot may still be uploading while the local save changes.
+    assert.deepEqual(await new HashTree({ store: original.staged }).readFile(original.cid), bytes)
+  })
+})

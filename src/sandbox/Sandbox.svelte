@@ -172,6 +172,7 @@
     checkSaveSize,
     hashtreeSaves,
     parseSaveHash,
+    type LocalSave,
     type SaveSigner,
   } from './storage'
   import {
@@ -258,6 +259,9 @@
   let controlsModalOpen = false
   let savesModalOpen = false
   let saveBusy = false
+  let pins: LocalSave[] = []
+  let pendingPin: { key: string; restore: boolean } | undefined
+  let pinOwner: string | undefined
   let saveMessage = ''
   let snapshotLink = ''
   let snapshotCopied = false
@@ -1173,6 +1177,9 @@
 
   function openSavesModal() {
     savesModalOpen = true
+    pins = []
+    pendingPin = undefined
+    void refreshPins()
     saveMessage = ''
     snapshotCopied = false
     pause(true)
@@ -1183,6 +1190,64 @@
     savesModalOpen = false
     savesDialog?.close()
     pause(false)
+  }
+
+  async function refreshPins() {
+    const slot = saveSlotId()
+    const pubkey = account?.pubkey
+    try {
+      const saves = await hashtreeSaves.listLocal(pubkey)
+      if (slot !== saveSlotId() || pubkey !== account?.pubkey) return
+      pinOwner = pubkey
+      pins = saves.filter(s => s.root.pinOf === slot)
+    } catch {
+      saveMessage = 'Could not load pinned saves.'
+    }
+  }
+
+  async function pinSave() {
+    if (!runtime || saveBusy) return
+    const slot = saveSlotId()
+    const pubkey = account?.pubkey
+    saveBusy = true
+    pendingPin = undefined
+    try {
+      const bytes = await runtime.requestSave()
+      if (!bytes?.length) throw Error('This game has nothing to save yet.')
+      if (slot !== saveSlotId() || pubkey !== account?.pubkey) throw Error('Game or profile changed.')
+      await hashtreeSaves.save(slot, bytes, pubkey, { pin: true, title: bundle.spec.title })
+      saveMessage = 'Pinned a copy on this device.'
+      await refreshPins()
+    } catch (error) {
+      saveMessage = error instanceof Error ? error.message : 'Could not pin save.'
+    } finally {
+      saveBusy = false
+    }
+  }
+
+  async function applyPin(pin: LocalSave, restore: boolean) {
+    if (saveBusy || pinOwner !== account?.pubkey || pin.root.pinOf !== saveSlotId()) return
+    pendingPin = undefined
+    saveBusy = true
+    try {
+      if (restore) {
+        await restoreSave(async (slot, pubkey) => {
+          const saved = await hashtreeSaves.loadLocal(pin.slot, pubkey)
+          if (!saved || saved.nhash !== pin.root.nhash) throw Error('This pin is no longer available.')
+          return { bytes: saved.bytes, commit: () => hashtreeSaves.save(slot, saved.bytes, pubkey, { title: bundle.spec.title }) }
+        })
+        closeSavesModal()
+        flash('Restored pinned save.')
+      } else {
+        await hashtreeSaves.releaseLocal(pin, pinOwner)
+        saveMessage = 'Removed the local pin.'
+        await refreshPins()
+      }
+    } catch (error) {
+      saveMessage = error instanceof Error ? error.message : 'Could not update pinned save.'
+    } finally {
+      saveBusy = false
+    }
   }
 
   async function saveNow() {
@@ -1200,7 +1265,7 @@
         await persistWorldCheckpoint()
         saveMessage = `Saved & synced shared world (${Math.max(1, Math.round(data.byteLength / 1024))} KB).`
       } else {
-        await hashtreeSaves.save(slot, data, account?.pubkey)
+        await hashtreeSaves.save(slot, data, account?.pubkey, { title: bundle.spec.title })
         saveMessage = `Saved locally (${Math.max(1, Math.round(data.byteLength / 1024))} KB).`
       }
     } catch (err) {
@@ -1242,7 +1307,7 @@
       checkSaveSize(file.size)
       await restoreSave(async (slot, pubkey) => {
         const bytes = new Uint8Array(await file.arrayBuffer())
-        return { bytes, commit: () => hashtreeSaves.save(slot, bytes, pubkey) }
+        return { bytes, commit: () => hashtreeSaves.save(slot, bytes, pubkey, { title: bundle.spec.title }) }
       })
       saveMessage = 'Imported save file.'
       closeSavesModal()
@@ -2182,7 +2247,7 @@
       const data = await current.requestSave()
       if (!data?.byteLength || !stillCurrent()) return
       // Always persist personal local progress (position/inventory/hotbar) for this world.
-      await hashtreeSaves.save(saveSlotId(), data, pubkey)
+      await hashtreeSaves.save(saveSlotId(), data, pubkey, { title: bundle.spec.title })
       if (!stillCurrent()) return
       const shouldPublishShared =
         (worldMode === 'mesh' && netRole === ROLE_MESH) ||
@@ -2946,7 +3011,7 @@
       const slot = saveSlotId()
       const pubkey = account?.pubkey
       const data = await runtime?.requestSave()
-      if (data && data.byteLength > 0) await hashtreeSaves.save(slot, data, pubkey)
+      if (data && data.byteLength > 0) await hashtreeSaves.save(slot, data, pubkey, { title: bundle.spec.title })
     }
   }
 
@@ -5509,11 +5574,40 @@
     <button aria-label="Close" onclick={closeSavesModal}><Icon name="close" /></button>
   </div>
   <p>
-    Worlds save locally on this device{account ? ` for ${account.name || 'your profile'}` : ''}. Signed-in
-    players can also sync encrypted cloud saves.
+    Progress saves on this device{account ? ` for ${account.name || 'your profile'}` : ''}. Pin a copy to keep it through future saves.
   </p>
   <div class="row">
     <button class="primary" disabled={saveBusy || netRole === ROLE_CLIENT} onclick={saveNow}>Save now</button>
+    <button class="secondary" disabled={saveBusy || netRole === ROLE_CLIENT} onclick={pinSave}>Pin copy</button>
+  </div>
+  {#if pins.length && pinOwner === account?.pubkey}
+    <section class="local-pins" aria-label="Pinned saves">
+      <strong>Pinned on this device</strong>
+      {#each pins as pin (pin.key)}
+        <div class="pin-row">
+          <span>
+            {new Date(pin.root.updatedAt * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' })}
+            <small>
+              {new Date(pin.root.updatedAt * 1000).toLocaleTimeString(undefined, { timeStyle: 'short' })}
+              · {pin.root.size && pin.root.size < 1024 ? pin.root.size + ' B' : Math.ceil((pin.root.size ?? 0) / 1024) + ' KiB'}
+            </small>
+          </span>
+          {#if pendingPin?.key === pin.key}
+            {@const restore = pendingPin.restore}
+            {#if restore && worldStore}<small>Restoring may replace progress for everyone in this shared world.</small>{/if}
+            <button class="secondary" disabled={saveBusy || (restore && netRole === ROLE_CLIENT)} onclick={() => applyPin(pin, restore)}>
+              {restore ? 'Replace progress' : 'Remove pin'}
+            </button>
+            <button class="secondary" onclick={() => pendingPin = undefined}>Cancel</button>
+          {:else}
+            <button class="secondary" disabled={saveBusy || netRole === ROLE_CLIENT} onclick={() => pendingPin = { key: pin.key, restore: true }}>Restore</button>
+            <button class="secondary" disabled={saveBusy} onclick={() => pendingPin = { key: pin.key, restore: false }}>Unpin</button>
+          {/if}
+        </div>
+      {/each}
+    </section>
+  {/if}
+  <div class="row">
     <button class="secondary" disabled={saveBusy} onclick={exportSaveFile}>Export</button>
     <button class="secondary" disabled={saveBusy || netRole === ROLE_CLIENT} onclick={() => saveFileInput.click()}
       >Import</button
@@ -6517,6 +6611,27 @@
     padding: 22px;
     font:
       450 15px/1.45 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
+  }
+  .local-pins {
+    margin-top: 16px;
+    padding: 12px;
+    border-radius: 14px;
+    background: #080a1666;
+    font-size: 14px;
+  }
+  .pin-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-top: 10px;
+    gap: 6px;
+  }
+  .pin-row span { flex: 1 1 124px; }
+  .pin-row small { display: block; color: #b7bfda; }
+  .pin-row .secondary { flex: none; min-height: 38px; padding: 0 12px; }
+  @media (max-width: 430px) {
+    .pin-row span { flex: 1 0 100%; }
+    .pin-row .secondary { flex: auto; }
   }
   .mp-panel {
     min-height: 270px;

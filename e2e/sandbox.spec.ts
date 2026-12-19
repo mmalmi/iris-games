@@ -3882,3 +3882,82 @@ test('multiplayer TEX_INDEXED screen-quad renders live palette updates across FI
     await seed.close()
   }
 })
+
+async function checkSavePins(page: Page) {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  const saves = page.getByRole('dialog', { name: 'Saves' })
+  const click = (name: string) => saves.getByRole('button', { name, exact: true }).click()
+  const openSaves = async () => {
+    await expect(canvas).toHaveAttribute('data-state', 'ready')
+    if (page.viewportSize()!.width < 500) await page.getByTestId('touch-overlay-trigger').tap()
+    else await page.keyboard.press('Shift+Tab')
+    await page.getByRole('button', { name: 'Saves', exact: true }).click()
+    await expect(saves).toBeVisible()
+  }
+  const counts = () => page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open('iris-games-hashtree')
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => reject(req.error)
+    })
+    const tx = db.transaction(['roots', 'blocks'])
+    const values = await Promise.all(['roots', 'blocks'].map(name => new Promise<number>(resolve => {
+      const r = tx.objectStore(name).count()
+      r.onsuccess = () => resolve(r.result)
+    })))
+    db.close()
+    return values
+  })
+  await openSaves()
+  await click('Save now')
+  await expect(saves).toContainText('Saved locally')
+  await click('Pin copy')
+  await expect(saves).toContainText('Pinned on this device')
+  await click('Pin copy')
+  await expect.poll(counts).toEqual([2, 1])
+  // A failed commit must retain both previous pointers and no new blocks.
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, ...args: Parameters<typeof put>) {
+      const request = put.apply(this, args)
+      if (this.name === 'roots') {
+        IDBObjectStore.prototype.put = put
+        this.transaction.abort()
+      }
+      return request
+    }
+  })
+  await saves.locator('input[type=file]').setInputFiles({
+    name: 'new.iris-save', mimeType: 'application/octet-stream', buffer: Buffer.alloc(40, 9),
+  })
+  await expect(saves).toContainText('Storage update cancelled.')
+  await expect.poll(counts).toEqual([2, 1])
+  await page.reload()
+  await openSaves()
+  await expect(saves.getByRole('button', { name: 'Restore', exact: true })).toBeVisible()
+  await click('Restore')
+  await click('Replace progress')
+  await expect(saves).toBeHidden()
+  await openSaves()
+  await click('Unpin')
+  await click('Remove pin')
+  await expect.poll(counts).toEqual([1, 1])
+  await page.goto('/#/settings')
+  const row = page.locator('.local-save').filter({ hasText: 'Sandbox Cube' })
+  await row.getByRole('button', { name: 'Delete', exact: true }).click()
+  await row.getByRole('button', { name: 'Confirm delete' }).click()
+  await expect.poll(counts).toEqual([0, 0])
+}
+
+test('local save pins survive reload, restore, and release only their own blocks', async ({ page }) => {
+  await checkSavePins(page)
+})
+
+test.describe('mobile saves', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true })
+  test('touch save pins and local deletion', async ({ page }) => {
+    await checkSavePins(page)
+  })
+})

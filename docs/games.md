@@ -33,6 +33,12 @@ Count the download, installed files, cache growth and save writes. Reuse buffers
 
 Make a short performance test part of the release gate. Choose a representative scene and set pass limits from a known good build on your target device. For example, time a fixed sequence of warm frames, check that the audio covers the same elapsed time and cap the packaged bytes. Run the test on the staged build before every publish. If it fails, stop and investigate. Fix the regression or review and document the reason for changing a limit before releasing.
 
+### Local storage
+
+Use `write_save` and `load_save` for progress up to 4 MiB. Iris Games automatically keeps the current local save. In the browser, players can pin snapshots, restore them and remove local copies. The host manages Hashtree blocks shared across saves.
+
+For additional local data, request storage permissions through the [wasm-v1 storage operations](wasm-v1.md#named-local-storage). Write blocks and retain each complete group under a name. Replace a name when the next version is ready or release it when discarded. Keep enough quota for the old and new blocks during an update. Extra storage is device-local and separate from the save file. Include essential data in your save or provide a portable recovery path.
+
 ## 3. Publish with Haps
 
 To publish, follow [Publish a browser game with Haps](https://appstore.iris.to/publish/#browser-games) with your tested `stage` folder. Publish only with the creator’s approval.

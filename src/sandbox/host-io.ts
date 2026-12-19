@@ -4,6 +4,9 @@ import {
   IO_OP_PKG_LOAD,
   IO_OP_PKG_READ,
   IO_OP_STATUS,
+  IO_OP_RETAIN,
+  IO_OP_RELEASE,
+  IO_OP_RESOLVE,
   IO_OP_STORAGE_READ,
   IO_OP_STORAGE_WRITE,
   IO_STATUS_DENIED,
@@ -20,6 +23,8 @@ import {
 } from './abi.ts'
 import {
   GameStorageQuotaError,
+  MAX_ROOT_BLOCKS,
+  validRootName,
   getSharedGameExtraStorage,
   type GameExtraStorage,
 } from './game-storage.ts'
@@ -196,6 +201,8 @@ export class SandboxHostIo {
         await this.handleStorageRead(req)
       } else if (req.op === IO_OP_STORAGE_WRITE) {
         await this.handleStorageWrite(req)
+      } else if (req.op === IO_OP_RETAIN || req.op === IO_OP_RELEASE || req.op === IO_OP_RESOLVE) {
+        await this.handleRoot(req)
       } else {
         this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
       }
@@ -358,6 +365,35 @@ export class SandboxHostIo {
     this.stats.externalReadBytes += data.byteLength
     this.emitStats()
     this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: data })
+  }
+
+  private async handleRoot({ reqId, op, payload }: IoRequest) {
+    const n = payload[0]
+    const name = String.fromCharCode(...payload.subarray(1, 1 + n))
+    const count = (payload.length - n - 1) / 32
+    if (!validRootName(name) || !Number.isInteger(count) ||
+        (op === IO_OP_RETAIN ? count < 1 || count > MAX_ROOT_BLOCKS : count !== 0)) {
+      this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+      return
+    }
+    const read = op === IO_OP_RESOLVE
+    if (!(await this.ensurePermission(read ? 'storageRead' : 'storageWrite'))) {
+      this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+      return
+    }
+    if (this.disposed) return
+    const game = this.opts.gameId
+    if (read) {
+      const hash = await this.storage.resolve(game, name)
+      this.enqueue({ reqId, op, status: hash ? IO_STATUS_OK : IO_STATUS_NOT_FOUND, payload: hash ?? undefined })
+      return
+    }
+    const ok = op === IO_OP_RELEASE
+      ? await this.storage.release(game, name)
+      : await this.storage.retain(game, name, Array.from({ length: count }, (_, i) =>
+          payload.subarray(1 + n + 32 * i, 1 + n + 32 * (i + 1))))
+    if (ok) await this.refreshUsage()
+    this.enqueue({ reqId, op, status: ok ? IO_STATUS_OK : IO_STATUS_NOT_FOUND })
   }
 
   private async handleStorageWrite(req: IoRequest): Promise<void> {

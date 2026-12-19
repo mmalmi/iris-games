@@ -24,12 +24,16 @@ use std::{
 #[cfg(test)]
 mod lan_test;
 mod lazy;
+mod roots;
 
 const IO_OP_PKG_LOAD: u16 = 1;
 const IO_OP_PKG_READ: u16 = 2;
 const IO_OP_STORAGE_READ: u16 = 3;
 const IO_OP_STORAGE_WRITE: u16 = 4;
 const IO_OP_STATUS: u16 = 5;
+const IO_OP_RETAIN: u16 = 6;
+const IO_OP_RELEASE: u16 = 7;
+const IO_OP_RESOLVE: u16 = 8;
 
 const IO_STATUS_OK: u16 = 0;
 const IO_STATUS_NOT_FOUND: u16 = 1;
@@ -143,6 +147,7 @@ pub struct Player {
     loader: lazy::Loader,
     extra_storage: BTreeMap<[u8; 32], Vec<u8>>,
     extra_storage_bytes: usize,
+    retained: roots::Bucket,
     storage_write_sink: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     permissions: GamePermissions,
     engine: Option<Runtime>,
@@ -330,6 +335,7 @@ impl Player {
             loader: lazy::Loader::default(),
             extra_storage: BTreeMap::new(),
             extra_storage_bytes: 0,
+            retained: roots::Bucket::default(),
             storage_write_sink: None,
             permissions,
             engine: None,
@@ -550,6 +556,19 @@ impl Player {
             }
             let payload = &io_out[off + 12..off + 12 + len];
             off += (12 + len).next_multiple_of(4);
+            let storage_path = self.saves_dir.join("extra").join(&self.package_id);
+            let permitted = match op {
+                IO_OP_STORAGE_READ | IO_OP_RESOLVE => self.permissions.storage_read,
+                IO_OP_STORAGE_WRITE | IO_OP_RETAIN | IO_OP_RELEASE => self.permissions.storage_write,
+                IO_OP_STATUS => self.permissions.storage_read || self.permissions.storage_write,
+                _ => false,
+            };
+            if permitted && self.storage_write_sink.is_none()
+                && self.retained.load(&storage_path, &mut self.extra_storage, &mut self.extra_storage_bytes).is_err()
+            {
+                push_io_response(&mut responses, cap, req_id, IO_STATUS_ERROR, op, &[]);
+                continue;
+            }
             match op {
                 IO_OP_STATUS => {
                     let mut body = [0u8; 12];
@@ -629,6 +648,16 @@ impl Player {
                             }
                         }
                     }
+                }
+                IO_OP_RETAIN | IO_OP_RELEASE | IO_OP_RESOLVE => {
+                    let (status, hash) = if !permitted || self.storage_write_sink.is_some() {
+                        (IO_STATUS_DENIED, None)
+                    } else {
+                        self.retained.request(&storage_path, &mut self.extra_storage,
+                            &mut self.extra_storage_bytes, op, payload).unwrap_or((IO_STATUS_ERROR, None))
+                    };
+                    push_io_response(&mut responses, cap, req_id, status, op,
+                        hash.as_ref().map_or(&[][..], |v| v.as_slice()));
                 }
                 IO_OP_STORAGE_READ => {
                     if payload.len() != 72 {

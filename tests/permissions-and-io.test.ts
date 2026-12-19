@@ -16,6 +16,7 @@ import {
   IO_PERM_STORAGE_WRITE,
   IO_STATUS_DENIED,
   IO_STATUS_INVALID,
+  IO_STATUS_NOT_FOUND,
   IO_STATUS_OK,
   IO_STATUS_QUOTA,
   align4,
@@ -452,4 +453,58 @@ test('resolveHudText resolves scoreboard flags and inline peer tokens with clean
     text: 'Plain HUD text',
     peerReplaced: false,
   })
+})
+
+test('named storage isolates games and retains shared blocks until the last release', async () => {
+  const store = new MemoryGameExtraStorage(1024)
+  const put = async (value: number) => (await store.put('game', new Uint8Array(100).fill(value))).hash
+  const a = await put(1), b = await put(2), shared = await put(3), loose = await put(4)
+  assert.equal(await store.retain('other', 'save', [a]), false)
+  assert.equal(await store.retain('game', 'save', [a, shared, shared]), true)
+  assert.equal(await store.retain('game', 'backup', [b, shared]), true)
+  assert.equal(await store.retain('game', 'save', [b, new Uint8Array(32)]), false)
+  assert.deepEqual(await store.resolve('game', 'save'), a)
+  assert.equal(await store.retain('game', 'save', [b]), true)
+  assert.equal(await store.get('game', a), null)
+  assert.equal(await store.release('game', 'backup'), true)
+  assert.equal(await store.get('game', shared), null)
+  assert.deepEqual(await store.resolve('game', 'save'), b)
+  assert.equal(await store.release('game', 'save'), true)
+  assert.equal(await store.release('game', 'save'), false)
+  assert.equal(await store.get('game', b), null)
+  assert.ok(await store.get('game', loose))
+  assert.equal((await store.usage('game')).usedBytes, 100)
+})
+
+test('retain, resolve and release validate manifests and enforce separate permissions', async () => {
+  const extraStorage = new MemoryGameExtraStorage()
+  const { hash } = await extraStorage.put('one', new Uint8Array([31]))
+  const permissions = { storageWrite: false, storageRead: false, networking: false }
+  const io = new SandboxHostIo({
+    gameId: 'one', eagerAssetCount: 0, eagerBytes: 0, lazyAssetPaths: [], extraStorage,
+    getPermissions: () => permissions, requestPermission: async () => false, deliverAsset: async () => false,
+  })
+  const run = async (op: number, data: number[]) => {
+    io.handleIoOut(encodeIoRequest(1, op, new Uint8Array(data)))
+    await flush()
+    return decodeIoIn(io.drainIoIn(4096)!)[0]
+  }
+  const name = [1, 97]
+  const payload = [...name, ...hash]
+  assert.equal((await run(6, payload)).status, IO_STATUS_DENIED)
+  permissions.storageWrite = true
+  for (const bad of [[], name, [1, 47, ...hash], payload.slice(0, -1), [2, ...payload.slice(1)]]) {
+    assert.equal((await run(6, bad)).status, IO_STATUS_INVALID)
+  }
+  assert.equal((await run(6, payload)).status, IO_STATUS_OK)
+  assert.equal((await run(8, name)).status, IO_STATUS_DENIED)
+  permissions.storageRead = true
+  assert.deepEqual((await run(8, name)).payload, hash)
+  permissions.storageWrite = false
+  assert.equal((await run(7, name)).status, IO_STATUS_DENIED)
+  permissions.storageWrite = true
+  assert.equal((await run(7, name)).status, IO_STATUS_OK)
+  assert.equal((await run(8, name)).status, IO_STATUS_NOT_FOUND)
+  assert.equal(io.getStats().extraUsedBytes, 0)
+  io.dispose()
 })
