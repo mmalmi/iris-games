@@ -5,6 +5,7 @@ import { publishPublicNostr, queryPublicNostr, subscribePublicNostr } from '../n
 import { encodeJoinToken, gameQuery, parseAddress, playHash, playPath, withHashParam } from '../haps-address.ts'
 import { usesPathRoutes } from '../site-links.ts'
 import {
+  isAuthorVisible,
   isHexPubkey,
   UNKNOWN_FOLLOW_DISTANCE,
   type PublisherRelationship,
@@ -29,6 +30,7 @@ export type OpenSession = {
   id: string
   host: string
   anonymous: boolean
+  gameAuthor: string
   gameKey: string
   gameQuery: string
   title: string
@@ -201,10 +203,12 @@ export function selectSessions(
     let canonicalQuery: string
     let canonicalPlay: string
     let gameKey: string
+    let gameAuthor: string
     try {
       const addr = parseAddress(rawGame)
       canonicalQuery = gameQuery(addr)
       canonicalPlay = usesPathRoutes() ? playPath(addr) : './' + playHash(addr)
+      gameAuthor = addr.author
       gameKey = `${addr.author}/${addr.name}`
     } catch {
       continue
@@ -224,6 +228,7 @@ export function selectSessions(
       id: `${event.pubkey}:${peer}`,
       host: event.pubkey,
       anonymous,
+      gameAuthor,
       gameKey,
       gameQuery: canonicalQuery,
       title,
@@ -270,34 +275,29 @@ export function rankOpenSessions(
 ): OpenSession[] {
   const scored: Array<{
     session: OpenSession
+    gameInGraph: boolean
     tier: number
     follows: number
     friendsCount: number
   }> = []
   for (const session of sessions) {
-    if (session.anonymous) {
-      if (session.access !== 'open') continue
-      scored.push({
-        session,
-        tier: sessionSocialTier(session, undefined, false),
-        follows: 1,
-        friendsCount: 0,
-      })
-      continue
-    }
-    const rel = relationship(session.host)
-    if (!rel.self && (rel.muted || rel.overmuted)) continue
-    const favorite = Boolean(options?.isFavorite?.(session.host))
+    if (session.anonymous && session.access !== 'open') continue
+    const host = session.anonymous ? undefined : relationship(session.host)
+    if (host && !host.self && (host.muted || host.overmuted)) continue
+    const favorite = Boolean(host && options?.isFavorite?.(session.host))
     scored.push({
       session,
-      tier: sessionSocialTier(session, rel, favorite),
-      follows: rel.follows ? 0 : 1,
-      friendsCount: Math.max(0, rel.friendsCount),
+      // Use the canonical game's publisher even when the host is a guest.
+      gameInGraph: isAuthorVisible(relationship(session.gameAuthor)),
+      tier: sessionSocialTier(session, host, favorite),
+      follows: host?.follows ? 0 : 1,
+      friendsCount: Math.max(0, host?.friendsCount ?? 0),
     })
   }
   return scored
     .sort(
       (a, b) =>
+        Number(b.gameInGraph) - Number(a.gameInGraph) ||
         a.tier - b.tier ||
         a.follows - b.follows ||
         b.friendsCount - a.friendsCount ||

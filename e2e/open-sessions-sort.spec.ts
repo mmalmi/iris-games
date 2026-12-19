@@ -47,6 +47,8 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
   const hop3Pk = getPublicKey(hop3Sk)
   const strangerSk = generateSecretKey()
   const strangerPk = getPublicKey(strangerSk)
+  const otherAuthor = getPublicKey(generateSecretKey())
+  const otherGame = gameQuery({ author: otherAuthor, name: 'other-game' })
   const anonSk = generateSecretKey()
   const mutedSk = generateSecretKey()
   const mutedPk = getPublicKey(mutedSk)
@@ -84,11 +86,11 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
   const gameKey = sessionGameKeyFromSearch(query)!
   const secret = 'b'.repeat(48)
   let peerIdx = 1
-  const makeSession = (sk: Uint8Array, title: string, at: number, anonymous = false) =>
+  const makeSession = (sk: Uint8Array, title: string, at: number, anonymous = false, game = query) =>
     finalizeEvent(
       buildSessionEvent({
-        gameKey,
-        gameQuery: query,
+        gameKey: sessionGameKeyFromSearch(game)!,
+        gameQuery: game,
         title,
         access: 'open',
         players: 1,
@@ -104,6 +106,8 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
 
   // Weaker social-graph hosts have newer timestamps so ordering MUST come from the social graph.
   const sessionEvents = [
+    // A followed host of a newer, out-of-graph game still ranks after the guest's in-graph game.
+    makeSession(followBSk, 'Other Game', nowSec, false, otherGame),
     makeSession(anonSk, 'Anon Room', nowSec - 1, true),
     makeSession(strangerSk, 'Stranger Room', nowSec - 2),
     makeSession(mutedSk, 'Overmuted Room', nowSec - 3),
@@ -113,11 +117,11 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
     makeSession(followASk, 'Follow Room', nowSec - 7),
   ]
 
-  // Signed-in viewer follows strangerPk directly and mutes followAPk.
+  // The viewer follows the other publisher and Stranger Eve, and mutes Follow Alice.
   const viewerSk = generateSecretKey()
   const viewerPk = getPublicKey(viewerSk)
   const viewerFollows = finalizeEvent(
-    { kind: 3, created_at: nowSec, tags: [['p', strangerPk]], content: '' },
+    { kind: 3, created_at: nowSec, tags: [['p', strangerPk], ['p', otherAuthor]], content: '' },
     viewerSk,
   )
   const viewerMutes = finalizeEvent(
@@ -166,11 +170,11 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
     })
   })
 
-  // 1. Guest browsing on public graph: header badge immediately excludes overmuted host (6 instead of 7).
+  // 1. The public graph prioritizes Star Catch and excludes the overmuted host.
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/')
   const sessionsBtn = page.getByRole('navigation').getByRole('button', { name: 'Open sessions' })
-  await expect(sessionsBtn).toContainText('6')
+  await expect(sessionsBtn).toContainText('7')
 
   await sessionsBtn.click()
   const dialog = page.getByRole('dialog', { name: 'Open sessions' })
@@ -181,6 +185,7 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
     'Hop 3 Room',
     'Stranger Room',
     'Anon Room',
+    'Other Game',
   ])
   await expect(dialog).not.toContainText('Overmuted Room')
   const guestName = coolName(getPublicKey(anonSk))
@@ -210,7 +215,7 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
     guestName,
   ])
 
-  // 3. Signing in as viewer who follows Stranger Eve and mutes Follow Alice re-sorts Open sessions dynamically.
+  // 3. Changing viewers reverses the publisher groups without transferring a badge to a host.
   await page.addInitScript(
     (pubkey) => {
       localStorage.setItem('iris:shared-login:selection', JSON.stringify({ kind: 'shared', pubkey }))
@@ -221,6 +226,7 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
   await page.getByRole('navigation').getByRole('button', { name: 'Open sessions' }).click()
   const signedDialog = page.getByRole('dialog', { name: 'Open sessions' })
   await expect(signedDialog.locator('.row strong')).toHaveText([
+    'Other Game',
     'Stranger Room',
     'FoF Strong Room',
     'Overmuted Room',
@@ -228,7 +234,8 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
     'FoF Weak Room',
     'Anon Room',
   ])
+  await expect(signedDialog.locator('.row').first().locator('.pub-badge')).toHaveCount(0)
   await expect(signedDialog).not.toContainText('Follow Room')
-  await expect(signedDialog.locator('.pub-name').first()).toHaveText('Stranger Eve')
-  await expect(page.getByRole('navigation').getByRole('button', { name: 'Open sessions' })).toContainText('6')
+  await expect(signedDialog.locator('.pub-name').nth(1)).toHaveText('Stranger Eve')
+  await expect(page.getByRole('navigation').getByRole('button', { name: 'Open sessions' })).toContainText('7')
 })

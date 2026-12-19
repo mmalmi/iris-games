@@ -5,8 +5,8 @@ import { readHapsManifest } from '../src/haps-files.ts'
 import { prepare } from '../src/game-import.ts'
 import { readNetOutSlab } from '../src/sandbox/abi.ts'
 import test from 'node:test'
-import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
-import { withHashParam, type SessionParamKey } from '../src/haps-address.ts'
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { gameQuery, withHashParam, type SessionParamKey } from '../src/haps-address.ts'
 import {
   emptyRelationship,
   MAX_VISIBLE_FOLLOW_DISTANCE,
@@ -81,7 +81,7 @@ interface ParityVectors {
     value: string
     expected: string
   }[]
-  sessionOrder: { title: string; startedAgo: number; updatedAgo: number }[]
+  sessionOrder: { title: string; startedAgo: number; updatedAgo: number; inGraph: boolean; anonymous?: boolean }[]
   sessionWire: {
     gameLink: string
     gameKey: string
@@ -237,17 +237,21 @@ test('web open-session wire format matches shared web/native parity vectors', ()
   assert.equal('https://games.iris.to' + parsed[0].joinUrl, s.expectedJoinUrl)
 })
 
-test('session heartbeats preserve start order within a social tier', () => {
+test('in-graph games rank first, then hosts and room start times', () => {
   const now = Math.floor(Date.now() / 1000)
-  const { gameKey, gameQuery, peer, secret } = vectors.sessionWire
-  const events = vectors.sessionOrder.map(({ title, startedAgo, updatedAgo }) =>
-    finalizeEvent(
+  const { peer, secret } = vectors.sessionWire
+  const followed = getPublicKey(generateSecretKey())
+  const outside = getPublicKey(generateSecretKey())
+  const events = vectors.sessionOrder.map(({ title, startedAgo, updatedAgo, inGraph, anonymous }) => {
+    const author = inGraph ? followed : outside
+    return finalizeEvent(
       buildSessionEvent({
-        gameKey,
-        gameQuery,
+        gameKey: `${author}/game`,
+        gameQuery: gameQuery({ author, name: 'game' }),
         peer,
         secret,
         title,
+        anonymous,
         access: 'open',
         players: 1,
         maxPlayers: 4,
@@ -255,9 +259,12 @@ test('session heartbeats preserve start order within a social tier', () => {
         nowSec: now - updatedAgo,
       }),
       generateSecretKey(),
-    ),
-  )
-  const ranked = rankOpenSessions(selectSessions(events, now), (pk) => emptyRelationship(pk, null, true))
+    )
+  })
+  const ranked = rankOpenSessions(selectSessions(events, now), (pk) => ({
+    ...emptyRelationship(pk, null, true),
+    follows: pk === followed,
+  }))
   assert.deepEqual(ranked.map((s) => s.title), vectors.sessionOrder.map((s) => s.title))
 })
 

@@ -150,7 +150,7 @@ fn presence(e: &Event, now: u64) -> Option<Row> {
     })
 }
 
-fn session(e: &Event, now: u64) -> Option<Row> {
+fn session(e: &Event, now: u64) -> Option<(PublicKey, Row)> {
     if !topic(e, SESSION)
         || e.tags.len() > 24
         || !e.content.is_empty()
@@ -195,7 +195,7 @@ fn session(e: &Event, now: u64) -> Option<Row> {
     // exclusively in the fragment, never in the query sent to the server.
     let token = crate::address::encode_join_token(host, secret).ok()?;
     let url = format!("{ORIGIN}{}/play#join={token}", game.path());
-    Some(Row {
+    let row = Row {
         kind: "session",
         title: title.into(),
         detail: format!("{access} · {players}/{capacity} players"),
@@ -207,12 +207,13 @@ fn session(e: &Event, now: u64) -> Option<Row> {
         access: Some(access),
         players: Some(players),
         max_players: Some(capacity),
-    })
+    };
+    Some((game.author?, row))
 }
 
 #[cfg(test)]
 pub(crate) fn session_url(e: &Event, now: u64) -> Option<String> {
-    session(e, now).map(|r| r.url)
+    session(e, now).map(|(_, row)| row.url)
 }
 
 fn stream(e: &Event, now: u64) -> Option<(String, Row)> {
@@ -477,11 +478,22 @@ impl SocialRanker {
         4
     }
 
+    fn game_in_graph(&self, author: PublicKey) -> bool {
+        if self.muted.contains(&author) {
+            return false;
+        }
+        if Some(author) == self.viewer || author == self.root || self.follows.contains(&author) {
+            return true;
+        }
+        crate::social::cached_game_author_in_graph(author, self.viewer)
+            .unwrap_or_else(|| self.friends_count.contains_key(&author))
+    }
+
     fn rank_sessions(&self, events: &[Event], now: u64) -> Vec<Row> {
-        let mut ranked: Vec<(u8, usize, u64, Row)> = events
+        let mut ranked: Vec<_> = events
             .iter()
             .filter_map(|e| {
-                let mut row = session(e, now)?;
+                let (author, mut row) = session(e, now)?;
                 let anonymous = row.host_key.is_none();
                 if !anonymous && Some(e.pubkey) != self.viewer && self.muted.contains(&e.pubkey) {
                     return None;
@@ -507,7 +519,8 @@ impl SocialRanker {
                     .and_then(|s| s.parse::<u64>().ok())
                     .filter(|&t| t > 0 && t <= updated)
                     .unwrap_or(updated);
-                Some((tier, friends, started, row))
+                // Publisher membership affects order only. A host never inherits a badge.
+                Some(((!self.game_in_graph(author), tier), friends, started, row))
             })
             .collect();
         ranked.sort_by(|a, b| {
@@ -695,7 +708,7 @@ mod tests {
             )
         };
         let open = announce("open", "open", "1", &query, &secret);
-        let row = session(&open, NOW).unwrap();
+        let (_, row) = session(&open, NOW).unwrap();
         let token = crate::address::encode_join_token(&host, &secret).unwrap();
         assert_eq!(row.url, format!("{ORIGIN}{path}/play#join={token}"));
         let parsed = Address::parse(&row.url).unwrap();
@@ -843,39 +856,54 @@ mod tests {
     }
 
     #[test]
-    fn session_heartbeats_preserve_start_order() {
+    fn sessions_rank_graph_games_then_hosts_then_start_times() {
         let vectors: Value =
             serde_json::from_str(include_str!("../../tests/parity-vectors.json")).unwrap();
         let wire = &vectors["sessionWire"];
         let peer = wire["peer"].as_str().unwrap();
+        let viewer = Keys::generate();
+        let followed = Keys::generate().public_key();
+        let outside = Keys::generate().public_key();
+        let follows = signed(&viewer, 3, NOW, "", &[&["p", &followed.to_hex()]]);
         let cases = vectors["sessionOrder"].as_array().unwrap();
         let events: Vec<_> = cases
             .iter()
             .map(|case| {
+                let author = if case["inGraph"] == true {
+                    followed
+                } else {
+                    outside
+                };
+                let game = format!("?game={}/game", author.to_bech32().unwrap());
+                let d = format!("{SESSION}:{peer}");
+                let starts = (NOW - case["startedAgo"].as_u64().unwrap()).to_string();
+                let tags: &[&[&str]] = &[
+                    &["t", SESSION],
+                    &["d", &d],
+                    &["peer", peer],
+                    &["status", "open"],
+                    &["access", "open"],
+                    &["players", "1", "4"],
+                    &["game", &game],
+                    &["secret", wire["secret"].as_str().unwrap()],
+                    &["title", case["title"].as_str().unwrap()],
+                    &["starts", &starts],
+                ];
+                let mut tags = tags.to_vec();
+                if case["anonymous"] == true {
+                    tags.push(&["anon", "1"]);
+                }
                 signed(
                     &Keys::generate(),
                     30078,
                     NOW - case["updatedAgo"].as_u64().unwrap(),
                     "",
-                    &[
-                        &["t", SESSION],
-                        &["d", &format!("{SESSION}:{peer}")],
-                        &["peer", peer],
-                        &["status", "open"],
-                        &["access", "open"],
-                        &["players", "1", "4"],
-                        &["game", wire["gameQuery"].as_str().unwrap()],
-                        &["secret", wire["secret"].as_str().unwrap()],
-                        &["title", case["title"].as_str().unwrap()],
-                        &[
-                            "starts",
-                            &(NOW - case["startedAgo"].as_u64().unwrap()).to_string(),
-                        ],
-                    ],
+                    &tags,
                 )
             })
             .collect();
-        let rows = SocialRanker::from_events(None, &[]).rank_sessions(&events, NOW);
+        let ranker = SocialRanker::from_events(Some(viewer.public_key()), &[follows]);
+        let rows = ranker.rank_sessions(&events, NOW);
         assert_eq!(
             rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
             cases

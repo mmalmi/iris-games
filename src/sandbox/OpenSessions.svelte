@@ -41,18 +41,17 @@
     void fetchPublisherContext([], profiles.signal).catch(() => {})
   }
 
-  function watchSessionHosts(list: readonly OpenSession[]) {
-    const hosts: string[] = []
-    for (const { host, anonymous } of list) {
-      if (!anonymous && !hosts.includes(host)) hosts.push(host)
-    }
-    if (!hosts.length) return
-    watchPublishers(hosts)
-    if (!$publisherDirectory.graphReady) void hydrateCached()
-  }
-
   function loadHosts(list: readonly OpenSession[] = sessions) {
-    watchSessionHosts(list)
+    if (!list.length) return
+    const publishers = new Set<string>()
+    for (const { gameAuthor, host, anonymous } of list) {
+      publishers.add(gameAuthor)
+      if (!anonymous) publishers.add(host)
+    }
+    watchPublishers(publishers)
+    if (!$publisherDirectory.graphReady) void hydrateCached()
+
+    // Ranking uses local graph data. Only signed-in hosts need profiles.
     if (!profiles) return
     const hosts: string[] = []
     for (const { host, anonymous } of list) {

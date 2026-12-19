@@ -488,6 +488,21 @@ pub fn is_overmuted_cached(pubkey_hex: &str) -> bool {
         .is_some_and(|filter| filter.is_overmuted_hex(pubkey_hex))
 }
 
+/// Use only the active viewer’s store graph. Activity can open before the store
+/// has loaded a snapshot, in which case the live social lists provide the ranking.
+pub(crate) fn cached_game_author_in_graph(
+    author: PublicKey,
+    viewer: Option<PublicKey>,
+) -> Option<bool> {
+    let guard = overmute_cache().read().ok()?;
+    let filter = guard.as_ref()?;
+    if filter.viewer_hex != viewer.map(|pk| pk.to_hex()) {
+        return None;
+    }
+    // As with likes, only actual graph membership counts, with no official bypass.
+    Some(filter.is_like_author_allowed_hex(&author.to_hex()))
+}
+
 #[cfg(test)]
 fn set_cached_social_filter_for_tests(filter: Option<StoreSocialFilter>) {
     if let Ok(mut guard) = overmute_cache().write() {
@@ -875,6 +890,15 @@ mod tests {
         assert!(!filter.is_store_author_allowed(overmuted.public_key()));
 
         set_cached_social_filter_for_tests(Some(filter));
+        assert_eq!(
+            cached_game_author_in_graph(hop5.public_key(), Some(viewer.public_key())),
+            Some(true)
+        );
+        assert_eq!(
+            cached_game_author_in_graph(hop6.public_key(), Some(viewer.public_key())),
+            Some(false)
+        );
+        assert_eq!(cached_game_author_in_graph(hop5.public_key(), None), None);
         assert!(is_overmuted_cached(&overmuted.public_key().to_hex()));
         assert!(!is_overmuted_cached(&viewer.public_key().to_hex()));
         assert!(!is_overmuted_cached(&hop1.public_key().to_hex()));

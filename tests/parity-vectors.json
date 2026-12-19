@@ -158,8 +158,10 @@
     "expectedJoinUrl": "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi"
   },
   "sessionOrder": [
-    { "title": "New room", "startedAgo": 45, "updatedAgo": 30 },
-    { "title": "Older room", "startedAgo": 3600, "updatedAgo": 1 }
+    { "title": "New room", "startedAgo": 45, "updatedAgo": 30, "inGraph": true },
+    { "title": "Older room", "startedAgo": 3600, "updatedAgo": 1, "inGraph": true },
+    { "title": "Guest host", "startedAgo": 20, "updatedAgo": 10, "inGraph": true, "anonymous": true },
+    { "title": "Outside game", "startedAgo": 5, "updatedAgo": 5, "inGraph": false }
   ],
   "diversity": {
     "items": [
