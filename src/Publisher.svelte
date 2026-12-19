@@ -19,6 +19,7 @@
     pubkey: string
     profile?: PublisherProfile | null
     relationship?: PublisherRelationship | null
+    guest?: boolean
     own?: boolean
     fallback?: string
     size?: number
@@ -31,6 +32,7 @@
     pubkey,
     profile = null,
     relationship: suppliedRelationship = null,
+    guest = false,
     own = false,
     fallback = '',
     size = 20,
@@ -56,7 +58,8 @@
   class={`publisher ${className}`.trim()}
   class:has-badge={showBadge}
   style={`--pub-size:${size}px;`}
-  data-publisher={pubkey}
+  data-publisher={guest ? undefined : pubkey}
+  title={guest ? 'Guest host' : undefined}
 >
   <span class="pub-avatar">
     <Avatar

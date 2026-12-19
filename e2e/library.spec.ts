@@ -393,7 +393,7 @@ test('the store streams open sessions live, keeps the count across listings, and
   const key = generateSecretKey()
   await page.clock.install()
   const gameQuery = starCatch.legacyPlayPath.slice(1)
-  function announcement(id: string, players: number, nowSec = now, ended = false) {
+  function announcement(id: string, players: number, nowSec = now, ended = false, startedAt = nowSec) {
     return finalizeEvent(
       buildSessionEvent({
         gameKey: sessionGameKeyFromSearch(gameQuery)!,
@@ -405,7 +405,7 @@ test('the store streams open sessions live, keeps the count across listings, and
         anonymous: true,
         players,
         maxPlayers: 3,
-        startedAt: nowSec,
+        startedAt,
         nowSec,
         ended,
       }),
@@ -499,6 +499,24 @@ test('the store streams open sessions live, keeps the count across listings, and
   await dialog.getByRole('button', { name: 'Refresh sessions' }).click()
   await expect(dialog.getByRole('link')).toHaveCount(1)
   await expect(dialog).toContainText('Star Room 6')
+  const refresh = dialog.getByRole('button', { name: 'Refresh sessions' })
+  await expect(refresh).toBeEnabled()
+
+  // New arrivals wait for an explicit refresh. The same row stays under the pointer.
+  pushLive(announcement('7', 1, browserNowSec + 1))
+  await expect(button).toContainText('2')
+  await expect(refresh).toHaveText('1 new')
+  await expect(dialog.locator('.row strong')).toHaveText(['Star Room 6'])
+  await refresh.click()
+  const titles = ['Star Room 7', 'Star Room 6']
+  await expect(dialog.locator('.row strong')).toHaveText(titles)
+
+  // Player changes and expiry stay live without bumping the room to the top.
+  pushLive(announcement('6', 2, browserNowSec + 2, false, browserNowSec))
+  await expect(dialog.locator('.row').last().locator('.count')).toHaveText('2 / 3')
+  await expect(dialog.locator('.row strong')).toHaveText(titles)
+  pushLive(announcement('7', 3, browserNowSec + 3, false, browserNowSec + 1))
+  await expect(dialog.locator('.row strong')).toHaveText(['Star Room 6'])
   await dialog.getByRole('button', { name: 'Close' }).click()
   await expect(button).toContainText('1')
   expect(sessionSubCount).toBeGreaterThan(subsBeforeLive)

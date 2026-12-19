@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { SocialGraph } from 'nostr-social-graph'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { gameQuery, playPath } from '../src/haps-address'
+import { coolName } from '../src/profile-name'
 import { PUBLIC_SOCIAL_ROOT } from '../src/publisher-trust'
 import { SESSION_TAG, buildSessionEvent, sessionGameKeyFromSearch } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
@@ -182,6 +183,13 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
     'Anon Room',
   ])
   await expect(dialog).not.toContainText('Overmuted Room')
+  const guestName = coolName(getPublicKey(anonSk))
+  const guest = dialog.locator('.row').filter({ hasText: 'Anon Room' })
+  await expect(guest.locator('.pub-name')).toHaveText(guestName)
+  await expect(guest.locator('.pub-avatar')).toBeVisible()
+  await expect(guest.locator('.pub-badge, [data-publisher]')).toHaveCount(0)
+  await expect(dialog.locator('.row').first().locator('.pub-badge')).toBeVisible()
+  await expect(dialog.locator('.row').first().locator('.pub-name')).toHaveText('Follow Alice')
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
   await dialog.getByRole('button', { name: 'Close' }).click()
 
@@ -193,13 +201,13 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
   await page.getByRole('button', { name: 'Multiplayer' }).click()
   const mpDialog = page.getByRole('dialog', { name: 'Multiplayer' })
   await mpDialog.getByRole('tab', { name: 'Open sessions' }).click()
-  await expect(mpDialog.locator('.session-row .pub-name, .session-row strong')).toHaveText([
+  await expect(mpDialog.locator('.session-row .pub-name')).toHaveText([
     'Follow Alice',
     'FoF Strong',
     'FoF Weak',
     'Hop3 Dave',
     'Stranger Eve',
-    'Browser host',
+    guestName,
   ])
 
   // 3. Signing in as viewer who follows Stranger Eve and mutes Follow Alice re-sorts Open sessions dynamically.
@@ -221,5 +229,6 @@ test('Store and in-game Open sessions sort strictly by social graph, filter mute
     'Anon Room',
   ])
   await expect(signedDialog).not.toContainText('Follow Room')
+  await expect(signedDialog.locator('.pub-name').first()).toHaveText('Stranger Eve')
   await expect(page.getByRole('navigation').getByRole('button', { name: 'Open sessions' })).toContainText('6')
 })

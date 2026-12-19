@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Icon from '../Icon.svelte'
-  import Publisher from '../Publisher.svelte'
+  import SessionHost from './SessionHost.svelte'
   import StableLabel from '../StableLabel.svelte'
   import {
     ensureGraph,
@@ -18,6 +18,7 @@
   export let onOpenProfile: ((pubkey: string) => void) | undefined = undefined
   let dialog: HTMLDialogElement
   let sessions: OpenSession[] = []
+  let visibleIds: Set<string> | undefined
   let busy = false
   let message = ''
   let sub: { close: () => void } | undefined
@@ -31,6 +32,10 @@
     { isFavorite: (pk) => $userRelations.favorites.has(pk) },
   )
   $: count = ranked.length
+  // Keep the live counts and drop unjoinable rooms, but don't insert new
+  // targets under a player while they're picking a room.
+  $: visible = ranked.filter((room) => !visibleIds || visibleIds.has(room.id))
+  $: pending = ranked.length - visible.length
   $: if (profiles && $publisherDirectory.viewer && $publisherDirectory.viewer !== fetchedViewerContext) {
     fetchedViewerContext = $publisherDirectory.viewer
     void fetchPublisherContext([], profiles.signal).catch(() => {})
@@ -71,17 +76,34 @@
     if (document.hidden) return
     busy = true
     message = ''
+    const replaying = sessions.length > 0
     sub = subscribeOpenSessions((found, state) => {
+      // A reconnect replays the list one event at a time.
+      if (state.loading && replaying) return
       const next = found.filter((s) => s.players < s.maxPlayers)
-      watchSessionHosts(next)
       sessions = next
       busy = state.loading
       message = state.error
+      if (profiles && !busy && !visibleIds && next.length) snapshot()
       loadHosts(next)
     })
   }
 
+  function snapshot() {
+    visibleIds = new Set(sessions.map((s) => s.id))
+  }
+
+  function refresh() {
+    if (pending) {
+      snapshot()
+    } else {
+      visibleIds = undefined
+      start()
+    }
+  }
+
   export function show() {
+    if (!busy && sessions.length) snapshot()
     dialog.showModal()
     profiles = new AbortController()
     void hydrateCached()
@@ -96,6 +118,7 @@
   function close() {
     profiles?.abort()
     profiles = undefined
+    visibleIds = undefined
     fetchedViewerContext = null
     requestedHosts.clear()
   }
@@ -138,18 +161,24 @@
   <header>
     <h2>Open sessions</h2>
     <div class="actions">
-      <button class="refresh-btn" aria-label="Refresh sessions" disabled={busy} onclick={start}>
-        <StableLabel active={busy ? '…' : 'Refresh'} states={['Refresh', '…']} />
+      <button
+        class="refresh-btn"
+        class:pending={pending > 0}
+        aria-label={pending ? `Refresh sessions, ${pending} new` : 'Refresh sessions'}
+        disabled={busy}
+        onclick={refresh}
+      >
+        <StableLabel active={busy ? '…' : pending ? `${pending} new` : 'Refresh'} states={['Refresh', '…']} />
       </button>
       <button aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
     </div>
   </header>
   <div class="sessions-body">
-    {#if busy && !ranked.length}
+    {#if busy && !visible.length}
       <p class="status" role="status">Looking for open sessions…</p>
-    {:else if profiles && ranked.length}
+    {:else if profiles && visible.length}
       <div class="list">
-        {#each ranked as session (session.id)}
+        {#each visible as session (session.id)}
           <a
             class="row"
             href={session.joinUrl}
@@ -171,17 +200,7 @@
                 <span class="pill" class:social={session.access !== 'open'}>{accessLabel(session.access)}</span>
               </div>
               <div class="meta">
-                {#if session.anonymous}
-                  <span class="anon">Browser host</span>
-                {:else}
-                  <Publisher
-                    pubkey={session.host}
-                    profile={$publisherDirectory.profiles.get(session.host)}
-                    relationship={relationshipFor($publisherDirectory, session.host)}
-                    favorite={$userRelations.favorites.has(session.host)}
-                    size={20}
-                  />
-                {/if}
+                <SessionHost {session} />
                 <span class="sep" aria-hidden="true">·</span>
                 <span class="count">{session.players} / {session.maxPlayers}</span>
               </div>
@@ -190,6 +209,8 @@
           </a>
         {/each}
       </div>
+    {:else if profiles && pending}
+      <p class="status" role="status">The sessions you were viewing are no longer available.</p>
     {:else if profiles}
       <p class="status" role="status">{message || 'No open multiplayer sessions right now.'}</p>
     {/if}
@@ -215,6 +236,10 @@
   .refresh-btn {
     min-width: 78px;
     justify-content: center;
+  }
+  .refresh-btn.pending {
+    color: #d5ff78;
+    background: #d5ff7822;
   }
   .sessions-body {
     min-height: 150px;

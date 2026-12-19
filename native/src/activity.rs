@@ -27,6 +27,10 @@ struct Row {
     expires: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     host: Option<String>,
+    #[serde(skip)]
+    host_key: Option<PublicKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_badge: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +142,8 @@ fn presence(e: &Event, now: u64) -> Option<Row> {
         url: format!("{ORIGIN}{npub}"),
         expires: expires(e, now, 180)?,
         host: None,
+        host_key: None,
+        host_badge: None,
         access: None,
         players: None,
         max_players: None,
@@ -189,18 +195,15 @@ fn session(e: &Event, now: u64) -> Option<Row> {
     // exclusively in the fragment, never in the query sent to the server.
     let token = crate::address::encode_join_token(host, secret).ok()?;
     let url = format!("{ORIGIN}{}/play#join={token}", game.path());
-    let host_label = if anonymous {
-        "Anonymous host".into()
-    } else {
-        crate::names::fallback(e.pubkey)
-    };
     Some(Row {
         kind: "session",
         title: title.into(),
         detail: format!("{access} · {players}/{capacity} players"),
         url,
         expires: expires(e, now, 150)?,
-        host: Some(host_label),
+        host: Some(crate::names::fallback(e.pubkey)),
+        host_key: (!anonymous).then_some(e.pubkey),
+        host_badge: None,
         access: Some(access),
         players: Some(players),
         max_players: Some(capacity),
@@ -240,6 +243,8 @@ fn stream(e: &Event, now: u64) -> Option<(String, Row)> {
             url: format!("{ORIGIN}#watch={host_npub}.{id}"),
             expires: expires(e, now, LIVE_TTL)?,
             host: None,
+            host_key: None,
+            host_badge: None,
             access: None,
             players: None,
             max_players: None,
@@ -337,6 +342,8 @@ fn chat(streams: &BTreeMap<String, Row>, events: &[Event], now: u64) -> Vec<Row>
                 url: stream.url.clone(),
                 expires: end.min(stream.expires),
                 host: None,
+                host_key: None,
+                host_badge: None,
                 access: None,
                 players: None,
                 max_players: None,
@@ -474,8 +481,8 @@ impl SocialRanker {
         let mut ranked: Vec<(u8, usize, u64, Row)> = events
             .iter()
             .filter_map(|e| {
-                let row = session(e, now)?;
-                let anonymous = named(e, "anon").next().is_some();
+                let mut row = session(e, now)?;
+                let anonymous = row.host_key.is_none();
                 if !anonymous && Some(e.pubkey) != self.viewer && self.muted.contains(&e.pubkey) {
                     return None;
                 }
@@ -485,7 +492,22 @@ impl SocialRanker {
                 } else {
                     self.friends_count.get(&e.pubkey).copied().unwrap_or(0)
                 };
-                Some((tier, friends, e.created_at.as_secs(), row))
+                row.host_badge = match tier {
+                    0 => Some("You"),
+                    1 => Some("Public graph root"),
+                    2 if Some(self.root) == self.viewer => Some("Following"),
+                    2 => Some("Direct connection in the public graph"),
+                    3 if Some(self.root) == self.viewer => Some("Followed by people you follow"),
+                    3 => Some("Second-degree connection in the public graph"),
+                    _ => None,
+                };
+                // A heartbeat extends expiry, but should not move the room.
+                let updated = e.created_at.as_secs();
+                let started = tag(e, "starts")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&t| t > 0 && t <= updated)
+                    .unwrap_or(updated);
+                Some((tier, friends, started, row))
             })
             .collect();
         ranked.sort_by(|a, b| {
@@ -550,11 +572,26 @@ pub async fn load(r: &Reader, viewer: Option<PublicKey>) -> Result<Value> {
         .filter_map(|e| stream(e, now))
         .take(12)
         .collect();
-    let messages = if let Some(filter) = chat_filter(&streams, now) {
-        chat(&streams, &r.query(filter).await, now)
-    } else {
-        Vec::new()
-    };
+    let hosts = activity.iter().filter_map(|row| row.host_key).collect();
+    // Slow metadata relays should not hold up joining an available room.
+    let names = tokio::time::timeout(
+        std::time::Duration::from_millis(1600),
+        crate::names::profiles(r, hosts),
+    );
+    let (profiles, messages) = tokio::join!(names, async {
+        if let Some(filter) = chat_filter(&streams, now) {
+            chat(&streams, &r.query(filter).await, now)
+        } else {
+            Vec::new()
+        }
+    });
+    if let Ok(profiles) = profiles {
+        for row in &mut activity {
+            if let Some(name) = row.host_key.and_then(|key| profiles.get(&key)) {
+                row.host = Some(name.clone());
+            }
+        }
+    }
     activity.extend(streams.into_values());
     activity.extend(
         latest(players, 30315, now)
@@ -806,6 +843,49 @@ mod tests {
     }
 
     #[test]
+    fn session_heartbeats_preserve_start_order() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../tests/parity-vectors.json")).unwrap();
+        let wire = &vectors["sessionWire"];
+        let peer = wire["peer"].as_str().unwrap();
+        let cases = vectors["sessionOrder"].as_array().unwrap();
+        let events: Vec<_> = cases
+            .iter()
+            .map(|case| {
+                signed(
+                    &Keys::generate(),
+                    30078,
+                    NOW - case["updatedAgo"].as_u64().unwrap(),
+                    "",
+                    &[
+                        &["t", SESSION],
+                        &["d", &format!("{SESSION}:{peer}")],
+                        &["peer", peer],
+                        &["status", "open"],
+                        &["access", "open"],
+                        &["players", "1", "4"],
+                        &["game", wire["gameQuery"].as_str().unwrap()],
+                        &["secret", wire["secret"].as_str().unwrap()],
+                        &["title", case["title"].as_str().unwrap()],
+                        &[
+                            "starts",
+                            &(NOW - case["startedAgo"].as_u64().unwrap()).to_string(),
+                        ],
+                    ],
+                )
+            })
+            .collect();
+        let rows = SocialRanker::from_events(None, &[]).rank_sessions(&events, NOW);
+        assert_eq!(
+            rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            cases
+                .iter()
+                .map(|c| c["title"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn sessions_sort_by_social_graph_and_hide_muted_hosts() {
         let viewer = Keys::generate();
         let follow_a = Keys::generate();
@@ -888,6 +968,13 @@ mod tests {
 
         let ranker = SocialRanker::from_events(Some(viewer.public_key()), &graph_events);
         let rows = ranker.rank_sessions(&sessions, NOW);
+        assert_eq!(rows[1].host_badge, Some("Following"));
+        let guest = rows.last().unwrap();
+        assert_eq!(
+            guest.host,
+            Some(crate::names::fallback(anon_host.public_key()))
+        );
+        assert!(guest.host_key.is_none() && guest.host_badge.is_none());
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(
             titles,

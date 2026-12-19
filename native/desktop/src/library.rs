@@ -433,11 +433,14 @@ impl Library {
                 {
                     continue;
                 }
-                let host = item["host"]
+                let mut host = item["host"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Browser host")
+                    .unwrap_or("Guest")
                     .to_owned();
+                if item["hostBadge"].is_string() {
+                    host.push_str(" ✓");
+                }
                 let detail = item["detail"].as_str().unwrap_or("Open").to_owned();
                 issue.sessions.push(OpenSession {
                     host,

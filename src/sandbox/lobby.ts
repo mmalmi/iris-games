@@ -217,7 +217,7 @@ export function selectSessions(
       players,
       Math.min(SESSION_MAX_PLAYERS, Number.parseInt(playersTag?.[2] ?? String(SESSION_MAX_PLAYERS), 10) || SESSION_MAX_PLAYERS),
     )
-    const starts = Number.parseInt(singleTag(event.tags, 'starts') ?? '', 10)
+    const starts = Number(singleTag(event.tags, 'starts'))
     const title = cleanTitle(singleTag(event.tags, 'title') ?? '') || 'Iris Game'
     const anonymous = singleTag(event.tags, 'anon') === '1'
     sessions.push({
@@ -233,11 +233,11 @@ export function selectSessions(
       peer,
       secret,
       joinUrl: withHashParam(canonicalPlay, 'join', encodeJoinToken(peer, secret)),
-      startedAt: Number.isFinite(starts) && starts > 0 ? starts : event.created_at,
+      startedAt: Number.isSafeInteger(starts) && starts > 0 && starts <= event.created_at ? starts : event.created_at,
       updatedAt: event.created_at,
     })
   }
-  return sessions.sort((a, b) => b.updatedAt - a.updatedAt || a.title.localeCompare(b.title))
+  return sessions.sort((a, b) => b.startedAt - a.startedAt || a.title.localeCompare(b.title))
 }
 
 export interface RankOpenSessionsOptions {
@@ -301,7 +301,8 @@ export function rankOpenSessions(
         a.tier - b.tier ||
         a.follows - b.follows ||
         b.friendsCount - a.friendsCount ||
-        b.session.updatedAt - a.session.updatedAt ||
+        // Heartbeats keep rooms alive without moving them under the pointer.
+        b.session.startedAt - a.session.startedAt ||
         a.session.title.localeCompare(b.session.title) ||
         a.session.id.localeCompare(b.session.id),
     )

@@ -8,11 +8,12 @@ import test from 'node:test'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { withHashParam, type SessionParamKey } from '../src/haps-address.ts'
 import {
+  emptyRelationship,
   MAX_VISIBLE_FOLLOW_DISTANCE,
   OVERMUTE_THRESHOLD,
   PUBLIC_SOCIAL_ROOT,
 } from '../src/publisher-trust.ts'
-import { buildSessionEvent, selectSessions } from '../src/sandbox/lobby.ts'
+import { buildSessionEvent, rankOpenSessions, selectSessions } from '../src/sandbox/lobby.ts'
 import { HOST_SESSION_TTL_MS } from '../src/sandbox/host-session.ts'
 import { HOST_SILENCE_RECONNECT_MS, TYPE_REJOIN, wrapPacket } from '../src/sandbox/net.ts'
 import {
@@ -80,6 +81,7 @@ interface ParityVectors {
     value: string
     expected: string
   }[]
+  sessionOrder: { title: string; startedAgo: number; updatedAgo: number }[]
   sessionWire: {
     gameLink: string
     gameKey: string
@@ -233,6 +235,30 @@ test('web open-session wire format matches shared web/native parity vectors', ()
   const parsed = selectSessions([ev], now + 1, s.gameKey)
   assert.equal(parsed.length, 1)
   assert.equal('https://games.iris.to' + parsed[0].joinUrl, s.expectedJoinUrl)
+})
+
+test('session heartbeats preserve start order within a social tier', () => {
+  const now = Math.floor(Date.now() / 1000)
+  const { gameKey, gameQuery, peer, secret } = vectors.sessionWire
+  const events = vectors.sessionOrder.map(({ title, startedAgo, updatedAgo }) =>
+    finalizeEvent(
+      buildSessionEvent({
+        gameKey,
+        gameQuery,
+        peer,
+        secret,
+        title,
+        access: 'open',
+        players: 1,
+        maxPlayers: 4,
+        startedAt: now - startedAgo,
+        nowSec: now - updatedAgo,
+      }),
+      generateSecretKey(),
+    ),
+  )
+  const ranked = rankOpenSessions(selectSessions(events, now), (pk) => emptyRelationship(pk, null, true))
+  assert.deepEqual(ranked.map((s) => s.title), vectors.sessionOrder.map((s) => s.title))
 })
 
 test('web publisher/title diversity ordering matches shared web/native parity vectors', () => {

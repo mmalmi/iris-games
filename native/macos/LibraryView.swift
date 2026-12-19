@@ -4,6 +4,31 @@ import SwiftUI
 private let lime = Color(red: 0.84, green: 1.0, blue: 0.47)
 private let night = Color(red: 0.045, green: 0.049, blue: 0.104)
 
+struct SessionHost: View {
+  let item: Activity
+
+  var body: some View {
+    let name = item.host ?? item.title
+    HStack(spacing: 7) {
+      Text(String(name.prefix(1)).uppercased())
+        .font(.caption.bold()).foregroundStyle(lime)
+        .frame(width: 22, height: 22)
+        .background(lime.opacity(0.16), in: Circle())
+        .accessibilityHidden(true)
+        .overlay(alignment: .topTrailing) {
+          if let badge = item.hostBadge {
+            Image(systemName: "checkmark.circle.fill")
+              .font(.system(size: 11, weight: .bold))
+              .symbolRenderingMode(.palette).foregroundStyle(.white, Color.blue)
+              .offset(x: 3, y: -2)
+              .accessibilityLabel(badge).help(badge)
+          }
+        }
+      Text(name).font(.callout.weight(.semibold)).lineLimit(1)
+    }
+  }
+}
+
 private struct StoreScrollResetBridge: NSViewRepresentable {
   let resetTick: Int
 
@@ -462,6 +487,7 @@ struct LibraryView: View {
               lime
             ).font(.caption.bold())
             Text(item.title).bold()
+            if item.kind == "session" { SessionHost(item: item) }
             Text(item.detail).foregroundStyle(.secondary).lineLimit(4)
           }
           Spacer()
@@ -493,7 +519,7 @@ struct LibraryView: View {
         HStack {
           VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
-              Text(item.host ?? item.title).font(.callout.weight(.semibold)).lineLimit(1)
+              SessionHost(item: item)
               if let acc = item.access {
                 Text(acc)
                   .font(.caption.weight(.semibold))

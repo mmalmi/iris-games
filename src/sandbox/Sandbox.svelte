@@ -21,6 +21,7 @@
   import OverlayAlerts, { type StreamHudMessage } from '../OverlayAlerts.svelte'
   import ProgressBar from '../ProgressBar.svelte'
   import Publisher from '../Publisher.svelte'
+  import SessionHost from './SessionHost.svelte'
   import StableLabel, { type StableLabelState } from '../StableLabel.svelte'
   import Live from '../live/Live.svelte'
   import Profile from '../live/Profile.svelte'
@@ -4220,17 +4221,7 @@
           <button type="button" class="session-row" onclick={() => joinOpenSession(s)}>
             <div class="session-info">
               <div class="session-top">
-                {#if s.anonymous}
-                  <strong>Browser host</strong>
-                {:else}
-                  <Publisher
-                    pubkey={s.host}
-                    profile={$publisherDirectory.profiles.get(s.host)}
-                    relationship={relationshipFor($publisherDirectory, s.host)}
-                    favorite={$userRelations.favorites.has(s.host)}
-                    size={20}
-                  />
-                {/if}
+                <SessionHost session={s} />
                 <span class="badge" class:social={s.access !== 'open'}>{accessLabel(s.access)}</span>
               </div>
               <span class="session-sub">{s.players} / {s.maxPlayers} players</span>
@@ -5452,17 +5443,7 @@
               <button class="session-row" onclick={() => joinOpenSession(s)}>
                 <div class="session-info">
                   <div class="session-top">
-                    {#if s.anonymous}
-                      <strong>Browser host</strong>
-                    {:else}
-                      <Publisher
-                        pubkey={s.host}
-                        profile={$publisherDirectory.profiles.get(s.host)}
-                        relationship={relationshipFor($publisherDirectory, s.host)}
-                        favorite={$userRelations.favorites.has(s.host)}
-                        size={20}
-                      />
-                    {/if}
+                    <SessionHost session={s} />
                     <span class="badge" class:social={s.access !== 'open'}>{accessLabel(s.access)}</span>
                   </div>
                   <span class="session-sub">{s.players} / {s.maxPlayers} players</span>
@@ -6936,7 +6917,6 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    flex-wrap: wrap;
   }
   .session-sub {
     display: block;

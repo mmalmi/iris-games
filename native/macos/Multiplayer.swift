@@ -575,7 +575,7 @@ struct MultiplayerView: View {
               HStack {
                 VStack(alignment: .leading, spacing: 3) {
                   HStack(spacing: 6) {
-                    Text(item.host ?? item.title).font(.callout.weight(.semibold)).lineLimit(1)
+                    SessionHost(item: item)
                     if let acc = item.access { pill(acc, accent: acc != "Open") }
                   }
                   if let p = item.players, let cap = item.maxPlayers {
@@ -723,7 +723,7 @@ struct SessionIssueView: View {
                 HStack {
                   VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                      Text(item.host ?? item.title).font(.callout.weight(.semibold)).lineLimit(1)
+                      SessionHost(item: item)
                       if let acc = item.access { pill(acc, accent: acc != "Open") }
                     }
                     if let p = item.players, let cap = item.maxPlayers {

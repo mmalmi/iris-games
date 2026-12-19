@@ -52,6 +52,7 @@
   import MarkdownContent from './MarkdownContent.svelte'
   import ProgressBar from './ProgressBar.svelte'
   import Publisher from './Publisher.svelte'
+  import SessionHost from './sandbox/SessionHost.svelte'
   import SwipeCarousel from './SwipeCarousel.svelte'
   import { gameLibrary, listingHref, playHref, profileHref, settingsRoute } from './entries'
   import { createGalleryPreloader } from './gallery-preload'
@@ -1286,17 +1287,7 @@
             >
               <div class="session-info">
                 <div class="session-top">
-                  {#if session.anonymous}
-                    <strong class="session-anon">Browser host</strong>
-                  {:else}
-                    <Publisher
-                      pubkey={session.host}
-                      profile={$publisherDirectory.profiles.get(session.host)}
-                      relationship={relationshipFor($publisherDirectory, session.host)}
-                      favorite={$userRelations.favorites.has(session.host)}
-                      size={22}
-                    />
-                  {/if}
+                  <SessionHost {session} size={22} />
                   <span class="session-pill" class:social={session.access !== 'open'}>
                     {accessLabel(session.access)}
                   </span>
@@ -1843,13 +1834,8 @@
   .session-top {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
     gap: 8px;
     min-width: 0;
-  }
-  .session-anon {
-    font-size: 15px;
-    font-weight: 600;
   }
   .session-pill {
     font-size: 12px;

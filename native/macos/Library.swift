@@ -99,6 +99,7 @@ struct Activity: Decodable {
   let url: String?
   let expires: UInt64
   let host: String?
+  let hostBadge: String?
   let access: String?
   let players: Int?
   let maxPlayers: Int?

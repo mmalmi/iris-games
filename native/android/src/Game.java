@@ -650,9 +650,18 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                     return;
                 }
                 for (JSONObject item : found) {
-                    String host = visible(item.optString("host"),"Player");
-                    String label = "Join " + host + "  ·  " + item.optString("detail");
-                    box.addView(ui.button(label, false, () -> {
+                    String host = visible(item.optString("host").trim(), "Player");
+                    if (host.isEmpty()) host = "Guest";
+                    LinearLayout row = ui.box(true);
+                    TextView avatar = ui.label(host.substring(0, host.offsetByCodePoints(0, 1)), 14, MINT, true);
+                    avatar.setGravity(Gravity.CENTER);
+                    avatar.setBackground(ui.background(CARD, 16));
+                    avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                    row.addView(avatar, ui.dp(30), ui.dp(30));
+                    ui.gap(row, 8);
+                    String badge = item.optString("hostBadge");
+                    String label = "Join " + host + (badge.isEmpty() ? "" : " ✓") + "  ·  " + item.optString("detail");
+                    Button join = ui.button(label, false, () -> {
                         if (changingSession) return;
                         if (item.optLong("expires") <= System.currentTimeMillis()/1000L) {
                             ui.toast("That session expired.");
@@ -660,7 +669,12 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                         }
                         if (beforeJoin != null) beforeJoin.run();
                         restartWithMode(item.optString("token"));
-                    }), MATCH, WRAP);
+                    });
+                    if (!badge.isEmpty()) {
+                        join.setContentDescription("Join " + host + ", " + badge + ", " + item.optString("detail"));
+                    }
+                    row.addView(join, new LinearLayout.LayoutParams(0, WRAP, 1));
+                    box.addView(row, MATCH, WRAP);
                     ui.gap(box, 6);
                 }
             });
