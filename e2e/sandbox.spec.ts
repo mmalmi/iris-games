@@ -1908,7 +1908,7 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     await expect(ignored).toHaveCount(0)
     await expect(playersCard.getByTestId('overlay-add-friend')).toHaveCount(1)
     await third.getByRole('button', { name: 'Session', exact: true }).click()
-    await third.getByRole('button', { name: 'Disconnect' }).click()
+    await third.getByRole('button', { name: 'Play solo' }).click()
     await expect(guestCanvas).toHaveAttribute('data-peers', '1', { timeout: 15000 })
     await expect(playersCard.getByTestId('overlay-player-row')).toHaveCount(1)
     const saved = await guestPage.evaluate(

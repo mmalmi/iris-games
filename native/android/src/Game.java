@@ -335,7 +335,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         clearAutostartOnClose = true;
         finish();
     }
-    boolean online() { return !mode.isEmpty(); }
+    boolean online() { return !mode.isEmpty() && !"solo".equals(mode); }
     boolean world() { return session.optBoolean("world"); }
     String invite() { return session.isNull("invite") ? null : session.optString("invite"); }
     String sessionLabel() {
@@ -478,10 +478,10 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
             return true;
         } catch (Exception e) { return false; }
     }
-    void disconnect() {
+    void playSolo() {
         if (changingSession) return;
-        if (session.optBoolean("hosting")) host("stop",2);
-        else restartWithMode("");
+        if (session.optBoolean("hosting") && !world()) host("solo",2);
+        else restartWithMode("solo");
     }
     private void refresh(JSONObject info) {
         if (isDestroyed() || isFinishing() || !running) return;
@@ -729,7 +729,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
             }
             box.addView(ui.button("Try again", !multiplayer, () -> { dialog.dismiss(); restartWithMode(mode); }), MATCH, WRAP);
             ui.gap(box, 8);
-            box.addView(ui.button("Play solo", false, () -> { dialog.dismiss(); restartWithMode(""); }), MATCH, WRAP);
+            box.addView(ui.button("Play solo", false, () -> { dialog.dismiss(); restartWithMode("solo"); }), MATCH, WRAP);
             ui.gap(box, 8);
             box.addView(ui.button("Back to library", false, () -> { dialog.dismiss(); leaveToLibrary(); }), MATCH, WRAP);
             dialog.show();
@@ -781,7 +781,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                     w = width;
                     h = height;
                 }
-                if (chatToSend != null && !mode.isEmpty()) {
+                if (chatToSend != null && online()) {
                     Native.sendChat(handle, chatToSend, "");
                     byte[] rawChat = Native.chatMessages(handle);
                     if (rawChat != null) {
@@ -798,6 +798,10 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 if (command != null) {
                     try {
                         Native.host(handle,command,limit);
+                        if ("solo".equals(command)) {
+                            runOnUiThread(() -> restartWithMode("solo"));
+                            continue;
+                        }
                         mode = "stop".equals(command) ? "" : "host";
                         lastStatus = 0;
                         lastChatSeq = 0;
@@ -827,7 +831,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 controls.snapshot(w,h,time,menu || pinned,sensitivity);
                 int flags = Native.frame(handle,controls.packet,dt,w,h,ui.density);
                 sound.fill(handle,(flags & 2) != 0,muted || pinned);
-                if (!mode.isEmpty() && voice != null) {
+                if (online() && voice != null) {
                     Voice.OutPacket outPkt;
                     int sent = 0;
                     while (sent < 8 && (outPkt = voice.pollOutbound()) != null) {
@@ -863,7 +867,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 if ((flags & 8) != 0 && !menu && foreground &&
                         getIntent().getBooleanExtra("multiplayer",false))
                     runOnUiThread(() -> showOverlay(GameOverlay.Page.MULTIPLAYER));
-                if (!mode.isEmpty() && time-lastStatus >= 300000000L) {
+                if (online() && time-lastStatus >= 300000000L) {
                     lastStatus = time;
                     String next = new String(Native.status(handle, foreground && showingPlayers && !pinned),StandardCharsets.UTF_8);
                     if (!next.equals(previousStatus)) {

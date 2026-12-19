@@ -20,7 +20,7 @@ char *iris_host(void *player, const void *settings, const char *access, uint16_t
                 const char *title, const char *game_link);
 char *iris_set_max_players(void *player, uint16_t max_players);
 char *iris_kick_peer(void *player, uint16_t peer_id);
-char *iris_disconnect(void *player);
+char *iris_disconnect(void *player, bool restart_solo);
 void iris_deactivate_host_autostart(void *player);
 char *iris_autostart_host(const char *saves, const char *installed_ids, const void *settings);
 char *iris_parse_invite(const char *input, const char *current_link);

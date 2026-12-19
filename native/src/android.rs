@@ -189,9 +189,10 @@ unsafe extern "C" fn ig_open(
         let saves = root.join("Saves");
         let options = JoinOptions {
             game_link: link.clone(),
-            keys: (!mode.is_empty() || crate::net::host_session::has_saved(&saves, id))
-                .then(crate::android_friends::signing_keys)
-                .flatten(),
+            keys: (mode != "solo"
+                && (!mode.is_empty() || crate::net::host_session::has_saved(&saves, id)))
+            .then(crate::android_friends::signing_keys)
+            .flatten(),
             ..JoinOptions::default()
         };
         let player = Player::new_with(pkg, &saves, mode, options)?;
@@ -238,6 +239,10 @@ unsafe extern "C" fn ig_host(game: *mut Game, action: *const c_char, limit: u16)
         let game = unsafe { &mut *game };
         match unsafe { string(action)? } {
             "stop" => game.player.stop_host(),
+            "solo" => {
+                game.player.prepare_solo_restart();
+                Ok(())
+            }
             "deactivate" => {
                 game.player.deactivate_host_autostart();
                 Ok(())

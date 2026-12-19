@@ -206,7 +206,10 @@ impl Player {
         let mut host_lease = None;
         let mut host_record = None;
         let mut resumed_host_save = false;
-        let network = if mode.is_empty() {
+        // An explicit solo launch must not resume an older host session.
+        let network = if mode == "solo" {
+            None
+        } else if mode.is_empty() {
             if multiplayer
                 && net_mode == "host"
                 && let Some(saved) =
@@ -433,6 +436,14 @@ impl Player {
             self.resumed_host_save = false;
         }
     }
+    /// End the room before replacing this player. Keep the network attached
+    /// until drop so a final save cannot write host data to the private slot.
+    pub fn prepare_solo_restart(&mut self) {
+        if let Some(net) = &self.network {
+            net.stop_explicit();
+        }
+        self.clear_host_persistence();
+    }
     pub fn stop_host(&mut self) -> Result<()> {
         let Some(status) = self.status() else {
             return Ok(());
@@ -441,11 +452,8 @@ impl Player {
             !status.world && status.role == 1,
             "Only a host session can return to solo directly"
         );
-        if let Some(net) = &self.network {
-            net.stop_explicit();
-        }
+        self.prepare_solo_restart();
         self.network = None;
-        self.clear_host_persistence();
         Ok(())
     }
     fn read_save_file(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -1245,6 +1253,11 @@ mod tests {
         );
 
         // Manually reopening the game still resumes hosting on the same key and re-enables autostart.
+        let explicit = Player::new(Package::from_files(files.clone())?, saves.path(), "solo")?;
+        assert!(explicit.status().is_none());
+        assert!(host_session::has_saved(saves.path(), &pkg_id));
+        drop(explicit);
+
         let pkg2b = Package::from_files(files.clone())?;
         let mut p2b = Player::new(pkg2b, saves.path(), "")?;
         assert_eq!(p2b.status().expect("manual resume").invite, invite1);
@@ -1263,7 +1276,12 @@ mod tests {
         p3.host_live()?;
         let invite3 = p3.status().expect("fresh host").invite;
         assert_ne!(invite3, invite1);
-        p3.stop_host()?;
+        std::fs::write(&solo_save, b"private")?;
+        p3.prepare_solo_restart();
+        p3.save()?;
+        drop(p3);
+        assert_eq!(std::fs::read(&solo_save)?, b"private");
+        assert!(!host_session::has_saved(saves.path(), &pkg_id));
         Ok(())
     }
 

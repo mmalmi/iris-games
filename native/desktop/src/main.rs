@@ -320,7 +320,7 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
                 return lib.issue_launch(mode);
             }
         }
-        Hit::IssueSolo => return lib.issue_launch(String::new()),
+        Hit::IssueSolo => return lib.issue_launch("solo".into()),
         Hit::IssueSession(i) => {
             if let Some(token) = lib
                 .issue
@@ -1548,8 +1548,9 @@ fn main() -> Result<()> {
                     docked = false;
                 }
                 let saved_dir = lib.settings.prefs.saves(&saves);
-                let mut join = if !next.mode.is_empty()
-                    || iris_games::net::host_session::has_saved(&saved_dir, &next.package.id)
+                let mut join = if next.mode != "solo"
+                    && (!next.mode.is_empty()
+                        || iris_games::net::host_session::has_saved(&saved_dir, &next.package.id))
                 {
                     iris_games::net::JoinOptions::for_settings(&lib.settings)
                 } else {

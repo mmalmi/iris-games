@@ -258,6 +258,20 @@ test('refresh and browser restart keep the hosting session key, auto-reconnect g
     })
     const invite2 = await hostMp.getByLabel('Invite link').inputValue()
     expect(invite2).not.toBe(invite1)
+
+    // The host can also explicitly boot the solo game instead of keeping the hosted map.
+    const hostedWorkers = hostPage.workers()
+    const soloWorker = hostPage.waitForEvent('worker')
+    await hostMp.getByRole('button', { name: 'Play solo', exact: true }).click()
+    expect(hostedWorkers).not.toContain(await soloWorker)
+    await expect(hostMp).not.toBeVisible()
+    await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
+    await expect(hostCanvas).toHaveAttribute('data-role', 'solo')
+    await expect(hostCanvas).toHaveAttribute('data-net', 'idle')
+    expect(await hostPage.getByText('Hosting multiplayer.', { exact: true }).isVisible()).toBe(false)
+    await hostPage.reload()
+    await expect(hostCanvas).toHaveAttribute('data-state', 'ready')
+    await expect(hostCanvas).toHaveAttribute('data-role', 'solo')
   } finally {
     await Promise.all([hostCtx.close(), guestCtx.close()])
     await seed.close()

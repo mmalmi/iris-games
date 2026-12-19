@@ -427,7 +427,10 @@ test('multiplayer host gets native notifications when a player joins or leaves w
     // Guest leaves cleanly -> host receives native "A player left" notification under the same per-peer tag.
     await guest.keyboard.press('Shift+Tab')
     await guest.getByRole('button', { name: 'Session', exact: true }).click()
-    await guest.getByRole('button', { name: 'Disconnect', exact: true }).click()
+    await guest.getByRole('button', { name: 'Play solo', exact: true }).click()
+    await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-role', 'solo')
+    await expect(guest.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
+    await expect(guest).not.toHaveURL(/#join=/)
     await expect.poll(async () => (await readHarness(host)).notifications.length, { timeout: 10_000 }).toBe(2)
     const leaveNotif = (await readHarness(host)).notifications[1]
     expect(leaveNotif.title).toBe('Star Catch')

@@ -547,7 +547,7 @@ public final class Library extends Activity {
         String link = item.isNull("session") ? "" : item.optString("session");
         AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle(Ui.visible(spec.optString("title"),"Iris Game"))
             .setMessage(Ui.visible(spec.optString("objective"),""))
-            .setPositiveButton("Play solo", (d,w) -> play(item,""));
+            .setPositiveButton("Play solo", (d,w) -> play(item,"solo"));
         if (spec.optBoolean("multiplayer")) {
             dialog.setNeutralButton("Host", (d,w) -> confirm(item,"host"))
                 .setNegativeButton("Join", (d,w) -> {

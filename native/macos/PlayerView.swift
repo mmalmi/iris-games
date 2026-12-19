@@ -333,7 +333,7 @@ final class PlayerView: NSView {
     if let account = prefs.account { saves.appendPathComponent(account.npub) }
     game = item
     wantsPointerLock = false
-    online = !mode.isEmpty
+    online = !mode.isEmpty && mode != "solo"
     wantsLayer = true
     var error: UnsafeMutablePointer<CChar>?
     let font = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
@@ -346,7 +346,7 @@ final class PlayerView: NSView {
       return
     }
     player = p
-    online = !mode.isEmpty || currentStatus() != nil
+    online = online || currentStatus() != nil
     let clock = displayLink(target: self, selector: #selector(tick(_:)))
     display = clock
     clock.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
@@ -470,9 +470,9 @@ final class PlayerView: NSView {
     if let status = currentStatus() { onStatus?(status) }
     return nil
   }
-  func stopHosting() -> String? {
+  func stopHosting(restartSolo: Bool) -> String? {
     guard let player else { return nil }
-    if let failure = iris_disconnect(player) { return takeString(failure) }
+    if let failure = iris_disconnect(player, restartSolo) { return takeString(failure) }
     online = false
     disableBackgroundStepping()
     updateFocus(window?.isKeyWindow == true)

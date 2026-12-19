@@ -111,8 +111,8 @@ unsafe extern "C" fn iris_open(
             pkg.id == expected,
             "Game files changed. Import the folder again."
         );
-        let keys = if (!mode.is_empty()
-            || crate::net::host_session::has_saved(Path::new(saves), &pkg.id))
+        let keys = if mode != "solo"
+            && (!mode.is_empty() || crate::net::host_session::has_saved(Path::new(saves), &pkg.id))
             && let Some(s) = unsafe { settings.as_ref() }
         {
             match s.signing_keys() {
@@ -395,8 +395,16 @@ unsafe extern "C" fn iris_kick_peer(window: *mut Window, peer_id: u16) -> Text {
     }))
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn iris_disconnect(window: *mut Window) -> Text {
-    error(guard(|| unsafe { &mut *window }.player.stop_host()))
+unsafe extern "C" fn iris_disconnect(window: *mut Window, restart_solo: bool) -> Text {
+    error(guard(|| {
+        let player = unsafe { &mut (*window).player };
+        if restart_solo {
+            player.prepare_solo_restart();
+            Ok(())
+        } else {
+            player.stop_host()
+        }
+    }))
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_deactivate_host_autostart(window: *mut Window) {

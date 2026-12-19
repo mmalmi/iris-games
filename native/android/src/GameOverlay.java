@@ -598,10 +598,15 @@ final class GameOverlay extends FrameLayout {
                 box.addView(ui.button("Apply limit",false,() -> game.host("limit",players)),MATCH,WRAP);
                 ui.gap(box,8);
             }
-            Button stop = ui.button(session.optBoolean("hosting") ? "Stop hosting" :
-                game.world() ? "Leave world" : "Disconnect",false,game::disconnect);
-            stop.setTextColor(0xffffa4a4);
-            box.addView(stop,MATCH,WRAP);
+            boolean host = session.optBoolean("hosting") && !game.world();
+            if (host) {
+                Button stop = ui.button("Stop hosting",false,() -> game.host("stop",2));
+                stop.setTextColor(0xffffa4a4);
+                box.addView(stop,MATCH,WRAP);
+                ui.gap(box,8);
+            }
+            box.addView(ui.button("Play solo",false,game::playSolo),MATCH,WRAP);
+            if (host) box.addView(ui.label("Play solo ends hosting and reopens your solo game.",14,DIM,false));
             roster = ui.box(false);
             box.addView(roster,MATCH,WRAP);
             updatePlayers(session);

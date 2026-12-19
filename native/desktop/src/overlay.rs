@@ -103,6 +103,7 @@ pub enum Action {
     ToggleMutePeer(u16),
     KickPeer(u16),
     Leave,
+    Solo,
     HudChat,
     OverlayHint,
     VoiceListen,
@@ -1054,19 +1055,20 @@ impl Painter<'_, '_> {
                     false,
                 );
             }
-            self.button(
-                Leave,
-                row(y + h - 40.),
-                if hosting {
-                    "Stop hosting"
-                } else if status.world {
-                    "Leave world"
-                } else {
-                    "Disconnect"
-                },
-                "",
-                false,
-            );
+            let bottom = y + h - 40.;
+            if hosting {
+                let half = (w - 8.) * 0.5;
+                self.button(Leave, [x, bottom, half, 38.], "Stop hosting", "", false);
+                self.button(
+                    Solo,
+                    [right - half, bottom, half, 38.],
+                    "Play solo",
+                    "",
+                    false,
+                );
+            } else {
+                self.button(Solo, row(bottom), "Play solo", "", false);
+            }
             return;
         }
         self.p.text(
@@ -1925,12 +1927,12 @@ impl Game {
                 self._sleep_guard = Some(crate::power::SleepGuard::acquire());
                 self.ui.show(Page::Multiplayer);
             }
-            Action::Leave
-                if self
-                    .player
-                    .status()
-                    .is_some_and(|s| !s.world && s.role == 1) =>
-            {
+            Action::Solo => {
+                let next = lib.relaunch_installed(&self.id, "solo".into())?;
+                self.player.prepare_solo_restart();
+                return Ok(Some(next));
+            }
+            Action::Leave => {
                 self.player.stop_host()?;
                 self._sleep_guard = None;
                 self.ui.pinned = false;
@@ -1942,7 +1944,7 @@ impl Game {
                 self.last_count = None;
                 self.ui.show(Page::Multiplayer);
             }
-            Action::World | Action::Join | Action::Session(_) | Action::Leave => {
+            Action::World | Action::Join | Action::Session(_) => {
                 let mode = match action {
                     Action::World => "world".into(),
                     Action::Join => {
@@ -1964,7 +1966,7 @@ impl Game {
                         .context("Session unavailable")?
                         .token
                         .clone(),
-                    _ => String::new(),
+                    _ => unreachable!(),
                 };
                 return lib.relaunch(&self.id, mode).map(Some);
             }

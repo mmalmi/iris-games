@@ -462,10 +462,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self?.finish()
         self?.model.load(link)
       },
-      onDisconnect: { [weak self, weak player] in
+      onDisconnect: { [weak self, weak player] restartSolo in
         guard let self, let player else { return nil }
         if let status = player.currentStatus(), !status.world && status.role == 1 {
-          if let failure = player.stopHosting() { return failure }
+          if let failure = player.stopHosting(restartSolo: restartSolo) { return failure }
+          if restartSolo {
+            self.switchMode(game, mode: "solo")
+            return nil
+          }
           self.session?.status = nil
           self.session?.pinned = false
           self.session?.micActivated = false
@@ -479,7 +483,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
           self.window.title = game.manifest.title
           return nil
         }
-        self.switchMode(game, mode: "")
+        self.switchMode(game, mode: "solo")
         return nil
       }
     )
@@ -906,7 +910,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         closeSheet()
       },
       onPlaySolo: { [weak self] in
-        afterClose = { self?.model.play(game, mode: "") }
+        afterClose = { self?.model.play(game, mode: "solo") }
         closeSheet()
       },
       onClose: closeSheet

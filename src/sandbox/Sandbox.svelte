@@ -1089,7 +1089,7 @@
     noticeTimer = setTimeout(() => (noticeText = ''), 3500)
   }
 
-  function saveSlotId() {
+  function saveSlotId(role = netRole) {
     const parsedHash = parseHashRoute(location.hash) ?? parsePathRoute(location.pathname, location.search)
     const g =
       parsedHash?.kind === 'play'
@@ -1098,7 +1098,9 @@
           ? parsedHash.nhash
           : new URLSearchParams(location.search).get('game')
     const base = g ? 'pkg:' + g : 'id:' + bundle.gameId
-    return worldStore ? `${base}:${worldStore.channel.slotId}` : base
+    if (worldStore) return `${base}:${worldStore.channel.slotId}`
+    // A hosted map can save a server configuration instead of a campaign.
+    return role === ROLE_HOST ? `${base}:host` : base
   }
 
   function buildWorldLink(target: WorldTarget) {
@@ -1187,6 +1189,7 @@
     if (!runtime || saveBusy) return
     saveBusy = true
     saveMessage = ''
+    const slot = saveSlotId()
     try {
       const data = await runtime.requestSave()
       if (!data || !data.byteLength) {
@@ -1197,7 +1200,7 @@
         await persistWorldCheckpoint()
         saveMessage = `Saved & synced shared world (${Math.max(1, Math.round(data.byteLength / 1024))} KB).`
       } else {
-        await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
+        await hashtreeSaves.save(slot, data, account?.pubkey)
         saveMessage = `Saved locally (${Math.max(1, Math.round(data.byteLength / 1024))} KB).`
       }
     } catch (err) {
@@ -2639,9 +2642,11 @@
     }
   }
 
-  function playSoloInstead() {
+  function endSession() {
     joinSeq += 1
     clearSlowJoin()
+    clearTimeout(noticeTimer)
+    noticeText = ''
     joinAbort?.abort()
     hostAbort?.abort()
     worldAbort?.abort()
@@ -2677,6 +2682,10 @@
     joinAuthError = ''
     joinNeedsSignIn = false
     clientClosedReason = ''
+  }
+
+  function playSoloInstead() {
+    endSession()
     ready = false
     if (extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')) {
       const nextUrl = cleanBaseRel()
@@ -2765,6 +2774,19 @@
       }
     }
     const credentials = hostLease ? reused : undefined
+    if (netRole === ROLE_SOLO && saveTimer !== undefined) {
+      clearTimeout(saveTimer)
+      saveTimer = undefined
+      try {
+        await saveProgress()
+      } catch {
+        releaseHostLease()
+        netStatus = 'error'
+        netError = 'Could not save your solo game.'
+        return false
+      }
+      if (signal.aborted || cancelled) return false
+    }
 
     peerNotifier.stop()
     closeSessionVoice()
@@ -2813,6 +2835,7 @@
         fipsSecretKey: credentials?.fipsSecretKey,
         roomSecret: credentials?.roomSecret,
       })
+      if (signal.aborted || cancelled || net !== hostNet) return false
       const startedAt = credentials?.startedAt ?? Math.floor(Date.now() / 1000)
       hostSessionStartedAt = startedAt
       pendingResumeHost = undefined
@@ -2841,8 +2864,10 @@
             )
             hostAnonPublisherSecret = publisher.anonSecretKeyHex
             await publisher.start()
+            if (signal.aborted || cancelled || net !== hostNet) return false
             hostListed = true
           } catch {
+            if (signal.aborted || cancelled || net !== hostNet) return false
             // Keep FIPS host running with shareable invite link even if relays fail.
             hostListed = false
             netError = 'Hosting multiplayer, but could not list in Open sessions. Share the invite link directly.'
@@ -2860,6 +2885,7 @@
       )
       return true
     } catch (err) {
+      if (signal.aborted || cancelled || net !== hostNet) return false
       peerNotifier.stop()
       closeSessionVoice()
       setPttHeld(false)
@@ -2874,59 +2900,14 @@
     }
   }
 
-  async function stopMultiplayer() {
-    joinSeq += 1
-    joinAbort?.abort()
-    hostAbort?.abort()
-    worldAbort?.abort()
-    if (worldStore && worldTarget) {
-      await persistWorldCheckpoint().catch(() => {})
-    }
-    void publisher?.stop()
-    publisher = undefined
-    hostListed = false
-    peerNotifier.stop()
-    closeSessionVoice()
-    clearSessionChat()
-    clearCurrentHostSession()
-    net?.close()
-    net = undefined
-    const wasWorld = Boolean(worldTarget)
-    const wasClient = netRole === ROLE_CLIENT
-    pendingJoinTarget = undefined
-    lastJoinTarget = undefined
-    pendingWorldTarget = undefined
-    joinAuthError = ''
-    joinNeedsSignIn = false
-    clientClosedReason = ''
-    worldTarget = undefined
-    worldMode = ''
-    worldStore = undefined
-    worldLink = ''
-    worldSyncNote = ''
-    worldRev = 0
-    inviteUrl = ''
-    netPeers = 0
-    connectedPeers = []
-    netLinkStats = {}
-    resetSessionFriends()
-    netStatus = 'idle'
-    netError = ''
-    hostBusyNote = ''
-    if (wasClient || wasWorld) {
-      // Restart locally in solo mode after leaving a remote host or shared world.
-      netRole = ROLE_SOLO
-      if (extractHashParam(location.hash, 'join') || extractHashParam(location.hash, 'world')) {
-        const nextUrl = cleanBaseRel()
-        history.replaceState(history.state, '', nextUrl)
-        onPlayerState?.({ url: nextUrl })
-      }
-      void bootRuntime(1337, ROLE_SOLO).catch((err) => {
-        if (!cancelled) failure = err instanceof Error ? err.message : 'Could not start game.'
-      })
-    } else {
-      netRole = ROLE_SOLO
-    }
+  async function leaveSession(restartSolo: boolean) {
+    const current = net
+    if (worldStore && worldTarget) await persistWorldCheckpoint()
+    if (cancelled || !current || net !== current) return
+    // Stop hosting preserves the running world. Play solo starts a fresh
+    // instance with the private save even if the host is on a multiplayer map.
+    if (restartSolo) playSoloInstead()
+    else endSession()
     closeNetModal()
   }
 
@@ -2962,8 +2943,10 @@
     if (worldStore && worldTarget) {
       await persistWorldCheckpoint()
     } else {
+      const slot = saveSlotId()
+      const pubkey = account?.pubkey
       const data = await runtime?.requestSave()
-      if (data && data.byteLength > 0) await hashtreeSaves.save(saveSlotId(), data, account?.pubkey)
+      if (data && data.byteLength > 0) await hashtreeSaves.save(slot, data, pubkey)
     }
   }
 
@@ -3114,7 +3097,7 @@
     currentSeed = seed | 0
     const save =
       overrideSave ??
-      (role === ROLE_CLIENT ? undefined : (await hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey))?.bytes)
+      (role === ROLE_CLIENT ? undefined : (await hashtreeSaves.loadLocal(saveSlotId(role), account?.pubkey))?.bytes)
     if (cancelled || runtime !== next) return
     await next.start(bundle.wasm, currentSeed, role, save, binaryAssets, bundle.spec.memoryMiB)
     if (cancelled || runtime !== next) return
@@ -4076,9 +4059,7 @@
         if (worldStore && worldTarget) {
           void persistWorldCheckpoint()
         } else if (netRole !== ROLE_CLIENT) {
-          void runtime?.requestSave().then((d) => {
-            if (d && d.byteLength > 0) return hashtreeSaves.save(saveSlotId(), d, account?.pubkey)
-          })
+          void saveProgress()
         }
       }
     }
@@ -4090,9 +4071,7 @@
         if (worldStore && worldTarget) {
           void persistWorldCheckpoint()
         } else if (netRole !== ROLE_CLIENT) {
-          void runtime?.requestSave().then((d) => {
-            if (d && d.byteLength > 0) return hashtreeSaves.save(saveSlotId(), d, account?.pubkey)
-          })
+          void saveProgress()
         }
       }
       peerNotifier.stop()
@@ -5170,7 +5149,7 @@
     </label>
     <div class="row">
       <button class="primary" onclick={copyWorldLink}><CopyLabel copied={worldCopied} label="Copy world link" /></button>
-      <button class="secondary" onclick={() => void stopMultiplayer()}>Leave world</button>
+      <button class="secondary" onclick={() => void leaveSession(true)}>Play solo</button>
     </div>
   {:else if netRole === ROLE_HOST && netStatus === 'hosting'}
     <div class="status-pills">
@@ -5218,8 +5197,12 @@
     {/if}
     <div class="row">
       <button class="primary" onclick={copyInvite}><CopyLabel copied={inviteCopied} label="Copy invite" /></button>
-      <button class="secondary" onclick={stopMultiplayer}>Stop hosting</button>
+      <button class="secondary" onclick={() => void leaveSession(false)}>Stop hosting</button>
     </div>
+    <div class="row">
+      <button class="secondary" onclick={() => void leaveSession(true)}>Play solo</button>
+    </div>
+    <p class="native-tip">Play solo ends the session for everyone and reopens your solo game.</p>
     <p class="native-tip">
       Need background hosting, direct peer connections, or offline LAN play? Use the <a href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">desktop app</a>.
     </p>
@@ -5252,7 +5235,7 @@
       {#if inviteUrl}
         <button class="primary" onclick={copyInvite}><CopyLabel copied={inviteCopied} label="Copy invite" /></button>
       {/if}
-      <button class="secondary" onclick={stopMultiplayer}>Disconnect</button>
+      <button class="secondary" onclick={() => void leaveSession(true)}>Play solo</button>
     </div>
   {:else}
     <div class="mp-tabs" role="tablist">

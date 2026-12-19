@@ -81,7 +81,7 @@ struct MultiplayerView: View {
   let onKickPeer: (Int) -> String?
   let onJoinToken: (String) -> Void
   let onJoinLink: (String) -> Void
-  let onDisconnect: () -> String?
+  let onDisconnect: (Bool) -> String?
 
   @State private var tab: Tab = .host
   @State private var hostAccess = "link"
@@ -320,7 +320,7 @@ struct MultiplayerView: View {
             )
             .font(.callout).foregroundStyle(.secondary)
           }
-          leaveButton(current.world ? "Leave world" : "Disconnect")
+          leaveButton("Play solo", restartSolo: true)
         }
       } else {
         HStack(spacing: 4) {
@@ -423,12 +423,18 @@ struct MultiplayerView: View {
       .padding(10)
       .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
-    leaveButton("Stop hosting")
+    HStack {
+      leaveButton("Stop hosting", restartSolo: false)
+      Spacer()
+      leaveButton("Play solo", restartSolo: true)
+    }
+    Text("Play solo ends hosting and reopens your solo game.")
+      .font(.caption).foregroundStyle(.secondary)
   }
 
-  private func leaveButton(_ label: String) -> some View {
+  private func leaveButton(_ label: String, restartSolo: Bool) -> some View {
     Button(label) {
-      error = onDisconnect()
+      error = onDisconnect(restartSolo)
     }
     .foregroundStyle(.red)
   }
