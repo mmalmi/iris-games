@@ -508,6 +508,9 @@ export class SandboxAudio {
 }
 
 export class SandboxRenderer {
+  // Optional renderers finish pipeline creation before the first mesh upload,
+  // even when a game has no image assets.
+  readonly ready?: Promise<void>
   protected glCanvas: HTMLCanvasElement
   private gl: WebGL2RenderingContext | null = null
   private hud: CanvasRenderingContext2D

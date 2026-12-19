@@ -23,6 +23,8 @@ Tap, click or press Space when the star crosses the gate. Test desktop and touch
 
 For a local preview, run `pnpm games dev /path/to/stage` from an Iris Games checkout with dependencies installed. The printed URL works on that device while the server runs. Create a ZIP only on request.
 
+For custom materials, lighting or distance fields, package [optional WebGPU shaders](wasm-v1.md#optional-webgpu-rendering) in the game module. Keep the standard meshes playable on native and WebGL. Compare both views with F8.
+
 ### Check performance before release
 
 Play the same short scene on desktop and a touch device, then leave it idle and in the background. Record time to first playable frame, input delay, frame times, CPU and peak memory. Check that movement and audio stay in sync at lower frame rates. For multiplayer, measure bytes sent and received per player during play and idle.

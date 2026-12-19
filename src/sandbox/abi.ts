@@ -273,6 +273,7 @@ export type TexUpload = {
 }
 
 export type SceneData = {
+  uniforms?: Uint8Array
   viewProj: Float32Array
   cameraPos: [number, number, number]
   flags: number
@@ -776,6 +777,15 @@ export function parseIoOut(slab: ArrayBuffer): IoRequest[] {
 
 export function readScene(view: DataView, ptr: number): SceneData {
   checkSlice(view.byteLength, ptr, SCENE_BYTES, 4)
+  const flags = view.getUint32(ptr + 76, true)
+  let uniforms: Uint8Array | undefined
+  if (flags & 256) {
+    const start = view.getUint32(ptr + 120, true)
+    const size = view.getUint32(ptr + 124, true)
+    if (size <= 4096 && !(size % 16) && !(start % 4) && start + size <= view.byteLength) {
+      uniforms = new Uint8Array(view.buffer, view.byteOffset + start, size).slice()
+    }
+  }
   const viewProj = new Float32Array(16)
   for (let i = 0; i < 16; i++) viewProj[i] = view.getFloat32(ptr + i * 4, true)
   return {
@@ -785,7 +795,8 @@ export function readScene(view: DataView, ptr: number): SceneData {
       view.getFloat32(ptr + 68, true),
       view.getFloat32(ptr + 72, true),
     ],
-    flags: view.getUint32(ptr + 76, true),
+    flags,
+    ...(uniforms && { uniforms }),
     sunDir: [
       view.getFloat32(ptr + 80, true),
       view.getFloat32(ptr + 84, true),

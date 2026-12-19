@@ -1,36 +1,59 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { supportsLighting } from '../src/sandbox/lighting.ts'
-import { RenderScale } from '../src/sandbox/wolfenberg/scale.ts'
+import { gameShaders } from '../src/sandbox/lighting.ts'
+import { readScene } from '../src/sandbox/abi.ts'
+import { RenderScale } from '../src/sandbox/gpu/scale.ts'
 
-test('ordinary games and other binaries of the same size use the standard renderer', () => {
-  assert.equal(supportsLighting(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])), false)
-  assert.equal(supportsLighting(new Uint8Array(1008517)), false)
-  assert.equal(supportsLighting(new Uint8Array(1219866)), false)
-  assert.equal(supportsLighting(new Uint8Array(1218619)), false)
-  assert.equal(supportsLighting(new Uint8Array(1219224)), false)
-  assert.equal(supportsLighting(new Uint8Array(1222398)), false)
-  assert.equal(supportsLighting(new Uint8Array(1229150)), false)
-  assert.equal(supportsLighting(new Uint8Array(1232489)), false)
-  assert.equal(supportsLighting(new Uint8Array(1221083)), false)
-  assert.equal(supportsLighting(new Uint8Array(1220991)), false)
-  assert.equal(supportsLighting(new Uint8Array(1222963)), false)
-  assert.equal(supportsLighting(new Uint8Array(1269203)), false)
-  assert.equal(supportsLighting(new Uint8Array(1273900)), false)
+const body = 'fn light() { for(var i=0u;i<8u;i++){let x=i;} }'
+function pack(world = body, lens = body) {
+  function leb(n: number): number[] {
+    return n < 128 ? [n] : [(n & 127) | 128, ...leb(n >>> 7)]
+  }
+  const bytes = Buffer.from(JSON.stringify({ world, lens, reflection: true }))
+  const section = [11, ...Buffer.from('iris.gpu.v1'), ...bytes]
+  return new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, ...leb(section.length), ...section])
+}
+
+test('reads optional bounded shader sections without compiling the WASM', () => {
+  const wasm = pack()
+  assert.ok(WebAssembly.validate(wasm))
+  const profile = gameShaders(wasm)!
+  assert.match(profile.world, /let i=irisIndex1/)
+  assert.equal(profile.reflection, true)
+  assert.equal(profile.field, false)
+  assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
+  assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
+  assert.equal(gameShaders(new Uint8Array([...wasm, ...wasm.slice(8)])), undefined)
+  assert.equal(gameShaders(pack(' '.repeat(50000))), undefined)
+  assert.equal(gameShaders(pack(body, 'fn x(){loop {}}')), undefined)
 })
 
-test('Wolfenberg WebGPU pipeline preserves compatibility and render-pass optimizations', () => {
-  const renderJs = readFileSync(new URL('../src/sandbox/wolfenberg/render.js', import.meta.url), 'utf8')
-  const worldWgsl = readFileSync(new URL('../src/sandbox/wolfenberg/world.wgsl', import.meta.url), 'utf8')
-  const lensWgsl = readFileSync(new URL('../src/sandbox/wolfenberg/lens.wgsl', import.meta.url), 'utf8')
-  assert.match(renderJs, /240 \* 270 \* 6/, 'keeps legacy freight paving detection')
-  assert.match(renderJs, /120 \* 135 \* 6/, 'supports optimized freight paving detection')
-  assert.match(renderJs, /zTarget\(this\.z,\s*'discard'\)/, 'discards transient scene depth')
-  assert.match(renderJs, /setViewport\(0,\s*0,\s*this\.w,\s*this\.h,\s*0,\s*0\.02\)/, 'merges overlay in main pass')
-  assert.match(worldWgsl, /for\(var i=0u;i<12u;i\+\+\)/, 'keeps statically unrollable light loop')
-  assert.match(worldWgsl, /for\(var i=0u;i<8u;i\+\+\)/, 'keeps statically unrollable mist loop')
-  assert.match(lensWgsl, /if \(z<5000\.\)/, 'skips SSAO on sky pixels')
+test('rejects unbounded control flow and excessive shader expansion', () => {
+  for (const code of [
+    'while(true){}', 'loop {}', 'for(;;){}', 'for(var i=0u;i<97u;i++){}',
+    'var irisIndex1=0u;', '/* // */ loop {}', 'var a:array<f32,99999>;',
+    'for(var i=0u;i<96u;i++){for(var j=0u;j<96u;j++){let v=vec4f(0);}}',
+    'f();', 'let x=1; } @compute @workgroup_size(1) fn work(){',
+  ]) assert.equal(gameShaders(pack('fn f(){' + code + '}')), undefined, code)
+})
+
+test('copies aligned per-frame shader data with bounds independent of WASM memory', () => {
+  const bytes = new Uint8Array(180)
+  const view = new DataView(bytes.buffer, 4)
+  view.setUint32(76, 256, true)
+  view.setUint32(120, 128, true)
+  view.setUint32(124, 32, true)
+  bytes[132] = 45
+  const scene = readScene(view, 0)
+  bytes[132] = 0
+  assert.equal(scene.uniforms?.[0], 45)
+  for (const n of [31, 64, 4112, 0xffffffff]) {
+    view.setUint32(124, n, true)
+    assert.equal(readScene(view, 0).uniforms, undefined)
+  }
+  view.setUint32(124, 32, true)
+  view.setUint32(120, 0xfffffffc, true)
+  assert.equal(readScene(view, 0).uniforms, undefined)
 })
 
 test('lighting reduces resolution after sustained slow frames and recovers gradually', () => {

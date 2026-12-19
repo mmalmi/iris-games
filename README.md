@@ -58,7 +58,7 @@ pnpm dev
 
 Open the printed URL for the store.
 
-The standard renderer handles every game by default. For reviewed Wolfenberg builds, the browser can load additional WebGPU lighting on High. The player supplies the shaders. A new game build falls back to WebGL until its mesh and material layout has been checked, its generated `.work/fixtures.json` compared with `src/sandbox/wolfenberg/lights.json`, and its exact WASM size and SHA-256 added to `src/sandbox/lighting.ts` and the size test. Run `cargo run --manifest-path native/Cargo.toml --locked -p iris-games --example check_lighting` to validate the pipelines with wgpu.
+The browser loads [optional game shaders](docs/wasm-v1.md#optional-webgpu-rendering) from the game module on WebGPU devices. The player supplies the render passes. Press F8 to compare with WebGL. Games without shaders and the native player use the standard renderer. To check a game's shader pair with wgpu, run `cargo run --manifest-path native/Cargo.toml --locked -p iris-games --example check_lighting -- /path/to/shaders`.
 
 ```sh
 pnpm check

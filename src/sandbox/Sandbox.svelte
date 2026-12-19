@@ -131,7 +131,7 @@
   import { SandboxRuntime, type SandboxBinaryAsset } from './runtime'
   import { effectiveMaxPlayers } from './spec'
   import { SandboxAudio, SandboxRenderer } from './renderer'
-  import { supportsLighting } from './lighting.ts'
+  import { gameShaders } from './lighting.ts'
   import {
     AuthRejectedError,
     AuthRequiredError,
@@ -3761,15 +3761,18 @@
     void (async () => {
       try {
         let Renderer = SandboxRenderer
-        if ('gpu' in navigator && supportsLighting(bundle.wasm)) {
+        const shaders = 'gpu' in navigator && gameShaders(bundle.wasm)
+        if (shaders) {
           try {
-            Renderer = (await import('./wolfenberg/render.js')).WolfenbergRenderer
+            Renderer = (await import('./gpu/render.js')).gameRenderer(shaders)
           } catch {
             // A missing optional chunk must not prevent ordinary WebGL play.
           }
           if (cancelled) return
         }
         renderer = new Renderer(glCanvas, hudCanvas)
+        if (renderer.ready) await renderer.ready
+        if (cancelled) return
         const assetCount = bundle.spec.assets.length
         binaryAssets = []
         let eagerBytes = bundle.wasm.byteLength

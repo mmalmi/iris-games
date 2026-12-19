@@ -189,3 +189,23 @@ export function checkModule(bytes: Uint8Array, role: 'game' = 'game', memoryMiB?
   for (const [name, type] of Object.entries(optionalGame))
     check(!exports.has(name) || exports.get(name) === type, 'invalid ' + name + ' export')
 }
+
+// Inspect optional metadata without compiling the game on the UI thread.
+// The worker still applies the full policy before instantiating the module.
+export function customSection(bytes: Uint8Array, name: string, limit: number) {
+  const file = new Reader(bytes)
+  file.take(8)
+  const expected = new TextEncoder().encode(name)
+  let found: Uint8Array | undefined
+  for (let i = 0; !file.done && i < 128; i++) {
+    const id = file.byte()
+    const section = new Reader(file.take())
+    if (id !== 0) continue
+    const key = section.take()
+    if (key.length !== expected.length || !expected.every((v, k) => key[k] === v)) continue
+    const size = section.data.length - section.pos
+    if (found || size > limit) return
+    found = section.take(size)
+  }
+  if (file.done) return found
+}

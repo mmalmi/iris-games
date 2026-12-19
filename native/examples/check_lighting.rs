@@ -8,8 +8,17 @@ fn main() {
     let (device, _) = pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))
         .expect("GPU device");
     device.push_error_scope(ErrorFilter::Validation);
-    let world = device.create_shader_module(include_wgsl!("../../src/sandbox/wolfenberg/world.wgsl"));
-    let lens = device.create_shader_module(include_wgsl!("../../src/sandbox/wolfenberg/lens.wgsl"));
+    let directory = std::path::PathBuf::from(std::env::args_os().nth(1).expect("shader directory"));
+    let shader = |file: &str| {
+        let source = std::fs::read_to_string(directory.join(file)).expect("read game shader");
+        device.create_shader_module(ShaderModuleDescriptor {
+            label: Some(file),
+            source: ShaderSource::Wgsl(source.into()),
+        })
+    };
+    let world = shader("world.wgsl");
+    let lens = shader("lens.wgsl");
+    let world_src = std::fs::read_to_string(directory.join("world.wgsl")).unwrap();
     let vertex = [VertexBufferLayout {
         array_stride: 36,
         step_mode: VertexStepMode::Vertex,
@@ -19,6 +28,11 @@ fn main() {
         ("shadow", None, TextureFormat::Rgba16Float),
         ("localShadow", None, TextureFormat::Rgba16Float),
         ("vertex", Some("fragment"), TextureFormat::Rgba16Float),
+        (
+            "fieldVertex",
+            Some("fieldFragment"),
+            TextureFormat::Rgba16Float,
+        ),
         ("vertex", Some("mirrorFragment"), TextureFormat::Rgba16Float),
         ("vertex", Some("skyFragment"), TextureFormat::Rgba16Float),
         ("vertex", Some("mistFragment"), TextureFormat::Rgba16Float),
@@ -29,6 +43,12 @@ fn main() {
         ("screen", Some("lens"), TextureFormat::Bgra8Unorm),
     ] {
         let scene = vs != "screen";
+        let entry = fs.unwrap_or(vs);
+        if matches!(entry, "fieldFragment" | "mirrorFragment" | "localShadow")
+            && !world_src.contains(&format!("fn {entry}("))
+        {
+            continue;
+        }
         let module = if scene { &world } else { &lens };
         let targets = [Some(format.into())];
         let _pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -38,7 +58,11 @@ fn main() {
                 module,
                 entry_point: Some(vs),
                 compilation_options: Default::default(),
-                buffers: if scene { &vertex } else { &[] },
+                buffers: if scene && vs != "fieldVertex" {
+                    &vertex
+                } else {
+                    &[]
+                },
             },
             fragment: fs.map(|name| FragmentState {
                 module,
