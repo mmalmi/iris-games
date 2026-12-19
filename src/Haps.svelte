@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { launchError } from './launch-error'
   import { onMount } from 'svelte'
   import type { Launch } from './game-import'
   import {
@@ -148,9 +149,9 @@
       const { files } = await downloadGame(game, signal, handleProgress)
       signal.throwIfAborted()
       await play(files, playHref(game), { listing: game, pinnedVersion: Boolean(address.version) })
-    } catch {
+    } catch (error) {
       if (!stop.signal.aborted) {
-        message = 'Couldn’t open this game. Check the link or try again.'
+        message = launchError(error)
       }
     } finally {
       request.abort()

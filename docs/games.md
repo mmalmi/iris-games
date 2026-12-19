@@ -47,6 +47,8 @@ To publish, follow [Publish a browser game with Haps](https://appstore.iris.to/p
 
 Use the **game page** `https://games.iris.to/<npub>/<name>`. Replace the placeholders with the Haps signing publisher’s npub and the package name from `haps.toml`. The catalog host and display title can differ.
 
+If you use Iris storage, follow the [Haps CDN verification steps](https://appstore.iris.to/publish/#publish-and-verify) before sharing. A successful upload across multiple servers can leave individual mirrors incomplete. If you see `415 Data not encrypted`, check the guide for CHK upload support. Check every catalog block on `cdn.iris.to`, including directory nodes and assets loaded later.
+
 1. Open that exact page in a **fresh browser profile** with no local game files or cached downloads. Confirm the title and published version. A relay acknowledgement only confirms delivery of an announcement.
 2. **Press Play** on the page. The listing can appear even when the game download fails. Wait for playable frames. In browser automation, check that `canvas[data-sandbox]` has `data-state="ready"` and its `data-frames` count increases.
 3. Try a real input and observe its effect, such as a jump or a score change. Only then give the player the game page first and report the version, input and result. If requested, test the direct launch URL `https://games.iris.to/<npub>/<name>/play` separately before sharing it.
@@ -54,7 +56,7 @@ Use the **game page** `https://games.iris.to/<npub>/<name>`. Replace the placeho
 **If verification fails, withhold the release link.** Never substitute a pinned build or direct launch URL.
 
 - **“This game couldn’t be found” or an old version.** Check the signing publisher and package name. Verify that the [directory relays](../src/relays.ts) return the signed listing (kind 32267, `d` = package name) with the intended release.
-- **The listing loads but Play fails.** Check the player error and whether the release, manifest, WASM and assets are publicly downloadable.
+- **The listing loads but Play fails.** For a missing block, get its full SHA-256 from the browser console and check the response from the intended mirror. For a sandbox error, fix the package and test it locally again.
 
 Fix the issue and repeat the test from a fresh profile. If you cannot verify play, report the blocker with the failed step and exact error.
 

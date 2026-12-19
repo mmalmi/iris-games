@@ -13,6 +13,7 @@ import {
   resolveOwnBlossomServers,
   setDiscoverNostrBlossomServers,
 } from '../src/blossom-servers.ts'
+import { BlockDownloadError, launchError } from '../src/launch-error.ts'
 import { remoteBlock, setBlossomServersOverride } from '../src/pack.ts'
 import { uploadProfilePicture } from '../src/profile-editor.ts'
 
@@ -164,6 +165,34 @@ test('remoteBlock uses scoped author Blossom servers without leaking them global
   } finally {
     setBlossomServersOverride(undefined)
     await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('launch diagnostics show actual CDN misses without leaking unrelated errors or stale status', async (t) => {
+  const hash = await sha256(new TextEncoder().encode('missing iris block'))
+  const hex = Buffer.from(hash).toString('hex')
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }))
+  const warn = t.mock.method(console, 'warn', () => {})
+  const load = () => remoteBlock(hash, 1024, new AbortController().signal)
+  try {
+    setBlossomServersOverride(['https://cdn.iris.to'])
+    await assert.rejects(load, (err) => {
+      assert.ok(err instanceof BlockDownloadError)
+      const message = launchError(err)
+      assert.match(message, /cdn\.iris\.to returned HTTP 404/)
+      assert.ok(message.includes(hex.slice(0, 12)))
+      assert.ok(warn.mock.calls[0].arguments[0].includes(hex))
+      return true
+    })
+    setBlossomServersOverride([])
+    await assert.rejects(load, (err) => {
+      assert.doesNotMatch(launchError(err), /404|cdn\.iris/)
+      return true
+    })
+    assert.match(launchError(new Error('Wasm policy: invalid module')), /sandbox validation/)
+    assert.doesNotMatch(launchError(new Error('secret URL')), /secret/)
+  } finally {
+    setBlossomServersOverride(undefined)
   }
 })
 

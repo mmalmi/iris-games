@@ -23,6 +23,7 @@
 </script>
 
 <script lang="ts">
+  import { launchError } from './launch-error'
   import { onDestroy, untrack } from 'svelte'
   import ProxyImg from '@iris/svelte-ui/ProxyImg.svelte'
   import TipButton from '@iris/svelte-ui/TipButton.svelte'
@@ -796,9 +797,9 @@
       signal.throwIfAborted()
       await play(files, playHref(targetListing), { listing: targetListing })
       if (activeLaunch === request) launchModalOpen = false
-    } catch {
+    } catch (error) {
       if (activeLaunch === request && !request.signal.aborted) {
-        launchMessage = 'Couldn’t open this game. Check the link or try again.'
+        launchMessage = launchError(error)
       }
     } finally {
       request.abort()

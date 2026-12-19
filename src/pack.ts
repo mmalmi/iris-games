@@ -4,10 +4,12 @@ import {
   blobData,
   hashEquals,
   sha256,
+  toHex,
   type BlobRoute,
   type Hash,
   type Store,
 } from '@hashtree/core'
+import { BlockDownloadError } from './launch-error.ts'
 import { BlobRouter } from '@hashtree/mesh'
 import { getSharedBlockCache, MAX_CACHE_BLOCK_BYTES } from './block-cache.ts'
 import {
@@ -90,6 +92,26 @@ let cachedBlossomRoutes = new Map<string, BlossomBlobRoute>()
 const MAX_SCOPED_ROUTERS = 8
 const scopedRouters = new Map<string, BlobRouter>()
 
+// The router may coalesce callers. Retain the CDN result only while that block is in flight.
+const pendingReads = new Map<string, { readers: number; cdnStatus?: number }>()
+
+// A suffix-less fallback can fail without an HTTP response. Preserve the actual .bin result.
+const fetchCdnBlock: typeof fetch = async (input, init) => {
+  const response = await fetch(input, init)
+  const hash = typeof input === 'string' && /\/([a-f0-9]{64})\.bin$/.exec(input)?.[1]
+  const pending = hash && pendingReads.get(hash)
+  if (pending) pending.cdnStatus = response.ok ? undefined : response.status
+  return response
+}
+
+function blossomRoute(server: string) {
+  return new BlossomBlobRoute(server, {
+    tier: 0,
+    timeoutMs: BLOSSOM_ROUTE_TIMEOUT_MS,
+    fetch: server === 'https://cdn.iris.to' ? fetchCdnBlock : undefined,
+  })
+}
+
 function buildRoutesForServers(servers: readonly string[]): BlobRoute[] {
   const routes: BlobRoute[] = []
   const fetcher = p2pBlockFetcher
@@ -100,10 +122,7 @@ function buildRoutesForServers(servers: readonly string[]): BlobRoute[] {
   for (const server of servers) {
     let route = cachedBlossomRoutes.get(server)
     if (!route) {
-      route = new BlossomBlobRoute(server, {
-        tier: 0,
-        timeoutMs: BLOSSOM_ROUTE_TIMEOUT_MS,
-      })
+      route = blossomRoute(server)
       cachedBlossomRoutes.set(server, route)
     }
     routes.push(route)
@@ -155,10 +174,7 @@ function syncRemoteRouter(resetLearned = false): void {
   const nextBlossom = new Map<string, BlossomBlobRoute>()
   for (const server of servers) {
     const existing = cachedBlossomRoutes.get(server)
-    const route = existing ?? new BlossomBlobRoute(server, {
-      tier: 0,
-      timeoutMs: BLOSSOM_ROUTE_TIMEOUT_MS,
-    })
+    const route = existing ?? blossomRoute(server)
     nextBlossom.set(server, route)
   }
   cachedBlossomRoutes = nextBlossom
@@ -294,6 +310,10 @@ export async function remoteBlock(
   signal.throwIfAborted()
   const router = getScopedRouter(options?.extraBlossomServers)
 
+  const key = toHex(hash)
+  const pending = pendingReads.get(key) ?? { readers: 0 }
+  pending.readers++
+  pendingReads.set(key, pending)
   let result: { data: Uint8Array; routeId: string } | null = null
   try {
     result = await router.getDetailed(hash as Hash, {
@@ -308,7 +328,8 @@ export async function remoteBlock(
     })
   } catch {
     signal.throwIfAborted()
-    throw Error(formatDownloadFailure(options?.extraBlossomServers))
+  } finally {
+    if (--pending.readers === 0) pendingReads.delete(key)
   }
 
   signal.throwIfAborted()
@@ -319,7 +340,7 @@ export async function remoteBlock(
     return result.data
   }
 
-  throw Error(formatDownloadFailure(options?.extraBlossomServers))
+  throw new BlockDownloadError(formatDownloadFailure(options?.extraBlossomServers), key, pending.cdnStatus)
 }
 
 /** Read-only Store adapter checking local cache and direct 1-hop P2P peers (without Blossom HTTP). */

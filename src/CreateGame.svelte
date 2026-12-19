@@ -3,6 +3,10 @@
   import { abiHtml, agentPrompt, createUrl, guideHtml } from 'virtual:create-guide'
   import { guideLinks, HAPS_GUIDE } from './site-links'
   import { CREATE_META, CREATE_TITLE, applyPageMeta } from './seo'
+  import { examplePrompt, gameFeatures } from './create-intro'
+  import { listingHref } from './entries'
+  import { shelf } from './shelf'
+  import planet from './iris-worlds.webp'
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
   import StableLabel from './StableLabel.svelte'
@@ -44,10 +48,11 @@
     followAnchor()
   })
 
-  let copied: '' | 'url' | 'prompt' = ''
+  type CopyKind = 'url' | 'prompt' | 'example'
+  let copied: CopyKind | '' = ''
   let timer: ReturnType<typeof setTimeout> | undefined
 
-  async function copy(kind: 'url' | 'prompt', value: string) {
+  async function copy(kind: CopyKind, value: string) {
     try {
       await navigator.clipboard.writeText(value)
       copied = kind
@@ -68,10 +73,37 @@
 </svelte:head>
 
 <section class="create-root" aria-label="Add game">
+  <div class="intro">
+    <div class="pitch">
+      <h2>Make a game. <span>Play with friends.</span></h2>
+      <p>Describe your game to a coding agent. Get a link to play in your browser.</p>
+      <div class="example">
+        <blockquote>{examplePrompt}</blockquote>
+        <button type="button" class="primary" onclick={() => copy('example', examplePrompt)}>
+          <CopyLabel copied={copied === 'example'} icon="copy" label="Copy example" copiedLabel="Example copied" />
+        </button>
+      </div>
+      <strong>No signup. No server setup.</strong>
+    </div>
+    <a class="example-game" href={listingHref({ author: shelf.author, name: 'iris-worlds' })}>
+      <img src={planet} alt="" width="1152" height="648" />
+      <span><Icon name="play" size={16} /> Try Iris Worlds</span>
+    </a>
+  </div>
+
+  <ul class="features">
+    {#each gameFeatures as feature}
+      <li>
+        <h3><Icon name={feature.icon} size={20} /> {feature.title}</h3>
+        <p>{feature.text}</p>
+      </li>
+    {/each}
+  </ul>
+
   <div class="action-grid">
     <div class="card agent-card">
-      <h2>Build with a coding agent</h2>
-      <p>Paste the prompt into your agent and add your game idea.</p>
+      <h2>Start with your own idea</h2>
+      <p>Copy the build and test instructions, then add your idea. Your agent can preview it locally before you publish.</p>
       <div class="url-row">
         <button type="button" class="primary" onclick={() => copy('prompt', prompt)}>
           <CopyLabel
@@ -123,6 +155,105 @@
     padding: 4px 0 48px;
     min-width: 0;
   }
+  .intro {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    border-radius: 22px;
+    background: #090b1e;
+    border: 1px solid #ffffff1c;
+  }
+  .pitch {
+    width: 54%;
+    padding: clamp(24px, 3vw, 40px);
+    box-sizing: border-box;
+  }
+  .pitch h2 {
+    margin: 0;
+    font-size: clamp(34px, 4vw, 54px);
+    line-height: 1.02;
+    letter-spacing: -0.045em;
+  }
+  .pitch h2 span {
+    display: block;
+    color: #d5ff78;
+  }
+  .pitch p {
+    margin: 16px 0;
+    color: #d7dcf5;
+    font-size: 17px;
+    line-height: 1.45;
+  }
+  .example {
+    border: 1px solid #ffffff25;
+    background: #1d2039;
+    border-radius: 18px;
+    padding: 18px;
+  }
+  .example blockquote {
+    margin: 0 0 14px;
+    font-size: 18px;
+    line-height: 1.45;
+  }
+  .pitch strong {
+    display: block;
+    margin-top: 16px;
+    font-weight: 550;
+    color: #d5ff78;
+  }
+  .example-game {
+    position: absolute;
+    inset: 0 0 0 54%;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding: 26px;
+    color: white;
+    text-decoration: none;
+  }
+  .example-game img {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    mask-image: linear-gradient(to right, transparent, black 13%);
+  }
+  .example-game span {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 20px;
+    border-radius: 999px;
+    border: 1px solid #ffffff54;
+    background: #090b1ee8;
+    font-weight: 600;
+  }
+  .example-game:hover span,
+  .example-game:focus-visible span {
+    color: #131526;
+    background: #d5ff78;
+  }
+  .features {
+    list-style: none;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: clamp(20px, 3vw, 38px);
+    padding: 8px 20px;
+    margin: 0;
+  }
+  .features h3 {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin: 0 0 6px;
+    font-size: 19px;
+    letter-spacing: -0.02em;
+  }
+  .features :global(svg) {
+    color: #d5ff78;
+  }
   .action-grid {
     display: grid;
     grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
@@ -149,6 +280,7 @@
     letter-spacing: -0.02em;
     color: #fff;
   }
+  .features p,
   .card p {
     margin: 0;
     font-size: 14.5px;
@@ -162,6 +294,7 @@
     flex-wrap: wrap;
     margin-top: auto;
   }
+  .example button,
   .card button {
     display: inline-flex;
     align-items: center;
@@ -324,12 +457,40 @@
     cursor: pointer;
   }
   @media (max-width: 820px) {
+    .pitch {
+      width: 100%;
+      padding: 22px 18px 0;
+    }
+    .pitch p, .example blockquote {
+      font-size: 16px;
+    }
+    .example {
+      padding: 14px;
+    }
+    .example-game {
+      position: relative;
+      inset: auto;
+      max-width: 430px;
+      margin-inline: auto;
+      height: clamp(160px, 50vw, 220px);
+      padding: 12px;
+    }
+    .example-game img {
+      mask-image: linear-gradient(transparent, black 12%), linear-gradient(to right, transparent, black 10% 90%, transparent);
+      mask-composite: intersect;
+    }
+    .features {
+      grid-template-columns: 1fr;
+      gap: 18px;
+      padding: 0 12px;
+    }
     .action-grid {
       grid-template-columns: 1fr;
     }
     .card {
       padding: 16px;
     }
+    .example button,
     .card button {
       padding: 12px;
     }

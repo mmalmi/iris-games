@@ -9,7 +9,7 @@ export const STORE_DESCRIPTION =
 export const CREATE_TITLE = 'Create and publish a browser game · Iris Games'
 export const CREATE_OG_TITLE = 'Create and publish a game on Iris Games'
 export const CREATE_DESCRIPTION =
-  'Build a game from a working starter, playtest it locally, and publish it on Iris Games for friends to play right in the browser — no store account needed.'
+  'Ask your coding agent to make a game for games.iris.to and send you a link to play with friends in the browser. No signup. No server setup.'
 
 export const INDEX_ROBOTS = 'index, follow, max-image-preview:large'
 export const NOINDEX_ROBOTS = 'noindex'

@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs'
+import { examplePrompt, gameFeatures } from '../src/create-intro.ts'
+import { CREATE_DESCRIPTION } from '../src/seo.ts'
 import { PUBLISHED_GAME_CHECK } from '../src/game-source.ts'
 import { HAPS_GUIDE, IRIS_GIT_OWNER } from '../src/site-links.ts'
 
@@ -282,8 +284,7 @@ export function renderCreatePageHtml(
   data: ReturnType<typeof createGuideData>,
   bundleHeadTags = '',
 ): string {
-  const description =
-    'Build a game from a working starter, playtest it locally, and publish it on Iris Games for friends to play right in the browser — no store account needed.'
+  const description = CREATE_DESCRIPTION
   const schema = {
     '@context': 'https://schema.org',
     '@graph': [
@@ -394,6 +395,9 @@ export function renderCreatePageHtml(
     <div id="app">
       <main class="static-create">
         <nav aria-label="Breadcrumb"><a href="/">← Back to Iris Games Store</a> · <a href="/create.md">Raw Markdown</a> · <a href="${IRIS_GAMES_REPO}" rel="noopener noreferrer">Source on Iris Git</a></nav>
+        <p>${escapeHtml(description)}</p>
+        <blockquote>${escapeHtml(examplePrompt)}</blockquote>
+        <ul>${gameFeatures.map(({ text }) => `<li>${escapeHtml(text)}</li>`).join('')}</ul>
         <article>
           ${data.guideHtml}
           <hr />

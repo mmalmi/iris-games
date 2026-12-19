@@ -184,6 +184,14 @@ test('the guide ships the Star Catch starter and keeps publishing opt-in', () =>
   assert.match(guide, /performance test part of the release gate/)
 })
 
+test('the create page shows a usable multiplayer prompt before the build instructions', () => {
+  const html = new TextDecoder().decode(buildCreateOutputs().get('create.html')!)
+  assert.match(html, /coding agent[\s\S]*No signup\. No server setup\./)
+  assert.match(html, /Make a multiplayer game for games\.iris\.to[\s\S]*send me the link\.[\s\S]*Build the Star Catch starter/)
+  assert.match(html, /invite link/)
+  assert.match(html, /WebAssembly sandbox/)
+})
+
 test('the guide requires a live playtest before sharing the publisher game page', () => {
   const { agentPrompt, combinedMarkdown, guideHtml } = createGuideData()
   const game = { author: 'ab'.repeat(32), name: 'my-game' }
@@ -201,6 +209,7 @@ test('the guide requires a live playtest before sharing the publisher game page'
     assert.doesNotMatch(guide, /\?game=|\?listing=|\?nhash=|games\.iris\.to\/#/)
     assert.match(guide, /canvas\[data-sandbox\]/)
     assert.match(guide, /data-frames/)
+    assert.match(guide, /415 Data not encrypted[\s\S]*cdn\.iris\.to/)
   }
   const index = new TextDecoder().decode(buildCreateOutputs().get('llms.txt'))
   for (const text of [combinedMarkdown, guideHtml, agentPrompt, index]) {
