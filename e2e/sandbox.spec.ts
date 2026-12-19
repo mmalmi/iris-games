@@ -1959,12 +1959,16 @@ test('unreachable invite host lets players play solo, open the game page, or go 
 
     // 2. After 3s waiting on an unreachable host, connecting card reveals Open sessions while still trying;
     // after the 60s timeout it transitions cleanly to the alert screen without a stuck mini-player.
+    const previousPeers = new Set(seed.connectedPeers())
     await mobilePage.clock.install()
     await mobilePage.goto(deadInvite)
     const mobileStatus = mobilePage.getByRole('status')
     await expect(mobileStatus).toContainText('Connecting to host', { timeout: 10000 })
     await expect(mobileStatus).not.toContainText('Open sessions')
 
+    // The host timeout starts after the real WebSocket handshake. Advancing
+    // the clock too soon can time out network setup instead of the invite.
+    await expect.poll(() => seed.connectedPeers().some((peer) => !previousPeers.has(peer))).toBe(true)
     await mobilePage.clock.fastForward(3500)
     await expect(mobileStatus).toContainText('Connecting to host')
     await expect(mobileStatus).toContainText(/Still trying to reach the host/i)
