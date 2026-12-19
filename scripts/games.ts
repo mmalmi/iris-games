@@ -1,5 +1,6 @@
 import { constants, copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
+import { PINNED_BUILD_GUIDANCE } from '../src/game-source.ts'
 import { createGuideData, createPackageFormatMarkdown } from './create-page.ts'
 import { packHaps } from './haps-pack.ts'
 import { sandboxProject } from './game-pack.ts'
@@ -78,7 +79,8 @@ async function main() {
     await fresh(output)
     const link = await packHaps(dir, resolved.files, output)
     console.log('Packed locally. After publishing, open ' + link + ' in a fresh browser profile.')
-    console.log('Check the version, press Play and verify a control works before sharing that page. If blocked, report the error without a link. Never share a #/nhash link.')
+    console.log('Check the version, press Play and verify a control works before sharing that page. If blocked, report the error and withhold the release link.')
+    console.log(PINNED_BUILD_GUIDANCE)
     return
   }
   if (command !== 'check') {

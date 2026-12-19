@@ -207,8 +207,10 @@ test('the guide requires a live playtest before sharing the publisher game page'
     const plain = text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replace(/<\/?strong>|\*\*/g, '')
     assert.ok(plain.includes('https://games.iris.to/<npub>/<name>'))
     assert.match(plain, /fresh browser profile[\s\S]*version[\s\S]*press Play[\s\S]*input/i)
-    assert.match(plain, /never share[\s\S]*#\/nhash/i)
-    assert.match(plain, /without a link/i)
+    assert.match(plain, /report the blocker/i)
+    assert.match(plain, /#\/nhash.*when requested.*debugging/i)
+    assert.match(plain, /never use it as a fallback or as proof of publication/i)
+    assert.doesNotMatch(plain, /never share a .?#\/nhash/i)
   }
   assert.match(agentPrompt, /ZIP only on request/)
 })

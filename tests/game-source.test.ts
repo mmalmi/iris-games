@@ -89,8 +89,9 @@ test('buildRemixPrompt includes direct Git source when available and never links
   for (const prompt of [withSource, withoutSource]) {
     assert.ok(prompt.includes('https://games.iris.to/<npub>/<name>'))
     assert.match(prompt, /fresh browser profile.*press Play.*input/i)
-    assert.match(prompt, /never share.*#\/nhash/i)
-    assert.match(prompt, /without a link/i)
+    assert.match(prompt, /report the blocker/i)
+    assert.match(prompt, /#\/nhash.*when requested.*debugging/i)
+    assert.match(prompt, /never use it as a fallback or as proof of publication/i)
   }
   assert.equal(withSource.includes('appstore.iris.to'), false)
 })
