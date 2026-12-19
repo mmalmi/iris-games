@@ -52,6 +52,10 @@ test('builds and parses NIP-25 kind-7 game likes on 32267 coordinates and ignore
     gameKey: `${pubPk}/sky-glider`,
   })
 
+  for (const name of ['bad/name', '../', 'trailing ', 'a'.repeat(101)]) {
+    assert.equal(parseGameLikeCoordinate(`32267:${pubPk}:${name}`), null)
+  }
+
   const draft = buildGameLikeDraft({ author: pubPk, packageName: 'sky-glider', eventId: headId }, nowSec)
   assert.equal(draft.kind, REACTION_KIND)
   assert.equal(draft.content, '+')

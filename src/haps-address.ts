@@ -103,6 +103,10 @@ export function manifestCid(nhash: string) {
   return toHex(cid.hash) + (cid.key ? ':' + toHex(cid.key) : '')
 }
 
+export function isGameName(name: string): boolean {
+  return namePattern.test(name)
+}
+
 export function gameQuery({ author, name }: Omit<GameAddress, 'version'>) {
   if (!/^[0-9a-f]{64}$/.test(author) || !namePattern.test(name)) throw Error('Invalid game address.')
   return '?game=' + npubEncode(author) + '/' + name

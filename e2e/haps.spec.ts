@@ -110,7 +110,12 @@ async function fixture(
       }
       if (filter.kinds[0] === 7) {
         expect(filter.kinds).toEqual([7])
-        expect(filter['#a']).toContain(`32267:${event.pubkey}:${pkg.name}`)
+        if (filter['#k']) {
+          expect(filter['#k']).toEqual(['32267'])
+          expect(filter.limit).toBeLessThanOrEqual(80)
+        } else {
+          expect(filter['#a']).toContain(`32267:${event.pubkey}:${pkg.name}`)
+        }
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }

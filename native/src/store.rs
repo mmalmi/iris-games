@@ -1,6 +1,7 @@
 //! One short-lived FIPS endpoint per explicit operation. Only scoped public
 //! filters and hashes are queried. Replay is restricted to public game events.
 mod events;
+pub(crate) use events::{game_address, game_like_target};
 pub(crate) mod release;
 mod sharing;
 use anyhow::{Context, Result, bail, ensure};

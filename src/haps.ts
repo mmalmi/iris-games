@@ -80,6 +80,7 @@ async function lookup(
   options?: {
     settleOnLiveMatchMs?: number
     allowAuthor?: (pubkey: string) => boolean
+    allowEvent?: (event: Event) => boolean
     cache?: 'cache-first' | 'network-only' | 'cache-only'
   },
 ) {
@@ -119,7 +120,8 @@ async function lookup(
           typeof event.content === 'string' &&
           event.content.length <= 16384 &&
           Array.isArray(event.tags) &&
-          event.tags.length <= 100
+          event.tags.length <= 100 &&
+          (!options?.allowEvent || options.allowEvent(event as Event))
         )
       },
       onEvent: inner
@@ -205,6 +207,27 @@ export async function discoverGames(
     )
     .sort((a, b) => b.created_at - a.created_at)[0]
   return release ? [{ ...head, version, release }] : []
+}
+
+// A relay filter with multiple authors and names matches their cross product.
+// Restrict it to the liked pairs, then resolve replacements (including deletions)
+// before requiring the winning listing to opt in to public game discovery.
+export async function discoverLikedGames(signal: AbortSignal, targets: GameAddress[]) {
+  if (!targets.length) return []
+  const authors = new Set(targets.map(t => t.author))
+  const names = new Set(targets.map(t => t.name))
+  const keys = new Set(targets.map(t => t.author + '/' + t.name))
+  const matches = (event: Event) => {
+    const name = event.tags.find(t => t[0] === 'd')?.[1]
+    return !!name && keys.has(event.pubkey + '/' + name)
+  }
+  const events = await lookup(
+    signal,
+    { kinds: [32267], authors: [...authors], '#d': [...names], limit: 80 },
+    { allowAuthor: pk => authors.has(pk), allowEvent: matches },
+  )
+  const publicIds = new Set(events.filter(e => e.tags.some(t => t[0] === 't' && t[1] === 'iris-game')).map(e => e.id))
+  return selectGames(events.filter(matches)).filter(game => game.headId && publicIds.has(game.headId))
 }
 
 export async function discoverAuthorGames(signal: AbortSignal, author: string) {

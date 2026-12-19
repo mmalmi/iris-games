@@ -4,6 +4,7 @@ import type { Event } from 'nostr-tools/pure'
 import {
   PUBLIC_SOCIAL_ROOT,
   OVERMUTE_THRESHOLD,
+  MAX_DISCOVERY_LIKE_DISTANCE,
   computeRelationship,
   computeSocialContext,
   discoveryRoot,
@@ -97,6 +98,19 @@ export function isStoreAuthorAllowed(pubkey: string): boolean {
  */
 export function isSocialGraphAuthorAllowed(pubkey: string, allowedAuthor?: string): boolean {
   return isPubkeyAllowedInGraph(graph, pubkey, currentViewer, effectiveRoot, allowedAuthor)
+}
+
+/** A like can extend discovery for one listing only. It cannot override publisher moderation. */
+export function canDiscoverByLike(pubkey: string): boolean {
+  if (!graph || !isHexPubkey(pubkey) || isStoreAuthorAllowed(pubkey)) return false
+  const { ids } = graph.getInternalData()
+  if (!ids.has(pubkey)) return true
+  const owner = currentViewer ?? effectiveRoot
+  return !(ids.has(owner) && graph.isMuting(owner, pubkey)) && !graph.isOvermuted(pubkey, OVERMUTE_THRESHOLD)
+}
+
+export function isDiscoveryLiker(pubkey: string): boolean {
+  return isPubkeyAllowedInGraph(graph, pubkey, currentViewer, effectiveRoot, undefined, MAX_DISCOVERY_LIKE_DISTANCE)
 }
 
 export function relationshipFor(state: PublisherDirectoryState, pubkey: string): PublisherRelationship {

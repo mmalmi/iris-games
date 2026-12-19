@@ -74,6 +74,23 @@ fn stream_address(value: &str) -> bool {
         .is_some_and(|(host, key)| hex(host, 64) && stream_id(key))
 }
 
+pub(crate) fn game_address(addr: &str) -> Option<(&str, &str)> {
+    let (author, name) = addr.strip_prefix("32267:")?.split_once(':')?;
+    (hex(author, 64) && name.len() <= 100 && crate::package::valid_name(name))
+        .then_some((author, name))
+}
+
+// NIP-25 uses the last matching address, as in parseGameLike on web.
+pub(crate) fn game_like_target(event: &Event) -> Option<(&str, &str)> {
+    event
+        .tags
+        .iter()
+        .rev()
+        .filter(|t| t.as_slice().first().is_some_and(|k| k == "a"))
+        .filter_map(|t| t.content())
+        .find_map(|addr| game_address(addr).map(|(publisher, _)| (addr, publisher)))
+}
+
 fn tag<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
     let mut tags = event
         .tags
@@ -103,8 +120,25 @@ pub(super) fn allowed_filter(filter: &Filter) -> bool {
             !kinds.is_empty()
                 && kinds.iter().all(|kind| match kind.as_u16() {
                     0 | 3 | 10000 | 10063 => authored,
+                    5 => {
+                        authored
+                            && values(Alphabet::E).is_some_and(|ids| {
+                                !ids.is_empty()
+                                    && ids.len() <= MAX_RESULTS
+                                    && ids.iter().all(|id| hex(id, 64))
+                            })
+                    }
+                    7 if values(Alphabet::A).is_none() => {
+                        values(Alphabet::K).is_some_and(|k| k.len() == 1 && k.contains("32267"))
+                            && filter.limit.is_some_and(|n| n <= MAX_RESULTS)
+                    }
                     7 | 1311 => values(Alphabet::A).is_some_and(|a| {
-                        !a.is_empty() && a.len() <= 80 && a.iter().all(|addr| stream_address(addr))
+                        !a.is_empty()
+                            && a.len() <= MAX_RESULTS
+                            && a.iter().all(|addr| {
+                                stream_address(addr)
+                                    || (kind.as_u16() == 7 && game_address(addr).is_some())
+                            })
                     }),
                     30064 => tagged(Alphabet::D, "nostr-event-index"),
                     30078 => tagged(Alphabet::T, "iris-game-session"),
@@ -141,6 +175,16 @@ fn admissible(event: &Event, now: u64) -> bool {
     match event.kind.as_u16() {
         0 | 3 | 10063 => true,
         10000 => event.content.is_empty(),
+        5 => {
+            event.content.len() <= 1024
+                && event.tags.iter().any(|t| {
+                    t.as_slice().first().is_some_and(|k| k == "e")
+                        && t.content().is_some_and(|id| hex(id, 64))
+                })
+        }
+        7 if game_like_target(event).is_some() => {
+            event.content.len() <= 64 && event.tags.len() <= 64
+        }
         7 | 1311 => {
             age <= 12 * 60
                 && tag(event, "a").is_some_and(stream_address)
@@ -174,6 +218,10 @@ fn admissible(event: &Event, now: u64) -> bool {
 
 fn seedable(event: &Event, now: u64) -> bool {
     admissible(event, now)
+        // Game reactions and their scoped deletions are checked together on each
+        // store load. Never replay a cached like without its possible deletion.
+        && event.kind.as_u16() != 5
+        && (event.kind.as_u16() != 7 || tag(event, "a").is_some_and(stream_address))
         && (event.kind.as_u16() != 32267 || hashtag(event, "iris-game"))
         && serde_json::to_vec(event).is_ok_and(|bytes| bytes.len() <= MAX_SEEDED_BYTES)
 }
@@ -295,6 +343,50 @@ mod tests {
         let cache = open(temp.path()).await.unwrap();
         assert!(merge(Some(&cache), filter, vec![]).await.is_empty());
         cache.close().await;
+    }
+
+    #[tokio::test]
+    async fn game_reactions_are_verified_and_deletions_are_scoped_to_likes() {
+        let keys = Keys::generate();
+        let now = Timestamp::now().as_secs();
+        let address = format!("32267:{}:sky-glider", Keys::generate().public_key());
+        let like = signed(
+            &keys,
+            7,
+            &[("k", "32267"), ("a", &address)],
+            "+",
+            now - 3600,
+        );
+        let discovery = crate::catalog::recent_game_likes();
+        let reactions = Filter::new().kind(Kind::from(7));
+        let by_address = reactions
+            .clone()
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::A), &address);
+        assert!(allowed_filter(&discovery));
+        assert!(allowed_filter(&by_address));
+        assert!(!allowed_filter(&reactions));
+        assert!(!allowed_filter(&reactions.custom_tag(
+            SingleLetterTag::lowercase(Alphabet::A),
+            "32267:bad:../secret"
+        )));
+        let mut forged = like.clone();
+        forged.content = "❤️".to_string();
+        for filter in [discovery, by_address] {
+            let result = merge(None, filter, vec![like.clone(), forged.clone()]).await;
+            assert_eq!(result, [like.clone()]);
+        }
+        let id = like.id.to_hex();
+        let deletion = signed(&keys, 5, &[("e", &id), ("k", "7")], "", now);
+        let filter = Filter::new().kind(Kind::from(5)).author(keys.public_key());
+        assert!(!allowed_filter(&filter));
+        let filter = filter.custom_tag(SingleLetterTag::lowercase(Alphabet::E), id);
+        assert!(allowed_filter(&filter));
+        assert_eq!(
+            merge(None, filter, vec![deletion.clone()]).await,
+            [deletion.clone()]
+        );
+        assert!(!seedable(&deletion, now));
+        assert!(!seedable(&like, now));
     }
 
     #[test]

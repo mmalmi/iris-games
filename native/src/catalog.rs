@@ -6,7 +6,7 @@ use crate::{
     haps,
     package::{label, valid_name},
     social,
-    store::Reader,
+    store::{Reader, game_address, game_like_target},
 };
 use anyhow::{Context, Result, bail, ensure};
 use nostr::{Alphabet, Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp, nips::nip19::ToBech32};
@@ -332,7 +332,14 @@ fn game_like_coordinate(author_hex: &str, name: &str) -> String {
     format!("32267:{author_hex}:{name}")
 }
 
-fn extract_like_coordinate<'a>(event: &'a Event, known: &HashSet<String>) -> Option<&'a str> {
+pub(crate) fn recent_game_likes() -> Filter {
+    Filter::new()
+        .kind(Kind::from(7))
+        .custom_tag(SingleLetterTag::lowercase(Alphabet::K), "32267")
+        .limit(80)
+}
+
+fn like_coordinate(event: &Event) -> Option<(&str, &str)> {
     if event.kind.as_u16() != 7 || !is_positive_like_content(&event.content) {
         return None;
     }
@@ -343,61 +350,71 @@ fn extract_like_coordinate<'a>(event: &'a Event, known: &HashSet<String>) -> Opt
     {
         return None;
     }
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().is_some_and(|k| k == "a"))
-        .filter_map(|t| t.content())
-        .filter(|coord| known.contains(*coord))
-        .next_back()
+    game_like_target(event)
 }
 
 async fn discover_like_counts(
     r: &Reader,
     games: &[Listing],
     social_filter: &social::StoreSocialFilter,
+    recent: Vec<Event>,
 ) -> HashMap<String, usize> {
-    if games.is_empty() {
-        return HashMap::new();
-    }
-    let coords: Vec<String> = games
+    let known: HashSet<String> = games
         .iter()
         .map(|g| game_like_coordinate(&g.event.pubkey.to_hex(), &g.name))
-        .take(80)
         .collect();
-    let known: HashSet<String> = coords.iter().cloned().collect();
-    let filter = Filter::new()
-        .kind(Kind::from(7))
-        .custom_tags(SingleLetterTag::lowercase(Alphabet::A), coords)
-        .limit(500);
-    let raw_likes: Vec<(String, Event)> = r
-        .query(filter)
-        .await
-        .into_iter()
-        .filter_map(|ev| {
-            let author_hex = ev.pubkey.to_hex();
-            if !social_filter.is_like_author_allowed_hex(&author_hex) {
-                return None;
-            }
-            let coord = extract_like_coordinate(&ev, &known)?.to_owned();
-            ev.verify().ok()?;
-            Some((coord, ev))
-        })
-        .collect();
+    let mut events = recent;
+    if !known.is_empty() {
+        let filter = Filter::new()
+            .kind(Kind::from(7))
+            .custom_tags(
+                SingleLetterTag::lowercase(Alphabet::A),
+                known.iter().cloned(),
+            )
+            .limit(80);
+        events.extend(r.query(filter).await);
+    }
+    // Reserve room for discoveries ahead of likes used only for ranking. Every
+    // counted reaction must be covered by the bounded deletion lookup.
+    let mut raw_likes = Vec::new();
+    let mut seen = HashSet::new();
+    for ev in events {
+        let Some((coord, publisher)) = like_coordinate(&ev) else {
+            continue;
+        };
+        let liker = ev.pubkey.to_hex();
+        let eligible = if known.contains(coord) {
+            social_filter.is_like_author_allowed_hex(&liker)
+        } else {
+            social_filter.is_discovery_liker(&liker)
+                && social_filter.can_discover_by_like(publisher)
+        };
+        if eligible && seen.insert(ev.id) {
+            raw_likes.push((coord.to_owned(), ev));
+        }
+    }
     if raw_likes.is_empty() {
         return HashMap::new();
     }
-    let reaction_ids: Vec<String> = raw_likes
-        .iter()
-        .map(|(_, ev)| ev.id.to_hex())
-        .take(120)
-        .collect();
+    raw_likes.sort_by_key(|(coord, _)| known.contains(coord));
+    raw_likes.truncate(80);
     let del_filter = Filter::new()
         .kind(Kind::from(5))
-        .custom_tags(SingleLetterTag::lowercase(Alphabet::E), reaction_ids)
-        .limit(200);
+        .authors(raw_likes.iter().map(|(_, ev)| ev.pubkey))
+        .custom_tags(
+            SingleLetterTag::lowercase(Alphabet::E),
+            raw_likes.iter().map(|(_, ev)| ev.id.to_hex()),
+        )
+        .limit(80);
+    active_like_counts(raw_likes, r.query(del_filter).await)
+}
+
+fn active_like_counts(
+    raw_likes: Vec<(String, Event)>,
+    deletions: Vec<Event>,
+) -> HashMap<String, usize> {
     let mut tombstones: HashMap<(String, String), u64> = HashMap::new();
-    for ev in r.query(del_filter).await {
+    for ev in deletions {
         if ev.kind.as_u16() != 5 || ev.verify().is_err() {
             continue;
         }
@@ -432,6 +449,70 @@ async fn discover_like_counts(
         .collect()
 }
 
+#[test]
+fn game_discovery_counts_distinct_likers_and_only_accepts_their_own_unlikes() {
+    use nostr::{EventBuilder, Keys, Tag};
+    let liker = Keys::generate();
+    let coord = game_like_coordinate(&Keys::generate().public_key().to_hex(), "sky-glider");
+    let reaction = |kind: &str| {
+        EventBuilder::new(Kind::from(7), "+")
+            .tags([
+                Tag::parse(["a", &coord]).unwrap(),
+                Tag::parse(["k", kind]).unwrap(),
+            ])
+            .sign_with_keys(&liker)
+            .unwrap()
+    };
+    assert!(like_coordinate(&reaction("1111")).is_none());
+    let like = reaction("32267");
+    assert_eq!(like_coordinate(&like).unwrap().0, coord);
+    let unlike = |keys: &Keys| {
+        EventBuilder::new(Kind::from(5), "")
+            .tags([Tag::parse(["e", &like.id.to_hex()]).unwrap()])
+            .sign_with_keys(keys)
+            .unwrap()
+    };
+    let likes = vec![(coord.clone(), like.clone()); 2];
+    let counts = active_like_counts(likes.clone(), vec![unlike(&Keys::generate())]);
+    assert_eq!(counts[&coord], 1);
+    assert!(active_like_counts(likes, vec![unlike(&liker)]).is_empty());
+}
+
+async fn discover_liked_games(
+    r: &Reader,
+    counts: &HashMap<String, usize>,
+    social_filter: &social::StoreSocialFilter,
+) -> Vec<Listing> {
+    let targets: HashSet<_> = counts
+        .keys()
+        .filter_map(|coord| game_address(coord))
+        .filter(|(author, _)| social_filter.can_discover_by_like(author))
+        .filter_map(|(author, name)| Some((PublicKey::from_hex(author).ok()?, name)))
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let filter = Filter::new()
+        .kind(Kind::from(32267))
+        .authors(targets.iter().map(|(author, _)| *author))
+        .identifiers(targets.iter().map(|(_, name)| *name))
+        .limit(80);
+    let events = r.query(filter).await;
+    // The filter matches the cross product. Only resolve exact liked pairs,
+    // checking the public hashtag after resolving replacements and deletions.
+    let matched = events
+        .into_iter()
+        .filter(|ev| tag(ev, "d").is_some_and(|name| targets.contains(&(ev.pubkey, name))));
+    select_latest_listings(matched, None, 40)
+        .into_iter()
+        .filter(|g| {
+            g.event.tags.iter().any(|t| {
+                t.as_slice().first().is_some_and(|k| k == "t") && t.content() == Some("iris-game")
+            })
+        })
+        .collect()
+}
+
 pub async fn resolve(
     r: &Reader,
     a: Address,
@@ -444,12 +525,14 @@ pub async fn resolve(
     let mut games = if a.pin.is_some() {
         vec![]
     } else if untargeted_store {
-        let (mut found, social_filter) = tokio::join!(
+        let (mut found, social_filter, recent) = tokio::join!(
             discover(r, &a),
-            social::load_store_filter(discovery_dir, viewer)
+            social::load_store_filter(discovery_dir, viewer),
+            r.query(recent_game_likes())
         );
         found.retain(|g| social_filter.is_store_author_allowed(g.event.pubkey));
-        let like_counts = discover_like_counts(r, &found, &social_filter).await;
+        let like_counts = discover_like_counts(r, &found, &social_filter, recent).await;
+        found.extend(discover_liked_games(r, &like_counts, &social_filter).await);
         let mut ranked = social::diversify_by_publisher(
             found,
             |g| g.event.pubkey.to_hex(),

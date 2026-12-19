@@ -16,7 +16,8 @@ import {
   type ParsedDeletion,
 } from './comments.ts'
 import { isHexPubkey } from './publisher-trust.ts'
-import { isSocialGraphAuthorAllowed, publisherDirectory } from './publisher-directory.ts'
+import { isGameName, type GameAddress } from './haps-address.ts'
+import { canDiscoverByLike, isDiscoveryLiker, isSocialGraphAuthorAllowed, publisherDirectory } from './publisher-directory.ts'
 import { directoryRelays } from './relays.ts'
 
 const FUTURE_SLACK = 300
@@ -37,6 +38,7 @@ export interface ParsedGameLike {
   id: string
   pubkey: string
   coordinate: string
+  target: GameAddress
   gameKey: string
   createdAt: number
   event: Event
@@ -77,8 +79,8 @@ export function parseGameLikeCoordinate(coordinate: string): { author: string; p
   if (second === -1) return null
   const kind = coordinate.slice(0, first)
   const author = coordinate.slice(first + 1, second)
-  const packageName = coordinate.slice(second + 1).trim()
-  if (kind !== GAME_LISTING_KIND_STR || !isHexPubkey(author) || !packageName || packageName.length > 160) {
+  const packageName = coordinate.slice(second + 1)
+  if (kind !== GAME_LISTING_KIND_STR || !isHexPubkey(author) || !isGameName(packageName)) {
     return null
   }
   return { author, packageName, gameKey: `${author}/${packageName}` }
@@ -160,6 +162,7 @@ export function parseGameLike(
     id: clean.id,
     pubkey: clean.pubkey,
     coordinate: target.raw,
+    target: { author: target.parsed.author, name: target.parsed.packageName },
     gameKey: target.parsed.gameKey,
     createdAt: clean.created_at,
     event: clean,
@@ -275,12 +278,16 @@ function ingestLikeEvent(event: Event, known?: ReadonlySet<string>): boolean {
   if (rawLikes.has(event.id) || rawLikes.size >= MAX_RAW_GAME_LIKES) return false
   const parsed = parseGameLike(event, known)
   if (!parsed) return false
+  rememberLike(parsed)
+  return true
+}
+
+function rememberLike(parsed: ParsedGameLike) {
   rawLikes.set(parsed.id, parsed)
   if (currentViewer && parsed.pubkey === currentViewer) {
     const k = `${parsed.pubkey}:${parsed.coordinate}`
     ownReactionTime.set(k, Math.max(ownReactionTime.get(k) ?? 0, parsed.createdAt))
   }
-  return true
 }
 
 function ingestDeletionEvent(event: Event): boolean {
@@ -289,6 +296,53 @@ function ingestDeletionEvent(event: Event): boolean {
   if (!parsed) return false
   rawDeletions.set(parsed.id, parsed)
   return true
+}
+
+// The normal #a watch only sees games we already know. Look up recent public
+// game reactions without sending a list of the viewer's connections to relays.
+export async function discoverLikedTargets(signal: AbortSignal): Promise<GameAddress[]> {
+  ensureDirectorySubscription()
+  const { queryPublicNostr } = await import('./nostr-bus.ts')
+  const options = { signal, relays: directoryRelays, includeIndex: false, maxEvents: 80 }
+  const { events } = await queryPublicNostr(
+    [{ kinds: [REACTION_KIND], '#k': [GAME_LISTING_KIND_STR], limit: 80 }],
+    {
+      ...options,
+      beforeParse: ({ pubkey }) => isDiscoveryLiker(pubkey),
+      beforeVerify: (ev) => isDiscoveryLiker(ev.pubkey) && ev.content.length <= 64 && ev.tags.length <= 64,
+    },
+  )
+  const candidates: ParsedGameLike[] = []
+  for (const event of events) {
+    if (!isDiscoveryLiker(event.pubkey)) continue
+    const like = rawLikes.get(event.id) ?? parseGameLike(event)
+    if (!like || !canDiscoverByLike(like.target.author)) continue
+    candidates.push(like)
+  }
+  if (!candidates.length) return []
+
+  // Resolve existing unlikes before requesting any publisher's listing.
+  const deletions = await queryPublicNostr(
+    [{
+      kinds: [DELETION_KIND],
+      authors: [...new Set(candidates.map(like => like.pubkey))],
+      '#e': candidates.map(like => like.id),
+      limit: 80,
+    }],
+    options,
+  )
+  signal.throwIfAborted()
+  for (const event of deletions.events) ingestDeletionEvent(event)
+  const tombstones = buildDeletionTombstones(rawDeletions.values())
+  const targets = new Map<string, GameAddress>()
+  for (const like of candidates) {
+    if (isDeletedByAuthor(like.pubkey, like.id, like.createdAt, tombstones)) continue
+    if (!rawLikes.has(like.id) && rawLikes.size >= MAX_RAW_GAME_LIKES) continue
+    rememberLike(like)
+    targets.set(like.gameKey, like.target)
+  }
+  recomputeAndEmit()
+  return [...targets.values()]
 }
 
 function scheduleLikeWatch() {
@@ -336,12 +390,17 @@ async function startLikeWatch(coords: string[], key: string) {
 function scheduleDeletionWatch() {
   clearTimeout(deletionsTimer)
   const ids: string[] = []
+  const discoveryIds: string[] = []
   for (const like of rawLikes.values()) {
     if (!watchedRefCounts.has(like.coordinate)) continue
     if (!isSocialGraphAuthorAllowed(like.pubkey)) continue
-    ids.push(like.id)
+    if (isDiscoveryLiker(like.pubkey) && canDiscoverByLike(like.target.author)) {
+      discoveryIds.push(like.id)
+    } else {
+      ids.push(like.id)
+    }
   }
-  const sliced = ids.sort().slice(0, 120)
+  const sliced = discoveryIds.sort().concat(ids.sort()).slice(0, 120)
   const key = sliced.join(',')
   if (!key) {
     deletionsIdKey = ''
@@ -399,7 +458,10 @@ export function watchGameLikes(targets: ReadonlyArray<{ author: string; packageN
       /* Ignore non-addressable local games. */
     }
   }
-  if (added.length) scheduleLikeWatch()
+  if (added.length) {
+    scheduleLikeWatch()
+    scheduleDeletionWatch()
+  }
 
   let released = false
   return () => {
@@ -411,6 +473,7 @@ export function watchGameLikes(targets: ReadonlyArray<{ author: string; packageN
       else watchedRefCounts.set(coord, next)
     }
     scheduleLikeWatch()
+    scheduleDeletionWatch()
   }
 }
 

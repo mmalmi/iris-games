@@ -34,6 +34,7 @@ pub const OFFICIAL_PUBLISHER: &str =
     "a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235";
 pub const OVERMUTE_THRESHOLD: f64 = 3.0;
 pub const MAX_VISIBLE_FOLLOW_DISTANCE: u32 = 5;
+pub const MAX_DISCOVERY_LIKE_DISTANCE: u32 = 2;
 pub const PUBLISHER_DIVERSITY_DECAY: f64 = 0.72;
 pub const DUPLICATE_TITLE_FACTOR: f64 = 0.5;
 pub const LIKE_SCORE_WEIGHT: f64 = 1.6;
@@ -176,6 +177,20 @@ impl StoreSocialFilter {
 
     /// Strict in-graph, non-muted, non-overmuted check for reaction/like authors (no official bypass).
     pub fn is_like_author_allowed_hex(&self, author: &str) -> bool {
+        self.allows_liker(author, MAX_VISIBLE_FOLLOW_DISTANCE)
+    }
+
+    pub fn is_discovery_liker(&self, author: &str) -> bool {
+        self.allows_liker(author, MAX_DISCOVERY_LIKE_DISTANCE)
+    }
+
+    pub fn can_discover_by_like(&self, publisher: &str) -> bool {
+        is_valid_pubkey(publisher)
+            && !self.is_store_author_allowed_hex(publisher)
+            && !self.is_deprioritized_hex(publisher)
+    }
+
+    fn allows_liker(&self, author: &str, max_distance: u32) -> bool {
         if !is_valid_pubkey(author) {
             return false;
         }
@@ -194,8 +209,7 @@ impl StoreSocialFilter {
         if self.graph.is_overmuted(author, OVERMUTE_THRESHOLD) {
             return false;
         }
-        let distance = self.graph.get_follow_distance(author);
-        distance <= MAX_VISIBLE_FOLLOW_DISTANCE
+        self.graph.get_follow_distance(author) <= max_distance
     }
 
     pub fn is_overmuted_hex(&self, author: &str) -> bool {
@@ -863,11 +877,25 @@ mod tests {
                 &[hop1.public_key(), hop1_b.public_key(), hop1_c.public_key()],
             ),
             signed_list(&viewer, 10000, now, &[muted.public_key()]),
-            signed_list(&hop1, 3, now, &[hop2.public_key(), muted.public_key()]),
+            signed_list(
+                &hop1,
+                3,
+                now,
+                &[
+                    hop2.public_key(),
+                    muted.public_key(),
+                    overmuted.public_key(),
+                ],
+            ),
             signed_list(&hop1, 10000, now, &[overmuted.public_key()]),
-            signed_list(&hop1_b, 10000, now, &[overmuted.public_key()]),
+            signed_list(
+                &hop1_b,
+                10000,
+                now,
+                &[overmuted.public_key(), hop1.public_key()],
+            ),
             signed_list(&hop1_c, 10000, now, &[overmuted.public_key()]),
-            signed_list(&hop2, 3, now, &[hop3.public_key(), overmuted.public_key()]),
+            signed_list(&hop2, 3, now, &[hop3.public_key()]),
             signed_list(&hop3, 3, now, &[hop4.public_key()]),
             signed_list(&hop4, 3, now, &[hop5.public_key()]),
             signed_list(&hop5, 3, now, &[hop6.public_key()]),
@@ -888,6 +916,17 @@ mod tests {
         assert!(!filter.is_store_author_allowed(stranger.public_key()));
         assert!(!filter.is_store_author_allowed(muted.public_key()));
         assert!(!filter.is_store_author_allowed(overmuted.public_key()));
+
+        assert!(filter.is_discovery_liker(&hop1.public_key().to_hex()));
+        assert!(filter.is_discovery_liker(&hop2.public_key().to_hex()));
+        assert!(!filter.is_discovery_liker(&hop3.public_key().to_hex()));
+        assert!(filter.is_like_author_allowed_hex(&hop3.public_key().to_hex()));
+        assert!(!filter.is_discovery_liker(&muted.public_key().to_hex()));
+        assert!(!filter.is_discovery_liker(&overmuted.public_key().to_hex()));
+        assert!(!filter.can_discover_by_like(&muted.public_key().to_hex()));
+        assert!(!filter.can_discover_by_like(&overmuted.public_key().to_hex()));
+        assert!(filter.can_discover_by_like(&stranger.public_key().to_hex()));
+        assert!(filter.can_discover_by_like(&hop6.public_key().to_hex()));
 
         set_cached_social_filter_for_tests(Some(filter));
         assert_eq!(
@@ -984,6 +1023,7 @@ mod tests {
             official_npub: String,
             overmute_threshold: f64,
             max_visible_follow_distance: u32,
+            max_discovery_like_distance: u32,
             publisher_diversity_decay: f64,
             duplicate_title_factor: f64,
             like_score_weight: f64,
@@ -1126,6 +1166,10 @@ mod tests {
         assert_eq!(
             MAX_VISIBLE_FOLLOW_DISTANCE,
             vectors.constants.max_visible_follow_distance
+        );
+        assert_eq!(
+            MAX_DISCOVERY_LIKE_DISTANCE,
+            vectors.constants.max_discovery_like_distance
         );
         assert_eq!(
             PUBLISHER_DIVERSITY_DECAY,

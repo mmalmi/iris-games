@@ -21,6 +21,8 @@
     fetchPublisherContext,
     hydrateCached,
     isStoreAuthorAllowed,
+    canDiscoverByLike,
+    isDiscoveryLiker,
     publisherDirectory,
     readSavedSelection,
     readSavedViewer,
@@ -30,6 +32,7 @@
   } from './publisher-directory'
   import {
     discoverGames,
+    discoverLikedGames,
     isListingImage,
     mergeListings,
     readCachedListings,
@@ -68,7 +71,7 @@
     noteGameSearch,
     syncGamePersonal,
   } from './game-linear-store'
-  import { gameLikes, watchGameLikes } from './game-likes'
+  import { discoverLikedTargets, gameLikes, watchGameLikes } from './game-likes'
   import { canShortcut } from './shortcuts'
   import { pushHistoryEntry } from './nav-scroll'
   import type { Launch } from './game-import'
@@ -372,6 +375,8 @@
   }
   const bundledGames: StoreGame[] = []
   let discovered: Listing[] = readCachedListings()
+  // Keep recommendations out of the publisher-based session cache.
+  let recommended: Listing[] = []
   const initialHadCache = discovered.length > 0
   let discovering = false
   let catalogSynced = false
@@ -445,10 +450,22 @@
       discovered = next
       writeCachedListings(next)
     }
+    recommended = recommended.filter(item => item.author !== author || item.name !== name)
     removeCachedListing(author, name)
   }
   $: if (latestListing) {
     mergeDiscoveredListings([latestListing], catalogAbort?.signal)
+  }
+  async function refreshRecommendations(signal: AbortSignal) {
+    const targets = await discoverLikedTargets(signal)
+    const listings = await discoverLikedGames(signal, targets)
+    if (signal.aborted) return
+    recommended = listings
+    const authors = [...new Set(listings.map(item => item.author))]
+    if (authors.length) {
+      watchPublishers(authors)
+      requestCatalogProfiles(authors, signal)
+    }
   }
   let refreshAbort: AbortController | undefined
   async function refreshCatalog(signal: AbortSignal, forceNetwork = false) {
@@ -457,6 +474,9 @@
     refreshAbort = run
     const combined = AbortSignal.any([signal, run.signal])
     discovering = true
+    const recommendations = refreshRecommendations(combined).catch(() => {
+      /* Likes are optional. Keep the ordinary catalog available. */
+    })
     try {
       const found = await discoverGames(combined, undefined, {
         allowAuthor: isStoreAuthorAllowed,
@@ -471,6 +491,8 @@
       if (!combined.aborted) catalogSynced = true
       /* Offline or relays unavailable; keep featured and cached listings. */
     } finally {
+      if (discovered.length && !combined.aborted) discovering = false
+      await recommendations
       if (refreshAbort === run) {
         refreshAbort = undefined
         if (!signal.aborted) discovering = false
@@ -693,7 +715,10 @@
   $: visibleDiscovered = (
     void $publisherDirectory.graphVersion,
     void $publisherDirectory.viewer,
-    discovered.filter((item) => isStoreAuthorAllowed(item.author))
+    discovered.filter((item) => isStoreAuthorAllowed(item.author)).concat(
+      recommended.filter(item => canDiscoverByLike(item.author) &&
+        $gameLikes.byKey.get(item.author + '/' + item.name)?.likers.some(isDiscoveryLiker)),
+    )
   )
   $: allGames = mergeStoreGames(bundledGames, visibleDiscovered, shelf.author, (author) =>
     relationshipFor($publisherDirectory, author),
@@ -738,7 +763,7 @@
       stopWatchingGameLikes?.()
       stopWatchingGameLikes = watchGameLikes(allGames)
     }
-  } else if (hidden && stopWatchingGameLikes) {
+  } else if (stopWatchingGameLikes) {
     stopWatchingGameLikes()
     stopWatchingGameLikes = undefined
     watchedLikesKey = ''

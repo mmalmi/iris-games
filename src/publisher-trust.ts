@@ -5,6 +5,7 @@ import type { Event } from 'nostr-tools/pure'
 export const PUBLIC_SOCIAL_ROOT = '4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0'
 export const OVERMUTE_THRESHOLD = 3
 export const MAX_VISIBLE_FOLLOW_DISTANCE = 5
+export const MAX_DISCOVERY_LIKE_DISTANCE = 2
 export const UNKNOWN_FOLLOW_DISTANCE = 1000
 
 const HEX_PUBKEY = /^[0-9a-f]{64}$/

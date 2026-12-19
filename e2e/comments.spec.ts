@@ -451,3 +451,79 @@ test('Featured, Hot and For you rank in-graph liked games higher while ignoring 
   await expect(page.locator('.grid article h3')).toHaveText('Newer Unliked')
   await expect(page.getByTestId('featured-carousel-active').locator('h2')).toHaveText('Older Loved')
 })
+
+test('one active like within two hops discovers only that public game until unliked', async ({
+  context, page, baseURL,
+}, testInfo) => {
+  const now = Math.floor(Date.now() / 1000)
+  const friend = generateSecretKey()
+  const second = generateSecretKey()
+  const third = generateSecretKey()
+  const overmuted = generateSecretKey()
+  const muter = generateSecretKey()
+  const graph = new SocialGraph(PUBLIC_SOCIAL_ROOT)
+  for (const sk of [friend, muter]) graph.addFollower(PUBLIC_SOCIAL_ROOT, getPublicKey(sk))
+  graph.handleEvent([
+    finalizeEvent({ kind: 3, created_at: now, tags: [['p', getPublicKey(second)], ['p', getPublicKey(overmuted)]], content: '' }, friend),
+    finalizeEvent({ kind: 3, created_at: now, tags: [['p', getPublicKey(third)]], content: '' }, second),
+    finalizeEvent({ kind: 10000, created_at: now, tags: [['p', getPublicKey(overmuted)], ['p', getPublicKey(friend)]], content: '' }, muter),
+  ], true)
+  const key = generateSecretKey()
+  const author = getPublicKey(key)
+  const blocked = await buildPublishedWasmGame({ key: overmuted, name: 'blocked', createdAt: now - 60 })
+  const games = await Promise.all(['two-hop', 'direct', 'sibling', 'too-far', 'overmuted', 'withdrawn'].map(name =>
+    buildPublishedWasmGame({ key, name, title: name, createdAt: now - 60 })))
+  const like = (packageName: string, sk: Uint8Array) =>
+    finalizeEvent(buildGameLikeDraft({ author, packageName }, now - 10), sk)
+  const active = like('two-hop', second)
+  const withdrawn = like('withdrawn', second)
+  const unlike = (event: Event) => finalizeEvent({
+    kind: 5, created_at: now, tags: [['e', event.id], ['k', '7']], content: '',
+  }, second)
+  const events = [
+    blocked.listingEvent, finalizeEvent(buildGameLikeDraft({ author: blocked.author, packageName: blocked.name }, now - 10), friend),
+    ...games.map(g => g.listingEvent), active, like('direct', friend), like('too-far', third),
+    like('overmuted', overmuted), withdrawn, unlike(withdrawn),
+  ]
+  await seedGraph(page, graph)
+  await offlineGamesOrigin(context, baseURL!, games)
+  const pushUnlike = new Set<() => void>()
+  await context.routeWebSocket('**/*', ws => {
+    if (ws.url().includes('/fips')) return ws.close()
+    const subs = new Map<string, () => void>()
+    ws.onMessage(raw => {
+      const [type, id, ...filters] = JSON.parse(String(raw))
+      if (type === 'CLOSE' && subs.has(id)) pushUnlike.delete(subs.get(id)!)
+      if (type !== 'REQ') return
+      const matches = (ev: Event) => filters.some((f: Record<string, unknown>) => matchesFilter(ev, f))
+      const send = (ev: Event) => ws.send(JSON.stringify(['EVENT', id, ev]))
+      for (const ev of events) if (matches(ev)) send(ev)
+      for (const filter of filters) {
+        if (filter.kinds?.includes(32267) && filter.authors) {
+          expect(filter.authors).toEqual([author])
+          expect([...filter['#d']].sort()).toEqual(['direct', 'two-hop'])
+        }
+      }
+      const deletion = unlike(active)
+      if (matches(deletion)) {
+        const push = () => send(deletion)
+        subs.set(id, push)
+        pushUnlike.add(push)
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+
+  await page.goto(gamesOrigin + '/')
+  const cards = page.locator('.grid article')
+  await expect(cards).toHaveCount(2)
+  await expect(cards.filter({ hasText: 'Two Hop' }).locator('.likes')).toHaveText('1')
+  await expect(cards.filter({ hasText: 'Direct' }).locator('.likes')).toHaveText('1')
+  expect(await page.evaluate(() => sessionStorage.getItem('iris-games.discovered.v2') ?? '')).not.toContain(author)
+  await page.screenshot({ path: testInfo.outputPath('liked-games.png'), fullPage: true })
+  await expect.poll(() => pushUnlike.size).toBeGreaterThan(0)
+  events.push(unlike(active))
+  for (const send of pushUnlike) send()
+  await expect(cards).toHaveCount(1)
+  await expect(cards.locator('h3')).toHaveText('Direct')
+})

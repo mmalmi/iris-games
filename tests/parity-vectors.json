@@ -32,6 +32,7 @@
     "officialNpub": "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
     "overmuteThreshold": 3,
     "maxVisibleFollowDistance": 5,
+    "maxDiscoveryLikeDistance": 2,
     "publisherDiversityDecay": 0.72,
     "duplicateTitleFactor": 0.5,
     "likeScoreWeight": 1.6,

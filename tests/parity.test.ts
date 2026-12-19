@@ -10,6 +10,7 @@ import { gameQuery, withHashParam, type SessionParamKey } from '../src/haps-addr
 import {
   emptyRelationship,
   MAX_VISIBLE_FOLLOW_DISTANCE,
+  MAX_DISCOVERY_LIKE_DISTANCE,
   OVERMUTE_THRESHOLD,
   PUBLIC_SOCIAL_ROOT,
 } from '../src/publisher-trust.ts'
@@ -61,6 +62,7 @@ interface ParityVectors {
     officialNpub: string
     overmuteThreshold: number
     maxVisibleFollowDistance: number
+    maxDiscoveryLikeDistance: number
     publisherDiversityDecay: number
     duplicateTitleFactor: number
     likeScoreWeight: number
@@ -190,6 +192,7 @@ test('web constants match shared web/native parity vectors', () => {
   assert.equal(OFFICIAL_PUBLISHER, vectors.constants.officialNpub)
   assert.equal(OVERMUTE_THRESHOLD, vectors.constants.overmuteThreshold)
   assert.equal(MAX_VISIBLE_FOLLOW_DISTANCE, vectors.constants.maxVisibleFollowDistance)
+  assert.equal(MAX_DISCOVERY_LIKE_DISTANCE, vectors.constants.maxDiscoveryLikeDistance)
   assert.equal(PUBLISHER_DIVERSITY_DECAY, vectors.constants.publisherDiversityDecay)
   assert.equal(DUPLICATE_TITLE_FACTOR, vectors.constants.duplicateTitleFactor)
   assert.equal(LIKE_SCORE_WEIGHT, vectors.constants.likeScoreWeight)
