@@ -148,6 +148,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         super.onResume();
         fullscreen();
         foreground = true;
+        updateMulticast();
         updatePacing();
     }
     private void updatePacing() {
@@ -157,6 +158,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     }
     @Override public void onPause() {
         foreground = false;
+        updateMulticast();
         updatePacing();
         controls.reset();
         if (voice != null) voice.setPttHeld(false);
@@ -494,6 +496,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         int previous = session.optInt("players", 1);
         boolean connected = session.optBoolean("connected");
         session = info;
+        updateMulticast();
         if (profilesOnly) {
             if (overlay != null) overlay.updatePlayers(info);
             return;
@@ -549,6 +552,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     @Override public void surfaceCreated(SurfaceHolder holder) {
         running = true;
         session = new JSONObject();
+        updateMulticast();
         Surface surface = holder.getSurface();
         worker = new Thread(null, () -> gameLoop(surface), "Iris Game", GAME_STACK_BYTES);
         worker.start();
@@ -563,6 +567,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
             width = height = 0;
             clock.notifyAll();
         }
+        updateMulticast();
         // Do not return this Surface to Android until its renderer has dropped.
         boolean interrupted = false;
         while (worker != null && worker.isAlive()) {
@@ -606,6 +611,19 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         String body = value.substring(6);
         return body.length() >= 66 ? body.substring(0, 44) : null;
     }
+
+    private Lan multicast;
+    private void updateMulticast() {
+        boolean joining = mode != null && mode.startsWith("#join=") && !session.optBoolean("connected");
+        boolean needed = foreground && running && (session.optBoolean("hosting") || joining);
+        if (needed && multicast == null) {
+            multicast = new Lan(this);
+        } else if (!needed && multicast != null) {
+            multicast.close();
+            multicast = null;
+        }
+    }
+
     private boolean loadingSessions;
     void loadSessions(LinearLayout box, Runnable beforeJoin) {
         if (loadingSessions) {

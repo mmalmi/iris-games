@@ -1,6 +1,6 @@
 # Iris Games for Android
 
-The ARM64 app supports Android 8 (API 26) and newer. It uses Android views, the shared Rust game interpreter, wgpu and Android audio. The only requested permission is Internet access.
+The ARM64 app supports Android 8 (API 26) and newer. It uses Android views, the shared Rust game interpreter, wgpu and Android audio. It uses Internet access, Wi-Fi multicast for local multiplayer discovery and optional microphone access for voice chat.
 
 - **Library** plays installed games and the bundled Star Catch offline. **Add game** opens a link or imports a folder through the system picker.
 - **Store** looks up public game releases. **Search games** filters loaded titles locally. Paste a game or publisher link and press Go to look it up. Opening a link from the website asks for confirmation first.

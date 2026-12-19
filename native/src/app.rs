@@ -21,6 +21,8 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+#[cfg(test)]
+mod lan_test;
 mod lazy;
 
 const IO_OP_PKG_LOAD: u16 = 1;
@@ -216,7 +218,7 @@ impl Player {
                 seed = saved.seed;
                 let resumed_max = saved.max_players.clamp(2, max_players);
                 let link = join.game_link.clone().or_else(|| saved.game_link.clone());
-                let session = Session::host_with(
+                let session = Session::host_installed(
                     seed,
                     HostOptions {
                         access,
@@ -228,6 +230,8 @@ impl Player {
                         preserve_on_drop: true,
                         voice_enabled: join.voice_enabled,
                     },
+                    package.library_root.as_deref(),
+                    &package_id,
                 )?;
                 if let Some(rec) =
                     build_host_record(&session, access, resumed_max, seed, link)
@@ -281,7 +285,7 @@ impl Player {
                     .game_link
                     .clone()
                     .or_else(|| saved.as_ref().and_then(|s| s.game_link.clone()));
-                let session = Session::host_with(
+                let session = Session::host_installed(
                     seed,
                     HostOptions {
                         access,
@@ -293,6 +297,8 @@ impl Player {
                         preserve_on_drop: lease.is_some(),
                         voice_enabled: join.voice_enabled,
                     },
+                    package.library_root.as_deref(),
+                    &package_id,
                 )?;
                 if lease.is_some()
                     && let Some(rec) =
@@ -371,7 +377,12 @@ impl Player {
         let access = options.access;
         let max_players = options.max_players;
         let game_link = options.game_link.clone();
-        let session = Session::host_with(self.seed, options)?;
+        let session = Session::host_installed(
+            self.seed,
+            options,
+            self.lazy_assets.root.as_deref(),
+            &self.package_id,
+        )?;
         if lease.is_some()
             && let Some(rec) =
                 build_host_record(&session, access, max_players, self.seed, game_link)

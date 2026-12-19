@@ -1108,7 +1108,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard player == nil, !docked, !model.hasDockedGame, miniHost == nil else {
       fail("finish did not cleanly unload player")
     }
-    print("PASS macOS self-test (scroll retention, 0 layout shift, corner mini-player)")
+    // 3. An Open sessions row must reach the join prompt without a store
+    // lookup. An imported game with the same title is not a match.
+    let link = "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/quake/play"
+    let token = "#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi"
+    let manifest = Manifest(
+      title: "LAN Arena", objective: "Play", pointerLock: false, multiplayer: true,
+      netMode: "host", maxPlayers: 4, controls: [])
+    model.games = [
+      Game(id: "import", manifest: manifest, link: nil, builtin: nil),
+      Game(id: "store", manifest: manifest, link: link, builtin: nil),
+    ]
+    model.openSession(link + token)
+    guard model.join?.0.id == "store", model.join?.1 == token, model.busy == nil,
+      model.active == nil else {
+      fail("Open sessions did not offer to join the installed game offline")
+    }
+    print("PASS macOS self-test (scroll retention, 0 layout shift, corner mini-player, offline join)")
     exit(0)
   }
 }

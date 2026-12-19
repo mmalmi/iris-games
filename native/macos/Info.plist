@@ -11,6 +11,7 @@
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSBonjourServices</key><array><string>_fips._udp</string><string>_nostr-fips._udp</string></array>
   <key>NSLocalNetworkUsageDescription</key><string>Find players and verified game files on your local network when you connect.</string>
   <key>NSMicrophoneUsageDescription</key><string>Use your microphone for multiplayer in-game voice chat when you turn it on.</string>
   <key>CFBundleURLTypes</key>

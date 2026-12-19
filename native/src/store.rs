@@ -1,6 +1,7 @@
 //! One short-lived FIPS endpoint per explicit operation. Only scoped public
 //! filters and hashes are queried. Replay is restricted to public game events.
 mod events;
+pub(crate) mod release;
 mod sharing;
 use anyhow::{Context, Result, bail, ensure};
 use fips_core::FipsEndpoint;
@@ -32,6 +33,15 @@ pub(crate) const RELAYS: [&str; 3] = [
     "wss://relay.primal.net",
     "wss://relay.damus.io",
 ];
+pub(crate) fn relays(live: bool) -> impl Iterator<Item = &'static str> {
+    let extra = live.then_some("wss://temp.iris.to");
+    #[cfg(test)]
+    let offline = std::env::var_os("IRIS_GAMES_TEST_LAN").is_some();
+    #[cfg(not(test))]
+    let offline = false;
+    RELAYS.into_iter().chain(extra).filter(move |_| !offline)
+}
+
 const MIRRORS: [&str; 2] = ["https://cdn.iris.to", "https://blossom.primal.net"];
 const BLOSSOM_SERVER_LIST_KIND: u16 = 10063;
 const MAX_AUTHOR_BLOSSOM_SERVERS: usize = 6;
@@ -160,15 +170,33 @@ pub(crate) fn select_latest_blossom_servers(events: &[Event], author: PublicKey)
     out
 }
 
+pub(crate) async fn public_feed(
+    endpoint: Arc<FipsEndpoint>,
+    max_replay_events: usize,
+    max_connected_peers: usize,
+) -> nostr_pubsub::Result<FipsPubsubClient> {
+    let options = FipsPubsubClientOptions {
+        max_replay_events,
+        max_connected_peers,
+        max_active_subscriptions: 12,
+        fanout: 4,
+        max_frame_bytes: events::MAX_FRAME,
+        ..Default::default()
+    };
+    FipsPubsubClient::start_with_policy(endpoint, options, Arc::new(events::PublicGames)).await
+}
+
 struct Peers {
     endpoint: Arc<FipsEndpoint>,
     blobs: TcpBlobTransport,
     shared: Arc<SharedBlocks>,
     pubsub: Option<FipsPubsubClient>,
+    lan: tokio::sync::OnceCell<bool>,
 }
 impl Peers {
     async fn start(cache: Option<Arc<FileEventBus>>) -> Result<Self> {
-        Self::bind(Arc::new(crate::net::store_endpoint().await?), cache).await
+        let endpoint = Arc::new(crate::net::store_endpoint().await?);
+        Self::bind(endpoint, cache).await
     }
 
     async fn bind(endpoint: Arc<FipsEndpoint>, cache: Option<Arc<FileEventBus>>) -> Result<Self> {
@@ -192,21 +220,7 @@ impl Peers {
             }),
         )
         .await?;
-        let options = FipsPubsubClientOptions {
-            max_replay_events: 32,
-            max_connected_peers: 8,
-            max_active_subscriptions: 12,
-            fanout: 4,
-            max_frame_bytes: events::MAX_FRAME,
-            ..Default::default()
-        };
-        let pubsub = FipsPubsubClient::start_with_policy(
-            endpoint.clone(),
-            options,
-            Arc::new(events::PublicGames),
-        )
-        .await
-        .ok();
+        let pubsub = public_feed(endpoint.clone(), 32, 8).await.ok();
         if let (Some(client), Some(cache)) = (&pubsub, cache) {
             client.set_replay_source(Some(cache))?;
         }
@@ -215,6 +229,7 @@ impl Peers {
             blobs,
             shared,
             pubsub,
+            lan: Default::default(),
         })
     }
     async fn connected_peers(&self) -> Vec<fips_core::PeerIdentity> {
@@ -225,7 +240,7 @@ impl Peers {
             .into_iter()
             .flatten()
             .filter(|p| p.connected)
-            .take(4)
+            .take(8)
             .map(|p| p.identity)
             .collect()
     }
@@ -246,9 +261,36 @@ impl Peers {
 const BLOCK_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 const BLOCK_CACHE_MAX_ITEM: usize = 4 * 1024 * 1024;
 
+fn cached_block(dir: &Path, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {
+    let id = hex::encode(hash);
+    let path = dir.join(&id[..2]).join(&id);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = usize::try_from(meta.len()).ok()?;
+    if len == 0 || len > limit {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len);
+    use std::io::Read;
+    std::fs::File::open(&path)
+        .ok()?
+        .take(len as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() == len && Sha256::digest(&bytes)[..] == hash {
+        Some(bytes)
+    } else {
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+}
+
 pub struct Reader {
     peers: Option<Peers>,
     cache: Option<Arc<FileEventBus>>,
+    public_blocks: std::sync::Mutex<Option<HashSet<[u8; 32]>>>,
     blocks_dir: Option<PathBuf>,
     http: reqwest::Client,
     author_mirrors: RwLock<Vec<String>>,
@@ -288,6 +330,7 @@ impl Reader {
             peers,
             cache,
             blocks_dir,
+            public_blocks: Default::default(),
             http,
             author_mirrors: RwLock::new(Vec::new()),
             // One pinned read plus its catalog retry, including tree overhead.
@@ -296,22 +339,25 @@ impl Reader {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn seed_public_game(&self, head: Event, storage: &MemoryStore) -> Result<()> {
+        use hashtree_core::Store;
+        let filter = Filter::new().kind(Kind::from(32267)).hashtag("iris-game");
+        assert_eq!(
+            events::merge(self.cache.as_deref(), filter, vec![head])
+                .await
+                .len(),
+            1
+        );
+        for hash in storage.keys() {
+            self.write_cached_block(hash, &storage.get(&hash).await?.unwrap());
+        }
+        Ok(())
+    }
+
     fn read_cached_block(&self, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {
         let dir = self.blocks_dir.as_ref()?;
-        let id = hex::encode(hash);
-        let path = dir.join(&id[..2]).join(&id);
-        let meta = std::fs::metadata(&path).ok()?;
-        let len = usize::try_from(meta.len()).ok()?;
-        if len == 0 || len > limit {
-            return None;
-        }
-        let bytes = std::fs::read(&path).ok()?;
-        if bytes.len() == len && Sha256::digest(&bytes)[..] == hash {
-            Some(bytes)
-        } else {
-            let _ = std::fs::remove_file(&path);
-            None
-        }
+        cached_block(dir, hash, limit)
     }
 
     fn write_cached_block(&self, hash: [u8; 32], bytes: &[u8]) {
@@ -386,6 +432,10 @@ impl Reader {
         if let Some(cache) = self.cache {
             cache.close().await;
         }
+    }
+
+    pub(crate) fn track_release(&self) {
+        *self.public_blocks.lock().unwrap() = Some(HashSet::new());
     }
 
     /// The catalog calls this only after checking a public game release.
@@ -513,6 +563,10 @@ impl Reader {
     /// Fetch from configured + author BUD-03 Blossom mirrors with staggered hedged concurrency
     /// so a slow or hung Blossom server never blocks block downloads.
     async fn mirror(&self, hash: [u8; 32], limit: usize) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if std::env::var_os("IRIS_GAMES_TEST_LAN").is_some() {
+            bail!("Mirrors disabled in the offline test");
+        }
         let mut hosts: Vec<String> = MIRRORS.iter().map(|s| (*s).to_string()).collect();
         let mut seen: HashSet<String> = hosts.iter().cloned().collect();
         {
@@ -534,9 +588,7 @@ impl Reader {
                 })
                 .ok()
                 .context("Download budget exceeded")?;
-            if let Some(peers) = &self.peers {
-                peers.shared.insert_verified(hash, &cached);
-            }
+            self.record_verified(hash, &cached);
             return Ok(cached);
         }
         let download = self.mirror(hash, limit);
@@ -595,10 +647,17 @@ impl Reader {
             .ok()
             .context("Download budget exceeded")?;
         self.write_cached_block(hash, &result);
-        if let Some(peers) = &self.peers {
-            peers.shared.insert_verified(hash, &result);
-        }
+        self.record_verified(hash, &result);
         Ok(result)
+    }
+
+    fn record_verified(&self, hash: [u8; 32], bytes: &[u8]) {
+        if let Some(blocks) = self.public_blocks.lock().unwrap().as_mut() {
+            blocks.insert(hash);
+        }
+        if let Some(peers) = &self.peers {
+            peers.shared.insert_verified(hash, bytes);
+        }
     }
 
     pub async fn query(&self, filter: Filter) -> Vec<Event> {
@@ -608,11 +667,8 @@ impl Reader {
         let mut found = Vec::new();
         let relay = async {
             let mut requests = FuturesUnordered::new();
-            for url in RELAYS {
+            for url in relays(events::live(&filter)) {
                 requests.push(query_relay(url, &filter));
-            }
-            if events::live(&filter) {
-                requests.push(query_relay("wss://temp.iris.to", &filter));
             }
             let mut grace: Option<tokio::time::Instant> = None;
             loop {
@@ -637,7 +693,18 @@ impl Reader {
             let Some(peers) = self.peers.as_ref() else {
                 return;
             };
-            if peers.connected_peers().await.is_empty() {
+            // Only public catalog and session queries need to find providers.
+            let discovery = filter
+                .kinds
+                .as_ref()
+                .is_some_and(|k| k.iter().any(|kind| matches!(kind.as_u16(), 30078 | 32267)));
+            let started = tokio::time::Instant::now();
+            let connecting = discovery
+                && *peers
+                    .lan
+                    .get_or_init(|| crate::net::lan::browse(&peers.endpoint, None))
+                    .await;
+            if !connecting && peers.connected_peers().await.is_empty() {
                 return;
             }
             let Some(client) = peers.pubsub.as_ref() else {
@@ -646,15 +713,23 @@ impl Reader {
             let Ok(mut sub) = client.subscribe(vec![filter.clone()]).await else {
                 return;
             };
-            let _ = timeout(Duration::from_millis(1400), async {
-                while let Some(delivery) = sub.recv().await {
-                    received.push(delivery.event.into_event());
-                    if received.len() >= events::MAX_RESULTS {
-                        break;
-                    }
+            let mut deadline = if connecting {
+                started + Duration::from_secs(4)
+            } else {
+                tokio::time::Instant::now() + Duration::from_millis(1400)
+            };
+            while let Ok(Some(delivery)) = tokio::time::timeout_at(deadline, sub.recv()).await {
+                if connecting && received.is_empty() {
+                    // An existing overlay peer can respond before LAN peers
+                    // finish discovery and the first subscription exchange.
+                    let grace = tokio::time::Instant::now() + Duration::from_millis(500);
+                    deadline = deadline.min(grace.max(started + Duration::from_millis(2500)));
                 }
-            })
-            .await;
+                received.push(delivery.event.into_event());
+                if received.len() >= events::MAX_RESULTS {
+                    break;
+                }
+            }
             sub.close();
         };
         tokio::join!(relay, peers);

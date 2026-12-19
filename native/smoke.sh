@@ -5,6 +5,9 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
 cd "$root"
 
+echo "==> Offline native LAN discovery, download and multiplayer"
+cargo test --locked -p iris-games --lib lan -- --ignored --test-threads=1
+
 echo "==> Rust workspace unit tests"
 cargo test --locked --workspace
 

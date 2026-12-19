@@ -1,4 +1,4 @@
-//! Link-only multiplayer. Only the player opens a session. Guests see opaque
+//! Native multiplayer. Only the player opens a session. Guests see opaque
 //! numeric peer IDs, never a socket, a transport address or an identity key.
 use anyhow::{Context, Result, bail, ensure};
 use fips_core::config::{
@@ -20,6 +20,7 @@ pub mod announce;
 pub mod chat;
 mod codec;
 pub mod host_session;
+pub(crate) mod lan;
 mod room;
 pub mod roster;
 pub mod voice;
@@ -122,6 +123,8 @@ pub(crate) struct HostCredentialsSnapshot {
 }
 
 pub struct Session {
+    #[cfg(test)]
+    endpoint: Arc<std::sync::OnceLock<std::sync::Weak<FipsEndpoint>>>,
     pub(crate) roster: roster::Roster,
     pub(crate) host_credentials: Option<HostCredentialsSnapshot>,
     preserve_on_drop: Arc<AtomicBool>,
@@ -338,6 +341,29 @@ impl Session {
     }
 
     fn start_host(seed: u32, options: HostOptions, config: Config) -> Result<Self> {
+        Self::host_game(seed, options, config, None)
+    }
+
+    pub(crate) fn host_installed(
+        seed: u32,
+        options: HostOptions,
+        root: Option<&std::path::Path>,
+        id: &str,
+    ) -> Result<Self> {
+        Self::host_game(
+            seed,
+            options,
+            game_config(),
+            root.map(|p| (p.to_owned(), id.to_owned())),
+        )
+    }
+
+    fn host_game(
+        seed: u32,
+        options: HostOptions,
+        config: Config,
+        installed: Option<(std::path::PathBuf, String)>,
+    ) -> Result<Self> {
         if options.access.requires_auth() && options.keys.is_none() {
             bail!("Sign in in Settings to host a follows or friends-of-friends session.");
         }
@@ -365,7 +391,10 @@ impl Session {
         let peer_full = identity.pubkey_full().to_string();
         let token = crate::address::encode_join_token(&peer_full, &secret)?;
         let invite = format!("#join={token}");
-        let publisher = announce::Publisher::new(&options, peer_full, secret.clone())?;
+        let mut publisher = announce::Publisher::new(&options, peer_full, secret.clone())?;
+        if let Some(publisher) = &mut publisher {
+            publisher.installed = installed;
+        }
         let started_at = publisher
             .as_ref()
             .map(announce::Publisher::started_at)
@@ -508,6 +537,10 @@ impl Session {
             room_opts.keys.as_ref().map(|k| k.public_key()),
             runtime.handle().clone(),
         );
+        #[cfg(test)]
+        let observed = Arc::new(std::sync::OnceLock::new());
+        #[cfg(test)]
+        let observed_endpoint = observed.clone();
         std::thread::Builder::new()
             .name("iris-session".into())
             .stack_size(8 * 1024 * 1024)
@@ -524,9 +557,18 @@ impl Session {
                     } else {
                         None
                     };
-                    let endpoint = bind(identity, config)
-                        .await
-                        .context("Could not start multiplayer.")?;
+                    let mut room_opts = room_opts;
+                    let (endpoint, _advert) = lan::bind_session(
+                        identity,
+                        config,
+                        host,
+                        world.is_some(),
+                        room_opts.publisher.as_mut(),
+                    )
+                    .await
+                    .context("Could not start multiplayer.")?;
+                    #[cfg(test)]
+                    let _ = observed_endpoint.set(Arc::downgrade(&endpoint));
                     let mut room = room::Room::new(
                         &endpoint,
                         &sender,
@@ -557,6 +599,8 @@ impl Session {
                 }
             })?;
         Ok(Self {
+            #[cfg(test)]
+            endpoint: observed,
             roster,
             host_credentials,
             preserve_on_drop,
@@ -759,6 +803,15 @@ fn game_config() -> Config {
         accept_connections: Some(true),
         ..Default::default()
     });
+    #[cfg(test)]
+    if std::env::var_os("IRIS_GAMES_TEST_LAN").is_some() {
+        // Isolated discovery scope, UDP only. No seeds, STUN, or relay discovery.
+        let mut offline = base_config();
+        offline.node.discovery.lan = config.node.discovery.lan;
+        offline.node.discovery.nostr.stun_servers.clear();
+        offline.transports.udp = config.transports.udp;
+        return offline;
+    }
     config.transports.websocket = TransportInstances::Single(WebSocketConfig {
         seed_urls: SEEDS.iter().map(|s| s.to_string()).collect(),
         ..Default::default()
@@ -788,7 +841,11 @@ pub(crate) async fn bind(identity: Identity, config: Config) -> Result<FipsEndpo
 /// Store traffic uses a fresh identity separate from game invites.
 pub(crate) async fn store_endpoint() -> Result<FipsEndpoint> {
     let mut config = game_config();
-    config.node.discovery.lan.scope = Some("fips-overlay-v1".to_string());
+    config.node.discovery.lan.enabled = false;
     config.node.discovery.local.enabled = true;
+    #[cfg(test)]
+    if std::env::var_os("IRIS_GAMES_TEST_LAN").is_some() {
+        config.node.discovery.local.enabled = false;
+    }
     bind(Identity::generate(), config).await
 }

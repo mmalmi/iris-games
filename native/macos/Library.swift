@@ -469,6 +469,23 @@ final class Library: ObservableObject {
       play(game)
     }
   }
+  func openSession(_ link: String) {
+    guard active == nil else { return }
+    // Activity links identify a store game by publisher and name. Prefer
+    // the most recently installed matching copy, even with no store access.
+    if let fragment = link.firstIndex(of: "#"), link[fragment...].hasPrefix("#join="),
+      let game = games.first(where: {
+        $0.manifest.multiplayer && $0.manifest.netMode == "host"
+          && $0.canonicalLink == String(link[..<fragment])
+      }),
+      case .token(let token, sameGame: true) = parseInvite(link, currentLink: game.canonicalLink)
+    {
+      join = (game, token)
+    } else {
+      load(link)
+    }
+  }
+
   func localInvite(_ game: Game) {
     let prompt = NSAlert()
     prompt.messageText = "Join " + game.manifest.title

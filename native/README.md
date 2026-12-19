@@ -12,6 +12,14 @@ Store games can declare up to 64 optional files in `lazyAssets`. The native play
 
 The web and native players use the same content ID for a pinned game with deferred files. Older complete installations keep their existing IDs and saves. Installing the same release with deferred files can create a separate entry if the old player hashed all the bytes up front.
 
+## Multiplayer without internet
+
+Use a LAN-capable native build on both devices. Connect to a LAN that allows IPv4 multicast (mDNS) and direct UDP. Allow local network access and leave store peers enabled. On the host, open a multiplayer store game and choose **Host** with **Open** access. **Open** is public and the host also publishes to relays when online.
+
+In the same game on the other device choose **Open sessions** (**Find open sessions** on Android). Select the room and join. For a fresh install, open the public store game link or select the session in the macOS library. A host that installed the public game through the current store can supply the signed release and its cached Hashtree blocks while hosting. Older installations need to open the store release once to index the blocks. Evicted blocks and optional files deferred at install may need another source.
+
+For link-only rooms or imported folders, install the same game on both devices and share the invite directly. No public room listing is created. For hosted games, a browser contacts up to eight LAN providers per lookup. A join looks up the invited FIPS identity. Voice and mesh worlds can use additional links.
+
 ## Desktop profiles and settings
 
 On first launch Iris Games starts in guest mode without touching the system keychain. Nothing is published. The desktop and browser profile lists are separate.
@@ -85,6 +93,11 @@ cargo test --release --locked net::tests::browser_interop -- --ignored
 ```
 
 Platform smoke scripts live at `native/macos/smoke.sh`, `native/linux/smoke.sh`, `native/windows/smoke.ps1`, and `native/android/smoke.py`. `native/smoke.sh` runs the Rust tests, the shared web/native parity gate (`scripts/test-parity.sh`, also enforced by `pnpm release:site`), and the host and built-package checks for available targets.
+
+Run the LAN smoke checks with `cargo test --locked --lib lan -- --ignored --test-threads=1 --nocapture`. They need a multicast interface and use temporary player data without relays, mirrors, internet seeds, STUN or local process discovery.
+
+- `app::lan_test::offline_lan` starts two processes. The guest discovers the room, downloads and installs the game, joins, exchanges game packets and chat, then observes the host leave. Set `IRIS_GAMES_TEST_LARGE_PACK=1` for a 26 MiB pack. On two machines, run `cargo test --locked --lib app::lan_test::offline_lan -- --ignored --exact --nocapture` with the same unique `IRIS_GAMES_TEST_LAN` scope (such as `test-42`) and `IRIS_GAMES_TEST_ROLE=host` or `IRIS_GAMES_TEST_ROLE=guest`. Start the guest within 20 seconds of the host.
+- `net::tests::hosted_lan` counts direct FIPS links and tests gameplay with 20 players and voice off. Set `IRIS_GAMES_TEST_ROOMS=5` to run five rooms on one LAN.
 
 The workspace tests check native store chat against a loopback relay. The browser uses in-game session chat. The last check runs native and Chromium players against a local FIPS seed and temporary relay. It covers hosting in either direction, mesh worlds and elected host handoff. It requires no public announcement. Full public discovery and direct routes depend on network availability.
 

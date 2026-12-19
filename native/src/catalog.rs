@@ -506,6 +506,7 @@ pub async fn resolve(
             json!({"title":title,"path":a.path(),"games":games.iter().zip(covers).map(|(g,c)|g.card(&names[&g.event.pubkey],c)).collect::<Vec<_>>()}),
         );
     }
+    let mut public_head = None;
     let (pin, pkg) = if let Some(pin) = &a.pin {
         let pkg = haps::package(r, pin, None, None).await?;
         (pin.clone(), pkg)
@@ -514,10 +515,14 @@ pub async fn resolve(
             bail!("Game release unavailable")
         };
         r.load_author_blossom_servers(game.event.pubkey).await;
-        let pin = game.pin(r).await?;
         if game.event.tags.iter().any(|t| {
             t.as_slice().first().is_some_and(|k| k == "t") && t.content() == Some("iris-game")
         }) {
+            r.track_release();
+            public_head = Some(game.event.clone());
+        }
+        let pin = game.pin(r).await?;
+        if public_head.is_some() {
             r.allow_public_blocks();
         }
         let pkg = haps::package(
@@ -530,6 +535,11 @@ pub async fn resolve(
         (pin, pkg)
     };
     pkg.install(library)?;
+    if let Some(head) = public_head
+        && r.remember_release(&head, library, &pkg.id).is_err()
+    {
+        eprintln!("iris-games: could not index public release for sharing");
+    }
     let link = if a.name.is_some() && a.pin.is_none() {
         format!("https://games.iris.to/{}/play", a.path())
     } else {

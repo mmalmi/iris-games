@@ -25,7 +25,10 @@ final class Imports {
     }
 
     static JSONObject request(Context app, String op, String value) throws Exception {
-        byte[] response = Native.request(app.getFilesDir().getAbsolutePath(), op, value);
+        byte[] response;
+        try (Lan multicast = "resolve".equals(op) ? new Lan(app) : null) {
+            response = Native.request(app.getFilesDir().getAbsolutePath(), op, value);
+        }
         JSONObject data = new JSONObject(new String(response, StandardCharsets.UTF_8));
         if (data.has("error")) throw new IOException(data.getString("error"));
         return data;

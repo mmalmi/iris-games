@@ -2885,9 +2885,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-pubsub-fips"
-version = "0.7.6"
+version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c632eaa0204320826786de050f8f408254dcc498423a7a87f611169cebedfcc"
+checksum = "2438a321cc95861d5c34e777381743f7735a6d8f73f5553f8eef1d1bd9a134b9"
 dependencies = [
  "async-trait",
  "nostr",
@@ -2897,6 +2897,7 @@ dependencies = [
  "nvpn-fips-core",
  "nvpn-fips-tcp",
  "nvpn-fips-tcp-endpoint",
+ "nvpn-mdns-sd",
  "serde_json",
  "tokio",
 ]

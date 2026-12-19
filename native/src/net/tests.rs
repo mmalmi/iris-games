@@ -712,3 +712,137 @@ fn restarted_host_keeps_invite_and_triggers_guest_rejoin_over_udp() {
                 .is_some_and(|e| e.contains("Disconnected")),
         );
 }
+
+#[test]
+#[ignore = "requires multicast and twenty native FIPS endpoints"]
+fn hosted_lan() {
+    if std::env::var_os("IRIS_GAMES_TEST_LAN").is_none() {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "net::tests::hosted_lan",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(
+                "IRIS_GAMES_TEST_LAN",
+                format!("test-{}", rand::random::<u64>()),
+            )
+            .status()
+            .unwrap();
+        assert!(run.success());
+        return;
+    }
+    // Five independent 20-player rooms exercise a 100-player LAN without
+    // exceeding the per-room player limit. The smoke suite runs one room.
+    let count = std::env::var("IRIS_GAMES_TEST_ROOMS").map_or(1, |s| s.parse::<usize>().unwrap());
+    assert!((1..=5).contains(&count));
+    let mut rooms = Vec::new();
+    for _ in 0..count {
+        let host = Session::host_with(
+            SEED,
+            HostOptions {
+                max_players: 21,
+                access: Access::Open,
+                game_link: Some(
+                    serde_json::from_str::<serde_json::Value>(include_str!(
+                        "../../../tests/parity-vectors.json"
+                    ))
+                    .unwrap()["sessionWire"]["gameLink"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                ),
+                title: "LAN Arena".into(),
+                voice_enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        wait(|| host.status().connected);
+        let token = host.status().invite;
+        let guests: Vec<_> = (0..19)
+            .map(|_| {
+                Session::join_with(
+                    &token,
+                    JoinOptions {
+                        voice_enabled: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        rooms.push((host, guests));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let links = |s: &Session| {
+        let endpoint = s.endpoint.get().unwrap().upgrade().unwrap();
+        runtime
+            .block_on(endpoint.peers())
+            .unwrap()
+            .iter()
+            .filter(|p| p.connected)
+            .count()
+    };
+    let started = Instant::now();
+    loop {
+        if rooms.iter().all(|(host, guests)| {
+            host.status().peer_count == 19 && guests.iter().all(|g| g.status().connected)
+        }) {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            for (host, guests) in &rooms {
+                eprintln!(
+                    "{} host links, {} players, {} guest links, {} guests connected",
+                    links(host),
+                    host.status().peer_count,
+                    guests.iter().map(&links).sum::<usize>(),
+                    guests.iter().filter(|g| g.status().connected).count()
+                );
+            }
+            panic!("rooms did not fill");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for (host, guests) in &rooms {
+        assert_eq!(links(host), 19);
+        for guest in guests {
+            assert_eq!(links(guest), 1);
+            assert_eq!(guest.status().seed, SEED);
+        }
+    }
+    eprintln!(
+        "{} sessions, {} direct guest-to-host links",
+        count * 20,
+        count * 19
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let page = crate::app::resolve("#/activity", &dir.path().join("Library")).unwrap();
+    let rows = page["activity"].as_array().unwrap();
+    assert_eq!(rows.len(), count);
+    assert!(rows.iter().all(|row| row["players"] == 20));
+    for (mut host, mut guests) in rooms {
+        let _ = host.receive(MAX_FRAME);
+        host.send(&payload(u16::MAX, true, 77)).unwrap();
+        let mut expected = payload(0, true, 77);
+        expected[2] = 0;
+        for guest in &mut guests {
+            wait(|| {
+                guest
+                    .receive(MAX_FRAME)
+                    .windows(expected.len())
+                    .any(|p| p == expected)
+            });
+            guest.send(&payload(0, false, 42)).unwrap();
+            assert_eq!(
+                next(&mut host),
+                payload(guest.status().peer_id as u16, false, 42)
+            );
+        }
+    }
+}

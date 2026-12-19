@@ -5,7 +5,7 @@ pub(crate) fn guest(init: &str, step: &str, extra: &str) -> Vec<u8> {
     guest_with_max(init, step, extra, 4)
 }
 
-fn guest_with_max(init: &str, step: &str, extra: &str, max_pages: u32) -> Vec<u8> {
+pub(crate) fn guest_with_max(init: &str, step: &str, extra: &str, max_pages: u32) -> Vec<u8> {
     wat::parse_str(format!(
         r#"(module
         (memory (export "memory") 1 {max_pages})

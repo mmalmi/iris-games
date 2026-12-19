@@ -428,7 +428,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use hashtree_core::{DirEntry, HashTree, HashTreeConfig, MemoryStore, Store};
     use serde_json::json;
@@ -639,8 +639,20 @@ mod tests {
         let (manifest_cid, _) = tree.put_file(&manifest).await?;
         let nhash = manifest_hash(&manifest_cid.to_string())?;
 
-        // Wrap every unencrypted inner block (including pak0.pak's unencrypted File tree node)
-        // in an unencrypted outer catalog directory under blobs/xx/yy/zzzz...
+        let payload = wrap_public_catalog(&storage).await?;
+        let read = |hash: Hash, _limit| {
+            let store = storage.clone();
+            async move { store.get(&hash).await?.context("missing test block") }
+        };
+        let catalog = Catalog::new(read, Some(&payload))?;
+        let loaded = catalog.package(&nhash, Some(&payload), None).await?;
+        assert_eq!(loaded.assets()?.0[0].1, pak);
+        assert_eq!(loaded.source(), vec![1; 10]);
+        Ok(())
+    }
+
+    pub(crate) async fn wrap_public_catalog(storage: &Arc<MemoryStore>) -> Result<String> {
+        let tree = HashTree::new(HashTreeConfig::new(storage.clone()).public());
         let mut by_prefix: BTreeMap<(String, String), Vec<DirEntry>> = BTreeMap::new();
         for hash in storage.keys() {
             let bytes = storage.get(&hash).await?.unwrap();
@@ -674,14 +686,6 @@ mod tests {
             ])
             .await?;
         let payload = format!("htree://{}", manifest_hash(&root_dir.to_string())?);
-        let read = |hash: Hash, _limit| {
-            let store = storage.clone();
-            async move { store.get(&hash).await?.context("missing test block") }
-        };
-        let catalog = Catalog::new(read, Some(&payload))?;
-        let loaded = catalog.package(&nhash, Some(&payload), None).await?;
-        assert_eq!(loaded.assets()?.0[0].1, pak);
-        assert_eq!(loaded.source(), vec![1; 10]);
-        Ok(())
+        Ok(payload)
     }
 }

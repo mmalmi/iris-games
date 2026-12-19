@@ -5,8 +5,11 @@ use crate::address::Address;
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use nostr::{Event, EventBuilder, Filter, Keys, Kind, PublicKey, Tag, Timestamp};
+use nostr_pubsub::{EventBus, EventSource, VerifiedEvent};
+use nostr_pubsub_fips::FipsPubsubClient;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tokio::time::{Duration, timeout};
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -364,7 +367,7 @@ pub(crate) async fn query_social_lists(authors: &[PublicKey], kinds: &[u16]) -> 
     };
     let mut tasks = FuturesUnordered::new();
     let max_per_relay = (authors.len() * kinds.len() * 4 + 4).min(128);
-    for url in crate::store::RELAYS {
+    for url in crate::store::relays(false) {
         tasks.push(query_relay_events(url, &filter, max_per_relay));
     }
     let allowed_authors: HashSet<String> = authors.iter().map(PublicKey::to_hex).collect();
@@ -450,13 +453,15 @@ async fn query_relay_events(url: &str, filter: &Filter, max_events: usize) -> Ve
     out
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Publisher {
+    pub(super) peers: Option<Arc<FipsPubsubClient>>,
+    pub(super) installed: Option<(std::path::PathBuf, String)>,
     keys: Keys,
     anonymous: bool,
     access: Access,
     title: String,
-    game_key: String,
+    pub(super) game_key: String,
     game_query: String,
     peer: String,
     secret: String,
@@ -503,6 +508,8 @@ impl Publisher {
             .filter(|&ts| ts > 0)
             .unwrap_or_else(|| Timestamp::now().as_secs());
         Ok(Some(Self {
+            peers: None,
+            installed: None,
             keys,
             anonymous,
             access: options.access,
@@ -567,6 +574,15 @@ impl Publisher {
         let Ok(event) = self.build_event(players, max_players, ended, now) else {
             return false;
         };
+        if let Some(peers) = &self.peers
+            && let Ok(verified) = VerifiedEvent::try_from(event.clone())
+        {
+            // Publish before waiting for relays. Keep only the current listing
+            // in memory for peers whose subscription arrives after this heartbeat.
+            let _ = peers
+                .publish(verified, EventSource::local_index("games"))
+                .await;
+        }
         publish_event_to_relays(&event).await
     }
 }
@@ -575,7 +591,7 @@ pub(crate) async fn publish_event_to_relays(event: &Event) -> bool {
     let payload = json!(["EVENT", event]).to_string();
     let id = event.id.to_hex();
     let mut tasks = FuturesUnordered::new();
-    for url in crate::store::RELAYS {
+    for url in crate::store::relays(false) {
         tasks.push(publish_one(url, payload.clone(), id.clone()));
     }
     let mut accepted = false;
@@ -673,6 +689,25 @@ mod tests {
         };
         assert!(fof_set.check(&"f".repeat(64)).is_ok());
         assert!(fof_set.check(&"x".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn link_only_and_local_games_have_no_session_publisher() -> Result<()> {
+        let npub = Keys::generate().public_key().to_bech32()?;
+        let mut opts = HostOptions {
+            access: Access::Link,
+            game_link: Some(format!("https://games.iris.to/{npub}/arena/play")),
+            ..Default::default()
+        };
+        let publisher = |opts: &HostOptions| {
+            Publisher::new(opts, format!("02{}", "a".repeat(64)), "b".repeat(48))
+        };
+        assert!(publisher(&opts)?.is_none());
+        opts.access = Access::Open;
+        assert!(publisher(&opts)?.is_some());
+        opts.game_link = None;
+        assert!(publisher(&opts)?.is_none());
+        Ok(())
     }
 
     #[test]

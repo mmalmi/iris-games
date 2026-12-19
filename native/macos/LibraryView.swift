@@ -477,6 +477,8 @@ struct LibraryView: View {
           guard let link else { return }
           if link.contains("#watch="), let url = URL(string: link) {
             NSWorkspace.shared.open(url)
+          } else if item.kind == "session" {
+            model.openSession(link)
           } else {
             model.load(link)
           }
@@ -495,7 +497,7 @@ struct LibraryView: View {
             if link.contains("#watch=") {
               Link("Watch in browser", destination: url)
             } else {
-              Button("Open") { model.load(link) }
+              Button("Open", action: openItem)
             }
           }
         }
@@ -537,7 +539,7 @@ struct LibraryView: View {
           Spacer()
           if let link = item.url {
             Button {
-              model.load(link)
+              model.openSession(link)
             } label: {
               Label("Join", systemImage: "chevron.right")
                 .font(.callout.weight(.semibold))
@@ -551,7 +553,7 @@ struct LibraryView: View {
         .modifier(
           InteractiveCard(
             enabled: item.url != nil, radius: 12,
-            action: { if let link = item.url { model.load(link) } }))
+            action: { if let link = item.url { model.openSession(link) } }))
       }
     }
     .padding(18)

@@ -125,7 +125,7 @@ pub struct Package {
     pub manifest: Manifest,
     files: Files,
     lazy: Option<LazyManifest>,
-    library_root: Option<PathBuf>,
+    pub(crate) library_root: Option<PathBuf>,
 }
 
 // Native installation metadata only. Never read this file from a user
@@ -354,6 +354,8 @@ impl Package {
                 root.file_name().and_then(|s| s.to_str()) == Some(&package.id),
                 "Installed game content has changed"
             );
+        }
+        if installed {
             package.library_root = root.parent().and_then(Path::parent).map(Path::to_owned);
         }
         Ok(package)
