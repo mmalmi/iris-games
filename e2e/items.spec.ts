@@ -92,7 +92,7 @@ test('browse signed items on demand, preview a verified GLB and download a game 
   await expect(dialog).toHaveCount(0)
 })
 
-test('page through a collection on a small screen, combine mood and tags and fetch only the selected model', async ({
+test('infinite-scroll a collection on a small screen, avoid layout shift and hold above-viewport updates until approved', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 })
@@ -142,9 +142,11 @@ test('page through a collection on a small screen, combine mood and tags and fet
   const tiles = Buffer.concat([webp.subarray(0, 12), webp.subarray(frame)])
   tiles.writeUInt32LE(tiles.length - 8, 4)
   const sheet = await file(tiles)
+  const authorKey = generateSecretKey()
+  const now = Math.floor(Date.now() / 1000)
   const event = finalizeEvent(
     {
-      created_at: Math.floor(Date.now() / 1000),
+      created_at: now - 10,
       kind: 30402,
       content: '',
       tags: [
@@ -157,19 +159,96 @@ test('page through a collection on a small screen, combine mood and tags and fet
         ['asset', 'webp', ...sheet.ref],
       ],
     },
-    generateSecretKey(),
+    authorKey,
   )
-  const network = await mockCatalog(page, event, store)
+  const newerEvent = finalizeEvent(
+    {
+      created_at: now,
+      kind: 30402,
+      content: 'Freshly published lantern',
+      tags: [
+        ['d', 'lantern'],
+        ['title', 'Harbor lantern'],
+        ['license', 'CC0-1.0'],
+        ['price', '0', 'USD'],
+        ['t', 'iris-asset'],
+        ['asset', 'glb', ...pine.ref],
+      ],
+    },
+    authorKey,
+  )
+  let includeNewer = false
+  await seedPublicGraphAuthors(page, [event.pubkey])
+  const network = { queried: false, requested: new Set<string>() }
+  await page.routeWebSocket('**/*', (socket) => {
+    if (socket.url().includes('/fips')) return socket.close()
+    socket.onMessage((raw) => {
+      const [type, id, ...filters] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (
+        filters.some(
+          (f: { kinds?: number[]; '#t'?: string[] }) =>
+            f.kinds?.includes(30402) && f['#t']?.includes('iris-asset'),
+        )
+      ) {
+        network.queried = true
+        socket.send(JSON.stringify(['EVENT', id, event]))
+        if (includeNewer) socket.send(JSON.stringify(['EVENT', id, newerEvent]))
+      }
+      socket.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.route(/^https:/, async (route) => {
+    const path = new URL(route.request().url()).pathname
+    const hash = path.slice(1).replace(/\.bin$/, '')
+    if (!/^[0-9a-f]{64}$/.test(hash)) return route.abort()
+    const blob = await store.get(Buffer.from(hash, 'hex'))
+    if (!blob) return route.abort()
+    network.requested.add(hash)
+    return route.fulfill({
+      body: Buffer.from(blob),
+      contentType: 'application/octet-stream',
+      headers: { 'Access-Control-Allow-Origin': '*' },
+    })
+  })
   await page.goto('/create')
   await page.getByRole('button', { name: 'Browse 3D items' }).click()
   const d = page.getByRole('dialog', { name: 'Item catalog' })
+  const list = d.getByTestId('items-list')
+  await expect(d.getByText(/triangles/)).toBeVisible()
+  const listTopBefore = await list.evaluate((el) => Math.round(el.getBoundingClientRect().top))
   await d.getByRole('button', { name: 'Browse community' }).click()
-  await expect(d.getByText('1 / 2 · 29 items')).toBeVisible()
-  await d.getByRole('button', { name: 'Next items' }).click()
+  await expect(d.getByText(/25 from your network · 29 items/)).toBeVisible()
+  // No pagination nav; initial window stays bounded to 24 rows until scrolled.
+  await expect(d.getByRole('navigation', { name: 'Item pages' })).toHaveCount(0)
+  await expect(list.locator('button.entry')).toHaveCount(24)
+  // Filters row is always reserved, so loading community items causes zero vertical shift.
+  const listTopAfter = await list.evaluate((el) => Math.round(el.getBoundingClientRect().top))
+  expect(Math.abs(listTopAfter - listTopBefore)).toBeLessThanOrEqual(1)
+  // Scroll the horizontal list strip to its end to trigger infinite scroll and load Ridge pine.
+  await list.evaluate((el) => {
+    el.scrollLeft = el.scrollWidth
+  })
   const row = d.getByRole('button', { name: /Ridge pine/ })
+  await expect(row).toBeVisible()
   await expect(row.locator('img')).toHaveJSProperty('naturalWidth', 768)
   await expect(row.locator('img')).toHaveCSS('top', '-144px')
   expect(network.requested).toEqual(new Set([index.hash, sheet.hash]))
+
+  // A newer item arriving above/at the viewport must not shift visible rows until approved.
+  await row.scrollIntoViewIfNeeded()
+  const ridgeLeftBefore = await row.evaluate((el) => Math.round(el.getBoundingClientRect().left))
+  includeNewer = true
+  await d.getByRole('button', { name: 'Browse community' }).click()
+  const pill = d.getByTestId('items-pending-update')
+  await expect(pill).toContainText('1 new item')
+  await expect(d.getByRole('button', { name: /Harbor lantern/ })).toHaveCount(0)
+  const ridgeLeftAfter = await row.evaluate((el) => Math.round(el.getBoundingClientRect().left))
+  expect(Math.abs(ridgeLeftAfter - ridgeLeftBefore)).toBeLessThanOrEqual(1)
+  await pill.click()
+  await expect(pill).toHaveCount(0)
+  await expect(d.getByRole('button', { name: /Harbor lantern/ })).toBeVisible()
+
   await d.getByLabel('Mood', { exact: true }).selectOption('wild')
   await d.getByLabel('Filter items').selectOption('Tag/stone')
   await expect(d.getByText(/No matches/)).toBeVisible()

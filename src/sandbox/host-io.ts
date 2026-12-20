@@ -67,6 +67,13 @@ export interface SandboxHostIoOptions {
 const MAX_IN_FLIGHT = 4
 const MAX_QUEUED_RESPONSES = 64
 const SINGLE_BLOCK_LIMIT = 2 * 1024 * 1024
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
+
+function hexKey32(bytes: Uint8Array, offset: number): string {
+  let s = ''
+  for (let i = 0; i < 32; i++) s += HEX[bytes[offset + i]!]!
+  return s
+}
 
 function allZero(bytes: Uint8Array): boolean {
   for (let i = 0; i < bytes.length; i++) if (bytes[i] !== 0) return false
@@ -258,8 +265,8 @@ export class SandboxHostIo {
           return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
         if (!this.opts.getPermissions().socialGraph)
           return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
-        const keys = Array.from({ length: n }, (_, i) =>
-          Array.from(req.payload.subarray(i * 32, (i + 1) * 32), b => b.toString(16).padStart(2, '0')).join(''))
+        const keys: string[] = new Array(n)
+        for (let i = 0; i < n; i++) keys[i] = hexKey32(req.payload, i * 32)
         const payload = this.opts.nostrProfiles?.(keys)
         this.enqueue({ reqId, op, payload, status: payload ? IO_STATUS_OK : IO_STATUS_NOT_FOUND })
       } else if (req.op === IO_OP_SOCIAL_GRAPH) {

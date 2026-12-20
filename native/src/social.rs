@@ -455,7 +455,13 @@ fn to_graph_event(ev: &Event) -> NostrEvent {
     }
 }
 
-fn read_cached_snapshot(path: &Path) -> Option<(SocialGraph, bool)> {
+fn parse_cached_graph(bytes: &[u8]) -> Option<SocialGraph> {
+    SocialGraph::from_mobile_binary(PUBLIC_SOCIAL_ROOT, bytes, 1)
+        .or_else(|_| SocialGraph::from_binary(PUBLIC_SOCIAL_ROOT, bytes).map_err(|_| ()))
+        .ok()
+}
+
+fn read_cached_snapshot(path: &Path) -> Option<(SocialGraph, Vec<u8>, bool)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MOBILE_MAX_BYTES as u64 {
         return None;
@@ -466,10 +472,8 @@ fn read_cached_snapshot(path: &Path) -> Option<(SocialGraph, bool)> {
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age < SNAPSHOT_CACHE_TTL);
     let bytes = std::fs::read(path).ok()?;
-    let graph = SocialGraph::from_mobile_binary(PUBLIC_SOCIAL_ROOT, &bytes, 1)
-        .or_else(|_| SocialGraph::from_binary(PUBLIC_SOCIAL_ROOT, &bytes).map_err(|_| ()))
-        .ok()?;
-    Some((graph, fresh))
+    let graph = parse_cached_graph(&bytes)?;
+    Some((graph, bytes, fresh))
 }
 
 fn write_cached_snapshot(path: &Path, bytes: &[u8]) {
@@ -535,19 +539,23 @@ pub(crate) fn game_social_snapshot(account: Option<&str>) -> Option<GameSocialSn
 // or raw events into the game. The root is node zero even for an empty graph.
 fn graph_snapshot(filter: &StoreSocialFilter, root: &str) -> Option<(Vec<u8>, HashSet<PublicKey>)> {
     let state = filter.graph.export_state();
-    let mut keys = vec![root.to_owned()];
-    let mut endpoints = HashSet::new();
-    let mut outgoing = HashMap::new();
+    let mut keys = Vec::with_capacity(state.unique_ids.len().min(MAX_GRAPH_KEYS) + 1);
+    keys.push(root.to_owned());
+    let mut endpoints = HashSet::with_capacity(state.unique_ids.len());
+    let mut outgoing = HashMap::with_capacity(state.followed_by_user.len());
+    let mut est_links = 0usize;
     for (from, targets) in state.followed_by_user {
         if targets.is_empty() {
             continue;
         }
+        est_links = est_links.saturating_add(targets.len());
         endpoints.insert(from);
         endpoints.extend(targets.iter().copied());
         outgoing.insert(from, targets);
     }
-    let mut indices = HashMap::new();
-    let mut ids = vec![None];
+    let mut indices = HashMap::with_capacity(endpoints.len() + 1);
+    let mut ids = Vec::with_capacity(endpoints.len().min(MAX_GRAPH_KEYS) + 1);
+    ids.push(None);
     for (key, id) in state.unique_ids {
         if key == root {
             indices.insert(id, 0);
@@ -565,8 +573,12 @@ fn graph_snapshot(filter: &StoreSocialFilter, root: &str) -> Option<(Vec<u8>, Ha
             ids.push(Some(id));
         }
     }
-    let mut out = vec![2, filter.viewer_hex.is_none() as u8, 0, 0];
-    out.extend([0; 12]);
+    let est_bytes = 16usize
+        .saturating_add(keys.len().saturating_mul(56))
+        .saturating_add(est_links.min(MAX_GRAPH_LINKS).saturating_mul(4));
+    let mut out = Vec::with_capacity(est_bytes);
+    out.extend_from_slice(&[2, filter.viewer_hex.is_none() as u8, 0, 0]);
+    out.extend_from_slice(&[0; 12]);
     let mut links = 0u32;
     let mut members = HashSet::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
@@ -665,7 +677,7 @@ fn set_cached_social_filter_for_tests(filter: Option<StoreSocialFilter>) {
 pub async fn load_store_filter(cache_dir: &Path, viewer: Option<PublicKey>) -> StoreSocialFilter {
     let cache_path = cache_dir.join(SNAPSHOT_CACHE_FILE);
     let cached = read_cached_snapshot(&cache_path);
-    let needs_fetch = !cached.as_ref().is_some_and(|(_, fresh)| *fresh);
+    let needs_fetch = !cached.as_ref().is_some_and(|(_, _, fresh)| *fresh);
 
     let public_root = PublicKey::from_hex(PUBLIC_SOCIAL_ROOT).expect("valid public social root");
     let mut social_authors = vec![public_root];
@@ -686,20 +698,21 @@ pub async fn load_store_filter(cache_dir: &Path, viewer: Option<PublicKey>) -> S
         crate::net::announce::query_social_lists(&social_authors, &[3, 10000]),
     );
 
-    let graph = if let Some((graph, bytes)) = fetched {
+    let (graph, raw_bytes) = if let Some((graph, bytes)) = fetched {
         write_cached_snapshot(&cache_path, &bytes);
-        graph
-    } else if let Some((graph, _)) = cached {
-        graph
+        (graph, Some(bytes))
+    } else if let Some((graph, bytes, _)) = cached {
+        (graph, Some(bytes))
     } else {
-        SocialGraph::new(PUBLIC_SOCIAL_ROOT)
+        (SocialGraph::new(PUBLIC_SOCIAL_ROOT), None)
     };
 
     let filter = StoreSocialFilter::from_graph(graph, viewer, &live_events);
     if let Ok(mut guard) = overmute_cache().write() {
         // Keep a snapshot for instant in-game overmuted auto-mute checks without network I/O.
-        let cached_graph = read_cached_snapshot(&cache_path)
-            .map(|(g, _)| g)
+        let cached_graph = raw_bytes
+            .as_deref()
+            .and_then(parse_cached_graph)
             .unwrap_or_else(|| SocialGraph::new(PUBLIC_SOCIAL_ROOT));
         *guard = Some(StoreSocialFilter::from_graph(
             cached_graph,

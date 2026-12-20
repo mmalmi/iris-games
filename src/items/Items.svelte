@@ -9,6 +9,7 @@
   import { shelf } from '../shelf'
   import { prepareGlb, GLB_LIMIT, MODEL_LIMIT } from './glb'
   import { preview, renderSize, paintRender } from './preview'
+  import { countProtectedItems, infiniteScroll, reconcileViewportSafeList } from '../list-stability'
   import bench from './log-bench.glb?url'
   import door from './oak-door.glb?url'
   import doorway from './timber-doorway.glb?url'
@@ -50,38 +51,115 @@
   let original: Uint8Array | undefined
   let status = '', error = '', busy = false, discovering = false
   let local: Item | undefined
-  let mood = '', facet = '', page = 0
+  let mood = '', facet = ''
   let sheets = new Map<string,string>()
+  const sheetCache = new Map<string,string>()
   let list: HTMLDivElement
-  const pageSize = 24
+  const INITIAL_VISIBLE = 24
+  const VISIBLE_STEP = 24
+  let visibleCount = INITIAL_VISIBLE
+  let pendingItems: Item[] | null = null
+  let pendingNewCount = 0
+  let pendingChanges = 0
+
+  function itemKey(item: Item) {
+    if (sources.has(item)) return shelf.author + ':iris-games-' + item.slug
+    return item === local ? 'local' : (item.author ?? 'starter') + ':' + item.slug
+  }
+
   $: library = indexItems(items)
   $: results = library.find(query,mood,facet)
-  $: pages = Math.ceil(results.length / pageSize)
-  $: visible = results.slice(page * pageSize, (page + 1) * pageSize)
+  $: visible = results.slice(0, visibleCount)
+  $: hasMore = visibleCount < results.length
 
-  function move(n = 0) {
-    page = n
+  function resetWindow() {
+    if (pendingItems) {
+      items = pendingItems
+      pendingItems = null
+      pendingNewCount = 0
+      pendingChanges = 0
+    }
+    visibleCount = INITIAL_VISIBLE
+    list?.scrollTo(0,0)
+  }
+
+  function loadMore() {
+    if (visibleCount < results.length) {
+      visibleCount = Math.min(results.length, visibleCount + VISIBLE_STEP)
+    }
+  }
+
+  function applyPending() {
+    if (!pendingItems) return
+    items = pendingItems
+    pendingItems = null
+    pendingNewCount = 0
+    pendingChanges = 0
+    visibleCount = INITIAL_VISIBLE
     list?.scrollTo(0,0)
   }
 
   function clearSearch() {
     query = mood = facet = ''
-    move()
+    resetWindow()
   }
 
   // The site's image policy accepts inline data. Encode each verified
   // sheet once and share it across the visible rows.
-  function sheetUrl(bytes: Uint8Array) {
+  function sheetUrl(digest: string, bytes: Uint8Array) {
+    const cached = sheetCache.get(digest)
+    if (cached) return cached
     let binary = ''
     for (let i = 0; i < bytes.length; i += 0x8000) {
       binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
     }
-    return 'data:image/webp;base64,' + btoa(binary)
+    const url = 'data:image/webp;base64,' + btoa(binary)
+    sheetCache.set(digest, url)
+    return url
   }
 
-  function itemKey(item: Item) {
-    if (sources.has(item)) return shelf.author + ':iris-games-' + item.slug
-    return item === local ? 'local' : (item.author ?? 'starter') + ':' + item.slug
+  function mergeSheets(rawSheets: ReadonlyMap<string, Uint8Array>) {
+    if (!rawSheets.size) return
+    let changed = false
+    for (const digest of rawSheets.keys()) {
+      if (!sheets.has(digest)) {
+        changed = true
+        break
+      }
+    }
+    if (!changed) return
+    const next = new Map(sheets)
+    for (const [digest, data] of rawSheets) {
+      if (!next.has(digest)) next.set(digest, sheetUrl(digest, data))
+    }
+    sheets = next
+  }
+
+  function reconcileDiscovered(found: Item[], rawSheets: ReadonlyMap<string, Uint8Array>) {
+    mergeSheets(rawSheets)
+    // Keep offline starters available once, even when their signed editions appear.
+    const offline = starters.filter(s => !found.some(i => edition(i,s)))
+    const candidate = [...(local ? [local] : []), ...offline, ...found]
+    const protectedVisible = countProtectedItems(list, results, itemKey)
+    let protectedInItems = 0
+    if (protectedVisible > 0) {
+      const boundaryKey = itemKey(results[protectedVisible - 1]!)
+      const idx = items.findIndex(item => itemKey(item) === boundaryKey)
+      protectedInItems = idx >= 0 ? idx + 1 : 0
+    }
+    const reconciled = reconcileViewportSafeList({
+      current: items,
+      incoming: candidate,
+      keyOf: itemKey,
+      protectedCount: protectedInItems,
+    })
+    // Signed editions can supply thumbnails without moving the starter rows.
+    items = reconciled.displayed.map(item =>
+      sources.has(item) ? found.find(other => edition(other, item)) ?? item : item,
+    )
+    pendingItems = reconciled.pending
+    pendingNewCount = reconciled.pendingNewCount
+    pendingChanges = reconciled.pendingChanges
   }
 
   function edition(item: Item, starter: Item) {
@@ -101,21 +179,26 @@
   async function discover() {
     discovering = true
     status = 'Searching your network…'
+    const streamBatches = !items.some(item => item.author)
     try {
       const [result, graph] = await Promise.all([
         queryPublicNostr([ITEM_FILTER], { signal:lifetime.signal, maxEvents:128, timeoutMs:5500 }),
         ensureGraph(),
       ])
       const listings = latestItems(result.events.filter(e => isStoreAuthorAllowed(e.pubkey)))
-      const batch = await expandCollections(listings,lifetime.signal)
+      const batch = await expandCollections(
+        listings,
+        lifetime.signal,
+        undefined,
+        streamBatches
+          ? (partial) => {
+              if (partial.items.length) reconcileDiscovered(partial.items, partial.sheets)
+            }
+          : undefined,
+      )
       lifetime.signal.throwIfAborted()
-      sheets = new Map(Array.from(batch.sheets, ([digest, data]) => [digest, sheetUrl(data)]))
       const found = batch.items
-      // Keep offline starters available once, even when their signed editions appear.
-      const offline = starters.filter(s => !found.some(i => edition(i,s)))
-      items = [...(local ? [local] : []), ...offline, ...found]
-      move()
-      mood = facet = ''
+      reconcileDiscovered(found, batch.sheets)
       status = found.length ? found.length+' from your network' : !graph || !result.settled ?
         'Network unavailable. Try again.' : 'No items in your network yet.'
       if (batch.skipped) status = found.length+' items · Some collections unavailable'
@@ -168,6 +251,7 @@
     localFile = file
     items = items.filter(item => item !== local)
     local = { slug:'local', title:file.name.replace(/\.glb$/i,'').slice(0,80), license:'Local file', files:[], description:'', topics:[] }
+    if (pendingItems) pendingItems = [local, ...pendingItems.filter(item => item.slug !== 'local')]
     items = [local,...items]
     clearSearch()
     input.value = ''
@@ -215,76 +299,81 @@
   </header>
   <div class="columns">
     <aside>
-      <input type="search" aria-label="Search items" maxlength="120" placeholder="Search items or tags" bind:value={query} oninput={() => move()}/>
-      {#if library.moods.length || items.some(item => item.author)}
-        <div class="filters">
-          {#if library.moods.length}
-            <select aria-label="Mood" bind:value={mood} onchange={() => move()}>
-              <option value="">All moods</option>
-              {#if mood && !library.moods.includes(mood)}<option value={mood}>{mood}</option>{/if}
-              {#each library.moods as name}
-                <option value={name}>{name[0].toUpperCase()+name.slice(1)}</option>
+      <input type="search" aria-label="Search items" maxlength="120" placeholder="Search items or tags" bind:value={query} oninput={resetWindow}/>
+      <div class="filters">
+        <select aria-label="Mood" bind:value={mood} disabled={!library.moods.length} onchange={resetWindow}>
+          <option value="">All moods</option>
+          {#if mood && !library.moods.includes(mood)}<option value={mood}>{mood}</option>{/if}
+          {#each library.moods as name}
+            <option value={name}>{name[0].toUpperCase()+name.slice(1)}</option>
+          {/each}
+        </select>
+        <select aria-label="Filter items" bind:value={facet} onchange={resetWindow}>
+          <option value="">All items</option>
+          {#each library.filters as filter}
+            <optgroup label={filter.label}>
+              {#if filter.label === 'Tag' && facet.startsWith('Tag/') && !filter.options.includes(facet.slice(4))}
+                <option value={facet}>{facet.slice(4)}</option>
+              {/if}
+              {#each filter.options as option}
+                <option value={filter.label+'/'+option}>{option}</option>
               {/each}
-            </select>
-          {/if}
-          <select aria-label="Filter items" bind:value={facet} onchange={() => move()}>
-            <option value="">All items</option>
-            {#each library.filters as filter}
-              <optgroup label={filter.label}>
-                {#if filter.label === 'Tag' && facet.startsWith('Tag/') && !filter.options.includes(facet.slice(4))}
-                  <option value={facet}>{facet.slice(4)}</option>
-                {/if}
-                {#each filter.options as option}
-                  <option value={filter.label+'/'+option}>{option}</option>
-                {/each}
-              </optgroup>
-            {/each}
-          </select>
-        </div>
-      {/if}
-      <div class="list" bind:this={list}>
-        {#each visible as item (itemKey(item))}
-          <button class="entry" aria-pressed={selected === item || (sources.has(selected) && edition(item,selected))} onclick={() => {
-            const glb = item.files.find(f => f.format === 'glb')
-            if (item === local) void load(item,localFile)
-            else if (!item.author || glb) void load(item,glb)
-            else void showRender(item)
-          }}>
-            {#if item.tile && sheets.has(item.tile.digest)}
-              {@const tile = item.tile}
-              <i aria-hidden="true">
-                <img alt="" src={sheets.get(tile.digest)} width="384" height={tile.rows*48}
-                  style:left={-(tile.slot%8)*48+'px'} style:top={-Math.floor(tile.slot/8)*48+'px'}/>
-              </i>
-            {/if}
-            <div>
-              <strong dir="auto">{item.title}</strong>
-              <small>{item.mood || (item.author ? item.files.map(f => f.format.toUpperCase()).join(' · ') : item === local ? 'Local' : item.topics.join(' · '))}</small>
-            </div>
-          </button>
-        {:else}
-          <button onclick={clearSearch}>No matches · Clear filters</button>
-        {/each}
+            </optgroup>
+          {/each}
+        </select>
       </div>
-      {#if pages > 1}
-        <nav class="pager" aria-label="Item pages">
-          <button aria-label="Previous items" disabled={page === 0} onclick={() => move(page-1)}>‹</button>
-          <small>{page+1} / {pages} · {results.length} items</small>
-          <button aria-label="Next items" disabled={page+1 >= pages} onclick={() => move(page+1)}>›</button>
-        </nav>
-      {/if}
+      <div class="list-wrap">
+        {#if pendingItems}
+          <button type="button" class="pending-pill" data-testid="items-pending-update" onclick={applyPending}>
+            {pendingNewCount > 0 ? `↑ ${pendingNewCount} new ${pendingNewCount === 1 ? 'item' : 'items'}` : `↑ Update list (${pendingChanges})`}
+          </button>
+        {/if}
+        <div class="list" bind:this={list} data-testid="items-list">
+          {#each visible as item (itemKey(item))}
+            <button class="entry" data-list-key={itemKey(item)} aria-pressed={selected === item || (sources.has(selected) && edition(item,selected))} onclick={() => {
+              const glb = item.files.find(f => f.format === 'glb')
+              if (item === local) void load(item,localFile)
+              else if (!item.author || glb) void load(item,glb)
+              else void showRender(item)
+            }}>
+              {#if item.tile && sheets.has(item.tile.digest)}
+                {@const tile = item.tile}
+                <i aria-hidden="true">
+                  <img alt="" src={sheets.get(tile.digest)} width="384" height={tile.rows*48}
+                    style:left={-(tile.slot%8)*48+'px'} style:top={-Math.floor(tile.slot/8)*48+'px'}/>
+                </i>
+              {/if}
+              <div>
+                <strong dir="auto">{item.title}</strong>
+                <small>{item.mood || (item.author ? item.files.map(f => f.format.toUpperCase()).join(' · ') : item === local ? 'Local' : item.topics.join(' · '))}</small>
+              </div>
+            </button>
+          {:else}
+            <button onclick={clearSearch}>No matches · Clear filters</button>
+          {/each}
+          {#if hasMore}
+            <div class="sentinel" aria-hidden="true"
+              use:infiniteScroll={{ root: list, hasMore, preloadPx: 260, progress: visible.length, onLoadMore: loadMore }}></div>
+          {/if}
+        </div>
+      </div>
       <button class="discover" onclick={discover} disabled={discovering}><Icon name="discover" size={17}/> {game ? 'Refresh' : 'Browse community'}</button>
-      {#if status}
-        <small role="status">{status}{#if pages <= 1 && results.length !== items.length} · {results.length} found{/if}</small>
-      {/if}
+      <small class="status" role="status">
+        {#if status}{status}{/if}{#if results.length !== items.length}{status ? ' · ' : ''}{results.length} found{:else if items.length > starters.length}{status ? ' · ' : ''}{results.length} items{/if}
+      </small>
     </aside>
     <section>
-      {#if mesh}
+      {#if mesh || (render && size) || busy}
         <div class="stage">
-          <canvas width="540" height="540" aria-label="Game model preview" title="Drag or use arrow keys to rotate. Home resets the view." use:preview={{mesh}}></canvas>
+          {#if mesh}
+            <canvas width="540" height="540" aria-label="Game model preview" title="Drag or use arrow keys to rotate. Home resets the view." use:preview={{mesh}}></canvas>
+          {:else if render && size}
+            <canvas aria-label="Render preview" class="render" width={size.width} height={size.height} use:paintRender={render}></canvas>
+          {:else}
+            <div class="stage-placeholder" aria-hidden="true"></div>
+          {/if}
+          {#if busy}<span class="stage-status" role="status">Loading…</span>{/if}
         </div>
-      {:else if render && size}
-        <canvas aria-label="Render preview" class="render" width={size.width} height={size.height} use:paintRender={render}></canvas>
       {/if}
       <h3 dir="auto">{selected.title}</h3>
       <small>{selected.license}{#if selected.creator} · By <bdi>{selected.creator}</bdi>{:else if !selected.author && selected !== local} · Iris Games{/if}</small>
@@ -321,11 +410,11 @@
         {#if selected.mood || selected.topics.length}
           <div class="tags">
             {#if selected.mood}
-              <button aria-pressed={mood === selected.mood} onclick={() => {mood = mood === selected.mood ? '' : selected.mood || ''; move()}}>{selected.mood}</button>
+              <button aria-pressed={mood === selected.mood} onclick={() => {mood = mood === selected.mood ? '' : selected.mood || ''; resetWindow()}}>{selected.mood}</button>
             {/if}
             {#each selected.topics.slice(0,3) as topic}
               {@const key = 'Tag/' + topic.toLowerCase()}
-              <button aria-pressed={facet === key} onclick={() => {facet = facet === key ? '' : key; move()}}>#{topic}</button>
+              <button aria-pressed={facet === key} onclick={() => {facet = facet === key ? '' : key; resetWindow()}}>#{topic}</button>
             {/each}
           </div>
         {/if}
@@ -340,7 +429,6 @@
       {#if selected.mass || selected.density || selected.material}
         <p>{[selected.material, selected.mass && selected.mass+' kg', selected.density && selected.density+' kg/m³'].filter(Boolean).join(' · ')}{factor && factor !== 1 ? ' · at original size' : ''}</p>
       {/if}
-      {#if busy}<p role="status">Loading…</p>{/if}
       <div class="files">
         {#if mesh}<button disabled={!valid} onclick={() => output(true)}><Icon name="drop" size={15}/> PAK</button>{/if}
         {#if original && selected !== local}<button onclick={() => original && save(original,'glb')}><Icon name="drop" size={15}/> GLB</button>{/if}
@@ -378,20 +466,28 @@
   button.use {color:#121829; background:#d5ff78; width:100%; min-height:44px}
   .columns {display:grid; grid-template-columns: minmax(0, 38%) minmax(0,1fr); gap:18px}
   aside,section,.list {display:flex; flex-direction:column; gap:9px; overflow-wrap:anywhere; min-width:0}
-  .filters,.tags,.pager {display:flex; align-items:center; gap:6px}
+  .filters,.tags {display:flex; align-items:center; gap:6px}
   .filters select {flex:1; min-width:0; padding:6px; background:#242b45; font-size:14px}
+  .filters select:disabled {opacity:.5; cursor:default}
   .tags {flex-wrap:wrap}
   .tags button {font-size:13px; padding:4px 8px; min-height:28px; color:#c6d6f7; border-radius:9px;overflow-wrap:anywhere;max-width:100%}
   .tags button[aria-pressed=true] {color:#d5ff78; border-color:#d5ff7880}
-  .pager {position:static; justify-content:space-between}
-  .pager button {height:35px; min-height:35px; min-width:42px; padding:0; font-size:22px}
-  .list {max-height:45dvh; overflow:auto; gap:4px; overscroll-behavior:contain}
-  .entry {line-height:1.35; justify-content:start; gap:9px; padding:6px; background:none; border-color:transparent; text-align:left}
+  .list-wrap {position:relative; min-width:0}
+  .pending-pill {
+    position:absolute; top:8px; left:50%; transform:translateX(-50%); z-index:2;
+    min-height:30px; padding:4px 12px; border-radius:999px; font-size:13px; font-weight:650;
+    background:#d5ff78; color:#121829; border:0; box-shadow:0 6px 20px #0008; white-space:nowrap;
+  }
+  .pending-pill:hover {background:#e4ff9e}
+  .list {height:45dvh; min-height:220px; max-height:45dvh; overflow:auto; gap:4px; overscroll-behavior:contain; overflow-anchor:auto; contain:layout style}
+  .sentinel {flex:0 0 1px; min-width:1px; min-height:1px; pointer-events:none}
+  .entry {min-height:60px; line-height:1.35; justify-content:start; gap:9px; padding:6px; background:none; border-color:transparent; text-align:left; contain:layout style}
   .entry div {min-width:0}
   .entry i {position:relative; overflow:hidden; width:48px; height:48px; flex:none; border-radius:9px}
   .entry i img {position:absolute; max-width:none}
   .entry small {display:block;text-transform:capitalize}
   .entry[aria-pressed=true] {background:#d5ff7816; border-color:#d5ff7880; color:#d5ff78}
+  .status {min-height:19px}
   input,small,p {margin:0}
   small,p {font-size:14px; color:#bdc7e4}
   details {color:#bdc7e4;font-size:14px}
@@ -403,8 +499,11 @@
   input[type=number] {width:105px;max-width:30vw;font-size:16px}
   [role=alert] {color:#ffc3b5}
   .files {flex-wrap:wrap}
-  .stage {display:grid; justify-items:center; padding:6px 0 12px; border-radius:15px;
+  .stage {position:relative; display:grid; justify-items:center; align-items:center; padding:6px 0 12px; border-radius:15px;
+    min-height:calc(min(100%, 32dvh) + 18px);
     background:radial-gradient(ellipse at 50% 42%,#59658c,#2c3554 65%,#212942)}
+  .stage-placeholder {width:min(100%,32dvh); aspect-ratio:1}
+  .stage-status {position:absolute; inset:auto 0 12px; text-align:center; font-size:13px; color:#dce4ff; pointer-events:none}
   canvas {position:static; z-index:auto; width:min(100%,32dvh); height:auto; aspect-ratio:1; transform:none}
   canvas.render {width:100%; max-height:32dvh; object-fit:contain}
   canvas:not(.render) {touch-action:none; cursor:grab; user-select:none}
@@ -414,14 +513,14 @@
     dialog {padding:12px}
     .columns {grid-template-columns:100%; gap:10px}
     aside {display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px}
-    .list,.filters,.pager,aside>small {grid-column:1/-1}
-    .list {flex-direction:row; max-height:100px;touch-action:pan-x pan-y}
+    .list-wrap,.filters,aside>small {grid-column:1/-1}
+    .list {flex-direction:row; align-items:stretch; height:76px; min-height:76px; max-height:76px; touch-action:pan-x pan-y}
     .discover {grid-column:2;grid-row:1}
-    .entry {min-width:110px; max-width:180px; flex:1 0 auto; padding:6px}
+    .entry {min-width:110px; max-width:180px; min-height:64px; flex:1 0 auto; padding:6px}
     .entry:has(i) {min-width:164px}
-    .filters select,.pager button {min-height:34px}
-    aside:has(.pager) > small {font-size:12px}
+    .filters select {min-height:34px}
     section {gap:7px}
-    canvas {width:min(100%,25dvh)}
+    .stage {min-height:calc(min(100%, 25dvh) + 18px)}
+    .stage-placeholder,canvas {width:min(100%,25dvh)}
   }
 </style>

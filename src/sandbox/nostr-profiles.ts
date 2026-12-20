@@ -1,5 +1,16 @@
 import type { PublisherProfile } from '../publisher-trust.ts'
 
+const encoder = new TextEncoder()
+
+function cleanField(value?: string): string {
+  if (!value) return ''
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i)
+    if (c < 32 || c >= 127) return value.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()
+  }
+  return value.trim()
+}
+
 /** Public metadata only. One instance per granted snapshot, no game-selected relays. */
 export class NostrProfiles {
   private readonly cancel = new AbortController()
@@ -34,20 +45,26 @@ export class NostrProfiles {
       }
       void this.fetch(batch, this.cancel.signal).catch(() => {}).finally(() => this.pending.clear())
     }
-    const result = [1, keys.length]
-    const encoder = new TextEncoder()
-    const bytes = new Uint8Array(48)
-    for (const k of keys) {
+    const out = new Uint8Array(2 + keys.length * 98)
+    out[0] = 1
+    out[1] = keys.length
+    let pos = 2
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!
       const profile = this.cached(k)
       if (!profile && (this.pending.has(k) || (!this.seen.has(k) && this.seen.size < 512))) {
-        result.push(255)
+        out[pos++] = 255
         continue
       }
-      for (const value of [profile?.display_name, profile?.name]) {
-        const { written } = encoder.encodeInto((value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, '').trim(), bytes)
-        result.push(written, ...bytes.subarray(0, written))
-      }
+      const d = cleanField(profile?.display_name)
+      const dw = d ? encoder.encodeInto(d, out.subarray(pos + 1, pos + 49)).written : 0
+      out[pos++] = dw
+      pos += dw
+      const n = cleanField(profile?.name)
+      const nw = n ? encoder.encodeInto(n, out.subarray(pos + 1, pos + 49)).written : 0
+      out[pos++] = nw
+      pos += nw
     }
-    return Uint8Array.from(result)
+    return out.subarray(0, pos)
   }
 }

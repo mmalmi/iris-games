@@ -57,8 +57,14 @@ export function preview(canvas: HTMLCanvasElement, value: { mesh: Uint8Array; an
   gl.vertexAttribPointer(1, 3, gl.BYTE, true, 20, 12)
   gl.vertexAttribPointer(2, 3, gl.UNSIGNED_BYTE, true, 20, 15)
   for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i)
+  const uMiddle = gl.getUniformLocation(program, 'middle')
+  const uRadius = gl.getUniformLocation(program, 'radius')
+  const uAngle = gl.getUniformLocation(program, 'angle')
   let current: Uint8Array,
-    count = 0
+    count = 0,
+    padded = new Uint8Array(0),
+    vCap = 0,
+    iCap = 0
   const uTilt = gl.getUniformLocation(program, 'tilt')
   let angle = -0.5, tilt = 0.28
   function update(next: typeof value) {
@@ -74,40 +80,50 @@ export function preview(canvas: HTMLCanvasElement, value: { mesh: Uint8Array; an
       const n = view.getUint16(8, true),
         offset = 15 + mesh[14]
       count = view.getUint32(10, true)
-      const padded = new Uint8Array(n * 20)
+      const vBytes = n * 20
+      if (padded.length < vBytes || padded.length > Math.max(65536, vBytes * 4)) {
+        padded = new Uint8Array(vBytes)
+      }
       let height = 0,
-        radius = 0
+        radiusSq = 0
       for (let i = 0; i < n; i++) {
         const p = offset + i * 18
         padded.set(mesh.subarray(p, p + 18), i * 20)
-        height = Math.max(height, view.getFloat32(p + 4, true))
+        const y = view.getFloat32(p + 4, true)
+        if (y > height) height = y
       }
+      const halfH = height * 0.5
       for (let i = 0; i < n; i++) {
         const p = offset + i * 18
-        radius = Math.max(
-          radius,
-          Math.hypot(
-            view.getFloat32(p, true),
-            view.getFloat32(p + 4, true) - height / 2,
-            view.getFloat32(p + 8, true),
-          ),
-        )
+        const x = view.getFloat32(p, true)
+        const y = view.getFloat32(p + 4, true) - halfH
+        const z = view.getFloat32(p + 8, true)
+        const d2 = x * x + y * y + z * z
+        if (d2 > radiusSq) radiusSq = d2
       }
-      gl.bufferData(gl.ARRAY_BUFFER, padded, gl.STATIC_DRAW)
-      gl.bufferData(
-        gl.ELEMENT_ARRAY_BUFFER,
-        mesh.subarray(offset + n * 18, offset + n * 18 + count * 2),
-        gl.STATIC_DRAW,
-      )
-      gl.uniform1f(gl.getUniformLocation(program, 'middle'), height / 2)
-      gl.uniform1f(gl.getUniformLocation(program, 'radius'), radius)
+      const vSlice = padded.subarray(0, vBytes)
+      if (vBytes <= vCap && vCap <= Math.max(65536, vBytes * 4)) {
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, vSlice)
+      } else {
+        vCap = vBytes
+        gl.bufferData(gl.ARRAY_BUFFER, vSlice, gl.DYNAMIC_DRAW)
+      }
+      const iSlice = mesh.subarray(offset + n * 18, offset + n * 18 + count * 2)
+      if (iSlice.byteLength <= iCap && iCap <= Math.max(65536, iSlice.byteLength * 4)) {
+        gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, iSlice)
+      } else {
+        iCap = iSlice.byteLength
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, iSlice, gl.DYNAMIC_DRAW)
+      }
+      gl.uniform1f(uMiddle, halfH)
+      gl.uniform1f(uRadius, Math.sqrt(radiusSq))
     }
     draw()
   }
   function draw() {
     if (!gl) return
     gl.uniform1f(uTilt, tilt)
-    gl.uniform1f(gl.getUniformLocation(program, 'angle'), angle)
+    gl.uniform1f(uAngle, angle)
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
     gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_SHORT, 0)
   }

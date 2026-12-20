@@ -1,6 +1,16 @@
 import type { SocialGraph } from 'nostr-social-graph'
 import { isHexPubkey, OVERMUTE_THRESHOLD, PUBLIC_SOCIAL_ROOT } from '../publisher-trust.ts'
 
+const encoder = new TextEncoder()
+
+function cleanLabel(raw: string): string {
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i)
+    if (c < 32 || c >= 127) return raw.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()
+  }
+  return raw.trim()
+}
+
 // Empty op 9 requests from already published games expect the original byte-indexed format.
 export function legacySocialSnapshot(
   graph: Pick<SocialGraph, 'getFollowedByUser' | 'isFollowing' | 'isOvermuted' | 'isMuting'> & { getInternalData(): { ids: { has(key: string): boolean } } },
@@ -17,10 +27,9 @@ export function legacySocialSnapshot(
     }
   }
   const data = [1, Number(!viewer), keys.length, 0]
-  const encoder = new TextEncoder()
   const name = new Uint8Array(48)
   for (const pk of keys) {
-    const clean = label(pk).replace(/[\p{Cc}\p{Cf}]/gu, '').trim()
+    const clean = cleanLabel(label(pk))
     const { written } = encoder.encodeInto(clean || 'Anonymous', name)
     data.push(Number(graph.isFollowing(pk, root)), written, ...name.subarray(0, written))
   }
@@ -87,7 +96,6 @@ export function socialSnapshot(
   // Write adjacency lists once, without allocating JS objects per edge.
   const bytes = new Uint8Array(16 + keys.length * 85 + links * 4)
   const view = new DataView(bytes.buffer)
-  const encoder = new TextEncoder()
   bytes[0] = 2
   bytes[1] = Number(!viewer)
   view.setUint32(8, keys.length, true)
@@ -98,7 +106,7 @@ export function socialSnapshot(
   for (let i = 0; i < keys.length; i++) {
     const pk = keys[i]
     for (let j = 0; j < 64; j += 2) bytes[pos++] = (nibble(pk.charCodeAt(j)) << 4) | nibble(pk.charCodeAt(j + 1))
-    const clean = label(pk).replace(/[\p{Cc}\p{Cf}]/gu, '').trim()
+    const clean = cleanLabel(label(pk))
     const { written } = encoder.encodeInto(clean || 'Anonymous', bytes.subarray(pos + 1, pos + 49))
     bytes[pos++] = written
     pos += written
@@ -115,5 +123,5 @@ export function socialSnapshot(
   }
   view.setUint32(4, pos, true)
   onMembers?.(new Set(keys))
-  return bytes.subarray(0, pos)
+  return bytes.length - pos > 131072 ? bytes.slice(0, pos) : bytes.subarray(0, pos)
 }

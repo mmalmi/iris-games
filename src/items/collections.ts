@@ -71,17 +71,24 @@ export function parseCollection(parent: Item, bytes: Uint8Array): Item[] {
 
 // These are catalog metadata budgets, independent of the per-click model
 // limit. Keep the Nostr query small even for libraries of thousands of items.
-export async function expandCollections(listings: Item[], signal: AbortSignal, read = fetchItemFile) {
+export async function expandCollections(
+  listings: Item[],
+  signal: AbortSignal,
+  read = fetchItemFile,
+  onBatch?: (partial: { items: Item[]; sheets: ReadonlyMap<string, Uint8Array>; skipped: number }) => void,
+) {
   const groups: Item[][] = []
   const sheets = new Map<string, Uint8Array>()
   const jobs: { parent: Item; index: FileRef; sheet?: FileRef; group: Item[] }[] = []
   let indexBudget = 5 * 1024 * 1024
   let sheetBudget = 2 * 1024 * 1024
   let skipped = 0
+  let hasDirect = false
   for (const parent of listings) {
     const index = parent.files.find((f) => f.format === 'index')
     if (!index) {
       groups.push([parent])
+      hasDirect = true
       continue
     }
     if (index.size > indexBudget || jobs.length >= 40) {
@@ -95,6 +102,11 @@ export async function expandCollections(listings: Item[], signal: AbortSignal, r
     jobs.push({ parent, index, sheet, group })
     groups.push(group)
   }
+  const emit = () => {
+    if (!onBatch || signal.aborted) return
+    onBatch({ items: groups.flat(), sheets, skipped })
+  }
+  if (hasDirect && jobs.length) emit()
   // Unavailable indexes must not keep ready items waiting indefinitely.
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)])
   async function load() {
@@ -112,18 +124,21 @@ export async function expandCollections(listings: Item[], signal: AbortSignal, r
         skipped++
         continue
       }
-      if (!sheet || deadline.aborted) continue
-      try {
-        const bytes = await read(sheet, deadline)
-        const size = renderSize(bytes)
-        const rows = Math.ceil(group.length / 8)
-        if (bytes[0] !== 0x52 || !size || size.width !== 768 || size.height !== 96 * rows) continue
-        sheets.set(sheet.digest, bytes)
-        group.forEach((item, slot) => (item.tile = { digest: sheet.digest, slot, rows }))
-      } catch {
-        // A missing thumbnail must not hide an otherwise valid catalog.
-        signal.throwIfAborted()
+      if (sheet && !deadline.aborted) {
+        try {
+          const bytes = await read(sheet, deadline)
+          const size = renderSize(bytes)
+          const rows = Math.ceil(group.length / 8)
+          if (bytes[0] === 0x52 && size && size.width === 768 && size.height === 96 * rows) {
+            sheets.set(sheet.digest, bytes)
+            group.forEach((item, slot) => (item.tile = { digest: sheet.digest, slot, rows }))
+          }
+        } catch {
+          // A missing thumbnail must not hide an otherwise valid catalog.
+          signal.throwIfAborted()
+        }
       }
+      emit()
     }
   }
   await Promise.all([load(), load(), load()])
@@ -131,17 +146,35 @@ export async function expandCollections(listings: Item[], signal: AbortSignal, r
   return { items: groups.flat(), sheets, skipped }
 }
 
-const normalize = (s: string) =>
-  s.normalize('NFKD').toLowerCase().replace(/\p{M}/gu, '').replace(/[-_]/g, ' ')
+function normalize(s: string): string {
+  let nonAscii = false
+  let needsMap = false
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c >= 128) {
+      nonAscii = true
+      break
+    }
+    if ((c >= 65 && c <= 90) || c === 45 || c === 95) needsMap = true
+  }
+  if (nonAscii) return s.normalize('NFKD').toLowerCase().replace(/\p{M}/gu, '').replace(/[-_]/g, ' ')
+  if (!needsMap) return s
+  return s.toLowerCase().replace(/[-_]/g, ' ')
+}
 
 export function indexItems(items: Item[]) {
   const authors = new Map<string, string>()
   // Keep the native dropdowns bounded even if every item has different tags.
   // Less frequent terms are still searchable and clickable in the preview.
   const facets = new Map<string, Map<string, number>>()
+  const byMood = new Map<string, number[]>()
+  const byFacet = new Map<string, number[]>()
   function count(label: string, value: string) {
-    if (!facets.has(label)) facets.set(label, new Map())
-    const values = facets.get(label)!
+    let values = facets.get(label)
+    if (!values) {
+      values = new Map()
+      facets.set(label, values)
+    }
     values.set(value, (values.get(value) ?? 0) + 1)
   }
   function options(label: string, max: number) {
@@ -153,51 +186,112 @@ export function indexItems(items: Item[]) {
           .sort()
       : []
   }
-  const records = items.map((item) => {
+  const texts: string[] = new Array(items.length)
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx]!
     const { author, title, mood, collection, creator, license, material, topics, files } = item
-    if (author && !authors.has(author)) authors.set(author, npubEncode(author))
+    let npub: string | undefined
+    if (author) {
+      npub = authors.get(author)
+      if (!npub) {
+        npub = npubEncode(author)
+        authors.set(author, npub)
+      }
+    }
     const formats = files.length ? files.map((f) => f.format.toUpperCase()) : ['GLB']
-    if (mood) count('Mood', mood)
-    const keys: string[] = []
+    if (mood) {
+      count('Mood', mood)
+      let bucket = byMood.get(mood)
+      if (!bucket) {
+        bucket = []
+        byMood.set(mood, bucket)
+      }
+      bucket.push(idx)
+    }
     function add(label: string, value?: string) {
       if (!value) return
       count(label, value)
-      keys.push(label + '/' + value)
+      const k = label + '/' + value
+      let bucket = byFacet.get(k)
+      if (!bucket) {
+        bucket = [idx]
+        byFacet.set(k, bucket)
+      } else if (bucket[bucket.length - 1] !== idx) {
+        bucket.push(idx)
+      }
     }
     add('Collection', collection)
     add('Creator', creator)
     add('License', license)
-    formats.forEach((f) => add('Format', f))
-    topics.forEach((t) => add('Tag', t.toLowerCase()))
-    const fields = [
-      title,
-      creator,
-      mood,
-      material,
-      collection,
-      license,
-      ...topics,
-      ...formats,
-      author && authors.get(author),
-      !collection && item.description,
-    ]
-    return { item, keys, text: normalize(fields.filter(Boolean).join(' ')) }
-  })
+    for (let i = 0; i < formats.length; i++) add('Format', formats[i])
+    for (let i = 0; i < topics.length; i++) add('Tag', topics[i]!.toLowerCase())
+    let raw = title
+    if (creator) raw += ' ' + creator
+    if (mood) raw += ' ' + mood
+    if (material) raw += ' ' + material
+    if (collection) raw += ' ' + collection
+    if (license) raw += ' ' + license
+    for (let i = 0; i < topics.length; i++) raw += ' ' + topics[i]
+    for (let i = 0; i < formats.length; i++) raw += ' ' + formats[i]
+    if (npub) raw += ' ' + npub
+    if (!collection && item.description) raw += ' ' + item.description
+    texts[idx] = normalize(raw)
+  }
   return {
     moods: options('Mood', 64),
     filters: ['Collection', 'Tag', 'Creator', 'License', 'Format']
       .filter((label) => facets.has(label))
       .map((label) => ({ label, options: options(label, 128) })),
     find(query: string, mood = '', filter = '') {
-      const words = normalize(query.trim()).split(/\s+/).filter(Boolean)
-      return records
-        .filter(
-          (r) =>
-            (!mood || r.item.mood === mood) &&
-            (!filter || r.keys.includes(filter)) &&
-            words.every((w) => r.text.includes(w)),
-        )
-        .map((r) => r.item)
+      const trimmed = query.trim()
+      const words = trimmed ? normalize(trimmed).split(/\s+/).filter(Boolean) : []
+      if (!mood && !filter && !words.length) return items.slice()
+      let candidates: number[] | null = null
+      let checkMood = Boolean(mood)
+      if (filter) {
+        const fList = byFacet.get(filter)
+        if (!fList) return []
+        candidates = fList
+      } else if (mood) {
+        const mList = byMood.get(mood)
+        if (!mList) return []
+        candidates = mList
+        checkMood = false
+      }
+      const out: Item[] = []
+      const wLen = words.length
+      if (candidates) {
+        for (let i = 0; i < candidates.length; i++) {
+          const idx = candidates[i]!
+          const item = items[idx]!
+          if (checkMood && item.mood !== mood) continue
+          if (wLen) {
+            const t = texts[idx]!
+            let ok = true
+            for (let w = 0; w < wLen; w++) {
+              if (!t.includes(words[w]!)) {
+                ok = false
+                break
+              }
+            }
+            if (!ok) continue
+          }
+          out.push(item)
+        }
+      } else {
+        for (let idx = 0; idx < items.length; idx++) {
+          const t = texts[idx]!
+          let ok = true
+          for (let w = 0; w < wLen; w++) {
+            if (!t.includes(words[w]!)) {
+              ok = false
+              break
+            }
+          }
+          if (ok) out.push(items[idx]!)
+        }
+      }
+      return out
     },
   }
 }

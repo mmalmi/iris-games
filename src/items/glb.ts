@@ -5,6 +5,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 export const GLB_LIMIT = 8 * 1024 * 1024
 export const MODEL_LIMIT = 240 * 1024
 const decoder = new TextDecoder('utf-8', { fatal: true })
+const encoder = new TextEncoder()
 
 type Node = {
   matrix?: number[]
@@ -98,9 +99,6 @@ function product(a: number[], b: number[]) {
     16,
   )
 }
-function cross(a: number[], b: number[]) {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
 
 function parse(bytes: Uint8Array) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
@@ -161,13 +159,15 @@ function parse(bytes: Uint8Array) {
         base + index(b.byteLength) <= size &&
         offset + (count - 1) * stride + n * width <= b.byteLength,
     )
+    const baseOff = base + offset
+    const scale = a.normalized ? (width === 1 ? 1 / 255 : width === 2 ? 1 / 65535 : 1) : 1
     function read(i: number, k = 0) {
-      const p = base + offset + i * stride + k * width
-      if (width === 1) return bin.getUint8(p) / (a.normalized ? 255 : 1)
-      if (width === 2) return bin.getUint16(p, true) / (a.normalized ? 65535 : 1)
+      const p = baseOff + i * stride + k * width
+      if (width === 1) return bin.getUint8(p) * scale
+      if (width === 2) return bin.getUint16(p, true) * scale
       return t === 5125 ? bin.getUint32(p, true) : bin.getFloat32(p, true)
     }
-    return { count, read }
+    return { count, read, baseOff, stride, width, componentType: t, scale, bin }
   }
   return { doc, accessor }
 }
@@ -182,17 +182,52 @@ export function convertGlb(bytes: Uint8Array, name: string, metres?: number) {
   return prepareGlb(bytes, name).encode(metres)
 }
 
+function growF64(buf: Float64Array<ArrayBuffer>, need: number): Float64Array<ArrayBuffer> {
+  if (need <= buf.length) return buf
+  let cap = buf.length || 192
+  while (cap < need) cap *= 2
+  const next = new Float64Array(cap)
+  next.set(buf)
+  return next
+}
+
+function growU8(buf: Uint8Array<ArrayBuffer>, need: number): Uint8Array<ArrayBuffer> {
+  if (need <= buf.length) return buf
+  let cap = buf.length || 192
+  while (cap < need) cap *= 2
+  const next = new Uint8Array(cap)
+  next.set(buf)
+  return next
+}
+
+function growU16(buf: Uint16Array<ArrayBuffer>, need: number): Uint16Array<ArrayBuffer> {
+  if (need <= buf.length) return buf
+  let cap = buf.length || 256
+  while (cap < need) cap *= 2
+  const next = new Uint16Array(cap)
+  next.set(buf)
+  return next
+}
+
 // Keep the source dimensions independent of the import size. The preview
 // always frames the whole model. Only bake a new mesh on import or export.
 export function prepareGlb(bytes: Uint8Array, name: string) {
   const { doc, accessor } = parse(bytes)
-  const points: number[][] = [],
-    normals: number[][] = [],
-    colors: number[][] = [],
-    indices: number[] = []
+  let points = new Float64Array(0)
+  let normals = new Float64Array(0)
+  let colors = new Uint8Array(0)
+  let indices = new Uint16Array(0)
+  let vertCount = 0
+  let idxCount = 0
   const sockets: number[][] = []
   const seen = new Set<number>()
   let primitives = 0
+  let lo0 = Infinity,
+    lo1 = Infinity,
+    lo2 = Infinity
+  let hi0 = -Infinity,
+    hi1 = -Infinity,
+    hi2 = -Infinity
   function visit(id: number, parent: number[], depth: number) {
     check(!seen.has(id) && seen.size < 1024 && depth < 64, 'Invalid or overly complex scene graph.')
     seen.add(id)
@@ -201,15 +236,36 @@ export function prepareGlb(bytes: Uint8Array, name: string) {
     const m = product(parent, transform(node))
     if (typeof node.name === 'string' && node.name.startsWith('Snap_')) {
       check(sockets.length < 32)
-      sockets.push(m.slice(12, 15))
+      sockets.push([m[12]!, m[13]!, m[14]!])
     }
     if (node.mesh !== undefined) {
       const { primitives: parts } = at(doc.meshes, node.mesh)
       check(Array.isArray(parts))
-      const [x, y, z] = [0, 4, 8].map((i) => m.slice(i, i + 3))
-      const normalMatrix = [cross(y, z), cross(z, x), cross(x, y)]
-      const det = normalMatrix[0].reduce((d, v, k) => d + v * x[k], 0)
+      const x0 = m[0]!,
+        x1 = m[1]!,
+        x2 = m[2]!
+      const y0 = m[4]!,
+        y1 = m[5]!,
+        y2 = m[6]!
+      const z0 = m[8]!,
+        z1 = m[9]!,
+        z2 = m[10]!
+      const tx = m[12]!,
+        ty = m[13]!,
+        tz = m[14]!
+      const nm00 = y1 * z2 - y2 * z1,
+        nm01 = y2 * z0 - y0 * z2,
+        nm02 = y0 * z1 - y1 * z0
+      const nm10 = z1 * x2 - z2 * x1,
+        nm11 = z2 * x0 - z0 * x2,
+        nm12 = z0 * x1 - z1 * x0
+      const nm20 = x1 * y2 - x2 * y1,
+        nm21 = x2 * y0 - x0 * y2,
+        nm22 = x0 * y1 - x1 * y0
+      const det = nm00 * x0 + nm01 * x1 + nm02 * x2
       check(Number.isFinite(det) && det !== 0)
+      const detSign = Math.sign(det)
+      const flip = det < 0
       for (const part of parts) {
         check(++primitives <= 1024 && (part.mode ?? 4) === 4 && !part.targets, 'Use static triangle meshes.')
         const { POSITION, NORMAL, COLOR_0 } = part.attributes
@@ -217,41 +273,137 @@ export function prepareGlb(bytes: Uint8Array, name: string) {
         const norm = NORMAL === undefined ? undefined : accessor(NORMAL, 'vertex')
         const col = COLOR_0 === undefined ? undefined : accessor(COLOR_0, 'color')
         const idx = part.indices === undefined ? undefined : accessor(part.indices, 'index')
-        const base = points.length,
-          count = idx?.count ?? pos.count
+        const base = vertCount
+        const count = idx?.count ?? pos.count
         check(count % 3 === 0 && (!norm || norm.count === pos.count) && (!col || col.count === pos.count))
         check(
-          base + pos.count <= 65535 && indices.length + count <= 196608,
+          base + pos.count <= 65535 && idxCount + count <= 196608,
           'Simplify to 65,535 vertices and 65,536 triangles.',
         )
+        const nextVerts = base + pos.count
+        points = growF64(points, nextVerts * 3)
+        normals = growF64(normals, nextVerts * 3)
+        colors = growU8(colors, nextVerts * 3)
+        indices = growU16(indices, idxCount + count)
         const material = part.material === undefined ? undefined : at(doc.materials, part.material)
         const tint = vec(material?.pbrMetallicRoughness?.baseColorFactor ?? [1, 1, 1, 1], 4)
+        const t0 = tint[0]!,
+          t1 = tint[1]!,
+          t2 = tint[2]!
+        const defC0 = col ? 0 : srgb(t0)
+        const defC1 = col ? 0 : srgb(t1)
+        const defC2 = col ? 0 : srgb(t2)
+        const posBin = pos.bin,
+          posOff = pos.baseOff,
+          posStride = pos.stride
+        const normBin = norm?.bin,
+          normOff = norm?.baseOff ?? 0,
+          normStride = norm?.stride ?? 0
         for (let i = 0; i < pos.count; i++) {
-          const xyz = [0, 1, 2].map(
-            (k) => m[12 + k] + pos.read(i) * x[k] + pos.read(i, 1) * y[k] + pos.read(i, 2) * z[k],
-          )
-          points.push(vec(xyz, 3))
-          normals.push(
-            norm
-              ? [0, 1, 2].map(
-                  (k) =>
-                    normalMatrix.reduce((v, axis, j) => v + axis[k] * norm.read(i, j), 0) * Math.sign(det),
-                )
-              : [0, 0, 0],
-          )
-          colors.push([0, 1, 2].map((k) => srgb(tint[k] * (col?.read(i, k) ?? 1))))
+          const pp = posOff + i * posStride
+          const px = posBin.getFloat32(pp, true)
+          const py = posBin.getFloat32(pp + 4, true)
+          const pz = posBin.getFloat32(pp + 8, true)
+          const vx = tx + px * x0 + py * y0 + pz * z0
+          const vy = ty + px * x1 + py * y1 + pz * z1
+          const vz = tz + px * x2 + py * y2 + pz * z2
+          check(Number.isFinite(vx) && Number.isFinite(vy) && Number.isFinite(vz))
+          const o = (base + i) * 3
+          points[o] = vx
+          points[o + 1] = vy
+          points[o + 2] = vz
+          if (vx < lo0) lo0 = vx
+          if (vy < lo1) lo1 = vy
+          if (vz < lo2) lo2 = vz
+          if (vx > hi0) hi0 = vx
+          if (vy > hi1) hi1 = vy
+          if (vz > hi2) hi2 = vz
+          if (normBin) {
+            const np = normOff + i * normStride
+            const nx = normBin.getFloat32(np, true)
+            const ny = normBin.getFloat32(np + 4, true)
+            const nz = normBin.getFloat32(np + 8, true)
+            normals[o] = (nm00 * nx + nm10 * ny + nm20 * nz) * detSign
+            normals[o + 1] = (nm01 * nx + nm11 * ny + nm21 * nz) * detSign
+            normals[o + 2] = (nm02 * nx + nm12 * ny + nm22 * nz) * detSign
+          } else {
+            normals[o] = 0
+            normals[o + 1] = 0
+            normals[o + 2] = 0
+          }
+          if (col) {
+            colors[o] = srgb(t0 * col.read(i, 0))
+            colors[o + 1] = srgb(t1 * col.read(i, 1))
+            colors[o + 2] = srgb(t2 * col.read(i, 2))
+          } else {
+            colors[o] = defC0
+            colors[o + 1] = defC1
+            colors[o + 2] = defC2
+          }
         }
+        vertCount = nextVerts
+        const idxBin = idx?.bin,
+          idxOff = idx?.baseOff ?? 0,
+          idxStride = idx?.stride ?? 0,
+          idxW = idx?.width ?? 0
         for (let i = 0; i < count; i += 3) {
-          const tri = (det < 0 ? [0, 2, 1] : [0, 1, 2]).map((k) => base + (idx?.read(i + k) ?? i + k))
-          check(tri.every((j) => j < points.length))
-          indices.push(...tri)
+          let i0: number, i1: number, i2: number
+          if (idxBin) {
+            const p0 = idxOff + i * idxStride
+            const p1 = p0 + idxStride
+            const p2 = p1 + idxStride
+            if (idxW === 2) {
+              i0 = base + idxBin.getUint16(p0, true)
+              i1 = base + idxBin.getUint16(p1, true)
+              i2 = base + idxBin.getUint16(p2, true)
+            } else if (idxW === 1) {
+              i0 = base + idxBin.getUint8(p0)
+              i1 = base + idxBin.getUint8(p1)
+              i2 = base + idxBin.getUint8(p2)
+            } else {
+              i0 = base + idxBin.getUint32(p0, true)
+              i1 = base + idxBin.getUint32(p1, true)
+              i2 = base + idxBin.getUint32(p2, true)
+            }
+          } else {
+            i0 = base + i
+            i1 = i0 + 1
+            i2 = i0 + 2
+          }
+          if (flip) {
+            const tmp = i1
+            i1 = i2
+            i2 = tmp
+          }
+          check(i0 < vertCount && i1 < vertCount && i2 < vertCount)
+          indices[idxCount++] = i0
+          indices[idxCount++] = i1
+          indices[idxCount++] = i2
           if (!norm) {
-            const [a, b, c] = tri.map((j) => points[j])
-            const face = cross(
-              b.map((v, k) => v - a[k]),
-              c.map((v, k) => v - a[k]),
-            )
-            for (const j of tri) for (let k = 0; k < 3; k++) normals[j][k] += face[k]
+            const a0 = i0 * 3,
+              b0 = i1 * 3,
+              c0 = i2 * 3
+            const ax = points[a0]!,
+              ay = points[a0 + 1]!,
+              az = points[a0 + 2]!
+            const e1x = points[b0]! - ax,
+              e1y = points[b0 + 1]! - ay,
+              e1z = points[b0 + 2]! - az
+            const e2x = points[c0]! - ax,
+              e2y = points[c0 + 1]! - ay,
+              e2z = points[c0 + 2]! - az
+            const fx = e1y * e2z - e1z * e2y
+            const fy = e1z * e2x - e1x * e2z
+            const fz = e1x * e2y - e1y * e2x
+            normals[a0]! += fx
+            normals[a0 + 1]! += fy
+            normals[a0 + 2]! += fz
+            normals[b0]! += fx
+            normals[b0 + 1]! += fy
+            normals[b0 + 2]! += fz
+            normals[c0]! += fx
+            normals[c0 + 1]! += fy
+            normals[c0 + 2]! += fz
           }
         }
       }
@@ -264,22 +416,22 @@ export function prepareGlb(bytes: Uint8Array, name: string) {
   const roots = at(doc.scenes, doc.scene ?? 0).nodes
   check(Array.isArray(roots))
   for (const root of roots) visit(root, transform({}), 0)
-  check(indices.length && points.length >= 3, 'No mesh in the active scene.')
-  const lo = [Infinity, Infinity, Infinity],
-    hi = [-Infinity, -Infinity, -Infinity]
-  for (const p of points)
-    for (let k = 0; k < 3; k++) {
-      lo[k] = Math.min(lo[k], p[k])
-      hi[k] = Math.max(hi[k], p[k])
-    }
-  const dimensions = hi.map((v, k) => v - lo[k])
-  const size = Math.max(...dimensions)
+  check(idxCount && vertCount >= 3, 'No mesh in the active scene.')
+  const dimensions = [hi0 - lo0, hi1 - lo1, hi2 - lo2]
+  const size = Math.max(dimensions[0]!, dimensions[1]!, dimensions[2]!)
   check(Number.isFinite(size) && size > 0, 'Model has no measurable size.')
-  const origin = [(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2]
+  const ox = (lo0 + hi0) / 2,
+    oy = lo1,
+    oz = (lo2 + hi2) / 2
   // A planar floor or rug can have zero height. Use its longest edge.
-  const axis = dimensions[1] > 0 ? 1 : dimensions.indexOf(size)
-  const source = dimensions[axis]
-  const reach = Math.max(0, ...sockets.map((v) => Math.hypot(...v.map((a, k) => a - origin[k]))))
+  const axis = dimensions[1]! > 0 ? 1 : dimensions.indexOf(size)
+  const source = dimensions[axis]!
+  let reach = 0
+  for (let i = 0; i < sockets.length; i++) {
+    const s = sockets[i]!
+    const d = Math.hypot(s[0]! - ox, s[1]! - oy, s[2]! - oz)
+    if (d > reach) reach = d
+  }
   const min = (source / size) * 0.1
   // Leave room for f32 rounding when scaling a distant snap point.
   const socketMax = reach ? (source / reach) * 64.99999 : Infinity
@@ -293,7 +445,6 @@ export function prepareGlb(bytes: Uint8Array, name: string) {
     return Number.isFinite(metres) && metres >= min && metres <= max
   }
   let label = ''
-  const encoder = new TextEncoder()
   for (const c of name.trim().replace(/[\p{Cc}\p{Cf}]/gu, '')) {
     if (encoder.encode(label + c).length > 16) break
     label += c
@@ -306,38 +457,47 @@ export function prepareGlb(bytes: Uint8Array, name: string) {
     const out = new Uint8Array(
       15 +
         title.length +
-        points.length * 18 +
-        indices.length * 2 +
+        vertCount * 18 +
+        idxCount * 2 +
         (sockets.length ? 1 + sockets.length * 12 : 0),
     )
     const view = new DataView(out.buffer)
     out.set(encoder.encode(sockets.length ? 'IMD2' : 'IMDL'))
-    view.setUint16(8, points.length, true)
-    view.setUint32(10, indices.length, true)
+    view.setUint16(8, vertCount, true)
+    view.setUint32(10, idxCount, true)
     out[14] = title.length
     out.set(title, 15)
     let p = 15 + title.length
-    function position(v: number[]) {
-      v.forEach((value, k) => {
-        view.setFloat32(p, (value - origin[k]) * scale, true)
-        p += 4
-      })
-    }
-    points.forEach((point, i) => {
-      position(point)
-      const n = normals[i],
-        len = Math.hypot(...n)
+    for (let i = 0; i < vertCount; i++) {
+      const o = i * 3
+      view.setFloat32(p, (points[o]! - ox) * scale, true)
+      view.setFloat32(p + 4, (points[o + 1]! - oy) * scale, true)
+      view.setFloat32(p + 8, (points[o + 2]! - oz) * scale, true)
+      const nx = normals[o]!,
+        ny = normals[o + 1]!,
+        nz = normals[o + 2]!
+      const len = Math.hypot(nx, ny, nz)
       check(Number.isFinite(len) && len > 0, 'Remove unused vertices and degenerate normals.')
-      for (const c of n) out[p++] = Math.round((127 * c) / len)
-      out.set(colors[i], p)
-      p += 3
-    })
-    for (const i of indices) {
-      view.setUint16(p, i, true)
+      out[p + 12] = Math.round((127 * nx) / len)
+      out[p + 13] = Math.round((127 * ny) / len)
+      out[p + 14] = Math.round((127 * nz) / len)
+      out[p + 15] = colors[o]!
+      out[p + 16] = colors[o + 1]!
+      out[p + 17] = colors[o + 2]!
+      p += 18
+    }
+    for (let i = 0; i < idxCount; i++) {
+      view.setUint16(p, indices[i]!, true)
       p += 2
     }
     if (sockets.length) out[p++] = sockets.length
-    for (const v of sockets) position(v)
+    for (let i = 0; i < sockets.length; i++) {
+      const v = sockets[i]!
+      view.setFloat32(p, (v[0]! - ox) * scale, true)
+      view.setFloat32(p + 4, (v[1]! - oy) * scale, true)
+      view.setFloat32(p + 8, (v[2]! - oz) * scale, true)
+      p += 12
+    }
     // The world uses a compact local ID and checks full bytes on collisions.
     out.set(sha256(out).subarray(0, 4), 4)
     if (view.getUint32(4, true) < 256) out[5] = 1
