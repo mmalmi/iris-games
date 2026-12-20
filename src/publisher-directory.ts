@@ -19,6 +19,7 @@ import {
   type SessionAccess,
   type SessionAdmission,
 } from './publisher-trust.ts'
+import { isBoundedGraphEvent, isNewerReplaceable, rememberVerifiedMuteList } from './social-lists.ts'
 import { shelf } from './shelf.ts'
 
 declare const __SOCIAL_GRAPH_SHA256__: string
@@ -443,22 +444,6 @@ export function watchPublishers(pubkeys: Iterable<string>) {
   if (changed) emit()
 }
 
-function isBoundedGraphEvent(event: Event): boolean {
-  if ((event.kind !== 3 && event.kind !== 10000) || !isHexPubkey(event.pubkey)) return false
-  if (!isHexPubkey(event.id) || typeof event.sig !== 'string' || event.sig.length !== 128) return false
-  if (typeof event.content !== 'string' || event.content.length > 16384) return false
-  if (!Number.isSafeInteger(event.created_at) || event.created_at < 0 || event.created_at > Date.now() / 1000 + 300)
-    return false
-  if (!Array.isArray(event.tags) || event.tags.length > 8192) return false
-  let remaining = 1024 * 1024
-  return event.tags.every(
-    (tag) =>
-      Array.isArray(tag) &&
-      tag.length <= 16 &&
-      tag.every((item) => typeof item === 'string' && item.length <= 1024 && (remaining -= item.length) >= 0),
-  )
-}
-
 function isNewerProfileEvent(pubkey: string, createdAt: number, eventId: string): boolean {
   const prev = profiles.get(pubkey)
   if (!prev) return true
@@ -508,6 +493,7 @@ export async function ingestGraphEvents(events: readonly Event[]): Promise<void>
   const { verifyEvent } = await import('nostr-tools/pure')
   const verified = events.filter((event) => isBoundedGraphEvent(event) && verifyEvent(event))
   if (!verified.length) return
+  for (const event of verified) rememberVerifiedMuteList(event)
   const loaded = await ensureGraph()
   if (!loaded) return
   if (loaded.handleEvent([...verified], true)) {
@@ -590,22 +576,12 @@ export async function fetchPublisherContext(
   const recordEvents = (events: readonly Event[]) => {
     for (const event of events) {
       if (event.kind === 0) {
-        const old = latestProfiles.get(event.pubkey)
-        if (
-          !old ||
-          event.created_at > old.created_at ||
-          (event.created_at === old.created_at && event.id < old.id)
-        ) {
+        if (isNewerReplaceable(event, latestProfiles.get(event.pubkey))) {
           latestProfiles.set(event.pubkey, event)
         }
       } else if (event.kind === 3 || event.kind === 10000) {
         const key = `${event.pubkey}:${event.kind}`
-        const old = latestGraph.get(key)
-        if (
-          !old ||
-          event.created_at > old.created_at ||
-          (event.created_at === old.created_at && event.id < old.id)
-        ) {
+        if (isNewerReplaceable(event, latestGraph.get(key))) {
           latestGraph.set(key, event)
         }
       }

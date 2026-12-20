@@ -1,6 +1,7 @@
 import { writable } from 'svelte/store'
 import { createContactMemoryStore } from '@iris/svelte-ui/contactMemoryStore'
-import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
+import { getEventHash, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
+import { isBoundedGraphEvent, isNewerReplaceable, latestMuteList, rememberVerifiedMuteList } from './social-lists.ts'
 import { directoryRelays } from './relays.ts'
 import { publishPublicNostr, queryPublicNostr } from './nostr-bus.ts'
 import { resolveBrowserSigner, type PresenceSigner } from './presence.ts'
@@ -180,29 +181,9 @@ export function rememberContact(
   }
 }
 
-// --- Public Follow (Nostr kind 3) ---
+// --- Public follows (kind 3) and mutes (kind 10000) ---
 
-export function isNewerReplaceable(candidate: Event, existing: Event | null | undefined): boolean {
-  if (!existing) return true
-  if (candidate.created_at !== existing.created_at) return candidate.created_at > existing.created_at
-  return candidate.id < existing.id
-}
-
-function isBoundedContactsEvent(e: Event): boolean {
-  if (e.kind !== 3 || !isHexPubkey(e.pubkey) || !isHexPubkey(e.id)) return false
-  if (typeof e.sig !== 'string' || e.sig.length !== 128) return false
-  if (typeof e.content !== 'string' || e.content.length > 16384) return false
-  if (!Number.isSafeInteger(e.created_at) || e.created_at < 0 || e.created_at > Date.now() / 1000 + 300)
-    return false
-  if (!Array.isArray(e.tags) || e.tags.length > 8192) return false
-  let remaining = 1024 * 1024
-  return e.tags.every(
-    (tag) =>
-      Array.isArray(tag) &&
-      tag.length <= 16 &&
-      tag.every((item) => typeof item === 'string' && item.length <= 1024 && (remaining -= item.length) >= 0),
-  )
-}
+export { isNewerReplaceable }
 
 /**
  * Safely apply a single follow/unfollow change onto the newest known kind-3 contacts event,
@@ -214,14 +195,24 @@ export function buildUpdatedContactsEvent(
   nextFollowing: boolean,
   nowSec = Math.floor(Date.now() / 1000),
 ): EventTemplate {
+  return buildUpdatedList(3, base, targetPubkey, nextFollowing, nowSec)
+}
+
+function buildUpdatedList(
+  kind: 3 | 10000,
+  base: Event | null | undefined,
+  targetPubkey: string,
+  present: boolean,
+  nowSec = Math.floor(Date.now() / 1000),
+): EventTemplate {
   if (!isHexPubkey(targetPubkey)) throw new Error('Invalid profile.')
   const target = targetPubkey.toLowerCase()
   const tags: string[][] = []
   let alreadyPresent = false
   for (const tag of base?.tags ?? []) {
-    if (!Array.isArray(tag) || typeof tag[0] !== 'string') continue
+    if (!Array.isArray(tag)) continue
     if (tag[0] === 'p' && typeof tag[1] === 'string' && tag[1].toLowerCase() === target) {
-      if (!nextFollowing) continue
+      if (!present) continue
       if (alreadyPresent) continue
       alreadyPresent = true
       tags.push([...tag])
@@ -229,12 +220,12 @@ export function buildUpdatedContactsEvent(
     }
     tags.push([...tag])
   }
-  if (nextFollowing && !alreadyPresent) {
+  if (present && !alreadyPresent) {
     tags.push(['p', target])
   }
   const created_at = Math.max(nowSec, (base?.created_at ?? 0) + 1)
   return {
-    kind: 3,
+    kind,
     created_at,
     tags,
     content: typeof base?.content === 'string' ? base.content : '',
@@ -255,7 +246,7 @@ export function extractContactPubkeys(event: Event | null | undefined): Set<stri
 const latestContactsByViewer = new Map<string, Event>()
 
 export function recordContactsEvent(event: Event): void {
-  if (!isBoundedContactsEvent(event)) return
+  if (event.kind !== 3 || !isBoundedGraphEvent(event)) return
   const prev = latestContactsByViewer.get(event.pubkey)
   if (isNewerReplaceable(event, prev)) {
     latestContactsByViewer.set(event.pubkey, event)
@@ -268,20 +259,36 @@ export async function readLatestContactsEvent(
   relays: readonly string[] = directoryRelays,
   timeoutMs = 2800,
 ): Promise<{ event: Event | null; settled: boolean }> {
+  return readLatestList(3, owner, signal, relays, timeoutMs)
+}
+
+async function readLatestList(
+  kind: 3 | 10000,
+  owner: string,
+  signal: AbortSignal,
+  relays: readonly string[],
+  timeoutMs = 2800,
+) {
   signal.throwIfAborted()
   if (!isHexPubkey(owner)) throw new Error('Invalid profile.')
   let newest: Event | null = null
+  let rejected = false
   let budget = Math.max(12, relays.length * 4)
   const { events, settled } = await queryPublicNostr(
-    [{ kinds: [3], authors: [owner], limit: 1 }],
+    [{ kinds: [kind], authors: [owner], limit: 1 }],
     {
       signal,
       timeoutMs,
       relays,
       cache: 'network-only',
-      includeP2P: true,
+      // A peer or index miss cannot establish that the viewer has no mute list.
+      includeP2P: kind === 3,
+      includeIndex: kind === 3 ? undefined : false,
       beforeVerify(e) {
-        return --budget >= 0 && e.pubkey === owner && isBoundedContactsEvent(e as Event)
+        if (e.kind !== kind || e.pubkey !== owner) return false
+        if (--budget >= 0 && isBoundedGraphEvent(e as Event)) return true
+        rejected = true
+        return false
       },
     },
   )
@@ -289,8 +296,11 @@ export async function readLatestContactsEvent(
     if (isNewerReplaceable(event, newest)) newest = event
   }
   signal.throwIfAborted()
-  if (newest) recordContactsEvent(newest)
-  return { event: newest, settled }
+  if (newest) {
+    if (kind === 3) recordContactsEvent(newest)
+    else rememberVerifiedMuteList(newest)
+  }
+  return { event: newest, settled, rejected }
 }
 
 // --- Reactive Relations Store ---
@@ -300,6 +310,7 @@ export interface UserRelationsState {
   favorites: ReadonlySet<string>
   mutualFavorites: ReadonlySet<string>
   followPending: ReadonlySet<string>
+  mutePending: boolean
   version: number
 }
 
@@ -307,6 +318,7 @@ let activeViewer: string | null = null
 let activeFavorites = new Set<string>()
 let activeMutualFavorites = new Set<string>()
 let followPending = new Set<string>()
+const pendingMuteLists = new Set<string>()
 let version = 0
 
 function makeState(): UserRelationsState {
@@ -315,6 +327,7 @@ function makeState(): UserRelationsState {
     favorites: activeFavorites,
     mutualFavorites: activeMutualFavorites,
     followPending,
+    mutePending: activeViewer !== null && pendingMuteLists.has(activeViewer),
     version,
   }
 }
@@ -363,18 +376,72 @@ async function syncRelationsToFriendChat(viewer: string): Promise<void> {
   }
 }
 
+interface ListUpdateOptions {
+  signer?: PresenceSigner
+  relays?: readonly string[]
+  signal?: AbortSignal
+  readTimeoutMs?: number
+  ingest?: (events: readonly Event[]) => Promise<void>
+}
+
+export async function togglePublicMute(
+  viewer: string,
+  targetPubkey: string,
+  muted: boolean,
+  options: ListUpdateOptions = {},
+): Promise<Event> {
+  if (!isHexPubkey(viewer) || !isHexPubkey(targetPubkey) || viewer === targetPubkey) {
+    throw new Error('Invalid profile.')
+  }
+  // Kind 10000 replaces the whole list, so lock by account, not by subject.
+  if (pendingMuteLists.has(viewer)) throw new Error('Mute update already in progress.')
+  const { relays = directoryRelays, signal = AbortSignal.timeout(12_000) } = options
+  pendingMuteLists.add(viewer)
+  emit()
+  try {
+    const { ensureGraph, ingestGraphEvents } = await import('./publisher-directory.ts')
+    const [{ settled, rejected }, graph] = await Promise.all([
+      readLatestList(10000, viewer, signal, relays, options.readTimeoutMs),
+      ensureGraph(),
+    ])
+    signal.throwIfAborted()
+    const base = latestMuteList(viewer)
+    // The graph alone lacks thread tags, relay hints and encrypted private entries.
+    const knownTime = graph?.getMuteListCreatedAt(viewer)
+    if (
+      rejected ||
+      (!base && (!settled || !muted)) ||
+      (knownTime !== undefined && (!base || knownTime > base.created_at))
+    ) {
+      throw new Error('Couldn’t check your current mute list. Try again when relays are reachable.')
+    }
+    const draft = buildUpdatedList(10000, base, targetPubkey, muted)
+    const expectedId = getEventHash({ ...draft, pubkey: viewer })
+    const signer = options.signer ?? (await resolveBrowserSigner(viewer))
+    signal.throwIfAborted()
+    if (!signer || signer.pubkey !== viewer) throw new Error('Sign in to update your public mute list.')
+    const signed = await signer.signEvent(draft)
+    signal.throwIfAborted()
+    if (!signed || signed.id !== expectedId || !isBoundedGraphEvent(signed) || !verifyEvent(structuredClone(signed))) {
+      throw new Error('Couldn’t sign the mute update.')
+    }
+    if (latestMuteList(viewer)?.id !== base?.id) throw new Error('Your mute list changed. Please try again.')
+    const result = await publishPublicNostr(signed, { relays, includeP2P: true })
+    if (!result.relayAccepted) throw new Error('Couldn’t publish your mute update to relays.')
+    rememberVerifiedMuteList(signed)
+    await (options.ingest ?? ingestGraphEvents)([signed])
+    return signed
+  } finally {
+    pendingMuteLists.delete(viewer)
+    emit()
+  }
+}
+
 export async function togglePublicFollow(
   viewer: string,
   targetPubkey: string,
   nextFollowing: boolean,
-  options?: {
-    displayName?: string | null
-    signer?: PresenceSigner
-    relays?: readonly string[]
-    signal?: AbortSignal
-    readTimeoutMs?: number
-    ingest?: (events: readonly Event[]) => Promise<void>
-  },
+  options?: ListUpdateOptions & { displayName?: string | null },
 ): Promise<Event> {
   if (!isHexPubkey(viewer) || !isHexPubkey(targetPubkey) || viewer === targetPubkey) {
     throw new Error('Invalid profile.')

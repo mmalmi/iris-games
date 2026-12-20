@@ -50,6 +50,7 @@
   import { resolveLightningEndpoint, type TipSummary } from '@iris/svelte-ui/tips'
   import CopyLabel from './CopyLabel.svelte'
   import Icon from './Icon.svelte'
+  import ProfileMuteMenu from './ProfileMuteMenu.svelte'
   import ProfileConnections from './ProfileConnections.svelte'
   import StableLabel from './StableLabel.svelte'
   import { directoryRelays } from './relays'
@@ -446,6 +447,20 @@
             <h1 class:fallback={isFallbackName}>{displayName}</h1>
             {#if favorite}
               <FavoriteStar favorite />
+            {/if}
+            {#if viewer && !isSelf}
+              {#key viewer + validPubkey}
+                <ProfileMuteMenu
+                  {viewer}
+                  pubkey={validPubkey}
+                  {displayName}
+                  muted={relationship?.muted ?? false}
+                  onResult={(notice, error) => {
+                    actionNotice = notice
+                    actionError = error
+                  }}
+                />
+              {/key}
             {/if}
           </div>
 

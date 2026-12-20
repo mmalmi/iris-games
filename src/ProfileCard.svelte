@@ -6,6 +6,7 @@
   import SocialDistanceBadge from '@iris/svelte-ui/SocialDistanceBadge.svelte'
   import { DEFAULT_IMGPROXY_SETTINGS } from '@iris/svelte-ui/imgproxy'
   import Icon from './Icon.svelte'
+  import ProfileMuteMenu from './ProfileMuteMenu.svelte'
   import ProfileConnections from './ProfileConnections.svelte'
   import StableLabel, { type StableLabelState } from './StableLabel.svelte'
   import { profileHref } from './entries'
@@ -357,6 +358,20 @@
             {/if}
           </div>
         </div>
+        {#if viewer && !isSelf}
+          {#key viewer + validPubkey}
+            <ProfileMuteMenu
+              {viewer}
+              pubkey={validPubkey}
+              {displayName}
+              muted={relationship?.muted ?? false}
+              onResult={(notice, error) => {
+                actionNotice = notice
+                actionError = error
+              }}
+            />
+          {/key}
+        {/if}
         <button type="button" class="close-btn" aria-label="Close" onclick={closeCard}>
           <Icon name="close" size={18} />
         </button>

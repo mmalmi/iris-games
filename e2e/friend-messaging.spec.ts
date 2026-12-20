@@ -91,7 +91,7 @@ async function wireOrigin(
   context: BrowserContext,
   baseURL: string,
   relay: MemoryRelay,
-  fipsSeedUrl: string,
+  fipsSeedUrl?: string,
 ) {
   const headers = await readFile('dist/_headers', 'utf8')
   const csp = headers.match(/Content-Security-Policy: (.+)/i)?.[1]
@@ -113,7 +113,7 @@ async function wireOrigin(
   })
   await context.routeWebSocket('**/*', (ws) => {
     const href = new URL(ws.url()).href
-    if (href === 'wss://fips1.iris.to/fips') return void bridgeFips(ws, fipsSeedUrl)
+    if (fipsSeedUrl && href === 'wss://fips1.iris.to/fips') return void bridgeFips(ws, fipsSeedUrl)
     if (href === 'wss://fips2.iris.to/fips') return ws.close()
     if (
       href === 'wss://vault.iris.to/' ||
@@ -150,6 +150,105 @@ async function signInWithExtension(page: Page) {
   await page.getByRole('button', { name: 'Sign in with extension', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
 }
+
+test.describe('public profile mutes', () => {
+  test.use({ hasTouch: true })
+
+  test('confirms on the profile card and lets you unmute on the full profile', async ({ page, baseURL }) => {
+    const key = generateSecretKey()
+    const viewer = getPublicKey(key)
+    const authorKey = generateSecretKey()
+    const author = getPublicKey(authorKey)
+    const relay = new MemoryRelay()
+    const updates = () => relay.published.filter((event) => event.kind === 10000 && event.pubkey === viewer)
+    const shotDir = process.env.CAPTURE_SHOTS
+    const now = Math.floor(Date.now() / 1000)
+    const game = await buildPublishedWasmGame({
+      key: authorKey,
+      name: 'star-catch',
+      title: 'Star Catch',
+      description: 'Catch the stars.',
+      createdAt: now,
+    })
+    relay.seed(game.listingEvent)
+    relay.seed(finalizeEvent({
+      kind: 0, created_at: now, tags: [], content: JSON.stringify({ display_name: 'Iris Games Studio' }),
+    }, authorKey))
+    await wireOrigin(page.context(), baseURL!, relay)
+    await seedPublicGraphAuthors(page, [author])
+    await installExtensionSigner(page, key, viewer)
+    await page.goto(gamesOrigin + '/?games')
+    const publisher = page.locator(`article [data-publisher="${author}"]`).first()
+    const card = page.getByTestId('profile-card')
+    const menu = page.getByRole('button', { name: 'Profile actions' })
+    await publisher.click()
+    await expect(card).toBeVisible()
+    await expect(menu).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await signInWithExtension(page)
+    await page.getByRole('button', { name: 'Your profile', exact: true }).click()
+    await page.getByRole('link', { name: 'View profile', exact: true }).click()
+    await expect(page.getByTestId('profile-page').getByRole('button', { name: 'Edit profile' })).toBeVisible()
+    await expect(menu).toHaveCount(0)
+    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Store' }).click()
+    await publisher.click()
+    await expect(card).toContainText('Iris Games Studio')
+    await menu.click()
+    const mute = page.getByRole('button', { name: 'Mute publicly' })
+    await expect(mute).toBeVisible()
+    if (shotDir) await page.screenshot({ path: shotDir + '/mute-menu.png' })
+    await page.keyboard.press('Escape')
+    await expect(mute).toHaveCount(0)
+    await expect(card).toBeVisible()
+    await menu.click()
+    await mute.click()
+    const confirmation = page.getByRole('dialog', { name: 'Mute Iris Games Studio publicly?' })
+    await expect(confirmation).toContainText('Mute Iris Games Studio publicly?')
+    await expect(confirmation).toContainText('Anyone can see')
+    await expect(confirmation.getByRole('button', { name: 'Cancel' })).toBeFocused()
+    if (shotDir) await page.screenshot({ path: shotDir + '/mute-confirm.png' })
+    await page.keyboard.press('Escape')
+    await expect(confirmation).toBeHidden()
+    await expect(menu).toBeFocused()
+    expect(updates()).toHaveLength(0)
+    await menu.click()
+    await mute.click()
+    await confirmation.getByRole('button', { name: 'Mute publicly' }).click()
+    await expect(card).toContainText('Muted publicly.')
+    expect(updates().at(-1)?.tags).toEqual([['p', author]])
+    await expect(publisher).toHaveCount(0)
+
+    await page.setViewportSize({ width: 375, height: 780 })
+    await card.getByTestId('profile-page-link').tap()
+    const profile = page.getByTestId('profile-page')
+    await expect(profile).toBeVisible()
+    await page.reload()
+    await expect(profile.getByRole('heading', { name: 'Iris Games Studio' })).toBeVisible()
+    await menu.tap()
+    const unmute = page.getByRole('button', { name: 'Unmute', exact: true })
+    await expect(unmute).toBeVisible()
+    if (shotDir) await page.screenshot({ path: shotDir + '/unmute-menu.png' })
+    await unmute.tap()
+    const remove = page.getByRole('dialog', { name: 'Unmute Iris Games Studio?' })
+    await expect(remove).toBeVisible()
+    const bounds = await remove.boundingBox()
+    expect(bounds!.x).toBeGreaterThan(0)
+    expect(bounds!.x + bounds!.width).toBeLessThan(375)
+    if (shotDir) await page.screenshot({ path: shotDir + '/unmute-confirm.png' })
+    await remove.getByRole('button', { name: 'Cancel' }).tap()
+    await expect(remove).toBeHidden()
+    expect(new Set(updates().map((event) => event.id)).size).toBe(1)
+    await menu.tap()
+    await unmute.tap()
+    await remove.getByRole('button', { name: 'Unmute' }).tap()
+    await expect(profile).toContainText('Removed from your public mute list.')
+    expect(updates().at(-1)?.tags).toEqual([])
+    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Store' }).tap()
+    await expect(publisher).toBeVisible()
+    await page.goto('about:blank')
+    await page.context().unrouteAll({ behavior: 'wait' })
+  })
+})
 
 test('online friends exchange encrypted FIPS messages and live game invites, plus public follow and private favorite via Profile Card', async ({
   browser,

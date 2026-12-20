@@ -22,6 +22,7 @@ import {
   markMutualFavorite,
   setFavoriteUser,
   togglePublicFollow,
+  togglePublicMute,
   type StorageLike,
 } from '../src/user-relations.ts'
 
@@ -380,10 +381,11 @@ test('private favorites stay account-scoped and local without touching other acc
   assert.deepEqual(favoritePubkeysFor(viewerA, storage), [])
 })
 
-// Mock relay pool tests for public follow safety.
+// Mock relay pool for public follow and mute list updates.
 let relayEvents: Event[] = []
 let published: Event[] = []
 let stallRelay = false
+let rejectPublish = false
 
 useNostrWebSocketImplementation(
   class {
@@ -401,14 +403,14 @@ useNostrWebSocketImplementation(
       if (verb === 'REQ') {
         if (stallRelay) return
         queueMicrotask(() => {
-          if (filter?.kinds?.includes(3)) {
+          if (filter?.kinds?.includes(3) || filter?.kinds?.includes(10000)) {
             for (const ev of relayEvents) this.onmessage?.({ data: JSON.stringify(['EVENT', a, ev]) })
           }
           this.onmessage?.({ data: JSON.stringify(['EOSE', a]) })
         })
       } else if (verb === 'EVENT') {
         published.push(a as Event)
-        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(['OK', a.id, true, '']) }))
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(['OK', a.id, !rejectPublish, rejectPublish ? 'blocked' : '']) }))
       }
     }
     close() {
@@ -421,6 +423,7 @@ beforeEach(async () => {
   await resetNostrBusForTests()
   relayEvents = []
   published = []
+  rejectPublish = false
   stallRelay = false
 })
 after(async () => {
@@ -492,4 +495,90 @@ test('public follow merges safely onto latest kind-3 list, preserves metadata an
   assert.equal(signed.tags.some((t) => t[0] === 'p' && t[1] === friendB), true)
   assert.equal(ingested.length, 1)
   assert.ok(published.length >= 1)
+})
+
+test('public mute edits only the chosen p tag, preserves private content and uses the latest accepted list', async () => {
+  const sk = generateSecretKey()
+  const viewer = getPublicKey(sk)
+  const target = getPublicKey(generateSecretKey())
+  const other = getPublicKey(generateSecretKey())
+  const tags = [['p', other, 'wss://hint.example', 'nickname'], ['e', 'f'.repeat(64)], ['word', 'spoilers']]
+  const base = finalizeEvent({ kind: 10000, created_at: 300, tags, content: 'opaque encrypted content' }, sk)
+  relayEvents = [base, finalizeEvent({ kind: 10000, created_at: 100, tags: [], content: '' }, sk)]
+  const ingested: Event[] = []
+  const options = {
+    signer: { pubkey: viewer, signEvent: (draft: Parameters<typeof finalizeEvent>[0]) => finalizeEvent(draft, sk) },
+    ingest: async (events: readonly Event[]) => { ingested.push(...events) },
+  }
+  const muted = await togglePublicMute(viewer, target, true, options)
+  assert.equal(muted.kind, 10000)
+  assert.deepEqual(muted.tags, [...tags, ['p', target]])
+  assert.equal(muted.content, base.content)
+  assert.ok(published.some(event => event.id === muted.id))
+  const unmuted = await togglePublicMute(viewer, target, false, options)
+  assert.ok(unmuted.created_at > muted.created_at)
+  assert.deepEqual(unmuted.tags, tags)
+  assert.equal(unmuted.content, base.content)
+  assert.deepEqual(ingested, [muted, unmuted])
+})
+
+test('public mute rejects self, blind writes, overlapping updates and signer changes', async () => {
+  const sk = generateSecretKey()
+  const viewer = getPublicKey(sk)
+  const target = getPublicKey(generateSecretKey())
+  const options = {
+    signer: { pubkey: viewer, signEvent: (draft: Parameters<typeof finalizeEvent>[0]) => finalizeEvent({ ...draft, tags: [] }, sk) },
+    readTimeoutMs: 120,
+    ingest: async () => assert.fail('must not change the graph'),
+  }
+  await assert.rejects(togglePublicMute(viewer, viewer, true, options), /Invalid profile/)
+  stallRelay = true
+  const first = togglePublicMute(viewer, target, true, options)
+  await assert.rejects(togglePublicMute(viewer, getPublicKey(generateSecretKey()), true, options), /in progress/)
+  await assert.rejects(first, /check your current mute list/)
+  stallRelay = false
+  await assert.rejects(togglePublicMute(viewer, target, false, options), /check your current mute list/)
+  await assert.rejects(togglePublicMute(viewer, target, true, options), /sign the mute update/)
+  assert.equal(published.length, 0)
+})
+
+test('public mute keeps an oversized list intact and cancels an abandoned signature request', async () => {
+  const sk = generateSecretKey()
+  const viewer = getPublicKey(sk)
+  const target = getPublicKey(generateSecretKey())
+  const controller = new AbortController()
+  let signCalls = 0
+  const options = {
+    signer: {
+      pubkey: viewer,
+      signEvent(draft: Parameters<typeof finalizeEvent>[0]) {
+        signCalls++
+        controller.abort()
+        return finalizeEvent(draft, sk)
+      },
+    },
+    signal: controller.signal,
+    ingest: async () => assert.fail('must not change the graph'),
+  }
+  relayEvents = [finalizeEvent({ kind: 10000, created_at: 300, tags: [], content: 'x'.repeat(16385) }, sk)]
+  await assert.rejects(togglePublicMute(viewer, target, true, options), /check your current mute list/)
+  assert.equal(signCalls, 0)
+  relayEvents = []
+  await assert.rejects(togglePublicMute(viewer, target, true, options), { name: 'AbortError' })
+  assert.equal(signCalls, 1)
+  assert.equal(published.length, 0)
+})
+
+test('relay rejection leaves the mute list unchanged', async () => {
+  const sk = generateSecretKey()
+  const viewer = getPublicKey(sk)
+  const target = getPublicKey(generateSecretKey())
+  const options = {
+    signer: { pubkey: viewer, signEvent: (draft: Parameters<typeof finalizeEvent>[0]) => finalizeEvent(draft, sk) },
+    ingest: async () => assert.fail('must not change the graph'),
+  }
+  rejectPublish = true
+  await assert.rejects(togglePublicMute(viewer, target, true, options), /publish your mute update/)
+  assert.ok(published.length > 0)
+  assert.equal(published[0].kind, 10000)
 })
