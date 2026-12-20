@@ -34,7 +34,9 @@ import {
 type GpuMesh = {
   vao: WebGLVertexArrayObject
   vbo: WebGLBuffer
+  vboCap: number
   ibo?: WebGLBuffer
+  iboCap: number
   vertexCount: number
   screenQuad?: boolean
   indexCount: number
@@ -113,7 +115,7 @@ function hudCommandsEqual(a: HudCommand[], b: HudCommand[]): boolean {
 // Software-rendered games upload one picture on two triangles. Only use
 // source resolution when the picture maps exactly to the whole viewport.
 function isScreenQuad(vertices: ArrayBuffer) {
-  const values = new Float32Array(vertices)
+  const values = new Float32Array(vertices, 0, 6 * (VERTEX_BYTES / 4))
   const corners = [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]]
   return corners.every(([x, y], i) => {
     const off = i * (VERTEX_BYTES / 4)
@@ -274,21 +276,22 @@ void main() {
   fragColor = vec4(col, base.a);
 }`
 
-function unpackRgba(packed: number): [number, number, number, number] {
-  return [
-    (packed & 0xff) / 255,
-    ((packed >>> 8) & 0xff) / 255,
-    ((packed >>> 16) & 0xff) / 255,
-    ((packed >>> 24) & 0xff) / 255,
-  ]
-}
+const INV255 = 1 / 255
+const cssRgbaCache = new Map<number, string>()
 
 function cssRgba(packed: number): string {
-  const r = packed & 0xff
-  const g = (packed >>> 8) & 0xff
-  const b = (packed >>> 16) & 0xff
-  const a = ((packed >>> 24) & 0xff) / 255
-  return `rgba(${r},${g},${b},${a.toFixed(3)})`
+  const key = packed >>> 0
+  let s = cssRgbaCache.get(key)
+  if (s === undefined) {
+    if (cssRgbaCache.size >= 256) cssRgbaCache.clear()
+    const r = key & 0xff
+    const g = (key >>> 8) & 0xff
+    const b = (key >>> 16) & 0xff
+    const a = ((key >>> 24) & 0xff) * INV255
+    s = `rgba(${r},${g},${b},${a.toFixed(3)})`
+    cssRgbaCache.set(key, s)
+  }
+  return s
 }
 
 function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string) {
@@ -325,7 +328,12 @@ export class SandboxAudio {
   private pcmWorkletState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle'
   private lastCue = 0
   private pcmNextTime = 0
+  private onRecycle?: (buf: ArrayBuffer) => void
   enabled = true
+
+  constructor(onRecycle?: (buf: ArrayBuffer) => void) {
+    this.onRecycle = onRecycle
+  }
 
   private initPcmWorklet(ctx: AudioContext, master: GainNode) {
     if (this.pcmWorkletState !== 'idle') return
@@ -345,6 +353,11 @@ export class SandboxAudio {
           numberOfOutputs: 1,
           outputChannelCount: [2],
         })
+        node.port.onmessage = ({ data }) => {
+          if (data?.recycle instanceof ArrayBuffer && data.recycle.byteLength > 0) {
+            this.onRecycle?.(data.recycle)
+          }
+        }
         node.connect(master)
         this.pcmNode = node
         this.pcmWorkletState = 'ready'
@@ -455,26 +468,26 @@ export class SandboxAudio {
     }
   }
 
-  playPcm(buf: ArrayBuffer, sampleRate: number) {
-    if (!this.enabled || !buf.byteLength) return
+  playPcm(buf: ArrayBuffer, sampleRate: number): boolean {
+    if (!this.enabled || !buf.byteLength) return false
     const ctx = this.ctx
-    if (!ctx || !this.master) return
+    if (!ctx || !this.master) return false
     if (ctx.state === 'suspended') {
       void ctx.resume().catch(() => {})
-      return
+      return false
     }
-    if (ctx.state !== 'running') return
+    if (ctx.state !== 'running') return false
     const rate = Math.max(8000, Math.min(48000, sampleRate | 0))
     if (this.pcmWorkletState === 'idle') {
       this.initPcmWorklet(ctx, this.master)
     }
     if (this.pcmNode && this.pcmWorkletState === 'ready') {
       this.pcmNode.port.postMessage({ buf, rate }, [buf])
-      return
+      return true
     }
     const pcm = new Int16Array(buf)
     const frames = pcm.length >> 1
-    if (frames <= 0) return
+    if (frames <= 0) return false
     const audioBuf = ctx.createBuffer(2, frames, rate)
     const left = audioBuf.getChannelData(0)
     const right = audioBuf.getChannelData(1)
@@ -494,6 +507,7 @@ export class SandboxAudio {
     src.connect(this.master)
     src.start(this.pcmNextTime)
     this.pcmNextTime += frames / rate
+    return false
   }
 
   dispose() {
@@ -551,8 +565,11 @@ export class SandboxRenderer {
   private lastViewportW = 0
   private lastViewportH = 0
   private opaquePass: number[] = []
+  private opaqueMeshes: GpuMesh[] = []
   private translucentPass: number[] = []
+  private translucentMeshes: GpuMesh[] = []
   private overlayPass: number[] = []
+  private overlayMeshes: GpuMesh[] = []
 
   constructor(glCanvas: HTMLCanvasElement, hudCanvas: HTMLCanvasElement) {
     if (typeof WebGL2RenderingContext === 'undefined') {
@@ -615,6 +632,9 @@ export class SandboxRenderer {
     gl.useProgram(this.blitIndexedPackedProg)
     gl.uniform1i(gl.getUniformLocation(this.blitIndexedPackedProg, 'uTex'), 0)
     gl.uniform1i(gl.getUniformLocation(this.blitIndexedPackedProg, 'uPal'), 1)
+    gl.useProgram(this.meshProg)
+    gl.uniform1i(this.uTex, 0)
+    gl.uniform1i(this.uPal, 1)
     gl.useProgram(null)
 
     this.unpackAlignment = 4
@@ -840,7 +860,7 @@ export class SandboxRenderer {
     }
   }
 
-  private applyMeshOps(ops: MeshOp[]) {
+  private applyMeshOps(ops: MeshOp[], recyclable: ArrayBuffer[]) {
     const gl = this.gl!
     this.glStateMode = 'none'
     for (const op of ops) {
@@ -856,6 +876,7 @@ export class SandboxRenderer {
       }
       if (op.op === MESH_OP_UPLOAD) {
         let m = this.meshes.get(op.meshId)
+        const isNew = !m
         if (!m) {
           const vao = gl.createVertexArray()!
           const vbo = gl.createBuffer()!
@@ -872,29 +893,72 @@ export class SandboxRenderer {
           m = {
             vao,
             vbo,
+            vboCap: 0,
+            iboCap: 0,
             vertexCount: 0,
             indexCount: 0,
             texId: op.texId,
             flags: op.flags,
           }
           this.meshes.set(op.meshId, m)
+        } else {
+          gl.bindVertexArray(m.vao)
+          gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo)
         }
-        gl.bindVertexArray(m.vao)
-        gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo)
-        gl.bufferData(gl.ARRAY_BUFFER, op.vertices, gl.STATIC_DRAW)
+        const vBytes = op.vertexCount * VERTEX_BYTES
+        if (vBytes > 0) {
+          const vView = new Uint8Array(op.vertices, 0, vBytes)
+          if (isNew) {
+            gl.bufferData(gl.ARRAY_BUFFER, vView, gl.STATIC_DRAW)
+            m.vboCap = vBytes
+          } else if (m.vboCap >= vBytes && (m.vboCap <= 65_536 || m.vboCap <= vBytes * 4)) {
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, vView)
+          } else {
+            const cap = vBytes > m.vboCap ? Math.min(Math.max(vBytes, m.vboCap * 2), vBytes * 2) : vBytes
+            if (cap === vBytes) {
+              gl.bufferData(gl.ARRAY_BUFFER, vView, gl.DYNAMIC_DRAW)
+            } else {
+              gl.bufferData(gl.ARRAY_BUFFER, cap, gl.DYNAMIC_DRAW)
+              gl.bufferSubData(gl.ARRAY_BUFFER, 0, vView)
+            }
+            m.vboCap = cap
+          }
+        } else if (isNew) {
+          gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STATIC_DRAW)
+          m.vboCap = 0
+        }
         m.screenQuad = op.vertexCount === 6 && !op.indexCount && isScreenQuad(op.vertices)
         m.vertexCount = op.vertexCount
         m.texId = op.texId
         m.flags = op.flags
         if (op.indices && op.indexCount > 0) {
+          const iBytes = op.indexCount * 4
+          const iView = new Uint8Array(op.indices, 0, iBytes)
+          const newIbo = !m.ibo
           if (!m.ibo) m.ibo = gl.createBuffer()!
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.ibo)
-          gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, op.indices, gl.STATIC_DRAW)
+          if (newIbo) {
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, iView, gl.STATIC_DRAW)
+            m.iboCap = iBytes
+          } else if (m.iboCap >= iBytes && (m.iboCap <= 65_536 || m.iboCap <= iBytes * 4)) {
+            gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, iView)
+          } else {
+            const cap = iBytes > m.iboCap ? Math.min(Math.max(iBytes, m.iboCap * 2), iBytes * 2) : iBytes
+            if (cap === iBytes) {
+              gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, iView, gl.DYNAMIC_DRAW)
+            } else {
+              gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, cap, gl.DYNAMIC_DRAW)
+              gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, iView)
+            }
+            m.iboCap = cap
+          }
           m.indexCount = op.indexCount
         } else {
           m.indexCount = 0
         }
         gl.bindVertexArray(null)
+        if (op.vertices.byteLength > 0) recyclable.push(op.vertices)
+        if (op.indices && op.indices.byteLength > 0) recyclable.push(op.indices)
       }
     }
   }
@@ -974,7 +1038,7 @@ export class SandboxRenderer {
     }
     const updatedTexIds = hudSpriteIds ? new Set<number>() : null
     if (frame.texOps.length) this.applyTexOps(frame.texOps, hudSpriteIds, updatedTexIds, recyclable)
-    if (frame.meshOps.length) this.applyMeshOps(frame.meshOps)
+    if (frame.meshOps.length) this.applyMeshOps(frame.meshOps, recyclable)
     if (!frame.scene) {
       if (frame.draws) recyclable.push(frame.draws)
       return recyclable
@@ -1007,6 +1071,8 @@ export class SandboxRenderer {
       this.drawScene(frame.scene, frame.draws, frame.drawsCount)
     }
     if (frame.draws) recyclable.push(frame.draws)
+    const uBuf = frame.scene.uniforms?.buffer
+    if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) recyclable.push(uBuf)
 
     const hudNeedsPaint = this.hudNeedsPaint(frame.hudOps, width, height, dpr, names, updatedTexIds)
     // Worker replies arrive outside requestAnimationFrame. Submit the 3D
@@ -1016,21 +1082,138 @@ export class SandboxRenderer {
     return recyclable
   }
 
+  private runScenePass(
+    gl: WebGL2RenderingContext,
+    list: number[],
+    meshes: GpuMesh[],
+    pass: 'opaque' | 'translucent' | 'overlay',
+    u32: Uint32Array,
+    f32: Float32Array,
+    fogOn: boolean,
+    fallbackTex: GpuTex,
+    state: { vao: WebGLVertexArrayObject | null; cull: boolean | null; flags: number; tint: number },
+  ) {
+    const n = list.length
+    if (!n) return
+    if (pass === 'overlay') {
+      gl.clear(gl.DEPTH_BUFFER_BIT)
+      gl.enable(gl.DEPTH_TEST)
+      gl.depthMask(true)
+      gl.disable(gl.BLEND)
+    } else if (pass === 'translucent') {
+      gl.enable(gl.DEPTH_TEST)
+      gl.depthMask(false)
+      gl.enable(gl.BLEND)
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+    } else {
+      gl.enable(gl.DEPTH_TEST)
+      gl.depthMask(true)
+      gl.disable(gl.BLEND)
+    }
+
+    const passFog = fogOn && pass !== 'overlay' ? 4 : 0
+    for (let j = 0; j < n; j++) {
+      const base = list[j] * 20
+      const mesh = meshes[j]
+      const dFlags = u32[base + 1]
+      const tint = (u32[base + 2] || 0xffffffff) >>> 0
+      const texOverride = u32[base + 3]
+
+      const texId = texOverride || mesh.texId
+      const tex = this.textures.get(texId) ?? fallbackTex
+      if (tex.glTex !== this.boundTex) {
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, tex.glTex)
+        this.boundTex = tex.glTex
+      }
+      const indexed = Boolean(tex.indexed && tex.palTex)
+      if (indexed && tex.palTex !== this.boundPalTex) {
+        gl.activeTexture(gl.TEXTURE1)
+        gl.bindTexture(gl.TEXTURE_2D, tex.palTex!)
+        this.boundPalTex = tex.palTex!
+        gl.activeTexture(gl.TEXTURE0)
+      }
+
+      const cutout = (dFlags & DRAW_ALPHA_CUTOUT) !== 0 || (mesh.flags & MESH_ALPHA_CUTOUT) !== 0
+      const unlit = (dFlags & DRAW_UNLIT) !== 0 || (mesh.flags & MESH_UNLIT) !== 0
+      const doubleSided = (dFlags & DRAW_DOUBLE_SIDED) !== 0 || (mesh.flags & MESH_DOUBLE_SIDED) !== 0
+      const lines = (dFlags & DRAW_LINES) !== 0 || (mesh.flags & MESH_LINES) !== 0
+
+      const cull = !(doubleSided || lines)
+      if (cull !== state.cull) {
+        if (cull) {
+          gl.enable(gl.CULL_FACE)
+          gl.cullFace(gl.BACK)
+        } else {
+          gl.disable(gl.CULL_FACE)
+        }
+        state.cull = cull
+      }
+
+      const shaderFlags =
+        (cutout ? 1 : 0) |
+        (unlit ? 2 : 0) |
+        passFog |
+        (indexed ? 8 : 0) |
+        (indexed && tex.packedIndexed ? 16 : 0)
+      if (shaderFlags !== state.flags) {
+        gl.uniform1i(this.uFlags, shaderFlags)
+        state.flags = shaderFlags
+      }
+      if (tint !== state.tint) {
+        gl.uniform4f(
+          this.uTint,
+          (tint & 0xff) * INV255,
+          ((tint >>> 8) & 0xff) * INV255,
+          ((tint >>> 16) & 0xff) * INV255,
+          ((tint >>> 24) & 0xff) * INV255,
+        )
+        state.tint = tint
+      }
+      gl.uniformMatrix4fv(this.uModel, false, f32, base + 4, 16)
+
+      if (mesh.vao !== state.vao) {
+        gl.bindVertexArray(mesh.vao)
+        state.vao = mesh.vao
+      }
+      const mode = lines ? gl.LINES : gl.TRIANGLES
+      if (mesh.ibo && mesh.indexCount > 0) {
+        gl.drawElements(mode, mesh.indexCount, gl.UNSIGNED_INT, 0)
+      } else {
+        gl.drawArrays(mode, 0, mesh.vertexCount)
+      }
+    }
+  }
+
   protected drawScene(scene: SceneData, drawsBuf: ArrayBuffer | undefined, drawsCount: number) {
     const gl = this.gl!
     this.glStateMode = 'scene'
-    const [sr, sg, sb, sa] = unpackRgba(scene.skyHorizon)
-    gl.clearColor(sr, sg, sb, sa || 1)
+    const sh = scene.skyHorizon >>> 0
+    const sa = ((sh >>> 24) & 0xff) * INV255
+    gl.clearColor((sh & 0xff) * INV255, ((sh >>> 8) & 0xff) * INV255, ((sh >>> 16) & 0xff) * INV255, sa || 1)
     gl.depthMask(true)
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
 
     if (scene.flags & 2) {
+      const st = scene.skyTop >>> 0
       gl.disable(gl.DEPTH_TEST)
       gl.disable(gl.CULL_FACE)
       gl.disable(gl.BLEND)
       gl.useProgram(this.skyProg)
-      gl.uniform4fv(this.uSkyTop, unpackRgba(scene.skyTop))
-      gl.uniform4fv(this.uSkyHorizon, unpackRgba(scene.skyHorizon))
+      gl.uniform4f(
+        this.uSkyTop,
+        (st & 0xff) * INV255,
+        ((st >>> 8) & 0xff) * INV255,
+        ((st >>> 16) & 0xff) * INV255,
+        ((st >>> 24) & 0xff) * INV255,
+      )
+      gl.uniform4f(
+        this.uSkyHorizon,
+        (sh & 0xff) * INV255,
+        ((sh >>> 8) & 0xff) * INV255,
+        ((sh >>> 16) & 0xff) * INV255,
+        sa,
+      )
       gl.bindVertexArray(this.skyVao)
       gl.drawArrays(gl.TRIANGLES, 0, 3)
       gl.bindVertexArray(null)
@@ -1042,139 +1225,52 @@ export class SandboxRenderer {
     const f32 = new Float32Array(drawsBuf, 0, drawsCount * (DRAW_BYTES / 4))
     const fogOn = (scene.flags & 1) !== 0
     const sunLen = Math.hypot(scene.sunDir[0], scene.sunDir[1], scene.sunDir[2]) || 1
-    const [sunR, sunG, sunB] = unpackRgba(scene.sunColor)
-    const [ambR, ambG, ambB] = unpackRgba(scene.ambientColor)
-    const [fogR, fogG, fogB] = unpackRgba(scene.fogColor)
+    const sc = scene.sunColor >>> 0
+    const ac = scene.ambientColor >>> 0
+    const fc = scene.fogColor >>> 0
 
     gl.useProgram(this.meshProg)
     gl.uniformMatrix4fv(this.uViewProj, false, scene.viewProj)
     gl.uniform3fv(this.uCameraPos, scene.cameraPos)
     gl.uniform3f(this.uSunDir, scene.sunDir[0] / sunLen, scene.sunDir[1] / sunLen, scene.sunDir[2] / sunLen)
-    gl.uniform3f(this.uSunColor, sunR, sunG, sunB)
-    gl.uniform3f(this.uAmbientColor, ambR, ambG, ambB)
-    gl.uniform3f(this.uFogColor, fogR, fogG, fogB)
+    gl.uniform3f(this.uSunColor, (sc & 0xff) * INV255, ((sc >>> 8) & 0xff) * INV255, ((sc >>> 16) & 0xff) * INV255)
+    gl.uniform3f(this.uAmbientColor, (ac & 0xff) * INV255, ((ac >>> 8) & 0xff) * INV255, ((ac >>> 16) & 0xff) * INV255)
+    gl.uniform3f(this.uFogColor, (fc & 0xff) * INV255, ((fc >>> 8) & 0xff) * INV255, ((fc >>> 16) & 0xff) * INV255)
     gl.uniform2f(this.uFogRange, scene.fogNear, scene.fogFar)
-    gl.uniform1i(this.uTex, 0)
-    gl.uniform1i(this.uPal, 1)
 
     const opaque = this.opaquePass
+    const opaqueMeshes = this.opaqueMeshes
     const translucent = this.translucentPass
+    const translucentMeshes = this.translucentMeshes
     const overlay = this.overlayPass
-    opaque.length = 0
-    translucent.length = 0
-    overlay.length = 0
+    const overlayMeshes = this.overlayMeshes
+    opaque.length = opaqueMeshes.length = 0
+    translucent.length = translucentMeshes.length = 0
+    overlay.length = overlayMeshes.length = 0
 
     for (let i = 0; i < drawsCount; i++) {
       const base = i * 20
       const mesh = this.meshes.get(u32[base])
       if (!mesh || mesh.vertexCount === 0) continue
       const dFlags = u32[base + 1]
-      if (dFlags & DRAW_OVERLAY) overlay.push(i)
-      else if ((dFlags & DRAW_TRANSLUCENT) || (mesh.flags & MESH_TRANSLUCENT)) translucent.push(i)
-      else opaque.push(i)
-    }
-
-    const inv255 = 1 / 255
-    const fallbackTex = this.textures.get(0)!
-    let lastVao: WebGLVertexArrayObject | null = null
-    let lastCull: boolean | null = null
-    let lastFlags = -1
-    let lastTint = -1
-    const runPass = (list: number[], pass: 'opaque' | 'translucent' | 'overlay') => {
-      if (!list.length) return
-      if (pass === 'overlay') {
-        gl.clear(gl.DEPTH_BUFFER_BIT)
-        gl.enable(gl.DEPTH_TEST)
-        gl.depthMask(true)
-        gl.disable(gl.BLEND)
-      } else if (pass === 'translucent') {
-        gl.enable(gl.DEPTH_TEST)
-        gl.depthMask(false)
-        gl.enable(gl.BLEND)
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+      if (dFlags & DRAW_OVERLAY) {
+        overlay.push(i)
+        overlayMeshes.push(mesh)
+      } else if ((dFlags & DRAW_TRANSLUCENT) || (mesh.flags & MESH_TRANSLUCENT)) {
+        translucent.push(i)
+        translucentMeshes.push(mesh)
       } else {
-        gl.enable(gl.DEPTH_TEST)
-        gl.depthMask(true)
-        gl.disable(gl.BLEND)
-      }
-
-      const passFog = fogOn && pass !== 'overlay' ? 4 : 0
-      for (let j = 0; j < list.length; j++) {
-        const base = list[j] * 20
-        const mesh = this.meshes.get(u32[base])!
-        const dFlags = u32[base + 1]
-        const tint = (u32[base + 2] || 0xffffffff) >>> 0
-        const texOverride = u32[base + 3]
-
-        const texId = texOverride || mesh.texId
-        const tex = this.textures.get(texId) ?? fallbackTex
-        if (tex.glTex !== this.boundTex) {
-          gl.activeTexture(gl.TEXTURE0)
-          gl.bindTexture(gl.TEXTURE_2D, tex.glTex)
-          this.boundTex = tex.glTex
-        }
-        const indexed = Boolean(tex.indexed && tex.palTex)
-        if (indexed && tex.palTex !== this.boundPalTex) {
-          gl.activeTexture(gl.TEXTURE1)
-          gl.bindTexture(gl.TEXTURE_2D, tex.palTex!)
-          this.boundPalTex = tex.palTex!
-          gl.activeTexture(gl.TEXTURE0)
-        }
-
-        const cutout = (dFlags & DRAW_ALPHA_CUTOUT) !== 0 || (mesh.flags & MESH_ALPHA_CUTOUT) !== 0
-        const unlit = (dFlags & DRAW_UNLIT) !== 0 || (mesh.flags & MESH_UNLIT) !== 0
-        const doubleSided = (dFlags & DRAW_DOUBLE_SIDED) !== 0 || (mesh.flags & MESH_DOUBLE_SIDED) !== 0
-        const lines = (dFlags & DRAW_LINES) !== 0 || (mesh.flags & MESH_LINES) !== 0
-
-        const cull = !(doubleSided || lines)
-        if (cull !== lastCull) {
-          if (cull) {
-            gl.enable(gl.CULL_FACE)
-            gl.cullFace(gl.BACK)
-          } else {
-            gl.disable(gl.CULL_FACE)
-          }
-          lastCull = cull
-        }
-
-        const shaderFlags =
-          (cutout ? 1 : 0) |
-          (unlit ? 2 : 0) |
-          passFog |
-          (indexed ? 8 : 0) |
-          (indexed && tex.packedIndexed ? 16 : 0)
-        if (shaderFlags !== lastFlags) {
-          gl.uniform1i(this.uFlags, shaderFlags)
-          lastFlags = shaderFlags
-        }
-        if (tint !== lastTint) {
-          gl.uniform4f(
-            this.uTint,
-            (tint & 0xff) * inv255,
-            ((tint >>> 8) & 0xff) * inv255,
-            ((tint >>> 16) & 0xff) * inv255,
-            ((tint >>> 24) & 0xff) * inv255,
-          )
-          lastTint = tint
-        }
-        gl.uniformMatrix4fv(this.uModel, false, f32.subarray(base + 4, base + 20))
-
-        if (mesh.vao !== lastVao) {
-          gl.bindVertexArray(mesh.vao)
-          lastVao = mesh.vao
-        }
-        const mode = lines ? gl.LINES : gl.TRIANGLES
-        if (mesh.ibo && mesh.indexCount > 0) {
-          gl.drawElements(mode, mesh.indexCount, gl.UNSIGNED_INT, 0)
-        } else {
-          gl.drawArrays(mode, 0, mesh.vertexCount)
-        }
+        opaque.push(i)
+        opaqueMeshes.push(mesh)
       }
     }
 
-    runPass(opaque, 'opaque')
-    runPass(translucent, 'translucent')
-    runPass(overlay, 'overlay')
+    const fallbackTex = this.textures.get(0)!
+    const state = { vao: null as WebGLVertexArrayObject | null, cull: null as boolean | null, flags: -1, tint: -1 }
+    this.runScenePass(gl, opaque, opaqueMeshes, 'opaque', u32, f32, fogOn, fallbackTex, state)
+    this.runScenePass(gl, translucent, translucentMeshes, 'translucent', u32, f32, fogOn, fallbackTex, state)
+    this.runScenePass(gl, overlay, overlayMeshes, 'overlay', u32, f32, fogOn, fallbackTex, state)
+    opaqueMeshes.length = translucentMeshes.length = overlayMeshes.length = 0
     gl.depthMask(true)
     gl.disable(gl.BLEND)
     gl.bindVertexArray(null)
@@ -1249,9 +1345,17 @@ export class SandboxRenderer {
     this.hudDirty = true
 
     ctx.imageSmoothingEnabled = false
+    ctx.textBaseline = 'top'
+    let lastFill = ''
+    let lastFont = ''
+    let lastAlign = ''
     for (const op of ops) {
       if (op.op === HUD_RECT) {
-        ctx.fillStyle = cssRgba(op.rgba)
+        const fill = cssRgba(op.rgba)
+        if (fill !== lastFill) {
+          ctx.fillStyle = fill
+          lastFill = fill
+        }
         ctx.fillRect(op.x, op.y, op.w, op.h)
       } else if (op.op === HUD_SPRITE) {
         const tex = this.textures.get(op.texId)
@@ -1275,7 +1379,7 @@ export class SandboxRenderer {
         const sy = op.v0 * tex.height
         const sw = Math.max(1, (op.u1 - op.u0) * tex.width)
         const sh = Math.max(1, (op.v1 - op.v0) * tex.height)
-        const alpha = ((op.rgba >>> 24) & 0xff) / 255
+        const alpha = ((op.rgba >>> 24) & 0xff) * INV255
         if (alpha < 1) ctx.globalAlpha = alpha
         ctx.drawImage(tex.canvas, sx, sy, sw, sh, op.x, op.y, op.w, op.h)
         if (alpha < 1) ctx.globalAlpha = 1
@@ -1283,15 +1387,29 @@ export class SandboxRenderer {
         const resolved = resolveHudText(op.text, op.flags, names)
         const weight = op.flags & 1 ? '650' : '500'
         const size = Math.max(8, Math.min(96, op.size || 14))
-        ctx.font = `${weight} ${size}px 'Outfit Variable', system-ui, sans-serif`
-        ctx.textAlign = op.align === 1 ? 'center' : op.align === 2 ? 'right' : 'left'
-        ctx.textBaseline = 'top'
+        const font = `${weight} ${size}px 'Outfit Variable', system-ui, sans-serif`
+        if (font !== lastFont) {
+          ctx.font = font
+          lastFont = font
+        }
+        const align: CanvasTextAlign = op.align === 1 ? 'center' : op.align === 2 ? 'right' : 'left'
+        if (align !== lastAlign) {
+          ctx.textAlign = align
+          lastAlign = align
+        }
         const maxWidth = resolved.peerReplaced ? size * 9 : undefined
         if (op.flags & 2) {
-          ctx.fillStyle = 'rgba(0,0,0,0.65)'
+          if (lastFill !== 'rgba(0,0,0,0.65)') {
+            ctx.fillStyle = 'rgba(0,0,0,0.65)'
+            lastFill = 'rgba(0,0,0,0.65)'
+          }
           ctx.fillText(resolved.text, op.x + 1.5, op.y + 1.5, maxWidth)
         }
-        ctx.fillStyle = cssRgba(op.rgba)
+        const fill = cssRgba(op.rgba)
+        if (fill !== lastFill) {
+          ctx.fillStyle = fill
+          lastFill = fill
+        }
         ctx.fillText(resolved.text, op.x, op.y, maxWidth)
       }
     }

@@ -380,6 +380,44 @@ export function takePooledBuffer(pool: ArrayBuffer[] | undefined, byteLen: numbe
   return new ArrayBuffer(byteLen)
 }
 
+/**
+ * Reuse a pooled ArrayBuffer whose capacity fits `byteLen` without hoarding oversized buffers.
+ * Callers must pass an explicit byte range (`new Uint8Array(buf, 0, byteLen)`) when reading/uploading.
+ */
+export function takeReusableBuffer(pool: ArrayBuffer[] | undefined, byteLen: number): ArrayBuffer {
+  if (byteLen === 0) return new ArrayBuffer(0)
+  if (pool && pool.length > 0) {
+    const maxCap = Math.max(65_536, byteLen * 2)
+    let bestIdx = -1
+    let bestLen = Infinity
+    for (let i = pool.length - 1; i >= 0; i--) {
+      const buf = pool[i]
+      const len = buf.byteLength
+      if (len === 0) {
+        pool[i] = pool[pool.length - 1]
+        pool.pop()
+        continue
+      }
+      if (len === byteLen) {
+        pool[i] = pool[pool.length - 1]
+        pool.pop()
+        return buf
+      }
+      if (len > byteLen && len <= maxCap && len < bestLen) {
+        bestLen = len
+        bestIdx = i
+      }
+    }
+    if (bestIdx >= 0) {
+      const buf = pool[bestIdx]
+      pool[bestIdx] = pool[pool.length - 1]
+      pool.pop()
+      return buf
+    }
+  }
+  return new ArrayBuffer(byteLen)
+}
+
 export function checkSlice(memLen: number, ptr: number, len: number, align = 1) {
   if (
     !Number.isSafeInteger(ptr) ||
@@ -779,7 +817,12 @@ export function parseIoOut(slab: ArrayBuffer): IoRequest[] {
   return out
 }
 
-export function readScene(view: DataView, ptr: number): SceneData {
+export function readScene(
+  view: DataView,
+  ptr: number,
+  transfer?: Transferable[],
+  pool?: ArrayBuffer[],
+): SceneData {
   checkSlice(view.byteLength, ptr, SCENE_BYTES, 4)
   const flags = view.getUint32(ptr + 76, true)
   let uniforms: Uint8Array | undefined
@@ -787,7 +830,15 @@ export function readScene(view: DataView, ptr: number): SceneData {
     const start = view.getUint32(ptr + 120, true)
     const size = view.getUint32(ptr + 124, true)
     if (size <= 4096 && !(size % 16) && !(start % 4) && start + size <= view.byteLength) {
-      uniforms = new Uint8Array(view.buffer, view.byteOffset + start, size).slice()
+      if (size === 0) {
+        uniforms = new Uint8Array(0)
+      } else {
+        const buf = takePooledBuffer(pool, size)
+        const dst = new Uint8Array(buf)
+        dst.set(new Uint8Array(view.buffer, view.byteOffset + start, size))
+        uniforms = dst
+        if (transfer) transfer.push(buf)
+      }
     }
   }
   const viewProj = new Float32Array(16)
@@ -822,6 +873,7 @@ export function readMeshOps(
   ptr: number,
   len: number,
   transfer: Transferable[],
+  pool?: ArrayBuffer[],
 ): MeshOp[] {
   if (len === 0) return []
   if (len > 256 * 1024) throw Error('Mesh command buffer too large')
@@ -847,13 +899,15 @@ export function readMeshOps(
       }
       const vBytes = vertexCount * VERTEX_BYTES
       checkSlice(view.byteLength, vertexPtr, vBytes, 4)
-      const vertices = bytes.slice(vertexPtr, vertexPtr + vBytes).buffer
+      const vertices = takeReusableBuffer(pool, vBytes)
+      if (vBytes > 0) new Uint8Array(vertices, 0, vBytes).set(bytes.subarray(vertexPtr, vertexPtr + vBytes))
       transfer.push(vertices)
       let indices: ArrayBuffer | undefined
       if (indexCount > 0) {
         const iBytes = indexCount * 4
         checkSlice(view.byteLength, indexPtr, iBytes, 4)
-        indices = bytes.slice(indexPtr, indexPtr + iBytes).buffer
+        indices = takeReusableBuffer(pool, iBytes)
+        new Uint8Array(indices, 0, iBytes).set(bytes.subarray(indexPtr, indexPtr + iBytes))
         transfer.push(indices)
       }
       ops.push({ op: MESH_OP_UPLOAD, meshId, texId: arg, flags, vertices, vertexCount, indices, indexCount })

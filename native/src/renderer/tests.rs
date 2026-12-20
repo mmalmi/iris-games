@@ -80,6 +80,24 @@ fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
         flags: 0,
         text: "Iris".into(),
     });
+    frame.hud.push(Hud::Text {
+        x: 34.,
+        y: 48.,
+        size: 14.,
+        color: u32::MAX,
+        align: 0,
+        flags: 0,
+        text: "Go".into(),
+    });
+    frame.hud.push(Hud::Text {
+        x: 2.,
+        y: 36.,
+        size: 10.,
+        color: u32::MAX,
+        align: 0,
+        flags: 0,
+        text: "Ok".into(),
+    });
     // A flat frame must leave the depth pipelines unallocated and use a
     // single channel for text, even when switching to a 3D game next.
     assert_eq!(

@@ -3083,8 +3083,12 @@
             }
             return
           }
-        } else if (frame.draws) {
-          game.recycleBuffers([frame.draws])
+        } else {
+          const hiddenRecycle: ArrayBuffer[] = []
+          if (frame.draws) hiddenRecycle.push(frame.draws)
+          const uBuf = frame.scene?.uniforms?.buffer
+          if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) hiddenRecycle.push(uBuf)
+          if (hiddenRecycle.length) game.recycleBuffers(hiddenRecycle)
         }
         if (!ready) ready = true
         frameCount++
@@ -3098,7 +3102,11 @@
           }
         }
         if (frame.audioCues.length) audio?.play(frame.audioCues)
-        if (frame.pcm && frame.pcmRate) audio?.playPcm(frame.pcm, frame.pcmRate)
+        if (frame.pcm && frame.pcmRate) {
+          if (!audio?.playPcm(frame.pcm, frame.pcmRate)) game.recycleBuffers([frame.pcm])
+        } else if (frame.pcm) {
+          game.recycleBuffers([frame.pcm])
+        }
         if (frame.netOut?.byteLength && gamePermissions.networking) {
           actTxBytes += frame.netOut.byteLength
           net?.sendOutbox(frame.netOut)
@@ -3809,7 +3817,7 @@
     }
 
     try {
-      audio = new SandboxAudio()
+      audio = new SandboxAudio((buf) => runtime?.recycleBuffers([buf]))
     } catch (err) {
       canvasResizeObserver?.disconnect()
       failure = err instanceof Error ? err.message : 'Renderer failed to initialize.'

@@ -4,7 +4,11 @@ mod hud;
 mod image;
 mod pipelines;
 
-use self::{hud::Atlas, image::Image, pipelines::Pipelines};
+use self::{
+    hud::Atlas,
+    image::{Image, MipScratch, Samplers},
+    pipelines::Pipelines,
+};
 use crate::frame::{Frame, Mesh};
 use crate::net::roster::{Avatar, PlayerRow, SIDE};
 use anyhow::{Context, Result, ensure};
@@ -78,6 +82,7 @@ impl Renderer {
             *slot = None;
         }
         self.gpu.portraits.clear();
+        self.gpu.mip_scratch.release();
         self.gpu.resident = 0;
     }
 
@@ -97,7 +102,7 @@ impl Renderer {
             {
                 continue;
             }
-            let image = Image::new(&gpu.device, &gpu.image_layout, SIDE, SIDE, 0);
+            let image = Image::new(&gpu.device, &gpu.image_layout, &gpu.samplers, SIDE, SIDE, 0);
             image.write(&gpu.queue, &avatar.rgba);
             *slot = Some((avatar.clone(), image));
         }
@@ -196,6 +201,8 @@ struct Graphics {
     scene: gpu::Buffer,
     globals: gpu::BindGroup,
     image_layout: gpu::BindGroupLayout,
+    samplers: Samplers,
+    mip_scratch: MipScratch,
     instances: gpu::Buffer,
     quads: gpu::Buffer,
     meshes: Vec<Option<Geometry>>,
@@ -268,9 +275,10 @@ impl Graphics {
                 },
             ],
         });
+        let samplers = Samplers::new(&device);
         let flat = Pipelines::new(&device, format, &layout, &image_layout, false);
-        let atlas = Atlas::new(&device, &image_layout, font)?;
-        let white = Image::new(&device, &image_layout, 1, 1, 1);
+        let atlas = Atlas::new(&device, &image_layout, &samplers, font)?;
+        let white = Image::new(&device, &image_layout, &samplers, 1, 1, 1);
         white.write(&queue, &[255; 4]);
         let mut textures: Box<[Option<Image>; MAX_TEXTURES]> =
             Box::new(std::array::from_fn(|_| None));
@@ -287,6 +295,8 @@ impl Graphics {
             scene,
             globals,
             image_layout,
+            samplers,
+            mip_scratch: MipScratch::default(),
             instances,
             quads,
             meshes: (0..=MAX_MESHES).map(|_| None).collect(),
@@ -331,7 +341,7 @@ impl Graphics {
                     && old.texture.width() == t.width
                     && old.texture.height() == t.height
                 {
-                    old.write(&self.queue, &t.rgba);
+                    old.write_with_scratch(&self.queue, &t.rgba, &mut self.mip_scratch);
                     continue;
                 }
                 self.resident -= old.bytes();
@@ -340,8 +350,15 @@ impl Graphics {
                 self.resident + (t.rgba.len() * 2) as u64 <= MAX_RESIDENT,
                 "Texture budget exceeded"
             );
-            let image = Image::new(&self.device, &self.image_layout, t.width, t.height, t.flags);
-            image.write(&self.queue, &t.rgba);
+            let image = Image::new(
+                &self.device,
+                &self.image_layout,
+                &self.samplers,
+                t.width,
+                t.height,
+                t.flags,
+            );
+            image.write_with_scratch(&self.queue, &t.rgba, &mut self.mip_scratch);
             self.resident += image.bytes();
             self.textures[slot] = Some(image);
         }

@@ -1,5 +1,49 @@
 use wgpu::*;
 
+pub(super) struct Samplers([Sampler; 4]);
+
+impl Samplers {
+    pub fn new(device: &Device) -> Self {
+        Self(std::array::from_fn(|bits| {
+            let filter = if bits & 1 != 0 {
+                FilterMode::Nearest
+            } else {
+                FilterMode::Linear
+            };
+            let wrap = if bits & 2 != 0 {
+                AddressMode::Repeat
+            } else {
+                AddressMode::ClampToEdge
+            };
+            device.create_sampler(&SamplerDescriptor {
+                address_mode_u: wrap,
+                address_mode_v: wrap,
+                mag_filter: filter,
+                min_filter: filter,
+                mipmap_filter: FilterMode::Linear,
+                ..Default::default()
+            })
+        }))
+    }
+
+    pub fn get(&self, flags: u32) -> &Sampler {
+        &self.0[(flags & 3) as usize]
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MipScratch {
+    src: Vec<u8>,
+    dst: Vec<u8>,
+}
+
+impl MipScratch {
+    pub fn release(&mut self) {
+        self.src = Vec::new();
+        self.dst = Vec::new();
+    }
+}
+
 pub(super) struct Image {
     pub texture: Texture,
     pub group: BindGroup,
@@ -10,6 +54,7 @@ impl Image {
     pub fn new(
         device: &Device,
         layout: &BindGroupLayout,
+        samplers: &Samplers,
         width: u32,
         height: u32,
         flags: u32,
@@ -17,6 +62,7 @@ impl Image {
         Self::create(
             device,
             layout,
+            samplers.get(flags),
             width,
             height,
             flags,
@@ -24,13 +70,27 @@ impl Image {
         )
     }
 
-    pub fn glyph_mask(device: &Device, layout: &BindGroupLayout, side: u32) -> Self {
-        Self::create(device, layout, side, side, 1, TextureFormat::R8Unorm)
+    pub fn glyph_mask(
+        device: &Device,
+        layout: &BindGroupLayout,
+        samplers: &Samplers,
+        side: u32,
+    ) -> Self {
+        Self::create(
+            device,
+            layout,
+            samplers.get(1),
+            side,
+            side,
+            1,
+            TextureFormat::R8Unorm,
+        )
     }
 
     fn create(
         device: &Device,
         layout: &BindGroupLayout,
+        sampler: &Sampler,
         width: u32,
         height: u32,
         flags: u32,
@@ -55,24 +115,6 @@ impl Image {
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let filter = if flags & 1 != 0 {
-            FilterMode::Nearest
-        } else {
-            FilterMode::Linear
-        };
-        let wrap = if flags & 2 != 0 {
-            AddressMode::Repeat
-        } else {
-            AddressMode::ClampToEdge
-        };
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            address_mode_u: wrap,
-            address_mode_v: wrap,
-            mag_filter: filter,
-            min_filter: filter,
-            mipmap_filter: FilterMode::Linear,
-            ..Default::default()
-        });
         let view = texture.create_view(&Default::default());
         let group = device.create_bind_group(&BindGroupDescriptor {
             layout,
@@ -84,7 +126,7 @@ impl Image {
                 },
                 BindGroupEntry {
                     binding: 1,
-                    resource: BindingResource::Sampler(&sampler),
+                    resource: BindingResource::Sampler(sampler),
                 },
             ],
         });
@@ -96,6 +138,11 @@ impl Image {
     }
 
     pub fn write(&self, queue: &Queue, rgba: &[u8]) {
+        let mut scratch = MipScratch::default();
+        self.write_with_scratch(queue, rgba, &mut scratch);
+    }
+
+    pub fn write_with_scratch(&self, queue: &Queue, rgba: &[u8], scratch: &mut MipScratch) {
         let mut size = self.texture.size();
         let levels = self.texture.mip_level_count();
         let upload = |level, data: &[u8], size: Extent3d| {
@@ -116,17 +163,15 @@ impl Image {
         if levels <= 1 {
             return;
         }
-        let mut src_buf = Vec::new();
-        let mut dst_buf = Vec::new();
         for level in 1..levels {
             let (sw, sh) = (size.width as usize, size.height as usize);
             let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
-            let src = if level == 1 { rgba } else { &src_buf };
-            downsample_rgba(src, sw, sh, &mut dst_buf, dw, dh);
+            let src = if level == 1 { rgba } else { &scratch.src };
+            downsample_rgba(src, sw, sh, &mut scratch.dst, dw, dh);
             size.width = dw as u32;
             size.height = dh as u32;
-            upload(level, &dst_buf, size);
-            std::mem::swap(&mut src_buf, &mut dst_buf);
+            upload(level, &scratch.dst, size);
+            std::mem::swap(&mut scratch.src, &mut scratch.dst);
         }
     }
 
@@ -142,6 +187,29 @@ impl Image {
 fn downsample_rgba(src: &[u8], sw: usize, sh: usize, dst: &mut Vec<u8>, dw: usize, dh: usize) {
     dst.resize(dw * dh * 4, 0);
     let stride = sw * 4;
+    if sw >= 2 && sh >= 2 {
+        let row_bytes = dw * 8;
+        let out_stride = dw * 4;
+        for y in 0..dh {
+            let r0 = &src[y * 2 * stride..y * 2 * stride + row_bytes];
+            let r1 = &src[(y * 2 + 1) * stride..(y * 2 + 1) * stride + row_bytes];
+            let out = &mut dst[y * out_stride..y * out_stride + out_stride];
+            for ((p0, p1), o) in r0
+                .chunks_exact(8)
+                .zip(r1.chunks_exact(8))
+                .zip(out.chunks_exact_mut(4))
+            {
+                for c in 0..4 {
+                    let sum = u32::from(p0[c])
+                        + u32::from(p0[c + 4])
+                        + u32::from(p1[c])
+                        + u32::from(p1[c + 4]);
+                    o[c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        return;
+    }
     for y in 0..dh {
         let y0 = (y * 2).min(sh - 1) * stride;
         let y1 = (y * 2 + 1).min(sh - 1) * stride;
@@ -182,5 +250,26 @@ mod tests {
         let strip = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
         downsample_rgba(&strip, 3, 1, &mut dst, 1, 1);
         assert_eq!(dst, [30, 40, 50, 60]);
+
+        // Odd 5x3 image exercises fast path (sw >= 2 && sh >= 2) with trailing odd column/row.
+        let mut odd = vec![0u8; 5 * 3 * 4];
+        for (i, px) in odd.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[(i * 7) as u8, (i * 13) as u8, (i * 29) as u8, 255]);
+        }
+        downsample_rgba(&odd, 5, 3, &mut dst, 2, 1);
+        assert_eq!(dst.len(), 8);
+        for x in 0..2 {
+            let p00 = (x * 2) * 4;
+            let p10 = (x * 2 + 1) * 4;
+            let p01 = (5 + x * 2) * 4;
+            let p11 = (5 + x * 2 + 1) * 4;
+            for c in 0..4 {
+                let sum = u32::from(odd[p00 + c])
+                    + u32::from(odd[p10 + c])
+                    + u32::from(odd[p01 + c])
+                    + u32::from(odd[p11 + c]);
+                assert_eq!(dst[x * 4 + c], ((sum + 2) >> 2) as u8);
+            }
+        }
     }
 }

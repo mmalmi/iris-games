@@ -23,6 +23,7 @@ export class SandboxRuntime {
   private deadline?: ReturnType<typeof setTimeout>
   private watchdog?: ReturnType<typeof setInterval>
   private recycleQueue: ArrayBuffer[] = []
+  private recycleBytes = 0
   private saving?: Promise<Uint8Array | null>
   private saveWaiter?: (bytes: Uint8Array | null) => void
   private loadWaiters: Array<(ok: boolean) => void> = []
@@ -137,12 +138,24 @@ export class SandboxRuntime {
 
   recycleBuffers(buffers: ArrayBuffer[]) {
     if (!this.worker || this.disposed) return
+    const maxBuffers = 16
+    const maxBytes = 12 * 1024 * 1024
+    const maxSingle = 8 * 1024 * 1024
     for (let i = 0; i < buffers.length; i++) {
       const buf = buffers[i]
-      if (!buf || buf.byteLength === 0) continue
+      if (!buf) continue
+      const len = buf.byteLength
+      if (len === 0 || len > maxSingle) continue
       if (this.recycleQueue.includes(buf)) continue
-      if (this.recycleQueue.length >= 6) this.recycleQueue.shift()
+      while (
+        this.recycleQueue.length > 0 &&
+        (this.recycleQueue.length >= maxBuffers || this.recycleBytes + len > maxBytes)
+      ) {
+        const evicted = this.recycleQueue.shift()!
+        this.recycleBytes = Math.max(0, this.recycleBytes - evicted.byteLength)
+      }
       this.recycleQueue.push(buf)
+      this.recycleBytes += len
     }
   }
 
@@ -173,6 +186,7 @@ export class SandboxRuntime {
         }
       }
       this.recycleQueue.length = 0
+      this.recycleBytes = 0
       if (recycle.length === 0) recycle = undefined
     }
     this.worker.postMessage({ type: 'step', dtMs, input, netIn: slab, ioIn: ioSlab, recycle }, transfer)
@@ -263,6 +277,7 @@ export class SandboxRuntime {
     this.pending = false
     this.pendingSince = 0
     this.recycleQueue.length = 0
+    this.recycleBytes = 0
     this._netInCap = 0
     this._ioInCap = 0
     this._memoryBytes = 0

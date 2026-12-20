@@ -60,6 +60,11 @@ class Studio {
     this.lampShadow = this.texture(localSize, localSize, depthFormat)
     this.lampShadowView = this.lampShadow.createView()
     this.globals = new Float32Array(20 + 1024)
+    this.params = new Uint8Array(this.globals.buffer, 80)
+    this.lastUniformLen = 0
+    this.shadowClear = false
+    this.spotClear = false
+    this.mirrorClear = false
     this.draws = new ArrayBuffer(1024 * 96)
     this.drawF = new Float32Array(this.draws)
     this.drawU = new Uint32Array(this.draws)
@@ -92,9 +97,9 @@ class Studio {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     })
   }
-  buffer(size, flags, data) {
+  buffer(size, flags, data, byteLen = size) {
     const b = this.device.createBuffer({ size, usage: flags | GPUBufferUsage.COPY_DST })
-    if (data) this.device.queue.writeBuffer(b, 0, data)
+    if (data && byteLen > 0) this.device.queue.writeBuffer(b, 0, data, 0, byteLen)
     return b
   }
   group(pipeline, index, ...values) {
@@ -208,7 +213,7 @@ class Studio {
     this.bright = fullscreen('bright', this.hdrRgb)
     this.lens = fullscreen('lens', this.output)
   }
-  material(id, tex) {
+  material(id, tex, mips = tex.mipLevelCount || 1) {
     const old = this.assets.get(id)?.texture
     if (old) {
       this.imageBytes -= old.width * old.height * 4
@@ -216,31 +221,108 @@ class Studio {
     }
     this.imageBytes += tex.width * tex.height * 4
     if (this.imageBytes > 96 * 1024 * 1024) throw Error('Texture budget exceeded')
-    this.assets.set(id, { texture: tex, group: this.group(this.solid, 1, tex.createView(), this.repeat) })
+    this.assets.set(id, { texture: tex, group: this.group(this.solid, 1, tex.createView(), this.repeat), mips })
   }
-  image(slot, source) {
+  image(slot, source, batchEncoder) {
     const { width: w, height: h } = source
-    const tex = this.texture(w, h, format, 1 + Math.floor(Math.log2(Math.max(w, h))))
+    const wantsMip = !source.rgba || Boolean(source.flags & 4)
+    const mips = wantsMip ? 1 + Math.floor(Math.log2(Math.max(w, h))) : 1
+    const existing = this.assets.get(slot)
+    let tex
+    if (existing && existing.mips === mips && existing.texture.width === w && existing.texture.height === h) {
+      tex = existing.texture
+    } else {
+      tex = this.texture(w, h, format, mips)
+      this.material(slot, tex, mips)
+    }
     if (source.rgba)
       this.device.queue.writeTexture({ texture: tex }, source.rgba, { bytesPerRow: 4 * w }, [w, h])
     else this.device.queue.copyExternalImageToTexture({ source }, { texture: tex }, [w, h])
-    const encoder = this.device.createCommandEncoder()
-    this.downsample(encoder, this.chain(tex, this.copy))
-    this.device.queue.submit([encoder.finish()])
-    this.material(slot, tex)
+    if (mips > 1) {
+      if (batchEncoder) {
+        batchEncoder.enc ??= this.device.createCommandEncoder()
+        this.downsample(batchEncoder.enc, this.chain(tex, this.copy))
+      } else {
+        const encoder = this.device.createCommandEncoder()
+        this.downsample(encoder, this.chain(tex, this.copy))
+        this.device.queue.submit([encoder.finish()])
+      }
+    }
+  }
+  images(ops) {
+    const batch = { enc: null }
+    for (let i = 0; i < ops.length; i++) {
+      const t = ops[i]
+      this.image(t.texId, t, batch)
+    }
+    if (batch.enc) this.device.queue.submit([batch.enc.finish()])
   }
   mesh(m) {
     const old = this.meshes.get(m.meshId)
-    if (old) this.meshBytes -= old.v.size + (old.i?.size ?? 0)
-    old?.v.destroy()
-    old?.i?.destroy()
-    this.meshes.delete(m.meshId)
-    if (m.op !== 1) return
-    this.meshBytes += m.vertexCount * 36 + m.indexCount * 4
-    if (this.meshBytes > 96 * 1024 * 1024) throw Error('Geometry budget exceeded')
-    const v = this.buffer(m.vertexCount * 36, GPUBufferUsage.VERTEX, m.vertices)
-    const i = m.indexCount ? this.buffer(m.indexCount * 4, GPUBufferUsage.INDEX, m.indices) : null
-    this.meshes.set(m.meshId, { v, i, material: m.texId, count: m.indexCount || m.vertexCount, flags: m.flags })
+    if (m.op !== 1 || m.vertexCount === 0) {
+      if (old) {
+        this.meshBytes -= old.v.size + (old.i?.size ?? 0)
+        old.v.destroy()
+        old.i?.destroy()
+        this.meshes.delete(m.meshId)
+      }
+      return
+    }
+    const vLen = m.vertexCount * 36
+    const iLen = m.indexCount * 4
+    const count = m.indexCount || m.vertexCount
+    if (old) {
+      const vFit = old.v.size >= vLen && (old.v.size <= 65536 || old.v.size <= vLen * 4)
+      const iFit =
+        iLen === 0
+          ? !old.i
+          : Boolean(old.i && old.i.size >= iLen && (old.i.size <= 65536 || old.i.size <= iLen * 4))
+      if (vFit && iFit) {
+        this.device.queue.writeBuffer(old.v, 0, m.vertices, 0, vLen)
+        if (iLen > 0) this.device.queue.writeBuffer(old.i, 0, m.indices, 0, iLen)
+        old.material = m.texId
+        old.count = count
+        old.flags = m.flags
+        return
+      }
+      const oldBytes = old.v.size + (old.i?.size ?? 0)
+      let nextV = vFit ? old.v.size : vLen > old.v.size ? Math.min(Math.max(vLen, old.v.size * 2), vLen * 2) : vLen
+      let nextI = iFit
+        ? (old.i?.size ?? 0)
+        : iLen === 0
+          ? 0
+          : old.i && iLen > old.i.size
+            ? Math.min(Math.max(iLen, old.i.size * 2), iLen * 2)
+            : iLen
+      if (this.meshBytes - oldBytes + nextV + nextI > 96 * 1024 * 1024) {
+        nextV = vFit ? old.v.size : vLen
+        nextI = iFit ? (old.i?.size ?? 0) : iLen
+      }
+      const totalBytes = this.meshBytes - oldBytes + nextV + nextI
+      if (totalBytes > 96 * 1024 * 1024) throw Error('Geometry budget exceeded')
+      if (!vFit) {
+        old.v.destroy()
+        old.v = this.buffer(nextV, GPUBufferUsage.VERTEX, m.vertices, vLen)
+      } else {
+        this.device.queue.writeBuffer(old.v, 0, m.vertices, 0, vLen)
+      }
+      if (!iFit) {
+        old.i?.destroy()
+        old.i = iLen ? this.buffer(nextI, GPUBufferUsage.INDEX, m.indices, iLen) : null
+      } else if (iLen > 0) {
+        this.device.queue.writeBuffer(old.i, 0, m.indices, 0, iLen)
+      }
+      this.meshBytes = totalBytes
+      old.material = m.texId
+      old.count = count
+      old.flags = m.flags
+      return
+    }
+    if (this.meshBytes + vLen + iLen > 96 * 1024 * 1024) throw Error('Geometry budget exceeded')
+    this.meshBytes += vLen + iLen
+    const v = this.buffer(vLen, GPUBufferUsage.VERTEX, m.vertices, vLen)
+    const i = iLen ? this.buffer(iLen, GPUBufferUsage.INDEX, m.indices, iLen) : null
+    this.meshes.set(m.meshId, { v, i, material: m.texId, count, flags: m.flags })
   }
   chain(tex, pipeline) {
     const slices = Array.from({ length: tex.mipLevelCount }, (_, baseMipLevel) =>
@@ -301,6 +383,52 @@ class Studio {
       )
     this.world = lighting(mirror.createView())
     this.reflected = lighting(this.assets.get(0).texture.createView())
+    this.mirrorClear = false
+  }
+  batch(pass, pipeline, group, items, textured, fallbackGroup) {
+    const n = items.length
+    if (!n) return
+    pass.setPipeline(pipeline)
+    pass.setBindGroup(0, group)
+    const assets = this.assets
+    const isField = pipeline === this.field
+    let lastMat = -1,
+      lastMesh = null
+    for (let i = 0; i < n; ) {
+      const first = items[i]
+      const { mesh, material, k } = first
+      let end = i + 1
+      if (isField) {
+        while (end < n && (!textured || items[end].material === material) && items[end].k === k + (end - i)) end++
+        if (textured && lastMat !== material) {
+          pass.setBindGroup(1, assets.get(material)?.group ?? fallbackGroup)
+          lastMat = material
+        }
+        pass.draw(3, end - i, 0, k)
+        i = end
+        continue
+      }
+      while (
+        end < n &&
+        items[end].mesh === mesh &&
+        (!textured || items[end].material === material) &&
+        items[end].k === k + (end - i)
+      ) {
+        end++
+      }
+      if (textured && lastMat !== material) {
+        pass.setBindGroup(1, assets.get(material)?.group ?? fallbackGroup)
+        lastMat = material
+      }
+      if (mesh !== lastMesh) {
+        pass.setVertexBuffer(0, mesh.v)
+        if (mesh.i) pass.setIndexBuffer(mesh.i, 'uint32')
+        lastMesh = mesh
+      }
+      if (mesh.i) pass.drawIndexed(mesh.count, end - i, 0, 0, k)
+      else pass.draw(mesh.count, end - i, 0, k)
+      i = end
+    }
   }
   render(scene, buffer, count, w, h) {
     if (!scene.uniforms || !count || count > this.pool.length) return false
@@ -329,6 +457,10 @@ class Studio {
       drawU = this.drawU,
       pool = this.pool
     let elements = 0
+    let worldUnsorted = false,
+      mirrorUnsorted = false,
+      shadowUnsorted = false,
+      spotUnsorted = false
     for (let k = 0; k < count; k++) {
       const index = k * 20,
         id = u[index],
@@ -336,7 +468,7 @@ class Studio {
       if (!mesh) continue
       const flags = u[index + 1]
       if (flags & 1024) continue
-      elements += mesh.count * (1 + Number(!!(flags & 4096)) + Number(!!(flags & 8192)))
+      elements += mesh.count * (1 + ((flags >>> 12) & 1) + ((flags >>> 13) & 1))
       if (elements > 4000000) return false
       const mirrored = flags & 512
       if (mirrored && !this.mirrorSolid) return false
@@ -355,102 +487,101 @@ class Studio {
       drawU[dst + 21] = material
       drawU[dst + 22] = mirrored ? 1 : 0
       drawU[dst + 23] = pass
+      const key = (material << 12) | id
       const item = pool[k]
       item.mesh = mesh
       item.material = material
       item.id = id
       item.k = k
-      item.key = (material << 12) | id
+      item.key = key
       if (overlay) overlays.push(item)
       else if (alpha) mist.push(item)
-      else if (mirrored) (flags & 256 ? mirrorSky : mirror).push(item)
-      else if (flags & 256) sky.push(item)
+      else if (mirrored) {
+        if (flags & 256) mirrorSky.push(item)
+        else {
+          if (mirror.length && mirror[mirror.length - 1].key > key) mirrorUnsorted = true
+          mirror.push(item)
+        }
+      } else if (flags & 256) sky.push(item)
       else if (flags & 16384) {
         if (!this.field || fields.length >= 8) return false
         fields.push(item)
-      } else world.push(item)
-      if (flags & 4096) shadows.push(item)
-      if (flags & 8192) spotShadows.push(item)
+      } else {
+        if (world.length && world[world.length - 1].key > key) worldUnsorted = true
+        world.push(item)
+      }
+      if (flags & 4096) {
+        if (shadows.length && shadows[shadows.length - 1].key > key) shadowUnsorted = true
+        shadows.push(item)
+      }
+      if (flags & 8192) {
+        if (spotShadows.length && spotShadows[spotShadows.length - 1].key > key) spotUnsorted = true
+        spotShadows.push(item)
+      }
     }
     this.resize(...this.scale.update(performance.now(), w, h))
     this.globals.set(scene.viewProj)
     this.globals.set(scene.cameraPos, 16)
     this.globals[19] = this.w
-    const params = new Uint8Array(this.globals.buffer, 80)
-    params.fill(0)
-    params.set(scene.uniforms)
-    this.device.queue.writeBuffer(this.sceneBuffer, 0, this.globals)
-    world.sort(byKey)
-    mirror.sort(byKey)
-    shadows.sort(byKey)
-    spotShadows.sort(byKey)
+    const uLen = scene.uniforms.byteLength
+    const prevLen = this.lastUniformLen
+    this.params.set(scene.uniforms)
+    if (uLen < prevLen) this.params.fill(0, uLen, prevLen)
+    this.lastUniformLen = uLen
+    this.device.queue.writeBuffer(this.sceneBuffer, 0, this.globals.buffer, 0, 80 + Math.max(uLen, prevLen))
+    if (worldUnsorted) world.sort(byKey)
+    if (mirrorUnsorted) mirror.sort(byKey)
+    if (shadowUnsorted) shadows.sort(byKey)
+    if (spotUnsorted) spotShadows.sort(byKey)
     this.device.queue.writeBuffer(this.drawBuffer, 0, this.draws, 0, count * 96)
     const encoder = this.device.createCommandEncoder()
-    const assets = this.assets,
-      fallbackGroup = assets.get(0).group
-    const batch = (pass, pipeline, group, items, textured) => {
-      if (!items.length) return
-      pass.setPipeline(pipeline)
-      pass.setBindGroup(0, group)
-      let lastMat = -1,
-        lastMesh = null
-      for (let i = 0; i < items.length; i++) {
-        const { mesh, material, k } = items[i]
-        if (textured && lastMat !== material) {
-          pass.setBindGroup(1, (assets.get(material)?.group) ?? fallbackGroup)
-          lastMat = material
-        }
-        if (pipeline === this.field) {
-          pass.draw(3, 1, 0, k)
-          continue
-        }
-        if (mesh !== lastMesh) {
-          pass.setVertexBuffer(0, mesh.v)
-          if (mesh.i) pass.setIndexBuffer(mesh.i, 'uint32')
-          lastMesh = mesh
-        }
-        if (mesh.i) pass.drawIndexed(mesh.count, 1, 0, 0, k)
-        else pass.draw(mesh.count, 1, 0, k)
-      }
+    const fallbackGroup = this.assets.get(0).group
+    if (shadows.length || !this.shadowClear) {
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: zTarget(this.shadowView, 'store'),
+      })
+      this.batch(pass, this.depth, this.depthGroup, shadows, false, fallbackGroup)
+      pass.end()
+      this.shadowClear = shadows.length === 0
     }
-    let pass = encoder.beginRenderPass({
-      colorAttachments: [],
-      depthStencilAttachment: zTarget(this.shadowView, 'store'),
-    })
-    batch(pass, this.depth, this.depthGroup, shadows, false)
-    pass.end()
-    if (this.spot) {
-      pass = encoder.beginRenderPass({
+    if (this.spot && (spotShadows.length || !this.spotClear)) {
+      const pass = encoder.beginRenderPass({
         colorAttachments: [],
         depthStencilAttachment: zTarget(this.lampShadowView, 'store'),
       })
-      batch(pass, this.spot, this.spotGroup, spotShadows, false)
+      this.batch(pass, this.spot, this.spotGroup, spotShadows, false, fallbackGroup)
       pass.end()
+      this.spotClear = spotShadows.length === 0
     }
     if (this.mirrorSolid) {
-      pass = encoder.beginRenderPass({
-        colorAttachments: [colorTarget(this.mirror)],
-        depthStencilAttachment: zTarget(this.mirrorZ, 'discard'),
-      })
-      batch(pass, this.mirrorSolid, this.reflected, mirror, true)
-      batch(pass, this.mirrorSkyPipe, this.reflected, mirrorSky, true)
-      pass.end()
-      this.downsample(encoder, this.reflSteps)
+      const hasMirror = mirror.length > 0 || mirrorSky.length > 0
+      if (hasMirror || !this.mirrorClear) {
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [colorTarget(this.mirror)],
+          depthStencilAttachment: zTarget(this.mirrorZ, 'discard'),
+        })
+        this.batch(pass, this.mirrorSolid, this.reflected, mirror, true, fallbackGroup)
+        this.batch(pass, this.mirrorSkyPipe, this.reflected, mirrorSky, true, fallbackGroup)
+        pass.end()
+        this.downsample(encoder, this.reflSteps)
+        this.mirrorClear = !hasMirror
+      }
     }
-    pass = encoder.beginRenderPass({
+    const pass = encoder.beginRenderPass({
       colorAttachments: [colorTarget(this.color)],
       depthStencilAttachment: zTarget(this.z, 'discard'),
     })
     // Reserve [0, 0.02] depth for the first-person overlay so it stays in the same
     // render pass without flushing and reloading full-resolution HDR color.
     pass.setViewport(0, 0, this.w, this.h, 0.02, 1)
-    batch(pass, this.solid, this.world, world, true)
-    batch(pass, this.field, this.world, fields, true)
-    batch(pass, this.skyPipe, this.world, sky, true)
-    batch(pass, this.mist, this.world, mist, true)
+    this.batch(pass, this.solid, this.world, world, true, fallbackGroup)
+    this.batch(pass, this.field, this.world, fields, true, fallbackGroup)
+    this.batch(pass, this.skyPipe, this.world, sky, true, fallbackGroup)
+    this.batch(pass, this.mist, this.world, mist, true, fallbackGroup)
     if (overlays.length) {
       pass.setViewport(0, 0, this.w, this.h, 0, 0.02)
-      batch(pass, this.solid, this.world, overlays, true)
+      this.batch(pass, this.solid, this.world, overlays, true, fallbackGroup)
     }
     pass.end()
     this.screen(encoder, this.bright, this.glow, this.lightGroup)
@@ -527,7 +658,7 @@ class GameRenderer extends Original {
       if (!frame.scene?.uniforms) this.preview.style.display = 'none'
       try {
         for (const m of frame.meshOps) this.studio.mesh(m)
-        for (const t of frame.texOps) this.studio.image(t.texId, t)
+        if (frame.texOps.length) this.studio.images(frame.texOps)
       } catch (e) {
         this.fail(e)
       }

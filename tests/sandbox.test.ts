@@ -40,6 +40,7 @@ import {
   readScene,
   readTexOps,
   takePooledBuffer,
+  takeReusableBuffer,
   writeInput,
   writeNetIn,
   writeNetInSlab,
@@ -1966,6 +1967,18 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
       assert.deepEqual(pool, [mismatched])
       assert.equal(takePooledBuffer(pool, 32), mismatched)
       assert.equal(pool.length, 0)
+
+      // Capacity-bounded reusable pooling prefers exact match, reuses slightly larger buffers, and avoids huge waste.
+      const small = new ArrayBuffer(128)
+      const medium = new ArrayBuffer(256)
+      const huge = new ArrayBuffer(512 * 1024)
+      const reusePool: ArrayBuffer[] = [huge, medium, small]
+      assert.equal(takeReusableBuffer(reusePool, 128), small)
+      assert.equal(takeReusableBuffer(reusePool, 200), medium)
+      const fresh = takeReusableBuffer(reusePool, 1024)
+      assert.notEqual(fresh, huge)
+      assert.equal(fresh.byteLength, 1024)
+      assert.deepEqual(reusePool, [huge])
 
       // Indexed textures (TEX_NEAREST | TEX_INDEXED) transfer 1024-byte palette + w*h indices and reject mipmaps / non-nearest.
       assert.equal(INPUT_TEX_INDEXED, 128)

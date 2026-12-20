@@ -1,10 +1,11 @@
-use super::{Image, TEXT_ATLAS};
+use super::{Image, Samplers, TEXT_ATLAS};
 use crate::frame::Hud;
 use anyhow::{Result, ensure};
 use fontdue::{Font, Metrics};
 use std::collections::HashMap;
 
 const SIDE: u32 = 2048;
+const MAX_ASCII_PAGES: usize = 8;
 pub(super) const MAX_QUADS: usize = 32768;
 
 #[repr(C)]
@@ -40,11 +41,16 @@ struct Glyph {
     uv: [f32; 4],
 }
 
+struct AsciiPage {
+    size: u32,
+    baseline: f32,
+    glyphs: Box<[Option<Glyph>; 128]>,
+}
+
 pub(super) struct Atlas {
     font: Font,
     cache: HashMap<(char, u32), Glyph>,
-    ascii: [Option<Glyph>; 128],
-    ascii_size: u32,
+    ascii_pages: Vec<AsciiPage>,
     line: Vec<Glyph>,
     pub sheet: Image,
     x: u32,
@@ -56,34 +62,57 @@ impl Atlas {
     pub fn new(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
+        samplers: &Samplers,
         bytes: &[u8],
     ) -> Result<Self> {
         Ok(Self {
             font: Font::from_bytes(bytes, Default::default()).map_err(anyhow::Error::msg)?,
-            sheet: Image::glyph_mask(device, layout, SIDE),
+            sheet: Image::glyph_mask(device, layout, samplers, SIDE),
             line: Vec::new(),
             cache: HashMap::new(),
-            ascii: [None; 128],
-            ascii_size: 0,
+            ascii_pages: Vec::with_capacity(MAX_ASCII_PAGES),
             x: 0,
             y: 0,
             row: 0,
         })
     }
 
-    fn glyph(&mut self, queue: &wgpu::Queue, ch: char, size: u32) -> Result<Glyph> {
-        let ascii_index = (ch as u32) < 128;
-        if ascii_index {
-            if self.ascii_size != size {
-                self.ascii.fill(None);
-                self.ascii_size = size;
-            } else if let Some(g) = self.ascii[ch as usize] {
-                return Ok(g);
-            }
+    fn ascii_page_index(&mut self, size: u32) -> (usize, f32) {
+        if let Some(idx) = self.ascii_pages.iter().position(|p| p.size == size) {
+            return (idx, self.ascii_pages[idx].baseline);
+        }
+        let baseline = self
+            .font
+            .horizontal_line_metrics(size as f32)
+            .map_or(size as f32, |metrics| metrics.ascent);
+        if self.ascii_pages.len() < MAX_ASCII_PAGES {
+            let idx = self.ascii_pages.len();
+            self.ascii_pages.push(AsciiPage {
+                size,
+                baseline,
+                glyphs: Box::new([None; 128]),
+            });
+            return (idx, baseline);
+        }
+        self.ascii_pages.rotate_left(1);
+        let idx = self.ascii_pages.len() - 1;
+        let page = &mut self.ascii_pages[idx];
+        page.size = size;
+        page.baseline = baseline;
+        page.glyphs.fill(None);
+        (idx, baseline)
+    }
+
+    fn glyph(&mut self, queue: &wgpu::Queue, ch: char, size: u32, page_idx: usize) -> Result<Glyph> {
+        let code = ch as u32;
+        if code < 128
+            && let Some(g) = self.ascii_pages[page_idx].glyphs[code as usize]
+        {
+            return Ok(g);
         }
         if let Some(&g) = self.cache.get(&(ch, size)) {
-            if ascii_index {
-                self.ascii[ch as usize] = Some(g);
+            if code < 128 {
+                self.ascii_pages[page_idx].glyphs[code as usize] = Some(g);
             }
             return Ok(g);
         }
@@ -125,8 +154,8 @@ impl Atlas {
             uv: [self.x, self.y, self.x + w, self.y + h].map(|n| n as f32 / SIDE as f32),
         };
         self.cache.insert((ch, size), glyph);
-        if ascii_index {
-            self.ascii[ch as usize] = Some(glyph);
+        if code < 128 {
+            self.ascii_pages[page_idx].glyphs[code as usize] = Some(glyph);
         }
         self.x += w;
         self.row = self.row.max(h);
@@ -143,8 +172,7 @@ impl Atlas {
         // Never evict glyphs within a frame: earlier draw commands still refer to their UVs.
         if self.y > SIDE * 2 / 3 || self.cache.len() > 4096 {
             self.cache.clear();
-            self.ascii.fill(None);
-            self.ascii_size = 0;
+            self.ascii_pages.clear();
             self.x = 0;
             self.y = 0;
             self.row = 0;
@@ -174,13 +202,10 @@ impl Atlas {
                     ref text,
                 } => {
                     let px = (size.clamp(8., 96.) * scale).round().clamp(1., 192.) as u32;
-                    let baseline = self
-                        .font
-                        .horizontal_line_metrics(px as f32)
-                        .map_or(px as f32, |metrics| metrics.ascent);
+                    let (page_idx, baseline) = self.ascii_page_index(px);
                     glyphs.clear();
                     for ch in text.chars() {
-                        glyphs.push(self.glyph(queue, ch, px)?);
+                        glyphs.push(self.glyph(queue, ch, px, page_idx)?);
                     }
                     let width: f32 = glyphs.iter().map(|g| g.metrics.advance_width).sum();
                     // Peer-name HUD labels (`flags >> 2 != 0`) fit within 9x font size per wasm-v1.

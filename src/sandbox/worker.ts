@@ -17,7 +17,7 @@ import {
   readPcm,
   readScene,
   readTexOps,
-  takePooledBuffer,
+  takeReusableBuffer,
   writeInput,
   writeIoInSlab,
   writeNetInSlab,
@@ -66,7 +66,9 @@ let credit = MAX_STEP_CREDIT_MS
 let cachedMemBuf: ArrayBuffer | undefined
 let cachedMemView: DataView | undefined
 let cachedMemBytes: Uint8Array | undefined
-const MAX_POOL_BUFFERS = 6
+const MAX_POOL_BUFFERS = 16
+const MAX_POOL_BYTES = 12 * 1024 * 1024
+const MAX_SINGLE_POOL_BUFFER = 8 * 1024 * 1024
 const bufferPool: ArrayBuffer[] = []
 
 function memView() {
@@ -145,11 +147,18 @@ async function handleDeliverAsset(req: DeliverAssetRequest) {
 function handleStep(req: StepRequest) {
   if (!exportsObj) throw Error('Not initialized')
   if (req.recycle?.length) {
+    let totalBytes = 0
+    for (let i = 0; i < bufferPool.length; i++) totalBytes += bufferPool[i].byteLength
     for (let i = 0; i < req.recycle.length; i++) {
       const buf = req.recycle[i]
-      if (buf instanceof ArrayBuffer && buf.byteLength > 0) {
-        if (bufferPool.length >= MAX_POOL_BUFFERS) bufferPool.shift()
+      const len = buf instanceof ArrayBuffer ? buf.byteLength : 0
+      if (len > 0 && len <= MAX_SINGLE_POOL_BUFFER) {
+        while (bufferPool.length > 0 && (bufferPool.length >= MAX_POOL_BUFFERS || totalBytes + len > MAX_POOL_BYTES)) {
+          const evicted = bufferPool.shift()!
+          totalBytes -= evicted.byteLength
+        }
         bufferPool.push(buf)
+        totalBytes += len
       }
     }
   }
@@ -191,7 +200,7 @@ function handleStep(req: StepRequest) {
   header = readHeader(view, headerBase)
 
   const transfer: Transferable[] = []
-  const meshOps = readMeshOps(view, bytes, header.meshOpsPtr, header.meshOpsLen, transfer)
+  const meshOps = readMeshOps(view, bytes, header.meshOpsPtr, header.meshOpsLen, transfer, bufferPool)
   const texOps = readTexOps(view, bytes, header.texOpsPtr, header.texOpsLen, transfer, bufferPool)
   const netOut =
     header.netOutCap > 0
@@ -214,14 +223,14 @@ function handleStep(req: StepRequest) {
   let audioCues: FramePacket['audioCues'] = []
 
   if (stepFlags & STEP_RENDER) {
-    scene = readScene(view, header.scenePtr)
+    scene = readScene(view, header.scenePtr, transfer, bufferPool)
     drawsCount = header.drawsCount
     if (drawsCount > MAX_DRAWS) throw Error('Draw count exceeded limit')
     if (drawsCount > 0) {
       const byteLen = drawsCount * DRAW_BYTES
       checkSlice(view.byteLength, header.drawsPtr, byteLen, 4)
-      draws = takePooledBuffer(bufferPool, byteLen)
-      new Uint8Array(draws).set(bytes.subarray(header.drawsPtr, header.drawsPtr + byteLen))
+      draws = takeReusableBuffer(bufferPool, byteLen)
+      new Uint8Array(draws, 0, byteLen).set(bytes.subarray(header.drawsPtr, header.drawsPtr + byteLen))
       transfer.push(draws)
     }
     hudOps = readHudOps(view, bytes, header.hudPtr, header.hudLen)

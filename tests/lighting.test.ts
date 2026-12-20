@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { gameShaders } from '../src/sandbox/lighting.ts'
-import { readScene } from '../src/sandbox/abi.ts'
+import { DRAW_BYTES, MESH_OP_UPLOAD, TEX_MIPMAP, VERTEX_BYTES, readScene } from '../src/sandbox/abi.ts'
 import { RenderScale } from '../src/sandbox/gpu/scale.ts'
+import { gameRenderer } from '../src/sandbox/gpu/render.js'
 
 const body = 'fn light() { for(var i=0u;i<8u;i++){let x=i;} }'
 function pack(world = body, lens = body) {
@@ -77,4 +78,255 @@ test('lighting reduces resolution after sustained slow frames and recovers gradu
   assert.deepEqual(tick(16), [800, 480])
   for (let i = 0; i < 8; i++) window(16)
   assert.deepEqual(tick(16), [1000, 600])
+})
+
+test('readScene pools and transfers shader uniforms when pool and transfer list are supplied', () => {
+  const bytes = new Uint8Array(180)
+  const view = new DataView(bytes.buffer, 4)
+  view.setUint32(76, 256, true)
+  view.setUint32(120, 128, true)
+  view.setUint32(124, 32, true)
+  bytes[132] = 77
+  const pooled = new ArrayBuffer(32)
+  const pool = [pooled]
+  const transfer: Transferable[] = []
+  const scene = readScene(view, 0, transfer, pool)
+  assert.equal(scene.uniforms?.buffer, pooled)
+  assert.equal(scene.uniforms?.[0], 77)
+  assert.deepEqual(transfer, [pooled])
+  assert.equal(pool.length, 0)
+})
+
+test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces instances and skips clean empty passes', async () => {
+  const stats = {
+    createBuffer: 0,
+    destroyBuffer: 0,
+    createTexture: 0,
+    createEncoder: 0,
+    submit: 0,
+    passes: 0,
+    drawIndexedCalls: [] as Array<{ count: number; instances: number; firstInstance: number }>,
+  }
+  const fakeDevice = {
+    features: new Set(['rg11b10ufloat-renderable']),
+    lost: new Promise(() => {}),
+    pushErrorScope() {},
+    popErrorScope: async () => null,
+    destroy() {},
+    createSampler: () => ({}),
+    createShaderModule: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBuffer: ({ size }: { size: number }) => {
+      stats.createBuffer++
+      return { size, destroy: () => { stats.destroyBuffer++ } }
+    },
+    createTexture: ({ size, mipLevelCount = 1 }: { size: [number, number]; mipLevelCount?: number }) => {
+      stats.createTexture++
+      return {
+        width: size[0],
+        height: size[1],
+        mipLevelCount,
+        createView: () => ({}),
+        destroy() {},
+      }
+    },
+    createBindGroup: () => ({}),
+    createCommandEncoder: () => {
+      stats.createEncoder++
+      return {
+        beginRenderPass: () => {
+          stats.passes++
+          return {
+            setPipeline() {},
+            setBindGroup() {},
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            setViewport() {},
+            draw() {},
+            drawIndexed(count: number, instances: number, _fi: number, _bv: number, firstInstance: number) {
+              stats.drawIndexedCalls.push({ count, instances, firstInstance })
+            },
+            end() {},
+          }
+        },
+        finish: () => ({}),
+      }
+    },
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      copyExternalImageToTexture() {},
+      submit() { stats.submit++ },
+    },
+  }
+  const fakeGl = {
+    canvas: { width: 640, height: 360, style: { imageRendering: '' } },
+    ARRAY_BUFFER: 1, ELEMENT_ARRAY_BUFFER: 2, STATIC_DRAW: 3, DYNAMIC_DRAW: 4,
+    VERTEX_SHADER: 5, FRAGMENT_SHADER: 6, COMPILE_STATUS: 7, LINK_STATUS: 8,
+    TEXTURE0: 9, TEXTURE1: 10, TEXTURE_2D: 11, RGBA: 12, RGBA8: 13, R8: 14, RED: 15,
+    UNSIGNED_BYTE: 16, UNSIGNED_INT: 17, FLOAT: 18, UNPACK_ALIGNMENT: 19,
+    TEXTURE_WRAP_S: 20, TEXTURE_WRAP_T: 21, TEXTURE_MIN_FILTER: 22, TEXTURE_MAG_FILTER: 23,
+    REPEAT: 24, CLAMP_TO_EDGE: 25, NEAREST: 26, LINEAR: 27,
+    NEAREST_MIPMAP_LINEAR: 28, LINEAR_MIPMAP_LINEAR: 29,
+    COLOR_BUFFER_BIT: 30, DEPTH_BUFFER_BIT: 31, DEPTH_TEST: 32, CULL_FACE: 33,
+    BLEND: 34, BACK: 35, SRC_ALPHA: 36, ONE_MINUS_SRC_ALPHA: 37, TRIANGLES: 38, LINES: 39,
+    createShader: () => ({}), shaderSource() {}, compileShader() {}, getShaderParameter: () => true,
+    createProgram: () => ({}), attachShader() {}, linkProgram() {}, deleteShader() {},
+    getProgramParameter: () => true, getUniformLocation: () => ({}), useProgram() {},
+    uniform1i() {}, uniform2f() {}, uniform3f() {}, uniform3fv() {}, uniform4f() {}, uniform4fv() {},
+    uniformMatrix4fv() {}, createVertexArray: () => ({}), bindVertexArray() {}, deleteVertexArray() {},
+    createBuffer: () => ({}), bindBuffer() {}, deleteBuffer() {}, bufferData() {}, bufferSubData() {},
+    enableVertexAttribArray() {}, vertexAttribPointer() {}, createTexture: () => ({}), deleteTexture() {},
+    activeTexture() {}, bindTexture() {}, pixelStorei() {}, texStorage2D() {}, texSubImage2D() {},
+    texImage2D() {}, texParameteri() {}, generateMipmap() {}, viewport() {}, clearColor() {},
+    depthMask() {}, clear() {}, disable() {}, enable() {}, cullFace() {}, blendFunc() {},
+    drawArrays() {}, drawElements() {}, flush() {}, deleteProgram() {},
+  }
+  const fakePreview = {
+    width: 0, height: 0, dataset: {} as Record<string, string>, style: { cssText: '', display: '' },
+    getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
+    remove() {},
+  }
+  const fakeGlCanvas = {
+    width: 640, height: 360, style: { imageRendering: '' },
+    getContext: () => fakeGl, after() {},
+  } as unknown as HTMLCanvasElement
+  const fakeHudCanvas = {
+    width: 640, height: 360, style: { display: '' },
+    getContext: () => ({
+      canvas: { width: 640, height: 360, style: { display: '' } },
+      fillText() {}, clearRect() {}, setTransform() {}, fillRect() {}, drawImage() {},
+    }),
+  } as unknown as HTMLCanvasElement
+
+  const saved = {
+    WebGL2RenderingContext: (globalThis as Record<string, unknown>).WebGL2RenderingContext,
+    GPUBufferUsage: (globalThis as Record<string, unknown>).GPUBufferUsage,
+    GPUTextureUsage: (globalThis as Record<string, unknown>).GPUTextureUsage,
+    GPUShaderStage: (globalThis as Record<string, unknown>).GPUShaderStage,
+    matchMedia: (globalThis as Record<string, unknown>).matchMedia,
+    window: (globalThis as Record<string, unknown>).window,
+    document: (globalThis as Record<string, unknown>).document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  }
+  ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = function () {}
+  ;(globalThis as Record<string, unknown>).GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, VERTEX: 4, INDEX: 8, COPY_DST: 16 }
+  ;(globalThis as Record<string, unknown>).GPUTextureUsage = { RENDER_ATTACHMENT: 1, TEXTURE_BINDING: 2, COPY_DST: 4 }
+  ;(globalThis as Record<string, unknown>).GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 }
+  ;(globalThis as Record<string, unknown>).matchMedia = () => ({ matches: false })
+  ;(globalThis as Record<string, unknown>).window = { addEventListener() {}, removeEventListener() {} }
+  ;(globalThis as Record<string, unknown>).document = { hidden: false, pointerLockElement: null, createElement: () => fakePreview }
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      gpu: {
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+        requestAdapter: async () => ({
+          features: new Set(['rg11b10ufloat-renderable']),
+          requestDevice: async () => fakeDevice,
+        }),
+      },
+    },
+  })
+  try {
+    const Cls = gameRenderer({ world: '', lens: '', reflection: true, localShadow: true, field: false })
+    const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
+    await renderer.ready
+
+    const draws = new ArrayBuffer(4 * DRAW_BYTES)
+    const u = new Uint32Array(draws)
+    for (let i = 0; i < 4; i++) {
+      u[i * 20 + 0] = 1
+      u[i * 20 + 1] = 0
+      u[i * 20 + 2] = 0xffffffff
+      u[i * 20 + 3] = 1
+    }
+    const baseScene = {
+      viewProj: new Float32Array(16),
+      cameraPos: [0, 0, 0] as [number, number, number],
+      flags: 256,
+      uniforms: new Uint8Array(64),
+      sunDir: [0, 1, 0] as [number, number, number],
+      fogNear: 10, fogFar: 100,
+      skyTop: 0xffffffff, skyHorizon: 0xffffffff, fogColor: 0xffffffff, sunColor: 0xffffffff, ambientColor: 0xffffffff,
+    }
+    // Frame 0: upload mesh 1 + two mipmapped textures + one non-mipmapped texture.
+    const tex0Before = stats.createTexture
+    const enc0Before = stats.createEncoder
+    const buf0Before = stats.createBuffer
+    const rec0 = renderer.render(
+      {
+        stepFlags: 1,
+        scene: { ...baseScene, uniforms: new Uint8Array(64) },
+        draws: draws.slice(0),
+        drawsCount: 4,
+        meshOps: [{
+          op: MESH_OP_UPLOAD, meshId: 1, texId: 1, flags: 0,
+          vertices: new ArrayBuffer(12 * VERTEX_BYTES), vertexCount: 12,
+          indices: new ArrayBuffer(18 * 4), indexCount: 18,
+        }],
+        texOps: [
+          { texId: 1, width: 16, height: 16, flags: TEX_MIPMAP, rgba: new ArrayBuffer(16 * 16 * 4) },
+          { texId: 2, width: 16, height: 16, flags: TEX_MIPMAP, rgba: new ArrayBuffer(16 * 16 * 4) },
+          { texId: 3, width: 32, height: 16, flags: 0, rgba: new ArrayBuffer(32 * 16 * 4) },
+        ],
+        hudOps: [],
+        audioCues: [],
+      },
+      640, 360, 1,
+    )
+    assert.equal(stats.createBuffer - buf0Before, 2, 'initial mesh allocates 1 VBO + 1 IBO')
+    // 3 texOps + 5 render targets created on first resize = 8 textures, and all mipmap downsamples share 1 encoder (+1 frame encoder = 2)
+    assert.equal(stats.createTexture - tex0Before, 8)
+    assert.equal(stats.createEncoder - enc0Before, 2, 'mipmapped texOps share one encoder')
+    assert.deepEqual(stats.drawIndexedCalls, [{ count: 18, instances: 4, firstInstance: 0 }], 'contiguous instances coalesce')
+    assert.ok(rec0.length >= 4, 'draws, uniforms, vertex and index buffers are recycled')
+
+    // Frame 1: update mesh 1 with smaller size + update non-mipmapped tex 3 -> zero new GPUBuffers/GPUTextures and fewer passes (empty shadow/spot/mirror skipped).
+    const passesFrame0 = stats.passes
+    stats.passes = 0
+    stats.drawIndexedCalls.length = 0
+    const buf1Before = stats.createBuffer
+    const destroy1Before = stats.destroyBuffer
+    const tex1Before = stats.createTexture
+    const enc1Before = stats.createEncoder
+    renderer.render(
+      {
+        stepFlags: 1,
+        scene: { ...baseScene, uniforms: new Uint8Array(64) },
+        draws: draws.slice(0),
+        drawsCount: 4,
+        meshOps: [{
+          op: MESH_OP_UPLOAD, meshId: 1, texId: 1, flags: 0,
+          vertices: new ArrayBuffer(10 * VERTEX_BYTES), vertexCount: 10,
+          indices: new ArrayBuffer(12 * 4), indexCount: 12,
+        }],
+        texOps: [
+          { texId: 3, width: 32, height: 16, flags: 0, rgba: new ArrayBuffer(32 * 16 * 4) },
+        ],
+        hudOps: [],
+        audioCues: [],
+      },
+      640, 360, 1,
+    )
+    assert.equal(stats.createBuffer, buf1Before, 'dynamic mesh update reuses existing GPUBuffers')
+    assert.equal(stats.destroyBuffer, destroy1Before, 'dynamic mesh update destroys no GPUBuffers')
+    assert.equal(stats.createTexture, tex1Before, 'non-mipmapped texture update reuses existing GPUTexture')
+    assert.equal(stats.createEncoder - enc1Before, 1, 'non-mipmapped texture update creates no extra command encoder')
+    assert.ok(stats.passes < passesFrame0, 'clean empty shadow/spot/mirror passes are skipped on subsequent frames')
+    assert.deepEqual(stats.drawIndexedCalls, [{ count: 12, instances: 4, firstInstance: 0 }])
+    renderer.dispose()
+  } finally {
+    ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
+    ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage
+    ;(globalThis as Record<string, unknown>).GPUTextureUsage = saved.GPUTextureUsage
+    ;(globalThis as Record<string, unknown>).GPUShaderStage = saved.GPUShaderStage
+    ;(globalThis as Record<string, unknown>).matchMedia = saved.matchMedia
+    ;(globalThis as Record<string, unknown>).window = saved.window
+    ;(globalThis as Record<string, unknown>).document = saved.document
+    if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+  }
 })

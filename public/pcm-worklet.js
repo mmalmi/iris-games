@@ -28,33 +28,40 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
       }
       const buf = data.buf
       const rate = data.rate | 0
-      if (!buf || rate < 8000 || rate > 48000) return
+      if (!buf) return
+      if (rate < 8000 || rate > 48000) {
+        if (buf instanceof ArrayBuffer && buf.byteLength > 0) this.port.postMessage({ recycle: buf }, [buf])
+        return
+      }
       if (rate !== this.inRate) {
         this.inRate = rate
         this.frac = 0
       }
       const pcm = new Int16Array(buf)
       const frames = pcm.length >> 1
-      if (frames <= 0) return
+      if (frames > 0) {
+        // Bound latency: keep at most ~180 ms queued so audio never drifts behind video.
+        const maxQueued = Math.min(RING_SIZE - 256, Math.max(2048, Math.round(this.inRate * 0.18)))
+        const queued = this.writePos - this.readPos
+        if (queued + frames > maxQueued) {
+          const drop = queued + frames - Math.round(this.inRate * 0.05)
+          if (drop > 0) this.readPos = Math.min(this.writePos, this.readPos + drop)
+        }
 
-      // Bound latency: keep at most ~180 ms queued so audio never drifts behind video.
-      const maxQueued = Math.min(RING_SIZE - 256, Math.max(2048, Math.round(this.inRate * 0.18)))
-      const queued = this.writePos - this.readPos
-      if (queued + frames > maxQueued) {
-        const drop = queued + frames - Math.round(this.inRate * 0.05)
-        if (drop > 0) this.readPos = Math.min(this.writePos, this.readPos + drop)
+        const ringL = this.ringL
+        const ringR = this.ringR
+        let w = this.writePos
+        for (let i = 0; i < frames; i++) {
+          const idx = w & RING_MASK
+          ringL[idx] = pcm[i * 2] * SCALE
+          ringR[idx] = pcm[i * 2 + 1] * SCALE
+          w++
+        }
+        this.writePos = w
       }
-
-      const ringL = this.ringL
-      const ringR = this.ringR
-      let w = this.writePos
-      for (let i = 0; i < frames; i++) {
-        const idx = w & RING_MASK
-        ringL[idx] = pcm[i * 2] * SCALE
-        ringR[idx] = pcm[i * 2 + 1] * SCALE
-        w++
+      if (buf instanceof ArrayBuffer && buf.byteLength > 0) {
+        this.port.postMessage({ recycle: buf }, [buf])
       }
-      this.writePos = w
     }
   }
 
