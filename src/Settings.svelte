@@ -123,11 +123,12 @@
   const showOverlayHintEnabled = $derived($gamePersonal.settings.showOverlayHint)
   const showActivityEnabled = $derived($gamePersonal.settings.showActivity)
   const mouseSensitivity = $derived($gamePersonal.settings.mouseSensitivity)
-  let permissionEntries = $state<GamePermissionEntry[]>(listGamePermissions())
+  let permissionEntries = $state<GamePermissionEntry[]>([])
+  $effect(() => { permissionEntries = listGamePermissions(undefined, viewer) })
   let extraStorageByGame = $state<Map<string, GameStorageUsage>>(new Map())
 
   async function refreshGamePermissions() {
-    permissionEntries = listGamePermissions()
+    permissionEntries = listGamePermissions(undefined, viewer)
     try {
       extraStorageByGame = await getSharedGameExtraStorage().listUsage()
     } catch {
@@ -143,6 +144,7 @@
         byId.set(gameId, {
           gameId,
           title: 'Game',
+          decisions: {},
           networking: false,
           storageRead: false,
           storageWrite: false,
@@ -474,7 +476,7 @@
   }
 
   function handleToggleGamePermission(entry: GamePermissionEntry, kind: PermissionKind) {
-    setGamePermission(entry.gameId, kind, !entry[kind], entry.title)
+    setGamePermission(entry.gameId, kind, !entry[kind], entry.title, undefined, viewer)
     void refreshGamePermissions()
   }
 
@@ -484,7 +486,7 @@
   }
 
   async function handleResetGamePermissions(gameId: string) {
-    removeGamePermissions(gameId)
+    removeGamePermissions(gameId, undefined, viewer)
     await refreshGamePermissions()
   }
 
@@ -910,14 +912,14 @@
     <SettingsGroup title="Game permissions">
       <SettingsGroupItem isLast={permissionRows.length === 0}>
         <div class="row-copy">
-          <strong>Storage and networking</strong>
+          <strong>Remembered decisions</strong>
           <span class="sub">
-            Games can always load their own game files. Networking, reading external storage, and writing extra storage stay off until you allow them.
+            Change what each game can access on this device. Reset to ask again.
           </span>
         </div>
         {#if permissionRows.length === 0}
           <p class="presence-status" data-testid="settings-permissions-empty">
-            No games have extra permissions turned on yet.
+            No decisions saved yet.
           </p>
         {/if}
       </SettingsGroupItem>
@@ -940,6 +942,11 @@
                   aria-pressed={entry.networking}
                   onclick={() => handleToggleGamePermission(entry, 'networking')}
                 >Networking</button>
+                <button
+                  type="button"
+                  aria-pressed={!!entry.socialGraph}
+                  onclick={() => handleToggleGamePermission(entry, 'socialGraph')}
+                >Social graph</button>
                 <button
                   type="button"
                   aria-pressed={entry.storageRead}

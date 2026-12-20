@@ -82,7 +82,7 @@ impl Loader {
     }
 }
 
-async fn open(root: PathBuf, author: Option<PublicKey>) -> Result<Reader> {
+pub(super) async fn open(root: PathBuf, author: Option<PublicKey>) -> Result<Reader> {
     let prefs = Preferences::load(&root)?;
     let reader = Reader::open(&root.join("Discovery"), !prefs.disable_peers).await?;
     if let Some(key) = author {

@@ -140,9 +140,9 @@ The host treats block contents as opaque. The game must enumerate dependencies e
 
 ### Social graph
 
-Request op 9 from a player action. The web player asks for access and provides a **Social graph** switch under **Permissions**. Desktop players can enable **Share social graph** in the overlay. Access lasts for this play session. Poll op 5 bit 3 while displaying the graph. Discard all pages and derived data on revocation or failure. Denial returns 2, invalid arguments 3, insufficient space 4 and unavailable data 1. Older players may reject paged reads.
+Request op 9 from a player action. The web player asks for access and provides a **Social graph** switch under **Permissions**. Desktop players can enable **Share social graph** in the overlay. In a web prompt, **Remember my decision** saves Allow or Deny for this game and account on this device. Leaving it unchecked applies the choice only to the current session. Use **Ask again** in Permissions to clear a decision. Poll op 5 bit 3 while displaying the graph. Discard all pages and derived data on revocation or failure. Denial returns 2, invalid arguments 3, insufficient space 4 and unavailable data 1. Older players may reject paged reads.
 
-The snapshot includes the root and public follow connections throughout the local graph, including incoming and indirect links. Muted and overmuted profiles are excluded. It contains no mute lists, messages, raw events or credentials. The game cannot specify lookup keys, relays or network addresses. Network and storage permissions are separate.
+The snapshot includes the root and public follow connections throughout the local graph, including incoming and indirect links. Muted and overmuted profiles are excluded. It contains no mute lists, messages, raw events or credentials. The game cannot specify relays or network addresses. Network and storage permissions are separate.
 
 Send zero flags and one little-endian `u32` byte offset, starting at zero. Reserve 245,772 bytes for the inbox. Read one 240 KiB page at a time, incrementing the offset by 245,760 until you have the exact byte count from the first page. Only the last page can be shorter. Records may cross page boundaries. Start again at zero to request a fresh snapshot.
 
@@ -153,6 +153,12 @@ The version 2 format uses little-endian integers and no internal padding.
 - Validate counts, lengths, indices and request IDs before use. Reject self-links and trailing bytes. Snapshot limits apply to the entire graph, not to each page.
 
 For compatibility, an empty op 9 payload still requests the legacy version 1 preview. Its one-byte indices cannot represent the full graph.
+
+### Public Nostr profiles
+
+After reading a graph, use op 11 to look up public kind 0 names for visible people. Send zero flags and 1–16 consecutive 32-byte public keys from the shared snapshot. The host checks membership before making any request. Missing permission returns 2, unknown keys return 1, and invalid lengths or flags return 3. No signing, publishing or arbitrary queries are available.
+
+Success starts with bytes `[1, count]`. For each key in request order, read either a single byte `255` (pending), or two length-prefixed UTF-8 fields, `display_name` then `name`. Each length is one byte from 0 to 48. Empty fields mean unavailable. Keep the snapshot label as a fallback. Poll pending keys in batches, allowing at least half a second between requests. The host limits new lookups to 512 keys per snapshot. Stop and discard names on revocation.
 
 ### Item picker
 

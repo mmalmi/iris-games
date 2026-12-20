@@ -16,8 +16,13 @@
   export let onToggle: (kind: PermissionKind, allowed: boolean) => void
   export let onClearStorage: () => void | Promise<void>
   export let onClose: () => void
-  export let onResolvePrompt: (allowed: boolean) => void
+  export let remembered: Partial<GamePermissions>
+  export let onForget: (kind: PermissionKind) => void
+  export let onResolvePrompt: (allowed: boolean, remember?: boolean) => void
 
+  let remember = false
+  $: resetChoice(promptKind)
+  function resetChoice(_kind: PermissionKind | null) { remember = false }
   let clearing = false
   let dialogEl: HTMLDialogElement | undefined
   let promptDialogEl: HTMLDialogElement | undefined
@@ -103,6 +108,11 @@
             <span class="slider" aria-hidden="true"></span>
           </span>
         </label>
+        {#if remembered[kind] !== undefined}
+          <button type="button" class="ghost-btn forget" aria-label={`Forget ${copy.label} decision`} onclick={() => onForget(kind)}>
+            {remembered[kind] ? 'Allowed' : 'Denied'} · Ask again
+          </button>
+        {/if}
       {/each}
     </div>
 
@@ -146,22 +156,26 @@
         <h3 dir="auto">{copy.promptTitle(gameTitle)}</h3>
       </div>
       <p class="prompt-body">{copy.promptBody(gameTitle)}</p>
+      <label class="remember">
+        <input type="checkbox" data-testid="permission-remember" bind:checked={remember} />
+        Remember my decision
+      </label>
       <div class="prompt-actions">
         <button
           type="button"
           class="ghost-btn"
           data-testid="permission-deny"
-          onclick={() => onResolvePrompt(false)}
+          onclick={() => onResolvePrompt(false, remember)}
         >
-          Don’t allow
+          Deny
         </button>
         <button
           type="button"
           class="primary-btn"
           data-testid="permission-allow"
-          onclick={() => onResolvePrompt(true)}
+          onclick={() => onResolvePrompt(true, remember)}
         >
-          {copy.allowLabel}
+          Allow
         </button>
       </div>
     </div>
@@ -169,6 +183,10 @@
 </dialog>
 
 <style>
+  .remember { display: flex; align-items: center; gap: 9px; font-size: 14px; cursor: pointer; }
+  .remember input { width: 17px; height: 17px; margin: 0; accent-color: #82bfff; }
+  .forget { align-self: flex-end; font-size: 12px; }
+
   .perm-dialog {
     padding: 0;
     border: 0;
@@ -177,7 +195,9 @@
     color: #f3f5fa;
     max-width: min(440px, calc(100vw - 24px));
     width: 100%;
-    overflow: visible;
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+    border-radius: 14px;
   }
 
   .perm-dialog::backdrop {

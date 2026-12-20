@@ -24,6 +24,7 @@ use std::{
 #[cfg(test)]
 mod lan_test;
 mod lazy;
+mod profiles;
 mod roots;
 
 const IO_OP_PKG_LOAD: u16 = 1;
@@ -35,6 +36,7 @@ const IO_OP_RETAIN: u16 = 6;
 const IO_OP_RELEASE: u16 = 7;
 const IO_OP_RESOLVE: u16 = 8;
 const IO_OP_SOCIAL_GRAPH: u16 = 9;
+const IO_OP_NOSTR_PROFILES: u16 = 11;
 
 const IO_STATUS_OK: u16 = 0;
 const IO_STATUS_NOT_FOUND: u16 = 1;
@@ -153,6 +155,7 @@ pub struct Player {
     permissions: GamePermissions,
     pub social_graph_requested: bool,
     social_graph: Option<crate::social::GameSocialSnapshot>,
+    profiles: profiles::Profiles,
     engine: Option<Runtime>,
     save_path: PathBuf,
     network: Option<Session>,
@@ -342,6 +345,7 @@ impl Player {
             storage_write_sink: None,
             social_graph_requested: false,
             social_graph: None,
+            profiles: profiles::Profiles::default(),
             permissions,
             engine: None,
             save_path,
@@ -539,6 +543,7 @@ impl Player {
     }
 
     pub fn toggle_social_graph(&mut self, account: Option<&str>) -> bool {
+        self.profiles = profiles::Profiles::default();
         if self.social_graph.take().is_none() {
             self.social_graph = crate::social::game_social_snapshot(account);
         }
@@ -587,6 +592,27 @@ impl Player {
                 continue;
             }
             match op {
+                IO_OP_NOSTR_PROFILES => {
+                    let (status, data) = if flags != [0, 0] || !(32..=512).contains(&len) || len % 32 != 0 {
+                        (IO_STATUS_INVALID, Vec::new())
+                    } else if let Some(snapshot) = &self.social_graph {
+                        let keys: Vec<_> = payload.chunks_exact(32)
+                            .map(|k| PublicKey::from_byte_array(k.try_into().unwrap())).collect();
+                        if keys.iter().all(|k| snapshot.members.contains(k)) {
+                            let bytes = self.profiles.read(self.lazy_assets.root.as_deref(), &keys);
+                            if responses.len() + 12 + bytes.len().next_multiple_of(4) <= cap {
+                                (IO_STATUS_OK, bytes)
+                            } else {
+                                (IO_STATUS_QUOTA, Vec::new())
+                            }
+                        } else {
+                            (IO_STATUS_NOT_FOUND, Vec::new())
+                        }
+                    } else {
+                        (IO_STATUS_DENIED, Vec::new())
+                    };
+                    push_io_response(&mut responses, cap, req_id, status, op, &data);
+                }
                 IO_OP_SOCIAL_GRAPH => {
                     const PAGE: usize = 240 * 1024;
                     let offset = if len == 4 {

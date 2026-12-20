@@ -5,6 +5,8 @@ import {
   IO_OP_PKG_READ,
   IO_OP_STATUS,
   IO_OP_SOCIAL_GRAPH,
+  IO_PERM_SOCIAL_GRAPH,
+  IO_OP_NOSTR_PROFILES,
   IO_OP_PICK_MODEL,
   IO_OP_RETAIN,
   IO_OP_RELEASE,
@@ -55,6 +57,7 @@ export interface SandboxHostIoOptions {
   requestPermission: (kind: PermissionKind) => Promise<boolean>
   deliverAsset: (slot: number, bytes: Uint8Array) => Promise<boolean>
   pickModel?: () => Promise<Uint8Array | undefined>
+  nostrProfiles?: (keys: string[]) => Uint8Array | undefined
   socialGraph?: (legacy: boolean, start: boolean) => Promise<Uint8Array | undefined>
   externalRead?: ExternalBlobReader
   extraStorage?: GameExtraStorage
@@ -98,6 +101,8 @@ export class SandboxHostIo {
   private readonly loadedLazySlots = new Set<number>()
   private readonly abort = new AbortController()
   private inFlight = 0
+  private graphEpoch = 0
+  private graphRevoked = false
   private graphPending = false
   private disposed = false
   private stats: HostIoStats
@@ -152,6 +157,20 @@ export class SandboxHostIo {
     this.responses.push(res)
   }
 
+  revokeSocialGraph() {
+    this.graphEpoch++
+    // A new account can also have a remembered grant. Signal loss of the
+    // previous snapshot before reporting that grant to a running guest.
+    this.graphRevoked = true
+    for (const res of this.responses) {
+      if (res.op === IO_OP_STATUS && res.payload) res.payload[0] &= ~IO_PERM_SOCIAL_GRAPH
+      if (res.op === IO_OP_SOCIAL_GRAPH || res.op === IO_OP_NOSTR_PROFILES) {
+        res.status = IO_STATUS_DENIED
+        delete res.payload
+      }
+    }
+  }
+
   drainIoIn(maxBytes: number): ArrayBuffer | undefined {
     if (this.responses.length === 0 || maxBytes < 12) return undefined
     for (const response of this.responses) {
@@ -159,7 +178,7 @@ export class SandboxHostIo {
         response.status = IO_STATUS_QUOTA
         delete response.payload
       }
-      if (response.op !== IO_OP_SOCIAL_GRAPH || response.status !== IO_STATUS_OK) continue
+      if ((response.op !== IO_OP_SOCIAL_GRAPH && response.op !== IO_OP_NOSTR_PROFILES) || response.status !== IO_STATUS_OK) continue
       if (!this.opts.getPermissions().socialGraph || (response.payload?.length ?? 0) + 12 > maxBytes) {
         response.status = this.opts.getPermissions().socialGraph ? IO_STATUS_QUOTA : IO_STATUS_DENIED
         delete response.payload
@@ -204,11 +223,16 @@ export class SandboxHostIo {
 
   private dispatch(req: IoRequest) {
     if (req.op === IO_OP_STATUS) {
+      const payload = statusPayload(this.opts.getPermissions(), this.stats.extraUsedBytes, this.stats.extraQuotaBytes)
+      if (this.graphRevoked) {
+        payload[0] &= ~IO_PERM_SOCIAL_GRAPH
+        this.graphRevoked = false
+      }
       this.enqueue({
         reqId: req.reqId,
         status: IO_STATUS_OK,
         op: req.op,
-        payload: statusPayload(this.opts.getPermissions(), this.stats.extraUsedBytes, this.stats.extraQuotaBytes),
+        payload,
       })
       return
     }
@@ -227,7 +251,19 @@ export class SandboxHostIo {
         if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
         if (payload.length > MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
         this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
+      } else if (req.op === IO_OP_NOSTR_PROFILES) {
+        const { reqId, op } = req
+        const n = req.payload.length / 32
+        if (req.flags || !Number.isInteger(n) || n < 1 || n > 16)
+          return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        if (!this.opts.getPermissions().socialGraph)
+          return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+        const keys = Array.from({ length: n }, (_, i) =>
+          Array.from(req.payload.subarray(i * 32, (i + 1) * 32), b => b.toString(16).padStart(2, '0')).join(''))
+        const payload = this.opts.nostrProfiles?.(keys)
+        this.enqueue({ reqId, op, payload, status: payload ? IO_STATUS_OK : IO_STATUS_NOT_FOUND })
       } else if (req.op === IO_OP_SOCIAL_GRAPH) {
+        const epoch = this.graphEpoch
         const { reqId, op } = req
         const legacy = !req.payload.length
         if (req.flags || (!legacy && req.payload.length !== 4))
@@ -239,12 +275,13 @@ export class SandboxHostIo {
         this.graphPending = true
         try {
           const allowed = this.opts.getPermissions().socialGraph || (!offset && await this.opts.requestPermission('socialGraph'))
-          if (this.disposed || !allowed || !this.opts.getPermissions().socialGraph)
+          if (epoch !== this.graphEpoch || this.disposed || !allowed || !this.opts.getPermissions().socialGraph)
             return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
           const snapshot = await this.opts.socialGraph(legacy, offset === 0)
-          if (!this.opts.getPermissions().socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+          if (epoch !== this.graphEpoch || !this.opts.getPermissions().socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
           if (!snapshot) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
           if (offset >= snapshot.length) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+          if (!offset) this.graphRevoked = false
           const payload = snapshot.subarray(offset, offset + MAX_IO_PAYLOAD)
           this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
         } finally {

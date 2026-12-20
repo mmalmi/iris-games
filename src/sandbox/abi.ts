@@ -33,6 +33,7 @@ export const IO_OP_RELEASE = 7
 export const IO_OP_RESOLVE = 8
 export const IO_OP_SOCIAL_GRAPH = 9
 export const IO_OP_PICK_MODEL = 10
+export const IO_OP_NOSTR_PROFILES = 11
 
 export const IO_STATUS_OK = 0
 export const IO_STATUS_NOT_FOUND = 1

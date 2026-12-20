@@ -49,6 +49,7 @@ export function socialSnapshot(
   graph: Pick<SocialGraph, 'getInternalData' | 'isOvermuted'>,
   viewer: string | null,
   label: (pk: string) => string,
+  onMembers?: (members: Set<string>) => void,
 ): Uint8Array | undefined {
   const root = viewer ?? PUBLIC_SOCIAL_ROOT
   if (!isHexPubkey(root)) return
@@ -113,5 +114,6 @@ export function socialSnapshot(
     view.setUint32(start, (pos - start - 4) / 4, true)
   }
   view.setUint32(4, pos, true)
+  onMembers?.(new Set(keys))
   return bytes.subarray(0, pos)
 }

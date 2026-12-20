@@ -249,7 +249,11 @@ test('package-scoped lazy reads work without prompts; permissions default off; a
   expect(FORBIDDEN_JARGON.test(promptText)).toBe(false)
 
   // Allow writing -> extra storage usage updates to 256 B!
-  await page.getByTestId('permission-allow').click()
+  await expect(prompt.getByRole('button', { name: 'Deny', exact: true })).toBeVisible()
+  const remember = prompt.getByRole('checkbox', { name: 'Remember my decision' })
+  await expect(remember).not.toBeChecked()
+  await remember.check()
+  await prompt.getByRole('button', { name: 'Allow', exact: true }).click()
   await expect(prompt).toBeHidden()
   await expect(page.getByTestId('activity-storage')).toContainText('+256 B')
 
@@ -292,4 +296,33 @@ test('touch viewport renders Activity Monitor and Permissions cleanly without ov
   } finally {
     await ctx.close()
   }
+})
+
+test('permission decisions expire unless remembered and a remembered denial can be forgotten', async ({ page }) => {
+  const { pin } = await setupLazyGame(page)
+  const open = async () => {
+    await page.goto(pin)
+    await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+    await page.keyboard.press('w')
+  }
+  const prompt = page.getByTestId('permission-prompt')
+  await open()
+  await page.getByTestId('permission-deny').click()
+  await page.goto('about:blank')
+  await open()
+  await expect(prompt).toBeVisible()
+  await page.getByTestId('permission-remember').check()
+  await page.getByTestId('permission-deny').click()
+  await page.goto('about:blank')
+  await open()
+  await page.keyboard.press('Shift+Tab')
+  await page.getByTestId('overlay-permissions').click()
+  await expect(prompt).toBeHidden()
+  await expect(page.getByTestId('perm-toggle-storageWrite')).not.toBeChecked()
+  await page.getByRole('button', { name: 'Forget Write extra storage decision' }).click()
+  await page.getByRole('button', { name: 'Close permissions' }).click()
+  await page.goto('about:blank')
+  await open()
+  await expect(prompt).toBeVisible()
+  await expect(page.getByTestId('permission-remember')).not.toBeChecked()
 })

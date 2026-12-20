@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { NostrProfiles } from '../src/sandbox/nostr-profiles.ts'
 import { sha256 } from '@hashtree/core'
 import {
   ABI_HEADER_BYTES,
@@ -10,6 +11,7 @@ import {
   IO_OP_PKG_READ,
   IO_OP_STATUS,
   IO_OP_SOCIAL_GRAPH,
+  IO_OP_NOSTR_PROFILES,
   IO_OP_PICK_MODEL,
   IO_PERM_SOCIAL_GRAPH,
   IO_OP_STORAGE_READ,
@@ -38,6 +40,7 @@ import {
   PACKAGE_STORAGE_COPY,
   PERMISSION_COPY,
   getGamePermissions,
+  rememberedPermissions,
   listGamePermissions,
   permissionMask,
   removeGamePermissions,
@@ -223,7 +226,6 @@ test('permissions default disabled, persist per game, and use zero protocol jarg
     ...Object.values(PERMISSION_COPY).flatMap((c) => [
       c.label,
       c.summary,
-      c.allowLabel,
       c.promptTitle('Quake'),
       c.promptBody('Quake'),
     ]),
@@ -512,7 +514,7 @@ test('retain, resolve and release validate manifests and enforce separate permis
   io.dispose()
 })
 
-test('public graph snapshots require a session grant, including when a queued reply is drained', async () => {
+test('public graph snapshots require a current grant, including when a queued reply is drained', async () => {
   const { legacySocialSnapshot } = await import('../src/sandbox/social-snapshot.ts')
   const [me, a, b, muted, hidden] = Array.from({ length: 5 }, (_, i) => String(i).repeat(64))
   const fake = {
@@ -553,7 +555,15 @@ test('public graph snapshots require a session grant, including when a queued re
   assert.equal(drain().status, IO_STATUS_DENIED)
   const store = memoryStorage()
   setGamePermission('graph', 'socialGraph', true, 'Test', store)
-  assert.equal(permissionMask(getGamePermissions('graph', store)), 0)
+  assert.equal(permissionMask(getGamePermissions('graph', store)), IO_PERM_SOCIAL_GRAPH)
+  assert.deepEqual(rememberedPermissions('graph', store, 'alice'), {})
+  setGamePermission('graph', 'socialGraph', false, 'Test', store, 'alice')
+  assert.deepEqual(rememberedPermissions('graph', store, 'alice'), { socialGraph: false })
+  assert.deepEqual(rememberedPermissions('other', store, 'alice'), {})
+  assert.deepEqual(rememberedPermissions('graph', store, 'bob'), {})
+  setGamePermission('graph', 'socialGraph', undefined, 'Test', store, 'alice')
+  assert.deepEqual(rememberedPermissions('graph', store, 'alice'), {})
+  assert.equal(getGamePermissions('graph', store).socialGraph, true)
   io.dispose()
 })
 
@@ -644,5 +654,47 @@ test('social graph pages retain 100k keys and directed links across the u16 boun
   assert.equal(drain().status, IO_STATUS_DENIED)
   await request(MAX_IO_PAYLOAD)
   assert.equal(drain().status, IO_STATUS_DENIED)
+  io.dispose()
+})
+
+test('profile lookups are scoped to granted keys, bounded, polled and revocable', async () => {
+  const perms = { ...DEFAULT_GAME_PERMISSIONS, socialGraph: false }
+  const names = new Map<string, { name: string; display_name: string }>()
+  const key = '07'.repeat(32)
+  let calls = 0
+  const profiles = new NostrProfiles(new Set([key]), pk => names.get(pk), async (keys, signal) => {
+    calls++
+    assert.deepEqual(keys, [key])
+    assert(!signal.aborted)
+    await Promise.resolve()
+    names.set(key, { name: ' a\n', display_name: '✨'.repeat(25) })
+  })
+  const io = new SandboxHostIo({
+    gameId: 'graph', eagerAssetCount: 0, eagerBytes: 0, lazyAssetPaths: [],
+    extraStorage: new MemoryGameExtraStorage(128),
+    getPermissions: () => perms, requestPermission: async () => assert.fail('unexpected prompt'),
+    deliverAsset: async () => false, nostrProfiles: keys => profiles.read(keys),
+  })
+  const send = (size = 32, value = 7) =>
+    io.handleIoOut(encodeIoRequest(44, IO_OP_NOSTR_PROFILES, new Uint8Array(size).fill(value)))
+  const read = () => decodeIoIn(io.drainIoIn(8192)!)[0]
+  send()
+  assert.equal(read().status, IO_STATUS_DENIED)
+  perms.socialGraph = true
+  for (const n of [0, 31, 513, 544]) { send(n); await flush(); assert.equal(read().status, IO_STATUS_INVALID) }
+  send(32, 8)
+  assert.equal(read().status, IO_STATUS_NOT_FOUND)
+  assert.equal(calls, 0)
+  send()
+  assert.deepEqual([...read().payload], [1, 1, 255])
+  await flush()
+  send()
+  assert.deepEqual([...read().payload], [1, 1, 48, ...new TextEncoder().encode('✨'.repeat(16)), 1, 97])
+  assert.equal(calls, 1)
+  send()
+  io.revokeSocialGraph()
+  assert.equal(read().status, IO_STATUS_DENIED)
+  profiles.close()
+  assert.equal(profiles.read([key]), undefined)
   io.dispose()
 })

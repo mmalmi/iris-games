@@ -1,6 +1,6 @@
 import { IO_PERM_SOCIAL_GRAPH, IO_PERM_NETWORKING, IO_PERM_STORAGE_READ, IO_PERM_STORAGE_WRITE } from './abi.ts'
 
-export const PERMISSIONS_STORAGE_KEY = 'iris-games.permissions.v1'
+export const PERMISSIONS_STORAGE_KEY = 'iris-games.permissions.v2'
 export const DEFAULT_GAME_STORAGE_QUOTA_BYTES = 32 * 1024 * 1024
 
 export type PermissionKind = 'networking' | 'storageRead' | 'storageWrite' | 'socialGraph'
@@ -9,13 +9,13 @@ export interface GamePermissions {
   networking: boolean
   storageRead: boolean
   storageWrite: boolean
-  /** Only the active player can grant this. Never restored from storage. */
   socialGraph?: boolean
 }
 
 export interface GamePermissionEntry extends GamePermissions {
   gameId: string
   title: string
+  decisions: Partial<GamePermissions>
   updatedAt: number
 }
 
@@ -31,7 +31,6 @@ export interface PermissionCopy {
   summary: string
   promptTitle: (gameTitle: string) => string
   promptBody: (gameTitle: string) => string
-  allowLabel: string
 }
 
 // Keep all player-facing copy simple and free of protocol jargon.
@@ -43,16 +42,14 @@ export const PERMISSION_COPY: Readonly<Record<PermissionKind, PermissionCopy>> =
     promptTitle: (title) => `Allow ${title} to use networking?`,
     promptBody: (title) =>
       `Lets ${title} connect to other players for multiplayer. You can turn this off anytime in Permissions.`,
-    allowLabel: 'Allow networking',
   },
   socialGraph: {
     kind: 'socialGraph',
     label: 'Social graph',
-    summary: 'Share public keys, names and who follows whom for this session.',
+    summary: 'Share public keys, profile names and follow relationships.',
     promptTitle: (title) => `Share your social graph with ${title}?`,
     promptBody: () =>
-      'This game can see names, public keys (including yours) and who follows whom across your network. Signed out, you share the Iris public graph. Access ends when you close the game or turn it off in Permissions.',
-    allowLabel: 'Allow this session',
+      'Share public keys, including yours, and who follows whom. Iris can look up public profile names for the game. Signed out, you share the Iris public graph.',
   },
   storageRead: {
     kind: 'storageRead',
@@ -61,7 +58,6 @@ export const PERMISSION_COPY: Readonly<Record<PermissionKind, PermissionCopy>> =
     promptTitle: (title) => `Allow ${title} to read external storage?`,
     promptBody: (title) =>
       `Lets ${title} load shared files outside its own game files. You can turn this off anytime in Permissions.`,
-    allowLabel: 'Allow reading',
   },
   storageWrite: {
     kind: 'storageWrite',
@@ -70,7 +66,6 @@ export const PERMISSION_COPY: Readonly<Record<PermissionKind, PermissionCopy>> =
     promptTitle: (title) => `Allow ${title} to write extra storage?`,
     promptBody: (title) =>
       `Lets ${title} save up to 32 MB of extra data on this device. You can clear or turn it off anytime in Permissions.`,
-    allowLabel: 'Allow writing',
   },
 })
 
@@ -82,11 +77,6 @@ export const PACKAGE_STORAGE_COPY = Object.freeze({
 
 export type PermissionStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 
-type StoredEnvelope = {
-  v: 1
-  games: Record<string, GamePermissionEntry>
-}
-
 const listeners = new Set<() => void>()
 
 function defaultStorage(): PermissionStorage | null {
@@ -97,133 +87,88 @@ function defaultStorage(): PermissionStorage | null {
   }
 }
 
-function readEnvelope(storage = defaultStorage()): StoredEnvelope {
-  if (!storage) return { v: 1, games: {} }
-  try {
-    const raw = storage.getItem(PERMISSIONS_STORAGE_KEY)
-    if (!raw) return { v: 1, games: {} }
-    const parsed = JSON.parse(raw) as Partial<StoredEnvelope> | null
-    if (!parsed || typeof parsed !== 'object' || !parsed.games || typeof parsed.games !== 'object') {
-      return { v: 1, games: {} }
-    }
-    const games: Record<string, GamePermissionEntry> = {}
-    for (const [id, entry] of Object.entries(parsed.games)) {
-      if (!id || !entry || typeof entry !== 'object') continue
-      const row = entry as Partial<GamePermissionEntry>
-      games[id] = {
-        gameId: id,
-        title: typeof row.title === 'string' && row.title.trim() ? row.title.trim().slice(0, 64) : 'Game',
-        networking: row.networking === true,
-        storageRead: row.storageRead === true,
-        storageWrite: row.storageWrite === true,
-        updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
-      }
-    }
-    return { v: 1, games }
-  } catch {
-    return { v: 1, games: {} }
-  }
+function storageKey(viewer: string | null) {
+  return PERMISSIONS_STORAGE_KEY + '.' + (viewer || 'guest')
 }
 
-function writeEnvelope(env: StoredEnvelope, storage = defaultStorage()): void {
+// Only explicit choices are stored. Missing and denied both yield a zero
+// capability bit, but only missing prompts on the next request.
+function readEntries(storage: PermissionStorage | null, viewer: string | null) {
+  const games = new Map<string, GamePermissionEntry>()
+  if (!storage) return games
+  try {
+    const rows = JSON.parse(storage.getItem(storageKey(viewer)) || '[]')
+    if (!Array.isArray(rows)) return games
+    for (const row of rows) {
+      if (!row || typeof row.gameId !== 'string' || !row.gameId || !row.decisions) continue
+      const decisions: Partial<GamePermissions> = {}
+      for (const kind of Object.keys(PERMISSION_COPY) as PermissionKind[]) {
+        if (typeof row.decisions[kind] === 'boolean') decisions[kind] = row.decisions[kind]
+      }
+      games.set(row.gameId, {
+        ...DEFAULT_GAME_PERMISSIONS, ...decisions, decisions, gameId: row.gameId,
+        title: typeof row.title === 'string' && row.title.trim() ? row.title.trim().slice(0, 64) : 'Game',
+        updatedAt: Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
+      })
+    }
+  } catch { /* Treat unavailable or corrupt storage as undecided. */ }
+  return games
+}
+
+function writeEntries(games: Map<string, GamePermissionEntry>, storage: PermissionStorage | null, viewer: string | null) {
   if (!storage) return
   try {
-    storage.setItem(PERMISSIONS_STORAGE_KEY, JSON.stringify(env))
+    const rows = [...games.values()].map(({ gameId, title, updatedAt, decisions }) => ({ gameId, title, updatedAt, decisions }))
+    if (rows.length) storage.setItem(storageKey(viewer), JSON.stringify(rows))
+    else storage.removeItem(storageKey(viewer))
   } catch {
-    /* Storage may be full or disabled. */
+    return
   }
   for (const fn of listeners) fn()
 }
 
 export function subscribePermissions(listener: () => void): () => void {
   listeners.add(listener)
-  return () => {
-    listeners.delete(listener)
-  }
+  return () => { listeners.delete(listener) }
 }
 
-export function getGamePermissions(gameId: string, storage = defaultStorage()): GamePermissions {
-  if (!gameId) return { ...DEFAULT_GAME_PERMISSIONS }
-  const entry = readEnvelope(storage).games[gameId]
-  if (!entry) return { ...DEFAULT_GAME_PERMISSIONS }
-  return {
-    networking: entry.networking,
-    storageRead: entry.storageRead,
-    storageWrite: entry.storageWrite,
-  }
+export function rememberedPermissions(gameId: string, storage = defaultStorage(), viewer: string | null = null): Partial<GamePermissions> {
+  return readEntries(storage, viewer).get(gameId)?.decisions ?? {}
+}
+
+export function getGamePermissions(gameId: string, storage = defaultStorage(), viewer: string | null = null): GamePermissions {
+  return { ...DEFAULT_GAME_PERMISSIONS, ...rememberedPermissions(gameId, storage, viewer) }
 }
 
 export function setGamePermission(
   gameId: string,
   kind: PermissionKind,
-  allowed: boolean,
+  allowed: boolean | undefined,
   title?: string,
   storage = defaultStorage(),
-): GamePermissions {
-  if (!gameId || kind === 'socialGraph') return getGamePermissions(gameId, storage)
-  const env = readEnvelope(storage)
-  const prev = env.games[gameId] ?? {
-    gameId,
-    title: title?.trim() || 'Game',
-    ...DEFAULT_GAME_PERMISSIONS,
-    updatedAt: 0,
-  }
-  const next: GamePermissionEntry = {
-    ...prev,
-    title: title?.trim() || prev.title || 'Game',
-    [kind]: Boolean(allowed),
-    updatedAt: Date.now(),
-  }
-  env.games[gameId] = next
-  writeEnvelope(env, storage)
-  return {
-    networking: next.networking,
-    storageRead: next.storageRead,
-    storageWrite: next.storageWrite,
-  }
-}
-
-export function setGamePermissions(
-  gameId: string,
-  patch: Partial<GamePermissions>,
-  title?: string,
-  storage = defaultStorage(),
+  viewer: string | null = null,
 ): GamePermissions {
   if (!gameId) return { ...DEFAULT_GAME_PERMISSIONS }
-  const env = readEnvelope(storage)
-  const prev = env.games[gameId] ?? {
-    gameId,
-    title: title?.trim() || 'Game',
-    ...DEFAULT_GAME_PERMISSIONS,
-    updatedAt: 0,
-  }
-  const next: GamePermissionEntry = {
-    ...prev,
-    title: title?.trim() || prev.title || 'Game',
-    networking: typeof patch.networking === 'boolean' ? patch.networking : prev.networking,
-    storageRead: typeof patch.storageRead === 'boolean' ? patch.storageRead : prev.storageRead,
-    storageWrite: typeof patch.storageWrite === 'boolean' ? patch.storageWrite : prev.storageWrite,
-    updatedAt: Date.now(),
-  }
-  env.games[gameId] = next
-  writeEnvelope(env, storage)
-  return {
-    networking: next.networking,
-    storageRead: next.storageRead,
-    storageWrite: next.storageWrite,
-  }
+  const games = readEntries(storage, viewer)
+  const prev = games.get(gameId)
+  const decisions = { ...prev?.decisions }
+  if (allowed === undefined) delete decisions[kind]
+  else decisions[kind] = allowed
+  const next = { ...DEFAULT_GAME_PERMISSIONS, ...decisions }
+  if (Object.keys(decisions).length) {
+    games.set(gameId, { ...next, decisions, gameId, title: title?.trim() || prev?.title || 'Game', updatedAt: Date.now() })
+  } else games.delete(gameId)
+  writeEntries(games, storage, viewer)
+  return next
 }
 
-export function listGamePermissions(storage = defaultStorage()): GamePermissionEntry[] {
-  return Object.values(readEnvelope(storage).games).sort((a, b) => b.updatedAt - a.updatedAt)
+export function listGamePermissions(storage = defaultStorage(), viewer: string | null = null): GamePermissionEntry[] {
+  return [...readEntries(storage, viewer).values()].sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-export function removeGamePermissions(gameId: string, storage = defaultStorage()): void {
-  if (!gameId) return
-  const env = readEnvelope(storage)
-  if (!(gameId in env.games)) return
-  delete env.games[gameId]
-  writeEnvelope(env, storage)
+export function removeGamePermissions(gameId: string, storage = defaultStorage(), viewer: string | null = null): void {
+  const games = readEntries(storage, viewer)
+  if (games.delete(gameId)) writeEntries(games, storage, viewer)
 }
 
 export function permissionMask(perms: GamePermissions): number {

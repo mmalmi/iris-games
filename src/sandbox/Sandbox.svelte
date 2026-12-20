@@ -60,6 +60,7 @@
   } from '../game-linear-store'
   import { remoteBlock } from '../pack'
   import ActivityMonitor, { type ActivitySnapshot } from './ActivityMonitor.svelte'
+  import type { NostrProfiles } from './nostr-profiles'
   import PermissionsModal from './PermissionsModal.svelte'
   import { getSharedGameExtraStorage } from './game-storage'
   import {
@@ -73,7 +74,8 @@
   import { SandboxHostIo, type HostIoStats } from './host-io'
   import {
     DEFAULT_GAME_STORAGE_QUOTA_BYTES,
-    getGamePermissions,
+    DEFAULT_GAME_PERMISSIONS,
+    rememberedPermissions,
     setGamePermission,
     subscribePermissions,
     type GamePermissions,
@@ -444,27 +446,66 @@
     setShowActivity(!showActivity)
   }
 
-  let gamePermissions: GamePermissions = getGamePermissions(bundle.gameId)
-  // A grant belongs to this running game and the current account only.
-  let graphViewer: string | null | undefined
-  let snapshot: { viewer: string | null; version: number; bytes: Uint8Array } | undefined
+  let permissionViewer: string | null = null
+  let remembered = rememberedPermissions(bundle.gameId)
+  let sessionChoices: Partial<GamePermissions> = {}
+  let gamePermissions: GamePermissions = { ...DEFAULT_GAME_PERMISSIONS, ...remembered }
+  let snapshot: { viewer: string | null; version: number; bytes: Uint8Array; profiles: NostrProfiles } | undefined
   let legacySnapshot: Uint8Array | undefined
-  $: if (graphViewer !== undefined && graphViewer !== effectiveViewer) graphViewer = undefined
-  $: if (graphViewer === undefined) {
+  function clearGraph() {
+    hostIo?.revokeSocialGraph()
+    snapshot?.profiles.close()
     snapshot = undefined
     legacySnapshot = undefined
   }
   function permissionsNow(): GamePermissions {
-    return { ...gamePermissions, socialGraph: graphViewer !== undefined && graphViewer === effectiveViewer }
+    return permissionViewer === effectiveViewer ? gamePermissions : DEFAULT_GAME_PERMISSIONS
   }
-  function grant(kind: PermissionKind, allowed: boolean) {
-    if (kind === 'socialGraph') graphViewer = allowed ? effectiveViewer : undefined
-    else gamePermissions = setGamePermission(bundle.gameId, kind, allowed, bundle.spec.title)
+  function refreshPermissions(viewer: string | null) {
+    const changed = permissionViewer !== viewer
+    // A Host or Join action can restore the signer mid-connection. Keep that
+    // explicit connection alive without copying other account permissions.
+    const connecting = changed && !permissionViewer && gamePermissions.networking &&
+      (netStatus === 'connecting' || inMultiplayer)
+    if (changed) {
+      permissionViewer = viewer
+      sessionChoices = {}
+      for (const prompt of promptQueue.splice(0)) prompt.resolve(false)
+      if (activePromptKind) {
+        activePromptKind = null
+        pause(false)
+      }
+    }
+    const next = rememberedPermissions(bundle.gameId, undefined, viewer)
+    for (const kind of Object.keys(sessionChoices) as PermissionKind[]) {
+      if (next[kind] !== remembered[kind]) delete sessionChoices[kind]
+    }
+    remembered = next
+    if (connecting && next.networking === undefined) sessionChoices.networking = true
+    const wasNet = gamePermissions.networking
+    const wasShared = gamePermissions.socialGraph
+    gamePermissions = { ...DEFAULT_GAME_PERMISSIONS, ...remembered, ...sessionChoices }
+    if (changed || (wasShared && !gamePermissions.socialGraph)) clearGraph()
+    if (wasNet && !gamePermissions.networking && net) playSoloInstead()
+  }
+  $: if (effectiveViewer !== permissionViewer) refreshPermissions(effectiveViewer)
+
+  function grant(kind: PermissionKind, allowed: boolean, remember = false) {
+    sessionChoices[kind] = allowed
+    if (remember) setGamePermission(bundle.gameId, kind, allowed, bundle.spec.title, undefined, permissionViewer)
+    refreshPermissions(permissionViewer)
+  }
+  function forgetPermission(kind: PermissionKind) {
+    delete sessionChoices[kind]
+    setGamePermission(bundle.gameId, kind, undefined, bundle.spec.title, undefined, permissionViewer)
+    refreshPermissions(permissionViewer)
+  }
+  function denied(kind: PermissionKind) {
+    return (sessionChoices[kind] ?? remembered[kind]) === false
   }
   let permissionsModalOpen = false
   let activePromptKind: PermissionKind | null = null
   let promptQueue: Array<{ kind: PermissionKind; resolve: (allowed: boolean) => void }> = []
-  const deniedPermissionsThisSession = new Set<PermissionKind>()
   let hostIo: SandboxHostIo | undefined
   let pickResolve: ((model?: Uint8Array) => void) | undefined
   function finishPick(model?: Uint8Array) {
@@ -550,8 +591,7 @@
   }
 
   function handleTogglePermission(kind: PermissionKind, allowed: boolean) {
-    if (allowed) deniedPermissionsThisSession.delete(kind)
-    grant(kind, allowed)
+    grant(kind, allowed, remembered[kind] !== undefined)
     if (kind === 'networking' && !allowed && (net || netRole !== ROLE_SOLO || netStatus === 'connecting')) {
       playSoloInstead()
     }
@@ -574,7 +614,7 @@
       drainNextPrompt()
       return
     }
-    if (deniedPermissionsThisSession.has(next.kind)) {
+    if (denied(next.kind)) {
       promptQueue.shift()
       next.resolve(false)
       drainNextPrompt()
@@ -586,24 +626,19 @@
 
   function requestGamePermission(kind: PermissionKind): Promise<boolean> {
     if (permissionsNow()[kind]) return Promise.resolve(true)
-    if (deniedPermissionsThisSession.has(kind)) return Promise.resolve(false)
+    if (denied(kind)) return Promise.resolve(false)
     return new Promise((resolve) => {
       promptQueue.push({ kind, resolve })
       drainNextPrompt()
     })
   }
 
-  function resolvePermissionPrompt(allowed: boolean) {
+  function resolvePermissionPrompt(allowed: boolean, remember = false) {
     const kind = activePromptKind
     activePromptKind = null
     const current = promptQueue.shift()
     if (kind) {
-      if (allowed) {
-        deniedPermissionsThisSession.delete(kind)
-        grant(kind, true)
-      } else {
-        deniedPermissionsThisSession.add(kind)
-      }
+      grant(kind, allowed, remember)
       // Resolve any duplicate queued requests for the same permission kind immediately.
       for (let i = promptQueue.length - 1; i >= 0; i--) {
         if (promptQueue[i].kind === kind) {
@@ -622,9 +657,8 @@
   }
 
   function ensureNetworkingAllowedByUserAction() {
-    deniedPermissionsThisSession.delete('networking')
     if (!gamePermissions.networking) {
-      gamePermissions = setGamePermission(bundle.gameId, 'networking', true, bundle.spec.title)
+      grant('networking', true, true)
     }
     syncActivitySnapshot(performance.now(), true)
   }
@@ -1632,17 +1666,13 @@
   })
 
   const unsubGamePermissions = subscribePermissions(() => {
-    const next = getGamePermissions(bundle.gameId)
-    const wasNet = gamePermissions.networking
-    gamePermissions = next
-    if (wasNet && !next.networking && (net || netRole !== ROLE_SOLO || netStatus === 'connecting')) {
-      playSoloInstead()
-    }
+    refreshPermissions(permissionViewer)
     syncActivitySnapshot(performance.now(), true)
   })
 
   onDestroy(() => {
     unsubGamePermissions()
+    clearGraph()
     pickResolve?.()
     hostIo?.dispose()
     hostIo = undefined
@@ -3901,6 +3931,7 @@
           lazyAssets: bundle.lazyAssets,
           getPermissions: permissionsNow,
           pickModel,
+          nostrProfiles: keys => snapshot?.viewer === effectiveViewer ? snapshot.profiles.read(keys) : undefined,
           socialGraph: async (legacy, start) => {
             const viewer = effectiveViewer
             if (legacy && legacySnapshot) return legacySnapshot
@@ -3908,12 +3939,19 @@
             if (!legacy && snapshot?.viewer === viewer && (!start || snapshot.version === $publisherDirectory.graphVersion))
               return snapshot.bytes
             if (!start) return
-            const [{ socialSnapshot, legacySocialSnapshot }, graph] = await Promise.all([import('./social-snapshot'), ensureGraph()])
+            const [{ socialSnapshot, legacySocialSnapshot }, graph, { NostrProfiles }] =
+              await Promise.all([import('./social-snapshot'), ensureGraph(), import('./nostr-profiles')])
             if (!graph || viewer !== effectiveViewer || !permissionsNow().socialGraph) return
             const label = (pk: string) => publisherLabel(pk, $publisherDirectory.profiles.get(pk))
             if (legacy) return legacySnapshot = legacySocialSnapshot(graph, viewer, label)
-            const bytes = socialSnapshot(graph, viewer, label)
-            snapshot = bytes && { viewer, version: $publisherDirectory.graphVersion, bytes }
+            snapshot?.profiles.close()
+            let members = new Set<string>()
+            const bytes = socialSnapshot(graph, viewer, label, keys => { members = keys })
+            snapshot = bytes && {
+              viewer, version: $publisherDirectory.graphVersion, bytes,
+              profiles: new NostrProfiles(members, key => $publisherDirectory.profiles.get(key),
+                (keys, signal) => fetchPublisherContext(keys, signal, { includeViewerLists: false })),
+            }
             return bytes
           },
           requestPermission: (kind) => requestGamePermission(kind),
@@ -5813,7 +5851,9 @@
 <PermissionsModal
   open={permissionsModalOpen}
   gameTitle={bundle.spec.title}
-  permissions={{ ...gamePermissions, socialGraph: graphViewer !== undefined && graphViewer === effectiveViewer }}
+  permissions={gamePermissions}
+  {remembered}
+  onForget={forgetPermission}
   {extraUsedBytes}
   {extraQuotaBytes}
   promptKind={activePromptKind}

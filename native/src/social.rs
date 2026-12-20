@@ -508,6 +508,7 @@ const MAX_GRAPH_LINKS: usize = 4194304;
 pub(crate) struct GameSocialSnapshot {
     pub legacy: Vec<u8>,
     pub graph: Vec<u8>,
+    pub members: HashSet<PublicKey>,
 }
 
 pub(crate) fn game_social_snapshot(account: Option<&str>) -> Option<GameSocialSnapshot> {
@@ -522,15 +523,17 @@ pub(crate) fn game_social_snapshot(account: Option<&str>) -> Option<GameSocialSn
         return None;
     }
     let root = viewer.as_deref().unwrap_or(PUBLIC_SOCIAL_ROOT);
+    let (graph, members) = graph_snapshot(filter, root)?;
     Some(GameSocialSnapshot {
         legacy: legacy_snapshot(filter, root)?,
-        graph: graph_snapshot(filter, root)?,
+        graph,
+        members,
     })
 }
 
 // Enumerate public follow endpoints only. Do not copy mute-only IDs, reports
 // or raw events into the game. The root is node zero even for an empty graph.
-fn graph_snapshot(filter: &StoreSocialFilter, root: &str) -> Option<Vec<u8>> {
+fn graph_snapshot(filter: &StoreSocialFilter, root: &str) -> Option<(Vec<u8>, HashSet<PublicKey>)> {
     let state = filter.graph.export_state();
     let mut keys = vec![root.to_owned()];
     let mut endpoints = HashSet::new();
@@ -565,8 +568,10 @@ fn graph_snapshot(filter: &StoreSocialFilter, root: &str) -> Option<Vec<u8>> {
     let mut out = vec![2, filter.viewer_hex.is_none() as u8, 0, 0];
     out.extend([0; 12]);
     let mut links = 0u32;
+    let mut members = HashSet::with_capacity(keys.len());
     for (i, key) in keys.iter().enumerate() {
         let pk = PublicKey::from_hex(key).ok()?;
+        members.insert(pk);
         let label = crate::names::fallback(pk);
         out.extend(pk.as_bytes());
         out.push(label.len() as u8);
@@ -593,7 +598,7 @@ fn graph_snapshot(filter: &StoreSocialFilter, root: &str) -> Option<Vec<u8>> {
     out[4..8].copy_from_slice(&len.to_le_bytes());
     out[8..12].copy_from_slice(&(keys.len() as u32).to_le_bytes());
     out[12..16].copy_from_slice(&links.to_le_bytes());
-    Some(out)
+    Some((out, members))
 }
 
 fn legacy_snapshot(filter: &StoreSocialFilter, root: &str) -> Option<Vec<u8>> {
@@ -991,7 +996,8 @@ mod tests {
         let root = me.public_key().to_hex();
         let filter =
             StoreSocialFilter::from_graph(SocialGraph::new(&root), Some(me.public_key()), &events);
-        let bytes = graph_snapshot(&filter, &root).unwrap();
+        let (bytes, members) = graph_snapshot(&filter, &root).unwrap();
+        assert_eq!(members.len(), u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize);
         let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         assert_eq!(bytes[..4], [2, 0, 0, 0]);
         assert_eq!((word(4), word(8), word(12)), (bytes.len(), 3, 3));
