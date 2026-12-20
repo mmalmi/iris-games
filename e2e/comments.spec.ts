@@ -11,6 +11,7 @@ import {
   buildCommentLikeDraft,
   gameCommentAnchor,
 } from '../src/comments'
+import { playerDirectory, playerDraft } from '../src/game-players'
 import { buildGameLikeDraft, gameLikeCoordinate } from '../src/game-likes'
 import { listingPath } from '../src/haps-address'
 import { PUBLIC_SOCIAL_ROOT } from '../src/publisher-trust'
@@ -164,8 +165,13 @@ test('game listing comments filter out overmuted/out-of-graph users and likes, s
     finalizeEvent({ kind: 0, created_at: now - 500, tags: [], content: JSON.stringify({ name: 'Carol' }) }, carolSk),
   ]
 
+  const directory = playerDirectory(pubPk, game.name)
   const relayEvents: Event[] = [
     game.listingEvent,
+    finalizeEvent(playerDraft(directory, 'Cloud Harbor', now - 20), bobSk),
+    finalizeEvent(playerDraft(directory, '', now - 19), carolSk),
+    finalizeEvent(playerDraft(directory, 'Hidden Harbor', now - 18), overmutedSk),
+    finalizeEvent(playerDraft(directory, 'Hidden Harbor', now - 17), outsiderSk),
     ...profileEvents,
     cAlice,
     cBob,
@@ -243,6 +249,21 @@ test('game listing comments filter out overmuted/out-of-graph users and likes, s
   // Switch back to Top.
   await commentsSection.getByRole('button', { name: 'Top', exact: true }).click()
   await expect.poll(topIds).toEqual([cBob.id, cAlice.id, cCarol.id])
+
+  // A directory entry requires an explicit publish action. Comments and
+  // playtime must never register anyone as a player.
+  const players = page.getByTestId('game-players')
+  const publishedPlayers = () => publishedEvents.filter(e => e.tags.some(t => t[1] === 'iris-game-player'))
+  await players.getByRole('button', { name: 'Players' }).click()
+  await expect(players).toContainText('Cloud Harbor')
+  await expect(players).toContainText('Carol')
+  await expect(players).not.toContainText('Hidden Harbor')
+  await players.getByRole('button', { name: 'Creations' }).click()
+  await expect(players).not.toContainText('Carol')
+  await expect(players).toContainText('Cloud Harbor')
+  await players.getByRole('button', { name: 'Creations' }).click()
+  await players.getByRole('button', { name: 'Players' }).click()
+  expect(publishedPlayers()).toHaveLength(0)
 
   // Sign in via shared Iris login prompt inside the comments card.
   await commentsSection.getByRole('button', { name: 'Sign in', exact: true }).click()
@@ -336,6 +357,24 @@ test('game listing comments filter out overmuted/out-of-graph users and likes, s
   )
   expect(postedUnlike).toBeTruthy()
   expect(postedUnlike!.tags).toContainEqual(['k', '7'])
+
+  const listings = page.getByTestId('game-players')
+  await listings.getByRole('button', { name: 'Players' }).click()
+  await listings.getByRole('button', { name: 'List me' }).click()
+  await listings.getByLabel('Creation name').fill('Silver Lake')
+  expect(publishedPlayers()).toHaveLength(0)
+  await listings.getByRole('button', { name: 'Publish' }).click()
+  await expect(listings).toContainText('Silver Lake')
+  await expect(listings).toContainText('Nova')
+  expect(publishedPlayers()).toHaveLength(1)
+  expect(publishedPlayers()[0].tags).toContainEqual(['a', anchor.coordinate])
+  await listings.getByRole('button', { name: 'Edit listing' }).click()
+  await listings.getByRole('button', { name: 'Unlist' }).click()
+  await expect(listings).not.toContainText('Silver Lake')
+  await expect(listings.getByRole('button', { name: 'List me' })).toBeVisible()
+  expect(publishedPlayers()).toHaveLength(2)
+  expect(publishedPlayers()[1].tags).toContainEqual(['status', 'unlisted'])
+  expect(publishedPlayers()[1].content).toBe('')
 
   expect(errors).toEqual([])
 })

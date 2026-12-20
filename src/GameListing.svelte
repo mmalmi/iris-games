@@ -37,6 +37,7 @@
   import { resolveLightningEndpoint, type TipSummary } from '@iris/svelte-ui/tips'
   import CopyLabel from './CopyLabel.svelte'
   import GameComments from './GameComments.svelte'
+  import GamePlayers from './GamePlayers.svelte'
   import Icon from './Icon.svelte'
   import { directoryRelays } from './relays'
   import {
@@ -1305,6 +1306,10 @@
     {/if}
 
     {#if publisherPubkey && resolvedGame.packageName}
+      {#key sessionGameKey + ':' + viewer}
+        <GamePlayers publisher={publisherPubkey} packageName={resolvedGame.packageName}
+          {viewer} {viewerName} {onOpenProfile} {onSignIn} />
+      {/key}
       <GameComments
         publisher={publisherPubkey}
         packageName={resolvedGame.packageName}

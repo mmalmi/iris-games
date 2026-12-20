@@ -108,6 +108,12 @@ Fix the issue and repeat the test from a fresh profile. If you cannot verify pla
 
 **Sharing an exact build.** Share a `#/nhash` link when requested or when an exact build matters, such as for debugging or reproducing a result. Label it as a pinned build. It bypasses publisher discovery and stays on that build across updates. Never use it as a fallback or as proof of publication.
 
+### Optional player listings
+
+On a game's web page, open **Players** to find public listings within your social graph. **Creations** filters for people who named a project. Use **List me** to publish your profile with an optional creation name. **Edit listing** updates or unlists it. A listing is a player's own statement. It does not grant access to a save, open a multiplayer session, or verify ownership. Earlier copies can remain public.
+
+Iris Games uses one signed kind `30078` event per player and game. Given the game listing coordinate `32267:<publisher hex>:<package name>`, the tags are `d = iris-games/player/<coordinate>`, `a = <coordinate>`, `t = iris-game-player` and `status = listed` or `unlisted`. Content is the optional single-line name (up to 72 UTF-16 code units), empty for unlisting. Keep the newest valid event per author for that coordinate, breaking ties by lowest event ID. The store filters locally. Playing a game never publishes a listing, and games receive no signing or listing access.
+
 ### Store listing and images
 
 Keep store artwork and listing files outside `stage/`. The `iris-game-v1` payload in `stage/` may contain only `game.json`, `game.wasm` and declared in-game `assets/` (either eager `assets` or on-demand `lazyAssets`); any extra file in `stage/` fails package validation. Store text and images live on the signed Haps `kind 32267` listing instead (conventionally tracked in `listings/<name>.json` with files in `listings/media/`).
