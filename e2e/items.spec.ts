@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
 import { HashTree, MemoryStore, nhashEncode, sha256, toHex } from '@hashtree/core'
+import { convertGlb } from '../src/items/glb'
 import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
 test('browse signed items on demand, preview a verified GLB and download a game mesh', async ({ page }) => {
@@ -43,7 +44,9 @@ test('browse signed items on demand, preview a verified GLB and download a game 
     })
   })
   const blob = Buffer.from((await store.get(cid.hash))!)
-  await page.route('**/' + hash, (route) => {
+  await page.route(/^https:/, (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path !== '/' + hash && path !== '/' + hash + '.bin') return route.abort()
     downloaded = true
     return route.fulfill({
       body: blob,
@@ -68,7 +71,7 @@ test('browse signed items on demand, preview a verified GLB and download a game 
   expect(downloaded).toBe(true)
   const download = page.waitForEvent('download')
   await dialog.getByRole('button', { name: 'PAK' }).click()
-  expect(readFileSync(await (await download).path()).toString('ascii', 0, 4)).toBe('IMDL')
+  expect(readFileSync(await (await download).path()).equals(convertGlb(data, 'Holiday pine'))).toBe(true)
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
 })
