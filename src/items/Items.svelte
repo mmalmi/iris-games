@@ -267,7 +267,7 @@
           <button aria-label="Next items" disabled={page+1 >= pages} onclick={() => move(page+1)}>›</button>
         </nav>
       {/if}
-      <button class="discover" onclick={discover} disabled={discovering}><Icon name="discover" size={17}/> Browse Nostr</button>
+      <button class="discover" onclick={discover} disabled={discovering}><Icon name="discover" size={17}/> Browse community</button>
       {#if status}
         <small role="status">{status}{#if pages <= 1 && results.length !== items.length} · {results.length} found{/if}</small>
       {/if}
