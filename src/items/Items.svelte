@@ -5,6 +5,7 @@
   import { ensureGraph, isStoreAuthorAllowed } from '../publisher-directory'
   import { queryPublicNostr } from '../nostr-bus'
   import { ITEM_FILTER, fetchItemFile, latestItems, type Item, type FileRef } from './catalog'
+  import { expandCollections, indexItems } from './collections'
   import { shelf } from '../shelf'
   import { prepareGlb, GLB_LIMIT, MODEL_LIMIT } from './glb'
   import { preview, renderSize, paintRender } from './preview'
@@ -48,8 +49,29 @@
   let angle = -0.5
   let status = '', error = '', busy = false, discovering = false
   let local: Item | undefined
-  $: results = items.filter(item => [item.title,item.creator,item.material,item.description,item.license,...item.topics,
-    ...item.files.map(f => f.format), item.author ? npubEncode(item.author) : 'glb'].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
+  let mood = '', facet = '', page = 0
+  let sheets = new Map<string,string>()
+  let list: HTMLDivElement
+  const pageSize = 24
+  $: library = indexItems(items)
+  $: results = library.find(query,mood,facet)
+  $: pages = Math.ceil(results.length / pageSize)
+  $: visible = results.slice(page * pageSize, (page + 1) * pageSize)
+
+  function move(n = 0) {
+    page = n
+    list?.scrollTo(0,0)
+  }
+
+  function clearSearch() {
+    query = mood = facet = ''
+    move()
+  }
+
+  function clearSheets() {
+    for (const url of sheets.values()) URL.revokeObjectURL(url)
+    sheets = new Map()
+  }
 
   function edition(item: Item, starter: Item) {
     return item.author === shelf.author && item.slug === 'iris-games-'+starter.slug
@@ -74,12 +96,22 @@
         queryPublicNostr([ITEM_FILTER], { signal:lifetime.signal, maxEvents:128, timeoutMs:5500 }),
         ensureGraph(),
       ])
-      const found = latestItems(result.events.filter(e => isStoreAuthorAllowed(e.pubkey)))
+      const listings = latestItems(result.events.filter(e => isStoreAuthorAllowed(e.pubkey)))
+      const batch = await expandCollections(listings,lifetime.signal)
+      lifetime.signal.throwIfAborted()
+      clearSheets()
+      for (const [digest, data] of batch.sheets) {
+        sheets.set(digest,URL.createObjectURL(new Blob([new Uint8Array(data)],{type:'image/webp'})))
+      }
+      const found = batch.items
       // Keep offline starters available once, even when their signed editions appear.
       const offline = starters.filter(s => !found.some(i => edition(i,s)))
       items = [...(local ? [local] : []), ...offline, ...found]
+      move()
+      mood = facet = ''
       status = found.length ? found.length+' from your network' : !graph || !result.settled ?
         'Network unavailable. Try again.' : 'No items in your network yet.'
+      if (batch.skipped) status = found.length+' items · Some collections unavailable'
     } catch { status = 'Could not load items. Try again.' }
     finally { discovering = false }
   }
@@ -130,7 +162,7 @@
     items = items.filter(item => item !== local)
     local = { slug:'local', title:file.name.replace(/\.glb$/i,'').slice(0,80), license:'Local file', files:[], description:'', topics:[] }
     items = [local,...items]
-    query = ''
+    clearSearch()
     input.value = ''
     void load(local,file)
   }
@@ -162,7 +194,7 @@
   onMount(() => {
     dialog.showModal()
     void load(selected)
-    return () => { lifetime.abort(); request.abort(); dialog.close() }
+    return () => { lifetime.abort(); request.abort(); clearSheets(); dialog.close() }
   })
 </script>
 
@@ -175,24 +207,67 @@
   </header>
   <div class="columns">
     <aside>
-      <input type="search" aria-label="Search items" placeholder="Search items" bind:value={query}/>
-      <div class="list">
-        {#each results as item (item)}
+      <input type="search" aria-label="Search items" maxlength="120" placeholder="Search items or tags" bind:value={query} oninput={() => move()}/>
+      {#if library.moods.length || items.some(item => item.author)}
+        <div class="filters">
+          {#if library.moods.length}
+            <select aria-label="Mood" bind:value={mood} onchange={() => move()}>
+              <option value="">All moods</option>
+              {#if mood && !library.moods.includes(mood)}<option value={mood}>{mood}</option>{/if}
+              {#each library.moods as name}
+                <option value={name}>{name[0].toUpperCase()+name.slice(1)}</option>
+              {/each}
+            </select>
+          {/if}
+          <select aria-label="Filter items" bind:value={facet} onchange={() => move()}>
+            <option value="">All items</option>
+            {#each library.filters as filter}
+              <optgroup label={filter.label}>
+                {#if filter.label === 'Tag' && facet.startsWith('Tag/') && !filter.options.includes(facet.slice(4))}
+                  <option value={facet}>{facet.slice(4)}</option>
+                {/if}
+                {#each filter.options as option}
+                  <option value={filter.label+'/'+option}>{option}</option>
+                {/each}
+              </optgroup>
+            {/each}
+          </select>
+        </div>
+      {/if}
+      <div class="list" bind:this={list}>
+        {#each visible as item (item)}
           <button class="entry" aria-pressed={selected === item || (sources.has(selected) && edition(item,selected))} onclick={() => {
             const glb = item.files.find(f => f.format === 'glb')
             if (item === local) void load(item,localFile)
             else if (!item.author || glb) void load(item,glb)
             else void showRender(item)
           }}>
-            <strong dir="auto">{item.title}</strong>
-            <small>{item.author ? item.files.map(f => f.format.toUpperCase()).join(' · ') : item === local ? 'Local' : item.topics.join(' · ')}</small>
+            {#if item.tile && sheets.has(item.tile.digest)}
+              {@const tile = item.tile}
+              <i aria-hidden="true" style:background-image={'url('+sheets.get(tile.digest)+')'}
+                style:background-position={-(tile.slot%8)*48+'px '+(-Math.floor(tile.slot/8)*48)+'px'}
+                style:background-size={'384px '+tile.rows*48+'px'}></i>
+            {/if}
+            <div>
+              <strong dir="auto">{item.title}</strong>
+              <small>{item.mood || (item.author ? item.files.map(f => f.format.toUpperCase()).join(' · ') : item === local ? 'Local' : item.topics.join(' · '))}</small>
+            </div>
           </button>
         {:else}
-          <small>No matches</small>
+          <button onclick={clearSearch}>No matches · Clear filters</button>
         {/each}
       </div>
-      <button onclick={discover} disabled={discovering}><Icon name="discover" size={17}/> Browse Nostr</button>
-      {#if status}<small role="status">{status}</small>{/if}
+      {#if pages > 1}
+        <nav class="pager" aria-label="Item pages">
+          <button aria-label="Previous items" disabled={page === 0} onclick={() => move(page-1)}>‹</button>
+          <small>{page+1} / {pages} · {results.length} items</small>
+          <button aria-label="Next items" disabled={page+1 >= pages} onclick={() => move(page+1)}>›</button>
+        </nav>
+      {/if}
+      <button class="discover" onclick={discover} disabled={discovering}><Icon name="discover" size={17}/> Browse Nostr</button>
+      {#if status}
+        <small role="status">{status}{#if pages <= 1 && results.length !== items.length} · {results.length} found{/if}</small>
+      {/if}
     </aside>
     <section>
       {#if mesh}
@@ -206,8 +281,20 @@
       <h3 dir="auto">{selected.title}</h3>
       <small>{selected.license}{#if selected.creator} · By <bdi>{selected.creator}</bdi>{:else if !selected.author && selected !== local} · Iris Games{/if}</small>
       {#if selected.author}
+        {#if selected.mood || selected.topics.length}
+          <div class="tags">
+            {#if selected.mood}
+              <button aria-pressed={mood === selected.mood} onclick={() => {mood = mood === selected.mood ? '' : selected.mood || ''; move()}}>{selected.mood}</button>
+            {/if}
+            {#each selected.topics.slice(0,3) as topic}
+              {@const key = 'Tag/' + topic.toLowerCase()}
+              <button aria-pressed={facet === key} onclick={() => {facet = facet === key ? '' : key; move()}}>#{topic}</button>
+            {/each}
+          </div>
+        {/if}
         <details>
           <summary>About & credits</summary>
+          {#if selected.collection}<p>{selected.collection} · {selected.topics.map(t => '#'+t).join(' ')}</p>{/if}
           {#if selected.description}<p dir="auto">{selected.description}</p>{/if}
           <span>Published by {npubEncode(selected.author)}</span>
           {#if selected.source}<span>{selected.source}</span>{/if}
@@ -260,7 +347,7 @@
 <style>
   dialog {
     box-sizing:border-box; color-scheme: dark; font: 450 16px/1.35 var(--font-ui,'Outfit Variable',sans-serif);
-    width: min(760px,96vw); max-width: 100%; max-height: 94dvh; margin: auto;
+    width: min(842px,96vw); max-width: 100%; max-height: 94dvh; margin: auto;
     border-radius: 22px; background: #141931; color: #f7f8ff; border: 1px solid #ffffff30;
     padding: 18px; box-shadow: 0 25px 85px #0009; touch-action: auto; overscroll-behavior: contain;
   }
@@ -271,7 +358,7 @@
   h2,h3,p {margin:0; color:inherit; line-height:1.28; text-align:left}
   h2 {margin-right:auto; font-size:24px}
   h3 {font-size:21px}
-  button,input[type=search],input[type=number] {
+  button,select,input[type=search],input[type=number] {
     font:inherit; font-size:15px; color:inherit; border:1px solid #ffffff20;
     background:#ffffff0d; padding:8px 12px; min-height:40px; border-radius:12px;
   }
@@ -279,10 +366,20 @@
   button:hover {background:#ffffff1a}
   button:disabled {opacity:.55;cursor:default}
   button.use {color:#121829; background:#d5ff78; width:100%; min-height:44px}
-  .columns {display:grid; grid-template-columns: minmax(0, 34%) minmax(0,1fr); gap:18px}
+  .columns {display:grid; grid-template-columns: minmax(0, 38%) minmax(0,1fr); gap:18px}
   aside,section,.list {display:flex; flex-direction:column; gap:9px; overflow-wrap:anywhere; min-width:0}
-  .list {max-height:42dvh; overflow:auto; gap:4px}
-  .entry {line-height:1.35; align-items:start; flex-direction:column; gap:2px; background:none; border-color:transparent; text-align:left}
+  .filters,.tags,.pager {display:flex; align-items:center; gap:6px}
+  .filters select {flex:1; min-width:0; padding:6px; background:#242b45; font-size:14px}
+  .tags {flex-wrap:wrap}
+  .tags button {font-size:13px; padding:4px 8px; min-height:28px; color:#c6d6f7; border-radius:9px;overflow-wrap:anywhere;max-width:100%}
+  .tags button[aria-pressed=true] {color:#d5ff78; border-color:#d5ff7880}
+  .pager {position:static; justify-content:space-between}
+  .pager button {height:35px; min-height:35px; min-width:42px; padding:0; font-size:22px}
+  .list {max-height:45dvh; overflow:auto; gap:4px; overscroll-behavior:contain}
+  .entry {line-height:1.35; justify-content:start; gap:9px; padding:6px; background:none; border-color:transparent; text-align:left}
+  .entry div {min-width:0}
+  .entry i {width:48px; height:48px; flex:none; border-radius:9px}
+  .entry small {display:block;text-transform:capitalize}
   .entry[aria-pressed=true] {background:#d5ff7816; border-color:#d5ff7880; color:#d5ff78}
   input,small,p {margin:0}
   small,p {font-size:14px; color:#bdc7e4}
@@ -304,9 +401,14 @@
     dialog {padding:12px}
     .columns {grid-template-columns:100%; gap:10px}
     aside {display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px}
-    .list {grid-column:1/-1; grid-row:2; flex-direction:row; max-height:100px}
-    .entry {min-width:112px; max-width:160px; flex:1 0 auto; padding:7px}
-    aside>small {grid-column:1/-1}
+    .list,.filters,.pager,aside>small {grid-column:1/-1}
+    .list {flex-direction:row; max-height:100px;touch-action:pan-x pan-y}
+    .discover {grid-column:2;grid-row:1}
+    .entry {min-width:110px; max-width:180px; flex:1 0 auto; padding:6px}
+    .entry:has(i) {min-width:164px}
+    .filters select,.pager button {min-height:34px}
+    aside:has(.pager) > small {font-size:12px}
+    section {gap:7px}
     canvas {width:min(100%,25dvh)}
   }
 </style>

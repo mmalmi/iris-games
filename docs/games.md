@@ -48,6 +48,10 @@ On [Add game](https://games.iris.to/create), open **Browse 3D items**. Rotate a 
 
 **Browse Nostr** looks for free items from publishers in the store's social graph. A listing can also carry a Blender project (up to 64 MiB) or a finished PNG or WebP render (16 MiB each) with no game model. These files are for download. Treat projects as untrusted and leave automatic script execution disabled. Check reuse rights and retain any required credits with your work.
 
+Use **All moods** to choose a feel. Try **Eerie** with the **stone** tag to find a crypt or **Rustic** with **mill** for a village. Tap a mood or tag below the preview to filter by it. **All items** also filters by collection, creator, license and format. The search box matches multiple words and includes tags beyond the dropdown.
+
+Before publishing a set, view every model in the game light. Check scale next to a player, silhouette from a distance and colors together. Keep distinct, usable pieces. Tag what each object is made of and what it does. Give it one optional `mood` such as `cozy`, `eerie`, `fortified`, `quiet`, `rustic` or `wild`. Use topics for shared styles like `northern` and `low-poly`. Players can mix sets or narrow the results later.
+
 To prepare a public listing, put `item.json` beside your files. Use at most one file of each format. Only list content you may redistribute. Record the original creator separately from the account signing the listing. Include the source and describe edits when adapting someone else's work.
 
 ```json
@@ -58,6 +62,7 @@ To prepare a public listing, put `item.json` beside your files. Use at most one 
   "creator": "Example Studio",
   "license": "CC0-1.0",
   "topics": ["furniture", "seating"],
+  "mood": "cozy",
   "files": ["chair.glb", "chair.blend", "chair.png"],
   "material": "oak",
   "mass-kg": 6.5,
@@ -67,7 +72,7 @@ To prepare a public listing, put `item.json` beside your files. Use at most one 
 
 Material, mass in kilograms and density in kg/m³ are optional author estimates at the original scale. Use mass for hollow or mixed objects. A renderer with a known solid volume in m³ can multiply it by density to estimate mass. Worlds keeps its usual collision and motion rules. An optional `source` is an HTTPS credit printed as text. It never supplies a download endpoint.
 
-Run `pnpm games item item.json draft.json` with Hashtree installed. This only computes hashes and writes a new unsigned draft. Inspect the draft and verify the intended signer with `iris-nostr identities`. When ready to make every listed file public, add each unchanged file to Hashtree. Check that the resulting nhashes match the draft and that others can retrieve them before signing and publishing.
+Run `pnpm games item item.json draft.json` from the Games checkout. This only computes hashes and writes a new unsigned draft. Inspect the draft and verify the intended signer with `iris-nostr identities`. When ready to make every listed file public, add each unchanged file to Hashtree. Check that the resulting nhashes match the draft and that others can retrieve them before signing and publishing.
 
 ```sh
 htree add --chunk-size 2097152 chair.glb
@@ -77,7 +82,27 @@ iris-nostr events sign --signer YOUR_IDENTITY --unsigned draft.json > signed.jso
 iris-nostr events publish --events signed.json
 ```
 
+**Collections** group up to 256 GLBs with one creator, license and source. For example, run `pnpm games item woods.json draft.json` with this input and the two GLBs beside it.
+
+```json
+{
+  "slug": "woods",
+  "title": "Hill woods",
+  "creator": "Example Studio",
+  "license": "CC0-1.0",
+  "topics": ["northern", "forest"],
+  "items": [
+    {"slug":"pine", "title":"Ridge pine", "mood":"wild", "topics":["tree","pine"], "file":"pine.glb"},
+    {"slug":"stump", "title":"Old stump", "mood":"quiet", "topics":["wood"], "file":"stump.glb"}
+  ]
+}
+```
+
+The command checks each game mesh and writes `draft.json` and `draft.json.items.json`. Upload the GLBs and the latter index file to Hashtree, verify them, then sign and publish only the draft as above. For optional thumbnails, include `"files": ["sheet.webp"]` in the input and upload that file too. Use simple WebP (VP8 or VP8L) with eight 96 × 96 tiles per row in item order. Pad the last row to 768 pixels wide. Keep it under 256 KiB.
+
 Other clients can query ordinary Nostr relays or a Hashtree Nostr event index with `{"kinds":[30402],"#t":["iris-asset"],"limit":128}`. Each signed classified listing has a stable `d` slug, `title`, `license`, `price` of zero, optional topic tags and a description in `content`. Each `["asset",format,"htree://nhash1…",decimalBytes,sha256Hex]` identifies a CHK file with 2 MiB chunks. Verify the signed event, blocks, decoded length and SHA-256 before use. To update, sign a newer event with the same author, slug and topic. To withdraw, keep the topic and set `status` to `sold`. This cannot recall downloaded copies.
+
+A collection uses `asset` format `index` and an optional `webp` sheet. The UTF-8 JSON index (up to 192 KiB) contains `{"schema":"iris-items-v1","items":[…]}`. Each row replaces `file` above with `glb`, a three-string array containing the CHK URL, decimal byte count and SHA-256. Include up to 12 topics and an optional `original` source filename per model. Each row can include the same optional physical properties as a single listing. The row mood overrides the listing's optional `mood` tag. The picker reads up to 40 collections within budgets of 5 MiB for indexes and 2 MiB for sheets. It fetches each GLB on selection.
 
 ### Local storage
 

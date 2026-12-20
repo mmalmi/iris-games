@@ -4,6 +4,7 @@ import { GLB_LIMIT } from './glb.ts'
 
 export const ITEM_FILTER = { kinds: [30402], '#t': ['iris-asset'], limit: 128 }
 export const limits = {
+  index: 192 * 1024,
   glb: GLB_LIMIT,
   blend: 64 * 1024 * 1024,
   png: 16 * 1024 * 1024,
@@ -21,6 +22,9 @@ export type Item = {
   author?: string
   creator?: string
   source?: string
+  mood?: string
+  collection?: string
+  tile?: { digest: string; slot: number; rows: number }
   material?: string
   mass?: number
   density?: number
@@ -82,6 +86,13 @@ export function parseItem(tags: string[][], description: string): Item {
     files.push({ format, size, url, digest })
   }
   if (!files.length) throw Error('No supported files.')
+  if (
+    files.some((f) => f.format === 'index') &&
+    files.some((f) => f.format !== 'index' && f.format !== 'webp')
+  )
+    throw Error('A collection may include one WebP preview sheet.')
+  const mood = one('mood')?.[1]
+  if (mood !== undefined && !/^[a-z][a-z0-9-]{0,29}$/.test(mood)) throw Error('Invalid mood.')
   const creator = one('creator')?.[1],
     source = one('source')?.[1]
   if (creator && (creator.length > 80 || /[\p{Cc}\p{Cf}]/u.test(creator))) throw Error('Invalid creator.')
@@ -108,6 +119,7 @@ export function parseItem(tags: string[][], description: string): Item {
     creator,
     source,
     material,
+    mood,
     mass: quantity('mass-kg'),
     density: quantity('density-kg-m3'),
   }

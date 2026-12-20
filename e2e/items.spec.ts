@@ -1,15 +1,50 @@
-import { test, expect } from '@playwright/test'
+import { test, expect, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
-import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
+import { finalizeEvent, generateSecretKey, type Event } from 'nostr-tools/pure'
 import { HashTree, MemoryStore, nhashEncode, sha256, toHex } from '@hashtree/core'
 import { convertGlb } from '../src/items/glb'
 import { seedPublicGraphAuthors } from './fixtures/socialGraph'
+
+async function mockCatalog(page: Page, event: Event, store: MemoryStore) {
+  await seedPublicGraphAuthors(page, [event.pubkey])
+  const network = { queried: false, requested: new Set<string>() }
+  await page.routeWebSocket('**/*', (socket) => {
+    if (socket.url().includes('/fips')) return socket.close()
+    socket.onMessage((raw) => {
+      const [type, id, ...filters] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (
+        filters.some(
+          (f: { kinds?: number[]; '#t'?: string[] }) =>
+            f.kinds?.includes(30402) && f['#t']?.includes('iris-asset'),
+        )
+      ) {
+        network.queried = true
+        socket.send(JSON.stringify(['EVENT', id, event]))
+      }
+      socket.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.route(/^https:/, async (route) => {
+    const path = new URL(route.request().url()).pathname
+    const hash = path.slice(1).replace(/\.bin$/, '')
+    if (!/^[0-9a-f]{64}$/.test(hash)) return route.abort()
+    const blob = await store.get(Buffer.from(hash, 'hex'))
+    if (!blob) return route.abort()
+    network.requested.add(hash)
+    return route.fulfill({
+      body: Buffer.from(blob),
+      contentType: 'application/octet-stream',
+      headers: { 'Access-Control-Allow-Origin': '*' },
+    })
+  })
+  return network
+}
 
 test('browse signed items on demand, preview a verified GLB and download a game mesh', async ({ page }) => {
   const store = new MemoryStore()
   const data = readFileSync('src/items/grove.glb')
   const { cid } = await new HashTree({ store }).putFile(data)
-  const hash = toHex(cid.hash)
   const event = finalizeEvent(
     {
       created_at: Math.floor(Date.now() / 1000),
@@ -28,47 +63,22 @@ test('browse signed items on demand, preview a verified GLB and download a game 
     },
     generateSecretKey(),
   )
-  await seedPublicGraphAuthors(page, [event.pubkey])
-  let queried = false,
-    downloaded = false
-  await page.routeWebSocket('**/*', (socket) => {
-    if (socket.url().includes('/fips')) return socket.close()
-    socket.onMessage((raw) => {
-      const [type, id, ...filters] = JSON.parse(String(raw))
-      if (type !== 'REQ') return
-      if (filters.some((f: { kinds?: number[], '#t'?: string[] }) => f.kinds?.includes(30402) && f['#t']?.includes('iris-asset'))) {
-        queried = true
-        socket.send(JSON.stringify(['EVENT', id, event]))
-      }
-      socket.send(JSON.stringify(['EOSE', id]))
-    })
-  })
-  const blob = Buffer.from((await store.get(cid.hash))!)
-  await page.route(/^https:/, (route) => {
-    const path = new URL(route.request().url()).pathname
-    if (path !== '/' + hash && path !== '/' + hash + '.bin') return route.abort()
-    downloaded = true
-    return route.fulfill({
-      body: blob,
-      contentType: 'application/octet-stream',
-      headers: { 'Access-Control-Allow-Origin': '*' },
-    })
-  })
+  const network = await mockCatalog(page, event, store)
   await page.goto('/create')
   await page.getByRole('button', { name: 'Browse 3D items' }).click()
   const dialog = page.getByRole('dialog', { name: 'Item catalog' })
   await expect(dialog.getByText(/triangles/)).toBeVisible()
-  expect(queried).toBe(false)
+  expect(network.queried).toBe(false)
   await dialog.getByRole('button', { name: 'Browse Nostr' }).click()
   const item = dialog.getByRole('button', { name: /Holiday pine/ })
   await expect(item).toBeVisible()
-  expect(downloaded).toBe(false)
+  expect(network.requested.has(toHex(cid.hash))).toBe(false)
   await dialog.getByRole('searchbox').fill('studio')
   await expect(item).toBeVisible()
   await item.click()
   await expect(dialog.getByText('5 kg')).toBeVisible()
   await expect(dialog.getByText(/triangles/)).toBeVisible()
-  expect(downloaded).toBe(true)
+  expect(network.requested.has(toHex(cid.hash))).toBe(true)
   const height = dialog.getByRole('spinbutton', { name: /Height/ })
   await height.fill('10000')
   await expect(dialog.getByRole('button', { name: 'PAK' })).toBeDisabled()
@@ -80,4 +90,89 @@ test('browse signed items on demand, preview a verified GLB and download a game 
   expect(readFileSync(await (await download).path()).equals(convertGlb(data, 'Holiday pine', 20))).toBe(true)
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
+})
+
+test('page through a collection on a small screen, combine mood and tags and fetch only the selected model', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const store = new MemoryStore()
+  const tree = new HashTree({ store })
+  async function file(data: Buffer) {
+    const { cid } = await tree.putFile(data)
+    return {
+      hash: toHex(cid.hash),
+      ref: ['htree://' + nhashEncode(cid), String(data.length), toHex(await sha256(data))],
+    }
+  }
+  const pine = await file(readFileSync('src/items/grove.glb'))
+  const items = []
+  for (let n = 0; n < 24; n++) {
+    // The browser must not read or try to convert these other references.
+    const other = await file(Buffer.from([n]))
+    items.push({ slug: 'rock-' + n, title: 'Rock ' + n, mood: 'quiet', topics: ['stone'], glb: other.ref })
+  }
+  items.push({
+    slug: 'pine',
+    title: 'Ridge pine',
+    mood: 'wild',
+    topics: ['evergreen', 'forest'],
+    glb: pine.ref,
+  })
+  const index = await file(Buffer.from(JSON.stringify({ schema: 'iris-items-v1', items })))
+  const image = await page.evaluate(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 768
+    canvas.height = 384
+    const ctx = canvas.getContext('2d')!
+    ctx.fillRect(0, 0, 768, 384)
+    return canvas.toDataURL('image/webp').split(',')[1]
+  })
+  // Chromium wraps opaque canvas exports in VP8X with a color profile.
+  // Keep the simple WebP bitstream expected by the collection format.
+  const webp = Buffer.from(image, 'base64')
+  const frame = webp.indexOf('VP8 ')
+  expect(frame).toBeGreaterThanOrEqual(12)
+  const tiles = Buffer.concat([webp.subarray(0, 12), webp.subarray(frame)])
+  tiles.writeUInt32LE(tiles.length - 8, 4)
+  const sheet = await file(tiles)
+  const event = finalizeEvent(
+    {
+      created_at: Math.floor(Date.now() / 1000),
+      kind: 30402,
+      content: '',
+      tags: [
+        ['d', 'woods'],
+        ['title', 'High woods'],
+        ['license', 'CC0-1.0'],
+        ['price', '0', 'USD'],
+        ['t', 'iris-asset'],
+        ['asset', 'index', ...index.ref],
+        ['asset', 'webp', ...sheet.ref],
+      ],
+    },
+    generateSecretKey(),
+  )
+  const network = await mockCatalog(page, event, store)
+  await page.goto('/create')
+  await page.getByRole('button', { name: 'Browse 3D items' }).click()
+  const d = page.getByRole('dialog', { name: 'Item catalog' })
+  await d.getByRole('button', { name: 'Browse Nostr' }).click()
+  await expect(d.getByText('1 / 2 · 28 items')).toBeVisible()
+  await d.getByRole('button', { name: 'Next items' }).click()
+  const row = d.getByRole('button', { name: /Ridge pine/ })
+  await expect(row.locator('i')).toHaveCSS('background-position', '0px -144px')
+  expect(network.requested).toEqual(new Set([index.hash, sheet.hash]))
+  await d.getByLabel('Mood', { exact: true }).selectOption('wild')
+  await d.getByLabel('Filter items').selectOption('Tag/stone')
+  await expect(d.getByText(/No matches/)).toBeVisible()
+  await d.getByLabel('Filter items').selectOption('Tag/forest')
+  await expect(row).toBeVisible()
+  await row.click()
+  await expect(d.getByText(/triangles/)).toBeVisible()
+  expect(network.requested).toEqual(new Set([index.hash, sheet.hash, pine.hash]))
+  await d.getByRole('button', { name: '#evergreen' }).click()
+  await expect(d.getByLabel('Filter items')).toHaveValue('Tag/evergreen')
+  await d.getByRole('searchbox').fill('woods ridge')
+  await expect(row).toBeVisible()
 })

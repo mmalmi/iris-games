@@ -147,6 +147,8 @@ The host uses its local graph and accepts no lookup target or network address. N
 
 If input flag 512 is set, send op 10 with empty payload and zero flags on a fresh button press or click. The web player opens a host-owned picker. It returns one user-approved mesh or status 2 on cancellation, 3 on malformed requests and 4 for insufficient space. Reserve 245,772 bytes for the inbox including the header. Check request ID, status and length. Keep packaged or saved models usable on players without this flag. No game-supplied query, URL or file path is accepted. Browsing Nostr is an explicit action inside the picker. The game receives no events, author data, Blender projects or original GLB bytes.
 
+The host handles [collection discovery, tags and mood filters](games.md#make-and-share-3d-items). Only the selected mesh enters the game.
+
 The success payload and `pnpm games model` output are one little-endian numeric model record in metres, Y up, with a bottom-center pivot. Read fields consecutively without padding.
 
 - Four ASCII bytes `IMDL` (or `IMD2` with sockets), a local `u32` model ID ≥ 256, `u16` vertex count 3–65,535, `u32` index count 3–196,608 divisible by three, `u8` name length 1–16 and that many printable UTF-8 bytes.
