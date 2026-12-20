@@ -162,7 +162,7 @@ Success starts with bytes `[1, count]`. For each key in request order, read eith
 
 ### Item picker
 
-If input flag 512 is set, send op 10 with empty payload and zero flags on a fresh button press or click. The web player opens a host-owned picker. It returns one user-approved mesh or status 2 on cancellation, 3 on malformed requests and 4 for insufficient space. Reserve 245,772 bytes for the inbox including the header. Check request ID, status and length. Keep packaged or saved models usable on players without this flag. No game-supplied query, URL or file path is accepted. Browsing Nostr is an explicit action inside the picker. The game receives no events, author data, Blender projects or original GLB bytes.
+If input flag 512 is set, send op 10 with empty payload and zero flags on a fresh button press or click. The web player opens a host-owned picker. It returns one user-approved mesh or status 2 on cancellation, 3 on malformed requests and 4 for insufficient space. Reserve 245,772 bytes for the inbox including the header. Check request ID, status and length. Keep packaged or saved models usable on players without this flag. No game-supplied query, URL or file path is accepted. Opening the picker also looks up shared listings through the player’s configured connections. Only the player chooses the query and verifies listings. The game receives no events, author data, Blender projects or original GLB bytes.
 
 The host handles [collection discovery, tags and mood filters](games.md#make-and-share-3d-items). Only the selected mesh enters the game.
 

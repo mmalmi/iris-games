@@ -164,7 +164,7 @@ test('page through a collection on a small screen, combine mood and tags and fet
   await page.getByRole('button', { name: 'Browse 3D items' }).click()
   const d = page.getByRole('dialog', { name: 'Item catalog' })
   await d.getByRole('button', { name: 'Browse community' }).click()
-  await expect(d.getByText('1 / 2 · 28 items')).toBeVisible()
+  await expect(d.getByText('1 / 2 · 29 items')).toBeVisible()
   await d.getByRole('button', { name: 'Next items' }).click()
   const row = d.getByRole('button', { name: /Ridge pine/ })
   await expect(row.locator('img')).toHaveJSProperty('naturalWidth', 768)

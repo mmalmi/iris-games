@@ -1,6 +1,6 @@
 // Draw the actual converted mesh. The canvas is demand-driven and has no
-// animation loop, texture loaders or third-party shaders.
-export function preview(canvas: HTMLCanvasElement, value: { mesh: Uint8Array; angle: number }) {
+// idle animation loop, texture loaders or third-party shaders.
+export function preview(canvas: HTMLCanvasElement, value: { mesh: Uint8Array; angle?: number }) {
   const gl = canvas.getContext('webgl2', { antialias: true, alpha: true })
   if (!gl) {
     const ctx = canvas.getContext('2d')
@@ -19,13 +19,14 @@ export function preview(canvas: HTMLCanvasElement, value: { mesh: Uint8Array; an
       layout(location=0) in vec3 point;
       layout(location=1) in vec3 normal;
       layout(location=2) in vec3 color;
-      uniform float angle, radius, middle;
+      uniform float angle, tilt, radius, middle;
       out vec3 tint;
       void main() {
         float c=cos(angle), s=sin(angle);
         mat3 turn=mat3(c,0.,-s, 0.,1.,0., s,0.,c);
         vec3 p=turn*(point-vec3(0.,middle,0.))*(0.91/radius);
-        gl_Position=vec4(p.x,p.y*.96-p.z*.28,-p.z*.96-p.y*.28,1.);
+        float a=cos(tilt), b=sin(tilt);
+        gl_Position=vec4(p.x,p.y*a-p.z*b,-p.z*a-p.y*b,1.);
         float light=max(0.,dot(normalize(turn*normal),normalize(vec3(-.5,1.,.6))));
         tint=color*(.63+.48*light);
       }`,
@@ -58,7 +59,14 @@ export function preview(canvas: HTMLCanvasElement, value: { mesh: Uint8Array; an
   for (let i = 0; i < 3; i++) gl.enableVertexAttribArray(i)
   let current: Uint8Array,
     count = 0
-  function update({ mesh, angle }: typeof value) {
+  const uTilt = gl.getUniformLocation(program, 'tilt')
+  let angle = -0.5, tilt = 0.28
+  function update(next: typeof value) {
+    stop()
+    value = next
+    angle = value.angle ?? -0.5
+    tilt = 0.28
+    const { mesh } = value
     if (!gl) return
     if (mesh !== current) {
       current = mesh
@@ -94,14 +102,101 @@ export function preview(canvas: HTMLCanvasElement, value: { mesh: Uint8Array; an
       gl.uniform1f(gl.getUniformLocation(program, 'middle'), height / 2)
       gl.uniform1f(gl.getUniformLocation(program, 'radius'), radius)
     }
+    draw()
+  }
+  function draw() {
+    if (!gl) return
+    gl.uniform1f(uTilt, tilt)
     gl.uniform1f(gl.getUniformLocation(program, 'angle'), angle)
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
     gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_SHORT, 0)
   }
+  // Direct manipulation with a short, time-based glide. Rendering sleeps
+  // completely while idle, including when a pointer stops before release.
+  const events = new AbortController()
+  const options = { signal: events.signal }
+  const motion = matchMedia('(prefers-reduced-motion: reduce)')
+  let pointer: number | undefined
+  let x = 0, y = 0, last = 0, vx = 0, vy = 0, animation = 0
+
+  function stop() {
+    cancelAnimationFrame(animation)
+    vx = vy = animation = 0
+  }
+
+  function turn(dx: number, dy: number) {
+    angle = (angle + dx) % (2 * Math.PI)
+    const next = tilt + dy
+    tilt = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, next))
+    if (tilt !== next) vy = 0
+    draw()
+  }
+
+  function glide(now: number) {
+    const dt = Math.max(0, now - last)
+    last = now
+    if (motion.matches || dt > 120 || document.hidden) return stop()
+    const decay = Math.exp(-dt / 180)
+    turn(vx * 180 * (1 - decay), vy * 180 * (1 - decay))
+    vx *= decay
+    vy *= decay
+    if (Math.hypot(vx, vy) > 0.00008) animation = requestAnimationFrame(glide)
+  }
+
+  canvas.tabIndex = 0
+  canvas.addEventListener('pointerdown', e => {
+    if (pointer !== undefined || e.button !== 0 || !e.isPrimary) return
+    stop()
+    pointer = e.pointerId
+    canvas.setPointerCapture(pointer)
+    x = e.clientX
+    y = e.clientY
+    last = e.timeStamp
+  }, options)
+  canvas.addEventListener('pointermove', e => {
+    if (pointer !== e.pointerId) return
+    const scale = Math.PI * 1.4 / Math.max(1, canvas.clientWidth)
+    const dx = (e.clientX - x) * scale
+    const dy = (e.clientY - y) * scale
+    const dt = Math.max(5, e.timeStamp - last)
+    const rate = (v: number, distance: number) =>
+      Math.max(-0.012, Math.min(0.012, (dt < 70 ? v * 0.4 : 0) + 0.6 * distance / dt))
+    vx = rate(vx, dx)
+    vy = rate(vy, dy)
+    x = e.clientX
+    y = e.clientY
+    last = e.timeStamp
+    turn(dx, dy)
+  }, options)
+  canvas.addEventListener('pointerup', e => {
+    if (pointer !== e.pointerId) return
+    pointer = undefined
+    if (e.timeStamp - last > 70 || motion.matches || Math.hypot(vx, vy) < 0.00008) return stop()
+    last = performance.now()
+    animation = requestAnimationFrame(glide)
+  }, options)
+  function cancel(e: PointerEvent) {
+    if (pointer !== e.pointerId) return
+    pointer = undefined
+    stop()
+  }
+  canvas.addEventListener('pointercancel', cancel, options)
+  canvas.addEventListener('lostpointercapture', cancel, options)
+  canvas.addEventListener('keydown', e => {
+    const dx = Number(e.key === 'ArrowRight') - Number(e.key === 'ArrowLeft')
+    const dy = Number(e.key === 'ArrowDown') - Number(e.key === 'ArrowUp')
+    if (!dx && !dy && e.key !== 'Home') return
+    e.preventDefault()
+    stop()
+    if (e.key === 'Home') update(value)
+    else turn(dx * Math.PI / 12, dy * Math.PI / 12)
+  }, options)
   update(value)
   return {
     update,
     destroy() {
+      stop()
+      events.abort()
       gl.deleteProgram(program)
       gl.deleteBuffer(vertices)
       gl.deleteBuffer(indices)

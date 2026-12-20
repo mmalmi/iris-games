@@ -9,19 +9,21 @@
   import { shelf } from '../shelf'
   import { prepareGlb, GLB_LIMIT, MODEL_LIMIT } from './glb'
   import { preview, renderSize, paintRender } from './preview'
-  import beacon from './beacon.glb?url'
-  import grove from './grove.glb?url'
-  import toadstools from './toadstools.glb?url'
+  import bench from './log-bench.glb?url'
+  import door from './oak-door.glb?url'
+  import doorway from './timber-doorway.glb?url'
+  import mirror from './silver-mirror.glb?url'
 
   export let game = ''
   export let finish: (model?: Uint8Array) => void
 
   const starters: Item[] = [
-    { slug:'beacon', title:'Harbor beacon', topics:['Coast','Building'] },
-    { slug:'grove', title:'Snowy grove', topics:['Trees','Winter'] },
-    { slug:'toadstools', title:'Toadstools', topics:['Forest','Fungi'] },
-  ].map(item => ({ ...item, description:'', license:'CC0-1.0', files:[] }))
-  const sources = new Map(starters.map((item,i) => [item,[beacon,grove,toadstools][i]]))
+    { slug:'log-bench', title:'Log bench', topics:['oak','bench','seating','wood'] },
+    { slug:'oak-door', title:'Oak door', topics:['door','hinged','wood','iron'] },
+    { slug:'timber-doorway', title:'Timber doorway', topics:['frame','entrance','door','timber'] },
+    { slug:'silver-mirror', title:'Silver mirror', topics:['mirror','reflection','bronze','glass'] },
+  ].map(item => ({ ...item, mood:'rustic', description:'', license:'CC0-1.0', files:[] }))
+  const sources = new Map(starters.map((item,i) => [item,[bench,door,doorway,mirror][i]]))
   const lifetime = new AbortController()
   let request = new AbortController()
   let dialog: HTMLDialogElement
@@ -46,7 +48,6 @@
   let render: Uint8Array | undefined
   $: size = render && renderSize(render)
   let original: Uint8Array | undefined
-  let angle = -0.5
   let status = '', error = '', busy = false, discovering = false
   let local: Item | undefined
   let mood = '', facet = '', page = 0
@@ -78,6 +79,11 @@
     return 'data:image/webp;base64,' + btoa(binary)
   }
 
+  function itemKey(item: Item) {
+    if (sources.has(item)) return shelf.author + ':iris-games-' + item.slug
+    return item === local ? 'local' : (item.author ?? 'starter') + ':' + item.slug
+  }
+
   function edition(item: Item, starter: Item) {
     return item.author === shelf.author && item.slug === 'iris-games-'+starter.slug
   }
@@ -89,7 +95,6 @@
     selected = item
     model = metres = undefined
     render = original = mesh = undefined
-    angle = -0.5
     error = ''
   }
 
@@ -196,6 +201,7 @@
   onMount(() => {
     dialog.showModal()
     void load(selected)
+    if (game) void discover()
     return () => { lifetime.abort(); request.abort(); dialog.close() }
   })
 </script>
@@ -237,7 +243,7 @@
         </div>
       {/if}
       <div class="list" bind:this={list}>
-        {#each visible as item (item)}
+        {#each visible as item (itemKey(item))}
           <button class="entry" aria-pressed={selected === item || (sources.has(selected) && edition(item,selected))} onclick={() => {
             const glb = item.files.find(f => f.format === 'glb')
             if (item === local) void load(item,localFile)
@@ -267,7 +273,7 @@
           <button aria-label="Next items" disabled={page+1 >= pages} onclick={() => move(page+1)}>›</button>
         </nav>
       {/if}
-      <button class="discover" onclick={discover} disabled={discovering}><Icon name="discover" size={17}/> Browse community</button>
+      <button class="discover" onclick={discover} disabled={discovering}><Icon name="discover" size={17}/> {game ? 'Refresh' : 'Browse community'}</button>
       {#if status}
         <small role="status">{status}{#if pages <= 1 && results.length !== items.length} · {results.length} found{/if}</small>
       {/if}
@@ -275,41 +281,15 @@
     <section>
       {#if mesh}
         <div class="stage">
-          <canvas width="540" height="540" aria-label="Game model preview" use:preview={{mesh,angle}}></canvas>
-          <input type="range" min={-3.142} max={3.142} step="0.01" aria-label="Rotate model" bind:value={angle}/>
+          <canvas width="540" height="540" aria-label="Game model preview" title="Drag or use arrow keys to rotate. Home resets the view." use:preview={{mesh}}></canvas>
         </div>
       {:else if render && size}
         <canvas aria-label="Render preview" class="render" width={size.width} height={size.height} use:paintRender={render}></canvas>
       {/if}
       <h3 dir="auto">{selected.title}</h3>
       <small>{selected.license}{#if selected.creator} · By <bdi>{selected.creator}</bdi>{:else if !selected.author && selected !== local} · Iris Games{/if}</small>
-      {#if selected.author}
-        {#if selected.mood || selected.topics.length}
-          <div class="tags">
-            {#if selected.mood}
-              <button aria-pressed={mood === selected.mood} onclick={() => {mood = mood === selected.mood ? '' : selected.mood || ''; move()}}>{selected.mood}</button>
-            {/if}
-            {#each selected.topics.slice(0,3) as topic}
-              {@const key = 'Tag/' + topic.toLowerCase()}
-              <button aria-pressed={facet === key} onclick={() => {facet = facet === key ? '' : key; move()}}>#{topic}</button>
-            {/each}
-          </div>
-        {/if}
-        <details>
-          <summary>About & credits</summary>
-          {#if selected.collection}<p>{selected.collection} · {selected.topics.map(t => '#'+t).join(' ')}</p>{/if}
-          {#if selected.description}<p dir="auto">{selected.description}</p>{/if}
-          <span>Published by {npubEncode(selected.author)}</span>
-          {#if selected.source}<span>{selected.source}</span>{/if}
-        </details>
-      {/if}
-      {#if selected.mass || selected.density || selected.material}
-        <p>{[selected.material, selected.mass && selected.mass+' kg', selected.density && selected.density+' kg/m³'].filter(Boolean).join(' · ')}{factor && factor !== 1 ? ' · at original size' : ''}</p>
-      {/if}
-      {#if busy}<p role="status">Loading…</p>{/if}
       {#if error}<p role="alert">{error}</p>{/if}
       {#if mesh}
-        <p>{new DataView(mesh.buffer).getUint32(10,true)/3} triangles · {Math.ceil(mesh.length/1024)} KiB · Static colors</p>
         {#if model}
           <div class="scale">
             <label>{['Width','Height','Depth'][model.axis]}
@@ -334,6 +314,33 @@
       {:else if !busy && !error}
         <p>Download only. A GLB is needed for placement.</p>
       {/if}
+      {#if mesh}
+        <p>{new DataView(mesh.buffer).getUint32(10,true)/3} triangles · {Math.ceil(mesh.length/1024)} KiB · Static colors</p>
+      {/if}
+      {#if selected.author}
+        {#if selected.mood || selected.topics.length}
+          <div class="tags">
+            {#if selected.mood}
+              <button aria-pressed={mood === selected.mood} onclick={() => {mood = mood === selected.mood ? '' : selected.mood || ''; move()}}>{selected.mood}</button>
+            {/if}
+            {#each selected.topics.slice(0,3) as topic}
+              {@const key = 'Tag/' + topic.toLowerCase()}
+              <button aria-pressed={facet === key} onclick={() => {facet = facet === key ? '' : key; move()}}>#{topic}</button>
+            {/each}
+          </div>
+        {/if}
+        <details>
+          <summary>About & credits</summary>
+          {#if selected.collection}<p>{selected.collection} · {selected.topics.map(t => '#'+t).join(' ')}</p>{/if}
+          {#if selected.description}<p dir="auto">{selected.description}</p>{/if}
+          <span>Published by {npubEncode(selected.author)}</span>
+          {#if selected.source}<span>{selected.source}</span>{/if}
+        </details>
+      {/if}
+      {#if selected.mass || selected.density || selected.material}
+        <p>{[selected.material, selected.mass && selected.mass+' kg', selected.density && selected.density+' kg/m³'].filter(Boolean).join(' · ')}{factor && factor !== 1 ? ' · at original size' : ''}</p>
+      {/if}
+      {#if busy}<p role="status">Loading…</p>{/if}
       <div class="files">
         {#if mesh}<button disabled={!valid} onclick={() => output(true)}><Icon name="drop" size={15}/> PAK</button>{/if}
         {#if original && selected !== local}<button onclick={() => original && save(original,'glb')}><Icon name="drop" size={15}/> GLB</button>{/if}
@@ -400,7 +407,9 @@
     background:radial-gradient(ellipse at 50% 42%,#59658c,#2c3554 65%,#212942)}
   canvas {position:static; z-index:auto; width:min(100%,32dvh); height:auto; aspect-ratio:1; transform:none}
   canvas.render {width:100%; max-height:32dvh; object-fit:contain}
-  input[type=range] {width:50%; accent-color:#d5ff78; touch-action:pan-y}
+  canvas:not(.render) {touch-action:none; cursor:grab; user-select:none}
+  canvas:not(.render):active {cursor:grabbing}
+  canvas:focus-visible {outline:2px solid #d5ff78; border-radius:12px}
   @media(max-width:580px) {
     dialog {padding:12px}
     .columns {grid-template-columns:100%; gap:10px}
