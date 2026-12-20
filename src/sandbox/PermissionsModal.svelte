@@ -48,7 +48,7 @@
     }
   }
 
-  const kinds: PermissionKind[] = ['networking', 'storageRead', 'storageWrite']
+  const kinds: PermissionKind[] = ['networking', 'socialGraph', 'storageRead', 'storageWrite']
 </script>
 
 <dialog

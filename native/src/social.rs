@@ -502,6 +502,39 @@ pub fn is_overmuted_cached(pubkey_hex: &str) -> bool {
         .is_some_and(|filter| filter.is_overmuted_hex(pubkey_hex))
 }
 
+/// Session-only, numeric follow links and generated display names. Never
+/// expose a previous viewer's graph, identifiers or raw events to the game.
+pub(crate) fn game_social_snapshot(account: Option<&str>) -> Option<Vec<u8>> {
+    let viewer = account.map(PublicKey::parse).transpose().ok()?.map(|k| k.to_hex());
+    let guard = overmute_cache().read().ok()?;
+    let filter = guard.as_ref()?;
+    if filter.viewer_hex != viewer { return None; }
+    let root = viewer.as_deref().unwrap_or(PUBLIC_SOCIAL_ROOT);
+    let mut keys = filter.graph.get_followed_by_user(root);
+    keys.sort_unstable();
+    let keys: Vec<_> = keys.into_iter().filter(|pk| pk != root
+        && !filter.muted_by_owner.contains(pk) && !filter.is_overmuted_hex(pk))
+        .take(96).collect();
+    let mut out = vec![1, viewer.is_none() as u8, keys.len() as u8, 0];
+    for key in &keys {
+        let label = crate::names::fallback(PublicKey::from_hex(key).ok()?);
+        out.extend([filter.graph.is_following(key, root) as u8, label.len() as u8]);
+        out.extend(label.as_bytes());
+    }
+    let mut remaining = 288;
+    for gap in 1..keys.len() {
+        for from in 0..keys.len() {
+            let to = (from + gap) % keys.len();
+            if filter.graph.is_following(&keys[from], &keys[to]) {
+                out.extend([from as u8, to as u8]);
+                remaining -= 1;
+                if remaining == 0 { return Some(out); }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Use only the active viewer’s store graph. Activity can open before the store
 /// has loaded a snapshot, in which case the live social lists provide the ranking.
 pub(crate) fn cached_game_author_in_graph(

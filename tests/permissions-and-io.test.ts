@@ -9,6 +9,8 @@ import {
   IO_OP_PKG_LOAD,
   IO_OP_PKG_READ,
   IO_OP_STATUS,
+  IO_OP_SOCIAL_GRAPH,
+  IO_PERM_SOCIAL_GRAPH,
   IO_OP_STORAGE_READ,
   IO_OP_STORAGE_WRITE,
   IO_PERM_NETWORKING,
@@ -259,7 +261,7 @@ test('MemoryGameExtraStorage enforces per-game quota, deduplicates, and clears c
 })
 
 test('SandboxHostIo allows package-scoped lazy reads without prompting and gates storage read/write with quota', async () => {
-  const perms = { networking: false, storageRead: false, storageWrite: false }
+  const perms = { socialGraph: false, networking: false, storageRead: false, storageWrite: false }
   const prompted: string[] = []
   const delivered: Array<{ slot: number; bytes: Uint8Array }> = []
   const lazyPayload = new TextEncoder().encode('LAZY-LEVEL-BYTES-0123456789')
@@ -506,5 +508,50 @@ test('retain, resolve and release validate manifests and enforce separate permis
   assert.equal((await run(7, name)).status, IO_STATUS_OK)
   assert.equal((await run(8, name)).status, IO_STATUS_NOT_FOUND)
   assert.equal(io.getStats().extraUsedBytes, 0)
+  io.dispose()
+})
+
+test('public graph snapshots require a session grant, including when a queued reply is drained', async () => {
+  const { socialSnapshot } = await import('../src/sandbox/social-snapshot.ts')
+  const [me, a, b, muted, hidden] = Array.from({ length: 5 }, (_, i) => String(i).repeat(64))
+  const fake = {
+    getInternalData: () => ({ ids: new Map([[me, 1]]) }),
+    getFollowedByUser: () => new Set([a, b, me, muted, hidden]),
+    isOvermuted: (key: string) => key === hidden,
+    isMuting: (_: string, key: string) => key === muted,
+    isFollowing: (from: string, to: string) => from === a && (to === b || to === me),
+  }
+  const sample = socialSnapshot(fake, me, pk => pk === a ? 'A' : 'B')
+  assert.deepEqual([...sample], [1, 0, 2, 0, 1, 1, 65, 0, 1, 66, 0, 1])
+  const perms = { ...DEFAULT_GAME_PERMISSIONS, socialGraph: false }
+  let reads = 0
+  let prompts = 0
+  const io = new SandboxHostIo({
+    gameId: 'graph', eagerAssetCount: 0, eagerBytes: 0, lazyAssetPaths: [],
+    extraStorage: new MemoryGameExtraStorage(128),
+    getPermissions: () => perms, requestPermission: async () => { prompts++; return false },
+    deliverAsset: async () => false, socialGraph: async () => { reads++; return sample },
+  })
+  const drain = () => decodeIoIn(io.drainIoIn(8192)!)[0]
+  const request = async (payload?: Uint8Array) => {
+    io.handleIoOut(encodeIoRequest(44, IO_OP_SOCIAL_GRAPH, payload))
+    await flush()
+  }
+  await request(new Uint8Array([0]))
+  assert.equal(drain().status, IO_STATUS_INVALID)
+  await request()
+  assert.equal(drain().status, IO_STATUS_DENIED)
+  assert.equal(prompts, 1)
+  assert.equal(reads, 0)
+  perms.socialGraph = true
+  assert.equal(permissionMask(perms), IO_PERM_SOCIAL_GRAPH)
+  await request()
+  assert.deepEqual(drain().payload, sample)
+  await request()
+  perms.socialGraph = false
+  assert.equal(drain().status, IO_STATUS_DENIED)
+  const store = memoryStorage()
+  setGamePermission('graph', 'socialGraph', true, 'Test', store)
+  assert.equal(permissionMask(getGamePermissions('graph', store)), 0)
   io.dispose()
 })

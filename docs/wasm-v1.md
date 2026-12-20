@@ -134,3 +134,11 @@ These optional host I/O operations use the existing extra storage budget of 32 M
 Each manifest accepts up to 4,096 hashes including the root. A game can keep 128 names and 16,384 distinct references summed across names. Identical blocks count once toward the game byte budget. Replacing or releasing a name collects only its formerly referenced blocks absent from all remaining manifests. Standalone op 4 writes retain their previous lifetime, including staged uploads. Claim only complete groups. Browser users can clear all extra storage in Game permissions.
 
 The host treats block contents as opaque. The game must enumerate dependencies even for encrypted trees. Keep game save snapshots self-contained or supply a recovery path for their references. Retaining local data never requests remote storage, network access or paid leases. Browser pins, export and cloud sync cover the regular save payload only. Browser site-data deletion can remove all local state.
+
+### Social graph
+
+Op 9 takes an empty payload and zero flags. Request it from a player action. The web player asks for access the first time and provides a **Social graph** switch under overlay **Permissions**. Desktop players can enable **Share public follows** in the overlay after a request. Permission lasts for the active game session. Op 5 reports it in bit 3. Check that bit while displaying data and clear local copies after revocation. A denial returns 2, invalid arguments 3 and unavailable data 1. Older players can return an unsupported operation status.
+
+A successful response starts with four bytes \`[1, public, count, 0]\`. When signed out, \`public\` is 1 and the root is the Iris public graph. Otherwise the root is the player. Up to 96 current public follows are included, excluding muted and overmuted profiles. Each record contains one byte indicating whether they follow the root back, a one-byte length and up to 48 bytes of UTF-8 display name. Names may be generated and need not be unique. Remaining pairs of bytes are directed follow edges between zero-based record indices, up to 288 pairs. Reserve 8 KiB for the inbox. Indices apply only to this snapshot.
+
+The host uses its local graph and accepts no lookup target or network address. No public keys, raw events, messages or private lists are returned. This permission grants no network or storage access.

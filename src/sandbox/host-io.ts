@@ -4,6 +4,7 @@ import {
   IO_OP_PKG_LOAD,
   IO_OP_PKG_READ,
   IO_OP_STATUS,
+  IO_OP_SOCIAL_GRAPH,
   IO_OP_RETAIN,
   IO_OP_RELEASE,
   IO_OP_RESOLVE,
@@ -52,6 +53,7 @@ export interface SandboxHostIoOptions {
   getPermissions: () => GamePermissions
   requestPermission: (kind: PermissionKind) => Promise<boolean>
   deliverAsset: (slot: number, bytes: Uint8Array) => Promise<boolean>
+  socialGraph?: () => Promise<Uint8Array | undefined>
   externalRead?: ExternalBlobReader
   extraStorage?: GameExtraStorage
   onStatsChange?: (stats: HostIoStats) => void
@@ -94,6 +96,7 @@ export class SandboxHostIo {
   private readonly loadedLazySlots = new Set<number>()
   private readonly abort = new AbortController()
   private inFlight = 0
+  private graphPending = false
   private disposed = false
   private stats: HostIoStats
 
@@ -149,6 +152,13 @@ export class SandboxHostIo {
 
   drainIoIn(maxBytes: number): ArrayBuffer | undefined {
     if (this.responses.length === 0 || maxBytes < 12) return undefined
+    for (const response of this.responses) {
+      if (response.op !== IO_OP_SOCIAL_GRAPH || response.status !== IO_STATUS_OK) continue
+      if (!this.opts.getPermissions().socialGraph || (response.payload?.length ?? 0) + 12 > maxBytes) {
+        response.status = this.opts.getPermissions().socialGraph ? IO_STATUS_QUOTA : IO_STATUS_DENIED
+        delete response.payload
+      }
+    }
     const { slab, taken } = packIoIn(this.responses, maxBytes)
     if (taken > 0) this.responses.splice(0, taken)
     return slab
@@ -193,7 +203,24 @@ export class SandboxHostIo {
 
   private async runAsync(req: IoRequest): Promise<void> {
     try {
-      if (req.op === IO_OP_PKG_LOAD) {
+      if (req.op === IO_OP_SOCIAL_GRAPH) {
+        const { reqId, op } = req
+        if (req.flags || req.payload.length) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        if (!this.opts.socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
+        if (this.graphPending) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
+        this.graphPending = true
+        try {
+          const allowed = this.opts.getPermissions().socialGraph || await this.opts.requestPermission('socialGraph')
+          if (this.disposed || !allowed || !this.opts.getPermissions().socialGraph)
+            return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+          const payload = await this.opts.socialGraph()
+          if (!this.opts.getPermissions().socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+          if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
+          this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
+        } finally {
+          this.graphPending = false
+        }
+      } else if (req.op === IO_OP_PKG_LOAD) {
         await this.handlePkgLoad(req)
       } else if (req.op === IO_OP_PKG_READ) {
         await this.handlePkgRead(req)

@@ -34,6 +34,7 @@ const IO_OP_STATUS: u16 = 5;
 const IO_OP_RETAIN: u16 = 6;
 const IO_OP_RELEASE: u16 = 7;
 const IO_OP_RESOLVE: u16 = 8;
+const IO_OP_SOCIAL_GRAPH: u16 = 9;
 
 const IO_STATUS_OK: u16 = 0;
 const IO_STATUS_NOT_FOUND: u16 = 1;
@@ -150,6 +151,8 @@ pub struct Player {
     retained: roots::Bucket,
     storage_write_sink: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     permissions: GamePermissions,
+    pub social_graph_requested: bool,
+    social_graph: Option<Vec<u8>>,
     engine: Option<Runtime>,
     save_path: PathBuf,
     network: Option<Session>,
@@ -337,6 +340,8 @@ impl Player {
             extra_storage_bytes: 0,
             retained: roots::Bucket::default(),
             storage_write_sink: None,
+            social_graph_requested: false,
+            social_graph: None,
             permissions,
             engine: None,
             save_path,
@@ -529,6 +534,17 @@ impl Player {
         self.storage_write_sink = Some(tx);
     }
 
+    pub fn social_graph_allowed(&self) -> bool {
+        self.social_graph.is_some()
+    }
+
+    pub fn toggle_social_graph(&mut self, account: Option<&str>) -> bool {
+        if self.social_graph.take().is_none() {
+            self.social_graph = crate::social::game_social_snapshot(account);
+        }
+        self.social_graph_allowed()
+    }
+
     fn handle_io_out(&mut self, io_out: &[u8]) -> Result<()> {
         let Some(engine) = self.engine.as_mut() else {
             return Ok(());
@@ -570,9 +586,22 @@ impl Player {
                 continue;
             }
             match op {
+                IO_OP_SOCIAL_GRAPH => {
+                    let (status, data) = if len != 0 || io_out[off-6..off-4] != [0, 0] {
+                        (IO_STATUS_INVALID, &[][..])
+                    } else {
+                        self.social_graph_requested = true;
+                        match self.social_graph.as_deref() {
+                            Some(data) if data.len()+12 <= cap => (IO_STATUS_OK, data),
+                            Some(_) => (IO_STATUS_QUOTA, &[][..]),
+                            None => (IO_STATUS_DENIED, &[][..]),
+                        }
+                    };
+                    push_io_response(&mut responses, cap, req_id, status, op, data);
+                }
                 IO_OP_STATUS => {
                     let mut body = [0u8; 12];
-                    body[0..4].copy_from_slice(&self.permissions.mask().to_le_bytes());
+                    body[0..4].copy_from_slice(&(self.permissions.mask() | (u32::from(self.social_graph.is_some()) << 3)).to_le_bytes());
                     let used_kib = self.extra_storage_bytes.div_ceil(1024) as u32;
                     body[4..8].copy_from_slice(&used_kib.to_le_bytes());
                     body[8..12].copy_from_slice(&DEFAULT_EXTRA_QUOTA_KIB.to_le_bytes());

@@ -85,6 +85,7 @@ pub enum Action {
     Copy,
     Messages,
     Sound,
+    SocialGraph,
     Fps,
     Fullscreen,
     Browser,
@@ -1250,6 +1251,10 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 ">",
             ));
         }
+        if game.player.social_graph_requested {
+            let title = if game.player.social_graph_allowed() { "Stop sharing follows" } else { "Share public follows" };
+            actions.push((Action::SocialGraph, title, "Session"));
+        }
         actions.push((Action::Page(Page::Controls), "Controls", ">"));
         actions.push((Action::Messages, "Messages", "F7"));
         if !game.link.is_empty() {
@@ -1825,6 +1830,13 @@ impl Game {
             Action::KickPeer(peer_id) => {
                 self.player.kick_peer(peer_id)?;
                 self.ui.toast("Player disconnected.");
+            }
+            Action::SocialGraph => {
+                let was_on = self.player.social_graph_allowed();
+                let viewer = lib.settings.prefs.account().map(|p| p.npub.as_str());
+                let on = self.player.toggle_social_graph(viewer);
+                self.ui.toast(if on { "Sharing names and public follows for this session." }
+                    else if was_on { "Stopped sharing follows." } else { "Social graph unavailable." });
             }
             Action::Sound => {
                 lib.settings.apply("sound")?;

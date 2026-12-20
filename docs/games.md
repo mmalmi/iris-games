@@ -39,6 +39,8 @@ Make a short performance test part of the release gate. Choose a representative 
 
 Use `write_save` and `load_save` for progress up to 4 MiB. Iris Games automatically keeps the current local save. In the browser, players can pin snapshots, restore them and remove local copies. The host manages Hashtree blocks shared across saves.
 
+For public connections, offer a user action before requesting a [session-only social graph snapshot](wasm-v1.md#social-graph). Handle refusal and unavailable data, and discard names and links when access ends. Keep the snapshot out of saves, multiplayer messages and analytics.
+
 For additional local data, request storage permissions through the [wasm-v1 storage operations](wasm-v1.md#named-local-storage). Write blocks and retain each complete group under a name. Replace a name when the next version is ready or release it when discarded. Keep enough quota for the old and new blocks during an update. Extra storage is device-local and separate from the save file. Include essential data in your save or provide a portable recovery path.
 
 ## 3. Publish with Haps

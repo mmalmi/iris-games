@@ -444,6 +444,18 @@
   }
 
   let gamePermissions: GamePermissions = getGamePermissions(bundle.gameId)
+  // A grant belongs to this running game and the current account only.
+  let graphViewer: string | null | undefined
+  let snapshot: { viewer: string | null; version: number; bytes: Uint8Array } | undefined
+  $: if (graphViewer !== undefined && graphViewer !== effectiveViewer) graphViewer = undefined
+  $: if (graphViewer === undefined) snapshot = undefined
+  function permissionsNow(): GamePermissions {
+    return { ...gamePermissions, socialGraph: graphViewer !== undefined && graphViewer === effectiveViewer }
+  }
+  function grant(kind: PermissionKind, allowed: boolean) {
+    if (kind === 'socialGraph') graphViewer = allowed ? effectiveViewer : undefined
+    else gamePermissions = setGamePermission(bundle.gameId, kind, allowed, bundle.spec.title)
+  }
   let permissionsModalOpen = false
   let activePromptKind: PermissionKind | null = null
   let promptQueue: Array<{ kind: PermissionKind; resolve: (allowed: boolean) => void }> = []
@@ -522,7 +534,7 @@
 
   function handleTogglePermission(kind: PermissionKind, allowed: boolean) {
     if (allowed) deniedPermissionsThisSession.delete(kind)
-    gamePermissions = setGamePermission(bundle.gameId, kind, allowed, bundle.spec.title)
+    grant(kind, allowed)
     if (kind === 'networking' && !allowed && (net || netRole !== ROLE_SOLO || netStatus === 'connecting')) {
       playSoloInstead()
     }
@@ -539,7 +551,7 @@
   function drainNextPrompt() {
     if (activePromptKind || promptQueue.length === 0) return
     const next = promptQueue[0]
-    if (gamePermissions[next.kind]) {
+    if (permissionsNow()[next.kind]) {
       promptQueue.shift()
       next.resolve(true)
       drainNextPrompt()
@@ -556,7 +568,7 @@
   }
 
   function requestGamePermission(kind: PermissionKind): Promise<boolean> {
-    if (gamePermissions[kind]) return Promise.resolve(true)
+    if (permissionsNow()[kind]) return Promise.resolve(true)
     if (deniedPermissionsThisSession.has(kind)) return Promise.resolve(false)
     return new Promise((resolve) => {
       promptQueue.push({ kind, resolve })
@@ -571,7 +583,7 @@
     if (kind) {
       if (allowed) {
         deniedPermissionsThisSession.delete(kind)
-        gamePermissions = setGamePermission(bundle.gameId, kind, true, bundle.spec.title)
+        grant(kind, true)
       } else {
         deniedPermissionsThisSession.add(kind)
       }
@@ -3868,7 +3880,17 @@
           eagerBytes,
           lazyAssetPaths: bundle.spec.lazyAssets ?? [],
           lazyAssets: bundle.lazyAssets,
-          getPermissions: () => gamePermissions,
+          getPermissions: permissionsNow,
+          socialGraph: async () => {
+            const viewer = effectiveViewer
+            if (snapshot && snapshot.viewer === viewer && snapshot.version === $publisherDirectory.graphVersion)
+              return snapshot.bytes
+            const [{ socialSnapshot }, graph] = await Promise.all([import('./social-snapshot'), ensureGraph()])
+            if (!graph || viewer !== effectiveViewer || !permissionsNow().socialGraph) return
+            const bytes = socialSnapshot(graph, viewer, pk => publisherLabel(pk, $publisherDirectory.profiles.get(pk)))
+            snapshot = { viewer, version: $publisherDirectory.graphVersion, bytes }
+            return bytes
+          },
           requestPermission: (kind) => requestGamePermission(kind),
           deliverAsset: async (slot, bytes) => {
             if (!runtime) return false
@@ -5758,7 +5780,7 @@
 <PermissionsModal
   open={permissionsModalOpen}
   gameTitle={bundle.spec.title}
-  permissions={gamePermissions}
+  permissions={{ ...gamePermissions, socialGraph: graphViewer !== undefined && graphViewer === effectiveViewer }}
   {extraUsedBytes}
   {extraQuotaBytes}
   promptKind={activePromptKind}

@@ -1,14 +1,16 @@
-import { IO_PERM_NETWORKING, IO_PERM_STORAGE_READ, IO_PERM_STORAGE_WRITE } from './abi.ts'
+import { IO_PERM_SOCIAL_GRAPH, IO_PERM_NETWORKING, IO_PERM_STORAGE_READ, IO_PERM_STORAGE_WRITE } from './abi.ts'
 
 export const PERMISSIONS_STORAGE_KEY = 'iris-games.permissions.v1'
 export const DEFAULT_GAME_STORAGE_QUOTA_BYTES = 32 * 1024 * 1024
 
-export type PermissionKind = 'networking' | 'storageRead' | 'storageWrite'
+export type PermissionKind = 'networking' | 'storageRead' | 'storageWrite' | 'socialGraph'
 
 export interface GamePermissions {
   networking: boolean
   storageRead: boolean
   storageWrite: boolean
+  /** Only the active player can grant this. Never restored from storage. */
+  socialGraph?: boolean
 }
 
 export interface GamePermissionEntry extends GamePermissions {
@@ -42,6 +44,15 @@ export const PERMISSION_COPY: Readonly<Record<PermissionKind, PermissionCopy>> =
     promptBody: (title) =>
       `Lets ${title} connect to other players for multiplayer. You can turn this off anytime in Permissions.`,
     allowLabel: 'Allow networking',
+  },
+  socialGraph: {
+    kind: 'socialGraph',
+    label: 'Social graph',
+    summary: 'Share public names and follow links for this play session.',
+    promptTitle: (title) => `Share your social graph with ${title}?`,
+    promptBody: () =>
+      'This game can read up to 96 public names you follow and links between them. Signed out, it sees the Iris public graph. Access ends when you close the game. You can turn it off in Permissions.',
+    allowLabel: 'Allow this session',
   },
   storageRead: {
     kind: 'storageRead',
@@ -149,7 +160,7 @@ export function setGamePermission(
   title?: string,
   storage = defaultStorage(),
 ): GamePermissions {
-  if (!gameId) return { ...DEFAULT_GAME_PERMISSIONS }
+  if (!gameId || kind === 'socialGraph') return getGamePermissions(gameId, storage)
   const env = readEnvelope(storage)
   const prev = env.games[gameId] ?? {
     gameId,
@@ -219,6 +230,7 @@ export function permissionMask(perms: GamePermissions): number {
   return (
     (perms.networking ? IO_PERM_NETWORKING : 0) |
     (perms.storageRead ? IO_PERM_STORAGE_READ : 0) |
-    (perms.storageWrite ? IO_PERM_STORAGE_WRITE : 0)
+    (perms.storageWrite ? IO_PERM_STORAGE_WRITE : 0) |
+    (perms.socialGraph ? IO_PERM_SOCIAL_GRAPH : 0)
   )
 }
