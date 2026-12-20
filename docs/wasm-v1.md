@@ -32,6 +32,8 @@ Run `pnpm games check <folder>` before staging a game, `pnpm games format` to pr
 - `init(seed: i32, role: i32) -> i32` returns the 8-byte-aligned offset of a 128-byte `AbiHeader`. Reserve separate 128-byte input and scene buffers. Zero unused fields.
 - `step(dt_ms: f32) -> i32` reads input, advances the game and fills output buffers. Use elapsed time for simulation and audio. Steps can span up to 100 ms. Keep fractional sample counts between steps. Iris clears output lengths and counts before each step. Combine return flags with bitwise OR. Use 1 to render, 4 to save, 8 to open Multiplayer and 16 to quit. For pointer lock, enable `pointerLock` in the manifest and let the player click the canvas.
 
+**Canvas gestures on touch screens** are optional. In a web player with touch mode active (input flag 2), return `STEP_TOUCH_GESTURES` (32) each step to hide the virtual stick and action buttons. A tap emits one left click on release. One-finger movement sends pointer position, deltas and the left held bit without a press. Pinch sends fractional wheel deltas, negative when fingers spread. Lifting a finger after a pinch never clicks. Clear the flag to restore the manifest controls. Players without this extension ignore the bit.
+
 ## AbiHeader
 
 All fields are `u32`. Multiple offsets in one row correspond to fields in order.

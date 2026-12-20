@@ -1,5 +1,6 @@
 <script lang="ts">
   import '../styles.css'
+  import { CanvasGestures } from './gestures'
   import { onDestroy, onMount, tick } from 'svelte'
   import { get } from 'svelte/store'
   import { p2pActivity } from '../p2p-policy'
@@ -125,6 +126,7 @@
     STEP_QUIT,
     INPUT_QUIT,
     STEP_POINTER_LOCK,
+    STEP_TOUCH_GESTURES,
     STEP_SAVE_DIRTY,
     type FramePacket,
     type InputPacket,
@@ -1049,6 +1051,10 @@
   }
 
   // Touch tracking
+  const gestures = new CanvasGestures()
+  let gestureMode = false
+  let gestureDrag = false
+  const touchHeld = new Set<Parameters<typeof touchAction>[0]>()
   let moveTouchId = -1
   let moveOriginX = 0
   let moveOriginY = 0
@@ -1422,6 +1428,8 @@
     if (active) {
       keysLo = keysHi = pressedLo = pressedHi = mouseHeld = mousePressed = 0
       mouseDx = mouseDy = wheelY = 0
+      gestures.reset()
+      gestureDrag = false
       heldEscapeCodes.clear()
       escapePulseFrames = 0
       gamepad.clear()
@@ -3052,6 +3060,15 @@
         const { w, h } = currentCanvasSize()
         const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
         // The manifest allows capture. The game decides when it needs it.
+        const useGestures = touchMode && Boolean(frame.stepFlags & STEP_TOUCH_GESTURES)
+        if (gestureMode !== useGestures) {
+          gestureMode = useGestures
+          gestures.reset()
+          gestureDrag = false
+          moveTouchId = lookTouchId = -1
+          touchMoveX = touchMoveY = touchStickX = touchStickY = 0
+          for (const action of touchHeld) touchAction(action, false)
+        }
         const nextPointerLock = bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
         if (nextPointerLock !== wantsPointerLock) wantsPointerLock = nextPointerLock
         if (!wantsPointerLock && document.pointerLockElement === glCanvas) document.exitPointerLock()
@@ -3620,8 +3637,35 @@
     rtsRmbFired = false
   }
 
+  function canvasGesture(e: TouchEvent) {
+    // Suppress the synthetic mouse click after a tap, including canceled
+    // taps. The canvas already uses touch-action: none for pan and zoom.
+    if (e.type === 'touchend' && e.cancelable) e.preventDefault()
+    if (paused || netModalOpen) return
+    const result = gestures.update(e.type, e.targetTouches)
+    if (!result) return
+    if (result.wheel !== undefined) {
+      wheelY += result.wheel
+      return
+    }
+    const point = result.tap ?? result.drag
+    const rect = glCanvas.getBoundingClientRect()
+    mouseX = point.clientX - rect.left
+    mouseY = point.clientY - rect.top
+    if (result.tap) {
+      mousePressed |= 1 << 8
+      mouseHeld |= 1
+      rtsTapRelease = true
+    } else {
+      mouseDx += result.dx
+      mouseDy += result.dy
+      gestureDrag = true
+    }
+  }
+
   function onCanvasTouchStart(e: TouchEvent) {
     audio?.unlock()
+    if (gestureMode) return canvasGesture(e)
     if (directPointerTouch) {
       if (paused || netModalOpen) return
       e.preventDefault()
@@ -3666,6 +3710,7 @@
   }
 
   function onCanvasTouchMove(e: TouchEvent) {
+    if (gestureMode) return canvasGesture(e)
     if (paused || netModalOpen) return
     if (directPointerTouch) {
       e.preventDefault()
@@ -3697,6 +3742,7 @@
   }
 
   function onCanvasTouchEnd(e: TouchEvent) {
+    if (gestureMode) return canvasGesture(e)
     if (directPointerTouch) {
       for (const t of Array.from(e.changedTouches)) {
         if (t.identifier === rtsTouchId) {
@@ -3721,6 +3767,8 @@
 
   function touchAction(action: 'jump' | 'mine' | 'place' | 'bag' | 'next' | 'maps' | 'scores', down: boolean) {
     audio?.unlock()
+    if (!down) touchHeld.delete(action)
+    else if (action !== 'next') touchHeld.add(action)
     if (action === 'jump') setKey(isShooterTouch ? shooterTouch.secondaryKey : 'Space', down)
     else if (action === 'bag') setKey('KeyE', down)
     else if (action === 'maps') setKey('KeyM', down)
@@ -3932,7 +3980,7 @@
             inputPacket.wheelY = blocked ? 0 : wheelY
             inputPacket.mouseButtons = blocked
               ? 0
-              : (mouseHeld | mousePressed | (usePad ? gamepad.mouseHeld | gamepad.mousePressed : 0)) >>> 0
+              : (mouseHeld | mousePressed | (gestureDrag ? 1 : 0) | (usePad ? gamepad.mouseHeld | gamepad.mousePressed : 0)) >>> 0
             inputPacket.touchMoveX = outTouchX
             inputPacket.touchMoveY = outTouchY
             inputPacket.netRole = netRole
@@ -3951,6 +3999,7 @@
                 keysLo &= ~(1 << KEY_LO.Escape)
               }
             }
+            gestureDrag = false
             if (rtsTapRelease) {
               mouseHeld &= ~1
               rtsTapRelease = false
@@ -4086,6 +4135,8 @@
       windowFocused = false
       keysLo = keysHi = pressedLo = pressedHi = mouseHeld = mousePressed = 0
       mouseDx = mouseDy = wheelY = 0
+      gestures.reset()
+      gestureDrag = false
       heldEscapeCodes.clear()
       escapePulseFrames = 0
       gamepad.clear()
@@ -5056,7 +5107,7 @@
     </div>
   {/if}
 
-  {#if touchMode && ready && !failure && !showSessionIssue && !paused && !minimized && !netModalOpen}
+  {#if touchMode && !gestureMode && ready && !failure && !showSessionIssue && !paused && !minimized && !netModalOpen}
     <div
       class="stick"
       role="group"

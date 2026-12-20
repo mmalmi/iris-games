@@ -27,6 +27,8 @@ For custom materials, lighting or distance fields, package [optional WebGPU shad
 
 ### Check performance before release
 
+For a map or camera view, web games using the touch overlay can request [canvas gestures](wasm-v1.md) with step flag 32. Drag to pan, pinch to zoom and tap to click. Clear the flag to restore the virtual buttons.
+
 Play the same short scene on desktop and a touch device, then leave it idle and in the background. Record time to first playable frame, input delay, frame times, CPU and peak memory. Check that movement and audio stay in sync at lower frame rates. For multiplayer, measure bytes sent and received per player during play and idle.
 
 Count the download, installed files, cache growth and save writes. Reuse buffers, compress large assets, send changes instead of full worlds and avoid saving unchanged state. Compare each release with the previous build on the same device. Fix the largest avoidable costs first.

@@ -48,6 +48,7 @@ export const STEP_POINTER_LOCK = 1 << 1
 export const STEP_SAVE_DIRTY = 1 << 2
 export const STEP_OPEN_MULTIPLAYER = 1 << 3
 export const STEP_QUIT = 1 << 4
+export const STEP_TOUCH_GESTURES = 1 << 5
 
 export const MESH_OP_UPLOAD = 1
 export const MESH_OP_DELETE = 2
