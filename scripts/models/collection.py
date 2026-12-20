@@ -172,33 +172,26 @@ def seat(kind):
         split_log(1.93, 0.464, 0.207)
         h = 0.464
     elif kind == "stool":
-        h = 0.441
-        lathe(
-            (0, 0, 0),
-            [
-                (0.342, 0),
-                (0.342, 0.184),
-                (0.357, 0.201),
-                (0.429, 0.206),
-                (0.441, 0.184),
-                (0.441, 0),
-            ],
-            heart,
-            21,
-            noise=0.23,
-        )
-        for i in range(3):
-            a = i * tau / 3
-            rod(
-                (0.207 * sin(a), 0.012, 0.207 * cos(a)),
-                (0.118 * sin(a), h, 0.118 * cos(a)),
-                0.034,
-                oak,
-                11,
-                0.029,
-            )
-        for i in range(1, 8):
-            rim((0, h, 0), i * 0.022, 0.002, oak, (0, 1, 0), 23, 4)
+        # One hewn slab on four matching sticks. Cut each foot level with the ground.
+        h = 0.44
+        center, size = (0, h - 0.038, 0), (0.454, 0.076, 0.367)
+        block(center, size, oak, 0.01)
+        grain(center, size, top=True, count=47)
+        grain(center, size, count=14)
+        for x in (-1, 1):
+            for z in (-1, 1):
+                def leg(i, y, radius):
+                    a = tau * i / 12
+                    inset = y * 0.1
+                    return (x * (0.184 - inset) + radius * cos(a), y,
+                            z * (0.148 - inset) + radius * sin(a))
+
+                foot = [leg(i, 0, 0.03) for i in range(12)]
+                joint = [leg(i, 0.39, 0.038) for i in range(12)]
+                face(heart, foot)
+                face(heart, joint[::-1])
+                for i in range(12):
+                    face(heart, [foot[i-1], joint[i-1], joint[i], foot[i]], u(1.0, 1.24))
     else:
         h = 0.771
         for s in (-1, 1):

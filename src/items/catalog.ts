@@ -1,5 +1,6 @@
 import { encryptionMode, nhashDecode, nhashEncode, sha256, toHex } from '@hashtree/core'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
+import { shelf } from '../shelf.ts'
 import { GLB_LIMIT } from './glb.ts'
 
 export const ITEM_FILTER = { kinds: [30402], '#t': ['iris-asset'], limit: 128 }
@@ -125,11 +126,17 @@ export function parseItem(tags: string[][], description: string): Item {
   }
 }
 
+// All earlier Iris Games listings were withdrawn together when the first
+// homestead edition shipped. Offline caches and partial relay responses can
+// still return those active revisions without their signed replacements.
+const HOMESTEAD_START = 1797795223
+
 export function latestItems(events: Event[], now = Date.now() / 1000): Item[] {
   const heads = new Map<string, Event>()
   for (const event of events) {
     if (
       event.kind !== 30402 ||
+      (event.pubkey === shelf.author && event.created_at < HOMESTEAD_START) ||
       event.created_at > now + 300 ||
       event.tags.length > 64 ||
       event.content.length > 4096 ||

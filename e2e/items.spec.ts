@@ -255,6 +255,7 @@ test('infinite-scroll a collection on a small screen, avoid layout shift and hol
   await d.getByLabel('Filter items').selectOption('Tag/forest')
   await expect(row).toBeVisible()
   await row.click()
+  await expect(d.getByRole("heading", { name: 'Ridge pine' })).toBeVisible()
   await expect(d.getByText(/triangles/)).toBeVisible()
   expect(network.requested).toEqual(new Set([index.hash, sheet.hash, pine.hash]))
   await d.getByRole('button', { name: '#evergreen' }).click()

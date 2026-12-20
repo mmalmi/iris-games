@@ -10,6 +10,7 @@
   import { prepareGlb, GLB_LIMIT, MODEL_LIMIT } from './glb'
   import { preview, renderSize, paintRender } from './preview'
   import { countProtectedItems, infiniteScroll, reconcileViewportSafeList } from '../list-stability'
+  import icons from './starters.webp?url'
   import bench from './log-bench.glb?url'
   import door from './oak-door.glb?url'
   import doorway from './timber-doorway.glb?url'
@@ -31,6 +32,9 @@
   let input: HTMLInputElement
   let items = starters
   let selected = starters[0]
+  let pending: Item | undefined
+  let details: HTMLElement
+  $: active = pending ?? selected
   let query = ''
   let mesh: Uint8Array | undefined
   let model: ReturnType<typeof prepareGlb> | undefined
@@ -41,7 +45,7 @@
   $: factor = valid && target !== undefined && model ? target / model.source : 0
   const compact = (n: number) => Number(n.toPrecision(3))
   function output(download: boolean) {
-    if (!mesh || !model || !valid) return
+    if (busy || !mesh || !model || !valid) return
     const bytes = target === model.initial ? mesh : model.encode(target)
     if (download) save(bytes,'pak')
     else finish(bytes)
@@ -166,10 +170,20 @@
     return item.author === shelf.author && item.slug === 'iris-games-'+starter.slug
   }
 
-  function select(item: Item) {
+  // Hold the last complete preview and its layout until the replacement is
+  // ready. Model-to-model changes reuse the canvas and its GPU resources.
+  function begin(item: Item) {
     request.abort()
     request = new AbortController()
+    pending = item
+    busy = true
+    return request.signal
+  }
+
+  function present(item: Item) {
+    pending = undefined
     busy = false
+    details.scrollTop = 0
     selected = item
     model = metres = undefined
     render = original = mesh = undefined
@@ -216,11 +230,9 @@
   }
 
   async function load(item: Item, file?: FileRef | File) {
-    select(item)
-    const { signal } = request
-    busy = true
+    const signal = begin(item)
+    let bytes: Uint8Array | undefined
     try {
-      let bytes: Uint8Array
       if (file instanceof File) {
         if (file.size > GLB_LIMIT) throw Error('Choose a GLB up to 8 MiB.')
         bytes = new Uint8Array(await file.arrayBuffer())
@@ -232,16 +244,21 @@
         bytes = new Uint8Array(await response.arrayBuffer())
       }
       signal.throwIfAborted()
-      original = bytes
       const prepared = prepareGlb(bytes, item.title)
-      mesh = prepared.encode(prepared.initial)
+      const next = prepared.encode(prepared.initial)
+      present(item)
+      original = bytes
+      mesh = next
       model = prepared
       metres = rounded(prepared.initial)
     } catch (e) {
-      if (!signal.aborted) error = original || file instanceof File ?
+      if (signal.aborted) return
+      present(item)
+      original = bytes
+      error = bytes || file instanceof File ?
         (e instanceof Error && !/JSON|undefined|null/.test(e.message) ? e.message : 'Unsupported or invalid GLB.') :
         'Could not verify or load this model.'
-    } finally { if (!signal.aborted) busy = false }
+    }
   }
 
   let localFile: File
@@ -259,16 +276,18 @@
   }
 
   async function showRender(item: Item) {
-    select(item)
+    const signal = begin(item)
     const file = item.files.find(f => f.format === 'png' || f.format === 'webp')
-    if (!file) return
-    const { signal } = request
-    busy = true
     try {
-      const bytes = await fetchItemFile(file, signal)
-      if (!signal.aborted) render = bytes
-    } catch { if (!signal.aborted) error = 'Could not load preview.' }
-    finally { if (!signal.aborted) busy = false }
+      const bytes = file && await fetchItemFile(file, signal)
+      if (signal.aborted) return
+      present(item)
+      render = bytes
+    } catch {
+      if (signal.aborted) return
+      present(item)
+      error = 'Could not load preview.'
+    }
   }
 
   async function download(file: FileRef) {
@@ -330,7 +349,8 @@
         {/if}
         <div class="list" bind:this={list} data-testid="items-list">
           {#each visible as item (itemKey(item))}
-            <button class="entry" data-list-key={itemKey(item)} aria-pressed={selected === item || (sources.has(selected) && edition(item,selected))} onclick={() => {
+            {@const starter = starters.findIndex(s => s === item || edition(item,s))}
+            <button class="entry" data-list-key={itemKey(item)} aria-pressed={itemKey(active) === itemKey(item)} onclick={() => {
               const glb = item.files.find(f => f.format === 'glb')
               if (item === local) void load(item,localFile)
               else if (!item.author || glb) void load(item,glb)
@@ -341,6 +361,10 @@
                 <i aria-hidden="true">
                   <img alt="" src={sheets.get(tile.digest)} width="384" height={tile.rows*48}
                     style:left={-(tile.slot%8)*48+'px'} style:top={-Math.floor(tile.slot/8)*48+'px'}/>
+                </i>
+              {:else if starter >= 0}
+                <i aria-hidden="true">
+                  <img alt="" src={icons} width="192" height="48" style:left={-starter*48+'px'}/>
                 </i>
               {/if}
               <div>
@@ -362,17 +386,17 @@
         {#if status}{status}{/if}{#if results.length !== items.length}{status ? ' · ' : ''}{results.length} found{:else if items.length > starters.length}{status ? ' · ' : ''}{results.length} items{/if}
       </small>
     </aside>
-    <section>
+    <section bind:this={details} aria-busy={busy} inert={!!pending}>
       {#if mesh || (render && size) || busy}
         <div class="stage">
           {#if mesh}
             <canvas width="540" height="540" aria-label="Game model preview" title="Drag or use arrow keys to rotate. Home resets the view." use:preview={{mesh}}></canvas>
           {:else if render && size}
-            <canvas aria-label="Render preview" class="render" width={size.width} height={size.height} use:paintRender={render}></canvas>
+            {#key render}<canvas aria-label="Render preview" class="render" width={size.width} height={size.height} use:paintRender={render}></canvas>{/key}
           {:else}
             <div class="stage-placeholder" aria-hidden="true"></div>
           {/if}
-          {#if busy}<span class="stage-status" role="status">Loading…</span>{/if}
+          {#if busy}<span class="stage-status" role="status">Loading {pending?.title ?? selected.title}…</span>{/if}
         </div>
       {/if}
       <h3 dir="auto">{selected.title}</h3>
@@ -445,10 +469,11 @@
 <style>
   dialog {
     box-sizing:border-box; color-scheme: dark; font: 450 16px/1.35 var(--font-ui,'Outfit Variable',sans-serif);
-    width: min(842px,96vw); max-width: 100%; max-height: 94dvh; margin: auto;
+    height:min(735px,94dvh); overflow:hidden; width: min(842px,96vw); max-width: 100%; max-height: 94dvh; margin: auto;
     border-radius: 22px; background: #141931; color: #f7f8ff; border: 1px solid #ffffff30;
     padding: 18px; box-shadow: 0 25px 85px #0009; touch-action: auto; overscroll-behavior: contain;
   }
+  dialog[open] {display:grid; grid-template-rows:auto minmax(0,1fr)}
   dialog::backdrop {background:#080b1ebd; backdrop-filter:blur(6px)}
   dialog * {box-sizing:border-box}
   header,.files,button {display:flex; align-items:center; gap:8px}
@@ -464,7 +489,9 @@
   button:hover {background:#ffffff1a}
   button:disabled {opacity:.55;cursor:default}
   button.use {color:#121829; background:#d5ff78; width:100%; min-height:44px}
-  .columns {display:grid; grid-template-columns: minmax(0, 38%) minmax(0,1fr); gap:18px}
+  section {min-height:0; overflow:auto; overflow-anchor:none; overscroll-behavior:contain}
+  section > * {flex:none}
+  .columns {min-height:0;display:grid; grid-template-rows:minmax(0,1fr); grid-template-columns: minmax(0, 38%) minmax(0,1fr); gap:18px}
   aside,section,.list {display:flex; flex-direction:column; gap:9px; overflow-wrap:anywhere; min-width:0}
   .filters,.tags {display:flex; align-items:center; gap:6px}
   .filters select {flex:1; min-width:0; padding:6px; background:#242b45; font-size:14px}
@@ -472,14 +499,15 @@
   .tags {flex-wrap:wrap}
   .tags button {font-size:13px; padding:4px 8px; min-height:28px; color:#c6d6f7; border-radius:9px;overflow-wrap:anywhere;max-width:100%}
   .tags button[aria-pressed=true] {color:#d5ff78; border-color:#d5ff7880}
-  .list-wrap {position:relative; min-width:0}
+  aside {min-height:0;overflow:auto}
+  .list-wrap {position:relative; min-width:0;flex:1;min-height:120px}
   .pending-pill {
     position:absolute; top:8px; left:50%; transform:translateX(-50%); z-index:2;
     min-height:30px; padding:4px 12px; border-radius:999px; font-size:13px; font-weight:650;
     background:#d5ff78; color:#121829; border:0; box-shadow:0 6px 20px #0008; white-space:nowrap;
   }
   .pending-pill:hover {background:#e4ff9e}
-  .list {height:45dvh; min-height:220px; max-height:45dvh; overflow:auto; gap:4px; overscroll-behavior:contain; overflow-anchor:auto; contain:layout style}
+  .list {height:100%; min-height:120px; overflow:auto; gap:4px; overscroll-behavior:contain; overflow-anchor:auto; contain:layout style}
   .sentinel {flex:0 0 1px; min-width:1px; min-height:1px; pointer-events:none}
   .entry {min-height:60px; line-height:1.35; justify-content:start; gap:9px; padding:6px; background:none; border-color:transparent; text-align:left; contain:layout style}
   .entry div {min-width:0}
@@ -500,18 +528,19 @@
   [role=alert] {color:#ffc3b5}
   .files {flex-wrap:wrap}
   .stage {position:relative; display:grid; justify-items:center; align-items:center; padding:6px 0 12px; border-radius:15px;
-    min-height:calc(min(100%, 32dvh) + 18px);
     background:radial-gradient(ellipse at 50% 42%,#59658c,#2c3554 65%,#212942)}
   .stage-placeholder {width:min(100%,32dvh); aspect-ratio:1}
-  .stage-status {position:absolute; inset:auto 0 12px; text-align:center; font-size:13px; color:#dce4ff; pointer-events:none}
+  @keyframes reveal {to {visibility:visible}}
+  .stage-status {position:absolute; bottom:8px; text-align:center; font-size:13px; color:#fff; pointer-events:none;
+    visibility:hidden; animation:reveal 0s .2s forwards; padding:4px 10px; border-radius:12px; background:#141931ea}
   canvas {position:static; z-index:auto; width:min(100%,32dvh); height:auto; aspect-ratio:1; transform:none}
   canvas.render {width:100%; max-height:32dvh; object-fit:contain}
   canvas:not(.render) {touch-action:none; cursor:grab; user-select:none}
   canvas:not(.render):active {cursor:grabbing}
   canvas:focus-visible {outline:2px solid #d5ff78; border-radius:12px}
   @media(max-width:580px) {
-    dialog {padding:12px}
-    .columns {grid-template-columns:100%; gap:10px}
+    dialog {padding:12px; height:min(94dvh,920px)}
+    .columns {grid-template-columns:100%;grid-template-rows:auto minmax(0,1fr);gap:10px}
     aside {display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px}
     .list-wrap,.filters,aside>small {grid-column:1/-1}
     .list {flex-direction:row; align-items:stretch; height:76px; min-height:76px; max-height:76px; touch-action:pan-x pan-y}
@@ -520,7 +549,11 @@
     .entry:has(i) {min-width:164px}
     .filters select {min-height:34px}
     section {gap:7px}
-    .stage {min-height:calc(min(100%, 25dvh) + 18px)}
+    .list-wrap {min-height:0}
     .stage-placeholder,canvas {width:min(100%,25dvh)}
+  }
+  @media(max-height:500px) {
+    dialog {overflow:auto}
+    .columns {min-height:400px}
   }
 </style>
