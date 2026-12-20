@@ -102,7 +102,10 @@ test('10,000 searchable entries keep dropdowns bounded and preserve uncommon tag
     mood: i % 2 ? 'eerie' : 'cozy',
   }))
   const search = indexItems(items)
-  assert.equal(search.filters.find((f) => f.label === 'Tag')!.options.length, 64)
+  const tags = search.filters.find((f) => f.label === 'Tag')!.options
+  assert.equal(tags.length, 128)
+  const reversed = indexItems([...items].reverse())
+  assert.deepEqual(reversed.filters.find((f) => f.label === 'Tag')!.options, tags)
   assert.equal(search.find('', 'cozy', 'Tag/stone').length, 5000)
   assert.deepEqual(search.find('rare 9999', 'eerie'), [items[9999]])
   assert.deepEqual(search.find('', 'eerie', 'Tag/rare-9999'), [items[9999]])

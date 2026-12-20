@@ -96,6 +96,12 @@ test('page through a collection on a small screen, combine mood and tags and fet
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 })
+  // Preview servers normally omit the production site's image policy.
+  const policy = readFileSync('public/_headers', 'utf8').match(/img-src [^;]+/)![0]
+  await page.route('**/create', async (route) => {
+    const response = await route.fetch()
+    await route.fulfill({ response, headers: { ...response.headers(), 'Content-Security-Policy': policy } })
+  })
   const store = new MemoryStore()
   const tree = new HashTree({ store })
   async function file(data: Buffer) {
@@ -161,7 +167,8 @@ test('page through a collection on a small screen, combine mood and tags and fet
   await expect(d.getByText('1 / 2 · 28 items')).toBeVisible()
   await d.getByRole('button', { name: 'Next items' }).click()
   const row = d.getByRole('button', { name: /Ridge pine/ })
-  await expect(row.locator('i')).toHaveCSS('background-position', '0px -144px')
+  await expect(row.locator('img')).toHaveJSProperty('naturalWidth', 768)
+  await expect(row.locator('img')).toHaveCSS('top', '-144px')
   expect(network.requested).toEqual(new Set([index.hash, sheet.hash]))
   await d.getByLabel('Mood', { exact: true }).selectOption('wild')
   await d.getByLabel('Filter items').selectOption('Tag/stone')

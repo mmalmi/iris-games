@@ -148,7 +148,7 @@ export function indexItems(items: Item[]) {
     const values = facets.get(label)
     return values
       ? [...values.keys()]
-          .sort((a, b) => values.get(b)! - values.get(a)!)
+          .sort((a, b) => values.get(b)! - values.get(a)! || a.localeCompare(b))
           .slice(0, max)
           .sort()
       : []
@@ -187,7 +187,7 @@ export function indexItems(items: Item[]) {
     moods: options('Mood', 64),
     filters: ['Collection', 'Tag', 'Creator', 'License', 'Format']
       .filter((label) => facets.has(label))
-      .map((label) => ({ label, options: options(label, label === 'Tag' ? 64 : 128) })),
+      .map((label) => ({ label, options: options(label, 128) })),
     find(query: string, mood = '', filter = '') {
       const words = normalize(query.trim()).split(/\s+/).filter(Boolean)
       return records

@@ -68,9 +68,14 @@
     move()
   }
 
-  function clearSheets() {
-    for (const url of sheets.values()) URL.revokeObjectURL(url)
-    sheets = new Map()
+  // The site's image policy accepts inline data. Encode each verified
+  // sheet once and share it across the visible rows.
+  function sheetUrl(bytes: Uint8Array) {
+    let binary = ''
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+    }
+    return 'data:image/webp;base64,' + btoa(binary)
   }
 
   function edition(item: Item, starter: Item) {
@@ -99,10 +104,7 @@
       const listings = latestItems(result.events.filter(e => isStoreAuthorAllowed(e.pubkey)))
       const batch = await expandCollections(listings,lifetime.signal)
       lifetime.signal.throwIfAborted()
-      clearSheets()
-      for (const [digest, data] of batch.sheets) {
-        sheets.set(digest,URL.createObjectURL(new Blob([new Uint8Array(data)],{type:'image/webp'})))
-      }
+      sheets = new Map(Array.from(batch.sheets, ([digest, data]) => [digest, sheetUrl(data)]))
       const found = batch.items
       // Keep offline starters available once, even when their signed editions appear.
       const offline = starters.filter(s => !found.some(i => edition(i,s)))
@@ -194,7 +196,7 @@
   onMount(() => {
     dialog.showModal()
     void load(selected)
-    return () => { lifetime.abort(); request.abort(); clearSheets(); dialog.close() }
+    return () => { lifetime.abort(); request.abort(); dialog.close() }
   })
 </script>
 
@@ -244,9 +246,10 @@
           }}>
             {#if item.tile && sheets.has(item.tile.digest)}
               {@const tile = item.tile}
-              <i aria-hidden="true" style:background-image={'url('+sheets.get(tile.digest)+')'}
-                style:background-position={-(tile.slot%8)*48+'px '+(-Math.floor(tile.slot/8)*48)+'px'}
-                style:background-size={'384px '+tile.rows*48+'px'}></i>
+              <i aria-hidden="true">
+                <img alt="" src={sheets.get(tile.digest)} width="384" height={tile.rows*48}
+                  style:left={-(tile.slot%8)*48+'px'} style:top={-Math.floor(tile.slot/8)*48+'px'}/>
+              </i>
             {/if}
             <div>
               <strong dir="auto">{item.title}</strong>
@@ -378,7 +381,8 @@
   .list {max-height:45dvh; overflow:auto; gap:4px; overscroll-behavior:contain}
   .entry {line-height:1.35; justify-content:start; gap:9px; padding:6px; background:none; border-color:transparent; text-align:left}
   .entry div {min-width:0}
-  .entry i {width:48px; height:48px; flex:none; border-radius:9px}
+  .entry i {position:relative; overflow:hidden; width:48px; height:48px; flex:none; border-radius:9px}
+  .entry i img {position:absolute; max-width:none}
   .entry small {display:block;text-transform:capitalize}
   .entry[aria-pressed=true] {background:#d5ff7816; border-color:#d5ff7880; color:#d5ff78}
   input,small,p {margin:0}
