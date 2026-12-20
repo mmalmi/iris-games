@@ -48,10 +48,10 @@ export const PERMISSION_COPY: Readonly<Record<PermissionKind, PermissionCopy>> =
   socialGraph: {
     kind: 'socialGraph',
     label: 'Social graph',
-    summary: 'Share public names and follow links for this play session.',
+    summary: 'Share public keys, names and who follows whom for this session.',
     promptTitle: (title) => `Share your social graph with ${title}?`,
     promptBody: () =>
-      'This game can read up to 96 public names you follow and links between them. Signed out, it sees the Iris public graph. Access ends when you close the game. You can turn it off in Permissions.',
+      'This game can see names, public keys (including yours) and who follows whom across your network. Signed out, you share the Iris public graph. Access ends when you close the game or turn it off in Permissions.',
     allowLabel: 'Allow this session',
   },
   storageRead: {

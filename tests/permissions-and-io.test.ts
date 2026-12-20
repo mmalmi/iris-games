@@ -513,7 +513,7 @@ test('retain, resolve and release validate manifests and enforce separate permis
 })
 
 test('public graph snapshots require a session grant, including when a queued reply is drained', async () => {
-  const { socialSnapshot } = await import('../src/sandbox/social-snapshot.ts')
+  const { legacySocialSnapshot } = await import('../src/sandbox/social-snapshot.ts')
   const [me, a, b, muted, hidden] = Array.from({ length: 5 }, (_, i) => String(i).repeat(64))
   const fake = {
     getInternalData: () => ({ ids: new Map([[me, 1]]) }),
@@ -522,7 +522,7 @@ test('public graph snapshots require a session grant, including when a queued re
     isMuting: (_: string, key: string) => key === muted,
     isFollowing: (from: string, to: string) => from === a && (to === b || to === me),
   }
-  const sample = socialSnapshot(fake, me, pk => pk === a ? 'A' : 'B')
+  const sample = legacySocialSnapshot(fake, me, pk => pk === a ? 'A' : 'B')
   assert.deepEqual([...sample], [1, 0, 2, 0, 1, 1, 65, 0, 1, 66, 0, 1])
   const perms = { ...DEFAULT_GAME_PERMISSIONS, socialGraph: false }
   let reads = 0
@@ -582,5 +582,67 @@ test('model picker accepts only a fresh, empty request and only returns the sele
   assert.deepEqual((await request(true)).payload, chosen)
   chosen = new Uint8Array(250000)
   assert.equal((await request(true)).status, IO_STATUS_QUOTA)
+  io.dispose()
+})
+
+test('social graph pages retain 100k keys and directed links across the u16 boundary', async () => {
+  const { SocialGraph } = await import('nostr-social-graph')
+  const { socialSnapshot } = await import('../src/sandbox/social-snapshot.ts')
+  const { MAX_IO_PAYLOAD } = await import('../src/sandbox/abi.ts')
+  const key = (n: number) => n.toString(16).padStart(64, '0')
+  const count = 100000
+  const graph = new SocialGraph(key(0))
+  const { ids, followedByUser, mutedByUser } = graph.getInternalData()
+  for (let i = 0; i <= count + 1; i++) ids.id(key(i))
+  for (let i = 0; i < count; i++) {
+    followedByUser.set(ids.get(key(i))!, new Set([ids.get(key((i + 1) % count))!]))
+  }
+  // One muted account and one ID known only from a mute list.
+  mutedByUser.set(ids.get(key(0))!, new Set([ids.get(key(count))!, ids.get(key(count + 1))!]))
+  followedByUser.get(ids.get(key(1))!)!.add(ids.get(key(count))!)
+  const data = socialSnapshot(graph, key(0), () => 'A\u0000')!
+  assert.equal(data.length, 16 + 42 * count)
+  const perms = { ...DEFAULT_GAME_PERMISSIONS, socialGraph: true }
+  const io = new SandboxHostIo({
+    gameId: 'snapshot', eagerAssetCount: 0, eagerBytes: 0, lazyAssetPaths: [],
+    extraStorage: new MemoryGameExtraStorage(128),
+    getPermissions: () => perms, requestPermission: async () => assert.fail('unexpected prompt'),
+    deliverAsset: async () => false, socialGraph: async legacy => { assert(!legacy); return data },
+  })
+  const request = async (offset: number) => {
+    const payload = new Uint8Array(4)
+    new DataView(payload.buffer).setUint32(0, offset, true)
+    io.handleIoOut(encodeIoRequest(44, IO_OP_SOCIAL_GRAPH, payload))
+    await flush()
+  }
+  const drain = () => decodeIoIn(io.drainIoIn(MAX_IO_PAYLOAD + 12)!)[0]
+  await request(1)
+  assert.equal(drain().status, IO_STATUS_INVALID)
+  const bytes = Buffer.alloc(data.length)
+  let offset = 0
+  while (offset < data.length) {
+    await request(offset)
+    const page = drain()
+    assert.equal(page.status, IO_STATUS_OK)
+    assert.equal(page.payload.length, Math.min(MAX_IO_PAYLOAD, data.length - offset))
+    bytes.set(page.payload, offset)
+    offset += page.payload.length
+  }
+  assert.deepEqual([...bytes.subarray(0, 4)], [2,0,0,0])
+  assert.equal(bytes.readUInt32LE(4), bytes.length)
+  assert.equal(bytes.readUInt32LE(8), count)
+  assert.equal(bytes.readUInt32LE(12), count)
+  for (const i of [0, 1, 96, 65535, 65536, 99999]) {
+    const pos = 16 + i * 42
+    assert.equal(bytes.toString('hex', pos, pos + 32), key(i))
+    assert.deepEqual([...bytes.subarray(pos + 32, pos + 34)], [1, 65])
+    assert.equal(bytes.readUInt32LE(pos + 34), 1)
+    assert.equal(bytes.readUInt32LE(pos + 38), (i + 1) % count)
+  }
+  await request(MAX_IO_PAYLOAD)
+  perms.socialGraph = false
+  assert.equal(drain().status, IO_STATUS_DENIED)
+  await request(MAX_IO_PAYLOAD)
+  assert.equal(drain().status, IO_STATUS_DENIED)
   io.dispose()
 })

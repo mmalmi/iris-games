@@ -152,7 +152,7 @@ pub struct Player {
     storage_write_sink: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     permissions: GamePermissions,
     pub social_graph_requested: bool,
-    social_graph: Option<Vec<u8>>,
+    social_graph: Option<crate::social::GameSocialSnapshot>,
     engine: Option<Runtime>,
     save_path: PathBuf,
     network: Option<Session>,
@@ -570,6 +570,7 @@ impl Player {
             if off + 12 + len > io_out.len() {
                 break;
             }
+            let flags = &io_out[off + 6..off + 8];
             let payload = &io_out[off + 12..off + 12 + len];
             off += (12 + len).next_multiple_of(4);
             let storage_path = self.saves_dir.join("extra").join(&self.package_id);
@@ -587,13 +588,37 @@ impl Player {
             }
             match op {
                 IO_OP_SOCIAL_GRAPH => {
-                    let (status, data) = if len != 0 || io_out[off-6..off-4] != [0, 0] {
+                    const PAGE: usize = 240 * 1024;
+                    let offset = if len == 4 {
+                        u32::from_le_bytes(payload.try_into().unwrap()) as usize
+                    } else {
+                        0
+                    };
+                    let (status, data) = if !matches!(len, 0 | 4)
+                        || flags != [0, 0]
+                        || offset % PAGE != 0
+                    {
                         (IO_STATUS_INVALID, &[][..])
                     } else {
                         self.social_graph_requested = true;
-                        match self.social_graph.as_deref() {
-                            Some(data) if data.len()+12 <= cap => (IO_STATUS_OK, data),
-                            Some(_) => (IO_STATUS_QUOTA, &[][..]),
+                        match &self.social_graph {
+                            Some(snapshot) => {
+                                let bytes = if len == 0 {
+                                    &snapshot.legacy
+                                } else {
+                                    &snapshot.graph
+                                };
+                                let end = bytes.len().min(offset.saturating_add(PAGE));
+                                if offset >= end {
+                                    (IO_STATUS_INVALID, &[][..])
+                                } else if responses.len() + 12 + (end - offset).next_multiple_of(4)
+                                    > cap
+                                {
+                                    (IO_STATUS_QUOTA, &[][..])
+                                } else {
+                                    (IO_STATUS_OK, &bytes[offset..end])
+                                }
+                            }
                             None => (IO_STATUS_DENIED, &[][..]),
                         }
                     };

@@ -553,6 +553,13 @@ impl Painter<'_, '_> {
             self.p
                 .pixel(x + 15., (y + h * 0.5 - 7.).round(), 2., bitmap, fg);
         }
+        if id == Action::SocialGraph {
+            self.p
+                .strong(x + xpad, y + h * 0.5 - 15., 14., fg, text, w - 2. * xpad);
+            self.p
+                .text(x + xpad, y + h * 0.5, 12., MUTED, hint, w - 2. * xpad);
+            return;
+        }
         self.p
             .strong(x + xpad, top, size, fg, text, w - xpad - hint_w);
         if !hint.is_empty() {
@@ -1252,8 +1259,12 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             ));
         }
         if game.player.social_graph_requested {
-            let title = if game.player.social_graph_allowed() { "Stop sharing follows" } else { "Share public follows" };
-            actions.push((Action::SocialGraph, title, "Session"));
+            let title = if game.player.social_graph_allowed() {
+                "Stop sharing graph"
+            } else {
+                "Share social graph"
+            };
+            actions.push((Action::SocialGraph, title, "Public keys, names & links"));
         }
         actions.push((Action::Page(Page::Controls), "Controls", ">"));
         actions.push((Action::Messages, "Messages", "F7"));
@@ -1835,8 +1846,13 @@ impl Game {
                 let was_on = self.player.social_graph_allowed();
                 let viewer = lib.settings.prefs.account().map(|p| p.npub.as_str());
                 let on = self.player.toggle_social_graph(viewer);
-                self.ui.toast(if on { "Sharing names and public follows for this session." }
-                    else if was_on { "Stopped sharing follows." } else { "Social graph unavailable." });
+                self.ui.toast(if on {
+                    "Sharing public keys, names and follow links for this session."
+                } else if was_on {
+                    "Stopped sharing your social graph."
+                } else {
+                    "Social graph unavailable."
+                });
             }
             Action::Sound => {
                 lib.settings.apply("sound")?;

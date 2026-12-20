@@ -502,23 +502,120 @@ pub fn is_overmuted_cached(pubkey_hex: &str) -> bool {
         .is_some_and(|filter| filter.is_overmuted_hex(pubkey_hex))
 }
 
-/// Session-only, numeric follow links and generated display names. Never
-/// expose a previous viewer's graph, identifiers or raw events to the game.
-pub(crate) fn game_social_snapshot(account: Option<&str>) -> Option<Vec<u8>> {
-    let viewer = account.map(PublicKey::parse).transpose().ok()?.map(|k| k.to_hex());
+const MAX_GRAPH_KEYS: usize = 131072;
+const MAX_GRAPH_LINKS: usize = 4194304;
+
+pub(crate) struct GameSocialSnapshot {
+    pub legacy: Vec<u8>,
+    pub graph: Vec<u8>,
+}
+
+pub(crate) fn game_social_snapshot(account: Option<&str>) -> Option<GameSocialSnapshot> {
+    let viewer = account
+        .map(PublicKey::parse)
+        .transpose()
+        .ok()?
+        .map(|k| k.to_hex());
     let guard = overmute_cache().read().ok()?;
     let filter = guard.as_ref()?;
-    if filter.viewer_hex != viewer { return None; }
+    if filter.viewer_hex != viewer {
+        return None;
+    }
     let root = viewer.as_deref().unwrap_or(PUBLIC_SOCIAL_ROOT);
+    Some(GameSocialSnapshot {
+        legacy: legacy_snapshot(filter, root)?,
+        graph: graph_snapshot(filter, root)?,
+    })
+}
+
+// Enumerate public follow endpoints only. Do not copy mute-only IDs, reports
+// or raw events into the game. The root is node zero even for an empty graph.
+fn graph_snapshot(filter: &StoreSocialFilter, root: &str) -> Option<Vec<u8>> {
+    let state = filter.graph.export_state();
+    let mut keys = vec![root.to_owned()];
+    let mut endpoints = HashSet::new();
+    let mut outgoing = HashMap::new();
+    for (from, targets) in state.followed_by_user {
+        if targets.is_empty() {
+            continue;
+        }
+        endpoints.insert(from);
+        endpoints.extend(targets.iter().copied());
+        outgoing.insert(from, targets);
+    }
+    let mut indices = HashMap::new();
+    let mut ids = vec![None];
+    for (key, id) in state.unique_ids {
+        if key == root {
+            indices.insert(id, 0);
+            ids[0] = Some(id);
+        } else if endpoints.contains(&id)
+            && is_valid_pubkey(&key)
+            && !filter.muted_by_owner.contains(&key)
+            && !filter.is_overmuted_hex(&key)
+        {
+            if keys.len() >= MAX_GRAPH_KEYS {
+                return None;
+            }
+            indices.insert(id, keys.len() as u32);
+            keys.push(key);
+            ids.push(Some(id));
+        }
+    }
+    let mut out = vec![2, filter.viewer_hex.is_none() as u8, 0, 0];
+    out.extend([0; 12]);
+    let mut links = 0u32;
+    for (i, key) in keys.iter().enumerate() {
+        let pk = PublicKey::from_hex(key).ok()?;
+        let label = crate::names::fallback(pk);
+        out.extend(pk.as_bytes());
+        out.push(label.len() as u8);
+        out.extend(label.as_bytes());
+        let start = out.len();
+        out.extend([0; 4]);
+        let before = links;
+        if let Some(targets) = ids[i].and_then(|id| outgoing.get(&id)) {
+            for target in targets {
+                if let Some(&j) = indices.get(target)
+                    && j != i as u32
+                {
+                    if links as usize >= MAX_GRAPH_LINKS {
+                        return None;
+                    }
+                    out.extend(j.to_le_bytes());
+                    links += 1;
+                }
+            }
+        }
+        out[start..start + 4].copy_from_slice(&(links - before).to_le_bytes());
+    }
+    let len = out.len() as u32;
+    out[4..8].copy_from_slice(&len.to_le_bytes());
+    out[8..12].copy_from_slice(&(keys.len() as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&links.to_le_bytes());
+    Some(out)
+}
+
+fn legacy_snapshot(filter: &StoreSocialFilter, root: &str) -> Option<Vec<u8>> {
     let mut keys = filter.graph.get_followed_by_user(root);
     keys.sort_unstable();
-    let keys: Vec<_> = keys.into_iter().filter(|pk| pk != root
-        && !filter.muted_by_owner.contains(pk) && !filter.is_overmuted_hex(pk))
-        .take(96).collect();
-    let mut out = vec![1, viewer.is_none() as u8, keys.len() as u8, 0];
+    let keys: Vec<_> = keys
+        .into_iter()
+        .filter(|pk| {
+            pk != root
+                && is_valid_pubkey(pk)
+                && !filter.muted_by_owner.contains(pk)
+                && !filter.is_overmuted_hex(pk)
+        })
+        .take(96)
+        .collect();
+    let mut out = vec![1, filter.viewer_hex.is_none() as u8, keys.len() as u8, 0];
     for key in &keys {
         let label = crate::names::fallback(PublicKey::from_hex(key).ok()?);
-        out.extend([filter.graph.is_following(key, root) as u8, label.len() as u8]);
+        out.extend([
+            filter.graph.is_following(key, root) as u8,
+            label.len() as u8,
+        ]);
         out.extend(label.as_bytes());
     }
     let mut remaining = 288;
@@ -528,7 +625,9 @@ pub(crate) fn game_social_snapshot(account: Option<&str>) -> Option<Vec<u8>> {
             if filter.graph.is_following(&keys[from], &keys[to]) {
                 out.extend([from as u8, to as u8]);
                 remaining -= 1;
-                if remaining == 0 { return Some(out); }
+                if remaining == 0 {
+                    return Some(out);
+                }
             }
         }
     }
@@ -878,6 +977,43 @@ mod tests {
     }
 
     #[test]
+    fn game_snapshot_includes_indirect_and_incoming_follows_but_no_mutes() {
+        let me = Keys::generate();
+        let a = Keys::generate();
+        let b = Keys::generate();
+        let muted = Keys::generate();
+        let events = [
+            signed_list(&me, 3, 10, &[a.public_key()]),
+            signed_list(&a, 3, 10, &[b.public_key(), muted.public_key()]),
+            signed_list(&b, 3, 10, &[me.public_key()]),
+            signed_list(&me, 10000, 11, &[muted.public_key()]),
+        ];
+        let root = me.public_key().to_hex();
+        let filter =
+            StoreSocialFilter::from_graph(SocialGraph::new(&root), Some(me.public_key()), &events);
+        let bytes = graph_snapshot(&filter, &root).unwrap();
+        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(bytes[..4], [2, 0, 0, 0]);
+        assert_eq!((word(4), word(8), word(12)), (bytes.len(), 3, 3));
+        let mut pos = 16;
+        let mut records = Vec::new();
+        for _ in 0..3 {
+            let pk = PublicKey::from_slice(&bytes[pos..pos + 32]).unwrap();
+            pos += 33 + bytes[pos + 32] as usize;
+            assert_eq!(word(pos), 1);
+            records.push((pk, word(pos + 4)));
+            pos += 8;
+        }
+        assert_eq!(pos, bytes.len());
+        let mut i = 0;
+        for key in [&me, &a, &b] {
+            assert_eq!(records[i].0, key.public_key());
+            i = records[i].1;
+        }
+        assert_eq!(i, 0);
+    }
+
+    #[test]
     fn official_publisher_matches_npub() {
         let pk = PublicKey::from_bech32(
             "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag",
@@ -1054,6 +1190,8 @@ mod tests {
             public_social_root: String,
             official_publisher: String,
             official_npub: String,
+            max_graph_keys: usize,
+            max_graph_links: usize,
             overmute_threshold: f64,
             max_visible_follow_distance: u32,
             max_discovery_like_distance: u32,
@@ -1195,6 +1333,8 @@ mod tests {
                 .to_hex(),
             OFFICIAL_PUBLISHER
         );
+        assert_eq!(MAX_GRAPH_KEYS, vectors.constants.max_graph_keys);
+        assert_eq!(MAX_GRAPH_LINKS, vectors.constants.max_graph_links);
         assert_eq!(OVERMUTE_THRESHOLD, vectors.constants.overmute_threshold);
         assert_eq!(
             MAX_VISIBLE_FOLLOW_DISTANCE,

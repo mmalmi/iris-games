@@ -140,11 +140,19 @@ The host treats block contents as opaque. The game must enumerate dependencies e
 
 ### Social graph
 
-Op 9 takes an empty payload and zero flags. Request it from a player action. The web player asks for access the first time and provides a **Social graph** switch under overlay **Permissions**. Desktop players can enable **Share public follows** in the overlay after a request. Permission lasts for the active game session. Op 5 reports it in bit 3. Check that bit while displaying data and clear local copies after revocation. A denial returns 2, invalid arguments 3 and unavailable data 1. Older players can return an unsupported operation status.
+Request op 9 from a player action. The web player asks for access and provides a **Social graph** switch under **Permissions**. Desktop players can enable **Share social graph** in the overlay. Access lasts for this play session. Poll op 5 bit 3 while displaying the graph. Discard all pages and derived data on revocation or failure. Denial returns 2, invalid arguments 3, insufficient space 4 and unavailable data 1. Older players may reject paged reads.
 
-A successful response starts with four bytes \`[1, public, count, 0]\`. When signed out, \`public\` is 1 and the root is the Iris public graph. Otherwise the root is the player. Up to 96 current public follows are included, excluding muted and overmuted profiles. Each record contains one byte indicating whether they follow the root back, a one-byte length and up to 48 bytes of UTF-8 display name. Names may be generated and need not be unique. Remaining pairs of bytes are directed follow edges between zero-based record indices, up to 288 pairs. Reserve 8 KiB for the inbox. Indices apply only to this snapshot.
+The snapshot includes the root and public follow connections throughout the local graph, including incoming and indirect links. Muted and overmuted profiles are excluded. It contains no mute lists, messages, raw events or credentials. The game cannot specify lookup keys, relays or network addresses. Network and storage permissions are separate.
 
-The host uses its local graph and accepts no lookup target or network address. No public keys, raw events, messages or private lists are returned. This permission grants no network or storage access.
+Send zero flags and one little-endian `u32` byte offset, starting at zero. Reserve 245,772 bytes for the inbox. Read one 240 KiB page at a time, incrementing the offset by 245,760 until you have the exact byte count from the first page. Only the last page can be shorter. Records may cross page boundaries. Start again at zero to request a fresh snapshot.
+
+The version 2 format uses little-endian integers and no internal padding.
+
+- The header starts with four bytes `[2, public, 0, 0]` and three `u32` values giving total bytes including the header, key count (1–131,072) and directed link count (0–4,194,304). When signed out, `public` is 1 and node zero is the Iris public root. Otherwise `public` is 0 and node zero is the player.
+- For each node in order, read a 32-byte public key, a one-byte length and 1–48 bytes of UTF-8 display name, then a `u32` outgoing count followed by that many `u32` target indices. A link goes from this node to the indexed node. Indices start at zero and apply only to this snapshot. Names may be generated or repeated.
+- Validate counts, lengths, indices and request IDs before use. Reject self-links and trailing bytes. Snapshot limits apply to the entire graph, not to each page.
+
+For compatibility, an empty op 9 payload still requests the legacy version 1 preview. Its one-byte indices cannot represent the full graph.
 
 ### Item picker
 

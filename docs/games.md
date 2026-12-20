@@ -108,7 +108,7 @@ A collection uses `asset` format `index` and an optional `webp` sheet. The UTF-8
 
 Use `write_save` and `load_save` for progress up to 4 MiB. Iris Games automatically keeps the current local save. In the browser, players can pin snapshots, restore them and remove local copies. The host manages Hashtree blocks shared across saves.
 
-For public connections, offer a user action before requesting a [session-only social graph snapshot](wasm-v1.md#social-graph). Handle refusal and unavailable data, and discard names and links when access ends. Keep the snapshot out of saves, multiplayer messages and analytics.
+Let the player choose when to request a [session-only social graph snapshot](wasm-v1.md#social-graph). Read it in pages to get public keys, names and directed follows across the network. Handle refusal and unavailable data, and discard all pages when access ends. Keep the snapshot out of saves, multiplayer messages and analytics.
 
 Games that advance while closed can use the optional [device clock](wasm-v1.md#inputstate) in a local save. Bound elapsed time before applying it. Avoid sending device timestamps to peers.
 

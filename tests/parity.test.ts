@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { readHapsManifest } from '../src/haps-files.ts'
 import { prepare } from '../src/game-import.ts'
+import { MAX_GRAPH_KEYS, MAX_GRAPH_LINKS } from '../src/sandbox/social-snapshot.ts'
 import { readNetOutSlab } from '../src/sandbox/abi.ts'
 import test from 'node:test'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
@@ -60,6 +61,8 @@ interface ParityVectors {
     publicSocialRoot: string
     officialPublisher: string
     officialNpub: string
+    maxGraphKeys: number
+    maxGraphLinks: number
     overmuteThreshold: number
     maxVisibleFollowDistance: number
     maxDiscoveryLikeDistance: number
@@ -192,6 +195,8 @@ test('web constants match shared web/native parity vectors', () => {
   assert.equal(OFFICIAL_PUBLISHER, vectors.constants.officialNpub)
   assert.equal(OVERMUTE_THRESHOLD, vectors.constants.overmuteThreshold)
   assert.equal(MAX_VISIBLE_FOLLOW_DISTANCE, vectors.constants.maxVisibleFollowDistance)
+  assert.equal(MAX_GRAPH_KEYS, vectors.constants.maxGraphKeys)
+  assert.equal(MAX_GRAPH_LINKS, vectors.constants.maxGraphLinks)
   assert.equal(MAX_DISCOVERY_LIKE_DISTANCE, vectors.constants.maxDiscoveryLikeDistance)
   assert.equal(PUBLISHER_DIVERSITY_DECAY, vectors.constants.publisherDiversityDecay)
   assert.equal(DUPLICATE_TITLE_FACTOR, vectors.constants.duplicateTitleFactor)
