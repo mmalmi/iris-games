@@ -11,7 +11,7 @@ import {
   type ParsedPathRoute,
 } from './haps-address.ts'
 import { hapsPayloadReader, readHapsJson } from './haps-files.ts'
-import { formatGameTitle, isListingImage, plainSummary, selectGames, type Listing } from './haps-listing.ts'
+import { formatGameTitle, isListingImage, listingImageSource, plainSummary, selectGames, type Listing } from './haps-listing.ts'
 import {
   explicitPublisherName,
   isHexPubkey,
@@ -448,13 +448,15 @@ export async function buildGamePreviewMeta(input: {
   let isDefaultImage = true
 
   if (hero) {
-    const proxied = await signer(hero, { width: 1200 }).catch(() => '')
-    image = proxied || hero
+    const source = listingImageSource(hero)
+    const proxied = await signer(source, { width: 1200 }).catch(() => '')
+    image = proxied || source
     twitterCard = 'summary_large_image'
     isDefaultImage = false
   } else if (icon) {
-    const proxied = await signer(icon, { width: 512, height: 512, square: true }).catch(() => '')
-    image = proxied || icon
+    const source = listingImageSource(icon)
+    const proxied = await signer(source, { width: 512, height: 512, square: true }).catch(() => '')
+    image = proxied || source
     twitterCard = 'summary'
     isDefaultImage = false
   }

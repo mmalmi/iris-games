@@ -1,3 +1,4 @@
+import { encryptionMode, nhashDecode, nhashEncode } from '@hashtree/core'
 import type { Event } from 'nostr-tools/pure'
 import { parseSourceRepoUrl } from './game-source.ts'
 import {
@@ -84,14 +85,24 @@ export function mergeListings(
   }
 }
 
-// Match Haps content-addressed artwork rules: only SHA-256 blobs on known CDNs.
+// Keep signed references intact in the store and cache. No paths, named trees or endpoint hints.
 export function isListingImage(url: unknown): url is string {
-  return (
-    typeof url === 'string' &&
-    /^https:\/\/(?:cdn\.zapstore\.dev|cdn\.iris\.to|upload\.iris\.to)\/[a-f0-9]{64}(?:\.(?:png|webp|jpg|jpeg))?$/.test(
-      url,
-    )
-  )
+  if (typeof url !== 'string' || url.length > 140) return false
+  if (url.startsWith('htree://nhash1')) {
+    const hash = url.slice('htree://'.length)
+    try {
+      const cid = nhashDecode(hash)
+      return !!cid.key && encryptionMode(cid.key) !== 'rnd-v1' && nhashEncode(cid) === hash
+    } catch {
+      return false
+    }
+  }
+  return /^https:\/\/(?:cdn\.zapstore\.dev|cdn\.iris\.to|upload\.iris\.to)\/[a-f0-9]{64}(?:\.(?:png|webp|jpg|jpeg))?$/.test(url)
+}
+
+// For validated listing images, give imgproxy and social crawlers a fetchable Haps URL.
+export function listingImageSource(url: string): string {
+  return url.startsWith('htree://') ? 'https://appstore.iris.to/artwork/' + url.slice('htree://'.length) : url
 }
 
 export function formatGameTitle(slug: string): string {

@@ -83,7 +83,9 @@ There is no separate `cover` or `hero` field in the listing schema. Iris Games r
 - `images` (signed as ordered `image` tags, up to 8 unique) — the **first `image`** is the main showcase image: it appears in the web homepage hero carousel, Open Graph/social link previews, web card cover fallback, and **native desktop and Android store cards** (native ignores `icon`). Use a 16:9 landscape screenshot (e.g. `1280×720`) first, followed by additional screenshots for the store gallery.
 - `name`, `summary` and `description` — optional display title (≤ 120 chars shown on web), short summary (≤ 200 chars; defaults to `haps.toml` `description`) and full Markdown About text (≤ 4096 chars).
 
-Host every store image as an immutable SHA-256 blob at `https://cdn.iris.to/<sha256>.png` or `.webp`, where `<sha256>` is the lowercase SHA-256 hex digest of the exact file bytes. Keep each image ≤ 2 MiB and ≤ 2048×2048 pixels so both web and native players decode it (web also accepts `.jpg`/`.jpeg`, `upload.iris.to` and `cdn.zapstore.dev`, but native covers require `cdn.iris.to` `.png` or `.webp`).
+Use Hashtree artwork by default. Keep each reviewed PNG or WebP ≤ 2 MiB and ≤ 2048×2048 pixels. With Haps 0.1.43 or later, run `haps upload-artwork listings/media/icon.png` and repeat for each screenshot. This uploads only ciphertext to `upload.iris.to` and verifies the file through the CDN. Omit `url` in the listing source. Compare each printed `htree://nhash1…` with its corresponding tag in the draft before signing. The address contains the key, so **anyone can see the image**. Use only a single immutable image object without paths or server hints.
+
+Existing explicit `https://cdn.iris.to/<sha256>.png` and `.webp` URLs still work. An artwork address belongs in the signed listing. Share the verified game page with players.
 
 ```json
 {
@@ -95,13 +97,11 @@ Host every store image as an immutable SHA-256 blob at `https://cdn.iris.to/<sha
   "summary": "Short one-line pitch for store cards.",
   "description": "Full **Markdown** description for the game page.",
   "icon": {
-    "file": "media/icon.png",
-    "url": "https://cdn.iris.to/<sha256>.png"
+    "file": "media/icon.png"
   },
   "images": [
     {
-      "file": "media/hero.png",
-      "url": "https://cdn.iris.to/<sha256>.png"
+      "file": "media/hero.png"
     }
   ]
 }

@@ -256,7 +256,7 @@ test('discovered Haps listings render icon and screenshots through imgproxy with
   page,
 }) => {
   const icon = `https://cdn.iris.to/${'1a'.repeat(32)}.png`
-  const shot = `https://cdn.iris.to/${'2b'.repeat(32)}.png`
+  const shot = 'htree://nhash1qqsyf9e9lzwa60evkuewc8rxygfcquv7uq2ye4ezdg8mpaq7wxff24q9yyq4u0fc9k6dmq74n2jhgfun444hjq6qn6r9eqauh32gx5zf7ppmc9gufux7q'
   const { author, requests } = await fixture(page, undefined, false, [
     ['icon', icon],
     ['image', shot],
@@ -273,6 +273,8 @@ test('discovered Haps listings render icon and screenshots through imgproxy with
   await expect(page).toHaveURL(/\/npub1[a-z0-9]{58}\/game$/)
   await expect(page.getByRole('button', { name: 'View Game screenshot 1' })).toBeVisible()
   await expect(page.getByRole('button', { name: /View Game screenshot/ })).toHaveCount(1)
+  const source = shot.replace('htree://', 'https://appstore.iris.to/artwork/')
+  await expect(page.locator('img.shot-img')).toHaveAttribute('src', new RegExp(Buffer.from(source).toString('base64url')))
   await expect(page.locator('main')).not.toContainText(/community/i)
   await page.getByRole('button', { name: 'View Game screenshot 1' }).click()
   await expect(page.getByRole('button', { name: 'Close preview' })).toBeVisible()

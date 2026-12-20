@@ -3,11 +3,23 @@
 use crate::store::Reader;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
+use hashtree_core::{Cid, EncryptionMode, decrypt_object, nhash_decode, nhash_encode_full};
 use image::{ImageFormat, ImageReader};
 use std::io::Cursor;
 use std::time::Duration;
 
-pub(crate) fn digest(url: &str) -> Option<[u8; 32]> {
+pub(crate) fn artwork_cid(url: &str) -> Option<Cid> {
+    if let Some(value) = url.strip_prefix("htree://") {
+        if value.len() > 132 || !value.starts_with("nhash1") {
+            return None;
+        }
+        let decoded = nhash_decode(value).ok()?;
+        let key = decoded.decrypt_key?;
+        if key.mode() == EncryptionMode::RndV1 || nhash_encode_full(&decoded).ok()? != value {
+            return None;
+        }
+        return Some(Cid::encrypted(decoded.hash, key));
+    }
     let path = url.strip_prefix("https://cdn.iris.to/")?;
     let (name, suffix) = path.split_once('.')?;
     if !matches!(suffix, "webp" | "png")
@@ -18,7 +30,18 @@ pub(crate) fn digest(url: &str) -> Option<[u8; 32]> {
     }
     let mut bytes = [0; 32];
     hex::decode_to_slice(name, &mut bytes).ok()?;
-    Some(bytes)
+    Some(Cid {
+        hash: bytes,
+        key: None,
+    })
+}
+
+// Reader verifies the digest before handing us the object, including cached and peer reads.
+fn cover_thumbnail(cid: &Cid, data: &[u8]) -> Option<String> {
+    match cid.key {
+        Some(key) => thumbnail(&decrypt_object(data, &key).ok()?),
+        None => thumbnail(data),
+    }
 }
 
 fn thumbnail(data: &[u8]) -> Option<String> {
@@ -48,16 +71,19 @@ fn cover_order(count: usize, featured: &[usize]) -> impl Iterator<Item = usize> 
 
 pub(crate) async fn load(
     reader: &Reader,
-    hashes: Vec<Option<[u8; 32]>>,
+    covers: Vec<Option<Cid>>,
     featured: &[usize],
 ) -> Vec<Option<String>> {
-    let mut results = vec![None; hashes.len()];
-    let mut requests = stream::iter(cover_order(hashes.len(), featured).map(|i| (i, hashes[i])))
-        .map(|(i, hash)| async move {
-            let data = reader.get(hash?, 2 * 1024 * 1024).await.ok()?;
-            Some((i, thumbnail(&data)?))
-        })
-        .buffer_unordered(6);
+    let mut results = vec![None; covers.len()];
+    let mut requests =
+        stream::iter(cover_order(covers.len(), featured).map(|i| (i, covers[i].clone())))
+            .map(|(i, cid)| async move {
+                let cid = cid?;
+                let limit = 2 * 1024 * 1024 + if cid.key.is_some() { 16 } else { 0 };
+                let data = reader.get(cid.hash, limit).await.ok()?;
+                Some((i, cover_thumbnail(&cid, &data)?))
+            })
+            .buffer_unordered(6);
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(row) = requests.next().await {
             if let Some((i, data)) = row {
@@ -82,14 +108,30 @@ fn featured_covers_share_the_existing_budget_without_duplicates() {
 fn accepts_only_pinned_art_and_rejects_malformed_images() {
     let hash = "ae".repeat(32);
     let link = format!("https://cdn.iris.to/{hash}.png");
-    assert_eq!(digest(&link), Some([0xae; 32]));
+    assert_eq!(artwork_cid(&link).map(|cid| cid.hash), Some([0xae; 32]));
     for bad in [
         format!("{link}?redirect=elsewhere"),
         link.replace("cdn.iris.to", "example.org"),
         link.replace(".png", ".svg"),
         link.replace(&hash, "../image"),
     ] {
-        assert_eq!(digest(&bad), None)
+        assert_eq!(artwork_cid(&bad), None)
     }
     assert!(thumbnail(b"invalid").is_none());
+}
+
+#[test]
+fn accepts_the_haps_artwork_vector_and_authenticates_before_decoding() {
+    let url = "htree://nhash1qqsyf9e9lzwa60evkuewc8rxygfcquv7uq2ye4ezdg8mpaq7wxff24q9yyq4u0fc9k6dmq74n2jhgfun444hjq6qn6r9eqauh32gx5zf7ppmc9gufux7q";
+    let cid = artwork_cid(url).unwrap();
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=").unwrap();
+    let (mut bytes, key) = hashtree_core::encrypt_object(&png, EncryptionMode::ChkV1).unwrap();
+    assert_eq!(cid.hash, hashtree_core::sha256(&bytes));
+    assert_eq!(cid.key, Some(key));
+    assert!(cover_thumbnail(&cid, &bytes).is_some());
+    bytes[0] ^= 1;
+    assert!(cover_thumbnail(&cid, &bytes).is_none());
+    for extra in ["/cover", "?host=example.com", "#x", " "] {
+        assert!(artwork_cid(&format!("{url}{extra}")).is_none());
+    }
 }

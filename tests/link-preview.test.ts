@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { isListingImage, listingImageSource } from '../src/haps-listing.ts'
+import { nhashDecode, nhashEncode } from '@hashtree/core'
 import { npubEncode } from 'nostr-tools/nip19'
 import {
   DEFAULT_OG_IMAGE,
@@ -551,5 +553,30 @@ test('Pages Function serves Markdown briefs for .md and Accept: text/markdown an
     globalThis.fetch = origFetch
     if (origRewriter === undefined) delete (globalThis as Record<string, unknown>).HTMLRewriter
     else (globalThis as Record<string, unknown>).HTMLRewriter = origRewriter
+  }
+})
+
+test('CHK listing media resolves to HTTPS for preview crawlers, including the icon fallback', async () => {
+  const url = 'htree://nhash1qqsyf9e9lzwa60evkuewc8rxygfcquv7uq2ye4ezdg8mpaq7wxff24q9yyq4u0fc9k6dmq74n2jhgfun444hjq6qn6r9eqauh32gx5zf7ppmc9gufux7q'
+  const id = url.slice('htree://'.length)
+  const source = 'https://appstore.iris.to/artwork/' + id
+  const { hash } = nhashDecode(id)
+  assert.ok(isListingImage(url))
+  assert.equal(listingImageSource(url), source)
+  for (const invalid of [url + '/cover', url + '?server=evil', url + '#x', url.slice(0, -1), 'htree://' + nhashEncode(hash)]) {
+    assert.equal(isListingImage(invalid), false)
+  }
+  const sk = generateSecretKey()
+  const author = getPublicKey(sk)
+  for (const field of ['hero', 'icon']) {
+    const event = makeGameEvent(sk, { name: 'aurora-star', [field]: url })
+    const seen: string[] = []
+    const meta = await resolveLinkPreview({ kind: 'listing', author, name: 'aurora-star' }, {
+      fetch: async () => Response.json({ allowed: true, event }),
+      signImage: async (src) => { seen.push(src); return '' },
+    })
+    assert.deepEqual(seen, [source])
+    assert.equal(meta.image, source)
+    assert.equal(meta.twitterCard, field === 'hero' ? 'summary_large_image' : 'summary')
   }
 })

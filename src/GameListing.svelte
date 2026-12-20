@@ -72,6 +72,7 @@
     formatListingUpdated,
     getCachedReleaseSource,
     isListingImage,
+    listingImageSource,
     isNewerListing,
     plainSummary,
     removeCachedListing,
@@ -177,9 +178,10 @@
       const trimmed = src.trim()
       if (!trimmed) return ''
       if (!isListingImage(trimmed)) return trimmed
+      const source = listingImageSource(trimmed)
       return (
-        getCachedImgProxyUrl(trimmed, LIGHTBOX_IMG_OPTIONS, imgProxy) ??
-        resolveImgProxyUrl(trimmed, LIGHTBOX_IMG_OPTIONS, imgProxy)
+        getCachedImgProxyUrl(source, LIGHTBOX_IMG_OPTIONS, imgProxy) ??
+        resolveImgProxyUrl(source, LIGHTBOX_IMG_OPTIONS, imgProxy)
       )
     },
   })
@@ -897,7 +899,7 @@
           {#if isListingImage(resolvedGame.cover)}
             <span class="cover-slot">
               <ProxyImg
-                src={resolvedGame.cover}
+                src={listingImageSource(resolvedGame.cover)}
                 alt=""
                 ariaHidden={true}
                 width={150}
@@ -1171,7 +1173,7 @@
             >
               {#if isListingImage(shot)}
                 <ProxyImg
-                  src={shot}
+                  src={listingImageSource(shot)}
                   alt={`${resolvedGame.name} screenshot ${i + 1}`}
                   width={520}
                   height={292}
@@ -1345,7 +1347,7 @@
             {#snippet slide(entry)}
               {#if isListingImage(entry.item)}
                 <ProxyImg
-                  src={entry.item}
+                  src={listingImageSource(entry.item)}
                   alt={`${resolvedGame?.name ?? 'Game'} screenshot ${entry.index + 1}`}
                   width={LIGHTBOX_WIDTH}
                   height={LIGHTBOX_HEIGHT}

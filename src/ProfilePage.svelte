@@ -65,7 +65,7 @@
   import { gameLibrary, listingHref as buildListingHref, profileHref } from './entries'
   import { chatAddress } from './friends'
   import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
-  import { discoverAuthorGames, isListingImage } from './haps'
+  import { discoverAuthorGames, isListingImage, listingImageSource } from './haps'
   import { gameLikes, watchGameLikes } from './game-likes'
   import { profilePath } from './haps-address'
   import { followAuthorStreams } from './live/directory'
@@ -630,7 +630,7 @@
                   {#if isListingImage(game.cover)}
                     <span class="cover-slot">
                       <ProxyImg
-                        src={game.cover}
+                        src={listingImageSource(game.cover)}
                         alt=""
                         ariaHidden={true}
                         width={120}

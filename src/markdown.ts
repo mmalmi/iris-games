@@ -1,6 +1,6 @@
 import MarkdownIt from 'markdown-it'
 import { decode } from 'nostr-tools/nip19'
-import { isListingImage } from './haps.ts'
+import { isListingImage, listingImageSource } from './haps.ts'
 import { profileHash, profilePath } from './haps-address.ts'
 import { usesPathRoutes } from './site-links.ts'
 
@@ -113,11 +113,11 @@ export function markdownLink(raw: string): MarkdownLink | null {
   return null
 }
 
-/** Only content-addressed artwork on known Iris/Zapstore CDNs may load as inline images via imgproxy. */
+/** Only pinned Hashtree and approved CDN artwork may load as inline images via imgproxy. */
 export function markdownImage(raw: string): string | null {
   const value = raw.trim()
   if (!value || value.length > 2048 || hasControlCharacters(value)) return null
-  return isListingImage(value) ? value : null
+  return isListingImage(value) ? listingImageSource(value) : null
 }
 
 function textNodes(text: string, inLink: boolean): MarkdownNode[] {

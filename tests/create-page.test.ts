@@ -147,6 +147,8 @@ test('createPackageFormatMarkdown extracts payload and store listing artwork for
     'haps.listing.v1',
     'icon',
     'first `image`',
+    'haps upload-artwork',
+    'htree://nhash1',
     'https://cdn.iris.to/<sha256>.png',
     '2048×2048',
     'pnpm games reference',

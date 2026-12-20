@@ -34,6 +34,7 @@
     discoverGames,
     discoverLikedGames,
     isListingImage,
+    listingImageSource,
     mergeListings,
     readCachedListings,
     removeCachedListing,
@@ -829,7 +830,7 @@
     {#if isListingImage(game.cover)}
       <span class="cover-slot">
         <ProxyImg
-          src={game.cover}
+          src={listingImageSource(game.cover)}
           alt=""
           ariaHidden={true}
           width={120}
@@ -1079,7 +1080,7 @@
           {@const itemListingHref = listingHref({ author: item.author, name: item.packageName })}
           {#if isListingImage(item.hero)}
             <ProxyImg
-              src={item.hero}
+              src={listingImageSource(item.hero)}
               alt=""
               ariaHidden={true}
               width={1470}

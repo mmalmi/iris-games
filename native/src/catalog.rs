@@ -34,11 +34,11 @@ fn tag<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
 }
 // A gallery can contain several image tags. Only the first supported
 // content hash is needed. Identity and release tags still require uniqueness.
-fn cover(tags: &nostr::Tags) -> Option<[u8; 32]> {
+fn cover(tags: &nostr::Tags) -> Option<hashtree_core::Cid> {
     tags.iter()
         .filter(|t| t.as_slice().first().is_some_and(|s| s == "image"))
         .filter_map(|t| t.content())
-        .find_map(crate::covers::digest)
+        .find_map(crate::covers::artwork_cid)
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn selects_one_pinned_cover_from_a_gallery() {
         ["image", next.as_str()],
     ])
     .unwrap();
-    assert_eq!(cover(&tags), Some([0xab; 32]));
+    assert_eq!(cover(&tags).map(|cid| cid.hash), Some([0xab; 32]));
 }
 
 #[test]
