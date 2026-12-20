@@ -7,7 +7,7 @@ pub(crate) mod tests;
 
 use crate::frame::Frame;
 use anyhow::{Context, Result, bail, ensure};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmi::{
     Config, Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
     TypedResumableCall, TypedResumableCallOutOfFuel, WasmParams,
@@ -320,6 +320,20 @@ impl Runtime {
                 let h = abi::header(mem, self.header)?;
                 let at = h[2] as usize;
                 mem[at..at + 128].copy_from_slice(input);
+                // Only stamp a fresh step. A yielded guest must keep its original input.
+                const INPUT_UNIX_SECONDS: u32 = 1 << 11;
+                let seconds = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| u32::try_from(d.as_secs()).ok())
+                    .unwrap_or_default();
+                let mut flags = u32::from_le_bytes(input[12..16].try_into().unwrap());
+                flags &= !INPUT_UNIX_SECONDS;
+                if seconds > 0 {
+                    flags |= INPUT_UNIX_SECONDS;
+                }
+                mem[at + 12..at + 16].copy_from_slice(&flags.to_le_bytes());
+                mem[at + 88..at + 92].copy_from_slice(&seconds.to_le_bytes());
                 let inbox = network(h[15] as usize);
                 ensure!(inbox.len() <= h[15] as usize, "Network inbox overflow");
                 if !inbox.is_empty() {

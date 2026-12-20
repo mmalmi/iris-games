@@ -59,7 +59,7 @@ All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 | Byte offsets | Fields | Type and meaning |
 | --- | --- | --- |
 | 0, 4, 8 | width, height, dpr | Two u32 CSS pixel counts, then f32 pixel ratio |
-| 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu, 32 quit supported, 64 inline HUD peer tokens supported, 128 indexed textures (`TEX_INDEXED`) supported, 256 skip render (`INPUT_SKIP_RENDER`, hidden/headless step), 512 model picker available |
+| 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu, 32 quit supported, 64 inline HUD peer tokens supported, 128 indexed textures (`TEX_INDEXED`) supported, 256 skip render (`INPUT_SKIP_RENDER`, hidden/headless step), 512 model picker available, 2048 Unix seconds available |
 | 16, 20 | keys_lo, keys_hi | u32 held keys |
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | u32 new presses. Space is mask 16 in the low word. Caps Lock uses bit 23 in the high word on each toggle |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | f32 mouse input |
@@ -67,6 +67,9 @@ All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 | 56, 60 | touch_move_x, touch_move_y | f32 movement (-1..1 left/right and down/up from the touch stick or gamepad left stick) |
 | 64, 68, 72, 76 | role, peer_id, peer_count, connected | u32 session state |
 | 80 | time_ms | f64 elapsed milliseconds |
+| 88 | unix_seconds | u32 whole seconds since the Unix epoch (UTC) when `flags & 2048` is set |
+
+Use elapsed time for gameplay. The optional device clock can jump forward or backward and differs between peers. Ignore offset 88 on older hosts without the flag. Cap offline progress and keep authority with the host. This clock cannot verify a deadline.
 
 Return flag 2 from `step` to request pointer lock during gameplay. With `pointerLock` enabled, the browser uses the first left click to capture the mouse. The next click reaches the game. Clear flag 2 for menus so they receive ordinary clicks.
 

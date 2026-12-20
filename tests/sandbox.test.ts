@@ -14,6 +14,7 @@ import {
   HUD_RECT,
   HUD_TEXT,
   INPUT_BYTES,
+  INPUT_UNIX_SECONDS,
   INPUT_SKIP_RENDER,
   INPUT_TEX_INDEXED,
   MAX_NET_OUT_FRAMES,
@@ -316,6 +317,7 @@ describe('wasm-v1 ABI binary codecs', () => {
     assert.equal(ABI_HEADER_BYTES, 128)
     assert.equal(INPUT_BYTES, 128)
 
+    const startSeconds = Math.floor(Date.now() / 1000)
     writeInput(view, inputPtr, {
       width: 1280,
       height: 720,
@@ -341,6 +343,9 @@ describe('wasm-v1 ABI binary codecs', () => {
     })
     assert.equal(view.getUint32(inputPtr, true), 1280)
     assert.equal(view.getFloat64(inputPtr + 80, true), 1234.5)
+    assert.equal(view.getUint32(inputPtr + 12, true), 5 | INPUT_UNIX_SECONDS)
+    const seconds = view.getUint32(inputPtr + 88, true)
+    assert(seconds >= startSeconds && seconds <= Math.floor(Date.now() / 1000))
 
     // Scene
     view.setFloat32(scenePtr + 0, 1, true)

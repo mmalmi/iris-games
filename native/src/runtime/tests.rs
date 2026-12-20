@@ -28,6 +28,23 @@ fn run(wasm: &[u8]) -> Result<Runtime> {
 }
 
 #[test]
+fn guest_receives_coarse_clock_alongside_elapsed_time() -> Result<()> {
+    let mut game = run(&guest("", "", ""))?;
+    let mut input = [0; 128];
+    input[12] = 4;
+    input[80..88].copy_from_slice(&1234.5f64.to_le_bytes());
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let start = now();
+    game.step(&input, 16., |_| vec![])?;
+    let bytes = &game.memory.data(&game.store)[128..256];
+    assert_eq!(&bytes[12..16], &2052u32.to_le_bytes());
+    assert_eq!(&bytes[80..88], &input[80..88]);
+    let seconds = u32::from_le_bytes(bytes[88..92].try_into().unwrap());
+    assert!((start..=now()).contains(&u64::from(seconds)));
+    Ok(())
+}
+
+#[test]
 fn rejects_capabilities_and_unbounded_resources() {
     for (wat, detail) in [
         (r#"(import "host" "f" (func))"#, "imports"),

@@ -96,6 +96,7 @@ export const INPUT_HUD_PEER_TOKENS = 1 << 6
 export const INPUT_TEX_INDEXED = 1 << 7
 export const INPUT_SKIP_RENDER = 1 << 8
 export const INPUT_PICK_MODEL = 1 << 9
+export const INPUT_UNIX_SECONDS = 1 << 11
 
 const HUD_PEER_TOKEN_RE = /\x1e(\d{1,5}):([^\x1e\x1f]*)\x1f/g
 
@@ -527,7 +528,10 @@ export function writeInput(view: DataView, ptr: number, input: InputPacket) {
   view.setUint32(ptr + 0, input.width >>> 0, true)
   view.setUint32(ptr + 4, input.height >>> 0, true)
   view.setFloat32(ptr + 8, input.dpr, true)
-  view.setUint32(ptr + 12, input.flags >>> 0, true)
+  const seconds = Math.floor(Date.now() / 1000)
+  const clock = seconds > 0 && seconds <= 0xffffffff ? seconds : 0
+  const flags = (input.flags & ~INPUT_UNIX_SECONDS) | (clock ? INPUT_UNIX_SECONDS : 0)
+  view.setUint32(ptr + 12, flags >>> 0, true)
   view.setUint32(ptr + 16, input.keysLo >>> 0, true)
   view.setUint32(ptr + 20, input.keysHi >>> 0, true)
   view.setUint32(ptr + 24, input.keysPressedLo >>> 0, true)
@@ -545,6 +549,7 @@ export function writeInput(view: DataView, ptr: number, input: InputPacket) {
   view.setUint32(ptr + 72, input.netPeerCount >>> 0, true)
   view.setUint32(ptr + 76, input.netConnected >>> 0, true)
   view.setFloat64(ptr + 80, input.timeMs, true)
+  view.setUint32(ptr + 88, clock, true)
 }
 
 export function packNetIn(messages: NetInMessage[], maxBytes = MAX_NET_BYTES): ArrayBuffer | undefined {
