@@ -5,6 +5,7 @@ import {
   IO_OP_PKG_READ,
   IO_OP_STATUS,
   IO_OP_SOCIAL_GRAPH,
+  IO_OP_PICK_MODEL,
   IO_OP_RETAIN,
   IO_OP_RELEASE,
   IO_OP_RESOLVE,
@@ -53,6 +54,7 @@ export interface SandboxHostIoOptions {
   getPermissions: () => GamePermissions
   requestPermission: (kind: PermissionKind) => Promise<boolean>
   deliverAsset: (slot: number, bytes: Uint8Array) => Promise<boolean>
+  pickModel?: () => Promise<Uint8Array | undefined>
   socialGraph?: () => Promise<Uint8Array | undefined>
   externalRead?: ExternalBlobReader
   extraStorage?: GameExtraStorage
@@ -153,6 +155,10 @@ export class SandboxHostIo {
   drainIoIn(maxBytes: number): ArrayBuffer | undefined {
     if (this.responses.length === 0 || maxBytes < 12) return undefined
     for (const response of this.responses) {
+      if (response.op === IO_OP_PICK_MODEL && (response.payload?.length ?? 0) + 12 > maxBytes) {
+        response.status = IO_STATUS_QUOTA
+        delete response.payload
+      }
       if (response.op !== IO_OP_SOCIAL_GRAPH || response.status !== IO_STATUS_OK) continue
       if (!this.opts.getPermissions().socialGraph || (response.payload?.length ?? 0) + 12 > maxBytes) {
         response.status = this.opts.getPermissions().socialGraph ? IO_STATUS_QUOTA : IO_STATUS_DENIED
@@ -164,13 +170,25 @@ export class SandboxHostIo {
     return slab
   }
 
-  handleIoOut(slab: ArrayBuffer): void {
+  handleIoOut(slab: ArrayBuffer, freshInput = false): void {
     if (this.disposed || slab.byteLength === 0) return
     const requests = parseIoOut(slab)
     for (const req of requests) {
       if (this.inFlight >= MAX_IN_FLIGHT && req.op !== IO_OP_STATUS) {
         this.enqueue({ reqId: req.reqId, status: IO_STATUS_ERROR, op: req.op })
         continue
+      }
+      if (req.op === IO_OP_PICK_MODEL) {
+        const { reqId, op } = req
+        if (req.flags || req.payload.length) {
+          this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+          continue
+        }
+        if (!freshInput || !this.opts.pickModel) {
+          this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+          continue
+        }
+        freshInput = false
       }
       this.dispatch(req)
     }
@@ -203,7 +221,13 @@ export class SandboxHostIo {
 
   private async runAsync(req: IoRequest): Promise<void> {
     try {
-      if (req.op === IO_OP_SOCIAL_GRAPH) {
+      if (req.op === IO_OP_PICK_MODEL) {
+        const { reqId, op } = req
+        const payload = await this.opts.pickModel?.()
+        if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+        if (payload.length > MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
+        this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
+      } else if (req.op === IO_OP_SOCIAL_GRAPH) {
         const { reqId, op } = req
         if (req.flags || req.payload.length) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
         if (!this.opts.socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })

@@ -17,6 +17,7 @@
 
   const links = guideLinks(new URL(location.href))
   const prompt = links.markdown ? agentPrompt.replace(createUrl + '.md', links.markdown) : agentPrompt
+  let itemsOpen = false
   let guide: HTMLElement
   let reference: HTMLDetailsElement
 
@@ -134,6 +135,7 @@
         <Icon name="folder" size={17} />
         <StableLabel active={opening ? 'Opening…' : 'Open game folder'} states={['Open game folder', 'Opening…']} />
       </button>
+      <button class="secondary" onclick={() => itemsOpen = true}><Icon name="pack" size={17} /> Browse 3D items</button>
       {#if error}<p class="folder-error" role="alert">{error}</p>{/if}
     </div>
   </div>
@@ -146,6 +148,14 @@
     </details>
   </article>
 </section>
+
+{#if itemsOpen}
+  {#await import('./items/Items.svelte') then { default: Items }}
+    <Items finish={() => itemsOpen = false}/>
+  {:catch}
+    <p role="alert">Couldn’t open the catalog. Refresh to try again.</p>
+  {/await}
+{/if}
 
 <style>
   .create-root {

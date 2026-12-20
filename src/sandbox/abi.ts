@@ -32,6 +32,7 @@ export const IO_OP_RETAIN = 6
 export const IO_OP_RELEASE = 7
 export const IO_OP_RESOLVE = 8
 export const IO_OP_SOCIAL_GRAPH = 9
+export const IO_OP_PICK_MODEL = 10
 
 export const IO_STATUS_OK = 0
 export const IO_STATUS_NOT_FOUND = 1
@@ -94,6 +95,7 @@ export const INPUT_QUIT = 1 << 5
 export const INPUT_HUD_PEER_TOKENS = 1 << 6
 export const INPUT_TEX_INDEXED = 1 << 7
 export const INPUT_SKIP_RENDER = 1 << 8
+export const INPUT_PICK_MODEL = 1 << 9
 
 const HUD_PEER_TOKEN_RE = /\x1e(\d{1,5}):([^\x1e\x1f]*)\x1f/g
 
@@ -354,6 +356,7 @@ export type FramePacket = {
   pcmRate?: number
   netOut?: ArrayBuffer
   ioOut?: ArrayBuffer
+  freshInput?: boolean
   stepMs?: number
   memoryBytes?: number
 }

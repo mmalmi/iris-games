@@ -96,7 +96,7 @@ async function object(
 // Read a signed Haps file entry. Files <= 2 MiB are read as a single object
 // without following inner tree pointers; larger sandbox assets (> 2 MiB) are
 // streamed through a strictly bounded HashTree backed by verified SHA-256 reads.
-async function readHapsFileObject(
+export async function readHapsFileObject(
   cid: ReturnType<typeof parseCid>,
   size: number,
   read: Read,

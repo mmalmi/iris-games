@@ -32,6 +32,7 @@ export const PUBLIC_P2P_NOSTR_KINDS = [
   30078, // Haps releases, open game sessions
   30311, // Public live game broadcasts
   30315, // Public NIP-38 game presence
+  30402, // Public classifieds (item catalog)
   32267, // Haps game package heads
 ] as const
 
@@ -85,6 +86,7 @@ export function isIndexableNostrFilter(filter: Filter): boolean {
   if (Array.isArray(dTags) && dTags.some((d) => typeof d === 'string' && isPrivateAppDTag(d))) {
     return false
   }
+  if (kinds.length === 1 && kinds[0] === 30402) return filter['#t']?.includes('iris-asset') === true
   if (kinds.every((k) => DURABLE_INDEX_KIND_SET.has(k))) return true
   if (kinds.length === 1 && kinds[0] === 30078) {
     if (isShortLivedSessionFilter(filter)) return false

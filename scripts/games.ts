@@ -10,6 +10,8 @@ pnpm games check <projectDir>
 pnpm games export <projectDir> [outputDir]
 pnpm games pack <projectDir> <catalogDir>
 pnpm games dev <projectDir>
+pnpm games model <input.glb> <output.pak>
+pnpm games item <item.json> <unsigned.json>
 pnpm games format
 pnpm games reference
 
@@ -26,6 +28,11 @@ async function fresh(path: string) {
 async function main() {
   const [command, project, dest, ...rest] = process.argv.slice(2)
   if (!command || command === '--help' || command === '-h') return console.log(usage)
+  if (command === 'model' || command === 'item') {
+    if (!project || !dest || rest.length) throw Error(usage)
+    const { convert, draft } = await import('./items.ts')
+    return command === 'model' ? convert(project, dest) : draft(project, dest)
+  }
   if (command === 'format' || command === 'reference') {
     if (project !== undefined || dest !== undefined || rest.length) throw Error(usage)
     process.chdir(resolve(import.meta.dirname, '..'))

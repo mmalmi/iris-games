@@ -125,6 +125,7 @@
     STEP_OPEN_MULTIPLAYER,
     STEP_QUIT,
     INPUT_QUIT,
+    INPUT_PICK_MODEL,
     STEP_POINTER_LOCK,
     STEP_TOUCH_GESTURES,
     STEP_SAVE_DIRTY,
@@ -461,6 +462,18 @@
   let promptQueue: Array<{ kind: PermissionKind; resolve: (allowed: boolean) => void }> = []
   const deniedPermissionsThisSession = new Set<PermissionKind>()
   let hostIo: SandboxHostIo | undefined
+  let pickResolve: ((model?: Uint8Array) => void) | undefined
+  function finishPick(model?: Uint8Array) {
+    if (!pickResolve) return
+    pickResolve(model)
+    pickResolve = undefined
+    pause(false)
+  }
+  function pickModel(): Promise<Uint8Array | undefined> {
+    if (pickResolve || paused || minimized || anyModalOpen || !document.hasFocus()) return Promise.resolve(undefined)
+    pause(true)
+    return new Promise(resolve => { pickResolve = resolve })
+  }
   let extraUsedBytes = 0
   let extraQuotaBytes = DEFAULT_GAME_STORAGE_QUOTA_BYTES
 
@@ -1480,6 +1493,7 @@
   }
 
   function closeAllOverlayModals(refocus = true) {
+    finishPick()
     if (netModalOpen) {
       netModalOpen = false
       hostDialog?.close()
@@ -1625,6 +1639,7 @@
 
   onDestroy(() => {
     unsubGamePermissions()
+    pickResolve?.()
     hostIo?.dispose()
     hostIo = undefined
     while (promptQueue.length > 0) promptQueue.shift()?.resolve(false)
@@ -3123,7 +3138,7 @@
           actTxBytes += frame.netOut.byteLength
           net?.sendOutbox(frame.netOut)
         }
-        if (frame.ioOut?.byteLength) hostIo?.handleIoOut(frame.ioOut)
+        if (frame.ioOut?.byteLength) hostIo?.handleIoOut(frame.ioOut, frame.freshInput)
         if (showActivity && !minimized) syncActivitySnapshot(performance.now())
         if (frame.stepFlags & STEP_SAVE_DIRTY) scheduleSave()
         if ((frame.stepFlags & STEP_QUIT) && !paused && !minimized && !anyModalOpen && document.hasFocus()) {
@@ -3366,7 +3381,7 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
-    if (minimized) return
+    if (minimized || pickResolve) return
     reconcileModifiers(e)
     voiceEngine?.unlock()
     if (e.code === 'CapsLock') {
@@ -3881,6 +3896,7 @@
           lazyAssetPaths: bundle.spec.lazyAssets ?? [],
           lazyAssets: bundle.lazyAssets,
           getPermissions: permissionsNow,
+          pickModel,
           socialGraph: async () => {
             const viewer = effectiveViewer
             if (snapshot && snapshot.viewer === viewer && snapshot.version === $publisherDirectory.graphVersion)
@@ -3996,6 +4012,7 @@
               (!blocked ? 4 : 0) |
               (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0) |
               (onQuit && !blocked ? INPUT_QUIT : 0) |
+              INPUT_PICK_MODEL |
               INPUT_HUD_PEER_TOKENS |
               INPUT_TEX_INDEXED |
               (document.visibilityState === 'hidden' ? INPUT_SKIP_RENDER : 0)
@@ -5777,6 +5794,13 @@
   {/await}
 {/if}
 
+{#if pickResolve}
+  {#await import('../items/Items.svelte') then { default: Items }}
+    <Items game={bundle.spec.title} finish={finishPick}/>
+  {:catch}
+    <dialog open><button onclick={() => finishPick()}>Item catalog unavailable · Return to game</button></dialog>
+  {/await}
+{/if}
 <PermissionsModal
   open={permissionsModalOpen}
   gameTitle={bundle.spec.title}

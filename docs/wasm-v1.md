@@ -59,7 +59,7 @@ All fields are `u32`. Multiple offsets in one row correspond to fields in order.
 | Byte offsets | Fields | Type and meaning |
 | --- | --- | --- |
 | 0, 4, 8 | width, height, dpr | Two u32 CSS pixel counts, then f32 pixel ratio |
-| 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu, 32 quit supported, 64 inline HUD peer tokens supported, 128 indexed textures (`TEX_INDEXED`) supported, 256 skip render (`INPUT_SKIP_RENDER`, hidden/headless step) |
+| 12 | flags | u32 masks 1 pointer locked, 2 touch mode, 4 active, 8 world-only load, 16 multiplayer menu, 32 quit supported, 64 inline HUD peer tokens supported, 128 indexed textures (`TEX_INDEXED`) supported, 256 skip render (`INPUT_SKIP_RENDER`, hidden/headless step), 512 model picker available |
 | 16, 20 | keys_lo, keys_hi | u32 held keys |
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | u32 new presses. Space is mask 16 in the low word. Caps Lock uses bit 23 in the high word on each toggle |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | f32 mouse input |
@@ -142,3 +142,14 @@ Op 9 takes an empty payload and zero flags. Request it from a player action. The
 A successful response starts with four bytes \`[1, public, count, 0]\`. When signed out, \`public\` is 1 and the root is the Iris public graph. Otherwise the root is the player. Up to 96 current public follows are included, excluding muted and overmuted profiles. Each record contains one byte indicating whether they follow the root back, a one-byte length and up to 48 bytes of UTF-8 display name. Names may be generated and need not be unique. Remaining pairs of bytes are directed follow edges between zero-based record indices, up to 288 pairs. Reserve 8 KiB for the inbox. Indices apply only to this snapshot.
 
 The host uses its local graph and accepts no lookup target or network address. No public keys, raw events, messages or private lists are returned. This permission grants no network or storage access.
+
+### Item picker
+
+If input flag 512 is set, send op 10 with empty payload and zero flags on a fresh button press or click. The web player opens a host-owned picker. It returns one user-approved mesh or status 2 on cancellation, 3 on malformed requests and 4 for insufficient space. Reserve 245,772 bytes for the inbox including the header. Check request ID, status and length. Keep packaged or saved models usable on players without this flag. No game-supplied query, URL or file path is accepted. Browsing Nostr is an explicit action inside the picker. The game receives no events, author data, Blender projects or original GLB bytes.
+
+The success payload and `pnpm games model` output are one little-endian numeric model record in metres, Y up, with a bottom-center pivot. Read fields consecutively without padding.
+
+- Four ASCII bytes `IMDL` (or `IMD2` with sockets), a local `u32` model ID ≥ 256, `u16` vertex count 3–65,535, `u32` index count 3–196,608 divisible by three, `u8` name length 1–16 and that many printable UTF-8 bytes.
+- Each vertex has XYZ as three finite `f32` positions, a nonzero normal as three signed bytes scaled by 127 and sRGB color as three unsigned bytes. Reject models over 64 m on any axis. Read indices as in-range `u16` triples.
+- For `IMD2` only, read a `u8` count of 1–32 attachment points followed by XYZ triples of finite `f32` coordinates within 65 m of the pivot.
+- Require exact length. Compare bytes on ID collisions. Preserve existing models when an import fails. Check the save budget before adding the mesh. Use the full content hash for external identity.

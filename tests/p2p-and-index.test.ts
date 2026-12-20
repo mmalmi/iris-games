@@ -41,6 +41,7 @@ import {
   resetNostrBusForTests,
   useNostrWebSocketImplementation,
 } from '../src/nostr-bus.ts'
+import { ITEM_FILTER } from '../src/items/catalog.ts'
 import { discoverGames } from '../src/haps.ts'
 import { gameQuery } from '../src/haps-address.ts'
 import {
@@ -313,7 +314,10 @@ test('nostr-bus queries the signed Hashtree Nostr event index (@hashtree/nostr-p
 
   const indexBlocks = new MemoryStore()
   const eventStore = new NostrEventStore(indexBlocks)
-  const rootCid = await eventStore.build(null, [headEvent, profileEvent])
+  const item = finalizeEvent({
+    kind: 30402, created_at: nowSec, tags: [['d','beacon'], ['t','iris-asset']], content: '',
+  }, gameAuthorSk)
+  const rootCid = await eventStore.build(null, [headEvent, profileEvent, item])
   assert.ok(rootCid)
   const rootEvent = finalizeEvent(
     {
@@ -375,6 +379,10 @@ test('nostr-bus queries the signed Hashtree Nostr event index (@hashtree/nostr-p
   assert.equal(games[0].title, 'Archive Quest')
   assert.equal(games[0].author, gameAuthor)
   assert.ok(indexBlockReads > 0)
+  assert.equal(isIndexableNostrFilter(ITEM_FILTER), true)
+  assert.equal(isIndexableNostrFilter({ kinds: [30402] }), false)
+  const assets = await queryPublicNostr([ITEM_FILTER])
+  assert.deepEqual(assets.events.map(e => e.id), [item.id])
 
   const profiles = await queryPublicNostr([{ kinds: [0], authors: [gameAuthor], limit: 1 }])
   assert.equal(profiles.events.length, 1)

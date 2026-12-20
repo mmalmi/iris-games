@@ -35,6 +35,48 @@ Count the download, installed files, cache growth and save writes. Reuse buffers
 
 Make a short performance test part of the release gate. Choose a representative scene and set pass limits from a known good build on your target device. For example, time a fixed sequence of warm frames, check that the audio covers the same elapsed time and cap the packaged bytes. Run the test on the staged build before every publish. If it fails, stop and investigate. Fix the regression or review and document the reason for changing a limit before releasing.
 
+### Make and share 3D items
+
+On [Add game](https://games.iris.to/create), open **Browse 3D items**. Rotate a starter model or choose **Open GLB** to preview a local file. **GLB** downloads the original model and **PAK** saves the simplified game mesh. In Iris Worlds on the web, play solo and open **Build → Items → Browse catalog**. Choose **Add to Iris Worlds**, place the preview and save. Saved models travel with your world.
+
+1. In Blender, use metres, apply modifiers and set the longest side to 0.1–64 m. Use solid material base colors or vertex colors. Name optional attachment empties `Snap_Seat` or similar. Keep the editable `.blend` file.
+2. Export glTF 2.0 as **glTF Binary (.glb)** with +Y up, normals, materials and no animation or compression. Include the empty nodes. Use one embedded buffer and no external files. The converter reads the default scene, applies transforms and centers the base. It uses triangles and static colors. Textures, alpha, lighting and material effects remain in the original. Bake rigs, morphs and procedural geometry to static meshes first.
+3. Check the preview and size. Allow 8 MiB per GLB, up to 65,535 split vertices, 65,536 triangles and 32 snap points within 65 m of the base. Interactive imports must fit 240 KiB after conversion. For a larger model, simplify it or use the package workflow.
+4. For a game you build, run `pnpm games model chair.glb stage/assets/chair.pak` from the Games checkout. Declare `assets/chair.pak` in the manifest and implement the [mesh reader](wasm-v1.md#item-picker) in your game. Keep source files and listings outside the package.
+
+**Browse Nostr** looks for free items from publishers in the store's social graph. A listing can also carry a Blender project (up to 64 MiB) or a finished PNG or WebP render (16 MiB each) with no game model. These files are for download. Treat projects as untrusted and leave automatic script execution disabled. Check reuse rights and retain any required credits with your work.
+
+To prepare a public listing, put `item.json` beside your files. Use at most one file of each format. Only list content you may redistribute. Record the original creator separately from the account signing the listing. Include the source and describe edits when adapting someone else's work.
+
+```json
+{
+  "slug": "oak-chair",
+  "title": "Oak chair",
+  "description": "A reading chair with a seat attachment.",
+  "creator": "Example Studio",
+  "license": "CC0-1.0",
+  "topics": ["furniture", "seating"],
+  "files": ["chair.glb", "chair.blend", "chair.png"],
+  "material": "oak",
+  "mass-kg": 6.5,
+  "density-kg-m3": 700
+}
+```
+
+Material, mass in kilograms and density in kg/m³ are optional author estimates at the original scale. Use mass for hollow or mixed objects. A renderer with a known solid volume in m³ can multiply it by density to estimate mass. Worlds keeps its usual collision and motion rules. An optional `source` is an HTTPS credit printed as text. It never supplies a download endpoint.
+
+Run `pnpm games item item.json draft.json` with Hashtree installed. This only computes hashes and writes a new unsigned draft. Inspect the draft and verify the intended signer with `iris-nostr identities`. When ready to make every listed file public, add each unchanged file to Hashtree. Check that the resulting nhashes match the draft and that others can retrieve them before signing and publishing.
+
+```sh
+htree add --chunk-size 2097152 chair.glb
+htree add --chunk-size 2097152 chair.blend
+htree add --chunk-size 2097152 chair.png
+iris-nostr events sign --signer YOUR_IDENTITY --unsigned draft.json > signed.json
+iris-nostr events publish --events signed.json
+```
+
+Other clients can query ordinary Nostr relays or a Hashtree Nostr event index with `{"kinds":[30402],"#t":["iris-asset"],"limit":128}`. Each signed classified listing has a stable `d` slug, `title`, `license`, `price` of zero, optional topic tags and a description in `content`. Each `["asset",format,"htree://nhash1…",decimalBytes,sha256Hex]` identifies a CHK file with 2 MiB chunks. Verify the signed event, blocks, decoded length and SHA-256 before use. To update, sign a newer event with the same author, slug and topic. To withdraw, keep the topic and set `status` to `sold`. This cannot recall downloaded copies.
+
 ### Local storage
 
 Use `write_save` and `load_save` for progress up to 4 MiB. Iris Games automatically keeps the current local save. In the browser, players can pin snapshots, restore them and remove local copies. The host manages Hashtree blocks shared across saves.

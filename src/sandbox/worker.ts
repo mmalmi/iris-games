@@ -193,7 +193,8 @@ function handleStep(req: StepRequest) {
   // Check the original input packet, never the game's writable copy. A held
   // button or a standing request must not reopen a dismissed dialog.
   const { keysPressedLo, keysPressedHi, mouseButtons } = req.input
-  if (!(keysPressedLo || keysPressedHi || (mouseButtons & 0x700))) stepFlags &= ~(STEP_OPEN_MULTIPLAYER | STEP_QUIT)
+  const freshInput = Boolean(keysPressedLo || keysPressedHi || (mouseButtons & 0x700))
+  if (!freshInput) stepFlags &= ~(STEP_OPEN_MULTIPLAYER | STEP_QUIT)
 
   // Re-acquire memory views in case WASM grew its linear memory during step.
   ;({ view, bytes } = memView())
@@ -250,6 +251,7 @@ function handleStep(req: StepRequest) {
     pcmRate,
     netOut,
     ioOut,
+    freshInput,
     stepMs,
     memoryBytes: bytes.byteLength,
   }
