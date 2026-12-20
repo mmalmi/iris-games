@@ -178,7 +178,13 @@ function srgb(c: number) {
 }
 
 // IMDL/IMD2 is the existing self-contained Iris Worlds record, including snap points.
-export function convertGlb(bytes: Uint8Array, name: string) {
+export function convertGlb(bytes: Uint8Array, name: string, metres?: number) {
+  return prepareGlb(bytes, name).encode(metres)
+}
+
+// Keep the source dimensions independent of the import size. The preview
+// always frames the whole model. Only bake a new mesh on import or export.
+export function prepareGlb(bytes: Uint8Array, name: string) {
   const { doc, accessor } = parse(bytes)
   const points: number[][] = [],
     normals: number[][] = [],
@@ -266,9 +272,26 @@ export function convertGlb(bytes: Uint8Array, name: string) {
       lo[k] = Math.min(lo[k], p[k])
       hi[k] = Math.max(hi[k], p[k])
     }
-  const size = Math.max(...hi.map((v, k) => v - lo[k]))
-  check(size >= 0.09999999 && size <= 64.000001, 'Set the longest side to 0.1–64 metres in Blender.')
+  const dimensions = hi.map((v, k) => v - lo[k])
+  const size = Math.max(...dimensions)
+  check(Number.isFinite(size) && size > 0, 'Model has no measurable size.')
   const origin = [(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2]
+  // A planar floor or rug can have zero height. Use its longest edge.
+  const axis = dimensions[1] > 0 ? 1 : dimensions.indexOf(size)
+  const source = dimensions[axis]
+  const reach = Math.max(0, ...sockets.map((v) => Math.hypot(...v.map((a, k) => a - origin[k]))))
+  const min = (source / size) * 0.1
+  // Leave room for f32 rounding when scaling a distant snap point.
+  const socketMax = reach ? (source / reach) * 64.99999 : Infinity
+  const max = Math.min((source / size) * 64, socketMax)
+  check(min > 0 && min <= max, 'Move snap points closer to the model.')
+  // Preserve the original encoder's tolerance and IDs at the authored size.
+  const sourceFits = size >= 0.09999999 && size <= 64.000001 && reach <= 65
+  const initial = sourceFits ? source : Math.min(max, Math.max(min, source))
+  function accepts(metres: number) {
+    if (metres === source && sourceFits) return true
+    return Number.isFinite(metres) && metres >= min && metres <= max
+  }
   let label = ''
   const encoder = new TextEncoder()
   for (const c of name.trim().replace(/[\p{Cc}\p{Cf}]/gu, '')) {
@@ -276,46 +299,49 @@ export function convertGlb(bytes: Uint8Array, name: string) {
     label += c
   }
   const title = encoder.encode(label || 'Model')
-  const out = new Uint8Array(
-    15 +
-      title.length +
-      points.length * 18 +
-      indices.length * 2 +
-      (sockets.length ? 1 + sockets.length * 12 : 0),
-  )
-  const view = new DataView(out.buffer)
-  out.set(encoder.encode(sockets.length ? 'IMD2' : 'IMDL'))
-  view.setUint16(8, points.length, true)
-  view.setUint32(10, indices.length, true)
-  out[14] = title.length
-  out.set(title, 15)
-  let p = 15 + title.length
-  function position(v: number[]) {
-    v.forEach((value, k) => {
-      view.setFloat32(p, value - origin[k], true)
-      p += 4
+  function encode(metres = source) {
+    check(accepts(metres), 'Set the longest side to 0.1–64 metres and keep snap points within 65 m.')
+    const scale = metres / source
+    check(Number.isFinite(scale) && scale > 0)
+    const out = new Uint8Array(
+      15 +
+        title.length +
+        points.length * 18 +
+        indices.length * 2 +
+        (sockets.length ? 1 + sockets.length * 12 : 0),
+    )
+    const view = new DataView(out.buffer)
+    out.set(encoder.encode(sockets.length ? 'IMD2' : 'IMDL'))
+    view.setUint16(8, points.length, true)
+    view.setUint32(10, indices.length, true)
+    out[14] = title.length
+    out.set(title, 15)
+    let p = 15 + title.length
+    function position(v: number[]) {
+      v.forEach((value, k) => {
+        view.setFloat32(p, (value - origin[k]) * scale, true)
+        p += 4
+      })
+    }
+    points.forEach((point, i) => {
+      position(point)
+      const n = normals[i],
+        len = Math.hypot(...n)
+      check(Number.isFinite(len) && len > 0, 'Remove unused vertices and degenerate normals.')
+      for (const c of n) out[p++] = Math.round((127 * c) / len)
+      out.set(colors[i], p)
+      p += 3
     })
+    for (const i of indices) {
+      view.setUint16(p, i, true)
+      p += 2
+    }
+    if (sockets.length) out[p++] = sockets.length
+    for (const v of sockets) position(v)
+    // The world uses a compact local ID and checks full bytes on collisions.
+    out.set(sha256(out).subarray(0, 4), 4)
+    if (view.getUint32(4, true) < 256) out[5] = 1
+    return out
   }
-  points.forEach((point, i) => {
-    position(point)
-    const n = normals[i],
-      len = Math.hypot(...n)
-    check(Number.isFinite(len) && len > 0, 'Remove unused vertices and degenerate normals.')
-    for (const c of n) out[p++] = Math.round((127 * c) / len)
-    out.set(colors[i], p)
-    p += 3
-  })
-  for (const i of indices) {
-    view.setUint16(p, i, true)
-    p += 2
-  }
-  if (sockets.length) out[p++] = sockets.length
-  for (const v of sockets) {
-    check(Math.hypot(...v.map((a, k) => a - origin[k])) <= 65)
-    position(v)
-  }
-  // The world uses a compact local ID and checks full bytes on collisions.
-  out.set(sha256(out).subarray(0, 4), 4)
-  if (view.getUint32(4, true) < 256) out[5] = 1
-  return out
+  return { dimensions, axis, source, initial, min, max, accepts, encode }
 }

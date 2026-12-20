@@ -10,7 +10,7 @@ pnpm games check <projectDir>
 pnpm games export <projectDir> [outputDir]
 pnpm games pack <projectDir> <catalogDir>
 pnpm games dev <projectDir>
-pnpm games model <input.glb> <output.pak>
+pnpm games model <input.glb> <output.pak> [metres]
 pnpm games item <item.json> <unsigned.json>
 pnpm games format
 pnpm games reference
@@ -29,9 +29,9 @@ async function main() {
   const [command, project, dest, ...rest] = process.argv.slice(2)
   if (!command || command === '--help' || command === '-h') return console.log(usage)
   if (command === 'model' || command === 'item') {
-    if (!project || !dest || rest.length) throw Error(usage)
+    if (!project || !dest || rest.length > (command === 'model' ? 1 : 0)) throw Error(usage)
     const { convert, draft } = await import('./items.ts')
-    return command === 'model' ? convert(project, dest) : draft(project, dest)
+    return command === 'model' ? convert(project, dest, rest.length ? Number(rest[0]) : undefined) : draft(project, dest)
   }
   if (command === 'format' || command === 'reference') {
     if (project !== undefined || dest !== undefined || rest.length) throw Error(usage)

@@ -5,7 +5,8 @@
   import { ensureGraph, isStoreAuthorAllowed } from '../publisher-directory'
   import { queryPublicNostr } from '../nostr-bus'
   import { ITEM_FILTER, fetchItemFile, latestItems, type Item, type FileRef } from './catalog'
-  import { convertGlb, GLB_LIMIT, MODEL_LIMIT } from './glb'
+  import { shelf } from '../shelf'
+  import { prepareGlb, GLB_LIMIT, MODEL_LIMIT } from './glb'
   import { preview, renderSize, paintRender } from './preview'
   import beacon from './beacon.glb?url'
   import grove from './grove.glb?url'
@@ -28,6 +29,19 @@
   let selected = starters[0]
   let query = ''
   let mesh: Uint8Array | undefined
+  let model: ReturnType<typeof prepareGlb> | undefined
+  let metres: number | undefined
+  const rounded = (n: number) => Number(n.toPrecision(5))
+  $: target = model && metres === rounded(model.initial) ? model.initial : metres
+  $: valid = model && target !== undefined && model.accepts(target)
+  $: factor = valid && target !== undefined && model ? target / model.source : 0
+  const compact = (n: number) => Number(n.toPrecision(3))
+  function output(download: boolean) {
+    if (!mesh || !model || !valid) return
+    const bytes = target === model.initial ? mesh : model.encode(target)
+    if (download) save(bytes,'pak')
+    else finish(bytes)
+  }
   let render: Uint8Array | undefined
   $: size = render && renderSize(render)
   let original: Uint8Array | undefined
@@ -37,11 +51,16 @@
   $: results = items.filter(item => [item.title,item.creator,item.material,item.description,item.license,...item.topics,
     ...item.files.map(f => f.format), item.author ? npubEncode(item.author) : 'glb'].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
 
+  function edition(item: Item, starter: Item) {
+    return item.author === shelf.author && item.slug === 'iris-games-'+starter.slug
+  }
+
   function select(item: Item) {
     request.abort()
     request = new AbortController()
     busy = false
     selected = item
+    model = metres = undefined
     render = original = mesh = undefined
     angle = -0.5
     error = ''
@@ -56,7 +75,9 @@
         ensureGraph(),
       ])
       const found = latestItems(result.events.filter(e => isStoreAuthorAllowed(e.pubkey)))
-      items = [...(local ? [local] : []), ...starters, ...found]
+      // Keep offline starters available once, even when their signed editions appear.
+      const offline = starters.filter(s => !found.some(i => edition(i,s)))
+      items = [...(local ? [local] : []), ...offline, ...found]
       status = found.length ? found.length+' from your network' : !graph || !result.settled ?
         'Network unavailable. Try again.' : 'No items in your network yet.'
     } catch { status = 'Could not load items. Try again.' }
@@ -90,7 +111,10 @@
       }
       signal.throwIfAborted()
       original = bytes
-      mesh = convertGlb(bytes, item.title)
+      const prepared = prepareGlb(bytes, item.title)
+      mesh = prepared.encode(prepared.initial)
+      model = prepared
+      metres = rounded(prepared.initial)
     } catch (e) {
       if (!signal.aborted) error = original || file instanceof File ?
         (e instanceof Error && !/JSON|undefined|null/.test(e.message) ? e.message : 'Unsupported or invalid GLB.') :
@@ -154,7 +178,7 @@
       <input type="search" aria-label="Search items" placeholder="Search items" bind:value={query}/>
       <div class="list">
         {#each results as item (item)}
-          <button class="entry" aria-pressed={selected === item} onclick={() => {
+          <button class="entry" aria-pressed={selected === item || (sources.has(selected) && edition(item,selected))} onclick={() => {
             const glb = item.files.find(f => f.format === 'glb')
             if (item === local) void load(item,localFile)
             else if (!item.author || glb) void load(item,glb)
@@ -180,20 +204,38 @@
         <canvas aria-label="Render preview" class="render" width={size.width} height={size.height} use:paintRender={render}></canvas>
       {/if}
       <h3 dir="auto">{selected.title}</h3>
-      <small>{selected.license}{#if selected.author} · <span>{npubEncode(selected.author)}</span>{:else if selected !== local} · Iris Games{/if}</small>
-      {#if selected.creator}<p>By <bdi>{selected.creator}</bdi></p>{/if}
-      {#if selected.source}<small><span>{selected.source}</span></small>{/if}
-      {#if selected.description}<p dir="auto">{selected.description}</p>{/if}
+      <small>{selected.license}{#if selected.creator} · By <bdi>{selected.creator}</bdi>{:else if !selected.author && selected !== local} · Iris Games{/if}</small>
+      {#if selected.author}
+        <details>
+          <summary>About & credits</summary>
+          {#if selected.description}<p dir="auto">{selected.description}</p>{/if}
+          <span>Published by {npubEncode(selected.author)}</span>
+          {#if selected.source}<span>{selected.source}</span>{/if}
+        </details>
+      {/if}
       {#if selected.mass || selected.density || selected.material}
-        <p>{[selected.material, selected.mass && selected.mass+' kg', selected.density && selected.density+' kg/m³'].filter(Boolean).join(' · ')}</p>
+        <p>{[selected.material, selected.mass && selected.mass+' kg', selected.density && selected.density+' kg/m³'].filter(Boolean).join(' · ')}{factor && factor !== 1 ? ' · at original size' : ''}</p>
       {/if}
       {#if busy}<p role="status">Loading…</p>{/if}
       {#if error}<p role="alert">{error}</p>{/if}
       {#if mesh}
         <p>{new DataView(mesh.buffer).getUint32(10,true)/3} triangles · {Math.ceil(mesh.length/1024)} KiB · Static colors</p>
+        {#if model}
+          <div class="scale">
+            <label>{['Width','Height','Depth'][model.axis]}
+              <input type="number" step="any" inputmode="decimal" bind:value={metres}/> m
+            </label>
+            <button disabled={target === model.initial} onclick={() => metres = rounded(model!.initial)}>Reset</button>
+          </div>
+          {#if valid}
+            <small>{model.dimensions.map(d => compact(d * factor)).join(' × ')} m · {compact(factor)}× original</small>
+          {:else}
+            <small role="alert">Choose {rounded(model.min)} to {rounded(model.max)} m to keep the proportions.</small>
+          {/if}
+        {/if}
         {#if game}
           {#if mesh.length <= MODEL_LIMIT}
-            <button class="use" onclick={() => finish(mesh)}>Add to {game}</button>
+            <button class="use" disabled={!valid} onclick={() => output(false)}>Add to {game}</button>
             <small>The game can save and share this mesh.</small>
           {:else}
             <p>Reduce the mesh to 240 KiB to add it in game.</p>
@@ -203,7 +245,7 @@
         <p>Download only. A GLB is needed for placement.</p>
       {/if}
       <div class="files">
-        {#if mesh}<button onclick={() => mesh && save(mesh,'pak')}><Icon name="drop" size={15}/> PAK</button>{/if}
+        {#if mesh}<button disabled={!valid} onclick={() => output(true)}><Icon name="drop" size={15}/> PAK</button>{/if}
         {#if original && selected !== local}<button onclick={() => original && save(original,'glb')}><Icon name="drop" size={15}/> GLB</button>{/if}
         {#each selected.files as file}
           {#if file.format !== 'glb' || !original}
@@ -229,13 +271,13 @@
   h2,h3,p {margin:0; color:inherit; line-height:1.28; text-align:left}
   h2 {margin-right:auto; font-size:24px}
   h3 {font-size:21px}
-  button,input[type=search] {
+  button,input[type=search],input[type=number] {
     font:inherit; font-size:15px; color:inherit; border:1px solid #ffffff20;
     background:#ffffff0d; padding:8px 12px; min-height:40px; border-radius:12px;
   }
   button {justify-content:center; cursor:pointer; font-weight:550; white-space:normal; height:auto; flex-shrink:0}
   button:hover {background:#ffffff1a}
-  button:disabled {opacity:.55}
+  button:disabled {opacity:.55;cursor:default}
   button.use {color:#121829; background:#d5ff78; width:100%; min-height:44px}
   .columns {display:grid; grid-template-columns: minmax(0, 34%) minmax(0,1fr); gap:18px}
   aside,section,.list {display:flex; flex-direction:column; gap:9px; overflow-wrap:anywhere; min-width:0}
@@ -244,7 +286,13 @@
   .entry[aria-pressed=true] {background:#d5ff7816; border-color:#d5ff7880; color:#d5ff78}
   input,small,p {margin:0}
   small,p {font-size:14px; color:#bdc7e4}
-  span {user-select:text; font-size:12px}
+  details {color:#bdc7e4;font-size:14px}
+  summary {cursor:pointer}
+  details p {margin-top:5px}
+  span {display:block;user-select:text;font-size:12px;padding-top:5px}
+  .scale,.scale label {display:flex;align-items:center;gap:8px;font-size:15px}
+  .scale label {flex:1}
+  input[type=number] {width:105px;max-width:30vw;font-size:16px}
   [role=alert] {color:#ffc3b5}
   .files {flex-wrap:wrap}
   .stage {display:grid; justify-items:center; padding:6px 0 12px; border-radius:15px;

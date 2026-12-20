@@ -12,8 +12,8 @@ async function bounded(path: string, limit: number) {
   return readFile(path)
 }
 
-export async function convert(path: string, out: string) {
-  const bytes = convertGlb(await bounded(path, GLB_LIMIT), parse(path).name)
+export async function convert(path: string, out: string, metres?: number) {
+  const bytes = convertGlb(await bounded(path, GLB_LIMIT), parse(path).name, metres)
   await writeFile(out, bytes, { flag: 'wx' })
   console.log(
     bytes.length + ' bytes' + (bytes.length > MODEL_LIMIT ? ' · too large for the in-game picker' : ''),

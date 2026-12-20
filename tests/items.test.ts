@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { HashTree, MemoryStore, nhashEncode, sha256, toHex } from '@hashtree/core'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
-import { convertGlb, MODEL_LIMIT } from '../src/items/glb.ts'
+import { convertGlb, MODEL_LIMIT, prepareGlb } from '../src/items/glb.ts'
 import { fetchItemFile, latestItems, parseItem } from '../src/items/catalog.ts'
 import { getSharedBlockCache } from '../src/block-cache.ts'
 import { renderSize } from '../src/items/preview.ts'
@@ -70,6 +70,37 @@ test('apply node transforms and preserve Snap_ empties. Reject external, oversiz
   ])
     assert.throws(() => convertGlb(fixture(patch), 'Test'))
   assert.throws(() => convertGlb(model.subarray(0, -1), 'Truncated'))
+})
+
+test('target height scales the whole model and snap points, without changing the source', () => {
+  const src = fixture({ nodes: [{ mesh: 0, children: [1] }, { name: 'Snap_Tip', translation: [0, 5, 0] }] })
+  const model = prepareGlb(src, 'Pine')
+  const original = Buffer.from(model.encode())
+  const large = Buffer.from(model.encode(20))
+  assert.equal(model.axis, 1)
+  assert.deepEqual(large, Buffer.from(convertGlb(src, 'Pine', 20)))
+  assert.deepEqual(original, Buffer.from(model.encode(model.source)))
+  assert.notEqual(large.readUInt32LE(4), original.readUInt32LE(4))
+  assert.equal(large.readFloatLE(large.length - 8), Math.fround((5 * 20) / model.source))
+  let top = 0
+  for (let i = 15 + large[14], v = 0; v < large.readUInt16LE(8); i += 18, v++) {
+    top = Math.max(top, large.readFloatLE(i + 4))
+    assert(Math.abs(large.readFloatLE(i) - (original.readFloatLE(i) * 20) / model.source) < 1e-5)
+    assert.deepEqual(large.subarray(i + 12, i + 18), original.subarray(i + 12, i + 18))
+  }
+  assert.equal(top, 20)
+  for (const n of [0, -1, Infinity, NaN, 0.00001, 65, model.max + 0.001]) {
+    assert(!model.accepts(n))
+    assert.throws(() => model.encode(n))
+  }
+  for (const factor of [0.001, 1000]) {
+    const unusual = fixture({ nodes: [{ mesh: 0, scale: [factor, factor, factor] }] })
+    assert.throws(() => convertGlb(unusual, 'Pine'))
+    const fitted = prepareGlb(unusual, 'Pine')
+    assert.notEqual(fitted.source, fitted.initial)
+    assert(fitted.encode(fitted.initial).length > 0)
+    assert(fitted.encode(20).length > 0)
+  }
 })
 
 test('signed catalog updates, immutable CHK retrieval, provenance and optional SI metadata', async () => {
