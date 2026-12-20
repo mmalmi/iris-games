@@ -448,8 +448,12 @@
   // A grant belongs to this running game and the current account only.
   let graphViewer: string | null | undefined
   let snapshot: { viewer: string | null; version: number; bytes: Uint8Array } | undefined
+  let legacySnapshot: Uint8Array | undefined
   $: if (graphViewer !== undefined && graphViewer !== effectiveViewer) graphViewer = undefined
-  $: if (graphViewer === undefined) snapshot = undefined
+  $: if (graphViewer === undefined) {
+    snapshot = undefined
+    legacySnapshot = undefined
+  }
   function permissionsNow(): GamePermissions {
     return { ...gamePermissions, socialGraph: graphViewer !== undefined && graphViewer === effectiveViewer }
   }
@@ -3897,14 +3901,19 @@
           lazyAssets: bundle.lazyAssets,
           getPermissions: permissionsNow,
           pickModel,
-          socialGraph: async () => {
+          socialGraph: async (legacy, start) => {
             const viewer = effectiveViewer
-            if (snapshot && snapshot.viewer === viewer && snapshot.version === $publisherDirectory.graphVersion)
+            if (legacy && legacySnapshot) return legacySnapshot
+            // Pin one graph across pages, even if a newer graph arrives mid-read.
+            if (!legacy && snapshot?.viewer === viewer && (!start || snapshot.version === $publisherDirectory.graphVersion))
               return snapshot.bytes
-            const [{ socialSnapshot }, graph] = await Promise.all([import('./social-snapshot'), ensureGraph()])
+            if (!start) return
+            const [{ socialSnapshot, legacySocialSnapshot }, graph] = await Promise.all([import('./social-snapshot'), ensureGraph()])
             if (!graph || viewer !== effectiveViewer || !permissionsNow().socialGraph) return
-            const bytes = socialSnapshot(graph, viewer, pk => publisherLabel(pk, $publisherDirectory.profiles.get(pk)))
-            snapshot = { viewer, version: $publisherDirectory.graphVersion, bytes }
+            const label = (pk: string) => publisherLabel(pk, $publisherDirectory.profiles.get(pk))
+            if (legacy) return legacySnapshot = legacySocialSnapshot(graph, viewer, label)
+            const bytes = socialSnapshot(graph, viewer, label)
+            snapshot = bytes && { viewer, version: $publisherDirectory.graphVersion, bytes }
             return bytes
           },
           requestPermission: (kind) => requestGamePermission(kind),

@@ -55,7 +55,7 @@ export interface SandboxHostIoOptions {
   requestPermission: (kind: PermissionKind) => Promise<boolean>
   deliverAsset: (slot: number, bytes: Uint8Array) => Promise<boolean>
   pickModel?: () => Promise<Uint8Array | undefined>
-  socialGraph?: () => Promise<Uint8Array | undefined>
+  socialGraph?: (legacy: boolean, start: boolean) => Promise<Uint8Array | undefined>
   externalRead?: ExternalBlobReader
   extraStorage?: GameExtraStorage
   onStatsChange?: (stats: HostIoStats) => void
@@ -229,17 +229,23 @@ export class SandboxHostIo {
         this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
       } else if (req.op === IO_OP_SOCIAL_GRAPH) {
         const { reqId, op } = req
-        if (req.flags || req.payload.length) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        const legacy = !req.payload.length
+        if (req.flags || (!legacy && req.payload.length !== 4))
+          return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        const offset = legacy ? 0 : new DataView(req.payload.buffer, req.payload.byteOffset, 4).getUint32(0, true)
+        if (offset % MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
         if (!this.opts.socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
         if (this.graphPending) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
         this.graphPending = true
         try {
-          const allowed = this.opts.getPermissions().socialGraph || await this.opts.requestPermission('socialGraph')
+          const allowed = this.opts.getPermissions().socialGraph || (!offset && await this.opts.requestPermission('socialGraph'))
           if (this.disposed || !allowed || !this.opts.getPermissions().socialGraph)
             return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
-          const payload = await this.opts.socialGraph()
+          const snapshot = await this.opts.socialGraph(legacy, offset === 0)
           if (!this.opts.getPermissions().socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
-          if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
+          if (!snapshot) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
+          if (offset >= snapshot.length) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+          const payload = snapshot.subarray(offset, offset + MAX_IO_PAYLOAD)
           this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
         } finally {
           this.graphPending = false
