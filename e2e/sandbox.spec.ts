@@ -15,7 +15,12 @@ import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 // - exports memory (min 2, max 4 pages), init(seed, role) -> 64, step(dt) -> 1
 // - populates AbiHeader at byte 64, sky gradient in SceneState at byte 512,
 //   and emits a HUD rect + network ping frame when connected.
-function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false, playerLabels = false): Uint8Array {
+function buildSandboxTestWasm(
+  requestMenu: boolean | 'quit' = false,
+  pcm = false,
+  playerLabels = false,
+  minSaveLen = 4,
+): Uint8Array {
   const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
   const uleb = (n: number) => {
     const out: number[] = []
@@ -253,8 +258,8 @@ function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false
     ...i32Const(4),
     0x0b,
   ]
-  // A valid save needs at least the four-byte fixture header (len >= 4).
-  const loadSaveCode: number[] = [0, 0x20, 0, ...i32Const(4), 0x4f, 0x0b]
+  // A valid save needs at least `minSaveLen` bytes (default 4-byte fixture header).
+  const loadSaveCode: number[] = [0, 0x20, 0, ...i32Const(minSaveLen), 0x4f, 0x0b]
 
   section(10, [
     4,
@@ -274,7 +279,13 @@ function buildSandboxTestWasm(requestMenu: boolean | 'quit' = false, pcm = false
   return new Uint8Array(bytes)
 }
 
-async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu: boolean | 'quit' = false, pcm = false) {
+async function setupHapsSandbox(
+  pages: Page[],
+  fipsSeedUrl?: string,
+  requestMenu: boolean | 'quit' = false,
+  pcm = false,
+  minSaveLen = 4,
+) {
   const key = generateSecretKey()
   const manifest = {
     engine: 'wasm-v1',
@@ -288,7 +299,7 @@ async function setupHapsSandbox(pages: Page[], fipsSeedUrl?: string, requestMenu
   }
   const files = {
     'game.json': json(manifest),
-    'game.wasm': buildSandboxTestWasm(requestMenu, pcm),
+    'game.wasm': buildSandboxTestWasm(requestMenu, pcm, false, minSaveLen),
   }
   const { blocks, release, put } = await catalog(files)
   const pkg = release.package
@@ -437,6 +448,37 @@ test('save imports must fit both limits and be accepted before replacing a game'
   await expect.poll(() => page.workers().length).toBe(original.length)
   expect(page.workers().every(worker => original.includes(worker))).toBe(true)
   // Reload before another valid import can mask a corrupted local root.
+  await page.reload()
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+})
+
+test('rejected local save offers download backup and start fresh recovery', async ({ page }) => {
+  // Game writes 4-byte saves, while load_save requires >= 8 bytes (simulates an incompatible older save).
+  const { pin } = await setupHapsSandbox([page], undefined, false, false, 8)
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await page.keyboard.press('Shift+Tab')
+  await page.getByRole('button', { name: 'Saves', exact: true }).click()
+  const saves = page.getByRole('dialog', { name: 'Saves' })
+  await saves.getByRole('button', { name: 'Save now', exact: true }).click()
+  await expect(saves).toContainText('Saved locally')
+
+  // Reloading loads the stored 4-byte save, which the game rejects on boot.
+  await page.reload()
+  const alert = page.getByRole('alert')
+  await expect(alert).toContainText('Game stopped')
+  await expect(alert).toContainText('Game rejected save.')
+  await expect(alert.getByRole('button', { name: 'Download save', exact: true })).toBeVisible()
+  const startFresh = alert.getByRole('button', { name: 'Start fresh', exact: true })
+  await expect(startFresh).toBeVisible()
+
+  // Starting fresh clears the broken local save slot and boots cleanly.
+  await startFresh.click()
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await expect(alert).toBeHidden()
+
+  // A subsequent reload stays clean (the rejected save was released).
   await page.reload()
   await expect(canvas).toHaveAttribute('data-state', 'ready')
 })

@@ -422,6 +422,10 @@
   let audioStream: MediaStream | undefined
   let muted = false
   let failure = ''
+  let rejectedSave:
+    | { bytes: Uint8Array; seed: number; role: number; slot: string; pubkey?: string; isLocal: boolean }
+    | undefined
+  let recoveringSave = false
   let ready = false
   let frameCount = 0
   const fpsKey = 'iris-games.showFps'
@@ -3239,18 +3243,73 @@
     saveTimer = undefined
   }
 
+  function isSaveRejectionError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err ?? '')
+    return /rejected save|exceeds game capacity|does not support loading saves/i.test(msg)
+  }
+
+  function downloadRejectedSave() {
+    if (!rejectedSave) return
+    const slug = bundle.spec.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+    const url = URL.createObjectURL(
+      new Blob([rejectedSave.bytes as BlobPart], { type: 'application/octet-stream' }),
+    )
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${slug || 'game'}-rejected.iris-save`
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  async function startFreshAfterRejectedSave() {
+    if (!rejectedSave || recoveringSave) return
+    const target = rejectedSave
+    recoveringSave = true
+    try {
+      if (target.isLocal) {
+        const saves = await hashtreeSaves.listLocal(target.pubkey)
+        const current = saves.find((s) => s.slot === target.slot && !s.root.pinOf)
+        if (current) await hashtreeSaves.releaseLocal(current, target.pubkey)
+      }
+      const role = target.role === ROLE_HOST && !net ? ROLE_SOLO : target.role
+      if (target.role === ROLE_HOST && !net) {
+        netRole = ROLE_SOLO
+        releaseHostLease()
+      }
+      rejectedSave = undefined
+      await bootRuntime(target.seed, role, new Uint8Array(0))
+    } catch (err) {
+      if (!cancelled) {
+        failure = err instanceof Error ? err.message : 'Could not start game.'
+      }
+    } finally {
+      recoveringSave = false
+    }
+  }
+
   async function bootRuntime(seed: number, role: number, overrideSave?: Uint8Array) {
     stopRuntime()
     const next = createRuntime()
     runtime = next
     wantsPointerLock = false
     failure = ''
+    rejectedSave = undefined
     currentSeed = seed | 0
+    const isLocal = overrideSave === undefined && role !== ROLE_CLIENT
+    const slot = saveSlotId(role)
+    const pubkey = account?.pubkey
     const save =
       overrideSave ??
-      (role === ROLE_CLIENT ? undefined : (await hashtreeSaves.loadLocal(saveSlotId(role), account?.pubkey))?.bytes)
+      (role === ROLE_CLIENT ? undefined : (await hashtreeSaves.loadLocal(slot, pubkey))?.bytes)
     if (cancelled || runtime !== next) return
-    await next.start(bundle.wasm, currentSeed, role, save, binaryAssets, bundle.spec.memoryMiB)
+    try {
+      await next.start(bundle.wasm, currentSeed, role, save, binaryAssets, bundle.spec.memoryMiB)
+    } catch (err) {
+      if (!cancelled && runtime === next && save && save.byteLength > 0 && isSaveRejectionError(err)) {
+        rejectedSave = { bytes: save.slice(), seed: currentSeed, role, slot, pubkey, isLocal }
+      }
+      throw err
+    }
     if (cancelled || runtime !== next) return
     ensureRenderLoop?.()
   }
@@ -5114,11 +5173,37 @@
       <div class="card">
         <h2>Game stopped</h2>
         <p>{failure}</p>
-        <a class="primary" href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>
-        {#if gamePageHref}
-          <div class="card-links">
-            <a href={gamePageHref}>Game page</a>
+        {#if rejectedSave}
+          <p class="save-recovery-note">
+            {rejectedSave.isLocal
+              ? 'Your saved world may be from an incompatible version. Download a backup or start fresh.'
+              : 'This shared save could not be loaded by this version. Download a copy or start fresh.'}
+          </p>
+          <div class="row">
+            <button
+              class="primary"
+              disabled={recoveringSave}
+              onclick={() => void startFreshAfterRejectedSave()}
+            >
+              {recoveringSave ? 'Starting…' : 'Start fresh'}
+            </button>
+            <button class="secondary" disabled={recoveringSave} onclick={downloadRejectedSave}>
+              Download save
+            </button>
           </div>
+          <div class="card-links">
+            <a href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>
+            {#if gamePageHref}
+              <a href={gamePageHref}>Game page</a>
+            {/if}
+          </div>
+        {:else}
+          <a class="primary" href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>
+          {#if gamePageHref}
+            <div class="card-links">
+              <a href={gamePageHref}>Game page</a>
+            </div>
+          {/if}
         {/if}
       </div>
     </div>
@@ -6710,6 +6795,11 @@
   }
   .card p.issue-sessions-note {
     margin: 0;
+    font-size: 13.5px;
+    color: #a8add0;
+  }
+  .card p.save-recovery-note {
+    margin: -8px 0 18px;
     font-size: 13.5px;
     color: #a8add0;
   }
