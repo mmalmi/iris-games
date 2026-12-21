@@ -78,6 +78,32 @@ test('lighting reduces resolution after sustained slow frames and recovers gradu
   assert.deepEqual(tick(16), [1000, 600])
 })
 
+test('desktop restores native resolution on fast displays and sheds pixels under pressure', () => {
+  const scale = RenderScale.forDisplay(false)
+  let time = 1
+  const run = (w: number, h: number, dt = 16, frames = 1) => {
+    let size: number[] = []
+    for (let i = 0; i < frames; i++) size = scale.update(time += dt, w, h)
+    return size
+  }
+  assert.deepEqual(run(1920, 1080), [1920, 1080])
+  assert.deepEqual(run(2560, 1440), [2560, 1440])
+  assert.deepEqual(run(3840, 2160), [2560, 1440])
+  assert.deepEqual(run(3840, 2160, 16, 510), [3200, 1800])
+  assert.deepEqual(run(3840, 2160, 16, 510), [3840, 2160])
+  assert.deepEqual(run(3840, 2160, 32, 136), [2560, 1440])
+  assert.deepEqual(run(3840, 2160, 32, 260), [1229, 691])
+  // A slow docked preview must not leave the full-size view blurry.
+  assert.deepEqual(run(400, 225, 50, 100), [256, 144])
+  assert.deepEqual(run(2560, 1440), [2560, 1440])
+  assert.deepEqual(run(5120, 2880, 16, 1200), [3840, 2160])
+})
+
+test('coarse-pointer screens retain the existing budget even at sustained high frame rates', () => {
+  const scale = RenderScale.forDisplay(true)
+  for (let i = 1; i < 1300; i++) assert.deepEqual(scale.update(i * 16, 2000, 1250), [1200, 750])
+})
+
 test('readScene pools and transfers shader uniforms when pool and transfer list are supplied', () => {
   const bytes = new Uint8Array(180)
   const view = new DataView(bytes.buffer, 4)

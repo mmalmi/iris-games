@@ -53,7 +53,7 @@ class Studio {
     this.drawBuffer = this.buffer(1024 * 96, GPUBufferUsage.STORAGE)
     const mobile = matchMedia('(pointer: coarse)').matches
     const shadowSize = mobile ? 1024 : 2048
-    this.scale = new RenderScale(mobile ? 900000 : 2073600)
+    this.scale = RenderScale.forDisplay(mobile)
     this.shadow = this.texture(shadowSize, shadowSize, depthFormat)
     this.shadowView = this.shadow.createView()
     const localSize = shaders.localShadow ? shadowSize / 2 : 1
