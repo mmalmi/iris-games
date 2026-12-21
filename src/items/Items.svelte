@@ -304,7 +304,7 @@
   onMount(() => {
     dialog.showModal()
     void load(selected)
-    if (game) void discover()
+    void discover()
     return () => { lifetime.abort(); request.abort(); dialog.close() }
   })
 </script>
@@ -381,7 +381,7 @@
           {/if}
         </div>
       </div>
-      <button class="discover" onclick={discover} disabled={discovering}><Icon name="discover" size={17}/> {game ? 'Refresh' : 'Browse community'}</button>
+      <button class="discover" onclick={discover} disabled={discovering}><Icon name="discover" size={17}/> Refresh</button>
       <small class="status" role="status">
         {#if status}{status}{/if}{#if results.length !== items.length}{status ? ' · ' : ''}{results.length} found{:else if items.length > starters.length}{status ? ' · ' : ''}{results.length} items{/if}
       </small>

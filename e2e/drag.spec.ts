@@ -1,5 +1,16 @@
 import { expect, test } from '@playwright/test'
 
+test.beforeEach(async ({ page }) => {
+  await page.routeWebSocket('**/*', (socket) => {
+    if (socket.url().includes('/fips')) return socket.close()
+    socket.onMessage((raw) => {
+      const [type, id] = JSON.parse(String(raw))
+      if (type === 'REQ') socket.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.route(/^https:/, (route) => route.abort())
+})
+
 test('drag the split log, coast on release, stop and reset with the keyboard', async ({ page }) => {
   await page.goto('/create')
   await page.getByRole('button', { name: 'Browse 3D items' }).click()

@@ -41,7 +41,7 @@ async function mockCatalog(page: Page, event: Event, store: MemoryStore) {
   return network
 }
 
-test('browse signed items on demand, preview a verified GLB and download a game mesh', async ({ page }) => {
+test('browse signed items by default, preview a verified GLB and download a game mesh', async ({ page }) => {
   const store = new MemoryStore()
   const data = readFileSync('src/items/grove.glb')
   const { cid } = await new HashTree({ store }).putFile(data)
@@ -65,13 +65,15 @@ test('browse signed items on demand, preview a verified GLB and download a game 
   )
   const network = await mockCatalog(page, event, store)
   await page.goto('/create')
+  expect(network.queried).toBe(false)
   await page.getByRole('button', { name: 'Browse 3D items' }).click()
   const dialog = page.getByRole('dialog', { name: 'Item catalog' })
   await expect(dialog.getByText(/triangles/)).toBeVisible()
-  expect(network.queried).toBe(false)
-  await dialog.getByRole('button', { name: 'Browse community' }).click()
+  await expect(dialog.getByRole('button', { name: 'Browse community' })).toHaveCount(0)
   const item = dialog.getByRole('button', { name: /Holiday pine/ })
   await expect(item).toBeVisible()
+  expect(network.queried).toBe(true)
+  await expect(dialog.getByRole('button', { name: 'Refresh' })).toBeEnabled()
   expect(network.requested.has(toHex(cid.hash))).toBe(false)
   await dialog.getByRole('searchbox').fill('studio')
   await expect(item).toBeVisible()
@@ -178,11 +180,15 @@ test('infinite-scroll a collection on a small screen, avoid layout shift and hol
     authorKey,
   )
   let includeNewer = false
+  let releaseInitial!: () => void
+  const initialReady = new Promise<void>((resolve) => {
+    releaseInitial = resolve
+  })
   await seedPublicGraphAuthors(page, [event.pubkey])
   const network = { queried: false, requested: new Set<string>() }
   await page.routeWebSocket('**/*', (socket) => {
     if (socket.url().includes('/fips')) return socket.close()
-    socket.onMessage((raw) => {
+    socket.onMessage(async (raw) => {
       const [type, id, ...filters] = JSON.parse(String(raw))
       if (type !== 'REQ') return
       if (
@@ -192,6 +198,7 @@ test('infinite-scroll a collection on a small screen, avoid layout shift and hol
         )
       ) {
         network.queried = true
+        await initialReady
         socket.send(JSON.stringify(['EVENT', id, event]))
         if (includeNewer) socket.send(JSON.stringify(['EVENT', id, newerEvent]))
       }
@@ -217,7 +224,7 @@ test('infinite-scroll a collection on a small screen, avoid layout shift and hol
   const list = d.getByTestId('items-list')
   await expect(d.getByText(/triangles/)).toBeVisible()
   const listTopBefore = await list.evaluate((el) => Math.round(el.getBoundingClientRect().top))
-  await d.getByRole('button', { name: 'Browse community' }).click()
+  releaseInitial()
   await expect(d.getByText(/25 from your network · 29 items/)).toBeVisible()
   // No pagination nav; initial window stays bounded to 24 rows until scrolled.
   await expect(d.getByRole('navigation', { name: 'Item pages' })).toHaveCount(0)
@@ -239,7 +246,7 @@ test('infinite-scroll a collection on a small screen, avoid layout shift and hol
   await row.scrollIntoViewIfNeeded()
   const ridgeLeftBefore = await row.evaluate((el) => Math.round(el.getBoundingClientRect().left))
   includeNewer = true
-  await d.getByRole('button', { name: 'Browse community' }).click()
+  await d.getByRole('button', { name: 'Refresh' }).click()
   const pill = d.getByTestId('items-pending-update')
   await expect(pill).toContainText('1 new item')
   await expect(d.getByRole('button', { name: /Harbor lantern/ })).toHaveCount(0)

@@ -244,11 +244,12 @@ export function createGuideData(
     normalizeMarkdownLinks(wasmAbiMd.trimEnd()) +
     '\n'
   const agentPrompt =
-    `Use ${CREATE_URL}.md to build my game for Iris Games. Test keyboard and touch controls and explain how to play. ` +
-    'Measure and optimize frame time, CPU, memory, bandwidth, storage and release size. Include idle use. ' +
-    'Gate each release on a short, repeatable performance test with clear pass limits. ' +
-    'Publish the game or share its source only if I ask. Otherwise, give me a working local preview URL or show me how to open the stage folder. ' +
-    `Create a ZIP only on request. ${PUBLISHED_GAME_CHECK} My game idea is `
+    `Use ${CREATE_URL}.md to build a polished game for Iris Games. ` +
+    'Test desktop and touch controls, include audio feedback, and explain how to play. ' +
+    'Optimize frame time, CPU, memory, bandwidth, storage, idle use, and package size. ' +
+    'Gate each release on a repeatable performance test with pass limits. ' +
+    'Publish or share source only if I ask, and create a ZIP only on request; otherwise give a local preview URL or `stage/` instructions. ' +
+    `${PUBLISHED_GAME_CHECK} My game idea is `
   return {
     guideHtml,
     abiHtml,
@@ -426,26 +427,26 @@ export function buildCreateOutputs(
 
   const llmsTxt = `# Iris Games
 
-> Browser game store and zero-import WebAssembly sandbox for Haps game packages, with FIPS P2P multiplayer and live streaming. No store account or GitHub account required.
+> Browser game store and zero-import WebAssembly sandbox for Haps game packages, with FIPS P2P multiplayer and live streaming. No store or GitHub account required.
 
 ## Play
 
-- [Iris Games store](${GAMES_ORIGIN}/): Browse and play community games in your browser, join open multiplayer lobbies, or watch live streams.
-- Inspect or remix a published game: append \`.md\` to its listing URL (or send \`Accept: text/markdown\`) for a plain-text package brief with its Haps address, declared source repository, and remix guidance.
+- [Iris Games store](${GAMES_ORIGIN}/): Play community games, join open lobbies, or watch live streams.
+- Inspect or remix a game: append \`.md\` to its listing URL (or send \`Accept: text/markdown\`) for its Haps address, declared source repo, and remix guidance.
 
 ## Create and publish a game
 
 ${PUBLISHED_GAME_CHECK}
 
-- [Create a game](${CREATE_URL}): Build a wasm-v1 game, test it locally and optionally publish with Haps and share source on Iris Git.
-- [Markdown guide](${GAMES_ORIGIN}/create.md): Package format, store listing cover/screenshots, build/test steps, and wasm-v1 reference, with links to the Star Catch starter.
-- [Generic wasm-v1 Sandbox ABI](${GAMES_ORIGIN}/docs/wasm-v1.md): Binary ABI header, keyboard/mouse/touch/gamepad input, memory/asset limits, WebGL draw calls, HUD, audio, FIPS P2P networking, and encrypted Hashtree saves.
+- [Create a game](${CREATE_URL}): Build a wasm-v1 game, test locally, and optionally publish with Haps and Iris Git.
+- [Markdown guide](${GAMES_ORIGIN}/create.md): Complete game guide, package/listing format, Star Catch starter, and wasm-v1 ABI.
+- [wasm-v1 ABI](${GAMES_ORIGIN}/docs/wasm-v1.md): Binary ABI, input/gamepads, 2D/3D/WebGPU, audio, multiplayer, saves, and host I/O.
 
-## Related Iris tools (no GitHub account required)
+## Related Iris tools
 
-- [Iris Git for agents](https://git.iris.to/agents.html): Push and verify Git repositories over htree:// remotes.
-- [Haps publishing guide](${HAPS_GUIDE}): Pack, sign and verify a browser game. [Markdown](https://appstore.iris.to/publish.md)
-- [Iris Games source on Iris Git](${IRIS_GAMES_REPO}): Host store, sandbox ABI (src/sandbox/abi.ts), and WASM policy (src/wasm-policy.ts).
+- [Iris Git for agents](https://git.iris.to/agents.html): Push and verify Git repos over htree:// remotes.
+- [Haps publishing guide](${HAPS_GUIDE}): Pack, sign, and verify browser games ([Markdown](https://appstore.iris.to/publish.md)).
+- [Iris Games source](${IRIS_GAMES_REPO}): Store, sandbox ABI (src/sandbox/abi.ts), and WASM policy (src/wasm-policy.ts).
 `
 
   return new Map<string, Uint8Array>([

@@ -139,14 +139,13 @@ function cleanPromptTitle(value: string): string {
 }
 
 export const PINNED_BUILD_GUIDANCE =
-  'Share a `#/nhash` link when requested or when an exact build matters, such as for debugging or reproducing a result. ' +
-  'Label it as a pinned build. Never use it as a fallback or as proof of publication.'
+  'Share a `#/nhash` link when requested or when an exact build matters (e.g. debugging), labeled as a pinned build. ' +
+  'Never use it as a fallback or as proof of publication.'
 
 export const PUBLISHED_GAME_CHECK =
-  'After publishing, open `https://games.iris.to/<npub>/<name>` using the signing publisher and package name in a fresh browser profile. ' +
-  'Check the version, press Play and verify that a real input changes gameplay. A relay acknowledgement or visible listing is insufficient. ' +
-  'Only then share the game page first and report the version, input and result. If the page fails, do not substitute `/play`. ' +
-  'Fix failures and retest. If you cannot verify play, report the blocker and withhold the release link. ' +
+  'After publishing, open `https://games.iris.to/<npub>/<name>` in a fresh browser profile, check the version, press Play, and verify real input changes gameplay (a relay ack or listing alone is not enough). ' +
+  'Share that game page first with version, input, and result; never substitute `/play`. ' +
+  'If verification fails, fix and retest or report the blocker without a release link. ' +
   PINNED_BUILD_GUIDANCE
 
 /** Build a ready-to-paste coding agent prompt for remixing a published Iris game. */
