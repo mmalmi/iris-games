@@ -2404,3 +2404,58 @@ describe('local save retention', () => {
     assert.deepEqual(await new HashTree({ store: original.staged }).readFile(original.cid), bytes)
   })
 })
+
+describe('pcm worklet underrun cushion & dispatch order', () => {
+  it('absorbs a 45ms frame hitch without dropping audio and dispatches PCM before renderer.render', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { runInNewContext } = await import('node:vm')
+    const workletSrc = readFileSync(new URL('../public/pcm-worklet.js', import.meta.url), 'utf8')
+    let ProcCtor: any
+    runInNewContext(workletSrc, {
+      AudioWorkletProcessor: class {
+        port: any = { onmessage: null, postMessage() {} }
+      },
+      registerProcessor(_name: string, ctor: any) {
+        ProcCtor = ctor
+      },
+      sampleRate: 48000,
+    })
+    assert.ok(ProcCtor, 'pcm-worklet.js must register SandboxPcmProcessor')
+    const proc = new ProcCtor()
+    const makeChunk = (frames: number) => {
+      const i16 = new Int16Array(frames * 2)
+      for (let i = 0; i < frames; i++) {
+        i16[i * 2] = 12000
+        i16[i * 2 + 1] = 12000
+      }
+      return i16.buffer
+    }
+    const pullQuantum = () => {
+      const l = new Float32Array(128)
+      const r = new Float32Array(128)
+      proc.process([], [[l, r]])
+      return Math.min(...l)
+    }
+    // Feed 4 frames @ 16.67ms (367 samples @ 22.05kHz each = 66.6ms) -> primes cleanly past 52ms.
+    for (let f = 0; f < 4; f++) proc.port.onmessage({ data: { buf: makeChunk(367), rate: 22050 } })
+    // Simulate a 45ms render hitch (~17 quanta @ 128/48000 = 45.3ms) with zero new PCM packets arriving.
+    let minOut = 1
+    for (let q = 0; q < 17; q++) {
+      const m = pullQuantum()
+      if (q >= 1) minOut = Math.min(minOut, m)
+    }
+    assert.ok(minOut > 0.1, `45ms hitch must not underrun pcm-worklet: minOut=${minOut}`)
+
+    // After an extreme 120ms stall that drains the ring, recovery resumes after ~20ms (2 frames), not 52ms.
+    for (let q = 0; q < 45; q++) pullQuantum()
+    proc.port.onmessage({ data: { buf: makeChunk(367), rate: 22050 } })
+    proc.port.onmessage({ data: { buf: makeChunk(367), rate: 22050 } })
+    const recovered = pullQuantum()
+    assert.ok(recovered > 0.01, `worklet must recover within ~2 frames after extreme stall: recovered=${recovered}`)
+
+    const svelteSrc = readFileSync(new URL('../src/sandbox/Sandbox.svelte', import.meta.url), 'utf8')
+    const playIdx = svelteSrc.indexOf('audio?.playPcm(')
+    const renderIdx = svelteSrc.indexOf('renderer?.render(')
+    assert.ok(playIdx > 0 && renderIdx > 0 && playIdx < renderIdx, 'Sandbox.svelte must dispatch PCM before renderer.render')
+  })
+})

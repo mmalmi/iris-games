@@ -3187,6 +3187,13 @@
         const nextPointerLock = !wantsTextInput && bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
         if (nextPointerLock !== wantsPointerLock) wantsPointerLock = nextPointerLock
         if (!wantsPointerLock && document.pointerLockElement === glCanvas) document.exitPointerLock()
+        // Dispatch real-time audio BEFORE GPU mesh uploads/rendering so heavy frame spikes never starve the worklet.
+        if (frame.audioCues.length) audio?.play(frame.audioCues)
+        if (frame.pcm && frame.pcmRate) {
+          if (!audio?.playPcm(frame.pcm, frame.pcmRate)) game.recycleBuffers([frame.pcm])
+        } else if (frame.pcm) {
+          game.recycleBuffers([frame.pcm])
+        }
         if (document.visibilityState !== 'hidden') {
           try {
             const recyclable = renderer?.render(frame, w, h, dpr, hudNames)
@@ -3215,12 +3222,6 @@
             actStepSum += frame.stepMs
             actFrames++
           }
-        }
-        if (frame.audioCues.length) audio?.play(frame.audioCues)
-        if (frame.pcm && frame.pcmRate) {
-          if (!audio?.playPcm(frame.pcm, frame.pcmRate)) game.recycleBuffers([frame.pcm])
-        } else if (frame.pcm) {
-          game.recycleBuffers([frame.pcm])
         }
         if (frame.netOut?.byteLength && gamePermissions.networking) {
           actTxBytes += frame.netOut.byteLength
