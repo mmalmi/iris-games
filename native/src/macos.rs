@@ -148,7 +148,8 @@ unsafe extern "C" fn iris_open(
                 .into(),
             })?
         };
-        let renderer = Renderer::new(surface, &instance, &font)?;
+        let mut renderer = Renderer::new(surface, &instance, &font)?;
+        renderer.set_shaders(player.shaders());
         Ok(Box::into_raw(Box::new(Window {
             player,
             renderer,

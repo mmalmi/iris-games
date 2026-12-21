@@ -1,5 +1,5 @@
 import { sha256, toHex } from '@hashtree/core'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
 import { buildCreateOutputs, createGuideData, extractBundleHeadTags, extractCreatePreloadTags } from './create-page.ts'
@@ -67,6 +67,41 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
       },
     }),
     configureServer(server) {
+      if (project) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const reload = () => {
+          timer = undefined
+          try {
+            const next = sandboxProject(project)
+            if (!next) return
+            for (const key of Array.from(outputs.keys())) {
+              if (key.startsWith('sandbox/')) outputs.delete(key)
+            }
+            for (const [name, bytes] of Object.entries(next.files)) {
+              outputs.set('sandbox/' + name, bytes)
+            }
+            server.ws.send({ type: 'custom', event: 'iris:game-reload', data: { title: next.spec.title } })
+          } catch {
+            // Ignore partial writes while a build is still writing game.wasm.
+          }
+        }
+        const schedule = () => {
+          if (timer) clearTimeout(timer)
+          timer = setTimeout(reload, 160)
+        }
+        const watchers: FSWatcher[] = []
+        try {
+          watchers.push(watch(project, { recursive: true }, schedule))
+        } catch {
+          watchers.push(watch(project, schedule))
+          const assetsDir = join(project, 'assets')
+          if (existsSync(assetsDir)) watchers.push(watch(assetsDir, schedule))
+        }
+        server.httpServer?.once('close', () => {
+          if (timer) clearTimeout(timer)
+          for (const w of watchers) w.close()
+        })
+      }
       server.middlewares.use((req, res, next) => {
         const pathname = (req.url ?? '/').split('?')[0]
         const raw = pathname.slice(1)
@@ -77,6 +112,7 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
         }
         const bytes = outputs.get(raw)
         if (!bytes) return next()
+        if (raw.startsWith('sandbox/')) res.setHeader('Cache-Control', 'no-store')
         res.setHeader('Content-Type', contentType(raw))
         res.setHeader('Content-Length', String(bytes.byteLength))
         if (req.method === 'HEAD') {

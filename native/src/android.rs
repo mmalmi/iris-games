@@ -215,11 +215,13 @@ unsafe extern "C" fn ig_open(
                 .into(),
             })?
         };
+        let mut renderer = Renderer::new(surface, &instance, &font)?;
+        renderer.set_shaders(player.shaders());
         Ok(Box::into_raw(Box::new(Game {
             player,
             title,
             link,
-            renderer: Renderer::new(surface, &instance, &font)?,
+            renderer,
             frame: Frame::default(),
             voice_queue: VecDeque::new(),
         })))

@@ -23,7 +23,7 @@ image = { version = "0.25", default-features = false, features = ["png", "webp"]
 serde = {version="1", features=["derive"]}
 serde_json = "1"
 sha2 = "0.10"
-wasmi = {version="2", default-features=false, features=["std", "stable", "validate", "auto-dispatch", "deterministic"]}
+wasmi = {version="2", default-features=false, features=["std", "stable", "validate", "auto-dispatch", "deterministic", "simd"]}
 wasmparser = {version="0.228", default-features=false, features=["std"]}
 
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }

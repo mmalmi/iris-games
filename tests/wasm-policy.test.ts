@@ -146,11 +146,37 @@ test('rejects unbounded, shared, 64-bit, oversized and multiple memories and uns
     assert.throws(() => checkModule(fixture(gameFns, { 5: memory }), 'game'), /bounded|limit/)
   for (const table of [
     [1, 0x70, 0, 1],
-    [1, 0x70, 1, 1, 129, 32],
+    [1, 0x70, 1, 1, 129, 128, 1], // 16385 > 16384 limit
     [1, 0x6f, 1, 1, 2],
     [2, 0x70, 1, 1, 2, 0x70, 1, 1, 2],
   ])
     assert.throws(() => checkModule(fixture(gameFns, { 4: table }), 'game'), /bounded|limit|funcref/)
+})
+
+test('allows deterministic Wasm SIMD128 and rejects relaxed SIMD', () => {
+  const v128 = 0x7b
+  // (func (result i32) (i32x4.extract_lane 0 (i32x4.add (v128.const i32x4 1 2 3 4) (v128.const i32x4 5 6 7 8))))
+  const simdBody = [
+    0, // 0 locals
+    0xfd, 0x0c, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
+    0xfd, 0x0c, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0,
+    0xfd, 0xae, 0x01, // i32x4.add (0xae = 174, LEB128 = 0xae 0x01)
+    0xfd, 0x1b, 0x00, // i32x4.extract_lane 0
+  ]
+  const simdBytes = fixture([...gameFns, ['vec_sum', [], i32, simdBody]], {
+    // Also exercise v128 global initializer
+    6: [1, v128, 0, 0xfd, 0x0c, ...Array(16).fill(0), 0x0b],
+  })
+  checkModule(simdBytes, 'game')
+  // Relaxed SIMD opcode >= 0x100 (e.g. i8x16.relaxed_swizzle = 0xfd 0x80 0x02) must be rejected.
+  const relaxedBody = [
+    0,
+    0xfd, 0x0c, ...Array(16).fill(0),
+    0xfd, 0x0c, ...Array(16).fill(0),
+    0xfd, 0x80, 0x02,
+    0x1a, // drop
+  ]
+  assert.throws(() => checkModule(fixture([...gameFns, ['bad_simd', [], undefined, relaxedBody]]), 'game'), /limit|instruction/)
 })
 
 test('rejects reference storage and instructions, GC types and excessive locals', () => {

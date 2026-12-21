@@ -11,6 +11,8 @@ fn main() {
     let directory = std::path::PathBuf::from(std::env::args_os().nth(1).expect("shader directory"));
     let shader = |file: &str| {
         let source = std::fs::read_to_string(directory.join(file)).expect("read game shader");
+        iris_games::runtime::lighting::bounded_shader(&source)
+            .unwrap_or_else(|| panic!("{file} violated iris.gpu.v1 WGSL safety rules"));
         device.create_shader_module(ShaderModuleDescriptor {
             label: Some(file),
             source: ShaderSource::Wgsl(source.into()),

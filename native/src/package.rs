@@ -19,7 +19,7 @@ const MB: usize = 1024 * 1024;
 pub(crate) const MAX_TOTAL: usize = 512 * MB;
 pub(crate) const MAX_PACK: usize = 256 * MB;
 pub(crate) const MAX_IMAGE: usize = 32 * MB;
-pub(crate) const MAX_MODULE: usize = 4 * MB;
+pub(crate) const MAX_MODULE: usize = 16 * MB;
 
 pub(crate) fn file_limit(path: &str) -> usize {
     match path {

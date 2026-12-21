@@ -370,17 +370,17 @@
   }
 
   async function loadDevSandboxBundle(): Promise<PreparedSandbox> {
-    const res = await fetch('./sandbox/game.json', { credentials: 'omit' })
+    const res = await fetch('./sandbox/game.json', { credentials: 'omit', cache: 'no-store' })
     if (!res.ok) throw Error('No local wasm-v1 sandbox project served.')
     const manifestBytes = new Uint8Array(await res.arrayBuffer())
     const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes))
     const files = new Map<string, Uint8Array>([['game.json', manifestBytes]])
-    const wasmRes = await fetch('./sandbox/game.wasm', { credentials: 'omit' })
+    const wasmRes = await fetch('./sandbox/game.wasm', { credentials: 'omit', cache: 'no-store' })
     if (!wasmRes.ok) throw Error('Missing game.wasm.')
     files.set('game.wasm', new Uint8Array(await wasmRes.arrayBuffer()))
     if (Array.isArray(manifest.assets)) {
       for (const path of manifest.assets) {
-        const aRes = await fetch('./sandbox/' + path, { credentials: 'omit' })
+        const aRes = await fetch('./sandbox/' + path, { credentials: 'omit', cache: 'no-store' })
         if (!aRes.ok) throw Error('Missing asset: ' + path)
         files.set(path, new Uint8Array(await aRes.arrayBuffer()))
       }
@@ -870,6 +870,12 @@
         savedSession = readVerifiedActiveSession()
       }
     }
+    const onDevReload = () => {
+      if (currentRoute.kind !== 'sandbox-dev') return
+      const id = ++generation
+      void mountRoutePlayer(currentRoute, id).catch(() => {})
+    }
+    import.meta.hot?.on('iris:game-reload', onDevReload)
     window.addEventListener('popstate', onPopstate)
     window.addEventListener('hashchange', onHashchange)
     window.addEventListener('pagehide', onPageHide)
@@ -878,6 +884,7 @@
     document.addEventListener('click', onDocumentClick)
     return () => {
       stopNavScroll()
+      import.meta.hot?.off('iris:game-reload', onDevReload)
       window.removeEventListener('popstate', onPopstate)
       window.removeEventListener('hashchange', onHashchange)
       window.removeEventListener('pagehide', onPageHide)

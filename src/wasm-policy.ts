@@ -52,18 +52,19 @@ class Reader {
   }
 
   numeric() {
-    const type = 'ilfd'[0x7f - this.byte()]
+    const type = 'ilfdv'[0x7f - this.byte()]
     check(!!type, 'expected numeric type')
     return type
   }
 
-  // Consume the immediate of a scalar constant. Native validation checks
+  // Consume the immediate of a scalar or v128 constant. Native validation checks
   // signed LEB128 widths and the type of the initializer.
   constant(op = this.byte()) {
     if (op === 0x41 || op === 0x42) {
       for (let n = 0; n < 10; n++) if (this.byte() < 128) return
       throw new Error('Wasm policy: invalid constant')
     } else if (op === 0x43 || op === 0x44) this.take(op === 0x43 ? 4 : 8)
+    else if (op === 0xfd && this.uint(0x0c) === 0x0c) this.take(16)
     else throw new Error('Wasm policy: unsupported initializer')
   }
 
@@ -90,7 +91,7 @@ function body(r: Reader) {
     if (op >= 0x45 && op <= 0xc4) continue // Numeric operators.
     if (op >= 2 && op <= 4) {
       const type = r.byte()
-      check(type === 0x40 || (type >= 0x7c && type <= 0x7f), 'unsupported block type')
+      check(type === 0x40 || (type >= 0x7b && type <= 0x7f), 'unsupported block type')
     } else if (op === 0x0c || op === 0x0d || op === 0x10 || (op >= 0x20 && op <= 0x24)) {
       r.uint() // branch, call, local or global index
     } else if (op === 0x0e) {
@@ -109,6 +110,24 @@ function body(r: Reader) {
       const sub = r.uint(11)
       if (sub >= 8) r.uint()
       if (sub === 8 || sub === 10) r.uint()
+    } else if (op === 0xfd) {
+      // Deterministic Wasm SIMD128 (0x00..0xff); relaxed SIMD (>=0x100) rejected.
+      const sub = r.uint(0xff)
+      if (sub <= 0x0b) {
+        r.uint(4) // alignment only, no multi-memory index
+        r.uint()
+      } else if (sub === 0x0c || sub === 0x0d) {
+        r.take(16)
+      } else if (sub >= 0x15 && sub <= 0x22) {
+        r.byte()
+      } else if (sub >= 0x54 && sub <= 0x5b) {
+        r.uint(3)
+        r.uint()
+        r.byte()
+      } else if (sub === 0x5c || sub === 0x5d) {
+        r.uint(3)
+        r.uint()
+      }
     } else throw new Error('Wasm policy: unsupported instruction')
   }
 }
@@ -126,11 +145,12 @@ export function checkModule(bytes: Uint8Array, role: 'game' = 'game', memoryMiB?
   const exports = new Map<string, string>()
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   let sections = 0
-  const maxTypes = 2048
-  const maxFuncs = 8192
-  const maxGlobals = 512
-  const maxData = 512
-  const maxBody = 256 * 1024
+  const maxTypes = 4096
+  const maxFuncs = 32768
+  const maxTable = 16384
+  const maxGlobals = 1024
+  const maxData = 2048
+  const maxBody = 512 * 1024
   while (!file.done) {
     check(++sections <= 128, 'too many sections')
     const id = file.byte()
@@ -151,7 +171,7 @@ export function checkModule(bytes: Uint8Array, role: 'game' = 'game', memoryMiB?
         check(r.byte() === 1, 'expected bounded unshared 32-bit memory or table')
         const min = r.uint(),
           max = r.uint()
-        const limit = id === 4 ? 4096 : maxPages
+        const limit = id === 4 ? maxTable : maxPages
         check(min <= max && max <= limit, 'memory or table limit exceeded')
       })
     else if (id === 6)
@@ -172,7 +192,7 @@ export function checkModule(bytes: Uint8Array, role: 'game' = 'game', memoryMiB?
       r.vector(128, () => {
         check(r.uint() === 0, 'expected active function indices')
         r.offset()
-        r.vector(4096, () => r.uint())
+        r.vector(maxTable, () => r.uint())
       })
     else if (id === 10) r.vector(maxFuncs, () => body(new Reader(r.take(r.uint(maxBody)))))
     else if (id === 11)

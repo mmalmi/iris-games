@@ -3,6 +3,7 @@
 pub struct Frame {
     pub flags: u32,
     pub scene: [u32; 32], // 128 bytes, identical layout to wasm-v1, including float bits
+    pub uniforms: Vec<u8>,
     pub draws: Vec<[u32; 20]>,
     pub meshes: Vec<Mesh>,
     pub textures: Vec<Texture>,
@@ -18,6 +19,7 @@ impl Frame {
     pub fn clear(&mut self) {
         self.flags = 0;
         self.scene = [0; 32];
+        self.uniforms.clear();
         self.draws.clear();
         self.meshes.clear();
         self.textures.clear();
@@ -71,6 +73,9 @@ pub enum Hud {
         align: u8,
         flags: u8,
         text: String,
+    },
+    Clip {
+        xywh: [f32; 4],
     },
 }
 

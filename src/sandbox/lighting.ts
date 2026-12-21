@@ -8,6 +8,8 @@ export interface GameShaders {
   localShadow: boolean
   cutoutShadow: boolean
   field: boolean
+  skinning: boolean
+  auxTexture: boolean
 }
 
 // Only the fixed, read-only rendering ABI is available. WebGPU validates
@@ -32,6 +34,8 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       localShadow: config.localShadow === true,
       cutoutShadow: config.cutoutShadow === true,
       field: config.field === true,
+      skinning: config.skinning === true,
+      auxTexture: config.auxTexture === true,
     }
   } catch {
     // A bad optional renderer must never prevent standard play.

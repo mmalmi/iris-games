@@ -26,7 +26,7 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
             Payload::ImportSection(r) => ensure!(r.count() == 0, "Game imports forbidden"),
             Payload::StartSection { .. } => bail!("Game start function forbidden"),
             Payload::TypeSection(r) => {
-                ensure!(r.count() <= 2048, "Too many types");
+                ensure!(r.count() <= 4096, "Too many types");
                 for sig in r.into_iter_err_on_gc_types() {
                     let sig = sig?;
                     ensure!(
@@ -41,7 +41,7 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
                     );
                 }
             }
-            Payload::FunctionSection(r) => ensure!(r.count() <= 8192, "Too many functions"),
+            Payload::FunctionSection(r) => ensure!(r.count() <= 32768, "Too many functions"),
             Payload::MemorySection(r) => {
                 ensure!(r.count() == 1, "Expected one memory");
                 for m in r {
@@ -66,7 +66,7 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
                             && !t.table64
                             && t.element_type == RefType::FUNCREF
                             && matches!(table.init, TableInit::RefNull)
-                            && t.maximum.is_some_and(|max| t.initial <= max && max <= 4096),
+                            && t.maximum.is_some_and(|max| t.initial <= max && max <= 16384),
                         "Expected bounded funcref table"
                     );
                 }
@@ -78,7 +78,7 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
                 }
             }
             Payload::GlobalSection(r) => {
-                ensure!(r.count() <= 512, "Too many globals");
+                ensure!(r.count() <= 1024, "Too many globals");
                 for global in r {
                     ensure!(
                         !global?.ty.content_type.is_reference_type(),
@@ -97,18 +97,18 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
                                 table_index: None,
                                 ..
                             }
-                        ) && matches!(elem.items, ElementItems::Functions(f) if f.count() <= 4096),
+                        ) && matches!(elem.items, ElementItems::Functions(f) if f.count() <= 16384),
                         "Invalid table initializer"
                     );
                 }
             }
-            Payload::DataSection(r) => ensure!(r.count() <= 512, "Too many data segments"),
+            Payload::DataSection(r) => ensure!(r.count() <= 2048, "Too many data segments"),
             Payload::DataCountSection { count, .. } => {
-                ensure!(count <= 512, "Too many data segments")
+                ensure!(count <= 2048, "Too many data segments")
             }
-            Payload::CodeSectionStart { count, .. } => ensure!(count <= 8192, "Too many bodies"),
+            Payload::CodeSectionStart { count, .. } => ensure!(count <= 32768, "Too many bodies"),
             Payload::CodeSectionEntry(body) => {
-                ensure!(body.range().len() <= 256 * 1024, "Function too large");
+                ensure!(body.range().len() <= 512 * 1024, "Function too large");
                 let locals = body.get_locals_reader()?;
                 ensure!(locals.get_count() <= 1024, "Too many local groups");
                 let mut total = 0_u64;

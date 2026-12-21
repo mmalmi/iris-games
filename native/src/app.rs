@@ -50,6 +50,8 @@ const DEFAULT_EXTRA_QUOTA_KIB: u32 = (DEFAULT_EXTRA_QUOTA_BYTES / 1024) as u32;
 const INPUT_HUD_PEER_TOKENS: u32 = 1 << 6;
 const INPUT_TEX_INDEXED: u32 = 1 << 7;
 pub const INPUT_SKIP_RENDER: u32 = 1 << 8;
+const INPUT_HUD_CLIP: u32 = 1 << 12;
+const INPUT_TEXT_INPUT: u32 = 1 << 13;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GamePermissions {
@@ -144,6 +146,7 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
 
 pub struct Player {
     package: Option<Package>,
+    shaders: Option<crate::runtime::lighting::GameShaders>,
     package_id: String,
     saves_dir: PathBuf,
     lazy_assets: LazyAssets,
@@ -204,6 +207,7 @@ impl Player {
     pub fn new_with(package: Package, saves: &Path, mode: &str, mut join: JoinOptions) -> Result<Self> {
         let host_config = join.host_config.take();
         let mut seed = rand::random();
+        let shaders = crate::runtime::lighting::game_shaders(package.source());
         let package_id = package.id.clone();
         let info = &package.manifest;
         let multiplayer = info.multiplayer;
@@ -335,6 +339,7 @@ impl Player {
         };
         let mut player = Self {
             package: Some(package),
+            shaders,
             package_id,
             saves_dir: saves.to_path_buf(),
             lazy_assets: LazyAssets::default(),
@@ -367,6 +372,9 @@ impl Player {
             player.start(seed, 0)?
         }
         Ok(player)
+    }
+    pub fn shaders(&self) -> Option<&crate::runtime::lighting::GameShaders> {
+        self.shaders.as_ref()
     }
     pub fn host_live(&mut self) -> Result<()> {
         self.host_live_with(HostOptions {
@@ -861,7 +869,9 @@ impl Player {
         let mut bytes = *input;
         let mut flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap())
             | INPUT_HUD_PEER_TOKENS
-            | INPUT_TEX_INDEXED;
+            | INPUT_TEX_INDEXED
+            | INPUT_HUD_CLIP
+            | INPUT_TEXT_INPUT;
         if !self.multiplayer {
             flags &= !(1 << 4);
         }

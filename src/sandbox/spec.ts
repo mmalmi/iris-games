@@ -1,6 +1,6 @@
 export const sandboxLimits = {
   'game.json': 4096,
-  'game.wasm': 4 * 1024 * 1024,
+  'game.wasm': 16 * 1024 * 1024,
   image: 32 * 1024 * 1024,
   pack: 256 * 1024 * 1024,
   total: 512 * 1024 * 1024,

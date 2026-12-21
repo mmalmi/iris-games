@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { gameShaders } from '../src/sandbox/lighting.ts'
-import { DRAW_BYTES, MESH_OP_UPLOAD, TEX_MIPMAP, VERTEX_BYTES, readScene } from '../src/sandbox/abi.ts'
+import {
+  DRAW_BYTES,
+  MESH_OP_UPLOAD,
+  MESH_SKINNED,
+  SCENE_GPU,
+  SCENE_GPU_PALETTE,
+  SKINNED_VERTEX_BYTES,
+  TEX_MIPMAP,
+  VERTEX_BYTES,
+  readScene,
+} from '../src/sandbox/abi.ts'
 import { RenderScale } from '../src/sandbox/gpu/scale.ts'
 import { gameRenderer } from '../src/sandbox/gpu/render.js'
 
@@ -187,7 +197,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       }
     },
     queue: {
-      writeBuffer() {},
+      writeBuffer(..._args: unknown[]) {},
       writeTexture() {},
       copyExternalImageToTexture() {},
       submit() { stats.submit++ },
@@ -263,7 +273,16 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     },
   })
   try {
-    const Cls = gameRenderer({ world: '', lens: '', reflection: true, localShadow: true, field: false, cutoutShadow: true })
+    const Cls = gameRenderer({
+      world: '',
+      lens: '',
+      reflection: true,
+      localShadow: true,
+      field: false,
+      cutoutShadow: true,
+      skinning: false,
+      auxTexture: false,
+    })
     const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
     await renderer.ready
 
@@ -373,7 +392,114 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.deepEqual(shadowDraws, [['cutoutShadow', 0, 1, true]])
     assert.equal(cast([0]), mixed)
     assert.equal(cast([0]), mixed - 1)
+
+    // Interleaved opaque draws [mesh1, mesh2, mesh1, mesh2] pack in sorted order and coalesce into 2 instanced calls.
+    stats.drawIndexedCalls.length = 0
+    const interleaved = new ArrayBuffer(4 * DRAW_BYTES)
+    const iu = new Uint32Array(interleaved)
+    for (let i = 0; i < 4; i++) {
+      iu[i * 20 + 0] = (i & 1) + 1 // 1, 2, 1, 2
+      iu[i * 20 + 1] = 0
+      iu[i * 20 + 2] = 0xffffffff
+      iu[i * 20 + 3] = 1
+    }
+    renderer.render({
+      stepFlags: 1,
+      scene: { ...baseScene, uniforms: new Uint8Array(64) },
+      draws: interleaved,
+      drawsCount: 4,
+      meshOps: [{
+        op: MESH_OP_UPLOAD, meshId: 2, texId: 1, flags: 0,
+        vertices: new ArrayBuffer(6 * VERTEX_BYTES), vertexCount: 6,
+        indices: new ArrayBuffer(6 * 4), indexCount: 6,
+      }],
+      texOps: [], hudOps: [], audioCues: [],
+    }, 640, 360, 1)
+    assert.deepEqual(stats.drawIndexedCalls, [
+      { count: 12, instances: 2, firstInstance: 0 },
+      { count: 6, instances: 2, firstInstance: 2 },
+    ], 'interleaved opaque draws sort-pack into contiguous GPU instanced draws')
+
+    // > 1024 draws dynamically grow drawBuffer up to 8192 without falling back.
+    stats.drawIndexedCalls.length = 0
+    const many = new ArrayBuffer(1200 * DRAW_BYTES)
+    const mu = new Uint32Array(many)
+    for (let i = 0; i < 1200; i++) {
+      mu[i * 20 + 0] = 2
+      mu[i * 20 + 2] = 0xffffffff
+      mu[i * 20 + 3] = 1
+    }
+    renderer.render({
+      stepFlags: 1,
+      scene: { ...baseScene, uniforms: new Uint8Array(64) },
+      draws: many,
+      drawsCount: 1200,
+      meshOps: [], texOps: [], hudOps: [], audioCues: [],
+    }, 640, 360, 1)
+    assert.deepEqual(stats.drawIndexedCalls, [{ count: 6, instances: 1200, firstInstance: 0 }])
+    assert.equal(renderer.getStats().draws, 1200)
+    assert.equal(renderer.getStats().drawCalls, 1)
     renderer.dispose()
+
+    // Opt-in skinning + auxTexture pipelines bind bone palette (binding 7) and aux texture (group 1 binding 2).
+    const stages: string[] = []
+    let paletteWriteBytes = 0
+    const origCreatePass = fakeDevice.createCommandEncoder
+    const origWriteBuf = fakeDevice.queue.writeBuffer
+    fakeDevice.createCommandEncoder = () => {
+      const enc = origCreatePass()
+      const origBegin = enc.beginRenderPass
+      enc.beginRenderPass = () => {
+        const pass = origBegin()
+        const origPipe = pass.setPipeline
+        pass.setPipeline = (p: { entry: string }) => {
+          stages.push(p.entry)
+          origPipe(p)
+        }
+        return pass
+      }
+      return enc
+    }
+    fakeDevice.queue.writeBuffer = (...args: unknown[]) => {
+      if (args[4] === 128) paletteWriteBytes = 128
+    }
+    try {
+      const SkinCls = gameRenderer({
+        world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+        skinning: true, auxTexture: true,
+      })
+      const skinRenderer = new SkinCls(fakeGlCanvas, fakeHudCanvas)
+      await skinRenderer.ready
+      const skinDraws = new ArrayBuffer(DRAW_BYTES)
+      const su = new Uint32Array(skinDraws)
+      su[0] = 1
+      su[1] = 4096 | (3 << 16) // shadow + boneBase=3
+      su[2] = 0xffffffff
+      su[3] = 1 | (2 << 16) // albedo=1, aux=2
+      skinRenderer.render({
+        stepFlags: 1,
+        scene: { ...baseScene, flags: SCENE_GPU | SCENE_GPU_PALETTE, uniforms: new Uint8Array(4096 + 128) },
+        draws: skinDraws,
+        drawsCount: 1,
+        meshOps: [{
+          op: MESH_OP_UPLOAD, meshId: 1, texId: 1, flags: MESH_SKINNED,
+          vertices: new ArrayBuffer(4 * SKINNED_VERTEX_BYTES), vertexCount: 4,
+          indices: new ArrayBuffer(6 * 4), indexCount: 6,
+        }],
+        texOps: [
+          { texId: 1, width: 4, height: 4, flags: 0, rgba: new ArrayBuffer(64) },
+          { texId: 2, width: 4, height: 4, flags: 0, rgba: new ArrayBuffer(64) },
+        ],
+        hudOps: [], audioCues: [],
+      }, 640, 360, 1)
+      assert.ok(stages.includes('skinShadow'), 'skinned shadow caster runs skinShadow pipeline')
+      assert.ok(stages.includes('skinVertex'), 'skinned mesh runs skinVertex pipeline')
+      assert.equal(paletteWriteBytes, 128, 'bone palette tail uploaded past 4096 B uniform block')
+      skinRenderer.dispose()
+    } finally {
+      fakeDevice.createCommandEncoder = origCreatePass
+      fakeDevice.queue.writeBuffer = origWriteBuf
+    }
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
     ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage

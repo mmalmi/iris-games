@@ -3,14 +3,17 @@
 mod hud;
 mod image;
 mod pipelines;
+mod studio;
 
 use self::{
     hud::Atlas,
     image::{Image, MipScratch, Samplers},
     pipelines::Pipelines,
+    studio::Studio,
 };
 use crate::frame::{Frame, Mesh};
 use crate::net::roster::{Avatar, PlayerRow, SIDE};
+use crate::runtime::lighting::GameShaders;
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 use wgpu::{self as gpu, util::DeviceExt};
@@ -75,6 +78,8 @@ impl Renderer {
     /// host's immutable white texture; the glyph atlas only contains font data.
     pub fn clear_game(&mut self) {
         self.depth = None;
+        self.gpu.studio = None;
+        self.gpu.studio_enabled = true;
         for slot in &mut self.gpu.meshes {
             *slot = None;
         }
@@ -84,6 +89,15 @@ impl Renderer {
         self.gpu.portraits.clear();
         self.gpu.mip_scratch.release();
         self.gpu.resident = 0;
+    }
+
+    pub fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
+        self.gpu.set_shaders(shaders);
+    }
+
+    pub fn toggle_studio(&mut self) -> bool {
+        self.gpu.studio_enabled = !self.gpu.studio_enabled;
+        self.gpu.studio_enabled && self.gpu.studio.is_some()
     }
 
     /// Reuse unchanged portraits while the list is visible. At most 64 small
@@ -160,7 +174,7 @@ impl Renderer {
         let target = output.texture.create_view(&Default::default());
         let points = [width as f32 / dpr, height as f32 / dpr];
         self.gpu
-            .draw(frame, &target, self.depth.as_ref(), points, dpr)?;
+            .draw(frame, &target, self.depth.as_ref(), [width, height], points, dpr)?;
         output.present();
         Ok(())
     }
@@ -195,6 +209,9 @@ struct Graphics {
     flat: Pipelines,
     world: Option<Pipelines>,
     format: gpu::TextureFormat,
+    hdr_rgb: gpu::TextureFormat,
+    studio: Option<Studio>,
+    studio_enabled: bool,
     scene_layout: gpu::BindGroupLayout,
     batch: hud::Batch,
     draws: Vec<[u32; 20]>,
@@ -215,10 +232,27 @@ struct Graphics {
 impl Graphics {
     fn new(adapter: &gpu::Adapter, format: gpu::TextureFormat, font: &[u8]) -> Result<Self> {
         use gpu::*;
+        let adapter_limits = adapter.limits();
+        let mut required_limits = Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+        required_limits.max_storage_buffers_per_shader_stage = required_limits
+            .max_storage_buffers_per_shader_stage
+            .max(8)
+            .min(adapter_limits.max_storage_buffers_per_shader_stage);
+        required_limits.max_sampled_textures_per_shader_stage = required_limits
+            .max_sampled_textures_per_shader_stage
+            .max(16)
+            .min(adapter_limits.max_sampled_textures_per_shader_stage);
+        let required_features = adapter.features() & Features::RG11B10UFLOAT_RENDERABLE;
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
-            required_limits: Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_features,
+            required_limits,
             ..Default::default()
         }))?;
+        let hdr_rgb = if device.features().contains(Features::RG11B10UFLOAT_RENDERABLE) {
+            TextureFormat::Rg11b10Ufloat
+        } else {
+            TextureFormat::Rgba16Float
+        };
         let buffer = |size, usage| {
             device.create_buffer(&BufferDescriptor {
                 size,
@@ -288,6 +322,9 @@ impl Graphics {
             queue,
             flat,
             format,
+            hdr_rgb,
+            studio: None,
+            studio_enabled: true,
             world: None,
             scene_layout: layout,
             batch: hud::Batch::default(),
@@ -305,6 +342,11 @@ impl Graphics {
             atlas,
             resident: 0,
         })
+    }
+
+    fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
+        self.studio = shaders.and_then(|s| Studio::new(&self.device, self.hdr_rgb, self.format, s.clone()));
+        self.studio_enabled = true;
     }
 
     fn depth_target(&self, width: u32, height: u32) -> gpu::TextureView {
@@ -361,6 +403,9 @@ impl Graphics {
             image.write_with_scratch(&self.queue, &t.rgba, &mut self.mip_scratch);
             self.resident += image.bytes();
             self.textures[slot] = Some(image);
+            if let Some(studio) = &mut self.studio {
+                studio.invalidate_materials();
+            }
         }
         for op in &frame.meshes {
             let id = match op {
@@ -387,9 +432,10 @@ impl Graphics {
                 }
                 continue;
             }
-            let vertex_count = vertices.len() / 36;
+            let stride = if flags & 32 != 0 { 44 } else { 36 };
+            let vertex_count = vertices.len() / stride;
             ensure!(
-                vertices.len() % 36 == 0
+                vertices.len() % stride == 0
                     && indices.len() % 4 == 0
                     && indices
                         .as_chunks::<4>()
@@ -469,6 +515,7 @@ impl Graphics {
             ensure!(total <= MAX_ELEMENTS, "Frame geometry budget exceeded");
             // Mesh flags (cutout, translucent, unlit, double-sided, lines) to DrawCall flags.
             draw[1] |= (mesh.flags & 1) << 4 | (mesh.flags & 14) >> 1 | (mesh.flags & 16) << 1;
+            draw[3] &= 0xffff;
             if draw[3] == 0 {
                 draw[3] = mesh.texture
             }
@@ -496,11 +543,80 @@ impl Graphics {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hud_runs<'a>(
+        pass: &mut gpu::RenderPass<'a>,
+        pipelines: &'a Pipelines,
+        quads: &'a gpu::Buffer,
+        atlas: &'a Atlas,
+        textures: &'a [Option<Image>; MAX_TEXTURES],
+        portraits: &'a [Option<(Arc<Avatar>, Image)>],
+        runs: &[(u32, Option<[f32; 4]>, std::ops::Range<u32>)],
+        surface_size: [u32; 2],
+        dpr: f32,
+    ) {
+        if runs.is_empty() {
+            return;
+        }
+        pass.set_vertex_buffer(0, quads.slice(..));
+        let [surf_w, surf_h] = [surface_size[0].max(1), surface_size[1].max(1)];
+        let mut last_is_text: Option<bool> = None;
+        let mut last_slot = u32::MAX - 1;
+        let mut last_scissor: [u32; 4] = [0, 0, surf_w, surf_h];
+        for (id, clip, instances) in runs {
+            let scissor = if let Some([cx, cy, cw, ch]) = *clip {
+                let x0 = (cx * dpr).floor().clamp(0., surf_w as f32) as u32;
+                let y0 = (cy * dpr).floor().clamp(0., surf_h as f32) as u32;
+                let x1 = ((cx + cw) * dpr).ceil().clamp(0., surf_w as f32) as u32;
+                let y1 = ((cy + ch) * dpr).ceil().clamp(0., surf_h as f32) as u32;
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                [x0, y0, x1 - x0, y1 - y0]
+            } else {
+                [0, 0, surf_w, surf_h]
+            };
+            let is_text = *id == TEXT_ATLAS;
+            let image = if is_text {
+                &atlas.sheet
+            } else if let Some(image) = textures
+                .get(*id as usize)
+                .and_then(Option::as_ref)
+                .or_else(|| {
+                    let index = id.checked_sub(PLAYER_FACE_BASE)? as usize;
+                    portraits.get(index)?.as_ref().map(|(_, image)| image)
+                })
+            {
+                image
+            } else {
+                continue;
+            };
+            if scissor != last_scissor {
+                pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                last_scissor = scissor;
+            }
+            if last_is_text != Some(is_text) {
+                pass.set_pipeline(if is_text {
+                    &pipelines.text
+                } else {
+                    &pipelines.hud
+                });
+                last_is_text = Some(is_text);
+            }
+            if *id != last_slot {
+                pass.set_bind_group(1, &image.group, &[]);
+                last_slot = *id;
+            }
+            pass.draw(0..4, instances.clone());
+        }
+    }
+
     fn draw(
         &mut self,
         frame: &Frame,
         target: &gpu::TextureView,
         depth: Option<&gpu::TextureView>,
+        surface_size: [u32; 2],
         points: [f32; 2],
         dpr: f32,
     ) -> Result<()> {
@@ -515,6 +631,75 @@ impl Graphics {
         scene[21] = (sy / slen).to_bits();
         scene[22] = (sz / slen).to_bits();
         scene[32..34].copy_from_slice(&points.map(f32::to_bits));
+
+        let hud = &mut self.batch;
+        self.atlas.prepare(&self.queue, &frame.hud, dpr, hud)?;
+        let mut fill = 0.0;
+        for q in &hud.quads {
+            fill += q.rect[2].abs().min(points[0]) * q.rect[3].abs().min(points[1]);
+        }
+        ensure!(
+            fill <= 128. * points[0].max(128.) * points[1].max(128.),
+            "HUD fill budget exceeded"
+        );
+        self.queue
+            .write_buffer(&self.scene, 0, bytemuck::cast_slice(&scene));
+        if !hud.quads.is_empty() {
+            self.queue
+                .write_buffer(&self.quads, 0, bytemuck::cast_slice(&hud.quads));
+        }
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let studio_rendered = if self.studio_enabled
+            && let Some(studio) = &mut self.studio
+        {
+            studio.render(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                target,
+                surface_size[0],
+                surface_size[1],
+                frame,
+                &self.meshes,
+                &self.textures,
+            )
+        } else {
+            false
+        };
+        if studio_rendered {
+            if !self.batch.runs.is_empty() {
+                let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                    label: Some("Studio HUD"),
+                    color_attachments: &[Some(gpu::RenderPassColorAttachment {
+                        view: target,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: gpu::Operations {
+                            load: gpu::LoadOp::Load,
+                            store: gpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &self.globals, &[]);
+                Self::draw_hud_runs(
+                    &mut pass,
+                    &self.flat,
+                    &self.quads,
+                    &self.atlas,
+                    &self.textures,
+                    &self.portraits,
+                    &self.batch.runs,
+                    surface_size,
+                    dpr,
+                );
+            }
+            self.queue.submit([encoder.finish()]);
+            return Ok(());
+        }
+
         self.order_draws(frame)?;
         let draws = &self.draws;
         let pipelines = if depth.is_some() {
@@ -530,29 +715,11 @@ impl Graphics {
         } else {
             &self.flat
         };
-        let hud = &mut self.batch;
-        self.atlas.prepare(&self.queue, &frame.hud, dpr, hud)?;
-        let mut fill = 0.0;
-        for q in &hud.quads {
-            fill += q.rect[2].abs().min(points[0]) * q.rect[3].abs().min(points[1]);
-        }
-        ensure!(
-            fill <= 128. * points[0].max(128.) * points[1].max(128.),
-            "HUD fill budget exceeded"
-        );
-
-        self.queue
-            .write_buffer(&self.scene, 0, bytemuck::cast_slice(&scene));
         if !draws.is_empty() {
             self.queue
                 .write_buffer(&self.instances, 0, bytemuck::cast_slice(draws));
         }
-        if !hud.quads.is_empty() {
-            self.queue
-                .write_buffer(&self.quads, 0, bytemuck::cast_slice(&hud.quads));
-        }
         let white = self.textures[0].as_ref().unwrap();
-        let mut encoder = self.device.create_command_encoder(&Default::default());
         let overlay = draws.partition_point(|d| d[1] & OVERLAY == 0);
         for (first, start, end) in [(true, 0, overlay), (false, overlay, draws.len())] {
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
@@ -614,7 +781,8 @@ impl Graphics {
                     } else {
                         0
                     };
-                    let pipe = mode + blend;
+                    let skinned = if mesh.flags & 32 != 0 { 6 } else { 0 };
+                    let pipe = mode + blend + skinned;
                     if pipe != last_pipe {
                         pass.set_pipeline(&pipelines.meshes[pipe]);
                         last_pipe = pipe;
@@ -642,43 +810,18 @@ impl Graphics {
                     }
                 }
             }
-            if end == draws.len() && !hud.runs.is_empty() {
-                pass.set_vertex_buffer(0, self.quads.slice(..));
-                let mut last_is_text: Option<bool> = None;
-                let mut last_slot = u32::MAX - 1;
-                for (id, instances) in &hud.runs {
-                    let is_text = *id == TEXT_ATLAS;
-                    let image = if is_text {
-                        &self.atlas.sheet
-                    } else if let Some(image) = self
-                        .textures
-                        .get(*id as usize)
-                        .and_then(Option::as_ref)
-                        .or_else(|| {
-                            let index = id.checked_sub(PLAYER_FACE_BASE)? as usize;
-                            self.portraits.get(index)?.as_ref().map(|(_, image)| image)
-                        })
-                    {
-                        image
-                    } else {
-                        continue;
-                    };
-                    if last_is_text != Some(is_text) {
-                        pass.set_pipeline(if is_text {
-                            &pipelines.text
-                        } else {
-                            &pipelines.hud
-                        });
-                        last_is_text = Some(is_text);
-                    }
-                    if *id != last_slot {
-                        pass.set_bind_group(1, &image.group, &[]);
-                        last_slot = *id;
-                    }
-                    pass.draw(0..4, instances.clone());
-                }
-            }
             if end == draws.len() {
+                Self::draw_hud_runs(
+                    &mut pass,
+                    pipelines,
+                    &self.quads,
+                    &self.atlas,
+                    &self.textures,
+                    &self.portraits,
+                    &self.batch.runs,
+                    surface_size,
+                    dpr,
+                );
                 break;
             }
         }

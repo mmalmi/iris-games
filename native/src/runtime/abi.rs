@@ -82,7 +82,8 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
                     texture < 64 && vc <= 131072 && ic <= 393216,
                     "Invalid mesh upload"
                 );
-                let vlen = vc as usize * 36;
+                let stride = if flags & 32 != 0 { 44 } else { 36 };
+                let vlen = vc as usize * stride;
                 take_budget(&mut budget, vlen)?;
                 let vertices = span(mem, vp, vlen, 4)?.to_vec();
                 let ilen = ic as usize * 4;
@@ -202,6 +203,21 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
 
     if flags & 1 != 0 {
         frame.scene = words(span(mem, h[3], 128, 4)?);
+        let scene_flags = frame.scene[19];
+        if scene_flags & 256 != 0 {
+            let start = frame.scene[30];
+            let size = frame.scene[31] as usize;
+            let max_size = if scene_flags & 512 != 0 {
+                4096 + 65536
+            } else {
+                4096
+            };
+            if size <= max_size && size.is_multiple_of(16) && start.is_multiple_of(4) {
+                if let Ok(slice) = span(mem, start, size, 4) {
+                    frame.uniforms.extend_from_slice(slice);
+                }
+            }
+        }
         ensure!(
             h[9] <= 8192 && h[11] <= 256 * 1024 && h[13] <= 32,
             "Frame command limit exceeded"
@@ -276,6 +292,10 @@ fn hud(mem: &[u8], mut ops: &[u8], out: &mut Vec<Hud>) -> Result<()> {
                     flags: (op >> 24) as u8,
                     text: String::from_utf8_lossy(bytes).into_owned(),
                 }
+            }
+            4 => {
+                let p = take(&mut ops, 16)?;
+                Hud::Clip { xywh: xywh(p) }
             }
             _ => bail!("Unknown HUD command"),
         });

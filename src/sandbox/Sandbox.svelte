@@ -114,8 +114,10 @@
     watchPublishers,
   } from '../publisher-directory'
   import {
+    INPUT_HUD_CLIP,
     INPUT_HUD_PEER_TOKENS,
     INPUT_SKIP_RENDER,
+    INPUT_TEXT_INPUT,
     INPUT_TEX_INDEXED,
     INPUT_MULTIPLAYER_MENU,
     KEY_HI,
@@ -130,6 +132,7 @@
     INPUT_PICK_MODEL,
     STEP_POINTER_LOCK,
     STEP_TOUCH_GESTURES,
+    STEP_TEXT_INPUT,
     STEP_SAVE_DIRTY,
     type FramePacket,
     type InputPacket,
@@ -556,6 +559,7 @@
       const avgStep = actFrames > 0 ? actStepSum / actFrames : actLastStepMs
       const cpuPct = Math.min(100, (actStepSum / elapsed) * 100)
       const scale = 1000 / elapsed
+      const gpu = renderer?.getStats()
       activityStats = {
         stepMs: avgStep,
         cpuPct,
@@ -570,6 +574,11 @@
         packageTotalBytes: ioStats?.packageTotalBytes ?? activityStats.packageTotalBytes,
         extraUsedBytes: ioStats?.extraUsedBytes ?? extraUsedBytes,
         extraQuotaBytes: ioStats?.extraQuotaBytes ?? extraQuotaBytes,
+        gpuBackend: gpu?.backend,
+        gpuWidth: gpu?.width,
+        gpuHeight: gpu?.height,
+        gpuDraws: gpu?.draws,
+        gpuDrawCalls: gpu?.drawCalls,
       }
       actWindowStart = now
       actStepSum = 0
@@ -686,6 +695,32 @@
   let noticeTimer: ReturnType<typeof setTimeout> | undefined
   let pointerLocked = false
   let wantsPointerLock = false
+  let wantsTextInput = false
+  let imeInput: HTMLInputElement | undefined
+  let textInputQueue = ''
+  let textInputFlags = 0
+  let textComposing = false
+  const textInputEncoder = new TextEncoder()
+
+  function takeTextInputBytes(): Uint8Array | undefined {
+    if (!textInputQueue) return undefined
+    let encoded = textInputEncoder.encode(textInputQueue)
+    if (encoded.byteLength <= 32) {
+      textInputQueue = ''
+      return encoded
+    }
+    // Slice on a UTF-16 code-point boundary so we never split a character.
+    let end = 0
+    for (const ch of textInputQueue) {
+      const nextLen = textInputEncoder.encode(textInputQueue.slice(0, end + ch.length)).byteLength
+      if (nextLen > 32) break
+      end += ch.length
+    }
+    const chunk = textInputQueue.slice(0, end)
+    textInputQueue = textInputQueue.slice(end)
+    encoded = textInputEncoder.encode(chunk)
+    return encoded.byteLength > 0 ? encoded : undefined
+  }
   const playersKey = 'iris-games.showSessionPlayers'
   let showPlayers = true
   try {
@@ -3134,7 +3169,22 @@
           touchMoveX = touchMoveY = touchStickX = touchStickY = 0
           for (const action of touchHeld) touchAction(action, false)
         }
-        const nextPointerLock = bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
+        const nextTextInput = Boolean(frame.stepFlags & STEP_TEXT_INPUT)
+        if (nextTextInput !== wantsTextInput) {
+          wantsTextInput = nextTextInput
+          if (wantsTextInput) {
+            if (document.pointerLockElement === glCanvas) document.exitPointerLock()
+            if (touchMode && !paused && !minimized && !anyModalOpen) {
+              imeInput?.focus({ preventScroll: true })
+            }
+          } else {
+            textInputQueue = ''
+            textInputFlags = 0
+            textComposing = false
+            if (document.activeElement === imeInput) imeInput?.blur()
+          }
+        }
+        const nextPointerLock = !wantsTextInput && bundle.spec.pointerLock && Boolean(frame.stepFlags & STEP_POINTER_LOCK)
         if (nextPointerLock !== wantsPointerLock) wantsPointerLock = nextPointerLock
         if (!wantsPointerLock && document.pointerLockElement === glCanvas) document.exitPointerLock()
         if (document.visibilityState !== 'hidden') {
@@ -3591,7 +3641,31 @@
       return
     }
     if (paused || netModalOpen || controlsModalOpen || savesModalOpen || showSessionIssue) return
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+    const isImeTarget = imeInput !== undefined && e.target === imeInput
+    if (!isImeTarget && (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) return
+    if (wantsTextInput) {
+      if (e.code === 'Backspace') {
+        textInputFlags |= 1
+        e.preventDefault()
+        return
+      }
+      if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+        textInputFlags |= 2
+        e.preventDefault()
+        return
+      }
+      if (e.code === 'Escape') {
+        textInputFlags |= 4
+        e.preventDefault()
+        return
+      }
+      if (!isImeTarget && !textComposing && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        textInputQueue += e.key
+        e.preventDefault()
+        return
+      }
+      if (isImeTarget) return
+    }
     // Leave game bindings and text input in pointer-lock games' menus alone.
     if (
       bundle.spec.multiplayer &&
@@ -4121,6 +4195,8 @@
               INPUT_PICK_MODEL |
               INPUT_HUD_PEER_TOKENS |
               INPUT_TEX_INDEXED |
+              INPUT_HUD_CLIP |
+              INPUT_TEXT_INPUT |
               (document.visibilityState === 'hidden' ? INPUT_SKIP_RENDER : 0)
             inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
             inputPacket.keysHi = blocked ? 0 : keysHi
@@ -4141,6 +4217,9 @@
             inputPacket.netPeerCount = net?.peerCount ?? 0
             inputPacket.netConnected = net?.isConnected ? 1 : 0
             inputPacket.timeMs = now - startTime
+            inputPacket.text = blocked ? undefined : takeTextInputBytes()
+            inputPacket.textFlags = blocked ? 0 : textInputFlags | (textComposing ? 8 : 0)
+            textInputFlags = 0
             pressedLo = pressedHi = mousePressed = 0
             if (releaseCapsLock) {
               releaseCapsLock = false
@@ -4720,6 +4799,36 @@
     ontouchcancel={onCanvasTouchEnd}
   ></canvas>
   <canvas class="hud" bind:this={hudCanvas}></canvas>
+  <input
+    bind:this={imeInput}
+    class="ime-sink"
+    type="text"
+    autocomplete="off"
+    autocorrect="off"
+    autocapitalize="off"
+    spellcheck="false"
+    tabindex="-1"
+    aria-hidden="true"
+    oncompositionstart={() => {
+      textComposing = true
+    }}
+    oncompositionend={(e) => {
+      textComposing = false
+      const val = e.currentTarget.value
+      if (val) {
+        textInputQueue += val
+        e.currentTarget.value = ''
+      }
+    }}
+    oninput={(e) => {
+      if (textComposing) return
+      const val = e.currentTarget.value
+      if (val) {
+        textInputQueue += val
+        e.currentTarget.value = ''
+      }
+    }}
+  />
   {#if showFps && fps && !minimized}
     <span class="fps-counter" data-testid="fps-counter">{fps} FPS{#if inMultiplayer && hasLinkStats(netLinkStats)}{#if netLinkStats.rttMs !== undefined}<span class="net-sep">·</span><span class="lat-{latencyTone(netLinkStats.rttMs)}" data-testid="hud-rtt">{netLinkStats.rttMs} ms</span>{/if}{#if netLinkStats.direct !== undefined}<span class="net-sep">·</span><span class={netLinkStats.direct ? 'link-direct' : 'link-relay'} data-testid="hud-link">{netLinkStats.direct ? 'Direct' : 'Relay'}</span>{/if}{/if}</span>
   {/if}
@@ -5968,6 +6077,15 @@
     outline: none;
   }
   .hud {
+    pointer-events: none;
+  }
+  .ime-sink {
+    position: fixed;
+    left: -9999px;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
     pointer-events: none;
   }
   .fps-counter {

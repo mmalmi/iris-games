@@ -128,6 +128,8 @@ pub struct Input {
     delta: [f32; 2],
     wheel: f32,
     touch: bool,
+    text_buf: Vec<u8>,
+    text_flags: u8,
 }
 
 impl Input {
@@ -135,27 +137,54 @@ impl Input {
         self.block_pad = true;
     }
 
+    pub fn push_text(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let avail = 32usize.saturating_sub(self.text_buf.len());
+        if avail == 0 || bytes.is_empty() {
+            return;
+        }
+        let mut take = bytes.len().min(avail);
+        while take > 0 && !text.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.text_buf.extend_from_slice(&bytes[..take]);
+    }
+
     /// Return true if the host should consume this click for pointer capture.
-    pub fn event(&mut self, e: &Event, capture_on_click: bool) -> bool {
-        match *e {
+    pub fn event(&mut self, e: &Event, capture_on_click: bool, text_input: bool) -> bool {
+        match e {
+            Event::TextInput { text, .. } if text_input => {
+                self.push_text(text);
+                return false;
+            }
             Event::KeyDown {
                 scancode: Some(k),
-                repeat: false,
+                repeat,
                 ..
             } => {
                 self.touch = false;
-                self.pressed |= bit(k);
-                self.held |= bit(k);
+                if text_input {
+                    match k {
+                        Key::Backspace => self.text_flags |= 1,
+                        Key::Return | Key::KpEnter => self.text_flags |= 2,
+                        Key::Escape => self.text_flags |= 4,
+                        _ => {}
+                    }
+                }
+                if !repeat {
+                    self.pressed |= bit(*k);
+                    self.held |= bit(*k);
+                }
             }
             Event::KeyUp {
                 scancode: Some(k), ..
-            } => self.held &= !bit(k),
+            } => self.held &= !bit(*k),
             Event::MouseMotion {
                 x, y, xrel, yrel, ..
             } => {
-                self.cursor = [x, y];
-                self.delta[0] += xrel;
-                self.delta[1] += yrel;
+                self.cursor = [*x, *y];
+                self.delta[0] += *xrel;
+                self.delta[1] += *yrel;
             }
             Event::MouseButtonDown {
                 x,
@@ -164,21 +193,21 @@ impl Input {
                 mouse_btn,
                 ..
             } => {
-                self.cursor = [x, y];
-                if which != SDL_TOUCH_MOUSEID.0 {
+                self.cursor = [*x, *y];
+                if *which != SDL_TOUCH_MOUSEID.0 {
                     self.touch = false;
-                    if capture_on_click && mouse_btn == MouseButton::Left {
+                    if capture_on_click && *mouse_btn == MouseButton::Left {
                         return true;
                     }
                 }
-                let mask = button(mouse_btn);
+                let mask = button(*mouse_btn);
                 self.buttons |= mask | mask << 8;
             }
-            Event::MouseButtonUp { mouse_btn, .. } => self.buttons &= !button(mouse_btn),
+            Event::MouseButtonUp { mouse_btn, .. } => self.buttons &= !button(*mouse_btn),
             // SDL forwards a tap as a left click. Set the input flag too
             // so the game's prompt can switch from keyboard to touch.
             Event::FingerDown { .. } => self.touch = true,
-            Event::MouseWheel { y, .. } => self.wheel -= y,
+            Event::MouseWheel { y, .. } => self.wheel -= *y,
             _ => {}
         }
         false
@@ -272,6 +301,12 @@ impl Input {
         bytes[56..60].copy_from_slice(&touch_move[0].to_le_bytes());
         bytes[60..64].copy_from_slice(&touch_move[1].to_le_bytes());
         bytes[80..88].copy_from_slice(&ms.to_le_bytes());
+        let text_len = self.text_buf.len().min(32);
+        bytes[92] = text_len as u8;
+        bytes[93] = self.text_flags;
+        bytes[96..96 + text_len].copy_from_slice(&self.text_buf[..text_len]);
+        self.text_buf.clear();
+        self.text_flags = 0;
         self.pad_keys = keys;
         self.pad_buttons = buttons;
         self.pressed = 0;
@@ -328,17 +363,33 @@ fn capture_click_never_enters_the_game_packet() {
     };
     let click = press(1, MouseButton::Left);
     let mut input = Input::default();
-    assert!(input.event(&click, true));
+    assert!(input.event(&click, true, false));
     let packet = input.packet((320, 240), 1., (0., 16.), true, false, 1., None);
     assert_eq!(&packet[52..54], &[0, 0]);
-    assert!(!input.event(&click, false));
+    assert!(!input.event(&click, false, false));
     assert_eq!(input.buttons, 257);
     let mut input = Input::default();
-    assert!(!input.event(&press(1, MouseButton::Right), true));
+    assert!(!input.event(&press(1, MouseButton::Right), true, false));
     assert_eq!(input.buttons, 514);
     let mut input = Input::default();
-    assert!(!input.event(&press(SDL_TOUCH_MOUSEID.0, MouseButton::Left), true));
+    assert!(!input.event(&press(SDL_TOUCH_MOUSEID.0, MouseButton::Left), true, false));
     assert_eq!(input.buttons, 257);
+}
+
+#[test]
+fn text_input_packs_utf8_and_control_flags_into_input_tail() {
+    let mut input = Input::default();
+    let ev = Event::TextInput {
+        timestamp: 0,
+        window_id: 0,
+        text: "Åbo".into(),
+    };
+    input.event(&ev, false, true);
+    let packet = input.packet((320, 240), 1., (0., 16.), false, false, 1., None);
+    assert_eq!(packet[92], 4); // "Å" is 2 UTF-8 bytes + "bo" = 4
+    assert_eq!(&packet[96..100], "Åbo".as_bytes());
+    let next = input.packet((320, 240), 1., (0., 16.), false, false, 1., None);
+    assert_eq!(next[92], 0);
 }
 
 #[test]

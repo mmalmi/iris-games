@@ -7,6 +7,7 @@ import {
   DRAW_OVERLAY,
   DRAW_TRANSLUCENT,
   DRAW_UNLIT,
+  HUD_CLIP,
   HUD_RECT,
   HUD_SPRITE,
   HUD_TEXT,
@@ -15,8 +16,10 @@ import {
   MESH_LINES,
   MESH_OP_DELETE,
   MESH_OP_UPLOAD,
+  MESH_SKINNED,
   MESH_TRANSLUCENT,
   MESH_UNLIT,
+  SKINNED_VERTEX_BYTES,
   TEX_INDEXED,
   TEX_MIPMAP,
   TEX_NEAREST,
@@ -38,6 +41,7 @@ type GpuMesh = {
   ibo?: WebGLBuffer
   iboCap: number
   vertexCount: number
+  stride: number
   screenQuad?: boolean
   indexCount: number
   texId: number
@@ -88,13 +92,17 @@ function hudCommandsEqual(a: HudCommand[], b: HudCommand[]): boolean {
   for (let i = 0; i < a.length; i++) {
     const x = a[i]
     const y = b[i]
-    if (x.op !== y.op || x.x !== y.x || x.y !== y.y || x.rgba !== y.rgba) return false
-    if (x.op === HUD_RECT && y.op === HUD_RECT) {
+    if (x.op !== y.op || x.x !== y.x || x.y !== y.y) return false
+    if (x.op === HUD_CLIP && y.op === HUD_CLIP) {
       if (x.w !== y.w || x.h !== y.h) return false
+    } else if (x.op === HUD_RECT && y.op === HUD_RECT) {
+      if (x.w !== y.w || x.h !== y.h || x.rgba !== y.rgba) return false
     } else if (x.op === HUD_TEXT && y.op === HUD_TEXT) {
-      if (x.align !== y.align || x.flags !== y.flags || x.size !== y.size || x.text !== y.text) return false
+      if (x.rgba !== y.rgba || x.align !== y.align || x.flags !== y.flags || x.size !== y.size || x.text !== y.text)
+        return false
     } else if (x.op === HUD_SPRITE && y.op === HUD_SPRITE) {
       if (
+        x.rgba !== y.rgba ||
         x.texId !== y.texId ||
         x.w !== y.w ||
         x.h !== y.h ||
@@ -584,6 +592,18 @@ export class SandboxRenderer {
     this.hudHidden = true
   }
 
+  private lastDraws = 0
+
+  getStats(): { backend: 'WebGPU' | 'WebGL'; width: number; height: number; draws: number; drawCalls: number } {
+    return {
+      backend: 'WebGL',
+      width: this.glCanvas.width,
+      height: this.glCanvas.height,
+      draws: this.lastDraws,
+      drawCalls: this.lastDraws,
+    }
+  }
+
   private setUnpackAlignment(gl: WebGL2RenderingContext, align: 1 | 4) {
     if (this.unpackAlignment !== align) {
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, align)
@@ -658,9 +678,9 @@ export class SandboxRenderer {
     if (dFlags & (DRAW_LINES | DRAW_ALPHA_CUTOUT | DRAW_TRANSLUCENT | DRAW_OVERLAY)) return false
     const meshOp = frame.meshOps.find((op) => op.op === MESH_OP_UPLOAD && op.meshId === meshId)
     if (!meshOp || meshOp.op !== MESH_OP_UPLOAD) return false
-    if (!(meshOp.flags & MESH_UNLIT) || (meshOp.flags & MESH_LINES)) return false
+    if (!(meshOp.flags & MESH_UNLIT) || (meshOp.flags & (MESH_LINES | MESH_SKINNED))) return false
     if (meshOp.vertexCount !== 6 || meshOp.indexCount !== 0 || !isScreenQuad(meshOp.vertices)) return false
-    const texId = draw.getUint32(12, true) || meshOp.texId
+    const texId = (draw.getUint32(12, true) & 0xffff) || meshOp.texId
     const texOp = frame.texOps.find((op) => op.texId === texId)
     if (!texOp || !isScreenTexFlags(texOp.flags)) return false
     return isIdentity(frame.scene.viewProj) && isIdentity(new Float32Array(frame.draws, 16, 16))
@@ -875,6 +895,7 @@ export class SandboxRenderer {
         continue
       }
       if (op.op === MESH_OP_UPLOAD) {
+        const stride = (op.flags & MESH_SKINNED) !== 0 ? SKINNED_VERTEX_BYTES : VERTEX_BYTES
         let m = this.meshes.get(op.meshId)
         const isNew = !m
         if (!m) {
@@ -883,19 +904,20 @@ export class SandboxRenderer {
           gl.bindVertexArray(vao)
           gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
           gl.enableVertexAttribArray(0)
-          gl.vertexAttribPointer(0, 3, gl.FLOAT, false, VERTEX_BYTES, 0)
+          gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0)
           gl.enableVertexAttribArray(1)
-          gl.vertexAttribPointer(1, 3, gl.FLOAT, false, VERTEX_BYTES, 12)
+          gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12)
           gl.enableVertexAttribArray(2)
-          gl.vertexAttribPointer(2, 2, gl.FLOAT, false, VERTEX_BYTES, 24)
+          gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 24)
           gl.enableVertexAttribArray(3)
-          gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, VERTEX_BYTES, 32)
+          gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, stride, 32)
           m = {
             vao,
             vbo,
             vboCap: 0,
             iboCap: 0,
             vertexCount: 0,
+            stride,
             indexCount: 0,
             texId: op.texId,
             flags: op.flags,
@@ -904,8 +926,15 @@ export class SandboxRenderer {
         } else {
           gl.bindVertexArray(m.vao)
           gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo)
+          if (m.stride !== stride) {
+            gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0)
+            gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12)
+            gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 24)
+            gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, stride, 32)
+            m.stride = stride
+          }
         }
-        const vBytes = op.vertexCount * VERTEX_BYTES
+        const vBytes = op.vertexCount * stride
         if (vBytes > 0) {
           const vView = new Uint8Array(op.vertices, 0, vBytes)
           if (isNew) {
@@ -1117,7 +1146,7 @@ export class SandboxRenderer {
       const mesh = meshes[j]
       const dFlags = u32[base + 1]
       const tint = (u32[base + 2] || 0xffffffff) >>> 0
-      const texOverride = u32[base + 3]
+      const texOverride = u32[base + 3] & 0xffff
 
       const texId = texOverride || mesh.texId
       const tex = this.textures.get(texId) ?? fallbackTex
@@ -1219,7 +1248,11 @@ export class SandboxRenderer {
       gl.bindVertexArray(null)
     }
 
-    if (!drawsBuf || drawsCount === 0) return
+    if (!drawsBuf || drawsCount === 0) {
+      this.lastDraws = 0
+      return
+    }
+    this.lastDraws = drawsCount
 
     const u32 = new Uint32Array(drawsBuf, 0, drawsCount * (DRAW_BYTES / 4))
     const f32 = new Float32Array(drawsBuf, 0, drawsCount * (DRAW_BYTES / 4))
@@ -1349,7 +1382,27 @@ export class SandboxRenderer {
     let lastFill = ''
     let lastFont = ''
     let lastAlign = ''
+    let clipped = false
     for (const op of ops) {
+      if (op.op === HUD_CLIP) {
+        if (clipped) {
+          ctx.restore()
+          clipped = false
+          ctx.imageSmoothingEnabled = false
+          ctx.textBaseline = 'top'
+          lastFill = ''
+          lastFont = ''
+          lastAlign = ''
+        }
+        if (op.w > 0 && op.h > 0) {
+          ctx.save()
+          ctx.beginPath()
+          ctx.rect(op.x, op.y, op.w, op.h)
+          ctx.clip()
+          clipped = true
+        }
+        continue
+      }
       if (op.op === HUD_RECT) {
         const fill = cssRgba(op.rgba)
         if (fill !== lastFill) {
@@ -1413,6 +1466,7 @@ export class SandboxRenderer {
         ctx.fillText(resolved.text, op.x, op.y, maxWidth)
       }
     }
+    if (clipped) ctx.restore()
   }
 
   dispose() {

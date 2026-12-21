@@ -68,7 +68,7 @@ test('rejects native commands, malformed names, incomplete sets and oversized fi
     [...entries, jsonEntry],
     Array(40).fill(jsonEntry),
     ...invalidJson.map((change) => [{ ...jsonEntry, ...change }, wasmEntry]),
-    [jsonEntry, { ...wasmEntry, size: 4 * 1024 * 1024 + 1 }],
+    [jsonEntry, { ...wasmEntry, size: 16 * 1024 * 1024 + 1 }],
     [...entries, { ...wasmEntry, path: 'assets/big.png', size: (32 << 20) + 1 }],
     [...entries, { ...wasmEntry, path: 'assets/big.pak', size: (256 << 20) + 1 }],
     [

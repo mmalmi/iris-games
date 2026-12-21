@@ -66,7 +66,7 @@ pnpm dev
 
 Open the printed URL for the store.
 
-The browser loads [optional game shaders](docs/wasm-v1.md#optional-webgpu-rendering) from the game module on WebGPU devices. The player supplies the render passes. Desktop 3D rendering starts at up to 1440p and can rise to 4K after sustained smooth play. Touch displays retain their 900,000-pixel budget. Slow frames reduce 3D resolution independently of the HUD. Press F8 to compare with WebGL. Games without shaders and the native player use the standard renderer. To check a game's shader pair with wgpu, run `cargo run --manifest-path native/Cargo.toml --locked -p iris-games --example check_lighting -- /path/to/shaders`.
+The web (WebGPU) and native (`wgpu`) players load [optional game shaders](docs/wasm-v1.md#optional-webgpu-native-wgpu-rendering) from the game module. The player supplies the render passes. Desktop 3D rendering starts at up to 1440p and can rise to 4K after sustained smooth play. Touch displays retain their 900,000-pixel budget. Slow frames reduce 3D resolution independently of the HUD. Press F8 to compare with the standard renderer. Games without shaders fall back to the standard renderer. To check a game's shader pair with wgpu, run `cargo run --manifest-path native/Cargo.toml --locked -p iris-games --example check_lighting -- /path/to/shaders`.
 
 ```sh
 pnpm check

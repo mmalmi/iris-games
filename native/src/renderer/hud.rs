@@ -19,17 +19,24 @@ pub(super) struct Quad {
 #[derive(Default)]
 pub(super) struct Batch {
     pub quads: Vec<Quad>,
-    pub runs: Vec<(u32, std::ops::Range<u32>)>,
+    pub runs: Vec<(u32, Option<[f32; 4]>, std::ops::Range<u32>)>,
 }
 
 impl Batch {
-    fn push(&mut self, slot: u32, rect: [f32; 4], uv: [f32; 4], color: u32) -> Result<()> {
+    fn push(
+        &mut self,
+        slot: u32,
+        clip: Option<[f32; 4]>,
+        rect: [f32; 4],
+        uv: [f32; 4],
+        color: u32,
+    ) -> Result<()> {
         ensure!(self.quads.len() < MAX_QUADS, "HUD exceeds glyph budget");
         let index = self.quads.len() as u32;
         self.quads.push(Quad { rect, uv, color });
         match self.runs.last_mut() {
-            Some((id, range)) if *id == slot => range.end += 1,
-            _ => self.runs.push((slot, index..index + 1)),
+            Some((id, prev_clip, range)) if *id == slot && *prev_clip == clip => range.end += 1,
+            _ => self.runs.push((slot, clip, index..index + 1)),
         }
         Ok(())
     }
@@ -179,10 +186,18 @@ impl Atlas {
         }
         batch.quads.clear();
         batch.runs.clear();
+        let mut clip: Option<[f32; 4]> = None;
         let mut glyphs = std::mem::take(&mut self.line);
         for cmd in commands {
             match *cmd {
-                Hud::Rect { xywh, color } => batch.push(0, xywh, [0.; 4], color)?,
+                Hud::Clip { xywh } => {
+                    clip = if xywh[2] > 0. && xywh[3] > 0. && xywh.iter().all(|v| v.is_finite()) {
+                        Some(xywh)
+                    } else {
+                        None
+                    };
+                }
+                Hud::Rect { xywh, color } => batch.push(0, clip, xywh, [0.; 4], color)?,
                 Hud::Sprite {
                     texture,
                     xywh,
@@ -190,7 +205,7 @@ impl Atlas {
                     color,
                 } => {
                     // Like Canvas drawImage, sprite tint uses the alpha channel only.
-                    batch.push(texture, xywh, uv, color | 0x00ffffff)?;
+                    batch.push(texture, clip, xywh, uv, color | 0x00ffffff)?;
                 }
                 Hud::Text {
                     x,
@@ -237,7 +252,7 @@ impl Atlas {
                                     m.height as f32,
                                 ]
                                 .map(|v| v / scale);
-                                batch.push(TEXT_ATLAS, rect, glyph.uv, rgba)?;
+                                batch.push(TEXT_ATLAS, clip, rect, glyph.uv, rgba)?;
                             }
                             cursor += m.advance_width * horiz;
                         }

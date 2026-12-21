@@ -6,7 +6,7 @@ Iris runs `game.wasm` in a browser worker or the native player’s WebAssembly i
 
 - `game.json` (≤ 4 KiB): requires `engine` (`"wasm-v1"`), `title` (1–48 chars), and `objective` (1–120 chars). Unknown fields fail validation.
 - Optional [manifest fields](../src/sandbox/spec.ts): `controls` (≤ 24 `{action, key}`), `memoryMiB` (int `1`–`512`, default `128`), `assets` (≤ 32), `lazyAssets` (≤ 64, disjoint from `assets`), `pointerLock` (`false`), `multiplayer` (`false`), `touchControls` (`none` direct tap/pointer | `dpad` virtual stick + buttons | `fps` move stick + look drag + action buttons adapted from `controls`), `netMode` (`host` fixed host/clients | `mesh` P2P shared world ≤ 9 players | `elected` shared world with automatic host failover), `maxPlayers` (`2`–`64`, capped at `9` in `mesh`). First listed value is the default.
-- `game.wasm` (≤ 4 MiB): numeric core WebAssembly with zero imports, no start function, one bounded unshared 32-bit memory fitting `memoryMiB` (64 KiB/page; in Rust pass `-C link-arg=--max-memory=<bytes>`, e.g. `201326592` for `192` MiB), and at most one bounded `funcref` table (≤ 4096 entries). See [module checks](../src/wasm-policy.ts).
+- `game.wasm` (≤ 16 MiB): numeric core WebAssembly (including deterministic SIMD128; relaxed SIMD rejected) with zero imports, no start function, one bounded unshared 32-bit memory fitting `memoryMiB` (64 KiB/page; in Rust pass `-C link-arg=--max-memory=<bytes>`, e.g. `201326592` for `192` MiB), and at most one bounded `funcref` table (≤ 16,384 entries). See [module checks](../src/wasm-policy.ts).
 - `assets` / `lazyAssets`: unique relative paths under `assets/` using `[a-z0-9_-]` segments and `.png`, `.webp`, or `.pak` extensions (≤ 128 chars). Limits: image ≤ 32 MiB (keep ≤ 2048×2048 px and total decoded RGBA ≤ 64 MiB for native), `.pak` ≤ 256 MiB and ≤ `memoryMiB`, total package ≤ 512 MiB. Slots start at `1` (`assets`, then `lazyAssets`). `lazyAssets` stay unloaded until requested via host I/O (no extra permissions); reuse allocations across `load_asset` calls for large packs.
 - Payload hygiene: every file in `stage/` must be non-executable (`0644`), and only `game.json`, `game.wasm`, and declared assets may appear in `stage/`. Keep source, JS, `haps.toml` (keep `memoryMiB` out of `haps.toml`), `listings/`, and store artwork (`htree://nhash1…`) outside `stage/`.
 
@@ -32,6 +32,7 @@ Run `pnpm games check <stage>` to validate, `pnpm games format` for package and 
   - `8` (`STEP_OPEN_MULTIPLAYER`): open Multiplayer menu (requires fresh press and `InputState.flags & 16`).
   - `16` (`STEP_QUIT`): return to previous view/store (requires fresh press and `InputState.flags & 32`; keep an in-game fallback without flag 32).
   - `32` (`STEP_TOUCH_GESTURES`): in web touch mode (`InputState.flags & 2`), hides virtual controls; tap emits left click on release, 1-finger drag sends pointer position/deltas + left held without press, pinch sends fractional wheel delta (negative on spread, no click after pinch). Clear to restore manifest controls.
+  - `64` (`STEP_TEXT_INPUT`): requests Unicode/IME text input into `InputState` offsets `92..128` (releases pointer lock, opens software keyboard on touch/native, suppresses game shortcuts). Clear when done typing.
 
 ## AbiHeader
 
@@ -58,7 +59,7 @@ All fields are `u32`. Multiple offsets list fields in order.
 | Byte offsets | Fields | Type and meaning |
 | --- | --- | --- |
 | 0, 4, 8 | width, height, dpr | `u32` CSS pixels, `f32` device pixel ratio |
-| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER` (hidden/headless), `512` item picker, `2048` Unix seconds |
+| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER` (hidden/headless), `512` item picker, `2048` Unix seconds, `4096` `HUD_CLIP`, `8192` Unicode/IME text input |
 | 16, 20 | keys_lo, keys_hi | `u32` held keys |
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | `u32` new presses (`Space` = `16` in low word; `CapsLock` = bit `23` in high word) |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | `f32` pointer deltas, position, wheel |
@@ -67,6 +68,7 @@ All fields are `u32`. Multiple offsets list fields in order.
 | 64, 68, 72, 76 | role, peer_id, peer_count, connected | `u32` session state (`role`: `0` solo, `1` host, `2` client, `3` mesh) |
 | 80 | time_ms | `f64` elapsed ms |
 | 88 | unix_seconds | `u32` UTC Unix seconds when `flags & 2048` is set |
+| 92, 93, 96 | text_len, text_flags, text_utf8 | `u8` byte count (`0..32`), `u8` flags (`1` Backspace, `2` Enter, `4` Escape, `8` IME composing), `[u8; 32]` UTF-8 input when `STEP_TEXT_INPUT` is active |
 
 Use `time_ms`/`dt_ms` for gameplay. `unix_seconds` can jump and differs between peers: ignore when flag `2048` is unset, cap offline progress, keep authority with the host, and never send device timestamps to peers.
 
@@ -79,6 +81,7 @@ Use CSS pixels from top-left; colors are `u32` `0xAABBGGRR`. Append commands at 
 - **Rectangle** (24 B): `u16 op = 1` (`HUD_RECT`), `u16 0`, `f32 x, y, w, h`, `u32 color`.
 - **Sprite** (44 B): `u16 op = 2` (`HUD_SPRITE`), `u16 tex_id`, `f32 x, y, w, h, u0, v0, u1, v1`, `u32 tint`.
 - **Text** (28 B): `u16 op = 3` (`HUD_TEXT`), `u8 align` (`0` left, `1` center, `2` right), `u8 flags` (`1` bold, `2` shadow), `f32 x, y, size`, `u32 color`, `u32 utf8_ptr`, `u32 byte_len` (≤ 256).
+- **Clip** (20 B, when `InputState.flags & 4096`): `u16 op = 4` (`HUD_CLIP`), `u16 0`, `f32 x, y, w, h`. Positive `w`/`h` clips subsequent HUD commands to that CSS-pixel rect; `w <= 0` or `h <= 0` clears clipping.
 
 **Multiplayer player names** (display-only; games receive no profile data):
 - Separate `HUD_TEXT` for peer IDs `0..62` (actual peer ID, host = `0`): set `flags = style | ((peer_id + 1) << 2)` (`style` `0..3`), keep a readable fallback string, and reserve ~9× font size width.
@@ -88,25 +91,25 @@ See [Star Catch](https://games.iris.to/examples/star-catch/game.rs) and the [ABI
 
 ## Drawing in 3D
 
-`SceneState` (128 B) holds column-major `view_proj` (0), `camera_pos` (64), `flags` (76: `1` fog, `2` sky gradient, `256` WebGPU uniforms), `sun_dir` (80), `fog_near`/`fog_far` (92, 96), and `0xAABBGGRR` colors `sky_top` (100), `sky_horizon` (104), `fog` (108), `sun` (112), `ambient` (116). Leave zeroed for a black background.
+`SceneState` (128 B) holds column-major `view_proj` (0), `camera_pos` (64), `flags` (76: `1` fog, `2` sky gradient, `256` custom GPU uniforms, `512` bone palette tail), `sun_dir` (80), `fog_near`/`fog_far` (92, 96), and `0xAABBGGRR` colors `sky_top` (100), `sky_horizon` (104), `fog` (108), `sun` (112), `ambient` (116). Leave zeroed for a black background.
 
 Upload meshes once (`MAX_MESHES = 4096`, ≤ 131,072 vertices / ≤ 393,216 `u32` indices per mesh), then emit 80-byte `DrawCall`s each frame:
-- **Vertex** (36 B): `f32 pos[3], normal[3], uv[2]`, `u32 color`.
-- **DrawCall** (80 B): `u32 mesh_id, flags, tint, tex_override`, column-major `f32 model[16]`. Flags: `1` translucent, `2` unlit, `4` double-sided, `8` overlay, `16` alpha cutout, `32` lines.
+- **Vertex** (36 B, or 44 B with `MESH_SKINNED = 32`): `f32 pos[3], normal[3], uv[2]`, `u32 color` (plus `u8 joints[4], u8 weights[4]` when skinned; WebGL/standard renderers draw skinned meshes in rest pose).
+- **DrawCall** (80 B): `u32 mesh_id, flags, tint, tex_override`, column-major `f32 model[16]`. Flags: `1` translucent, `2` unlit, `4` double-sided, `8` overlay, `16` alpha cutout, `32` lines (upper 16 bits carry `boneBase` for skinned `iris.gpu.v1` draws). `tex_override` low 16 bits override albedo (`0` = mesh default); high 16 bits optionally select an auxiliary material texture (`auxTexture: true`).
 - **Indexed textures** (`TEX_INDEXED = 8`, when `InputState.flags & 128`): combine `TEX_NEAREST | TEX_INDEXED` (no `TEX_MIPMAP`) with `1024 + w * h` bytes (256 RGBA8 palette + 8-bit indices); fall back to RGBA8 (`w * h * 4`) without flag 128.
 
-### Optional WebGPU rendering
+### Optional WebGPU / native wgpu rendering
 
-Web players accept one optional `iris.gpu.v1` WASM custom section containing UTF-8 JSON (within the 4 MiB `game.wasm` cap): `{ world, lens, field?, reflection?, localShadow?, cutoutShadow? }` with WGSL strings and optional booleans. Keep standard mesh/texture draws for WebGL and native; unsupported devices, validation errors, or device loss fall back to WebGL (**F8** toggles).
+WebGPU and native `wgpu` players accept one optional `iris.gpu.v1` WASM custom section containing UTF-8 JSON (within the 16 MiB `game.wasm` cap): `{ world, lens, field?, reflection?, localShadow?, cutoutShadow?, skinning?, auxTexture? }` with WGSL strings and optional booleans. Keep standard mesh/texture draws for WebGL and low-end fallback; unsupported devices, validation errors, or device loss fall back automatically (**F8** toggles).
 
-Set `SceneState.flags |= 256` and write 4-byte-aligned game uniform pointer/length (multiple of 16, ≤ 4096 B) at `SceneState` offsets `120` and `124`. The uniform buffer starts with `mat4x4f viewProj` (0) and `vec4f(camera.xyz, renderWidth)` (64); game uniforms begin at byte `80`.
+Set `SceneState.flags |= 256` and write 4-byte-aligned game uniform pointer/length (multiple of 16, ≤ 4096 B, or up to `4096 + 65536` B with `SceneState.flags |= 512` to append up to 1024 `mat4x4f` bone/palette matrices past byte 4096) at `SceneState` offsets `120` and `124`. The uniform buffer starts with `mat4x4f viewProj` (0) and `vec4f(camera.xyz, renderWidth)` (64); game uniforms begin at byte `80`.
 
-Extended draw flags: `256` sky, `512` reflection, `1024` omit fallback draw, `2048` force opaque, `4096` directional shadow, `8192` local shadow, `16384` field (fullscreen triangle with instance index; casts shadow via mesh). Limits: 1024 draws, 8 fields, 4M vertex/index elements/frame (including shadows), 96 MiB each for extra geometry and base images.
+Extended draw flags: `256` sky, `512` reflection, `1024` omit fallback draw, `2048` force opaque, `4096` directional shadow, `8192` local shadow, `16384` field (fullscreen triangle with instance index; casts shadow via mesh). Opaque draws are sort-packed into contiguous GPU instanced calls. Limits: 8192 draws, 8 fields, 8M vertex/index elements/frame (including shadows), 96 MiB each for extra geometry and base images.
 
-- `world` bindings: group 0 `0..6` = scene uniforms, read-only vertex-stage storage of 96-byte draw instances (`mat4x4f model`, `vec4f tint`, `vec4u(meshId, texId, reflectionBit, pass 0/1/2)`), directional depth, comparison sampler, reflection texture, local depth, repeat sampler; group 1 = material texture + sampler. Vertex entries: `shadow`, `vertex`, optional `localShadow`; attributes `0..3` match Vertex. Fragment entries: `fragment`, `skyFragment`, `mistFragment`, optional `mirrorFragment`; fields use `fieldVertex`/`fieldFragment`. Write HDR color; depth ranges are `0.02..1` (meshes) and `0..0.02` (overlays).
-- With `cutoutShadow: true`, directional casters (4096) with mesh flag 1 or draw flag 16 use `cutoutShadow` (vertex) and `cutoutFragment` (fragment with no color outputs). Use the same positions, UVs and alpha cutoff as the visible surface. Discard gaps to leave depth untouched. Group 0 exposes only bindings 0 and 1, group 1 is the usual material. Other directional casters and older hosts use `shadow`. Local shadows are unchanged.
+- `world` bindings: group 0 `0..6` = scene uniforms, read-only vertex-stage storage of 96-byte draw instances (`mat4x4f model`, `vec4f tint`, `vec4u(meshId, texId, reflectionBit | (boneBase << 1), pass 0/1/2)`), directional depth, comparison sampler, reflection texture, local depth, repeat sampler, plus optional binding `7` (`var<storage, read> palette: array<mat4x4f>`) when `skinning: true`; group 1 = material texture + sampler (+ optional binding `2` auxiliary material texture when `auxTexture: true`). Vertex entries: `shadow`, `vertex`, optional `localShadow` (plus `skinVertex`, `skinShadow`, optional `skinLocalShadow`/`skinCutoutShadow` with attributes `0..5` when `skinning: true`); attributes `0..3` match Vertex. Fragment entries: `fragment`, `skyFragment`, `mistFragment`, optional `mirrorFragment`; fields use `fieldVertex`/`fieldFragment`. Write HDR color; depth ranges are `0.02..1` (meshes) and `0..0.02` (overlays).
+- With `cutoutShadow: true`, directional casters (4096) with mesh flag 1 or draw flag 16 use `cutoutShadow` (vertex) and `cutoutFragment` (fragment with no color outputs). Use the same positions, UVs and alpha cutoff as the visible surface. Discard gaps to leave depth untouched. Group 0 exposes only bindings 0 and 1 (+ 7 for `skinCutoutShadow`), group 1 is the usual material. Other directional casters and older hosts use `shadow`. Local shadows are unchanged.
 - `lens` entries: `screen` + fragments `copy`, `tent`, `bright`, `lens` (fullscreen triangles; group 0 = source texture, sampler, plus bloom texture on final pass).
-- Standard render-stage WGSL is accepted (no per-stage byte cap beyond 4 MiB WASM); compute stages, extensions, atomics, and `while`/`loop` are rejected.
+- Standard render-stage WGSL is accepted (no per-stage byte cap beyond 16 MiB WASM); compute stages, extensions, atomics, and `while`/`loop` are rejected.
 
 ## Audio
 

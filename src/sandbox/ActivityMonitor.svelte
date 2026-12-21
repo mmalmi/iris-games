@@ -13,6 +13,11 @@
     packageTotalBytes: number
     extraUsedBytes: number
     extraQuotaBytes: number
+    gpuBackend?: 'WebGPU' | 'WebGL'
+    gpuWidth?: number
+    gpuHeight?: number
+    gpuDraws?: number
+    gpuDrawCalls?: number
   }
 </script>
 
@@ -47,6 +52,15 @@
     : !stats.netActive
       ? 'Idle'
       : `↑ ${fmtRate(stats.netTxBps)} · ↓ ${fmtRate(stats.netRxBps)}`
+  $: gpuText = stats.gpuBackend
+    ? `${stats.gpuBackend}${stats.gpuWidth && stats.gpuHeight ? ` · ${stats.gpuWidth}×${stats.gpuHeight}` : ''}${
+        stats.gpuDraws !== undefined
+          ? stats.gpuDrawCalls !== undefined && stats.gpuDrawCalls !== stats.gpuDraws
+            ? ` · ${stats.gpuDraws} (${stats.gpuDrawCalls} dc)`
+            : ` · ${stats.gpuDraws} dc`
+          : ''
+      }`
+    : ''
 </script>
 
 <aside
@@ -62,6 +76,12 @@
     <span class="label">CPU</span>
     <span class="val" data-testid="activity-cpu">{stats.stepMs.toFixed(1)} ms · {Math.round(stats.cpuPct)}%</span>
   </div>
+  {#if gpuText}
+    <div class="row">
+      <span class="label">GPU</span>
+      <span class="val" data-testid="activity-gpu">{gpuText}</span>
+    </div>
+  {/if}
   <div class="row">
     <span class="label">Memory</span>
     <span class="val" data-testid="activity-memory">{memMb} / {memCapMb} MB</span>

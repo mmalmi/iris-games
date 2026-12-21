@@ -1,6 +1,7 @@
 //! Native wasm-v1 player. Each game gets a fresh interpreter, no imports, and
 //! no WASI. All guest calls, including save and asset callbacks, consume fuel.
 mod abi;
+pub mod lighting;
 pub(crate) mod policy;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -141,6 +142,8 @@ impl Runtime {
             // LLVM emits padded table index 0 for call_indirect, which uses
             // this decoder. The policy rejects actual reference instructions.
             .wasm_reference_types(true)
+            .wasm_simd(true)
+            .wasm_relaxed_simd(false)
             .wasm_tail_call(false)
             .wasm_extended_const(false);
         let engine = Engine::new(&config);

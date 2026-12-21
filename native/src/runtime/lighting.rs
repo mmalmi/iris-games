@@ -1,0 +1,203 @@
+//! Parser and validator for optional `iris.gpu.v1` custom sections.
+//! Mirrors `src/sandbox/lighting.ts` so desktop, Android, and web enforce
+//! identical WGSL safety rules.
+use crate::package::MAX_MODULE;
+use serde::Deserialize;
+use wasmparser::{Parser, Payload};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameShaders {
+    pub world: String,
+    pub lens: String,
+    pub reflection: bool,
+    pub local_shadow: bool,
+    pub cutout_shadow: bool,
+    pub field: bool,
+    pub skinning: bool,
+    pub aux_texture: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawShaders {
+    world: Option<String>,
+    lens: Option<String>,
+    #[serde(default)]
+    reflection: bool,
+    #[serde(default)]
+    local_shadow: bool,
+    #[serde(default)]
+    cutout_shadow: bool,
+    #[serde(default)]
+    field: bool,
+    #[serde(default)]
+    skinning: bool,
+    #[serde(default)]
+    aux_texture: bool,
+}
+
+fn strip_wgsl_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            out.push(' ');
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+        } else {
+            let ch = source[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Only the fixed, read-only rendering ABI is available. Reject compute
+/// stages, extensions, atomics, and unbounded `while`/`loop` constructs up front.
+pub fn bounded_shader(source: &str) -> Option<String> {
+    if source.is_empty() {
+        return None;
+    }
+    let clean = strip_wgsl_comments(source);
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && is_ident(bytes[j]) {
+                j += 1;
+            }
+            let attr = &clean[start..j];
+            if attr == "compute" || attr == "workgroup_size" {
+                return None;
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        if is_ident(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ident(bytes[i]) {
+                i += 1;
+            }
+            let word = &clean[start..i];
+            if matches!(word, "while" | "loop" | "enable" | "requires")
+                || word.starts_with("atomic")
+            {
+                return None;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Some(source.to_string())
+}
+
+/// Extract optional `iris.gpu.v1` shader JSON from a WASM module without
+/// compiling or instantiating it. Duplicate or malformed sections return `None`.
+pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
+    if wasm.len() > MAX_MODULE {
+        return None;
+    }
+    let mut found: Option<&[u8]> = None;
+    let mut sections = 0usize;
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload.ok()?;
+        if payload.as_section().is_some() {
+            sections += 1;
+            if sections > 128 {
+                return None;
+            }
+        }
+        if let Payload::CustomSection(reader) = payload
+            && reader.name() == "iris.gpu.v1"
+        {
+            if found.is_some() || reader.data().len() > MAX_MODULE {
+                return None;
+            }
+            found = Some(reader.data());
+        }
+    }
+    let data = found?;
+    let text = std::str::from_utf8(data).ok()?;
+    let raw: RawShaders = serde_json::from_str(text).ok()?;
+    Some(GameShaders {
+        world: bounded_shader(raw.world.as_deref()?)?,
+        lens: bounded_shader(raw.lens.as_deref()?)?,
+        reflection: raw.reflection,
+        local_shadow: raw.local_shadow,
+        cutout_shadow: raw.cutout_shadow,
+        field: raw.field,
+        skinning: raw.skinning,
+        aux_texture: raw.aux_texture,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(json: &str) -> Vec<u8> {
+        let mut section = vec![11u8];
+        section.extend_from_slice(b"iris.gpu.v1");
+        section.extend_from_slice(json.as_bytes());
+        let mut leb = Vec::new();
+        let mut n = section.len();
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            leb.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+        let mut out = vec![0, b'a', b's', b'm', 1, 0, 0, 0, 0];
+        out.extend_from_slice(&leb);
+        out.extend_from_slice(&section);
+        out
+    }
+
+    #[test]
+    fn parses_bounded_shaders_and_rejects_compute_and_loops() {
+        let ok = pack(
+            r#"{"world":"fn f(){ for(var i=0u;i<4u;i++){} }","lens":"fn g(){}","reflection":true,"skinning":true,"auxTexture":true}"#,
+        );
+        let parsed = game_shaders(&ok).expect("valid iris.gpu.v1");
+        assert!(parsed.reflection && parsed.skinning && parsed.aux_texture && !parsed.field);
+        for bad in [
+            "fn f(){ while(true){} }",
+            "fn f(){ loop {} }",
+            "fn f(){ /* // */ loop {} }",
+            "enable f16; fn f(){}",
+            "var x: atomic<u32>;",
+            "@compute @workgroup_size(1) fn work(){}",
+        ] {
+            assert!(bounded_shader(bad).is_none(), "expected rejection for {bad}");
+        }
+        // Duplicate section must be rejected.
+        let mut dup = ok.clone();
+        dup.extend_from_slice(&ok[8..]);
+        assert!(game_shaders(&dup).is_none());
+    }
+}

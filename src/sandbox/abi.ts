@@ -6,6 +6,9 @@ export const SCENE_BYTES = 128
 export const DRAW_BYTES = 80
 export const AUDIO_BYTES = 20
 export const VERTEX_BYTES = 36
+export const SKINNED_VERTEX_BYTES = 44
+export const MAX_GPU_UNIFORMS = 4096
+export const MAX_GPU_PALETTE = 65536
 
 export const MAX_DRAWS = 8192
 export const MAX_MESHES = 4096
@@ -53,6 +56,7 @@ export const STEP_SAVE_DIRTY = 1 << 2
 export const STEP_OPEN_MULTIPLAYER = 1 << 3
 export const STEP_QUIT = 1 << 4
 export const STEP_TOUCH_GESTURES = 1 << 5
+export const STEP_TEXT_INPUT = 1 << 6
 
 export const MESH_OP_UPLOAD = 1
 export const MESH_OP_DELETE = 2
@@ -63,6 +67,7 @@ export const MESH_TRANSLUCENT = 1 << 1
 export const MESH_UNLIT = 1 << 2
 export const MESH_DOUBLE_SIDED = 1 << 3
 export const MESH_LINES = 1 << 4
+export const MESH_SKINNED = 1 << 5
 
 export const DRAW_TRANSLUCENT = 1 << 0
 export const DRAW_UNLIT = 1 << 1
@@ -79,6 +84,7 @@ export const TEX_INDEXED = 1 << 3
 export const HUD_RECT = 1
 export const HUD_SPRITE = 2
 export const HUD_TEXT = 3
+export const HUD_CLIP = 4
 
 export const NET_DATA = 0
 export const NET_JOIN = 1
@@ -98,6 +104,11 @@ export const INPUT_TEX_INDEXED = 1 << 7
 export const INPUT_SKIP_RENDER = 1 << 8
 export const INPUT_PICK_MODEL = 1 << 9
 export const INPUT_UNIX_SECONDS = 1 << 11
+export const INPUT_HUD_CLIP = 1 << 12
+export const INPUT_TEXT_INPUT = 1 << 13
+
+export const SCENE_GPU = 1 << 8
+export const SCENE_GPU_PALETTE = 1 << 9
 
 const HUD_PEER_TOKEN_RE = /\x1e(\d{1,5}):([^\x1e\x1f]*)\x1f/g
 
@@ -240,6 +251,8 @@ export type InputPacket = {
   netPeerCount: number
   netConnected: number
   timeMs: number
+  text?: Uint8Array
+  textFlags?: number
 }
 
 export type NetInMessage = {
@@ -322,6 +335,7 @@ export type HudCommand =
       rgba: number
       text: string
     }
+  | { op: typeof HUD_CLIP; x: number; y: number; w: number; h: number }
 
 export type AudioCueData = {
   kind: number
@@ -551,6 +565,17 @@ export function writeInput(view: DataView, ptr: number, input: InputPacket) {
   view.setUint32(ptr + 76, input.netConnected >>> 0, true)
   view.setFloat64(ptr + 80, input.timeMs, true)
   view.setUint32(ptr + 88, clock, true)
+  const textLen = Math.min(32, input.text?.byteLength ?? 0)
+  view.setUint8(ptr + 92, textLen)
+  view.setUint8(ptr + 93, (input.textFlags ?? 0) & 0xff)
+  view.setUint16(ptr + 94, 0, true)
+  const memBytes = new Uint8Array(view.buffer, view.byteOffset + ptr + 96, 32)
+  if (textLen > 0 && input.text) {
+    memBytes.set(input.text.subarray(0, textLen), 0)
+    if (textLen < 32) memBytes.fill(0, textLen)
+  } else {
+    memBytes.fill(0)
+  }
 }
 
 export function packNetIn(messages: NetInMessage[], maxBytes = MAX_NET_BYTES): ArrayBuffer | undefined {
@@ -837,10 +862,11 @@ export function readScene(
   checkSlice(view.byteLength, ptr, SCENE_BYTES, 4)
   const flags = view.getUint32(ptr + 76, true)
   let uniforms: Uint8Array | undefined
-  if (flags & 256) {
+  if (flags & SCENE_GPU) {
     const start = view.getUint32(ptr + 120, true)
     const size = view.getUint32(ptr + 124, true)
-    if (size <= 4096 && !(size % 16) && !(start % 4) && start + size <= view.byteLength) {
+    const maxSize = flags & SCENE_GPU_PALETTE ? MAX_GPU_UNIFORMS + MAX_GPU_PALETTE : MAX_GPU_UNIFORMS
+    if (size <= maxSize && !(size % 16) && !(start % 4) && start + size <= view.byteLength) {
       if (size === 0) {
         uniforms = new Uint8Array(0)
       } else {
@@ -908,7 +934,8 @@ export function readMeshOps(
       if (vertexCount > MAX_VERTICES_PER_MESH || indexCount > MAX_INDICES_PER_MESH) {
         throw Error('Mesh geometry exceeds limit')
       }
-      const vBytes = vertexCount * VERTEX_BYTES
+      const stride = (flags & MESH_SKINNED) !== 0 ? SKINNED_VERTEX_BYTES : VERTEX_BYTES
+      const vBytes = vertexCount * stride
       checkSlice(view.byteLength, vertexPtr, vBytes, 4)
       const vertices = takeReusableBuffer(pool, vBytes)
       if (vBytes > 0) new Uint8Array(vertices, 0, vBytes).set(bytes.subarray(vertexPtr, vertexPtr + vBytes))
@@ -1033,6 +1060,16 @@ export function readHudOps(view: DataView, bytes: Uint8Array, ptr: number, len: 
       const text = utf8.decode(bytes.subarray(strPtr, strPtr + strLen))
       ops.push({ op: HUD_TEXT, align, flags, x, y, size, rgba, text })
       offset += 28
+    } else if (op === HUD_CLIP) {
+      if (offset + 20 > len) throw Error('Truncated HUD clip')
+      ops.push({
+        op: HUD_CLIP,
+        x: view.getFloat32(ptr + offset + 4, true),
+        y: view.getFloat32(ptr + offset + 8, true),
+        w: view.getFloat32(ptr + offset + 12, true),
+        h: view.getFloat32(ptr + offset + 16, true),
+      })
+      offset += 20
     } else {
       throw Error('Unknown HUD op')
     }

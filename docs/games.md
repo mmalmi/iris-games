@@ -15,11 +15,11 @@ rustc game.rs --crate-type cdylib --target wasm32-unknown-unknown \
 chmod 644 stage/game.wasm
 ```
 
-For multi-file Cargo projects, pass `-C link-arg=--max-memory=<bytes>` matching `memoryMiB` (default 128 MiB), enable `opt-level = "z"` and `strip = true`, and keep `stage/game.wasm` non-executable (`0644`) and ≤ 4 MiB.
+For multi-file Cargo projects, pass `-C link-arg=--max-memory=<bytes>` matching `memoryMiB` (default 128 MiB), enable `opt-level = "z"` and `strip = true`, and keep `stage/game.wasm` non-executable (`0644`) and ≤ 16 MiB (deterministic SIMD128 `-C target-feature=+simd128` is supported).
 
 ## 2. Play locally
 
-Validate `stage/` with `pnpm games check /path/to/stage` (from an Iris Games checkout) or open `stage` directly on [Add game](https://games.iris.to/create) via **Open game folder** (runs locally without an account). For a local preview URL on this device, run `pnpm games dev /path/to/stage`. After editing, rebuild, re-run `chmod 644`, and reload. Create a ZIP only on request.
+Validate `stage/` with `pnpm games check /path/to/stage` (from an Iris Games checkout) or open `stage` directly on [Add game](https://games.iris.to/create) via **Open game folder** (runs locally without an account). For a live hot-reloading preview URL on this device, run `pnpm games dev /path/to/stage`. After editing, rebuild and `chmod 644`—the dev server reloads automatically. Create a ZIP only on request.
 
 ### Make a good game and check performance
 

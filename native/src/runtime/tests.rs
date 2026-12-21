@@ -45,6 +45,44 @@ fn guest_receives_coarse_clock_alongside_elapsed_time() -> Result<()> {
 }
 
 #[test]
+fn executes_deterministic_simd128_and_decodes_hud_clip_and_palette() -> Result<()> {
+    let code = guest(
+        "",
+        r#"
+        (local $v v128)
+        (local.set $v (i32x4.add (v128.const i32x4 10 20 30 40) (v128.const i32x4 1 2 3 4)))
+        ;; Emit HUD_CLIP (op=4, 20 B) + HUD_RECT (op=1, 24 B) carrying SIMD sum in rgba.
+        (i32.store (i32.const 40) (i32.const 512))
+        (i32.store (i32.const 44) (i32.const 44))
+        (i32.store (i32.const 512) (i32.const 4))
+        (f32.store (i32.const 516) (f32.const 4.0))
+        (f32.store (i32.const 520) (f32.const 8.0))
+        (f32.store (i32.const 524) (f32.const 100.0))
+        (f32.store (i32.const 528) (f32.const 50.0))
+        (i32.store (i32.const 532) (i32.const 1))
+        (f32.store (i32.const 536) (f32.const 0.0))
+        (f32.store (i32.const 540) (f32.const 0.0))
+        (f32.store (i32.const 544) (f32.const 10.0))
+        (f32.store (i32.const 548) (f32.const 10.0))
+        (i32.store (i32.const 552) (i32x4.extract_lane 2 (local.get $v)))
+        ;; Request SCENE_GPU | SCENE_GPU_PALETTE with 4096 + 64 B uniform+palette slab.
+        (i32.store (i32.const 332) (i32.const 768))
+        (i32.store (i32.const 376) (i32.const 1024))
+        (i32.store (i32.const 380) (i32.const 4160))
+        "#,
+        "",
+    );
+    let mut game = run(&code)?;
+    let frame = game.step(&[0; 128], 16.0, |_| vec![])?;
+    assert_eq!(frame.uniforms.len(), 4160);
+    assert!(matches!(
+        frame.hud.as_slice(),
+        [Hud::Clip { xywh }, Hud::Rect { color: 33, .. }] if *xywh == [4.0, 8.0, 100.0, 50.0]
+    ));
+    Ok(())
+}
+
+#[test]
 fn rejects_capabilities_and_unbounded_resources() {
     for (wat, detail) in [
         (r#"(import "host" "f" (func))"#, "imports"),

@@ -13,6 +13,11 @@ const MESH: VertexBufferLayout<'static> = VertexBufferLayout {
     step_mode: VertexStepMode::Vertex,
     attributes: &vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Unorm8x4],
 };
+const SKINNED_MESH: VertexBufferLayout<'static> = VertexBufferLayout {
+    array_stride: 44,
+    step_mode: VertexStepMode::Vertex,
+    attributes: &vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Unorm8x4],
+};
 const DRAW: VertexBufferLayout<'static> = VertexBufferLayout {
     array_stride: 80,
     step_mode: VertexStepMode::Instance,
@@ -90,10 +95,12 @@ impl Pipelines {
         use PrimitiveTopology::*;
         Self {
             sky: build("sky", &[], TriangleList, false, false, false),
-            meshes: (0..if with_depth { 6 } else { 0 })
+            meshes: (0..if with_depth { 12 } else { 0 })
                 .map(|i| {
-                    let topology = if i % 3 == 2 { LineList } else { TriangleList };
-                    build("mesh", &[MESH, DRAW], topology, i % 3 == 0, true, i >= 3)
+                    let layout = if i >= 6 { SKINNED_MESH } else { MESH };
+                    let j = i % 6;
+                    let topology = if j % 3 == 2 { LineList } else { TriangleList };
+                    build("mesh", &[layout, DRAW], topology, j % 3 == 0, true, j >= 3)
                 })
                 .collect(),
             text: build("text", &[QUAD], TriangleStrip, false, false, true),

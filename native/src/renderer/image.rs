@@ -46,6 +46,7 @@ impl MipScratch {
 
 pub(super) struct Image {
     pub texture: Texture,
+    pub view: TextureView,
     pub group: BindGroup,
     pub flags: u32,
 }
@@ -132,6 +133,7 @@ impl Image {
         });
         Self {
             texture,
+            view,
             group,
             flags,
         }

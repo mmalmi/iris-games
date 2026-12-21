@@ -127,6 +127,9 @@ impl Game {
     fn wants_pointer_lock(&self) -> bool {
         self.capture && self.frame.flags & 2 != 0
     }
+    fn wants_text_input(&self) -> bool {
+        self.frame.flags & 64 != 0
+    }
 
     fn new(
         launch: Launch,
@@ -1395,6 +1398,17 @@ fn main() -> Result<()> {
                     if matches!(
                         e,
                         Event::KeyDown {
+                            scancode: Some(Key::F8),
+                            repeat: false,
+                            ..
+                        }
+                    ) {
+                        renderer.toggle_studio();
+                        continue;
+                    }
+                    if matches!(
+                        e,
+                        Event::KeyDown {
                             scancode: Some(Key::Escape),
                             ..
                         }
@@ -1404,7 +1418,7 @@ fn main() -> Result<()> {
                     let capture_on_click = matches!(e, Event::MouseButtonDown { .. })
                         && g.wants_pointer_lock()
                         && !mouse.relative_mouse_mode(&window);
-                    if g.input.event(&e, capture_on_click) {
+                    if g.input.event(&e, capture_on_click, g.wants_text_input()) {
                         mouse.set_relative_mouse_mode(&window, true);
                     }
                 }
@@ -1579,6 +1593,7 @@ fn main() -> Result<()> {
                         window
                             .set_title(&format!("{}   ·   Shift+Tab   Game menu", started.title))?;
                         renderer.clear_game();
+                        renderer.set_shaders(started.player.shaders());
                         docked = false;
                         game = Some(started);
                     }
@@ -1689,6 +1704,13 @@ fn main() -> Result<()> {
             let result = step.and_then(|()| {
                 if !active.wants_pointer_lock() && mouse.relative_mouse_mode(&window) {
                     mouse.set_relative_mouse_mode(&window, false);
+                }
+                if !active.ui.open() && !chat.opened() {
+                    if active.wants_text_input() {
+                        text.start(&window);
+                    } else {
+                        text.stop(&window);
+                    }
                 }
                 if focused && visible && !smoke && !active.ui.open() && active.frame.flags & 16 != 0
                 {
