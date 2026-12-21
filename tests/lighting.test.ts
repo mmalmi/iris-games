@@ -25,7 +25,9 @@ test('reads optional bounded shader sections without compiling the WASM', () => 
   assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
   assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
   assert.equal(gameShaders(new Uint8Array([...wasm, ...wasm.slice(8)])), undefined)
-  assert.equal(gameShaders(pack(' '.repeat(50000))), undefined)
+  assert.ok(gameShaders(pack(body + ' '.repeat(40000))))
+  assert.equal(gameShaders(pack(body + ' '.repeat(66000))), undefined)
+  assert.equal(gameShaders(pack(body + ' '.repeat(50000), body + ' '.repeat(50000))), undefined)
   assert.equal(gameShaders(pack(body, 'fn x(){loop {}}')), undefined)
 })
 

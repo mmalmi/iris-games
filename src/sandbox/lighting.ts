@@ -11,7 +11,7 @@ export interface GameShaders {
 // Only the fixed, read-only rendering ABI is available. Bound work before
 // asking the browser to compile. WebGPU validates types, bindings and stages.
 function boundedShader(source: unknown): string {
-  if (typeof source !== 'string' || !source || source.length > 32768 || source.includes('/*')) throw Error()
+  if (typeof source !== 'string' || !source || source.length > 65536 || source.includes('/*')) throw Error()
   const code = source.replace(/\/\/[^\r\n]*/g, '')
   if (/[^\t\n\r -~]|\b(?:while|loop|enable|requires|alias|override|atomic\w*|ptr|diagnostic|iris\w*)\b|@\s*(?:compute|size|align|workgroup_size)\b/.test(code))
     throw Error()
@@ -72,7 +72,7 @@ function boundedShader(source: unknown): string {
 
 export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
   try {
-    const data = customSection(wasm, 'iris.gpu.v1', 49152)
+    const data = customSection(wasm, 'iris.gpu.v1', 98304)
     if (!data) return
     const config = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data))
     return {
