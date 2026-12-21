@@ -27,6 +27,11 @@ fn main() {
     for (vs, fs, format) in [
         ("shadow", None, TextureFormat::Rgba16Float),
         ("localShadow", None, TextureFormat::Rgba16Float),
+        (
+            "cutoutShadow",
+            Some("cutoutFragment"),
+            TextureFormat::Rgba16Float,
+        ),
         ("vertex", Some("fragment"), TextureFormat::Rgba16Float),
         (
             "fieldVertex",
@@ -44,8 +49,10 @@ fn main() {
     ] {
         let scene = vs != "screen";
         let entry = fs.unwrap_or(vs);
-        if matches!(entry, "fieldFragment" | "mirrorFragment" | "localShadow")
-            && !world_src.contains(&format!("fn {entry}("))
+        if matches!(
+            entry,
+            "fieldFragment" | "mirrorFragment" | "localShadow" | "cutoutFragment"
+        ) && !world_src.contains(&format!("fn {entry}("))
         {
             continue;
         }
@@ -68,7 +75,7 @@ fn main() {
                 module,
                 entry_point: Some(name),
                 compilation_options: Default::default(),
-                targets: &targets,
+                targets: if vs == "cutoutShadow" { &[] } else { &targets },
             }),
             primitive: Default::default(),
             depth_stencil: scene.then_some(DepthStencilState {

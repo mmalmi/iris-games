@@ -1,5 +1,6 @@
 // Fixed pass graph. Games supply WGSL and draw flags, never host code.
 import { SandboxRenderer as Original } from '../renderer.ts'
+import { DRAW_ALPHA_CUTOUT, MESH_ALPHA_CUTOUT } from '../abi.ts'
 import { RenderScale } from './scale.ts'
 
 const hdr = 'rgba16float'
@@ -78,6 +79,7 @@ class Studio {
     this.mistList = []
     this.overlayList = []
     this.shadowList = []
+    this.cutoutList = []
     this.spotList = []
     this.build()
     const white = this.texture(1, 1, format)
@@ -126,10 +128,11 @@ class Studio {
     ]
     const vertex = { module, buffers, entryPoint: 'vertex' }
     const depthStencil = { format: depthFormat, depthCompare: 'less-equal', depthWriteEnabled: true }
+    const sunDepth = { ...depthStencil, depthBias: 1, depthBiasSlopeScale: 1.55 }
     this.depth = d.createRenderPipeline({
       layout: 'auto',
       vertex: { ...vertex, entryPoint: 'shadow' },
-      depthStencil: { ...depthStencil, depthBias: 1, depthBiasSlopeScale: 1.55 },
+      depthStencil: sunDepth,
     })
     this.spot = this.shaders.localShadow && d.createRenderPipeline({
       layout: 'auto',
@@ -142,18 +145,33 @@ class Studio {
       d.createBindGroupLayout({
         entries: entries.map((item, binding) => ({ binding, visibility: pixel, ...item })),
       })
+    const material = group([{ texture: {} }, { sampler: {} }])
+    const scene = [
+      { visibility: vertexStage | pixel, buffer: {} },
+      { visibility: vertexStage, buffer: { type: 'read-only-storage' } },
+    ]
+    // The depth attachment cannot be sampled in this pass. Bind just
+    // scene, instances and the same material used by the color pass.
+    if (this.shaders.cutoutShadow) {
+      this.cutout = d.createRenderPipeline({
+        layout: d.createPipelineLayout({ bindGroupLayouts: [group(scene), material] }),
+        vertex: { ...vertex, entryPoint: 'cutoutShadow' },
+        fragment: { module, entryPoint: 'cutoutFragment', targets: [] },
+        depthStencil: sunDepth,
+      })
+      this.cutoutGroup = this.group(this.cutout, 0, { buffer: this.sceneBuffer }, { buffer: this.drawBuffer })
+    }
     const layout = d.createPipelineLayout({
       bindGroupLayouts: [
         group([
-          { visibility: vertexStage | pixel, buffer: {} },
-          { visibility: vertexStage, buffer: { type: 'read-only-storage' } },
+          ...scene,
           { texture: { sampleType: 'depth' } },
           { sampler: { type: 'comparison' } },
           { texture: {} },
           { texture: { sampleType: 'depth' } },
           { sampler: {} },
         ]),
-        group([{ texture: {} }, { sampler: {} }]),
+        material,
       ],
     })
     this.solid = d.createRenderPipeline({
@@ -442,6 +460,7 @@ class Studio {
       mist = this.mistList,
       overlays = this.overlayList,
       shadows = this.shadowList,
+      cutouts = this.cutoutList,
       spotShadows = this.spotList
     world.length =
       fields.length =
@@ -451,6 +470,7 @@ class Studio {
       mist.length =
       overlays.length =
       shadows.length =
+      cutouts.length =
       spotShadows.length =
         0
     const drawF = this.drawF,
@@ -511,8 +531,12 @@ class Studio {
         world.push(item)
       }
       if (flags & 4096) {
-        if (shadows.length && shadows[shadows.length - 1].key > key) shadowUnsorted = true
-        shadows.push(item)
+        if (this.cutout && (flags & DRAW_ALPHA_CUTOUT || mesh.flags & MESH_ALPHA_CUTOUT)) {
+          cutouts.push(item)
+        } else {
+          if (shadows.length && shadows[shadows.length - 1].key > key) shadowUnsorted = true
+          shadows.push(item)
+        }
       }
       if (flags & 8192) {
         if (spotShadows.length && spotShadows[spotShadows.length - 1].key > key) spotUnsorted = true
@@ -536,14 +560,15 @@ class Studio {
     this.device.queue.writeBuffer(this.drawBuffer, 0, this.draws, 0, count * 96)
     const encoder = this.device.createCommandEncoder()
     const fallbackGroup = this.assets.get(0).group
-    if (shadows.length || !this.shadowClear) {
+    if (shadows.length || cutouts.length || !this.shadowClear) {
       const pass = encoder.beginRenderPass({
         colorAttachments: [],
         depthStencilAttachment: zTarget(this.shadowView, 'store'),
       })
       this.batch(pass, this.depth, this.depthGroup, shadows, false, fallbackGroup)
+      if (cutouts.length) this.batch(pass, this.cutout, this.cutoutGroup, cutouts, true, fallbackGroup)
       pass.end()
-      this.shadowClear = shadows.length === 0
+      this.shadowClear = shadows.length === 0 && cutouts.length === 0
     }
     if (this.spot && (spotShadows.length || !this.spotClear)) {
       const pass = encoder.beginRenderPass({

@@ -6,6 +6,7 @@ export interface GameShaders {
   lens: string
   reflection: boolean
   localShadow: boolean
+  cutoutShadow: boolean
   field: boolean
 }
 
@@ -29,6 +30,7 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       lens: boundedShader(config.lens),
       reflection: config.reflection === true,
       localShadow: config.localShadow === true,
+      cutoutShadow: config.cutoutShadow === true,
       field: config.field === true,
     }
   } catch {

@@ -97,13 +97,14 @@ Upload meshes once (`MAX_MESHES = 4096`, ≤ 131,072 vertices / ≤ 393,216 `u32
 
 ### Optional WebGPU rendering
 
-Web players accept one optional `iris.gpu.v1` WASM custom section containing UTF-8 JSON (within the 4 MiB `game.wasm` cap): `{ world, lens, field?, reflection?, localShadow? }` with WGSL strings and optional booleans. Keep standard mesh/texture draws for WebGL and native; unsupported devices, validation errors, or device loss fall back to WebGL (**F8** toggles).
+Web players accept one optional `iris.gpu.v1` WASM custom section containing UTF-8 JSON (within the 4 MiB `game.wasm` cap): `{ world, lens, field?, reflection?, localShadow?, cutoutShadow? }` with WGSL strings and optional booleans. Keep standard mesh/texture draws for WebGL and native; unsupported devices, validation errors, or device loss fall back to WebGL (**F8** toggles).
 
 Set `SceneState.flags |= 256` and write 4-byte-aligned game uniform pointer/length (multiple of 16, ≤ 4096 B) at `SceneState` offsets `120` and `124`. The uniform buffer starts with `mat4x4f viewProj` (0) and `vec4f(camera.xyz, renderWidth)` (64); game uniforms begin at byte `80`.
 
 Extended draw flags: `256` sky, `512` reflection, `1024` omit fallback draw, `2048` force opaque, `4096` directional shadow, `8192` local shadow, `16384` field (fullscreen triangle with instance index; casts shadow via mesh). Limits: 1024 draws, 8 fields, 4M vertex/index elements/frame (including shadows), 96 MiB each for extra geometry and base images.
 
 - `world` bindings: group 0 `0..6` = scene uniforms, read-only vertex-stage storage of 96-byte draw instances (`mat4x4f model`, `vec4f tint`, `vec4u(meshId, texId, reflectionBit, pass 0/1/2)`), directional depth, comparison sampler, reflection texture, local depth, repeat sampler; group 1 = material texture + sampler. Vertex entries: `shadow`, `vertex`, optional `localShadow`; attributes `0..3` match Vertex. Fragment entries: `fragment`, `skyFragment`, `mistFragment`, optional `mirrorFragment`; fields use `fieldVertex`/`fieldFragment`. Write HDR color; depth ranges are `0.02..1` (meshes) and `0..0.02` (overlays).
+- With `cutoutShadow: true`, directional casters (4096) with mesh flag 1 or draw flag 16 use `cutoutShadow` (vertex) and `cutoutFragment` (fragment with no color outputs). Use the same positions, UVs and alpha cutoff as the visible surface. Discard gaps to leave depth untouched. Group 0 exposes only bindings 0 and 1, group 1 is the usual material. Other directional casters and older hosts use `shadow`. Local shadows are unchanged.
 - `lens` entries: `screen` + fragments `copy`, `tent`, `bright`, `lens` (fullscreen triangles; group 0 = source texture, sampler, plus bloom texture on final pass).
 - Standard render-stage WGSL is accepted (no per-stage byte cap beyond 4 MiB WASM); compute stages, extensions, atomics, and `while`/`loop` are rejected.
 

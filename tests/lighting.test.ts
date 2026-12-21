@@ -6,11 +6,11 @@ import { RenderScale } from '../src/sandbox/gpu/scale.ts'
 import { gameRenderer } from '../src/sandbox/gpu/render.js'
 
 const body = 'fn light() { for(var i=0u;i<8u;i++){let x=i;} }'
-function pack(world = body, lens = body) {
+function pack(world = body, lens = body, cutoutShadow?: boolean) {
   function leb(n: number): number[] {
     return n < 128 ? [n] : [(n & 127) | 128, ...leb(n >>> 7)]
   }
-  const bytes = Buffer.from(JSON.stringify({ world, lens, reflection: true }))
+  const bytes = Buffer.from(JSON.stringify({ world, lens, reflection: true, cutoutShadow }))
   const section = [11, ...Buffer.from('iris.gpu.v1'), ...bytes]
   return new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, ...leb(section.length), ...section])
 }
@@ -22,6 +22,8 @@ test('reads optional bounded shader sections without compiling the WASM', () => 
   assert.equal(profile.world, body)
   assert.equal(profile.reflection, true)
   assert.equal(profile.field, false)
+  assert.equal(profile.cutoutShadow, false)
+  assert.equal(gameShaders(pack(body, body, true))?.cutoutShadow, true)
   assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
   assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
   assert.equal(gameShaders(new Uint8Array([...wasm, ...wasm.slice(8)])), undefined)
@@ -131,6 +133,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     passes: 0,
     drawIndexedCalls: [] as Array<{ count: number; instances: number; firstInstance: number }>,
   }
+  const shadowDraws: Array<[string, number, number, boolean]> = []
   const fakeDevice = {
     features: new Set(['rg11b10ufloat-renderable']),
     lost: new Promise(() => {}),
@@ -141,7 +144,10 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     createShaderModule: () => ({}),
     createBindGroupLayout: () => ({}),
     createPipelineLayout: () => ({}),
-    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createRenderPipeline: ({ vertex, fragment }: { vertex: { entryPoint: string }; fragment?: { targets: unknown[] } }) => {
+      if (vertex.entryPoint === 'cutoutShadow') assert.deepEqual(fragment?.targets, [])
+      return { getBindGroupLayout: () => ({}), entry: vertex.entryPoint }
+    },
     createBuffer: ({ size }: { size: number }) => {
       stats.createBuffer++
       return { size, destroy: () => { stats.destroyBuffer++ } }
@@ -162,14 +168,16 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       return {
         beginRenderPass: () => {
           stats.passes++
+          let stage = '', textured = false
           return {
-            setPipeline() {},
-            setBindGroup() {},
+            setPipeline(p: { entry: string }) { stage = p.entry; textured = false },
+            setBindGroup(group: number) { if (group === 1) textured = true },
             setVertexBuffer() {},
             setIndexBuffer() {},
             setViewport() {},
             draw() {},
             drawIndexed(count: number, instances: number, _fi: number, _bv: number, firstInstance: number) {
+              if (stage === 'shadow' || stage === 'cutoutShadow') shadowDraws.push([stage, firstInstance, instances, textured])
               stats.drawIndexedCalls.push({ count, instances, firstInstance })
             },
             end() {},
@@ -255,7 +263,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     },
   })
   try {
-    const Cls = gameRenderer({ world: '', lens: '', reflection: true, localShadow: true, field: false })
+    const Cls = gameRenderer({ world: '', lens: '', reflection: true, localShadow: true, field: false, cutoutShadow: true })
     const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
     await renderer.ready
 
@@ -341,6 +349,30 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.equal(stats.createEncoder - enc1Before, 1, 'non-mipmapped texture update creates no extra command encoder')
     assert.ok(stats.passes < passesFrame0, 'clean empty shadow/spot/mirror passes are skipped on subsequent frames')
     assert.deepEqual(stats.drawIndexedCalls, [{ count: 12, instances: 4, firstInstance: 0 }])
+    // Texture cutouts and solid casters share one directional depth
+    // target. Adjacent cutouts still batch and stale silhouettes are cleared.
+    const cast = (flags: number[], meshFlags = 0) => {
+      shadowDraws.length = 0
+      stats.passes = 0
+      flags.forEach((value, i) => { u[i * 20 + 1] = value })
+      renderer.render({
+        stepFlags: 1, scene: { ...baseScene, uniforms: new Uint8Array(64) },
+        draws: draws.slice(0), drawsCount: flags.length,
+        meshOps: [{
+          op: MESH_OP_UPLOAD, meshId: 1, texId: 1, flags: meshFlags,
+          vertices: new ArrayBuffer(10 * VERTEX_BYTES), vertexCount: 10,
+          indices: new ArrayBuffer(12 * 4), indexCount: 12,
+        }],
+        texOps: [], hudOps: [], audioCues: [],
+      }, 640, 360, 1)
+      return stats.passes
+    }
+    const mixed = cast([4096, 4096 | 16, 4096 | 16, 16])
+    assert.deepEqual(shadowDraws, [['shadow', 0, 1, false], ['cutoutShadow', 1, 2, true]])
+    assert.equal(cast([4096], 1), mixed)
+    assert.deepEqual(shadowDraws, [['cutoutShadow', 0, 1, true]])
+    assert.equal(cast([0]), mixed)
+    assert.equal(cast([0]), mixed - 1)
     renderer.dispose()
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
