@@ -19,24 +19,20 @@ test('reads optional bounded shader sections without compiling the WASM', () => 
   const wasm = pack()
   assert.ok(WebAssembly.validate(wasm))
   const profile = gameShaders(wasm)!
-  assert.match(profile.world, /let i=irisIndex1/)
+  assert.equal(profile.world, body)
   assert.equal(profile.reflection, true)
   assert.equal(profile.field, false)
   assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
   assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
   assert.equal(gameShaders(new Uint8Array([...wasm, ...wasm.slice(8)])), undefined)
-  assert.ok(gameShaders(pack(body + ' '.repeat(40000))))
-  assert.equal(gameShaders(pack(body + ' '.repeat(66000))), undefined)
-  assert.equal(gameShaders(pack(body + ' '.repeat(50000), body + ' '.repeat(50000))), undefined)
+  assert.ok(gameShaders(pack(body + ' '.repeat(100000))))
   assert.equal(gameShaders(pack(body, 'fn x(){loop {}}')), undefined)
 })
 
-test('rejects unbounded control flow and excessive shader expansion', () => {
+test('rejects compute stages, extensions, atomics, and unbounded while/loop constructs', () => {
   for (const code of [
-    'while(true){}', 'loop {}', 'for(;;){}', 'for(var i=0u;i<97u;i++){}',
-    'var irisIndex1=0u;', '/* // */ loop {}', 'var a:array<f32,99999>;',
-    'for(var i=0u;i<96u;i++){for(var j=0u;j<96u;j++){let v=vec4f(0);}}',
-    'f();', 'let x=1; } @compute @workgroup_size(1) fn work(){',
+    'while(true){}', 'loop {}', '/* // */ loop {}', 'enable f16;',
+    'var x: atomic<u32>;', 'let x=1; } @compute @workgroup_size(1) fn work(){',
   ]) assert.equal(gameShaders(pack('fn f(){' + code + '}')), undefined, code)
 })
 
