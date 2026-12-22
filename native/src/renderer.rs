@@ -20,13 +20,17 @@ use wgpu::{self as gpu, util::DeviceExt};
 
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth24Plus;
 const TEXT_ATLAS: u32 = u32::MAX;
-const MAX_RESIDENT: u64 = 192 * 1024 * 1024;
-const MAX_DRAWS: usize = 8192;
-const MAX_ELEMENTS: u64 = 8 * 1024 * 1024;
-const MAX_TEXTURES: usize = 64;
+const MAX_RESIDENT: u64 = if cfg!(target_os = "android") {
+    512 * 1024 * 1024
+} else {
+    1024 * 1024 * 1024
+};
+const MAX_DRAWS: usize = 32768;
+const MAX_ELEMENTS: u64 = 32 * 1024 * 1024;
+const MAX_TEXTURES: usize = 512;
 // Guest sprite IDs are checked by runtime::abi and must be below this range.
 pub const PLAYER_FACE_BASE: u32 = MAX_TEXTURES as u32;
-const MAX_MESHES: usize = 4096;
+const MAX_MESHES: usize = 16384;
 const OVERLAY: u32 = 8;
 const TRANSLUCENT: u32 = 1;
 
@@ -414,11 +418,12 @@ impl Graphics {
     }
 
     fn upload(&mut self, frame: &Frame) -> Result<()> {
+        let max_dim = 4096u32.min(self.device.limits().max_texture_dimension_2d);
         for t in &frame.textures {
             ensure!(
                 (1..MAX_TEXTURES as u32).contains(&t.id)
-                    && (1..=2048).contains(&t.width)
-                    && (1..=2048).contains(&t.height)
+                    && (1..=max_dim).contains(&t.width)
+                    && (1..=max_dim).contains(&t.height)
                     && t.rgba.len() == (t.width * t.height * 4) as usize,
                 "Invalid texture upload"
             );

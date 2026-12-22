@@ -16,14 +16,17 @@ use std::{
 };
 
 const MB: usize = 1024 * 1024;
-pub(crate) const MAX_TOTAL: usize = 512 * MB;
-pub(crate) const MAX_PACK: usize = 256 * MB;
-pub(crate) const MAX_IMAGE: usize = 32 * MB;
-pub(crate) const MAX_MODULE: usize = 16 * MB;
+pub(crate) const MAX_TOTAL: u64 = 4096 * MB as u64;
+pub(crate) const MAX_PACK: usize = 1024 * MB;
+pub(crate) const MAX_IMAGE: usize = 64 * MB;
+pub(crate) const MAX_MODULE: usize = 64 * MB;
+pub(crate) const MAX_MANIFEST: usize = 64 * 1024;
+pub(crate) const MAX_ASSETS: usize = 64;
+pub(crate) const MAX_LAZY_ASSETS: usize = 512;
 
 pub(crate) fn file_limit(path: &str) -> usize {
     match path {
-        "game.json" => 4096,
+        "game.json" => MAX_MANIFEST,
         "game.wasm" => MAX_MODULE,
         name if valid_asset(name) => {
             if name.ends_with(".pak") {
@@ -75,9 +78,9 @@ pub struct Manifest {
     pub lazy_assets: Vec<String>,
 }
 impl Manifest {
-    pub(crate) fn limit(&self, path: &str) -> usize {
+    pub(crate) fn asset_limit(&self, path: &str, lazy: bool) -> usize {
         let limit = file_limit(path);
-        if path.ends_with(".pak") {
+        if path.ends_with(".pak") && !lazy {
             limit.min(usize::from(self.memory_mib) * MB)
         } else {
             limit
@@ -174,7 +177,7 @@ pub fn valid_asset(path: &str) -> bool {
 }
 
 pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
-    ensure!(bytes.len() <= 4096, "Oversized game.json");
+    ensure!(bytes.len() <= MAX_MANIFEST, "Oversized game.json");
     let info: Manifest = serde_json::from_slice(bytes).context("Expected a wasm-v1 game folder")?;
     ensure!(
         info.engine == "wasm-v1" && label(&info.title, 48) && label(&info.objective, 120),
@@ -187,7 +190,7 @@ pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
     );
     let mut seen = HashSet::new();
     ensure!(
-        info.assets.len() <= 32
+        info.assets.len() <= MAX_ASSETS
             && info
                 .assets
                 .iter()
@@ -195,7 +198,7 @@ pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
         "Invalid or duplicate asset"
     );
     ensure!(
-        info.lazy_assets.len() <= 64
+        info.lazy_assets.len() <= MAX_LAZY_ASSETS
             && info
                 .lazy_assets
                 .iter()
@@ -273,20 +276,23 @@ impl Package {
             }
             for (name, (cid, size)) in &index.files {
                 crate::haps::cid(cid)?;
+                let cap = (spec.asset_limit(name, true) as u64).min(remaining);
                 ensure!(
-                    (1..=spec.limit(name).min(remaining)).contains(size),
+                    (1..=cap).contains(&(*size as u64)),
                     "Invalid lazy asset size"
                 );
-                remaining -= size;
+                remaining -= *size as u64;
                 parts.insert(name, Sha256::digest(cid.as_bytes()));
             }
         }
+        let lazy_paths: HashSet<&str> = spec.lazy_assets.iter().map(String::as_str).collect();
         for (name, data) in &files {
+            let cap = (spec.asset_limit(name, lazy_paths.contains(name.as_str())) as u64).min(remaining);
             ensure!(
-                (1..=spec.limit(name).min(remaining)).contains(&data.len()),
+                (1..=cap).contains(&(data.len() as u64)),
                 "Empty or oversized game file"
             );
-            remaining -= data.len();
+            remaining -= data.len() as u64;
             parts.insert(name, Sha256::digest(data));
         }
         let mut digest = Sha256::new();
@@ -328,25 +334,32 @@ impl Package {
             ensure!(data.len() == size, "Game file changed while loading");
             Ok(data)
         };
-        let json = read("game.json", 4096).context("Choose a folder containing game.json")?;
+        let json = read("game.json", MAX_MANIFEST).context("Choose a folder containing game.json")?;
         let spec = manifest(&json)?;
         let lazy = if installed && !spec.lazy_assets.is_empty() && dir.try_exists(LAZY_INDEX)? {
             Some(serde_json::from_slice::<LazyManifest>(&read(
                 LAZY_INDEX,
-                32 * 1024,
+                256 * 1024,
             )?)?)
         } else {
             None
         };
         let wasm = read("game.wasm", MAX_MODULE).context("Missing or oversized game.wasm")?;
-        let mut remaining = MAX_TOTAL - json.len() - wasm.len();
+        let mut remaining = MAX_TOTAL - json.len() as u64 - wasm.len() as u64;
         let mut files = BTreeMap::from([("game.json".into(), json), ("game.wasm".into(), wasm)]);
-        let local = spec.lazy_assets.iter().filter(|_| lazy.is_none());
-        for path in spec.assets.iter().chain(local) {
-            let bytes = read(path, remaining.min(spec.limit(path)))
-                .context("Could not read the declared assets")?;
-            remaining -= bytes.len();
+        for path in &spec.assets {
+            let cap = remaining.min(spec.asset_limit(path, false) as u64) as usize;
+            let bytes = read(path, cap).context("Could not read the declared assets")?;
+            remaining -= bytes.len() as u64;
             files.insert(path.clone(), bytes);
+        }
+        if lazy.is_none() {
+            for path in &spec.lazy_assets {
+                let cap = remaining.min(spec.asset_limit(path, true) as u64) as usize;
+                let bytes = read(path, cap).context("Could not read the declared assets")?;
+                remaining -= bytes.len() as u64;
+                files.insert(path.clone(), bytes);
+            }
         }
         let mut package = Self::build(files, lazy)?;
         if package.lazy.is_some() {
@@ -410,13 +423,13 @@ impl Package {
             }
             let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
             let mut limits = image::Limits::default();
-            limits.max_image_width = Some(2048);
-            limits.max_image_height = Some(2048);
-            limits.max_alloc = Some(64 * MB as u64);
+            limits.max_image_width = Some(4096);
+            limits.max_image_height = Some(4096);
+            limits.max_alloc = Some(128 * MB as u64);
             reader.limits(limits);
             let image = reader.decode()?.into_rgba8();
             size += image.len();
-            ensure!(size <= 64 * MB, "Image budget exceeded");
+            ensure!(size <= 256 * MB, "Image budget exceeded");
             images.push(Texture {
                 id,
                 width: image.width(),
@@ -493,13 +506,14 @@ mod tests {
             ("192", 192),
             ("256", 256),
             ("512", 512),
+            ("2048", 2048),
         ] {
             let info = parse(&format!(r#","memoryMiB":{value}"#)).unwrap();
             assert_eq!(info.memory_mib, limit);
             assert_eq!(serde_json::to_value(info).unwrap()["memoryMiB"], limit);
         }
         for value in [
-            "-1", "0", "1.5", "513", "65536", r#""256""#, "false", "null",
+            "-1", "0", "1.5", "2049", "65536", r#""256""#, "false", "null",
         ] {
             assert!(
                 parse(&format!(r#","memoryMiB":{value}"#)).is_err(),
@@ -507,6 +521,37 @@ mod tests {
             );
         }
         assert!(parse(r#","memoryMib":256"#).is_err());
+    }
+
+    #[test]
+    fn lazy_pak_size_is_decoupled_from_memory_mib() {
+        let spec = manifest(
+            br#"{"engine":"wasm-v1","title":"A","objective":"B","memoryMiB":1,"assets":["assets/base.pak"],"lazyAssets":["assets/hd.pak"]}"#,
+        )
+        .unwrap();
+        assert_eq!(spec.asset_limit("assets/base.pak", false), MB);
+        assert_eq!(spec.asset_limit("assets/hd.pak", true), MAX_PACK);
+        let two_mb = vec![7u8; 2 * MB];
+        let files = BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"A","objective":"B","memoryMiB":1,"lazyAssets":["assets/hd.pak"]}"#
+                    .to_vec(),
+            ),
+            ("game.wasm".into(), vec![1]),
+            ("assets/hd.pak".into(), two_mb.clone()),
+        ]);
+        assert!(Package::from_files(files).is_ok());
+        let eager_too_big = BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"A","objective":"B","memoryMiB":1,"assets":["assets/base.pak"]}"#
+                    .to_vec(),
+            ),
+            ("game.wasm".into(), vec![1]),
+            ("assets/base.pak".into(), two_mb),
+        ]);
+        assert!(Package::from_files(eager_too_big).is_err());
     }
 
     #[test]

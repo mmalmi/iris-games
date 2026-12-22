@@ -118,7 +118,9 @@ fn memory_limits_apply_to_module_maximum_and_growth() {
     assert!(start(&guest_with_max("", "", "", 17), 1).is_err());
     assert!(start(&guest_with_max("", "", "", 8192), 512).is_ok());
     assert!(start(&guest_with_max("", "", "", 8193), 512).is_err());
-    for bad in [0, 513, u16::MAX] {
+    assert!(start(&guest_with_max("", "", "", 32768), 2048).is_ok());
+    assert!(start(&guest_with_max("", "", "", 32769), 2048).is_err());
+    for bad in [0, 2049, u16::MAX] {
         assert!(start(&guest("", "", ""), bad).is_err());
     }
     let unbounded = wat::parse_str("(module (memory 1))").unwrap();
@@ -195,7 +197,7 @@ fn untrusted_pointers_lengths_and_loops_trap() {
     assert!(format!("{err:#}").contains("fuel"), "{err:#}");
     for bad in [
         "(i32.store (i32.const 8) (i32.const -4))",
-        "(i32.store (i32.const 36) (i32.const 8193))",
+        "(i32.store (i32.const 36) (i32.const 32769))",
         "(i32.store (i32.const 44) (i32.const 1))",
         "(i32.store (i32.const 60) (i32.const -1))",
         "(i32.store (i32.const 92) (i32.const 1))",

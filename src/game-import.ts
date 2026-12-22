@@ -77,7 +77,7 @@ async function buildSandbox(map: Map<string, Uint8Array>): Promise<PreparedSandb
     if (totalBytes > sandboxLimits.total) throw Error('Game package exceeds size limit.')
   }
   for (const asset of spec.lazyAssets) {
-    const limit = sandboxFileLimit(asset, spec.memoryMiB)
+    const limit = sandboxFileLimit(asset, spec.memoryMiB, true)
     const direct = map.get(asset)
     if (direct) {
       if (!direct.byteLength || direct.byteLength > limit) {
@@ -168,7 +168,7 @@ export async function prepare(input: GameInput) {
         const lazy = new Map<string, LazyAssetSource>()
         for (const rel of spec.lazyAssets) {
           const file = byName.get(rel)
-          if (!file || file.size > sandboxFileLimit(rel, spec.memoryMiB)) throw Error('Missing or oversized file: ' + rel)
+          if (!file || file.size > sandboxFileLimit(rel, spec.memoryMiB, true)) throw Error('Missing or oversized file: ' + rel)
           lazy.set(rel, {
             size: file.size,
             digest: `local:${rel}:${file.size}:${file.lastModified}`,

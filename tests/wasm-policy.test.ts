@@ -78,7 +78,7 @@ test('memoryMiB is an optional integer cap on declared memory, including growth'
     parseSandbox(JSON.stringify({ engine: 'wasm-v1', title: 'X', objective: 'Y', memoryMiB }))
   assert.equal(parse().memoryMiB, 128)
   const memory = (...max: number[]) => fixture(gameFns, { 5: [1, 1, 1, ...max] })
-  for (const invalid of [-1, 0, 1.5, 513, '256', null, false]) {
+  for (const invalid of [-1, 0, 1.5, 2049, '256', null, false]) {
     assert.throws(() => parse(invalid), /memoryMiB/)
     assert.throws(() => checkModule(memory(1), 'game', invalid as number), /memoryMiB/)
   }
@@ -93,6 +93,8 @@ test('memoryMiB is an optional integer cap on declared memory, including growth'
   assert.throws(() => checkModule(memory(17), 'game', 1), /limit/)
   checkModule(memory(128, 64), 'game', parse(512).memoryMiB) // 8192 pages
   assert.throws(() => checkModule(memory(129, 64), 'game', 512), /limit/)
+  checkModule(memory(128, 128, 2), 'game', parse(2048).memoryMiB) // 32768 pages
+  assert.throws(() => checkModule(memory(129, 128, 2), 'game', 2048), /limit/)
   const large = memory(128, 32) // 4096 pages
   assert.throws(() => checkModule(large), /limit/)
   assert.throws(() => checkModule(large, 'game', 255), /limit/)
@@ -146,7 +148,7 @@ test('rejects unbounded, shared, 64-bit, oversized and multiple memories and uns
     assert.throws(() => checkModule(fixture(gameFns, { 5: memory }), 'game'), /bounded|limit/)
   for (const table of [
     [1, 0x70, 0, 1],
-    [1, 0x70, 1, 1, 129, 128, 1], // 16385 > 16384 limit
+    [1, 0x70, 1, 1, 129, 128, 4], // 65537 > 65536 limit
     [1, 0x6f, 1, 1, 2],
     [2, 0x70, 1, 1, 2, 0x70, 1, 1, 2],
   ])
@@ -187,7 +189,7 @@ test('rejects reference storage and instructions, GC types and excessive locals'
     fixture(gameFns, { 6: [1, ref, 0, 0xd0, ref, 0x0b] }),
     helper([1, 1, ref]),
     helper([0, 0xd0, ref, 0x1a]),
-    helper([1, 129, 16, i32]),
+    helper([1, 129, 32, i32]),
   ]) {
     assert.ok(WebAssembly.validate(bytes))
     assert.throws(() => checkModule(bytes, 'game'), /numeric|instruction|locals/)

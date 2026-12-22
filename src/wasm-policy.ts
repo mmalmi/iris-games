@@ -80,9 +80,9 @@ class Reader {
 // section ordering and index validity to WebAssembly.validate.
 function body(r: Reader) {
   let locals = 0
-  for (let n = r.uint(1024); n; n--) {
+  for (let n = r.uint(2048); n; n--) {
     locals += r.uint()
-    check(locals <= 2048, 'too many locals')
+    check(locals <= 4096, 'too many locals')
     r.numeric()
   }
   while (!r.done) {
@@ -95,7 +95,7 @@ function body(r: Reader) {
     } else if (op === 0x0c || op === 0x0d || op === 0x10 || (op >= 0x20 && op <= 0x24)) {
       r.uint() // branch, call, local or global index
     } else if (op === 0x0e) {
-      for (let n = r.uint(4096) + 1; n; n--) r.uint()
+      for (let n = r.uint(16384) + 1; n; n--) r.uint()
     } else if (op === 0x11) {
       r.uint() // call_indirect type and table
       r.uint(0)
@@ -151,12 +151,12 @@ export function checkModule(
   const exports = new Map<string, string>()
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   let sections = 0
-  const maxTypes = 4096
-  const maxFuncs = 32768
-  const maxTable = 16384
-  const maxGlobals = 1024
-  const maxData = 2048
-  const maxBody = 512 * 1024
+  const maxTypes = 16384
+  const maxFuncs = 131072
+  const maxTable = 65536
+  const maxGlobals = 4096
+  const maxData = 8192
+  const maxBody = 2 * 1024 * 1024
   while (!file.done) {
     check(++sections <= 128, 'too many sections')
     const id = file.byte()

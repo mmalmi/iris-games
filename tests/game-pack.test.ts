@@ -76,6 +76,18 @@ test('CLI checks and exports wasm-v1 sandbox projects and rejects invalid module
   const large = sandboxProject(dir)!
   assert.equal(JSON.parse(new TextDecoder().decode(large.files['game.json'])).memoryMiB, 256)
 
+  // Lazy .pak assets can exceed memoryMiB because they support byte-range streaming via host I/O.
+  const lazyPak = new Uint8Array(2 * 1024 * 1024)
+  lazyPak[0] = 7
+  writeFileSync(join(dir, 'assets/hd_tier.pak'), lazyPak)
+  writeFileSync(join(dir, 'game.wasm'), buildTestWasm({ maxPages: 16 }))
+  writeFileSync(
+    join(dir, 'game.json'),
+    JSON.stringify({ ...manifest, memoryMiB: 1, lazyAssets: ['assets/hd_tier.pak'] }),
+  )
+  const tiered = sandboxProject(dir)!
+  assert.equal(tiered.files['assets/hd_tier.pak'].byteLength, lazyPak.byteLength)
+
   writeFileSync(join(dir, 'game.wasm'), 'not wasm')
   assert.throws(() => sandboxProject(dir), /game\.wasm/)
   assert.notEqual(cli('check', dir).status, 0)

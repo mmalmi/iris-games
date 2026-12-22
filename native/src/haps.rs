@@ -1,7 +1,7 @@
 //! Read a pinned Haps package directly or through its outer catalog directory.
 //! Only a hash and byte limit ever reach the host's network reader.
 use crate::{
-    package::{MAX_TOTAL, Package, file_limit, manifest},
+    package::{MAX_ASSETS, MAX_LAZY_ASSETS, MAX_TOTAL, Package, file_limit, manifest},
     store::Reader,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,14 +15,15 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 const MB: usize = 1024 * 1024;
 const CHUNK: usize = 2 * MB;
-const JSON: usize = 16 * 1024;
+const JSON: usize = 256 * 1024;
 const PARALLEL: usize = 8;
+const MAX_FILES: usize = MAX_ASSETS + MAX_LAZY_ASSETS + 2;
 
 pub(crate) fn cid(text: &str) -> Result<Cid> {
     ensure!(
@@ -83,18 +84,18 @@ struct Entry {
 fn entries(data: &[u8]) -> Result<BTreeMap<String, (String, usize)>> {
     let manifest: Manifest = serde_json::from_slice(data)?;
     ensure!(
-        manifest.schema == "haps.files.v1" && (2..=98).contains(&manifest.files.len()),
+        manifest.schema == "haps.files.v1" && (2..=MAX_FILES).contains(&manifest.files.len()),
         "Invalid Haps file manifest"
     );
     let mut remaining = MAX_TOTAL;
     let mut entries = BTreeMap::new();
     for file in manifest.files {
-        let limit = file_limit(&file.path);
+        let limit = (file_limit(&file.path) as u64).min(remaining);
         ensure!(
-            !file.executable && (1..=limit.min(remaining)).contains(&file.size),
+            !file.executable && (1..=limit).contains(&(file.size as u64)),
             "Invalid game file"
         );
-        remaining -= file.size;
+        remaining -= file.size as u64;
         cid(&file.cid)?;
         ensure!(
             entries.insert(file.path, (file.cid, file.size)).is_none(),
@@ -209,7 +210,7 @@ pub(crate) struct Catalog<R> {
     root: Option<Cid>,
     dirs: Mutex<HashMap<Hash, Arc<OnceCell<Vec<u8>>>>>,
     ranges: Mutex<VecDeque<(Hash, Vec<u8>)>>,
-    remaining: AtomicUsize,
+    remaining: AtomicU64,
     lookups: AtomicUsize,
     slots: Semaphore,
 }
@@ -228,8 +229,8 @@ where
             root,
             dirs: Mutex::new(HashMap::new()),
             ranges: Mutex::new(VecDeque::new()),
-            remaining: AtomicUsize::new(MAX_TOTAL + 32 * MB),
-            lookups: AtomicUsize::new(4096),
+            remaining: AtomicU64::new(MAX_TOTAL + 64 * MB as u64),
+            lookups: AtomicUsize::new(32768),
             slots: Semaphore::new(PARALLEL),
         })
     }
@@ -237,7 +238,7 @@ where
     async fn read_bounded(&self, hash: Hash, limit: usize) -> Result<Vec<u8>> {
         let _permit = self.slots.acquire().await.context("Download cancelled")?;
         let avail = self.remaining.load(Ordering::Relaxed);
-        let cap = limit.min(avail);
+        let cap = (limit as u64).min(avail) as usize;
         ensure!(cap > 0, "Haps catalog too large");
         let data = (self.read)(hash, cap).await?;
         ensure!(
@@ -246,7 +247,7 @@ where
         );
         self.remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
-                r.checked_sub(data.len())
+                r.checked_sub(data.len() as u64)
             })
             .ok()
             .context("Haps catalog too large")?;
@@ -400,14 +401,14 @@ where
         let mut deferred = BTreeMap::new();
         for path in &spec.lazy_assets {
             let entry = file_entries.remove(path).context("Missing lazy asset")?;
-            ensure!(entry.1 <= spec.limit(path), "Oversized lazy asset");
+            ensure!(entry.1 <= spec.asset_limit(path, true), "Oversized lazy asset");
             deferred.insert(path.clone(), entry);
         }
         ensure!(
             file_entries.len() == spec.assets.len() + 1
                 && spec.assets.iter().all(|p| file_entries
                     .get(p)
-                    .is_some_and(|(_, len)| *len <= spec.limit(p))),
+                    .is_some_and(|(_, len)| *len <= spec.asset_limit(p, false))),
             "Game files differ from the manifest"
         );
         let results = stream::iter(file_entries)
@@ -440,7 +441,7 @@ pub(crate) mod tests {
         let file = json!({"path":"game.json", "size":2, "executable":false, "cid":hash});
         for (attr, bad) in [
             ("path", json!("../game.json")),
-            ("size", json!(4097)),
+            ("size", json!(crate::package::MAX_MANIFEST + 1)),
             ("executable", json!(true)),
             ("cid", json!("https://example.invalid")),
         ] {
@@ -463,19 +464,33 @@ pub(crate) mod tests {
     fn large_package_boundaries_include_manifest_and_module() {
         let hash = "ab".repeat(32);
         let entry = |path: &str, size: usize| json!({"path":path,"size":size,"executable":false,"cid":hash});
-        let check = |path, a, b| {
-            let files = [
-                entry("game.json", 100),
-                entry("game.wasm", 8),
-                entry(path, a),
-                entry("assets/b.pak", b),
-            ];
+        let check = |extra: &[(&str, usize)]| {
+            let mut files = vec![entry("game.json", 100), entry("game.wasm", 8)];
+            for &(path, size) in extra {
+                files.push(entry(path, size));
+            }
             entries(&serde_json::to_vec(&json!({"schema":"haps.files.v1","files":files})).unwrap())
         };
-        assert!(check("assets/a.pak", 256 * MB, 256 * MB - 108).is_ok());
-        assert!(check("assets/a.pak", 256 * MB, 256 * MB - 107).is_err());
-        assert!(check("assets/a.pak", 256 * MB + 1, 1).is_err());
-        assert!(check("assets/a.png", 32 * MB + 1, 1).is_err());
+        assert!(
+            check(&[
+                ("assets/a.pak", 1024 * MB),
+                ("assets/b.pak", 1024 * MB),
+                ("assets/c.pak", 1024 * MB),
+                ("assets/d.pak", 1024 * MB - 108),
+            ])
+            .is_ok()
+        );
+        assert!(
+            check(&[
+                ("assets/a.pak", 1024 * MB),
+                ("assets/b.pak", 1024 * MB),
+                ("assets/c.pak", 1024 * MB),
+                ("assets/d.pak", 1024 * MB - 107),
+            ])
+            .is_err()
+        );
+        assert!(check(&[("assets/a.pak", 1024 * MB + 1)]).is_err());
+        assert!(check(&[("assets/a.png", 64 * MB + 1)]).is_err());
     }
 
     #[tokio::test]

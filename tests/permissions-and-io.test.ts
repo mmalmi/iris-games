@@ -33,7 +33,7 @@ import {
   resolveHudText,
   writeIoInSlab,
 } from '../src/sandbox/abi.ts'
-import { parseSandbox } from '../src/sandbox/spec.ts'
+import { parseSandbox, sandboxLimits } from '../src/sandbox/spec.ts'
 import { readHapsManifest, getLazyAssets } from '../src/haps-files.ts'
 import { prepare } from '../src/game-import.ts'
 import {
@@ -121,7 +121,20 @@ test('spec validates lazyAssets disjoint from assets and rejects duplicates/over
     ),
   )
 
-  const tooMany = Array.from({ length: 65 }, (_, i) => `assets/p${i}.pak`)
+  const atLimit = Array.from({ length: sandboxLimits.lazyAssets }, (_, i) => `assets/p${i}.pak`)
+  assert.equal(
+    parseSandbox(
+      JSON.stringify({
+        engine: 'wasm-v1',
+        title: 'Tiered',
+        objective: 'Many lazy tiers.',
+        lazyAssets: atLimit,
+      }),
+    ).lazyAssets.length,
+    sandboxLimits.lazyAssets,
+  )
+
+  const tooMany = Array.from({ length: sandboxLimits.lazyAssets + 1 }, (_, i) => `assets/p${i}.pak`)
   assert.throws(() =>
     parseSandbox(
       JSON.stringify({

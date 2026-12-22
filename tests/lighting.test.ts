@@ -4,7 +4,9 @@ import { gameShaders } from '../src/sandbox/lighting.ts'
 import {
   DRAW_BYTES,
   MAX_GPU_LIGHTS,
+  MAX_GPU_PALETTE,
   MAX_GPU_UNIFORMS,
+  MAX_MESHES,
   MESH_OP_UPLOAD,
   MESH_SKINNED,
   SCENE_GPU,
@@ -560,13 +562,13 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       assert.ok(stages.includes('skinVertex'), 'skinned mesh runs skinVertex pipeline')
       assert.equal(paletteWriteBytes, 128, 'bone palette tail uploaded past 4096 B uniform block')
 
-      // Verify meshId === 4096 (MAX_MESHES) does not collide in sort key with aux === 1.
+      // Verify meshId === MAX_MESHES (16384) does not collide in sort key with aux === 1.
       const hiDraws = new ArrayBuffer(3 * DRAW_BYTES)
       const hu = new Uint32Array(hiDraws)
-      // draw 0: mesh 4096, mat 1, aux 0; draw 1: mesh 2, mat 1, aux 1; draw 2: mesh 4096, mat 1, aux 0
-      hu[0] = 4096; hu[2] = 0xffffffff; hu[3] = 1
+      // draw 0: mesh MAX_MESHES, mat 1, aux 0; draw 1: mesh 2, mat 1, aux 1; draw 2: mesh MAX_MESHES, mat 1, aux 0
+      hu[0] = MAX_MESHES; hu[2] = 0xffffffff; hu[3] = 1
       hu[20] = 2; hu[22] = 0xffffffff; hu[23] = 1 | (1 << 16)
-      hu[40] = 4096; hu[42] = 0xffffffff; hu[43] = 1
+      hu[40] = MAX_MESHES; hu[42] = 0xffffffff; hu[43] = 1
       stats.drawIndexedCalls.length = 0
       skinRenderer.render({
         stepFlags: 1,
@@ -575,7 +577,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
         drawsCount: 3,
         meshOps: [
           {
-            op: MESH_OP_UPLOAD, meshId: 4096, texId: 1, flags: 0,
+            op: MESH_OP_UPLOAD, meshId: MAX_MESHES, texId: 1, flags: 0,
             vertices: new ArrayBuffer(3 * VERTEX_BYTES), vertexCount: 3,
             indices: new ArrayBuffer(3 * 4), indexCount: 3,
           },
@@ -590,7 +592,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       assert.deepEqual(stats.drawIndexedCalls, [
         { count: 3, instances: 2, firstInstance: 0 },
         { count: 6, instances: 1, firstInstance: 2 },
-      ], 'meshId === 4096 sorts cleanly before aux === 1 and coalesces both instances')
+      ], 'meshId === MAX_MESHES sorts cleanly before aux === 1 and coalesces both instances')
       skinRenderer.dispose()
     } finally {
       fakeDevice.createCommandEncoder = origCreatePass
@@ -767,7 +769,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.ok(lensLayoutDesc.entries.every((e) => e.visibility === 2 /* FRAGMENT */))
 
     // 5. Render 3 frames: verify MRT pass clear, radiance pyramid passes, lights upload + zero-padding, palette at 5120.
-    const paletteBuf = createdBuffers.find((b) => b.size === 65536)!
+    const paletteBuf = createdBuffers.find((b) => b.size === MAX_GPU_PALETTE)!
     const nextDraws = new ArrayBuffer(DRAW_BYTES)
     const nu = new Uint32Array(nextDraws)
     nu[0] = 1; nu[1] = 0; nu[2] = 0xffffffff; nu[3] = 0

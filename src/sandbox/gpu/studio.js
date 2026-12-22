@@ -16,7 +16,7 @@ const hdr = 'rgba16float'
 const depthFormat = 'depth24plus'
 const format = 'rgba8unorm'
 const INV255 = 1 / 255
-const MAX_ELEMENTS = 8 * 1024 * 1024
+const MAX_ELEMENTS = 32 * 1024 * 1024
 const HALTON_X = [0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875]
 const HALTON_Y = [0, 1 / 3, 2 / 3, 1 / 9, 4 / 9, 7 / 9, 2 / 9, 5 / 9]
 
@@ -140,6 +140,8 @@ export class Studio {
       this.lightsBuffer = this.buffer(MAX_GPU_LIGHTS, GPUBufferUsage.STORAGE, this.lightsScratch.buffer, MAX_GPU_LIGHTS)
     }
     const mobile = matchMedia('(pointer: coarse)').matches
+    this.textureBudget = (mobile ? 256 : 512) * 1024 * 1024
+    this.geometryBudget = (mobile ? 256 : 512) * 1024 * 1024
     const shadowSize = mobile ? 1024 : 2048
     this.scale = RenderScale.forDisplay(mobile)
     this.shadow = this.texture(shadowSize, shadowSize, depthFormat)
@@ -768,7 +770,7 @@ export class Studio {
       old.destroy()
     }
     this.imageBytes += tex.width * tex.height * 4
-    if (this.imageBytes > 96 * 1024 * 1024) throw Error('Texture budget exceeded')
+    if (this.imageBytes > this.textureBudget) throw Error('Texture budget exceeded')
     const view = tex.createView()
     const mipSteps = mips > 1 ? this.chain(tex, this.copy) : null
     let group
@@ -881,12 +883,12 @@ export class Studio {
           : old.i && iLen > old.i.size
             ? Math.min(Math.max(iLen, old.i.size * 2), iLen * 2)
             : iLen
-      if (this.meshBytes - oldBytes + nextV + nextI > 96 * 1024 * 1024) {
+      if (this.meshBytes - oldBytes + nextV + nextI > this.geometryBudget) {
         nextV = vFit ? old.v.size : vLen
         nextI = iFit ? (old.i?.size ?? 0) : iLen
       }
       const totalBytes = this.meshBytes - oldBytes + nextV + nextI
-      if (totalBytes > 96 * 1024 * 1024) throw Error('Geometry budget exceeded')
+      if (totalBytes > this.geometryBudget) throw Error('Geometry budget exceeded')
       if (!vFit) {
         old.v.destroy()
         old.v = this.buffer(nextV, GPUBufferUsage.VERTEX, m.vertices, vLen)
@@ -905,7 +907,7 @@ export class Studio {
       old.flags = m.flags
       return
     }
-    if (this.meshBytes + vLen + iLen > 96 * 1024 * 1024) throw Error('Geometry budget exceeded')
+    if (this.meshBytes + vLen + iLen > this.geometryBudget) throw Error('Geometry budget exceeded')
     this.meshBytes += vLen + iLen
     const v = this.buffer(vLen, GPUBufferUsage.VERTEX, m.vertices, vLen)
     const i = iLen ? this.buffer(iLen, GPUBufferUsage.INDEX, m.indices, iLen) : null
@@ -1227,9 +1229,9 @@ export class Studio {
       const shadowOrder = shadowKind === 1 ? 0 : shadowKind === 2 ? 1 : 2
       // Keep identical (skinned, material, aux, meshId) draws contiguous, with
       // solid shadow casters first and cutout casters second for instanced shadow passes.
-      // Shift by 15 bits (0x8000) so id == MAX_MESHES (4096) * 4 = 0x4000 never collides with aux.
+      // Shift by 17 bits (0x20000) so id == MAX_MESHES (16384) * 4 = 0x10000 never collides with aux.
       const matKey = ((material & 0x3ff) << 10) | (aux & 0x3ff)
-      const key = (skinned ? 0x800000000 : 0) + matKey * 0x8000 + id * 4 + shadowOrder
+      const key = (skinned ? 0x2000000000 : 0) + matKey * 0x20000 + id * 4 + shadowOrder
       const item = pool[k]
       item.mesh = mesh
       item.material = material

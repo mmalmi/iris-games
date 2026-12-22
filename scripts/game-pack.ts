@@ -38,8 +38,14 @@ export function sandboxProject(dir: string) {
     'game.wasm': wasm,
   }
   let total = manifestBytes.byteLength + wasm.byteLength
-  for (const rel of [...spec.assets, ...spec.lazyAssets]) {
-    const asset = input(join(dir, rel), Math.min(sandboxFileLimit(rel, spec.memoryMiB), sandboxLimits.total - total))!
+  for (const rel of spec.assets) {
+    const asset = input(join(dir, rel), Math.min(sandboxFileLimit(rel, spec.memoryMiB, false), sandboxLimits.total - total))!
+    if (!asset.byteLength) throw Error('Empty asset: ' + rel)
+    total += asset.byteLength
+    files[rel] = asset
+  }
+  for (const rel of spec.lazyAssets) {
+    const asset = input(join(dir, rel), Math.min(sandboxFileLimit(rel, spec.memoryMiB, true), sandboxLimits.total - total))!
     if (!asset.byteLength) throw Error('Empty asset: ' + rel)
     total += asset.byteLength
     files[rel] = asset

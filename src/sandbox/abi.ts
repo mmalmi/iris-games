@@ -14,14 +14,14 @@ export const VERTEX_BYTES = 36
 export const SKINNED_VERTEX_BYTES = 44
 export const MAX_GPU_UNIFORMS = 4096
 export const MAX_GPU_LIGHTS = 1024
-export const MAX_GPU_PALETTE = 65536
+export const MAX_GPU_PALETTE = 262144
 
-export const MAX_DRAWS = 8192
-export const MAX_MESHES = 4096
-export const MAX_VERTICES_PER_MESH = 131072
-export const MAX_INDICES_PER_MESH = 393216
-export const MAX_TEXTURES = 64
-export const MAX_TEXTURE_DIM = 2048
+export const MAX_DRAWS = 32768
+export const MAX_MESHES = 16384
+export const MAX_VERTICES_PER_MESH = 262144
+export const MAX_INDICES_PER_MESH = 786432
+export const MAX_TEXTURES = 512
+export const MAX_TEXTURE_DIM = 4096
 export const MAX_AUDIO_CUES = 32
 export const MAX_PCM_FRAMES = 8192
 export const MAX_HUD_BYTES = 256 * 1024
@@ -970,7 +970,7 @@ export function readMeshOps(
   pool?: ArrayBuffer[],
 ): MeshOp[] {
   if (len === 0) return []
-  if (len > 256 * 1024) throw Error('Mesh command buffer too large')
+  if (len > 512 * 1024) throw Error('Mesh command buffer too large')
   checkSlice(view.byteLength, ptr, len, 4)
   const ops: MeshOp[] = []
   let offset = 0
@@ -1013,7 +1013,7 @@ export function readMeshOps(
     } else {
       throw Error('Unknown mesh op')
     }
-    if (ops.length > 512) throw Error('Too many mesh ops per step')
+    if (ops.length > 2048) throw Error('Too many mesh ops per step')
   }
   return ops
 }
@@ -1059,7 +1059,7 @@ export function readTexOps(
     transfer.push(rgba)
     ops.push({ texId, width, height, flags, rgba })
     offset += 16
-    if (ops.length > 16) throw Error('Too many texture ops per step')
+    if (ops.length > 64) throw Error('Too many texture ops per step')
   }
   return ops
 }

@@ -15,7 +15,7 @@ rustc game.rs --crate-type cdylib --target wasm32-unknown-unknown \
 chmod 644 stage/game.wasm
 ```
 
-For multi-file Cargo projects, pass `-C link-arg=--max-memory=<bytes>` matching `memoryMiB` (default 128 MiB), enable `opt-level = "z"` and `strip = true`, and keep `stage/game.wasm` non-executable (`0644`) and ≤ 16 MiB (deterministic SIMD128 `-C target-feature=+simd128` is supported).
+For multi-file Cargo projects, pass `-C link-arg=--max-memory=<bytes>` matching `memoryMiB` (default 128 MiB, up to 2048 MiB), enable `opt-level = "z"` and `strip = true`, and keep `stage/game.wasm` non-executable (`0644`) and ≤ 64 MiB (deterministic SIMD128 `-C target-feature=+simd128` is supported). Keep `game.wasm` and eager `assets` lean for fast startup, and place large or high-tier textures/meshes/packs in `lazyAssets` so players download only what their graphics tier and zone need.
 
 ## 2. Play locally
 

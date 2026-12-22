@@ -8,7 +8,7 @@ use crate::{
         Access, HostOptions, JoinOptions,
         voice::{MAX_VOICE_BYTES, VoicePacket},
     },
-    package::{MAX_IMAGE, MAX_MODULE, MAX_PACK, MAX_TOTAL, Package, manifest},
+    package::{MAX_IMAGE, MAX_MANIFEST, MAX_MODULE, MAX_PACK, MAX_TOTAL, Package, manifest},
     renderer::Renderer,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -146,10 +146,10 @@ unsafe extern "C" fn ig_request(
             "manifest" => {
                 let mut bytes = vec![];
                 std::fs::File::open(root.join("Import/game.json"))?
-                    .take(4097)
+                    .take((MAX_MANIFEST + 1) as u64)
                     .read_to_end(&mut bytes)?;
                 Ok(
-                    json!({"spec": manifest(&bytes)?, "total": MAX_TOTAL, "module": MAX_MODULE,
+                    json!({"spec": manifest(&bytes)?, "manifest": MAX_MANIFEST, "total": MAX_TOTAL, "module": MAX_MODULE,
                     "pack": MAX_PACK, "image": MAX_IMAGE}),
                 )
             }

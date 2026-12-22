@@ -35,7 +35,8 @@ const SINGLE_CHUNK_LIMIT = 2 * 1024 * 1024
 // Allow a tree root and a partial chunk per file plus local catalog metadata.
 export const hapsFileLimit =
   sandboxLimits.total / SINGLE_CHUNK_LIMIT + 2 * (sandboxLimits.assets + sandboxLimits.lazyAssets + 2) + 32
-const jsonLimit = 16 * 1024
+const eventJsonLimit = 16 * 1024
+const manifestJsonLimit = 256 * 1024
 const decoder = new TextDecoder('utf-8', { fatal: true })
 export type LoadProgress = {
   phase: 'discover' | 'download' | 'verify'
@@ -60,7 +61,7 @@ function content(event: unknown) {
     !record(event) ||
     event.kind !== 30078 ||
     typeof event.content !== 'string' ||
-    event.content.length > jsonLimit
+    event.content.length > eventJsonLimit
   )
     throw Error('Invalid Haps event.')
   const data: unknown = JSON.parse(event.content)
@@ -177,8 +178,8 @@ async function readHapsFileRange(
   return slice
 }
 
-export async function readHapsJson(cid: string, read: Read, signal: AbortSignal): Promise<unknown> {
-  return JSON.parse(decoder.decode(await object(parseCid(cid), jsonLimit, read, signal)))
+export async function readHapsJson(cid: string, read: Read, signal: AbortSignal, limit = manifestJsonLimit): Promise<unknown> {
+  return JSON.parse(decoder.decode(await object(parseCid(cid), limit, read, signal)))
 }
 
 export async function readHapsFiles(
@@ -327,7 +328,7 @@ export async function openHapsFolder(files: File[], signal: AbortSignal) {
   const selected = new Map(files.map((file) => [file.webkitRelativePath, file]))
   const roots = files.filter((file) => /^[^/]+\/catalog\.json$/.test(file.webkitRelativePath))
   const index = roots[0]
-  if (roots.length !== 1 || selected.size !== files.length || index.size > jsonLimit)
+  if (roots.length !== 1 || selected.size !== files.length || index.size > eventJsonLimit)
     throw Error('Invalid Haps catalog.')
   const base = index.webkitRelativePath.slice(0, -'catalog.json'.length)
   const read: Read = async (hash, limit) => {
@@ -351,8 +352,8 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
   const root = nhashDecode(name)
   if (nhashEncode(root) !== name) throw Error('Invalid Haps payload.')
   const cache = new Map<string, Promise<Uint8Array>>()
-  let remaining = sandboxLimits.total + 32 * 1024 * 1024
-  let totalLookups = 4096
+  let remaining = sandboxLimits.total + 64 * 1024 * 1024
+  let totalLookups = 32768
   async function readCatalogBlock(hash: Uint8Array, limit: number, abort: AbortSignal) {
     abort.throwIfAborted()
     if (--totalLookups < 0) throw Error('Too many Haps blocks.')

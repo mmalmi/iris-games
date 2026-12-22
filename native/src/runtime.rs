@@ -15,9 +15,13 @@ use wasmi::{
 };
 
 pub(crate) const DEFAULT_MEMORY_MIB: u16 = 128;
+pub(crate) const MAX_MEMORY_MIB: u16 = 2048;
 
 pub(crate) fn check_memory_mib(mib: u16) -> Result<()> {
-    ensure!((1..=512).contains(&mib), "Expected memoryMiB from 1 to 512");
+    ensure!(
+        (1..=MAX_MEMORY_MIB).contains(&mib),
+        "Expected memoryMiB from 1 to {MAX_MEMORY_MIB}"
+    );
     Ok(())
 }
 

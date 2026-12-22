@@ -19,7 +19,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::RwLock;
 use tokio::time::{Duration, timeout};
@@ -259,7 +259,7 @@ impl Peers {
     }
 }
 
-const BLOCK_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
+const BLOCK_CACHE_LIMIT: u64 = 2048 * 1024 * 1024;
 const BLOCK_CACHE_MAX_ITEM: usize = 4 * 1024 * 1024;
 
 fn cached_block(dir: &Path, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {
@@ -295,7 +295,7 @@ pub struct Reader {
     blocks_dir: Option<PathBuf>,
     http: reqwest::Client,
     author_mirrors: RwLock<Vec<String>>,
-    budget: AtomicUsize,
+    budget: AtomicU64,
     pub hits: AtomicUsize,
 }
 impl Reader {
@@ -335,7 +335,7 @@ impl Reader {
             http,
             author_mirrors: RwLock::new(Vec::new()),
             // One pinned read plus its catalog retry, including tree overhead.
-            budget: AtomicUsize::new(2 * (crate::package::MAX_TOTAL + 32 * 1024 * 1024)),
+            budget: AtomicU64::new(2 * (crate::package::MAX_TOTAL + 64 * 1024 * 1024)),
             hits: AtomicUsize::new(0),
         })
     }
@@ -581,11 +581,11 @@ impl Reader {
         self.mirror_from_hosts(hosts, hash, limit).await
     }
     pub async fn get(&self, hash: [u8; 32], limit: usize) -> Result<Vec<u8>> {
-        ensure!(limit <= 32 * 1024 * 1024 + 64, "Oversized block request");
+        ensure!(limit <= 64 * 1024 * 1024 + 64, "Oversized block request");
         if let Some(cached) = self.read_cached_block(hash, limit) {
             self.budget
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
-                    b.checked_sub(cached.len())
+                    b.checked_sub(cached.len() as u64)
                 })
                 .ok()
                 .context("Download budget exceeded")?;
@@ -643,7 +643,7 @@ impl Reader {
         );
         self.budget
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
-                b.checked_sub(result.len())
+                b.checked_sub(result.len() as u64)
             })
             .ok()
             .context("Download budget exceeded")?;

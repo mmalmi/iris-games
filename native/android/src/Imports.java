@@ -15,7 +15,8 @@ final class Imports {
     private final Context app;
     private final Uri folder;
     private final File stage;
-    private int remaining = 4096;
+    private static final long MAX_MANIFEST = 65536L;
+    private long remaining = MAX_MANIFEST;
     private int inspected;
 
     Imports(Context context, Uri folder) {
@@ -56,7 +57,7 @@ final class Imports {
         return app.getContentResolver().openInputStream(item);
     }
 
-    private void copy(String path, int max) throws IOException {
+    private void copy(String path, long max) throws IOException {
         File dest = new File(stage, path);
         dest.getParentFile().mkdirs();
         byte[] bytes = new byte[16384];
@@ -78,16 +79,25 @@ final class Imports {
     JSONObject install() throws Exception {
         clear(stage);
         try {
-            copy("game.json", 4096);
+            copy("game.json", MAX_MANIFEST);
             JSONObject limits = request(app, "manifest", "");
-            remaining += limits.getInt("total") - 4096;
-            copy("game.wasm", limits.getInt("module"));
+            remaining += limits.getLong("total") - MAX_MANIFEST;
+            copy("game.wasm", limits.getLong("module"));
             JSONObject spec = limits.getJSONObject("spec");
-            int pack = Math.min(limits.getInt("pack"), spec.getInt("memoryMiB") << 20);
+            long packLimit = limits.getLong("pack");
+            long imageLimit = limits.getLong("image");
+            long eagerPack = Math.min(packLimit, spec.getLong("memoryMiB") << 20);
             JSONArray assets = spec.getJSONArray("assets");
             for (int i = 0; i < assets.length(); i++) {
                 String path = assets.getString(i);
-                copy(path, path.endsWith(".pak") ? pack : limits.getInt("image"));
+                copy(path, path.endsWith(".pak") ? eagerPack : imageLimit);
+            }
+            JSONArray lazyAssets = spec.optJSONArray("lazyAssets");
+            if (lazyAssets != null) {
+                for (int i = 0; i < lazyAssets.length(); i++) {
+                    String path = lazyAssets.getString(i);
+                    copy(path, path.endsWith(".pak") ? packLimit : imageLimit);
+                }
             }
             return request(app, "import", "");
         } finally {

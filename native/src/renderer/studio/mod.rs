@@ -15,7 +15,7 @@ use wgpu::{self as gpu, util::DeviceExt};
 
 const MAX_UNIFORMS: usize = 4096;
 const MAX_LIGHTS: usize = 1024;
-const MAX_PALETTE: usize = 65536;
+const MAX_PALETTE: usize = 262144;
 const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
 const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
 const MESH_SKINNED: u32 = 1 << 5;
@@ -81,7 +81,7 @@ struct Item {
     skinned: bool,
 }
 
-/// Fast-path O(1) material bind-group table for single-texture draws (slots 0..64),
+/// Fast-path O(1) material bind-group table for single-texture draws (slots 0..512),
 /// falling back to a `HashMap` only when `aux_texture` pairs (`aux != 0`) are used.
 struct MaterialTable {
     single: Box<[Option<gpu::BindGroup>; MAX_TEXTURES]>,
@@ -915,10 +915,10 @@ impl Studio {
                 2 => 1,
                 _ => 2,
             };
-            // Shift material/aux by 15 bits so id == MAX_MESHES (4096) << 2 = 0x4000 never collides with aux.
+            // Shift material/aux by 17 bits so id == MAX_MESHES (16384) << 2 = 0x10000 never collides with aux.
             let mat_key = ((material & 0x3ff) << 10) | (aux & 0x3ff);
-            let key = (u64::from(skinned) << 35)
-                | (u64::from(mat_key) << 15)
+            let key = (u64::from(skinned) << 37)
+                | (u64::from(mat_key) << 17)
                 | (u64::from(id) << 2)
                 | shadow_order;
             let item = Item {

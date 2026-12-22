@@ -1,16 +1,18 @@
+export const MAX_MEMORY_MIB = 2048
+
 export const sandboxLimits = {
-  'game.json': 4096,
-  'game.wasm': 16 * 1024 * 1024,
-  image: 32 * 1024 * 1024,
-  pack: 256 * 1024 * 1024,
-  total: 512 * 1024 * 1024,
-  assets: 32,
-  lazyAssets: 64,
+  'game.json': 64 * 1024,
+  'game.wasm': 64 * 1024 * 1024,
+  image: 64 * 1024 * 1024,
+  pack: 1024 * 1024 * 1024,
+  total: 4096 * 1024 * 1024,
+  assets: 64,
+  lazyAssets: 512,
 } as const
 
 export function memoryLimitMiB(value: unknown = 128): number {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 512) {
-    throw Error('Expected memoryMiB to be an integer from 1 to 512.')
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MAX_MEMORY_MIB) {
+    throw Error(`Expected memoryMiB to be an integer from 1 to ${MAX_MEMORY_MIB}.`)
   }
   return value
 }
@@ -152,12 +154,14 @@ export function isSandboxAsset(path: string): boolean {
   return path.length <= 128 && assetPattern.test(path)
 }
 
-// A pack is copied into linear memory in one piece. Games can reuse that
-// allocation between slots. Images are decoded by the host instead.
-export function sandboxFileLimit(path: string, memoryMiB = 512): number {
+// Eager packs are copied into linear memory in one piece, so they stay bounded
+// by memoryMiB. Lazy packs can be streamed in byte ranges via host I/O and use
+// the full pack limit. Images are decoded by the host instead.
+export function sandboxFileLimit(path: string, memoryMiB = MAX_MEMORY_MIB, lazy = false): number {
   if (path === 'game.json' || path === 'game.wasm') return sandboxLimits[path]
   if (!isSandboxAsset(path)) return 0
-  return path.endsWith('.pak') ? Math.min(sandboxLimits.pack, memoryMiB * 1024 * 1024) : sandboxLimits.image
+  if (!path.endsWith('.pak')) return sandboxLimits.image
+  return lazy ? sandboxLimits.pack : Math.min(sandboxLimits.pack, memoryMiB * 1024 * 1024)
 }
 
 export function parseSandbox(json: string): SandboxSpec {
