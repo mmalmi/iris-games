@@ -13,6 +13,7 @@ import {
   IO_OP_SOCIAL_GRAPH,
   IO_OP_NOSTR_PROFILES,
   IO_OP_PICK_MODEL,
+  IO_OP_UPLOAD_FILE,
   IO_PERM_SOCIAL_GRAPH,
   IO_OP_STORAGE_READ,
   IO_OP_STORAGE_WRITE,
@@ -696,5 +697,135 @@ test('profile lookups are scoped to granted keys, bounded, polled and revocable'
   assert.equal(read().status, IO_STATUS_DENIED)
   profiles.close()
   assert.equal(profiles.read([key]), undefined)
+  io.dispose()
+})
+
+test('generic file upload op validates accept filters, requires fresh input, and round-trips via storage read', async () => {
+  const { MemoryStore } = await import('@hashtree/core')
+  const {
+    DEFAULT_UPLOAD_MAX_BYTES,
+    decodeUploadFileResult,
+    encodeUploadFileResult,
+    parseUploadFileRequest,
+    uploadFileToHashtree,
+  } = await import('../src/sandbox/file-upload.ts')
+
+  assert.deepEqual(parseUploadFileRequest(new Uint8Array(0)), {
+    maxBytes: DEFAULT_UPLOAD_MAX_BYTES,
+    accept: '',
+  })
+  const acceptBytes = new TextEncoder().encode('audio/*,.mp3,.flac')
+  const reqBuf = new Uint8Array(5 + acceptBytes.length)
+  new DataView(reqBuf.buffer).setUint32(0, 8 * 1024 * 1024, true)
+  reqBuf[4] = acceptBytes.length
+  reqBuf.set(acceptBytes, 5)
+  assert.deepEqual(parseUploadFileRequest(reqBuf), {
+    maxBytes: 8 * 1024 * 1024,
+    accept: 'audio/*,.mp3,.flac',
+  })
+  // Reject control chars / unsafe filter chars / wrong length
+  const badBuf = new Uint8Array(6)
+  badBuf[4] = 1
+  badBuf[5] = '<'.charCodeAt(0)
+  assert.equal(parseUploadFileRequest(badBuf), null)
+  assert.equal(parseUploadFileRequest(new Uint8Array([1, 2, 3])), null)
+
+  // Upload a real payload to mock cache + remote Blossom store and verify IO_OP_STORAGE_READ reads it back.
+  const cache = new MemoryStore()
+  const remote = new MemoryStore()
+  const sample = new Uint8Array(4096)
+  for (let i = 0; i < sample.length; i++) sample[i] = (i * 37 + 11) & 0xff
+  const uploaded = await uploadFileToHashtree(
+    sample,
+    { name: '../secret/track\x07.mp3', mime: 'audio/mpeg; charset=utf-8' },
+    { cache, remote },
+  )
+  assert.equal(uploaded.uploadedRemote, true)
+  assert.ok(uploaded.nhash.startsWith('nhash1'))
+  const decoded = decodeUploadFileResult(uploaded.payload)
+  assert.ok(decoded)
+  assert.equal(decoded.size, sample.length)
+  assert.equal(decoded.name, 'track.mp3')
+  assert.equal(decoded.mime, 'audio/mpeg')
+  assert.equal(decoded.hash.length, 32)
+  assert.ok(decoded.key.length === 32 || decoded.key.length === 33)
+
+  // Wire through SandboxHostIo: requires fresh input, validates payload, and pairs with IO_OP_STORAGE_READ.
+  // Files uploaded by the user in the current session are immediately readable without a redundant prompt,
+  // while arbitrary external hashes still require storageRead permission.
+  let uploadCalls = 0
+  let permRequests = 0
+  let lastReq: { maxBytes: number; accept: string } | undefined
+  let nextResult: Uint8Array | undefined
+  const perms = { ...DEFAULT_GAME_PERMISSIONS, storageRead: false }
+  const io = new SandboxHostIo({
+    gameId: 'uploader',
+    eagerAssetCount: 0,
+    eagerBytes: 0,
+    lazyAssetPaths: [],
+    extraStorage: new MemoryGameExtraStorage(128),
+    getPermissions: () => perms,
+    requestPermission: async () => {
+      permRequests++
+      return false
+    },
+    deliverAsset: async () => false,
+    uploadFile: async (req) => {
+      uploadCalls++
+      lastReq = req
+      return nextResult
+    },
+    externalRead: async (hash) => {
+      const hit = await cache.get(hash) ?? await remote.get(hash)
+      if (!hit) throw Error('missing')
+      return hit
+    },
+  })
+  const sendUpload = async (fresh: boolean, data?: Uint8Array, cap = 8192) => {
+    io.handleIoOut(encodeIoRequest(51, IO_OP_UPLOAD_FILE, data), fresh)
+    await flush()
+    return decodeIoIn(io.drainIoIn(cap)!)[0]
+  }
+  assert.equal((await sendUpload(false, reqBuf)).status, IO_STATUS_DENIED)
+  assert.equal((await sendUpload(true, badBuf)).status, IO_STATUS_INVALID)
+  assert.equal(uploadCalls, 0)
+  assert.equal((await sendUpload(true, reqBuf)).status, IO_STATUS_DENIED)
+  assert.equal(uploadCalls, 1)
+  assert.deepEqual(lastReq, { maxBytes: 8 * 1024 * 1024, accept: 'audio/*,.mp3,.flac' })
+
+  nextResult = encodeUploadFileResult({
+    hash: decoded.hash,
+    key: decoded.key,
+    size: decoded.size,
+    name: decoded.name,
+    mime: decoded.mime,
+  })
+  const okRes = await sendUpload(true, reqBuf)
+  assert.equal(okRes.status, IO_STATUS_OK)
+  assert.deepEqual(okRes.payload, nextResult)
+
+  // Read back slice [512..1536) via IO_OP_STORAGE_READ using the returned (hash, key): zero extra prompt!
+  const readReq = new Uint8Array(32 + decoded.key.length + 8)
+  readReq.set(decoded.hash, 0)
+  readReq.set(decoded.key, 32)
+  new DataView(readReq.buffer).setUint32(32 + decoded.key.length, 512, true)
+  new DataView(readReq.buffer).setUint32(32 + decoded.key.length + 4, 1024, true)
+  io.handleIoOut(encodeIoRequest(52, IO_OP_STORAGE_READ, readReq))
+  await flush()
+  const readRes = decodeIoIn(io.drainIoIn(8192)!)[0]
+  assert.equal(readRes.status, IO_STATUS_OK)
+  assert.equal(permRequests, 0)
+  assert.deepEqual(readRes.payload, sample.subarray(512, 1536))
+
+  // An unrelated external hash still requires explicit storageRead permission.
+  const otherReq = new Uint8Array(72)
+  otherReq.fill(0xab, 0, 32)
+  new DataView(otherReq.buffer).setUint32(64, 0, true)
+  new DataView(otherReq.buffer).setUint32(68, 64, true)
+  io.handleIoOut(encodeIoRequest(53, IO_OP_STORAGE_READ, otherReq))
+  await flush()
+  const otherRes = decodeIoIn(io.drainIoIn(8192)!)[0]
+  assert.equal(otherRes.status, IO_STATUS_DENIED)
+  assert.equal(permRequests, 1)
   io.dispose()
 })

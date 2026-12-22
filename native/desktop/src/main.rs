@@ -1415,6 +1415,27 @@ fn main() -> Result<()> {
                     ) {
                         mouse.set_relative_mouse_mode(&window, false);
                     }
+                    if g.wants_text_input()
+                        && let Event::KeyDown {
+                            scancode: Some(Key::V),
+                            keymod,
+                            repeat: false,
+                            ..
+                        } = e
+                        && keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD)
+                    {
+                        if let Ok(text) = video.clipboard().clipboard_text() {
+                            let clean: String = text
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(512)
+                                .collect();
+                            if !clean.is_empty() {
+                                g.input.push_text(&clean);
+                            }
+                        }
+                        continue;
+                    }
                     let capture_on_click = matches!(e, Event::MouseButtonDown { .. })
                         && g.wants_pointer_lock()
                         && !mouse.relative_mouse_mode(&window);

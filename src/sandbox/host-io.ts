@@ -8,6 +8,7 @@ import {
   IO_PERM_SOCIAL_GRAPH,
   IO_OP_NOSTR_PROFILES,
   IO_OP_PICK_MODEL,
+  IO_OP_UPLOAD_FILE,
   IO_OP_RETAIN,
   IO_OP_RELEASE,
   IO_OP_RESOLVE,
@@ -33,6 +34,7 @@ import {
   type GameExtraStorage,
 } from './game-storage.ts'
 import { permissionMask, type GamePermissions, type PermissionKind } from './permissions.ts'
+import { parseUploadFileRequest, type UploadFileRequest } from './file-upload.ts'
 
 export type ExternalBlobReader = (hash: Uint8Array, limit: number, signal: AbortSignal) => Promise<Uint8Array>
 
@@ -57,6 +59,7 @@ export interface SandboxHostIoOptions {
   requestPermission: (kind: PermissionKind) => Promise<boolean>
   deliverAsset: (slot: number, bytes: Uint8Array) => Promise<boolean>
   pickModel?: () => Promise<Uint8Array | undefined>
+  uploadFile?: (req: UploadFileRequest) => Promise<Uint8Array | undefined>
   nostrProfiles?: (keys: string[]) => Uint8Array | undefined
   socialGraph?: (legacy: boolean, start: boolean) => Promise<Uint8Array | undefined>
   externalRead?: ExternalBlobReader
@@ -106,6 +109,7 @@ export class SandboxHostIo {
   private readonly storage: GameExtraStorage
   private readonly responses: IoResponse[] = []
   private readonly loadedLazySlots = new Set<number>()
+  private readonly uploadedHashes = new Set<string>()
   private readonly abort = new AbortController()
   private inFlight = 0
   private graphEpoch = 0
@@ -181,7 +185,10 @@ export class SandboxHostIo {
   drainIoIn(maxBytes: number): ArrayBuffer | undefined {
     if (this.responses.length === 0 || maxBytes < 12) return undefined
     for (const response of this.responses) {
-      if (response.op === IO_OP_PICK_MODEL && (response.payload?.length ?? 0) + 12 > maxBytes) {
+      if (
+        (response.op === IO_OP_PICK_MODEL || response.op === IO_OP_UPLOAD_FILE) &&
+        (response.payload?.length ?? 0) + 12 > maxBytes
+      ) {
         response.status = IO_STATUS_QUOTA
         delete response.payload
       }
@@ -211,6 +218,17 @@ export class SandboxHostIo {
           continue
         }
         if (!freshInput || !this.opts.pickModel) {
+          this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+          continue
+        }
+        freshInput = false
+      } else if (req.op === IO_OP_UPLOAD_FILE) {
+        const { reqId, op } = req
+        if (req.flags || !parseUploadFileRequest(req.payload)) {
+          this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+          continue
+        }
+        if (!freshInput || !this.opts.uploadFile) {
           this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
           continue
         }
@@ -257,6 +275,15 @@ export class SandboxHostIo {
         const payload = await this.opts.pickModel?.()
         if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
         if (payload.length > MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
+        this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
+      } else if (req.op === IO_OP_UPLOAD_FILE) {
+        const { reqId, op } = req
+        const parsed = parseUploadFileRequest(req.payload)
+        if (!parsed) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        const payload = await this.opts.uploadFile?.(parsed)
+        if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+        if (payload.length > MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
+        if (payload.length >= 32) this.uploadedHashes.add(hexKey32(payload, 0))
         this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
       } else if (req.op === IO_OP_NOSTR_PROFILES) {
         const { reqId, op } = req
@@ -384,23 +411,28 @@ export class SandboxHostIo {
   }
 
   private async handleStorageRead(req: IoRequest): Promise<void> {
-    if (req.payload.byteLength !== 72) {
+    if (req.payload.byteLength !== 72 && req.payload.byteLength !== 73) {
       this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
       return
     }
-    const allowed = await this.ensurePermission('storageRead')
-    if (this.disposed) return
-    if (!allowed) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_DENIED, op: req.op })
-      return
-    }
+    const keyLen = req.payload.byteLength - 40
     const hash = req.payload.slice(0, 32)
-    const key = req.payload.slice(32, 64)
-    const view = new DataView(req.payload.buffer, req.payload.byteOffset + 64, 8)
+    const key = req.payload.slice(32, 32 + keyLen)
+    const view = new DataView(req.payload.buffer, req.payload.byteOffset + 32 + keyLen, 8)
     const offset = view.getUint32(0, true)
     const len = view.getUint32(4, true)
     if (len === 0 || len > MAX_IO_PAYLOAD) {
       this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      return
+    }
+    if (keyLen === 33 && !allZero(key) && key[0] !== 1 && key[0] !== 2) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      return
+    }
+    const allowed = this.uploadedHashes.has(hexKey32(hash, 0)) || await this.ensurePermission('storageRead')
+    if (this.disposed) return
+    if (!allowed) {
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_DENIED, op: req.op })
       return
     }
 
@@ -425,25 +457,25 @@ export class SandboxHostIo {
     const readBlock = this.opts.externalRead
     // Support both raw single-block blobs and chunked tree files via bounded verified reads.
     let data: Uint8Array | null = null
-    if (hasKey) {
-      let lookups = 16
-      const readonly = async (): Promise<never> => {
-        throw Error('Read-only storage.')
-      }
-      const tree = new HashTree({
-        store: {
-          has: readonly,
-          put: readonly,
-          delete: readonly,
-          async get(blockHash) {
-            sig.throwIfAborted()
-            if (--lookups < 0) throw Error('Too many blocks.')
-            const raw = await readBlock(blockHash, SINGLE_BLOCK_LIMIT + 64, sig)
-            if (!hashEquals(await sha256(raw), blockHash)) throw Error('Corrupt block.')
-            return raw
-          },
+    let lookups = 16
+    const readonly = async (): Promise<never> => {
+      throw Error('Read-only storage.')
+    }
+    const tree = new HashTree({
+      store: {
+        has: readonly,
+        put: readonly,
+        delete: readonly,
+        async get(blockHash) {
+          sig.throwIfAborted()
+          if (--lookups < 0) throw Error('Too many blocks.')
+          const raw = await readBlock(blockHash, SINGLE_BLOCK_LIMIT + 64, sig)
+          if (!hashEquals(await sha256(raw), blockHash)) throw Error('Corrupt block.')
+          return raw
         },
-      })
+      },
+    })
+    if (hasKey) {
       try {
         data = await tree.readFileRange({ hash, key }, offset, offset + len)
       } catch {
@@ -453,9 +485,13 @@ export class SandboxHostIo {
         data = offset < plain.byteLength ? plain.slice(offset, Math.min(plain.byteLength, offset + len)) : new Uint8Array(0)
       }
     } else {
-      const raw = await readBlock(hash, SINGLE_BLOCK_LIMIT, sig)
-      if (!hashEquals(await sha256(raw), hash)) throw Error('Corrupt block.')
-      data = offset < raw.byteLength ? raw.slice(offset, Math.min(raw.byteLength, offset + len)) : new Uint8Array(0)
+      try {
+        data = await tree.readFileRange({ hash }, offset, offset + len)
+      } catch {
+        const raw = await readBlock(hash, SINGLE_BLOCK_LIMIT, sig)
+        if (!hashEquals(await sha256(raw), hash)) throw Error('Corrupt block.')
+        data = offset < raw.byteLength ? raw.slice(offset, Math.min(raw.byteLength, offset + len)) : new Uint8Array(0)
+      }
     }
 
     if (this.disposed) return

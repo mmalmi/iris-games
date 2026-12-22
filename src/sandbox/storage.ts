@@ -176,8 +176,10 @@ export class IdbStore implements Store {
   }
 }
 
+export type BlossomEventSigner = Pick<SaveSigner, 'pubkey' | 'signEvent'>
+
 export function createBlossomAdapter(
-  signer?: SaveSigner,
+  signer?: BlossomEventSigner,
   servers: readonly BlossomServerEntry[] = BLOSSOM_SERVERS,
   onUploadProgress?: (serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void,
 ): BlossomStore {
@@ -211,7 +213,7 @@ export function createBlossomAdapter(
  * secondary servers finish in the background and reads delegate to the combined BlossomStore.
  */
 function createNonBlockingMultiWriteStore(
-  signer: SaveSigner | undefined,
+  signer: BlossomEventSigner | undefined,
   servers: readonly BlossomServerEntry[],
   onUploadProgress?: (serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void,
 ): Store {
@@ -259,7 +261,7 @@ function createNonBlockingMultiWriteStore(
 }
 
 export async function createBlossomAdapterForUser(
-  signer?: SaveSigner,
+  signer?: BlossomEventSigner,
   options?: {
     pubkey?: string
     signal?: AbortSignal

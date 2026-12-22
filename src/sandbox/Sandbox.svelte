@@ -72,6 +72,7 @@
     type StoredHostSession,
   } from './host-session'
   import { SandboxHostIo, type HostIoStats } from './host-io'
+  import type { UploadFileRequest } from './file-upload'
   import {
     DEFAULT_GAME_STORAGE_QUOTA_BYTES,
     DEFAULT_GAME_PERMISSIONS,
@@ -118,6 +119,7 @@
     INPUT_HUD_PEER_TOKENS,
     INPUT_SKIP_RENDER,
     INPUT_TEXT_INPUT,
+    INPUT_UPLOAD_FILE,
     INPUT_TEX_INDEXED,
     INPUT_MULTIPLAYER_MENU,
     KEY_HI,
@@ -522,9 +524,32 @@
     pause(false)
   }
   function pickModel(): Promise<Uint8Array | undefined> {
-    if (pickResolve || paused || minimized || anyModalOpen || !document.hasFocus()) return Promise.resolve(undefined)
+    if (pickResolve || uploadResolve || paused || minimized || anyModalOpen || !document.hasFocus()) return Promise.resolve(undefined)
     pause(true)
     return new Promise(resolve => { pickResolve = resolve })
+  }
+  let uploadResolve: ((payload?: Uint8Array) => void) | undefined
+  let uploadRequest: UploadFileRequest | undefined
+  function finishUpload(payload?: Uint8Array) {
+    if (!uploadResolve) return
+    uploadResolve(payload)
+    uploadResolve = undefined
+    uploadRequest = undefined
+    pause(false)
+  }
+  function uploadFile(req: UploadFileRequest): Promise<Uint8Array | undefined> {
+    if (uploadResolve || pickResolve || paused || minimized || anyModalOpen || !document.hasFocus()) return Promise.resolve(undefined)
+    uploadRequest = req
+    pause(true)
+    return new Promise(resolve => { uploadResolve = resolve })
+  }
+  async function resolveUploadSigner() {
+    if (!account) return undefined
+    try {
+      return await saveSigner()
+    } catch {
+      return undefined
+    }
   }
   let extraUsedBytes = 0
   let extraQuotaBytes = DEFAULT_GAME_STORAGE_QUOTA_BYTES
@@ -1713,6 +1738,7 @@
     unsubGamePermissions()
     clearGraph()
     pickResolve?.()
+    uploadResolve?.()
     hostIo?.dispose()
     hostIo = undefined
     while (promptQueue.length > 0) promptQueue.shift()?.resolve(false)
@@ -3525,7 +3551,7 @@
   }
 
   function onKeyDown(e: KeyboardEvent) {
-    if (minimized || pickResolve) return
+    if (minimized || pickResolve || uploadResolve) return
     reconcileModifiers(e)
     voiceEngine?.unlock()
     if (e.code === 'CapsLock') {
@@ -3665,6 +3691,7 @@
         e.preventDefault()
         return
       }
+      if (e.ctrlKey || e.metaKey) return
       if (isImeTarget) return
     }
     // Leave game bindings and text input in pointer-lock games' menus alone.
@@ -3696,6 +3723,19 @@
         e.preventDefault()
       }
     }
+  }
+
+  function onPaste(e: ClipboardEvent) {
+    if (minimized || paused || anyModalOpen || pickResolve || uploadResolve || !wantsTextInput) return
+    const isImeTarget = imeInput !== undefined && e.target === imeInput
+    if (!isImeTarget && (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) return
+    const raw = e.clipboardData?.getData('text')
+    if (!raw) return
+    const clean = raw.replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ').trim()
+    if (!clean) return
+    const avail = Math.max(0, 512 - textInputQueue.length)
+    if (avail > 0) textInputQueue += clean.slice(0, avail)
+    e.preventDefault()
   }
 
   function onKeyUp(e: KeyboardEvent) {
@@ -4065,6 +4105,7 @@
           lazyAssets: bundle.lazyAssets,
           getPermissions: permissionsNow,
           pickModel,
+          uploadFile,
           nostrProfiles: keys => snapshot?.viewer === effectiveViewer ? snapshot.profiles.read(keys) : undefined,
           socialGraph: async (legacy, start) => {
             const viewer = effectiveViewer
@@ -4198,6 +4239,7 @@
               INPUT_TEX_INDEXED |
               INPUT_HUD_CLIP |
               INPUT_TEXT_INPUT |
+              INPUT_UPLOAD_FILE |
               (document.visibilityState === 'hidden' ? INPUT_SKIP_RENDER : 0)
             inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
             inputPacket.keysHi = blocked ? 0 : keysHi
@@ -4437,6 +4479,7 @@
     }
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('paste', onPaste)
     window.addEventListener('pointerdown', onGestureUnlock, { capture: true, passive: true })
     window.addEventListener('touchstart', onGestureUnlock, { capture: true, passive: true })
     window.addEventListener('blur', onBlur)
@@ -4477,6 +4520,7 @@
       void syncEscapeKeyboardLock(false)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('paste', onPaste)
       window.removeEventListener('pointerdown', onGestureUnlock, { capture: true })
       window.removeEventListener('touchstart', onGestureUnlock, { capture: true })
       window.removeEventListener('blur', onBlur)
@@ -6041,6 +6085,18 @@
     <Items game={bundle.spec.title} finish={finishPick}/>
   {:catch}
     <dialog open><button onclick={() => finishPick()}>Item catalog unavailable · Return to game</button></dialog>
+  {/await}
+{/if}
+{#if uploadResolve && uploadRequest}
+  {#await import('./UploadFile.svelte') then { default: UploadFile }}
+    <UploadFile
+      game={bundle.spec.title}
+      request={uploadRequest}
+      resolveSigner={resolveUploadSigner}
+      finish={finishUpload}
+    />
+  {:catch}
+    <dialog open><button onclick={() => finishUpload()}>File upload unavailable · Return to game</button></dialog>
   {/await}
 {/if}
 <PermissionsModal

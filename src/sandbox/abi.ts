@@ -38,6 +38,7 @@ export const IO_OP_RESOLVE = 8
 export const IO_OP_SOCIAL_GRAPH = 9
 export const IO_OP_PICK_MODEL = 10
 export const IO_OP_NOSTR_PROFILES = 11
+export const IO_OP_UPLOAD_FILE = 12
 
 export const IO_STATUS_OK = 0
 export const IO_STATUS_NOT_FOUND = 1
@@ -107,6 +108,7 @@ export const INPUT_PICK_MODEL = 1 << 9
 export const INPUT_UNIX_SECONDS = 1 << 11
 export const INPUT_HUD_CLIP = 1 << 12
 export const INPUT_TEXT_INPUT = 1 << 13
+export const INPUT_UPLOAD_FILE = 1 << 14
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9

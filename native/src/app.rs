@@ -37,6 +37,7 @@ const IO_OP_RELEASE: u16 = 7;
 const IO_OP_RESOLVE: u16 = 8;
 const IO_OP_SOCIAL_GRAPH: u16 = 9;
 const IO_OP_NOSTR_PROFILES: u16 = 11;
+const IO_OP_UPLOAD_FILE: u16 = 12;
 
 const IO_STATUS_OK: u16 = 0;
 const IO_STATUS_NOT_FOUND: u16 = 1;
@@ -600,6 +601,9 @@ impl Player {
                 continue;
             }
             match op {
+                IO_OP_UPLOAD_FILE => {
+                    push_io_response(&mut responses, cap, req_id, IO_STATUS_DENIED, op, &[]);
+                }
                 IO_OP_NOSTR_PROFILES => {
                     let (status, data) = if flags != [0, 0] || !(32..=512).contains(&len) || len % 32 != 0 {
                         (IO_STATUS_INVALID, Vec::new())
@@ -748,7 +752,7 @@ impl Player {
                         hash.as_ref().map_or(&[][..], |v| v.as_slice()));
                 }
                 IO_OP_STORAGE_READ => {
-                    if payload.len() != 72 {
+                    if payload.len() != 72 && payload.len() != 73 {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
                         continue;
                     }
@@ -756,9 +760,10 @@ impl Player {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_DENIED, op, &[]);
                         continue;
                     }
+                    let key_end = payload.len() - 8;
                     let hash: [u8; 32] = payload[0..32].try_into().unwrap();
-                    let start = u32::from_le_bytes(payload[64..68].try_into().unwrap()) as usize;
-                    let read_len = u32::from_le_bytes(payload[68..72].try_into().unwrap()) as usize;
+                    let start = u32::from_le_bytes(payload[key_end..key_end + 4].try_into().unwrap()) as usize;
+                    let read_len = u32::from_le_bytes(payload[key_end + 4..key_end + 8].try_into().unwrap()) as usize;
                     if read_len == 0 || read_len > 240 * 1024 {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
                         continue;

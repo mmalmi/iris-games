@@ -138,8 +138,9 @@ impl Input {
     }
 
     pub fn push_text(&mut self, text: &str) {
+        const MAX_QUEUE: usize = 512;
         let bytes = text.as_bytes();
-        let avail = 32usize.saturating_sub(self.text_buf.len());
+        let avail = MAX_QUEUE.saturating_sub(self.text_buf.len());
         if avail == 0 || bytes.is_empty() {
             return;
         }
@@ -301,11 +302,14 @@ impl Input {
         bytes[56..60].copy_from_slice(&touch_move[0].to_le_bytes());
         bytes[60..64].copy_from_slice(&touch_move[1].to_le_bytes());
         bytes[80..88].copy_from_slice(&ms.to_le_bytes());
-        let text_len = self.text_buf.len().min(32);
+        let mut text_len = self.text_buf.len().min(32);
+        while text_len > 0 && core::str::from_utf8(&self.text_buf[..text_len]).is_err() {
+            text_len -= 1;
+        }
         bytes[92] = text_len as u8;
         bytes[93] = self.text_flags;
         bytes[96..96 + text_len].copy_from_slice(&self.text_buf[..text_len]);
-        self.text_buf.clear();
+        self.text_buf.drain(..text_len);
         self.text_flags = 0;
         self.pad_keys = keys;
         self.pad_buttons = buttons;
@@ -390,6 +394,20 @@ fn text_input_packs_utf8_and_control_flags_into_input_tail() {
     assert_eq!(&packet[96..100], "Åbo".as_bytes());
     let next = input.packet((320, 240), 1., (0., 16.), false, false, 1., None);
     assert_eq!(next[92], 0);
+
+    // Multi-chunk pasted string streams 32 bytes per step without splitting UTF-8 characters.
+    let pasted = "htree://nhash1qqsqmafutt4u7g4x7cyx0w0k84gs7txg54v7sygkm3aspld3h7ehhyg9ypzx8wcsnd63spv9d3scr4zst2s48mv0yl36lj2c02a6vlms607nkqysxg5";
+    input.push_text(pasted);
+    let mut collected = String::new();
+    for _ in 0..8 {
+        let p = input.packet((320, 240), 1., (0., 16.), false, false, 1., None);
+        let n = p[92] as usize;
+        if n == 0 {
+            break;
+        }
+        collected.push_str(core::str::from_utf8(&p[96..96 + n]).unwrap());
+    }
+    assert_eq!(collected, pasted);
 }
 
 #[test]
