@@ -60,6 +60,7 @@ pub(super) struct Atlas {
     ascii_pages: Vec<AsciiPage>,
     line: Vec<Glyph>,
     pub sheet: Image,
+    pub generation: u64,
     x: u32,
     y: u32,
     row: u32,
@@ -75,6 +76,7 @@ impl Atlas {
         Ok(Self {
             font: Font::from_bytes(bytes, Default::default()).map_err(anyhow::Error::msg)?,
             sheet: Image::glyph_mask(device, layout, samplers, SIDE),
+            generation: 0,
             line: Vec::new(),
             cache: HashMap::new(),
             ascii_pages: Vec::with_capacity(MAX_ASCII_PAGES),
@@ -183,6 +185,7 @@ impl Atlas {
             self.x = 0;
             self.y = 0;
             self.row = 0;
+            self.generation = self.generation.wrapping_add(1);
         }
         batch.quads.clear();
         batch.runs.clear();

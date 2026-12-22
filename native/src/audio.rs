@@ -35,11 +35,12 @@ impl Mixer {
         if frame.pcm.is_empty() || !(8000..=RATE).contains(&rate) {
             return;
         }
-        // Drop stale audio after a stall. Even the largest allowed packet, 8192
-        // frames at 8 kHz, produces at most 49152 stereo samples at output rate.
-        if self.pcm.len() > RATE as usize / 4 {
-            self.pcm.clear();
-            self.source_rate = 0;
+        // Bound latency without dropping to zero (matches pcm-worklet.js ~68 ms trim).
+        let max_queued = RATE as usize / 4;
+        let target_queued = RATE as usize * 68 / 1000;
+        if self.pcm.len() > max_queued {
+            let drop = self.pcm.len().saturating_sub(target_queued);
+            self.pcm.drain(..drop);
         }
         const INV_I16: f32 = 1.0 / 32768.0;
         const INV_RATE: f32 = 1.0 / RATE as f32;
@@ -56,7 +57,10 @@ impl Mixer {
             self.phase = 0;
             return;
         }
-        for pair in frame.pcm.as_chunks::<2>().0.iter().take(8192) {
+        let pairs = frame.pcm.as_chunks::<2>().0;
+        let count = pairs.len().min(8192);
+        self.pcm.reserve((count * RATE as usize) / rate as usize + 8);
+        for pair in &pairs[..count] {
             let current = [pair[0] as f32 * INV_I16, pair[1] as f32 * INV_I16];
             if rate != self.source_rate {
                 self.source_rate = rate;
@@ -86,16 +90,55 @@ impl Mixer {
             return;
         }
         let (frames, tail) = samples.as_chunks_mut::<2>();
-        for stereo in frames {
-            let mut out = self.pcm.pop_front().unwrap_or_default();
-            for voice in &mut self.voices {
-                if voice.remaining > 0 {
-                    let v = voice.tick();
-                    out[0] += v * voice.pan[0];
-                    out[1] += v * voice.pan[1];
+        let avail = self.pcm.len().min(frames.len());
+        if self.voices.is_empty() {
+            // Fast path: drain contiguous PCM slices directly with master gain + clamp.
+            let (head, back) = self.pcm.as_slices();
+            let first = avail.min(head.len());
+            for (dst, src) in frames[..first].iter_mut().zip(&head[..first]) {
+                dst[0] = (src[0] * 0.95).clamp(-1., 1.);
+                dst[1] = (src[1] * 0.95).clamp(-1., 1.);
+            }
+            let second = avail - first;
+            if second > 0 {
+                for (dst, src) in frames[first..avail].iter_mut().zip(&back[..second]) {
+                    dst[0] = (src[0] * 0.95).clamp(-1., 1.);
+                    dst[1] = (src[1] * 0.95).clamp(-1., 1.);
                 }
             }
-            stereo.copy_from_slice(&out.map(|x| (x * 0.95).clamp(-1., 1.)));
+            self.pcm.drain(..avail);
+            for dst in &mut frames[avail..] {
+                *dst = [0., 0.];
+            }
+            tail.fill(0.);
+            return;
+        }
+        // Copy available PCM first, zero-fill remainder, then mix each active voice block-wise.
+        {
+            let (head, back) = self.pcm.as_slices();
+            let first = avail.min(head.len());
+            frames[..first].copy_from_slice(&head[..first]);
+            let second = avail - first;
+            if second > 0 {
+                frames[first..avail].copy_from_slice(&back[..second]);
+            }
+            self.pcm.drain(..avail);
+            for dst in &mut frames[avail..] {
+                *dst = [0., 0.];
+            }
+        }
+        for voice in &mut self.voices {
+            let n = (voice.remaining as usize).min(frames.len());
+            let [pl, pr] = voice.pan;
+            for dst in &mut frames[..n] {
+                let v = voice.tick();
+                dst[0] += v * pl;
+                dst[1] += v * pr;
+            }
+        }
+        for dst in frames.iter_mut() {
+            dst[0] = (dst[0] * 0.95).clamp(-1., 1.);
+            dst[1] = (dst[1] * 0.95).clamp(-1., 1.);
         }
         tail.fill(0.);
         self.voices.retain(|voice| voice.remaining > 0);

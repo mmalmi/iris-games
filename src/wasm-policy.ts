@@ -132,7 +132,13 @@ function body(r: Reader) {
   }
 }
 
-export function checkModule(bytes: Uint8Array, role: 'game' = 'game', memoryMiB?: number): void {
+export function checkModule(
+  bytes: Uint8Array,
+  role: 'game' = 'game',
+  memoryMiB?: number,
+  options?: { skipCode?: boolean },
+): void {
+  const skipCode = Boolean(options?.skipCode)
   const maxPages = memoryLimitMiB(memoryMiB) * 16 // WebAssembly pages are 64 KiB.
   const maxBytes = sandboxLimits['game.wasm']
   check(bytes.length <= maxBytes, 'module too large')
@@ -194,8 +200,10 @@ export function checkModule(bytes: Uint8Array, role: 'game' = 'game', memoryMiB?
         r.offset()
         r.vector(maxTable, () => r.uint())
       })
-    else if (id === 10) r.vector(maxFuncs, () => body(new Reader(r.take(r.uint(maxBody)))))
-    else if (id === 11)
+    else if (id === 10) {
+      if (skipCode) r.take(r.data.length - r.pos)
+      else r.vector(maxFuncs, () => body(new Reader(r.take(r.uint(maxBody)))))
+    } else if (id === 11)
       r.vector(maxData, () => {
         if (r.uint(1) === 0) r.offset()
         r.take()
@@ -203,7 +211,7 @@ export function checkModule(bytes: Uint8Array, role: 'game' = 'game', memoryMiB?
     else check(id === 12 && r.uint() <= maxData, 'unsupported section')
     check(r.done)
   }
-  check(WebAssembly.validate(input), 'invalid module')
+  if (!skipCode) check(WebAssembly.validate(input), 'invalid module')
   for (const [name, type] of Object.entries(game))
     check(exports.get(name) === type, 'expected ' + role + ' export ' + name)
   for (const [name, type] of Object.entries(optionalGame))

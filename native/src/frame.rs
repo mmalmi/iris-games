@@ -53,7 +53,7 @@ pub struct Texture {
     pub rgba: Vec<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Hud {
     Rect {
         xywh: [f32; 4],

@@ -50,7 +50,9 @@ export class SandboxRuntime {
     this.stop()
     if (save && save.byteLength > MAX_SAVE_BYTES) throw Error('Save exceeds the 4 MiB limit.')
     this.disposed = false
-    checkModule(wasm, 'game', memoryMiB)
+    // Validate limits/exports synchronously before spawning a worker; full
+    // bytecode scanning and WebAssembly.validate run once off-thread in worker.ts.
+    checkModule(wasm, 'game', memoryMiB, { skipCode: true })
     const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
     this.worker = worker
 

@@ -70,6 +70,37 @@ const MAX_POOL_BUFFERS = 16
 const MAX_POOL_BYTES = 12 * 1024 * 1024
 const MAX_SINGLE_POOL_BUFFER = 8 * 1024 * 1024
 const bufferPool: ArrayBuffer[] = []
+const EMPTY_HUD: FramePacket['hudOps'] = []
+let lastHudLen = -1
+let lastHudBytes = new Uint8Array(0)
+
+function hudBytesEqual(bytes: Uint8Array, ptr: number, len: number): boolean {
+  if (len !== lastHudLen) return false
+  for (let i = 0; i < len; i++) {
+    if (bytes[ptr + i] !== lastHudBytes[i]) return false
+  }
+  return true
+}
+
+function saveHudBytes(bytes: Uint8Array, ptr: number, len: number) {
+  if (len > lastHudBytes.byteLength) {
+    lastHudBytes = new Uint8Array(Math.max(len, lastHudBytes.byteLength * 2))
+  }
+  if (len > 0) lastHudBytes.set(bytes.subarray(ptr, ptr + len), 0)
+  lastHudLen = len
+}
+
+async function streamBlobToGuest(blob: Blob, ptr: number, len: number) {
+  const { bytes } = memView()
+  checkSlice(bytes.byteLength, ptr, len, 1)
+  // Copy directly into guest memory in bounded pieces. A 256 MiB pack
+  // does not need another 256 MiB scratch buffer in this worker.
+  const chunk = 4 * 1024 * 1024
+  for (let offset = 0; offset < len; offset += chunk) {
+    const part = await blob.slice(offset, offset + chunk).arrayBuffer()
+    bytes.set(new Uint8Array(part), ptr + offset)
+  }
+}
 
 function memView() {
   const buf = exportsObj!.memory.buffer
@@ -84,6 +115,7 @@ function memView() {
 async function handleInit(req: InitRequest) {
   cachedMemBuf = cachedMemView = cachedMemBytes = undefined
   bufferPool.length = 0
+  lastHudLen = -1
   checkModule(req.wasm, 'game', req.memoryMiB)
   const module = new WebAssembly.Module(req.wasm as BufferSource)
   const instance = new WebAssembly.Instance(module, {})
@@ -95,15 +127,7 @@ async function handleInit(req: InitRequest) {
       const len = asset.bytes.size
       if (!len) continue
       const ptr = exportsObj.alloc_asset(len) >>> 0
-      const { bytes } = memView()
-      checkSlice(bytes.byteLength, ptr, len, 1)
-      // Copy directly into guest memory in bounded pieces. A 256 MiB pack
-      // does not need another 256 MiB scratch buffer in this worker.
-      const chunk = 4 * 1024 * 1024
-      for (let offset = 0; offset < len; offset += chunk) {
-        const part = await asset.bytes.slice(offset, offset + chunk).arrayBuffer()
-        bytes.set(new Uint8Array(part), ptr + offset)
-      }
+      await streamBlobToGuest(asset.bytes, ptr, len)
       const ok = exportsObj.load_asset(asset.slot | 0, ptr, len) | 0
       if (ok === 0) throw Error('Game rejected binary asset')
     }
@@ -133,13 +157,7 @@ async function handleDeliverAsset(req: DeliverAssetRequest) {
     return
   }
   const ptr = exportsObj.alloc_asset(len) >>> 0
-  const { bytes } = memView()
-  checkSlice(bytes.byteLength, ptr, len, 1)
-  const chunk = 4 * 1024 * 1024
-  for (let offset = 0; offset < len; offset += chunk) {
-    const part = await req.bytes.slice(offset, offset + chunk).arrayBuffer()
-    bytes.set(new Uint8Array(part), ptr + offset)
-  }
+  await streamBlobToGuest(req.bytes, ptr, len)
   const ok = (exportsObj.load_asset(req.slot | 0, ptr, len) | 0) !== 0
   post({ type: 'assetDelivered', reqId: req.reqId, ok, memoryBytes: memView().bytes.byteLength })
 }
@@ -220,7 +238,8 @@ function handleStep(req: StepRequest) {
   let scene: FramePacket['scene']
   let draws: ArrayBuffer | undefined
   let drawsCount = 0
-  let hudOps: FramePacket['hudOps'] = []
+  let hudOps: FramePacket['hudOps'] = EMPTY_HUD
+  let hudUnchanged = false
   let audioCues: FramePacket['audioCues'] = []
 
   if (stepFlags & STEP_RENDER) {
@@ -234,11 +253,18 @@ function handleStep(req: StepRequest) {
       new Uint8Array(draws, 0, byteLen).set(bytes.subarray(header.drawsPtr, header.drawsPtr + byteLen))
       transfer.push(draws)
     }
-    hudOps = readHudOps(view, bytes, header.hudPtr, header.hudLen)
+    const hudLen = header.hudLen
+    if (hudLen > 0) checkSlice(bytes.byteLength, header.hudPtr, hudLen, 4)
+    if (hudBytesEqual(bytes, header.hudPtr, hudLen)) {
+      hudUnchanged = true
+    } else {
+      hudOps = readHudOps(view, bytes, header.hudPtr, hudLen)
+      saveHudBytes(bytes, header.hudPtr, hudLen)
+    }
     audioCues = readAudioCues(view, header.audioPtr, header.audioCount)
   }
 
-  const frame: FramePacket = {
+  const frame: FramePacket & { hudUnchanged?: boolean } = {
     stepFlags,
     scene,
     draws,
@@ -246,6 +272,7 @@ function handleStep(req: StepRequest) {
     meshOps,
     texOps,
     hudOps,
+    ...(hudUnchanged ? { hudUnchanged: true } : {}),
     audioCues,
     pcm,
     pcmRate,

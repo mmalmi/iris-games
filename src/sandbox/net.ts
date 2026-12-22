@@ -5,16 +5,15 @@ import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { isHexPubkey, type SessionAccess, type SessionAdmission } from '../publisher-trust.ts'
 import { decodeJoinToken, encodeJoinToken, extractHashParam } from '../haps-address.ts'
 import {
-  NET_BROADCAST,
   NET_DATA,
   NET_JOIN,
   NET_LEAVE,
   ROLE_CLIENT,
   ROLE_HOST,
-  forEachNetOut,
   type NetInMessage,
   type NetOutMessage,
 } from './abi.ts'
+import { NetInbox, dispatchOutbox } from './net-frames.ts'
 import {
   SessionChatQueue,
   TYPE_CHAT,
@@ -161,7 +160,6 @@ export const MAX_PLAYERS = MAX_PEERS + 1
 export const MAX_MESH_PEERS = 8
 export const MAX_MESH_PLAYERS = MAX_MESH_PEERS + 1
 export const MAX_FRAG = 900
-const MAX_INBOX = 4096
 const MAX_SEEN_IDS = 8192
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
@@ -938,8 +936,7 @@ export class SandboxNet implements NetSession {
   private voiceBackground = typeof document !== 'undefined' ? document.visibilityState !== 'visible' : false
   private voicePeerIdToAddr = new Map<number, string>()
   private voicePeerAddrs = new Set<string>()
-  private inbox: NetInMessage[] = []
-  private unreliableInbox = new WeakSet<NetInMessage>()
+  private inbox = new NetInbox()
   private link?: RawLink & { peerFull?: string; tryDirect?: (targetPeerFull?: string) => void }
   private tag: Uint8Array = new Uint8Array(16)
   private timer?: ReturnType<typeof setInterval>
@@ -2219,89 +2216,26 @@ export class SandboxNet implements NetSession {
   }
 
   private pushInbox(msg: NetInMessage, reliable: boolean) {
-    if (!reliable) {
-      if (this.inbox.length >= MAX_INBOX >> 1) return
-      this.unreliableInbox.add(msg)
-      this.inbox.push(msg)
-      return
-    }
-    if (this.inbox.length >= MAX_INBOX) {
-      const dropIdx = this.inbox.findIndex((m) => this.unreliableInbox.has(m))
-      if (dropIdx >= 0) this.inbox.splice(dropIdx, 1)
-    }
-    this.inbox.push(msg)
+    this.inbox.push(msg, reliable)
   }
 
   drainInbox(maxBytes = 65_536): NetInMessage[] {
-    const n = this.inbox.length
-    if (n === 0) return []
-    let used = 0
-    let count = 0
-    for (let i = 0; i < n; i++) {
-      const len = this.inbox[i].payload?.byteLength ?? 0
-      const frame = (8 + len + 3) & ~3
-      if (count > 0 && used + frame > maxBytes) break
-      used += frame
-      count++
-    }
-    if (count === n) {
-      const out = this.inbox
-      this.inbox = []
-      return out
-    }
-    const out = this.inbox.slice(0, count)
-    this.inbox = this.inbox.slice(count)
-    return out
+    return this.inbox.drain(maxBytes)
   }
 
   sendOutbox(messages: NetOutMessage[] | ArrayBuffer) {
-    if (this.closed || !this.link) return
-    if (messages instanceof ArrayBuffer) {
-      if (messages.byteLength === 0) return
-    } else if (messages.length === 0) {
-      return
-    }
-    const now = performance.now()
-    forEachNetOut(messages, (target, reliable, channel, payload) => {
-      if (this.role === ROLE_HOST) {
-        if (target === NET_BROADCAST) {
-          if (!reliable && payload.byteLength <= MAX_FRAG) {
-            if (this.addrToPeer.size === 0) return
-            const pkt = this.wrapUnreliable(channel, payload)
-            for (const addr of this.addrToPeer.keys()) {
-              this.link!.send(addr, pkt)
-            }
-          } else {
-            for (const addr of this.addrToPeer.keys()) {
-              this.sendToAddr(addr, reliable, channel, payload, now)
-            }
-          }
-        } else {
-          const addr = this.peerToAddr.get(target)
-          if (addr) this.sendToAddr(addr, reliable, channel, payload, now)
-        }
-      } else if (this.role === ROLE_CLIENT && this.connected) {
-        this.sendToAddr(this.hostAddr, reliable, channel, payload, now)
-      }
+    dispatchOutbox(messages, {
+      closed: this.closed,
+      link: this.link,
+      codec: this.codec,
+      tag: this.tag,
+      typeUnreliable: TYPE_UNRELIABLE,
+      maxFrag: MAX_FRAG,
+      broadcast: this.role === ROLE_HOST,
+      addrToPeer: this.addrToPeer,
+      peerToAddr: this.peerToAddr,
+      clientHostAddr: this.role === ROLE_CLIENT && this.connected ? this.hostAddr : undefined,
     })
-  }
-
-  private wrapUnreliable(channel: number, payload: Uint8Array): Uint8Array {
-    const out = new Uint8Array(18 + payload.byteLength)
-    out.set(this.tag, 0)
-    out[16] = TYPE_UNRELIABLE
-    out[17] = channel & 0xff
-    out.set(payload, 18)
-    return out
-  }
-
-  private sendToAddr(addr: string, reliable: boolean, channel: number, payload: Uint8Array, now: number) {
-    if (!reliable && payload.byteLength <= MAX_FRAG) {
-      this.link?.send(addr, this.wrapUnreliable(channel, payload))
-    } else {
-      const packets = this.codec.encode(this.tag, addr, channel, payload, now)
-      for (const pkt of packets) this.link?.send(addr, pkt)
-    }
   }
 
   kickPeer(peerId: number): boolean {

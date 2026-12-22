@@ -572,12 +572,21 @@ export function writeInput(view: DataView, ptr: number, input: InputPacket) {
   view.setUint8(ptr + 92, textLen)
   view.setUint8(ptr + 93, (input.textFlags ?? 0) & 0xff)
   view.setUint16(ptr + 94, 0, true)
-  const memBytes = new Uint8Array(view.buffer, view.byteOffset + ptr + 96, 32)
   if (textLen > 0 && input.text) {
+    const memBytes = new Uint8Array(view.buffer, view.byteOffset + ptr + 96, 32)
     memBytes.set(input.text.subarray(0, textLen), 0)
     if (textLen < 32) memBytes.fill(0, textLen)
   } else {
-    memBytes.fill(0)
+    // Zero-fill 32 bytes without allocating a temporary Uint8Array view every frame.
+    const base = ptr + 96
+    view.setUint32(base, 0, true)
+    view.setUint32(base + 4, 0, true)
+    view.setUint32(base + 8, 0, true)
+    view.setUint32(base + 12, 0, true)
+    view.setUint32(base + 16, 0, true)
+    view.setUint32(base + 20, 0, true)
+    view.setUint32(base + 24, 0, true)
+    view.setUint32(base + 28, 0, true)
   }
 }
 
@@ -868,7 +877,8 @@ export function readScene(
   if (flags & SCENE_GPU) {
     const start = view.getUint32(ptr + 120, true)
     const size = view.getUint32(ptr + 124, true)
-    const maxSize = flags & SCENE_GPU_PALETTE ? MAX_GPU_UNIFORMS + MAX_GPU_PALETTE : MAX_GPU_UNIFORMS
+    const maxSize =
+      flags & SCENE_GPU_PALETTE ? MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS + MAX_GPU_PALETTE : MAX_GPU_UNIFORMS
     if (size <= maxSize && !(size % 16) && !(start % 4) && start + size <= view.byteLength) {
       if (size === 0) {
         uniforms = new Uint8Array(0)

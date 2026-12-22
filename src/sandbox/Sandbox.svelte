@@ -3233,6 +3233,25 @@
           }
         } else {
           const hiddenRecycle: ArrayBuffer[] = []
+          // Still apply mesh/texture ops while backgrounded so uploads are never lost or leaked.
+          if (renderer && (frame.meshOps.length || frame.texOps.length)) {
+            try {
+              const rec = renderer.render(
+                { ...frame, scene: undefined, draws: undefined, drawsCount: 0, hudOps: [] },
+                w,
+                h,
+                dpr,
+                hudNames,
+              )
+              if (rec.length) hiddenRecycle.push(...rec)
+            } catch (err) {
+              if (game === runtime) {
+                failure = err instanceof Error ? err.message : 'Renderer failed.'
+                game.stop()
+              }
+              return
+            }
+          }
           if (frame.draws) hiddenRecycle.push(frame.draws)
           const uBuf = frame.scene?.uniforms?.buffer
           if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) hiddenRecycle.push(uBuf)
@@ -3779,6 +3798,11 @@
     }
   }
 
+  let canvasRect: DOMRect | null = null
+  function getCanvasRect(): DOMRect {
+    return (canvasRect ??= glCanvas.getBoundingClientRect())
+  }
+
   function onMouseUp(e: MouseEvent) {
     const bit = e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : 0
     mouseHeld &= ~bit
@@ -3788,7 +3812,7 @@
     if (paused || minimized || netModalOpen || showSessionIssue) return
     reconcileModifiers(e)
     if (!pointerLocked) {
-      const rect = glCanvas.getBoundingClientRect()
+      const rect = getCanvasRect()
       mouseX = e.clientX - rect.left
       mouseY = e.clientY - rect.top
     }
@@ -3892,7 +3916,7 @@
       return
     }
     const point = result.tap ?? result.drag
-    const rect = glCanvas.getBoundingClientRect()
+    const rect = getCanvasRect()
     mouseX = point.clientX - rect.left
     mouseY = point.clientY - rect.top
     if (result.tap) {
@@ -3912,7 +3936,7 @@
     if (directPointerTouch) {
       if (paused || netModalOpen) return
       e.preventDefault()
-      const rect = glCanvas.getBoundingClientRect()
+      const rect = getCanvasRect()
       // 2-finger tap issues RMB order at the primary finger location
       if (e.touches.length >= 2 && rtsTouchId !== -1 && !rtsMoved && !rtsRmbFired) {
         clearTimeout(rtsLongTimer)
@@ -3957,7 +3981,7 @@
     if (paused || netModalOpen) return
     if (directPointerTouch) {
       e.preventDefault()
-      const rect = glCanvas.getBoundingClientRect()
+      const rect = getCanvasRect()
       for (const t of Array.from(e.changedTouches)) {
         if (t.identifier === rtsTouchId) {
           mouseX = t.clientX - rect.left
@@ -4044,6 +4068,10 @@
     const syncCanvasSize = () => {
       canvasW = glCanvas?.clientWidth || 0
       canvasH = glCanvas?.clientHeight || 0
+      canvasRect = glCanvas ? glCanvas.getBoundingClientRect() : null
+    }
+    const invalidateCanvasRect = () => {
+      canvasRect = null
     }
     syncCanvasSize()
     if (typeof ResizeObserver !== 'undefined' && glCanvas) {
@@ -4079,21 +4107,32 @@
         const assetCount = bundle.spec.assets.length
         binaryAssets = []
         let eagerBytes = bundle.wasm.byteLength
+        const texLoads: Promise<void>[] = []
+        let loadedAssets = 0
         for (let i = 0; i < assetCount; i++) {
-          loadLabel = `Loading assets (${i + 1} / ${assetCount})…`
-          loadPercent = 15 + ((i + 1) / Math.max(1, assetCount)) * 45
           const path = bundle.spec.assets[i]
           const bytes = bundle.assets.get(path)
           if (!bytes) continue
           if (bytes instanceof Blob) {
             eagerBytes += bytes.size
             binaryAssets.push({ slot: i + 1, bytes })
+            loadedAssets++
+            loadLabel = `Loading assets (${loadedAssets} / ${assetCount})…`
+            loadPercent = 15 + (loadedAssets / Math.max(1, assetCount)) * 45
           } else {
             eagerBytes += bytes.byteLength
             const mime = path.endsWith('.webp') ? 'image/webp' : 'image/png'
-            await renderer!.loadAssetTexture(i + 1, bytes, mime)
+            texLoads.push(
+              renderer!.loadAssetTexture(i + 1, bytes, mime).then(() => {
+                if (cancelled) return
+                loadedAssets++
+                loadLabel = `Loading assets (${loadedAssets} / ${assetCount})…`
+                loadPercent = 15 + (loadedAssets / Math.max(1, assetCount)) * 45
+              }),
+            )
           }
         }
+        if (texLoads.length) await Promise.all(texLoads)
         if (cancelled) return
 
         hostIo?.dispose()
@@ -4487,6 +4526,8 @@
     window.addEventListener('gamepadconnected', onGamepadConnected)
     window.addEventListener('gamepaddisconnected', onGamepadDisconnected)
     window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('resize', invalidateCanvasRect, { passive: true })
+    window.addEventListener('scroll', invalidateCanvasRect, { capture: true, passive: true })
     document.addEventListener('pointerlockchange', onPointerLockChange)
     document.addEventListener('fullscreenchange', onFullscreenChange)
     document.addEventListener('visibilitychange', onHide)
@@ -4528,6 +4569,8 @@
       window.removeEventListener('gamepadconnected', onGamepadConnected)
       window.removeEventListener('gamepaddisconnected', onGamepadDisconnected)
       window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('resize', invalidateCanvasRect)
+      window.removeEventListener('scroll', invalidateCanvasRect, { capture: true })
       document.removeEventListener('pointerlockchange', onPointerLockChange)
       document.removeEventListener('fullscreenchange', onFullscreenChange)
       document.removeEventListener('visibilitychange', onHide)

@@ -1,4 +1,3 @@
-import { appAssetPath } from '../site-links.ts'
 import {
   DRAW_ALPHA_CUTOUT,
   DRAW_BYTES,
@@ -7,10 +6,6 @@ import {
   DRAW_OVERLAY,
   DRAW_TRANSLUCENT,
   DRAW_UNLIT,
-  HUD_CLIP,
-  HUD_RECT,
-  HUD_SPRITE,
-  HUD_TEXT,
   MESH_ALPHA_CUTOUT,
   MESH_DOUBLE_SIDED,
   MESH_LINES,
@@ -25,14 +20,14 @@ import {
   TEX_NEAREST,
   TEX_REPEAT,
   VERTEX_BYTES,
-  resolveHudText,
-  type AudioCueData,
   type FramePacket,
-  type HudCommand,
   type MeshOp,
   type SceneData,
   type TexUpload,
 } from './abi.ts'
+import { HudLayer } from './hud.ts'
+
+export { SandboxAudio } from './audio.ts'
 
 type GpuMesh = {
   vao: WebGLVertexArrayObject
@@ -57,9 +52,6 @@ type GpuTex = {
   width: number
   height: number
   flags?: number
-  rawRgba?: Uint8Array
-  canvas?: HTMLCanvasElement | ImageBitmap
-  usedAsHudSprite?: boolean
 }
 
 function isScreenTexFlags(flags: number | undefined): boolean {
@@ -69,53 +61,6 @@ function isScreenTexFlags(flags: number | undefined): boolean {
 function palettesEqual(a: Uint8Array, b: Uint8Array): boolean {
   for (let i = 0; i < 1024; i++) {
     if (a[i] !== b[i]) return false
-  }
-  return true
-}
-
-function expandIndexedRgba(data: Uint8Array, width: number, height: number): Uint8ClampedArray<ArrayBuffer> {
-  const count = width * height
-  const out = new Uint8ClampedArray(count * 4)
-  for (let i = 0; i < count; i++) {
-    const p = data[1024 + i] << 2
-    const d = i << 2
-    out[d] = data[p]
-    out[d + 1] = data[p + 1]
-    out[d + 2] = data[p + 2]
-    out[d + 3] = data[p + 3]
-  }
-  return out
-}
-
-function hudCommandsEqual(a: HudCommand[], b: HudCommand[]): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i]
-    const y = b[i]
-    if (x.op !== y.op || x.x !== y.x || x.y !== y.y) return false
-    if (x.op === HUD_CLIP && y.op === HUD_CLIP) {
-      if (x.w !== y.w || x.h !== y.h) return false
-    } else if (x.op === HUD_RECT && y.op === HUD_RECT) {
-      if (x.w !== y.w || x.h !== y.h || x.rgba !== y.rgba) return false
-    } else if (x.op === HUD_TEXT && y.op === HUD_TEXT) {
-      if (x.rgba !== y.rgba || x.align !== y.align || x.flags !== y.flags || x.size !== y.size || x.text !== y.text)
-        return false
-    } else if (x.op === HUD_SPRITE && y.op === HUD_SPRITE) {
-      if (
-        x.rgba !== y.rgba ||
-        x.texId !== y.texId ||
-        x.w !== y.w ||
-        x.h !== y.h ||
-        x.u0 !== y.u0 ||
-        x.v0 !== y.v0 ||
-        x.u1 !== y.u1 ||
-        x.v1 !== y.v1
-      ) {
-        return false
-      }
-    } else {
-      return false
-    }
   }
   return true
 }
@@ -285,22 +230,6 @@ void main() {
 }`
 
 const INV255 = 1 / 255
-const cssRgbaCache = new Map<number, string>()
-
-function cssRgba(packed: number): string {
-  const key = packed >>> 0
-  let s = cssRgbaCache.get(key)
-  if (s === undefined) {
-    if (cssRgbaCache.size >= 256) cssRgbaCache.clear()
-    const r = key & 0xff
-    const g = (key >>> 8) & 0xff
-    const b = (key >>> 16) & 0xff
-    const a = ((key >>> 24) & 0xff) * INV255
-    s = `rgba(${r},${g},${b},${a.toFixed(3)})`
-    cssRgbaCache.set(key, s)
-  }
-  return s
-}
 
 function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string) {
   const vs = gl.createShader(gl.VERTEX_SHADER)!
@@ -327,223 +256,13 @@ function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string
   return prog
 }
 
-export class SandboxAudio {
-  private ctx?: AudioContext
-  private master?: GainNode
-  private tap?: MediaStreamAudioDestinationNode
-  private noiseBuf?: AudioBuffer
-  private pcmNode?: AudioWorkletNode
-  private pcmWorkletState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle'
-  private lastCue = 0
-  private pcmNextTime = 0
-  private onRecycle?: (buf: ArrayBuffer) => void
-  enabled = true
-
-  constructor(onRecycle?: (buf: ArrayBuffer) => void) {
-    this.onRecycle = onRecycle
-  }
-
-  private initPcmWorklet(ctx: AudioContext, master: GainNode) {
-    if (this.pcmWorkletState !== 'idle') return
-    if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
-      this.pcmWorkletState = 'failed'
-      return
-    }
-    this.pcmWorkletState = 'loading'
-    const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : location.href
-    const url = new URL(appAssetPath('pcm-worklet.js'), base).href
-    void ctx.audioWorklet
-      .addModule(url)
-      .then(() => {
-        if (this.ctx !== ctx || this.master !== master) return
-        const node = new AudioWorkletNode(ctx, 'sandbox-pcm-processor', {
-          numberOfInputs: 0,
-          numberOfOutputs: 1,
-          outputChannelCount: [2],
-        })
-        node.port.onmessage = ({ data }) => {
-          if (data?.recycle instanceof ArrayBuffer && data.recycle.byteLength > 0) {
-            this.onRecycle?.(data.recycle)
-          }
-        }
-        node.connect(master)
-        this.pcmNode = node
-        this.pcmWorkletState = 'ready'
-      })
-      .catch(() => {
-        if (this.ctx === ctx) this.pcmWorkletState = 'failed'
-      })
-  }
-
-  private ensure() {
-    if (!this.enabled) return
-    if (!this.ctx) {
-      this.ctx = new AudioContext()
-      this.master = this.ctx.createGain()
-      this.master.gain.value = 0.95
-      this.master.connect(this.ctx.destination)
-      this.pcmWorkletState = 'idle'
-    }
-    if (this.ctx.state === 'suspended') void this.ctx.resume().catch(() => {})
-    return this.ctx
-  }
-
-  unlock() {
-    this.ensure()
-  }
-
-  setEnabled(on: boolean) {
-    this.enabled = on
-    this.pcmNextTime = 0
-    this.pcmNode?.port.postMessage({ reset: true })
-    if (on) {
-      this.ensure()
-      return
-    }
-    if (this.ctx) void this.ctx.suspend().catch(() => {})
-  }
-
-  capture() {
-    const ctx = this.ensure()
-    if (!ctx || !this.master) return undefined
-    if (!this.tap) {
-      this.tap = ctx.createMediaStreamDestination()
-      this.master.connect(this.tap)
-    }
-    return this.tap.stream
-  }
-
-  stopCapture() {
-    if (!this.tap) return
-    this.master?.disconnect(this.tap)
-    for (const t of this.tap.stream.getTracks()) t.stop()
-    this.tap = undefined
-  }
-
-  play(cues: AudioCueData[]) {
-    if (!cues.length || !this.enabled) return
-    const ctx = this.ctx
-    if (!ctx || !this.master) return
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {})
-      return
-    }
-    if (ctx.state !== 'running') return
-    const now = ctx.currentTime
-    if (now < this.lastCue) return
-    this.lastCue = now + 0.025
-    for (const cue of cues.slice(0, 6)) {
-      const freq = Math.max(40, Math.min(4000, Number.isFinite(cue.freq) ? cue.freq : 220))
-      const dur = Math.max(0.02, Math.min(1.2, (Number.isFinite(cue.durMs) ? cue.durMs : 80) / 1000))
-      const rawGain = Math.max(0, Math.min(0.85, Number.isFinite(cue.gain) ? cue.gain : 0.3))
-      // Bandpass-filtered noise loses most broadband energy; apply makeup gain so footsteps & digging are audible.
-      const gainVal = cue.kind === 4 ? Math.min(0.95, rawGain * 2.8) : Math.min(0.9, rawGain * 1.35)
-      const panVal = Math.max(-1, Math.min(1, Number.isFinite(cue.pan) ? cue.pan : 0))
-      if (gainVal <= 0.001) continue
-
-      const g = ctx.createGain()
-      g.gain.setValueAtTime(gainVal, now)
-      g.gain.exponentialRampToValueAtTime(0.001, now + dur)
-      const p = ctx.createStereoPanner()
-      p.pan.value = panVal
-      g.connect(p).connect(this.master)
-
-      if (cue.kind === 4) {
-        if (!this.noiseBuf) {
-          this.noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate)
-          const ch = this.noiseBuf.getChannelData(0)
-          for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1
-        }
-        const src = ctx.createBufferSource()
-        src.buffer = this.noiseBuf
-        const filter = ctx.createBiquadFilter()
-        filter.type = 'bandpass'
-        filter.frequency.value = freq
-        filter.Q.value = 0.85
-        src.connect(filter).connect(g)
-        src.start(now, Math.random() * 0.5, dur)
-      } else {
-        const osc = ctx.createOscillator()
-        osc.type = cue.kind === 2 ? 'triangle' : cue.kind === 3 ? 'square' : 'sine'
-        osc.frequency.setValueAtTime(freq, now)
-        if (cue.kind === 5) {
-          osc.frequency.setValueAtTime(freq * 1.25, now + dur * 0.45)
-        }
-        osc.connect(g)
-        osc.start(now)
-        osc.stop(now + dur + 0.01)
-      }
-    }
-  }
-
-  playPcm(buf: ArrayBuffer, sampleRate: number): boolean {
-    if (!this.enabled || !buf.byteLength) return false
-    const ctx = this.ctx
-    if (!ctx || !this.master) return false
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {})
-      return false
-    }
-    if (ctx.state !== 'running') return false
-    const rate = Math.max(8000, Math.min(48000, sampleRate | 0))
-    if (this.pcmWorkletState === 'idle') {
-      this.initPcmWorklet(ctx, this.master)
-    }
-    if (this.pcmNode && this.pcmWorkletState === 'ready') {
-      this.pcmNode.port.postMessage({ buf, rate }, [buf])
-      return true
-    }
-    const pcm = new Int16Array(buf)
-    const frames = pcm.length >> 1
-    if (frames <= 0) return false
-    const audioBuf = ctx.createBuffer(2, frames, rate)
-    const left = audioBuf.getChannelData(0)
-    const right = audioBuf.getChannelData(1)
-    const scale = 1 / 32768
-    for (let i = 0; i < frames; i++) {
-      left[i] = pcm[i * 2] * scale
-      right[i] = pcm[i * 2 + 1] * scale
-    }
-    const now = ctx.currentTime
-    if (this.pcmNextTime < now + 0.004 || this.pcmNextTime > now + 0.25) {
-      // Leave room for one late frame on slow displays. Keep the existing
-      // low latency for steady 60 Hz play and never grow an unbounded queue.
-      this.pcmNextTime = now + Math.min(0.1, Math.max(0.035, frames / rate + 0.008))
-    }
-    const src = ctx.createBufferSource()
-    src.buffer = audioBuf
-    src.connect(this.master)
-    src.start(this.pcmNextTime)
-    this.pcmNextTime += frames / rate
-    return false
-  }
-
-  dispose() {
-    this.stopCapture()
-    this.pcmNextTime = 0
-    this.pcmNode?.disconnect()
-    this.pcmNode = undefined
-    this.pcmWorkletState = 'idle'
-    void this.ctx?.close().catch(() => {})
-    this.ctx = this.master = this.noiseBuf = undefined
-  }
-}
-
 export class SandboxRenderer {
   // Optional renderers finish pipeline creation before the first mesh upload,
   // even when a game has no image assets.
   readonly ready?: Promise<void>
   protected glCanvas: HTMLCanvasElement
   private gl: WebGL2RenderingContext | null = null
-  private hud: CanvasRenderingContext2D
-  private nativeFillText: CanvasRenderingContext2D['fillText']
-  private hudDirty = false
-  private hudHidden = false
-  private lastHudOps: HudCommand[] = []
-  private lastHudW = 0
-  private lastHudH = 0
-  private lastHudDpr = 0
-  private lastHudNames?: ReadonlyMap<number, string>
+  protected hudLayer: HudLayer
   private skyProg!: WebGLProgram
   private blitProg!: WebGLProgram
   private blitIndexedProg!: WebGLProgram
@@ -583,13 +302,8 @@ export class SandboxRenderer {
     if (typeof WebGL2RenderingContext === 'undefined') {
       throw Error('WebGL 2 is required to play this game.')
     }
-    const hud = hudCanvas.getContext('2d')
-    if (!hud) throw Error('Canvas 2D is unavailable.')
     this.glCanvas = glCanvas
-    this.hud = hud
-    this.nativeFillText = hud.fillText
-    hudCanvas.style.display = 'none'
-    this.hudHidden = true
+    this.hudLayer = new HudLayer(hudCanvas)
   }
 
   private lastDraws = 0
@@ -706,7 +420,6 @@ export class SandboxRenderer {
         if (this.boundPalTex === existing.palTex) this.boundPalTex = null
         gl.deleteTexture(existing.palTex)
       }
-      if (existing.canvas && 'close' in existing.canvas) existing.canvas.close()
     }
     const tex = gl.createTexture()!
     gl.activeTexture(gl.TEXTURE0)
@@ -719,7 +432,8 @@ export class SandboxRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT)
     gl.generateMipmap(gl.TEXTURE_2D)
-    this.textures.set(slot, { glTex: tex, width: bitmap.width, height: bitmap.height, canvas: bitmap })
+    this.textures.set(slot, { glTex: tex, width: bitmap.width, height: bitmap.height })
+    this.hudLayer.setImage(slot, bitmap)
   }
 
   private uploadRawTexture(
@@ -743,7 +457,6 @@ export class SandboxRenderer {
       existing.height === height &&
       existing.flags === flags &&
       Boolean(existing.packedIndexed) === packedIndexed &&
-      !mipmap &&
       (!indexed || Boolean(existing.palTex))
     ) {
       if (this.boundTex !== existing.glTex) {
@@ -777,15 +490,8 @@ export class SandboxRenderer {
         this.setUnpackAlignment(gl, 4)
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba)
       }
-      if (neededByHudSprite) existing.usedAsHudSprite = true
-      if (existing.canvas && 'close' in existing.canvas) existing.canvas.close()
-      existing.canvas = undefined
-      if (slot > 0 && existing.usedAsHudSprite) {
-        existing.rawRgba = rgba
-        return false
-      }
-      existing.rawRgba = undefined
-      return slot > 0
+      if (mipmap) gl.generateMipmap(gl.TEXTURE_2D)
+      return this.hudLayer.setRaw(slot, width, height, flags, rgba, neededByHudSprite)
     }
     if (existing) {
       if (this.boundTex === existing.glTex) this.boundTex = null
@@ -794,7 +500,6 @@ export class SandboxRenderer {
         if (this.boundPalTex === existing.palTex) this.boundPalTex = null
         gl.deleteTexture(existing.palTex)
       }
-      if (existing.canvas && 'close' in existing.canvas) existing.canvas.close()
     }
     const tex = gl.createTexture()!
     gl.activeTexture(gl.TEXTURE0)
@@ -858,7 +563,6 @@ export class SandboxRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, nearest ? gl.NEAREST : gl.LINEAR)
     }
 
-    const usedAsHudSprite = Boolean(existing?.usedAsHudSprite || neededByHudSprite)
     this.textures.set(slot, {
       glTex: tex,
       palTex,
@@ -868,10 +572,8 @@ export class SandboxRenderer {
       width,
       height,
       flags,
-      rawRgba: slot > 0 ? rgba : undefined,
-      usedAsHudSprite,
     })
-    return false
+    return this.hudLayer.setRaw(slot, width, height, flags, rgba, neededByHudSprite)
   }
 
   private applyTexOps(
@@ -1063,16 +765,10 @@ export class SandboxRenderer {
   render(frame: FramePacket, width: number, height: number, dpr: number, names?: ReadonlyMap<number, string>): ArrayBuffer[] {
     const recyclable: ArrayBuffer[] = []
     const gl = this.gl ?? this.ensureGl(!this.isInitialScreenQuad(frame))
-    let hudSpriteIds: Set<number> | null = null
-    if (frame.texOps.length && frame.hudOps.length) {
-      for (let i = 0; i < frame.hudOps.length; i++) {
-        const op = frame.hudOps[i]
-        if (op.op === HUD_SPRITE) {
-          hudSpriteIds ??= new Set()
-          hudSpriteIds.add(op.texId)
-        }
-      }
-    }
+    const hudUnchanged = Boolean((frame as FramePacket & { hudUnchanged?: boolean }).hudUnchanged)
+    const effectiveHudOps = hudUnchanged ? this.hudLayer.currentOps : frame.hudOps
+    const hudSpriteIds =
+      frame.texOps.length && effectiveHudOps.length ? this.hudLayer.collectSpriteIds(effectiveHudOps) : null
     const updatedTexIds = hudSpriteIds ? new Set<number>() : null
     if (frame.texOps.length) this.applyTexOps(frame.texOps, hudSpriteIds, updatedTexIds, recyclable)
     if (frame.meshOps.length) this.applyMeshOps(frame.meshOps, recyclable)
@@ -1111,11 +807,10 @@ export class SandboxRenderer {
     const uBuf = frame.scene.uniforms?.buffer
     if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) recyclable.push(uBuf)
 
-    const hudNeedsPaint = this.hudNeedsPaint(frame.hudOps, width, height, dpr, names, updatedTexIds)
     // Worker replies arrive outside requestAnimationFrame. Submit the 3D
     // view before drawing the HUD, without waiting for the GPU to finish.
     if (document.pointerLockElement === gl.canvas) gl.flush()
-    if (hudNeedsPaint) this.drawHud(frame.hudOps, width, height, dpr, names)
+    this.hudLayer.render(frame.hudOps, width, height, dpr, names, updatedTexIds, hudUnchanged)
     return recyclable
   }
 
@@ -1317,167 +1012,8 @@ export class SandboxRenderer {
     gl.bindVertexArray(null)
   }
 
-  private hudNeedsPaint(
-    ops: HudCommand[],
-    width: number,
-    height: number,
-    dpr: number,
-    names: ReadonlyMap<number, string> | undefined,
-    updatedTexIds: Set<number> | null,
-  ): boolean {
-    if (!ops.length) return this.hudDirty || !this.hudHidden
-    const ctx = this.hud
-    if (this.hudHidden) return true
-    const pw = Math.max(1, Math.round(width * dpr))
-    const ph = Math.max(1, Math.round(height * dpr))
-    if (ctx.canvas.width !== pw || ctx.canvas.height !== ph) return true
-    if (ctx.fillText !== this.nativeFillText) return true
-    if (
-      width !== this.lastHudW ||
-      height !== this.lastHudH ||
-      dpr !== this.lastHudDpr ||
-      names !== this.lastHudNames
-    ) {
-      return true
-    }
-    if (updatedTexIds && updatedTexIds.size > 0) {
-      for (let i = 0; i < ops.length; i++) {
-        const op = ops[i]
-        if (op.op === HUD_SPRITE && updatedTexIds.has(op.texId)) return true
-      }
-    }
-    return !hudCommandsEqual(ops, this.lastHudOps)
-  }
-
-  private drawHud(ops: HudCommand[], width: number, height: number, dpr: number, names?: ReadonlyMap<number, string>) {
-    const ctx = this.hud
-    if (!ops.length) {
-      this.lastHudOps = []
-      if (this.hudDirty) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-        ctx.clearRect(0, 0, width, height)
-        this.hudDirty = false
-      }
-      if (!this.hudHidden) {
-        ctx.canvas.style.display = 'none'
-        this.hudHidden = true
-      }
-      return
-    }
-    if (this.hudHidden) {
-      ctx.canvas.style.display = ''
-      this.hudHidden = false
-    }
-    const pw = Math.max(1, Math.round(width * dpr))
-    const ph = Math.max(1, Math.round(height * dpr))
-    const resized = ctx.canvas.width !== pw || ctx.canvas.height !== ph
-    if (resized) {
-      ctx.canvas.width = pw
-      ctx.canvas.height = ph
-      this.hudDirty = false
-    }
-    this.lastHudW = width
-    this.lastHudH = height
-    this.lastHudDpr = dpr
-    this.lastHudNames = names
-    this.lastHudOps = ops
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, width, height)
-    this.hudDirty = true
-
-    ctx.imageSmoothingEnabled = false
-    ctx.textBaseline = 'top'
-    let lastFill = ''
-    let lastFont = ''
-    let lastAlign = ''
-    let clipped = false
-    for (const op of ops) {
-      if (op.op === HUD_CLIP) {
-        if (clipped) {
-          ctx.restore()
-          clipped = false
-          ctx.imageSmoothingEnabled = false
-          ctx.textBaseline = 'top'
-          lastFill = ''
-          lastFont = ''
-          lastAlign = ''
-        }
-        if (op.w > 0 && op.h > 0) {
-          ctx.save()
-          ctx.beginPath()
-          ctx.rect(op.x, op.y, op.w, op.h)
-          ctx.clip()
-          clipped = true
-        }
-        continue
-      }
-      if (op.op === HUD_RECT) {
-        const fill = cssRgba(op.rgba)
-        if (fill !== lastFill) {
-          ctx.fillStyle = fill
-          lastFill = fill
-        }
-        ctx.fillRect(op.x, op.y, op.w, op.h)
-      } else if (op.op === HUD_SPRITE) {
-        const tex = this.textures.get(op.texId)
-        if (!tex) continue
-        tex.usedAsHudSprite = true
-        if (!tex.canvas && tex.rawRgba) {
-          const canvas = document.createElement('canvas')
-          canvas.width = tex.width
-          canvas.height = tex.height
-          const c2d = canvas.getContext('2d')
-          if (c2d) {
-            const pixels = tex.indexed
-              ? expandIndexedRgba(tex.rawRgba, tex.width, tex.height)
-              : new Uint8ClampedArray(tex.rawRgba)
-            c2d.putImageData(new ImageData(pixels, tex.width, tex.height), 0, 0)
-          }
-          tex.canvas = canvas
-        }
-        if (!tex.canvas) continue
-        const sx = op.u0 * tex.width
-        const sy = op.v0 * tex.height
-        const sw = Math.max(1, (op.u1 - op.u0) * tex.width)
-        const sh = Math.max(1, (op.v1 - op.v0) * tex.height)
-        const alpha = ((op.rgba >>> 24) & 0xff) * INV255
-        if (alpha < 1) ctx.globalAlpha = alpha
-        ctx.drawImage(tex.canvas, sx, sy, sw, sh, op.x, op.y, op.w, op.h)
-        if (alpha < 1) ctx.globalAlpha = 1
-      } else if (op.op === HUD_TEXT) {
-        const resolved = resolveHudText(op.text, op.flags, names)
-        const weight = op.flags & 1 ? '650' : '500'
-        const size = Math.max(8, Math.min(96, op.size || 14))
-        const font = `${weight} ${size}px 'Outfit Variable', system-ui, sans-serif`
-        if (font !== lastFont) {
-          ctx.font = font
-          lastFont = font
-        }
-        const align: CanvasTextAlign = op.align === 1 ? 'center' : op.align === 2 ? 'right' : 'left'
-        if (align !== lastAlign) {
-          ctx.textAlign = align
-          lastAlign = align
-        }
-        const maxWidth = resolved.peerReplaced ? size * 9 : undefined
-        if (op.flags & 2) {
-          if (lastFill !== 'rgba(0,0,0,0.65)') {
-            ctx.fillStyle = 'rgba(0,0,0,0.65)'
-            lastFill = 'rgba(0,0,0,0.65)'
-          }
-          ctx.fillText(resolved.text, op.x + 1.5, op.y + 1.5, maxWidth)
-        }
-        const fill = cssRgba(op.rgba)
-        if (fill !== lastFill) {
-          ctx.fillStyle = fill
-          lastFill = fill
-        }
-        ctx.fillText(resolved.text, op.x, op.y, maxWidth)
-      }
-    }
-    if (clipped) ctx.restore()
-  }
-
   dispose() {
+    this.hudLayer.dispose()
     const gl = this.gl
     if (!gl) return
     for (const m of this.meshes.values()) {
@@ -1489,7 +1025,6 @@ export class SandboxRenderer {
     for (const t of this.textures.values()) {
       gl.deleteTexture(t.glTex)
       if (t.palTex) gl.deleteTexture(t.palTex)
-      if (t.canvas && 'close' in t.canvas) t.canvas.close()
     }
     this.textures.clear()
     gl.deleteVertexArray(this.skyVao)

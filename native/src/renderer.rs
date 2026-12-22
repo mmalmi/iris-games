@@ -11,7 +11,7 @@ use self::{
     pipelines::Pipelines,
     studio::Studio,
 };
-use crate::frame::{Frame, Mesh};
+use crate::frame::{Frame, Hud, Mesh};
 use crate::net::roster::{Avatar, PlayerRow, SIDE};
 use crate::runtime::lighting::GameShaders;
 use anyhow::{Context, Result, ensure};
@@ -89,6 +89,8 @@ impl Renderer {
         self.gpu.portraits.clear();
         self.gpu.mip_scratch.release();
         self.gpu.resident = 0;
+        self.gpu.hud_cache_valid = false;
+        self.gpu.last_hud.clear();
     }
 
     pub fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
@@ -151,9 +153,9 @@ impl Renderer {
             self.configured = true;
             self.depth = None;
         }
-        // A 2D game or library needs no depth attachment. Keep one for the
-        // lifetime of a 3D session rather than reallocating on each empty frame.
-        if self.depth.is_none() && !frame.draws.is_empty() {
+        // Skip unused standard depth buffer while Studio owns its own scaled depth target.
+        let use_studio = self.gpu.studio_enabled && self.gpu.studio.is_some();
+        if !use_studio && self.depth.is_none() && !frame.draws.is_empty() {
             self.depth = Some(self.gpu.depth_target(width, height));
         }
         let output = match self.surface.get_current_texture() {
@@ -178,6 +180,39 @@ impl Renderer {
         output.present();
         Ok(())
     }
+}
+
+fn hud_slice_eq(a: &[Hud], b: &[Hud]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let eq4 = |x: [f32; 4], y: [f32; 4]| {
+        x[0].to_bits() == y[0].to_bits()
+            && x[1].to_bits() == y[1].to_bits()
+            && x[2].to_bits() == y[2].to_bits()
+            && x[3].to_bits() == y[3].to_bits()
+    };
+    a.iter().zip(b).all(|(x, y)| match (x, y) {
+        (Hud::Rect { xywh: a, color: ca }, Hud::Rect { xywh: b, color: cb }) => ca == cb && eq4(*a, *b),
+        (
+            Hud::Sprite { texture: ta, xywh: xa, uv: ua, color: ca },
+            Hud::Sprite { texture: tb, xywh: xb, uv: ub, color: cb },
+        ) => ta == tb && ca == cb && eq4(*xa, *xb) && eq4(*ua, *ub),
+        (
+            Hud::Text { x: xa, y: ya, size: sa, color: ca, align: aa, flags: fa, text: ta },
+            Hud::Text { x: xb, y: yb, size: sb, color: cb, align: ab, flags: fb, text: tb },
+        ) => {
+            xa.to_bits() == xb.to_bits()
+                && ya.to_bits() == yb.to_bits()
+                && sa.to_bits() == sb.to_bits()
+                && ca == cb
+                && aa == ab
+                && fa == fb
+                && ta == tb
+        }
+        (Hud::Clip { xywh: a }, Hud::Clip { xywh: b }) => eq4(*a, *b),
+        _ => false,
+    })
 }
 
 fn instance_end(draws: &[[u32; 20]], start: usize, end: usize) -> usize {
@@ -227,6 +262,11 @@ struct Graphics {
     portraits: Vec<Option<(Arc<Avatar>, Image)>>,
     atlas: Atlas,
     resident: u64,
+    hud_cache_valid: bool,
+    last_hud: Vec<Hud>,
+    last_hud_dpr: u32,
+    last_hud_points: [u32; 2],
+    last_atlas_gen: u64,
 }
 
 impl Graphics {
@@ -341,6 +381,11 @@ impl Graphics {
             portraits: Vec::new(),
             atlas,
             resident: 0,
+            hud_cache_valid: false,
+            last_hud: Vec::new(),
+            last_hud_dpr: 0,
+            last_hud_points: [0; 2],
+            last_atlas_gen: 0,
         })
     }
 
@@ -450,10 +495,11 @@ impl Graphics {
                 indices.len() / 4
             } as u32;
 
-            // Reuse existing GPU buffers for dynamic per-frame mesh updates when capacity fits.
+            // Reuse existing GPU buffers for dynamic per-frame mesh updates when capacity fits,
+            // and grow geometrically (2x) like web Studio to avoid per-frame reallocations.
             let vlen = vertices.len() as u64;
             let ilen = indices.len() as u64;
-            if let Some(existing) = &mut self.meshes[slot] {
+            let (old_v_cap, old_i_cap) = if let Some(existing) = &mut self.meshes[slot] {
                 let v_cap = existing.vertices.size();
                 let v_ok = v_cap >= vlen && (v_cap <= 64 * 1024 || v_cap <= vlen * 4);
                 let i_ok = match (&existing.indices, ilen == 0) {
@@ -474,24 +520,55 @@ impl Graphics {
                     existing.flags = *flags;
                     continue;
                 }
-            }
+                (v_cap, existing.indices.as_ref().map_or(0, gpu::Buffer::size))
+            } else {
+                (0, 0)
+            };
 
             if let Some(old) = self.meshes[slot].take() {
                 self.resident -= old.bytes();
             }
-            self.resident += vlen + ilen;
+            let mut next_v = if old_v_cap > 0 && vlen > old_v_cap {
+                vlen.max(old_v_cap * 2).min(vlen * 2)
+            } else {
+                vlen
+            };
+            let mut next_i = if ilen == 0 {
+                0
+            } else if old_i_cap > 0 && ilen > old_i_cap {
+                ilen.max(old_i_cap * 2).min(ilen * 2)
+            } else {
+                ilen
+            };
+            if self.resident + next_v + next_i > MAX_RESIDENT {
+                next_v = vlen;
+                next_i = ilen;
+            }
+            self.resident += next_v + next_i;
             ensure!(self.resident <= MAX_RESIDENT, "Mesh budget exceeded");
-            let buffer = |contents: &[u8], usage| {
-                self.device
-                    .create_buffer_init(&gpu::util::BufferInitDescriptor {
+            let alloc_buf = |cap: u64, contents: &[u8], usage: gpu::BufferUsages| {
+                if cap == contents.len() as u64 {
+                    self.device
+                        .create_buffer_init(&gpu::util::BufferInitDescriptor {
+                            label: None,
+                            usage: usage | gpu::BufferUsages::COPY_DST,
+                            contents,
+                        })
+                } else {
+                    let buf = self.device.create_buffer(&gpu::BufferDescriptor {
                         label: None,
+                        size: cap,
                         usage: usage | gpu::BufferUsages::COPY_DST,
-                        contents,
-                    })
+                        mapped_at_creation: false,
+                    });
+                    self.queue.write_buffer(&buf, 0, contents);
+                    buf
+                }
             };
             self.meshes[slot] = Some(Geometry {
-                vertices: buffer(vertices, gpu::BufferUsages::VERTEX),
-                indices: (!indices.is_empty()).then(|| buffer(indices, gpu::BufferUsages::INDEX)),
+                vertices: alloc_buf(next_v, vertices, gpu::BufferUsages::VERTEX),
+                indices: (!indices.is_empty())
+                    .then(|| alloc_buf(next_i, indices, gpu::BufferUsages::INDEX)),
                 count,
                 texture: *texture,
                 flags: *flags,
@@ -632,69 +709,88 @@ impl Graphics {
         scene[22] = (sz / slen).to_bits();
         scene[32..34].copy_from_slice(&points.map(f32::to_bits));
 
-        let hud = &mut self.batch;
-        self.atlas.prepare(&self.queue, &frame.hud, dpr, hud)?;
-        let mut fill = 0.0;
-        for q in &hud.quads {
-            fill += q.rect[2].abs().min(points[0]) * q.rect[3].abs().min(points[1]);
-        }
-        ensure!(
-            fill <= 128. * points[0].max(128.) * points[1].max(128.),
-            "HUD fill budget exceeded"
-        );
+        let dpr_bits = dpr.to_bits();
+        let pts_bits = points.map(f32::to_bits);
+        let hud_unchanged = self.hud_cache_valid
+            && self.last_hud_dpr == dpr_bits
+            && self.last_hud_points == pts_bits
+            && self.last_atlas_gen == self.atlas.generation
+            && hud_slice_eq(&self.last_hud, &frame.hud);
+
         self.queue
             .write_buffer(&self.scene, 0, bytemuck::cast_slice(&scene));
-        if !hud.quads.is_empty() {
-            self.queue
-                .write_buffer(&self.quads, 0, bytemuck::cast_slice(&hud.quads));
+
+        if !hud_unchanged {
+            let hud = &mut self.batch;
+            self.atlas.prepare(&self.queue, &frame.hud, dpr, hud)?;
+            let mut fill = 0.0;
+            for q in &hud.quads {
+                fill += q.rect[2].abs().min(points[0]) * q.rect[3].abs().min(points[1]);
+            }
+            ensure!(
+                fill <= 128. * points[0].max(128.) * points[1].max(128.),
+                "HUD fill budget exceeded"
+            );
+            if !hud.quads.is_empty() {
+                self.queue
+                    .write_buffer(&self.quads, 0, bytemuck::cast_slice(&hud.quads));
+            }
+            self.last_hud.clear();
+            self.last_hud.extend_from_slice(&frame.hud);
+            self.last_hud_dpr = dpr_bits;
+            self.last_hud_points = pts_bits;
+            self.last_atlas_gen = self.atlas.generation;
+            self.hud_cache_valid = true;
         }
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let studio_rendered = if self.studio_enabled
+        if self.studio_enabled
             && let Some(studio) = &mut self.studio
-        {
-            studio.render(
+            && let Some((lens_pipe, lens_group)) = studio.render_scene(
                 &self.device,
                 &self.queue,
                 &mut encoder,
-                target,
                 surface_size[0],
                 surface_size[1],
                 frame,
                 &self.meshes,
                 &self.textures,
             )
-        } else {
-            false
-        };
-        if studio_rendered {
-            if !self.batch.runs.is_empty() {
+        {
+            // Composite lens + crisp native HUD in ONE swapchain render pass
+            // (eliminates a full-resolution TBDR LoadOp::Load pass every frame).
+            {
                 let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
-                    label: Some("Studio HUD"),
+                    label: Some("Studio lens + HUD"),
                     color_attachments: &[Some(gpu::RenderPassColorAttachment {
                         view: target,
                         resolve_target: None,
                         depth_slice: None,
                         ops: gpu::Operations {
-                            load: gpu::LoadOp::Load,
+                            load: gpu::LoadOp::Clear(gpu::Color::BLACK),
                             store: gpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: None,
                     ..Default::default()
                 });
-                pass.set_bind_group(0, &self.globals, &[]);
-                Self::draw_hud_runs(
-                    &mut pass,
-                    &self.flat,
-                    &self.quads,
-                    &self.atlas,
-                    &self.textures,
-                    &self.portraits,
-                    &self.batch.runs,
-                    surface_size,
-                    dpr,
-                );
+                pass.set_pipeline(lens_pipe);
+                pass.set_bind_group(0, lens_group, &[]);
+                pass.draw(0..3, 0..1);
+                if !self.batch.runs.is_empty() {
+                    pass.set_bind_group(0, &self.globals, &[]);
+                    Self::draw_hud_runs(
+                        &mut pass,
+                        &self.flat,
+                        &self.quads,
+                        &self.atlas,
+                        &self.textures,
+                        &self.portraits,
+                        &self.batch.runs,
+                        surface_size,
+                        dpr,
+                    );
+                }
             }
             self.queue.submit([encoder.finish()]);
             return Ok(());

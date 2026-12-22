@@ -208,7 +208,7 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
             let start = frame.scene[30];
             let size = frame.scene[31] as usize;
             let max_size = if scene_flags & 512 != 0 {
-                4096 + 65536
+                4096 + 1024 + 65536
             } else {
                 4096
             };

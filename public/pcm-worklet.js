@@ -101,6 +101,27 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
     let lastL = this.lastL
     let lastR = this.lastR
 
+    // Direct 1:1 copy fast path when input matches output AudioContext sample rate.
+    if (this.inRate === sampleRate && frac === 0 && fade >= 1 && w - r >= n) {
+      if (outR !== outL) {
+        for (let i = 0; i < n; i++) {
+          const idx = (r + i) & RING_MASK
+          outL[i] = ringL[idx]
+          outR[i] = ringR[idx]
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          outL[i] = ringL[(r + i) & RING_MASK]
+        }
+      }
+      r += n
+      const prev = (r - 1) & RING_MASK
+      this.readPos = r
+      this.lastL = ringL[prev]
+      this.lastR = ringR[prev]
+      return true
+    }
+
     for (let i = 0; i < n; i++) {
       const avail = w - r
       if (avail <= 1) {

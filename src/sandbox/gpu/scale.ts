@@ -14,6 +14,8 @@ export class RenderScale {
   private floor = 1
   private ceiling = 1
   private scale = 1
+  outW = 1
+  outH = 1
 
   private readonly pixels: number
   private readonly maxPixels: number
@@ -36,7 +38,7 @@ export class RenderScale {
     this.last = this.elapsed = this.frames = this.slow = this.fast = 0
   }
 
-  update(now: number, w: number, h: number) {
+  updateSize(now: number, w: number, h: number) {
     if (w !== this.width || h !== this.height) {
       // Do not carry timing from the throttled, docked preview into full-screen play.
       this.pause()
@@ -69,7 +71,13 @@ export class RenderScale {
       }
     }
     this.last = now
-    const scale = this.scale = Math.min(this.ceiling, Math.max(this.floor, this.base * 0.8 ** this.level))
-    return [Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale))]
+    const scale = (this.scale = Math.min(this.ceiling, Math.max(this.floor, this.base * 0.8 ** this.level)))
+    this.outW = Math.max(1, Math.round(w * scale))
+    this.outH = Math.max(1, Math.round(h * scale))
+  }
+
+  update(now: number, w: number, h: number): [number, number] {
+    this.updateSize(now, w, h)
+    return [this.outW, this.outH]
   }
 }

@@ -175,9 +175,11 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     createBuffer: 0,
     destroyBuffer: 0,
     createTexture: 0,
+    createBindGroup: 0,
     createEncoder: 0,
     submit: 0,
     passes: 0,
+    webglContexts: 0,
     drawIndexedCalls: [] as Array<{ count: number; instances: number; firstInstance: number }>,
   }
   const shadowDraws: Array<[string, number, number, boolean]> = []
@@ -209,7 +211,10 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
         destroy() {},
       }
     },
-    createBindGroup: () => ({}),
+    createBindGroup: () => {
+      stats.createBindGroup++
+      return {}
+    },
     createCommandEncoder: () => {
       stats.createEncoder++
       return {
@@ -270,7 +275,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
   }
   const fakeGlCanvas = {
     width: 640, height: 360, style: { imageRendering: '' },
-    getContext: () => fakeGl, after() {},
+    getContext: () => { stats.webglContexts++; return fakeGl }, after() {},
   } as unknown as HTMLCanvasElement
   const fakeHudCanvas = {
     width: 640, height: 360, style: { display: '' },
@@ -372,16 +377,19 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     // 3 texOps + 5 render targets created on first resize = 8 textures, and all mipmap downsamples share 1 encoder (+1 frame encoder = 2)
     assert.equal(stats.createTexture - tex0Before, 8)
     assert.equal(stats.createEncoder - enc0Before, 2, 'mipmapped texOps share one encoder')
+    assert.equal(stats.webglContexts, 0, 'WebGPU Studio never initializes or duplicates uploads into WebGL2')
     assert.deepEqual(stats.drawIndexedCalls, [{ count: 18, instances: 4, firstInstance: 0 }], 'contiguous instances coalesce')
-    assert.ok(rec0.length >= 4, 'draws, uniforms, vertex and index buffers are recycled')
+    assert.ok(rec0.length >= 6, 'draws, uniforms, vertex, index, and non-HUD mipmapped texture buffers are recycled')
 
-    // Frame 1: update mesh 1 with smaller size + update non-mipmapped tex 3 -> zero new GPUBuffers/GPUTextures and fewer passes (empty shadow/spot/mirror skipped).
+    // Frame 1: update mesh 1 with smaller size + re-upload same-size mipmapped tex 1 & non-mipmapped tex 3
+    // -> zero new GPUBuffers/GPUTextures/mip BindGroups and fewer passes (empty shadow/spot/mirror skipped).
     const passesFrame0 = stats.passes
     stats.passes = 0
     stats.drawIndexedCalls.length = 0
     const buf1Before = stats.createBuffer
     const destroy1Before = stats.destroyBuffer
     const tex1Before = stats.createTexture
+    const bg1Before = stats.createBindGroup
     const enc1Before = stats.createEncoder
     renderer.render(
       {
@@ -395,6 +403,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
           indices: new ArrayBuffer(12 * 4), indexCount: 12,
         }],
         texOps: [
+          { texId: 1, width: 16, height: 16, flags: TEX_MIPMAP, rgba: new ArrayBuffer(16 * 16 * 4) },
           { texId: 3, width: 32, height: 16, flags: 0, rgba: new ArrayBuffer(32 * 16 * 4) },
         ],
         hudOps: [],
@@ -404,8 +413,10 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     )
     assert.equal(stats.createBuffer, buf1Before, 'dynamic mesh update reuses existing GPUBuffers')
     assert.equal(stats.destroyBuffer, destroy1Before, 'dynamic mesh update destroys no GPUBuffers')
-    assert.equal(stats.createTexture, tex1Before, 'non-mipmapped texture update reuses existing GPUTexture')
-    assert.equal(stats.createEncoder - enc1Before, 1, 'non-mipmapped texture update creates no extra command encoder')
+    assert.equal(stats.createTexture, tex1Before, 'texture updates reuse existing GPUTextures')
+    assert.equal(stats.createBindGroup, bg1Before, 'mipmapped texture re-upload reuses cached mip chain bind groups')
+    assert.equal(stats.createEncoder - enc1Before, 2, 'mipmapped re-upload uses one shared mip encoder + one frame encoder')
+    assert.equal(stats.webglContexts, 0, 'WebGL2 remains completely unused while WebGPU Studio is active')
     assert.ok(stats.passes < passesFrame0, 'clean empty shadow/spot/mirror passes are skipped on subsequent frames')
     assert.deepEqual(stats.drawIndexedCalls, [{ count: 12, instances: 4, firstInstance: 0 }])
     // Texture cutouts and solid casters share one directional depth
@@ -536,6 +547,38 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       assert.ok(stages.includes('skinShadow'), 'skinned shadow caster runs skinShadow pipeline')
       assert.ok(stages.includes('skinVertex'), 'skinned mesh runs skinVertex pipeline')
       assert.equal(paletteWriteBytes, 128, 'bone palette tail uploaded past 4096 B uniform block')
+
+      // Verify meshId === 4096 (MAX_MESHES) does not collide in sort key with aux === 1.
+      const hiDraws = new ArrayBuffer(3 * DRAW_BYTES)
+      const hu = new Uint32Array(hiDraws)
+      // draw 0: mesh 4096, mat 1, aux 0; draw 1: mesh 2, mat 1, aux 1; draw 2: mesh 4096, mat 1, aux 0
+      hu[0] = 4096; hu[2] = 0xffffffff; hu[3] = 1
+      hu[20] = 2; hu[22] = 0xffffffff; hu[23] = 1 | (1 << 16)
+      hu[40] = 4096; hu[42] = 0xffffffff; hu[43] = 1
+      stats.drawIndexedCalls.length = 0
+      skinRenderer.render({
+        stepFlags: 1,
+        scene: { ...baseScene, flags: SCENE_GPU, uniforms: new Uint8Array(64) },
+        draws: hiDraws,
+        drawsCount: 3,
+        meshOps: [
+          {
+            op: MESH_OP_UPLOAD, meshId: 4096, texId: 1, flags: 0,
+            vertices: new ArrayBuffer(3 * VERTEX_BYTES), vertexCount: 3,
+            indices: new ArrayBuffer(3 * 4), indexCount: 3,
+          },
+          {
+            op: MESH_OP_UPLOAD, meshId: 2, texId: 1, flags: 0,
+            vertices: new ArrayBuffer(6 * VERTEX_BYTES), vertexCount: 6,
+            indices: new ArrayBuffer(6 * 4), indexCount: 6,
+          },
+        ],
+        texOps: [], hudOps: [], audioCues: [],
+      }, 640, 360, 1)
+      assert.deepEqual(stats.drawIndexedCalls, [
+        { count: 3, instances: 2, firstInstance: 0 },
+        { count: 6, instances: 1, firstInstance: 2 },
+      ], 'meshId === 4096 sorts cleanly before aux === 1 and coalesces both instances')
       skinRenderer.dispose()
     } finally {
       fakeDevice.createCommandEncoder = origCreatePass
