@@ -17,7 +17,12 @@ import { createP2POnlyReadStore } from '../pack.ts'
 import { resolveOwnBlossomServers, type BlossomServerEntry } from '../blossom-servers.ts'
 import { collectBlocks, commitIndexedRoot, MemoryRoots, readIndex, type LocalRoot, type StagedFile } from './local-roots.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
-import { pushTreeDiff, putSaveTree, readSaveTree } from './world-tree.ts'
+import { pushTreeDiff, putSaveTree } from './world-tree.ts'
+import {
+  collectReachableHashes,
+  readWorldSaveRoot,
+  type WorldTreeSession,
+} from './world-tree-session.ts'
 
 export function checkSaveSize(size: number) {
   if (!size || size > MAX_SAVE_BYTES) throw Error('Save size must be between 1 byte and 4 MiB.')
@@ -36,8 +41,18 @@ export type SaveRecord = {
   staged: MemoryStore
   size: number
   updatedAt: number
+  worldTree?: boolean
   /** Blossom servers that accepted/confirmed this save push. */
   blossomServers?: string[]
+}
+
+export type LoadedSaveRoot = {
+  bytes: Uint8Array
+  nhash: string
+  cid: CID
+  worldTree: boolean
+  totalBytes: number
+  remoteStore?: Store
 }
 
 const SAVE_EVENT_KIND = 30078
@@ -323,23 +338,88 @@ export class HashtreeSaveStorage {
     return { nhash, cid, staged, size: bytes.byteLength, updatedAt }
   }
 
-  // Load local CHK-encrypted Hashtree save from local IDB store.
-  async loadLocal(slot: string, pubkey?: string): Promise<{ bytes: Uint8Array; nhash: string } | undefined> {
+  /**
+   * Commit a scalable host-managed World Tree (core `world.save` + up to 256 MiB
+   * of lazily-read world files) incrementally: writes ONLY dirty blocks and
+   * updates retention via manifest-only hash traversal.
+   */
+  async saveWorldTree(
+    slot: string,
+    session: WorldTreeSession,
+    coreBytes: Uint8Array | undefined,
+    pubkey?: string,
+    options: { pin?: boolean; title?: string } = {},
+  ): Promise<SaveRecord> {
+    if (coreBytes && coreBytes.byteLength > MAX_SAVE_BYTES) {
+      checkSaveSize(coreBytes.byteLength)
+    }
+    const committed = await session.commitCore(coreBytes)
+    const updatedAt = Math.floor(Date.now() / 1000)
+    const key = saveRootKey(slot, pubkey)
+    const root: LocalRoot = {
+      nhash: committed.nhash,
+      updatedAt,
+      size: committed.totalBytes,
+      title: options.title,
+    }
+    if (options.pin) root.pinOf = slot
+    await this.commit(options.pin ? key + ':pin:' + toHex(committed.cid.hash) : key, {
+      root,
+      blocks: committed.newBlocks,
+      retained: committed.retainedHashes,
+    })
+    await session.acknowledgeCommitted(committed.deltaHashes, committed.generation)
+    return {
+      nhash: committed.nhash,
+      cid: committed.cid,
+      staged: new MemoryStore({ copyOnRead: false }),
+      size: committed.totalBytes,
+      updatedAt,
+      worldTree: true,
+    }
+  }
+
+  async commitRemoteWorldTree(
+    slot: string,
+    cid: CID,
+    nhash: string,
+    totalBytes: number,
+    stagedBlocks: MemoryStore,
+    pubkey?: string,
+    options: { title?: string } = {},
+  ): Promise<void> {
+    const newBlocks = await collectBlocks(stagedBlocks)
+    const overlay = new FallbackStore({ primary: stagedBlocks, fallbacks: [this.local] })
+    const retained = await collectReachableHashes(overlay, cid)
+    for (const hex of newBlocks.keys()) retained.add(hex)
+    const updatedAt = Math.floor(Date.now() / 1000)
+    const key = saveRootKey(slot, pubkey)
+    const root: LocalRoot = { nhash, updatedAt, size: totalBytes, title: options.title }
+    await this.commit(key, { root, blocks: newBlocks, retained })
+  }
+
+  // Load local CHK-encrypted Hashtree save (legacy blob, IHT1, or scalable World Tree).
+  async loadLocalRoot(slot: string, pubkey?: string): Promise<LoadedSaveRoot | undefined> {
     const root = await this.readRoot(slot, pubkey)
     if (!root) return undefined
-    const bytes = await this.readByHash(root.nhash)
-    if (bytes) return { bytes, nhash: root.nhash }
+    const loaded = await this.readRootByHash(root.nhash)
+    if (loaded) return loaded
     // A concurrent tab may have replaced and collected the previous file.
     const current = await this.readRoot(slot, pubkey)
     if (!current || current.nhash === root.nhash) return undefined
-    const newer = await this.readByHash(current.nhash)
-    return newer ? { bytes: newer, nhash: current.nhash } : undefined
+    return this.readRootByHash(current.nhash)
   }
 
-  // Read an encrypted save (single file or sharded IHT1 directory) by nhash
-  // from local store, optionally falling back to direct FIPS peer blocks,
-  // P2P Hashtree sharing, and Blossom (automatically caching verified blocks).
-  async readByHash(nhash: string, remote?: Store, peerStore?: Store): Promise<Uint8Array | undefined> {
+  // Load local CHK-encrypted Hashtree save from local IDB store.
+  async loadLocal(slot: string, pubkey?: string): Promise<{ bytes: Uint8Array; nhash: string } | undefined> {
+    const loaded = await this.loadLocalRoot(slot, pubkey)
+    return loaded ? { bytes: loaded.bytes, nhash: loaded.nhash } : undefined
+  }
+
+  // Read an encrypted save (single file, IHT1 directory, or scalable World Tree)
+  // by nhash. For scalable World Trees, only `.hashtree/world.json` and `world.save`
+  // are downloaded up front; remaining tiles/models read lazily via `remoteStore`.
+  async readRootByHash(nhash: string, remote?: Store, peerStore?: Store): Promise<LoadedSaveRoot | undefined> {
     const cid = nhashDecode(nhash)
     if (!cid.key || nhashEncode(cid) !== nhash) throw Error('Invalid encrypted save hash.')
     const fallbacks: Store[] = []
@@ -350,7 +430,28 @@ export class HashtreeSaveStorage {
     const store = fallbacks.length
       ? new FallbackStore({ primary: this.local, fallbacks })
       : this.local
-    return readSaveTree(store, cid, MAX_SAVE_BYTES)
+    const res = await readWorldSaveRoot(store, cid, MAX_SAVE_BYTES)
+    if (!res) return undefined
+    const remoteStore =
+      fallbacks.length > 1
+        ? new FallbackStore({ primary: fallbacks[0]!, fallbacks: fallbacks.slice(1) })
+        : fallbacks[0]
+    return {
+      bytes: res.bytes,
+      nhash,
+      cid,
+      worldTree: res.worldTree,
+      totalBytes: res.totalBytes,
+      remoteStore,
+    }
+  }
+
+  // Read an encrypted save (single file or sharded IHT1 directory) by nhash
+  // from local store, optionally falling back to direct FIPS peer blocks,
+  // P2P Hashtree sharing, and Blossom (automatically caching verified blocks).
+  async readByHash(nhash: string, remote?: Store, peerStore?: Store): Promise<Uint8Array | undefined> {
+    const loaded = await this.readRootByHash(nhash, remote, peerStore)
+    return loaded?.bytes
   }
 
   // Save locally into IDB Hashtree, push only newly added encrypted blocks via
@@ -364,6 +465,29 @@ export class HashtreeSaveStorage {
     knownHashes?: Set<string>,
   ): Promise<SaveRecord> {
     const record = await this.save(slot, bytes, signer.pubkey)
+    return this.publishRecordToBlossom(slot, record, record.staged, signer, remote, knownHashes)
+  }
+
+  async pushWorldTreeToBlossom(
+    slot: string,
+    session: WorldTreeSession,
+    coreBytes: Uint8Array | undefined,
+    signer: SaveSigner,
+    remote?: Store,
+    knownHashes?: Set<string>,
+  ): Promise<SaveRecord> {
+    const record = await this.saveWorldTree(slot, session, coreBytes, signer.pubkey)
+    return this.publishRecordToBlossom(slot, record, this.local, signer, remote, knownHashes)
+  }
+
+  private async publishRecordToBlossom(
+    slot: string,
+    record: SaveRecord,
+    sourceStore: Store,
+    signer: SaveSigner,
+    remote?: Store,
+    knownHashes?: Set<string>,
+  ): Promise<SaveRecord> {
     const confirmedServers = new Set<string>()
     const targetRemote =
       remote ??
@@ -374,7 +498,7 @@ export class HashtreeSaveStorage {
           }
         },
       }))
-    await pushTreeDiff(record.staged, record.cid, targetRemote, knownHashes)
+    await pushTreeDiff(sourceStore, record.cid, targetRemote, knownHashes)
     if (confirmedServers.size > 0) {
       record.blossomServers = [...confirmedServers]
     }
@@ -445,12 +569,23 @@ export class HashtreeSaveStorage {
     if (parsed?.v !== 1 || typeof parsed.nhash !== 'string') throw Error('Invalid cloud save pointer.')
     // Stage remote blocks separately. A rejected restore must not add
     // untracked data to the local save bucket.
-    const staged = new HashtreeSaveStorage(new MemoryStore())
+    const stagedMem = new MemoryStore()
+    const staged = new HashtreeSaveStorage(stagedMem)
     const source = new FallbackStore({ primary: staged.local, fallbacks: [this.local, targetRemote] })
-    const bytes = await staged.readByHash(parsed.nhash, source)
-    if (!bytes) throw Error('Could not fetch encrypted save blocks from Blossom.')
+    const loaded = await staged.readRootByHash(parsed.nhash, source)
+    if (!loaded) throw Error('Could not fetch encrypted save blocks from Blossom.')
     // Keep the existing root until the game accepts the complete snapshot.
-    return { bytes, commit: () => this.save(slot, bytes, signer.pubkey) }
+    return {
+      bytes: loaded.bytes,
+      worldTree: loaded.worldTree,
+      cid: loaded.cid,
+      nhash: loaded.nhash,
+      remoteStore: targetRemote,
+      commit: () =>
+        loaded.worldTree
+          ? this.commitRemoteWorldTree(slot, loaded.cid, loaded.nhash, loaded.totalBytes, stagedMem, signer.pubkey)
+          : this.save(slot, loaded.bytes, signer.pubkey),
+    }
   }
 }
 

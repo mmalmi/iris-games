@@ -69,8 +69,9 @@ import {
   type SessionVoicePacket,
 } from './session-voice.ts'
 import type { SessionVoiceMesh } from './voice-mesh.ts'
-import { createBlossomAdapter, createBlossomAdapterForUser, hashtreeSaves, type SaveSigner } from './storage.ts'
+import { createBlossomAdapter, createBlossomAdapterForUser, hashtreeSaves, type LoadedSaveRoot, type SaveSigner } from './storage.ts'
 import { pushTreeDiff } from './world-tree.ts'
+import type { WorldTreeSession } from './world-tree-session.ts'
 import {
   PeerBlockSync,
   TYPE_BLOCK_REQ,
@@ -437,6 +438,9 @@ export type ResolvedCheckpoint = {
   rev: number
   updatedAt: number
   bytes: Uint8Array
+  worldTree?: boolean
+  cid?: LoadedSaveRoot['cid']
+  remoteStore?: Store
 }
 
 function readLocalCheckpointIndex(slotId: string): Record<string, WorldCheckpointPayload> {
@@ -502,17 +506,27 @@ export class WorldCheckpointStore {
 
   async saveCheckpoint(
     bytes: Uint8Array,
-    opts: { dTag: string; rev: number; signer?: SaveSigner; forceRemote?: boolean; remote?: Store },
+    opts: {
+      dTag: string
+      rev: number
+      signer?: SaveSigner
+      forceRemote?: boolean
+      remote?: Store
+      worldTree?: WorldTreeSession
+    },
   ): Promise<WorldCheckpointPayload & { remotePublished?: boolean; skippedUnchanged?: boolean }> {
     const slot = `${this.channel.slotId}:${opts.dTag}`
-    const record = await hashtreeSaves.save(slot, bytes)
+    const useTree = Boolean(opts.worldTree?.isActive())
+    const record = useTree && opts.worldTree
+      ? await hashtreeSaves.saveWorldTree(slot, opts.worldTree, bytes)
+      : await hashtreeSaves.save(slot, bytes)
     const prevNhash = this.lastSavedNhash.get(opts.dTag)
     const prevMem = this.inMemory.get(opts.dTag)
     if (prevNhash === record.nhash && prevMem && !opts.forceRemote) {
       return { ...prevMem.payload, remotePublished: false, skippedUnchanged: true }
     }
     this.lastSavedNhash.set(opts.dTag, record.nhash)
-    const inline = bytes.byteLength <= WORLD_INLINE_MAX_BYTES ? bytesToBase64(bytes) : undefined
+    const inline = !useTree && bytes.byteLength <= WORLD_INLINE_MAX_BYTES ? bytesToBase64(bytes) : undefined
     const payload: WorldCheckpointPayload = {
       v: 1,
       mode: this.mode,
@@ -536,7 +550,8 @@ export class WorldCheckpointStore {
       if (opts.remote || opts.signer || !inline) {
         try {
           const targetRemote = opts.remote ?? (await createBlossomAdapterForUser(opts.signer))
-          await pushTreeDiff(record.staged, record.cid, targetRemote, this.pushedHashes)
+          const sourceStore = useTree ? hashtreeSaves.local : record.staged
+          await pushTreeDiff(sourceStore, record.cid, targetRemote, this.pushedHashes)
         } catch {
           // Best-effort Blossom mirror when inline payload or peer block sync is available.
         }
@@ -559,31 +574,54 @@ export class WorldCheckpointStore {
     return { ...payload, remotePublished, skippedUnchanged: false }
   }
 
-  async resolvePayloadBytes(
+  async resolvePayloadRoot(
     payload: WorldCheckpointPayload,
     peerStore?: Store,
-  ): Promise<Uint8Array | undefined> {
+  ): Promise<LoadedSaveRoot | undefined> {
     if (payload.inline) {
       try {
         const raw = base64ToBytes(payload.inline)
         if (raw.byteLength > 0) {
-          // Cache locally in Hashtree IDB so offline reloads have it immediately.
           void hashtreeSaves.save(`${this.channel.slotId}:${payload.dTag}`, raw).catch(() => {})
           writeLocalCheckpointEntry(this.channel.slotId, payload)
-          return raw
+          return {
+            bytes: raw,
+            nhash: payload.nhash,
+            cid: nhashDecode(payload.nhash),
+            worldTree: false,
+            totalBytes: raw.byteLength,
+          }
         }
       } catch {
         /* Fall back to Hashtree/Peer/Blossom read. */
       }
     }
     const mem = this.inMemory.get(payload.dTag)
-    if (mem && mem.payload.nhash === payload.nhash) return mem.bytes
+    if (mem && mem.payload.nhash === payload.nhash) {
+      const local = await hashtreeSaves.readRootByHash(payload.nhash).catch(() => undefined)
+      if (local) return local
+      return {
+        bytes: mem.bytes,
+        nhash: payload.nhash,
+        cid: nhashDecode(payload.nhash),
+        worldTree: false,
+        totalBytes: mem.bytes.byteLength,
+      }
+    }
     try {
       const remote = this.remoteSync ? createBlossomAdapter() : undefined
-      return await hashtreeSaves.readByHash(payload.nhash, remote, peerStore)
+      return await hashtreeSaves.readRootByHash(payload.nhash, remote, peerStore)
     } catch {
       return undefined
     }
+  }
+
+  async resolvePayloadBytes(
+    payload: WorldCheckpointPayload,
+    peerStore?: Store,
+  ): Promise<Uint8Array | undefined> {
+    const loaded = await this.resolvePayloadRoot(payload, peerStore)
+    return loaded?.bytes
   }
 
   async loadAll(signal: AbortSignal): Promise<ResolvedCheckpoint[]> {
@@ -653,14 +691,17 @@ export class WorldCheckpointStore {
     const resolved: ResolvedCheckpoint[] = []
     for (const p of selected) {
       if (signal.aborted) break
-      const bytes = await this.resolvePayloadBytes(p)
-      if (bytes && bytes.byteLength > 0) {
+      const loaded = await this.resolvePayloadRoot(p)
+      if (loaded && (loaded.bytes.byteLength > 0 || loaded.worldTree)) {
         resolved.push({
           dTag: p.dTag,
           nhash: p.nhash,
           rev: p.rev,
           updatedAt: p.updatedAt,
-          bytes,
+          bytes: loaded.bytes,
+          worldTree: loaded.worldTree,
+          cid: loaded.cid,
+          remoteStore: loaded.remoteStore,
         })
       }
     }

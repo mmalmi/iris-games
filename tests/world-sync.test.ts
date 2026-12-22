@@ -2,7 +2,29 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { HashTree, MemoryStore, nhashDecode, sha256, toHex } from '@hashtree/core'
 import { ReliableCodec, roomTag, type RawLink } from '../src/sandbox/net.ts'
+import {
+  IO_OP_WORLD_DELETE,
+  IO_OP_WORLD_LIST,
+  IO_OP_WORLD_READ,
+  IO_OP_WORLD_WRITE,
+  IO_STATUS_DENIED,
+  IO_STATUS_INVALID,
+  IO_STATUS_NOT_FOUND,
+  IO_STATUS_OK,
+  MAX_IO_BYTES,
+  MAX_IO_PAYLOAD,
+  MAX_SAVE_BYTES,
+} from '../src/sandbox/abi.ts'
+import { SandboxHostIo } from '../src/sandbox/host-io.ts'
+import { DEFAULT_GAME_PERMISSIONS } from '../src/sandbox/permissions.ts'
 import { HashtreeSaveStorage } from '../src/sandbox/storage.ts'
+import {
+  WorldTreeSession,
+  encodeWorldDeleteRequest,
+  encodeWorldListRequest,
+  encodeWorldReadRequest,
+  encodeWorldWriteRequest,
+} from '../src/sandbox/world-tree-session.ts'
 import {
   ROOT_META_PATH,
   decodeCausalRootMeta,
@@ -315,5 +337,183 @@ describe('sharded Iris-Drive-compatible Hashtree saves and Merkle diff sync', ()
     const second = await store.saveCheckpoint(bytes, { dTag: 'world-head', rev: 2 })
     assert.equal(second.skippedUnchanged, true)
     assert.equal(second.nhash, first.nhash)
+  })
+
+  it('scales WorldTreeSession beyond 4 MiB with incremental commits, GC, and lazy FIPS tile reads', async () => {
+    const hostStorage = new HashtreeSaveStorage(new MemoryStore())
+    const session = new WorldTreeSession(hostStorage.local)
+
+    // Write >5 MiB across 12 files (exceeding legacy 4 MiB MAX_SAVE_BYTES), including a
+    // multi-chunk streamed 1 MiB model exceeding MAX_IO_PAYLOAD.
+    const modelBytes = new Uint8Array(1024 * 1024)
+    for (let i = 0; i < modelBytes.length; i++) modelBytes[i] = (i * 37 + (i >> 8) * 11 + (i >> 16) * 23) & 0xff
+    const chunkA = modelBytes.subarray(0, 200_000)
+    const chunkB = modelBytes.subarray(200_000, 600_000)
+    const chunkC = modelBytes.subarray(600_000)
+    assert.equal((await session.writeChunk('models/cathedral.imdl', 0, modelBytes.length, chunkA)).committed, false)
+    assert.equal((await session.writeChunk('models/cathedral.imdl', 200_000, modelBytes.length, chunkB)).committed, false)
+    const committedModel = await session.writeChunk('models/cathedral.imdl', 600_000, modelBytes.length, chunkC)
+    assert.equal(committedModel.committed, true)
+
+    for (let t = 0; t < 11; t++) {
+      const tile = new Uint8Array(400 * 1024)
+      for (let i = 0; i < tile.length; i++) tile[i] = (i * 31 + (i >> 8) * 7 + (i >> 16) * 19 + (t + 1) * 13) & 0xff
+      await session.writeChunk(`planets/0/cells/${t}_0.bin`, 0, tile.length, tile)
+    }
+
+    const core = new TextEncoder().encode('core-header-v1')
+    const rec1 = await hostStorage.saveWorldTree('pkg:test/worlds', session, core)
+    assert.ok(rec1.size > MAX_SAVE_BYTES, `expected >4 MiB world, got ${rec1.size}`)
+
+    // Push initial tree via Merkle diff to remote mock store (zero orphaned intermediate blocks!).
+    const remote = new MemoryStore()
+    const known = new Set<string>()
+    const push1 = await pushTreeDiff(hostStorage.local, rec1.cid, remote, known)
+    assert.ok(push1.uploaded > 100)
+    assert.equal((hostStorage.local as MemoryStore).keys().length, push1.uploaded)
+
+    // Update ONE 4 KiB tile and re-save: only dirty Merkle spine should be written & pushed!
+    const smallTile = new Uint8Array(4096).fill(0x5a)
+    await session.writeChunk('planets/0/cells/3_0.bin', 0, smallTile.length, smallTile)
+    const rec2 = await hostStorage.saveWorldTree('pkg:test/worlds', session, core)
+    assert.notEqual(rec2.nhash, rec1.nhash)
+    const push2 = await pushTreeDiff(hostStorage.local, rec2.cid, remote, known)
+    assert.ok(push2.uploaded <= 8, `expected <=8 dirty blocks, got ${push2.uploaded}`)
+    assert.ok(push2.skippedSubtrees >= 10)
+
+    // Lazy client joins over FIPS PeerBlockSync: opening root downloads ONLY world.json + core!
+    const tag = new Uint8Array(16).fill(0x3c)
+    let servedBlocks = 0
+    let clientSync!: PeerBlockSync
+    const hostSync = new PeerBlockSync(tag, hostStorage.local, () => ({
+      localAddr: 'host',
+      send(_dst, pkt) {
+        if (pkt[16] === TYPE_BLOCK_RES) {
+          if (pkt[17 + 4] === 0 && pkt[17 + 5] === 0 && pkt[17 + 6] === 0) servedBlocks++
+          clientSync.onBlockRes('host', pkt.subarray(17))
+        }
+      },
+      close() {},
+    }))
+    const clientStorage = new HashtreeSaveStorage(new MemoryStore())
+    clientSync = new PeerBlockSync(tag, clientStorage.local, () => ({
+      localAddr: 'client',
+      send(_dst, pkt) {
+        if (pkt[16] === TYPE_BLOCK_REQ) hostSync.onBlockReq('client', pkt.subarray(17))
+      },
+      close() {},
+    }))
+    const peerStore = clientSync.createPeerReadStore(() => ['host'])
+
+    const loaded = await clientStorage.readRootByHash(rec2.nhash, undefined, peerStore)
+    assert.ok(loaded)
+    assert.equal(loaded.worldTree, true)
+    assert.deepEqual(loaded.bytes, core)
+    const blocksOnBoot = servedBlocks
+    assert.ok(blocksOnBoot <= 6, `lazy boot should fetch only core + meta, fetched ${blocksOnBoot} blocks`)
+
+    // Client lazily reads a 256 B range from the 1 MiB model without pulling other tiles!
+    const clientSession = new WorldTreeSession(clientStorage.local, { writable: false })
+    await clientSession.attachRoot(loaded.cid, loaded.remoteStore)
+    const slice = await clientSession.read('models/cathedral.imdl', 500_000, 256)
+    assert.ok(slice)
+    assert.equal(slice.totalSize, modelBytes.length)
+    assert.deepEqual(slice.data, modelBytes.subarray(500_000, 500_256))
+    assert.ok(servedBlocks - blocksOnBoot <= 6, `lazy range read should fetch only path+chunk, got ${servedBlocks - blocksOnBoot}`)
+
+    // Deleting a 1 MiB file garbage-collects its blocks from host local store on commit.
+    const hostBlocksBefore = (hostStorage.local as MemoryStore).keys().length
+    const del = await session.deleteFile('models/cathedral.imdl')
+    assert.equal(del.deleted, true)
+    await hostStorage.saveWorldTree('pkg:test/worlds', session, core)
+    const hostBlocksAfter = (hostStorage.local as MemoryStore).keys().length
+    assert.ok(hostBlocksAfter < hostBlocksBefore - 15, `expected GC to reclaim model chunks (${hostBlocksBefore} -> ${hostBlocksAfter})`)
+
+    hostSync.close()
+    clientSync.close()
+  })
+
+  it('dispatches World Tree host I/O ops 13..16 without extra permissions and enforces role/path rules', async () => {
+    const store = new MemoryStore()
+    const worldTree = new WorldTreeSession(store, { writable: true })
+    const hostIo = new SandboxHostIo({
+      gameId: 'pkg:test/world-io',
+      eagerAssetCount: 0,
+      eagerBytes: 0,
+      lazyAssetPaths: [],
+      getPermissions: () => ({ ...DEFAULT_GAME_PERMISSIONS }),
+      requestPermission: async () => false,
+      deliverAsset: async () => false,
+      worldTree,
+    })
+
+    const encodeIoReq = (reqId: number, op: number, payload: Uint8Array): ArrayBuffer => {
+      const total = Math.ceil((12 + payload.byteLength) / 4) * 4
+      const buf = new ArrayBuffer(total)
+      const view = new DataView(buf)
+      view.setUint32(0, reqId, true)
+      view.setUint16(4, op, true)
+      view.setUint16(6, 0, true)
+      view.setUint32(8, payload.byteLength, true)
+      new Uint8Array(buf).set(payload, 12)
+      return buf
+    }
+    const decodeIoRes = (slab: ArrayBuffer) => {
+      const view = new DataView(slab)
+      const reqId = view.getUint32(0, true)
+      const status = view.getUint16(4, true)
+      const op = view.getUint16(6, true)
+      const len = view.getUint32(8, true)
+      return { reqId, status, op, payload: new Uint8Array(slab, 12, len) }
+    }
+    const roundtrip = async (op: number, payload: Uint8Array, reqId: number) => {
+      hostIo.handleIoOut(encodeIoReq(reqId, op, payload), false)
+      for (let i = 0; i < 40; i++) {
+        const out = hostIo.drainIoIn(MAX_IO_BYTES)
+        if (out && out.byteLength >= 12) {
+          return decodeIoRes(out)
+        }
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      throw Error(`Timed out waiting for op ${op}`)
+    }
+
+    const tile = new TextEncoder().encode('tile-data-12345')
+    const wRes = await roundtrip(IO_OP_WORLD_WRITE, encodeWorldWriteRequest('cells/0_0.bin', 0, tile.length, tile), 1)
+    assert.equal(wRes.status, IO_STATUS_OK)
+    assert.equal(wRes.payload[0], 1)
+
+    const lRes = await roundtrip(IO_OP_WORLD_LIST, encodeWorldListRequest('cells', 0, 16), 2)
+    assert.equal(lRes.status, IO_STATUS_OK)
+    const lView = new DataView(lRes.payload.buffer, lRes.payload.byteOffset, lRes.payload.byteLength)
+    assert.equal(lView.getUint32(0, true), 1)
+    assert.equal(lView.getUint16(8, true), 1)
+
+    const rRes = await roundtrip(IO_OP_WORLD_READ, encodeWorldReadRequest('cells/0_0.bin', 5, 4), 3)
+    assert.equal(rRes.status, IO_STATUS_OK)
+    assert.equal(new DataView(rRes.payload.buffer, rRes.payload.byteOffset, 8).getBigUint64(0, true), BigInt(tile.length))
+    assert.equal(new TextDecoder().decode(rRes.payload.subarray(8)), 'data')
+
+    // Reserved metadata path rejected.
+    const badRes = await roundtrip(IO_OP_WORLD_WRITE, encodeWorldWriteRequest('.hashtree/world.json', 0, 2, new Uint8Array([123, 125])), 4)
+    assert.equal(badRes.status, IO_STATUS_INVALID)
+
+    // Client read-only mode denies writes/deletes while still serving reads.
+    worldTree.setWritable(false)
+    const deniedRes = await roundtrip(IO_OP_WORLD_WRITE, encodeWorldWriteRequest('cells/1_0.bin', 0, 1, new Uint8Array([1])), 5)
+    assert.equal(deniedRes.status, IO_STATUS_DENIED)
+    const roRead = await roundtrip(IO_OP_WORLD_READ, encodeWorldReadRequest('cells/0_0.bin', 0, 4), 6)
+    assert.equal(roRead.status, IO_STATUS_OK)
+    assert.equal(new TextDecoder().decode(roRead.payload.subarray(8)), 'tile')
+
+    // Writable delete removes entry cleanly.
+    worldTree.setWritable(true)
+    const dRes = await roundtrip(IO_OP_WORLD_DELETE, encodeWorldDeleteRequest('cells/0_0.bin'), 7)
+    assert.equal(dRes.status, IO_STATUS_OK)
+    const missRes = await roundtrip(IO_OP_WORLD_READ, encodeWorldReadRequest('cells/0_0.bin', 0, 4), 8)
+    assert.equal(missRes.status, IO_STATUS_NOT_FOUND)
+    assert.ok(MAX_IO_PAYLOAD > 0)
+
+    hostIo.dispose()
   })
 })

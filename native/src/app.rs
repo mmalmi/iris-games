@@ -26,6 +26,11 @@ mod lan_test;
 mod lazy;
 mod profiles;
 mod roots;
+mod world_tree;
+use world_tree::{
+    INPUT_WORLD_TREE, IO_OP_WORLD_DELETE, IO_OP_WORLD_LIST, IO_OP_WORLD_READ, IO_OP_WORLD_WRITE,
+    WorldTreeStore,
+};
 
 const IO_OP_PKG_LOAD: u16 = 1;
 const IO_OP_PKG_READ: u16 = 2;
@@ -155,6 +160,7 @@ pub struct Player {
     extra_storage: BTreeMap<[u8; 32], Vec<u8>>,
     extra_storage_bytes: usize,
     retained: roots::Bucket,
+    world_tree: WorldTreeStore,
     storage_write_sink: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     permissions: GamePermissions,
     pub social_graph_requested: bool,
@@ -348,6 +354,7 @@ impl Player {
             extra_storage: BTreeMap::new(),
             extra_storage_bytes: 0,
             retained: roots::Bucket::default(),
+            world_tree: WorldTreeStore::default(),
             storage_write_sink: None,
             social_graph_requested: false,
             social_graph: None,
@@ -805,6 +812,21 @@ impl Player {
                     }
                     push_io_response(&mut responses, cap, req_id, IO_STATUS_OK, op, &hash);
                 }
+                IO_OP_WORLD_LIST | IO_OP_WORLD_READ | IO_OP_WORLD_WRITE | IO_OP_WORLD_DELETE => {
+                    let slot = if self.network.is_some() {
+                        format!("{}-host", self.package_id)
+                    } else {
+                        self.package_id.clone()
+                    };
+                    let dir = self.saves_dir.join("world-trees").join(slot);
+                    let writable = self.network.as_ref().is_none_or(|n| n.status().role != 2);
+                    let max_reply = cap.saturating_sub(responses.len() + 12);
+                    let (status, data) = self
+                        .world_tree
+                        .handle(&dir, writable, op, flags, payload, max_reply)
+                        .unwrap_or((IO_STATUS_ERROR, Vec::new()));
+                    push_io_response(&mut responses, cap, req_id, status, op, &data);
+                }
                 _ => {
                     push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
                 }
@@ -876,7 +898,8 @@ impl Player {
             | INPUT_HUD_PEER_TOKENS
             | INPUT_TEX_INDEXED
             | INPUT_HUD_CLIP
-            | INPUT_TEXT_INPUT;
+            | INPUT_TEXT_INPUT
+            | INPUT_WORLD_TREE;
         if !self.multiplayer {
             flags &= !(1 << 4);
         }

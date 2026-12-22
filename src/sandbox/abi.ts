@@ -26,6 +26,10 @@ export const MAX_SAVE_BYTES = 4 * 1024 * 1024
 export const MAX_IO_BYTES = 256 * 1024
 export const MAX_IO_PAYLOAD = 240 * 1024
 export const MAX_IO_OUT_FRAMES = 32
+export const MAX_WORLD_TREE_BYTES = 256 * 1024 * 1024
+export const MAX_WORLD_FILE_BYTES = 16 * 1024 * 1024
+export const MAX_WORLD_FILES = 65_536
+export const MAX_WORLD_READ_CHUNK = MAX_IO_PAYLOAD - 8
 
 export const IO_OP_PKG_LOAD = 1
 export const IO_OP_PKG_READ = 2
@@ -39,6 +43,10 @@ export const IO_OP_SOCIAL_GRAPH = 9
 export const IO_OP_PICK_MODEL = 10
 export const IO_OP_NOSTR_PROFILES = 11
 export const IO_OP_UPLOAD_FILE = 12
+export const IO_OP_WORLD_LIST = 13
+export const IO_OP_WORLD_READ = 14
+export const IO_OP_WORLD_WRITE = 15
+export const IO_OP_WORLD_DELETE = 16
 
 export const IO_STATUS_OK = 0
 export const IO_STATUS_NOT_FOUND = 1
@@ -109,6 +117,7 @@ export const INPUT_UNIX_SECONDS = 1 << 11
 export const INPUT_HUD_CLIP = 1 << 12
 export const INPUT_TEXT_INPUT = 1 << 13
 export const INPUT_UPLOAD_FILE = 1 << 14
+export const INPUT_WORLD_TREE = 1 << 15
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9

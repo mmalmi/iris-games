@@ -14,7 +14,12 @@ export type LocalRoot = {
 }
 
 export type RootIndex = Map<string, LocalRoot>
-export type StagedFile = { root: LocalRoot; blocks: Map<string, Uint8Array> }
+export type StagedFile = {
+  root: LocalRoot
+  blocks: Map<string, Uint8Array>
+  /** Complete set of reachable block hashes for retention/GC (defaults to blocks.keys()). */
+  retained?: Iterable<string>
+}
 
 export async function collectBlocks(staged: MemoryStore): Promise<Map<string, Uint8Array>> {
   const keys = staged.keys()
@@ -28,9 +33,10 @@ function plan(roots: RootIndex, key: string, file?: StagedFile) {
   for (const [otherKey, other] of roots) {
     if (otherKey !== key) for (const hash of other.managed ?? []) shared.add(hash)
   }
-  const drop = (current?.managed ?? []).filter(hash => !shared.has(hash) && !file?.blocks.has(hash))
+  const keep = file ? new Set(file.retained ?? file.blocks.keys()) : undefined
+  const drop = (current?.managed ?? []).filter(hash => !shared.has(hash) && !keep?.has(hash))
   const owned = new Set([...shared, ...(current?.managed ?? [])])
-  return { drop, owned }
+  return { drop, owned, keep }
 }
 
 export function readIndex(tx: IDBTransaction): Promise<RootIndex> {
@@ -58,21 +64,33 @@ export function commitIndexedRoot(db: IDBDatabase, key: string, file?: StagedFil
       if (expected !== undefined && index.get(key)?.nhash !== expected) {
         throw Error('This save has changed. Refresh and try again.')
       }
-      const { drop, owned } = plan(index, key, file)
+      const { drop, owned, keep } = plan(index, key, file)
       for (const hash of drop) blocks.delete(hash)
       if (!file) {
         roots.delete(key)
         return
       }
-      const managed: string[] = []
-      let remaining = file.blocks.size
-      if (!remaining) throw Error('Cannot retain an empty tree.')
-      for (const [hash, bytes] of file.blocks) {
+      if (!keep || keep.size === 0) throw Error('Cannot retain an empty tree.')
+      const managedSet = new Set<string>()
+      for (const hash of keep) {
+        if (owned.has(hash)) managedSet.add(hash)
+      }
+      const toWrite = Array.from(file.blocks.entries()).filter(([hash]) => keep.has(hash))
+      let remaining = toWrite.length
+      if (remaining === 0) {
+        roots.put({ ...file.root, managed: Array.from(managedSet) }, key)
+        return
+      }
+      for (const [hash, bytes] of toWrite) {
         const check = blocks.getKey(hash)
         check.onsuccess = () => {
-          if (check.result === undefined) blocks.add(bytes, hash)
-          if (check.result === undefined || owned.has(hash)) managed.push(hash)
-          if (--remaining === 0) roots.put({ ...file.root, managed }, key)
+          if (check.result === undefined) {
+            blocks.add(bytes, hash)
+            managedSet.add(hash)
+          } else if (owned.has(hash)) {
+            managedSet.add(hash)
+          }
+          if (--remaining === 0) roots.put({ ...file.root, managed: Array.from(managedSet) }, key)
         }
       }
     }).catch(err => {
@@ -89,13 +107,19 @@ export class MemoryRoots {
   commit(store: Store, key: string, file?: StagedFile, expected?: string) {
     const update = this.pending.then(async () => {
       if (expected !== undefined && this.index.get(key)?.nhash !== expected) throw Error('This save has changed.')
-      const { drop, owned } = plan(this.index, key, file)
+      const { drop, owned, keep } = plan(this.index, key, file)
       if (file) {
-        const managed: string[] = []
-        for (const [hash, bytes] of file.blocks) {
-          if (await store.put(fromHex(hash), bytes) || owned.has(hash)) managed.push(hash)
+        if (!keep || keep.size === 0) throw Error('Cannot retain an empty tree.')
+        const managedSet = new Set<string>()
+        for (const hash of keep) {
+          if (owned.has(hash)) managedSet.add(hash)
         }
-        this.index.set(key, { ...file.root, managed })
+        for (const [hash, bytes] of file.blocks) {
+          if (!keep.has(hash)) continue
+          const added = await store.put(fromHex(hash), bytes)
+          if (added || owned.has(hash)) managedSet.add(hash)
+        }
+        this.index.set(key, { ...file.root, managed: Array.from(managedSet) })
       } else {
         this.index.delete(key)
       }

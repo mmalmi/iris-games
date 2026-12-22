@@ -167,7 +167,8 @@ async function writeDirNode(
     const fullPath = prefix ? `${prefix}/${name}` : name
     const isMeta = fullPath === META_DIR || fullPath.startsWith(`${META_DIR}/`)
     const meta = isMeta ? undefined : { whole_file_hash: toHex(await sha256(data)) }
-    entries.push({ name, cid, size, type: LinkType.File, ...(meta ? { meta } : {}) })
+    const type = data.byteLength <= SAVE_CHUNK_SIZE ? LinkType.Blob : LinkType.File
+    entries.push({ name, cid, size, type, ...(meta ? { meta } : {}) })
   }
   for (const name of Array.from(node.dirs.keys()).sort(cmpStr)) {
     const childPrefix = prefix ? `${prefix}/${name}` : name

@@ -14,6 +14,10 @@ import {
   IO_OP_RESOLVE,
   IO_OP_STORAGE_READ,
   IO_OP_STORAGE_WRITE,
+  IO_OP_WORLD_LIST,
+  IO_OP_WORLD_READ,
+  IO_OP_WORLD_WRITE,
+  IO_OP_WORLD_DELETE,
   IO_STATUS_DENIED,
   IO_STATUS_ERROR,
   IO_STATUS_INVALID,
@@ -35,6 +39,18 @@ import {
 } from './game-storage.ts'
 import { permissionMask, type GamePermissions, type PermissionKind } from './permissions.ts'
 import { parseUploadFileRequest, type UploadFileRequest } from './file-upload.ts'
+import {
+  WorldTreeError,
+  encodeWorldDeleteResponse,
+  encodeWorldListResponse,
+  encodeWorldReadResponse,
+  encodeWorldWriteResponse,
+  parseWorldDeleteRequest,
+  parseWorldListRequest,
+  parseWorldReadRequest,
+  parseWorldWriteRequest,
+  type WorldTreeSession,
+} from './world-tree-session.ts'
 
 export type ExternalBlobReader = (hash: Uint8Array, limit: number, signal: AbortSignal) => Promise<Uint8Array>
 
@@ -64,6 +80,7 @@ export interface SandboxHostIoOptions {
   socialGraph?: (legacy: boolean, start: boolean) => Promise<Uint8Array | undefined>
   externalRead?: ExternalBlobReader
   extraStorage?: GameExtraStorage
+  worldTree?: WorldTreeSession
   onStatsChange?: (stats: HostIoStats) => void
 }
 
@@ -186,7 +203,10 @@ export class SandboxHostIo {
     if (this.responses.length === 0 || maxBytes < 12) return undefined
     for (const response of this.responses) {
       if (
-        (response.op === IO_OP_PICK_MODEL || response.op === IO_OP_UPLOAD_FILE) &&
+        (response.op === IO_OP_PICK_MODEL ||
+          response.op === IO_OP_UPLOAD_FILE ||
+          response.op === IO_OP_WORLD_LIST ||
+          response.op === IO_OP_WORLD_READ) &&
         (response.payload?.length ?? 0) + 12 > maxBytes
       ) {
         response.status = IO_STATUS_QUOTA
@@ -331,11 +351,32 @@ export class SandboxHostIo {
         await this.handleStorageWrite(req)
       } else if (req.op === IO_OP_RETAIN || req.op === IO_OP_RELEASE || req.op === IO_OP_RESOLVE) {
         await this.handleRoot(req)
+      } else if (
+        req.op === IO_OP_WORLD_LIST ||
+        req.op === IO_OP_WORLD_READ ||
+        req.op === IO_OP_WORLD_WRITE ||
+        req.op === IO_OP_WORLD_DELETE
+      ) {
+        await this.handleWorldTree(req)
       } else {
         this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
       }
     } catch (err) {
       if (this.disposed) return
+      if (err instanceof WorldTreeError) {
+        const status =
+          err.code === 'invalid'
+            ? IO_STATUS_INVALID
+            : err.code === 'not_found'
+              ? IO_STATUS_NOT_FOUND
+              : err.code === 'denied'
+                ? IO_STATUS_DENIED
+                : err.code === 'quota'
+                  ? IO_STATUS_QUOTA
+                  : IO_STATUS_ERROR
+        this.enqueue({ reqId: req.reqId, status, op: req.op })
+        return
+      }
       if (err instanceof GameStorageQuotaError) {
         this.stats.extraUsedBytes = err.usedBytes
         this.emitStats()
@@ -551,6 +592,69 @@ export class SandboxHostIo {
     this.stats.extraQuotaBytes = res.quotaBytes
     this.emitStats()
     this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: res.hash })
+  }
+
+  private async handleWorldTree(req: IoRequest): Promise<void> {
+    const { reqId, op, flags, payload } = req
+    if (flags !== 0) {
+      this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+      return
+    }
+    const worldTree = this.opts.worldTree
+    if (!worldTree) {
+      this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+      return
+    }
+    if (op === IO_OP_WORLD_LIST) {
+      const parsed = parseWorldListRequest(payload)
+      if (!parsed) {
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        return
+      }
+      const res = await worldTree.list(parsed.prefix, parsed.startIndex, parsed.maxEntries, MAX_IO_PAYLOAD)
+      if (this.disposed) return
+      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldListResponse(res) })
+    } else if (op === IO_OP_WORLD_READ) {
+      const parsed = parseWorldReadRequest(payload)
+      if (!parsed) {
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        return
+      }
+      const res = await worldTree.read(parsed.path, parsed.offset, parsed.len)
+      if (this.disposed) return
+      if (!res) {
+        this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
+        return
+      }
+      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldReadResponse(res.totalSize, res.data) })
+    } else if (op === IO_OP_WORLD_WRITE) {
+      const parsed = parseWorldWriteRequest(payload)
+      if (!parsed) {
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        return
+      }
+      const res = await worldTree.writeChunk(parsed.path, parsed.offset, parsed.totalLen, parsed.chunk)
+      if (this.disposed) return
+      this.enqueue({
+        reqId,
+        op,
+        status: IO_STATUS_OK,
+        payload: encodeWorldWriteResponse(res.committed, res.contentHash, res.usedBytes, res.quotaBytes),
+      })
+    } else if (op === IO_OP_WORLD_DELETE) {
+      const parsed = parseWorldDeleteRequest(payload)
+      if (!parsed) {
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        return
+      }
+      const res = await worldTree.deleteFile(parsed.path)
+      if (this.disposed) return
+      if (!res.deleted) {
+        this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
+        return
+      }
+      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldDeleteResponse(res.usedBytes, res.quotaBytes) })
+    }
   }
 
   dispose(): void {

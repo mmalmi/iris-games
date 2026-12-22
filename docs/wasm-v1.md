@@ -59,7 +59,7 @@ All fields are `u32`. Multiple offsets list fields in order.
 | Byte offsets | Fields | Type and meaning |
 | --- | --- | --- |
 | 0, 4, 8 | width, height, dpr | `u32` CSS pixels, `f32` device pixel ratio |
-| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER` (hidden/headless), `512` item picker, `2048` Unix seconds, `4096` `HUD_CLIP`, `8192` Unicode/IME text input, `16384` file upload |
+| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER` (hidden/headless), `512` item picker, `2048` Unix seconds, `4096` `HUD_CLIP`, `8192` Unicode/IME text input, `16384` file upload, `32768` World Tree I/O |
 | 16, 20 | keys_lo, keys_hi | `u32` held keys |
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | `u32` new presses (`Space` = `16` in low word; `CapsLock` = bit `23` in high word) |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | `f32` pointer deltas, position, wheel |
@@ -122,8 +122,19 @@ Extended draw flags: `256` sky, `512` reflection, `1024` omit fallback draw, `20
 - **Saves**: `write_save() -> i32` writes ≤ `save_cap` (max 4 MiB) at `save_ptr` and returns byte length; host restores bytes there before `load_save(len: i32) -> i32` (nonzero = ok; validate completely before mutating state; `InputState.flags & 8` during `load_save` marks a shared-world load so local player state can be preserved). Games may optionally emit a canonical `IHT1` sharded tree container (`b"IHT1"`, `u32` entry count `1..=4096`, then strictly UTF-8-sorted entries of `u16 path_len` + relative UTF-8 path + `u32 data_len` + raw bytes); the host stores each entry in an Iris-Drive-compatible nested CHK-encrypted Hashtree directory (`whole_file_hash` link metadata, optional `.hashtree/root.json` `DriveRootMeta` causal metadata and `.hashtree/tombstones/<path>` deletion markers) so unchanged models, spatial/LOD cells, and plans deduplicate across IndexedDB, Merkle-diffed Blossom pushes, FIPS peer block sync, and causal multi-writer merges (`hashtree-merge`).
 - **Network frames** (`net_in` / `net_out`): `u16 peer_id` (`65535` = broadcast), `u8 kind` (`0` data, `1` join, `2` leave) / `reliable`, `u8 flags` / `channel`, `u16 payload_len` (≤ 65,000), `u16 0`, followed by payload padded to 4 bytes (trailing padding on the final outgoing frame is optional). Read `InputState.role` every step.
 - **Host I/O frames** (`io_out` / `io_in`, ≤ 32 requests/step): 12-byte header `u32 req_id`, `u16 op` (in `io_in`: `status`: `0` ok, `1` not found, `2` denied, `3` invalid, `4` quota, `5` error), `u16 flags` (in `io_in`: echoed `op`), `u32 payload_len` (≤ 240 KiB), payload padded to 4 bytes.
-  - Package ops (always allowed): `1` load full `lazyAssets` slot via `alloc_asset`/`load_asset` (`u32 slot`), `2` read byte range (`u32 slot, offset, len`), `5` query status (`u32 perm_mask, used_kib, quota_kib`).
+  - Always-allowed ops: `1` load full `lazyAssets` slot via `alloc_asset`/`load_asset` (`u32 slot`), `2` read byte range (`u32 slot, offset, len`), `5` query status (`u32 perm_mask, used_kib, quota_kib`), and `13`–`16` World Tree I/O (when `InputState.flags & 32768`).
   - Permissioned ops (off by default): `3` read content-addressed storage (`[u8;32] hash, [u8;32|33] key, u32 offset, len`; Storage Read), `4` write local extra storage (raw bytes ≤ 240 KiB, 32 MiB/game quota, returns `[u8;32] hash`; Storage Write), `6`–`8` named local storage, `9` social graph, `10` item picker, `11` public Nostr profiles, `12` file upload.
+
+### World Tree I/O (scalable saves > 4 MiB)
+
+When `InputState.flags & 32768` is set, ops `13`–`16` (`flags = 0`, no extra permission prompts) read and write files directly in the active world’s Iris-Drive-compatible CHK-encrypted Hashtree directory (**256 MiB** total, **16 MiB**/file, **65,536** files; relative UTF-8 paths ≤ 256 B, depth ≤ 16; `.hashtree/*` and `world.save` reserved). Keep hot state/index in `write_save()` (stored at `world.save`, ≤ 4 MiB) and offload models, spatial/LOD cells, climate, and wildlife to world files: only `world.save` loads on boot, while world files stream lazily on demand from IndexedDB, FIPS peers, and Blossom and rewrite only modified Merkle branches (`O(depth)`). `WRITE`/`DELETE` require solo, host, or mesh role (denied for clients; clients still `LIST`/`READ` the host’s latest announced root).
+
+| Op | Request payload (LE) | Success response (`status = 0`) |
+| --- | --- | --- |
+| `13` List | `u16 prefix_len`, UTF-8 prefix (`""` = all), `u32 start_index`, `u16 max_entries` (`0` = fill) | `u32 total, next_index`, `u16 count`, repeated `(u16 path_len, path, u64 size, [u8;32] content_hash)` |
+| `14` Read | `u16 path_len`, UTF-8 path, `u32 offset`, `u32 len` (`1..=245,752`) | `u64 total_size`, slice bytes |
+| `15` Write | `u16 path_len`, UTF-8 path, `u32 offset`, `u32 total_len`, chunk bytes (single-shot or sequential streaming up to 16 MiB) | `u8 committed`, `[u8;32] content_hash`, `u32 used_kib, quota_kib` |
+| `16` Delete | `u16 path_len`, UTF-8 path | `u32 used_kib, quota_kib` |
 
 ## Named local storage
 

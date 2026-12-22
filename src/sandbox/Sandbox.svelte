@@ -122,6 +122,7 @@
     INPUT_SKIP_RENDER,
     INPUT_TEXT_INPUT,
     INPUT_UPLOAD_FILE,
+    INPUT_WORLD_TREE,
     INPUT_TEX_INDEXED,
     INPUT_MULTIPLAYER_MENU,
     KEY_HI,
@@ -180,14 +181,17 @@
     type ListedAccess,
     type OpenSession,
   } from './lobby'
+  import { FallbackStore, nhashDecode, type CID, type Store } from '@hashtree/core'
   import {
     createBlossomAdapter,
     checkSaveSize,
     hashtreeSaves,
     parseSaveHash,
+    type LoadedSaveRoot,
     type LocalSave,
     type SaveSigner,
   } from './storage'
+  import { WorldTreeSession } from './world-tree-session'
   import {
     DEFAULT_ESCAPE_ALIAS,
     ESCAPE_ALIAS_ACTION,
@@ -533,6 +537,7 @@
   let activePromptKind: PermissionKind | null = null
   let promptQueue: Array<{ kind: PermissionKind; resolve: (allowed: boolean) => void }> = []
   let hostIo: SandboxHostIo | undefined
+  let worldTreeSession: WorldTreeSession | undefined
   let pickResolve: ((model?: Uint8Array) => void) | undefined
   function finishPick(model?: Uint8Array) {
     if (!pickResolve) return
@@ -1363,9 +1368,14 @@
     pendingPin = undefined
     try {
       const bytes = await runtime.requestSave()
-      if (!bytes?.length) throw Error('This game has nothing to save yet.')
+      const useTree = Boolean(worldTreeSession?.isActive())
+      if (!bytes?.length && !useTree) throw Error('This game has nothing to save yet.')
       if (slot !== saveSlotId() || pubkey !== account?.pubkey) throw Error('Game or profile changed.')
-      await hashtreeSaves.save(slot, bytes, pubkey, { pin: true, title: bundle.spec.title })
+      if (useTree && worldTreeSession) {
+        await hashtreeSaves.saveWorldTree(slot, worldTreeSession, bytes ?? undefined, pubkey, { pin: true, title: bundle.spec.title })
+      } else {
+        await hashtreeSaves.save(slot, bytes!, pubkey, { pin: true, title: bundle.spec.title })
+      }
       saveMessage = 'Pinned a copy on this device.'
       await refreshPins()
     } catch (error) {
@@ -1382,9 +1392,18 @@
     try {
       if (restore) {
         await restoreSave(async (slot, pubkey) => {
-          const saved = await hashtreeSaves.loadLocal(pin.slot, pubkey)
+          const saved = await hashtreeSaves.loadLocalRoot(pin.slot, pubkey)
           if (!saved || saved.nhash !== pin.root.nhash) throw Error('This pin is no longer available.')
-          return { bytes: saved.bytes, commit: () => hashtreeSaves.save(slot, saved.bytes, pubkey, { title: bundle.spec.title }) }
+          return {
+            bytes: saved.bytes,
+            worldTree: saved.worldTree,
+            cid: saved.cid,
+            remoteStore: saved.remoteStore,
+            commit: () =>
+              saved.worldTree && worldTreeSession
+                ? hashtreeSaves.saveWorldTree(slot, worldTreeSession, saved.bytes, pubkey, { title: bundle.spec.title })
+                : hashtreeSaves.save(slot, saved.bytes, pubkey, { title: bundle.spec.title }),
+          }
         })
         closeSavesModal()
         flash('Restored pinned save.')
@@ -1407,16 +1426,21 @@
     const slot = saveSlotId()
     try {
       const data = await runtime.requestSave()
-      if (!data || !data.byteLength) {
+      const useTree = Boolean(worldTreeSession?.isActive())
+      if ((!data || !data.byteLength) && !useTree) {
         saveMessage = 'This game has nothing to save yet.'
         return
       }
       if (worldStore && worldTarget) {
         await persistWorldCheckpoint()
-        saveMessage = `Saved & synced shared world (${Math.max(1, Math.round(data.byteLength / 1024))} KB).`
+        const kb = Math.max(1, Math.round(((data?.byteLength ?? 0) + (worldTreeSession?.getUsage().usedBytes ?? 0)) / 1024))
+        saveMessage = `Saved & synced shared world (${kb} KB).`
+      } else if (useTree && worldTreeSession) {
+        const saved = await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, account?.pubkey, { title: bundle.spec.title })
+        saveMessage = `Saved locally (${Math.max(1, Math.round(saved.size / 1024))} KB).`
       } else {
-        await hashtreeSaves.save(slot, data, account?.pubkey, { title: bundle.spec.title })
-        saveMessage = `Saved locally (${Math.max(1, Math.round(data.byteLength / 1024))} KB).`
+        await hashtreeSaves.save(slot, data!, account?.pubkey, { title: bundle.spec.title })
+        saveMessage = `Saved locally (${Math.max(1, Math.round(data!.byteLength / 1024))} KB).`
       }
     } catch (err) {
       saveMessage = err instanceof Error ? err.message : 'Save failed.'
@@ -1476,12 +1500,16 @@
     saveMessage = ''
     try {
       const data = await runtime.requestSave()
-      if (!data || !data.byteLength) {
+      const useTree = Boolean(worldTreeSession?.isActive())
+      if ((!data || !data.byteLength) && !useTree) {
         saveMessage = 'Nothing to sync yet.'
         return
       }
       const signer = await saveSigner()
-      const enc = await hashtreeSaves.pushToBlossom(saveSlotId(), data, signer)
+      const enc =
+        useTree && worldTreeSession
+          ? await hashtreeSaves.pushWorldTreeToBlossom(saveSlotId(), worldTreeSession, data ?? undefined, signer)
+          : await hashtreeSaves.pushToBlossom(saveSlotId(), data!, signer)
       snapshotLink = withHashParam(cleanBaseUrl(), 'save', enc.nhash)
       saveMessage = `Synced encrypted cloud save (${Math.max(1, Math.round(enc.size / 1024))} KB).`
     } catch (err) {
@@ -2396,9 +2424,15 @@
     worldSaveInFlight = true
     try {
       const data = await current.requestSave()
-      if (!data?.byteLength || !stillCurrent()) return
+      const useTree = Boolean(worldTreeSession?.isActive())
+      if ((!data?.byteLength && !useTree) || !stillCurrent()) return
+      const coreBytes = data ?? new Uint8Array(0)
       // Always persist personal local progress (position/inventory/hotbar) for this world.
-      await hashtreeSaves.save(saveSlotId(), data, pubkey, { title: bundle.spec.title })
+      if (useTree && worldTreeSession) {
+        await hashtreeSaves.saveWorldTree(saveSlotId(), worldTreeSession, coreBytes, pubkey, { title: bundle.spec.title })
+      } else {
+        await hashtreeSaves.save(saveSlotId(), coreBytes, pubkey, { title: bundle.spec.title })
+      }
       if (!stillCurrent()) return
       const shouldPublishShared =
         (worldMode === 'mesh' && netRole === ROLE_MESH) ||
@@ -2419,7 +2453,13 @@
       }
       if (!stillCurrent()) return
       worldSyncNote = 'Syncing…'
-      const saved = await store.saveCheckpoint(data, { dTag, rev: worldRev, signer, forceRemote })
+      const saved = await store.saveCheckpoint(coreBytes, {
+        dTag,
+        rev: worldRev,
+        signer,
+        forceRemote,
+        worldTree: worldTreeSession,
+      })
       if (!stillCurrent()) return
       if (saved.skippedUnchanged) {
         worldRev -= 1
@@ -2431,7 +2471,7 @@
         net.announceSyncHead(saved.rev, saved.nhash)
       }
       worldSyncNote = saved.remotePublished
-        ? `Synced (${Math.max(1, Math.round(data.byteLength / 1024))} KB)`
+        ? `Synced (${Math.max(1, Math.round(saved.size / 1024))} KB)`
         : 'Saved locally'
     } catch {
       if (stillCurrent()) worldSyncNote = 'Saved locally'
@@ -2518,6 +2558,18 @@
           onRemoteCheckpoint(payload) {
             void applyRemoteMeshCheckpoint(payload)
           },
+          onSyncHead(head) {
+            try {
+              const cid = nhashDecode(head.nhash)
+              if (cid.key && worldTreeSession?.isActive()) {
+                worldTreeSession.setRemoteStore(
+                  new FallbackStore({ primary: meshNet.getPeerBlockStore(), fallbacks: [createBlossomAdapter()] }),
+                )
+              }
+            } catch {
+              /* Ignore malformed head. */
+            }
+          },
           onChat: handleIncomingSessionChat,
           onChatDeliveryFailed: handleChatDeliveryFailed,
           onVoice: handleIncomingSessionVoice,
@@ -2530,20 +2582,25 @@
         const [started, checkpoints, personalLocal] = await Promise.all([
           meshNet.start({ maxPlayers: gameMaxPlayers }),
           store.loadAll(signal),
-          hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey),
+          hashtreeSaves.loadLocalRoot(saveSlotId(), account?.pubkey),
         ])
         if (signal.aborted || attempt !== joinSeq || cancelled) return
 
         loadLabel = 'Loading shared world…'
         loadPercent = 82
-        await bootRuntime(started.seed, ROLE_MESH, personalLocal?.bytes)
+        await bootRuntime(started.seed, ROLE_MESH, undefined, undefined, personalLocal)
         if (signal.aborted || attempt !== joinSeq || cancelled) return
         pendingWorldTarget = undefined
         peerNotifier.markWorldReady(netPeers)
 
         for (const cp of checkpoints) {
           seenRemoteCheckpoints.add(`${cp.dTag}:${cp.nhash}`)
-          if (!(await runtime?.applySave(cp.bytes))) throw Error('Game rejected shared snapshot.')
+          if (cp.worldTree && cp.cid && worldTreeSession) {
+            await worldTreeSession.attachRoot(cp.cid, cp.remoteStore)
+          }
+          if (cp.bytes.byteLength > 0 && !(await runtime?.applySave(cp.bytes))) {
+            throw Error('Game rejected shared snapshot.')
+          }
           if (cp.rev > worldRev) worldRev = cp.rev
         }
         if (checkpoints.length) {
@@ -2561,10 +2618,26 @@
           onRoleChanged(nextRole, detail) {
             guestNames = new Map()
             netRole = nextRole
+            worldTreeSession?.setWritable(nextRole !== ROLE_CLIENT)
             if (detail) flash(detail)
             if (nextRole === ROLE_HOST) {
               if (detail) peerNotifier.notifySessionEvent(detail)
               void persistWorldCheckpoint(true)
+            }
+          },
+          onSyncHead(head) {
+            if (netRole !== ROLE_CLIENT || !worldTreeSession) return
+            try {
+              const cid = nhashDecode(head.nhash)
+              if (cid.key) {
+                const peerFallback = new FallbackStore({
+                  primary: electedNet.getPeerBlockStore(),
+                  fallbacks: [createBlossomAdapter()],
+                })
+                void worldTreeSession.attachRoot(cid, peerFallback)
+              }
+            } catch {
+              /* Ignore malformed sync head. */
             }
           },
           onPeersChanged(count, peers) {
@@ -2601,7 +2674,10 @@
 
         const latest = checkpoints[0]
         if (latest) {
-          if (started.role === ROLE_HOST && !(await runtime?.applySave(latest.bytes))) {
+          if (latest.worldTree && latest.cid && worldTreeSession) {
+            await worldTreeSession.attachRoot(latest.cid, latest.remoteStore)
+          }
+          if (started.role === ROLE_HOST && latest.bytes.byteLength > 0 && !(await runtime?.applySave(latest.bytes))) {
             throw Error('Game rejected shared snapshot.')
           }
           worldRev = latest.rev
@@ -3175,7 +3251,12 @@
       const slot = saveSlotId()
       const pubkey = account?.pubkey
       const data = await runtime?.requestSave()
-      if (data && data.byteLength > 0) await hashtreeSaves.save(slot, data, pubkey, { title: bundle.spec.title })
+      const useTree = Boolean(worldTreeSession?.isActive())
+      if (useTree && worldTreeSession) {
+        await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, pubkey, { title: bundle.spec.title })
+      } else if (data && data.byteLength > 0) {
+        await hashtreeSaves.save(slot, data, pubkey, { title: bundle.spec.title })
+      }
     }
   }
 
@@ -3331,22 +3412,39 @@
 
   // A rejected restore must leave both the running game and its save slot intact.
   async function restoreSave(
-    read: (slot: string, pubkey?: string) => Promise<{ bytes: Uint8Array; commit: () => Promise<unknown> }>,
+    read: (
+      slot: string,
+      pubkey?: string,
+    ) => Promise<{
+      bytes: Uint8Array
+      worldTree?: boolean
+      cid?: CID
+      remoteStore?: Store
+      commit: () => Promise<unknown>
+    }>,
   ) {
     const previous = runtime
     const role = netRole
     const slot = saveSlotId()
     const pubkey = account?.pubkey
+    const prevTreeRoot = worldTreeSession?.getRootCid()
+    const prevTreeActive = worldTreeSession?.isActive() ?? false
     const assertCurrent = () => {
       if (cancelled || previous !== runtime || role !== netRole || slot !== saveSlotId() || pubkey !== account?.pubkey)
         throw Error('Game or profile changed during restore.')
     }
-    const { bytes, commit } = await read(slot, pubkey)
+    const loaded = await read(slot, pubkey)
+    const { bytes, commit } = loaded
     assertCurrent()
+    if (loaded.worldTree && loaded.cid && worldTreeSession) {
+      await worldTreeSession.attachRoot(loaded.cid, loaded.remoteStore)
+    } else if (worldTreeSession) {
+      await worldTreeSession.reset()
+    }
     const next = createRuntime()
     pendingRestore = next
     try {
-      await next.start(bundle.wasm, currentSeed, role, bytes, binaryAssets, bundle.spec.memoryMiB)
+      await next.start(bundle.wasm, currentSeed, role, bytes.byteLength ? bytes : undefined, binaryAssets, bundle.spec.memoryMiB)
       assertCurrent()
       await commit()
       assertCurrent()
@@ -3356,6 +3454,12 @@
       runtime = next
       wantsPointerLock = false
       ensureRenderLoop?.()
+    } catch (err) {
+      if (worldTreeSession) {
+        if (prevTreeActive && prevTreeRoot) await worldTreeSession.attachRoot(prevTreeRoot)
+        else await worldTreeSession.reset()
+      }
+      throw err
     } finally {
       if (runtime !== next) next.stop()
       pendingRestore = undefined
@@ -3420,6 +3524,7 @@
     role: number,
     overrideSave?: Uint8Array,
     onProgress?: (fraction: number) => void,
+    overrideRoot?: LoadedSaveRoot,
   ) {
     stopRuntime()
     const next = createRuntime()
@@ -3428,12 +3533,22 @@
     failure = ''
     rejectedSave = undefined
     currentSeed = seed | 0
-    const isLocal = overrideSave === undefined && role !== ROLE_CLIENT
+    worldTreeSession?.setWritable(role !== ROLE_CLIENT)
+    const isLocal = overrideSave === undefined && overrideRoot === undefined && role !== ROLE_CLIENT
     const slot = saveSlotId(role)
     const pubkey = account?.pubkey
-    const save =
-      overrideSave ??
-      (role === ROLE_CLIENT ? undefined : (await hashtreeSaves.loadLocal(slot, pubkey))?.bytes)
+    const loaded =
+      overrideRoot ??
+      (overrideSave !== undefined || role === ROLE_CLIENT
+        ? undefined
+        : await hashtreeSaves.loadLocalRoot(slot, pubkey))
+    if (cancelled || runtime !== next) return
+    if (loaded?.worldTree && worldTreeSession) {
+      await worldTreeSession.attachRoot(loaded.cid, loaded.remoteStore)
+    } else if (worldTreeSession) {
+      await worldTreeSession.reset()
+    }
+    const save = overrideSave ?? (loaded?.bytes.byteLength ? loaded.bytes : undefined)
     if (cancelled || runtime !== next) return
     onProgress?.(0.25)
     try {
@@ -4191,6 +4306,9 @@
 
       try {
         hostIo?.dispose()
+        worldTreeSession = new WorldTreeSession(hashtreeSaves.local, {
+          onDirty: () => scheduleSave(),
+        })
         hostIo = new SandboxHostIo({
           gameId: gameScopeId,
           eagerAssetCount: assetCount,
@@ -4200,6 +4318,7 @@
           getPermissions: permissionsNow,
           pickModel,
           uploadFile,
+          worldTree: worldTreeSession,
           nostrProfiles: keys => snapshot?.viewer === effectiveViewer ? snapshot.profiles.read(keys) : undefined,
           socialGraph: async (legacy, start) => {
             const viewer = effectiveViewer
@@ -4334,6 +4453,7 @@
               INPUT_HUD_CLIP |
               INPUT_TEXT_INPUT |
               INPUT_UPLOAD_FILE |
+              (worldTreeSession ? INPUT_WORLD_TREE : 0) |
               (document.visibilityState === 'hidden' ? INPUT_SKIP_RENDER : 0)
             inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
             inputPacket.keysHi = blocked ? 0 : keysHi
@@ -4508,13 +4628,13 @@
             startup.boot = 1
             syncStartupProgress()
           } else {
-            let snapshotSave: Uint8Array | undefined
+            let snapshotRoot: LoadedSaveRoot | undefined
             const saveHash = parseSaveHash(location.hash)
             if (saveHash) {
               networkLoading = true
               loadLabel = 'Decrypting shared world snapshot…'
               loadPercent = undefined
-              snapshotSave = await hashtreeSaves.readByHash(saveHash, createBlossomAdapter())
+              snapshotRoot = await hashtreeSaves.readRootByHash(saveHash, createBlossomAdapter())
               if (cancelled) return
               networkLoading = false
               startup.boot = 0.2
@@ -4563,11 +4683,17 @@
               startup.bootLabel = 'Generating world…'
               syncStartupProgress()
               const defaultSeed = 1337
-              await bootRuntime(defaultSeed, ROLE_SOLO, snapshotSave, (frac) => {
-                startup.boot = frac
-                syncStartupProgress()
-              })
-              if (snapshotSave) flash('Loaded world snapshot.')
+              await bootRuntime(
+                defaultSeed,
+                ROLE_SOLO,
+                undefined,
+                (frac) => {
+                  startup.boot = frac
+                  syncStartupProgress()
+                },
+                snapshotRoot,
+              )
+              if (snapshotRoot) flash('Loaded world snapshot.')
             }
           }
         })()
