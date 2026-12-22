@@ -16,6 +16,7 @@ import {
 } from '../src/sandbox/abi.ts'
 import { RenderScale } from '../src/sandbox/gpu/scale.ts'
 import { gameRenderer } from '../src/sandbox/gpu/render.js'
+import { computeStartupProgress } from '../src/sandbox/startup-progress.ts'
 
 const body = 'fn light() { for(var i=0u;i<8u;i++){let x=i;} }'
 function pack(world = body, lens = body, extra: Record<string, unknown> = {}) {
@@ -910,4 +911,243 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator)
     else Reflect.deleteProperty(globalThis, 'navigator')
   }
+})
+
+test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsync, reports monotonic progress, batches asset bitmaps, and falls back cleanly on async errors', async () => {
+  const saved = {
+    WebGL2RenderingContext: (globalThis as Record<string, unknown>).WebGL2RenderingContext,
+    GPUBufferUsage: (globalThis as Record<string, unknown>).GPUBufferUsage,
+    GPUTextureUsage: (globalThis as Record<string, unknown>).GPUTextureUsage,
+    GPUShaderStage: (globalThis as Record<string, unknown>).GPUShaderStage,
+    matchMedia: (globalThis as Record<string, unknown>).matchMedia,
+    window: (globalThis as Record<string, unknown>).window,
+    document: (globalThis as Record<string, unknown>).document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  }
+  const pendingResolvers: Array<{ entry: string; resolve: (p: unknown) => void; reject: (err: Error) => void }> = []
+  let encoderCount = 0
+  let submitCount = 0
+  let glUploads = 0
+  let throwOnCopyExternal = false
+
+  const fakeDevice = {
+    features: new Set(['rg11b10ufloat-renderable']),
+    lost: new Promise(() => {}),
+    pushErrorScope() {},
+    popErrorScope: async () => null,
+    destroy() {},
+    createSampler: () => ({}),
+    createShaderModule: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createRenderPipelineAsync: (desc: { vertex: { entryPoint: string }; fragment?: { entryPoint: string } }) =>
+      new Promise((resolve, reject) => {
+        pendingResolvers.push({
+          entry: desc.fragment?.entryPoint ?? desc.vertex.entryPoint,
+          resolve,
+          reject,
+        })
+      }),
+    createBuffer: ({ size }: { size: number }) => ({ size, destroy() {} }),
+    createTexture: ({ size, mipLevelCount = 1 }: { size: [number, number]; mipLevelCount?: number }) => ({
+      width: size[0],
+      height: size[1],
+      mipLevelCount,
+      createView: () => ({}),
+      destroy() {},
+    }),
+    createBindGroup: () => ({}),
+    createCommandEncoder: () => {
+      encoderCount++
+      return {
+        beginRenderPass: () => ({
+          setPipeline() {},
+          setBindGroup() {},
+          draw() {},
+          end() {},
+        }),
+        finish: () => ({}),
+      }
+    },
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      copyExternalImageToTexture() {
+        if (throwOnCopyExternal) throw new Error('GPU texture upload failed')
+      },
+      submit() {
+        submitCount++
+      },
+    },
+  }
+  const fakeGl = {
+    canvas: { width: 640, height: 360, style: { imageRendering: '' } },
+    ARRAY_BUFFER: 1, ELEMENT_ARRAY_BUFFER: 2, STATIC_DRAW: 3, DYNAMIC_DRAW: 4,
+    VERTEX_SHADER: 5, FRAGMENT_SHADER: 6, COMPILE_STATUS: 7, LINK_STATUS: 8,
+    TEXTURE0: 9, TEXTURE1: 10, TEXTURE_2D: 11, RGBA: 12, RGBA8: 13, R8: 14, RED: 15,
+    UNSIGNED_BYTE: 16, UNSIGNED_INT: 17, FLOAT: 18, UNPACK_ALIGNMENT: 19,
+    TEXTURE_WRAP_S: 20, TEXTURE_WRAP_T: 21, TEXTURE_MIN_FILTER: 22, TEXTURE_MAG_FILTER: 23,
+    REPEAT: 24, CLAMP_TO_EDGE: 25, NEAREST: 26, LINEAR: 27,
+    NEAREST_MIPMAP_LINEAR: 28, LINEAR_MIPMAP_LINEAR: 29,
+    COLOR_BUFFER_BIT: 30, DEPTH_BUFFER_BIT: 31, DEPTH_TEST: 32, CULL_FACE: 33,
+    BLEND: 34, BACK: 35, SRC_ALPHA: 36, ONE_MINUS_SRC_ALPHA: 37, TRIANGLES: 38, LINES: 39,
+    createShader: () => ({}), shaderSource() {}, compileShader() {}, getShaderParameter: () => true,
+    createProgram: () => ({}), attachShader() {}, linkProgram() {}, deleteShader() {},
+    getProgramParameter: () => true, getUniformLocation: () => ({}), useProgram() {},
+    uniform1i() {}, createVertexArray: () => ({}), bindVertexArray() {}, deleteVertexArray() {},
+    createBuffer: () => ({}), bindBuffer() {}, deleteBuffer() {}, bufferData() {}, bufferSubData() {},
+    enableVertexAttribArray() {}, vertexAttribPointer() {}, createTexture: () => ({}), deleteTexture() {},
+    activeTexture() {}, bindTexture() {}, pixelStorei() {}, texStorage2D() {}, texSubImage2D() {},
+    texImage2D() { glUploads++ }, texParameteri() {}, generateMipmap() {},
+    viewport() {}, clearColor() {}, depthMask() {}, clear() {}, disable() {}, enable() {},
+    cullFace() {}, blendFunc() {}, drawArrays() {}, drawElements() {}, flush() {}, deleteProgram() {},
+  }
+  const fakePreview = {
+    width: 0, height: 0, dataset: {} as Record<string, string>, style: { cssText: '', display: '' },
+    getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
+    remove() {},
+  }
+  const fakeGlCanvas = {
+    width: 640, height: 360, style: { imageRendering: '' },
+    getContext: () => fakeGl, after() {},
+  } as unknown as HTMLCanvasElement
+  const fakeHudCanvas = {
+    width: 640, height: 360, style: { display: '' },
+    getContext: () => ({
+      canvas: { width: 640, height: 360, style: { display: '' } },
+      fillText() {}, clearRect() {}, setTransform() {}, fillRect() {}, drawImage() {},
+    }),
+  } as unknown as HTMLCanvasElement
+
+  ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = function () {}
+  ;(globalThis as Record<string, unknown>).GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, VERTEX: 4, INDEX: 8, COPY_DST: 16 }
+  ;(globalThis as Record<string, unknown>).GPUTextureUsage = { RENDER_ATTACHMENT: 1, TEXTURE_BINDING: 2, COPY_DST: 4 }
+  ;(globalThis as Record<string, unknown>).GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 }
+  ;(globalThis as Record<string, unknown>).matchMedia = () => ({ matches: false })
+  ;(globalThis as Record<string, unknown>).window = { addEventListener() {}, removeEventListener() {} }
+  ;(globalThis as Record<string, unknown>).document = { hidden: false, pointerLockElement: null, createElement: () => fakePreview }
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      gpu: {
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+        requestAdapter: async () => ({
+          features: new Set(['rg11b10ufloat-renderable']),
+          requestDevice: async () => fakeDevice,
+        }),
+      },
+    },
+  })
+
+  try {
+    const progress: number[] = []
+    const Cls = gameRenderer(
+      {
+        world: '', lens: '', reflection: false, localShadow: true, field: true, cutoutShadow: true,
+        skinning: true, auxTexture: false, gbuffer: true, postScene: true, lights: true,
+        lampShadow: true, temporal: true, giHalf: true, lampCull: true, cutoutSolid: true,
+      },
+      (frac) => progress.push(frac),
+    )
+    const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
+    // Allow requestAdapter + requestDevice microtasks to reach Studio.build().
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    assert.equal(pendingResolvers.length, 23, 'all 23 Iris Worlds pipelines launch concurrently before any resolves')
+    // Resolve out of order (lightweight first, heavy fragment pipelines last) to mirror real GPU compilation.
+    for (const item of pendingResolvers) {
+      item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })
+    }
+    await renderer.ready
+    assert.ok(progress.length >= 24, 'progress ticks at device ready, build start, and per pipeline')
+    assert.equal(progress[progress.length - 1], 1)
+    for (let i = 1; i < progress.length; i++) {
+      assert.ok(progress[i] >= progress[i - 1], `progress must be monotonic: ${progress[i - 1]} -> ${progress[i]}`)
+    }
+
+    // Batched uploadAssetBitmaps shares a single mipmap encoder submit across multiple bitmaps.
+    encoderCount = 0
+    submitCount = 0
+    const mkBitmap = (w: number, h: number) => ({ width: w, height: h, close() {} }) as unknown as ImageBitmap
+    renderer.uploadAssetBitmaps([
+      { slot: 1, bitmap: mkBitmap(32, 32) },
+      { slot: 2, bitmap: mkBitmap(64, 64) },
+      { slot: 3, bitmap: mkBitmap(16, 16) },
+    ])
+    assert.equal(encoderCount, 1, 'batched asset bitmaps share one mipmap command encoder')
+    assert.equal(submitCount, 1, 'batched asset bitmaps submit once')
+
+    // If WebGPU upload throws, all bitmaps fall back cleanly to WebGL2 without re-decoding.
+    throwOnCopyExternal = true
+    glUploads = 0
+    renderer.uploadAssetBitmaps([
+      { slot: 1, bitmap: mkBitmap(16, 16) },
+      { slot: 2, bitmap: mkBitmap(16, 16) },
+    ])
+    // Both asset bitmaps upload to WebGL2 via texImage2D (white fallback uses texStorage2D/texSubImage2D).
+    assert.equal(glUploads, 2, 'WebGPU upload error falls back to uploading every asset bitmap into WebGL2')
+    renderer.dispose()
+
+    // Rejected async pipeline falls back cleanly to WebGL2 without rejecting renderer.ready.
+    throwOnCopyExternal = false
+    pendingResolvers.length = 0
+    fakePreview.dataset = {}
+    const BadCls = gameRenderer({
+      world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+      skinning: false, auxTexture: false, gbuffer: false, postScene: false, lights: false,
+      lampShadow: false, temporal: false, giHalf: false, lampCull: false, cutoutSolid: false,
+    })
+    const badRenderer = new BadCls(fakeGlCanvas, fakeHudCanvas)
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    assert.ok(pendingResolvers.length > 0)
+    pendingResolvers[0].reject(new Error('Invalid WGSL'))
+    for (let i = 1; i < pendingResolvers.length; i++) pendingResolvers[i].resolve({ getBindGroupLayout: () => ({}) })
+    await badRenderer.ready
+    assert.equal(fakePreview.dataset.studio, 'fallback')
+    badRenderer.dispose()
+  } finally {
+    ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
+    ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage
+    ;(globalThis as Record<string, unknown>).GPUTextureUsage = saved.GPUTextureUsage
+    ;(globalThis as Record<string, unknown>).GPUShaderStage = saved.GPUShaderStage
+    ;(globalThis as Record<string, unknown>).matchMedia = saved.matchMedia
+    ;(globalThis as Record<string, unknown>).window = saved.window
+    ;(globalThis as Record<string, unknown>).document = saved.document
+    if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+  }
+})
+
+test('computeStartupProgress smoothly weights concurrent GPU, asset, and boot work without stalling at 10% or jumping to 75%', () => {
+  let prev = 5
+  const step = (input: { hasGpuShaders: boolean; assetCount: number; gpu: number; assets: number; boot: number; bootLabel?: string }) => {
+    const view = computeStartupProgress({ ...input, previousPercent: prev })
+    assert.ok(view.percent >= prev && view.percent <= 95)
+    prev = view.percent
+    return view
+  }
+
+  // WebGPU game with 8 eager assets: early GPU + parallel asset decode + parallel WASM boot advance smoothly.
+  const s0 = step({ hasGpuShaders: true, assetCount: 8, gpu: 0.08, assets: 0, boot: 0 })
+  assert.equal(s0.label, 'Preparing graphics…')
+  assert.equal(s0.percent, 10)
+
+  const s1 = step({ hasGpuShaders: true, assetCount: 8, gpu: 0.45, assets: 0.85, boot: 0.25 })
+  assert.equal(s1.label, 'Preparing graphics…')
+  assert.ok(s1.percent > 35 && s1.percent < 65, `expected smooth mid-progress, got ${s1.percent}`)
+
+  const s2 = step({ hasGpuShaders: true, assetCount: 8, gpu: 0.8, assets: 0.85, boot: 1 })
+  assert.equal(s2.label, 'Preparing graphics…')
+  assert.ok(s2.percent >= 75 && s2.percent < 90, `got ${s2.percent}`)
+
+  const s3 = step({ hasGpuShaders: true, assetCount: 8, gpu: 1, assets: 1, boot: 1 })
+  assert.equal(s3.label, 'Starting game…')
+  assert.equal(s3.percent, 95)
+
+  // WebGL game with no GPU shaders and 0 assets tracks WASM boot directly.
+  prev = 5
+  const w0 = step({ hasGpuShaders: false, assetCount: 0, gpu: 1, assets: 1, boot: 0.25, bootLabel: 'Generating world…' })
+  assert.equal(w0.label, 'Generating world…')
+  assert.equal(w0.percent, 28)
+  const w1 = step({ hasGpuShaders: false, assetCount: 0, gpu: 1, assets: 1, boot: 1 })
+  assert.equal(w1.percent, 95)
 })

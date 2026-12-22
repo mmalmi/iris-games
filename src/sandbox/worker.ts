@@ -117,8 +117,8 @@ async function handleInit(req: InitRequest) {
   bufferPool.length = 0
   lastHudLen = -1
   checkModule(req.wasm, 'game', req.memoryMiB)
-  const module = new WebAssembly.Module(req.wasm as BufferSource)
-  const instance = new WebAssembly.Instance(module, {})
+  const module = await WebAssembly.compile(req.wasm as BufferSource)
+  const instance = await WebAssembly.instantiate(module, {})
   exportsObj = instance.exports as unknown as GameExports
   const start = performance.now()
   if (req.assets?.length) {

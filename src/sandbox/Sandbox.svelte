@@ -145,6 +145,7 @@
   import { effectiveMaxPlayers } from './spec'
   import { SandboxAudio, SandboxRenderer } from './renderer'
   import { gameShaders } from './lighting.ts'
+  import { computeStartupProgress } from './startup-progress'
   import {
     AuthRejectedError,
     AuthRequiredError,
@@ -731,7 +732,7 @@
     }
   }
   let loadLabel = 'Starting game…'
-  let loadPercent: number | undefined = 10
+  let loadPercent: number | undefined = 5
   let noticeText = ''
   let noticeTimer: ReturnType<typeof setTimeout> | undefined
   let pointerLocked = false
@@ -3414,7 +3415,12 @@
     }
   }
 
-  async function bootRuntime(seed: number, role: number, overrideSave?: Uint8Array) {
+  async function bootRuntime(
+    seed: number,
+    role: number,
+    overrideSave?: Uint8Array,
+    onProgress?: (fraction: number) => void,
+  ) {
     stopRuntime()
     const next = createRuntime()
     runtime = next
@@ -3429,6 +3435,7 @@
       overrideSave ??
       (role === ROLE_CLIENT ? undefined : (await hashtreeSaves.loadLocal(slot, pubkey))?.bytes)
     if (cancelled || runtime !== next) return
+    onProgress?.(0.25)
     try {
       await next.start(bundle.wasm, currentSeed, role, save, binaryAssets, bundle.spec.memoryMiB)
     } catch (err) {
@@ -3438,6 +3445,7 @@
       throw err
     }
     if (cancelled || runtime !== next) return
+    onProgress?.(1)
     ensureRenderLoop?.()
   }
 
@@ -4134,51 +4142,54 @@
     let startTime = performance.now()
 
     void (async () => {
-      try {
-        let Renderer = SandboxRenderer
-        const shaders = 'gpu' in navigator && gameShaders(bundle.wasm)
-        if (shaders) {
-          try {
-            Renderer = (await import('./gpu/render.js')).gameRenderer(shaders)
-          } catch {
-            // A missing optional chunk must not prevent ordinary WebGL play.
-          }
-          if (cancelled) return
+      let renderReady = false
+      let startupDone = false
+      let networkLoading = false
+      const shaders = 'gpu' in navigator && gameShaders(bundle.wasm)
+      const assetCount = bundle.spec.assets.length
+      binaryAssets = []
+      const imageAssets: Array<{ slot: number; bytes: Uint8Array; mime: string }> = []
+      let eagerBytes = bundle.wasm.byteLength
+      for (let i = 0; i < assetCount; i++) {
+        const path = bundle.spec.assets[i]
+        const bytes = bundle.assets.get(path)
+        if (!bytes) continue
+        if (bytes instanceof Blob) {
+          eagerBytes += bytes.size
+          binaryAssets.push({ slot: i + 1, bytes })
+        } else {
+          eagerBytes += bytes.byteLength
+          const mime = path.endsWith('.webp') ? 'image/webp' : 'image/png'
+          imageAssets.push({ slot: i + 1, bytes, mime })
         }
-        renderer = new Renderer(glCanvas, hudCanvas)
-        if (renderer.ready) await renderer.ready
-        if (cancelled) return
-        const assetCount = bundle.spec.assets.length
-        binaryAssets = []
-        let eagerBytes = bundle.wasm.byteLength
-        const texLoads: Promise<void>[] = []
-        let loadedAssets = 0
-        for (let i = 0; i < assetCount; i++) {
-          const path = bundle.spec.assets[i]
-          const bytes = bundle.assets.get(path)
-          if (!bytes) continue
-          if (bytes instanceof Blob) {
-            eagerBytes += bytes.size
-            binaryAssets.push({ slot: i + 1, bytes })
-            loadedAssets++
-            loadLabel = `Loading assets (${loadedAssets} / ${assetCount})…`
-            loadPercent = 15 + (loadedAssets / Math.max(1, assetCount)) * 45
-          } else {
-            eagerBytes += bytes.byteLength
-            const mime = path.endsWith('.webp') ? 'image/webp' : 'image/png'
-            texLoads.push(
-              renderer!.loadAssetTexture(i + 1, bytes, mime).then(() => {
-                if (cancelled) return
-                loadedAssets++
-                loadLabel = `Loading assets (${loadedAssets} / ${assetCount})…`
-                loadPercent = 15 + (loadedAssets / Math.max(1, assetCount)) * 45
-              }),
-            )
-          }
-        }
-        if (texLoads.length) await Promise.all(texLoads)
-        if (cancelled) return
+      }
 
+      const startup = {
+        hasGpuShaders: Boolean(shaders),
+        assetCount,
+        gpu: shaders ? 0 : 1,
+        assets: assetCount > 0 ? binaryAssets.length / assetCount : 1,
+        boot: 0,
+        bootLabel: 'Generating world…',
+        percent: 5,
+      }
+      const syncStartupProgress = () => {
+        if (cancelled || ready || startupDone || networkLoading) return
+        const next = computeStartupProgress({
+          hasGpuShaders: startup.hasGpuShaders,
+          assetCount: startup.assetCount,
+          gpu: startup.gpu,
+          assets: startup.assets,
+          boot: startup.boot,
+          bootLabel: startup.bootLabel,
+          previousPercent: startup.percent,
+        })
+        startup.percent = next.percent
+        loadLabel = next.label
+        loadPercent = next.percent
+      }
+
+      try {
         hostIo?.dispose()
         hostIo = new SandboxHostIo({
           gameId: gameScopeId,
@@ -4268,7 +4279,7 @@
           timeMs: 0,
         }
         const stepOnce = (now: number) => {
-          if (cancelled || !runtime || failure) return
+          if (cancelled || !runtime || !renderReady || failure) return
           if (freezeGame) {
             suspendedAt ??= now
             return
@@ -4376,7 +4387,7 @@
         }
         const loop = (now: number) => {
           raf = 0
-          if (cancelled || !runtime || failure) return
+          if (cancelled || !runtime || !renderReady || failure) return
           if (freezeGame) {
             suspendedAt ??= now
             return
@@ -4390,6 +4401,7 @@
             !freezeGame &&
             !failure &&
             Boolean(runtime) &&
+            renderReady &&
             document.visibilityState === 'hidden' &&
             (!muted || inMultiplayer || streaming)
           if (wantBg) {
@@ -4409,71 +4421,164 @@
         }
         ensureRenderLoop = () => {
           syncBackgroundLoop?.()
-          if (cancelled || raf || !runtime || failure) return
+          if (cancelled || raf || !runtime || !renderReady || failure) return
           lastTime = performance.now() - 1000 / 60
           raf = requestAnimationFrame(loop)
         }
 
         const joinTarget = bundle.spec.multiplayer ? parseJoin(location.hash) : undefined
         const initialWorld = bundle.spec.multiplayer ? parseWorldHash(location.hash) : undefined
-        if (initialWorld) {
-          await joinWorldNow(initialWorld)
-          if (cancelled) return
-        } else if (joinTarget) {
-          await joinTargetNow(joinTarget)
-          if (cancelled) return
-        } else {
-          let snapshotSave: Uint8Array | undefined
-          const saveHash = parseSaveHash(location.hash)
-          if (saveHash) {
-            loadLabel = 'Decrypting shared world snapshot…'
-            loadPercent = undefined
-            snapshotSave = await hashtreeSaves.readByHash(saveHash, createBlossomAdapter())
-            if (cancelled) return
-          }
-          const savedHost =
-            bundle.spec.multiplayer && !saveHash && gamePermissions.networking
-              ? readStoredHostSession(bundle.gameId)
-              : null
-          let resumedLease: HostSessionLease | null = null
-          if (savedHost) {
-            resumedLease = await acquireHostSessionLease(bundle.gameId)
-            if (!resumedLease && !cancelled) {
-              // Brief retry in case the reloading tab's Web Lock release is still settling.
-              await new Promise((r) => setTimeout(r, 120))
-              if (!cancelled) resumedLease = await acquireHostSessionLease(bundle.gameId)
-            }
-          }
-          if (cancelled) {
-            resumedLease?.release()
-            return
-          }
-          if (savedHost && resumedLease) {
-            hostLease = resumedLease
-            loadLabel = 'Resuming hosted session…'
-            loadPercent = 75
-            netRole = ROLE_HOST
-            await bootRuntime(savedHost.seed || 1337, ROLE_HOST)
+        networkLoading = Boolean(initialWorld || joinTarget)
+        syncStartupProgress()
+
+        const gpuTask = (async () => {
+          let decodedImages = 0
+          const bitmapPromises = imageAssets.map(async ({ slot, bytes, mime }) => {
+            const bitmap = await createImageBitmap(new Blob([bytes as BlobPart], { type: mime }))
             if (cancelled) {
-              releaseHostLease()
+              bitmap.close()
+              return null
+            }
+            decodedImages++
+            startup.assets = ((binaryAssets.length + decodedImages) / Math.max(1, assetCount)) * 0.85
+            syncStartupProgress()
+            return { slot, bitmap }
+          })
+          const releaseBitmaps = () => {
+            void Promise.allSettled(bitmapPromises).then((items) => {
+              for (const item of items) {
+                if (item.status === 'fulfilled' && item.value) item.value.bitmap.close()
+              }
+            })
+          }
+
+          let Renderer = SandboxRenderer
+          if (shaders) {
+            try {
+              Renderer = (await import('./gpu/render.js')).gameRenderer(shaders, (frac: number) => {
+                startup.gpu = frac
+                syncStartupProgress()
+              })
+            } catch {
+              startup.hasGpuShaders = false
+              startup.gpu = 1
+              syncStartupProgress()
+            }
+            if (cancelled) {
+              releaseBitmaps()
               return
             }
-            const resumed = await startHosting(savedHost)
-            if (cancelled) return
-            if (!resumed) {
-              pendingResumeHost = savedHost
-              netRole = ROLE_SOLO
-              releaseHostLease()
-            }
-          } else {
-            loadLabel = 'Generating world…'
-            loadPercent = 75
-            const defaultSeed = 1337
-            await bootRuntime(defaultSeed, ROLE_SOLO, snapshotSave)
-            if (snapshotSave) flash('Loaded world snapshot.')
           }
-        }
+          renderer = new Renderer(glCanvas, hudCanvas)
+          const [, bitmaps] = await Promise.all([
+            renderer.ready ?? Promise.resolve(),
+            Promise.all(bitmapPromises).catch((err) => {
+              releaseBitmaps()
+              throw err
+            }),
+          ])
+          if (cancelled) {
+            for (const item of bitmaps) item?.bitmap.close()
+            return
+          }
+          startup.gpu = 1
+          const readyBitmaps = bitmaps.filter(
+            (item): item is { slot: number; bitmap: ImageBitmap } => item !== null,
+          )
+          if (readyBitmaps.length) {
+            renderer.uploadAssetBitmaps(readyBitmaps)
+          }
+          startup.assets = 1
+          syncStartupProgress()
+          renderReady = true
+          ensureRenderLoop?.()
+        })()
+
+        const sessionTask = (async () => {
+          if (initialWorld) {
+            await joinWorldNow(initialWorld)
+            if (cancelled) return
+            networkLoading = false
+            startup.boot = 1
+            syncStartupProgress()
+          } else if (joinTarget) {
+            await joinTargetNow(joinTarget)
+            if (cancelled) return
+            networkLoading = false
+            startup.boot = 1
+            syncStartupProgress()
+          } else {
+            let snapshotSave: Uint8Array | undefined
+            const saveHash = parseSaveHash(location.hash)
+            if (saveHash) {
+              networkLoading = true
+              loadLabel = 'Decrypting shared world snapshot…'
+              loadPercent = undefined
+              snapshotSave = await hashtreeSaves.readByHash(saveHash, createBlossomAdapter())
+              if (cancelled) return
+              networkLoading = false
+              startup.boot = 0.2
+              syncStartupProgress()
+            }
+            const savedHost =
+              bundle.spec.multiplayer && !saveHash && gamePermissions.networking
+                ? readStoredHostSession(bundle.gameId)
+                : null
+            let resumedLease: HostSessionLease | null = null
+            if (savedHost) {
+              resumedLease = await acquireHostSessionLease(bundle.gameId)
+              if (!resumedLease && !cancelled) {
+                // Brief retry in case the reloading tab's Web Lock release is still settling.
+                await new Promise((r) => setTimeout(r, 120))
+                if (!cancelled) resumedLease = await acquireHostSessionLease(bundle.gameId)
+              }
+            }
+            if (cancelled) {
+              resumedLease?.release()
+              return
+            }
+            if (savedHost && resumedLease) {
+              hostLease = resumedLease
+              startup.bootLabel = 'Resuming hosted session…'
+              syncStartupProgress()
+              netRole = ROLE_HOST
+              await bootRuntime(savedHost.seed || 1337, ROLE_HOST, undefined, (frac) => {
+                startup.boot = frac * 0.85
+                syncStartupProgress()
+              })
+              if (cancelled) {
+                releaseHostLease()
+                return
+              }
+              const resumed = await startHosting(savedHost)
+              if (cancelled) return
+              if (!resumed) {
+                pendingResumeHost = savedHost
+                netRole = ROLE_SOLO
+                releaseHostLease()
+              }
+              startup.boot = 1
+              syncStartupProgress()
+            } else {
+              startup.bootLabel = 'Generating world…'
+              syncStartupProgress()
+              const defaultSeed = 1337
+              await bootRuntime(defaultSeed, ROLE_SOLO, snapshotSave, (frac) => {
+                startup.boot = frac
+                syncStartupProgress()
+              })
+              if (snapshotSave) flash('Loaded world snapshot.')
+            }
+          }
+        })()
+
+        // Avoid unhandled rejection if one parallel leg rejects while the other is still finishing.
+        gpuTask.catch(() => {})
+        sessionTask.catch(() => {})
+        await Promise.all([gpuTask, sessionTask])
+        startupDone = true
       } catch (err) {
+        startupDone = true
         if (!cancelled) {
           failure = err instanceof Error ? err.message : 'Could not start game.'
         }

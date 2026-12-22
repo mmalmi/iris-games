@@ -411,6 +411,10 @@ export class SandboxRenderer {
   async loadAssetTexture(slot: number, bytes: Uint8Array, mime: string) {
     const blob = new Blob([bytes as BlobPart], { type: mime })
     const bitmap = await createImageBitmap(blob)
+    this.uploadAssetBitmap(slot, bitmap)
+  }
+
+  uploadAssetBitmap(slot: number, bitmap: ImageBitmap) {
     const gl = this.ensureGl(true)
     const existing = this.textures.get(slot)
     if (existing) {
@@ -434,6 +438,12 @@ export class SandboxRenderer {
     gl.generateMipmap(gl.TEXTURE_2D)
     this.textures.set(slot, { glTex: tex, width: bitmap.width, height: bitmap.height })
     this.hudLayer.setImage(slot, bitmap)
+  }
+
+  uploadAssetBitmaps(entries: Array<{ slot: number; bitmap: ImageBitmap }>) {
+    for (const { slot, bitmap } of entries) {
+      this.uploadAssetBitmap(slot, bitmap)
+    }
   }
 
   private uploadRawTexture(

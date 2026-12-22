@@ -4,16 +4,16 @@ import { SandboxRenderer as Original } from '../renderer.ts'
 import { MESH_OP_UPLOAD } from '../abi.ts'
 import { Studio } from './studio.js'
 
-export function gameRenderer(shaders) {
+export function gameRenderer(shaders, onProgress) {
   return class extends GameRenderer {
     constructor(canvas, hud) {
-      super(canvas, hud, shaders)
+      super(canvas, hud, shaders, onProgress)
     }
   }
 }
 
 class GameRenderer extends Original {
-  constructor(canvas, hud, shaders) {
+  constructor(canvas, hud, shaders, onProgress) {
     super(canvas, hud)
     this.preview = document.createElement('canvas')
     this.preview.dataset.studio = 'waiting'
@@ -27,7 +27,7 @@ class GameRenderer extends Original {
       if (e.key === 'F8' && !e.repeat) this.enabled = !this.enabled
     }
     window.addEventListener('keydown', this.toggle)
-    this.ready = this.initGpu(shaders).catch((e) => this.fail(e))
+    this.ready = this.initGpu(shaders, onProgress).catch((e) => this.fail(e))
   }
   setPreview(show, attr) {
     if (show !== this.lastShow) {
@@ -60,7 +60,7 @@ class GameRenderer extends Original {
     this.studio = undefined
     this.device?.destroy()
   }
-  async initGpu(shaders) {
+  async initGpu(shaders, onProgress) {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
     if (!adapter) return this.fail('No WebGPU adapter')
     const requiredFeatures = adapter.features.has('rg11b10ufloat-renderable') ? ['rg11b10ufloat-renderable'] : []
@@ -73,32 +73,70 @@ class GameRenderer extends Original {
     device.lost.then(() => {
       if (!this.closed) this.fail('Device lost')
     })
+    onProgress?.(0.08)
     device.pushErrorScope('validation')
     const studio = new Studio(device, this.preview, shaders)
+    try {
+      await studio.build((done, total) => {
+        if (!this.closed) onProgress?.(0.08 + 0.92 * (done / Math.max(1, total)))
+      })
+    } catch (e) {
+      if (!this.closed) await device.popErrorScope().catch(() => null)
+      throw e
+    }
+    if (this.closed) return
     const error = await device.popErrorScope()
     if (error) throw error
     if (this.closed || this.lastStudioAttr === 'fallback') return
     this.studio = studio
     this.setPreview(false, 'ready')
+    onProgress?.(1)
   }
-  async loadAssetTexture(slot, bytes, mime) {
-    await this.ready
+  uploadAssetBitmap(slot, bitmap) {
+    if (this.closed) {
+      bitmap.close()
+      return
+    }
     if (this.studio && this.enabled) {
-      const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }))
-      if (this.closed) {
-        bitmap.close()
-        return
-      }
       try {
         this.studio.image(slot, bitmap)
         this.hudLayer.setImage(slot, bitmap)
         return
       } catch (e) {
-        bitmap.close()
         this.fail(e)
       }
     }
-    await super.loadAssetTexture(slot, bytes, mime)
+    super.uploadAssetBitmap(slot, bitmap)
+  }
+  uploadAssetBitmaps(entries) {
+    if (this.closed) {
+      for (const { bitmap } of entries) bitmap.close()
+      return
+    }
+    if (this.studio && this.enabled) {
+      const batch = { enc: null }
+      try {
+        for (let i = 0; i < entries.length; i++) {
+          const { slot, bitmap } = entries[i]
+          this.studio.image(slot, bitmap, batch)
+          this.hudLayer.setImage(slot, bitmap)
+        }
+        if (batch.enc) this.device.queue.submit([batch.enc.finish()])
+        return
+      } catch (e) {
+        this.fail(e)
+      }
+    }
+    super.uploadAssetBitmaps(entries)
+  }
+  async loadAssetTexture(slot, bytes, mime) {
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }))
+    if (this.closed) {
+      bitmap.close()
+      return
+    }
+    await this.ready
+    this.uploadAssetBitmap(slot, bitmap)
   }
   render(frame, width, height, dpr, names) {
     // Fast path: when WebGPU Studio is active, skip initializing/mirroring WebGL2

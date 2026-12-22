@@ -194,15 +194,32 @@ export class Studio {
     this.lampList = []
     this.lastDraws = 0
     this.lastDrawCalls = 0
-    this.build()
-    const white = this.texture(1, 1, format)
-    device.queue.writeTexture(
-      { texture: white },
-      new Uint8Array([255, 255, 255, 255]),
-      {},
-      { width: 1, height: 1 },
-    )
-    this.material(0, white)
+    this.depth = null
+    this.spot = null
+    this.lampDepth = null
+    this.cutout = null
+    this.solid = null
+    this.solidCutout = null
+    this.field = null
+    this.mirrorSolid = null
+    this.skyPipe = null
+    this.mirrorSkyPipe = null
+    this.mist = null
+    this.skinDepth = null
+    this.skinSpot = null
+    this.skinLampDepth = null
+    this.skinCutout = null
+    this.skinSolid = null
+    this.skinSolidCutout = null
+    this.skinMirror = null
+    this.skinMist = null
+    this.copy = null
+    this.copyLight = null
+    this.tentLight = null
+    this.bright = null
+    this.giPipe = null
+    this.resolve = null
+    this.lens = null
   }
 
   texture(width, height, fmt, mipLevelCount = 1) {
@@ -235,7 +252,7 @@ export class Studio {
     })
   }
 
-  build() {
+  async build(onProgress) {
     const d = this.device
     const { world, lens, skinning, auxTexture, gbuffer, postScene, lights, lampShadow, temporal, giHalf } = this.shaders
     const module = d.createShaderModule({ code: world })
@@ -289,32 +306,74 @@ export class Studio {
     this.shadowSceneLayout = groupLayout(shadowEntries)
     const shadowLayout = d.createPipelineLayout({ bindGroupLayouts: [this.shadowSceneLayout] })
     const cutoutLayout = d.createPipelineLayout({ bindGroupLayouts: [this.shadowSceneLayout, this.materialLayout] })
-    this.depth = d.createRenderPipeline({
-      layout: shadowLayout,
-      vertex: { ...vertex, entryPoint: 'shadow' },
-      depthStencil: sunDepth,
-    })
-    this.spot =
-      this.shaders.localShadow &&
-      d.createRenderPipeline({
+    const createPipe =
+      typeof d.createRenderPipelineAsync === 'function'
+        ? (desc) => d.createRenderPipelineAsync(desc)
+        : (desc) => Promise.resolve(d.createRenderPipeline(desc))
+    const pending = []
+    let totalWeight = 0
+    let doneWeight = 0
+    const queuePipe = (desc, weight, assign) => {
+      totalWeight += weight
+      pending.push(
+        createPipe(desc).then((pipeline) => {
+          assign(pipeline)
+          doneWeight += weight
+          onProgress?.(doneWeight, totalWeight)
+        }),
+      )
+    }
+
+    queuePipe(
+      {
         layout: shadowLayout,
-        vertex: { ...vertex, entryPoint: 'localShadow' },
-        depthStencil: spotDepth,
-      })
-    this.lampDepth =
-      lampShadow &&
-      d.createRenderPipeline({
-        layout: shadowLayout,
-        vertex: { ...vertex, entryPoint: 'lampShadow' },
-        depthStencil: spotDepth,
-      })
-    if (this.shaders.cutoutShadow) {
-      this.cutout = d.createRenderPipeline({
-        layout: cutoutLayout,
-        vertex: { ...vertex, entryPoint: 'cutoutShadow' },
-        fragment: { module, entryPoint: 'cutoutFragment', targets: [] },
+        vertex: { ...vertex, entryPoint: 'shadow' },
         depthStencil: sunDepth,
-      })
+      },
+      1,
+      (p) => {
+        this.depth = p
+      },
+    )
+    if (this.shaders.localShadow) {
+      queuePipe(
+        {
+          layout: shadowLayout,
+          vertex: { ...vertex, entryPoint: 'localShadow' },
+          depthStencil: spotDepth,
+        },
+        1,
+        (p) => {
+          this.spot = p
+        },
+      )
+    }
+    if (lampShadow) {
+      queuePipe(
+        {
+          layout: shadowLayout,
+          vertex: { ...vertex, entryPoint: 'lampShadow' },
+          depthStencil: spotDepth,
+        },
+        1,
+        (p) => {
+          this.lampDepth = p
+        },
+      )
+    }
+    if (this.shaders.cutoutShadow) {
+      queuePipe(
+        {
+          layout: cutoutLayout,
+          vertex: { ...vertex, entryPoint: 'cutoutShadow' },
+          fragment: { module, entryPoint: 'cutoutFragment', targets: [] },
+          depthStencil: sunDepth,
+        },
+        2,
+        (p) => {
+          this.cutout = p
+        },
+      )
     }
     this.worldSceneLayout = groupLayout([
       ...sceneEntries,
@@ -340,130 +399,231 @@ export class Studio {
     const mistTargets = gbuffer
       ? [{ format: hdr, blend }, { format, blend: gbufBlend }]
       : [{ format: hdr, blend }]
-    this.solid = d.createRenderPipeline({
-      layout,
-      vertex,
-      fragment: { module, entryPoint: 'fragment', targets: solidTargets },
-      depthStencil,
-    })
-    this.solidCutout =
-      this.shaders.cutoutSolid &&
-      d.createRenderPipeline({
+    queuePipe(
+      {
         layout,
         vertex,
-        fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
+        fragment: { module, entryPoint: 'fragment', targets: solidTargets },
         depthStencil,
-      })
-    this.field =
-      this.shaders.field &&
-      d.createRenderPipeline({
-        layout,
-        vertex: { module, entryPoint: 'fieldVertex' },
-        fragment: { module, entryPoint: 'fieldFragment', targets: solidTargets },
-        depthStencil,
-      })
-    this.mirrorSolid =
-      this.shaders.reflection &&
-      d.createRenderPipeline({
+      },
+      8,
+      (p) => {
+        this.solid = p
+      },
+    )
+    if (this.shaders.cutoutSolid) {
+      queuePipe(
+        {
+          layout,
+          vertex,
+          fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
+          depthStencil,
+        },
+        8,
+        (p) => {
+          this.solidCutout = p
+        },
+      )
+    }
+    if (this.shaders.field) {
+      queuePipe(
+        {
+          layout,
+          vertex: { module, entryPoint: 'fieldVertex' },
+          fragment: { module, entryPoint: 'fieldFragment', targets: solidTargets },
+          depthStencil,
+        },
+        2,
+        (p) => {
+          this.field = p
+        },
+      )
+    }
+    if (this.shaders.reflection) {
+      queuePipe(
+        {
+          layout,
+          vertex,
+          fragment: { module, entryPoint: 'mirrorFragment', targets: [{ format: this.hdrRgb }] },
+          depthStencil,
+        },
+        3,
+        (p) => {
+          this.mirrorSolid = p
+        },
+      )
+    }
+    queuePipe(
+      {
         layout,
         vertex,
-        fragment: { module, entryPoint: 'mirrorFragment', targets: [{ format: this.hdrRgb }] },
+        fragment: { module, entryPoint: 'skyFragment', targets: solidTargets },
         depthStencil,
-      })
-    this.skyPipe = d.createRenderPipeline({
-      layout,
-      vertex,
-      fragment: { module, entryPoint: 'skyFragment', targets: solidTargets },
-      depthStencil,
-    })
-    this.mirrorSkyPipe =
-      !this.mirrorSolid || (this.hdrRgb === hdr && !gbuffer)
-        ? this.skyPipe
-        : d.createRenderPipeline({
-            layout,
-            vertex,
-            fragment: { module, entryPoint: 'skyFragment', targets: [{ format: this.hdrRgb }] },
-            depthStencil,
-          })
-    this.mist = d.createRenderPipeline({
-      layout,
-      vertex,
-      depthStencil: { ...depthStencil, depthWriteEnabled: false },
-      fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
-    })
+      },
+      1,
+      (p) => {
+        this.skyPipe = p
+      },
+    )
+    const separateMirrorSky = this.shaders.reflection && (this.hdrRgb !== hdr || gbuffer)
+    if (separateMirrorSky) {
+      queuePipe(
+        {
+          layout,
+          vertex,
+          fragment: { module, entryPoint: 'skyFragment', targets: [{ format: this.hdrRgb }] },
+          depthStencil,
+        },
+        1,
+        (p) => {
+          this.mirrorSkyPipe = p
+        },
+      )
+    }
+    queuePipe(
+      {
+        layout,
+        vertex,
+        depthStencil: { ...depthStencil, depthWriteEnabled: false },
+        fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
+      },
+      2,
+      (p) => {
+        this.mist = p
+      },
+    )
     if (skinning) {
       this.skinShadowSceneLayout = groupLayout(skinSceneEntries)
       const skinShadowLayout = d.createPipelineLayout({ bindGroupLayouts: [this.skinShadowSceneLayout] })
       const skinCutoutLayout = d.createPipelineLayout({
         bindGroupLayouts: [this.skinShadowSceneLayout, this.materialLayout],
       })
-      this.skinDepth = d.createRenderPipeline({
-        layout: skinShadowLayout,
-        vertex: { ...skinVertex, entryPoint: 'skinShadow' },
-        depthStencil: sunDepth,
-      })
-      this.skinSpot =
-        this.shaders.localShadow &&
-        d.createRenderPipeline({
+      queuePipe(
+        {
           layout: skinShadowLayout,
-          vertex: { ...skinVertex, entryPoint: 'skinLocalShadow' },
-          depthStencil: spotDepth,
-        })
-      this.skinLampDepth =
-        lampShadow &&
-        d.createRenderPipeline({
-          layout: skinShadowLayout,
-          vertex: { ...skinVertex, entryPoint: 'skinLampShadow' },
-          depthStencil: spotDepth,
-        })
-      if (this.shaders.cutoutShadow) {
-        this.skinCutout = d.createRenderPipeline({
-          layout: skinCutoutLayout,
-          vertex: { ...skinVertex, entryPoint: 'skinCutoutShadow' },
-          fragment: { module, entryPoint: 'cutoutFragment', targets: [] },
+          vertex: { ...skinVertex, entryPoint: 'skinShadow' },
           depthStencil: sunDepth,
-        })
+        },
+        1,
+        (p) => {
+          this.skinDepth = p
+        },
+      )
+      if (this.shaders.localShadow) {
+        queuePipe(
+          {
+            layout: skinShadowLayout,
+            vertex: { ...skinVertex, entryPoint: 'skinLocalShadow' },
+            depthStencil: spotDepth,
+          },
+          1,
+          (p) => {
+            this.skinSpot = p
+          },
+        )
       }
-      this.skinSolid = d.createRenderPipeline({
-        layout,
-        vertex: skinVertex,
-        fragment: { module, entryPoint: 'fragment', targets: solidTargets },
-        depthStencil,
-      })
-      this.skinSolidCutout =
-        this.shaders.cutoutSolid &&
-        d.createRenderPipeline({
+      if (lampShadow) {
+        queuePipe(
+          {
+            layout: skinShadowLayout,
+            vertex: { ...skinVertex, entryPoint: 'skinLampShadow' },
+            depthStencil: spotDepth,
+          },
+          1,
+          (p) => {
+            this.skinLampDepth = p
+          },
+        )
+      }
+      if (this.shaders.cutoutShadow) {
+        queuePipe(
+          {
+            layout: skinCutoutLayout,
+            vertex: { ...skinVertex, entryPoint: 'skinCutoutShadow' },
+            fragment: { module, entryPoint: 'cutoutFragment', targets: [] },
+            depthStencil: sunDepth,
+          },
+          1,
+          (p) => {
+            this.skinCutout = p
+          },
+        )
+      }
+      queuePipe(
+        {
           layout,
           vertex: skinVertex,
-          fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
+          fragment: { module, entryPoint: 'fragment', targets: solidTargets },
           depthStencil,
-        })
-      this.skinMirror =
-        this.shaders.reflection &&
-        d.createRenderPipeline({
+        },
+        2,
+        (p) => {
+          this.skinSolid = p
+        },
+      )
+      if (this.shaders.cutoutSolid) {
+        queuePipe(
+          {
+            layout,
+            vertex: skinVertex,
+            fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
+            depthStencil,
+          },
+          2,
+          (p) => {
+            this.skinSolidCutout = p
+          },
+        )
+      }
+      if (this.shaders.reflection) {
+        queuePipe(
+          {
+            layout,
+            vertex: skinVertex,
+            fragment: { module, entryPoint: 'mirrorFragment', targets: [{ format: this.hdrRgb }] },
+            depthStencil,
+          },
+          1,
+          (p) => {
+            this.skinMirror = p
+          },
+        )
+      }
+      queuePipe(
+        {
           layout,
           vertex: skinVertex,
-          fragment: { module, entryPoint: 'mirrorFragment', targets: [{ format: this.hdrRgb }] },
-          depthStencil,
-        })
-      this.skinMist = d.createRenderPipeline({
-        layout,
-        vertex: skinVertex,
-        depthStencil: { ...depthStencil, depthWriteEnabled: false },
-        fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
-      })
+          depthStencil: { ...depthStencil, depthWriteEnabled: false },
+          fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
+        },
+        1,
+        (p) => {
+          this.skinMist = p
+        },
+      )
     }
-    this.bindShadowGroups()
-    const fullscreen = (entryPoint, fmt) =>
-      d.createRenderPipeline({
-        layout: 'auto',
-        vertex: { module: post, entryPoint: 'screen' },
-        fragment: { module: post, entryPoint, targets: [{ format: fmt }] },
-      })
-    this.copy = fullscreen('copy', format)
-    this.copyLight = fullscreen('copy', this.hdrRgb)
-    this.tentLight = fullscreen('tent', this.hdrRgb)
-    this.bright = fullscreen('bright', this.hdrRgb)
+    const queueFullscreen = (entryPoint, fmt, weight, assign) =>
+      queuePipe(
+        {
+          layout: 'auto',
+          vertex: { module: post, entryPoint: 'screen' },
+          fragment: { module: post, entryPoint, targets: [{ format: fmt }] },
+        },
+        weight,
+        assign,
+      )
+    queueFullscreen('copy', format, 1, (p) => {
+      this.copy = p
+    })
+    queueFullscreen('copy', this.hdrRgb, 1, (p) => {
+      this.copyLight = p
+    })
+    queueFullscreen('tent', this.hdrRgb, 1, (p) => {
+      this.tentLight = p
+    })
+    queueFullscreen('bright', this.hdrRgb, 1, (p) => {
+      this.bright = p
+    })
     if (temporal) {
       const baseResolveEntries = [
         { binding: 0, texture: {} },
@@ -476,22 +636,34 @@ export class Studio {
       ]
       if (giHalf) {
         this.giLayout = groupLayout(baseResolveEntries)
-        this.giPipe = d.createRenderPipeline({
-          layout: d.createPipelineLayout({ bindGroupLayouts: [this.giLayout] }),
-          vertex: { module: post, entryPoint: 'screen' },
-          fragment: { module: post, entryPoint: 'gi', targets: [{ format: hdr }] },
-        })
+        queuePipe(
+          {
+            layout: d.createPipelineLayout({ bindGroupLayouts: [this.giLayout] }),
+            vertex: { module: post, entryPoint: 'screen' },
+            fragment: { module: post, entryPoint: 'gi', targets: [{ format: hdr }] },
+          },
+          2,
+          (p) => {
+            this.giPipe = p
+          },
+        )
         this.resolveLayout = groupLayout([...baseResolveEntries, { binding: 9, texture: {} }])
       } else {
         this.giLayout = null
         this.giPipe = null
         this.resolveLayout = groupLayout(baseResolveEntries)
       }
-      this.resolve = d.createRenderPipeline({
-        layout: d.createPipelineLayout({ bindGroupLayouts: [this.resolveLayout] }),
-        vertex: { module: post, entryPoint: 'screen' },
-        fragment: { module: post, entryPoint: 'resolve', targets: [{ format: hdr }] },
-      })
+      queuePipe(
+        {
+          layout: d.createPipelineLayout({ bindGroupLayouts: [this.resolveLayout] }),
+          vertex: { module: post, entryPoint: 'screen' },
+          fragment: { module: post, entryPoint: 'resolve', targets: [{ format: hdr }] },
+        },
+        2,
+        (p) => {
+          this.resolve = p
+        },
+      )
     } else {
       this.giLayout = null
       this.giPipe = null
@@ -507,15 +679,36 @@ export class Studio {
         ...(gbuffer ? [{ binding: 4, texture: {} }, { binding: 5, texture: {} }] : []),
       ])
       const lensPipelineLayout = d.createPipelineLayout({ bindGroupLayouts: [this.lensLayout] })
-      this.lens = d.createRenderPipeline({
-        layout: lensPipelineLayout,
-        vertex: { module: post, entryPoint: 'screen' },
-        fragment: { module: post, entryPoint: 'lens', targets: [{ format: this.output }] },
-      })
+      queuePipe(
+        {
+          layout: lensPipelineLayout,
+          vertex: { module: post, entryPoint: 'screen' },
+          fragment: { module: post, entryPoint: 'lens', targets: [{ format: this.output }] },
+        },
+        2,
+        (p) => {
+          this.lens = p
+        },
+      )
     } else {
       this.lensLayout = null
-      this.lens = fullscreen('lens', this.output)
+      queueFullscreen('lens', this.output, 2, (p) => {
+        this.lens = p
+      })
     }
+
+    onProgress?.(0, totalWeight)
+    await Promise.all(pending)
+    if (!separateMirrorSky) this.mirrorSkyPipe = this.skyPipe
+    this.bindShadowGroups()
+    const white = this.texture(1, 1, format)
+    d.queue.writeTexture(
+      { texture: white },
+      new Uint8Array([255, 255, 255, 255]),
+      {},
+      { width: 1, height: 1 },
+    )
+    this.material(0, white)
   }
 
   bindShadowGroups() {
