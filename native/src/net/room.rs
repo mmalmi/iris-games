@@ -1298,8 +1298,8 @@ impl<'a> Room<'a> {
             codec::ACK => self.peers[index].codec.ack(body),
             codec::FRAGMENT => {
                 let peer_id = self.peers[index].id;
-                if let Some((ack, message)) = self.peers[index].codec.accept(body) {
-                    if let Some((channel, payload)) = message {
+                if let Some((ack, messages)) = self.peers[index].codec.accept(body) {
+                    for (channel, payload) in messages {
                         self.inbox
                             .lock()
                             .unwrap()
@@ -1720,11 +1720,19 @@ impl<'a> Room<'a> {
                 self.remove(i).await?;
                 continue;
             }
-            for packet in peer.codec.poll() {
+            let (retries, delivered) = peer.codec.poll();
+            let peer_id = peer.id;
+            for packet in retries {
                 let _ = self
                     .endpoint
                     .send_datagram(peer.key, PORT, PORT, packet)
                     .await;
+            }
+            for (channel, payload) in delivered {
+                self.inbox
+                    .lock()
+                    .unwrap()
+                    .push(peer_id, 0, channel, &payload)?;
             }
         }
         if !self.peers.is_empty()

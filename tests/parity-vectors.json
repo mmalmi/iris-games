@@ -252,5 +252,19 @@
     "silenceReconnectMs": 10000,
     "tagHex": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
     "expectedRejoinPacketHex": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b15"
+  },
+  "worldSync": {
+    "blockReqType": 22,
+    "blockResType": 23,
+    "syncHeadType": 24,
+    "tagHex": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c",
+    "reqId": 9,
+    "hashHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expectedBlockReqHex": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c1609000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expectedBlockMissHex": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c17090000000100000000",
+    "rev": 5,
+    "nhash": "nhash1qqs0123456789",
+    "expectedSyncHeadHex": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c1805000000136e686173683171717330313233343536373839",
+    "expectedTreeHex": "494854310200000001006102000000686905006469722f620300000078797a"
   }
 }

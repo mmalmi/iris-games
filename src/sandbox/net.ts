@@ -163,6 +163,10 @@ export const MAX_FRAG = 900
 const MAX_SEEN_IDS = 8192
 const RETRANSMIT_MS = 220
 const MAX_RETRIES = 25
+const MAX_RETRANSMIT_PER_TICK = 24
+const MAX_REORDER_BUFFERED = 64
+const REORDER_TIMEOUT_MS = 6_500
+const INITIAL_SYNC_TIMEOUT_MS = 500
 export const PEER_TIMEOUT_MS = 14_000
 export const HOST_SILENCE_RECONNECT_MS = 10_000
 export const JOIN_SLOW_MS = 3_000
@@ -323,11 +327,88 @@ type Reassembly = {
   createdAt: number
 }
 
+export type ReliableMessage = { channel: number; payload: Uint8Array }
+
+interface PeerOrderState {
+  nextExpected: number
+  synced: boolean
+  ready: Map<number, { msg: ReliableMessage; bufferedAt: number }>
+}
+
 export class ReliableCodec {
-  private nextMsgId = 1
+  private nextMsgIds = new Map<string, number>()
   private pending = new Map<string, PendingFrag>()
   private incoming = new Map<string, Reassembly>()
   private seen = new Map<string, number>()
+  private order = new Map<string, PeerOrderState>()
+
+  private allocMsgId(targetAddr: string): number {
+    const next = this.nextMsgIds.get(targetAddr) ?? 1
+    const after = ((next + 1) >>> 0) || 1
+    this.nextMsgIds.set(targetAddr, after)
+    return next
+  }
+
+  private orderState(fromAddr: string): PeerOrderState {
+    let state = this.order.get(fromAddr)
+    if (!state) {
+      state = { nextExpected: 1, synced: false, ready: new Map() }
+      this.order.set(fromAddr, state)
+    }
+    return state
+  }
+
+  private hasLowerIncoming(fromAddr: string, id: number): boolean {
+    const prefix = fromAddr + ':'
+    for (const key of this.incoming.keys()) {
+      if (!key.startsWith(prefix)) continue
+      const incId = Number(key.slice(prefix.length))
+      if (incId < id) return true
+    }
+    return false
+  }
+
+  private flushReady(state: PeerOrderState, out: ReliableMessage[]) {
+    while (true) {
+      const item = state.ready.get(state.nextExpected)
+      if (!item) break
+      state.ready.delete(state.nextExpected)
+      state.synced = true
+      state.nextExpected = ((state.nextExpected + 1) >>> 0) || 1
+      out.push(item.msg)
+    }
+  }
+
+  private minReadyId(state: PeerOrderState): number | undefined {
+    let min: number | undefined
+    for (const id of state.ready.keys()) {
+      if (min === undefined || id < min) min = id
+    }
+    return min
+  }
+
+  private enqueueOrdered(fromAddr: string, msgId: number, msg: ReliableMessage, now: number): ReliableMessage[] {
+    const state = this.orderState(fromAddr)
+    if (msgId < state.nextExpected) return []
+    const delivered: ReliableMessage[] = []
+    if (msgId === state.nextExpected) {
+      state.synced = true
+      state.nextExpected = ((msgId + 1) >>> 0) || 1
+      delivered.push(msg)
+      this.flushReady(state, delivered)
+      return delivered
+    }
+    if (!state.ready.has(msgId)) {
+      state.ready.set(msgId, { msg, bufferedAt: now })
+    }
+    while (state.ready.size >= MAX_REORDER_BUFFERED) {
+      const min = this.minReadyId(state)
+      if (min === undefined) break
+      state.nextExpected = min
+      this.flushReady(state, delivered)
+    }
+    return delivered
+  }
 
   encode(
     tag: Uint8Array,
@@ -336,7 +417,7 @@ export class ReliableCodec {
     payload: Uint8Array,
     now: number,
   ): Uint8Array[] {
-    const msgId = this.nextMsgId++ >>> 0
+    const msgId = this.allocMsgId(targetAddr)
     const total = Math.max(1, Math.ceil(payload.byteLength / MAX_FRAG))
     const packets: Uint8Array[] = []
     for (let idx = 0; idx < total; idx++) {
@@ -370,14 +451,14 @@ export class ReliableCodec {
     fromAddr: string,
     body: Uint8Array,
     now: number,
-  ): { ack: Uint8Array; completed?: { channel: number; payload: Uint8Array } } | undefined {
+  ): { ack: Uint8Array; completed?: ReliableMessage; delivered?: ReliableMessage[] } | undefined {
     if (body.byteLength < 9) return undefined
     const view = new DataView(body.buffer, body.byteOffset, body.byteLength)
     const msgId = view.getUint32(0, true)
     const channel = view.getUint8(4)
     const idx = view.getUint16(5, true)
     const total = view.getUint16(7, true)
-    if (total === 0 || total > 80 || idx >= total) return undefined
+    if (msgId === 0 || total === 0 || total > 80 || idx >= total) return undefined
 
     const ackBody = new Uint8Array(6)
     const ackView = new DataView(ackBody.buffer)
@@ -390,7 +471,8 @@ export class ReliableCodec {
 
     if (total === 1) {
       this.rememberSeen(seenKey, now)
-      return { ack, completed: { channel, payload: body.subarray(9) } }
+      const delivered = this.enqueueOrdered(fromAddr, msgId, { channel, payload: body.slice(9) }, now)
+      return delivered.length ? { ack, completed: delivered[0], delivered } : { ack }
     }
 
     let state = this.incoming.get(seenKey)
@@ -414,7 +496,8 @@ export class ReliableCodec {
         payload.set(p!, off)
         off += p!.byteLength
       }
-      return { ack, completed: { channel: state.channel, payload } }
+      const delivered = this.enqueueOrdered(fromAddr, msgId, { channel: state.channel, payload }, now)
+      return delivered.length ? { ack, completed: delivered[0], delivered } : { ack }
     }
     return { ack }
   }
@@ -427,16 +510,23 @@ export class ReliableCodec {
     this.seen.set(key, now)
   }
 
-  pollRetransmits(now: number, send: (addr: string, packet: Uint8Array) => void) {
-    if (this.pending.size === 0 && this.incoming.size === 0 && this.seen.size === 0) return
+  pollRetransmits(
+    now: number,
+    send: (addr: string, packet: Uint8Array) => void,
+    onDelivered?: (fromAddr: string, msg: ReliableMessage) => void,
+  ) {
+    if (this.pending.size === 0 && this.incoming.size === 0 && this.seen.size === 0 && this.order.size === 0) return
+    let resent = 0
     for (const [key, item] of this.pending) {
       if (now - item.sentAt < RETRANSMIT_MS) continue
       if (item.retries >= MAX_RETRIES) {
         this.pending.delete(key)
         continue
       }
+      if (resent >= MAX_RETRANSMIT_PER_TICK) break
       item.sentAt = now
       item.retries++
+      resent++
       send(item.targetAddr, item.packet)
     }
     for (const [key, state] of this.incoming) {
@@ -445,12 +535,33 @@ export class ReliableCodec {
     for (const [key, ts] of this.seen) {
       if (now - ts > 30_000) this.seen.delete(key)
     }
+    for (const [addr, state] of this.order) {
+      while (state.ready.size > 0) {
+        const min = this.minReadyId(state)
+        if (min === undefined) break
+        const head = state.ready.get(min)!
+        const waitMs =
+          !state.synced && !this.hasLowerIncoming(addr, min)
+            ? INITIAL_SYNC_TIMEOUT_MS
+            : REORDER_TIMEOUT_MS
+        if (now - head.bufferedAt < waitMs) break
+        state.nextExpected = min
+        const flushed: ReliableMessage[] = []
+        this.flushReady(state, flushed)
+        if (onDelivered) {
+          for (const msg of flushed) onDelivered(addr, msg)
+        }
+      }
+    }
   }
 
   dropPeer(addr: string) {
+    this.nextMsgIds.delete(addr)
+    this.order.delete(addr)
     const prefix = addr + ':'
     for (const key of this.pending.keys()) if (key.startsWith(prefix)) this.pending.delete(key)
     for (const key of this.incoming.keys()) if (key.startsWith(prefix)) this.incoming.delete(key)
+    for (const key of this.seen.keys()) if (key.startsWith(prefix)) this.seen.delete(key)
   }
 }
 
@@ -1605,7 +1716,23 @@ export class SandboxNet implements NetSession {
   private tick() {
     if (this.closed || !this.link) return
     const now = performance.now()
-    this.codec.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
+    this.codec.pollRetransmits(
+      now,
+      (addr, pkt) => this.link?.send(addr, pkt),
+      (fromAddr, msg) => {
+        if (this.role === ROLE_HOST) {
+          const peer = this.addrToPeer.get(fromAddr)
+          if (peer) {
+            this.pushInbox(
+              { peerId: peer.peerId, kind: NET_DATA, flags: msg.channel, payload: msg.payload },
+              true,
+            )
+          }
+        } else if (fromAddr === this.hostAddr) {
+          this.pushInbox({ peerId: 0, kind: NET_DATA, flags: msg.channel, payload: msg.payload }, true)
+        }
+      },
+    )
     this.chatQueue.pollRetransmits(
       now,
       (addr, pkt) => this.link?.send(addr, pkt),
@@ -1983,13 +2110,13 @@ export class SandboxNet implements NetSession {
       const res = this.codec.onFrag(this.tag, fromAddr, body, now)
       if (!res) return
       this.link?.send(fromAddr, res.ack)
-      if (res.completed) {
+      for (const msg of res.delivered ?? []) {
         this.pushInbox(
           {
             peerId: peer.peerId,
             kind: NET_DATA,
-            flags: res.completed.channel,
-            payload: res.completed.payload,
+            flags: msg.channel,
+            payload: msg.payload,
           },
           true,
         )
@@ -2201,13 +2328,13 @@ export class SandboxNet implements NetSession {
       const res = this.codec.onFrag(this.tag, this.hostAddr, body, now)
       if (!res) return
       this.link?.send(this.hostAddr, res.ack)
-      if (res.completed) {
+      for (const msg of res.delivered ?? []) {
         this.pushInbox(
           {
             peerId: 0,
             kind: NET_DATA,
-            flags: res.completed.channel,
-            payload: res.completed.payload,
+            flags: msg.channel,
+            payload: msg.payload,
           },
           true,
         )

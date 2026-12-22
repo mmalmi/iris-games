@@ -1,7 +1,6 @@
 import {
   BlossomStore,
   FallbackStore,
-  HashTree,
   MemoryStore,
   nhashDecode,
   nhashEncode,
@@ -18,6 +17,7 @@ import { createP2POnlyReadStore } from '../pack.ts'
 import { resolveOwnBlossomServers, type BlossomServerEntry } from '../blossom-servers.ts'
 import { collectBlocks, commitIndexedRoot, MemoryRoots, readIndex, type LocalRoot, type StagedFile } from './local-roots.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
+import { pushTreeDiff, putSaveTree, readSaveTree } from './world-tree.ts'
 
 export function checkSaveSize(size: number) {
   if (!size || size > MAX_SAVE_BYTES) throw Error('Save size must be between 1 byte and 4 MiB.')
@@ -312,7 +312,7 @@ export class HashtreeSaveStorage {
   async save(slot: string, bytes: Uint8Array, pubkey?: string, options: { pin?: boolean; title?: string } = {}): Promise<SaveRecord> {
     checkSaveSize(bytes.byteLength)
     const staged = new MemoryStore({ copyOnRead: false })
-    const { cid } = await new HashTree({ store: staged }).putFile(bytes)
+    const { cid } = await putSaveTree(staged, bytes)
     const nhash = nhashEncode(cid)
     const updatedAt = Math.floor(Date.now() / 1000)
     const key = saveRootKey(slot, pubkey)
@@ -336,27 +336,32 @@ export class HashtreeSaveStorage {
     return newer ? { bytes: newer, nhash: current.nhash } : undefined
   }
 
-  // Read an encrypted save by nhash from local store, optionally falling back to
-  // P2P Hashtree sharing + Blossom (which automatically caches verified blocks into local IDB).
-  async readByHash(nhash: string, remote?: Store): Promise<Uint8Array | undefined> {
+  // Read an encrypted save (single file or sharded IHT1 directory) by nhash
+  // from local store, optionally falling back to direct FIPS peer blocks,
+  // P2P Hashtree sharing, and Blossom (automatically caching verified blocks).
+  async readByHash(nhash: string, remote?: Store, peerStore?: Store): Promise<Uint8Array | undefined> {
     const cid = nhashDecode(nhash)
     if (!cid.key || nhashEncode(cid) !== nhash) throw Error('Invalid encrypted save hash.')
-    const store = remote
-      ? new FallbackStore({ primary: this.local, fallbacks: [createP2POnlyReadStore(), remote] })
+    const fallbacks: Store[] = []
+    if (peerStore) fallbacks.push(peerStore)
+    if (remote) {
+      fallbacks.push(createP2POnlyReadStore(), remote)
+    }
+    const store = fallbacks.length
+      ? new FallbackStore({ primary: this.local, fallbacks })
       : this.local
-    const tree = new HashTree({ store })
-    const plain = await tree.readFile(cid, { maxBytes: MAX_SAVE_BYTES })
-    return plain && plain.byteLength ? plain : undefined
+    return readSaveTree(store, cid, MAX_SAVE_BYTES)
   }
 
-  // Save locally into IDB Hashtree, push encrypted blocks via Blossom adapter
-  // (configured defaults + user's own BUD-03 kind 10063 write servers),
+  // Save locally into IDB Hashtree, push only newly added encrypted blocks via
+  // Merkle tree diff to Blossom (defaults + user's BUD-03 kind 10063 servers),
   // and publish NIP-44 self-encrypted root pointer (kind 30078).
   async pushToBlossom(
     slot: string,
     bytes: Uint8Array,
     signer: SaveSigner,
     remote?: Store,
+    knownHashes?: Set<string>,
   ): Promise<SaveRecord> {
     const record = await this.save(slot, bytes, signer.pubkey)
     const confirmedServers = new Set<string>()
@@ -369,8 +374,7 @@ export class HashtreeSaveStorage {
           }
         },
       }))
-    const tree = new HashTree({ store: record.staged })
-    await tree.push(record.cid, targetRemote)
+    await pushTreeDiff(record.staged, record.cid, targetRemote, knownHashes)
     if (confirmedServers.size > 0) {
       record.blossomServers = [...confirmedServers]
     }

@@ -26,6 +26,7 @@ pub mod roster;
 pub mod voice;
 pub mod voice_mesh;
 mod world;
+pub mod world_sync;
 pub use announce::{Access, HostOptions, HostResumeCredentials, JoinOptions};
 pub use chat::ChatMessage;
 pub use voice::VoicePacket;

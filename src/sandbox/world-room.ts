@@ -1,4 +1,4 @@
-import { HashTree, nhashDecode, nhashEncode } from '@hashtree/core'
+import { nhashDecode, nhashEncode, type Store } from '@hashtree/core'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js'
 import * as nip44 from 'nostr-tools/nip44'
@@ -70,6 +70,16 @@ import {
 } from './session-voice.ts'
 import type { SessionVoiceMesh } from './voice-mesh.ts'
 import { createBlossomAdapter, createBlossomAdapterForUser, hashtreeSaves, type SaveSigner } from './storage.ts'
+import { pushTreeDiff } from './world-tree.ts'
+import {
+  PeerBlockSync,
+  TYPE_BLOCK_REQ,
+  TYPE_BLOCK_RES,
+  TYPE_SYNC_HEAD,
+  decodeSyncHead,
+  encodeSyncHead,
+  type SyncHeadMessage,
+} from './world-sync.ts'
 
 export type WorldMode = 'mesh' | 'elected'
 
@@ -85,6 +95,7 @@ const FAILOVER_TIMEOUT_MS = 7000
 const MESH_TIMEOUT_MS = 12_000
 const DEAD_PEER_TTL_MS = 10_000
 const PRESENCE_MAX_AGE_S = 90
+const REMOTE_PUBLISH_MIN_MS = 10_000
 const LOCAL_INDEX_PREFIX = 'iris-games.world.checkpoints.v1.'
 const WRITER_STORAGE_KEY = 'iris-games.world.writer.v1'
 
@@ -469,21 +480,38 @@ export class WorldCheckpointStore {
   readonly target: WorldTarget
   readonly mode: WorldMode
   private readonly remoteSync: boolean
+  private readonly remoteThrottleMs: number
   private inMemory = new Map<string, { payload: WorldCheckpointPayload; bytes: Uint8Array }>()
+  private lastSavedNhash = new Map<string, string>()
+  private lastRemotePublishAt = new Map<string, number>()
+  private pushedHashes = new Set<string>()
 
-  constructor(target: WorldTarget, channel: WorldSharedChannel, mode: WorldMode, remoteSync = true) {
+  constructor(
+    target: WorldTarget,
+    channel: WorldSharedChannel,
+    mode: WorldMode,
+    remoteSync = true,
+    remoteThrottleMs = REMOTE_PUBLISH_MIN_MS,
+  ) {
     this.target = target
     this.channel = channel
     this.mode = mode
     this.remoteSync = remoteSync
+    this.remoteThrottleMs = remoteThrottleMs
   }
 
   async saveCheckpoint(
     bytes: Uint8Array,
-    opts: { dTag: string; rev: number; signer?: SaveSigner },
-  ): Promise<WorldCheckpointPayload> {
+    opts: { dTag: string; rev: number; signer?: SaveSigner; forceRemote?: boolean; remote?: Store },
+  ): Promise<WorldCheckpointPayload & { remotePublished?: boolean; skippedUnchanged?: boolean }> {
     const slot = `${this.channel.slotId}:${opts.dTag}`
     const record = await hashtreeSaves.save(slot, bytes)
+    const prevNhash = this.lastSavedNhash.get(opts.dTag)
+    const prevMem = this.inMemory.get(opts.dTag)
+    if (prevNhash === record.nhash && prevMem && !opts.forceRemote) {
+      return { ...prevMem.payload, remotePublished: false, skippedUnchanged: true }
+    }
+    this.lastSavedNhash.set(opts.dTag, record.nhash)
     const inline = bytes.byteLength <= WORLD_INLINE_MAX_BYTES ? bytesToBase64(bytes) : undefined
     const payload: WorldCheckpointPayload = {
       v: 1,
@@ -499,13 +527,18 @@ export class WorldCheckpointStore {
     this.inMemory.set(opts.dTag, { payload, bytes: new Uint8Array(bytes) })
     writeLocalCheckpointEntry(this.channel.slotId, payload)
 
-    if (this.remoteSync) {
-      if (opts.signer || !inline) {
+    let remotePublished = false
+    const now = Date.now()
+    const lastPub = this.lastRemotePublishAt.get(opts.dTag) ?? 0
+    const dueForRemote =
+      opts.forceRemote || lastPub === 0 || now - lastPub >= this.remoteThrottleMs
+    if (this.remoteSync && dueForRemote) {
+      if (opts.remote || opts.signer || !inline) {
         try {
-          const tree = new HashTree({ store: record.staged })
-          await tree.push(record.cid, await createBlossomAdapterForUser(opts.signer))
+          const targetRemote = opts.remote ?? (await createBlossomAdapterForUser(opts.signer))
+          await pushTreeDiff(record.staged, record.cid, targetRemote, this.pushedHashes)
         } catch {
-          // Best-effort Blossom mirror when inline payload is already present.
+          // Best-effort Blossom mirror when inline payload or peer block sync is available.
         }
       }
       const event = this.channel.createCheckpointEvent(payload)
@@ -516,15 +549,20 @@ export class WorldCheckpointStore {
             Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(Error('timeout')), 4500))]),
           ),
         )
+        remotePublished = true
+        this.lastRemotePublishAt.set(opts.dTag, now)
       } finally {
         pool.destroy()
       }
     }
 
-    return payload
+    return { ...payload, remotePublished, skippedUnchanged: false }
   }
 
-  async resolvePayloadBytes(payload: WorldCheckpointPayload): Promise<Uint8Array | undefined> {
+  async resolvePayloadBytes(
+    payload: WorldCheckpointPayload,
+    peerStore?: Store,
+  ): Promise<Uint8Array | undefined> {
     if (payload.inline) {
       try {
         const raw = base64ToBytes(payload.inline)
@@ -535,14 +573,14 @@ export class WorldCheckpointStore {
           return raw
         }
       } catch {
-        /* Fall back to Hashtree/Blossom read. */
+        /* Fall back to Hashtree/Peer/Blossom read. */
       }
     }
     const mem = this.inMemory.get(payload.dTag)
     if (mem && mem.payload.nhash === payload.nhash) return mem.bytes
     try {
       const remote = this.remoteSync ? createBlossomAdapter() : undefined
-      return await hashtreeSaves.readByHash(payload.nhash, remote)
+      return await hashtreeSaves.readByHash(payload.nhash, remote, peerStore)
     } catch {
       return undefined
     }
@@ -712,6 +750,7 @@ export type MeshCallbacks = {
   onStatus(status: NetSessionStatus, detail?: string): void
   onPeersChanged?(count: number, peers: ConnectedPeer[]): void
   onRemoteCheckpoint?(payload: WorldCheckpointPayload): void
+  onSyncHead?(head: SyncHeadMessage): void
   onChat?(msg: SessionChatMessage): void
   onChatDeliveryFailed?(id: string): void
   onVoice?(packet: SessionVoicePacket): void
@@ -732,6 +771,7 @@ export class SandboxMeshNet implements NetSession {
 
   private callbacks: MeshCallbacks
   private codec = new ReliableCodec()
+  private blockSync: PeerBlockSync
   private chatQueue = new SessionChatQueue()
   private voiceMesh?: SessionVoiceMesh
   private detachVoiceDirect?: () => void
@@ -763,6 +803,18 @@ export class SandboxMeshNet implements NetSession {
     this.writerId = writerIdFromKey(this.writerKey)
     this.writerTag = writerTagFromKey(this.writerKey)
     this.callbacks = callbacks
+    this.blockSync = new PeerBlockSync(this.channel.fipsTag, hashtreeSaves.local, () => this.link)
+  }
+
+  getPeerBlockStore(): Store {
+    return this.blockSync.createPeerReadStore(() => [...this.addrToPeer.keys()])
+  }
+
+  announceSyncHead(rev: number, nhash: string) {
+    if (this.closed || !this.link || this.addrToPeer.size === 0) return
+    const pkt = encodeSyncHead(this.channel.fipsTag, { rev, nhash })
+    if (!pkt) return
+    for (const addr of this.addrToPeer.keys()) this.link.send(addr, pkt)
   }
 
   get peerId() {
@@ -1023,6 +1075,7 @@ export class SandboxMeshNet implements NetSession {
     this.addrToPeer.delete(fromAddr)
     this.peerToAddr.delete(peer.peerId)
     this.codec.dropPeer(fromAddr)
+    this.blockSync.dropPeer(fromAddr)
     this.chatQueue.dropPeer(fromAddr)
     this.voiceMesh?.removePeer(fromAddr)
     this.link?.closeDirect?.(fromAddr)
@@ -1083,18 +1136,25 @@ export class SandboxMeshNet implements NetSession {
       })
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
       this.inbox.push({ peerId, kind: NET_DATA, flags: body[0], payload: body.subarray(1) })
+    } else if (type === TYPE_BLOCK_REQ) {
+      this.blockSync.onBlockReq(fromAddr, body)
+    } else if (type === TYPE_BLOCK_RES) {
+      this.blockSync.onBlockRes(fromAddr, body)
+    } else if (type === TYPE_SYNC_HEAD) {
+      const head = decodeSyncHead(body)
+      if (head) this.callbacks.onSyncHead?.(head)
     } else if (type === TYPE_REL_ACK) {
       this.codec.onAck(fromAddr, body)
     } else if (type === TYPE_REL_FRAG) {
       const res = this.codec.onFrag(this.channel.fipsTag, fromAddr, body, now)
       if (!res) return
       this.link?.send(fromAddr, res.ack)
-      if (res.completed) {
+      for (const msg of res.delivered ?? []) {
         this.inbox.push({
           peerId,
           kind: NET_DATA,
-          flags: res.completed.channel,
-          payload: res.completed.payload,
+          flags: msg.channel,
+          payload: msg.payload,
         })
       }
     }
@@ -1103,7 +1163,16 @@ export class SandboxMeshNet implements NetSession {
   private tick() {
     if (this.closed || !this.link) return
     const now = performance.now()
-    this.codec.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
+    this.codec.pollRetransmits(
+      now,
+      (addr, pkt) => this.link?.send(addr, pkt),
+      (fromAddr, msg) => {
+        const peer = this.addrToPeer.get(fromAddr)
+        if (peer) {
+          this.inbox.push({ peerId: peer.peerId, kind: NET_DATA, flags: msg.channel, payload: msg.payload })
+        }
+      },
+    )
     this.chatQueue.pollRetransmits(
       now,
       (addr, pkt) => this.link?.send(addr, pkt),
@@ -1171,6 +1240,7 @@ export class SandboxMeshNet implements NetSession {
     }
     this.bus?.close()
     this.bus = undefined
+    this.blockSync.close()
     this.detachVoiceDirect?.()
     this.detachVoiceDirect = undefined
     this.voiceMesh?.close()
@@ -1192,6 +1262,7 @@ export type ElectedCallbacks = {
   onStatus(status: NetSessionStatus, detail?: string): void
   onRoleChanged(role: number, detail?: string): void
   onPeersChanged?(count: number, peers: ConnectedPeer[]): void
+  onSyncHead?(head: SyncHeadMessage): void
   onChat?(msg: SessionChatMessage): void
   onChatDeliveryFailed?(id: string): void
   onVoice?(packet: SessionVoicePacket): void
@@ -1217,6 +1288,8 @@ export class SandboxElectedNet implements NetSession {
 
   private callbacks: ElectedCallbacks
   private codec = new ReliableCodec()
+  private blockSync: PeerBlockSync
+  private latestSyncHead?: SyncHeadMessage
   private chatQueue = new SessionChatQueue()
   private voiceMesh?: SessionVoiceMesh
   private detachVoiceDirect?: () => void
@@ -1266,6 +1339,23 @@ export class SandboxElectedNet implements NetSession {
     this.target = target
     this.channel = new WorldSharedChannel(target.secret)
     this.callbacks = callbacks
+    this.blockSync = new PeerBlockSync(this.channel.fipsTag, hashtreeSaves.local, () => this.link)
+  }
+
+  getPeerBlockStore(): Store {
+    return this.blockSync.createPeerReadStore(() =>
+      this.phase === 'client' && this.connected && this.hostAddr
+        ? [this.hostAddr]
+        : [...this.addrToPeer.keys()],
+    )
+  }
+
+  announceSyncHead(rev: number, nhash: string) {
+    this.latestSyncHead = { rev, nhash }
+    if (this.closed || !this.link || this.phase !== 'host' || this.addrToPeer.size === 0) return
+    const pkt = encodeSyncHead(this.channel.fipsTag, this.latestSyncHead)
+    if (!pkt) return
+    for (const addr of this.addrToPeer.keys()) this.link.send(addr, pkt)
   }
 
   get role() {
@@ -1643,6 +1733,7 @@ export class SandboxElectedNet implements NetSession {
     const oldHostAddr = this.hostAddr
     if (oldHostAddr) {
       this.codec.dropPeer(oldHostAddr)
+      this.blockSync.dropPeer(oldHostAddr)
       this.chatQueue.dropPeer(oldHostAddr)
     }
     this.hostFull = this.myPeerFull
@@ -1721,6 +1812,7 @@ export class SandboxElectedNet implements NetSession {
     }
     if (this.hostAddr) {
       this.codec.dropPeer(this.hostAddr)
+      this.blockSync.dropPeer(this.hostAddr)
       this.chatQueue.dropPeer(this.hostAddr)
     }
     const wasConnected = this.connected
@@ -1749,6 +1841,7 @@ export class SandboxElectedNet implements NetSession {
     this.addrToPeer.delete(addr)
     this.peerToAddr.delete(peer.peerId)
     this.codec.dropPeer(addr)
+    this.blockSync.dropPeer(addr)
     this.chatQueue.dropPeer(addr)
     this.voicePeerAddrs.delete(addr)
     this.voiceMesh?.removePeer(addr)
@@ -1847,6 +1940,10 @@ export class SandboxElectedNet implements NetSession {
         this.broadcastPeerDirectoryEntry(peer.peerId, fromAddr, false)
       }
       this.sendPeerDirectoryTo(fromAddr)
+      if (this.latestSyncHead) {
+        const headPkt = encodeSyncHead(this.channel.fipsTag, this.latestSyncHead)
+        if (headPkt) this.link?.send(fromAddr, headPkt)
+      }
       return
     }
 
@@ -1901,18 +1998,22 @@ export class SandboxElectedNet implements NetSession {
         flags: body[0],
         payload: body.subarray(1),
       })
+    } else if (type === TYPE_BLOCK_REQ) {
+      this.blockSync.onBlockReq(fromAddr, body)
+    } else if (type === TYPE_BLOCK_RES) {
+      this.blockSync.onBlockRes(fromAddr, body)
     } else if (type === TYPE_REL_ACK) {
       this.codec.onAck(fromAddr, body)
     } else if (type === TYPE_REL_FRAG) {
       const res = this.codec.onFrag(this.channel.fipsTag, fromAddr, body, now)
       if (!res) return
       this.link?.send(fromAddr, res.ack)
-      if (res.completed) {
+      for (const msg of res.delivered ?? []) {
         this.inbox.push({
           peerId: peer.peerId,
           kind: NET_DATA,
-          flags: res.completed.channel,
-          payload: res.completed.payload,
+          flags: msg.channel,
+          payload: msg.payload,
         })
       }
     }
@@ -2000,18 +2101,25 @@ export class SandboxElectedNet implements NetSession {
       if (this.hostFull) this.link?.tryDirect?.(this.hostFull)
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
       this.inbox.push({ peerId: 0, kind: NET_DATA, flags: body[0], payload: body.subarray(1) })
+    } else if (type === TYPE_BLOCK_REQ) {
+      this.blockSync.onBlockReq(this.hostAddr, body)
+    } else if (type === TYPE_BLOCK_RES) {
+      this.blockSync.onBlockRes(this.hostAddr, body)
+    } else if (type === TYPE_SYNC_HEAD) {
+      const head = decodeSyncHead(body)
+      if (head) this.callbacks.onSyncHead?.(head)
     } else if (type === TYPE_REL_ACK) {
       this.codec.onAck(this.hostAddr, body)
     } else if (type === TYPE_REL_FRAG) {
       const res = this.codec.onFrag(this.channel.fipsTag, this.hostAddr, body, now)
       if (!res) return
       this.link?.send(this.hostAddr, res.ack)
-      if (res.completed) {
+      for (const msg of res.delivered ?? []) {
         this.inbox.push({
           peerId: 0,
           kind: NET_DATA,
-          flags: res.completed.channel,
-          payload: res.completed.payload,
+          flags: msg.channel,
+          payload: msg.payload,
         })
       }
     }
@@ -2020,7 +2128,20 @@ export class SandboxElectedNet implements NetSession {
   private tick() {
     if (this.closed || !this.link) return
     const now = performance.now()
-    this.codec.pollRetransmits(now, (addr, pkt) => this.link?.send(addr, pkt))
+    this.codec.pollRetransmits(
+      now,
+      (addr, pkt) => this.link?.send(addr, pkt),
+      (fromAddr, msg) => {
+        if (this.phase === 'host') {
+          const peer = this.addrToPeer.get(fromAddr)
+          if (peer) {
+            this.inbox.push({ peerId: peer.peerId, kind: NET_DATA, flags: msg.channel, payload: msg.payload })
+          }
+        } else if (this.phase === 'client' && fromAddr === this.hostAddr) {
+          this.inbox.push({ peerId: 0, kind: NET_DATA, flags: msg.channel, payload: msg.payload })
+        }
+      },
+    )
     this.chatQueue.pollRetransmits(
       now,
       (addr, pkt) => this.link?.send(addr, pkt),
@@ -2118,6 +2239,7 @@ export class SandboxElectedNet implements NetSession {
     }
     this.bus?.close()
     this.bus = undefined
+    this.blockSync.close()
     this.detachVoiceDirect?.()
     this.detachVoiceDirect = undefined
     this.voiceMesh?.close()

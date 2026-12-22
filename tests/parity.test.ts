@@ -19,6 +19,17 @@ import { buildSessionEvent, rankOpenSessions, selectSessions } from '../src/sand
 import { HOST_SESSION_TTL_MS } from '../src/sandbox/host-session.ts'
 import { HOST_SILENCE_RECONNECT_MS, TYPE_REJOIN, wrapPacket } from '../src/sandbox/net.ts'
 import {
+  TYPE_BLOCK_REQ,
+  TYPE_BLOCK_RES,
+  TYPE_SYNC_HEAD,
+  decodeBlockReq,
+  decodeSyncHead,
+  encodeBlockMiss,
+  encodeBlockReq,
+  encodeSyncHead,
+} from '../src/sandbox/world-sync.ts'
+import { decodeTreeContainer, encodeTreeContainer } from '../src/sandbox/world-tree.ts'
+import {
   TYPE_CHAT,
   TYPE_CHAT_ACK,
   decodeChatAck,
@@ -139,6 +150,20 @@ interface ParityVectors {
     silenceReconnectMs: number
     tagHex: string
     expectedRejoinPacketHex: string
+  }
+  worldSync: {
+    blockReqType: number
+    blockResType: number
+    syncHeadType: number
+    tagHex: string
+    reqId: number
+    hashHex: string
+    expectedBlockReqHex: string
+    expectedBlockMissHex: string
+    rev: number
+    nhash: string
+    expectedSyncHeadHex: string
+    expectedTreeHex: string
   }
 }
 
@@ -365,4 +390,26 @@ test('web session chat and voice wire formats match shared web/native parity vec
   const hrTag = Uint8Array.from(Buffer.from(hr.tagHex, 'hex'))
   const hrPkt = wrapPacket(hrTag, TYPE_REJOIN)
   assert.equal(Buffer.from(hrPkt).toString('hex'), hr.expectedRejoinPacketHex)
+
+  const ws = vectors.worldSync
+  assert.equal(TYPE_BLOCK_REQ, ws.blockReqType)
+  assert.equal(TYPE_BLOCK_RES, ws.blockResType)
+  assert.equal(TYPE_SYNC_HEAD, ws.syncHeadType)
+  const wsTag = Uint8Array.from(Buffer.from(ws.tagHex, 'hex'))
+  const wsHash = Uint8Array.from(Buffer.from(ws.hashHex, 'hex'))
+  const reqPkt = encodeBlockReq(wsTag, ws.reqId, wsHash)
+  assert.equal(Buffer.from(reqPkt).toString('hex'), ws.expectedBlockReqHex)
+  assert.deepEqual(decodeBlockReq(reqPkt.subarray(17)), { reqId: ws.reqId, hash: wsHash })
+  const missPkt = encodeBlockMiss(wsTag, ws.reqId)
+  assert.equal(Buffer.from(missPkt).toString('hex'), ws.expectedBlockMissHex)
+  const headPkt = encodeSyncHead(wsTag, { rev: ws.rev, nhash: ws.nhash })
+  assert.ok(headPkt)
+  assert.equal(Buffer.from(headPkt).toString('hex'), ws.expectedSyncHeadHex)
+  assert.deepEqual(decodeSyncHead(headPkt.subarray(17)), { rev: ws.rev, nhash: ws.nhash })
+  const treeBytes = encodeTreeContainer([
+    { path: 'dir/b', data: Buffer.from('xyz') },
+    { path: 'a', data: Buffer.from('hi') },
+  ])
+  assert.equal(Buffer.from(treeBytes).toString('hex'), ws.expectedTreeHex)
+  assert.equal(decodeTreeContainer(treeBytes).length, 2)
 })

@@ -2386,7 +2386,7 @@
     }, gameKey)
   }
 
-  async function persistWorldCheckpoint() {
+  async function persistWorldCheckpoint(forceRemote = false) {
     if (!runtime || !worldStore || !worldTarget || worldSaveInFlight || pendingRestore) return
     const current = runtime
     const store = worldStore
@@ -2418,14 +2418,20 @@
       }
       if (!stillCurrent()) return
       worldSyncNote = 'Syncing…'
-      const saved = await store.saveCheckpoint(data, { dTag, rev: worldRev, signer })
+      const saved = await store.saveCheckpoint(data, { dTag, rev: worldRev, signer, forceRemote })
       if (!stillCurrent()) return
-      if (worldMode === 'mesh' && net instanceof SandboxMeshNet) {
+      if (saved.skippedUnchanged) {
+        worldRev -= 1
+      } else if (worldMode === 'mesh' && net instanceof SandboxMeshNet) {
+        net.announceSyncHead(saved.rev, saved.nhash)
         net.announceHead(saved)
       } else if (worldMode === 'elected' && net instanceof SandboxElectedNet) {
         net.setCheckpointRev(worldRev)
+        net.announceSyncHead(saved.rev, saved.nhash)
       }
-      worldSyncNote = `Synced (${Math.max(1, Math.round(data.byteLength / 1024))} KB)`
+      worldSyncNote = saved.remotePublished
+        ? `Synced (${Math.max(1, Math.round(data.byteLength / 1024))} KB)`
+        : 'Saved locally'
     } catch {
       if (stillCurrent()) worldSyncNote = 'Saved locally'
     } finally {
@@ -2439,7 +2445,8 @@
     if (seenRemoteCheckpoints.has(key)) return
     seenRemoteCheckpoints.add(key)
     const current = runtime
-    const bytes = await worldStore.resolvePayloadBytes(payload)
+    const peerStore = net instanceof SandboxMeshNet ? net.getPeerBlockStore() : undefined
+    const bytes = await worldStore.resolvePayloadBytes(payload, peerStore)
     if (!bytes?.byteLength || current !== runtime) return
     const accepted = await current.applySave(bytes)
     if (!accepted && current === runtime) worldSyncNote = 'Game rejected shared snapshot.'
@@ -2556,7 +2563,7 @@
             if (detail) flash(detail)
             if (nextRole === ROLE_HOST) {
               if (detail) peerNotifier.notifySessionEvent(detail)
-              scheduleSave()
+              void persistWorldCheckpoint(true)
             }
           },
           onPeersChanged(count, peers) {
@@ -2571,11 +2578,16 @@
         worldStore = store
         net = electedNet
 
-        const [started, checkpoints, personalLocal] = await Promise.all([
+        const [started, personalLocal] = await Promise.all([
           electedNet.start({ maxPlayers: gameMaxPlayers }),
-          store.loadAll(signal),
           hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey),
         ])
+        if (signal.aborted || attempt !== joinSeq || cancelled) return
+
+        // Only a newly elected host needs to bootstrap from cloud checkpoints;
+        // joining clients receive live state from the active host instead of
+        // downloading a full Blossom checkpoint only to discard it.
+        const checkpoints = started.role === ROLE_HOST ? await store.loadAll(signal) : []
         if (signal.aborted || attempt !== joinSeq || cancelled) return
 
         netRole = started.role
@@ -2593,6 +2605,7 @@
           }
           worldRev = latest.rev
           electedNet.setCheckpointRev(worldRev)
+          electedNet.announceSyncHead(worldRev, latest.nhash)
           worldSyncNote = 'Loaded encrypted snapshot'
         }
         flash(
@@ -3117,7 +3130,7 @@
 
   async function leaveSession(restartSolo: boolean) {
     const current = net
-    if (worldStore && worldTarget) await persistWorldCheckpoint()
+    if (worldStore && worldTarget) await persistWorldCheckpoint(true)
     if (cancelled || !current || net !== current) return
     // Stop hosting preserves the running world. Play solo starts a fresh
     // instance with the private save even if the host is on a multiplayer map.
@@ -3152,11 +3165,11 @@
 
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   let lastSavedAt = 0
-  async function saveProgress() {
+  async function saveProgress(forceRemote = false) {
     if (pendingRestore) return
     lastSavedAt = performance.now()
     if (worldStore && worldTarget) {
-      await persistWorldCheckpoint()
+      await persistWorldCheckpoint(forceRemote)
     } else {
       const slot = saveSlotId()
       const pubkey = account?.pubkey
@@ -3169,11 +3182,13 @@
   async function quitGame(game: SandboxRuntime) {
     if (quitting || game !== runtime || !onQuit) return
     quitting = true
-    if (saveTimer !== undefined) {
-      clearTimeout(saveTimer)
-      saveTimer = undefined
+    if (saveTimer !== undefined || (worldStore && worldTarget)) {
+      if (saveTimer !== undefined) {
+        clearTimeout(saveTimer)
+        saveTimer = undefined
+      }
       try {
-        await saveProgress()
+        await saveProgress(true)
       } catch {
         quitting = false
         flash('Could not save your game.')
