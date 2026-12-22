@@ -52,6 +52,8 @@ export const IO_OP_WORLD_LIST = 13
 export const IO_OP_WORLD_READ = 14
 export const IO_OP_WORLD_WRITE = 15
 export const IO_OP_WORLD_DELETE = 16
+export const IO_OP_PUBLIC_WORLD_PUBLISH = 17
+export const IO_OP_PUBLIC_WORLD_READ = 18
 
 export const IO_STATUS_OK = 0
 export const IO_STATUS_NOT_FOUND = 1
@@ -125,6 +127,7 @@ export const INPUT_TEXT_INPUT = 1 << 13
 export const INPUT_UPLOAD_FILE = 1 << 14
 export const INPUT_WORLD_TREE = 1 << 15
 export const INPUT_TOUCH_POINTS = 1 << 16
+export const INPUT_PUBLIC_WORLDS = 1 << 17
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9

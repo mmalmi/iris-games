@@ -1039,6 +1039,65 @@ export class WorldTreeSession {
   }
 
   /**
+   * Snapshot every file under `prefix` into a standalone public Hashtree
+   * directory inside `targetStore` (stripping `prefix/`), copying only blocks
+   * belonging to that subtree without mutating private world files or `world.save`.
+   */
+  exportSubtree(
+    prefix: string,
+    targetStore: Store,
+  ): Promise<{ cid: CID; nhash: string; fileCount: number; totalBytes: number }> {
+    return this.enqueue(async () => {
+      if (!isValidWorldListPrefix(prefix)) {
+        throw new WorldTreeError('invalid', 'Invalid public export prefix.')
+      }
+      const index = await this.ensureIndex()
+      const srcTree = this.tree()
+      const dstTree = new HashTree({ store: targetStore, chunkSize: SAVE_CHUNK_SIZE })
+      const dirPrefix = prefix ? `${prefix}/` : ''
+      const matched: Array<{ relPath: string; entry: WorldTreeFileEntry }> = []
+
+      for (const entry of index.values()) {
+        if (!prefix) {
+          matched.push({ relPath: entry.path, entry })
+        } else if (entry.path === prefix) {
+          const leaf = prefix.split('/').pop()!
+          matched.push({ relPath: leaf, entry })
+        } else if (entry.path.startsWith(dirPrefix)) {
+          matched.push({ relPath: entry.path.slice(dirPrefix.length), entry })
+        }
+      }
+      matched.sort((a, b) => cmpStr(a.relPath, b.relPath))
+
+      let root: CID = (await dstTree.putDirectory([])).cid
+      let totalBytes = 0
+      for (const item of matched) {
+        if (!isValidWorldFilePath(item.relPath)) continue
+        const data = await srcTree.readFile(item.entry.cid, { maxBytes: this.maxFileBytes })
+        if (!data) continue
+        const hash = await sha256(data)
+        const { cid: fileCid, size } = await dstTree.putFile(data)
+        root = await setPathEntry(
+          dstTree,
+          root,
+          item.relPath.split('/'),
+          fileCid,
+          size,
+          fileLinkType(data.byteLength),
+          { whole_file_hash: toHex(hash) },
+        )
+        totalBytes += size
+      }
+      return {
+        cid: root,
+        nhash: nhashEncode(root),
+        fileCount: matched.length,
+        totalBytes,
+      }
+    })
+  }
+
+  /**
    * Drop immutable blocks already persisted to `localStore` from the in-memory
    * delta buffer, clearing `dirty` only if no newer writes occurred in flight.
    */

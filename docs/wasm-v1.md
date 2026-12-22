@@ -191,3 +191,11 @@ When `InputState.flags & 16384` is set, send op `12` (`flags = 0`) on a fresh pr
 Success response (`status = 0`, little-endian, packed; status `2` cancel/denied, `3` invalid):
 - `[u8; 32]` root hash, `u8 key_len` (`0`, `32`, or `33`) + `[u8; key_len]` decryption key, `u64` plaintext byte length, `u8 name_len` (`0..128`) + sanitized UTF-8 filename, `u8 mime_len` (`0..96`) + sanitized MIME type.
 - Read uploaded bytes back via op `3` (`IO_OP_STORAGE_READ`) using the returned `(hash, key)` (72 B for 32-byte/zero keys, 73 B for versioned 33-byte keys). Keep fallback input (e.g. pasting a link) working without flag `16384`.
+
+### Scalable world trees & public worlds
+
+When `InputState.flags & 32768` (`INPUT_WORLD_TREE`) is set, games may organize private and shared world files inside their active save slot via ops `13` (`WORLD_LIST`), `14` (`WORLD_READ`), `15` (`WORLD_WRITE`), and `16` (`WORLD_DELETE`) without exceeding the 4 MiB core save blob.
+
+When `InputState.flags & 131072` (`INPUT_PUBLIC_WORLDS`) is also set:
+- Op `17` (`PUBLIC_WORLD_PUBLISH`, requires fresh user input): snapshots the requested World Tree prefix (`empty` or `u16 prefix_len` + UTF-8 prefix; `flags = 0` publish, `flags = 1` unpublish) into a standalone publicly readable Hashtree locally immediately (zero relay wait) and broadcasts the Device-Key-signed `kind 30078` pointer in the background. Success payload (44 B): `[u8; 32]` root hash, `u64` total bytes, `u32` file count.
+- Op `18` (`PUBLIC_WORLD_READ`, `flags = 0`): non-blocking read of any player's published world tree (`[u8; 32]` target pubkey, all zeros = self; `u8 mode`: `0` = list `[u16 prefix_len, prefix, u32 start_index, u16 max_entries]`, `1` = range read `[u16 path_len, path, u32 offset, u32 len]`). Reading another player's world requires `socialGraph` permission. Response payload starts with `255` (1 B, discovery still in flight — poll again later) or `0` followed by the standard `WORLD_LIST` / `WORLD_READ` response body.

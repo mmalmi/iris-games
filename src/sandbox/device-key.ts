@@ -16,7 +16,7 @@
  */
 import * as nip19 from 'nostr-tools/nip19'
 import * as nip44 from 'nostr-tools/nip44'
-import { SimplePool } from 'nostr-tools/pool'
+import type { Filter } from 'nostr-tools/filter'
 import {
   finalizeEvent,
   generateSecretKey,
@@ -44,7 +44,7 @@ import {
   type NostrIdentityRosterProjection,
   type SignedNostrIdentityRosterOp,
 } from 'nostr-social-graph'
-import { directoryRelays } from '../relays.ts'
+import { publishPublicNostr, queryPublicNostr } from '../nostr-bus.ts'
 import type { PermissionStorage } from './permissions.ts'
 import type { WorldCausalObservation } from './world-tree.ts'
 
@@ -137,6 +137,16 @@ const listeners = new Set<() => void>()
 const pendingEnsures = new Map<string, Promise<DeviceKeySession>>()
 const memoryFallback = new Map<string, string>()
 
+interface CachedOwnerRoster {
+  profileId: NostrIdentityId
+  rosterOps: SignedNostrIdentityRosterOp[]
+  projection: NostrIdentityRosterProjection
+  fetchedAt: number
+}
+
+const discoveredRosterCache = new Map<string, CachedOwnerRoster>()
+const rosterPrefetchInFlight = new Map<string, Promise<CachedOwnerRoster | null>>()
+
 function normalizeHex(value: string | undefined | null): string | null {
   if (typeof value !== 'string') return null
   const trimmed = value.trim().toLowerCase()
@@ -213,60 +223,91 @@ export function defaultBrowserDeviceLabel(): string {
   return os ? `${browser} on ${os}` : browser
 }
 
-function createDefaultTransport(): DeviceKeyRelayTransport {
+function createDefaultTransport(cacheOnly = false): DeviceKeyRelayTransport {
   return {
     async query(filter, signal) {
-      const pool = new SimplePool()
-      const byId = new Map<string, Event>()
-      try {
-        await new Promise<void>((resolve) => {
-          let done = false
-          const finish = () => {
-            if (done) return
-            done = true
-            clearTimeout(timer)
-            resolve()
-          }
-          const timer = setTimeout(() => {
-            void sub.close()
-            finish()
-          }, RELAY_QUERY_TIMEOUT_MS)
-          const sub = pool.subscribe(
-            directoryRelays,
-            filter as Parameters<SimplePool['subscribe']>[1],
-            {
-              abort: signal,
-              maxWait: RELAY_QUERY_TIMEOUT_MS,
-              onevent(ev) {
-                if (verifyEvent(ev)) byId.set(ev.id, ev)
-              },
-              oneose() {
-                void sub.close()
-                finish()
-              },
-              onclose() {
-                finish()
-              },
-            },
-          )
-        })
-      } finally {
-        pool.destroy()
-      }
-      return Array.from(byId.values())
+      const res = await queryPublicNostr([filter as Filter], {
+        signal,
+        cache: cacheOnly ? 'cache-only' : 'cache-first',
+        includeP2P: true,
+        includeIndex: !cacheOnly,
+        timeoutMs: cacheOnly ? 150 : RELAY_QUERY_TIMEOUT_MS,
+      })
+      return res.events.filter((ev) => verifyEvent(ev))
     },
     async publish(events) {
       if (!events.length) return
-      const pool = new SimplePool()
-      try {
-        await Promise.allSettled(
-          events.map((ev) => Promise.any(pool.publish(directoryRelays, ev)).catch(() => {})),
-        )
-      } finally {
-        pool.destroy()
+      // Non-blocking fan-out across local nostr-pubsub store, P2P peers, and relays.
+      for (const ev of events) {
+        void publishPublicNostr(ev, { includeP2P: true }).catch(() => {})
       }
     },
   }
+}
+
+/**
+ * Quietly prefetch an identity's existing `NostrIdentity` device roster across
+ * local cache, P2P `nostr-pubsub`, Hashtree index, and relays without blocking.
+ */
+export function prefetchDeviceKeyRoster(
+  ownerPubkey: string,
+  options: { transport?: DeviceKeyRelayTransport; signal?: AbortSignal } = {},
+): Promise<CachedOwnerRoster | null> {
+  const owner = normalizeHex(ownerPubkey)
+  if (!owner) return Promise.resolve(null)
+  const inflight = rosterPrefetchInFlight.get(owner)
+  if (inflight) return inflight
+  const transport = options.transport ?? createDefaultTransport(false)
+  const task = discoverExistingOwnerRoster(owner, transport, options.signal)
+    .then((found) => {
+      if (found) {
+        const entry: CachedOwnerRoster = { ...found, fetchedAt: Date.now() }
+        discoveredRosterCache.set(owner, entry)
+        return entry
+      }
+      return null
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (rosterPrefetchInFlight.get(owner) === task) rosterPrefetchInFlight.delete(owner)
+    })
+  rosterPrefetchInFlight.set(owner, task)
+  return task
+}
+
+/**
+ * Return currently known authorized writer pubkeys for `ownerPubkey` immediately
+ * (always including `ownerPubkey` itself plus any cached active `AppKey`s from
+ * their verified `NostrIdentity` roster) and trigger a background refresh if stale.
+ */
+export function getKnownAuthorizedPubkeysForOwner(
+  ownerPubkey: string,
+  options: { storage?: PermissionStorage | null; transport?: DeviceKeyRelayTransport } = {},
+): { authors: string[]; profileId?: NostrIdentityId; stale: boolean } {
+  const owner = normalizeHex(ownerPubkey)
+  if (!owner) return { authors: [], stale: false }
+  const set = new Set<string>([owner])
+  let profileId: NostrIdentityId | undefined
+
+  const localSession = loadDeviceKeySession(owner, options.storage)
+  if (localSession) {
+    profileId = localSession.profileId
+    const proj = projectNostrIdentityRoster(localSession.profileId, localSession.rosterOps)
+    for (const pk of activeAppKeyPubkeysFromProjection(proj)) set.add(pk)
+    set.add(localSession.appKeyPubkey)
+  }
+
+  const cached = discoveredRosterCache.get(owner)
+  if (cached) {
+    profileId ??= cached.profileId
+    for (const pk of activeAppKeyPubkeysFromProjection(cached.projection)) set.add(pk)
+  }
+
+  const stale = !cached || Date.now() - cached.fetchedAt > 30_000
+  if (stale && !rosterPrefetchInFlight.has(owner)) {
+    void prefetchDeviceKeyRoster(owner, { transport: options.transport })
+  }
+  return { authors: Array.from(set).sort(), ...(profileId ? { profileId } : {}), stale }
 }
 
 function decodeNsecBytes(nsec: string): Uint8Array | null {
@@ -616,13 +657,23 @@ export async function ensureDeviceKeySession(
   if (inflight) return inflight
 
   const run = (async (): Promise<DeviceKeySession> => {
-    const transport = options.transport ?? createDefaultTransport()
+    const transport = options.transport ?? createDefaultTransport(false)
     const nowFn = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000))
     const label = options.label?.trim() || defaultBrowserDeviceLabel()
     const appKeySecretKey = generateSecretKey()
     const appKeyPubkey = getPublicKey(appKeySecretKey)
 
-    const discovered = await discoverExistingOwnerRoster(ownerPubkey, transport, options.signal)
+    // Never block on network relays: use pre-warmed cache or instant local nostr-pubsub cache
+    // (only querying the supplied transport directly when injected by callers/tests).
+    const cached = discoveredRosterCache.get(ownerPubkey)
+    const discovered =
+      cached ??
+      (options.transport
+        ? await discoverExistingOwnerRoster(ownerPubkey, options.transport, options.signal)
+        : await discoverExistingOwnerRoster(ownerPubkey, createDefaultTransport(true), options.signal))
+    if (!cached && !options.transport) {
+      void prefetchDeviceKeyRoster(ownerPubkey)
+    }
 
     if (discovered) {
       // Attach this browser's AppKey to the existing NostrIdentity roster with ONE owner signature.
@@ -983,4 +1034,6 @@ export function createDeviceAppSigner(session: DeviceKeySession): {
 export function resetDeviceKeyMemoryForTest(): void {
   pendingEnsures.clear()
   memoryFallback.clear()
+  discoveredRosterCache.clear()
+  rosterPrefetchInFlight.clear()
 }

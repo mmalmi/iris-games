@@ -26,6 +26,7 @@ export const PUBLIC_P2P_NOSTR_KINDS = [
   7, // Public reactions (live stream reactions, comment likes)
   1111, // Public NIP-22 game comments
   1311, // Public live stream chat messages
+  7368, // Public NostrIdentity device rosters and facet acceptances
   10000, // Public mute lists
   10063, // Public BUD-03 Blossom server lists
   30064, // Public Hashtree root announcements (nostr-event-index)
@@ -59,7 +60,7 @@ export const DEFAULT_P2P_FALLBACK_HTL = 2
 
 export function isPrivateAppDTag(dTag: string | undefined): boolean {
   if (!dTag) return false
-  return dTag.startsWith('iris-games/save/v1/') || dTag.startsWith('crdt:')
+  return dTag.startsWith('iris-games/save/v1/') || dTag.startsWith('iris-games/save/v2/') || dTag.startsWith('crdt:')
 }
 
 export function isShortLivedSessionFilter(filter: Filter): boolean {
@@ -87,10 +88,15 @@ export function isIndexableNostrFilter(filter: Filter): boolean {
     return false
   }
   if (kinds.length === 1 && kinds[0] === 30402) return filter['#t']?.includes('iris-asset') === true
-  if (kinds.every((k) => DURABLE_INDEX_KIND_SET.has(k))) return true
+  if (kinds.every((k) => DURABLE_INDEX_KIND_SET.has(k) || k === 7368)) return true
   if (kinds.length === 1 && kinds[0] === 30078) {
     if (isShortLivedSessionFilter(filter)) return false
-    return Array.isArray(dTags) && dTags.some((d) => typeof d === 'string' && d.startsWith('haps/release/'))
+    return (
+      Array.isArray(dTags) &&
+      dTags.some(
+        (d) => typeof d === 'string' && (d.startsWith('haps/release/') || d.startsWith('iris-games/public/v1/')),
+      )
+    )
   }
   return false
 }

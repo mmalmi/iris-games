@@ -810,12 +810,13 @@ export class HashtreeSaveStorage {
     if (options.transport) {
       await options.transport.publish([event])
     } else {
+      // Never block local save/sync waiting on slow or offline Nostr relays.
       const pool = new SimplePool()
-      try {
-        await Promise.any(pool.publish(directoryRelays, event))
-      } finally {
-        pool.destroy()
-      }
+      void Promise.any(pool.publish(directoryRelays, event))
+        .catch(() => {})
+        .finally(() => {
+          pool.destroy()
+        })
     }
     return record
   }

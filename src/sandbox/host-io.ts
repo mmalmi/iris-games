@@ -18,6 +18,8 @@ import {
   IO_OP_WORLD_READ,
   IO_OP_WORLD_WRITE,
   IO_OP_WORLD_DELETE,
+  IO_OP_PUBLIC_WORLD_PUBLISH,
+  IO_OP_PUBLIC_WORLD_READ,
   IO_STATUS_DENIED,
   IO_STATUS_ERROR,
   IO_STATUS_INVALID,
@@ -51,6 +53,11 @@ import {
   parseWorldWriteRequest,
   type WorldTreeSession,
 } from './world-tree-session.ts'
+import {
+  parsePublicWorldPublishRequest,
+  parsePublicWorldReadRequest,
+  type PublicWorldHub,
+} from './public-worlds.ts'
 
 export type ExternalBlobReader = (hash: Uint8Array, limit: number, signal: AbortSignal) => Promise<Uint8Array>
 
@@ -81,6 +88,7 @@ export interface SandboxHostIoOptions {
   externalRead?: ExternalBlobReader
   extraStorage?: GameExtraStorage
   worldTree?: WorldTreeSession
+  publicWorlds?: PublicWorldHub
   onStatsChange?: (stats: HostIoStats) => void
 }
 
@@ -206,7 +214,8 @@ export class SandboxHostIo {
         (response.op === IO_OP_PICK_MODEL ||
           response.op === IO_OP_UPLOAD_FILE ||
           response.op === IO_OP_WORLD_LIST ||
-          response.op === IO_OP_WORLD_READ) &&
+          response.op === IO_OP_WORLD_READ ||
+          response.op === IO_OP_PUBLIC_WORLD_READ) &&
         (response.payload?.length ?? 0) + 12 > maxBytes
       ) {
         response.status = IO_STATUS_QUOTA
@@ -249,6 +258,17 @@ export class SandboxHostIo {
           continue
         }
         if (!freshInput || !this.opts.uploadFile) {
+          this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+          continue
+        }
+        freshInput = false
+      } else if (req.op === IO_OP_PUBLIC_WORLD_PUBLISH) {
+        const { reqId, op } = req
+        if (!parsePublicWorldPublishRequest(req.flags, req.payload)) {
+          this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+          continue
+        }
+        if (!freshInput || !this.opts.publicWorlds) {
           this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
           continue
         }
@@ -358,6 +378,11 @@ export class SandboxHostIo {
         req.op === IO_OP_WORLD_DELETE
       ) {
         await this.handleWorldTree(req)
+      } else if (
+        req.op === IO_OP_PUBLIC_WORLD_PUBLISH ||
+        req.op === IO_OP_PUBLIC_WORLD_READ
+      ) {
+        await this.handlePublicWorld(req)
       } else {
         this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
       }
@@ -654,6 +679,40 @@ export class SandboxHostIo {
         return
       }
       this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldDeleteResponse(res.usedBytes, res.quotaBytes) })
+    }
+  }
+
+  private async handlePublicWorld(req: IoRequest): Promise<void> {
+    const { reqId, op, flags, payload } = req
+    const hub = this.opts.publicWorlds
+    if (!hub) {
+      this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+      return
+    }
+    if (op === IO_OP_PUBLIC_WORLD_PUBLISH) {
+      const parsed = parsePublicWorldPublishRequest(flags, payload)
+      if (!parsed) {
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        return
+      }
+      const resPayload = await hub.publish(parsed)
+      if (this.disposed) return
+      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: resPayload })
+    } else if (op === IO_OP_PUBLIC_WORLD_READ) {
+      const parsed = parsePublicWorldReadRequest(flags, payload)
+      if (!parsed) {
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        return
+      }
+      const res = await hub.read(parsed, Boolean(this.opts.getPermissions().socialGraph))
+      if (this.disposed) return
+      const status =
+        res.status === 'ok'
+          ? IO_STATUS_OK
+          : res.status === 'denied'
+            ? IO_STATUS_DENIED
+            : IO_STATUS_NOT_FOUND
+      this.enqueue({ reqId, op, status, payload: res.payload })
     }
   }
 

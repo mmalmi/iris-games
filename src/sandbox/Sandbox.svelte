@@ -123,6 +123,7 @@
     INPUT_TEXT_INPUT,
     INPUT_UPLOAD_FILE,
     INPUT_WORLD_TREE,
+    INPUT_PUBLIC_WORLDS,
     INPUT_TEX_INDEXED,
     INPUT_MULTIPLAYER_MENU,
     KEY_HI,
@@ -196,11 +197,13 @@
     type LocalSave,
     type SaveSigner,
   } from './storage'
-  import { WorldTreeSession } from './world-tree-session'
+  import { WorldTreeError, WorldTreeSession } from './world-tree-session'
+  import { PublicWorldHub, publicWorldNamespace } from './public-worlds'
   import {
     createDeviceAppSigner,
     ensureDeviceKeySession,
     loadDeviceKeySession,
+    prefetchDeviceKeyRoster,
     type DeviceKeySession,
   } from './device-key'
   import {
@@ -564,6 +567,7 @@
   let promptQueue: Array<{ kind: PermissionKind; resolve: (allowed: boolean) => void }> = []
   let hostIo: SandboxHostIo | undefined
   let worldTreeSession: WorldTreeSession | undefined
+  let publicWorldHub: PublicWorldHub | undefined
   let pickResolve: ((model?: Uint8Array) => void) | undefined
   function finishPick(model?: Uint8Array) {
     if (!pickResolve) return
@@ -960,6 +964,7 @@
     hadAccount = true
     sessionViewerPubkey = account.pubkey
     setViewer(account.pubkey)
+    void prefetchDeviceKeyRoster(account.pubkey)
     if (net instanceof SandboxNet && (netStatus === 'hosting' || netStatus === 'connected')) {
       void resolveAuthSigner().then((s) => {
         if (s && net instanceof SandboxNet) void net.announceIdentity(s)
@@ -1947,6 +1952,8 @@
     uploadResolve?.()
     hostIo?.dispose()
     hostIo = undefined
+    publicWorldHub?.dispose()
+    publicWorldHub = undefined
     while (promptQueue.length > 0) promptQueue.shift()?.resolve(false)
     activePromptKind = null
     p2pActivity.setMultiplayerActive(false)
@@ -4553,8 +4560,25 @@
 
       try {
         hostIo?.dispose()
+        publicWorldHub?.dispose()
         worldTreeSession = new WorldTreeSession(hashtreeSaves.local, {
           onDirty: () => scheduleSave(),
+        })
+        publicWorldHub = new PublicWorldHub({
+          namespace: publicWorldNamespace(gameScopeId, bundle.spec.saveFormat),
+          localStore: hashtreeSaves.local,
+          worldTree: worldTreeSession,
+          getOwnPubkey: () => account?.pubkey,
+          ensureDeviceSession: async () => {
+            try {
+              return (await ensureBrowserDeviceKey()).device
+            } catch (err) {
+              throw new WorldTreeError(
+                'denied',
+                err instanceof Error ? err.message : 'Sign in to publish your world.',
+              )
+            }
+          },
         })
         hostIo = new SandboxHostIo({
           gameId: gameScopeId,
@@ -4566,6 +4590,7 @@
           pickModel,
           uploadFile,
           worldTree: worldTreeSession,
+          publicWorlds: publicWorldHub,
           nostrProfiles: keys => snapshot?.viewer === effectiveViewer ? snapshot.profiles.read(keys) : undefined,
           socialGraph: async (legacy, start) => {
             const viewer = effectiveViewer
@@ -4711,6 +4736,7 @@
               INPUT_TEXT_INPUT |
               INPUT_UPLOAD_FILE |
               (worldTreeSession ? INPUT_WORLD_TREE : 0) |
+              (publicWorldHub ? INPUT_PUBLIC_WORLDS : 0) |
               (document.visibilityState === 'hidden' ? INPUT_SKIP_RENDER : 0)
             inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
             inputPacket.keysHi = blocked ? 0 : keysHi
