@@ -283,7 +283,7 @@ test('MemoryGameExtraStorage enforces per-game quota, deduplicates, and clears c
 test('SandboxHostIo allows package-scoped lazy reads without prompting and gates storage read/write with quota', async () => {
   const perms = { socialGraph: false, networking: false, storageRead: false, storageWrite: false }
   const prompted: string[] = []
-  const delivered: Array<{ slot: number; bytes: Uint8Array }> = []
+  const delivered: Array<{ slot: number; bytes: Uint8Array; path?: string }> = []
   const lazyPayload = new TextEncoder().encode('LAZY-LEVEL-BYTES-0123456789')
   const extraStorage = new MemoryGameExtraStorage(128)
   const remotePayload = new TextEncoder().encode('REMOTE-SHARED-DATA')
@@ -294,7 +294,7 @@ test('SandboxHostIo allows package-scoped lazy reads without prompting and gates
     gameId: 'test-game',
     eagerAssetCount: 1,
     eagerBytes: 1000,
-    lazyAssetPaths: ['assets/track02.pak'],
+    lazyAssetPaths: ['assets/track02.pak', 'assets/hd_paving.webp'],
     lazyAssets: new Map([
       [
         'assets/track02.pak',
@@ -307,6 +307,16 @@ test('SandboxHostIo allows package-scoped lazy reads without prompting and gates
           },
         },
       ],
+      [
+        'assets/hd_paving.webp',
+        {
+          size: 4,
+          digest: 'digest-paving',
+          async read() {
+            return new Uint8Array([82, 73, 70, 70])
+          },
+        },
+      ],
     ]),
     getPermissions: () => ({ ...perms }),
     requestPermission: async (kind) => {
@@ -314,8 +324,8 @@ test('SandboxHostIo allows package-scoped lazy reads without prompting and gates
       if (allowPrompt) perms[kind] = true
       return allowPrompt
     },
-    deliverAsset: async (slot, bytes) => {
-      delivered.push({ slot, bytes })
+    deliverAsset: async (slot, bytes, path) => {
+      delivered.push({ slot, bytes, path })
       return true
     },
     externalRead: async (hash) => {
@@ -333,11 +343,24 @@ test('SandboxHostIo allows package-scoped lazy reads without prompting and gates
   assert.equal(prompted.length, 0)
   assert.equal(delivered.length, 1)
   assert.equal(delivered[0].slot, 2)
+  assert.equal(delivered[0].path, 'assets/track02.pak')
   assert.deepEqual(delivered[0].bytes, lazyPayload)
   const res1 = decodeIoIn(io.drainIoIn(4096)!)
   assert.equal(res1[0].reqId, 1)
   assert.equal(res1[0].status, IO_STATUS_OK)
   assert.equal(new DataView(res1[0].payload.buffer).getUint32(0, true), lazyPayload.byteLength)
+
+  // 1b. Package-scoped lazy image load passes path so host decodes directly to GPU texture slot.
+  new DataView(slotBuf.buffer).setUint32(0, 3, true)
+  io.handleIoOut(encodeIoRequest(11, IO_OP_PKG_LOAD, slotBuf))
+  await flush()
+  assert.equal(prompted.length, 0)
+  assert.equal(delivered.length, 2)
+  assert.equal(delivered[1].slot, 3)
+  assert.equal(delivered[1].path, 'assets/hd_paving.webp')
+  const res1b = decodeIoIn(io.drainIoIn(4096)!)
+  assert.equal(res1b[0].reqId, 11)
+  assert.equal(res1b[0].status, IO_STATUS_OK)
 
   // 2. Package-scoped lazy byte-range read works without prompting and bounds-checks.
   const rangeBuf = new Uint8Array(12)

@@ -151,9 +151,28 @@ pub(crate) enum LazyAsset {
 #[derive(Default)]
 pub(crate) struct LazyAssets {
     pub slots: BTreeMap<u32, LazyAsset>,
+    pub images: HashSet<u32>,
     pub payload: Option<String>,
     pub author: Option<nostr::PublicKey>,
     pub root: Option<PathBuf>,
+}
+
+pub(crate) fn decode_image(id: u32, data: &[u8]) -> Result<Texture> {
+    ensure!((1..512).contains(&id), "Invalid texture slot");
+    let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(128 * MB as u64);
+    reader.limits(limits);
+    let image = reader.decode()?.into_rgba8();
+    Ok(Texture {
+        id,
+        width: image.width(),
+        height: image.height(),
+        flags: 7,
+        rgba: image.into_raw(),
+    })
 }
 
 pub(crate) fn label(s: &str, limit: usize) -> bool {
@@ -401,10 +420,17 @@ impl Package {
             let Some(name) = self.lazy_slot(slot).map(String::from) else {
                 continue;
             };
+            let is_image = name.ends_with(".png") || name.ends_with(".webp");
             if let Some((cid, size)) = lazy.as_mut().and_then(|index| index.files.remove(&name)) {
                 out.slots.insert(slot, LazyAsset::Haps(cid, size));
+                if is_image {
+                    out.images.insert(slot);
+                }
             } else if let Some(bytes) = self.files.remove(&name) {
                 out.slots.insert(slot, LazyAsset::Local(bytes));
+                if is_image {
+                    out.images.insert(slot);
+                }
             }
         }
         out
@@ -421,22 +447,10 @@ impl Package {
                 pak.push((id, data.as_slice()));
                 continue;
             }
-            let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(4096);
-            limits.max_image_height = Some(4096);
-            limits.max_alloc = Some(128 * MB as u64);
-            reader.limits(limits);
-            let image = reader.decode()?.into_rgba8();
-            size += image.len();
+            let tex = decode_image(id, data)?;
+            size += tex.rgba.len();
             ensure!(size <= 256 * MB, "Image budget exceeded");
-            images.push(Texture {
-                id,
-                width: image.width(),
-                height: image.height(),
-                flags: 7,
-                rgba: image.into_raw(),
-            });
+            images.push(tex);
         }
         Ok((pak, images))
     }

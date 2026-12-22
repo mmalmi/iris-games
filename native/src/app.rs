@@ -89,6 +89,8 @@ fn push_io_response(out: &mut Vec<u8>, cap: usize, req_id: u32, status: u16, op:
 
 fn package_reply(
     engine: &mut Runtime,
+    pending: &mut Vec<Texture>,
+    is_image: bool,
     out: &mut Vec<u8>,
     cap: usize,
     id: u32,
@@ -100,6 +102,20 @@ fn package_reply(
         Some(data) if op == IO_OP_PKG_READ => {
             push_io_response(out, cap, id, IO_STATUS_OK, op, data)
         }
+        Some(data) if is_image => match crate::package::decode_image(slot, data) {
+            Ok(tex) => {
+                pending.push(tex);
+                push_io_response(
+                    out,
+                    cap,
+                    id,
+                    IO_STATUS_OK,
+                    op,
+                    &(data.len() as u32).to_le_bytes(),
+                );
+            }
+            Err(_) => push_io_response(out, cap, id, IO_STATUS_ERROR, op, &[]),
+        },
         Some(data) if engine.deliver_asset(slot, data)? => push_io_response(
             out,
             cap,
@@ -573,8 +589,11 @@ impl Player {
         let cap = engine.io_in_cap();
         let mut responses = Vec::new();
         if let Some((request, bytes)) = self.loader.poll() {
+            let is_image = self.lazy_assets.images.contains(&request.slot);
             package_reply(
                 engine,
+                &mut self.pending,
+                is_image,
                 &mut responses,
                 cap,
                 request.id,
@@ -714,10 +733,13 @@ impl Player {
                         }
                         start..start + len
                     };
+                    let is_image = self.lazy_assets.images.contains(&slot);
                     match asset {
                         LazyAsset::Local(bytes) => {
                             package_reply(
                                 engine,
+                                &mut self.pending,
+                                is_image,
                                 &mut responses,
                                 cap,
                                 req_id,
@@ -1283,6 +1305,61 @@ mod tests {
         assert_eq!(f4.scene[0], 11);
         assert_eq!(f4.scene[1] & 0xffff, IO_STATUS_OK as u32);
         assert_eq!(f4.scene[2], 32);
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_image_pkg_load_decodes_directly_to_texture() -> Result<()> {
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0x12, 0x34, 0x56, 0xff]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        let module = guest(
+            r#"(i32.store (i32.const 100) (i32.const 2048))
+               (i32.store (i32.const 104) (i32.const 256))
+               (i32.store (i32.const 112) (i32.const 2560))
+               (i32.store (i32.const 116) (i32.const 256))"#,
+            r#"(local $n i32)
+               (local.set $n (i32.add (i32.load (i32.const 1024)) (i32.const 1)))
+               (i32.store (i32.const 1024) (local.get $n))
+               (i32.store (i32.const 256) (i32.load (i32.const 2048)))
+               (i32.store (i32.const 260) (i32.load (i32.const 2052)))
+               (i32.store (i32.const 264) (i32.load (i32.const 2056)))
+               (i32.store (i32.const 268) (i32.load (i32.const 2060)))
+               (if (i32.eq (local.get $n) (i32.const 1))
+                 (then
+                   ;; IO_OP_PKG_LOAD reqId=5, op=1, len=4, payload={slot=1}
+                   (i32.store (i32.const 2560) (i32.const 5))
+                   (i32.store (i32.const 2564) (i32.const 1))
+                   (i32.store (i32.const 2568) (i32.const 4))
+                   (i32.store (i32.const 2572) (i32.const 1))
+                   (i32.store (i32.const 120) (i32.const 16))))"#,
+            "",
+        );
+        let saves = tempfile::tempdir()?;
+        let pkg = Package::from_files(BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"LazyTex","objective":"Test","lazyAssets":["assets/hi.png"]}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module),
+            ("assets/hi.png".into(), png.clone()),
+        ]))?;
+        let mut player = Player::new(pkg, saves.path(), "")?;
+        let input = [0u8; 128];
+
+        let f1 = player.step(&input, 16.0)?;
+        assert_eq!(f1.textures.len(), 1);
+        assert_eq!(f1.textures[0].id, 1);
+        assert_eq!((f1.textures[0].width, f1.textures[0].height), (2, 2));
+        assert_eq!(f1.textures[0].flags, 7);
+        assert_eq!(&f1.textures[0].rgba[0..4], &[0x12, 0x34, 0x56, 0xff]);
+
+        let f2 = player.step(&input, 16.0)?;
+        assert_eq!(f2.scene[0], 5);
+        assert_eq!(f2.scene[1] & 0xffff, IO_STATUS_OK as u32);
+        assert_eq!(f2.scene[2], 4);
+        assert_eq!(f2.scene[3], png.len() as u32);
         Ok(())
     }
 

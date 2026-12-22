@@ -1,7 +1,7 @@
 // WebGPU game renderer adapter. Composes Studio (WebGPU) + HudLayer (2D HUD)
 // without duplicating meshes, textures, or framebuffers into WebGL2 while WebGPU is active.
 import { SandboxRenderer as Original } from '../renderer.ts'
-import { MESH_OP_UPLOAD } from '../abi.ts'
+import { MAX_TEXTURE_DIM, MESH_OP_UPLOAD } from '../abi.ts'
 import { Studio } from './studio.js'
 
 export function gameRenderer(shaders, onProgress) {
@@ -131,8 +131,16 @@ class GameRenderer extends Original {
   }
   async loadAssetTexture(slot, bytes, mime) {
     const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }))
-    if (this.closed) {
+    if (
+      this.closed ||
+      bitmap.width < 1 ||
+      bitmap.height < 1 ||
+      bitmap.width > MAX_TEXTURE_DIM ||
+      bitmap.height > MAX_TEXTURE_DIM
+    ) {
+      const invalid = !this.closed
       bitmap.close()
+      if (invalid) throw Error('Asset image dimensions exceed limit')
       return
     }
     await this.ready

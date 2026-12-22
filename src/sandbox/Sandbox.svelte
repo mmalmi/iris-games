@@ -127,6 +127,7 @@
     INPUT_MULTIPLAYER_MENU,
     KEY_HI,
     KEY_LO,
+    MAX_TEXTURES,
     ROLE_CLIENT,
     ROLE_HOST,
     ROLE_MESH,
@@ -4391,7 +4392,17 @@
             return bytes
           },
           requestPermission: (kind) => requestGamePermission(kind),
-          deliverAsset: async (slot, bytes) => {
+          deliverAsset: async (slot, bytes, path) => {
+            if (path && (path.endsWith('.png') || path.endsWith('.webp'))) {
+              if (!renderer || slot < 1 || slot >= MAX_TEXTURES) return false
+              try {
+                const mime = path.endsWith('.webp') ? 'image/webp' : 'image/png'
+                await renderer.loadAssetTexture(slot, bytes, mime)
+                return true
+              } catch {
+                return false
+              }
+            }
             if (!runtime) return false
             return runtime.deliverAsset(slot, bytes)
           },

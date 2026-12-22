@@ -6,6 +6,7 @@ import {
   DRAW_OVERLAY,
   DRAW_TRANSLUCENT,
   DRAW_UNLIT,
+  MAX_TEXTURE_DIM,
   MESH_ALPHA_CUTOUT,
   MESH_DOUBLE_SIDED,
   MESH_LINES,
@@ -411,6 +412,10 @@ export class SandboxRenderer {
   async loadAssetTexture(slot: number, bytes: Uint8Array, mime: string) {
     const blob = new Blob([bytes as BlobPart], { type: mime })
     const bitmap = await createImageBitmap(blob)
+    if (bitmap.width < 1 || bitmap.height < 1 || bitmap.width > MAX_TEXTURE_DIM || bitmap.height > MAX_TEXTURE_DIM) {
+      bitmap.close()
+      throw Error('Asset image dimensions exceed limit')
+    }
     this.uploadAssetBitmap(slot, bitmap)
   }
 

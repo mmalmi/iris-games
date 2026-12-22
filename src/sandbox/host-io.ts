@@ -73,7 +73,7 @@ export interface SandboxHostIoOptions {
   lazyAssets?: ReadonlyMap<string, LazyAssetSource>
   getPermissions: () => GamePermissions
   requestPermission: (kind: PermissionKind) => Promise<boolean>
-  deliverAsset: (slot: number, bytes: Uint8Array) => Promise<boolean>
+  deliverAsset: (slot: number, bytes: Uint8Array, path?: string) => Promise<boolean>
   pickModel?: () => Promise<Uint8Array | undefined>
   uploadFile?: (req: UploadFileRequest) => Promise<Uint8Array | undefined>
   nostrProfiles?: (keys: string[]) => Uint8Array | undefined
@@ -407,7 +407,7 @@ export class SandboxHostIo {
       this.stats.packageLoadedBytes = this.opts.eagerBytes + this.stats.lazyLoadedBytes
       this.emitStats()
     }
-    const ok = await this.opts.deliverAsset(slot, bytes)
+    const ok = await this.opts.deliverAsset(slot, bytes, entry.path)
     if (this.disposed) return
     this.enqueue({
       reqId: req.reqId,
