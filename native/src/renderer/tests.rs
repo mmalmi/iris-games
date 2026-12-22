@@ -223,6 +223,8 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         gbuffer: false,
         post_scene: false,
         lights: false,
+        lamp_shadow: false,
+        temporal: false,
     }));
     assert!(graphics.studio.is_some(), "native Studio should compile valid WGSL on Metal");
 
@@ -380,6 +382,8 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         gbuffer: true,
         post_scene: true,
         lights: true,
+        lamp_shadow: false,
+        temporal: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -539,7 +543,7 @@ struct F { @builtin(position) clip: vec4f }
         lens: lens_post_only.into(),
         reflection: false, local_shadow: false, cutout_shadow: false,
         field: false, skinning: false, aux_texture: false,
-        gbuffer: false, post_scene: true, lights: false,
+        gbuffer: false, post_scene: true, lights: false, lamp_shadow: false, temporal: false,
     }));
     assert!(graphics.studio.is_some(), "post_scene-only Studio should compile on Metal");
 
@@ -589,8 +593,81 @@ struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
         lens: lens_gbuf_only.into(),
         reflection: false, local_shadow: false, cutout_shadow: false,
         field: false, skinning: false, aux_texture: false,
-        gbuffer: true, post_scene: false, lights: false,
+        gbuffer: true, post_scene: false, lights: false, lamp_shadow: false, temporal: false,
     }));
     assert!(graphics.studio.is_some(), "gbuffer-only Studio should compile on Metal");
+
+    // Verify lamp_shadow (@binding(9)) + temporal (resolve ping-pong + 24-bit depth + Temporal uniform) on Metal.
+    let world_temp = r#"
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(0) @binding(9) var spot_lamp: texture_depth_2d;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f }
+struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn lampShadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@fragment fn fragment(f: F) -> GOut {
+    let s = textureSampleCompareLevel(spot_lamp, compare, vec2f(0.5, 0.5), 0.5);
+    return GOut(vec4f(s, 0.5, 0.25, 1.0), vec4f(0.5, 0.5, 1.0, 0.0));
+}
+@fragment fn skyFragment(f: F) -> GOut { return GOut(vec4f(0.1, 0.2, 0.3, 1.0), vec4f(0.5, 0.5, 1.0, 0.0)); }
+@fragment fn mistFragment(f: F) -> GOut { return GOut(vec4f(0.0), vec4f(0.0)); }
+"#;
+    let lens_temp = r#"
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Temporal { cur_vp: mat4x4f, prev_vp: mat4x4f, inv_vp: mat4x4f, info: vec4f }
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> g: Globals;
+@group(0) @binding(4) var gbuf: texture_2d<f32>;
+@group(0) @binding(5) var radiance: texture_2d<f32>;
+@group(0) @binding(6) var history: texture_2d<f32>;
+@group(0) @binding(7) var depth_tex: texture_depth_2d;
+@group(0) @binding(8) var<uniform> temporal: Temporal;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32((i & 1u) * 4u) - 1.0;
+    let y = f32((i & 2u) * 2u) - 1.0;
+    return Out(vec4f(x, y, 0.0, 1.0), vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5));
+}
+@fragment fn copy(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn tent(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn bright(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) * 0.0; }
+@fragment fn resolve(o: Out) -> @location(0) vec4f {
+    let cur = textureSampleLevel(src, smp, o.uv, 0.0);
+    let prev = textureSampleLevel(history, smp, o.uv, 0.0);
+    let d = textureLoad(depth_tex, vec2i(o.p.xy), 0);
+    let w = select(0.0, 0.5, temporal.info.z > 0.5);
+    let gb = textureSampleLevel(gbuf, smp, o.uv, 0.0);
+    let rad = textureSampleLevel(radiance, smp, o.uv, 0.0);
+    return mix(cur, prev, w) + vec4f(d * 0.0) + (gb + rad) * 0.0 + vec4f(g.eye.x * 0.0);
+}
+@fragment fn lens(o: Out) -> @location(0) vec4f {
+    return textureSample(src, smp, o.uv) + textureSample(glow, smp, o.uv) * 0.0
+         + textureSample(gbuf, smp, o.uv) * 0.0 + textureSample(radiance, smp, o.uv) * 0.0
+         + vec4f(g.eye.x * 0.0);
+}
+"#;
+    graphics.set_shaders(Some(&GameShaders {
+        world: world_temp.into(),
+        lens: lens_temp.into(),
+        reflection: false, local_shadow: false, cutout_shadow: false,
+        field: false, skinning: false, aux_texture: false,
+        gbuffer: true, post_scene: true, lights: false,
+        lamp_shadow: true, temporal: true,
+    }));
+    assert!(graphics.studio.is_some(), "lamp_shadow + temporal Studio should compile on Metal");
     Ok(())
 }

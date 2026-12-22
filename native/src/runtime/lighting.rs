@@ -18,6 +18,8 @@ pub struct GameShaders {
     pub gbuffer: bool,
     pub post_scene: bool,
     pub lights: bool,
+    pub lamp_shadow: bool,
+    pub temporal: bool,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +45,10 @@ struct RawShaders {
     post_scene: bool,
     #[serde(default)]
     lights: bool,
+    #[serde(default)]
+    lamp_shadow: bool,
+    #[serde(default)]
+    temporal: bool,
 }
 
 fn strip_wgsl_comments(source: &str) -> String {
@@ -160,6 +166,8 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         gbuffer: raw.gbuffer,
         post_scene: raw.post_scene,
         lights: raw.lights,
+        lamp_shadow: raw.lamp_shadow,
+        temporal: raw.temporal,
     })
 }
 

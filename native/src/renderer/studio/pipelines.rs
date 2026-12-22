@@ -18,12 +18,14 @@ pub(super) struct Targets {
     pub mirror_z: gpu::TextureView,
     pub glow: gpu::TextureView,
     pub radiance_mip0: Option<gpu::TextureView>,
+    pub hist: Option<[gpu::TextureView; 2]>,
     pub refl_steps: Vec<(gpu::TextureView, gpu::BindGroup)>,
     pub blur_steps: Vec<(gpu::TextureView, gpu::BindGroup)>,
     pub radiance_steps: Vec<(gpu::TextureView, gpu::BindGroup)>,
-    pub light_group: gpu::BindGroup,
+    pub light_groups: [gpu::BindGroup; 2],
     pub radiance_group: Option<gpu::BindGroup>,
-    pub final_group: gpu::BindGroup,
+    pub resolve_groups: Option<[gpu::BindGroup; 2]>,
+    pub final_groups: [gpu::BindGroup; 2],
     pub world: gpu::BindGroup,
     pub reflected: gpu::BindGroup,
 }
@@ -33,9 +35,11 @@ pub(super) struct StudioPipelines {
     pub shadow_scene_layout: gpu::BindGroupLayout,
     pub skin_shadow_scene_layout: Option<gpu::BindGroupLayout>,
     pub world_scene_layout: gpu::BindGroupLayout,
+    pub resolve_layout: Option<gpu::BindGroupLayout>,
     pub lens_layout: Option<gpu::BindGroupLayout>,
     pub depth: gpu::RenderPipeline,
     pub spot: Option<gpu::RenderPipeline>,
+    pub lamp_depth: Option<gpu::RenderPipeline>,
     pub cutout: Option<gpu::RenderPipeline>,
     pub solid: gpu::RenderPipeline,
     pub field: Option<gpu::RenderPipeline>,
@@ -45,6 +49,7 @@ pub(super) struct StudioPipelines {
     pub mist: gpu::RenderPipeline,
     pub skin_depth: Option<gpu::RenderPipeline>,
     pub skin_spot: Option<gpu::RenderPipeline>,
+    pub skin_lamp_depth: Option<gpu::RenderPipeline>,
     pub skin_cutout: Option<gpu::RenderPipeline>,
     pub skin_solid: Option<gpu::RenderPipeline>,
     pub skin_mirror: Option<gpu::RenderPipeline>,
@@ -52,6 +57,7 @@ pub(super) struct StudioPipelines {
     pub copy_light: gpu::RenderPipeline,
     pub tent_light: gpu::RenderPipeline,
     pub bright: gpu::RenderPipeline,
+    pub resolve: Option<gpu::RenderPipeline>,
     pub lens: gpu::RenderPipeline,
 }
 
@@ -235,12 +241,18 @@ impl StudioPipelines {
             buffer_entry(1, gpu::ShaderStages::VERTEX, ro_storage),
         ];
         let palette_entry = buffer_entry(7, gpu::ShaderStages::VERTEX, ro_storage);
+        let lights_entry = buffer_entry(8, gpu::ShaderStages::VERTEX_FRAGMENT, ro_storage);
+        let mut shadow_entries = vec![scene_entries[0], scene_entries[1]];
+        if shaders.lights {
+            shadow_entries.push(lights_entry);
+        }
         let shadow_scene_layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("Studio shadow scene"),
-            entries: &scene_entries,
+            entries: &shadow_entries,
         });
         let skin_shadow_scene_layout = shaders.skinning.then(|| {
-            let entries = [scene_entries[0], scene_entries[1], palette_entry];
+            let mut entries = shadow_entries.clone();
+            entries.push(palette_entry);
             device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
                 label: Some("Studio skin shadow scene"),
                 entries: &entries,
@@ -259,7 +271,10 @@ impl StudioPipelines {
             world_entries.push(palette_entry);
         }
         if shaders.lights {
-            world_entries.push(buffer_entry(8, gpu::ShaderStages::FRAGMENT, ro_storage));
+            world_entries.push(lights_entry);
+        }
+        if shaders.lamp_shadow {
+            world_entries.push(tex_entry(9, gpu::TextureSampleType::Depth));
         }
         let world_scene_layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("Studio world scene"),
@@ -408,6 +423,9 @@ impl StudioPipelines {
         let spot = shaders.local_shadow.then(|| {
             make_pipe("localShadow", &shadow_layout, "localShadow", &static_vbuf, None, &[], depth_state(true, 1, 1.4))
         });
+        let lamp_depth = shaders.lamp_shadow.then(|| {
+            make_pipe("lampShadow", &shadow_layout, "lampShadow", &static_vbuf, None, &[], depth_state(true, 1, 1.4))
+        });
         let cutout = shaders.cutout_shadow.then(|| {
             make_pipe("cutoutShadow", &cutout_layout, "cutoutShadow", &static_vbuf, Some("cutoutFragment"), &[], depth_state(true, 1, 1.55))
         });
@@ -424,20 +442,21 @@ impl StudioPipelines {
         });
         let mist = make_pipe("mist", &world_layout, "vertex", &static_vbuf, Some("mistFragment"), mist_targets, depth_state(false, 0, 0.0));
 
-        let (skin_depth, skin_spot, skin_cutout, skin_solid, skin_mirror, skin_mist) =
+        let (skin_depth, skin_spot, skin_lamp_depth, skin_cutout, skin_solid, skin_mirror, skin_mist) =
             if let Some(skin_sl) = &skin_shadow_scene_layout {
                 let skin_shadow_layout = pipe_layout(&[skin_sl]);
                 let skin_cutout_layout = pipe_layout(&[skin_sl, &material_layout]);
                 (
                     Some(make_pipe("skinShadow", &skin_shadow_layout, "skinShadow", &skin_vbuf, None, &[], depth_state(true, 1, 1.55))),
                     shaders.local_shadow.then(|| make_pipe("skinLocalShadow", &skin_shadow_layout, "skinLocalShadow", &skin_vbuf, None, &[], depth_state(true, 1, 1.4))),
+                    shaders.lamp_shadow.then(|| make_pipe("skinLampShadow", &skin_shadow_layout, "skinLampShadow", &skin_vbuf, None, &[], depth_state(true, 1, 1.4))),
                     shaders.cutout_shadow.then(|| make_pipe("skinCutoutShadow", &skin_cutout_layout, "skinCutoutShadow", &skin_vbuf, Some("cutoutFragment"), &[], depth_state(true, 1, 1.55))),
                     Some(make_pipe("skinSolid", &world_layout, "skinVertex", &skin_vbuf, Some("fragment"), solid_targets, depth_state(true, 0, 0.0))),
                     shaders.reflection.then(|| make_pipe("skinMirror", &world_layout, "skinVertex", &skin_vbuf, Some("mirrorFragment"), &hdr_rgb_target, depth_state(true, 0, 0.0))),
                     Some(make_pipe("skinMist", &world_layout, "skinVertex", &skin_vbuf, Some("mistFragment"), mist_targets, depth_state(false, 0, 0.0))),
                 )
             } else {
-                (None, None, None, None, None, None)
+                (None, None, None, None, None, None, None)
             };
 
         let fullscreen = |entry: &str, fmt: gpu::TextureFormat, layout: Option<&gpu::PipelineLayout>| {
@@ -470,6 +489,39 @@ impl StudioPipelines {
         let copy_light = fullscreen("copy", hdr_rgb, None);
         let tent_light = fullscreen("tent", hdr_rgb, None);
         let bright = fullscreen("bright", hdr_rgb, None);
+        let (resolve_layout, resolve) = if shaders.temporal {
+            let mut entries = vec![
+                tex_entry(0, float_tex),
+                sampler_entry(1, gpu::SamplerBindingType::Filtering),
+            ];
+            if shaders.post_scene {
+                entries.push(buffer_entry(
+                    3,
+                    gpu::ShaderStages::FRAGMENT,
+                    gpu::BufferBindingType::Uniform,
+                ));
+            }
+            if shaders.gbuffer {
+                entries.push(tex_entry(4, float_tex));
+                entries.push(tex_entry(5, float_tex));
+            }
+            entries.push(tex_entry(6, float_tex));
+            entries.push(tex_entry(7, gpu::TextureSampleType::Depth));
+            entries.push(buffer_entry(
+                8,
+                gpu::ShaderStages::FRAGMENT,
+                gpu::BufferBindingType::Uniform,
+            ));
+            let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
+                label: Some("Studio resolve"),
+                entries: &entries,
+            });
+            let p_layout = pipe_layout(&[&layout]);
+            let pipe = fullscreen("resolve", HDR, Some(&p_layout));
+            (Some(layout), Some(pipe))
+        } else {
+            (None, None)
+        };
         let (lens_layout, lens) = if shaders.post_scene || shaders.gbuffer {
             let mut lens_entries = vec![
                 tex_entry(0, float_tex),
@@ -503,9 +555,11 @@ impl StudioPipelines {
             shadow_scene_layout,
             skin_shadow_scene_layout,
             world_scene_layout,
+            resolve_layout,
             lens_layout,
             depth,
             spot,
+            lamp_depth,
             cutout,
             solid,
             field,
@@ -515,6 +569,7 @@ impl StudioPipelines {
             mist,
             skin_depth,
             skin_spot,
+            skin_lamp_depth,
             skin_cutout,
             skin_solid,
             skin_mirror,
@@ -522,6 +577,7 @@ impl StudioPipelines {
             copy_light,
             tent_light,
             bright,
+            resolve,
             lens,
         }
     }

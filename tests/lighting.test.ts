@@ -43,6 +43,11 @@ test('reads optional bounded shader sections without compiling the WASM', () => 
   assert.equal(nextGen.gbuffer, true)
   assert.equal(nextGen.postScene, true)
   assert.equal(nextGen.lights, true)
+  assert.equal(nextGen.lampShadow, false)
+  assert.equal(nextGen.temporal, false)
+  const fullGen = gameShaders(pack(body, body, { gbuffer: true, postScene: true, lights: true, lampShadow: true, temporal: true }))!
+  assert.equal(fullGen.lampShadow, true)
+  assert.equal(fullGen.temporal, true)
   assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
   assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
   assert.equal(gameShaders(new Uint8Array([...wasm, ...wasm.slice(8)])), undefined)
@@ -327,6 +332,8 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       gbuffer: false,
       postScene: false,
       lights: false,
+      lampShadow: false,
+      temporal: false,
     })
     const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
     await renderer.ready
@@ -519,6 +526,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       const SkinCls = gameRenderer({
         world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
         skinning: true, auxTexture: true, gbuffer: false, postScene: false, lights: false,
+        lampShadow: false, temporal: false,
       })
       const skinRenderer = new SkinCls(fakeGlCanvas, fakeHudCanvas)
       await skinRenderer.ready
@@ -707,6 +715,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     const NextCls = gameRenderer({
       world: '', lens: '', reflection: true, localShadow: false, field: true, cutoutShadow: false,
       skinning: true, auxTexture: false, gbuffer: true, postScene: true, lights: true,
+      lampShadow: false, temporal: false,
     })
     const nextRenderer = new NextCls(fakeGlCanvas, fakeHudCanvas)
     await nextRenderer.ready
@@ -718,11 +727,12 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.ok(initLightsWrite && initLightsWrite.bytes.length === MAX_GPU_LIGHTS)
     assert.ok(initLightsWrite.bytes.every((v) => v === 0), 'lightsBuffer initialized to zeros')
 
-    // 2. worldSceneLayout has binding 8 (FRAGMENT, read-only-storage) and binding 7 (VERTEX, read-only-storage).
+    // 2. shadowSceneLayout & worldSceneLayout expose binding 8 (VERTEX | FRAGMENT, read-only-storage)
+    //    so lampShadow vertex shaders and world fragment shaders share the exact live lights table.
     const worldLayoutDesc = bindGroupLayouts.find((l) => l.entries.some((e) => e.binding === 8))
-    assert.ok(worldLayoutDesc, 'worldSceneLayout includes binding 8')
+    assert.ok(worldLayoutDesc, 'scene layout includes binding 8')
     const b8 = worldLayoutDesc.entries.find((e) => e.binding === 8)!
-    assert.equal(b8.visibility, 2 /* FRAGMENT */)
+    assert.equal(b8.visibility, 3 /* VERTEX | FRAGMENT */)
     assert.deepEqual(b8.buffer, { type: 'read-only-storage' })
 
     // 3. MRT 2-target pipelines vs single-target mirror pipelines.
@@ -840,6 +850,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       const ClsVariant = gameRenderer({
         world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
         skinning: false, auxTexture: false, gbuffer, postScene, lights: false,
+        lampShadow: false, temporal: false,
       })
       const r = new ClsVariant(fakeGlCanvas, fakeHudCanvas)
       await r.ready
@@ -848,6 +859,24 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       assert.deepEqual(ll.entries.map((e) => e.binding), [...expected])
       r.dispose()
     }
+
+    // Verify lampShadow (@binding(9)) + temporal (resolve pass + 24-bit depth store + ping-pong history + temporalBuffer).
+    nextPipelines.length = 0
+    const ClsTemporal = gameRenderer({
+      world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+      skinning: false, auxTexture: false, gbuffer: true, postScene: true, lights: true,
+      lampShadow: true, temporal: true,
+    })
+    const tr = new ClsTemporal(fakeGlCanvas, fakeHudCanvas)
+    await tr.ready
+    const tWorldPipe = nextPipelines.find((p) => p.vs === 'vertex' && p.fs === 'fragment')!
+    const tWorldLayout = (tWorldPipe.layout as { bindGroupLayouts: Array<{ entries: Array<{ binding: number }> }> }).bindGroupLayouts[0]
+    assert.ok(tWorldLayout.entries.some((e) => e.binding === 9), 'lampShadow binds @binding(9) depth texture')
+    const tResolvePipe = nextPipelines.find((p) => p.vs === 'screen' && p.fs === 'resolve')!
+    const tResolveLayout = (tResolvePipe.layout as { bindGroupLayouts: Array<{ entries: Array<{ binding: number }> }> }).bindGroupLayouts[0]
+    assert.deepEqual(tResolveLayout.entries.map((e) => e.binding), [0, 1, 3, 4, 5, 6, 7, 8])
+    assert.ok(nextPipelines.some((p) => p.vs === 'lampShadow'), 'lampShadow vertex pipeline created')
+    tr.dispose()
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
     ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage

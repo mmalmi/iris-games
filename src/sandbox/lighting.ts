@@ -13,6 +13,8 @@ export interface GameShaders {
   gbuffer: boolean
   postScene: boolean
   lights: boolean
+  lampShadow: boolean
+  temporal: boolean
 }
 
 // Only the fixed, read-only rendering ABI is available. WebGPU validates
@@ -42,6 +44,8 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       gbuffer: config.gbuffer === true,
       postScene: config.postScene === true,
       lights: config.lights === true,
+      lampShadow: config.lampShadow === true,
+      temporal: config.temporal === true,
     }
   } catch {
     // A bad optional renderer must never prevent standard play.

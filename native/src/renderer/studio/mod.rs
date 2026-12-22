@@ -20,6 +20,49 @@ const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
 const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
 const MESH_SKINNED: u32 = 1 << 5;
 const INV255: f32 = 1.0 / 255.0;
+const HALTON_X: [f32; 8] = [0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875];
+const HALTON_Y: [f32; 8] = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0 / 9.0, 4.0 / 9.0, 7.0 / 9.0, 2.0 / 9.0, 5.0 / 9.0];
+
+fn invert_mat4(m: &[f32; 16]) -> [f32; 16] {
+    let [a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23, a30, a31, a32, a33] = *m;
+    let b00 = a00 * a11 - a01 * a10;
+    let b01 = a00 * a12 - a02 * a10;
+    let b02 = a00 * a13 - a03 * a10;
+    let b03 = a01 * a12 - a02 * a11;
+    let b04 = a01 * a13 - a03 * a11;
+    let b05 = a02 * a13 - a03 * a12;
+    let b06 = a20 * a31 - a21 * a30;
+    let b07 = a20 * a32 - a22 * a30;
+    let b08 = a20 * a33 - a23 * a30;
+    let b09 = a21 * a32 - a22 * a31;
+    let b10 = a21 * a33 - a23 * a31;
+    let b11 = a22 * a33 - a23 * a32;
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if det == 0.0 || !det.is_finite() {
+        return [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+    }
+    let inv = 1.0 / det;
+    [
+        (a11 * b11 - a12 * b10 + a13 * b09) * inv,
+        (a02 * b10 - a01 * b11 - a03 * b09) * inv,
+        (a31 * b05 - a32 * b04 + a33 * b03) * inv,
+        (a22 * b04 - a21 * b05 - a23 * b03) * inv,
+        (a12 * b08 - a10 * b11 - a13 * b07) * inv,
+        (a00 * b11 - a02 * b08 + a03 * b07) * inv,
+        (a32 * b02 - a30 * b05 - a33 * b01) * inv,
+        (a20 * b05 - a22 * b02 + a23 * b01) * inv,
+        (a10 * b10 - a11 * b08 + a13 * b06) * inv,
+        (a01 * b08 - a00 * b10 - a03 * b06) * inv,
+        (a30 * b04 - a31 * b02 + a33 * b00) * inv,
+        (a21 * b02 - a20 * b04 - a23 * b00) * inv,
+        (a11 * b07 - a10 * b09 - a12 * b06) * inv,
+        (a00 * b09 - a01 * b07 + a02 * b06) * inv,
+        (a31 * b01 - a30 * b03 - a32 * b00) * inv,
+        (a20 * b03 - a21 * b01 + a22 * b00) * inv,
+    ]
+}
 
 #[derive(Clone, Copy)]
 struct Item {
@@ -257,10 +300,13 @@ pub(super) struct Studio {
     draw_buffer: gpu::Buffer,
     palette_buffer: Option<gpu::Buffer>,
     lights_buffer: Option<gpu::Buffer>,
+    temporal_buffer: Option<gpu::Buffer>,
     _shadow: gpu::Texture,
     shadow_view: gpu::TextureView,
     _lamp_shadow: gpu::Texture,
     lamp_shadow_view: gpu::TextureView,
+    _spot_lamp: gpu::Texture,
+    spot_lamp_view: gpu::TextureView,
     pipes: StudioPipelines,
     depth_group: gpu::BindGroup,
     skin_depth_group: Option<gpu::BindGroup>,
@@ -273,7 +319,13 @@ pub(super) struct Studio {
     draws_raw: Vec<u32>,
     shadow_clear: bool,
     spot_clear: bool,
+    lamp_clear: bool,
     mirror_clear: bool,
+    prev_vp: [f32; 16],
+    prev_eye: [f32; 3],
+    hist_idx: usize,
+    hist_valid: bool,
+    frame_num: u32,
     world_list: Vec<Item>,
     field_list: Vec<Item>,
     sky_list: Vec<Item>,
@@ -374,20 +426,39 @@ impl Studio {
                 usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
             })
         });
+        let temporal_buffer = shaders.temporal.then(|| make_buf(208, gpu::BufferUsages::UNIFORM));
         let shadow_size = if cfg!(target_os = "android") { 1024 } else { 2048 };
         let shadow = tex2d(device, shadow_size, shadow_size, DEPTH, 1);
         let shadow_view = shadow.create_view(&Default::default());
         let local_size = if shaders.local_shadow { shadow_size / 2 } else { 1 };
         let lamp_shadow = tex2d(device, local_size, local_size, DEPTH, 1);
         let lamp_shadow_view = lamp_shadow.create_view(&Default::default());
+        let spot_lamp_size = if shaders.lamp_shadow { 512 } else { 1 };
+        let spot_lamp = tex2d(device, spot_lamp_size, spot_lamp_size, DEPTH, 1);
+        let spot_lamp_view = spot_lamp.create_view(&Default::default());
 
         let pipes = StudioPipelines::build(device, hdr_rgb, output, &shaders);
-        let depth_group = Self::make_depth_group(device, &pipes.shadow_scene_layout, &scene_buffer, &draw_buffer);
+        let depth_group = Self::make_depth_group(
+            device,
+            &pipes.shadow_scene_layout,
+            &scene_buffer,
+            &draw_buffer,
+            lights_buffer.as_ref(),
+        );
         let skin_depth_group = pipes
             .skin_shadow_scene_layout
             .as_ref()
             .zip(palette_buffer.as_ref())
-            .map(|(layout, pal)| Self::make_skin_depth_group(device, layout, &scene_buffer, &draw_buffer, pal));
+            .map(|(layout, pal)| {
+                Self::make_skin_depth_group(
+                    device,
+                    layout,
+                    &scene_buffer,
+                    &draw_buffer,
+                    pal,
+                    lights_buffer.as_ref(),
+                )
+            });
 
         let lights_cap = if shaders.lights { MAX_LIGHTS } else { 0 };
         Self {
@@ -403,10 +474,13 @@ impl Studio {
             draw_buffer,
             palette_buffer,
             lights_buffer,
+            temporal_buffer,
             _shadow: shadow,
             shadow_view,
             _lamp_shadow: lamp_shadow,
             lamp_shadow_view,
+            _spot_lamp: spot_lamp,
+            spot_lamp_view,
             pipes,
             depth_group,
             skin_depth_group,
@@ -419,7 +493,13 @@ impl Studio {
             draws_raw: vec![0u32; draw_cap * 24],
             shadow_clear: false,
             spot_clear: false,
+            lamp_clear: false,
             mirror_clear: false,
+            prev_vp: [0.0; 16],
+            prev_eye: [0.0; 3],
+            hist_idx: 0,
+            hist_valid: false,
+            frame_num: 0,
             world_list: Vec::new(),
             field_list: Vec::new(),
             sky_list: Vec::new(),
@@ -442,14 +522,19 @@ impl Studio {
         layout: &gpu::BindGroupLayout,
         scene: &gpu::Buffer,
         draws: &gpu::Buffer,
+        lights: Option<&gpu::Buffer>,
     ) -> gpu::BindGroup {
+        let mut entries = vec![
+            gpu::BindGroupEntry { binding: 0, resource: scene.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: draws.as_entire_binding() },
+        ];
+        if let Some(l) = lights {
+            entries.push(gpu::BindGroupEntry { binding: 8, resource: l.as_entire_binding() });
+        }
         device.create_bind_group(&gpu::BindGroupDescriptor {
             label: None,
             layout,
-            entries: &[
-                gpu::BindGroupEntry { binding: 0, resource: scene.as_entire_binding() },
-                gpu::BindGroupEntry { binding: 1, resource: draws.as_entire_binding() },
-            ],
+            entries: &entries,
         })
     }
 
@@ -459,15 +544,20 @@ impl Studio {
         scene: &gpu::Buffer,
         draws: &gpu::Buffer,
         palette: &gpu::Buffer,
+        lights: Option<&gpu::Buffer>,
     ) -> gpu::BindGroup {
+        let mut entries = vec![
+            gpu::BindGroupEntry { binding: 0, resource: scene.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 1, resource: draws.as_entire_binding() },
+            gpu::BindGroupEntry { binding: 7, resource: palette.as_entire_binding() },
+        ];
+        if let Some(l) = lights {
+            entries.push(gpu::BindGroupEntry { binding: 8, resource: l.as_entire_binding() });
+        }
         device.create_bind_group(&gpu::BindGroupDescriptor {
             label: None,
             layout,
-            entries: &[
-                gpu::BindGroupEntry { binding: 0, resource: scene.as_entire_binding() },
-                gpu::BindGroupEntry { binding: 1, resource: draws.as_entire_binding() },
-                gpu::BindGroupEntry { binding: 7, resource: palette.as_entire_binding() },
-            ],
+            entries: &entries,
         })
     }
 
@@ -486,6 +576,12 @@ impl Studio {
         }
         if let Some(lights) = &self.lights_buffer {
             entries.push(gpu::BindGroupEntry { binding: 8, resource: lights.as_entire_binding() });
+        }
+        if self.shaders.lamp_shadow {
+            entries.push(gpu::BindGroupEntry {
+                binding: 9,
+                resource: gpu::BindingResource::TextureView(&self.spot_lamp_view),
+            });
         }
         device.create_bind_group(&gpu::BindGroupDescriptor {
             label: None,
@@ -510,13 +606,28 @@ impl Studio {
             mapped_at_creation: false,
         });
         self.draws_raw.resize(next * 24, 0);
-        self.depth_group = Self::make_depth_group(device, &self.pipes.shadow_scene_layout, &self.scene_buffer, &self.draw_buffer);
+        self.depth_group = Self::make_depth_group(
+            device,
+            &self.pipes.shadow_scene_layout,
+            &self.scene_buffer,
+            &self.draw_buffer,
+            self.lights_buffer.as_ref(),
+        );
         self.skin_depth_group = self
             .pipes
             .skin_shadow_scene_layout
             .as_ref()
             .zip(self.palette_buffer.as_ref())
-            .map(|(layout, pal)| Self::make_skin_depth_group(device, layout, &self.scene_buffer, &self.draw_buffer, pal));
+            .map(|(layout, pal)| {
+                Self::make_skin_depth_group(
+                    device,
+                    layout,
+                    &self.scene_buffer,
+                    &self.draw_buffer,
+                    pal,
+                    self.lights_buffer.as_ref(),
+                )
+            });
         if let Some(ref targets) = self.targets {
             let mirror_full = targets.mirror_full.clone();
             let world = self.make_world_group(device, &mirror_full);
@@ -585,43 +696,90 @@ impl Studio {
             } else {
                 (None, None, None, Vec::new(), None)
             };
-        let light_group = device.create_bind_group(&gpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.pipes.bright.get_bind_group_layout(0),
-            entries: &[
-                gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(&color) },
-                gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
-            ],
-        });
-        let final_group = if let Some(layout) = &self.pipes.lens_layout {
-            let mut entries = vec![
-                gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(&color) },
-                gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
-                gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&glow_full) },
-            ];
-            if self.shaders.post_scene {
-                entries.push(gpu::BindGroupEntry { binding: 3, resource: self.scene_buffer.as_entire_binding() });
-            }
-            if let (Some(gb), Some(rf)) = (&gbuf, &radiance_full) {
-                entries.push(gpu::BindGroupEntry { binding: 4, resource: gpu::BindingResource::TextureView(gb) });
-                entries.push(gpu::BindGroupEntry { binding: 5, resource: gpu::BindingResource::TextureView(rf) });
-            }
+        let make_light_group = |src: &gpu::TextureView| {
             device.create_bind_group(&gpu::BindGroupDescriptor {
                 label: None,
-                layout,
-                entries: &entries,
-            })
-        } else {
-            device.create_bind_group(&gpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.pipes.lens.get_bind_group_layout(0),
+                layout: &self.pipes.bright.get_bind_group_layout(0),
                 entries: &[
-                    gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(&color) },
+                    gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(src) },
                     gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
-                    gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&glow_full) },
                 ],
             })
         };
+        let make_final_group = |src: &gpu::TextureView| {
+            if let Some(layout) = &self.pipes.lens_layout {
+                let mut entries = vec![
+                    gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(src) },
+                    gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
+                    gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&glow_full) },
+                ];
+                if self.shaders.post_scene {
+                    entries.push(gpu::BindGroupEntry { binding: 3, resource: self.scene_buffer.as_entire_binding() });
+                }
+                if let (Some(gb), Some(rf)) = (&gbuf, &radiance_full) {
+                    entries.push(gpu::BindGroupEntry { binding: 4, resource: gpu::BindingResource::TextureView(gb) });
+                    entries.push(gpu::BindGroupEntry { binding: 5, resource: gpu::BindingResource::TextureView(rf) });
+                }
+                device.create_bind_group(&gpu::BindGroupDescriptor {
+                    label: None,
+                    layout,
+                    entries: &entries,
+                })
+            } else {
+                device.create_bind_group(&gpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.pipes.lens.get_bind_group_layout(0),
+                    entries: &[
+                        gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(src) },
+                        gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
+                        gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&glow_full) },
+                    ],
+                })
+            }
+        };
+        let (hist, resolve_groups, light_groups, final_groups) =
+            if let (Some(res_layout), Some(tbuf)) = (&self.pipes.resolve_layout, &self.temporal_buffer) {
+                let h0_tex = tex2d(device, w, h, HDR, 1);
+                let h1_tex = tex2d(device, w, h, HDR, 1);
+                let h0 = h0_tex.create_view(&Default::default());
+                let h1 = h1_tex.create_view(&Default::default());
+                textures.push(h0_tex);
+                textures.push(h1_tex);
+                let make_resolve = |prev: &gpu::TextureView| {
+                    let mut entries = vec![
+                        gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(&color) },
+                        gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
+                    ];
+                    if self.shaders.post_scene {
+                        entries.push(gpu::BindGroupEntry { binding: 3, resource: self.scene_buffer.as_entire_binding() });
+                    }
+                    if let (Some(gb), Some(rf)) = (&gbuf, &radiance_full) {
+                        entries.push(gpu::BindGroupEntry { binding: 4, resource: gpu::BindingResource::TextureView(gb) });
+                        entries.push(gpu::BindGroupEntry { binding: 5, resource: gpu::BindingResource::TextureView(rf) });
+                    }
+                    entries.push(gpu::BindGroupEntry { binding: 6, resource: gpu::BindingResource::TextureView(prev) });
+                    entries.push(gpu::BindGroupEntry { binding: 7, resource: gpu::BindingResource::TextureView(&z) });
+                    entries.push(gpu::BindGroupEntry { binding: 8, resource: tbuf.as_entire_binding() });
+                    device.create_bind_group(&gpu::BindGroupDescriptor {
+                        label: None,
+                        layout: res_layout,
+                        entries: &entries,
+                    })
+                };
+                let rg = [make_resolve(&h1), make_resolve(&h0)];
+                let lg = [make_light_group(&h0), make_light_group(&h1)];
+                let fg = [make_final_group(&h0), make_final_group(&h1)];
+                self.hist_idx = 0;
+                self.hist_valid = false;
+                (Some([h0, h1]), Some(rg), lg, fg)
+            } else {
+                (
+                    None,
+                    None,
+                    [make_light_group(&color), make_light_group(&color)],
+                    [make_final_group(&color), make_final_group(&color)],
+                )
+            };
         let world = self.make_world_group(device, &mirror_full);
         let reflected = self.make_world_group(device, white_view);
         self.targets = Some(Targets {
@@ -636,12 +794,14 @@ impl Studio {
             mirror_z,
             glow,
             radiance_mip0,
+            hist,
             refl_steps,
             blur_steps,
             radiance_steps,
-            light_group,
+            light_groups,
             radiance_group,
-            final_group,
+            resolve_groups,
+            final_groups,
             world,
             reflected,
         });
@@ -857,7 +1017,45 @@ impl Studio {
         let (width, height) = self.scale.update(surface_w, surface_h);
         self.ensure_targets(device, &white.view, width, height);
         // Header: mat4x4f viewProj (64 B) + vec4f(camera.xyz, width) (16 B) + game uniforms.
-        self.globals[..64].copy_from_slice(bytemuck::cast_slice(&frame.scene[..16]));
+        let mut vp = [0f32; 16];
+        for i in 0..16 {
+            vp[i] = f32::from_bits(frame.scene[i]);
+        }
+        let mut world_vp = vp;
+        if let Some(tbuf) = &self.temporal_buffer {
+            let ph = (self.frame_num & 7) as usize;
+            let jx = ((HALTON_X[ph] - 0.5) * 2.0) / width as f32;
+            let jy = ((HALTON_Y[ph] - 0.5) * 2.0) / height as f32;
+            for col in 0..4 {
+                let c = col * 4;
+                let cw = vp[c + 3];
+                world_vp[c] = vp[c] + jx * cw;
+                world_vp[c + 1] = vp[c + 1] + jy * cw;
+            }
+            let eye = [
+                f32::from_bits(frame.scene[16]),
+                f32::from_bits(frame.scene[17]),
+                f32::from_bits(frame.scene[18]),
+            ];
+            let dx = eye[0] - self.prev_eye[0];
+            let dy = eye[1] - self.prev_eye[1];
+            let dz = eye[2] - self.prev_eye[2];
+            let valid = self.hist_valid && (dx * dx + dy * dy + dz * dz) < 100.0;
+            let mut tdata = [0f32; 52];
+            tdata[..16].copy_from_slice(&vp);
+            tdata[16..32].copy_from_slice(if valid { &self.prev_vp } else { &vp });
+            tdata[32..48].copy_from_slice(&invert_mat4(&vp));
+            tdata[48] = jx;
+            tdata[49] = jy;
+            tdata[50] = if valid { 1.0 } else { 0.0 };
+            tdata[51] = (self.frame_num & 1023) as f32;
+            queue.write_buffer(tbuf, 0, bytemuck::cast_slice(&tdata));
+            self.prev_vp = vp;
+            self.prev_eye = eye;
+            self.hist_valid = true;
+            self.frame_num = self.frame_num.wrapping_add(1) & 0x3fff_ffff;
+        }
+        self.globals[..64].copy_from_slice(bytemuck::cast_slice(&world_vp));
         self.globals[64..76].copy_from_slice(bytemuck::cast_slice(&frame.scene[16..19]));
         self.globals[76..80].copy_from_slice(&(width as f32).to_le_bytes());
         let u_len = frame.uniforms.len().min(MAX_UNIFORMS);
@@ -949,6 +1147,18 @@ impl Studio {
             ctx.batch(&mut pass, spot, &self.depth_group, self.pipes.skin_spot.as_ref(), self.skin_depth_group.as_ref(), &self.spot_list, false, false);
             self.spot_clear = self.spot_list.is_empty();
         }
+        if let Some(lamp) = &self.pipes.lamp_depth
+            && (!self.shadow_list.is_empty() || !self.lamp_clear)
+        {
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("Studio lamp shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(depth_att(&self.spot_lamp_view, gpu::StoreOp::Store)),
+                ..Default::default()
+            });
+            ctx.batch(&mut pass, lamp, &self.depth_group, self.pipes.skin_lamp_depth.as_ref(), self.skin_depth_group.as_ref(), &self.shadow_list, false, false);
+            self.lamp_clear = self.shadow_list.is_empty();
+        }
         if let Some(mirror_solid) = &self.pipes.mirror_solid {
             let has_mirror = !self.mirror_list.is_empty() || !self.mirror_sky_list.is_empty();
             if has_mirror || !self.mirror_clear {
@@ -979,10 +1189,15 @@ impl Studio {
             } else {
                 &color_attachments[..1]
             };
+            let z_store = if self.shaders.temporal {
+                gpu::StoreOp::Store
+            } else {
+                gpu::StoreOp::Discard
+            };
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("Studio world"),
                 color_attachments: att_slice,
-                depth_stencil_attachment: Some(depth_att(&targets.z, gpu::StoreOp::Discard)),
+                depth_stencil_attachment: Some(depth_att(&targets.z, z_store)),
                 ..Default::default()
             });
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.02, 1.0);
@@ -997,16 +1212,26 @@ impl Studio {
                 ctx.batch(&mut pass, &self.pipes.solid, &targets.world, self.pipes.skin_solid.as_ref(), Some(&targets.world), &self.overlay_list, true, false);
             }
         }
-        screen(encoder, &self.pipes.bright, &targets.glow, &targets.light_group);
-        for (view, grp) in &targets.blur_steps {
-            screen(encoder, &self.pipes.tent_light, view, grp);
-        }
         if let (Some(rad_mip0), Some(rad_group)) = (&targets.radiance_mip0, &targets.radiance_group) {
             screen(encoder, &self.pipes.tent_light, rad_mip0, rad_group);
             for (view, grp) in &targets.radiance_steps {
                 screen(encoder, &self.pipes.tent_light, view, grp);
             }
         }
-        Some((&self.pipes.lens, &targets.final_group))
+        let cur = if let (Some(resolve_pipe), Some(hist), Some(resolve_groups)) =
+            (&self.pipes.resolve, &targets.hist, &targets.resolve_groups)
+        {
+            let idx = self.hist_idx;
+            screen(encoder, resolve_pipe, &hist[idx], &resolve_groups[idx]);
+            self.hist_idx = idx ^ 1;
+            idx
+        } else {
+            0
+        };
+        screen(encoder, &self.pipes.bright, &targets.glow, &targets.light_groups[cur]);
+        for (view, grp) in &targets.blur_steps {
+            screen(encoder, &self.pipes.tent_light, view, grp);
+        }
+        Some((&self.pipes.lens, &targets.final_groups[cur]))
     }
 }

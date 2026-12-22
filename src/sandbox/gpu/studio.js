@@ -17,6 +17,42 @@ const depthFormat = 'depth24plus'
 const format = 'rgba8unorm'
 const INV255 = 1 / 255
 const MAX_ELEMENTS = 8 * 1024 * 1024
+const HALTON_X = [0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875]
+const HALTON_Y = [0, 1 / 3, 2 / 3, 1 / 9, 4 / 9, 7 / 9, 2 / 9, 5 / 9]
+
+function invertMat4(out, m) {
+  const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3]
+  const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7]
+  const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11]
+  const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15]
+  const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10, b02 = a00 * a13 - a03 * a10
+  const b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12
+  const b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30
+  const b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32
+  let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+  if (!det || !Number.isFinite(det)) {
+    out.fill(0)
+    out[0] = out[5] = out[10] = out[15] = 1
+    return
+  }
+  det = 1 / det
+  out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det
+  out[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det
+  out[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det
+  out[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det
+  out[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det
+  out[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det
+  out[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det
+  out[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det
+  out[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det
+  out[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det
+  out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det
+  out[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det
+  out[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det
+  out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det
+  out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det
+  out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det
+}
 
 const byKey = (a, b) => a.key - b.key
 const colorTarget = (view, loadOp = 'clear') => ({
@@ -108,8 +144,12 @@ export class Studio {
     const localSize = shaders.localShadow ? shadowSize / 2 : 1
     this.lampShadow = this.texture(localSize, localSize, depthFormat)
     this.lampShadowView = this.lampShadow.createView()
+    const spotLampSize = shaders.lampShadow ? 512 : 1
+    this.spotLamp = this.texture(spotLampSize, spotLampSize, depthFormat)
+    this.spotLampView = this.spotLamp.createView()
     this.shadowPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.shadowView, 'store') }
     this.spotPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.lampShadowView, 'store') }
+    this.lampPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.spotLampView, 'store') }
     this.lensColorAtt = colorTarget(null)
     this.lensPassDesc = { colorAttachments: [this.lensColorAtt] }
     this.globals = new Float32Array(20 + MAX_GPU_UNIFORMS / 4)
@@ -117,7 +157,18 @@ export class Studio {
     this.lastUniformLen = 0
     this.shadowClear = false
     this.spotClear = false
+    this.lampClear = false
     this.mirrorClear = false
+    if (shaders.temporal) {
+      this.temporalData = new Float32Array(52)
+      this.prevVp = new Float32Array(16)
+      this.invVp = new Float32Array(16)
+      this.prevEye = new Float32Array(3)
+      this.temporalBuffer = this.buffer(208, GPUBufferUsage.UNIFORM)
+      this.histIdx = 0
+      this.histValid = false
+      this.frameNum = 0
+    }
     this.draws = new ArrayBuffer(this.drawCap * 96)
     this.drawF = new Float32Array(this.draws)
     this.drawU = new Uint32Array(this.draws)
@@ -178,7 +229,7 @@ export class Studio {
 
   build() {
     const d = this.device
-    const { world, lens, skinning, auxTexture, gbuffer, postScene, lights } = this.shaders
+    const { world, lens, skinning, auxTexture, gbuffer, postScene, lights, lampShadow, temporal } = this.shaders
     const module = d.createShaderModule({ code: world })
     const post = d.createShaderModule({ code: lens })
     const staticBuffers = [
@@ -221,10 +272,13 @@ export class Studio {
       { binding: 0, visibility: vertexStage | pixel, buffer: {} },
       { binding: 1, visibility: vertexStage, buffer: { type: 'read-only-storage' } },
     ]
-    const skinSceneEntries = skinning
-      ? [...sceneEntries, { binding: 7, visibility: vertexStage, buffer: { type: 'read-only-storage' } }]
+    const shadowEntries = lights
+      ? [...sceneEntries, { binding: 8, visibility: vertexStage | pixel, buffer: { type: 'read-only-storage' } }]
       : sceneEntries
-    this.shadowSceneLayout = groupLayout(sceneEntries)
+    const skinSceneEntries = skinning
+      ? [...shadowEntries, { binding: 7, visibility: vertexStage, buffer: { type: 'read-only-storage' } }]
+      : shadowEntries
+    this.shadowSceneLayout = groupLayout(shadowEntries)
     const shadowLayout = d.createPipelineLayout({ bindGroupLayouts: [this.shadowSceneLayout] })
     const cutoutLayout = d.createPipelineLayout({ bindGroupLayouts: [this.shadowSceneLayout, this.materialLayout] })
     this.depth = d.createRenderPipeline({
@@ -237,6 +291,13 @@ export class Studio {
       d.createRenderPipeline({
         layout: shadowLayout,
         vertex: { ...vertex, entryPoint: 'localShadow' },
+        depthStencil: spotDepth,
+      })
+    this.lampDepth =
+      lampShadow &&
+      d.createRenderPipeline({
+        layout: shadowLayout,
+        vertex: { ...vertex, entryPoint: 'lampShadow' },
         depthStencil: spotDepth,
       })
     if (this.shaders.cutoutShadow) {
@@ -255,7 +316,8 @@ export class Studio {
       { binding: 5, texture: { sampleType: 'depth' } },
       { binding: 6, sampler: {} },
       ...(skinning ? [{ binding: 7, visibility: vertexStage, buffer: { type: 'read-only-storage' } }] : []),
-      ...(lights ? [{ binding: 8, visibility: pixel, buffer: { type: 'read-only-storage' } }] : []),
+      ...(lights ? [{ binding: 8, visibility: vertexStage | pixel, buffer: { type: 'read-only-storage' } }] : []),
+      ...(lampShadow ? [{ binding: 9, texture: { sampleType: 'depth' } }] : []),
     ])
     const layout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout, this.materialLayout] })
     const solidTargets = gbuffer ? [{ format: hdr }, { format }] : [{ format: hdr }]
@@ -331,6 +393,13 @@ export class Studio {
           vertex: { ...skinVertex, entryPoint: 'skinLocalShadow' },
           depthStencil: spotDepth,
         })
+      this.skinLampDepth =
+        lampShadow &&
+        d.createRenderPipeline({
+          layout: skinShadowLayout,
+          vertex: { ...skinVertex, entryPoint: 'skinLampShadow' },
+          depthStencil: spotDepth,
+        })
       if (this.shaders.cutoutShadow) {
         this.skinCutout = d.createRenderPipeline({
           layout: skinCutoutLayout,
@@ -371,6 +440,25 @@ export class Studio {
     this.copyLight = fullscreen('copy', this.hdrRgb)
     this.tentLight = fullscreen('tent', this.hdrRgb)
     this.bright = fullscreen('bright', this.hdrRgb)
+    if (temporal) {
+      this.resolveLayout = groupLayout([
+        { binding: 0, texture: {} },
+        { binding: 1, sampler: {} },
+        ...(postScene ? [{ binding: 3, buffer: {} }] : []),
+        ...(gbuffer ? [{ binding: 4, texture: {} }, { binding: 5, texture: {} }] : []),
+        { binding: 6, texture: {} },
+        { binding: 7, texture: { sampleType: 'depth' } },
+        { binding: 8, buffer: {} },
+      ])
+      this.resolve = d.createRenderPipeline({
+        layout: d.createPipelineLayout({ bindGroupLayouts: [this.resolveLayout] }),
+        vertex: { module: post, entryPoint: 'screen' },
+        fragment: { module: post, entryPoint: 'resolve', targets: [{ format: hdr }] },
+      })
+    } else {
+      this.resolveLayout = null
+      this.resolve = null
+    }
     if (postScene || gbuffer) {
       this.lensLayout = groupLayout([
         { binding: 0, texture: {} },
@@ -392,16 +480,17 @@ export class Studio {
   }
 
   bindShadowGroups() {
-    this.depthGroup = this.groupExplicit(this.shadowSceneLayout, [
+    const baseEntries = [
       [0, { buffer: this.sceneBuffer }],
       [1, { buffer: this.drawBuffer }],
-    ])
+      ...(this.lightsBuffer ? [[8, { buffer: this.lightsBuffer }]] : []),
+    ]
+    this.depthGroup = this.groupExplicit(this.shadowSceneLayout, baseEntries)
     this.spotGroup = this.spot && this.depthGroup
     this.cutoutGroup = this.cutout && this.depthGroup
     if (this.shaders.skinning) {
       this.skinDepthGroup = this.groupExplicit(this.skinShadowSceneLayout, [
-        [0, { buffer: this.sceneBuffer }],
-        [1, { buffer: this.drawBuffer }],
+        ...baseEntries,
         [7, { buffer: this.paletteBuffer }],
       ])
     }
@@ -419,6 +508,7 @@ export class Studio {
         [6, this.isoRepeat],
         ...(this.shaders.skinning ? [[7, { buffer: this.paletteBuffer }]] : []),
         ...(this.shaders.lights ? [[8, { buffer: this.lightsBuffer }]] : []),
+        ...(this.shaders.lampShadow ? [[9, this.spotLampView]] : []),
       ])
     this.world = lighting(mirrorView)
     this.reflected = lighting(this.assets.get(0).view)
@@ -662,23 +752,52 @@ export class Studio {
     }
     this.worldPassDesc = {
       colorAttachments: this.gbuf ? [colorTarget(this.color), gbufTarget(this.gbuf)] : [colorTarget(this.color)],
-      depthStencilAttachment: zTarget(this.z, 'discard'),
+      depthStencilAttachment: zTarget(this.z, this.shaders.temporal ? 'store' : 'discard'),
     }
     this.brightPassDesc = { colorAttachments: [colorTarget(this.glow)] }
     this.reflSteps = this.chain(mirror, this.copyLight)
     this.blurSteps = this.chain(glow, this.tentLight)
-    this.lightGroup = this.group(this.bright, 0, this.color, this.smooth)
     const glowFull = glow.createView()
-    if (this.lensLayout) {
-      this.finalGroup = this.groupExplicit(this.lensLayout, [
-        [0, this.color],
-        [1, this.smooth],
-        [2, glowFull],
-        ...(this.shaders.postScene ? [[3, { buffer: this.sceneBuffer }]] : []),
-        ...(this.shaders.gbuffer ? [[4, this.gbuf], [5, radianceFull]] : []),
-      ])
+    const makeFinalGroup = (srcView) =>
+      this.lensLayout
+        ? this.groupExplicit(this.lensLayout, [
+            [0, srcView],
+            [1, this.smooth],
+            [2, glowFull],
+            ...(this.shaders.postScene ? [[3, { buffer: this.sceneBuffer }]] : []),
+            ...(this.shaders.gbuffer ? [[4, this.gbuf], [5, radianceFull]] : []),
+          ])
+        : this.group(this.lens, 0, srcView, this.smooth, glowFull)
+    if (this.shaders.temporal) {
+      const h0 = this.texture(w, h, hdr)
+      const h1 = this.texture(w, h, hdr)
+      targets.push(h0, h1)
+      const v0 = h0.createView()
+      const v1 = h1.createView()
+      this.resolvePassDescs = [{ colorAttachments: [colorTarget(v0)] }, { colorAttachments: [colorTarget(v1)] }]
+      const makeResolveGroup = (prevView) =>
+        this.groupExplicit(this.resolveLayout, [
+          [0, this.color],
+          [1, this.smooth],
+          ...(this.shaders.postScene ? [[3, { buffer: this.sceneBuffer }]] : []),
+          ...(this.shaders.gbuffer ? [[4, this.gbuf], [5, radianceFull]] : []),
+          [6, prevView],
+          [7, this.z],
+          [8, { buffer: this.temporalBuffer }],
+        ])
+      this.resolveGroups = [makeResolveGroup(v1), makeResolveGroup(v0)]
+      this.lightGroups = [
+        this.group(this.bright, 0, v0, this.smooth),
+        this.group(this.bright, 0, v1, this.smooth),
+      ]
+      this.finalGroups = [makeFinalGroup(v0), makeFinalGroup(v1)]
+      this.histIdx = 0
+      this.histValid = false
     } else {
-      this.finalGroup = this.group(this.lens, 0, this.color, this.smooth, glowFull)
+      this.resolvePassDescs = null
+      this.resolveGroups = null
+      this.lightGroup = this.group(this.bright, 0, this.color, this.smooth)
+      this.finalGroup = makeFinalGroup(this.color)
     }
     this.mirrorFullView = mirror.createView()
     this.bindWorldGroups(this.mirrorFullView)
@@ -894,6 +1013,36 @@ export class Studio {
     this.scale.updateSize(performance.now(), w, h)
     this.resize(this.scale.outW, this.scale.outH)
     this.globals.set(scene.viewProj)
+    if (this.shaders.temporal) {
+      const ph = this.frameNum & 7
+      const jx = ((HALTON_X[ph] - 0.5) * 2) / this.w
+      const jy = ((HALTON_Y[ph] - 0.5) * 2) / this.h
+      const vp = scene.viewProj
+      for (let col = 0; col < 4; col++) {
+        const c = col * 4
+        const cw = vp[c + 3]
+        this.globals[c] = vp[c] + jx * cw
+        this.globals[c + 1] = vp[c + 1] + jy * cw
+      }
+      const ex = scene.cameraPos[0], ey = scene.cameraPos[1], ez = scene.cameraPos[2]
+      const dx = ex - this.prevEye[0], dy = ey - this.prevEye[1], dz = ez - this.prevEye[2]
+      const valid = this.histValid && dx * dx + dy * dy + dz * dz < 100
+      this.temporalData.set(vp, 0)
+      this.temporalData.set(valid ? this.prevVp : vp, 16)
+      invertMat4(this.invVp, vp)
+      this.temporalData.set(this.invVp, 32)
+      this.temporalData[48] = jx
+      this.temporalData[49] = jy
+      this.temporalData[50] = valid ? 1 : 0
+      this.temporalData[51] = this.frameNum & 1023
+      this.device.queue.writeBuffer(this.temporalBuffer, 0, this.temporalData.buffer, 0, 208)
+      this.prevVp.set(vp)
+      this.prevEye[0] = ex
+      this.prevEye[1] = ey
+      this.prevEye[2] = ez
+      this.histValid = true
+      this.frameNum = (this.frameNum + 1) & 0x3fffffff
+    }
     this.globals.set(scene.cameraPos, 16)
     this.globals[19] = this.w
     const totalLen = scene.uniforms.byteLength
@@ -954,6 +1103,21 @@ export class Studio {
       pass.end()
       this.spotClear = spotShadows.length === 0
     }
+    if (this.lampDepth && (shadows.length || !this.lampClear)) {
+      const pass = encoder.beginRenderPass(this.lampPassDesc)
+      this.batch(
+        pass,
+        this.lampDepth,
+        this.depthGroup,
+        shadows,
+        false,
+        fallbackGroup,
+        this.skinLampDepth,
+        this.skinDepthGroup,
+      )
+      pass.end()
+      this.lampClear = shadows.length === 0
+    }
     if (this.mirrorSolid) {
       const hasMirror = mirror.length > 0 || mirrorSky.length > 0
       if (hasMirror || !this.mirrorClear) {
@@ -978,14 +1142,24 @@ export class Studio {
       this.batch(pass, this.solid, this.world, overlays, true, fallbackGroup, this.skinSolid, this.world)
     }
     pass.end()
-    this.screenPass(encoder, this.bright, this.brightPassDesc, this.lightGroup)
-    this.downsample(encoder, this.blurSteps)
     if (this.radMip0PassDesc) {
       this.screenPass(encoder, this.tentLight, this.radMip0PassDesc, this.radianceGroup)
       this.downsample(encoder, this.radianceSteps)
     }
-    this.lensColorAtt.view = this.ctx.getCurrentTexture().createView()
-    this.screenPass(encoder, this.lens, this.lensPassDesc, this.finalGroup)
+    if (this.resolve) {
+      const cur = this.histIdx
+      this.screenPass(encoder, this.resolve, this.resolvePassDescs[cur], this.resolveGroups[cur])
+      this.screenPass(encoder, this.bright, this.brightPassDesc, this.lightGroups[cur])
+      this.downsample(encoder, this.blurSteps)
+      this.lensColorAtt.view = this.ctx.getCurrentTexture().createView()
+      this.screenPass(encoder, this.lens, this.lensPassDesc, this.finalGroups[cur])
+      this.histIdx = cur ^ 1
+    } else {
+      this.screenPass(encoder, this.bright, this.brightPassDesc, this.lightGroup)
+      this.downsample(encoder, this.blurSteps)
+      this.lensColorAtt.view = this.ctx.getCurrentTexture().createView()
+      this.screenPass(encoder, this.lens, this.lensPassDesc, this.finalGroup)
+    }
     this.device.queue.submit([encoder.finish()])
     return true
   }

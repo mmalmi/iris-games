@@ -21,6 +21,7 @@ fn main() {
     let world = shader("world.wgsl");
     let lens = shader("lens.wgsl");
     let world_src = std::fs::read_to_string(directory.join("world.wgsl")).unwrap();
+    let lens_src = std::fs::read_to_string(directory.join("lens.wgsl")).unwrap();
     let vertex = [VertexBufferLayout {
         array_stride: 36,
         step_mode: VertexStepMode::Vertex,
@@ -29,6 +30,7 @@ fn main() {
     for (vs, fs, format) in [
         ("shadow", None, TextureFormat::Rgba16Float),
         ("localShadow", None, TextureFormat::Rgba16Float),
+        ("lampShadow", None, TextureFormat::Rgba16Float),
         (
             "cutoutShadow",
             Some("cutoutFragment"),
@@ -47,19 +49,37 @@ fn main() {
         ("screen", Some("copy"), TextureFormat::Rgba16Float),
         ("screen", Some("tent"), TextureFormat::Rgba16Float),
         ("screen", Some("bright"), TextureFormat::Rgba16Float),
+        ("screen", Some("resolve"), TextureFormat::Rgba16Float),
         ("screen", Some("lens"), TextureFormat::Bgra8Unorm),
     ] {
         let scene = vs != "screen";
         let entry = fs.unwrap_or(vs);
         if matches!(
             entry,
-            "fieldFragment" | "mirrorFragment" | "localShadow" | "cutoutFragment"
+            "fieldFragment" | "mirrorFragment" | "localShadow" | "lampShadow" | "cutoutFragment"
         ) && !world_src.contains(&format!("fn {entry}("))
         {
             continue;
         }
+        if entry == "resolve" && !lens_src.contains("fn resolve(") {
+            continue;
+        }
         let module = if scene { &world } else { &lens };
-        let targets = [Some(format.into())];
+        let mrt = scene
+            && world_src.contains("@location(1)")
+            && matches!(
+                fs,
+                Some("fragment" | "fieldFragment" | "skyFragment" | "mistFragment")
+            );
+        let targets_single = [Some(format.into())];
+        let targets_mrt = [Some(format.into()), Some(TextureFormat::Rgba8Unorm.into())];
+        let targets: &[Option<ColorTargetState>] = if vs == "cutoutShadow" {
+            &[]
+        } else if mrt {
+            &targets_mrt
+        } else {
+            &targets_single
+        };
         let _pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some(fs.unwrap_or(vs)),
             layout: None,
@@ -77,7 +97,7 @@ fn main() {
                 module,
                 entry_point: Some(name),
                 compilation_options: Default::default(),
-                targets: if vs == "cutoutShadow" { &[] } else { &targets },
+                targets,
             }),
             primitive: Default::default(),
             depth_stencil: scene.then_some(DepthStencilState {
