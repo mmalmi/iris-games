@@ -250,7 +250,7 @@ pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
     );
     seen.clear();
     ensure!(
-        info.controls.len() <= 24
+        info.controls.len() <= 128
             && info.controls.iter().all(|c| label(&c.action, 32)
                 && seen.insert(c.action.trim())
                 && (1..=24).contains(&c.key.len())
@@ -672,5 +672,23 @@ mod tests {
             );
             assert!(manifest(json.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn controls_limit_allows_128_and_rejects_129() {
+        let make = |n: usize| {
+            let controls: Vec<_> = (0..n)
+                .map(|i| serde_json::json!({ "action": format!("Action {i}"), "key": format!("Key{i}") }))
+                .collect();
+            serde_json::to_vec(&serde_json::json!({
+                "engine": "wasm-v1",
+                "title": "A",
+                "objective": "B",
+                "controls": controls,
+            }))
+            .unwrap()
+        };
+        assert_eq!(manifest(&make(128)).unwrap().controls.len(), 128);
+        assert!(manifest(&make(129)).is_err());
     }
 }

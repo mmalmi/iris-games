@@ -251,7 +251,7 @@ export function parseSandbox(json: string): SandboxSpec {
   }
   const controls: ControlBinding[] = []
   if (spec.controls !== undefined) {
-    if (!Array.isArray(spec.controls) || spec.controls.length > 24) {
+    if (!Array.isArray(spec.controls) || spec.controls.length > 128) {
       throw Error('Invalid game controls list.')
     }
     const seenActions = new Set<string>()
