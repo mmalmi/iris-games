@@ -19,6 +19,7 @@ import {
   readTexOps,
   takeReusableBuffer,
   writeInput,
+  writeTouches,
   writeIoInSlab,
   writeNetInSlab,
   type FramePacket,
@@ -186,6 +187,7 @@ function handleStep(req: StepRequest) {
   let { view, bytes } = memView()
   let header = readHeader(view, headerBase)
   writeInput(view, header.inputPtr, req.input)
+  writeTouches(view, header.inputPtr, header.touchPtr, req.input)
   if (header.netInCap > 0) {
     writeNetInSlab(view, bytes, headerBase, header.netInPtr, header.netInCap, req.netIn)
   }

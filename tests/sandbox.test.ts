@@ -45,6 +45,7 @@ import {
   takePooledBuffer,
   takeReusableBuffer,
   writeInput,
+  writeTouches,
   writeNetIn,
   writeNetInSlab,
   type HudCommand,
@@ -1647,6 +1648,59 @@ describe('shared-secret worlds (SharedChannel, CRDT mesh, and dynamic host failo
 
     assert.throws(() => readPcm(view, bytes, 1024, 99999, 11025, []), /PCM frame count/)
     assert.throws(() => readPcm(view, bytes, 1024, 4, 100, []), /Invalid PCM sample rate/)
+  })
+
+  it('reports raw touches only to games that expose a touch buffer', () => {
+    const buf = new ArrayBuffer(2048)
+    const view = new DataView(buf)
+    view.setUint32(0, 0x5741534d, true)
+    view.setUint32(4, 1, true)
+    view.setUint32(8, 256, true) // inputPtr
+    view.setUint32(12, 512, true) // scenePtr
+    const input = {
+      width: 390, height: 844, dpr: 2, flags: 2 | 4, keysLo: 0, keysHi: 0, keysPressedLo: 0, keysPressedHi: 0,
+      mouseDx: 0, mouseDy: 0, mouseX: 0, mouseY: 0, wheelY: 0, mouseButtons: 0, touchMoveX: 0, touchMoveY: 0,
+      netRole: 0, netPeerId: 0, netPeerCount: 0, netConnected: 0, timeMs: 0,
+      touches: [0, 1, 40.5, 700, 3, 2, 300, 650.25],
+    }
+
+    // Older games leave the word zero: nothing is written and the flag stays clear.
+    assert.equal(readHeader(view, 0).touchPtr, 0)
+    writeInput(view, 256, input)
+    writeTouches(view, 256, readHeader(view, 0).touchPtr, input)
+    assert.equal(view.getUint32(256 + 12, true) & 65536, 0)
+
+    // Misaligned or out-of-range offsets are ignored instead of trusted.
+    view.setUint32(124, 1026, true)
+    assert.equal(readHeader(view, 0).touchPtr, 0)
+    view.setUint32(124, 2048 - 64, true)
+    assert.equal(readHeader(view, 0).touchPtr, 0)
+
+    view.setUint32(124, 1024, true)
+    const { touchPtr } = readHeader(view, 0)
+    assert.equal(touchPtr, 1024)
+    writeInput(view, 256, input)
+    writeTouches(view, 256, touchPtr, input)
+    assert.equal(view.getUint32(256 + 12, true) & 65536, 65536)
+    assert.equal(view.getUint32(1024, true), 2)
+    assert.deepEqual(
+      [view.getUint16(1028, true), view.getUint16(1030, true), view.getFloat32(1032, true), view.getFloat32(1036, true)],
+      [0, 1, 40.5, 700],
+    )
+    assert.deepEqual(
+      [view.getUint16(1040, true), view.getUint16(1042, true), view.getFloat32(1044, true), view.getFloat32(1048, true)],
+      [3, 2, 300, 650.25],
+    )
+
+    // With no touches the count is cleared, and outside touch mode the buffer is left alone.
+    writeInput(view, 256, { ...input, touches: undefined })
+    writeTouches(view, 256, touchPtr, { ...input, touches: undefined })
+    assert.equal(view.getUint32(1024, true), 0)
+    view.setUint32(1024, 7, true)
+    writeInput(view, 256, { ...input, flags: 4 })
+    writeTouches(view, 256, touchPtr, { ...input, flags: 4 })
+    assert.equal(view.getUint32(1024, true), 7)
+    assert.equal(view.getUint32(256 + 12, true) & 65536, 0)
   })
 
   it('admits up to 63 remote peers (64 total), enforces host maxPlayers cap + live updates, and reuses one buffer on unreliable broadcast', async () => {

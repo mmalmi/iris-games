@@ -2,6 +2,11 @@ export const ABI_MAGIC = 0x5741534d // "WASM"
 export const ABI_VERSION = 1
 export const ABI_HEADER_BYTES = 128
 export const INPUT_BYTES = 128
+// Optional raw touch buffer for games that draw their own touch controls.
+export const TOUCH_BYTES = 128
+export const TOUCH_MAX = 10
+export const TOUCH_BEGAN = 1
+export const TOUCH_ENDED = 2
 export const SCENE_BYTES = 128
 export const DRAW_BYTES = 80
 export const AUDIO_BYTES = 20
@@ -67,6 +72,7 @@ export const STEP_OPEN_MULTIPLAYER = 1 << 3
 export const STEP_QUIT = 1 << 4
 export const STEP_TOUCH_GESTURES = 1 << 5
 export const STEP_TEXT_INPUT = 1 << 6
+export const STEP_TOUCH_POINTS = 1 << 7
 
 export const MESH_OP_UPLOAD = 1
 export const MESH_OP_DELETE = 2
@@ -118,6 +124,7 @@ export const INPUT_HUD_CLIP = 1 << 12
 export const INPUT_TEXT_INPUT = 1 << 13
 export const INPUT_UPLOAD_FILE = 1 << 14
 export const INPUT_WORLD_TREE = 1 << 15
+export const INPUT_TOUCH_POINTS = 1 << 16
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9
@@ -239,6 +246,8 @@ export type AbiHeader = {
   ioOutPtr: number
   ioOutCap: number
   ioOutLen: number
+  /** `TouchState` offset, or 0 when the game has none. */
+  touchPtr: number
 }
 
 export type InputPacket = {
@@ -265,6 +274,8 @@ export type InputPacket = {
   timeMs: number
   text?: Uint8Array
   textFlags?: number
+  /** Raw canvas touches as `[id, flags, x, y]` quads in CSS pixels, sent only while the game owns touch input. */
+  touches?: number[]
 }
 
 export type NetInMessage = {
@@ -500,6 +511,10 @@ export function readHeader(view: DataView, base: number): AbiHeader {
   const ioOutPtr = view.getUint32(base + 112, true)
   const ioOutCap = view.getUint32(base + 116, true)
   const ioOutLen = view.getUint32(base + 120, true)
+  // Older games leave this word zero. Ignore a value that cannot hold a TouchState.
+  const rawTouchPtr = view.getUint32(base + 124, true)
+  const touchPtr =
+    rawTouchPtr !== 0 && rawTouchPtr % 4 === 0 && rawTouchPtr + TOUCH_BYTES <= view.byteLength ? rawTouchPtr : 0
 
   checkSlice(view.byteLength, inputPtr, INPUT_BYTES, 4)
   checkSlice(view.byteLength, scenePtr, SCENE_BYTES, 4)
@@ -548,6 +563,26 @@ export function readHeader(view: DataView, base: number): AbiHeader {
     ioOutPtr,
     ioOutCap,
     ioOutLen,
+    touchPtr,
+  }
+}
+
+/**
+ * Writes `TouchState` and marks it valid in `InputState.flags`. Call after `writeInput`.
+ * Does nothing for games without a touch buffer or outside touch mode.
+ */
+export function writeTouches(view: DataView, inputPtr: number, touchPtr: number, input: InputPacket) {
+  if (!touchPtr || !(input.flags & 2)) return
+  view.setUint32(inputPtr + 12, (view.getUint32(inputPtr + 12, true) | INPUT_TOUCH_POINTS) >>> 0, true)
+  const touches = input.touches
+  const count = touches ? Math.min(TOUCH_MAX, touches.length >> 2) : 0
+  view.setUint32(touchPtr, count, true)
+  for (let i = 0; i < count; i++) {
+    const at = touchPtr + 4 + i * 12
+    view.setUint16(at, touches![i * 4] & 0xffff, true)
+    view.setUint16(at + 2, touches![i * 4 + 1] & 0xffff, true)
+    view.setFloat32(at + 4, touches![i * 4 + 2], true)
+    view.setFloat32(at + 8, touches![i * 4 + 3], true)
   }
 }
 

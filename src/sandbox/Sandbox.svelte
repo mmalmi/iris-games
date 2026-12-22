@@ -137,7 +137,11 @@
     INPUT_PICK_MODEL,
     STEP_POINTER_LOCK,
     STEP_TOUCH_GESTURES,
+    STEP_TOUCH_POINTS,
     STEP_TEXT_INPUT,
+    TOUCH_BEGAN,
+    TOUCH_ENDED,
+    TOUCH_MAX,
     STEP_SAVE_DIRTY,
     type FramePacket,
     type InputPacket,
@@ -1202,6 +1206,9 @@
   // Touch tracking
   const gestures = new CanvasGestures()
   let gestureMode = false
+  // The game draws its own touch controls and reads raw touches.
+  let pointsMode = false
+  const pointTouches = new Map<number, { id: number; flags: number; x: number; y: number }>()
   let gestureDrag = false
   const touchHeld = new Set<Parameters<typeof touchAction>[0]>()
   let moveTouchId = -1
@@ -3299,9 +3306,12 @@
         const { w, h } = currentCanvasSize()
         const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
         // The manifest allows capture. The game decides when it needs it.
-        const useGestures = touchMode && Boolean(frame.stepFlags & STEP_TOUCH_GESTURES)
-        if (gestureMode !== useGestures) {
+        const usePoints = touchMode && Boolean(frame.stepFlags & STEP_TOUCH_POINTS)
+        const useGestures = touchMode && !usePoints && Boolean(frame.stepFlags & STEP_TOUCH_GESTURES)
+        if (gestureMode !== useGestures || pointsMode !== usePoints) {
           gestureMode = useGestures
+          pointsMode = usePoints
+          pointTouches.clear()
           gestures.reset()
           gestureDrag = false
           moveTouchId = lookTouchId = -1
@@ -4097,8 +4107,44 @@
     }
   }
 
+  // Report every canvas touch to the game and interpret none of them.
+  function canvasPoints(e: TouchEvent) {
+    const ending = e.type === 'touchend' || e.type === 'touchcancel'
+    // Suppress the synthetic mouse click that follows a tap.
+    if (ending && e.cancelable) e.preventDefault()
+    if (!ending && (paused || netModalOpen)) return
+    const rect = getCanvasRect()
+    for (const t of Array.from(e.changedTouches)) {
+      let point = pointTouches.get(t.identifier)
+      // A finger already down when the game took over joins on its next move.
+      if (!point && !ending && pointTouches.size < TOUCH_MAX) {
+        let id = 0
+        const used = new Set(Array.from(pointTouches.values(), (p) => p.id))
+        while (used.has(id)) id++
+        point = { id, flags: TOUCH_BEGAN, x: 0, y: 0 }
+        pointTouches.set(t.identifier, point)
+      }
+      if (!point) continue
+      point.x = t.clientX - rect.left
+      point.y = t.clientY - rect.top
+      if (ending) point.flags |= TOUCH_ENDED
+    }
+  }
+
+  // Each touch is reported at least once, with its start and end marked.
+  function takeTouches(blocked: boolean): number[] {
+    const out: number[] = []
+    for (const [key, p] of pointTouches) {
+      out.push(p.id, blocked ? p.flags | TOUCH_ENDED : p.flags, p.x, p.y)
+      if (blocked || p.flags & TOUCH_ENDED) pointTouches.delete(key)
+      else p.flags = 0
+    }
+    return out
+  }
+
   function onCanvasTouchStart(e: TouchEvent) {
     audio?.unlock()
+    if (pointsMode) return canvasPoints(e)
     if (gestureMode) return canvasGesture(e)
     if (directPointerTouch) {
       if (paused || netModalOpen) return
@@ -4144,6 +4190,7 @@
   }
 
   function onCanvasTouchMove(e: TouchEvent) {
+    if (pointsMode) return canvasPoints(e)
     if (gestureMode) return canvasGesture(e)
     if (paused || netModalOpen) return
     if (directPointerTouch) {
@@ -4176,6 +4223,7 @@
   }
 
   function onCanvasTouchEnd(e: TouchEvent) {
+    if (pointsMode) return canvasPoints(e)
     if (gestureMode) return canvasGesture(e)
     if (directPointerTouch) {
       for (const t of Array.from(e.changedTouches)) {
@@ -4469,6 +4517,7 @@
               : (mouseHeld | mousePressed | (gestureDrag ? 1 : 0) | (usePad ? gamepad.mouseHeld | gamepad.mousePressed : 0)) >>> 0
             inputPacket.touchMoveX = outTouchX
             inputPacket.touchMoveY = outTouchY
+            inputPacket.touches = pointsMode ? takeTouches(blocked) : undefined
             inputPacket.netRole = netRole
             inputPacket.netPeerId = net?.peerId ?? 0
             inputPacket.netPeerCount = net?.peerCount ?? 0
@@ -5758,7 +5807,7 @@
     </div>
   {/if}
 
-  {#if touchMode && !gestureMode && ready && !failure && !showSessionIssue && !paused && !minimized && !netModalOpen}
+  {#if touchMode && !gestureMode && !pointsMode && ready && !failure && !showSessionIssue && !paused && !minimized && !netModalOpen}
     <div
       class="stick"
       role="group"

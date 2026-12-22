@@ -33,6 +33,7 @@ Run `pnpm games check <stage>` to validate, `pnpm games format` for package and 
   - `16` (`STEP_QUIT`): return to previous view/store (requires fresh press and `InputState.flags & 32`; keep an in-game fallback without flag 32).
   - `32` (`STEP_TOUCH_GESTURES`): in web touch mode (`InputState.flags & 2`), hides virtual controls; tap emits left click on release, 1-finger drag sends pointer position/deltas + left held without press, pinch sends fractional wheel delta (negative on spread, no click after pinch). Clear to restore manifest controls.
   - `64` (`STEP_TEXT_INPUT`): requests Unicode/IME text input into `InputState` offsets `92..128` (releases pointer lock, opens software keyboard on touch/native, suppresses game shortcuts). Clear when done typing.
+  - `128` (`STEP_TOUCH_POINTS`): the game draws its own touch controls. Return it only while `InputState.flags & 65536` is set. The host hides its virtual controls and reports every canvas touch in [`TouchState`](#touchstate) without turning it into stick, look, pointer or key input. It takes precedence over `STEP_TOUCH_GESTURES`. Clear to restore manifest controls.
 
 ## AbiHeader
 
@@ -53,13 +54,14 @@ All fields are `u32`. Multiple offsets list fields in order.
 | 88, 92, 96 | pcm_ptr, pcm_frames, pcm_rate | ≤ 8192 stereo i16 frames, 8000–48000 Hz |
 | 100, 104, 108 | io_in_ptr, io_in_cap, io_in_len | 256 KiB host I/O response slab |
 | 112, 116, 120 | io_out_ptr, io_out_cap, io_out_len | 256 KiB host I/O request slab |
+| 124 | touch_ptr | optional 4-byte-aligned, zeroed 128-byte [`TouchState`](#touchstate); `0` when the game has none |
 
 ## InputState
 
 | Byte offsets | Fields | Type and meaning |
 | --- | --- | --- |
 | 0, 4, 8 | width, height, dpr | `u32` CSS pixels, `f32` device pixel ratio |
-| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER` (hidden/headless), `512` item picker, `2048` Unix seconds, `4096` `HUD_CLIP`, `8192` Unicode/IME text input, `16384` file upload, `32768` World Tree I/O |
+| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER` (hidden/headless), `512` item picker, `2048` Unix seconds, `4096` `HUD_CLIP`, `8192` Unicode/IME text input, `16384` file upload, `32768` World Tree I/O, `65536` `TouchState` valid this step |
 | 16, 20 | keys_lo, keys_hi | `u32` held keys |
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | `u32` new presses (`Space` = `16` in low word; `CapsLock` = bit `23` in high word) |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | `f32` pointer deltas, position, wheel |
@@ -71,6 +73,18 @@ All fields are `u32`. Multiple offsets list fields in order.
 | 92, 93, 96 | text_len, text_flags, text_utf8 | `u8` byte count (`0..32`), `u8` flags (`1` Backspace, `2` Enter, `4` Escape, `8` IME composing), `[u8; 32]` UTF-8 input when `STEP_TEXT_INPUT` is active |
 
 Use `time_ms`/`dt_ms` for gameplay. `unix_seconds` can jump and differs between peers: ignore when flag `2048` is unset, cap offline progress, keep authority with the host, and never send device timestamps to peers.
+
+## TouchState
+
+Games that set `touch_ptr` can draw and handle their own touch controls instead of the manifest `touchControls`. In touch mode the host sets `InputState.flags & 65536` and writes this buffer before every step. It holds no touches until the game returns `STEP_TOUCH_POINTS`. Hosts that never set the flag keep the manifest controls, so keep them playable.
+
+| Byte offsets | Fields | Type and meaning |
+| --- | --- | --- |
+| 0 | count | `u32` touches listed (`0`–`10`) |
+| 4 + 12·i | id, flags | `u16` id, stable for the life of the touch and reused afterwards; `u16` flags: `1` began since the last step, `2` ended since the last step (listed one final time at its last position) |
+| 8 + 12·i, 12 + 12·i | x, y | `f32` canvas position in CSS pixels |
+
+A touch that begins and ends between two steps is listed once with both flags. All touches end when the game pauses or loses focus. The stick, look, pointer, wheel and key fields carry no touch input in this mode; gamepad and keyboard input still arrive as usual.
 
 **Gamepads** work automatically on web and native (no manifest flag, single active pad). Left stick writes unit-clamped analog movement (`0.18` deadzone) to `touch_move_x`/`touch_move_y` — prefer it when nonzero rather than adding to WASD, since native also mirrors stick thresholds to WASD/arrows. Right stick adds to `dx`/`dy`; R2/L2 map to `mouse_buttons` left/right (threshold `0.25`); Start toggles the Iris overlay; buttons map to `keys_lo` (`A`→`Space`, `B`→`Escape`, `X`→`KeyE`, `Y`→`KeyF`, `L1`→`ShiftLeft`, `R1`→`Enter`, `Select`→`Tab`, `L3`→`ControlLeft`, `R3`→`KeyR`, D-pad→arrows).
 
