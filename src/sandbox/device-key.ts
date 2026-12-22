@@ -567,25 +567,33 @@ function parseRosterOpsFromEvents(profileId: NostrIdentityId, events: readonly E
   return mergeRosterOps([], out)
 }
 
-async function discoverExistingOwnerRoster(
+export interface DiscoveredOwnerRoster {
+  profileId: NostrIdentityId
+  rosterOps: SignedNostrIdentityRosterOp[]
+  projection: NostrIdentityRosterProjection
+}
+
+export async function discoverAllOwnerRosters(
   ownerPubkey: string,
-  transport: DeviceKeyRelayTransport,
-  signal?: AbortSignal,
-): Promise<{ profileId: NostrIdentityId; rosterOps: SignedNostrIdentityRosterOp[]; projection: NostrIdentityRosterProjection } | null> {
+  options: Pick<DeviceKeyOptions, 'transport' | 'signal'> = {},
+): Promise<DiscoveredOwnerRoster[]> {
+  const normOwner = normalizeHex(ownerPubkey)
+  if (!normOwner) return []
+  const transport = options.transport ?? createDefaultTransport(false)
   let ownerEvents: Event[] = []
   try {
     ownerEvents = await transport.query(
-      { kinds: [KIND_NOSTR_IDENTITY_ROSTER_OP], authors: [ownerPubkey], limit: 50 },
-      signal,
+      { kinds: [KIND_NOSTR_IDENTITY_ROSTER_OP], authors: [normOwner], limit: 50 },
+      options.signal,
     )
   } catch {
-    return null
+    return []
   }
   const candidateIds = new Set<NostrIdentityId>()
   for (const ev of ownerEvents) {
     try {
       const acc = parseNostrIdentityFacetAcceptanceEvent(ev)
-      if (acc.signer_pubkey === ownerPubkey && isNostrIdentityId(acc.content.profile_id)) {
+      if (acc.signer_pubkey === normOwner && isNostrIdentityId(acc.content.profile_id)) {
         candidateIds.add(acc.content.profile_id)
       }
       continue
@@ -594,7 +602,7 @@ async function discoverExistingOwnerRoster(
     }
     try {
       const op = parseNostrIdentityRosterOpEvent(ev)
-      if (op.signer_pubkey === ownerPubkey && isNostrIdentityId(op.content.profile_id)) {
+      if (op.signer_pubkey === normOwner && isNostrIdentityId(op.content.profile_id)) {
         candidateIds.add(op.content.profile_id)
       }
     } catch {
@@ -602,19 +610,13 @@ async function discoverExistingOwnerRoster(
     }
   }
 
-  let best: {
-    profileId: NostrIdentityId
-    rosterOps: SignedNostrIdentityRosterOp[]
-    projection: NostrIdentityRosterProjection
-    latestTs: number
-  } | null = null
-
+  const found: Array<DiscoveredOwnerRoster & { latestTs: number }> = []
   for (const profileId of candidateIds) {
     let profileEvents: Event[] = []
     try {
       profileEvents = await transport.query(
         { kinds: [KIND_NOSTR_IDENTITY_ROSTER_OP], '#i': [profileId], limit: 256 },
-        signal,
+        options.signal,
       )
     } catch {
       continue
@@ -622,16 +624,22 @@ async function discoverExistingOwnerRoster(
     const rosterOps = parseRosterOpsFromEvents(profileId, profileEvents)
     if (!rosterOps.length) continue
     const projection = projectNostrIdentityRoster(profileId, rosterOps)
-    // Skip zero-authority links (e.g. Iris Drive social_profile links) so we never
-    // interfere with an unrelated profile roster where ownerPubkey has no admin rights.
-    if (!ownerCanManageRoster(projection, ownerPubkey)) continue
+    if (!ownerCanManageRoster(projection, normOwner)) continue
     const latestTs = rosterOps[rosterOps.length - 1]?.content.created_at ?? 0
-    if (!best || latestTs > best.latestTs) {
-      best = { profileId, rosterOps, projection, latestTs }
-    }
+    found.push({ profileId, rosterOps, projection, latestTs })
   }
 
-  return best ? { profileId: best.profileId, rosterOps: best.rosterOps, projection: best.projection } : null
+  found.sort((a, b) => b.latestTs - a.latestTs)
+  return found.map(({ profileId, rosterOps, projection }) => ({ profileId, rosterOps, projection }))
+}
+
+async function discoverExistingOwnerRoster(
+  ownerPubkey: string,
+  transport: DeviceKeyRelayTransport,
+  signal?: AbortSignal,
+): Promise<DiscoveredOwnerRoster | null> {
+  const all = await discoverAllOwnerRosters(ownerPubkey, { transport, signal })
+  return all[0] ?? null
 }
 
 /**

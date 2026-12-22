@@ -3428,6 +3428,9 @@
 
   let saveTimer: ReturnType<typeof setTimeout> | undefined
   let lastSavedAt = 0
+  let lastBgCloudSyncAt = 0
+  let bgCloudSyncInFlight = false
+  const bgCloudKnownHashes = new Set<string>()
   async function saveProgress(forceRemote = false) {
     if (pendingRestore) return
     lastSavedAt = performance.now()
@@ -3448,6 +3451,36 @@
           title: bundle.spec.title,
           saveFormat: bundle.spec.saveFormat,
         })
+      }
+      // If this browser already has an enrolled Device Key (zero prompts, zero relay wait),
+      // silently push private Merkle diffs in the background so other browsers see updates.
+      const existingDevice = pubkey ? loadDeviceKeySession(pubkey) : null
+      if (
+        existingDevice &&
+        !bgCloudSyncInFlight &&
+        (forceRemote || performance.now() - lastBgCloudSyncAt >= 15_000) &&
+        ((useTree && worldTreeSession) || (data && data.byteLength > 0))
+      ) {
+        bgCloudSyncInFlight = true
+        lastBgCloudSyncAt = performance.now()
+        const treeRef = useTree ? worldTreeSession : undefined
+        const coreCopy = data ? data.slice() : undefined
+        void (treeRef
+          ? hashtreeSaves.pushWorldTreeWithDeviceKey(slot, treeRef, coreCopy, existingDevice, {
+              knownHashes: bgCloudKnownHashes,
+              title: bundle.spec.title,
+              saveFormat: bundle.spec.saveFormat,
+            })
+          : hashtreeSaves.pushWithDeviceKey(slot, coreCopy!, existingDevice, {
+              knownHashes: bgCloudKnownHashes,
+              title: bundle.spec.title,
+              saveFormat: bundle.spec.saveFormat,
+            })
+        )
+          .catch(() => {})
+          .finally(() => {
+            bgCloudSyncInFlight = false
+          })
       }
     }
   }

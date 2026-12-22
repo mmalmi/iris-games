@@ -465,4 +465,72 @@ describe('cross-fork saveFormat validation, Allow grants, and zero-copy Hashtree
     dismissDatadirSuggestion(forkSlot, upstreamSlot, prefs, viewer)
     assert.equal(isDatadirSuggestionDismissed(forkSlot, upstreamSlot, prefs, viewer), true)
   })
+
+  it('reconciles private World Tree saves across two browsers that enrolled offline independently', async () => {
+    resetDeviceKeyMemoryForTest()
+    const owner = createCountingIdentitySigner()
+    const sharedRemote = new MemoryStore()
+    const relayA = new MemoryRelayTransport()
+    const relayB = new MemoryRelayTransport()
+    const storageA = memoryStorage()
+    const storageB = memoryStorage()
+
+    // Browser A and Browser B enroll completely offline without seeing each other's rosters!
+    const devA = await ensureDeviceKeySession(owner.signer, { storage: storageA, transport: relayA, label: 'Browser A' })
+    resetDeviceKeyMemoryForTest()
+    const devB = await ensureDeviceKeySession(owner.signer, { storage: storageB, transport: relayB, label: 'Browser B' })
+    assert.notEqual(devA.profileId, devB.profileId)
+
+    // Each browser writes a different private solar system file into the same slot.
+    const slot = 'iris-worlds/slot-offline-reconcile'
+    const savesA = new HashtreeSaveStorage(new MemoryStore())
+    const treeA = new WorldTreeSession(savesA.local)
+    const sysABytes = new TextEncoder().encode('PRIVATE_SYSTEM_FROM_BROWSER_A')
+    await treeA.writeChunk('private/systems/sys-a.iwld', 0, sysABytes.byteLength, sysABytes)
+    await savesA.pushWorldTreeWithDeviceKey(slot, treeA, new Uint8Array([1, 2, 3]), devA, {
+      remote: sharedRemote,
+      transport: relayA,
+      storage: storageA,
+    })
+
+    const savesB = new HashtreeSaveStorage(new MemoryStore())
+    const treeB = new WorldTreeSession(savesB.local)
+    const sysBBytes = new TextEncoder().encode('PRIVATE_SYSTEM_FROM_BROWSER_B')
+    await treeB.writeChunk('private/systems/sys-b.iwld', 0, sysBBytes.byteLength, sysBBytes)
+    await savesB.pushWorldTreeWithDeviceKey(slot, treeB, new Uint8Array([4, 5, 6]), devB, {
+      remote: sharedRemote,
+      transport: relayB,
+      storage: storageB,
+    })
+
+    // Later both relays / P2P gossip sync all events together.
+    const unifiedRelay = new MemoryRelayTransport()
+    await unifiedRelay.publish([...relayA.events.values(), ...relayB.events.values()])
+
+    // Browser B pulls and merges BOTH private solar systems seamlessly!
+    const pulled = await savesB.pullWithDeviceKey(slot, devB, AbortSignal.timeout(5000), {
+      remote: sharedRemote,
+      transport: unifiedRelay,
+      storage: storageB,
+      legacySigner: {
+        pubkey: owner.pubkey,
+        signEvent: owner.signer.signEvent,
+        nip44Encrypt: owner.signer.nip44Encrypt!,
+        nip44Decrypt: owner.signer.nip44Decrypt!,
+      },
+    })
+    assert.ok(pulled)
+    assert.equal(pulled.mergedDevices, 2)
+    await pulled.commit()
+
+    const mergedTree = new WorldTreeSession(savesB.local)
+    await mergedTree.attachRoot(pulled.cid, sharedRemote)
+    const list = await mergedTree.list('private/systems', 0, 10)
+    assert.deepEqual(
+      list.entries.map((e) => e.path),
+      ['private/systems/sys-a.iwld', 'private/systems/sys-b.iwld'],
+    )
+    const readA = await mergedTree.read('private/systems/sys-a.iwld', 0, 1024)
+    assert.equal(new TextDecoder().decode(readA!.data), 'PRIVATE_SYSTEM_FROM_BROWSER_A')
+  })
 })

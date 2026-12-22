@@ -47,6 +47,7 @@ import {
   collectDeviceSyncKeys,
   createDeviceAppSigner,
   decryptWithSyncKey,
+  discoverAllOwnerRosters,
   encryptWithSyncKey,
   recordDeviceSlotObservations,
   refreshDeviceKeyRoster,
@@ -859,8 +860,46 @@ export class HashtreeSaveStorage {
       throw Error('This browser sync key was revoked. Sign in again to reconnect.')
     }
     const activeSession = refreshed.session
+    const allowedProfileIds = new Set<string>([activeSession.profileId])
     const authorizedWriters = new Set(refreshed.activeAppKeys)
     authorizedWriters.add(activeSession.appKeyPubkey)
+    const syncKeys = [...collectDeviceSyncKeys(activeSession)]
+    const seenSyncKeys = new Set(syncKeys)
+
+    // Also reconcile any sibling rosters managed by the same ownerPubkey (e.g., if a
+    // second browser enrolled offline before receiving the first browser's kind-7368 roster).
+    try {
+      const allRosters = await discoverAllOwnerRosters(activeSession.ownerPubkey, {
+        transport: options.transport,
+        signal,
+      })
+      for (const roster of allRosters) {
+        if (roster.profileId === activeSession.profileId) continue
+        allowedProfileIds.add(roster.profileId)
+        for (const facet of Object.values(roster.projection.active_facets)) {
+          if (facet.purposes?.includes('app_key')) authorizedWriters.add(facet.pubkey)
+        }
+        if (options.legacySigner?.nip44Decrypt) {
+          const epochs = Object.values(roster.projection.secret_epochs).sort((a, b) => b.epoch - a.epoch)
+          for (const ep of epochs) {
+            const wrapped = ep.wrapped_secrets[activeSession.ownerPubkey]
+            if (!wrapped) continue
+            try {
+              const plain = await options.legacySigner.nip44Decrypt(ep.signed_by_pubkey, wrapped)
+              const norm = plain.trim().toLowerCase()
+              if (/^[0-9a-f]{64}$/.test(norm) && !seenSyncKeys.has(norm)) {
+                seenSyncKeys.add(norm)
+                syncKeys.push(norm)
+              }
+            } catch {
+              /* Ignore unreadable epoch. */
+            }
+          }
+        }
+      }
+    } catch {
+      /* Stay functional with the primary roster if sibling lookup fails. */
+    }
     const authors = Array.from(authorizedWriters).sort()
 
     const targetRemote =
@@ -901,11 +940,10 @@ export class HashtreeSaveStorage {
       }
     }
 
-    const syncKeys = collectDeviceSyncKeys(activeSession)
     const latestByWriter = new Map<string, DeviceSaveHead>()
     for (const ev of events) {
       if (!authorizedWriters.has(ev.pubkey)) continue
-      const parsed = decryptDeviceSavePointer(ev, syncKeys, activeSession.profileId, slot)
+      const parsed = decryptDeviceSavePointer(ev, syncKeys, allowedProfileIds, slot)
       if (!parsed) continue
       const prev = latestByWriter.get(ev.pubkey)
       if (
@@ -1069,7 +1107,7 @@ interface DeviceSaveHead {
 function decryptDeviceSavePointer(
   ev: Event,
   syncKeys: readonly string[],
-  expectedProfileId: string,
+  allowedProfileIds: ReadonlySet<string>,
   expectedSlot: string,
 ): DeviceSaveHead | undefined {
   for (const key of syncKeys) {
@@ -1079,7 +1117,8 @@ function decryptDeviceSavePointer(
       if (
         !parsed ||
         parsed.v !== 2 ||
-        parsed.profileId !== expectedProfileId ||
+        typeof parsed.profileId !== 'string' ||
+        !allowedProfileIds.has(parsed.profileId) ||
         parsed.slot !== expectedSlot ||
         typeof parsed.nhash !== 'string' ||
         parsed.app_key_pubkey !== ev.pubkey
