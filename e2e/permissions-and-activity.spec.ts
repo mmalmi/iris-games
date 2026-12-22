@@ -70,7 +70,8 @@ function buildIoTestWasm(): Uint8Array {
   // - When KeyW pressed (input.keysPressedLo at 256+24=280 bit 0): emit IO_OP_STORAGE_WRITE (reqId=2, op=4, len=256)
   // - Always emit a small HUD rect reflecting whether lazy read succeeded (green if mem[16004]==1 else gray)
   const stepCode: number[] = [
-    1, 1, 0x7f, // 1 i32 local ($n = local 1)
+    1, 2, 0x7f, // 2 i32 locals: local 1 = $n, local 2 = $ioPtr (initialized to 4096)
+    ...i32Const(4096), 0x21, 2,
     // $n = ++mem[16000]
     ...i32Const(16000),
     ...i32Const(16000), ...i32Load(0), ...i32Const(1), 0x6a,
@@ -90,32 +91,34 @@ function buildIoTestWasm(): Uint8Array {
     // On frame 1: request package-scoped lazy read for slot 1 (first lazyAsset when assets=[])
     0x20, 1, ...i32Const(1), 0x46,
     0x04, 0x40,
-      ...i32Const(4096), ...i32Const(1), ...i32Store(0), // reqId = 1
-      ...i32Const(4096), ...i32Const(2), ...i32Store(4), // op = 2 (IO_OP_PKG_READ), flags = 0
-      ...i32Const(4096), ...i32Const(12), ...i32Store(8), // len = 12
-      ...i32Const(4096), ...i32Const(1), ...i32Store(12), // slot = 1
-      ...i32Const(4096), ...i32Const(0), ...i32Store(16), // offset = 0
-      ...i32Const(4096), ...i32Const(4), ...i32Store(20), // readLen = 4
-      ...i32Const(64), ...i32Const(24), ...i32Store(120), // io_out_len = 24
+      0x20, 2, ...i32Const(1), ...i32Store(0), // reqId = 1
+      0x20, 2, ...i32Const(2), ...i32Store(4), // op = 2 (IO_OP_PKG_READ), flags = 0
+      0x20, 2, ...i32Const(12), ...i32Store(8), // len = 12
+      0x20, 2, ...i32Const(1), ...i32Store(12), // slot = 1
+      0x20, 2, ...i32Const(0), ...i32Store(16), // offset = 0
+      0x20, 2, ...i32Const(4), ...i32Store(20), // readLen = 4
+      0x20, 2, ...i32Const(24), 0x6a, 0x21, 2,
     0x0b,
-    // If KeyW pressed (mem[280] & 1): request IO_OP_STORAGE_WRITE (256 bytes)
+    // If KeyW pressed (mem[280] & 1): append IO_OP_STORAGE_WRITE (256 bytes)
     ...i32Const(280), ...i32Load(0), ...i32Const(1), 0x71,
     0x04, 0x40,
-      ...i32Const(4096), ...i32Const(2), ...i32Store(0), // reqId = 2
-      ...i32Const(4096), ...i32Const(4), ...i32Store(4), // op = 4 (IO_OP_STORAGE_WRITE)
-      ...i32Const(4096), ...i32Const(256), ...i32Store(8), // len = 256
-      ...i32Const(4096), ...i32Const(0x11223344), ...i32Store(12),
-      ...i32Const(64), ...i32Const(268), ...i32Store(120), // io_out_len = 12 + 256
+      0x20, 2, ...i32Const(2), ...i32Store(0), // reqId = 2
+      0x20, 2, ...i32Const(4), ...i32Store(4), // op = 4 (IO_OP_STORAGE_WRITE)
+      0x20, 2, ...i32Const(256), ...i32Store(8), // len = 256
+      0x20, 2, ...i32Const(0x11223344), ...i32Store(12),
+      0x20, 2, ...i32Const(268), 0x6a, 0x21, 2,
     0x0b,
-    // If KeyG pressed (mem[280] & 4096): request IO_OP_SOCIAL_GRAPH (page offset 0)
+    // If KeyG pressed (mem[280] & 4096): append IO_OP_SOCIAL_GRAPH (page offset 0)
     ...i32Const(280), ...i32Load(0), ...i32Const(4096), 0x71,
     0x04, 0x40,
-      ...i32Const(4096), ...i32Const(3), ...i32Store(0), // reqId = 3
-      ...i32Const(4096), ...i32Const(9), ...i32Store(4), // op = 9 (IO_OP_SOCIAL_GRAPH)
-      ...i32Const(4096), ...i32Const(4), ...i32Store(8), // len = 4
-      ...i32Const(4096), ...i32Const(0), ...i32Store(12), // offset = 0
-      ...i32Const(64), ...i32Const(16), ...i32Store(120), // io_out_len = 12 + 4
+      0x20, 2, ...i32Const(3), ...i32Store(0), // reqId = 3
+      0x20, 2, ...i32Const(9), ...i32Store(4), // op = 9 (IO_OP_SOCIAL_GRAPH)
+      0x20, 2, ...i32Const(4), ...i32Store(8), // len = 4
+      0x20, 2, ...i32Const(0), ...i32Store(12), // offset = 0
+      0x20, 2, ...i32Const(16), 0x6a, 0x21, 2,
     0x0b,
+    // header.io_out_len = $ioPtr - 4096
+    ...i32Const(64), 0x20, 2, ...i32Const(4096), 0x6b, ...i32Store(120),
     ...i32Const(1), // STEP_RENDER
     0x0b,
   ]
@@ -365,6 +368,11 @@ test('remembered permissions and extra storage persist across new versions of th
   await page.getByTestId('permission-remember').check()
   await page.getByTestId('permission-allow').click()
   await expect(prompt).toBeHidden()
+  // Confirm the v1.0.0 extra-storage write committed to IndexedDB before navigating away.
+  await page.keyboard.press('Shift+Tab')
+  await page.getByTestId('overlay-permissions').click()
+  await expect(page.getByTestId('perm-storage-usage')).toContainText('256 B')
+  await page.getByRole('button', { name: 'Close permissions' }).click()
 
   // Publish version 2.0.0 with a new package hash under the same npub/name.
   await publishUpdate('2.0.0', 66)
