@@ -15,6 +15,9 @@ export interface GameShaders {
   lights: boolean
   lampShadow: boolean
   temporal: boolean
+  giHalf: boolean
+  lampCull: boolean
+  cutoutSolid: boolean
 }
 
 // Only the fixed, read-only rendering ABI is available. WebGPU validates
@@ -46,6 +49,9 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       lights: config.lights === true,
       lampShadow: config.lampShadow === true,
       temporal: config.temporal === true,
+      giHalf: config.giHalf === true,
+      lampCull: config.lampCull === true,
+      cutoutSolid: config.cutoutSolid === true,
     }
   } catch {
     // A bad optional renderer must never prevent standard play.

@@ -77,6 +77,7 @@ struct Item {
     bone_base: u32,
     shadow_kind: u8,
     spot: bool,
+    lamp: bool,
     skinned: bool,
 }
 
@@ -319,6 +320,9 @@ pub(super) struct Studio {
     draws_raw: Vec<u32>,
     shadow_clear: bool,
     spot_clear: bool,
+    spot_frame: u32,
+    last_spot_count: usize,
+    last_spot_eye: [f32; 3],
     lamp_clear: bool,
     mirror_clear: bool,
     prev_vp: [f32; 16],
@@ -327,6 +331,7 @@ pub(super) struct Studio {
     hist_valid: bool,
     frame_num: u32,
     world_list: Vec<Item>,
+    world_cutout_list: Vec<Item>,
     field_list: Vec<Item>,
     sky_list: Vec<Item>,
     mirror_list: Vec<Item>,
@@ -336,6 +341,7 @@ pub(super) struct Studio {
     shadow_list: Vec<Item>,
     cutout_list: Vec<Item>,
     spot_list: Vec<Item>,
+    lamp_list: Vec<Item>,
 }
 
 impl Studio {
@@ -493,6 +499,9 @@ impl Studio {
             draws_raw: vec![0u32; draw_cap * 24],
             shadow_clear: false,
             spot_clear: false,
+            spot_frame: 0,
+            last_spot_count: usize::MAX,
+            last_spot_eye: [0.0; 3],
             lamp_clear: false,
             mirror_clear: false,
             prev_vp: [0.0; 16],
@@ -501,6 +510,7 @@ impl Studio {
             hist_valid: false,
             frame_num: 0,
             world_list: Vec::new(),
+            world_cutout_list: Vec::new(),
             field_list: Vec::new(),
             sky_list: Vec::new(),
             mirror_list: Vec::new(),
@@ -510,6 +520,7 @@ impl Studio {
             shadow_list: Vec::new(),
             cutout_list: Vec::new(),
             spot_list: Vec::new(),
+            lamp_list: Vec::new(),
         }
     }
 
@@ -737,7 +748,7 @@ impl Studio {
                 })
             }
         };
-        let (hist, resolve_groups, light_groups, final_groups) =
+        let (gi_view, gi_groups, hist, resolve_groups, light_groups, final_groups) =
             if let (Some(res_layout), Some(tbuf)) = (&self.pipes.resolve_layout, &self.temporal_buffer) {
                 let h0_tex = tex2d(device, w, h, HDR, 1);
                 let h1_tex = tex2d(device, w, h, HDR, 1);
@@ -745,7 +756,7 @@ impl Studio {
                 let h1 = h1_tex.create_view(&Default::default());
                 textures.push(h0_tex);
                 textures.push(h1_tex);
-                let make_resolve = |prev: &gpu::TextureView| {
+                let make_group = |layout: &gpu::BindGroupLayout, prev: &gpu::TextureView, gi_opt: Option<&gpu::TextureView>| {
                     let mut entries = vec![
                         gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(&color) },
                         gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
@@ -760,20 +771,35 @@ impl Studio {
                     entries.push(gpu::BindGroupEntry { binding: 6, resource: gpu::BindingResource::TextureView(prev) });
                     entries.push(gpu::BindGroupEntry { binding: 7, resource: gpu::BindingResource::TextureView(&z) });
                     entries.push(gpu::BindGroupEntry { binding: 8, resource: tbuf.as_entire_binding() });
+                    if let Some(gv) = gi_opt {
+                        entries.push(gpu::BindGroupEntry { binding: 9, resource: gpu::BindingResource::TextureView(gv) });
+                    }
                     device.create_bind_group(&gpu::BindGroupDescriptor {
                         label: None,
-                        layout: res_layout,
+                        layout,
                         entries: &entries,
                     })
                 };
-                let rg = [make_resolve(&h1), make_resolve(&h0)];
+                let (gv, gg, rg) = if let Some(gi_layout) = &self.pipes.gi_layout {
+                    let gi_tex = tex2d(device, half_w, half_h, HDR, 1);
+                    let gv = gi_tex.create_view(&Default::default());
+                    textures.push(gi_tex);
+                    let gg = [make_group(gi_layout, &h1, None), make_group(gi_layout, &h0, None)];
+                    let rg = [make_group(res_layout, &h1, Some(&gv)), make_group(res_layout, &h0, Some(&gv))];
+                    (Some(gv), Some(gg), rg)
+                } else {
+                    let rg = [make_group(res_layout, &h1, None), make_group(res_layout, &h0, None)];
+                    (None, None, rg)
+                };
                 let lg = [make_light_group(&h0), make_light_group(&h1)];
                 let fg = [make_final_group(&h0), make_final_group(&h1)];
                 self.hist_idx = 0;
                 self.hist_valid = false;
-                (Some([h0, h1]), Some(rg), lg, fg)
+                (gv, gg, Some([h0, h1]), Some(rg), lg, fg)
             } else {
                 (
+                    None,
+                    None,
                     None,
                     None,
                     [make_light_group(&color), make_light_group(&color)],
@@ -794,12 +820,14 @@ impl Studio {
             mirror_z,
             glow,
             radiance_mip0,
+            gi_view,
             hist,
             refl_steps,
             blur_steps,
             radiance_steps,
             light_groups,
             radiance_group,
+            gi_groups,
             resolve_groups,
             final_groups,
             world,
@@ -828,6 +856,7 @@ impl Studio {
         self.ensure_draw_capacity(device, &white.view, frame.draws.len());
 
         self.world_list.clear();
+        self.world_cutout_list.clear();
         self.field_list.clear();
         self.sky_list.clear();
         self.mirror_list.clear();
@@ -837,9 +866,11 @@ impl Studio {
         self.shadow_list.clear();
         self.cutout_list.clear();
         self.spot_list.clear();
+        self.lamp_list.clear();
 
         let mut elements = 0u64;
         let mut world_unsorted = false;
+        let mut world_cutout_unsorted = false;
         let mut mirror_unsorted = false;
         for (src, d) in frame.draws.iter().enumerate() {
             let id = d[0];
@@ -902,6 +933,7 @@ impl Studio {
                 bone_base: if skinned { flags >> 16 } else { 0 },
                 shadow_kind,
                 spot: flags & 8192 != 0,
+                lamp: flags & 32768 != 0,
                 skinned,
             };
             if overlay {
@@ -924,6 +956,13 @@ impl Studio {
                     return None;
                 }
                 self.field_list.push(item);
+            } else if self.pipes.solid_cutout.is_some()
+                && (flags & DRAW_ALPHA_CUTOUT != 0 || mesh.flags & MESH_ALPHA_CUTOUT != 0)
+            {
+                if self.world_cutout_list.last().is_some_and(|prev| prev.key > key) {
+                    world_cutout_unsorted = true;
+                }
+                self.world_cutout_list.push(item);
             } else {
                 if self.world_list.last().is_some_and(|prev| prev.key > key) {
                     world_unsorted = true;
@@ -934,6 +973,9 @@ impl Studio {
         if world_unsorted {
             self.world_list.sort_by_key(|it| it.key);
         }
+        if world_cutout_unsorted {
+            self.world_cutout_list.sort_by_key(|it| it.key);
+        }
         if mirror_unsorted {
             self.mirror_list.sort_by_key(|it| it.key);
         }
@@ -942,6 +984,7 @@ impl Studio {
         let mut prev_pair = (u32::MAX, u32::MAX);
         for list in [
             &self.world_list,
+            &self.world_cutout_list,
             &self.mirror_list,
             &self.field_list,
             &self.sky_list,
@@ -980,6 +1023,7 @@ impl Studio {
         let shadow_list = &mut self.shadow_list;
         let cutout_list = &mut self.cutout_list;
         let spot_list = &mut self.spot_list;
+        let lamp_list = &mut self.lamp_list;
         let mut pack = |list: &mut Vec<Item>| {
             for item in list.iter_mut() {
                 let d = &frame.draws[item.src];
@@ -1004,9 +1048,13 @@ impl Studio {
                 if item.spot {
                     spot_list.push(*item);
                 }
+                if item.lamp {
+                    lamp_list.push(*item);
+                }
             }
         };
         pack(&mut self.world_list);
+        pack(&mut self.world_cutout_list);
         pack(&mut self.mirror_list);
         pack(&mut self.field_list);
         pack(&mut self.sky_list);
@@ -1138,26 +1186,44 @@ impl Studio {
         if let Some(spot) = &self.pipes.spot
             && (!self.spot_list.is_empty() || !self.spot_clear)
         {
-            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
-                label: Some("Studio spot"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(depth_att(&self.lamp_shadow_view, gpu::StoreOp::Store)),
-                ..Default::default()
-            });
-            ctx.batch(&mut pass, spot, &self.depth_group, self.pipes.skin_spot.as_ref(), self.skin_depth_group.as_ref(), &self.spot_list, false, false);
-            self.spot_clear = self.spot_list.is_empty();
+            let eye = [
+                f32::from_bits(frame.scene[16]),
+                f32::from_bits(frame.scene[17]),
+                f32::from_bits(frame.scene[18]),
+            ];
+            let sdx = eye[0] - self.last_spot_eye[0];
+            let sdy = eye[1] - self.last_spot_eye[1];
+            let sdz = eye[2] - self.last_spot_eye[2];
+            let need_spot = !self.spot_clear
+                || self.spot_list.len() != self.last_spot_count
+                || (sdx * sdx + sdy * sdy + sdz * sdz) > 9.0
+                || (self.spot_frame & 1) == 0;
+            self.spot_frame = self.spot_frame.wrapping_add(1);
+            if need_spot {
+                let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                    label: Some("Studio spot"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(depth_att(&self.lamp_shadow_view, gpu::StoreOp::Store)),
+                    ..Default::default()
+                });
+                ctx.batch(&mut pass, spot, &self.depth_group, self.pipes.skin_spot.as_ref(), self.skin_depth_group.as_ref(), &self.spot_list, false, false);
+                self.spot_clear = self.spot_list.is_empty();
+                self.last_spot_count = self.spot_list.len();
+                self.last_spot_eye = eye;
+            }
         }
-        if let Some(lamp) = &self.pipes.lamp_depth
-            && (!self.shadow_list.is_empty() || !self.lamp_clear)
-        {
-            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
-                label: Some("Studio lamp shadow"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(depth_att(&self.spot_lamp_view, gpu::StoreOp::Store)),
-                ..Default::default()
-            });
-            ctx.batch(&mut pass, lamp, &self.depth_group, self.pipes.skin_lamp_depth.as_ref(), self.skin_depth_group.as_ref(), &self.shadow_list, false, false);
-            self.lamp_clear = self.shadow_list.is_empty();
+        if let Some(lamp) = &self.pipes.lamp_depth {
+            let lamp_items = if self.shaders.lamp_cull { &self.lamp_list } else { &self.shadow_list };
+            if !lamp_items.is_empty() || !self.lamp_clear {
+                let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                    label: Some("Studio lamp shadow"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(depth_att(&self.spot_lamp_view, gpu::StoreOp::Store)),
+                    ..Default::default()
+                });
+                ctx.batch(&mut pass, lamp, &self.depth_group, self.pipes.skin_lamp_depth.as_ref(), self.skin_depth_group.as_ref(), lamp_items, false, false);
+                self.lamp_clear = lamp_items.is_empty();
+            }
         }
         if let Some(mirror_solid) = &self.pipes.mirror_solid {
             let has_mirror = !self.mirror_list.is_empty() || !self.mirror_sky_list.is_empty();
@@ -1202,6 +1268,11 @@ impl Studio {
             });
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.02, 1.0);
             ctx.batch(&mut pass, &self.pipes.solid, &targets.world, self.pipes.skin_solid.as_ref(), Some(&targets.world), &self.world_list, true, false);
+            if let Some(solid_cutout) = &self.pipes.solid_cutout
+                && !self.world_cutout_list.is_empty()
+            {
+                ctx.batch(&mut pass, solid_cutout, &targets.world, self.pipes.skin_solid_cutout.as_ref(), Some(&targets.world), &self.world_cutout_list, true, false);
+            }
             if let Some(field) = &self.pipes.field {
                 ctx.batch(&mut pass, field, &targets.world, None, None, &self.field_list, true, true);
             }
@@ -1222,6 +1293,11 @@ impl Studio {
             (&self.pipes.resolve, &targets.hist, &targets.resolve_groups)
         {
             let idx = self.hist_idx;
+            if let (Some(gi_pipe), Some(gi_view), Some(gi_groups)) =
+                (&self.pipes.gi_pipe, &targets.gi_view, &targets.gi_groups)
+            {
+                screen(encoder, gi_pipe, gi_view, &gi_groups[idx]);
+            }
             screen(encoder, resolve_pipe, &hist[idx], &resolve_groups[idx]);
             self.hist_idx = idx ^ 1;
             idx

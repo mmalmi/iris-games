@@ -86,6 +86,7 @@ const makeItem = () => ({
   boneBase: 0,
   shadowKind: 0,
   spot: false,
+  lamp: false,
   skinned: false,
 })
 
@@ -105,6 +106,8 @@ export class Studio {
     this.targets = []
     this.w = 0
     this.h = 0
+    this.dispW = 0
+    this.dispH = 0
     this.smooth = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear' })
     this.isoRepeat = device.createSampler({
       magFilter: 'linear',
@@ -157,6 +160,9 @@ export class Studio {
     this.lastUniformLen = 0
     this.shadowClear = false
     this.spotClear = false
+    this.spotFrame = 0
+    this.lastSpotCount = -1
+    this.lastSpotEye = new Float32Array(3)
     this.lampClear = false
     this.mirrorClear = false
     if (shaders.temporal) {
@@ -175,6 +181,7 @@ export class Studio {
     // Reusable scratch pools to keep render() allocation-free.
     this.pool = Array.from({ length: this.drawCap }, makeItem)
     this.worldList = []
+    this.worldCutoutList = []
     this.fieldList = []
     this.skyList = []
     this.mirrorList = []
@@ -184,6 +191,7 @@ export class Studio {
     this.shadowList = []
     this.cutoutList = []
     this.spotList = []
+    this.lampList = []
     this.lastDraws = 0
     this.lastDrawCalls = 0
     this.build()
@@ -229,7 +237,7 @@ export class Studio {
 
   build() {
     const d = this.device
-    const { world, lens, skinning, auxTexture, gbuffer, postScene, lights, lampShadow, temporal } = this.shaders
+    const { world, lens, skinning, auxTexture, gbuffer, postScene, lights, lampShadow, temporal, giHalf } = this.shaders
     const module = d.createShaderModule({ code: world })
     const post = d.createShaderModule({ code: lens })
     const staticBuffers = [
@@ -338,6 +346,14 @@ export class Studio {
       fragment: { module, entryPoint: 'fragment', targets: solidTargets },
       depthStencil,
     })
+    this.solidCutout =
+      this.shaders.cutoutSolid &&
+      d.createRenderPipeline({
+        layout,
+        vertex,
+        fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
+        depthStencil,
+      })
     this.field =
       this.shaders.field &&
       d.createRenderPipeline({
@@ -414,6 +430,14 @@ export class Studio {
         fragment: { module, entryPoint: 'fragment', targets: solidTargets },
         depthStencil,
       })
+      this.skinSolidCutout =
+        this.shaders.cutoutSolid &&
+        d.createRenderPipeline({
+          layout,
+          vertex: skinVertex,
+          fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
+          depthStencil,
+        })
       this.skinMirror =
         this.shaders.reflection &&
         d.createRenderPipeline({
@@ -441,7 +465,7 @@ export class Studio {
     this.tentLight = fullscreen('tent', this.hdrRgb)
     this.bright = fullscreen('bright', this.hdrRgb)
     if (temporal) {
-      this.resolveLayout = groupLayout([
+      const baseResolveEntries = [
         { binding: 0, texture: {} },
         { binding: 1, sampler: {} },
         ...(postScene ? [{ binding: 3, buffer: {} }] : []),
@@ -449,13 +473,28 @@ export class Studio {
         { binding: 6, texture: {} },
         { binding: 7, texture: { sampleType: 'depth' } },
         { binding: 8, buffer: {} },
-      ])
+      ]
+      if (giHalf) {
+        this.giLayout = groupLayout(baseResolveEntries)
+        this.giPipe = d.createRenderPipeline({
+          layout: d.createPipelineLayout({ bindGroupLayouts: [this.giLayout] }),
+          vertex: { module: post, entryPoint: 'screen' },
+          fragment: { module: post, entryPoint: 'gi', targets: [{ format: hdr }] },
+        })
+        this.resolveLayout = groupLayout([...baseResolveEntries, { binding: 9, texture: {} }])
+      } else {
+        this.giLayout = null
+        this.giPipe = null
+        this.resolveLayout = groupLayout(baseResolveEntries)
+      }
       this.resolve = d.createRenderPipeline({
         layout: d.createPipelineLayout({ bindGroupLayouts: [this.resolveLayout] }),
         vertex: { module: post, entryPoint: 'screen' },
         fragment: { module: post, entryPoint: 'resolve', targets: [{ format: hdr }] },
       })
     } else {
+      this.giLayout = null
+      this.giPipe = null
       this.resolveLayout = null
       this.resolve = null
     }
@@ -704,10 +743,14 @@ export class Studio {
     pass.end()
   }
 
-  resize(w, h) {
+  resize(w, h, dispW = w, dispH = h) {
+    if (dispW !== this.dispW || dispH !== this.dispH) {
+      this.dispW = this.canvas.width = dispW
+      this.dispH = this.canvas.height = dispH
+    }
     if (w === this.w && h === this.h) return
-    this.w = this.canvas.width = w
-    this.h = this.canvas.height = h
+    this.w = w
+    this.h = h
     for (const tex of this.targets) tex.destroy()
     const halfW = Math.max(1, w >> 1)
     const halfH = Math.max(1, h >> 1)
@@ -775,17 +818,36 @@ export class Studio {
       const v0 = h0.createView()
       const v1 = h1.createView()
       this.resolvePassDescs = [{ colorAttachments: [colorTarget(v0)] }, { colorAttachments: [colorTarget(v1)] }]
-      const makeResolveGroup = (prevView) =>
-        this.groupExplicit(this.resolveLayout, [
-          [0, this.color],
-          [1, this.smooth],
-          ...(this.shaders.postScene ? [[3, { buffer: this.sceneBuffer }]] : []),
-          ...(this.shaders.gbuffer ? [[4, this.gbuf], [5, radianceFull]] : []),
-          [6, prevView],
-          [7, this.z],
-          [8, { buffer: this.temporalBuffer }],
-        ])
-      this.resolveGroups = [makeResolveGroup(v1), makeResolveGroup(v0)]
+      const baseEntries = (prevView) => [
+        [0, this.color],
+        [1, this.smooth],
+        ...(this.shaders.postScene ? [[3, { buffer: this.sceneBuffer }]] : []),
+        ...(this.shaders.gbuffer ? [[4, this.gbuf], [5, radianceFull]] : []),
+        [6, prevView],
+        [7, this.z],
+        [8, { buffer: this.temporalBuffer }],
+      ]
+      if (this.giPipe) {
+        const giTex = this.texture(halfW, halfH, hdr)
+        targets.push(giTex)
+        const giView = giTex.createView()
+        this.giPassDesc = { colorAttachments: [colorTarget(giView)] }
+        this.giGroups = [
+          this.groupExplicit(this.giLayout, baseEntries(v1)),
+          this.groupExplicit(this.giLayout, baseEntries(v0)),
+        ]
+        this.resolveGroups = [
+          this.groupExplicit(this.resolveLayout, [...baseEntries(v1), [9, giView]]),
+          this.groupExplicit(this.resolveLayout, [...baseEntries(v0), [9, giView]]),
+        ]
+      } else {
+        this.giPassDesc = null
+        this.giGroups = null
+        this.resolveGroups = [
+          this.groupExplicit(this.resolveLayout, baseEntries(v1)),
+          this.groupExplicit(this.resolveLayout, baseEntries(v0)),
+        ]
+      }
       this.lightGroups = [
         this.group(this.bright, 0, v0, this.smooth),
         this.group(this.bright, 0, v1, this.smooth),
@@ -794,6 +856,8 @@ export class Studio {
       this.histIdx = 0
       this.histValid = false
     } else {
+      this.giPassDesc = null
+      this.giGroups = null
       this.resolvePassDescs = null
       this.resolveGroups = null
       this.lightGroup = this.group(this.bright, 0, this.color, this.smooth)
@@ -883,6 +947,7 @@ export class Studio {
     const shadows = this.shadowList
     const cutouts = this.cutoutList
     const spotShadows = this.spotList
+    const lampShadows = this.lampList
     for (let i = 0; i < list.length; i++) {
       const item = list[i]
       const index = item.src * 20
@@ -901,6 +966,7 @@ export class Studio {
       if (item.shadowKind === 1) shadows.push(item)
       else if (item.shadowKind === 2) cutouts.push(item)
       if (item.spot) spotShadows.push(item)
+      if (item.lamp) lampShadows.push(item)
     }
     return slot
   }
@@ -911,6 +977,7 @@ export class Studio {
     const u = new Uint32Array(buffer, 0, count * 20)
     const f = new Float32Array(buffer, 0, count * 20)
     const world = this.worldList
+    const worldCutout = this.worldCutoutList
     const fields = this.fieldList
     const sky = this.skyList
     const mirror = this.mirrorList
@@ -920,7 +987,9 @@ export class Studio {
     const shadows = this.shadowList
     const cutouts = this.cutoutList
     const spotShadows = this.spotList
+    const lampShadows = this.lampList
     world.length =
+      worldCutout.length =
       fields.length =
       sky.length =
       mirror.length =
@@ -930,10 +999,12 @@ export class Studio {
       shadows.length =
       cutouts.length =
       spotShadows.length =
+      lampShadows.length =
         0
     const pool = this.pool
     let elements = 0
     let worldUnsorted = false
+    let worldCutoutUnsorted = false
     let mirrorUnsorted = false
     for (let k = 0; k < count; k++) {
       const index = k * 20
@@ -979,6 +1050,7 @@ export class Studio {
       item.boneBase = skinned ? (flags >>> 16) & 0xffff : 0
       item.shadowKind = shadowKind
       item.spot = (flags & 8192) !== 0
+      item.lamp = (flags & 32768) !== 0
       item.skinned = skinned
       if (overlay) overlays.push(item)
       else if (alpha) mist.push(item)
@@ -992,16 +1064,21 @@ export class Studio {
       else if (flags & 16384) {
         if (!this.field || fields.length >= 8) return false
         fields.push(item)
+      } else if (this.solidCutout && ((flags & DRAW_ALPHA_CUTOUT) !== 0 || (mesh.flags & MESH_ALPHA_CUTOUT) !== 0)) {
+        if (worldCutout.length && worldCutout[worldCutout.length - 1].key > key) worldCutoutUnsorted = true
+        worldCutout.push(item)
       } else {
         if (world.length && world[world.length - 1].key > key) worldUnsorted = true
         world.push(item)
       }
     }
     if (worldUnsorted) world.sort(byKey)
+    if (worldCutoutUnsorted) worldCutout.sort(byKey)
     if (mirrorUnsorted) mirror.sort(byKey)
 
     let slot = 0
     slot = this.packList(world, u, f, slot)
+    slot = this.packList(worldCutout, u, f, slot)
     slot = this.packList(mirror, u, f, slot)
     slot = this.packList(fields, u, f, slot)
     slot = this.packList(sky, u, f, slot)
@@ -1011,7 +1088,12 @@ export class Studio {
     for (let k = count; k < this.lastDraws; k++) pool[k].mesh = null
 
     this.scale.updateSize(performance.now(), w, h)
-    this.resize(this.scale.outW, this.scale.outH)
+    // Keep presentation swapchain crisp (up to 2560x1440) even when dynamic 3D scale drops,
+    // so lens CAS upscales cleanly instead of letting the browser bilinear-blur low-res frames.
+    const dispFit = Math.min(1, Math.sqrt((2560 * 1440) / Math.max(1, w * h)))
+    const dispW = Math.max(this.scale.outW, Math.round(w * dispFit))
+    const dispH = Math.max(this.scale.outH, Math.round(h * dispFit))
+    this.resize(this.scale.outW, this.scale.outH, dispW, dispH)
     this.globals.set(scene.viewProj)
     if (this.shaders.temporal) {
       const ph = this.frameNum & 7
@@ -1098,25 +1180,43 @@ export class Studio {
       this.shadowClear = shadows.length === 0 && cutouts.length === 0
     }
     if (this.spot && (spotShadows.length || !this.spotClear)) {
-      const pass = encoder.beginRenderPass(this.spotPassDesc)
-      this.batch(pass, this.spot, this.spotGroup, spotShadows, false, fallbackGroup, this.skinSpot, this.skinDepthGroup)
-      pass.end()
-      this.spotClear = spotShadows.length === 0
+      const sdx = scene.cameraPos[0] - this.lastSpotEye[0]
+      const sdy = scene.cameraPos[1] - this.lastSpotEye[1]
+      const sdz = scene.cameraPos[2] - this.lastSpotEye[2]
+      const needSpot =
+        !this.spotClear ||
+        spotShadows.length !== this.lastSpotCount ||
+        sdx * sdx + sdy * sdy + sdz * sdz > 9 ||
+        (this.spotFrame & 1) === 0
+      this.spotFrame = (this.spotFrame + 1) & 0x3fffffff
+      if (needSpot) {
+        const pass = encoder.beginRenderPass(this.spotPassDesc)
+        this.batch(pass, this.spot, this.spotGroup, spotShadows, false, fallbackGroup, this.skinSpot, this.skinDepthGroup)
+        pass.end()
+        this.spotClear = spotShadows.length === 0
+        this.lastSpotCount = spotShadows.length
+        this.lastSpotEye[0] = scene.cameraPos[0]
+        this.lastSpotEye[1] = scene.cameraPos[1]
+        this.lastSpotEye[2] = scene.cameraPos[2]
+      }
     }
-    if (this.lampDepth && (shadows.length || !this.lampClear)) {
-      const pass = encoder.beginRenderPass(this.lampPassDesc)
-      this.batch(
-        pass,
-        this.lampDepth,
-        this.depthGroup,
-        shadows,
-        false,
-        fallbackGroup,
-        this.skinLampDepth,
-        this.skinDepthGroup,
-      )
-      pass.end()
-      this.lampClear = shadows.length === 0
+    if (this.lampDepth) {
+      const lampItems = this.shaders.lampCull ? lampShadows : shadows
+      if (lampItems.length || !this.lampClear) {
+        const pass = encoder.beginRenderPass(this.lampPassDesc)
+        this.batch(
+          pass,
+          this.lampDepth,
+          this.depthGroup,
+          lampItems,
+          false,
+          fallbackGroup,
+          this.skinLampDepth,
+          this.skinDepthGroup,
+        )
+        pass.end()
+        this.lampClear = lampItems.length === 0
+      }
     }
     if (this.mirrorSolid) {
       const hasMirror = mirror.length > 0 || mirrorSky.length > 0
@@ -1134,6 +1234,9 @@ export class Studio {
     // render pass without flushing and reloading full-resolution HDR color.
     pass.setViewport(0, 0, this.w, this.h, 0.02, 1)
     this.batch(pass, this.solid, this.world, world, true, fallbackGroup, this.skinSolid, this.world)
+    if (worldCutout.length) {
+      this.batch(pass, this.solidCutout, this.world, worldCutout, true, fallbackGroup, this.skinSolidCutout, this.world)
+    }
     this.batch(pass, this.field, this.world, fields, true, fallbackGroup)
     this.batch(pass, this.skyPipe, this.world, sky, true, fallbackGroup)
     this.batch(pass, this.mist, this.world, mist, true, fallbackGroup, this.skinMist, this.world)
@@ -1148,6 +1251,9 @@ export class Studio {
     }
     if (this.resolve) {
       const cur = this.histIdx
+      if (this.giPipe) {
+        this.screenPass(encoder, this.giPipe, this.giPassDesc, this.giGroups[cur])
+      }
       this.screenPass(encoder, this.resolve, this.resolvePassDescs[cur], this.resolveGroups[cur])
       this.screenPass(encoder, this.bright, this.brightPassDesc, this.lightGroups[cur])
       this.downsample(encoder, this.blurSteps)

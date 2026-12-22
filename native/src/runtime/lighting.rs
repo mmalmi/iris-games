@@ -20,6 +20,9 @@ pub struct GameShaders {
     pub lights: bool,
     pub lamp_shadow: bool,
     pub temporal: bool,
+    pub gi_half: bool,
+    pub lamp_cull: bool,
+    pub cutout_solid: bool,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +52,12 @@ struct RawShaders {
     lamp_shadow: bool,
     #[serde(default)]
     temporal: bool,
+    #[serde(default)]
+    gi_half: bool,
+    #[serde(default)]
+    lamp_cull: bool,
+    #[serde(default)]
+    cutout_solid: bool,
 }
 
 fn strip_wgsl_comments(source: &str) -> String {
@@ -168,6 +177,9 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         lights: raw.lights,
         lamp_shadow: raw.lamp_shadow,
         temporal: raw.temporal,
+        gi_half: raw.gi_half,
+        lamp_cull: raw.lamp_cull,
+        cutout_solid: raw.cutout_solid,
     })
 }
 

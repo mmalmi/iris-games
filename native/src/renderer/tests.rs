@@ -225,6 +225,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights: false,
         lamp_shadow: false,
         temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
     }));
     assert!(graphics.studio.is_some(), "native Studio should compile valid WGSL on Metal");
 
@@ -384,6 +387,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights: true,
         lamp_shadow: false,
         temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -543,7 +549,7 @@ struct F { @builtin(position) clip: vec4f }
         lens: lens_post_only.into(),
         reflection: false, local_shadow: false, cutout_shadow: false,
         field: false, skinning: false, aux_texture: false,
-        gbuffer: false, post_scene: true, lights: false, lamp_shadow: false, temporal: false,
+        gbuffer: false, post_scene: true, lights: false, lamp_shadow: false, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
     }));
     assert!(graphics.studio.is_some(), "post_scene-only Studio should compile on Metal");
 
@@ -593,7 +599,7 @@ struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
         lens: lens_gbuf_only.into(),
         reflection: false, local_shadow: false, cutout_shadow: false,
         field: false, skinning: false, aux_texture: false,
-        gbuffer: true, post_scene: false, lights: false, lamp_shadow: false, temporal: false,
+        gbuffer: true, post_scene: false, lights: false, lamp_shadow: false, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
     }));
     assert!(graphics.studio.is_some(), "gbuffer-only Studio should compile on Metal");
 
@@ -666,8 +672,26 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         reflection: false, local_shadow: false, cutout_shadow: false,
         field: false, skinning: false, aux_texture: false,
         gbuffer: true, post_scene: true, lights: false,
-        lamp_shadow: true, temporal: true,
+        lamp_shadow: true, temporal: true, gi_half: false, lamp_cull: false, cutout_solid: false,
     }));
     assert!(graphics.studio.is_some(), "lamp_shadow + temporal Studio should compile on Metal");
+
+    // Verify gi_half (@binding(9) half-res GI into resolve) + lamp_cull + cutout_solid compiles on Metal.
+    let world_cutout = format!(
+        "{world_temp}\n@fragment fn cutoutSolidFragment(f: F) -> GOut {{ return GOut(vec4f(1.0), vec4f(0.5, 0.5, 1.0, 0.0)); }}\n"
+    );
+    let lens_gi_half = format!(
+        "{}\n@group(0) @binding(9) var gi_tex: texture_2d<f32>;\n@fragment fn gi(o: Out) -> @location(0) vec4f {{ return textureSampleLevel(src, smp, o.uv, 0.0) + textureSampleLevel(history, smp, o.uv, 0.0) * 0.0 + textureSampleLevel(gbuf, smp, o.uv, 0.0) * 0.0 + textureSampleLevel(radiance, smp, o.uv, 0.0) * 0.0 + vec4f(textureLoad(depth_tex, vec2i(o.p.xy), 0) * 0.0 + g.eye.x * 0.0 + temporal.info.x * 0.0); }}\n",
+        lens_temp.replace("return mix(cur, prev, w)", "return mix(cur, prev, w) + textureSampleLevel(gi_tex, smp, o.uv, 0.0) * 0.0")
+    );
+    graphics.set_shaders(Some(&GameShaders {
+        world: world_cutout,
+        lens: lens_gi_half,
+        reflection: false, local_shadow: false, cutout_shadow: false,
+        field: false, skinning: false, aux_texture: false,
+        gbuffer: true, post_scene: true, lights: false,
+        lamp_shadow: true, temporal: true, gi_half: true, lamp_cull: true, cutout_solid: true,
+    }));
+    assert!(graphics.studio.is_some(), "gi_half + lamp_cull + cutout_solid Studio should compile on Metal");
     Ok(())
 }

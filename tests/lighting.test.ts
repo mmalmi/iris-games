@@ -334,6 +334,9 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       lights: false,
       lampShadow: false,
       temporal: false,
+      giHalf: false,
+      lampCull: false,
+      cutoutSolid: false,
     })
     const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
     await renderer.ready
@@ -526,7 +529,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       const SkinCls = gameRenderer({
         world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
         skinning: true, auxTexture: true, gbuffer: false, postScene: false, lights: false,
-        lampShadow: false, temporal: false,
+        lampShadow: false, temporal: false, giHalf: false, lampCull: false, cutoutSolid: false,
       })
       const skinRenderer = new SkinCls(fakeGlCanvas, fakeHudCanvas)
       await skinRenderer.ready
@@ -715,7 +718,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     const NextCls = gameRenderer({
       world: '', lens: '', reflection: true, localShadow: false, field: true, cutoutShadow: false,
       skinning: true, auxTexture: false, gbuffer: true, postScene: true, lights: true,
-      lampShadow: false, temporal: false,
+      lampShadow: false, temporal: false, giHalf: false, lampCull: false, cutoutSolid: false,
     })
     const nextRenderer = new NextCls(fakeGlCanvas, fakeHudCanvas)
     await nextRenderer.ready
@@ -850,7 +853,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       const ClsVariant = gameRenderer({
         world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
         skinning: false, auxTexture: false, gbuffer, postScene, lights: false,
-        lampShadow: false, temporal: false,
+        lampShadow: false, temporal: false, giHalf: false, lampCull: false, cutoutSolid: false,
       })
       const r = new ClsVariant(fakeGlCanvas, fakeHudCanvas)
       await r.ready
@@ -865,7 +868,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     const ClsTemporal = gameRenderer({
       world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
       skinning: false, auxTexture: false, gbuffer: true, postScene: true, lights: true,
-      lampShadow: true, temporal: true,
+      lampShadow: true, temporal: true, giHalf: false, lampCull: false, cutoutSolid: false,
     })
     const tr = new ClsTemporal(fakeGlCanvas, fakeHudCanvas)
     await tr.ready
@@ -877,6 +880,25 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.deepEqual(tResolveLayout.entries.map((e) => e.binding), [0, 1, 3, 4, 5, 6, 7, 8])
     assert.ok(nextPipelines.some((p) => p.vs === 'lampShadow'), 'lampShadow vertex pipeline created')
     tr.dispose()
+
+    // Verify giHalf + lampCull + cutoutSolid: creates half-res `gi` + `cutoutSolidFragment` pipelines.
+    nextPipelines.length = 0
+    const ClsGiHalf = gameRenderer({
+      world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+      skinning: false, auxTexture: false, gbuffer: true, postScene: true, lights: true,
+      lampShadow: true, temporal: true, giHalf: true, lampCull: true, cutoutSolid: true,
+    })
+    const gr = new ClsGiHalf(fakeGlCanvas, fakeHudCanvas)
+    await gr.ready
+    const giPipe = nextPipelines.find((p) => p.vs === 'screen' && p.fs === 'gi')!
+    assert.ok(giPipe, 'giHalf creates half-res gi pipeline')
+    const giLayout = (giPipe.layout as { bindGroupLayouts: Array<{ entries: Array<{ binding: number }> }> }).bindGroupLayouts[0]
+    assert.deepEqual(giLayout.entries.map((e) => e.binding), [0, 1, 3, 4, 5, 6, 7, 8])
+    const rPipe = nextPipelines.find((p) => p.vs === 'screen' && p.fs === 'resolve')!
+    const rLayout = (rPipe.layout as { bindGroupLayouts: Array<{ entries: Array<{ binding: number }> }> }).bindGroupLayouts[0]
+    assert.deepEqual(rLayout.entries.map((e) => e.binding), [0, 1, 3, 4, 5, 6, 7, 8, 9])
+    assert.ok(nextPipelines.some((p) => p.vs === 'vertex' && p.fs === 'cutoutSolidFragment'), 'cutoutSolid creates cutoutSolidFragment pipeline')
+    gr.dispose()
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
     ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage
