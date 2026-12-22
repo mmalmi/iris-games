@@ -28,6 +28,10 @@ export class RenderScale {
       : new RenderScale(2560 * 1440, 3840 * 2160)
   }
 
+  get currentScale() {
+    return this.scale
+  }
+
   pause() {
     this.last = this.elapsed = this.frames = this.slow = this.fast = 0
   }
@@ -52,8 +56,8 @@ export class RenderScale {
       this.frames++
       if (this.elapsed >= 1000) {
         const mean = this.elapsed / this.frames
-        this.slow = mean > 22 ? this.slow + 1 : 0
-        this.fast = mean < 18.5 ? this.fast + 1 : 0
+        this.slow = mean > 19.2 ? this.slow + 1 : 0
+        this.fast = mean < 17.0 ? this.fast + 1 : 0
         this.frames = this.elapsed = 0
         if (this.slow >= 2 && this.scale > this.floor) {
           this.level++

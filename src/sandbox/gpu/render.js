@@ -3,6 +3,7 @@ import { SandboxRenderer as Original } from '../renderer.ts'
 import {
   DRAW_ALPHA_CUTOUT,
   MAX_DRAWS,
+  MAX_GPU_LIGHTS,
   MAX_GPU_PALETTE,
   MAX_GPU_UNIFORMS,
   MESH_ALPHA_CUTOUT,
@@ -23,6 +24,12 @@ const colorTarget = (view, loadOp = 'clear') => ({
   loadOp,
   storeOp: 'store',
   clearValue: { r: 0, g: 0, b: 0, a: 1 },
+})
+const gbufTarget = (view) => ({
+  view,
+  loadOp: 'clear',
+  storeOp: 'store',
+  clearValue: { r: 0.5, g: 0.5, b: 1, a: 0 },
 })
 const zTarget = (view, depthStoreOp = 'store') => ({
   view,
@@ -84,6 +91,11 @@ class Studio {
       initPalette[0] = initPalette[5] = initPalette[10] = initPalette[15] = 1
       this.paletteBuffer = this.buffer(MAX_GPU_PALETTE, GPUBufferUsage.STORAGE)
       device.queue.writeBuffer(this.paletteBuffer, 0, initPalette.buffer, 0, 64)
+    }
+    if (shaders.lights) {
+      this.lightsScratch = new Uint8Array(MAX_GPU_LIGHTS)
+      this.lastLightsLen = 0
+      this.lightsBuffer = this.buffer(MAX_GPU_LIGHTS, GPUBufferUsage.STORAGE, this.lightsScratch.buffer, MAX_GPU_LIGHTS)
     }
     const mobile = matchMedia('(pointer: coarse)').matches
     const shadowSize = mobile ? 1024 : 2048
@@ -154,7 +166,7 @@ class Studio {
   }
   build() {
     const d = this.device
-    const { world, lens, skinning, auxTexture } = this.shaders
+    const { world, lens, skinning, auxTexture, gbuffer, postScene, lights } = this.shaders
     const module = d.createShaderModule({ code: world }),
       post = d.createShaderModule({ code: lens })
     const staticBuffers = [
@@ -231,12 +243,25 @@ class Studio {
       { binding: 5, texture: { sampleType: 'depth' } },
       { binding: 6, sampler: {} },
       ...(skinning ? [{ binding: 7, visibility: vertexStage, buffer: { type: 'read-only-storage' } }] : []),
+      ...(lights ? [{ binding: 8, visibility: pixel, buffer: { type: 'read-only-storage' } }] : []),
     ])
     const layout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout, this.materialLayout] })
+    const solidTargets = gbuffer ? [{ format: hdr }, { format }] : [{ format: hdr }]
+    const blend = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+      alpha: { srcFactor: 'zero', dstFactor: 'one' },
+    }
+    const gbufBlend = {
+      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+    }
+    const mistTargets = gbuffer
+      ? [{ format: hdr, blend }, { format, blend: gbufBlend }]
+      : [{ format: hdr, blend }]
     this.solid = d.createRenderPipeline({
       layout,
       vertex,
-      fragment: { module, entryPoint: 'fragment', targets: [{ format: hdr }] },
+      fragment: { module, entryPoint: 'fragment', targets: solidTargets },
       depthStencil,
     })
     this.field =
@@ -244,7 +269,7 @@ class Studio {
       d.createRenderPipeline({
         layout,
         vertex: { module, entryPoint: 'fieldVertex' },
-        fragment: { module, entryPoint: 'fieldFragment', targets: [{ format: hdr }] },
+        fragment: { module, entryPoint: 'fieldFragment', targets: solidTargets },
         depthStencil,
       })
     this.mirrorSolid =
@@ -258,11 +283,11 @@ class Studio {
     this.skyPipe = d.createRenderPipeline({
       layout,
       vertex,
-      fragment: { module, entryPoint: 'skyFragment', targets: [{ format: hdr }] },
+      fragment: { module, entryPoint: 'skyFragment', targets: solidTargets },
       depthStencil,
     })
     this.mirrorSkyPipe =
-      !this.mirrorSolid || this.hdrRgb === hdr
+      !this.mirrorSolid || (this.hdrRgb === hdr && !gbuffer)
         ? this.skyPipe
         : d.createRenderPipeline({
             layout,
@@ -270,15 +295,11 @@ class Studio {
             fragment: { module, entryPoint: 'skyFragment', targets: [{ format: this.hdrRgb }] },
             depthStencil,
           })
-    const blend = {
-      color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
-      alpha: { srcFactor: 'zero', dstFactor: 'one' },
-    }
     this.mist = d.createRenderPipeline({
       layout,
       vertex,
       depthStencil: { ...depthStencil, depthWriteEnabled: false },
-      fragment: { module, entryPoint: 'mistFragment', targets: [{ format: hdr, blend }] },
+      fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
     })
     if (skinning) {
       this.skinShadowSceneLayout = groupLayout(skinSceneEntries)
@@ -309,7 +330,7 @@ class Studio {
       this.skinSolid = d.createRenderPipeline({
         layout,
         vertex: skinVertex,
-        fragment: { module, entryPoint: 'fragment', targets: [{ format: hdr }] },
+        fragment: { module, entryPoint: 'fragment', targets: solidTargets },
         depthStencil,
       })
       this.skinMirror =
@@ -324,7 +345,7 @@ class Studio {
         layout,
         vertex: skinVertex,
         depthStencil: { ...depthStencil, depthWriteEnabled: false },
-        fragment: { module, entryPoint: 'mistFragment', targets: [{ format: hdr, blend }] },
+        fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
       })
     }
     this.bindShadowGroups()
@@ -338,7 +359,24 @@ class Studio {
     this.copyLight = fullscreen('copy', this.hdrRgb)
     this.tentLight = fullscreen('tent', this.hdrRgb)
     this.bright = fullscreen('bright', this.hdrRgb)
-    this.lens = fullscreen('lens', this.output)
+    if (postScene || gbuffer) {
+      this.lensLayout = groupLayout([
+        { binding: 0, texture: {} },
+        { binding: 1, sampler: {} },
+        { binding: 2, texture: {} },
+        ...(postScene ? [{ binding: 3, buffer: {} }] : []),
+        ...(gbuffer ? [{ binding: 4, texture: {} }, { binding: 5, texture: {} }] : []),
+      ])
+      const lensPipelineLayout = d.createPipelineLayout({ bindGroupLayouts: [this.lensLayout] })
+      this.lens = d.createRenderPipeline({
+        layout: lensPipelineLayout,
+        vertex: { module: post, entryPoint: 'screen' },
+        fragment: { module: post, entryPoint: 'lens', targets: [{ format: this.output }] },
+      })
+    } else {
+      this.lensLayout = null
+      this.lens = fullscreen('lens', this.output)
+    }
   }
   bindShadowGroups() {
     this.depthGroup = this.groupExplicit(this.shadowSceneLayout, [
@@ -366,6 +404,7 @@ class Studio {
         [5, this.lampShadowView],
         [6, this.isoRepeat],
         ...(this.shaders.skinning ? [[7, { buffer: this.paletteBuffer }]] : []),
+        ...(this.shaders.lights ? [[8, { buffer: this.lightsBuffer }]] : []),
       ])
     this.world = lighting(mirrorView)
     this.reflected = lighting(this.assets.get(0).view)
@@ -563,16 +602,45 @@ class Studio {
     const mirror = this.texture(mirW, mirH, this.hdrRgb, mirMips),
       mirrorZ = this.texture(mirW, mirH, depthFormat)
     const glow = this.texture(halfW, halfH, this.hdrRgb, mips)
-    this.targets = [color, z, mirror, mirrorZ, glow]
+    const targets = [color, z, mirror, mirrorZ, glow]
     this.color = color.createView()
     this.z = z.createView()
     this.mirror = mirror.createView({ mipLevelCount: 1 })
     this.mirrorZ = mirrorZ.createView()
     this.glow = glow.createView({ mipLevelCount: 1 })
+    let radianceFull = null
+    if (this.shaders.gbuffer) {
+      const radMips = Math.min(4, 1 + Math.floor(Math.log2(Math.max(halfW, halfH))))
+      const gbuf = this.texture(w, h, format)
+      const radiance = this.texture(halfW, halfH, this.hdrRgb, radMips)
+      targets.push(gbuf, radiance)
+      this.gbuf = gbuf.createView()
+      this.radianceMip0 = radiance.createView({ mipLevelCount: 1 })
+      radianceFull = radiance.createView()
+      this.radianceSteps = this.chain(radiance, this.tentLight)
+      this.radianceGroup = this.group(this.tentLight, 0, this.color, this.smooth)
+    } else {
+      this.gbuf = null
+      this.radianceMip0 = null
+      this.radianceSteps = null
+      this.radianceGroup = null
+    }
+    this.targets = targets
     this.reflSteps = this.chain(mirror, this.copyLight)
     this.blurSteps = this.chain(glow, this.tentLight)
     this.lightGroup = this.group(this.bright, 0, this.color, this.smooth)
-    this.finalGroup = this.group(this.lens, 0, this.color, this.smooth, glow.createView())
+    const glowFull = glow.createView()
+    if (this.lensLayout) {
+      this.finalGroup = this.groupExplicit(this.lensLayout, [
+        [0, this.color],
+        [1, this.smooth],
+        [2, glowFull],
+        ...(this.shaders.postScene ? [[3, { buffer: this.sceneBuffer }]] : []),
+        ...(this.shaders.gbuffer ? [[4, this.gbuf], [5, radianceFull]] : []),
+      ])
+    } else {
+      this.finalGroup = this.group(this.lens, 0, this.color, this.smooth, glowFull)
+    }
     this.mirrorFullView = mirror.createView()
     this.bindWorldGroups(this.mirrorFullView)
     this.mirrorClear = false
@@ -786,13 +854,25 @@ class Studio {
     if (uLen < prevLen) this.params.fill(0, uLen, prevLen)
     this.lastUniformLen = uLen
     this.device.queue.writeBuffer(this.sceneBuffer, 0, this.globals.buffer, 0, 80 + Math.max(uLen, prevLen))
-    if (this.paletteBuffer && totalLen > MAX_GPU_UNIFORMS) {
-      const pLen = Math.min(totalLen - MAX_GPU_UNIFORMS, MAX_GPU_PALETTE)
+    if (this.lightsBuffer) {
+      const lLen = totalLen > MAX_GPU_UNIFORMS ? Math.min(totalLen - MAX_GPU_UNIFORMS, MAX_GPU_LIGHTS) : 0
+      const prevLights = this.lastLightsLen
+      if (lLen > 0 || prevLights > 0) {
+        if (lLen > 0) this.lightsScratch.set(scene.uniforms.subarray(MAX_GPU_UNIFORMS, MAX_GPU_UNIFORMS + lLen))
+        if (lLen < prevLights) this.lightsScratch.fill(0, lLen, prevLights)
+        const writeLights = Math.min(MAX_GPU_LIGHTS, (Math.max(lLen, prevLights) + 3) & ~3)
+        this.lastLightsLen = lLen
+        this.device.queue.writeBuffer(this.lightsBuffer, 0, this.lightsScratch.buffer, 0, writeLights)
+      }
+    }
+    const paletteOffset = MAX_GPU_UNIFORMS + (this.lightsBuffer ? MAX_GPU_LIGHTS : 0)
+    if (this.paletteBuffer && totalLen > paletteOffset) {
+      const pLen = Math.min(totalLen - paletteOffset, MAX_GPU_PALETTE)
       this.device.queue.writeBuffer(
         this.paletteBuffer,
         0,
         scene.uniforms.buffer,
-        scene.uniforms.byteOffset + MAX_GPU_UNIFORMS,
+        scene.uniforms.byteOffset + paletteOffset,
         pLen,
       )
     }
@@ -845,7 +925,9 @@ class Studio {
       }
     }
     const pass = encoder.beginRenderPass({
-      colorAttachments: [colorTarget(this.color)],
+      colorAttachments: this.shaders.gbuffer
+        ? [colorTarget(this.color), gbufTarget(this.gbuf)]
+        : [colorTarget(this.color)],
       depthStencilAttachment: zTarget(this.z, 'discard'),
     })
     // Reserve [0, 0.02] depth for the first-person overlay so it stays in the same
@@ -862,6 +944,10 @@ class Studio {
     pass.end()
     this.screen(encoder, this.bright, this.glow, this.lightGroup)
     this.downsample(encoder, this.blurSteps)
+    if (this.shaders.gbuffer) {
+      this.screen(encoder, this.tentLight, this.radianceMip0, this.radianceGroup)
+      this.downsample(encoder, this.radianceSteps)
+    }
     this.screen(encoder, this.lens, this.ctx.getCurrentTexture().createView(), this.finalGroup)
     this.device.queue.submit([encoder.finish()])
     return true
@@ -897,6 +983,7 @@ class GameRenderer extends Original {
         height: this.studio.h || 0,
         draws: this.studio.lastDraws,
         drawCalls: this.studio.lastDrawCalls,
+        renderScale: this.studio.scale.currentScale,
       }
     }
     return super.getStats()

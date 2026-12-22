@@ -10,6 +10,9 @@ export interface GameShaders {
   field: boolean
   skinning: boolean
   auxTexture: boolean
+  gbuffer: boolean
+  postScene: boolean
+  lights: boolean
 }
 
 // Only the fixed, read-only rendering ABI is available. WebGPU validates
@@ -36,6 +39,9 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       field: config.field === true,
       skinning: config.skinning === true,
       auxTexture: config.auxTexture === true,
+      gbuffer: config.gbuffer === true,
+      postScene: config.postScene === true,
+      lights: config.lights === true,
     }
   } catch {
     // A bad optional renderer must never prevent standard play.

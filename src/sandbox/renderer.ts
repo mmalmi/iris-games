@@ -594,13 +594,21 @@ export class SandboxRenderer {
 
   private lastDraws = 0
 
-  getStats(): { backend: 'WebGPU' | 'WebGL'; width: number; height: number; draws: number; drawCalls: number } {
+  getStats(): {
+    backend: 'WebGPU' | 'WebGL'
+    width: number
+    height: number
+    draws: number
+    drawCalls: number
+    renderScale?: number
+  } {
     return {
       backend: 'WebGL',
       width: this.glCanvas.width,
       height: this.glCanvas.height,
       draws: this.lastDraws,
       drawCalls: this.lastDraws,
+      renderScale: 1,
     }
   }
 

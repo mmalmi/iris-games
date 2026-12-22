@@ -15,6 +15,9 @@ pub struct GameShaders {
     pub field: bool,
     pub skinning: bool,
     pub aux_texture: bool,
+    pub gbuffer: bool,
+    pub post_scene: bool,
+    pub lights: bool,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +37,12 @@ struct RawShaders {
     skinning: bool,
     #[serde(default)]
     aux_texture: bool,
+    #[serde(default)]
+    gbuffer: bool,
+    #[serde(default)]
+    post_scene: bool,
+    #[serde(default)]
+    lights: bool,
 }
 
 fn strip_wgsl_comments(source: &str) -> String {
@@ -148,6 +157,9 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         field: raw.field,
         skinning: raw.skinning,
         aux_texture: raw.aux_texture,
+        gbuffer: raw.gbuffer,
+        post_scene: raw.post_scene,
+        lights: raw.lights,
     })
 }
 
@@ -184,7 +196,20 @@ mod tests {
             r#"{"world":"fn f(){ for(var i=0u;i<4u;i++){} }","lens":"fn g(){}","reflection":true,"skinning":true,"auxTexture":true}"#,
         );
         let parsed = game_shaders(&ok).expect("valid iris.gpu.v1");
-        assert!(parsed.reflection && parsed.skinning && parsed.aux_texture && !parsed.field);
+        assert!(
+            parsed.reflection
+                && parsed.skinning
+                && parsed.aux_texture
+                && !parsed.field
+                && !parsed.gbuffer
+                && !parsed.post_scene
+                && !parsed.lights
+        );
+        let next_gen = pack(
+            r#"{"world":"fn f(){}","lens":"fn g(){}","gbuffer":true,"postScene":true,"lights":true}"#,
+        );
+        let parsed_next = game_shaders(&next_gen).expect("valid next-gen iris.gpu.v1");
+        assert!(parsed_next.gbuffer && parsed_next.post_scene && parsed_next.lights);
         for bad in [
             "fn f(){ while(true){} }",
             "fn f(){ loop {} }",

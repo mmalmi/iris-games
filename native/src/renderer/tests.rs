@@ -220,6 +220,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         field: false,
         skinning: false,
         aux_texture: false,
+        gbuffer: false,
+        post_scene: false,
+        lights: false,
     }));
     assert!(graphics.studio.is_some(), "native Studio should compile valid WGSL on Metal");
 
@@ -285,5 +288,309 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     assert_eq!(pixel(8, 8), [255, 0, 0, 255], "inside HUD_CLIP should be red");
     assert_eq!(pixel(24, 24), [0, 255, 255, 255], "outside HUD_CLIP should show Studio cyan");
     assert_eq!(pixel(48, 48), [0, 255, 255, 255], "Studio custom WGSL rendered to target");
+    Ok(())
+}
+
+#[test]
+fn native_studio_gbuffer_post_scene_and_dynamic_lights_on_metal() -> Result<()> {
+    let font = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf")?;
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let format = gpu::TextureFormat::Rgba8Unorm;
+    let mut graphics = Graphics::new(&adapter, format, &font)?;
+
+    let world_wgsl = r#"
+struct Globals { vp: mat4x4f, eye: vec4f, postTint: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(0) @binding(7) var<storage, read> palette: array<mat4x4f>;
+@group(0) @binding(8) var<storage, read> dyn_lights: array<vec4f>;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct SV { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @location(4) j: vec4u, @location(5) w: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f, @location(0) color: vec4f }
+struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn skinShadow(v: SV) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * palette[0] * vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0), v.c); }
+@vertex fn skinVertex(v: SV) -> F {
+    let m = palette[0];
+    return F(g.vp * objects[v.idx].model * m * vec4f(v.pos, 1.0), vec4f(m[0][0], m[1][1], m[2][2], 1.0));
+}
+@vertex fn fieldVertex(@builtin(vertex_index) i: u32, @builtin(instance_index) idx: u32) -> F {
+    let x = f32((i & 1u) * 4u) - 1.0;
+    let y = f32((i & 2u) * 2u) - 1.0;
+    return F(vec4f(x, y, 0.5, 1.0), objects[idx].tint);
+}
+@fragment fn fragment(f: F) -> GOut {
+    let lit = dyn_lights[0].rgb + dyn_lights[2].rgb;
+    return GOut(vec4f(lit, 1.0), vec4f(0.25, 0.75, 0.5, 1.0));
+}
+@fragment fn fieldFragment(f: F) -> GOut { return GOut(f.color, vec4f(0.5, 0.5, 1.0, 0.0)); }
+@fragment fn mirrorFragment(f: F) -> @location(0) vec4f { return f.color; }
+@fragment fn skyFragment(f: F) -> GOut { return GOut(f.color, vec4f(0.5, 0.5, 1.0, 0.0)); }
+@fragment fn mistFragment(f: F) -> GOut { return GOut(vec4f(0.0, 0.0, 0.0, 0.0), vec4f(0.0, 0.0, 0.0, 0.0)); }
+"#;
+    let lens_wgsl = r#"
+struct Globals { vp: mat4x4f, eye: vec4f, postTint: vec4f }
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> g: Globals;
+@group(0) @binding(4) var gbuf: texture_2d<f32>;
+@group(0) @binding(5) var radiance: texture_2d<f32>;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32((i & 1u) * 4u) - 1.0;
+    let y = f32((i & 2u) * 2u) - 1.0;
+    return Out(vec4f(x, y, 0.0, 1.0), vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5));
+}
+@fragment fn copy(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn tent(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn bright(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) * 0.0; }
+@fragment fn lens(o: Out) -> @location(0) vec4f {
+    let c = textureSample(src, smp, o.uv);
+    let gb = textureSample(gbuf, smp, o.uv);
+    let rad = textureSampleLevel(radiance, smp, o.uv, 2.0);
+    let _gl = textureSample(glow, smp, o.uv);
+    // Left half outputs radiance.rg + postTint.b (tests lights + radiance mip + postScene);
+    // right half outputs gbuf.rgb (tests MRT write + clear).
+    if o.uv.x < 0.5 {
+        return vec4f(rad.r, rad.g, g.postTint.b, 1.0);
+    }
+    return vec4f(gb.r, gb.g, gb.b, 1.0) + c * 0.0 + _gl * 0.0;
+}
+"#;
+    graphics.set_shaders(Some(&GameShaders {
+        world: world_wgsl.into(),
+        lens: lens_wgsl.into(),
+        reflection: true,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: true,
+        skinning: true,
+        aux_texture: false,
+        gbuffer: true,
+        post_scene: true,
+        lights: true,
+    }));
+    assert!(
+        graphics.studio.is_some(),
+        "native Studio should compile MRT gbuffer + postScene + dynamic lights + reflection + skinning on Metal"
+    );
+
+    let target = graphics.device.create_texture(&gpu::TextureDescriptor {
+        label: None,
+        size: gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+
+    let read_pixels = |graphics: &Graphics| -> Result<Vec<u8>> {
+        let device = &graphics.device;
+        let buffer = device.create_buffer(&gpu::BufferDescriptor {
+            label: None,
+            size: 64 * 256,
+            usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            gpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: gpu::TexelCopyBufferLayout { bytes_per_row: Some(256), ..Default::default() },
+            },
+            target.size(),
+        );
+        graphics.queue.submit([encoder.finish()]);
+        buffer.map_async(gpu::MapMode::Read, .., |res| res.unwrap());
+        device.poll(gpu::PollType::Wait)?;
+        let out = buffer.slice(..).get_mapped_range().to_vec();
+        Ok(out)
+    };
+
+    // Triangle covering left 3/4 of screen (x in [-1, 0.5], y in [-1, 1]) so right strip stays cleared gbuf!
+    let mut vertices = Vec::new();
+    for (x, y) in [
+        (-1.0f32, -1.0f32),
+        (0.5, -1.0),
+        (0.5, 1.0),
+        (-1.0, -1.0),
+        (0.5, 1.0),
+        (-1.0, 1.0),
+    ] {
+        vertices.extend_from_slice(bytemuck::bytes_of(&[
+            x.to_bits(),
+            y.to_bits(),
+            0.5f32.to_bits(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            u32::MAX,
+        ]));
+    }
+    let mut frame = Frame::default();
+    frame.scene[19] = 256 | 512; // SCENE_GPU | SCENE_GPU_PALETTE
+    for i in [0, 5, 10, 15] {
+        frame.scene[i] = 1f32.to_bits();
+    }
+    // 4096 uniforms (postTint.b = 0.5) + 1024 lights (light0 = red, light1 = green) + 64 palette (identity).
+    let mut uniforms = vec![0u8; 4096 + 1024 + 64];
+    uniforms[..16].copy_from_slice(bytemuck::cast_slice(&[0.0f32, 0.0, 0.5, 1.0]));
+    uniforms[4096..4096 + 16].copy_from_slice(bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 1.0]));
+    uniforms[4096 + 32..4096 + 48].copy_from_slice(bytemuck::cast_slice(&[0.0f32, 1.0, 0.0, 1.0]));
+    let mut id_mat = [0f32; 16];
+    id_mat[0] = 1.0;
+    id_mat[5] = 1.0;
+    id_mat[10] = 1.0;
+    id_mat[15] = 1.0;
+    uniforms[4096 + 1024..4096 + 1024 + 64].copy_from_slice(bytemuck::cast_slice(&id_mat));
+    frame.uniforms = uniforms;
+    let mut draw = [0u32; 20];
+    draw[0] = 1;
+    draw[1] = 0;
+    draw[2] = u32::MAX;
+    for i in [0, 5, 10, 15] {
+        draw[i + 4] = 1f32.to_bits();
+    }
+    frame.meshes.push(Mesh::Upload { id: 1, texture: 0, flags: 0, vertices, indices: vec![] });
+    frame.draws.push(draw);
+
+    graphics.upload(&frame)?;
+    graphics.draw(&frame, &target.create_view(&Default::default()), None, [64, 64], [64., 64.], 1.)?;
+
+    let px0 = read_pixels(&graphics)?;
+    fn at(buf: &[u8], x: usize, y: usize) -> &[u8] {
+        &buf[y * 256 + x * 4..y * 256 + x * 4 + 4]
+    }
+    // Left half (16, 32): radiance mip 2 has both light0 (R=255) + light1 (G=255), postTint B≈128.
+    let p_left = at(&px0, 16, 32);
+    assert!(p_left[0] > 200 && p_left[1] > 200, "lights 0+1 should appear in radiance mip: {p_left:?}");
+    assert!((110..=145).contains(&p_left[2]), "postScene uniform binding 3 should tint blue: {p_left:?}");
+    // Right half covered by quad (40, 32): gbuf written by fragment = (0.25, 0.75, 0.5) ≈ (64, 191, 128).
+    let p_gb = at(&px0, 40, 32);
+    assert!((55..=75).contains(&p_gb[0]) && (180..=205).contains(&p_gb[1]) && (118..=138).contains(&p_gb[2]), "gbuf MRT write: {p_gb:?}");
+    // Right edge uncovered by quad (60, 32): gbuf cleared to (0.5, 0.5, 1.0, 0.0) ≈ (128, 128, 255).
+    let p_clear = at(&px0, 60, 32);
+    assert!((118..=138).contains(&p_clear[0]) && (118..=138).contains(&p_clear[1]) && p_clear[2] > 245, "gbuf clear value: {p_clear:?}");
+
+    // Frame 1: shorten lights tail to only light 0 (32 B past 4096) — light 1 (green) MUST be zero-padded!
+    frame.meshes.clear();
+    frame.uniforms.truncate(4096 + 32);
+    graphics.draw(&frame, &target.create_view(&Default::default()), None, [64, 64], [64., 64.], 1.)?;
+    let px1 = read_pixels(&graphics)?;
+    let p_left1 = at(&px1, 16, 32);
+    assert!(p_left1[0] > 200 && p_left1[1] < 10, "stale light 1 must be zero-padded: {p_left1:?}");
+
+    // Verify sparse lens layouts compile cleanly on Metal: post_scene-only and gbuffer-only.
+    let lens_post_only = r#"
+struct Globals { vp: mat4x4f, eye: vec4f, postTint: vec4f }
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> g: Globals;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32((i & 1u) * 4u) - 1.0;
+    let y = f32((i & 2u) * 2u) - 1.0;
+    return Out(vec4f(x, y, 0.0, 1.0), vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5));
+}
+@fragment fn copy(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn tent(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn bright(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn lens(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) + textureSample(glow, smp, o.uv) * 0.0 + g.postTint * 0.0; }
+"#;
+    let world_simple = r#"
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@fragment fn fragment(f: F) -> @location(0) vec4f { return vec4f(1.0); }
+@fragment fn skyFragment(f: F) -> @location(0) vec4f { return vec4f(1.0); }
+@fragment fn mistFragment(f: F) -> @location(0) vec4f { return vec4f(1.0); }
+"#;
+    graphics.set_shaders(Some(&GameShaders {
+        world: world_simple.into(),
+        lens: lens_post_only.into(),
+        reflection: false, local_shadow: false, cutout_shadow: false,
+        field: false, skinning: false, aux_texture: false,
+        gbuffer: false, post_scene: true, lights: false,
+    }));
+    assert!(graphics.studio.is_some(), "post_scene-only Studio should compile on Metal");
+
+    let lens_gbuf_only = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+@group(0) @binding(4) var gbuf: texture_2d<f32>;
+@group(0) @binding(5) var radiance: texture_2d<f32>;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32((i & 1u) * 4u) - 1.0;
+    let y = f32((i & 2u) * 2u) - 1.0;
+    return Out(vec4f(x, y, 0.0, 1.0), vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5));
+}
+@fragment fn copy(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn tent(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn bright(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn lens(o: Out) -> @location(0) vec4f {
+    return textureSample(src, smp, o.uv) + textureSample(glow, smp, o.uv) * 0.0
+         + textureSample(gbuf, smp, o.uv) * 0.0 + textureSample(radiance, smp, o.uv) * 0.0;
+}
+"#;
+    let world_gbuf_only = r#"
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f }
+struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@fragment fn fragment(f: F) -> GOut { return GOut(vec4f(1.0), vec4f(0.5, 0.5, 1.0, 0.0)); }
+@fragment fn skyFragment(f: F) -> GOut { return GOut(vec4f(1.0), vec4f(0.5, 0.5, 1.0, 0.0)); }
+@fragment fn mistFragment(f: F) -> GOut { return GOut(vec4f(0.0), vec4f(0.0)); }
+"#;
+    graphics.set_shaders(Some(&GameShaders {
+        world: world_gbuf_only.into(),
+        lens: lens_gbuf_only.into(),
+        reflection: false, local_shadow: false, cutout_shadow: false,
+        field: false, skinning: false, aux_texture: false,
+        gbuffer: true, post_scene: false, lights: false,
+    }));
+    assert!(graphics.studio.is_some(), "gbuffer-only Studio should compile on Metal");
     Ok(())
 }

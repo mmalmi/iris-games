@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use wgpu::{self as gpu, util::DeviceExt};
 
 const HDR: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
+const GBUF: gpu::TextureFormat = gpu::TextureFormat::Rgba8Unorm;
 const MAX_UNIFORMS: usize = 4096;
+const MAX_LIGHTS: usize = 1024;
 const MAX_PALETTE: usize = 65536;
 const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
 const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
@@ -35,14 +37,18 @@ struct Targets {
     h: u32,
     _textures: Vec<gpu::Texture>,
     color: gpu::TextureView,
+    gbuf: Option<gpu::TextureView>,
     z: gpu::TextureView,
     mirror: gpu::TextureView,
     mirror_full: gpu::TextureView,
     mirror_z: gpu::TextureView,
     glow: gpu::TextureView,
+    radiance_mip0: Option<gpu::TextureView>,
     refl_steps: Vec<(gpu::TextureView, gpu::BindGroup)>,
     blur_steps: Vec<(gpu::TextureView, gpu::BindGroup)>,
+    radiance_steps: Vec<(gpu::TextureView, gpu::BindGroup)>,
     light_group: gpu::BindGroup,
+    radiance_group: Option<gpu::BindGroup>,
     final_group: gpu::BindGroup,
     world: gpu::BindGroup,
     reflected: gpu::BindGroup,
@@ -59,6 +65,7 @@ pub(super) struct Studio {
     draw_cap: usize,
     draw_buffer: gpu::Buffer,
     palette_buffer: Option<gpu::Buffer>,
+    lights_buffer: Option<gpu::Buffer>,
     _shadow: gpu::Texture,
     shadow_view: gpu::TextureView,
     _lamp_shadow: gpu::Texture,
@@ -67,6 +74,7 @@ pub(super) struct Studio {
     shadow_scene_layout: gpu::BindGroupLayout,
     skin_shadow_scene_layout: Option<gpu::BindGroupLayout>,
     world_scene_layout: gpu::BindGroupLayout,
+    lens_layout: Option<gpu::BindGroupLayout>,
     depth: gpu::RenderPipeline,
     spot: Option<gpu::RenderPipeline>,
     cutout: Option<gpu::RenderPipeline>,
@@ -92,6 +100,8 @@ pub(super) struct Studio {
     mat_groups: HashMap<(u32, u32), gpu::BindGroup>,
     globals: Vec<u8>,
     last_uniform_len: usize,
+    lights_scratch: Vec<u8>,
+    last_lights_len: usize,
     draws_raw: Vec<u32>,
     shadow_clear: bool,
     spot_clear: bool,
@@ -140,6 +150,23 @@ fn color_att(view: &gpu::TextureView) -> Option<gpu::RenderPassColorAttachment<'
         depth_slice: None,
         ops: gpu::Operations {
             load: gpu::LoadOp::Clear(gpu::Color::BLACK),
+            store: gpu::StoreOp::Store,
+        },
+    })
+}
+
+fn gbuf_att(view: &gpu::TextureView) -> Option<gpu::RenderPassColorAttachment<'_>> {
+    Some(gpu::RenderPassColorAttachment {
+        view,
+        resolve_target: None,
+        depth_slice: None,
+        ops: gpu::Operations {
+            load: gpu::LoadOp::Clear(gpu::Color {
+                r: 0.5,
+                g: 0.5,
+                b: 1.0,
+                a: 0.0,
+            }),
             store: gpu::StoreOp::Store,
         },
     })
@@ -321,6 +348,14 @@ impl Studio {
                 usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
             })
         });
+        let lights_buffer = shaders.lights.then(|| {
+            let init = [0u8; MAX_LIGHTS];
+            device.create_buffer_init(&gpu::util::BufferInitDescriptor {
+                label: Some("Studio lights"),
+                contents: &init,
+                usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
+            })
+        });
         let shadow_size = if cfg!(target_os = "android") { 1024 } else { 2048 };
         let shadow = tex2d(device, shadow_size, shadow_size, DEPTH, 1);
         let shadow_view = shadow.create_view(&Default::default());
@@ -463,6 +498,18 @@ impl Studio {
         if shaders.skinning {
             world_entries.push(palette_entry);
         }
+        if shaders.lights {
+            world_entries.push(gpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                ty: gpu::BindingType::Buffer {
+                    ty: gpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
         let world_scene_layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("Studio world scene"),
             entries: &world_entries,
@@ -546,17 +593,30 @@ impl Studio {
                 cache: None,
             })
         };
-        let hdr_target = [Some(gpu::ColorTargetState {
+        let hdr_target_only = [Some(gpu::ColorTargetState {
             format: HDR,
             blend: None,
             write_mask: gpu::ColorWrites::ALL,
         })];
+        let hdr_gbuf_targets = [
+            hdr_target_only[0].clone(),
+            Some(gpu::ColorTargetState {
+                format: GBUF,
+                blend: None,
+                write_mask: gpu::ColorWrites::ALL,
+            }),
+        ];
+        let solid_targets: &[Option<gpu::ColorTargetState>] = if shaders.gbuffer {
+            &hdr_gbuf_targets
+        } else {
+            &hdr_target_only
+        };
         let hdr_rgb_target = [Some(gpu::ColorTargetState {
             format: hdr_rgb,
             blend: None,
             write_mask: gpu::ColorWrites::ALL,
         })];
-        let mist_target = [Some(gpu::ColorTargetState {
+        let mist_hdr = Some(gpu::ColorTargetState {
             format: HDR,
             blend: Some(gpu::BlendState {
                 color: gpu::BlendComponent {
@@ -571,7 +631,32 @@ impl Studio {
                 },
             }),
             write_mask: gpu::ColorWrites::ALL,
-        })];
+        });
+        let mist_target_only = [mist_hdr.clone()];
+        let mist_gbuf_targets = [
+            mist_hdr,
+            Some(gpu::ColorTargetState {
+                format: GBUF,
+                blend: Some(gpu::BlendState {
+                    color: gpu::BlendComponent {
+                        src_factor: gpu::BlendFactor::SrcAlpha,
+                        dst_factor: gpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: gpu::BlendOperation::Add,
+                    },
+                    alpha: gpu::BlendComponent {
+                        src_factor: gpu::BlendFactor::One,
+                        dst_factor: gpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: gpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: gpu::ColorWrites::ALL,
+            }),
+        ];
+        let mist_targets: &[Option<gpu::ColorTargetState>] = if shaders.gbuffer {
+            &mist_gbuf_targets
+        } else {
+            &mist_target_only
+        };
 
         let depth = make_pipe("shadow", &shadow_layout, "shadow", &static_vbuf, None, &[], depth_state(true, 1, 1.55));
         let spot = shaders.local_shadow.then(|| {
@@ -580,18 +665,18 @@ impl Studio {
         let cutout = shaders.cutout_shadow.then(|| {
             make_pipe("cutoutShadow", &cutout_layout, "cutoutShadow", &static_vbuf, Some("cutoutFragment"), &[], depth_state(true, 1, 1.55))
         });
-        let solid = make_pipe("solid", &world_layout, "vertex", &static_vbuf, Some("fragment"), &hdr_target, depth_state(true, 0, 0.0));
+        let solid = make_pipe("solid", &world_layout, "vertex", &static_vbuf, Some("fragment"), solid_targets, depth_state(true, 0, 0.0));
         let field = shaders.field.then(|| {
-            make_pipe("field", &world_layout, "fieldVertex", &[], Some("fieldFragment"), &hdr_target, depth_state(true, 0, 0.0))
+            make_pipe("field", &world_layout, "fieldVertex", &[], Some("fieldFragment"), solid_targets, depth_state(true, 0, 0.0))
         });
         let mirror_solid = shaders.reflection.then(|| {
             make_pipe("mirror", &world_layout, "vertex", &static_vbuf, Some("mirrorFragment"), &hdr_rgb_target, depth_state(true, 0, 0.0))
         });
-        let sky_pipe = make_pipe("sky", &world_layout, "vertex", &static_vbuf, Some("skyFragment"), &hdr_target, depth_state(true, 0, 0.0));
-        let mirror_sky_pipe = (shaders.reflection && hdr_rgb != HDR).then(|| {
+        let sky_pipe = make_pipe("sky", &world_layout, "vertex", &static_vbuf, Some("skyFragment"), solid_targets, depth_state(true, 0, 0.0));
+        let mirror_sky_pipe = (shaders.reflection && (hdr_rgb != HDR || shaders.gbuffer)).then(|| {
             make_pipe("mirrorSky", &world_layout, "vertex", &static_vbuf, Some("skyFragment"), &hdr_rgb_target, depth_state(true, 0, 0.0))
         });
-        let mist = make_pipe("mist", &world_layout, "vertex", &static_vbuf, Some("mistFragment"), &mist_target, depth_state(false, 0, 0.0));
+        let mist = make_pipe("mist", &world_layout, "vertex", &static_vbuf, Some("mistFragment"), mist_targets, depth_state(false, 0, 0.0));
 
         let (skin_depth, skin_spot, skin_cutout, skin_solid, skin_mirror, skin_mist) =
             if let Some(skin_sl) = &skin_shadow_scene_layout {
@@ -609,9 +694,9 @@ impl Studio {
                     Some(make_pipe("skinShadow", &skin_shadow_layout, "skinShadow", &skin_vbuf, None, &[], depth_state(true, 1, 1.55))),
                     shaders.local_shadow.then(|| make_pipe("skinLocalShadow", &skin_shadow_layout, "skinLocalShadow", &skin_vbuf, None, &[], depth_state(true, 1, 1.4))),
                     shaders.cutout_shadow.then(|| make_pipe("skinCutoutShadow", &skin_cutout_layout, "skinCutoutShadow", &skin_vbuf, Some("cutoutFragment"), &[], depth_state(true, 1, 1.55))),
-                    Some(make_pipe("skinSolid", &world_layout, "skinVertex", &skin_vbuf, Some("fragment"), &hdr_target, depth_state(true, 0, 0.0))),
+                    Some(make_pipe("skinSolid", &world_layout, "skinVertex", &skin_vbuf, Some("fragment"), solid_targets, depth_state(true, 0, 0.0))),
                     shaders.reflection.then(|| make_pipe("skinMirror", &world_layout, "skinVertex", &skin_vbuf, Some("mirrorFragment"), &hdr_rgb_target, depth_state(true, 0, 0.0))),
-                    Some(make_pipe("skinMist", &world_layout, "skinVertex", &skin_vbuf, Some("mistFragment"), &mist_target, depth_state(false, 0, 0.0))),
+                    Some(make_pipe("skinMist", &world_layout, "skinVertex", &skin_vbuf, Some("mistFragment"), mist_targets, depth_state(false, 0, 0.0))),
                 )
             } else {
                 (None, None, None, None, None, None)
@@ -647,13 +732,88 @@ impl Studio {
         let copy_light = fullscreen("copy", hdr_rgb);
         let tent_light = fullscreen("tent", hdr_rgb);
         let bright = fullscreen("bright", hdr_rgb);
-        let lens = fullscreen("lens", output);
+        let (lens_layout, lens) = if shaders.post_scene || shaders.gbuffer {
+            let tex_entry = |binding| gpu::BindGroupLayoutEntry {
+                binding,
+                visibility: gpu::ShaderStages::FRAGMENT,
+                ty: gpu::BindingType::Texture {
+                    sample_type: gpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            };
+            let mut lens_entries = vec![
+                tex_entry(0),
+                gpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Sampler(gpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(2),
+            ];
+            if shaders.post_scene {
+                lens_entries.push(gpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: gpu::ShaderStages::FRAGMENT,
+                    ty: gpu::BindingType::Buffer {
+                        ty: gpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                });
+            }
+            if shaders.gbuffer {
+                lens_entries.push(tex_entry(4));
+                lens_entries.push(tex_entry(5));
+            }
+            let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
+                label: Some("Studio lens"),
+                entries: &lens_entries,
+            });
+            let pipe_layout = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
+                label: Some("Studio lens layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+            let pipe = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                label: Some("lens"),
+                layout: Some(&pipe_layout),
+                vertex: gpu::VertexState {
+                    module: &post,
+                    entry_point: Some("screen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(gpu::FragmentState {
+                    module: &post,
+                    entry_point: Some("lens"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(gpu::ColorTargetState {
+                        format: output,
+                        blend: None,
+                        write_mask: gpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+            (Some(layout), pipe)
+        } else {
+            (None, fullscreen("lens", output))
+        };
 
         let depth_group = Self::make_depth_group(device, &shadow_scene_layout, &scene_buffer, &draw_buffer);
         let skin_depth_group = skin_shadow_scene_layout.as_ref().zip(palette_buffer.as_ref()).map(
             |(layout, pal)| Self::make_skin_depth_group(device, layout, &scene_buffer, &draw_buffer, pal),
         );
 
+        let lights_cap = if shaders.lights { MAX_LIGHTS } else { 0 };
         Self {
             shaders,
             hdr_rgb,
@@ -665,6 +825,7 @@ impl Studio {
             draw_cap,
             draw_buffer,
             palette_buffer,
+            lights_buffer,
             _shadow: shadow,
             shadow_view,
             _lamp_shadow: lamp_shadow,
@@ -673,6 +834,7 @@ impl Studio {
             shadow_scene_layout,
             skin_shadow_scene_layout,
             world_scene_layout,
+            lens_layout,
             depth,
             spot,
             cutout,
@@ -698,6 +860,8 @@ impl Studio {
             mat_groups: HashMap::new(),
             globals: vec![0u8; 80 + MAX_UNIFORMS],
             last_uniform_len: 0,
+            lights_scratch: vec![0u8; lights_cap],
+            last_lights_len: 0,
             draws_raw: vec![0u32; draw_cap * 24],
             shadow_clear: false,
             spot_clear: false,
@@ -769,6 +933,9 @@ impl Studio {
         ];
         if let Some(pal) = &self.palette_buffer {
             entries.push(gpu::BindGroupEntry { binding: 7, resource: pal.as_entire_binding() });
+        }
+        if let Some(lights) = &self.lights_buffer {
+            entries.push(gpu::BindGroupEntry { binding: 8, resource: lights.as_entire_binding() });
         }
         device.create_bind_group(&gpu::BindGroupDescriptor {
             label: None,
@@ -844,6 +1011,39 @@ impl Studio {
         let glow_full = glow_tex.create_view(&Default::default());
         let refl_steps = mip_chain(device, &mirror_tex, &self.copy_light, &self.smooth);
         let blur_steps = mip_chain(device, &glow_tex, &self.tent_light, &self.smooth);
+        let mut textures = vec![color_tex, z_tex, mirror_tex, mirror_z_tex, glow_tex];
+        let (gbuf, radiance_mip0, radiance_full, radiance_steps, radiance_group) =
+            if self.shaders.gbuffer {
+                let rad_mips = (1 + (half_w.max(half_h)).ilog2()).min(4);
+                let gbuf_tex = tex2d(device, w, h, GBUF, 1);
+                let radiance_tex = tex2d(device, half_w, half_h, self.hdr_rgb, rad_mips);
+                let gbuf_view = gbuf_tex.create_view(&Default::default());
+                let rad_mip0 = radiance_tex.create_view(&gpu::TextureViewDescriptor {
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                });
+                let rad_full = radiance_tex.create_view(&Default::default());
+                let rad_steps = mip_chain(device, &radiance_tex, &self.tent_light, &self.smooth);
+                let rad_group = device.create_bind_group(&gpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.tent_light.get_bind_group_layout(0),
+                    entries: &[
+                        gpu::BindGroupEntry {
+                            binding: 0,
+                            resource: gpu::BindingResource::TextureView(&color),
+                        },
+                        gpu::BindGroupEntry {
+                            binding: 1,
+                            resource: gpu::BindingResource::Sampler(&self.smooth),
+                        },
+                    ],
+                });
+                textures.push(gbuf_tex);
+                textures.push(radiance_tex);
+                (Some(gbuf_view), Some(rad_mip0), Some(rad_full), rad_steps, Some(rad_group))
+            } else {
+                (None, None, None, Vec::new(), None)
+            };
         let light_group = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: None,
             layout: &self.bright.get_bind_group_layout(0),
@@ -852,30 +1052,63 @@ impl Studio {
                 gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
             ],
         });
-        let final_group = device.create_bind_group(&gpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.lens.get_bind_group_layout(0),
-            entries: &[
+        let final_group = if let Some(layout) = &self.lens_layout {
+            let mut entries = vec![
                 gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(&color) },
                 gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
                 gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&glow_full) },
-            ],
-        });
+            ];
+            if self.shaders.post_scene {
+                entries.push(gpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.scene_buffer.as_entire_binding(),
+                });
+            }
+            if let (Some(gb), Some(rf)) = (&gbuf, &radiance_full) {
+                entries.push(gpu::BindGroupEntry {
+                    binding: 4,
+                    resource: gpu::BindingResource::TextureView(gb),
+                });
+                entries.push(gpu::BindGroupEntry {
+                    binding: 5,
+                    resource: gpu::BindingResource::TextureView(rf),
+                });
+            }
+            device.create_bind_group(&gpu::BindGroupDescriptor {
+                label: None,
+                layout,
+                entries: &entries,
+            })
+        } else {
+            device.create_bind_group(&gpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.lens.get_bind_group_layout(0),
+                entries: &[
+                    gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(&color) },
+                    gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::Sampler(&self.smooth) },
+                    gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::TextureView(&glow_full) },
+                ],
+            })
+        };
         let world = self.make_world_group(device, &mirror_full);
         let reflected = self.make_world_group(device, white_view);
         self.targets = Some(Targets {
             w,
             h,
-            _textures: vec![color_tex, z_tex, mirror_tex, mirror_z_tex, glow_tex],
+            _textures: textures,
             color,
+            gbuf,
             z,
             mirror,
             mirror_full,
             mirror_z,
             glow,
+            radiance_mip0,
             refl_steps,
             blur_steps,
+            radiance_steps,
             light_group,
+            radiance_group,
             final_group,
             world,
             reflected,
@@ -1095,11 +1328,32 @@ impl Studio {
         let write_u_len = 80 + u_len.max(self.last_uniform_len);
         self.last_uniform_len = u_len;
         queue.write_buffer(&self.scene_buffer, 0, &self.globals[..write_u_len]);
+        if let Some(lights) = &self.lights_buffer {
+            let l_len = frame
+                .uniforms
+                .len()
+                .saturating_sub(MAX_UNIFORMS)
+                .min(MAX_LIGHTS);
+            let prev_l = self.last_lights_len;
+            if l_len > 0 || prev_l > 0 {
+                if l_len > 0 {
+                    self.lights_scratch[..l_len]
+                        .copy_from_slice(&frame.uniforms[MAX_UNIFORMS..MAX_UNIFORMS + l_len]);
+                }
+                if l_len < prev_l {
+                    self.lights_scratch[l_len..prev_l].fill(0);
+                }
+                let write_l_len = l_len.max(prev_l).next_multiple_of(4).min(MAX_LIGHTS);
+                self.last_lights_len = l_len;
+                queue.write_buffer(lights, 0, &self.lights_scratch[..write_l_len]);
+            }
+        }
+        let palette_offset = MAX_UNIFORMS + if self.lights_buffer.is_some() { MAX_LIGHTS } else { 0 };
         if let Some(pal) = &self.palette_buffer
-            && frame.uniforms.len() > MAX_UNIFORMS
+            && frame.uniforms.len() > palette_offset
         {
-            let p_len = (frame.uniforms.len() - MAX_UNIFORMS).min(MAX_PALETTE);
-            queue.write_buffer(pal, 0, &frame.uniforms[MAX_UNIFORMS..MAX_UNIFORMS + p_len]);
+            let p_len = (frame.uniforms.len() - palette_offset).min(MAX_PALETTE);
+            queue.write_buffer(pal, 0, &frame.uniforms[palette_offset..palette_offset + p_len]);
         }
         if slot > 0 {
             queue.write_buffer(
@@ -1334,9 +1588,18 @@ impl Studio {
             }
         }
         {
+            let color_attachments = [
+                color_att(&targets.color),
+                targets.gbuf.as_ref().and_then(gbuf_att),
+            ];
+            let att_slice = if targets.gbuf.is_some() {
+                &color_attachments[..2]
+            } else {
+                &color_attachments[..1]
+            };
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("Studio world"),
-                color_attachments: &[color_att(&targets.color)],
+                color_attachments: att_slice,
                 depth_stencil_attachment: Some(depth_att(&targets.z, gpu::StoreOp::Discard)),
                 ..Default::default()
             });
@@ -1420,6 +1683,12 @@ impl Studio {
         screen(encoder, &self.bright, &targets.glow, &targets.light_group);
         for (view, grp) in &targets.blur_steps {
             screen(encoder, &self.tent_light, view, grp);
+        }
+        if let (Some(rad_mip0), Some(rad_group)) = (&targets.radiance_mip0, &targets.radiance_group) {
+            screen(encoder, &self.tent_light, rad_mip0, rad_group);
+            for (view, grp) in &targets.radiance_steps {
+                screen(encoder, &self.tent_light, view, grp);
+            }
         }
         screen(encoder, &self.lens, target, &targets.final_group);
         true

@@ -3,6 +3,8 @@ import test from 'node:test'
 import { gameShaders } from '../src/sandbox/lighting.ts'
 import {
   DRAW_BYTES,
+  MAX_GPU_LIGHTS,
+  MAX_GPU_UNIFORMS,
   MESH_OP_UPLOAD,
   MESH_SKINNED,
   SCENE_GPU,
@@ -16,11 +18,11 @@ import { RenderScale } from '../src/sandbox/gpu/scale.ts'
 import { gameRenderer } from '../src/sandbox/gpu/render.js'
 
 const body = 'fn light() { for(var i=0u;i<8u;i++){let x=i;} }'
-function pack(world = body, lens = body, cutoutShadow?: boolean) {
+function pack(world = body, lens = body, extra: Record<string, unknown> = {}) {
   function leb(n: number): number[] {
     return n < 128 ? [n] : [(n & 127) | 128, ...leb(n >>> 7)]
   }
-  const bytes = Buffer.from(JSON.stringify({ world, lens, reflection: true, cutoutShadow }))
+  const bytes = Buffer.from(JSON.stringify({ world, lens, reflection: true, ...extra }))
   const section = [11, ...Buffer.from('iris.gpu.v1'), ...bytes]
   return new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, ...leb(section.length), ...section])
 }
@@ -33,7 +35,14 @@ test('reads optional bounded shader sections without compiling the WASM', () => 
   assert.equal(profile.reflection, true)
   assert.equal(profile.field, false)
   assert.equal(profile.cutoutShadow, false)
-  assert.equal(gameShaders(pack(body, body, true))?.cutoutShadow, true)
+  assert.equal(profile.gbuffer, false)
+  assert.equal(profile.postScene, false)
+  assert.equal(profile.lights, false)
+  const nextGen = gameShaders(pack(body, body, { cutoutShadow: true, gbuffer: true, postScene: true, lights: true }))!
+  assert.equal(nextGen.cutoutShadow, true)
+  assert.equal(nextGen.gbuffer, true)
+  assert.equal(nextGen.postScene, true)
+  assert.equal(nextGen.lights, true)
   assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
   assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
   assert.equal(gameShaders(new Uint8Array([...wasm, ...wasm.slice(8)])), undefined)
@@ -65,6 +74,17 @@ test('copies aligned per-frame shader data with bounds independent of WASM memor
   view.setUint32(124, 32, true)
   view.setUint32(120, 0xfffffffc, true)
   assert.equal(readScene(view, 0).uniforms, undefined)
+
+  // SCENE_GPU | SCENE_GPU_PALETTE accepts 4096 + 1024 = 5120 B (uniforms + dynamic lights).
+  const big = new Uint8Array(128 + MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS)
+  const bigView = new DataView(big.buffer)
+  bigView.setUint32(76, SCENE_GPU | SCENE_GPU_PALETTE, true)
+  bigView.setUint32(120, 128, true)
+  bigView.setUint32(124, MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS, true)
+  big[128 + MAX_GPU_UNIFORMS + 16] = 99
+  const bigScene = readScene(bigView, 0)
+  assert.equal(bigScene.uniforms?.byteLength, MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS)
+  assert.equal(bigScene.uniforms?.[MAX_GPU_UNIFORMS + 16], 99)
 })
 
 test('lighting reduces resolution after sustained slow frames and recovers gradually', () => {
@@ -114,6 +134,23 @@ test('desktop restores native resolution on fast displays and sheds pixels under
 test('coarse-pointer screens retain the existing budget even at sustained high frame rates', () => {
   const scale = RenderScale.forDisplay(true)
   for (let i = 1; i < 1300; i++) assert.deepEqual(scale.update(i * 16, 2000, 1250), [1200, 750])
+})
+
+test('RenderScale cuts back at 50 fps (20ms) and refuses to ramp up at 55 fps (18ms)', () => {
+  const scale = RenderScale.forDisplay(false)
+  let time = 1
+  const run = (w: number, h: number, dt: number, frames: number) => {
+    let size: number[] = []
+    for (let i = 0; i < frames; i++) size = scale.update((time += dt), w, h)
+    return size
+  }
+  assert.deepEqual(run(3840, 2160, 16, 1), [2560, 1440])
+  assert.ok(Math.abs(scale.currentScale - 2 / 3) < 1e-6)
+  // 55.5 fps (18ms) is below 58.8 fps (17.0ms) so it must NOT ramp up toward 4K, nor cut back.
+  assert.deepEqual(run(3840, 2160, 18, 600), [2560, 1440])
+  // Sustained 50 fps (20ms > 19.2ms) cuts back after 2 full slow windows.
+  assert.deepEqual(run(3840, 2160, 20, 120), [2048, 1152])
+  assert.ok(Math.abs(scale.currentScale - (2 / 3) * 0.8) < 1e-6)
 })
 
 test('readScene pools and transfers shader uniforms when pool and transfer list are supplied', () => {
@@ -282,6 +319,9 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       cutoutShadow: true,
       skinning: false,
       auxTexture: false,
+      gbuffer: false,
+      postScene: false,
+      lights: false,
     })
     const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
     await renderer.ready
@@ -439,6 +479,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.deepEqual(stats.drawIndexedCalls, [{ count: 6, instances: 1200, firstInstance: 0 }])
     assert.equal(renderer.getStats().draws, 1200)
     assert.equal(renderer.getStats().drawCalls, 1)
+    assert.equal(renderer.getStats().renderScale, 1)
     renderer.dispose()
 
     // Opt-in skinning + auxTexture pipelines bind bone palette (binding 7) and aux texture (group 1 binding 2).
@@ -466,7 +507,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     try {
       const SkinCls = gameRenderer({
         world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
-        skinning: true, auxTexture: true,
+        skinning: true, auxTexture: true, gbuffer: false, postScene: false, lights: false,
       })
       const skinRenderer = new SkinCls(fakeGlCanvas, fakeHudCanvas)
       await skinRenderer.ready
@@ -499,6 +540,270 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     } finally {
       fakeDevice.createCommandEncoder = origCreatePass
       fakeDevice.queue.writeBuffer = origWriteBuf
+    }
+
+    // Opt-in gbuffer + postScene + lights (+ skinning + reflection + field): verify MRT, radiance mip chain,
+    // binding 8 dynamic lights with zero-padding, palette offset 5120, and explicit lens bindings 0..5.
+    const nextPipelines: Array<{
+      vs: string
+      fs?: string
+      layout: unknown
+      targets?: Array<{ format: string; blend?: unknown }>
+    }> = []
+    const bindGroupLayouts: Array<{ entries: Array<{ binding: number; visibility: number; buffer?: unknown; texture?: unknown; sampler?: unknown }> }> = []
+    const bindGroups: Array<{ layout: unknown; entries: Array<{ binding: number; resource: unknown }> }> = []
+    const createdTextures: Array<{ width: number; height: number; format: string; mipLevelCount: number }> = []
+    const createdBuffers: Array<{ id: number; size: number; usage: number; destroy: () => void }> = []
+    const bufferWrites: Array<{ bufId: number; offset: number; bytes: Uint8Array }> = []
+    const renderPasses: Array<{
+      colorAttachments: Array<{ view: unknown; clearValue?: { r: number; g: number; b: number; a: number } }>
+      pipelines: string[]
+    }> = []
+
+    const nextDevice = {
+      features: new Set(['rg11b10ufloat-renderable']),
+      lost: new Promise(() => {}),
+      pushErrorScope() {},
+      popErrorScope: async () => null,
+      destroy() {},
+      createSampler: () => ({}),
+      createShaderModule: () => ({}),
+      createBindGroupLayout: (desc: { entries: Array<{ binding: number; visibility: number; buffer?: unknown; texture?: unknown; sampler?: unknown }> }) => {
+        bindGroupLayouts.push(desc)
+        return desc
+      },
+      createPipelineLayout: (desc: { bindGroupLayouts: unknown[] }) => desc,
+      createRenderPipeline: (desc: {
+        layout: unknown
+        vertex: { entryPoint: string }
+        fragment?: { entryPoint: string; targets: Array<{ format: string; blend?: unknown }> }
+      }) => {
+        nextPipelines.push({
+          vs: desc.vertex.entryPoint,
+          fs: desc.fragment?.entryPoint,
+          layout: desc.layout,
+          targets: desc.fragment?.targets,
+        })
+        return {
+          getBindGroupLayout: () => ({ autoFor: desc.fragment?.entryPoint ?? desc.vertex.entryPoint }),
+          entry: desc.fragment?.entryPoint ?? desc.vertex.entryPoint,
+        }
+      },
+      createBuffer: ({ size, usage }: { size: number; usage: number }) => {
+        const b = { id: createdBuffers.length, size, usage, destroy() {} }
+        createdBuffers.push(b)
+        return b
+      },
+      createTexture: ({ size, format, mipLevelCount = 1 }: { size: [number, number]; format: string; mipLevelCount?: number }) => {
+        const t = {
+          width: size[0],
+          height: size[1],
+          format,
+          mipLevelCount,
+          createView: (opts?: { baseMipLevel?: number; mipLevelCount?: number }) => ({
+            texFormat: format,
+            w: size[0],
+            h: size[1],
+            mips: mipLevelCount,
+            opts,
+          }),
+          destroy() {},
+        }
+        createdTextures.push({ width: size[0], height: size[1], format, mipLevelCount })
+        return t
+      },
+      createBindGroup: (desc: { layout: unknown; entries: Array<{ binding: number; resource: unknown }> }) => {
+        bindGroups.push(desc)
+        return desc
+      },
+      createCommandEncoder: () => ({
+        beginRenderPass: (desc: {
+          colorAttachments: Array<{ view: unknown; clearValue?: { r: number; g: number; b: number; a: number } }>
+        }) => {
+          const rec = { colorAttachments: desc.colorAttachments, pipelines: [] as string[] }
+          renderPasses.push(rec)
+          return {
+            setPipeline(p: { entry: string }) { rec.pipelines.push(p.entry) },
+            setBindGroup() {},
+            setVertexBuffer() {},
+            setIndexBuffer() {},
+            setViewport() {},
+            draw() {},
+            drawIndexed() {},
+            end() {},
+          }
+        },
+        finish: () => ({}),
+      }),
+      queue: {
+        writeBuffer(buf: { id: number }, dstOffset: number, src: ArrayBuffer, srcOffset = 0, byteLen?: number) {
+          const len = byteLen ?? src.byteLength - srcOffset
+          bufferWrites.push({
+            bufId: buf.id,
+            offset: dstOffset,
+            bytes: new Uint8Array(src, srcOffset, len).slice(),
+          })
+        },
+        writeTexture() {},
+        copyExternalImageToTexture() {},
+        submit() {},
+      },
+    }
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        gpu: {
+          getPreferredCanvasFormat: () => 'bgra8unorm',
+          requestAdapter: async () => ({
+            features: new Set(['rg11b10ufloat-renderable']),
+            requestDevice: async () => nextDevice,
+          }),
+        },
+      },
+    })
+    const NextCls = gameRenderer({
+      world: '', lens: '', reflection: true, localShadow: false, field: true, cutoutShadow: false,
+      skinning: true, auxTexture: false, gbuffer: true, postScene: true, lights: true,
+    })
+    const nextRenderer = new NextCls(fakeGlCanvas, fakeHudCanvas)
+    await nextRenderer.ready
+
+    // 1. Lights buffer allocated (1024 B) and zero-initialized.
+    const lightsBuf = createdBuffers.find((b) => b.size === MAX_GPU_LIGHTS)
+    assert.ok(lightsBuf, 'lightsBuffer allocated at 1024 B')
+    const initLightsWrite = bufferWrites.find((w) => w.bufId === lightsBuf.id)
+    assert.ok(initLightsWrite && initLightsWrite.bytes.length === MAX_GPU_LIGHTS)
+    assert.ok(initLightsWrite.bytes.every((v) => v === 0), 'lightsBuffer initialized to zeros')
+
+    // 2. worldSceneLayout has binding 8 (FRAGMENT, read-only-storage) and binding 7 (VERTEX, read-only-storage).
+    const worldLayoutDesc = bindGroupLayouts.find((l) => l.entries.some((e) => e.binding === 8))
+    assert.ok(worldLayoutDesc, 'worldSceneLayout includes binding 8')
+    const b8 = worldLayoutDesc.entries.find((e) => e.binding === 8)!
+    assert.equal(b8.visibility, 2 /* FRAGMENT */)
+    assert.deepEqual(b8.buffer, { type: 'read-only-storage' })
+
+    // 3. MRT 2-target pipelines vs single-target mirror pipelines.
+    const byPipe = (vs: string, fs: string) => nextPipelines.find((p) => p.vs === vs && p.fs === fs)
+    for (const [vs, fs] of [['vertex', 'fragment'], ['fieldVertex', 'fieldFragment'], ['vertex', 'skyFragment'], ['skinVertex', 'fragment']]) {
+      const p = byPipe(vs, fs)
+      assert.deepEqual(p?.targets?.map((t) => t.format), ['rgba16float', 'rgba8unorm'], `${vs}/${fs} outputs 2 targets`)
+    }
+    for (const [vs, fs] of [['vertex', 'mistFragment'], ['skinVertex', 'mistFragment']]) {
+      const p = byPipe(vs, fs)
+      assert.deepEqual(p?.targets?.map((t) => t.format), ['rgba16float', 'rgba8unorm'], `${vs}/${fs} outputs 2 targets`)
+      assert.deepEqual(p?.targets?.[1].blend, {
+        color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+        alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+      })
+    }
+    const mirrorSkyPipes = nextPipelines.filter((p) => p.vs === 'vertex' && p.fs === 'skyFragment')
+    assert.equal(mirrorSkyPipes.length, 2, 'mirrorSkyPipe is separate single-target pipeline when gbuffer=true')
+    assert.deepEqual(mirrorSkyPipes[1].targets?.map((t) => t.format), ['rg11b10ufloat'])
+    assert.deepEqual(byPipe('vertex', 'mirrorFragment')?.targets?.map((t) => t.format), ['rg11b10ufloat'])
+    assert.deepEqual(byPipe('skinVertex', 'mirrorFragment')?.targets?.map((t) => t.format), ['rg11b10ufloat'])
+
+    // 4. Explicit lensLayout has bindings 0,1,2,3,4,5 (FRAGMENT) and lens pipeline uses it (not 'auto').
+    const lensPipe = byPipe('screen', 'lens')!
+    assert.notEqual(lensPipe.layout, 'auto')
+    const lensLayoutDesc = (lensPipe.layout as { bindGroupLayouts: Array<{ entries: Array<{ binding: number; visibility: number }> }> }).bindGroupLayouts[0]
+    assert.deepEqual(lensLayoutDesc.entries.map((e) => e.binding), [0, 1, 2, 3, 4, 5])
+    assert.ok(lensLayoutDesc.entries.every((e) => e.visibility === 2 /* FRAGMENT */))
+
+    // 5. Render 3 frames: verify MRT pass clear, radiance pyramid passes, lights upload + zero-padding, palette at 5120.
+    const paletteBuf = createdBuffers.find((b) => b.size === 65536)!
+    const nextDraws = new ArrayBuffer(DRAW_BYTES)
+    const nu = new Uint32Array(nextDraws)
+    nu[0] = 1; nu[1] = 0; nu[2] = 0xffffffff; nu[3] = 0
+
+    // Frame 0: 4096 uniforms + 1024 lights (first 128 B non-zero) + 64 B palette (at offset 5120)
+    const u0 = new Uint8Array(MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS + 64)
+    u0.fill(0xaa, MAX_GPU_UNIFORMS, MAX_GPU_UNIFORMS + 128)
+    u0.fill(0x55, MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS, MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS + 64)
+    bufferWrites.length = 0
+    renderPasses.length = 0
+    nextRenderer.render({
+      stepFlags: 1,
+      scene: { ...baseScene, flags: SCENE_GPU | SCENE_GPU_PALETTE, uniforms: u0 },
+      draws: nextDraws.slice(0), drawsCount: 1,
+      meshOps: [{
+        op: MESH_OP_UPLOAD, meshId: 1, texId: 0, flags: 0,
+        vertices: new ArrayBuffer(3 * VERTEX_BYTES), vertexCount: 3,
+        indices: new ArrayBuffer(3 * 4), indexCount: 3,
+      }],
+      texOps: [], hudOps: [], audioCues: [],
+    }, 640, 360, 1)
+
+    // Check gbuf (640x360 rgba8unorm 1 mip) & radiance (320x180 rg11b10ufloat 4 mips) created on resize.
+    assert.ok(createdTextures.some((t) => t.width === 640 && t.height === 360 && t.format === 'rgba8unorm' && t.mipLevelCount === 1))
+    assert.ok(createdTextures.some((t) => t.width === 320 && t.height === 180 && t.format === 'rg11b10ufloat' && t.mipLevelCount === 4))
+
+    // Check main color pass has 2 attachments with gbuf clear { 0.5, 0.5, 1, 0 }.
+    const worldPass = renderPasses.find((p) => p.colorAttachments.length === 2)!
+    assert.ok(worldPass, 'main world pass uses 2 MRT color attachments')
+    assert.deepEqual(worldPass.colorAttachments[1].clearValue, { r: 0.5, g: 0.5, b: 1, a: 0 })
+
+    // Check radiance mip0 + 3 mip chain tent passes ran alongside bloom (bright + 5 bloom tent + 4 radiance tent = 9 tent).
+    const tentPasses = renderPasses.filter((p) => p.pipelines.includes('tent'))
+    assert.equal(tentPasses.length, 5 + 4, '5 bloom tent steps + 1 radiance mip0 + 3 radiance mip steps')
+
+    // Check finalGroup bound bindings 0,1,2,3,4,5 and world group bound binding 8 = lightsBuf.
+    const finalGrp = bindGroups.find((g) => g.layout === lensLayoutDesc)!
+    assert.deepEqual(finalGrp.entries.map((e) => e.binding), [0, 1, 2, 3, 4, 5])
+    const worldGrp = bindGroups.find((g) => g.layout === worldLayoutDesc)!
+    assert.equal((worldGrp.entries.find((e) => e.binding === 8)?.resource as { buffer: unknown }).buffer, lightsBuf)
+
+    // Check palette uploaded from offset 5120 (not 4096!) and lights uploaded from 4096.
+    const palWrite = bufferWrites.find((w) => w.bufId === paletteBuf.id)!
+    assert.equal(palWrite.bytes.length, 64)
+    assert.ok(palWrite.bytes.every((v) => v === 0x55), 'palette reads from offset 5120 when lights && skinning')
+    const lWrite0 = bufferWrites.find((w) => w.bufId === lightsBuf.id)!
+    assert.equal(lWrite0.bytes.length, MAX_GPU_LIGHTS)
+    assert.equal(lWrite0.bytes[0], 0xaa)
+
+    // Frame 1: shorter lights (only 32 B past 4096) -> must zero-pad stale bytes 32..1024!
+    const u1 = new Uint8Array(MAX_GPU_UNIFORMS + 32)
+    u1.fill(0xbb, MAX_GPU_UNIFORMS, MAX_GPU_UNIFORMS + 32)
+    bufferWrites.length = 0
+    nextRenderer.render({
+      stepFlags: 1,
+      scene: { ...baseScene, flags: SCENE_GPU | SCENE_GPU_PALETTE, uniforms: u1 },
+      draws: nextDraws.slice(0), drawsCount: 1,
+      meshOps: [], texOps: [], hudOps: [], audioCues: [],
+    }, 640, 360, 1)
+    const lWrite1 = bufferWrites.find((w) => w.bufId === lightsBuf.id)!
+    assert.equal(lWrite1.bytes.length, MAX_GPU_LIGHTS, 'zero-pads full previous lights span')
+    assert.ok(lWrite1.bytes.subarray(0, 32).every((v) => v === 0xbb))
+    assert.ok(lWrite1.bytes.subarray(32).every((v) => v === 0), 'stale lights tail zero-padded')
+
+    // Frame 2: no lights tail (4096 B uniforms) -> must zero-pad remaining 32 B!
+    bufferWrites.length = 0
+    nextRenderer.render({
+      stepFlags: 1,
+      scene: { ...baseScene, flags: SCENE_GPU, uniforms: new Uint8Array(MAX_GPU_UNIFORMS) },
+      draws: nextDraws.slice(0), drawsCount: 1,
+      meshOps: [], texOps: [], hudOps: [], audioCues: [],
+    }, 640, 360, 1)
+    const lWrite2 = bufferWrites.find((w) => w.bufId === lightsBuf.id)!
+    assert.equal(lWrite2.bytes.length, 32)
+    assert.ok(lWrite2.bytes.every((v) => v === 0), 'remaining lights bytes zeroed when lights absent')
+    nextRenderer.dispose()
+
+    // Verify sparse lens layouts: postScene-only ([0,1,2,3]) and gbuffer-only ([0,1,2,4,5]).
+    for (const [postScene, gbuffer, expected] of [
+      [true, false, [0, 1, 2, 3]],
+      [false, true, [0, 1, 2, 4, 5]],
+    ] as const) {
+      nextPipelines.length = 0
+      const ClsVariant = gameRenderer({
+        world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+        skinning: false, auxTexture: false, gbuffer, postScene, lights: false,
+      })
+      const r = new ClsVariant(fakeGlCanvas, fakeHudCanvas)
+      await r.ready
+      const lp = nextPipelines.find((p) => p.vs === 'screen' && p.fs === 'lens')!
+      const ll = (lp.layout as { bindGroupLayouts: Array<{ entries: Array<{ binding: number }> }> }).bindGroupLayouts[0]
+      assert.deepEqual(ll.entries.map((e) => e.binding), [...expected])
+      r.dispose()
     }
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
