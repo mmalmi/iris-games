@@ -5,6 +5,7 @@ import {
   HUD_TEXT,
   TEX_INDEXED,
   TEX_MIPMAP,
+  TEX_NEAREST,
   resolveHudText,
   type HudCommand,
 } from './abi.ts'
@@ -78,6 +79,7 @@ type SpriteEntry = {
   width: number
   height: number
   indexed: boolean
+  nearest: boolean
   usedAsHudSprite: boolean
   rawRgba?: Uint8Array
   canvas?: HTMLCanvasElement | ImageBitmap
@@ -147,6 +149,7 @@ export class HudLayer {
       width: bitmap.width,
       height: bitmap.height,
       indexed: false,
+      nearest: false,
       usedAsHudSprite: Boolean(prev?.usedAsHudSprite),
       canvas: bitmap,
     })
@@ -165,6 +168,7 @@ export class HudLayer {
     neededByHudSprite: boolean,
   ): boolean {
     if (slot === 0) return false
+    const nearest = (flags & TEX_NEAREST) !== 0
     const indexed = (flags & TEX_INDEXED) !== 0
     const mipmap = (flags & TEX_MIPMAP) !== 0
     const existing = this.sprites.get(slot)
@@ -184,11 +188,13 @@ export class HudLayer {
         width,
         height,
         indexed,
+        nearest,
         usedAsHudSprite: true,
       }
       entry.width = width
       entry.height = height
       entry.indexed = indexed
+      entry.nearest = nearest
       entry.usedAsHudSprite = true
       entry.rawRgba = undefined
       blitRawToSprite(entry, rgba)
@@ -203,6 +209,7 @@ export class HudLayer {
       width,
       height,
       indexed,
+      nearest,
       usedAsHudSprite: false,
       rawRgba: rgba,
     })
@@ -299,6 +306,7 @@ export class HudLayer {
     ctx.clearRect(0, 0, width, height)
     this.dirty = true
 
+    let lastSmooth = false
     ctx.imageSmoothingEnabled = false
     ctx.textBaseline = 'top'
     let lastFill = ''
@@ -311,6 +319,7 @@ export class HudLayer {
         if (clipped) {
           ctx.restore()
           clipped = false
+          lastSmooth = false
           ctx.imageSmoothingEnabled = false
           ctx.textBaseline = 'top'
           lastFill = ''
@@ -346,6 +355,12 @@ export class HudLayer {
         const sy = op.v0 * sprite.height
         const sw = Math.max(1, (op.u1 - op.u0) * sprite.width)
         const sh = Math.max(1, (op.v1 - op.v0) * sprite.height)
+        const smooth = !sprite.nearest
+        if (smooth !== lastSmooth) {
+          ctx.imageSmoothingEnabled = smooth
+          if (smooth) ctx.imageSmoothingQuality = 'high'
+          lastSmooth = smooth
+        }
         const alpha = ((op.rgba >>> 24) & 0xff) * INV255
         if (alpha < 1) ctx.globalAlpha = alpha
         ctx.drawImage(sprite.canvas, sx, sy, sw, sh, op.x, op.y, op.w, op.h)

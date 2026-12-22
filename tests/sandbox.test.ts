@@ -11,7 +11,9 @@ import {
   ABI_HEADER_BYTES,
   ABI_MAGIC,
   ABI_VERSION,
+  HUD_CLIP,
   HUD_RECT,
+  HUD_SPRITE,
   HUD_TEXT,
   INPUT_BYTES,
   INPUT_UNIX_SECONDS,
@@ -45,8 +47,10 @@ import {
   writeInput,
   writeNetIn,
   writeNetInSlab,
+  type HudCommand,
 } from '../src/sandbox/abi.ts'
 import { SandboxRuntime } from '../src/sandbox/runtime.ts'
+import { HudLayer } from '../src/sandbox/hud.ts'
 import { MemoryStore, HashTree } from '@hashtree/core'
 import { generateIdentity, toHex } from '@fips/core'
 import { SocialGraph } from 'nostr-social-graph'
@@ -2457,5 +2461,105 @@ describe('pcm worklet underrun cushion & dispatch order', () => {
     const playIdx = svelteSrc.indexOf('audio?.playPcm(')
     const renderIdx = svelteSrc.indexOf('renderer?.render(')
     assert.ok(playIdx > 0 && renderIdx > 0 && playIdx < renderIdx, 'Sandbox.svelte must dispatch PCM before renderer.render')
+  })
+})
+
+describe('HudLayer sprite filtering', () => {
+  it('enables smooth high-quality filtering for linear sprites and keeps TEX_NEAREST pixelated', () => {
+    const drawCalls: Array<{ tex: unknown; smooth: boolean; quality: string }> = []
+    const stateStack: Array<{ smooth: boolean; quality: string }> = []
+    const ctx: any = {
+      canvas: { width: 0, height: 0, style: { display: '' } },
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: 'low',
+      globalAlpha: 1,
+      textBaseline: 'top',
+      fillStyle: '',
+      font: '',
+      textAlign: 'left',
+      setTransform() {},
+      clearRect() {},
+      save() {
+        stateStack.push({ smooth: this.imageSmoothingEnabled, quality: this.imageSmoothingQuality })
+      },
+      restore() {
+        const s = stateStack.pop()
+        if (s) {
+          this.imageSmoothingEnabled = s.smooth
+          this.imageSmoothingQuality = s.quality
+        }
+      },
+      beginPath() {},
+      rect() {},
+      clip() {},
+      fillRect() {},
+      fillText() {},
+      drawImage(img: unknown) {
+        drawCalls.push({ tex: img, smooth: this.imageSmoothingEnabled, quality: this.imageSmoothingQuality })
+      },
+    }
+    const origDoc = globalThis.document
+    const spriteCanvases: any[] = []
+    ;(globalThis as any).document = {
+      createElement(tag: string) {
+        assert.equal(tag, 'canvas')
+        const c: any = {
+          width: 0,
+          height: 0,
+          getContext() {
+            return {
+              createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+              putImageData() {},
+            }
+          },
+        }
+        spriteCanvases.push(c)
+        return c
+      },
+    }
+    try {
+      const hud = new HudLayer({ style: { display: '' }, getContext: () => ctx } as any)
+      const px = new Uint8Array(4 * 4 * 4)
+      hud.setRaw(28, 4, 4, 0, px, true) // linear (e.g. TEX_SCOPE)
+      hud.setRaw(29, 4, 4, TEX_NEAREST, px, true) // nearest pixel art
+      hud.setImage(8, { width: 16, height: 16, close() {} } as any) // decoded WebP asset
+      const spriteOp = (texId: number): HudCommand => ({
+        op: HUD_SPRITE,
+        texId,
+        x: 0,
+        y: 0,
+        w: 256,
+        h: 256,
+        u0: 0,
+        v0: 0,
+        u1: 1,
+        v1: 1,
+        rgba: 0xffffffff,
+      })
+      hud.render(
+        [
+          { op: HUD_CLIP, x: 0, y: 0, w: 300, h: 300 },
+          spriteOp(28),
+          spriteOp(29),
+          { op: HUD_CLIP, x: 0, y: 0, w: 0, h: 0 },
+          spriteOp(28),
+          spriteOp(8),
+        ],
+        300,
+        300,
+        2,
+      )
+      assert.equal(drawCalls.length, 4)
+      assert.equal(drawCalls[0].smooth, true)
+      assert.equal(drawCalls[0].quality, 'high')
+      assert.equal(drawCalls[1].smooth, false)
+      assert.equal(drawCalls[2].smooth, true)
+      assert.equal(drawCalls[2].quality, 'high')
+      assert.equal(drawCalls[3].smooth, true)
+      assert.equal(drawCalls[3].quality, 'high')
+    } finally {
+      if (origDoc === undefined) delete (globalThis as any).document
+      else (globalThis as any).document = origDoc
+    }
   })
 })
