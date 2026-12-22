@@ -1,11 +1,15 @@
 import {
   BlossomStore,
   FallbackStore,
+  HashTree,
+  LinkType,
   MemoryStore,
   nhashDecode,
   nhashEncode,
+  sha256,
   toHex,
   type CID,
+  type DirEntry,
   type Hash,
   type Store,
 } from '@hashtree/core'
@@ -17,12 +21,38 @@ import { createP2POnlyReadStore } from '../pack.ts'
 import { resolveOwnBlossomServers, type BlossomServerEntry } from '../blossom-servers.ts'
 import { collectBlocks, commitIndexedRoot, MemoryRoots, readIndex, type LocalRoot, type StagedFile } from './local-roots.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
-import { pushTreeDiff, putSaveTree } from './world-tree.ts'
+import type { PermissionStorage } from './permissions.ts'
 import {
+  META_DIR,
+  SAVE_CHUNK_SIZE,
+  isTreeContainer,
+  mergeWorldTreeSnapshots,
+  pushTreeDiff,
+  putSaveTree,
+  type WorldCausalObservation,
+} from './world-tree.ts'
+import {
+  MAX_WORLD_DEPTH,
+  WORLD_CORE_PATH,
+  WORLD_META_PATH,
   collectReachableHashes,
+  isValidWorldFilePath,
   readWorldSaveRoot,
+  setPathEntry,
+  type WorldTreeMeta,
   type WorldTreeSession,
 } from './world-tree-session.ts'
+import {
+  advanceDeviceSlotClock,
+  collectDeviceSyncKeys,
+  createDeviceAppSigner,
+  decryptWithSyncKey,
+  encryptWithSyncKey,
+  recordDeviceSlotObservations,
+  refreshDeviceKeyRoster,
+  type DeviceKeyRelayTransport,
+  type DeviceKeySession,
+} from './device-key.ts'
 
 export function checkSaveSize(size: number) {
   if (!size || size > MAX_SAVE_BYTES) throw Error('Save size must be between 1 byte and 4 MiB.')
@@ -57,6 +87,7 @@ export type LoadedSaveRoot = {
 
 const SAVE_EVENT_KIND = 30078
 const SAVE_TAG_PREFIX = 'iris-games/save/v1/'
+export const SAVE_V2_TAG_PREFIX = 'iris-games/save/v2/'
 const DB_NAME = 'iris-games-hashtree'
 const BLOCKS_STORE = 'blocks'
 const ROOTS_STORE = 'roots'
@@ -324,14 +355,25 @@ export class HashtreeSaveStorage {
     await this.commit(save.key, undefined, save.root.nhash)
   }
 
-  async save(slot: string, bytes: Uint8Array, pubkey?: string, options: { pin?: boolean; title?: string } = {}): Promise<SaveRecord> {
+  async save(
+    slot: string,
+    bytes: Uint8Array,
+    pubkey?: string,
+    options: { pin?: boolean; title?: string; saveFormat?: string } = {},
+  ): Promise<SaveRecord> {
     checkSaveSize(bytes.byteLength)
     const staged = new MemoryStore({ copyOnRead: false })
     const { cid } = await putSaveTree(staged, bytes)
     const nhash = nhashEncode(cid)
     const updatedAt = Math.floor(Date.now() / 1000)
     const key = saveRootKey(slot, pubkey)
-    const root: LocalRoot = { nhash, updatedAt, size: bytes.byteLength, title: options.title }
+    const root: LocalRoot = {
+      nhash,
+      updatedAt,
+      size: bytes.byteLength,
+      title: options.title,
+      ...(options.saveFormat ? { saveFormat: options.saveFormat } : {}),
+    }
     if (options.pin) root.pinOf = slot
     await this.commit(options.pin ? key + ':pin:' + toHex(cid.hash) : key, { root, blocks: await collectBlocks(staged) })
     // An overlapping autosave can replace this root while a cloud push is in flight.
@@ -348,7 +390,7 @@ export class HashtreeSaveStorage {
     session: WorldTreeSession,
     coreBytes: Uint8Array | undefined,
     pubkey?: string,
-    options: { pin?: boolean; title?: string } = {},
+    options: { pin?: boolean; title?: string; saveFormat?: string } = {},
   ): Promise<SaveRecord> {
     if (coreBytes && coreBytes.byteLength > MAX_SAVE_BYTES) {
       checkSaveSize(coreBytes.byteLength)
@@ -361,6 +403,7 @@ export class HashtreeSaveStorage {
       updatedAt,
       size: committed.totalBytes,
       title: options.title,
+      ...(options.saveFormat ? { saveFormat: options.saveFormat } : {}),
     }
     if (options.pin) root.pinOf = slot
     await this.commit(options.pin ? key + ':pin:' + toHex(committed.cid.hash) : key, {
@@ -379,6 +422,77 @@ export class HashtreeSaveStorage {
     }
   }
 
+  /**
+   * Zero-copy Hashtree branch: copy an existing local save root pointer into
+   * `destSlot` without duplicating any content-addressed blocks. Both slots
+   * share immutable blocks via reference-counted retention until modified.
+   */
+  async cloneLocalSlot(
+    sourceSlot: string,
+    destSlot: string,
+    pubkey?: string,
+    options: { title?: string; saveFormat?: string } = {},
+  ): Promise<{ nhash: string; cid: CID; size: number; updatedAt: number }> {
+    const sourceKey = saveRootKey(sourceSlot, pubkey)
+    const index = this.idb ? await this.idb.roots() : this.memory.index
+    const sourceRoot = index.get(sourceKey)
+    if (!sourceRoot?.nhash) throw Error('Source save not found on this device.')
+    const cid = nhashDecode(sourceRoot.nhash)
+    if (!cid.key || nhashEncode(cid) !== sourceRoot.nhash) throw Error('Invalid encrypted save hash.')
+    const retained = await collectReachableHashes(this.local, cid)
+    for (const hash of sourceRoot.managed ?? []) retained.add(hash)
+    const updatedAt = Math.floor(Date.now() / 1000)
+    const destRoot: LocalRoot = {
+      nhash: sourceRoot.nhash,
+      updatedAt,
+      size: sourceRoot.size,
+      title: options.title ?? sourceRoot.title,
+      ...(options.saveFormat ?? sourceRoot.saveFormat
+        ? { saveFormat: options.saveFormat ?? sourceRoot.saveFormat }
+        : {}),
+    }
+    await this.commit(saveRootKey(destSlot, pubkey), {
+      root: destRoot,
+      blocks: new Map(),
+      retained,
+    })
+    return { nhash: sourceRoot.nhash, cid, size: sourceRoot.size ?? 0, updatedAt }
+  }
+
+  /**
+   * Zero-copy local pin of an existing save slot (used for automatic rollback
+   * backups before granting a fork live read/write access to a shared datadir).
+   */
+  async pinLocalSlot(
+    slot: string,
+    pubkey?: string,
+    options: { title?: string } = {},
+  ): Promise<{ pinKey: string; nhash: string } | undefined> {
+    const sourceKey = saveRootKey(slot, pubkey)
+    const index = this.idb ? await this.idb.roots() : this.memory.index
+    const sourceRoot = index.get(sourceKey)
+    if (!sourceRoot?.nhash) return undefined
+    const cid = nhashDecode(sourceRoot.nhash)
+    if (!cid.key || nhashEncode(cid) !== sourceRoot.nhash) return undefined
+    const retained = await collectReachableHashes(this.local, cid)
+    for (const hash of sourceRoot.managed ?? []) retained.add(hash)
+    const pinKey = `${sourceKey}:pin:${toHex(cid.hash)}`
+    const pinRoot: LocalRoot = {
+      nhash: sourceRoot.nhash,
+      updatedAt: Math.floor(Date.now() / 1000),
+      size: sourceRoot.size,
+      title: options.title ?? sourceRoot.title,
+      ...(sourceRoot.saveFormat ? { saveFormat: sourceRoot.saveFormat } : {}),
+      pinOf: slot,
+    }
+    await this.commit(pinKey, {
+      root: pinRoot,
+      blocks: new Map(),
+      retained,
+    })
+    return { pinKey, nhash: sourceRoot.nhash }
+  }
+
   async commitRemoteWorldTree(
     slot: string,
     cid: CID,
@@ -386,7 +500,7 @@ export class HashtreeSaveStorage {
     totalBytes: number,
     stagedBlocks: MemoryStore,
     pubkey?: string,
-    options: { title?: string } = {},
+    options: { title?: string; saveFormat?: string } = {},
   ): Promise<void> {
     const newBlocks = await collectBlocks(stagedBlocks)
     const overlay = new FallbackStore({ primary: stagedBlocks, fallbacks: [this.local] })
@@ -394,7 +508,13 @@ export class HashtreeSaveStorage {
     for (const hex of newBlocks.keys()) retained.add(hex)
     const updatedAt = Math.floor(Date.now() / 1000)
     const key = saveRootKey(slot, pubkey)
-    const root: LocalRoot = { nhash, updatedAt, size: totalBytes, title: options.title }
+    const root: LocalRoot = {
+      nhash,
+      updatedAt,
+      size: totalBytes,
+      title: options.title,
+      ...(options.saveFormat ? { saveFormat: options.saveFormat } : {}),
+    }
     await this.commit(key, { root, blocks: newBlocks, retained })
   }
 
@@ -586,6 +706,541 @@ export class HashtreeSaveStorage {
           ? this.commitRemoteWorldTree(slot, loaded.cid, loaded.nhash, loaded.totalBytes, stagedMem, signer.pubkey)
           : this.save(slot, loaded.bytes, signer.pubkey),
     }
+  }
+
+  /**
+   * Push an encrypted save using this browser's delegated `DeviceKeySession`:
+   * zero main-identity signing prompts, Merkle-diff Blossom upload, and a
+   * per-device causal `kind 30078` pointer readable across all enrolled browsers.
+   */
+  async pushWithDeviceKey(
+    slot: string,
+    bytes: Uint8Array,
+    deviceSession: DeviceKeySession,
+    options: {
+      remote?: Store
+      knownHashes?: Set<string>
+      transport?: DeviceKeyRelayTransport
+      storage?: PermissionStorage | null
+      title?: string
+      saveFormat?: string
+    } = {},
+  ): Promise<SaveRecord> {
+    const record = await this.save(slot, bytes, deviceSession.ownerPubkey, {
+      title: options.title,
+      saveFormat: options.saveFormat,
+    })
+    return this.publishRecordWithDeviceKey(slot, record, record.staged, deviceSession, options)
+  }
+
+  async pushWorldTreeWithDeviceKey(
+    slot: string,
+    session: WorldTreeSession,
+    coreBytes: Uint8Array | undefined,
+    deviceSession: DeviceKeySession,
+    options: {
+      remote?: Store
+      knownHashes?: Set<string>
+      transport?: DeviceKeyRelayTransport
+      storage?: PermissionStorage | null
+      title?: string
+      saveFormat?: string
+    } = {},
+  ): Promise<SaveRecord> {
+    const record = await this.saveWorldTree(slot, session, coreBytes, deviceSession.ownerPubkey, {
+      title: options.title,
+      saveFormat: options.saveFormat,
+    })
+    return this.publishRecordWithDeviceKey(slot, record, this.local, deviceSession, options)
+  }
+
+  private async publishRecordWithDeviceKey(
+    slot: string,
+    record: SaveRecord,
+    sourceStore: Store,
+    deviceSession: DeviceKeySession,
+    options: {
+      remote?: Store
+      knownHashes?: Set<string>
+      transport?: DeviceKeyRelayTransport
+      storage?: PermissionStorage | null
+    },
+  ): Promise<SaveRecord> {
+    const appSigner = createDeviceAppSigner(deviceSession)
+    const confirmedServers = new Set<string>()
+    const targetRemote =
+      options.remote ??
+      (await createBlossomAdapterForUser(appSigner, {
+        pubkey: deviceSession.ownerPubkey,
+        onUploadProgress: (serverUrl, status) => {
+          if (status === 'uploaded' || status === 'skipped') {
+            confirmedServers.add(serverUrl)
+          }
+        },
+      }))
+    await pushTreeDiff(sourceStore, record.cid, targetRemote, options.knownHashes)
+    if (confirmedServers.size > 0) {
+      record.blossomServers = [...confirmedServers]
+    }
+
+    const clock = advanceDeviceSlotClock(deviceSession, slot, options.storage)
+    const payload: DeviceSavePointerPayload = {
+      v: 2,
+      slot,
+      nhash: record.nhash,
+      size: record.size,
+      updatedAt: record.updatedAt,
+      profileId: deviceSession.profileId,
+      app_key_pubkey: deviceSession.appKeyPubkey,
+      app_key_seq: clock.seq,
+      observed: clock.observed,
+      ...(record.worldTree ? { worldTree: true } : {}),
+    }
+    const cipher = encryptWithSyncKey(deviceSession.syncKeyHex, JSON.stringify(payload))
+    const event = await appSigner.signEvent({
+      kind: SAVE_EVENT_KIND,
+      created_at: record.updatedAt,
+      tags: [
+        ['d', SAVE_V2_TAG_PREFIX + slot],
+        ['i', deviceSession.profileId],
+      ],
+      content: cipher,
+    })
+
+    if (options.transport) {
+      await options.transport.publish([event])
+    } else {
+      const pool = new SimplePool()
+      try {
+        await Promise.any(pool.publish(directoryRelays, event))
+      } finally {
+        pool.destroy()
+      }
+    }
+    return record
+  }
+
+  /**
+   * Pull and causally merge cloud saves across all authorized browsers/devices
+   * in the user's `NostrIdentity` roster with zero main-identity prompts.
+   * Falls back seamlessly to legacy v1 saves if no v2 device heads exist yet.
+   */
+  async pullWithDeviceKey(
+    slot: string,
+    deviceSession: DeviceKeySession,
+    signal: AbortSignal,
+    options: {
+      remote?: Store
+      transport?: DeviceKeyRelayTransport
+      storage?: PermissionStorage | null
+      legacySigner?: SaveSigner
+      title?: string
+      saveFormat?: string
+    } = {},
+  ): Promise<
+    | {
+        bytes: Uint8Array
+        worldTree: boolean
+        cid: CID
+        nhash: string
+        remoteStore?: Store
+        mergedDevices: number
+        commit: () => Promise<unknown>
+      }
+    | undefined
+  > {
+    const refreshed = await refreshDeviceKeyRoster(deviceSession, {
+      storage: options.storage,
+      transport: options.transport,
+      signal,
+    })
+    if (refreshed.revoked || !refreshed.session) {
+      throw Error('This browser sync key was revoked. Sign in again to reconnect.')
+    }
+    const activeSession = refreshed.session
+    const authorizedWriters = new Set(refreshed.activeAppKeys)
+    authorizedWriters.add(activeSession.appKeyPubkey)
+    const authors = Array.from(authorizedWriters).sort()
+
+    const targetRemote =
+      options.remote ??
+      (await createBlossomAdapterForUser(undefined, { pubkey: activeSession.ownerPubkey, signal }))
+
+    let events: Event[] = []
+    if (options.transport) {
+      events = await options.transport.query(
+        { kinds: [SAVE_EVENT_KIND], authors, '#d': [SAVE_V2_TAG_PREFIX + slot], limit: 32 },
+        signal,
+      )
+    } else {
+      const pool = new SimplePool()
+      try {
+        await new Promise<void>((resolve) => {
+          const sub = pool.subscribe(
+            directoryRelays,
+            { kinds: [SAVE_EVENT_KIND], authors, '#d': [SAVE_V2_TAG_PREFIX + slot], limit: 32 },
+            {
+              abort: signal,
+              maxWait: 5000,
+              onevent(ev) {
+                if (authorizedWriters.has(ev.pubkey) && verifyEvent(ev)) events.push(ev)
+              },
+              oneose() {
+                void sub.close()
+                resolve()
+              },
+              onclose() {
+                resolve()
+              },
+            },
+          )
+        })
+      } finally {
+        pool.destroy()
+      }
+    }
+
+    const syncKeys = collectDeviceSyncKeys(activeSession)
+    const latestByWriter = new Map<string, DeviceSaveHead>()
+    for (const ev of events) {
+      if (!authorizedWriters.has(ev.pubkey)) continue
+      const parsed = decryptDeviceSavePointer(ev, syncKeys, activeSession.profileId, slot)
+      if (!parsed) continue
+      const prev = latestByWriter.get(ev.pubkey)
+      if (
+        !prev ||
+        parsed.seq > prev.seq ||
+        (parsed.seq === prev.seq && parsed.updatedAt > prev.updatedAt)
+      ) {
+        latestByWriter.set(ev.pubkey, parsed)
+      }
+    }
+
+    const allHeads = Array.from(latestByWriter.values())
+    if (allHeads.length === 0) {
+      if (!options.legacySigner) return undefined
+      const legacy = await this.pullFromBlossom(slot, options.legacySigner, signal, targetRemote)
+      return legacy ? { ...legacy, mergedDevices: 1 } : undefined
+    }
+
+    const frontier = maximalDeviceHeadFrontier(allHeads)
+    frontier.sort(cmpDeviceHeadDesc)
+
+    const stagedMem = new MemoryStore()
+    const staged = new HashtreeSaveStorage(stagedMem)
+    const source = new FallbackStore({ primary: staged.local, fallbacks: [this.local, targetRemote] })
+
+    if (frontier.length === 1) {
+      const head = frontier[0]!
+      const loaded = await staged.readRootByHash(head.nhash, source)
+      if (!loaded) throw Error('Could not fetch encrypted save blocks from Blossom.')
+      const obs = allHeads.map((h) => ({ writerId: h.writerId, seq: h.seq, rootCid: h.nhash }))
+      return {
+        bytes: loaded.bytes,
+        worldTree: loaded.worldTree,
+        cid: loaded.cid,
+        nhash: loaded.nhash,
+        remoteStore: targetRemote,
+        mergedDevices: 1,
+        commit: async () => {
+          recordDeviceSlotObservations(activeSession, slot, obs, options.storage)
+          return loaded.worldTree
+            ? this.commitRemoteWorldTree(slot, loaded.cid, loaded.nhash, loaded.totalBytes, stagedMem, activeSession.ownerPubkey, {
+                title: options.title,
+                saveFormat: options.saveFormat,
+              })
+            : this.save(slot, loaded.bytes, activeSession.ownerPubkey, {
+                title: options.title,
+                saveFormat: options.saveFormat,
+              })
+        },
+      }
+    }
+
+    // Multiple devices edited offline concurrently: load frontier heads and merge causally.
+    const loadedHeads: Array<{ head: DeviceSaveHead; loaded: LoadedSaveRoot }> = []
+    for (const head of frontier) {
+      const loaded = await staged.readRootByHash(head.nhash, source)
+      if (loaded) loadedHeads.push({ head, loaded })
+    }
+    if (!loadedHeads.length) {
+      throw Error('Could not fetch encrypted save blocks from Blossom.')
+    }
+
+    const obs = allHeads.map((h) => ({ writerId: h.writerId, seq: h.seq, rootCid: h.nhash }))
+
+    // Case 1: All concurrent heads are scalable World Trees -> merge directory entries by path (zero leaf downloads!).
+    if (loadedHeads.length >= 2 && loadedHeads.every((h) => h.loaded.worldTree)) {
+      const merged = await mergeConcurrentWorldTrees(source, stagedMem, loadedHeads)
+      return {
+        bytes: merged.coreBytes,
+        worldTree: true,
+        cid: merged.cid,
+        nhash: merged.nhash,
+        remoteStore: targetRemote,
+        mergedDevices: loadedHeads.length,
+        commit: async () => {
+          recordDeviceSlotObservations(activeSession, slot, obs, options.storage)
+          return this.commitRemoteWorldTree(slot, merged.cid, merged.nhash, merged.totalBytes, stagedMem, activeSession.ownerPubkey, {
+            title: options.title,
+            saveFormat: options.saveFormat,
+          })
+        },
+      }
+    }
+
+    // Case 2: Sharded IHT1 containers -> causal multi-writer merge via mergeWorldTreeSnapshots.
+    if (loadedHeads.length >= 2 && loadedHeads.every((h) => isTreeContainer(h.loaded.bytes))) {
+      const merged = await mergeWorldTreeSnapshots(
+        authorizedWriters,
+        loadedHeads.map((h) => ({
+          writerId: h.head.writerId,
+          rootCid: h.head.nhash,
+          publishedAt: h.head.updatedAt,
+          bytes: h.loaded.bytes,
+        })),
+      )
+      const put = await putSaveTree(stagedMem, merged.bytes)
+      const mergedNhash = nhashEncode(put.cid)
+      return {
+        bytes: merged.bytes,
+        worldTree: false,
+        cid: put.cid,
+        nhash: mergedNhash,
+        remoteStore: targetRemote,
+        mergedDevices: loadedHeads.length,
+        commit: async () => {
+          recordDeviceSlotObservations(activeSession, slot, obs, options.storage)
+          return this.save(slot, merged.bytes, activeSession.ownerPubkey, {
+            title: options.title,
+            saveFormat: options.saveFormat,
+          })
+        },
+      }
+    }
+
+    // Case 3: Opaque single-file saves -> pick deterministic winning head and record all observations.
+    const winner = loadedHeads[0]!
+    return {
+      bytes: winner.loaded.bytes,
+      worldTree: winner.loaded.worldTree,
+      cid: winner.loaded.cid,
+      nhash: winner.loaded.nhash,
+      remoteStore: targetRemote,
+      mergedDevices: loadedHeads.length,
+      commit: async () => {
+        recordDeviceSlotObservations(activeSession, slot, obs, options.storage)
+        return winner.loaded.worldTree
+          ? this.commitRemoteWorldTree(slot, winner.loaded.cid, winner.loaded.nhash, winner.loaded.totalBytes, stagedMem, activeSession.ownerPubkey, {
+              title: options.title,
+              saveFormat: options.saveFormat,
+            })
+          : this.save(slot, winner.loaded.bytes, activeSession.ownerPubkey, {
+              title: options.title,
+              saveFormat: options.saveFormat,
+            })
+      },
+    }
+  }
+}
+
+interface DeviceSavePointerPayload {
+  v: 2
+  slot: string
+  nhash: string
+  size: number
+  updatedAt: number
+  profileId: string
+  app_key_pubkey: string
+  app_key_seq: number
+  observed: Record<string, WorldCausalObservation>
+  worldTree?: boolean
+}
+
+interface DeviceSaveHead {
+  writerId: string
+  seq: number
+  updatedAt: number
+  nhash: string
+  observed: Record<string, WorldCausalObservation>
+}
+
+function decryptDeviceSavePointer(
+  ev: Event,
+  syncKeys: readonly string[],
+  expectedProfileId: string,
+  expectedSlot: string,
+): DeviceSaveHead | undefined {
+  for (const key of syncKeys) {
+    try {
+      const plain = decryptWithSyncKey(key, ev.content)
+      const parsed = JSON.parse(plain) as Partial<DeviceSavePointerPayload>
+      if (
+        !parsed ||
+        parsed.v !== 2 ||
+        parsed.profileId !== expectedProfileId ||
+        parsed.slot !== expectedSlot ||
+        typeof parsed.nhash !== 'string' ||
+        parsed.app_key_pubkey !== ev.pubkey
+      ) {
+        continue
+      }
+      const cid = nhashDecode(parsed.nhash)
+      if (!cid.key || nhashEncode(cid) !== parsed.nhash) continue
+      const seq =
+        typeof parsed.app_key_seq === 'number' && Number.isFinite(parsed.app_key_seq) && parsed.app_key_seq >= 0
+          ? Math.floor(parsed.app_key_seq)
+          : 0
+      const updatedAt =
+        typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+          ? Math.floor(parsed.updatedAt)
+          : ev.created_at
+      const observed: Record<string, WorldCausalObservation> = {}
+      if (parsed.observed && typeof parsed.observed === 'object' && !Array.isArray(parsed.observed)) {
+        for (const [k, v] of Object.entries(parsed.observed)) {
+          if (v && typeof v === 'object' && typeof v.seq === 'number' && typeof v.rootCid === 'string') {
+            observed[k] = { seq: Math.max(0, Math.floor(v.seq)), rootCid: v.rootCid }
+          }
+        }
+      }
+      return { writerId: ev.pubkey, seq, updatedAt, nhash: parsed.nhash, observed }
+    } catch {
+      /* Try older epoch sync key. */
+    }
+  }
+  return undefined
+}
+
+function headDominates(newer: DeviceSaveHead, older: DeviceSaveHead): boolean {
+  if (newer.writerId === older.writerId) return newer.seq > older.seq
+  const obs = newer.observed[older.writerId]
+  if (!obs) return false
+  if (obs.rootCid === older.nhash) return true
+  return older.seq > 0 && obs.seq >= older.seq
+}
+
+function maximalDeviceHeadFrontier(heads: readonly DeviceSaveHead[]): DeviceSaveHead[] {
+  const out: DeviceSaveHead[] = []
+  for (let i = 0; i < heads.length; i++) {
+    const cand = heads[i]!
+    let dominated = false
+    for (let j = 0; j < heads.length; j++) {
+      if (i === j) continue
+      const other = heads[j]!
+      if (headDominates(other, cand) && !headDominates(cand, other)) {
+        dominated = true
+        break
+      }
+    }
+    if (!dominated) out.push(cand)
+  }
+  return out
+}
+
+function cmpDeviceHeadDesc(a: DeviceSaveHead, b: DeviceSaveHead): number {
+  return (
+    b.updatedAt - a.updatedAt ||
+    (a.writerId < b.writerId ? 1 : a.writerId > b.writerId ? -1 : 0) ||
+    b.seq - a.seq ||
+    (a.nhash < b.nhash ? 1 : a.nhash > b.nhash ? -1 : 0)
+  )
+}
+
+async function mergeConcurrentWorldTrees(
+  readStore: Store,
+  writeStore: MemoryStore,
+  heads: ReadonlyArray<{ head: DeviceSaveHead; loaded: LoadedSaveRoot }>,
+): Promise<{ cid: CID; nhash: string; coreBytes: Uint8Array; totalBytes: number }> {
+  // Overlay writes into writeStore while reading directory manifests from readStore.
+  const overlay: Store = {
+    get: async (hash) => (await writeStore.get(hash)) ?? (await readStore.get(hash)),
+    has: async (hash) => (await writeStore.has(hash)) || (await readStore.has(hash)),
+    put: (hash, data) => writeStore.put(hash, data),
+    delete: (hash) => writeStore.delete(hash),
+  }
+  const tree = new HashTree({ store: overlay, chunkSize: SAVE_CHUNK_SIZE })
+  const mergedEntries = new Map<string, DirEntry>()
+
+  // Walk in ascending priority so newer/higher-priority heads win only on exact path collisions,
+  // while non-conflicting files added on ANY concurrent device are preserved!
+  const orderedAsc = [...heads].reverse()
+  for (const item of orderedAsc) {
+    const walk = async (dirCid: CID, prefix: string, depth: number): Promise<void> => {
+      if (depth > MAX_WORLD_DEPTH) return
+      const list = await tree.listDirectory(dirCid)
+      for (const entry of list) {
+        const full = prefix ? `${prefix}/${entry.name}` : entry.name
+        if (full === META_DIR || full.startsWith(`${META_DIR}/`) || full === WORLD_CORE_PATH) continue
+        if (entry.type === LinkType.Dir) {
+          await walk(entry.cid, full, depth + 1)
+        } else if (isValidWorldFilePath(full)) {
+          mergedEntries.set(full, {
+            name: entry.name,
+            cid: entry.cid,
+            size: entry.size,
+            type: entry.type,
+            ...(entry.meta ? { meta: entry.meta } : {}),
+          })
+        }
+      }
+    }
+    await walk(item.loaded.cid, '', 0)
+  }
+
+  let rootCid: CID = (await tree.putDirectory([])).cid
+  let filesTotalBytes = 0
+  for (const fullPath of Array.from(mergedEntries.keys()).sort()) {
+    const entry = mergedEntries.get(fullPath)!
+    filesTotalBytes += entry.size
+    rootCid = await setPathEntry(tree, rootCid, fullPath.split('/'), entry.cid, entry.size, entry.type, entry.meta)
+  }
+
+  // Merge core `world.save` (if IHT1 across heads, merge causally; otherwise take newest head's core).
+  const nonEmptyCores = heads.filter((h) => h.loaded.bytes.byteLength > 0)
+  let coreBytes: Uint8Array = nonEmptyCores[0]?.loaded.bytes ?? new Uint8Array(0)
+  if (nonEmptyCores.length >= 2 && nonEmptyCores.every((h) => isTreeContainer(h.loaded.bytes))) {
+    const mergedCore = await mergeWorldTreeSnapshots(
+      nonEmptyCores.map((h) => h.head.writerId),
+      nonEmptyCores.map((h) => ({
+        writerId: h.head.writerId,
+        rootCid: h.head.nhash,
+        publishedAt: h.head.updatedAt,
+        bytes: h.loaded.bytes,
+      })),
+    )
+    coreBytes = mergedCore.bytes
+  }
+
+  if (coreBytes.byteLength > 0) {
+    const coreHash = toHex(await sha256(coreBytes))
+    const { cid: coreCid, size: coreSize } = await tree.putFile(coreBytes)
+    rootCid = await setPathEntry(
+      tree,
+      rootCid,
+      [WORLD_CORE_PATH],
+      coreCid,
+      coreSize,
+      coreBytes.byteLength <= SAVE_CHUNK_SIZE ? LinkType.Blob : LinkType.File,
+      { whole_file_hash: coreHash },
+    )
+  }
+
+  const metaObj: WorldTreeMeta = {
+    v: 1,
+    core: coreBytes.byteLength > 0 ? WORLD_CORE_PATH : null,
+    coreSize: coreBytes.byteLength,
+    fileCount: mergedEntries.size,
+    totalBytes: filesTotalBytes,
+  }
+  const metaBytes = new TextEncoder().encode(JSON.stringify(metaObj))
+  const { cid: metaCid, size: metaSize } = await tree.putFile(metaBytes)
+  rootCid = await setPathEntry(tree, rootCid, WORLD_META_PATH.split('/'), metaCid, metaSize, LinkType.Blob)
+
+  return {
+    cid: rootCid,
+    nhash: nhashEncode(rootCid),
+    coreBytes,
+    totalBytes: filesTotalBytes + coreBytes.byteLength,
   }
 }
 

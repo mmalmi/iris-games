@@ -198,6 +198,23 @@
   } from './storage'
   import { WorldTreeSession } from './world-tree-session'
   import {
+    createDeviceAppSigner,
+    ensureDeviceKeySession,
+    loadDeviceKeySession,
+    type DeviceKeySession,
+  } from './device-key'
+  import {
+    dismissDatadirSuggestion,
+    findCompatibleSaveSources,
+    getDatadirGrant,
+    isDatadirSuggestionDismissed,
+    resolveEffectiveSaveBaseSlot,
+    revokeDatadirGrant,
+    setDatadirGrant,
+    type CompatibleSaveSource,
+    type DatadirGrant,
+  } from './datadir-grants'
+  import {
     DEFAULT_ESCAPE_ALIAS,
     ESCAPE_ALIAS_ACTION,
     escapeAliasStorageKey,
@@ -296,6 +313,10 @@
   let pins: LocalSave[] = []
   let pendingPin: { key: string; restore: boolean } | undefined
   let pinOwner: string | undefined
+  let activeDatadirGrant: DatadirGrant | null = null
+  let compatibleSaves: CompatibleSaveSource[] = []
+  let showOtherSaves = false
+  let datadirNotified = false
   let saveMessage = ''
   let snapshotLink = ''
   let snapshotCopied = false
@@ -1256,7 +1277,7 @@
     noticeTimer = setTimeout(() => (noticeText = ''), 3500)
   }
 
-  function saveSlotId(role = netRole) {
+  function ownBaseSaveSlot() {
     const parsedHash = parseHashRoute(location.hash) ?? parsePathRoute(location.pathname, location.search)
     const g =
       parsedHash?.kind === 'play'
@@ -1264,8 +1285,13 @@
         : parsedHash?.kind === 'nhash'
           ? parsedHash.nhash
           : new URLSearchParams(location.search).get('game')
-    const base = g ? 'pkg:' + g : 'id:' + bundle.gameId
-    if (worldStore) return `${base}:${worldStore.channel.slotId}`
+    return g ? 'pkg:' + g : 'id:' + bundle.gameId
+  }
+
+  function saveSlotId(role = netRole) {
+    const ownBase = ownBaseSaveSlot()
+    if (worldStore) return `${ownBase}:${worldStore.channel.slotId}`
+    const base = resolveEffectiveSaveBaseSlot(gameScopeId, ownBase, undefined, account?.pubkey ?? null)
     // A hosted map can save a server configuration instead of a campaign.
     return role === ROLE_HOST ? `${base}:host` : base
   }
@@ -1326,7 +1352,7 @@
   }
 
   async function saveSigner(): Promise<SaveSigner> {
-    if (!account) throw Error('Sign in with an Iris profile to sync encrypted cloud saves.')
+    if (!account) throw Error('Sign in with an Iris profile to sync cloud saves.')
     const { iris } = await import('../accounts')
     const client = iris.getClient()
     const pubkey = account.pubkey
@@ -1338,15 +1364,116 @@
     }
   }
 
+  async function ensureBrowserDeviceKey(): Promise<{ device: DeviceKeySession; owner: SaveSigner }> {
+    const owner = await saveSigner()
+    const device = await ensureDeviceKeySession(owner)
+    return { device, owner }
+  }
+
   function openSavesModal() {
     savesModalOpen = true
     pins = []
     pendingPin = undefined
+    showOtherSaves = false
     void refreshPins()
+    void refreshDatadirState()
     saveMessage = ''
     snapshotCopied = false
     pause(true)
     savesDialog?.showModal()
+  }
+
+  async function refreshDatadirState() {
+    const pubkey = account?.pubkey
+    const ownBase = ownBaseSaveSlot()
+    activeDatadirGrant = getDatadirGrant(gameScopeId, undefined, pubkey ?? null)
+    try {
+      const saves = await hashtreeSaves.listLocal(pubkey)
+      if (pubkey !== account?.pubkey) return
+      compatibleSaves = findCompatibleSaveSources(saves, ownBase, bundle.spec.saveFormat)
+    } catch {
+      compatibleSaves = []
+    }
+  }
+
+  async function copyFromCompatibleSave(source: CompatibleSaveSource) {
+    if (saveBusy || worldStore || netRole !== ROLE_SOLO) return
+    saveBusy = true
+    saveMessage = ''
+    const pubkey = account?.pubkey
+    const ownBase = ownBaseSaveSlot()
+    try {
+      await hashtreeSaves.cloneLocalSlot(source.slot, ownBase, pubkey, {
+        title: bundle.spec.title,
+        saveFormat: bundle.spec.saveFormat ?? source.saveFormat,
+      })
+      await bootRuntime(currentSeed, ROLE_SOLO)
+      await refreshPins()
+      await refreshDatadirState()
+      closeSavesModal()
+      flash(`Copied saves from ${source.title}.`)
+    } catch (err) {
+      saveMessage = err instanceof Error ? err.message : 'Could not copy saves.'
+    } finally {
+      saveBusy = false
+    }
+  }
+
+  async function shareCompatibleSaveFolder(source: CompatibleSaveSource) {
+    if (saveBusy || worldStore || netRole !== ROLE_SOLO) return
+    saveBusy = true
+    saveMessage = ''
+    const pubkey = account?.pubkey
+    try {
+      // Create an automatic zero-copy rollback backup before sharing live write access.
+      const backup = await hashtreeSaves.pinLocalSlot(source.slot, pubkey, { title: source.title })
+      activeDatadirGrant = setDatadirGrant(
+        {
+          gameScopeId,
+          gameTitle: bundle.spec.title,
+          targetSlot: source.slot,
+          targetTitle: source.title,
+          saveFormat: bundle.spec.saveFormat ?? source.saveFormat,
+          rollbackPinKey: backup?.pinKey,
+          rollbackNhash: backup?.nhash,
+        },
+        undefined,
+        pubkey ?? null,
+      )
+      await bootRuntime(currentSeed, ROLE_SOLO)
+      await refreshPins()
+      await refreshDatadirState()
+      closeSavesModal()
+      flash(`Sharing saves with ${source.title}.`)
+    } catch (err) {
+      saveMessage = err instanceof Error ? err.message : 'Could not share save folder.'
+    } finally {
+      saveBusy = false
+    }
+  }
+
+  async function disconnectSharedSaveFolder() {
+    if (saveBusy || worldStore || netRole !== ROLE_SOLO) return
+    saveBusy = true
+    saveMessage = ''
+    const pubkey = account?.pubkey
+    try {
+      revokeDatadirGrant(gameScopeId, undefined, pubkey ?? null)
+      activeDatadirGrant = null
+      await bootRuntime(currentSeed, ROLE_SOLO)
+      await refreshPins()
+      await refreshDatadirState()
+      saveMessage = 'Switched back to separate saves for this game.'
+    } catch (err) {
+      saveMessage = err instanceof Error ? err.message : 'Could not switch save folder.'
+    } finally {
+      saveBusy = false
+    }
+  }
+
+  function dismissCompatibleSource(source: CompatibleSaveSource) {
+    dismissDatadirSuggestion(gameScopeId, source.slot, undefined, account?.pubkey ?? null)
+    compatibleSaves = compatibleSaves.filter((s) => s.slot !== source.slot)
   }
 
   function closeSavesModal() {
@@ -1380,9 +1507,17 @@
       if (!bytes?.length && !useTree) throw Error('This game has nothing to save yet.')
       if (slot !== saveSlotId() || pubkey !== account?.pubkey) throw Error('Game or profile changed.')
       if (useTree && worldTreeSession) {
-        await hashtreeSaves.saveWorldTree(slot, worldTreeSession, bytes ?? undefined, pubkey, { pin: true, title: bundle.spec.title })
+        await hashtreeSaves.saveWorldTree(slot, worldTreeSession, bytes ?? undefined, pubkey, {
+          pin: true,
+          title: bundle.spec.title,
+          saveFormat: bundle.spec.saveFormat,
+        })
       } else {
-        await hashtreeSaves.save(slot, bytes!, pubkey, { pin: true, title: bundle.spec.title })
+        await hashtreeSaves.save(slot, bytes!, pubkey, {
+          pin: true,
+          title: bundle.spec.title,
+          saveFormat: bundle.spec.saveFormat,
+        })
       }
       saveMessage = 'Pinned a copy on this device.'
       await refreshPins()
@@ -1444,10 +1579,16 @@
         const kb = Math.max(1, Math.round(((data?.byteLength ?? 0) + (worldTreeSession?.getUsage().usedBytes ?? 0)) / 1024))
         saveMessage = `Saved & synced shared world (${kb} KB).`
       } else if (useTree && worldTreeSession) {
-        const saved = await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, account?.pubkey, { title: bundle.spec.title })
+        const saved = await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, account?.pubkey, {
+          title: bundle.spec.title,
+          saveFormat: bundle.spec.saveFormat,
+        })
         saveMessage = `Saved locally (${Math.max(1, Math.round(saved.size / 1024))} KB).`
       } else {
-        await hashtreeSaves.save(slot, data!, account?.pubkey, { title: bundle.spec.title })
+        await hashtreeSaves.save(slot, data!, account?.pubkey, {
+          title: bundle.spec.title,
+          saveFormat: bundle.spec.saveFormat,
+        })
         saveMessage = `Saved locally (${Math.max(1, Math.round(data!.byteLength / 1024))} KB).`
       }
     } catch (err) {
@@ -1513,13 +1654,19 @@
         saveMessage = 'Nothing to sync yet.'
         return
       }
-      const signer = await saveSigner()
+      const { device } = await ensureBrowserDeviceKey()
       const enc =
         useTree && worldTreeSession
-          ? await hashtreeSaves.pushWorldTreeToBlossom(saveSlotId(), worldTreeSession, data ?? undefined, signer)
-          : await hashtreeSaves.pushToBlossom(saveSlotId(), data!, signer)
+          ? await hashtreeSaves.pushWorldTreeWithDeviceKey(saveSlotId(), worldTreeSession, data ?? undefined, device, {
+              title: bundle.spec.title,
+              saveFormat: bundle.spec.saveFormat,
+            })
+          : await hashtreeSaves.pushWithDeviceKey(saveSlotId(), data!, device, {
+              title: bundle.spec.title,
+              saveFormat: bundle.spec.saveFormat,
+            })
       snapshotLink = withHashParam(cleanBaseUrl(), 'save', enc.nhash)
-      saveMessage = `Synced encrypted cloud save (${Math.max(1, Math.round(enc.size / 1024))} KB).`
+      saveMessage = `Synced cloud save (${Math.max(1, Math.round(enc.size / 1024))} KB).`
     } catch (err) {
       saveMessage = err instanceof Error ? err.message : 'Cloud sync failed.'
     } finally {
@@ -1532,14 +1679,20 @@
     saveBusy = true
     saveMessage = ''
     try {
+      let mergedDevices = 1
       await restoreSave(async (slot) => {
-        const signer = await saveSigner()
-        const res = await hashtreeSaves.pullFromBlossom(slot, signer, AbortSignal.timeout(25_000))
-        if (!res) throw Error('No encrypted cloud save found for this game.')
+        const { device, owner } = await ensureBrowserDeviceKey()
+        const res = await hashtreeSaves.pullWithDeviceKey(slot, device, AbortSignal.timeout(25_000), {
+          legacySigner: owner,
+          title: bundle.spec.title,
+          saveFormat: bundle.spec.saveFormat,
+        })
+        if (!res) throw Error('No cloud save found for this game.')
+        mergedDevices = res.mergedDevices
         return res
       })
       closeSavesModal()
-      flash('Restored encrypted cloud save.')
+      flash(mergedDevices > 1 ? `Merged cloud saves from ${mergedDevices} devices.` : 'Restored cloud save.')
     } catch (err) {
       saveMessage = err instanceof Error ? err.message : 'Could not restore cloud save.'
     } finally {
@@ -2437,9 +2590,15 @@
       const coreBytes = data ?? new Uint8Array(0)
       // Always persist personal local progress (position/inventory/hotbar) for this world.
       if (useTree && worldTreeSession) {
-        await hashtreeSaves.saveWorldTree(saveSlotId(), worldTreeSession, coreBytes, pubkey, { title: bundle.spec.title })
+        await hashtreeSaves.saveWorldTree(saveSlotId(), worldTreeSession, coreBytes, pubkey, {
+          title: bundle.spec.title,
+          saveFormat: bundle.spec.saveFormat,
+        })
       } else {
-        await hashtreeSaves.save(saveSlotId(), coreBytes, pubkey, { title: bundle.spec.title })
+        await hashtreeSaves.save(saveSlotId(), coreBytes, pubkey, {
+          title: bundle.spec.title,
+          saveFormat: bundle.spec.saveFormat,
+        })
       }
       if (!stillCurrent()) return
       const shouldPublishShared =
@@ -2454,7 +2613,19 @@
       let signer: SaveSigner | undefined
       if (account) {
         try {
-          signer = await saveSigner()
+          const existingDevice = loadDeviceKeySession(account.pubkey)
+          if (existingDevice) {
+            const app = createDeviceAppSigner(existingDevice)
+            signer = {
+              pubkey: app.pubkey,
+              signEvent: app.signEvent,
+              nip44Encrypt: () => Promise.reject(Error('Unused for Blossom auth.')),
+              nip44Decrypt: () => Promise.reject(Error('Unused for Blossom auth.')),
+            }
+          } else if (!account.method || account.method === 'nsec') {
+            // Only invoke the main signer silently when no browser popup is needed.
+            signer = await saveSigner()
+          }
         } catch {
           /* Fall back to inline/local persistence. */
         }
@@ -3261,9 +3432,15 @@
       const data = await runtime?.requestSave()
       const useTree = Boolean(worldTreeSession?.isActive())
       if (useTree && worldTreeSession) {
-        await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, pubkey, { title: bundle.spec.title })
+        await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, pubkey, {
+          title: bundle.spec.title,
+          saveFormat: bundle.spec.saveFormat,
+        })
       } else if (data && data.byteLength > 0) {
-        await hashtreeSaves.save(slot, data, pubkey, { title: bundle.spec.title })
+        await hashtreeSaves.save(slot, data, pubkey, {
+          title: bundle.spec.title,
+          saveFormat: bundle.spec.saveFormat,
+        })
       }
     }
   }
@@ -3554,6 +3731,27 @@
         ? undefined
         : await hashtreeSaves.loadLocalRoot(slot, pubkey))
     if (cancelled || runtime !== next) return
+    if (
+      !loaded &&
+      isLocal &&
+      !worldStore &&
+      role === ROLE_SOLO &&
+      bundle.spec.saveFormat &&
+      !datadirNotified &&
+      !getDatadirGrant(gameScopeId, undefined, pubkey ?? null)
+    ) {
+      datadirNotified = true
+      void hashtreeSaves
+        .listLocal(pubkey)
+        .then((saves) => {
+          if (cancelled || runtime !== next) return
+          const match = findCompatibleSaveSources(saves, ownBaseSaveSlot(), bundle.spec.saveFormat).find(
+            (s) => s.formatMatch && !isDatadirSuggestionDismissed(gameScopeId, s.slot, undefined, pubkey ?? null),
+          )
+          if (match) flash(`Saves from ${match.title} found — open Saves to copy or share.`)
+        })
+        .catch(() => {})
+    }
     if (loaded?.worldTree && worldTreeSession) {
       await worldTreeSession.attachRoot(loaded.cid, loaded.remoteStore)
     } else if (worldTreeSession) {
@@ -6367,6 +6565,79 @@
           {/if}
         </div>
       {/each}
+    </section>
+  {/if}
+  {#if !worldStore && netRole === ROLE_SOLO && (activeDatadirGrant || compatibleSaves.length > 0)}
+    <section class="local-pins" aria-label="Shared save folder" data-testid="saves-shared-folder">
+      {#if activeDatadirGrant}
+        <strong>Shared save folder</strong>
+        <div class="pin-row">
+          <span>
+            Using saves from <b dir="auto">{activeDatadirGrant.targetTitle}</b>
+            <small>Progress stays in sync with that game. Disconnect anytime to use separate saves.</small>
+          </span>
+          <button
+            class="secondary"
+            disabled={saveBusy}
+            data-testid="saves-disconnect-shared"
+            onclick={disconnectSharedSaveFolder}
+          >
+            Separate
+          </button>
+        </div>
+      {:else}
+        {@const matched = compatibleSaves.filter((s) => s.formatMatch)}
+        {@const visibleSources = matched.length > 0 && !showOtherSaves ? matched : showOtherSaves ? compatibleSaves : []}
+        {#if matched.length > 0}
+          <strong>Compatible saves on this device</strong>
+          {#each visibleSources as src (src.slot)}
+            <div class="pin-row" data-testid={`saves-compat-${src.slot}`}>
+              <span>
+                <b dir="auto">{src.title}</b>
+                <small>
+                  {new Date(src.updatedAt * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' })}
+                  {#if src.size} · {src.size < 1024 ? src.size + ' B' : Math.ceil(src.size / 1024) + ' KiB'}{/if}
+                </small>
+              </span>
+              <button class="secondary" disabled={saveBusy} onclick={() => copyFromCompatibleSave(src)}>Copy here</button>
+              <button class="secondary" disabled={saveBusy} onclick={() => shareCompatibleSaveFolder(src)}>Share live</button>
+              <button class="secondary" disabled={saveBusy} aria-label={`Dismiss ${src.title}`} onclick={() => dismissCompatibleSource(src)}>Hide</button>
+            </div>
+          {/each}
+          {#if compatibleSaves.length > matched.length}
+            <div class="pin-row">
+              <button class="secondary" onclick={() => (showOtherSaves = !showOtherSaves)}>
+                {showOtherSaves ? 'Show compatible only' : 'Show other games'}
+              </button>
+            </div>
+          {/if}
+        {:else}
+          <div class="pin-row">
+            <span>
+              Use saves from another game
+              <small>Copy or share another version’s saves on this device.</small>
+            </span>
+            <button class="secondary" onclick={() => (showOtherSaves = !showOtherSaves)}>
+              {showOtherSaves ? 'Hide' : 'Choose…'}
+            </button>
+          </div>
+          {#if showOtherSaves}
+            {#each compatibleSaves as src (src.slot)}
+              <div class="pin-row">
+                <span>
+                  <b dir="auto">{src.title}</b>
+                  <small>
+                    {new Date(src.updatedAt * 1000).toLocaleDateString(undefined, { dateStyle: 'medium' })}
+                    {#if src.size} · {src.size < 1024 ? src.size + ' B' : Math.ceil(src.size / 1024) + ' KiB'}{/if}
+                  </small>
+                </span>
+                <button class="secondary" disabled={saveBusy} onclick={() => copyFromCompatibleSave(src)}>Copy here</button>
+                <button class="secondary" disabled={saveBusy} onclick={() => shareCompatibleSaveFolder(src)}>Share live</button>
+              </div>
+            {/each}
+          {/if}
+        {/if}
+      {/if}
     </section>
   {/if}
   <div class="row">

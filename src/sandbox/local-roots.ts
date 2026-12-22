@@ -7,6 +7,7 @@ export type LocalRoot = {
   updatedAt: number
   size?: number
   title?: string
+  saveFormat?: string
   pinOf?: string
   // Only collect blocks created by this bucket. Pre-existing unindexed
   // blocks may be needed by a legacy root or a cached remote checkpoint.

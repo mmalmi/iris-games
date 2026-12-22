@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { fromHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
+import { buildTestWasm } from '../tests/wasm-fixture'
 import { playPath } from '../src/haps-address'
 
 // Zero-import wasm-v1 test module exercising:
@@ -395,4 +396,123 @@ test('remembered permissions and extra storage persist across new versions of th
   // Settings lists a single entry for Lazy Vault (keyed by pkg:<npub>/<name>).
   await page.goto('/#/settings')
   await expect(page.getByRole('group', { name: 'Permissions for Lazy Vault' })).toHaveCount(1)
+})
+
+test('compatible forks isolate saves by default, offer unobtrusive copy/share in Saves, and disconnect in Settings', async ({ page }) => {
+  const buildForkRelease = async (title: string, pkgName: string) => {
+    const key = generateSecretKey()
+    const wasm = buildTestWasm({ saveBytes: 16 })
+    const manifest = {
+      engine: 'wasm-v1',
+      title,
+      objective: 'Test compatible fork save folders.',
+      saveFormat: 'worlds-fork-test/v1',
+    }
+    const { blocks, release, put } = await catalog(
+      { 'game.json': json(manifest), 'game.wasm': wasm },
+      { name: pkgName, version: '1.0.0' },
+    )
+    const pkg = release.package
+    const createdAt = Math.floor(Date.now() / 1000)
+    const event = finalizeEvent(
+      {
+        kind: 30078,
+        created_at: createdAt,
+        tags: [['d', `haps/release/${pkg.name}/${pkg.version}/iris-game-v1`]],
+        content: JSON.stringify(release),
+      },
+      key,
+    )
+    const cid = await put(json(event))
+    const { payload, store } = await upload(blocks)
+    const head = finalizeEvent(
+      {
+        kind: 32267,
+        created_at: createdAt,
+        tags: [
+          ['d', pkg.name],
+          ['name', title],
+          ['t', 'haps'],
+          ['t', 'iris-game'],
+          ['haps_head', '1'],
+        ],
+        content: JSON.stringify({
+          schema: 'haps.package-head.v1',
+          payload,
+          description: manifest.objective,
+          card: cid,
+          releases: [{ id: event.id, cid, target: pkg.target, version: pkg.version }],
+        }),
+      },
+      key,
+    )
+    return { blocks, store, head, pin: playPath({ author: event.pubkey, name: pkg.name }) }
+  }
+
+  const upstream = await buildForkRelease('Worlds Upstream', 'worlds-upstream')
+  const fork = await buildForkRelease('Worlds Fork', 'worlds-fork')
+  const all = [upstream, fork]
+
+  page.on('pageerror', (err) => {
+    throw err
+  })
+  await page.routeWebSocket('**/*', (ws) => {
+    if (new URL(ws.url()).pathname === '/fips') return void ws.close()
+    ws.onMessage((message) => {
+      const [type, id] = JSON.parse(String(message))
+      if (type !== 'REQ') return
+      for (const rel of all) ws.send(JSON.stringify(['EVENT', id, rel.head]))
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+  await page.route(/^https:/, async (r) => {
+    const hex = r.request().url().match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
+    if (!hex) return r.abort()
+    for (const rel of all) {
+      const body =
+        rel.blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+        (await rel.store.get(fromHex(hex)))
+      if (body) return r.fulfill({ body: Buffer.from(body), headers: { 'access-control-allow-origin': '*' } })
+    }
+    return r.abort()
+  })
+
+  // 1. Play upstream and save locally.
+  await page.goto(upstream.pin)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+  await page.keyboard.press('Shift+Tab')
+  await page.getByRole('button', { name: 'Saves', exact: true }).click()
+  await page.getByRole('button', { name: 'Save now', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: 'Saves' })).toContainText('Saved locally')
+  await page.getByRole('dialog', { name: 'Saves' }).getByRole('button', { name: 'Close' }).click()
+
+  // 2. Launch fork: zero blocking permission modal on launch; compatible saves appear inside Saves menu.
+  await page.goto('about:blank')
+  await page.goto(fork.pin)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+  await expect(page.getByTestId('permission-prompt')).toBeHidden()
+  await page.keyboard.press('Shift+Tab')
+  await page.getByRole('button', { name: 'Saves', exact: true }).click()
+  const sharedSection = page.getByTestId('saves-shared-folder')
+  await expect(sharedSection).toBeVisible()
+  const sharedText = (await sharedSection.textContent()) ?? ''
+  expect(sharedText).toContain('Compatible saves on this device')
+  expect(sharedText).toContain('Worlds Upstream')
+  expect(FORBIDDEN_JARGON.test(sharedText)).toBe(false)
+
+  // 3. Explicitly allow live sharing -> updates state cleanly and shows Unshare in Settings.
+  await sharedSection.getByRole('button', { name: 'Share live', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: 'Saves' })).toBeHidden()
+  await page.keyboard.press('Shift+Tab')
+  await page.getByRole('button', { name: 'Saves', exact: true }).click()
+  await expect(sharedSection).toContainText('Using saves from Worlds Upstream')
+  await expect(page.getByTestId('saves-disconnect-shared')).toBeVisible()
+  await page.getByRole('dialog', { name: 'Saves' }).getByRole('button', { name: 'Close' }).click()
+
+  // 4. Settings -> Game permissions shows Unshare saves and disconnects cleanly.
+  await page.goto('/#/settings')
+  const unshareBtn = page.getByRole('button', { name: 'Unshare saves (Worlds Upstream)' })
+  await expect(unshareBtn).toBeVisible()
+  await unshareBtn.click()
+  await expect(unshareBtn).toBeHidden()
 })

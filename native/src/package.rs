@@ -71,6 +71,8 @@ pub struct Manifest {
     #[serde(default = "none")]
     touch_controls: String,
     #[serde(default)]
+    pub save_format: Option<String>,
+    #[serde(default)]
     pub controls: Vec<Control>,
     #[serde(default)]
     pub(crate) assets: Vec<String>,
@@ -195,6 +197,22 @@ pub fn valid_asset(path: &str) -> bool {
             })
 }
 
+pub fn valid_save_format(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && !s.ends_with('/')
+        && !s.ends_with('.')
+        && !s.contains("//")
+        && !s.contains("..")
+        && s.bytes().all(|c| {
+            c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || matches!(c, b'.' | b'_' | b'/' | b'-')
+        })
+}
+
 pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
     ensure!(bytes.len() <= MAX_MANIFEST, "Oversized game.json");
     let info: Manifest = serde_json::from_slice(bytes).context("Expected a wasm-v1 game folder")?;
@@ -206,6 +224,12 @@ pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
         matches!(info.net_mode.as_str(), "host" | "mesh" | "elected")
             && matches!(info.touch_controls.as_str(), "none" | "dpad" | "fps"),
         "Invalid controls or multiplayer mode"
+    );
+    ensure!(
+        info.save_format
+            .as_deref()
+            .is_none_or(valid_save_format),
+        "Invalid saveFormat identifier"
     );
     let mut seen = HashSet::new();
     ensure!(
@@ -624,5 +648,29 @@ mod tests {
         std::fs::write(folder.path().join("file.pak"), [1]).unwrap();
         std::os::unix::fs::symlink("..", game.join("assets")).unwrap();
         assert!(Package::open(&game).is_err());
+    }
+
+    #[test]
+    fn save_format_is_optional_and_validated() {
+        let ok = manifest(
+            br#"{"engine":"wasm-v1","title":"A","objective":"B","saveFormat":"iris-worlds/v1"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.save_format.as_deref(), Some("iris-worlds/v1"));
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "UPPER/v1",
+            "../escape",
+            "iris-worlds//v1",
+            "iris-worlds/",
+            "iris-worlds.",
+            too_long.as_str(),
+        ] {
+            let json = format!(
+                r#"{{"engine":"wasm-v1","title":"A","objective":"B","saveFormat":"{bad}"}}"#
+            );
+            assert!(manifest(json.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

@@ -8,8 +8,9 @@ import { catalog, json, upload } from './haps-fixture.ts'
 // - exports memory (min 2, default max 4 pages), init(seed, role) -> 64, step(dt) -> 1, write_save, load_save
 // - populates AbiHeader at byte 64, animated sky gradient in SceneState at byte 512,
 //   and draws a HUD rectangle so canvas rendering and live streaming always produce changing frames.
-export function buildTestWasm(options?: { requestMenu?: boolean; maxPages?: number }): Uint8Array {
+export function buildTestWasm(options?: { requestMenu?: boolean; maxPages?: number; saveBytes?: number }): Uint8Array {
   const requestMenu = options?.requestMenu ?? false
+  const saveBytes = options?.saveBytes ?? 0
   const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
   const uleb = (n: number) => {
     const out: number[] = []
@@ -116,7 +117,10 @@ export function buildTestWasm(options?: { requestMenu?: boolean; maxPages?: numb
     0x0b,
   ]
 
-  const writeSaveCode: number[] = [0, ...i32Const(0), 0x0b]
+  const writeSaveCode: number[] =
+    saveBytes > 0
+      ? [0, ...i32Const(12288), ...i32Const(0x574f524c), ...i32Store(0), ...i32Const(saveBytes), 0x0b]
+      : [0, ...i32Const(0), 0x0b]
   const loadSaveCode: number[] = [0, ...i32Const(1), 0x0b]
 
   section(10, [

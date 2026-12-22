@@ -127,6 +127,7 @@ export type SandboxSpec = {
   maxPlayers?: number
   pointerLock: boolean
   touchControls: TouchMode
+  saveFormat?: string
   assets: string[]
   lazyAssets: string[]
   controls: ControlBinding[]
@@ -135,6 +136,7 @@ export type SandboxSpec = {
 const unsafe = /[\p{Cc}\p{Cs}\p{Bidi_Control}]/u
 const assetPattern = /^assets\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.(?:png|webp|pak)$/
 const keyCodePattern = /^[A-Za-z0-9]{1,24}$/
+const saveFormatPattern = /^[a-z0-9][a-z0-9._/-]{0,63}$/
 const allowedKeys = new Set([
   'engine',
   'title',
@@ -145,6 +147,7 @@ const allowedKeys = new Set([
   'maxPlayers',
   'pointerLock',
   'touchControls',
+  'saveFormat',
   'assets',
   'lazyAssets',
   'controls',
@@ -204,6 +207,20 @@ export function parseSandbox(json: string): SandboxSpec {
   const touch = spec.touchControls ?? 'none'
   if (touch !== 'fps' && touch !== 'dpad' && touch !== 'none') {
     throw Error('Invalid touchControls mode.')
+  }
+  let saveFormat: string | undefined
+  if (spec.saveFormat !== undefined) {
+    if (
+      typeof spec.saveFormat !== 'string' ||
+      !saveFormatPattern.test(spec.saveFormat) ||
+      spec.saveFormat.endsWith('/') ||
+      spec.saveFormat.endsWith('.') ||
+      spec.saveFormat.includes('//') ||
+      spec.saveFormat.includes('..')
+    ) {
+      throw Error('Invalid saveFormat identifier.')
+    }
+    saveFormat = spec.saveFormat
   }
   const assets: string[] = []
   const seenAssets = new Set<string>()
@@ -267,6 +284,7 @@ export function parseSandbox(json: string): SandboxSpec {
     ...(maxPlayers !== undefined ? { maxPlayers } : {}),
     pointerLock: spec.pointerLock ?? false,
     touchControls: touch,
+    ...(saveFormat !== undefined ? { saveFormat } : {}),
     assets,
     lazyAssets,
     controls,

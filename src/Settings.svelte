@@ -53,6 +53,18 @@
     type GamePermissionEntry,
     type PermissionKind,
   } from './sandbox/permissions'
+  import {
+    listDatadirGrants,
+    revokeDatadirGrant,
+    subscribeDatadirGrants,
+    type DatadirGrant,
+  } from './sandbox/datadir-grants'
+  import {
+    getDeviceKeySummary,
+    revokeCurrentDeviceKey,
+    subscribeDeviceKeyChanges,
+    type DeviceKeySummary,
+  } from './sandbox/device-key'
   import { getSharedGameExtraStorage, type GameStorageUsage } from './sandbox/game-storage'
   import type { LocalSave } from './sandbox/storage'
   import type { MicMode } from './playtime'
@@ -124,11 +136,24 @@
   const showActivityEnabled = $derived($gamePersonal.settings.showActivity)
   const mouseSensitivity = $derived($gamePersonal.settings.mouseSensitivity)
   let permissionEntries = $state<GamePermissionEntry[]>([])
-  $effect(() => { permissionEntries = listGamePermissions(undefined, viewer) })
+  let datadirGrants = $state<DatadirGrant[]>([])
+  let deviceKeySummary = $state<DeviceKeySummary | null>(null)
+  let confirmRevokeDevice = $state(false)
+  let revokingDevice = $state(false)
+  let deviceNotice = $state('')
+  $effect(() => {
+    permissionEntries = listGamePermissions(undefined, viewer)
+    datadirGrants = listDatadirGrants(undefined, viewer)
+    deviceKeySummary = getDeviceKeySummary(viewer)
+    confirmRevokeDevice = false
+    deviceNotice = ''
+  })
   let extraStorageByGame = $state<Map<string, GameStorageUsage>>(new Map())
 
   async function refreshGamePermissions() {
     permissionEntries = listGamePermissions(undefined, viewer)
+    datadirGrants = listDatadirGrants(undefined, viewer)
+    deviceKeySummary = getDeviceKeySummary(viewer)
     try {
       extraStorageByGame = await getSharedGameExtraStorage().listUsage()
     } catch {
@@ -136,8 +161,31 @@
     }
   }
 
+  function handleDisconnectSharedDatadir(gameScopeId: string) {
+    revokeDatadirGrant(gameScopeId, undefined, viewer)
+    datadirGrants = listDatadirGrants(undefined, viewer)
+  }
+
+  async function handleRevokeDeviceKey() {
+    if (!viewer || revokingDevice) return
+    revokingDevice = true
+    deviceNotice = ''
+    try {
+      await revokeCurrentDeviceKey(viewer)
+      deviceKeySummary = null
+      confirmRevokeDevice = false
+      deviceNotice = 'Disconnected this browser. Cloud saves will ask once to reconnect next time you sync.'
+    } catch {
+      deviceNotice = 'Could not disconnect this browser.'
+    } finally {
+      revokingDevice = false
+    }
+  }
+
   const permissionRows = $derived.by(() => {
     const byId = new Map<string, GamePermissionEntry>()
+    const grantsById = new Map<string, DatadirGrant>()
+    for (const grant of datadirGrants) grantsById.set(grant.gameScopeId, grant)
     for (const entry of permissionEntries) byId.set(entry.gameId, entry)
     for (const [gameId, usage] of extraStorageByGame) {
       if (usage.usedBytes > 0 && !byId.has(gameId)) {
@@ -152,9 +200,23 @@
         })
       }
     }
+    for (const grant of datadirGrants) {
+      if (!byId.has(grant.gameScopeId)) {
+        byId.set(grant.gameScopeId, {
+          gameId: grant.gameScopeId,
+          title: grant.gameTitle,
+          decisions: {},
+          networking: false,
+          storageRead: false,
+          storageWrite: false,
+          updatedAt: grant.grantedAt,
+        })
+      }
+    }
     return [...byId.values()].map((entry) => ({
       ...entry,
       usage: extraStorageByGame.get(entry.gameId),
+      datadirGrant: grantsById.get(entry.gameId),
     }))
   })
   let notifPermission = $state<BrowserNotificationPermission>(getNotificationPermission())
@@ -351,6 +413,12 @@
     const unsubPerms = subscribePermissions(() => {
       void refreshGamePermissions()
     })
+    const unsubDatadir = subscribeDatadirGrants(() => {
+      datadirGrants = listDatadirGrants(undefined, viewer)
+    })
+    const unsubDeviceKey = subscribeDeviceKeyChanges(() => {
+      deviceKeySummary = getDeviceKeySummary(viewer)
+    })
     void refreshGamePermissions()
     let unsub: (() => void) | undefined
     let active = true
@@ -368,6 +436,8 @@
       navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
       unsubNotif()
       unsubPerms()
+      unsubDatadir()
+      unsubDeviceKey()
       unsub?.()
       clearTimeout(cacheTimer)
     }
@@ -487,6 +557,7 @@
 
   async function handleResetGamePermissions(gameId: string) {
     removeGamePermissions(gameId, undefined, viewer)
+    revokeDatadirGrant(gameId, undefined, viewer)
     await refreshGamePermissions()
   }
 
@@ -878,6 +949,34 @@
       </SettingsGroupItem>
     </SettingsGroup>
 
+    {#if deviceKeySummary || deviceNotice}
+      <SettingsGroup title="Cloud save sync">
+        <SettingsGroupItem isLast={true}>
+          <div class="row local-save" data-testid="settings-device-sync">
+            <div class="row-copy">
+              <strong>{deviceKeySummary ? deviceKeySummary.label : 'This browser'}</strong>
+              <span class="sub">
+                {#if deviceKeySummary}
+                  Active on this browser so saves sync across devices without asking to sign every time{#if deviceKeySummary.deviceCount > 1} · {deviceKeySummary.deviceCount} devices linked{/if}.
+                {:else}
+                  {deviceNotice}
+                {/if}
+              </span>
+              {#if deviceKeySummary && deviceNotice}<span role="status">{deviceNotice}</span>{/if}
+            </div>
+            {#if deviceKeySummary}
+              {#if confirmRevokeDevice}
+                <button class="danger-btn" disabled={revokingDevice} onclick={handleRevokeDeviceKey}>Confirm disconnect</button>
+                <button class="ghost-btn" disabled={revokingDevice} onclick={() => (confirmRevokeDevice = false)}>Cancel</button>
+              {:else}
+                <button class="ghost-btn" disabled={revokingDevice} onclick={() => (confirmRevokeDevice = true)}>Disconnect</button>
+              {/if}
+            {/if}
+          </div>
+        </SettingsGroupItem>
+      </SettingsGroup>
+    {/if}
+
     {#if localSaves.length || saveNotice}
       <SettingsGroup title="Local saves">
         <SettingsGroupItem isLast={!localSaves.length}>
@@ -965,6 +1064,14 @@
                     class="ghost-btn"
                     onclick={() => handleClearGameExtraStorage(entry.gameId)}
                   >Clear storage</button>
+                {/if}
+                {#if entry.datadirGrant}
+                  <button
+                    type="button"
+                    class="ghost-btn"
+                    data-testid={`settings-disconnect-datadir-${entry.gameId}`}
+                    onclick={() => handleDisconnectSharedDatadir(entry.gameId)}
+                  >Unshare saves ({entry.datadirGrant.targetTitle})</button>
                 {/if}
                 <button
                   type="button"
