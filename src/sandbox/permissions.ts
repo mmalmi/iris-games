@@ -1,7 +1,45 @@
+import { npubEncode } from 'nostr-tools/nip19'
+import { isGameName, parseAddress, parseHashRoute, parsePathRoute } from '../haps-address.ts'
 import { IO_PERM_SOCIAL_GRAPH, IO_PERM_NETWORKING, IO_PERM_STORAGE_READ, IO_PERM_STORAGE_WRITE } from './abi.ts'
 
 export const PERMISSIONS_STORAGE_KEY = 'iris-games.permissions.v2'
 export const DEFAULT_GAME_STORAGE_QUOTA_BYTES = 32 * 1024 * 1024
+const HEX_PUBKEY_RE = /^[0-9a-f]{64}$/
+
+export interface GameScopeInput {
+  bundleGameId: string
+  author?: string
+  packageName?: string
+  pathname?: string
+  search?: string
+  hash?: string
+}
+
+/**
+ * Stable per-game scope key for remembered permissions, extra storage and
+ * input preferences. Published games resolve to `pkg:<npub>/<name>` so choices
+ * survive version updates from the same publisher; direct content-hash links
+ * and local/dev packages stay pinned to `bundleGameId`.
+ */
+export function resolveGameScopeId(input: GameScopeInput): string {
+  const { bundleGameId, author, packageName, pathname = '', search = '', hash = '' } = input
+  if (author && packageName && HEX_PUBKEY_RE.test(author) && isGameName(packageName)) {
+    return `pkg:${npubEncode(author)}/${packageName}`
+  }
+  const route = parseHashRoute(hash) ?? parsePathRoute(pathname, search)
+  if (route?.kind === 'play') {
+    return `pkg:${npubEncode(route.author)}/${route.name}`
+  }
+  if (search) {
+    try {
+      const addr = parseAddress(search, hash, pathname)
+      return `pkg:${npubEncode(addr.author)}/${addr.name}`
+    } catch {
+      /* Not a published package query; stay scoped to bundle content hash. */
+    }
+  }
+  return bundleGameId
+}
 
 export type PermissionKind = 'networking' | 'storageRead' | 'storageWrite' | 'socialGraph'
 
@@ -134,6 +172,39 @@ export function subscribePermissions(listener: () => void): () => void {
 
 export function rememberedPermissions(gameId: string, storage = defaultStorage(), viewer: string | null = null): Partial<GamePermissions> {
   return readEntries(storage, viewer).get(gameId)?.decisions ?? {}
+}
+
+/**
+ * Promote any remembered decisions previously stored under an exact package
+ * content hash (`legacyGameId`) to the canonical per-game scope (`gameId`),
+ * preserving any newer decisions already saved on `gameId`.
+ */
+export function migrateLegacyGamePermissions(
+  legacyGameId: string,
+  gameId: string,
+  title?: string,
+  storage = defaultStorage(),
+  viewer: string | null = null,
+): boolean {
+  if (!legacyGameId || !gameId || legacyGameId === gameId) return false
+  const games = readEntries(storage, viewer)
+  const legacy = games.get(legacyGameId)
+  if (!legacy) return false
+  const existing = games.get(gameId)
+  const decisions: Partial<GamePermissions> = { ...legacy.decisions, ...existing?.decisions }
+  games.delete(legacyGameId)
+  if (Object.keys(decisions).length) {
+    games.set(gameId, {
+      ...DEFAULT_GAME_PERMISSIONS,
+      ...decisions,
+      decisions,
+      gameId,
+      title: title?.trim() || existing?.title || legacy.title || 'Game',
+      updatedAt: Math.max(existing?.updatedAt ?? 0, legacy.updatedAt),
+    })
+  }
+  writeEntries(games, storage, viewer)
+  return true
 }
 
 export function getGamePermissions(gameId: string, storage = defaultStorage(), viewer: string | null = null): GamePermissions {

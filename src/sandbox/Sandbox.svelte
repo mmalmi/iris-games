@@ -76,7 +76,9 @@
   import {
     DEFAULT_GAME_STORAGE_QUOTA_BYTES,
     DEFAULT_GAME_PERMISSIONS,
+    migrateLegacyGamePermissions,
     rememberedPermissions,
+    resolveGameScopeId,
     setGamePermission,
     subscribePermissions,
     type GamePermissions,
@@ -203,6 +205,18 @@
   import { GamepadPoller } from './gamepad'
 
   export let bundle: PreparedSandbox
+  export let gameAddress: { author: string; name: string } | null | undefined = undefined
+  const gameScopeId =
+    gameAddress === null
+      ? bundle.gameId
+      : resolveGameScopeId({
+          bundleGameId: bundle.gameId,
+          author: gameAddress?.author,
+          packageName: gameAddress?.name,
+          pathname: typeof location !== 'undefined' ? location.pathname : '',
+          search: typeof location !== 'undefined' ? location.search : '',
+          hash: typeof location !== 'undefined' ? location.hash : '',
+        })
   const overlayAcceptFriendStates = ['Accept', 'Accepting…'] as const
   const overlayFriendStates: readonly StableLabelState[] = [
     { label: 'Add friend', icon: 'plus' },
@@ -456,7 +470,8 @@
   }
 
   let permissionViewer: string | null = null
-  let remembered = rememberedPermissions(bundle.gameId)
+  migrateLegacyGamePermissions(bundle.gameId, gameScopeId, bundle.spec.title, undefined, null)
+  let remembered = rememberedPermissions(gameScopeId)
   let sessionChoices: Partial<GamePermissions> = {}
   let gamePermissions: GamePermissions = { ...DEFAULT_GAME_PERMISSIONS, ...remembered }
   let snapshot: { viewer: string | null; version: number; bytes: Uint8Array; profiles: NostrProfiles } | undefined
@@ -485,7 +500,8 @@
         pause(false)
       }
     }
-    const next = rememberedPermissions(bundle.gameId, undefined, viewer)
+    migrateLegacyGamePermissions(bundle.gameId, gameScopeId, bundle.spec.title, undefined, viewer)
+    const next = rememberedPermissions(gameScopeId, undefined, viewer)
     for (const kind of Object.keys(sessionChoices) as PermissionKind[]) {
       if (next[kind] !== remembered[kind]) delete sessionChoices[kind]
     }
@@ -501,12 +517,12 @@
 
   function grant(kind: PermissionKind, allowed: boolean, remember = false) {
     sessionChoices[kind] = allowed
-    if (remember) setGamePermission(bundle.gameId, kind, allowed, bundle.spec.title, undefined, permissionViewer)
+    if (remember) setGamePermission(gameScopeId, kind, allowed, bundle.spec.title, undefined, permissionViewer)
     refreshPermissions(permissionViewer)
   }
   function forgetPermission(kind: PermissionKind) {
     delete sessionChoices[kind]
-    setGamePermission(bundle.gameId, kind, undefined, bundle.spec.title, undefined, permissionViewer)
+    setGamePermission(gameScopeId, kind, undefined, bundle.spec.title, undefined, permissionViewer)
     refreshPermissions(permissionViewer)
   }
   function denied(kind: PermissionKind) {
@@ -637,7 +653,7 @@
   }
 
   async function handleClearExtraStorage() {
-    await getSharedGameExtraStorage().clear(bundle.gameId)
+    await getSharedGameExtraStorage().clear(gameScopeId)
     extraUsedBytes = 0
     await hostIo?.refreshUsage()
     syncActivitySnapshot(performance.now(), true)
@@ -3410,8 +3426,8 @@
     ensureRenderLoop?.()
   }
 
-  function bindingsKey() {
-    return 'iris-games.sandbox.keys.' + bundle.gameId
+  function bindingsKey(id = gameScopeId) {
+    return 'iris-games.sandbox.keys.' + id
   }
 
   function rebuildKeyMap() {
@@ -3419,7 +3435,10 @@
     const act: Record<string, string> = {}
     for (const c of bundle.spec.controls) act[c.action] = c.key
     try {
-      const saved = JSON.parse(localStorage.getItem(bindingsKey()) || 'null')
+      const raw =
+        localStorage.getItem(bindingsKey()) ??
+        (gameScopeId !== bundle.gameId ? localStorage.getItem(bindingsKey(bundle.gameId)) : null)
+      const saved = JSON.parse(raw || 'null')
       if (saved && typeof saved === 'object') {
         for (const c of bundle.spec.controls) {
           const custom = (saved as Record<string, unknown>)[c.action]
@@ -3440,13 +3459,18 @@
     }
     actionToKey = act
     keyOverrides = rev
-    escapeAlias = readEscapeAlias(typeof localStorage !== 'undefined' ? localStorage : undefined, bundle.gameId)
+    escapeAlias = readEscapeAlias(
+      typeof localStorage !== 'undefined' ? localStorage : undefined,
+      gameScopeId,
+      bundle.gameId,
+    )
   }
 
   function saveEscapeAlias(code: string) {
     escapeAlias = code
     try {
-      localStorage.setItem(escapeAliasStorageKey(bundle.gameId), code)
+      localStorage.setItem(escapeAliasStorageKey(gameScopeId), code)
+      if (gameScopeId !== bundle.gameId) localStorage.removeItem(escapeAliasStorageKey(bundle.gameId))
     } catch {
       /* Storage optional. */
     }
@@ -3455,6 +3479,7 @@
   function saveKeyBindings(next: Record<string, string>) {
     try {
       localStorage.setItem(bindingsKey(), JSON.stringify(next))
+      if (gameScopeId !== bundle.gameId) localStorage.removeItem(bindingsKey(bundle.gameId))
     } catch {
       /* Storage optional. */
     }
@@ -3473,7 +3498,11 @@
   function resetKeyBindings() {
     try {
       localStorage.removeItem(bindingsKey())
-      localStorage.removeItem(escapeAliasStorageKey(bundle.gameId))
+      localStorage.removeItem(escapeAliasStorageKey(gameScopeId))
+      if (gameScopeId !== bundle.gameId) {
+        localStorage.removeItem(bindingsKey(bundle.gameId))
+        localStorage.removeItem(escapeAliasStorageKey(bundle.gameId))
+      }
     } catch {
       /* Storage optional. */
     }
@@ -4137,7 +4166,7 @@
 
         hostIo?.dispose()
         hostIo = new SandboxHostIo({
-          gameId: bundle.gameId,
+          gameId: gameScopeId,
           eagerAssetCount: assetCount,
           eagerBytes,
           lazyAssetPaths: bundle.spec.lazyAssets ?? [],

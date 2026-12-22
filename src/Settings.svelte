@@ -143,7 +143,7 @@
       if (usage.usedBytes > 0 && !byId.has(gameId)) {
         byId.set(gameId, {
           gameId,
-          title: 'Game',
+          title: gameId.match(/^pkg:[^/]+\/([^:]+)/)?.[1] ?? 'Game',
           decisions: {},
           networking: false,
           storageRead: false,

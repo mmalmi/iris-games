@@ -41,13 +41,16 @@ import {
   PACKAGE_STORAGE_COPY,
   PERMISSION_COPY,
   getGamePermissions,
+  migrateLegacyGamePermissions,
   rememberedPermissions,
+  resolveGameScopeId,
   listGamePermissions,
   permissionMask,
   removeGamePermissions,
   setGamePermission,
   type PermissionStorage,
 } from '../src/sandbox/permissions.ts'
+import { npubEncode } from 'nostr-tools/nip19'
 import { GameStorageQuotaError, MemoryGameExtraStorage } from '../src/sandbox/game-storage.ts'
 import { SandboxHostIo } from '../src/sandbox/host-io.ts'
 import { DEFAULT_GAMES_SETTINGS, readGamesSettings, writeGamesSettings } from '../src/playtime.ts'
@@ -828,4 +831,85 @@ test('generic file upload op validates accept filters, requires fresh input, and
   assert.equal(otherRes.status, IO_STATUS_DENIED)
   assert.equal(permRequests, 1)
   io.dispose()
+})
+
+test('resolveGameScopeId scopes published games by npub/name across versions and keeps direct hashes/local bundles pinned', () => {
+  const author = 'a'.repeat(64)
+  const npub = npubEncode(author)
+  const expected = `pkg:${npub}/iris-worlds`
+
+  assert.equal(resolveGameScopeId({ bundleGameId: 'hash-v1', author, packageName: 'iris-worlds' }), expected)
+  assert.equal(resolveGameScopeId({ bundleGameId: 'hash-v2', author, packageName: 'iris-worlds' }), expected)
+  assert.equal(
+    resolveGameScopeId({ bundleGameId: 'hash-v1', pathname: `/${npub}/iris-worlds/play` }),
+    expected,
+  )
+  assert.equal(
+    resolveGameScopeId({
+      bundleGameId: 'hash-v2',
+      pathname: `/${npub}/iris-worlds/play`,
+      search: '?version=2.1.0',
+      hash: '#join=abc',
+    }),
+    expected,
+  )
+  assert.equal(
+    resolveGameScopeId({
+      bundleGameId: 'hash-v3',
+      pathname: '/',
+      hash: `#/${npub}/iris-worlds/play?version=3.0.0&world=xyz`,
+    }),
+    expected,
+  )
+  assert.equal(
+    resolveGameScopeId({
+      bundleGameId: 'hash-v4',
+      pathname: '/',
+      search: `?game=${npub}/iris-worlds&version=4.0.0`,
+    }),
+    expected,
+  )
+
+  // Direct content-addressed nhash, local folder, dev sandbox and invalid inputs stay on bundleGameId.
+  assert.equal(
+    resolveGameScopeId({
+      bundleGameId: 'hash-nhash',
+      pathname: '/',
+      hash: '#/nhash1qqsqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs5y6x4v',
+    }),
+    'hash-nhash',
+  )
+  assert.equal(resolveGameScopeId({ bundleGameId: 'hash-local', pathname: '/', search: '', hash: '' }), 'hash-local')
+  assert.equal(resolveGameScopeId({ bundleGameId: 'hash-dev', pathname: '/', search: '?sandbox' }), 'hash-dev')
+  assert.equal(
+    resolveGameScopeId({ bundleGameId: 'hash-bad', author: 'not-hex', packageName: '../evil' }),
+    'hash-bad',
+  )
+})
+
+test('migrateLegacyGamePermissions promotes hash-keyed decisions per viewer without duplicating or overwriting newer choices', () => {
+  const store = memoryStorage()
+  const pkgScope = `pkg:${npubEncode('b'.repeat(64))}/iris-worlds`
+  const oldHash = '1'.repeat(64)
+
+  setGamePermission(oldHash, 'socialGraph', true, 'Iris Worlds', store, 'alice')
+  setGamePermission(oldHash, 'storageWrite', false, 'Iris Worlds', store, 'alice')
+  setGamePermission(oldHash, 'socialGraph', true, 'Iris Worlds', store, null)
+
+  // Existing decision on the canonical pkg scope must win over the legacy hash entry.
+  setGamePermission(pkgScope, 'storageWrite', true, 'Iris Worlds', store, 'alice')
+
+  assert.equal(migrateLegacyGamePermissions(oldHash, pkgScope, 'Iris Worlds', store, 'alice'), true)
+  assert.equal(migrateLegacyGamePermissions(oldHash, pkgScope, 'Iris Worlds', store, 'alice'), false)
+
+  assert.deepEqual(rememberedPermissions(pkgScope, store, 'alice'), { socialGraph: true, storageWrite: true })
+  assert.deepEqual(rememberedPermissions(oldHash, store, 'alice'), {})
+  assert.equal(listGamePermissions(store, 'alice').length, 1)
+  assert.equal(listGamePermissions(store, 'alice')[0].gameId, pkgScope)
+
+  // Guest decisions stay isolated until guest migrates too.
+  assert.deepEqual(rememberedPermissions(oldHash, store, null), { socialGraph: true })
+  assert.equal(migrateLegacyGamePermissions(oldHash, pkgScope, 'Iris Worlds', store, null), true)
+  assert.deepEqual(rememberedPermissions(pkgScope, store, null), { socialGraph: true })
+  assert.equal(listGamePermissions(store, null).length, 1)
 })

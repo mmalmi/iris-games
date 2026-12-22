@@ -71,9 +71,13 @@ export function isAllowedEscapeAlias(code: string): boolean {
 export function readEscapeAlias(
   storage: Pick<Storage, 'getItem'> | null | undefined,
   gameId: string,
+  fallbackGameId?: string,
 ): string {
   try {
-    const raw = storage?.getItem(escapeAliasStorageKey(gameId))
+    let raw = storage?.getItem(escapeAliasStorageKey(gameId))
+    if ((raw === null || raw === undefined) && fallbackGameId && fallbackGameId !== gameId) {
+      raw = storage?.getItem(escapeAliasStorageKey(fallbackGameId))
+    }
     if (raw === null || raw === undefined) return DEFAULT_ESCAPE_ALIAS
     if (raw === '') return ''
     return isAllowedEscapeAlias(raw) ? raw : DEFAULT_ESCAPE_ALIAS

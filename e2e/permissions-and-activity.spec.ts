@@ -107,6 +107,15 @@ function buildIoTestWasm(): Uint8Array {
       ...i32Const(4096), ...i32Const(0x11223344), ...i32Store(12),
       ...i32Const(64), ...i32Const(268), ...i32Store(120), // io_out_len = 12 + 256
     0x0b,
+    // If KeyG pressed (mem[280] & 4096): request IO_OP_SOCIAL_GRAPH (page offset 0)
+    ...i32Const(280), ...i32Load(0), ...i32Const(4096), 0x71,
+    0x04, 0x40,
+      ...i32Const(4096), ...i32Const(3), ...i32Store(0), // reqId = 3
+      ...i32Const(4096), ...i32Const(9), ...i32Store(4), // op = 9 (IO_OP_SOCIAL_GRAPH)
+      ...i32Const(4096), ...i32Const(4), ...i32Store(8), // len = 4
+      ...i32Const(4096), ...i32Const(0), ...i32Store(12), // offset = 0
+      ...i32Const(64), ...i32Const(16), ...i32Store(120), // io_out_len = 12 + 4
+    0x0b,
     ...i32Const(1), // STEP_RENDER
     0x0b,
   ]
@@ -117,58 +126,64 @@ function buildIoTestWasm(): Uint8Array {
 
 async function setupLazyGame(page: Page) {
   const key = generateSecretKey()
-  const lazyBytes = new Uint8Array(8192).fill(65)
-  const manifest = {
-    engine: 'wasm-v1',
-    title: 'Lazy Vault',
-    objective: 'Verify package lazy reads, permissions, and activity monitor.',
-    multiplayer: true,
-    touchControls: 'fps',
-    assets: [],
-    lazyAssets: ['assets/lazy.pak'],
-    controls: [{ action: 'Write data', key: 'KeyW' }],
-  }
-  const files = {
-    'game.json': json(manifest),
-    'game.wasm': buildIoTestWasm(),
-    'assets/lazy.pak': lazyBytes,
-  }
-  const { blocks, release, put } = await catalog(files)
-  const pkg = release.package
-  const created_at = Math.floor(Date.now() / 1000)
-  const event = finalizeEvent(
-    {
-      kind: 30078,
-      created_at,
-      tags: [['d', `haps/release/${pkg.name}/1.0.0/iris-game-v1`]],
-      content: JSON.stringify(release),
-    },
-    key,
-  )
-  const cid = await put(json(event))
-  const { payload, store } = await upload(blocks)
-  const head = finalizeEvent(
-    {
-      kind: 32267,
-      created_at,
-      tags: [
-        ['d', pkg.name],
-        ['name', 'Lazy Vault'],
-        ['t', 'haps'],
-        ['t', 'iris-game'],
-        ['haps_head', '1'],
+  const buildRelease = async (version: string, fillByte: number, createdAt: number) => {
+    const lazyBytes = new Uint8Array(8192).fill(fillByte)
+    const manifest = {
+      engine: 'wasm-v1',
+      title: 'Lazy Vault',
+      objective: `Verify package lazy reads, permissions, and activity monitor (${version}).`,
+      multiplayer: true,
+      touchControls: 'fps',
+      assets: [],
+      lazyAssets: ['assets/lazy.pak'],
+      controls: [
+        { action: 'Write data', key: 'KeyW' },
+        { action: 'Social graph', key: 'KeyG' },
       ],
-      content: JSON.stringify({
-        schema: 'haps.package-head.v1',
-        payload,
-        description: manifest.objective,
-        card: cid,
-        releases: [{ id: event.id, cid, target: pkg.target, version: pkg.version }],
-      }),
-    },
-    key,
-  )
-  const pin = playPath({ author: event.pubkey, name: pkg.name })
+    }
+    const files = {
+      'game.json': json(manifest),
+      'game.wasm': buildIoTestWasm(),
+      'assets/lazy.pak': lazyBytes,
+    }
+    const { blocks, release, put } = await catalog(files, { version })
+    const pkg = release.package
+    const event = finalizeEvent(
+      {
+        kind: 30078,
+        created_at: createdAt,
+        tags: [['d', `haps/release/${pkg.name}/${version}/iris-game-v1`]],
+        content: JSON.stringify(release),
+      },
+      key,
+    )
+    const cid = await put(json(event))
+    const { payload, store } = await upload(blocks)
+    const head = finalizeEvent(
+      {
+        kind: 32267,
+        created_at: createdAt,
+        tags: [
+          ['d', pkg.name],
+          ['name', 'Lazy Vault'],
+          ['t', 'haps'],
+          ['t', 'iris-game'],
+          ['haps_head', '1'],
+        ],
+        content: JSON.stringify({
+          schema: 'haps.package-head.v1',
+          payload,
+          description: manifest.objective,
+          card: cid,
+          releases: [{ id: event.id, cid, target: pkg.target, version: pkg.version }],
+        }),
+      },
+      key,
+    )
+    return { blocks, store, head, pin: playPath({ author: event.pubkey, name: pkg.name }) }
+  }
+
+  let current = await buildRelease('1.0.0', 65, Math.floor(Date.now() / 1000))
   const blockRequests: string[] = []
   page.on('pageerror', (err) => {
     throw err
@@ -178,7 +193,7 @@ async function setupLazyGame(page: Page) {
     ws.onMessage((message) => {
       const [type, id] = JSON.parse(String(message))
       if (type !== 'REQ') return
-      ws.send(JSON.stringify(['EVENT', id, head]))
+      ws.send(JSON.stringify(['EVENT', id, current.head]))
       ws.send(JSON.stringify(['EOSE', id]))
     })
   })
@@ -187,12 +202,15 @@ async function setupLazyGame(page: Page) {
     if (!hex) return r.abort()
     blockRequests.push(hex)
     const body =
-      blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
-      (await store.get(fromHex(hex)))
+      current.blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)) ??
+      (await current.store.get(fromHex(hex)))
     if (!body) return r.abort()
     return r.fulfill({ body: Buffer.from(body), headers: { 'access-control-allow-origin': '*' } })
   })
-  return { pin, author: getPublicKey(key), blockRequests }
+  const publishUpdate = async (version: string, fillByte: number) => {
+    current = await buildRelease(version, fillByte, current.head.created_at + 10)
+  }
+  return { pin: current.pin, author: getPublicKey(key), blockRequests, publishUpdate }
 }
 
 const FORBIDDEN_JARGON = /\b(hashtree|fips|nostr|blossom|nhash|wasm|merkle|webrtc|cid)\b/i
@@ -325,4 +343,48 @@ test('permission decisions expire unless remembered and a remembered denial can 
   await open()
   await expect(prompt).toBeVisible()
   await expect(page.getByTestId('permission-remember')).not.toBeChecked()
+})
+
+test('remembered permissions and extra storage persist across new versions of the same npub/game', async ({ page }) => {
+  const { pin, publishUpdate } = await setupLazyGame(page)
+  const prompt = page.getByTestId('permission-prompt')
+
+  // Version 1.0.0: remember Social graph and Write extra storage grants.
+  await page.goto(pin)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+
+  await page.keyboard.press('g')
+  await expect(prompt).toBeVisible()
+  await expect(prompt).toContainText('Share your social graph with Lazy Vault?')
+  await page.getByTestId('permission-remember').check()
+  await page.getByTestId('permission-allow').click()
+  await expect(prompt).toBeHidden()
+
+  await page.keyboard.press('w')
+  await expect(prompt).toBeVisible()
+  await page.getByTestId('permission-remember').check()
+  await page.getByTestId('permission-allow').click()
+  await expect(prompt).toBeHidden()
+
+  // Publish version 2.0.0 with a new package hash under the same npub/name.
+  await publishUpdate('2.0.0', 66)
+  await page.goto('about:blank')
+  await page.goto(pin)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+
+  // Triggering both social graph and storage write on v2.0.0 must not re-prompt.
+  await page.keyboard.press('g')
+  await page.keyboard.press('w')
+  await expect(prompt).toBeHidden()
+
+  await page.keyboard.press('Shift+Tab')
+  await page.getByTestId('overlay-permissions').click()
+  await expect(page.getByTestId('perm-toggle-socialGraph')).toBeChecked()
+  await expect(page.getByTestId('perm-toggle-storageWrite')).toBeChecked()
+  await expect(page.getByTestId('perm-storage-usage')).toContainText('256 B')
+  await page.getByRole('button', { name: 'Close permissions' }).click()
+
+  // Settings lists a single entry for Lazy Vault (keyed by pkg:<npub>/<name>).
+  await page.goto('/#/settings')
+  await expect(page.getByRole('group', { name: 'Permissions for Lazy Vault' })).toHaveCount(1)
 })

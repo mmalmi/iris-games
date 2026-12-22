@@ -41,6 +41,11 @@ describe('sandbox escape & fullscreen keyboard lock helpers', () => {
 
     map.set(escapeAliasStorageKey('dosbox-doom'), 'Tab')
     assert.equal(readEscapeAlias(storage, 'dosbox-doom'), DEFAULT_ESCAPE_ALIAS)
+
+    map.set(escapeAliasStorageKey('legacy-hash'), 'F10')
+    assert.equal(readEscapeAlias(storage, 'pkg:npub1test/doom', 'legacy-hash'), 'F10')
+    map.set(escapeAliasStorageKey('pkg:npub1test/doom'), '')
+    assert.equal(readEscapeAlias(storage, 'pkg:npub1test/doom', 'legacy-hash'), '')
   })
 
   it('maps physical alias to Escape while preserving game control overrides', () => {

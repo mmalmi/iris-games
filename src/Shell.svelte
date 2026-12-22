@@ -322,6 +322,7 @@
         sessionState: 'loading',
         props: {
           bundle: prepared.sandbox,
+          gameAddress: { author: nextListing.author, name: nextListing.name },
           onQuit: () => quitPlayer(nextId, returnUrl),
         },
       }
@@ -448,7 +449,7 @@
         toggleMute: null,
         sessionState: 'loading',
         component: Sandbox,
-        props: { bundle, onQuit: () => quitPlayer(playerId, gameLibrary) },
+        props: { bundle, gameAddress: null, onQuit: () => quitPlayer(playerId, gameLibrary) },
       }
     } else {
       const { default: Watch } = await import('./Watch.svelte')
@@ -570,7 +571,14 @@
     const kind: PlayerSpec['kind'] = 'sandbox'
     const title = prepared.sandbox.spec.title
     const returnUrl = isDockableMenuRoute(classifyRoute(new URL(location.href))) ? location.href : gameLibrary
-    const props: Record<string, unknown> = { bundle: prepared.sandbox, onQuit: () => quitPlayer(playerId, returnUrl) }
+    const parsed = query ? packageIdentity(query, sessionKey) : { key: `local:${playerId}` }
+    const gameAddress =
+      parsed.author && parsed.packageName ? { author: parsed.author, name: parsed.packageName } : null
+    const props: Record<string, unknown> = {
+      bundle: prepared.sandbox,
+      gameAddress,
+      onQuit: () => quitPlayer(playerId, returnUrl),
+    }
 
     let playerUrl = location.pathname + location.search + (sessionKey || '')
     if (query) {
@@ -600,7 +608,6 @@
       playerUrl = cleanUrl
     }
 
-    const parsed = query ? packageIdentity(query, sessionKey) : { key: `local:${playerId}` }
     if (isLocal) clearSavedSession()
     lastPopKey = currentHistoryKey()
     currentRoute = classifyRoute(location)
