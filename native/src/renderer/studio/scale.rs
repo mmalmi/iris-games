@@ -5,6 +5,7 @@ use std::time::Instant;
 
 const STEP: f64 = 0.92;
 const WINDOW_MS: f64 = 500.0;
+const PAUSE_DT_MS: f64 = 1000.0;
 
 pub(super) struct RenderScale {
     last: Option<Instant>,
@@ -34,14 +35,14 @@ impl RenderScale {
             Self::with_floor(
                 (2560 * 1440) as f64,
                 (3840 * 2160) as f64,
-                (1920 * 1080) as f64 * 0.64,
+                (1280 * 720) as f64,
             )
         }
     }
 
     #[cfg(test)]
     pub fn new(pixels: f64, max_pixels: f64) -> Self {
-        let min_pixels = pixels.min((1920 * 1080) as f64) * 0.64;
+        let min_pixels = pixels.min((1920 * 1080) as f64) * (4.0 / 9.0);
         Self::with_floor(pixels, max_pixels, min_pixels)
     }
 
@@ -101,7 +102,7 @@ impl RenderScale {
         }
         match dt_ms {
             None => self.pause(),
-            Some(dt) if dt > 150.0 => self.pause(),
+            Some(dt) if dt > PAUSE_DT_MS => self.pause(),
             Some(dt) if dt > 0.0 => {
                 self.elapsed_ms += dt;
                 self.since_recover_ms = (self.since_recover_ms + dt).min(60_000.0);
@@ -129,7 +130,17 @@ impl RenderScale {
                         if self.since_recover_ms < 12_000.0 {
                             self.recover_windows = (self.recover_windows * 3).min(60);
                         }
-                        self.level += 1;
+                        let step_count = if mean > 120.0 {
+                            9
+                        } else if mean > 60.0 {
+                            3
+                        } else {
+                            1
+                        };
+                        let max_level = ((self.floor / self.base.max(1e-6)).ln() / STEP.ln())
+                            .ceil()
+                            .max(0.0) as i32;
+                        self.level = (self.level + step_count).min(max_level);
                         self.pause();
                     } else if self.scale < self.ceiling {
                         let need = if recovering { self.recover_windows } else { 16 };
@@ -188,6 +199,22 @@ mod tests {
             out = s.update_dt(Some(19.0), 3840, 2160);
         }
         assert!(out.0 < boosted_w, "above-base 19 ms frames must shed 4K boost, got {out:?}");
+    }
+
+    #[test]
+    fn five_fps_startup_does_not_pause_and_reaches_720p_floor_within_one_second() {
+        let mut s = RenderScale::with_floor(
+            (2560 * 1440) as f64,
+            (3840 * 2160) as f64,
+            (1280 * 720) as f64,
+        );
+        assert_eq!(s.update_dt(None, 3840, 2160), (2560, 1440));
+        let mut out = (2560, 1440);
+        // 5 fps = 200 ms per frame: 5 frames = 1.0 s must drop straight to 1280x720 floor.
+        for _ in 0..5 {
+            out = s.update_dt(Some(200.0), 3840, 2160);
+        }
+        assert_eq!(out, (1280, 720), "5 fps crisis must reach 720p floor within 1 s, got {out:?}");
     }
 
     #[test]

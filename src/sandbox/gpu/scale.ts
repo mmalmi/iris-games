@@ -1,8 +1,10 @@
 // Protect the HUD's native resolution. Only the 3D canvas changes size.
-// Use fine 8% steps (0.92x) over 500 ms windows so DRS absorbs GPU load smoothly
-// with minimal visible popping, while 60 Hz recovery backs off to avoid oscillation.
+// Use fine 8% steps (0.92x) over 500 ms windows for normal load, and multi-step crisis
+// drops (<16 fps) down to 720p desktop / 360k mobile so struggling GPUs recover in <1.5 s.
 const STEP = 0.92
 const WINDOW_MS = 500
+// Only ignore genuine pauses / tab switches (>1 s), never slow 2-6 fps GPUs!
+const PAUSE_DT_MS = 1000
 
 export class RenderScale {
   private last = 0
@@ -26,7 +28,7 @@ export class RenderScale {
   private readonly pixels: number
   private readonly maxPixels: number
   private readonly minPixels: number
-  constructor(pixels: number, maxPixels = pixels, minPixels = Math.round(Math.min(pixels, 1920 * 1080) * 0.64)) {
+  constructor(pixels: number, maxPixels = pixels, minPixels = Math.round(Math.min(pixels, 1920 * 1080) * (4 / 9))) {
     this.pixels = pixels
     this.maxPixels = maxPixels
     this.minPixels = Math.min(pixels, Math.max(1, minPixels))
@@ -35,7 +37,7 @@ export class RenderScale {
   static forDisplay(coarsePointer: boolean) {
     return coarsePointer
       ? new RenderScale(900000, 900000, 360000)
-      : new RenderScale(2560 * 1440, 3840 * 2160, Math.round(1920 * 1080 * 0.64))
+      : new RenderScale(2560 * 1440, 3840 * 2160, 1280 * 720)
   }
 
   get currentScale() {
@@ -57,14 +59,14 @@ export class RenderScale {
       this.ceiling = fit(this.maxPixels)
       const floorRef = Math.min(this.pixels, 1920 * 1080)
       const floorRatio = Math.sqrt(Math.min(this.minPixels, floorRef) / floorRef)
-      // Desktop stays >= 80% of 1080p (1536x864); touch can smoothly shed down to 360k px while HUD stays native.
+      // Desktop reaches 720p HD (1280x720, 4x fewer pixels than 1440p); touch reaches 360k px while HUD stays native.
       this.floor = fit(floorRef) * floorRatio
       this.level = 0
       this.recoverWindows = 6
       this.sinceRecoverMs = 60000
     }
     const dt = now - this.last
-    if (!this.last || dt > 150) this.pause()
+    if (!this.last || dt > PAUSE_DT_MS) this.pause()
     else if (dt > 0) {
       this.elapsed += dt
       this.sinceRecoverMs = Math.min(60000, this.sinceRecoverMs + dt)
@@ -84,7 +86,10 @@ export class RenderScale {
           if (this.sinceRecoverMs < 12000) {
             this.recoverWindows = Math.min(60, this.recoverWindows * 3)
           }
-          this.level++
+          // Under <16 fps slideshow crisis, drop multiple steps at once instead of crawling 8% per second.
+          const stepCount = mean > 120.0 ? 9 : mean > 60.0 ? 3 : 1
+          const maxLevel = Math.max(0, Math.ceil(Math.log(this.floor / Math.max(this.base, 1e-6)) / Math.log(STEP)))
+          this.level = Math.min(maxLevel, this.level + stepCount)
           this.pause()
         } else if (this.scale < this.ceiling) {
           const need = recovering ? this.recoverWindows : 16

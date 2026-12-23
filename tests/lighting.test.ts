@@ -112,11 +112,11 @@ test('lighting reduces resolution smoothly in 0.92x steps and recovers cleanly o
   assert.deepEqual(window(25), [920, 552])
   // Severe overload (>32 ms) steps down in a single 500 ms window.
   assert.deepEqual(window(36), [846, 508])
-  // Sustained overload floors cleanly at 80% linear (800x480).
-  for (let i = 0; i < 4; i++) window(36)
-  assert.deepEqual(tick(36), [800, 480])
+  // Sustained overload floors cleanly at 2/3 linear (667x400 for 1000x600 base).
+  for (let i = 0; i < 8; i++) window(36)
+  assert.deepEqual(tick(36), [667, 400])
   // Locked 60 Hz (16.67 ms) recovers step by step back to base.
-  for (let i = 0; i < 24; i++) window(16.67)
+  for (let i = 0; i < 40; i++) window(16.67)
   assert.deepEqual(tick(16.67), [1000, 600])
   scale.pause()
   assert.deepEqual(tick(16.67), [1000, 600])
@@ -139,12 +139,29 @@ test('desktop boosts to 4K only with headroom, drops 4K above 18 ms, and keeps a
   // Above base (4K), 19 ms frames (>18 ms) shed back toward 1440p instead of staying stuck at 19-21 ms.
   const after19 = run(3840, 2160, 19, 120)
   assert.ok(after19[0] < 3840, `expected 19 ms frames to shed 4K boost, got ${after19}`)
-  // Under sustained heavy pressure, floor stays crisp at 80% of 1080p (1536x864).
-  assert.deepEqual(run(3840, 2160, 36, 400), [1536, 864])
+  // Under sustained heavy pressure, floor reaches crisp 720p HD (1280x720, 4x fewer pixels than 1440p).
+  assert.deepEqual(run(3840, 2160, 36, 400), [1280, 720])
   // A slow docked preview must not leave the full-size view blurry.
-  assert.deepEqual(run(400, 225, 50, 120), [320, 180])
+  assert.deepEqual(run(400, 225, 50, 120), [267, 150])
   assert.deepEqual(run(2560, 1440), [2560, 1440])
   assert.deepEqual(run(5120, 2880, 16, 4000), [3840, 2160])
+})
+
+test('5 fps desktop startup (200 ms frames) does not reset RenderScale and drops to 720p floor within 1.5 s', () => {
+  const scale = RenderScale.forDisplay(false)
+  let time = 1
+  assert.deepEqual(scale.update(time, 2560, 1440), [2560, 1440])
+  // Single 200 ms startup hitch followed by 60 Hz must NOT trigger downscaling.
+  scale.update((time += 200), 2560, 1440)
+  for (let i = 0; i < 60; i++) {
+    assert.deepEqual(scale.update((time += 16.67), 2560, 1440), [2560, 1440])
+  }
+  // Sustained 5 fps (200 ms/frame): must NOT pause/reset, and must hit 1280x720 within 7 frames (1.4 s).
+  let out: [number, number] = [2560, 1440]
+  for (let i = 0; i < 7; i++) {
+    out = scale.update((time += 200), 2560, 1440)
+  }
+  assert.deepEqual(out, [1280, 720], `5 fps startup must drop to 720p within 1.4 s, got ${out}`)
 })
 
 test('coarse-pointer screens never boost above 900k px and shed smoothly to 360k px floor under load', () => {
