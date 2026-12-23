@@ -42,6 +42,9 @@ class GameRenderer extends Original {
   pauseScale() {
     this.studio?.scale.pause()
   }
+  get gpuBusy() {
+    return Boolean(this.studio && this.enabled && this.studio.isBackpressured)
+  }
   getStats() {
     if (this.studio && this.enabled && this.lastStudioAttr === 'on') {
       return {

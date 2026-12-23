@@ -4804,7 +4804,10 @@
           // A docked solo preview stays animated at about 20 fps. Keep the
           // normal cadence for broadcasts, multiplayer and foreground input.
           const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
-          if (!runtime.busy && !quitting && (!preview || now - lastTime >= 49)) {
+          const gpuBusy =
+            document.visibilityState !== 'hidden' &&
+            Boolean((renderer as { gpuBusy?: boolean } | undefined)?.gpuBusy)
+          if (!runtime.busy && !gpuBusy && !quitting && (!preview || now - lastTime >= 49)) {
             // Match the worker's 100 ms ceiling. Shorter caps slow simulation
             // and starve PCM on slow displays and after missed refreshes.
             const dt = Math.min(100, Math.max(1, now - lastTime))

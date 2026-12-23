@@ -196,6 +196,10 @@ export class Studio {
     this.lampList = []
     this.lastDraws = 0
     this.lastDrawCalls = 0
+    this.inFlight = 0
+    this.lastSubmitAt = 0
+    this.backpressureMax = 2
+    this.backpressureFailOpenMs = 250
     this.depth = null
     this.spot = null
     this.lampDepth = null
@@ -1462,6 +1466,23 @@ export class Studio {
       this.screenPass(encoder, this.lens, this.lensPassDesc, this.finalGroup)
     }
     this.device.queue.submit([encoder.finish()])
+    const onDone = this.device.queue.onSubmittedWorkDone
+    if (typeof onDone === 'function') {
+      this.inFlight++
+      this.lastSubmitAt = performance.now()
+      Promise.resolve(onDone.call(this.device.queue)).then(
+        () => {
+          this.inFlight = Math.max(0, this.inFlight - 1)
+        },
+        () => {
+          this.inFlight = Math.max(0, this.inFlight - 1)
+        },
+      )
+    }
     return true
+  }
+  get isBackpressured() {
+    if (this.inFlight < this.backpressureMax) return false
+    return performance.now() - this.lastSubmitAt < this.backpressureFailOpenMs
   }
 }

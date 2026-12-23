@@ -95,59 +95,81 @@ test('copies aligned per-frame shader data with bounds independent of WASM memor
   assert.equal(bigScene.uniforms?.[MAX_GPU_UNIFORMS + 16], 99)
 })
 
-test('lighting reduces resolution after sustained slow frames and recovers cleanly on 60 Hz', () => {
+test('lighting reduces resolution smoothly in 0.92x steps and recovers cleanly on 60 Hz', () => {
   const scale = new RenderScale(1000 * 600)
   let time = 1
   const tick = (dt: number) => scale.update((time += dt), 2000, 1200)
   const window = (dt: number) => {
-    for (let frame = 1; frame < 1000 / dt; frame++) tick(dt)
+    for (let frame = 1; frame < 500 / dt; frame++) tick(dt)
     return tick(dt)
   }
   assert.deepEqual(tick(0), [1000, 600])
-  // Brief 1-2 s spikes and 5 s pauses do not trigger downscaling.
+  // Brief 0.5 s spike and 5 s pause do not trigger downscaling.
   assert.deepEqual(window(25), [1000, 600])
   assert.deepEqual(tick(5000), [1000, 600])
   assert.deepEqual(window(25), [1000, 600])
-  assert.deepEqual(window(25), [1000, 600])
-  // 3 consecutive slow windows (<45 fps) step gently by 0.85x to the crisp floor.
-  assert.deepEqual(window(25), [850, 510])
-  for (let i = 0; i < 4; i++) assert.deepEqual(window(25), [850, 510])
-  // Locked 60 Hz (16.67ms) recovers back to base after 4 sustained windows.
-  for (let i = 0; i < 3; i++) assert.deepEqual(window(16.67), [850, 510])
-  assert.deepEqual(window(16.67), [1000, 600])
+  // 2 consecutive slow 500 ms windows (<50 fps) step smoothly by 0.92x.
+  assert.deepEqual(window(25), [920, 552])
+  // Severe overload (>32 ms) steps down in a single 500 ms window.
+  assert.deepEqual(window(36), [846, 508])
+  // Sustained overload floors cleanly at 80% linear (800x480).
+  for (let i = 0; i < 4; i++) window(36)
+  assert.deepEqual(tick(36), [800, 480])
+  // Locked 60 Hz (16.67 ms) recovers step by step back to base.
+  for (let i = 0; i < 24; i++) window(16.67)
+  assert.deepEqual(tick(16.67), [1000, 600])
   scale.pause()
   assert.deepEqual(tick(16.67), [1000, 600])
 })
 
-test('desktop restores native resolution on fast displays and keeps a crisp floor under pressure', () => {
+test('desktop boosts to 4K only with headroom, drops 4K above 18 ms, and keeps a crisp floor under pressure', () => {
   const scale = RenderScale.forDisplay(false)
   let time = 1
   const run = (w: number, h: number, dt = 16, frames = 1) => {
     let size: number[] = []
-    for (let i = 0; i < frames; i++) size = scale.update(time += dt, w, h)
+    for (let i = 0; i < frames; i++) size = scale.update((time += dt), w, h)
     return size
   }
   assert.deepEqual(run(1920, 1080), [1920, 1080])
   assert.deepEqual(run(2560, 1440), [2560, 1440])
   assert.deepEqual(run(3840, 2160), [2560, 1440])
-  assert.deepEqual(run(3840, 2160, 16, 510), [3012, 1694])
-  assert.deepEqual(run(3840, 2160, 16, 510), [3543, 1993])
-  assert.deepEqual(run(3840, 2160, 16, 510), [3840, 2160])
-  assert.deepEqual(run(3840, 2160, 32, 320), [2560, 1440])
-  // Under sustained heavy pressure, floor stays crisp at 85% of 1080p (1632x918), never blocky 691p.
-  assert.deepEqual(run(3840, 2160, 32, 600), [1632, 918])
+  // Sustained <16.5 ms steps smoothly up toward native 4K.
+  assert.deepEqual(run(3840, 2160, 16, 520), [2783, 1565])
+  assert.deepEqual(run(3840, 2160, 16, 3200), [3840, 2160])
+  // Above base (4K), 19 ms frames (>18 ms) shed back toward 1440p instead of staying stuck at 19-21 ms.
+  const after19 = run(3840, 2160, 19, 120)
+  assert.ok(after19[0] < 3840, `expected 19 ms frames to shed 4K boost, got ${after19}`)
+  // Under sustained heavy pressure, floor stays crisp at 80% of 1080p (1536x864).
+  assert.deepEqual(run(3840, 2160, 36, 400), [1536, 864])
   // A slow docked preview must not leave the full-size view blurry.
-  assert.deepEqual(run(400, 225, 50, 100), [340, 191])
+  assert.deepEqual(run(400, 225, 50, 120), [320, 180])
   assert.deepEqual(run(2560, 1440), [2560, 1440])
-  assert.deepEqual(run(5120, 2880, 16, 1700), [3840, 2160])
+  assert.deepEqual(run(5120, 2880, 16, 4000), [3840, 2160])
 })
 
-test('coarse-pointer screens retain the existing budget even at sustained high frame rates', () => {
+test('coarse-pointer screens never boost above 900k px and shed smoothly to 360k px floor under load', () => {
   const scale = RenderScale.forDisplay(true)
-  for (let i = 1; i < 1300; i++) assert.deepEqual(scale.update(i * 16, 2000, 1250), [1200, 750])
+  let time = 1
+  const run = (dt: number, frames: number) => {
+    let size: number[] = []
+    for (let i = 0; i < frames; i++) size = scale.update((time += dt), 2000, 1250)
+    return size
+  }
+  assert.deepEqual(run(16, 1300), [1200, 750])
+  const steps: string[] = ['1200x750']
+  for (let i = 0; i < 300; i++) {
+    const [w, h] = scale.update((time += 36), 2000, 1250)
+    const tag = `${w}x${h}`
+    if (steps[steps.length - 1] !== tag) steps.push(tag)
+  }
+  assert.ok(steps.length >= 6, `mobile must take >=6 smooth DRS steps, got ${steps.join(' -> ')}`)
+  const floor = scale.update((time += 36), 2000, 1250)
+  assert.deepEqual(floor, [759, 474])
+  // Recovers smoothly at 60 Hz without overshooting 900k px.
+  assert.deepEqual(run(16.67, 2400), [1200, 750])
 })
 
-test('RenderScale holds steady at 50-55 fps, cuts back below 45 fps, and refuses to boost 4K at 55 fps', () => {
+test('RenderScale holds steady at 50-55 fps, cuts back below 50 fps, and backs off on oscillation', () => {
   const scale = RenderScale.forDisplay(false)
   let time = 1
   const run = (w: number, h: number, dt: number, frames: number) => {
@@ -157,16 +179,16 @@ test('RenderScale holds steady at 50-55 fps, cuts back below 45 fps, and refuses
   }
   assert.deepEqual(run(3840, 2160, 16, 1), [2560, 1440])
   assert.ok(Math.abs(scale.currentScale - 2 / 3) < 1e-6)
-  // 55.5 fps (18ms) and 50 fps (20ms) hold steady at 1440p: no 4K boost, no premature downscale.
+  // 55.5 fps (18 ms) and 50.5 fps (19.8 ms) hold steady at 1440p: no 4K boost, no premature downscale.
   assert.deepEqual(run(3840, 2160, 18, 600), [2560, 1440])
-  assert.deepEqual(run(3840, 2160, 20, 200), [2560, 1440])
-  // Sustained 40 fps (25ms > 22.0ms) cuts back gently after 3 full slow windows.
-  assert.deepEqual(run(3840, 2160, 25, 145), [2176, 1224])
-  assert.ok(Math.abs(scale.currentScale - (2 / 3) * 0.85) < 1e-6)
-  // Locked 60 Hz (16.67ms) recovers back to 1440p cleanly, then backs off if immediately stalled again.
-  assert.deepEqual(run(3840, 2160, 16.67, 310), [2560, 1440])
-  assert.deepEqual(run(3840, 2160, 25, 145), [2176, 1224])
-  assert.deepEqual(run(3840, 2160, 16.67, 310), [2176, 1224])
+  assert.deepEqual(run(3840, 2160, 19.8, 200), [2560, 1440])
+  // Sustained 40 fps (25 ms > 20 ms) cuts back smoothly by 0.92x after 1 s (two 500 ms windows).
+  assert.deepEqual(run(3840, 2160, 25, 45), [2355, 1325])
+  assert.ok(Math.abs(scale.currentScale - (2 / 3) * 0.92) < 1e-6)
+  // Locked 60 Hz (16.67 ms) recovers back to 1440p cleanly, then backs off if immediately stalled again.
+  assert.deepEqual(run(3840, 2160, 16.67, 210), [2560, 1440])
+  assert.deepEqual(run(3840, 2160, 25, 45), [2355, 1325])
+  assert.deepEqual(run(3840, 2160, 16.67, 210), [2355, 1325])
 })
 
 test('readScene pools and transfers shader uniforms when pool and transfer list are supplied', () => {
@@ -1160,4 +1182,174 @@ test('computeStartupProgress smoothly weights concurrent GPU, asset, and boot wo
   assert.equal(w0.percent, 28)
   const w1 = step({ hasGpuShaders: false, assetCount: 0, gpu: 1, assets: 1, boot: 1 })
   assert.equal(w1.percent, 95)
+})
+
+test('WebGPU Studio caps in-flight GPU frames via onSubmittedWorkDone and fails open against deadlocks', async () => {
+  const resolvers: Array<() => void> = []
+  const fakeDevice = {
+    features: new Set(['rg11b10ufloat-renderable']),
+    lost: new Promise(() => {}),
+    pushErrorScope() {},
+    popErrorScope: async () => null,
+    destroy() {},
+    createSampler: () => ({}),
+    createShaderModule: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBuffer: ({ size }: { size: number }) => ({ size, destroy() {} }),
+    createTexture: ({ size }: { size: [number, number] }) => ({
+      width: size[0],
+      height: size[1],
+      createView: () => ({}),
+      destroy() {},
+    }),
+    createBindGroup: () => ({}),
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({
+        setPipeline() {},
+        setBindGroup() {},
+        setVertexBuffer() {},
+        setIndexBuffer() {},
+        setViewport() {},
+        draw() {},
+        drawIndexed() {},
+        end() {},
+      }),
+      finish: () => ({}),
+    }),
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      copyExternalImageToTexture() {},
+      submit() {},
+      onSubmittedWorkDone() {
+        return new Promise<void>((resolve) => resolvers.push(resolve))
+      },
+    },
+  }
+  const fakePreview = {
+    width: 0,
+    height: 0,
+    dataset: {} as Record<string, string>,
+    style: { cssText: '', display: '' },
+    getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
+    remove() {},
+  }
+  const fakeGlCanvas = { width: 640, height: 360, style: { imageRendering: '' }, getContext: () => null, after() {} } as unknown as HTMLCanvasElement
+  const fakeHudCanvas = {
+    width: 640,
+    height: 360,
+    style: { display: '' },
+    getContext: () => ({ canvas: { width: 640, height: 360, style: { display: '' } }, fillText() {}, clearRect() {}, setTransform() {}, fillRect() {}, drawImage() {} }),
+  } as unknown as HTMLCanvasElement
+
+  const saved = {
+    WebGL2RenderingContext: (globalThis as Record<string, unknown>).WebGL2RenderingContext,
+    GPUBufferUsage: (globalThis as Record<string, unknown>).GPUBufferUsage,
+    GPUTextureUsage: (globalThis as Record<string, unknown>).GPUTextureUsage,
+    GPUShaderStage: (globalThis as Record<string, unknown>).GPUShaderStage,
+    matchMedia: (globalThis as Record<string, unknown>).matchMedia,
+    window: (globalThis as Record<string, unknown>).window,
+    document: (globalThis as Record<string, unknown>).document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  }
+  ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = class {}
+  ;(globalThis as Record<string, unknown>).GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, VERTEX: 4, INDEX: 8, COPY_DST: 16 }
+  ;(globalThis as Record<string, unknown>).GPUTextureUsage = { COPY_DST: 1, TEXTURE_BINDING: 2, RENDER_ATTACHMENT: 4 }
+  ;(globalThis as Record<string, unknown>).GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 }
+  ;(globalThis as Record<string, unknown>).matchMedia = () => ({ matches: true })
+  ;(globalThis as Record<string, unknown>).window = { addEventListener() {}, removeEventListener() {} }
+  ;(globalThis as Record<string, unknown>).document = { hidden: false, createElement: () => fakePreview }
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      gpu: {
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+        requestAdapter: async () => ({
+          features: new Set(['rg11b10ufloat-renderable']),
+          limits: { maxStorageBufferBindingSize: 64 << 20 },
+          requestDevice: async () => fakeDevice,
+        }),
+      },
+    },
+  })
+  try {
+    const Cls = gameRenderer({
+      world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+      skinning: false, auxTexture: false, gbuffer: false, postScene: false, lights: false,
+      lampShadow: false, temporal: false, giHalf: false, lampCull: false, cutoutSolid: false,
+    })
+    const renderer = new Cls(fakeGlCanvas, fakeHudCanvas) as unknown as {
+      ready: Promise<void>
+      gpuBusy: boolean
+      studio: { inFlight: number; lastSubmitAt: number; backpressureFailOpenMs: number }
+      render: (frame: unknown, w: number, h: number, dpr: number) => unknown[]
+      dispose: () => void
+    }
+    await renderer.ready
+    const makeFrame = (uploadMesh: boolean) => {
+      const draws = new ArrayBuffer(DRAW_BYTES)
+      const u = new Uint32Array(draws)
+      u[0] = 1
+      u[1] = 0
+      u[2] = 0xffffffff
+      u[3] = 1
+      return {
+        meshOps: uploadMesh
+          ? [{ op: MESH_OP_UPLOAD, meshId: 1, flags: 0, vertices: new Float32Array(30).buffer, indices: new Uint32Array([0, 1, 2]).buffer }]
+          : [],
+        texOps: [],
+        hudOps: [],
+        draws,
+        drawsCount: 1,
+        scene: {
+          viewProj: new Float32Array(16),
+          cameraPos: [0, 0, 0] as [number, number, number],
+          flags: 256,
+          sunDir: [0, 1, 0] as [number, number, number],
+          fogNear: 10,
+          fogFar: 100,
+          skyTop: 0xffffffff,
+          skyHorizon: 0xffffffff,
+          fogColor: 0xffffffff,
+          sunColor: 0xffffffff,
+          ambientColor: 0xffffffff,
+          uniforms: new Uint8Array(64),
+        },
+      }
+    }
+    assert.equal(renderer.gpuBusy, false)
+    renderer.render(makeFrame(true), 640, 360, 1)
+    assert.equal(renderer.studio.inFlight, 1)
+    assert.equal(renderer.gpuBusy, false, '1 frame in flight must not stall')
+    renderer.render(makeFrame(false), 640, 360, 1)
+    assert.equal(renderer.studio.inFlight, 2)
+    assert.equal(renderer.gpuBusy, true, '2 frames in flight must backpressure to prevent multi-second queue lag')
+
+    // Completing one GPU frame immediately clears backpressure.
+    resolvers.shift()!()
+    await Promise.resolve()
+    assert.equal(renderer.studio.inFlight, 1)
+    assert.equal(renderer.gpuBusy, false)
+
+    // Reaching 2 in-flight again fails open after 250 ms so a stalled driver never deadlocks.
+    renderer.render(makeFrame(false), 640, 360, 1)
+    assert.equal(renderer.gpuBusy, true)
+    renderer.studio.lastSubmitAt = performance.now() - renderer.studio.backpressureFailOpenMs - 5
+    assert.equal(renderer.gpuBusy, false, 'fail-open timeout must prevent deadlocks on hung drivers')
+    while (resolvers.length) resolvers.shift()!()
+    await Promise.resolve()
+    renderer.dispose()
+  } finally {
+    ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
+    ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage
+    ;(globalThis as Record<string, unknown>).GPUTextureUsage = saved.GPUTextureUsage
+    ;(globalThis as Record<string, unknown>).GPUShaderStage = saved.GPUShaderStage
+    ;(globalThis as Record<string, unknown>).matchMedia = saved.matchMedia
+    ;(globalThis as Record<string, unknown>).window = saved.window
+    ;(globalThis as Record<string, unknown>).document = saved.document
+    if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+  }
 })

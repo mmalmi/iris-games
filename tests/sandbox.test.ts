@@ -2530,6 +2530,9 @@ describe('pcm worklet underrun cushion & dispatch order', () => {
     const playIdx = svelteSrc.indexOf('audio?.playPcm(')
     const renderIdx = svelteSrc.indexOf('renderer?.render(')
     assert.ok(playIdx > 0 && renderIdx > 0 && playIdx < renderIdx, 'Sandbox.svelte must dispatch PCM before renderer.render')
+    const gpuBusyIdx = svelteSrc.indexOf('!gpuBusy')
+    const stepIdx = svelteSrc.indexOf('runtime.step(')
+    assert.ok(gpuBusyIdx > 0 && stepIdx > 0 && gpuBusyIdx < stepIdx, 'Sandbox.svelte must gate runtime.step on WebGPU frame pacing (gpuBusy)')
   })
 })
 
