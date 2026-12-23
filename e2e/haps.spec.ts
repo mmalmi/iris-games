@@ -152,6 +152,10 @@ async function fixture(
         ws.send(JSON.stringify(['EOSE', id]))
         return
       }
+      if (filter.kinds.every((k: number) => k === 3 || k === 10000)) {
+        ws.send(JSON.stringify(['EOSE', id]))
+        return
+      }
       expect(filter.kinds).toEqual([32267])
       if (filter.authors) expect(filter.authors).toEqual([event.pubkey])
       else expect(filter['#t']).toEqual(['iris-game'])

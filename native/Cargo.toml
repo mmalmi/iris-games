@@ -37,6 +37,7 @@ rand = "0.8"
 zeroize = "1"
 log = { version = "0.4", features = ["release_max_level_off"] }
 nostr = { version = "0.44", features = ["nip44"] }
+negentropy = "=0.5.3"
 nostr-social-graph = "=0.2.9"
 async-trait = "0.1"
 nostr-pubsub = { version = "=0.1.26", features = ["file-store"] }

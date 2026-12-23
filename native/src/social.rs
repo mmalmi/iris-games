@@ -7,17 +7,18 @@ use hashtree_core::{
     Cid, Hash, HashTree, HashTreeConfig, LinkType, ObjectKey, Store, StoreError, TreeEntry,
     from_hex, sha256, to_hex,
 };
+use negentropy::{Id as NegId, Negentropy, NegentropyStorageVector};
 use nostr::{Event, PublicKey};
-use nostr_social_graph::{MOBILE_MAX_BYTES, NostrEvent, SocialGraph};
-use serde::Deserialize;
+use nostr_social_graph::{BinaryBudget, MOBILE_MAX_BYTES, NostrEvent, SocialGraph};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -51,14 +52,37 @@ pub fn popularity_lift(like_count: usize) -> f64 {
 const SNAPSHOT_PUBLISHER: &str = "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0";
 const SNAPSHOT_DIRECTORY: &str = "social-graph";
 const SNAPSHOT_RELAYS: [&str; 2] = ["wss://temp.iris.to", "wss://relay.primal.net"];
+const GRAPH_SYNC_RELAYS: [&str; 1] = ["wss://graph-relay.iris.to"];
 const SNAPSHOT_BLOCKS: &str = "https://cdn.iris.to";
 const SNAPSHOT_CACHE_FILE: &str = "social-graph.bin";
+const SNAPSHOT_META_FILE: &str = "social-graph.meta.json";
 const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const NEGENTROPY_INTERVAL_SECS: u64 = 5 * 60;
+const NEGENTROPY_MAX_AUTHORS: usize = 256;
+const NEGENTROPY_MAX_BYTES: usize = 512 * 1024;
+const NEGENTROPY_TIMEOUT: Duration = Duration::from_secs(6);
+const NEGENTROPY_MAX_FRAME_BYTES: usize = 512 * 1024;
+const PERSIST_COMPACT_USERS: usize = 35_000;
+const PERSIST_COMPACT_EDGES: usize = 220_000;
+const PERSIST_TARGET_USERS: usize = 32_000;
+const PERSIST_TARGET_EDGES: usize = 200_000;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_BLOCK_BYTES: usize = MOBILE_MAX_BYTES + 128 * 1024;
 const MAX_WIRE_BYTES: usize = 2 * MAX_BLOCK_BYTES;
 const MAX_BLOCK_READS: usize = 128;
 const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct SnapshotCacheMeta {
+    #[serde(default)]
+    completed_at: u64,
+    #[serde(default)]
+    event_id: String,
+    #[serde(default)]
+    last_snapshot_check_at: u64,
+    #[serde(default)]
+    last_negentropy_sync_at: u64,
+}
 fn is_valid_pubkey(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -461,7 +485,7 @@ fn parse_cached_graph(bytes: &[u8]) -> Option<SocialGraph> {
         .ok()
 }
 
-fn read_cached_snapshot(path: &Path) -> Option<(SocialGraph, Vec<u8>, bool)> {
+fn read_cached_snapshot(path: &Path) -> Option<(SocialGraph, bool)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MOBILE_MAX_BYTES as u64 {
         return None;
@@ -473,7 +497,36 @@ fn read_cached_snapshot(path: &Path) -> Option<(SocialGraph, Vec<u8>, bool)> {
         .is_some_and(|age| age < SNAPSHOT_CACHE_TTL);
     let bytes = std::fs::read(path).ok()?;
     let graph = parse_cached_graph(&bytes)?;
-    Some((graph, bytes, fresh))
+    Some((graph, fresh))
+}
+
+fn read_cache_meta(path: &Path) -> SnapshotCacheMeta {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SnapshotCacheMeta>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_cache_meta(path: &Path, meta: &SnapshotCacheMeta) {
+    if let Ok(bytes) = serde_json::to_vec(meta) {
+        write_cached_snapshot(path, &bytes);
+    }
+}
+
+fn serialize_graph_bounded(graph: &SocialGraph) -> Result<Vec<u8>> {
+    let stats = graph.size();
+    if stats.users > PERSIST_COMPACT_USERS || stats.follows + stats.mutes > PERSIST_COMPACT_EDGES {
+        let mut budget = BinaryBudget::default();
+        budget.max_nodes = Some(PERSIST_TARGET_USERS);
+        budget.max_edges = Some(PERSIST_TARGET_EDGES);
+        graph
+            .to_binary_with_budget(budget)
+            .map_err(|e| anyhow::anyhow!("encode bounded social graph: {e}"))
+    } else {
+        graph
+            .to_binary()
+            .map_err(|e| anyhow::anyhow!("encode social graph: {e}"))
+    }
 }
 
 fn write_cached_snapshot(path: &Path, bytes: &[u8]) {
@@ -488,10 +541,11 @@ fn write_cached_snapshot(path: &Path, bytes: &[u8]) {
     }
 }
 
-static CACHED_OVERMUTE: std::sync::OnceLock<std::sync::RwLock<Option<StoreSocialFilter>>> =
+static CACHED_OVERMUTE: std::sync::OnceLock<std::sync::RwLock<Option<Arc<StoreSocialFilter>>>> =
     std::sync::OnceLock::new();
+static BACKGROUND_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 
-fn overmute_cache() -> &'static std::sync::RwLock<Option<StoreSocialFilter>> {
+fn overmute_cache() -> &'static std::sync::RwLock<Option<Arc<StoreSocialFilter>>> {
     CACHED_OVERMUTE.get_or_init(|| std::sync::RwLock::new(None))
 }
 
@@ -669,15 +723,49 @@ pub(crate) fn cached_game_author_in_graph(
 #[cfg(test)]
 fn set_cached_social_filter_for_tests(filter: Option<StoreSocialFilter>) {
     if let Ok(mut guard) = overmute_cache().write() {
-        *guard = filter;
+        *guard = filter.map(Arc::new);
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+enum SnapshotFetchOutcome {
+    UpToDate {
+        completed_at: u64,
+        event_id: String,
+    },
+    Updated {
+        graph: SocialGraph,
+        bytes: Vec<u8>,
+        completed_at: u64,
+        event_id: String,
+    },
+}
+
+struct SyncRunningGuard;
+impl Drop for SyncRunningGuard {
+    fn drop(&mut self) {
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::Release);
     }
 }
 
 /// Load the cached/bootstrapped public social graph + live kind 3/10000 overlay for store filtering.
-pub async fn load_store_filter(cache_dir: &Path, viewer: Option<PublicKey>) -> StoreSocialFilter {
+/// Serves warm cached graphs immediately without blocking on network snapshot checks (stale-while-revalidate),
+/// parses the snapshot binary once, and runs bounded background Hashtree/NIP-77 maintenance when due.
+pub async fn load_store_filter(
+    cache_dir: &Path,
+    viewer: Option<PublicKey>,
+) -> Arc<StoreSocialFilter> {
     let cache_path = cache_dir.join(SNAPSHOT_CACHE_FILE);
+    let meta_path = cache_dir.join(SNAPSHOT_META_FILE);
     let cached = read_cached_snapshot(&cache_path);
-    let needs_fetch = !cached.as_ref().is_some_and(|(_, _, fresh)| *fresh);
+    let mut meta = read_cache_meta(&meta_path);
+    let now = now_unix_secs();
 
     let public_root = PublicKey::from_hex(PUBLIC_SOCIAL_ROOT).expect("valid public social root");
     let mut social_authors = vec![public_root];
@@ -687,43 +775,418 @@ pub async fn load_store_filter(cache_dir: &Path, viewer: Option<PublicKey>) -> S
         social_authors.push(v);
     }
 
-    let (fetched, live_events) = tokio::join!(
-        async {
-            if needs_fetch {
-                fetch_public_snapshot(PUBLIC_SOCIAL_ROOT).await.ok()
-            } else {
-                None
-            }
-        },
-        crate::net::announce::query_social_lists(&social_authors, &[3, 10000]),
-    );
-
-    let (graph, raw_bytes) = if let Some((graph, bytes)) = fetched {
-        write_cached_snapshot(&cache_path, &bytes);
-        (graph, Some(bytes))
-    } else if let Some((graph, bytes, _)) = cached {
-        (graph, Some(bytes))
-    } else {
-        (SocialGraph::new(PUBLIC_SOCIAL_ROOT), None)
-    };
-
-    let filter = StoreSocialFilter::from_graph(graph, viewer, &live_events);
-    if let Ok(mut guard) = overmute_cache().write() {
-        // Keep a snapshot for instant in-game overmuted auto-mute checks without network I/O.
-        let cached_graph = raw_bytes
-            .as_deref()
-            .and_then(parse_cached_graph)
-            .unwrap_or_else(|| SocialGraph::new(PUBLIC_SOCIAL_ROOT));
-        *guard = Some(StoreSocialFilter::from_graph(
+    let (graph, spawn_bg) = if let Some((cached_graph, file_fresh)) = cached {
+        let live_events =
+            crate::net::announce::query_social_lists(&social_authors, &[3, 10000]).await;
+        let filter = Arc::new(StoreSocialFilter::from_graph(
             cached_graph,
             viewer,
             &live_events,
         ));
+        if let Ok(mut guard) = overmute_cache().write() {
+            *guard = Some(Arc::clone(&filter));
+        }
+        let snapshot_due = !file_fresh
+            || now.saturating_sub(meta.last_snapshot_check_at) >= SNAPSHOT_CACHE_TTL.as_secs();
+        let negentropy_due =
+            now.saturating_sub(meta.last_negentropy_sync_at) >= NEGENTROPY_INTERVAL_SECS;
+        if (snapshot_due || negentropy_due)
+            && BACKGROUND_SYNC_RUNNING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let bg_dir = cache_dir.to_path_buf();
+            let bg_graph = filter.graph.clone();
+            let bg_meta = meta;
+            tokio::spawn(async move {
+                let _guard = SyncRunningGuard;
+                run_background_graph_maintenance(
+                    bg_dir,
+                    viewer,
+                    bg_graph,
+                    live_events,
+                    bg_meta,
+                    snapshot_due,
+                    negentropy_due,
+                )
+                .await;
+            });
+        }
+        return filter;
+    } else {
+        let (fetched, live_events) = tokio::join!(
+            fetch_public_snapshot_if_newer(PUBLIC_SOCIAL_ROOT, 0, ""),
+            crate::net::announce::query_social_lists(&social_authors, &[3, 10000]),
+        );
+        let graph = match fetched {
+            Ok(SnapshotFetchOutcome::Updated {
+                graph,
+                bytes,
+                completed_at,
+                event_id,
+            }) => {
+                write_cached_snapshot(&cache_path, &bytes);
+                meta.completed_at = completed_at;
+                meta.event_id = event_id;
+                meta.last_snapshot_check_at = now;
+                write_cache_meta(&meta_path, &meta);
+                graph
+            }
+            _ => SocialGraph::new(PUBLIC_SOCIAL_ROOT),
+        };
+        (
+            StoreSocialFilter::from_graph(graph, viewer, &live_events),
+            false,
+        )
+    };
+    let _ = spawn_bg;
+    let filter = Arc::new(graph);
+    if let Ok(mut guard) = overmute_cache().write() {
+        *guard = Some(Arc::clone(&filter));
     }
     filter
 }
 
-async fn fetch_public_snapshot(root: &str) -> Result<(SocialGraph, Vec<u8>)> {
+async fn run_background_graph_maintenance(
+    cache_dir: PathBuf,
+    viewer: Option<PublicKey>,
+    mut graph: SocialGraph,
+    live_events: Vec<Event>,
+    mut meta: SnapshotCacheMeta,
+    snapshot_due: bool,
+    negentropy_due: bool,
+) {
+    let cache_path = cache_dir.join(SNAPSHOT_CACHE_FILE);
+    let meta_path = cache_dir.join(SNAPSHOT_META_FILE);
+    let mut changed = false;
+
+    if snapshot_due {
+        match fetch_public_snapshot_if_newer(PUBLIC_SOCIAL_ROOT, meta.completed_at, &meta.event_id)
+            .await
+        {
+            Ok(SnapshotFetchOutcome::Updated {
+                graph: mut fresh_graph,
+                completed_at,
+                event_id,
+                ..
+            }) => {
+                for ev in &live_events {
+                    if matches!(ev.kind.as_u16(), 3 | 10000) && ev.verify().is_ok() {
+                        fresh_graph.handle_event(&to_graph_event(ev), true, OVERMUTE_THRESHOLD);
+                    }
+                }
+                graph = fresh_graph;
+                meta.completed_at = completed_at;
+                meta.event_id = event_id;
+                meta.last_snapshot_check_at = now_unix_secs();
+                changed = true;
+            }
+            Ok(SnapshotFetchOutcome::UpToDate {
+                completed_at,
+                event_id,
+            }) => {
+                meta.completed_at = meta.completed_at.max(completed_at);
+                if !event_id.is_empty() {
+                    meta.event_id = event_id;
+                }
+                meta.last_snapshot_check_at = now_unix_secs();
+                write_cache_meta(&meta_path, &meta);
+            }
+            Err(_) => {}
+        }
+    }
+
+    if negentropy_due {
+        let authors = select_negentropy_authors(&graph, NEGENTROPY_MAX_AUTHORS);
+        if !authors.is_empty() {
+            for relay in GRAPH_SYNC_RELAYS {
+                if let Ok(outcome) =
+                    sync_graph_lists_negentropy(&mut graph, relay, &authors, NEGENTROPY_MAX_BYTES)
+                        .await
+                {
+                    meta.last_negentropy_sync_at = now_unix_secs();
+                    if outcome.applied_events > 0 {
+                        changed = true;
+                    } else {
+                        write_cache_meta(&meta_path, &meta);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if changed {
+        if let Ok(bytes) = serialize_graph_bounded(&graph) {
+            write_cached_snapshot(&cache_path, &bytes);
+        }
+        write_cache_meta(&meta_path, &meta);
+        let updated = Arc::new(StoreSocialFilter::from_graph(graph, viewer, &[]));
+        if let Ok(mut guard) = overmute_cache().write() {
+            let same_viewer = guard
+                .as_ref()
+                .is_none_or(|existing| existing.viewer_hex == updated.viewer_hex);
+            if same_viewer {
+                *guard = Some(updated);
+            }
+        }
+    }
+}
+
+/// Select up to `max_authors` near-first authors for a bounded NIP-77 catch-up pass:
+/// root (distance 0), direct follows (distance 1, up to half budget), then distance 2–3.
+pub(crate) fn select_negentropy_authors(graph: &SocialGraph, max_authors: usize) -> Vec<String> {
+    if max_authors == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_authors);
+    let mut seen = HashSet::with_capacity(max_authors);
+    let root = graph.get_root().to_owned();
+    if is_valid_pubkey(&root) && seen.insert(root.clone()) {
+        out.push(root);
+    }
+    let mut hop1 = graph.get_users_by_follow_distance(1);
+    hop1.sort_unstable();
+    let near_limit = (max_authors / 2).max(1);
+    for pk in hop1 {
+        if out.len() >= near_limit || out.len() >= max_authors {
+            break;
+        }
+        if is_valid_pubkey(&pk) && seen.insert(pk.clone()) {
+            out.push(pk);
+        }
+    }
+    for distance in 2..=3 {
+        if out.len() >= max_authors {
+            break;
+        }
+        let mut bucket = graph.get_users_by_follow_distance(distance);
+        bucket.sort_unstable();
+        for pk in bucket {
+            if out.len() >= max_authors {
+                break;
+            }
+            if is_valid_pubkey(&pk) && seen.insert(pk.clone()) {
+                out.push(pk);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NegentropySyncOutcome {
+    pub received_events: usize,
+    pub applied_events: usize,
+    pub wire_bytes: usize,
+}
+
+/// Bounded NIP-77 Negentropy reconciliation for kind 3 follow lists and kind 10000 mute lists.
+/// Uses `SocialGraph::get_list_revisions()` for complete revisions, requests only exact missing
+/// event IDs in 64-ID chunks, verifies signatures, and fails cleanly if the relay rejects NIP-77.
+pub(crate) async fn sync_graph_lists_negentropy(
+    graph: &mut SocialGraph,
+    relay: &str,
+    authors: &[String],
+    max_bytes: usize,
+) -> Result<NegentropySyncOutcome> {
+    if authors.is_empty() {
+        return Ok(NegentropySyncOutcome::default());
+    }
+    let allowed: HashSet<&str> = authors
+        .iter()
+        .map(String::as_str)
+        .filter(|pk| is_valid_pubkey(pk))
+        .collect();
+    if allowed.is_empty() {
+        return Ok(NegentropySyncOutcome::default());
+    }
+    let batch: Vec<&str> = allowed.iter().copied().take(256).collect();
+    let mut storage = NegentropyStorageVector::new();
+    for (owner, kind, rev) in graph.get_list_revisions() {
+        if !rev.complete || !matches!(kind, 3 | 10_000) || !allowed.contains(owner.as_str()) {
+            continue;
+        }
+        if let Ok(raw) = hex::decode(&rev.id)
+            && let Ok(id_bytes) = <[u8; 32]>::try_from(raw.as_slice())
+        {
+            let _ = storage.insert(rev.created_at, NegId::from_byte_array(id_bytes));
+        }
+    }
+    storage
+        .seal()
+        .map_err(|e| anyhow::anyhow!("seal negentropy storage: {e}"))?;
+    let mut neg = Negentropy::owned(storage, 16_384)
+        .map_err(|e| anyhow::anyhow!("init negentropy: {e}"))?;
+    let init_msg = neg
+        .initiate()
+        .map_err(|e| anyhow::anyhow!("initiate negentropy: {e}"))?;
+
+    tokio::time::timeout(NEGENTROPY_TIMEOUT, async {
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(NEGENTROPY_MAX_FRAME_BYTES))
+            .max_message_size(Some(NEGENTROPY_MAX_FRAME_BYTES));
+        let (mut socket, _) = connect_async_with_config(relay, Some(config), false).await?;
+        let mut outcome = NegentropySyncOutcome::default();
+        let sub_id = "g1";
+        let open_frame = json!([
+            "NEG-OPEN",
+            sub_id,
+            { "kinds": [3, 10000], "authors": batch },
+            hex::encode(init_msg)
+        ])
+        .to_string();
+        outcome.wire_bytes = outcome.wire_bytes.saturating_add(open_frame.len());
+        if outcome.wire_bytes > max_bytes {
+            bail!("negentropy byte budget exhausted");
+        }
+        socket.send(Message::Text(open_frame.into())).await?;
+
+        let mut needed: Vec<String> = Vec::new();
+        let mut needed_set: HashSet<String> = HashSet::new();
+        let mut rounds = 0usize;
+        loop {
+            let Some(Ok(frame)) = socket.next().await else {
+                bail!("negentropy relay closed");
+            };
+            let Message::Text(raw) = frame else { continue };
+            outcome.wire_bytes = outcome.wire_bytes.saturating_add(raw.len());
+            if outcome.wire_bytes > max_bytes {
+                bail!("negentropy byte budget exhausted");
+            }
+            let Ok(Value::Array(parts)) = serde_json::from_str(&raw) else {
+                continue;
+            };
+            match parts.first().and_then(Value::as_str) {
+                Some("NEG-ERR") if parts.get(1).and_then(Value::as_str) == Some(sub_id) => {
+                    bail!("negentropy rejected by relay");
+                }
+                Some("NOTICE") => {
+                    if let Some(msg) = parts.get(1).and_then(Value::as_str) {
+                        let lower = msg.to_ascii_lowercase();
+                        if (lower.contains("neg") || lower.contains("nip-77") || lower.contains("nip77"))
+                            && (lower.contains("unsupported")
+                                || lower.contains("not supported")
+                                || lower.contains("unknown")
+                                || lower.contains("disabled"))
+                        {
+                            bail!("negentropy unsupported by relay");
+                        }
+                    }
+                }
+                Some("NEG-MSG") if parts.get(1).and_then(Value::as_str) == Some(sub_id) => {
+                    rounds += 1;
+                    if rounds > 64 {
+                        bail!("negentropy round limit exceeded");
+                    }
+                    let Some(payload_hex) = parts.get(2).and_then(Value::as_str) else {
+                        bail!("malformed NEG-MSG");
+                    };
+                    if payload_hex.len() > 65_536 {
+                        bail!("oversized NEG-MSG");
+                    }
+                    let payload = hex::decode(payload_hex).context("invalid NEG-MSG hex")?;
+                    let mut have_ids = Vec::new();
+                    let mut need_ids = Vec::new();
+                    let next = neg
+                        .reconcile_with_ids(&payload, &mut have_ids, &mut need_ids)
+                        .map_err(|e| anyhow::anyhow!("negentropy reconcile: {e}"))?;
+                    for id in need_ids {
+                        let hex_id = hex::encode(id.to_bytes());
+                        if needed_set.insert(hex_id.clone()) {
+                            needed.push(hex_id);
+                            if needed.len() > 2048 {
+                                bail!("too many missing negentropy revisions");
+                            }
+                        }
+                    }
+                    if let Some(reply) = next {
+                        let msg = json!(["NEG-MSG", sub_id, hex::encode(reply)]).to_string();
+                        outcome.wire_bytes = outcome.wire_bytes.saturating_add(msg.len());
+                        if outcome.wire_bytes > max_bytes {
+                            bail!("negentropy byte budget exhausted");
+                        }
+                        socket.send(Message::Text(msg.into())).await?;
+                    } else {
+                        let close = json!(["NEG-CLOSE", sub_id]).to_string();
+                        outcome.wire_bytes = outcome.wire_bytes.saturating_add(close.len());
+                        let _ = socket.send(Message::Text(close.into())).await;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (chunk_idx, chunk) in needed.chunks(64).enumerate() {
+            let req_id = format!("r{chunk_idx}");
+            let mut pending: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+            let req = json!(["REQ", req_id, { "ids": chunk }]).to_string();
+            outcome.wire_bytes = outcome.wire_bytes.saturating_add(req.len());
+            if outcome.wire_bytes > max_bytes {
+                bail!("negentropy byte budget exhausted");
+            }
+            socket.send(Message::Text(req.into())).await?;
+
+            loop {
+                let Some(Ok(frame)) = socket.next().await else {
+                    bail!("relay closed during negentropy body fetch");
+                };
+                let Message::Text(raw) = frame else { continue };
+                outcome.wire_bytes = outcome.wire_bytes.saturating_add(raw.len());
+                if outcome.wire_bytes > max_bytes {
+                    bail!("negentropy byte budget exhausted");
+                }
+                let Ok(Value::Array(mut parts)) = serde_json::from_str(&raw) else {
+                    continue;
+                };
+                if parts.get(1).and_then(Value::as_str) != Some(req_id.as_str()) {
+                    continue;
+                }
+                match parts.first().and_then(Value::as_str) {
+                    Some("CLOSED") => bail!("negentropy event request rejected"),
+                    Some("EOSE") => break,
+                    Some("EVENT") if parts.len() == 3 => {
+                        outcome.received_events += 1;
+                        if let Ok(ev) = serde_json::from_value::<Event>(parts.swap_remove(2)) {
+                            let id_hex = ev.id.to_hex();
+                            let pk_hex = ev.pubkey.to_hex();
+                            if matches!(ev.kind.as_u16(), 3 | 10_000)
+                                && allowed.contains(pk_hex.as_str())
+                                && needed_set.contains(&id_hex)
+                                && ev.tags.len() <= 8192
+                                && ev.verify().is_ok()
+                            {
+                                pending.remove(id_hex.as_str());
+                                let converted = to_graph_event(&ev);
+                                let before = graph.get_list_revision(&pk_hex, converted.kind);
+                                graph.handle_event(&converted, true, OVERMUTE_THRESHOLD);
+                                if graph.get_list_revision(&pk_hex, converted.kind) != before {
+                                    outcome.applied_events += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = json!(["CLOSE", req_id]).to_string();
+            let _ = socket.send(Message::Text(close.into())).await;
+            if !pending.is_empty() {
+                bail!("negentropy relay omitted requested revisions");
+            }
+        }
+        Ok(outcome)
+    })
+    .await
+    .context("negentropy graph sync timed out")?
+}
+
+async fn fetch_public_snapshot_if_newer(
+    root: &str,
+    known_completed_at: u64,
+    known_event_id: &str,
+) -> Result<SnapshotFetchOutcome> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("clock error")?
@@ -733,7 +1196,13 @@ async fn fetch_public_snapshot(root: &str) -> Result<(SocialGraph, Vec<u8>)> {
         let requests = SNAPSHOT_RELAYS
             .iter()
             .map(|relay| Box::pin(query_snapshot_root(relay, publisher, now)));
-        let (cid, _) = select_ok(requests).await?;
+        let ((cid, event_id), _) = select_ok(requests).await?;
+        if !known_event_id.is_empty() && event_id == known_event_id {
+            return Ok(SnapshotFetchOutcome::UpToDate {
+                completed_at: known_completed_at,
+                event_id,
+            });
+        }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(4))
@@ -744,13 +1213,13 @@ async fn fetch_public_snapshot(root: &str) -> Result<(SocialGraph, Vec<u8>)> {
             requests: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
         });
-        read_snapshot_mobile(store, cid, now, root).await
+        read_snapshot_mobile_if_newer(store, cid, event_id, now, root, known_completed_at).await
     })
     .await
     .context("social graph snapshot timed out")?
 }
 
-async fn query_snapshot_root(relay: &str, publisher: PublicKey, now: u64) -> Result<Cid> {
+async fn query_snapshot_root(relay: &str, publisher: PublicKey, now: u64) -> Result<(Cid, String)> {
     let config = WebSocketConfig::default()
         .max_frame_size(Some(MAX_FRAME_BYTES))
         .max_message_size(Some(MAX_FRAME_BYTES));
@@ -786,7 +1255,7 @@ async fn query_snapshot_root(relay: &str, publisher: PublicKey, now: u64) -> Res
                 if let Ok(event) = serde_json::from_value::<Event>(frame.swap_remove(2))
                     && let Some(cid) = parse_snapshot_cid(&event, publisher, now)
                 {
-                    return Ok(cid);
+                    return Ok((cid, event.id.to_hex()));
                 }
             }
             _ => {}
@@ -830,12 +1299,14 @@ fn parse_snapshot_cid(event: &Event, publisher: PublicKey, now: u64) -> Option<C
     })
 }
 
-async fn read_snapshot_mobile<S: Store>(
+async fn read_snapshot_mobile_if_newer<S: Store>(
     store: Arc<S>,
     cid: Cid,
+    event_id: String,
     now: u64,
     root: &str,
-) -> Result<(SocialGraph, Vec<u8>)> {
+    known_completed_at: u64,
+) -> Result<SnapshotFetchOutcome> {
     let tree = HashTree::new(HashTreeConfig::new(store).public());
     let mut entries = HashMap::new();
     for entry in tree.list_directory_required(&cid).await? {
@@ -856,6 +1327,12 @@ async fn read_snapshot_mobile<S: Store>(
         || manifest.generated_at > now.saturating_add(300)
     {
         bail!("invalid snapshot manifest");
+    }
+    if known_completed_at > 0 && manifest.graph_completed_at <= known_completed_at {
+        return Ok(SnapshotFetchOutcome::UpToDate {
+            completed_at: manifest.graph_completed_at,
+            event_id,
+        });
     }
     let (name, file) = if root == manifest.root {
         let info = manifest
@@ -883,7 +1360,12 @@ async fn read_snapshot_mobile<S: Store>(
     }
     let graph = SocialGraph::from_mobile_binary(root, &bytes, 1)
         .map_err(|e| anyhow::anyhow!("invalid mobile social graph: {e}"))?;
-    Ok((graph, bytes))
+    Ok(SnapshotFetchOutcome::Updated {
+        graph,
+        bytes,
+        completed_at: manifest.graph_completed_at,
+        event_id,
+    })
 }
 
 async fn read_tree_entry<S: Store>(
@@ -1541,6 +2023,118 @@ mod tests {
         let hr_tag: [u8; 16] = hex::decode(&hr.tag_hex).unwrap().try_into().unwrap();
         let hr_pkt = crate::net::encode_rejoin_packet(&hr_tag);
         assert_eq!(hex::encode(hr_pkt), hr.expected_rejoin_packet_hex);
+    }
+
+    #[tokio::test]
+    async fn negentropy_sync_fetches_exact_missing_follow_list_and_skips_unchanged_repeat() {
+        let root = Keys::generate();
+        let friend = Keys::generate();
+        let new_creator = Keys::generate();
+        let now = Timestamp::now().as_secs();
+
+        let root_follow = signed_list(&root, 3, now - 10, &[friend.public_key()]);
+        let friend_follow = signed_list(&friend, 3, now, &[new_creator.public_key()]);
+        let relay_events = Arc::new(vec![root_follow.clone(), friend_follow.clone()]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_events = Arc::clone(&relay_events);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let events = Arc::clone(&server_events);
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                        let Ok(Value::Array(parts)) = serde_json::from_str(&raw) else {
+                            continue;
+                        };
+                        match parts.first().and_then(Value::as_str) {
+                            Some("NEG-OPEN") => {
+                                let sub = parts[1].as_str().unwrap().to_owned();
+                                let authors: HashSet<String> = parts[2]["authors"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect();
+                                let query = hex::decode(parts[3].as_str().unwrap()).unwrap();
+                                let mut storage = NegentropyStorageVector::new();
+                                for ev in events.iter() {
+                                    if authors.contains(&ev.pubkey.to_hex()) {
+                                        let id_bytes: [u8; 32] =
+                                            ev.id.to_bytes().try_into().unwrap();
+                                        storage
+                                            .insert(
+                                                ev.created_at.as_secs(),
+                                                NegId::from_byte_array(id_bytes),
+                                            )
+                                            .unwrap();
+                                    }
+                                }
+                                storage.seal().unwrap();
+                                let mut ne = Negentropy::owned(storage, 16_384).unwrap();
+                                let reply = ne.reconcile(&query).unwrap();
+                                let msg =
+                                    json!(["NEG-MSG", sub, hex::encode(reply)]).to_string();
+                                ws.send(Message::Text(msg.into())).await.unwrap();
+                            }
+                            Some("REQ") => {
+                                let sub = parts[1].as_str().unwrap().to_owned();
+                                let ids: HashSet<String> = parts[2]["ids"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect();
+                                for ev in events.iter() {
+                                    if ids.contains(&ev.id.to_hex()) {
+                                        let msg = json!(["EVENT", sub, ev]).to_string();
+                                        ws.send(Message::Text(msg.into())).await.unwrap();
+                                    }
+                                }
+                                let eose = json!(["EOSE", sub]).to_string();
+                                ws.send(Message::Text(eose.into())).await.unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let root_hex = root.public_key().to_hex();
+        let friend_hex = friend.public_key().to_hex();
+        let creator_hex = new_creator.public_key().to_hex();
+        let mut graph = SocialGraph::new(&root_hex);
+        graph.set_ppr_min_rank_ratio(0.0);
+        graph.handle_event(&to_graph_event(&root_follow), true, OVERMUTE_THRESHOLD);
+        assert!(!graph.is_following(&friend_hex, &creator_hex));
+
+        let authors = select_negentropy_authors(&graph, NEGENTROPY_MAX_AUTHORS);
+        assert_eq!(authors.first().map(String::as_str), Some(root_hex.as_str()));
+        assert!(authors.contains(&friend_hex));
+
+        let url = format!("ws://{addr}");
+        let first = sync_graph_lists_negentropy(&mut graph, &url, &authors, NEGENTROPY_MAX_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(first.received_events, 1);
+        assert_eq!(first.applied_events, 1);
+        assert!(graph.is_following(&friend_hex, &creator_hex));
+        assert_eq!(graph.get_follow_distance(&creator_hex), 2);
+
+        // Repeat pass fetches zero events and uses minimal bytes.
+        let second = sync_graph_lists_negentropy(&mut graph, &url, &authors, NEGENTROPY_MAX_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(second.received_events, 0);
+        assert_eq!(second.applied_events, 0);
+        assert!(second.wire_bytes < 2048);
+
+        server.abort();
     }
 
     #[test]

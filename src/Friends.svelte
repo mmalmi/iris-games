@@ -40,7 +40,6 @@
     userRelations,
   } from './user-relations'
   import Icon from './Icon.svelte'
-  import ProfileCard from './ProfileCard.svelte'
   import StableLabel from './StableLabel.svelte'
 
   export let viewer: string | null
@@ -948,19 +947,21 @@
   {/if}
 </div>
 
-{#if !onOpenProfile}
-  <ProfileCard
-    pubkey={localProfileTarget?.pubkey ?? null}
-    viewer={owner || null}
-    fallbackName={localProfileTarget?.fallbackName ?? ''}
-    presence={localProfileTarget ? (presence.get(localProfileTarget.pubkey) ?? null) : null}
-    onClose={() => (localProfileTarget = null)}
-    onSignIn={login}
-    onMessage={(pk) => {
-      localProfileTarget = null
-      openDmByPubkey(pk)
-    }}
-  />
+{#if !onOpenProfile && localProfileTarget}
+  {#await import('./ProfileCard.svelte') then { default: ProfileCard }}
+    <ProfileCard
+      pubkey={localProfileTarget?.pubkey ?? null}
+      viewer={owner || null}
+      fallbackName={localProfileTarget?.fallbackName ?? ''}
+      presence={localProfileTarget ? (presence.get(localProfileTarget.pubkey) ?? null) : null}
+      onClose={() => (localProfileTarget = null)}
+      onSignIn={login}
+      onMessage={(pk) => {
+        localProfileTarget = null
+        openDmByPubkey(pk)
+      }}
+    />
+  {/await}
 {/if}
 
 <style>

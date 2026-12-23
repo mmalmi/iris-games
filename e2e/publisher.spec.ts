@@ -6,7 +6,7 @@ import { SocialGraph } from 'nostr-social-graph'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
-import { listingHash, listingQuery } from '../src/haps-address'
+import { listingHash, listingQuery, profilePath } from '../src/haps-address'
 import { PUBLIC_SOCIAL_ROOT, computeRelationship } from '../src/publisher-trust'
 import { shelf } from '../src/shelf'
 
@@ -267,7 +267,6 @@ test('store cards and publisher links render proxied avatars and follow-distance
   await page.goto('/' + listingQuery({ author: direct, name: 'orbit-run' }))
   await expect(page.locator('main')).toContainText('Orbit Run')
 
-  const directCard = page.getByTestId('profile-card')
   await page.goto('/' + listingQuery({ author: strangerPubkey, name: 'void-drift' }))
   await expect(page.getByRole('heading', { level: 1, name: 'Void Drift' })).toBeVisible()
   const strangerListingPub = page.locator(`[data-publisher="${strangerPubkey}"]`).first()
@@ -308,15 +307,23 @@ test('store cards and publisher links render proxied avatars and follow-distance
   )
   await expect(grid.locator(`[data-publisher="${strangerPubkey}"]`)).toHaveCount(0)
 
-  // Clicking the followed publisher opens Profile Card with Nova Studio and zero npub1 text.
-  await knownRow.click()
-  await expect(directCard).toBeVisible()
-  await expect(directCard).toContainText('Nova Studio')
-  await expect(directCard).not.toContainText('npub1')
-  await page.keyboard.press('Escape')
-  await expect(directCard).not.toBeVisible()
+  const knownCard = grid.locator('article').filter({ has: page.locator(`[data-publisher="${knownPubkey}"]`) }).first()
+  // Game listing cards omit version tags (e.g. v1.0.0) while keeping genre tags.
+  await expect(knownCard.locator('.tags')).not.toContainText(/v\d+\.\d+/)
 
-  // Verify bundled public graph badges for direct, trusted, and friend publishers on Profile Card.
+  // Creator link points straight to /<npub> and navigates to the profile page (no modal).
+  const expectedProfilePath = profilePath({ author: knownPubkey })
+  const creatorLink = knownCard.locator('a.by-link')
+  await expect(creatorLink).toHaveAttribute('href', expectedProfilePath)
+  await knownRow.click()
+  await expect(page).toHaveURL(new RegExp(expectedProfilePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'))
+  const profilePage = page.getByTestId('profile-page')
+  await expect(profilePage).toBeVisible()
+  await expect(page.getByTestId('profile-card')).toHaveCount(0)
+  await expect(profilePage).toContainText('Nova Studio')
+  await expect(profilePage).not.toContainText('npub1')
+
+  // Verify bundled public graph badges for direct, trusted, and friend publishers.
   expect(coolPlaceholder).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+$/)
   expect(direct).toHaveLength(64)
   expect(trusted).toHaveLength(64)
@@ -329,6 +336,72 @@ test('store cards and publisher links render proxied avatars and follow-distance
   // Narrow touch viewport has no horizontal overflow.
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)
   expect(overflow).toBe(false)
+})
+
+test('anonymous Store refreshes active public root follow list live to discover newly followed creators', async ({
+  page,
+}) => {
+  const newCreatorSk = generateSecretKey()
+  const newCreatorPk = getPublicKey(newCreatorSk)
+  const nowSec = Math.floor(Date.now() / 1000)
+
+  const { blocks, release, put } = await buildCatalog(
+    makeWasmFiles({ title: 'Fresh Orbit', objective: 'Newly followed creator game.' }),
+  )
+  const pkg = { ...release.package, name: 'fresh-orbit' }
+  const releaseEvent = finalizeEvent(
+    {
+      kind: 30078,
+      created_at: nowSec,
+      tags: [['d', `haps/release/${pkg.name}/1.0.0/iris-game-v1`]],
+      content: JSON.stringify({ ...release, package: pkg }),
+    },
+    newCreatorSk,
+  )
+  const cid = await put(json(releaseEvent))
+  const { payload } = await upload(blocks)
+  const listingHead = finalizeEvent(
+    {
+      kind: 32267,
+      created_at: nowSec,
+      tags: [
+        ['d', pkg.name],
+        ['name', 'Fresh Orbit'],
+        ['t', 'haps'],
+        ['t', 'iris-game'],
+        ['haps_head', '1'],
+      ],
+      content: JSON.stringify({
+        schema: 'haps.package-head.v1',
+        payload,
+        description: 'Newly followed creator game.',
+        card: cid,
+        releases: [{ id: releaseEvent.id, cid, target: pkg.target, version: pkg.version }],
+      }),
+    },
+    newCreatorSk,
+  )
+
+  const requestedRootLists: unknown[] = []
+  await page.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const [type, id, filter] = JSON.parse(String(raw))
+      if (type !== 'REQ') return
+      if (filter.kinds?.includes(3) && filter.authors?.includes(PUBLIC_SOCIAL_ROOT)) {
+        requestedRootLists.push(filter)
+      }
+      if (filter.kinds?.includes(32267)) {
+        ws.send(JSON.stringify(['EVENT', id, listingHead]))
+      }
+      ws.send(JSON.stringify(['EOSE', id]))
+    })
+  })
+
+  await page.goto('/?games')
+  await expect.poll(() => requestedRootLists.length).toBeGreaterThan(0)
+  // Without a signed follow from PUBLIC_SOCIAL_ROOT, the unknown creator stays filtered out.
+  await expect(page.locator(`.grid [data-publisher="${newCreatorPk}"]`)).toHaveCount(0)
 })
 
 test('official Iris Games publisher fetches kind-0 avatar on store cards and cold game listings', async ({ page }) => {

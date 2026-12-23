@@ -154,7 +154,9 @@ test('store header and modals stay anchored without layout shifts while async ch
   )
   await expectStableDialogTop(() => liveBtn.click())
   await expect(page.locator(`article [data-publisher="${starCatch.author}"]`).first()).toBeVisible()
-  await expectStableDialogTop(() => page.locator(`article [data-publisher="${starCatch.author}"]`).first().click())
+  await page.locator(`article [data-publisher="${starCatch.author}"]`).first().click()
+  await expect(page.getByTestId('profile-page')).toBeVisible()
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
 })
 
 test('copy buttons retain their width and sibling alignment when clicked', async ({ page }) => {
@@ -702,38 +704,12 @@ test('follow, favorite, load friends, and save profile buttons keep fixed geomet
       await page.getByRole('button', { name: 'Sign in with extension', exact: true }).click()
       await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
 
-      // 1. ProfileCard modal: Follow -> Updating… -> Following -> Updating… -> Follow
+      // 1. Clicking Store creator link navigates straight to ProfilePage (no modal); Follow & Favorite keep siblings AND Published games anchored.
       const publisherTrigger = page.locator(`article [data-publisher="${authorPk}"]`).first()
       await expect(publisherTrigger).toBeVisible()
       await publisherTrigger.click()
-      const card = page.getByTestId('profile-card')
-      await expect(card).toBeVisible()
-      const cardFollow = card.getByTestId('profile-follow')
-      const cardMsg = card.getByTestId('profile-message')
-      await expect(cardFollow).toHaveText('Follow')
-      const cardFollowBefore = (await cardFollow.boundingBox())!
-      const cardMsgBefore = (await cardMsg.boundingBox())!
-
-      await cardFollow.click()
-      await expect(cardFollow).toHaveText('Updating…')
-      expectSameBox((await cardFollow.boundingBox())!, cardFollowBefore)
-      expectSameBox((await cardMsg.boundingBox())!, cardMsgBefore)
-
-      await expect(cardFollow).toHaveText('Following', { timeout: 10_000 })
-      expectSameBox((await cardFollow.boundingBox())!, cardFollowBefore)
-      expectSameBox((await cardMsg.boundingBox())!, cardMsgBefore)
-
-      await cardFollow.click()
-      await expect(cardFollow).toHaveText('Follow', { timeout: 10_000 })
-      expectSameBox((await cardFollow.boundingBox())!, cardFollowBefore)
-      expectSameBox((await cardMsg.boundingBox())!, cardMsgBefore)
-
-      // Verify Iris Social links on ProfileCard and ProfilePage target social.iris.to
+      await expect(page.getByTestId('profile-card')).toHaveCount(0)
       const expectedSocialUrl = `https://social.iris.to/${npubEncode(authorPk)}`
-      await expect(card.locator('a.social-link[target="_blank"]')).toHaveAttribute('href', expectedSocialUrl)
-
-      // 2. ProfilePage: Follow & Favorite keep siblings AND Published games anchored.
-      await card.getByTestId('profile-page-link').click()
       const pageFollow = page.getByTestId('profile-page-follow')
       const pageFav = page.getByTestId('profile-page-favorite')
       const gamesSection = page.locator('section[aria-label="Published games"]')
@@ -755,6 +731,20 @@ test('follow, favorite, load friends, and save profile buttons keep fixed geomet
       expectSameBox((await irisLink.boundingBox())!, pIrisBefore)
       expect(Math.abs((await gamesSection.boundingBox())!.y - pGamesBefore.y)).toBeLessThanOrEqual(0.5)
 
+      await expect(pageFollow).toHaveText('Following', { timeout: 10_000 })
+      expectSameBox((await pageFollow.boundingBox())!, pFollowBefore)
+      expectSameBox((await pageFav.boundingBox())!, pFavBefore)
+      expectSameBox((await irisLink.boundingBox())!, pIrisBefore)
+      expect(Math.abs((await gamesSection.boundingBox())!.y - pGamesBefore.y)).toBeLessThanOrEqual(0.5)
+
+      await pageFollow.click()
+      await expect(pageFollow).toHaveText('Follow', { timeout: 10_000 })
+      expectSameBox((await pageFollow.boundingBox())!, pFollowBefore)
+      expectSameBox((await pageFav.boundingBox())!, pFavBefore)
+      expectSameBox((await irisLink.boundingBox())!, pIrisBefore)
+      expect(Math.abs((await gamesSection.boundingBox())!.y - pGamesBefore.y)).toBeLessThanOrEqual(0.5)
+
+      await pageFollow.click()
       await expect(pageFollow).toHaveText('Following', { timeout: 10_000 })
       expectSameBox((await pageFollow.boundingBox())!, pFollowBefore)
       expectSameBox((await pageFav.boundingBox())!, pFavBefore)

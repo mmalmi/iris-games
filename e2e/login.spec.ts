@@ -234,7 +234,9 @@ test('the store can invite an Iris contact without publishing anything or puttin
         type === 'REQ' &&
         Array.isArray(filter?.kinds) &&
         (filter.kinds.every((k: number) => k === 32267 || k === 37195 || k === 7) ||
-          (filter.kinds.every((k: number) => k === 0) && filter.authors?.every((a: string) => a === starCatch.author)))
+          (filter.kinds.every((k: number) => k === 0) && filter.authors?.every((a: string) => a === starCatch.author)) ||
+          (filter.kinds.every((k: number) => k === 3 || k === 10000) &&
+            !filter.authors?.includes(list.pubkey)))
       ) {
         if (filter.kinds.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
         ws.send(JSON.stringify(['EOSE', id]))

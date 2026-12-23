@@ -20,9 +20,17 @@ import {
   type SessionAdmission,
 } from './publisher-trust.ts'
 import { isBoundedGraphEvent, isNewerReplaceable, rememberVerifiedMuteList } from './social-lists.ts'
+import { p2pActivity } from './p2p-policy.ts'
 import { shelf } from './shelf.ts'
 
 declare const __SOCIAL_GRAPH_SHA256__: string
+declare const __SOCIAL_GRAPH_COMPLETED_AT__: number
+
+function bundledCompletedAt(): number {
+  return typeof __SOCIAL_GRAPH_COMPLETED_AT__ === 'number' && Number.isFinite(__SOCIAL_GRAPH_COMPLETED_AT__)
+    ? __SOCIAL_GRAPH_COMPLETED_AT__
+    : 0
+}
 
 export interface PublisherDirectoryState {
   viewer: string | null
@@ -39,27 +47,49 @@ const DB_NAME = 'iris-games-social-graph'
 const DB_VERSION = 1
 const STORE_NAME = 'snapshots'
 const RECORD_KEY = 'current'
+const RECORD_META_KEY = 'meta'
 const MAX_WATCHED = 512
 const MAX_GRAPH_BYTES = 4 * 1024 * 1024
+const PERSIST_COMPACT_USERS = 35_000
+const PERSIST_COMPACT_EDGES = 220_000
+const PERSIST_TARGET_USERS = 32_000
+const PERSIST_TARGET_EDGES = 200_000
+const PERSIST_IDLE_DELAY_MS = 2_500
+const PERSIST_URGENT_DELAY_MS = 60
 const MAX_PROFILE_AUTHORS = 40
 const PROFILE_FOUND_TTL_MS = 5 * 60_000
 const PROFILE_MISS_TTL_MS = 15_000
+
+interface PersistedGraphMeta {
+  snapshotCompletedAt?: number
+  snapshotEventId?: string
+  lastSnapshotCheckAt?: number
+  lastNegentropySyncAt?: number
+}
 
 let graph: SocialGraph | undefined
 let graphLoad: Promise<SocialGraph | undefined> | undefined
 let graphDirty = false
 let persistedBytes: Uint8Array | undefined
+let graphMeta: PersistedGraphMeta = {}
 let canPersist = true
 let saving = Promise.resolve()
+let persistTimer: ReturnType<typeof setTimeout> | undefined
+let persistIdleId: number | undefined
+let persistHooksInstalled = false
+let backgroundSyncStarted = false
+let backgroundSyncTimer: ReturnType<typeof setTimeout> | undefined
+let backgroundSyncStop: (() => void) | undefined
 
 let currentViewer: string | null = null
+let lastEmittedViewer: string | null = null
 let effectiveRoot = PUBLIC_SOCIAL_ROOT
 const watched = new Set<string>()
 const profiles = new Map<string, PublisherProfile>()
 const profileEventIds = new Map<string, string>()
 const relationships = new Map<string, PublisherRelationship>()
 const profileFetchState = new Map<string, { at: number; found: boolean }>()
-const fetchedViewerLists = new Set<string>()
+const fetchedRootLists = new Set<string>()
 const fetchedSubjectFollows = new Set<string>()
 let version = 0
 let graphVersion = 0
@@ -79,6 +109,7 @@ function makeState(): PublisherDirectoryState {
 export const publisherDirectory = writable<PublisherDirectoryState>(makeState())
 
 function emit(graphChanged = false) {
+  lastEmittedViewer = currentViewer
   version++
   if (graphChanged) graphVersion++
   publisherDirectory.set(makeState())
@@ -204,18 +235,44 @@ function openDb(): Promise<IDBDatabase> {
   })
 }
 
-async function readSavedGraph(): Promise<Uint8Array | undefined> {
-  if (typeof indexedDB === 'undefined') return undefined
+function parsePersistedMeta(raw: unknown): PersistedGraphMeta {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const record = raw as Record<string, unknown>
+  const num = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined)
+  const str = (value: unknown) => (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : undefined)
+  return {
+    snapshotCompletedAt: num(record.snapshotCompletedAt),
+    snapshotEventId: str(record.snapshotEventId),
+    lastSnapshotCheckAt: num(record.lastSnapshotCheckAt),
+    lastNegentropySyncAt: num(record.lastNegentropySyncAt),
+  }
+}
+
+async function readSavedGraphState(): Promise<{ bytes?: Uint8Array; meta: PersistedGraphMeta }> {
+  if (typeof indexedDB === 'undefined') return { meta: {} }
   const db = await openDb()
   try {
-    const raw = await new Promise<unknown>((resolve, reject) => {
-      const req = db.transaction(STORE_NAME).objectStore(STORE_NAME).get(RECORD_KEY)
-      req.onsuccess = () => resolve(req.result)
-      req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'))
-    })
-    if (raw instanceof Uint8Array) return raw
-    if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
-    return undefined
+    const tx = db.transaction(STORE_NAME)
+    const store = tx.objectStore(STORE_NAME)
+    const [rawBytes, rawMeta] = await Promise.all([
+      new Promise<unknown>((resolve, reject) => {
+        const req = store.get(RECORD_KEY)
+        req.onsuccess = () => resolve(req.result)
+        req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'))
+      }),
+      new Promise<unknown>((resolve) => {
+        const req = store.get(RECORD_META_KEY)
+        req.onsuccess = () => resolve(req.result)
+        req.onerror = () => resolve(undefined)
+      }),
+    ])
+    const bytes =
+      rawBytes instanceof Uint8Array
+        ? rawBytes
+        : rawBytes instanceof ArrayBuffer
+          ? new Uint8Array(rawBytes)
+          : undefined
+    return { bytes, meta: parsePersistedMeta(rawMeta) }
   } finally {
     db.close()
   }
@@ -230,13 +287,30 @@ function sameBytes(current: unknown, expected: Uint8Array | undefined): boolean 
         ? new Uint8Array(current)
         : null
   if (!bytes || bytes.length !== expected.length) return false
-  for (let i = 0; i < expected.length; i++) {
+  const len = expected.length
+  const wordCount = len >>> 2
+  if (wordCount > 0 && (bytes.byteOffset & 3) === 0 && (expected.byteOffset & 3) === 0) {
+    const a32 = new Uint32Array(bytes.buffer, bytes.byteOffset, wordCount)
+    const b32 = new Uint32Array(expected.buffer, expected.byteOffset, wordCount)
+    for (let i = 0; i < wordCount; i++) {
+      if (a32[i] !== b32[i]) return false
+    }
+    for (let i = wordCount << 2; i < len; i++) {
+      if (bytes[i] !== expected[i]) return false
+    }
+    return true
+  }
+  for (let i = 0; i < len; i++) {
     if (bytes[i] !== expected[i]) return false
   }
   return true
 }
 
-async function saveSavedGraph(bytes: Uint8Array, expected: Uint8Array | undefined): Promise<boolean> {
+async function saveSavedGraph(
+  bytes: Uint8Array,
+  expected: Uint8Array | undefined,
+  meta: PersistedGraphMeta,
+): Promise<boolean> {
   if (typeof indexedDB === 'undefined') return false
   const db = await openDb()
   try {
@@ -247,6 +321,7 @@ async function saveSavedGraph(bytes: Uint8Array, expected: Uint8Array | undefine
     read.onsuccess = () => {
       if (sameBytes(read.result, expected)) {
         store.put(bytes, RECORD_KEY)
+        store.put(meta, RECORD_META_KEY)
         saved = true
       }
     }
@@ -261,13 +336,85 @@ async function saveSavedGraph(bytes: Uint8Array, expected: Uint8Array | undefine
   }
 }
 
+function saveGraphMetaOnly(meta: PersistedGraphMeta): Promise<void> {
+  if (!canPersist || typeof indexedDB === 'undefined') return Promise.resolve()
+  const snapshot = { ...meta }
+  const next = saving
+    .then(async () => {
+      if (!canPersist) return
+      const db = await openDb()
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite')
+        tx.objectStore(STORE_NAME).put(snapshot, RECORD_META_KEY)
+        await new Promise<void>((resolve, reject) => {
+          tx.oncomplete = () => resolve()
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB meta write failed'))
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB meta aborted'))
+        })
+      } finally {
+        db.close()
+      }
+    })
+    .catch(() => {})
+  saving = next
+  return next
+}
+
+async function serializeGraph(current: SocialGraph): Promise<Uint8Array> {
+  const size = current.size()
+  if (size.users > PERSIST_COMPACT_USERS || size.follows + size.mutes > PERSIST_COMPACT_EDGES) {
+    return current.toBinary(PERSIST_TARGET_USERS, PERSIST_TARGET_EDGES)
+  }
+  return current.toBinary()
+}
+
+function clearScheduledPersist(): void {
+  if (persistTimer !== undefined) {
+    clearTimeout(persistTimer)
+    persistTimer = undefined
+  }
+  if (persistIdleId !== undefined && typeof cancelIdleCallback === 'function') {
+    cancelIdleCallback(persistIdleId)
+    persistIdleId = undefined
+  }
+}
+
+function installPersistLifecycleHooks(): void {
+  if (persistHooksInstalled || typeof globalThis === 'undefined') return
+  persistHooksInstalled = true
+  const flushIfDirty = () => {
+    if (graphDirty && canPersist && graph) void persistNow()
+  }
+  globalThis.addEventListener?.('pagehide', flushIfDirty)
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) flushIfDirty()
+    })
+  }
+  p2pActivity.subscribe((state) => {
+    if (
+      graphDirty &&
+      canPersist &&
+      !state.foregroundGame &&
+      !state.multiplayerActive &&
+      !state.streamActive &&
+      persistTimer === undefined &&
+      persistIdleId === undefined
+    ) {
+      schedulePersist(false)
+    }
+  })
+}
+
 function persistNow(): Promise<void> {
+  clearScheduledPersist()
   if (!canPersist || !graphDirty || !graph) return Promise.resolve()
   const next = saving
     .then(async () => {
       if (!graph || !canPersist || !graphDirty) return
-      const bytes = await graph.toBinary()
-      if (await saveSavedGraph(bytes, persistedBytes)) {
+      const bytes = await serializeGraph(graph)
+      const metaSnapshot = { ...graphMeta }
+      if (await saveSavedGraph(bytes, persistedBytes, metaSnapshot)) {
         persistedBytes = bytes
         graphDirty = false
       } else {
@@ -279,6 +426,33 @@ function persistNow(): Promise<void> {
     })
   saving = next
   return next
+}
+
+function schedulePersist(urgent = false): void {
+  if (!canPersist || !graphDirty || !graph) return
+  installPersistLifecycleHooks()
+  if (urgent) {
+    clearScheduledPersist()
+    persistTimer = setTimeout(() => {
+      persistTimer = undefined
+      void persistNow()
+    }, PERSIST_URGENT_DELAY_MS)
+    return
+  }
+  if (persistTimer !== undefined || persistIdleId !== undefined) return
+  const runIfIdle = () => {
+    persistTimer = undefined
+    persistIdleId = undefined
+    if (!graphDirty || !canPersist || !graph) return
+    const state = p2pActivity.getState()
+    if (state.foregroundGame || state.multiplayerActive || state.streamActive) return
+    void persistNow()
+  }
+  if (typeof requestIdleCallback === 'function') {
+    persistIdleId = requestIdleCallback(runIfIdle, { timeout: PERSIST_IDLE_DELAY_MS * 2 })
+  } else {
+    persistTimer = setTimeout(runIfIdle, PERSIST_IDLE_DELAY_MS)
+  }
 }
 
 async function boundedBytes(response: Response): Promise<Uint8Array<ArrayBuffer>> {
@@ -309,27 +483,51 @@ async function boundedBytes(response: Response): Promise<Uint8Array<ArrayBuffer>
   return result
 }
 
-async function recomputeAll(recalculate = false, graphLoaded = false) {
+function sameRelationship(a: PublisherRelationship | undefined, b: PublisherRelationship): boolean {
+  if (!a) return false
+  return (
+    a.self === b.self &&
+    a.isRoot === b.isRoot &&
+    a.follows === b.follows &&
+    a.muted === b.muted &&
+    a.distance === b.distance &&
+    a.friendsCount === b.friendsCount &&
+    a.overmuted === b.overmuted &&
+    a.publicGraph === b.publicGraph
+  )
+}
+
+async function recomputeAll(graphChanged = false, graphLoaded = false) {
   const prevRoot = effectiveRoot
+  let relationshipsChanged = false
   if (graph) {
     const nextRoot = discoveryRoot(graph, currentViewer)
     if (graph.getRoot() !== nextRoot) {
       await graph.setRoot(nextRoot)
-    } else if (recalculate) {
-      await graph.recalculateFollowDistances(5000, 100000, () => {})
     }
     effectiveRoot = nextRoot
     for (const pubkey of watched) {
-      relationships.set(pubkey, computeRelationship(graph, pubkey, currentViewer, effectiveRoot))
+      const next = computeRelationship(graph, pubkey, currentViewer, effectiveRoot)
+      if (!sameRelationship(relationships.get(pubkey), next)) {
+        relationships.set(pubkey, next)
+        relationshipsChanged = true
+      }
     }
   } else {
     effectiveRoot = PUBLIC_SOCIAL_ROOT
     const publicGraph = !currentViewer || effectiveRoot !== currentViewer
     for (const pubkey of watched) {
-      relationships.set(pubkey, emptyRelationship(pubkey, currentViewer, publicGraph))
+      const next = emptyRelationship(pubkey, currentViewer, publicGraph)
+      if (!sameRelationship(relationships.get(pubkey), next)) {
+        relationships.set(pubkey, next)
+        relationshipsChanged = true
+      }
     }
   }
-  emit(recalculate || graphLoaded || effectiveRoot !== prevRoot)
+  const bumpGraph = graphChanged || graphLoaded || effectiveRoot !== prevRoot
+  if (bumpGraph || relationshipsChanged || lastEmittedViewer !== currentViewer) {
+    emit(bumpGraph)
+  }
 }
 
 async function loadFromBytes(bytes: Uint8Array): Promise<SocialGraph> {
@@ -353,10 +551,11 @@ export async function hydrateCached(): Promise<void> {
   }
   if (graph || graphLoad) return
   try {
-    const local = await readSavedGraph()
-    if (!local || graph || graphLoad) return
-    persistedBytes = local
-    const loaded = await loadFromBytes(local)
+    const saved = await readSavedGraphState()
+    graphMeta = saved.meta
+    if (!saved.bytes || graph || graphLoad) return
+    persistedBytes = saved.bytes
+    const loaded = await loadFromBytes(saved.bytes)
     if (loaded.size().users > 0 && !graph) {
       graph = loaded
       await recomputeAll(false, true)
@@ -375,14 +574,15 @@ export function ensureGraph(): Promise<SocialGraph | undefined> {
   if (graphLoad) return graphLoad
   graphLoad = (async () => {
     try {
-      const local = await readSavedGraph().catch(() => {
+      const saved = await readSavedGraphState().catch(() => {
         canPersist = false
-        return undefined
+        return { bytes: undefined, meta: {} as PersistedGraphMeta }
       })
-      persistedBytes = local
-      if (local) {
+      persistedBytes = saved.bytes
+      graphMeta = saved.meta
+      if (saved.bytes) {
         try {
-          const loaded = await loadFromBytes(local)
+          const loaded = await loadFromBytes(saved.bytes)
           if (loaded.size().users > 0) {
             graph = loaded
             await recomputeAll(false, true)
@@ -488,7 +688,10 @@ export async function ingestProfileEvent(event: Event): Promise<boolean> {
  * Ingest already-signed Nostr kind-3 (follows) or kind-10000 (mutes) events
  * into the social graph after verifying signatures and bounds.
  */
-export async function ingestGraphEvents(events: readonly Event[]): Promise<void> {
+export async function ingestGraphEvents(
+  events: readonly Event[],
+  options?: { urgentPersist?: boolean },
+): Promise<void> {
   if (!events.length) return
   const { verifyEvent } = await import('nostr-tools/pure')
   const verified = events.filter((event) => isBoundedGraphEvent(event) && verifyEvent(event))
@@ -498,17 +701,111 @@ export async function ingestGraphEvents(events: readonly Event[]): Promise<void>
   if (!loaded) return
   if (loaded.handleEvent([...verified], true)) {
     graphDirty = true
-    await persistNow()
     await recomputeAll(true)
+    if (options?.urgentPersist ?? true) {
+      await persistNow()
+    } else {
+      schedulePersist(false)
+    }
   } else {
     await recomputeAll()
   }
 }
 
 /**
- * Fetch verified publisher profiles (kind 0) — and the signed-in viewer's
- * follow/mute lists (kinds 3 & 10000) when signed in — from the fixed directory
- * relays when loading discovered store listings or open sessions.
+ * Start idle-only background social graph freshness maintenance (24h signed
+ * Hashtree snapshot check + bounded near-first NIP-77 Negentropy catch-up).
+ * Lazy-loads the sync engine and pauses immediately during games, multiplayer,
+ * live streams, or hidden tabs.
+ */
+export function ensureBackgroundGraphSync(): void {
+  if (backgroundSyncStarted) return
+  backgroundSyncStarted = true
+  // Defer fetching/parsing the lazy sync chunk until after initial Store load settles.
+  backgroundSyncTimer = setTimeout(() => {
+    backgroundSyncTimer = undefined
+    if (!backgroundSyncStarted) return
+    void import('./social-graph-sync.ts')
+      .then(({ startBackgroundGraphSyncController }) => {
+        if (!backgroundSyncStarted) return
+        backgroundSyncStop = startBackgroundGraphSyncController({
+          getGraph: () => graph,
+          getMeta: () => graphMeta,
+          getBundledCompletedAt: bundledCompletedAt,
+          startupDelayMs: 500,
+          async onSnapshotMerged(candidate, info) {
+            const current = graph
+            if (!current) return
+            await current.merge(candidate)
+            graphMeta = {
+              ...graphMeta,
+              snapshotCompletedAt: Math.max(graphMeta.snapshotCompletedAt ?? 0, info.completedAt),
+              snapshotEventId: info.eventId,
+              lastSnapshotCheckAt: info.checkedAt,
+            }
+            graphDirty = true
+            await recomputeAll(true)
+            schedulePersist(false)
+          },
+          onSnapshotChecked(info) {
+            graphMeta = {
+              ...graphMeta,
+              ...(info.completedAt !== undefined
+                ? { snapshotCompletedAt: Math.max(graphMeta.snapshotCompletedAt ?? 0, info.completedAt) }
+                : {}),
+              ...(info.eventId ? { snapshotEventId: info.eventId } : {}),
+              lastSnapshotCheckAt: info.checkedAt,
+            }
+            void saveGraphMetaOnly(graphMeta)
+          },
+          async onNegentropyEvents(events, checkedAt) {
+            graphMeta = {
+              ...graphMeta,
+              lastNegentropySyncAt: checkedAt,
+            }
+            if (!events.length) {
+              void saveGraphMetaOnly(graphMeta)
+              return
+            }
+            let significant = false
+            const current = graph
+            for (const event of events) {
+              rememberVerifiedMuteList(event)
+              if (
+                event.pubkey === effectiveRoot ||
+                event.pubkey === currentViewer ||
+                watched.has(event.pubkey) ||
+                (current !== undefined && current.getFollowDistance(event.pubkey) <= 1)
+              ) {
+                significant = true
+              }
+            }
+            graphDirty = true
+            await recomputeAll(significant)
+            schedulePersist(false)
+          },
+        })
+      })
+      .catch(() => {
+        backgroundSyncStarted = false
+      })
+  }, 3_000)
+}
+
+export function stopBackgroundGraphSync(): void {
+  backgroundSyncStarted = false
+  if (backgroundSyncTimer !== undefined) {
+    clearTimeout(backgroundSyncTimer)
+    backgroundSyncTimer = undefined
+  }
+  backgroundSyncStop?.()
+  backgroundSyncStop = undefined
+}
+
+/**
+ * Fetch verified publisher profiles (kind 0) — and live follow/mute lists
+ * (kinds 3 & 10000) for the active discovery root (public root and/or signed-in
+ * viewer) — from the fixed directory relays, Hashtree index, and P2P pubsub.
  */
 export async function fetchPublisherContext(
   authors: readonly string[],
@@ -526,17 +823,29 @@ export async function fetchPublisherContext(
     }
   }
   const includeViewerLists = options?.includeViewerLists ?? true
-  const viewerToFetch =
-    includeViewerLists && currentViewer && !fetchedViewerLists.has(currentViewer) ? currentViewer : null
-  if (!uniqueAuthors.length && !viewerToFetch) return
+  const listAuthors: string[] = []
+  if (includeViewerLists) {
+    if (currentViewer && !fetchedRootLists.has(currentViewer)) {
+      listAuthors.push(currentViewer)
+    }
+    if (
+      (!currentViewer || effectiveRoot === PUBLIC_SOCIAL_ROOT) &&
+      !fetchedRootLists.has(PUBLIC_SOCIAL_ROOT) &&
+      !listAuthors.includes(PUBLIC_SOCIAL_ROOT)
+    ) {
+      listAuthors.push(PUBLIC_SOCIAL_ROOT)
+    }
+  }
+  if (!uniqueAuthors.length && !listAuthors.length) return
 
   const { queryPublicNostr } = await import('./nostr-bus.ts')
   signal.throwIfAborted()
 
   const wantedProfiles = new Set(uniqueAuthors)
+  const wantedListAuthors = new Set(listAuthors)
   const latestProfiles = new Map<string, Event>()
   const latestGraph = new Map<string, Event>()
-  let budget = uniqueAuthors.length * 8 + (viewerToFetch ? 12 : 0)
+  let budget = uniqueAuthors.length * 8 + listAuthors.length * 12
 
   const beforeVerify = (event: {
     id: string
@@ -567,7 +876,7 @@ export async function fetchPublisherContext(
         return false
       return true
     }
-    if ((event.kind === 3 || event.kind === 10000) && viewerToFetch && event.pubkey === viewerToFetch) {
+    if ((event.kind === 3 || event.kind === 10000) && wantedListAuthors.has(event.pubkey)) {
       return isBoundedGraphEvent(event as Event)
     }
     return false
@@ -590,7 +899,7 @@ export async function fetchPublisherContext(
 
   const profileLimit = Math.min(256, Math.max(uniqueAuthors.length * 4, 8))
   const profileCache = options?.cache ?? (force ? 'network-only' : 'cache-first')
-  const [profileRes, viewerRes] = await Promise.all([
+  const [profileRes, listRes] = await Promise.all([
     uniqueAuthors.length
       ? queryPublicNostr([{ kinds: [0], authors: uniqueAuthors, limit: profileLimit }], {
           signal,
@@ -601,8 +910,8 @@ export async function fetchPublisherContext(
           beforeVerify,
         }).catch(() => ({ events: [] as Event[], settled: false, complete: false }))
       : Promise.resolve(undefined),
-    viewerToFetch
-      ? queryPublicNostr([{ kinds: [3, 10000], authors: [viewerToFetch], limit: 2 }], {
+    listAuthors.length
+      ? queryPublicNostr([{ kinds: [3, 10000], authors: listAuthors, limit: listAuthors.length * 2 }], {
           signal,
           timeoutMs: 4500,
           includeIndex: true,
@@ -613,7 +922,7 @@ export async function fetchPublisherContext(
   ])
 
   if (profileRes) recordEvents(profileRes.events)
-  if (viewerRes) recordEvents(viewerRes.events)
+  if (listRes) recordEvents(listRes.events)
 
   if (signal.aborted) return
 
@@ -639,11 +948,11 @@ export async function fetchPublisherContext(
   }
   if (profilesChanged) emit()
 
-  const viewerSettled = viewerRes ? viewerRes.settled : false
-  if (viewerToFetch && (viewerSettled || latestGraph.size > 0)) {
-    fetchedViewerLists.add(viewerToFetch)
+  const listsSettled = listRes ? listRes.settled : false
+  if (listAuthors.length && (listsSettled || latestGraph.size > 0)) {
+    for (const author of listAuthors) fetchedRootLists.add(author)
     if (latestGraph.size > 0) {
-      await ingestGraphEvents([...latestGraph.values()])
+      await ingestGraphEvents([...latestGraph.values()], { urgentPersist: true })
     }
   }
 }

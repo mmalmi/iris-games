@@ -26,6 +26,7 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
   const outputs = new Map<string, Uint8Array>()
   const graphMeta = JSON.parse(readFileSync('node_modules/nostr-social-graph/data/socialGraph.json', 'utf8')) as {
     sha256: string
+    source?: { graphCompletedAt?: number }
   }
   const graphBytes = readFileSync('node_modules/nostr-social-graph/data/socialGraph.bin')
   if (toHex(await sha256(graphBytes)) !== graphMeta.sha256)
@@ -63,6 +64,7 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
     config: () => ({
       define: {
         __SOCIAL_GRAPH_SHA256__: JSON.stringify(graphMeta.sha256),
+        __SOCIAL_GRAPH_COMPLETED_AT__: JSON.stringify(graphMeta.source?.graphCompletedAt ?? 0),
         __DEV_GAME__: JSON.stringify(sandbox ? '?sandbox' : ''),
       },
     }),

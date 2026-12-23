@@ -100,7 +100,7 @@ function inferTags(listing: Listing): { genre: string; mode: string } {
     : /hop|run|arcade|jump|race/.test(hay)
       ? 'Arcade'
       : 'Game'
-  const mode = /multiplayer|p2p|friends|co-?op/.test(hay) ? 'Multiplayer' : 'v' + listing.version
+  const mode = /multiplayer|p2p|friends|co-?op/.test(hay) ? 'Multiplayer' : ''
   return { genre, mode }
 }
 

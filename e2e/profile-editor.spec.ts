@@ -260,7 +260,7 @@ test('signed-in user can edit name, picture (via Blossom upload), and about in S
   }
 })
 
-test('signed-in publisher can edit their own profile inline from ProfileCard', async ({
+test('signed-in publisher can edit their own profile inline from their profile page via Store creator link', async ({
   context,
   page,
   baseURL,
@@ -369,28 +369,29 @@ test('signed-in publisher can edit their own profile inline from ProfileCard', a
   await page.getByRole('button', { name: 'Sign in with extension', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
 
-  // Click own publisher badge on discovered game card -> opens ProfileCard with Edit profile button.
+  // Click own publisher link on discovered game card -> navigates straight to profile page with Edit profile button (no modal).
   const pubBadge = page.locator(`article [data-publisher="${pk}"]`).first()
   await expect(pubBadge).toBeVisible()
   await pubBadge.click()
 
-  const card = page.getByTestId('profile-card')
-  await expect(card).toBeVisible()
-  await expect(card.getByTestId('profile-edit')).toBeVisible()
-  await card.getByTestId('profile-edit').click()
+  await expect(page.getByTestId('profile-card')).toHaveCount(0)
+  const profilePage = page.getByTestId('profile-page')
+  await expect(profilePage).toBeVisible()
+  await expect(profilePage.getByTestId('profile-page-edit')).toBeVisible()
+  await profilePage.getByTestId('profile-page-edit').click()
 
-  const editor = card.getByTestId('profile-editor')
+  const editor = profilePage.getByTestId('profile-editor')
   await expect(editor).toBeVisible()
   await editor.getByTestId('profile-editor-name').fill('Pixel Studio')
-  await editor.getByTestId('profile-editor-about').fill('Updated inline from ProfileCard.')
+  await editor.getByTestId('profile-editor-about').fill('Updated inline from ProfilePage.')
   await editor.getByTestId('profile-editor-save').click()
 
-  await expect(card.getByTestId('profile-about')).toContainText('Updated inline from ProfileCard.')
-  await expect(card.getByRole('heading', { name: 'Pixel Studio' })).toBeVisible()
+  await expect(profilePage.getByTestId('profile-page-about')).toContainText('Updated inline from ProfilePage.')
+  await expect(profilePage.getByRole('heading', { name: 'Pixel Studio' })).toBeVisible()
   expect(JSON.parse(latestKind0.content)).toMatchObject({
     name: 'Pixel Studio',
     display_name: 'Pixel Studio',
-    about: 'Updated inline from ProfileCard.',
+    about: 'Updated inline from ProfilePage.',
   })
 })
 

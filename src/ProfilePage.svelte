@@ -466,7 +466,7 @@
 
           <div class="actions">
             {#if isSelf}
-              <button type="button" class="primary" onclick={() => (editing = !editing)}>
+              <button type="button" class="primary" data-testid="profile-page-edit" onclick={() => (editing = !editing)}>
                 <CopyLabel copied={editing} label="Edit profile" copiedLabel="Cancel edit" />
               </button>
             {:else}
@@ -687,7 +687,7 @@
                   {/if}
                   <div class="tags">
                     <span>{game.genre}</span>
-                    <span>{game.mode}</span>
+                    {#if game.mode}<span>{game.mode}</span>{/if}
                     {#if likeCount > 0}<span class="likes" title="Public likes in your network"><Icon name="saved" size={11} />{likeCount}</span>{/if}
                   </div>
                 </div>

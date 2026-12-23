@@ -9,7 +9,6 @@
   import SessionCount from './sandbox/SessionCount.svelte'
   import RecentlyPlayed from './RecentlyPlayed.svelte'
   import Community from './Community.svelte'
-  import ProfileCard from './ProfileCard.svelte'
   import Publisher from './Publisher.svelte'
   import type { Account } from './accounts'
   import { friendChatStore } from './friend-chat'
@@ -17,6 +16,7 @@
   import { setRelationsViewer, userRelations } from './user-relations'
   import { publisherLabel } from './profile-name'
   import {
+    ensureBackgroundGraphSync,
     ensureGraph,
     fetchPublisherContext,
     hydrateCached,
@@ -195,7 +195,6 @@
 
   function syncRouteFromLocation() {
     social?.close()
-    profileCard = null
     openSessions?.hide?.()
     live = false
     linked = hasPackageLink()
@@ -240,7 +239,6 @@
   }
   $: if (hidden) {
     social?.close()
-    profileCard = null
   }
   $: if (!hidden && view === 'store') {
     applyPageMeta(STORE_META)
@@ -391,10 +389,6 @@
     setViewer(initialViewer)
     setRelationsViewer(initialViewer)
   }
-  let profileCard: { pubkey: string; fallbackName?: string } | null = null
-  function openProfileCard(pubkey: string, fallbackName = '') {
-    profileCard = { pubkey, fallbackName }
-  }
   $: if (account) {
     pendingAccount = null
     hadAccount = true
@@ -523,9 +517,8 @@
         watchPublishers(cachedAuthors)
         requestCatalogProfiles(cachedAuthors, signal)
       }
-      if (initialViewer) {
-        void fetchPublisherContext([initialViewer], signal).catch(() => {})
-      }
+      void fetchPublisherContext(initialViewer ? [initialViewer] : [], signal).catch(() => {})
+      ensureBackgroundGraphSync()
       lastCatalogGraphVersion = $publisherDirectory.graphVersion
       lastCatalogViewer = $publisherDirectory.viewer
       catalogGraphReady = true
@@ -543,6 +536,7 @@
       void import('./p2p-mesh').then(({ ensureP2PMesh }) => ensureP2PMesh()).catch(() => {})
     }
   }
+  let pendingCatalogGraphRefresh = false
   $: if (
     catalogGraphReady &&
     !linked &&
@@ -554,6 +548,22 @@
     lastCatalogGraphVersion = $publisherDirectory.graphVersion
     lastCatalogViewer = $publisherDirectory.viewer
     pruneDisallowedListings()
+    if (hidden) {
+      pendingCatalogGraphRefresh = true
+    } else {
+      pendingCatalogGraphRefresh = false
+      void refreshCatalog(catalogAbort.signal, true)
+    }
+  }
+  $: if (
+    !hidden &&
+    pendingCatalogGraphRefresh &&
+    catalogGraphReady &&
+    !linked &&
+    catalogAbort &&
+    !catalogAbort.signal.aborted
+  ) {
+    pendingCatalogGraphRefresh = false
     void refreshCatalog(catalogAbort.signal, true)
   }
   $: {
@@ -598,7 +608,6 @@
     const mountAbort = new AbortController()
     const unregisterDm = registerDmFocusHandler((pubkey) => {
       openSessions?.hide?.()
-      profileCard = null
       live = false
       social?.openDirectMessage(pubkey, true)
     })
@@ -1252,17 +1261,13 @@
           {@const likeCount = $gameLikes.byKey.get(game.key)?.count ?? 0}
           {@const isFavorited = saved.includes(game.url)}
           {@const gameListingHref = listingHref({ author: game.author, name: game.packageName })}
-          <article>
+          {@const authorProfileHref = profileHref({ author: game.author })}
+          <article class="game-card">
             <a
               class="tile"
               href={gameListingHref}
               aria-label={game.name}
               onclick={(e) => {
-                if (e.target instanceof Element && e.target.closest('[data-publisher]')) {
-                  e.preventDefault()
-                  openProfileCard(game.author, game.publisher)
-                  return
-                }
                 if (query.trim().length >= 2 && !/[#?]|:\/\//.test(query)) noteGameSearch(activeViewer, query)
                 if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
                   e.preventDefault()
@@ -1273,9 +1278,20 @@
               }}
             >
               {@render cover(game)}
-              <div class="info">
-                <h3>{game.name}</h3>
-                <span class="by">
+            </a>
+            <div class="info">
+              <h3>{game.name}</h3>
+              <span class="by">
+                <a
+                  class="by-link"
+                  href={authorProfileHref}
+                  onclick={(e) => {
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+                      e.preventDefault()
+                      openProfileByAddress(game.author)
+                    }
+                  }}
+                >
                   <Publisher
                     pubkey={game.author}
                     profile={$publisherDirectory.profiles.get(game.author)}
@@ -1284,17 +1300,17 @@
                     favorite={$userRelations.favorites.has(game.author)}
                     size={20}
                   />
-                </span>
-                {#if game.description}
-                  <p class="blurb">{game.description}</p>
-                {/if}
-                <div class="tags">
-                  <span>{game.genre}</span><span>{game.mode}</span>
-                  {#if likeCount > 0}<span class="likes" title="Public likes in your network"><Icon name="saved" size={11} />{likeCount}</span>{/if}
-                  {#if playedLabel}<span class="played">{playedLabel}</span>{/if}
-                </div>
+                </a>
+              </span>
+              {#if game.description}
+                <p class="blurb">{game.description}</p>
+              {/if}
+              <div class="tags">
+                <span>{game.genre}</span>{#if game.mode}<span>{game.mode}</span>{/if}
+                {#if likeCount > 0}<span class="likes" title="Public likes in your network"><Icon name="saved" size={11} />{likeCount}</span>{/if}
+                {#if playedLabel}<span class="played">{playedLabel}</span>{/if}
               </div>
-            </a>
+            </div>
             <button
               class="save"
               aria-pressed={isFavorited}
@@ -1330,25 +1346,9 @@
   link={activeSocialTarget.link}
   {choices}
   pause={(active) => (socialOpen = active)}
-  onOpenProfile={openProfileCard}
   onOpenProfilePage={openProfileByAddress}
   store
 />
-{#if !hidden && profileCard}
-  <ProfileCard
-    pubkey={profileCard.pubkey}
-    viewer={activeViewer}
-    fallbackName={profileCard.fallbackName ?? ''}
-    games={allGames}
-    onClose={() => (profileCard = null)}
-    onSignIn={() => social.show('login')}
-    onMessage={(pk) => {
-      profileCard = null
-      social.openDirectMessage(pk)
-    }}
-    onOpenGame={openListingByAddress}
-  />
-{/if}
 {#if linked && !hidden}
   {#await import('./Haps.svelte') then Haps}
     {#key linkedKey}
@@ -1375,7 +1375,10 @@
   <OpenSessions
     bind:this={openSessions}
     bind:count={sessionCount}
-    onOpenProfile={(pk) => openProfileCard(pk)}
+    onOpenProfile={(pk) => {
+      openSessions.hide()
+      openProfileByAddress(pk)
+    }}
   />
 {/if}
 
@@ -1884,6 +1887,10 @@
   }
   article {
     position: relative;
+    display: flex;
+    align-items: center;
+    padding: 12px 14px 12px 12px;
+    gap: 22px;
     background: #181a2b;
     --pub-ring: #181a2b;
     border-radius: 17px;
@@ -1895,15 +1902,23 @@
     --pub-ring: #222439;
   }
   .tile {
-    border-radius: inherit;
-    justify-content: start;
-    padding: 12px 14px 12px 12px;
-    gap: 22px;
-    height: 100%;
+    display: flex;
+    flex: none;
+    border-radius: 10px;
   }
-  .tile > div {
+  .tile::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    border-radius: 17px;
+  }
+  .game-card > .info {
     min-width: 0;
     flex: 1;
+    position: relative;
+    z-index: 2;
+    pointer-events: none;
   }
   .tile > img,
   .cover-slot,
@@ -1983,6 +1998,25 @@
     font-size: 15px;
     margin-top: 6px;
   }
+  .by-link {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    max-width: 100%;
+    position: relative;
+    z-index: 2;
+    pointer-events: auto;
+    color: inherit;
+    border-radius: 8px;
+    transition: color 0.14s;
+  }
+  .by-link:hover {
+    color: #ffffff;
+  }
+  .by-link:focus-visible {
+    outline: 2px solid var(--lime);
+    outline-offset: 2px;
+  }
   .tags {
     gap: 7px;
     flex-wrap: wrap;
@@ -2011,6 +2045,7 @@
   }
   .save {
     position: absolute;
+    z-index: 2;
     right: 11px;
     top: 11px;
     color: #bbbfd8;
@@ -2288,7 +2323,7 @@
     .filter {
       gap: 6px;
     }
-    .tile {
+    .game-card {
       padding: 9px 10px 9px 9px;
       gap: 14px;
     }
@@ -2354,7 +2389,7 @@
     .tags span {
       padding: 4px 6px;
     }
-    .tile {
+    .game-card {
       gap: 10px;
     }
     .tabs {
