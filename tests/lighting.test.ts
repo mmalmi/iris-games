@@ -95,7 +95,7 @@ test('copies aligned per-frame shader data with bounds independent of WASM memor
   assert.equal(bigScene.uniforms?.[MAX_GPU_UNIFORMS + 16], 99)
 })
 
-test('lighting reduces resolution after sustained slow frames and recovers gradually', () => {
+test('lighting reduces resolution after sustained slow frames and recovers cleanly on 60 Hz', () => {
   const scale = new RenderScale(1000 * 600)
   let time = 1
   const tick = (dt: number) => scale.update((time += dt), 2000, 1200)
@@ -104,21 +104,22 @@ test('lighting reduces resolution after sustained slow frames and recovers gradu
     return tick(dt)
   }
   assert.deepEqual(tick(0), [1000, 600])
+  // Brief 1-2 s spikes and 5 s pauses do not trigger downscaling.
   assert.deepEqual(window(25), [1000, 600])
   assert.deepEqual(tick(5000), [1000, 600])
   assert.deepEqual(window(25), [1000, 600])
-  assert.deepEqual(window(25), [800, 480])
-  for (let i = 0; i < 4; i++) window(25)
-  assert.deepEqual(window(25), [640, 384])
-  for (let i = 0; i < 7; i++) assert.deepEqual(window(16), [640, 384])
-  assert.deepEqual(window(16), [800, 480])
+  assert.deepEqual(window(25), [1000, 600])
+  // 3 consecutive slow windows (<45 fps) step gently by 0.85x to the crisp floor.
+  assert.deepEqual(window(25), [850, 510])
+  for (let i = 0; i < 4; i++) assert.deepEqual(window(25), [850, 510])
+  // Locked 60 Hz (16.67ms) recovers back to base after 4 sustained windows.
+  for (let i = 0; i < 3; i++) assert.deepEqual(window(16.67), [850, 510])
+  assert.deepEqual(window(16.67), [1000, 600])
   scale.pause()
-  assert.deepEqual(tick(16), [800, 480])
-  for (let i = 0; i < 8; i++) window(16)
-  assert.deepEqual(tick(16), [1000, 600])
+  assert.deepEqual(tick(16.67), [1000, 600])
 })
 
-test('desktop restores native resolution on fast displays and sheds pixels under pressure', () => {
+test('desktop restores native resolution on fast displays and keeps a crisp floor under pressure', () => {
   const scale = RenderScale.forDisplay(false)
   let time = 1
   const run = (w: number, h: number, dt = 16, frames = 1) => {
@@ -129,14 +130,16 @@ test('desktop restores native resolution on fast displays and sheds pixels under
   assert.deepEqual(run(1920, 1080), [1920, 1080])
   assert.deepEqual(run(2560, 1440), [2560, 1440])
   assert.deepEqual(run(3840, 2160), [2560, 1440])
-  assert.deepEqual(run(3840, 2160, 16, 510), [3200, 1800])
+  assert.deepEqual(run(3840, 2160, 16, 510), [3012, 1694])
+  assert.deepEqual(run(3840, 2160, 16, 510), [3543, 1993])
   assert.deepEqual(run(3840, 2160, 16, 510), [3840, 2160])
-  assert.deepEqual(run(3840, 2160, 32, 136), [2560, 1440])
-  assert.deepEqual(run(3840, 2160, 32, 260), [1229, 691])
+  assert.deepEqual(run(3840, 2160, 32, 320), [2560, 1440])
+  // Under sustained heavy pressure, floor stays crisp at 85% of 1080p (1632x918), never blocky 691p.
+  assert.deepEqual(run(3840, 2160, 32, 600), [1632, 918])
   // A slow docked preview must not leave the full-size view blurry.
-  assert.deepEqual(run(400, 225, 50, 100), [256, 144])
+  assert.deepEqual(run(400, 225, 50, 100), [340, 191])
   assert.deepEqual(run(2560, 1440), [2560, 1440])
-  assert.deepEqual(run(5120, 2880, 16, 1200), [3840, 2160])
+  assert.deepEqual(run(5120, 2880, 16, 1700), [3840, 2160])
 })
 
 test('coarse-pointer screens retain the existing budget even at sustained high frame rates', () => {
@@ -144,7 +147,7 @@ test('coarse-pointer screens retain the existing budget even at sustained high f
   for (let i = 1; i < 1300; i++) assert.deepEqual(scale.update(i * 16, 2000, 1250), [1200, 750])
 })
 
-test('RenderScale cuts back at 50 fps (20ms) and refuses to ramp up at 55 fps (18ms)', () => {
+test('RenderScale holds steady at 50-55 fps, cuts back below 45 fps, and refuses to boost 4K at 55 fps', () => {
   const scale = RenderScale.forDisplay(false)
   let time = 1
   const run = (w: number, h: number, dt: number, frames: number) => {
@@ -154,11 +157,16 @@ test('RenderScale cuts back at 50 fps (20ms) and refuses to ramp up at 55 fps (1
   }
   assert.deepEqual(run(3840, 2160, 16, 1), [2560, 1440])
   assert.ok(Math.abs(scale.currentScale - 2 / 3) < 1e-6)
-  // 55.5 fps (18ms) is below 58.8 fps (17.0ms) so it must NOT ramp up toward 4K, nor cut back.
+  // 55.5 fps (18ms) and 50 fps (20ms) hold steady at 1440p: no 4K boost, no premature downscale.
   assert.deepEqual(run(3840, 2160, 18, 600), [2560, 1440])
-  // Sustained 50 fps (20ms > 19.2ms) cuts back after 2 full slow windows.
-  assert.deepEqual(run(3840, 2160, 20, 120), [2048, 1152])
-  assert.ok(Math.abs(scale.currentScale - (2 / 3) * 0.8) < 1e-6)
+  assert.deepEqual(run(3840, 2160, 20, 200), [2560, 1440])
+  // Sustained 40 fps (25ms > 22.0ms) cuts back gently after 3 full slow windows.
+  assert.deepEqual(run(3840, 2160, 25, 145), [2176, 1224])
+  assert.ok(Math.abs(scale.currentScale - (2 / 3) * 0.85) < 1e-6)
+  // Locked 60 Hz (16.67ms) recovers back to 1440p cleanly, then backs off if immediately stalled again.
+  assert.deepEqual(run(3840, 2160, 16.67, 310), [2560, 1440])
+  assert.deepEqual(run(3840, 2160, 25, 145), [2176, 1224])
+  assert.deepEqual(run(3840, 2160, 16.67, 310), [2176, 1224])
 })
 
 test('readScene pools and transfers shader uniforms when pool and transfer list are supplied', () => {

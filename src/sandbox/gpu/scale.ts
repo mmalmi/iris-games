@@ -1,5 +1,8 @@
 // Protect the HUD's native resolution. Only the 3D canvas changes size.
-// Use sustained intervals, with a much longer recovery than cutback.
+// Use gentle steps, a crisp floor so WebGPU never degrades into blocky low-res,
+// and 60 Hz-tolerant recovery with backoff so slow GPUs do not oscillate.
+const STEP = 0.85
+
 export class RenderScale {
   private last = 0
   private elapsed = 0
@@ -7,6 +10,8 @@ export class RenderScale {
   private slow = 0
   private fast = 0
   private level = 0
+  private recoverWindows = 4
+  private sinceRecoverMs = 60000
 
   private width = 0
   private height = 0
@@ -47,31 +52,44 @@ export class RenderScale {
       const fit = (pixels: number) => Math.min(1, Math.sqrt(pixels / (w * h)))
       this.base = this.scale = fit(this.pixels)
       this.ceiling = fit(this.maxPixels)
-      // Retain the old minimum budget for devices that struggle at 1080p.
-      this.floor = fit(Math.min(this.pixels, 1920 * 1080)) * 0.8 ** 2
+      // Keep internal 3D resolution crisp (>= 85% of 1080p budget) so half-res GI/CAS never pixelates.
+      this.floor = fit(Math.min(this.pixels, 1920 * 1080)) * STEP
       this.level = 0
+      this.recoverWindows = 4
+      this.sinceRecoverMs = 60000
     }
     const dt = now - this.last
     if (!this.last || dt > 150) this.pause()
     else if (dt > 0) {
       this.elapsed += dt
+      this.sinceRecoverMs = Math.min(60000, this.sinceRecoverMs + dt)
       this.frames++
       if (this.elapsed >= 1000) {
         const mean = this.elapsed / this.frames
-        this.slow = mean > 19.2 ? this.slow + 1 : 0
-        this.fast = mean < 17.0 ? this.fast + 1 : 0
+        const recovering = this.scale < this.base - 1e-4
+        this.slow = mean > 22.0 ? this.slow + 1 : 0
+        const fastLimit = recovering ? 17.6 : 16.8
+        this.fast = mean < fastLimit ? this.fast + 1 : Math.max(0, this.fast - 1)
         this.frames = this.elapsed = 0
-        if (this.slow >= 2 && this.scale > this.floor) {
+        if (this.slow >= 3 && this.scale > this.floor) {
+          if (this.sinceRecoverMs < 12000) {
+            this.recoverWindows = Math.min(30, this.recoverWindows * 3)
+          }
           this.level++
           this.pause()
-        } else if (this.fast >= 8 && this.scale < this.ceiling) {
-          this.level--
-          this.pause()
+        } else if (this.scale < this.ceiling) {
+          const need = recovering ? this.recoverWindows : 8
+          if (this.fast >= need) {
+            this.level--
+            this.sinceRecoverMs = 0
+            if (this.level <= 0) this.recoverWindows = 4
+            this.pause()
+          }
         }
       }
     }
     this.last = now
-    const scale = (this.scale = Math.min(this.ceiling, Math.max(this.floor, this.base * 0.8 ** this.level)))
+    const scale = (this.scale = Math.min(this.ceiling, Math.max(this.floor, this.base * STEP ** this.level)))
     this.outW = Math.max(1, Math.round(w * scale))
     this.outH = Math.max(1, Math.round(h * scale))
   }

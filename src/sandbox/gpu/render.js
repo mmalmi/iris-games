@@ -39,6 +39,9 @@ class GameRenderer extends Original {
       this.lastStudioAttr = attr
     }
   }
+  pauseScale() {
+    this.studio?.scale.pause()
+  }
   getStats() {
     if (this.studio && this.enabled && this.lastStudioAttr === 'on') {
       return {

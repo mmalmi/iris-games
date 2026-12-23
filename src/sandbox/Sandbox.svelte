@@ -3633,7 +3633,13 @@
         }
         if (document.visibilityState !== 'hidden') {
           try {
+            if (minimized || paused || anyModalOpen) {
+              ;(renderer as { pauseScale?: () => void } | undefined)?.pauseScale?.()
+            }
             const recyclable = renderer?.render(frame, w, h, dpr, hudNames)
+            if (minimized || paused || anyModalOpen) {
+              ;(renderer as { pauseScale?: () => void } | undefined)?.pauseScale?.()
+            }
             if (recyclable?.length) game.recycleBuffers(recyclable)
           } catch (err) {
             if (game === runtime) {
