@@ -16,7 +16,7 @@
     startPlaySession,
     type PlaySessionController,
   } from '../playtime'
-  import { readSavedViewer } from '../publisher-directory'
+  import { readSavedSelection, readSavedViewer } from '../publisher-directory'
   import CopyLabel from '../CopyLabel.svelte'
   import Icon from '../Icon.svelte'
   import OverlayAlerts, { type StreamHudMessage } from '../OverlayAlerts.svelte'
@@ -27,7 +27,7 @@
   import StableLabel, { type StableLabelState } from '../StableLabel.svelte'
   import Live from '../live/Live.svelte'
   import Profile from '../live/Profile.svelte'
-  import { gameLibrary, listingHref } from '../entries'
+  import { gameLibrary, listingHref, onGames } from '../entries'
   import { GAMES_ORIGIN, NOINDEX_ROBOTS, STORE_DESCRIPTION, STORE_URL, applyPageMeta } from '../seo'
   import { NATIVE_DESKTOP_APP_URL, appAssetPath } from '../site-links'
   import type { Account } from '../accounts'
@@ -973,6 +973,35 @@
     sessionViewerPubkey = account.pubkey
     setViewer(account.pubkey)
     void prefetchDeviceKeyRoster(account.pubkey)
+    if (
+      runtime &&
+      !worldStore &&
+      !pendingRestore &&
+      netRole === ROLE_SOLO &&
+      account.pubkey !== loadedSavePubkey &&
+      !savedProgressThisBoot
+    ) {
+      const targetPubkey = account.pubkey
+      const slot = saveSlotId(ROLE_SOLO)
+      void hashtreeSaves
+        .loadLocalRoot(slot, targetPubkey)
+        .then((saved) => {
+          if (
+            cancelled ||
+            !saved ||
+            worldStore ||
+            pendingRestore ||
+            netRole !== ROLE_SOLO ||
+            account?.pubkey !== targetPubkey ||
+            loadedSavePubkey === targetPubkey ||
+            savedProgressThisBoot
+          ) {
+            return
+          }
+          return bootRuntime(currentSeed, ROLE_SOLO, undefined, undefined, saved)
+        })
+        .catch(() => {})
+    }
     if (net instanceof SandboxNet && (netStatus === 'hosting' || netStatus === 'connected')) {
       void resolveAuthSigner().then((s) => {
         if (s && net instanceof SandboxNet) void net.announceIdentity(s)
@@ -1290,7 +1319,10 @@
     noticeTimer = setTimeout(() => (noticeText = ''), 3500)
   }
 
-  function ownBaseSaveSlot() {
+  const initialBaseSaveSlot = (() => {
+    if (gameAddress?.author && gameAddress?.name) {
+      return `pkg:${npubEncode(gameAddress.author)}/${gameAddress.name}`
+    }
     const parsedHash = parseHashRoute(location.hash) ?? parsePathRoute(location.pathname, location.search)
     const g =
       parsedHash?.kind === 'play'
@@ -1299,6 +1331,10 @@
           ? parsedHash.nhash
           : new URLSearchParams(location.search).get('game')
     return g ? 'pkg:' + g : 'id:' + bundle.gameId
+  })()
+
+  function ownBaseSaveSlot() {
+    return initialBaseSaveSlot
   }
 
   function saveSlotId(role = netRole) {
@@ -3435,61 +3471,87 @@
   }
 
   let saveTimer: ReturnType<typeof setTimeout> | undefined
+  let saveInFlight = false
+  let saveQueued = false
+  let saveQueuedRemote = false
+  let loadedSavePubkey: string | undefined
+  let savedProgressThisBoot = false
   let lastSavedAt = 0
   let lastBgCloudSyncAt = 0
   let bgCloudSyncInFlight = false
   const bgCloudKnownHashes = new Set<string>()
   async function saveProgress(forceRemote = false) {
     if (pendingRestore) return
-    lastSavedAt = performance.now()
-    if (worldStore && worldTarget) {
-      await persistWorldCheckpoint(forceRemote)
-    } else {
-      const slot = saveSlotId()
-      const pubkey = account?.pubkey
-      const data = await runtime?.requestSave()
-      const useTree = Boolean(worldTreeSession?.isActive())
-      if (useTree && worldTreeSession) {
-        await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, pubkey, {
-          title: bundle.spec.title,
-          saveFormat: bundle.spec.saveFormat,
-        })
-      } else if (data && data.byteLength > 0) {
-        await hashtreeSaves.save(slot, data, pubkey, {
-          title: bundle.spec.title,
-          saveFormat: bundle.spec.saveFormat,
-        })
-      }
-      // If this browser already has an enrolled Device Key (zero prompts, zero relay wait),
-      // silently push private Merkle diffs in the background so other browsers see updates.
-      const existingDevice = pubkey ? loadDeviceKeySession(pubkey) : null
-      if (
-        existingDevice &&
-        !bgCloudSyncInFlight &&
-        (forceRemote || performance.now() - lastBgCloudSyncAt >= 15_000) &&
-        ((useTree && worldTreeSession) || (data && data.byteLength > 0))
-      ) {
-        bgCloudSyncInFlight = true
-        lastBgCloudSyncAt = performance.now()
-        const treeRef = useTree ? worldTreeSession : undefined
-        const coreCopy = data ? data.slice() : undefined
-        void (treeRef
-          ? hashtreeSaves.pushWorldTreeWithDeviceKey(slot, treeRef, coreCopy, existingDevice, {
-              knownHashes: bgCloudKnownHashes,
+    if (saveInFlight) {
+      saveQueued = true
+      saveQueuedRemote = saveQueuedRemote || forceRemote
+      return
+    }
+    saveInFlight = true
+    try {
+      let nextRemote = forceRemote
+      while (true) {
+        saveQueued = false
+        saveQueuedRemote = false
+        if (pendingRestore) return
+        lastSavedAt = performance.now()
+        if (worldStore && worldTarget) {
+          await persistWorldCheckpoint(nextRemote)
+          savedProgressThisBoot = true
+        } else {
+          const slot = saveSlotId()
+          const pubkey = account?.pubkey
+          const data = await runtime?.requestSave()
+          const useTree = Boolean(worldTreeSession?.isActive())
+          if (useTree && worldTreeSession) {
+            await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, pubkey, {
               title: bundle.spec.title,
               saveFormat: bundle.spec.saveFormat,
             })
-          : hashtreeSaves.pushWithDeviceKey(slot, coreCopy!, existingDevice, {
-              knownHashes: bgCloudKnownHashes,
+            savedProgressThisBoot = true
+          } else if (data && data.byteLength > 0) {
+            await hashtreeSaves.save(slot, data, pubkey, {
               title: bundle.spec.title,
               saveFormat: bundle.spec.saveFormat,
             })
-        )
-          .catch(() => {})
-          .finally(() => {
-            bgCloudSyncInFlight = false
-          })
+            savedProgressThisBoot = true
+          }
+          // If this browser already has an enrolled Device Key (zero prompts, zero relay wait),
+          // silently push private Merkle diffs in the background so other browsers see updates.
+          const existingDevice = pubkey ? loadDeviceKeySession(pubkey) : null
+          if (
+            existingDevice &&
+            !bgCloudSyncInFlight &&
+            (nextRemote || performance.now() - lastBgCloudSyncAt >= 15_000) &&
+            ((useTree && worldTreeSession) || (data && data.byteLength > 0))
+          ) {
+            bgCloudSyncInFlight = true
+            lastBgCloudSyncAt = performance.now()
+            const treeRef = useTree ? worldTreeSession : undefined
+            const coreCopy = data ? data.slice() : undefined
+            void (treeRef
+              ? hashtreeSaves.pushWorldTreeWithDeviceKey(slot, treeRef, coreCopy, existingDevice, {
+                  knownHashes: bgCloudKnownHashes,
+                  title: bundle.spec.title,
+                  saveFormat: bundle.spec.saveFormat,
+                })
+              : hashtreeSaves.pushWithDeviceKey(slot, coreCopy!, existingDevice, {
+                  knownHashes: bgCloudKnownHashes,
+                  title: bundle.spec.title,
+                  saveFormat: bundle.spec.saveFormat,
+                })
+            )
+              .catch(() => {})
+              .finally(() => {
+                bgCloudSyncInFlight = false
+              })
+          }
+        }
+        if (!saveQueued || cancelled) break
+        nextRemote = saveQueuedRemote
       }
+    } finally {
+      saveInFlight = false
     }
   }
 
@@ -3518,7 +3580,7 @@
     if (!worldStore && netRole === ROLE_CLIENT) return
     const now = performance.now()
     if (saveTimer !== undefined) return
-    const interval = worldStore ? 1500 : 4000
+    const interval = 1500
     const delay = Math.max(0, interval - (now - lastSavedAt))
     saveTimer = setTimeout(async () => {
       saveTimer = undefined
@@ -3773,6 +3835,8 @@
     const isLocal = overrideSave === undefined && overrideRoot === undefined && role !== ROLE_CLIENT
     const slot = saveSlotId(role)
     const pubkey = account?.pubkey
+    loadedSavePubkey = pubkey
+    savedProgressThisBoot = false
     const loaded =
       overrideRoot ??
       (overrideSave !== undefined || role === ROLE_CLIENT
@@ -4940,6 +5004,18 @@
         })()
 
         const sessionTask = (async () => {
+          // Restore any saved signed-in profile before bootRuntime loads local saves so signed-in
+          // players never boot into the empty guest slot and overwrite their saved world/location.
+          if (!account && onGames && readSavedSelection()) {
+            try {
+              const { restore } = await import('../accounts')
+              const restored = await restore(AbortSignal.timeout(2000))
+              if (!cancelled && restored) account = restored
+            } catch {
+              /* Fall back to guest slot if shared login restore fails. */
+            }
+          }
+          if (cancelled) return
           if (initialWorld) {
             await joinWorldNow(initialWorld)
             if (cancelled) return
@@ -5086,6 +5162,10 @@
       if (document.visibilityState === 'hidden' && !pendingRestore) {
         setPttHeld(false)
         persistCurrentHostSession()
+        if (saveTimer !== undefined) {
+          clearTimeout(saveTimer)
+          saveTimer = undefined
+        }
         if (worldStore && worldTarget) {
           void persistWorldCheckpoint()
         } else if (netRole !== ROLE_CLIENT) {
@@ -5098,6 +5178,10 @@
       const preserveHost = Boolean(!worldTarget && netRole === ROLE_HOST && netStatus === 'hosting')
       if (preserveHost) persistCurrentHostSession()
       if (!pendingRestore) {
+        if (saveTimer !== undefined) {
+          clearTimeout(saveTimer)
+          saveTimer = undefined
+        }
         if (worldStore && worldTarget) {
           void persistWorldCheckpoint()
         } else if (netRole !== ROLE_CLIENT) {
