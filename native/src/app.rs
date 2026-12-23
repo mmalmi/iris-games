@@ -809,7 +809,8 @@ impl Player {
                         hash.as_ref().map_or(&[][..], |v| v.as_slice()));
                 }
                 IO_OP_STORAGE_READ => {
-                    if payload.len() != 72 && payload.len() != 73 {
+                    let is_u64 = payload.len() == 76 || payload.len() == 77;
+                    if payload.len() != 72 && payload.len() != 73 && !is_u64 {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
                         continue;
                     }
@@ -817,10 +818,20 @@ impl Player {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_DENIED, op, &[]);
                         continue;
                     }
-                    let key_end = payload.len() - 8;
                     let hash: [u8; 32] = payload[0..32].try_into().unwrap();
-                    let start = u32::from_le_bytes(payload[key_end..key_end + 4].try_into().unwrap()) as usize;
-                    let read_len = u32::from_le_bytes(payload[key_end + 4..key_end + 8].try_into().unwrap()) as usize;
+                    let (start_u64, read_len) = if is_u64 {
+                        let tail = payload.len() - 12;
+                        (
+                            u64::from_le_bytes(payload[tail..tail + 8].try_into().unwrap()),
+                            u32::from_le_bytes(payload[tail + 8..tail + 12].try_into().unwrap()) as usize,
+                        )
+                    } else {
+                        let tail = payload.len() - 8;
+                        (
+                            u32::from_le_bytes(payload[tail..tail + 4].try_into().unwrap()) as u64,
+                            u32::from_le_bytes(payload[tail + 4..tail + 8].try_into().unwrap()) as usize,
+                        )
+                    };
                     if read_len == 0 || read_len > 240 * 1024 {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
                         continue;
@@ -829,10 +840,11 @@ impl Player {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_NOT_FOUND, op, &[]);
                         continue;
                     };
-                    let slice = if start < bytes.len() {
-                        &bytes[start..bytes.len().min(start.saturating_add(read_len))]
-                    } else {
-                        &[]
+                    let slice = match usize::try_from(start_u64) {
+                        Ok(start) if start < bytes.len() => {
+                            &bytes[start..bytes.len().min(start.saturating_add(read_len))]
+                        }
+                        _ => &[],
                     };
                     push_io_response(&mut responses, cap, req_id, IO_STATUS_OK, op, slice);
                 }

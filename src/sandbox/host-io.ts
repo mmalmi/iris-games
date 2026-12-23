@@ -1,4 +1,4 @@
-import { decryptObject, hashEquals, HashTree, sha256 } from '@hashtree/core'
+import { decryptObject, hashEquals, HashTree, LinkType, sha256, tryDecodeTreeNode } from '@hashtree/core'
 import type { LazyAssetSource } from '../haps-files.ts'
 import {
   IO_OP_PKG_LOAD,
@@ -476,16 +476,32 @@ export class SandboxHostIo {
   }
 
   private async handleStorageRead(req: IoRequest): Promise<void> {
-    if (req.payload.byteLength !== 72 && req.payload.byteLength !== 73) {
+    const plen = req.payload.byteLength
+    const isU64Offset = plen === 76 || plen === 77
+    if (plen !== 72 && plen !== 73 && !isU64Offset) {
       this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
       return
     }
-    const keyLen = req.payload.byteLength - 40
+    const keyLen = plen - (isU64Offset ? 44 : 40)
     const hash = req.payload.slice(0, 32)
     const key = req.payload.slice(32, 32 + keyLen)
-    const view = new DataView(req.payload.buffer, req.payload.byteOffset + 32 + keyLen, 8)
-    const offset = view.getUint32(0, true)
-    const len = view.getUint32(4, true)
+    const tailOffset = req.payload.byteOffset + 32 + keyLen
+    let offset: number
+    let len: number
+    if (isU64Offset) {
+      const view = new DataView(req.payload.buffer, tailOffset, 12)
+      const rawOff = view.getBigUint64(0, true)
+      if (rawOff > BigInt(Number.MAX_SAFE_INTEGER)) {
+        this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+        return
+      }
+      offset = Number(rawOff)
+      len = view.getUint32(8, true)
+    } else {
+      const view = new DataView(req.payload.buffer, tailOffset, 8)
+      offset = view.getUint32(0, true)
+      len = view.getUint32(4, true)
+    }
     if (len === 0 || len > MAX_IO_PAYLOAD) {
       this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
       return
@@ -520,43 +536,53 @@ export class SandboxHostIo {
     const sig = AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)])
     const hasKey = !allZero(key)
     const readBlock = this.opts.externalRead
-    // Support both raw single-block blobs and chunked tree files via bounded verified reads.
-    let data: Uint8Array | null = null
-    let lookups = 16
-    const readonly = async (): Promise<never> => {
-      throw Error('Read-only storage.')
-    }
-    const tree = new HashTree({
-      store: {
-        has: readonly,
-        put: readonly,
-        delete: readonly,
-        async get(blockHash) {
-          sig.throwIfAborted()
-          if (--lookups < 0) throw Error('Too many blocks.')
-          const raw = await readBlock(blockHash, SINGLE_BLOCK_LIMIT + 64, sig)
-          if (!hashEquals(await sha256(raw), blockHash)) throw Error('Corrupt block.')
-          return raw
-        },
-      },
-    })
+    // Fetch & verify the root block ONCE. Raw blobs and directory/fanout nodes (e.g. Hashtree
+    // BTree index nodes) return directly in 1 fetch instead of triggering chunked-file traversal
+    // across child directory entries.
+    const rootRaw = await readBlock(hash, SINGLE_BLOCK_LIMIT + 64, sig)
+    if (!hashEquals(await sha256(rootRaw), hash)) throw Error('Corrupt block.')
+    let rootPlain: Uint8Array
     if (hasKey) {
       try {
-        data = await tree.readFileRange({ hash, key }, offset, offset + len)
-      } catch {
-        const raw = await readBlock(hash, MAX_IO_PAYLOAD + 64, sig)
-        if (!hashEquals(await sha256(raw), hash)) throw Error('Corrupt block.')
-        const plain = await decryptObject(raw, key)
-        data = offset < plain.byteLength ? plain.slice(offset, Math.min(plain.byteLength, offset + len)) : new Uint8Array(0)
+        rootPlain = await decryptObject(rootRaw, key)
+      } catch (err) {
+        if (key.length === 32 && tryDecodeTreeNode(rootRaw)) rootPlain = rootRaw
+        else throw err
       }
     } else {
-      try {
-        data = await tree.readFileRange({ hash }, offset, offset + len)
-      } catch {
-        const raw = await readBlock(hash, SINGLE_BLOCK_LIMIT, sig)
-        if (!hashEquals(await sha256(raw), hash)) throw Error('Corrupt block.')
-        data = offset < raw.byteLength ? raw.slice(offset, Math.min(raw.byteLength, offset + len)) : new Uint8Array(0)
+      rootPlain = rootRaw
+    }
+    const rootNode = tryDecodeTreeNode(rootPlain)
+
+    let data: Uint8Array | null = null
+    if (!rootNode || rootNode.type === LinkType.Dir || rootNode.type === LinkType.Fanout) {
+      data = offset < rootPlain.byteLength
+        ? rootPlain.slice(offset, Math.min(rootPlain.byteLength, offset + len))
+        : new Uint8Array(0)
+    } else {
+      let lookups = 16
+      const rootHex = hexKey32(hash, 0)
+      const readonly = async (): Promise<never> => {
+        throw Error('Read-only storage.')
       }
+      const tree = new HashTree({
+        store: {
+          has: readonly,
+          put: readonly,
+          delete: readonly,
+          async get(blockHash) {
+            sig.throwIfAborted()
+            if (hexKey32(blockHash, 0) === rootHex) return rootRaw
+            if (--lookups < 0) throw Error('Too many blocks.')
+            const raw = await readBlock(blockHash, SINGLE_BLOCK_LIMIT + 64, sig)
+            if (!hashEquals(await sha256(raw), blockHash)) throw Error('Corrupt block.')
+            return raw
+          },
+        },
+      })
+      data = hasKey
+        ? await tree.readFileRange({ hash, key }, offset, offset + len)
+        : await tree.readFileRange({ hash }, offset, offset + len)
     }
 
     if (this.disposed) return

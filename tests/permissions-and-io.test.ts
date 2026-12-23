@@ -961,3 +961,103 @@ test('migrateLegacyGamePermissions promotes hash-keyed decisions per viewer with
   assert.deepEqual(rememberedPermissions(pkgScope, store, null), { socialGraph: true })
   assert.equal(listGamePermissions(store, null).length, 1)
 })
+
+test('IO_OP_STORAGE_READ returns Dir/Fanout nodes in 1 fetch, caches root on chunked files, and accepts u64 offsets', async () => {
+  const { encodeAndHash, encryptObject, HashTree, LinkType, MemoryStore, tryDecodeTreeNode } = await import('@hashtree/core')
+  const store = new MemoryStore()
+  const childDummy = new Uint8Array(32).fill(0x55)
+
+  // 1. Encrypted Dir node (32-byte legacy-chk) with 4 child links that must NOT be fetched.
+  const dirPlain = (await encodeAndHash({
+    type: LinkType.Dir,
+    links: Array.from({ length: 4 }, (_, i) => ({
+      hash: new Uint8Array(32).fill(i + 1),
+      name: `p:helsinki:${i}`,
+      size: 128,
+      type: LinkType.Dir,
+    })),
+  })).data
+  const encDir = await encryptObject(dirPlain, 'legacy-chk')
+  const dirHash = await sha256(encDir.ciphertext)
+  await store.put(dirHash, encDir.ciphertext)
+
+  // 2. Encrypted Fanout node (33-byte chk-v1) with child links that must NOT be fetched.
+  const fanoutPlain = (await encodeAndHash({
+    type: LinkType.Fanout,
+    links: [{ hash: childDummy, name: '_chunk_0', size: 64, type: LinkType.Dir }],
+  })).data
+  const encFanout = await encryptObject(fanoutPlain, 'chk-v1')
+  const fanoutHash = await sha256(encFanout.ciphertext)
+  await store.put(fanoutHash, encFanout.ciphertext)
+
+  // 3. Multi-chunk encrypted file (chunkSize 64 B -> root File tree node + 4 leaf blobs).
+  const fileTree = new HashTree({ store, chunkSize: 64 })
+  const fileBytes = new Uint8Array(256)
+  for (let i = 0; i < fileBytes.length; i++) fileBytes[i] = (i * 13 + 7) & 0xff
+  const { cid: fileCid } = await fileTree.putFile(fileBytes)
+  assert.ok(fileCid.key && (fileCid.key.length === 32 || fileCid.key.length === 33))
+
+  const fetchedHex: string[] = []
+  const perms = { ...DEFAULT_GAME_PERMISSIONS, storageRead: true }
+  const io = new SandboxHostIo({
+    gameId: 'btree-fast-read',
+    eagerAssetCount: 0,
+    eagerBytes: 0,
+    lazyAssetPaths: [],
+    extraStorage: new MemoryGameExtraStorage(128),
+    getPermissions: () => perms,
+    requestPermission: async () => assert.fail('unexpected prompt'),
+    deliverAsset: async () => false,
+    externalRead: async (hash) => {
+      fetchedHex.push(Buffer.from(hash).toString('hex'))
+      const hit = await store.get(hash)
+      if (!hit) throw Error('missing block')
+      return hit
+    },
+  })
+
+  const sendStorageRead = async (reqId: number, hash: Uint8Array, key: Uint8Array, offset: number | bigint, len: number, useU64 = false) => {
+    const req = new Uint8Array(32 + key.length + (useU64 ? 12 : 8))
+    req.set(hash, 0)
+    req.set(key, 32)
+    const view = new DataView(req.buffer)
+    if (useU64) {
+      view.setBigUint64(32 + key.length, BigInt(offset), true)
+      view.setUint32(32 + key.length + 8, len, true)
+    } else {
+      view.setUint32(32 + key.length, Number(offset), true)
+      view.setUint32(32 + key.length + 4, len, true)
+    }
+    io.handleIoOut(encodeIoRequest(reqId, IO_OP_STORAGE_READ, req))
+    await flush()
+    return decodeIoIn(io.drainIoIn(65536)!)[0]
+  }
+
+  // Dir node: strictly 1 fetch, zero child traversals, returns exact decrypted MsgPack bytes.
+  fetchedHex.length = 0
+  const dirRes = await sendStorageRead(101, dirHash, encDir.key, 0, 4096)
+  assert.equal(dirRes.status, IO_STATUS_OK)
+  assert.equal(fetchedHex.length, 1, 'Dir node must be fetched once without walking child entries')
+  assert.deepEqual(dirRes.payload, dirPlain)
+  assert.equal(tryDecodeTreeNode(dirRes.payload)?.links.length, 4)
+
+  // Fanout node with 33-byte chk-v1 key: strictly 1 fetch.
+  fetchedHex.length = 0
+  const fanRes = await sendStorageRead(102, fanoutHash, encFanout.key, 0, 4096)
+  assert.equal(fanRes.status, IO_STATUS_OK)
+  assert.equal(fetchedHex.length, 1, 'Fanout node must be fetched once without walking child entries')
+  assert.deepEqual(fanRes.payload, fanoutPlain)
+
+  // Chunked file with 64-bit offset: reads middle chunk cleanly AND reuses cached root (2 fetches, not 3).
+  fetchedHex.length = 0
+  const fileRes = await sendStorageRead(103, fileCid.hash, fileCid.key, 70n, 50, true)
+  assert.equal(fileRes.status, IO_STATUS_OK)
+  assert.deepEqual(fileRes.payload, fileBytes.subarray(70, 120))
+  assert.equal(fetchedHex.length, 2, 'Chunked file read should fetch root once + 1 leaf chunk')
+
+  // Overflowing u64 offset (> Number.MAX_SAFE_INTEGER) is rejected cleanly as IO_STATUS_INVALID.
+  const badRes = await sendStorageRead(104, fileCid.hash, fileCid.key, BigInt(Number.MAX_SAFE_INTEGER) + 1n, 16, true)
+  assert.equal(badRes.status, IO_STATUS_INVALID)
+
+  io.dispose()
+})
