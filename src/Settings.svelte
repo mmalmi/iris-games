@@ -51,6 +51,7 @@
     setVoiceSpeak,
   } from './game-linear-store'
   import {
+    DEFAULT_GAME_PERMISSIONS,
     listGamePermissions,
     removeGamePermissions,
     setGamePermission,
@@ -195,12 +196,10 @@
     for (const [gameId, usage] of extraStorageByGame) {
       if (usage.usedBytes > 0 && !byId.has(gameId)) {
         byId.set(gameId, {
+          ...DEFAULT_GAME_PERMISSIONS,
           gameId,
           title: gameId.match(/^pkg:[^/]+\/([^:]+)/)?.[1] ?? 'Game',
           decisions: {},
-          networking: false,
-          storageRead: false,
-          storageWrite: false,
           updatedAt: 0,
         })
       }
@@ -208,12 +207,10 @@
     for (const grant of datadirGrants) {
       if (!byId.has(grant.gameScopeId)) {
         byId.set(grant.gameScopeId, {
+          ...DEFAULT_GAME_PERMISSIONS,
           gameId: grant.gameScopeId,
           title: grant.gameTitle,
           decisions: {},
-          networking: false,
-          storageRead: false,
-          storageWrite: false,
           updatedAt: grant.grantedAt,
         })
       }

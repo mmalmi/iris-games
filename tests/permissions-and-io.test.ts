@@ -214,19 +214,26 @@ test('readHapsManifest keeps lazyAssets unloaded at launch and supports package-
   assert.equal(new TextDecoder().decode(await prepared.sandbox.lazyAssets!.get('assets/level1.pak')!.read()), new TextDecoder().decode(lazyBytes))
 })
 
-test('permissions default disabled, persist per game, and use zero protocol jargon in copy', () => {
+test('permissions default disabled except socialGraph, persist per game, and use zero protocol jargon in copy', () => {
   const storage = memoryStorage()
   assert.deepEqual(getGamePermissions('game-a', storage), DEFAULT_GAME_PERMISSIONS)
-  assert.equal(permissionMask(getGamePermissions('game-a', storage)), 0)
+  assert.equal(DEFAULT_GAME_PERMISSIONS.socialGraph, true)
+  assert.equal(permissionMask(getGamePermissions('game-a', storage)), IO_PERM_SOCIAL_GRAPH)
 
   const updated = setGamePermission('game-a', 'storageWrite', true, 'Space Craft', storage)
   assert.equal(updated.networking, false)
   assert.equal(updated.storageRead, false)
   assert.equal(updated.storageWrite, true)
-  assert.equal(permissionMask(updated), IO_PERM_STORAGE_WRITE)
+  assert.equal(updated.socialGraph, true)
+  assert.equal(permissionMask(updated), IO_PERM_STORAGE_WRITE | IO_PERM_SOCIAL_GRAPH)
 
   setGamePermission('game-a', 'networking', true, 'Space Craft', storage)
   setGamePermission('game-a', 'storageRead', true, 'Space Craft', storage)
+  assert.equal(
+    permissionMask(getGamePermissions('game-a', storage)),
+    IO_PERM_NETWORKING | IO_PERM_STORAGE_READ | IO_PERM_STORAGE_WRITE | IO_PERM_SOCIAL_GRAPH,
+  )
+  setGamePermission('game-a', 'socialGraph', false, 'Space Craft', storage)
   assert.equal(
     permissionMask(getGamePermissions('game-a', storage)),
     IO_PERM_NETWORKING | IO_PERM_STORAGE_READ | IO_PERM_STORAGE_WRITE,
@@ -524,7 +531,7 @@ test('named storage isolates games and retains shared blocks until the last rele
 test('retain, resolve and release validate manifests and enforce separate permissions', async () => {
   const extraStorage = new MemoryGameExtraStorage()
   const { hash } = await extraStorage.put('one', new Uint8Array([31]))
-  const permissions = { storageWrite: false, storageRead: false, networking: false }
+  const permissions = { ...DEFAULT_GAME_PERMISSIONS }
   const io = new SandboxHostIo({
     gameId: 'one', eagerAssetCount: 0, eagerBytes: 0, lazyAssetPaths: [], extraStorage,
     getPermissions: () => permissions, requestPermission: async () => false, deliverAsset: async () => false,
@@ -554,7 +561,7 @@ test('retain, resolve and release validate manifests and enforce separate permis
   io.dispose()
 })
 
-test('public graph snapshots require a current grant, including when a queued reply is drained', async () => {
+test('public graph snapshots are allowed by default without prompting and respect explicit revocation', async () => {
   const { legacySocialSnapshot } = await import('../src/sandbox/social-snapshot.ts')
   const [me, a, b, muted, hidden] = Array.from({ length: 5 }, (_, i) => String(i).repeat(64))
   const fake = {
@@ -566,7 +573,8 @@ test('public graph snapshots require a current grant, including when a queued re
   }
   const sample = legacySocialSnapshot(fake, me, pk => pk === a ? 'A' : 'B')
   assert.deepEqual([...sample], [1, 0, 2, 0, 1, 1, 65, 0, 1, 66, 0, 1])
-  const perms = { ...DEFAULT_GAME_PERMISSIONS, socialGraph: false }
+  const perms = { ...DEFAULT_GAME_PERMISSIONS }
+  assert.equal(perms.socialGraph, true)
   let reads = 0
   let prompts = 0
   const io = new SandboxHostIo({
@@ -582,28 +590,32 @@ test('public graph snapshots require a current grant, including when a queued re
   }
   await request(new Uint8Array([0]))
   assert.equal(drain().status, IO_STATUS_INVALID)
-  await request()
-  assert.equal(drain().status, IO_STATUS_DENIED)
-  assert.equal(prompts, 1)
-  assert.equal(reads, 0)
-  perms.socialGraph = true
+  // Allowed by default with zero permission prompts.
   assert.equal(permissionMask(perms), IO_PERM_SOCIAL_GRAPH)
   await request()
   assert.deepEqual(drain().payload, sample)
+  assert.equal(prompts, 0)
+  assert.equal(reads, 1)
+  // Revoking before draining drops queued reply.
   await request()
   perms.socialGraph = false
   assert.equal(drain().status, IO_STATUS_DENIED)
+  // Explicitly revoked socialGraph denies immediately without prompting.
+  await request()
+  assert.equal(drain().status, IO_STATUS_DENIED)
+  assert.equal(prompts, 0)
+  assert.equal(reads, 2)
   const store = memoryStorage()
-  setGamePermission('graph', 'socialGraph', true, 'Test', store)
   assert.equal(permissionMask(getGamePermissions('graph', store)), IO_PERM_SOCIAL_GRAPH)
   assert.deepEqual(rememberedPermissions('graph', store, 'alice'), {})
   setGamePermission('graph', 'socialGraph', false, 'Test', store, 'alice')
   assert.deepEqual(rememberedPermissions('graph', store, 'alice'), { socialGraph: false })
+  assert.equal(getGamePermissions('graph', store, 'alice').socialGraph, false)
   assert.deepEqual(rememberedPermissions('other', store, 'alice'), {})
   assert.deepEqual(rememberedPermissions('graph', store, 'bob'), {})
   setGamePermission('graph', 'socialGraph', undefined, 'Test', store, 'alice')
   assert.deepEqual(rememberedPermissions('graph', store, 'alice'), {})
-  assert.equal(getGamePermissions('graph', store).socialGraph, true)
+  assert.equal(getGamePermissions('graph', store, 'alice').socialGraph, true)
   io.dispose()
 })
 

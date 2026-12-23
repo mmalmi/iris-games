@@ -1607,7 +1607,10 @@ fn main() -> Result<()> {
                     smoke,
                     lib.settings.prefs.muted,
                 ) {
-                    Ok(started) => {
+                    Ok(mut started) => {
+                        started
+                            .player
+                            .set_social_graph_account(lib.settings.prefs.account().map(|p| p.npub.as_str()));
                         chat.close();
                         lib.settings.friends.focus(None);
                         text.stop(&window);

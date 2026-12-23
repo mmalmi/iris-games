@@ -245,7 +245,7 @@ test('package-scoped lazy reads work without prompts; permissions default off; a
   const hudText = (await hud.textContent()) ?? ''
   expect(FORBIDDEN_JARGON.test(hudText)).toBe(false)
 
-  // 4. Open Permissions modal -> verify defaults (Game files always on, others OFF, zero jargon).
+  // 4. Open Permissions modal -> verify defaults (Game files always on, Social graph ON, others OFF, zero jargon).
   await page.getByTestId('overlay-permissions').click()
   const permsDialog = page.getByTestId('permissions-dialog')
   await expect(permsDialog).toBeVisible()
@@ -254,6 +254,7 @@ test('package-scoped lazy reads work without prompts; permissions default off; a
   expect(permsText).toContain('Always on')
   expect(FORBIDDEN_JARGON.test(permsText)).toBe(false)
   await expect(page.getByTestId('perm-toggle-networking')).not.toBeChecked()
+  await expect(page.getByTestId('perm-toggle-socialGraph')).toBeChecked()
   await expect(page.getByTestId('perm-toggle-storageRead')).not.toBeChecked()
   await expect(page.getByTestId('perm-toggle-storageWrite')).not.toBeChecked()
 
@@ -353,15 +354,11 @@ test('remembered permissions and extra storage persist across new versions of th
   const { pin, publishUpdate } = await setupLazyGame(page)
   const prompt = page.getByTestId('permission-prompt')
 
-  // Version 1.0.0: remember Social graph and Write extra storage grants.
+  // Version 1.0.0: Social graph is allowed by default without prompting; remember Write extra storage grant.
   await page.goto(pin)
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
 
   await page.keyboard.press('g')
-  await expect(prompt).toBeVisible()
-  await expect(prompt).toContainText('Share your social graph with Lazy Vault?')
-  await page.getByTestId('permission-remember').check()
-  await page.getByTestId('permission-allow').click()
   await expect(prompt).toBeHidden()
 
   await page.keyboard.press('w')
@@ -369,9 +366,10 @@ test('remembered permissions and extra storage persist across new versions of th
   await page.getByTestId('permission-remember').check()
   await page.getByTestId('permission-allow').click()
   await expect(prompt).toBeHidden()
-  // Confirm the v1.0.0 extra-storage write committed to IndexedDB before navigating away.
+  // Confirm social graph is enabled by default and the v1.0.0 extra-storage write committed to IndexedDB.
   await page.keyboard.press('Shift+Tab')
   await page.getByTestId('overlay-permissions').click()
+  await expect(page.getByTestId('perm-toggle-socialGraph')).toBeChecked()
   await expect(page.getByTestId('perm-storage-usage')).toContainText('256 B')
   await page.getByRole('button', { name: 'Close permissions' }).click()
 
@@ -381,7 +379,7 @@ test('remembered permissions and extra storage persist across new versions of th
   await page.goto(pin)
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
 
-  // Triggering both social graph and storage write on v2.0.0 must not re-prompt.
+  // Triggering both social graph and storage write on v2.0.0 must not prompt.
   await page.keyboard.press('g')
   await page.keyboard.press('w')
   await expect(prompt).toBeHidden()
@@ -391,11 +389,18 @@ test('remembered permissions and extra storage persist across new versions of th
   await expect(page.getByTestId('perm-toggle-socialGraph')).toBeChecked()
   await expect(page.getByTestId('perm-toggle-storageWrite')).toBeChecked()
   await expect(page.getByTestId('perm-storage-usage')).toContainText('256 B')
+  // Disabling Social graph in Permissions revokes without prompting on subsequent requests.
+  await page.getByTestId('perm-toggle-socialGraph').click()
+  await expect(page.getByTestId('perm-toggle-socialGraph')).not.toBeChecked()
   await page.getByRole('button', { name: 'Close permissions' }).click()
+  await page.keyboard.press('g')
+  await expect(prompt).toBeHidden()
 
-  // Settings lists a single entry for Lazy Vault (keyed by pkg:<npub>/<name>).
+  // Settings lists a single entry for Lazy Vault (keyed by pkg:<npub>/<name>) with Social graph revoked.
   await page.goto('/#/settings')
-  await expect(page.getByRole('group', { name: 'Permissions for Lazy Vault' })).toHaveCount(1)
+  const lazyGroup = page.getByRole('group', { name: 'Permissions for Lazy Vault' })
+  await expect(lazyGroup).toHaveCount(1)
+  await expect(lazyGroup.getByRole('button', { name: 'Social graph' })).toHaveAttribute('aria-pressed', 'false')
 })
 
 test('compatible forks isolate saves by default, offer unobtrusive copy/share in Saves, and disconnect in Settings', async ({ page }) => {

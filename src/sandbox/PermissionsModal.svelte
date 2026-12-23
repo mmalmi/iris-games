@@ -110,7 +110,11 @@
         </label>
         {#if remembered[kind] !== undefined}
           <button type="button" class="ghost-btn forget" aria-label={`Forget ${copy.label} decision`} onclick={() => onForget(kind)}>
-            {remembered[kind] ? 'Allowed' : 'Denied'} · Ask again
+            {#if kind === 'socialGraph'}
+              {remembered[kind] ? 'Allowed' : 'Disabled'} · Reset to default
+            {:else}
+              {remembered[kind] ? 'Allowed' : 'Denied'} · Ask again
+            {/if}
           </button>
         {/if}
       {/each}
@@ -314,9 +318,13 @@
 
   .switch input {
     opacity: 0;
-    width: 0;
-    height: 0;
     position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    cursor: pointer;
+    z-index: 1;
   }
 
   .slider {

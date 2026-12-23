@@ -137,7 +137,8 @@ Extended draw flags: `256` sky, `512` reflection, `1024` omit fallback draw, `20
 - **Network frames** (`net_in` / `net_out`): `u16 peer_id` (`65535` = broadcast), `u8 kind` (`0` data, `1` join, `2` leave) / `reliable`, `u8 flags` / `channel`, `u16 payload_len` (≤ 65,000), `u16 0`, followed by payload padded to 4 bytes (trailing padding on the final outgoing frame is optional). Read `InputState.role` every step.
 - **Host I/O frames** (`io_out` / `io_in`, ≤ 32 requests/step): 12-byte header `u32 req_id`, `u16 op` (in `io_in`: `status`: `0` ok, `1` not found, `2` denied, `3` invalid, `4` quota, `5` error), `u16 flags` (in `io_in`: echoed `op`), `u32 payload_len` (≤ 240 KiB), payload padded to 4 bytes.
   - Always-allowed ops: `1` load full `lazyAssets` slot (`u32 slot`: `.pak` delivers via `alloc_asset`/`load_asset`; `.png`/`.webp` decodes directly into GPU texture `slot`), `2` read byte range (`u32 slot, offset, len`), `5` query status (`u32 perm_mask, used_kib, quota_kib`), and `13`–`16` World Tree I/O (when `InputState.flags & 32768`).
-  - Permissioned ops (off by default): `3` read content-addressed storage (`[u8;32] hash, [u8;32|33] key, u32 offset, len`; Storage Read), `4` write local extra storage (raw bytes ≤ 240 KiB, 32 MiB/game quota, returns `[u8;32] hash`; Storage Write), `6`–`8` named local storage, `9` social graph, `10` item picker, `11` public Nostr profiles, `12` file upload.
+  - Allowed by default (revocable per game in Permissions, no prompt): `9` social graph, `11` public Nostr profiles.
+  - Permissioned ops (off by default): `3` read content-addressed storage (`[u8;32] hash, [u8;32|33] key, u32 offset, len`; Storage Read), `4` write local extra storage (raw bytes ≤ 240 KiB, 32 MiB/game quota, returns `[u8;32] hash`; Storage Write), `6`–`8` named local storage, `10` item picker, `12` file upload.
 
 ### World Tree I/O (scalable saves > 4 MiB)
 

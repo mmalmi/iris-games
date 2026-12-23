@@ -180,6 +180,8 @@ pub struct Player {
     storage_write_sink: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     permissions: GamePermissions,
     pub social_graph_requested: bool,
+    social_graph_enabled: bool,
+    social_graph_account: Option<String>,
     social_graph: Option<crate::social::GameSocialSnapshot>,
     profiles: profiles::Profiles,
     engine: Option<Runtime>,
@@ -373,6 +375,8 @@ impl Player {
             world_tree: WorldTreeStore::default(),
             storage_write_sink: None,
             social_graph_requested: false,
+            social_graph_enabled: true,
+            social_graph_account: None,
             social_graph: None,
             profiles: profiles::Profiles::default(),
             permissions,
@@ -571,13 +575,27 @@ impl Player {
     }
 
     pub fn social_graph_allowed(&self) -> bool {
-        self.social_graph.is_some()
+        self.social_graph_enabled
+    }
+
+    pub fn set_social_graph_account(&mut self, account: Option<&str>) {
+        let next = account.map(str::to_string);
+        if self.social_graph_account != next {
+            self.social_graph_account = next;
+            self.social_graph = None;
+            self.profiles = profiles::Profiles::default();
+        }
     }
 
     pub fn toggle_social_graph(&mut self, account: Option<&str>) -> bool {
         self.profiles = profiles::Profiles::default();
-        if self.social_graph.take().is_none() {
+        self.social_graph_account = account.map(str::to_string);
+        if self.social_graph_enabled {
+            self.social_graph_enabled = false;
+            self.social_graph = None;
+        } else {
             self.social_graph = crate::social::game_social_snapshot(account);
+            self.social_graph_enabled = self.social_graph.is_some();
         }
         self.social_graph_allowed()
     }
@@ -633,6 +651,8 @@ impl Player {
                 IO_OP_NOSTR_PROFILES => {
                     let (status, data) = if flags != [0, 0] || !(32..=512).contains(&len) || len % 32 != 0 {
                         (IO_STATUS_INVALID, Vec::new())
+                    } else if !self.social_graph_enabled {
+                        (IO_STATUS_DENIED, Vec::new())
                     } else if let Some(snapshot) = &self.social_graph {
                         let keys: Vec<_> = payload.chunks_exact(32)
                             .map(|k| PublicKey::from_byte_array(k.try_into().unwrap())).collect();
@@ -647,7 +667,7 @@ impl Player {
                             (IO_STATUS_NOT_FOUND, Vec::new())
                         }
                     } else {
-                        (IO_STATUS_DENIED, Vec::new())
+                        (IO_STATUS_NOT_FOUND, Vec::new())
                     };
                     push_io_response(&mut responses, cap, req_id, status, op, &data);
                 }
@@ -665,32 +685,40 @@ impl Player {
                         (IO_STATUS_INVALID, &[][..])
                     } else {
                         self.social_graph_requested = true;
-                        match &self.social_graph {
-                            Some(snapshot) => {
-                                let bytes = if len == 0 {
-                                    &snapshot.legacy
-                                } else {
-                                    &snapshot.graph
-                                };
-                                let end = bytes.len().min(offset.saturating_add(PAGE));
-                                if offset >= end {
-                                    (IO_STATUS_INVALID, &[][..])
-                                } else if responses.len() + 12 + (end - offset).next_multiple_of(4)
-                                    > cap
-                                {
-                                    (IO_STATUS_QUOTA, &[][..])
-                                } else {
-                                    (IO_STATUS_OK, &bytes[offset..end])
-                                }
+                        if !self.social_graph_enabled {
+                            (IO_STATUS_DENIED, &[][..])
+                        } else {
+                            if self.social_graph.is_none() {
+                                self.social_graph =
+                                    crate::social::game_social_snapshot(self.social_graph_account.as_deref());
                             }
-                            None => (IO_STATUS_DENIED, &[][..]),
+                            match &self.social_graph {
+                                Some(snapshot) => {
+                                    let bytes = if len == 0 {
+                                        &snapshot.legacy
+                                    } else {
+                                        &snapshot.graph
+                                    };
+                                    let end = bytes.len().min(offset.saturating_add(PAGE));
+                                    if offset >= end {
+                                        (IO_STATUS_INVALID, &[][..])
+                                    } else if responses.len() + 12 + (end - offset).next_multiple_of(4)
+                                        > cap
+                                    {
+                                        (IO_STATUS_QUOTA, &[][..])
+                                    } else {
+                                        (IO_STATUS_OK, &bytes[offset..end])
+                                    }
+                                }
+                                None => (IO_STATUS_NOT_FOUND, &[][..]),
+                            }
                         }
                     };
                     push_io_response(&mut responses, cap, req_id, status, op, data);
                 }
                 IO_OP_STATUS => {
                     let mut body = [0u8; 12];
-                    body[0..4].copy_from_slice(&(self.permissions.mask() | (u32::from(self.social_graph.is_some()) << 3)).to_le_bytes());
+                    body[0..4].copy_from_slice(&(self.permissions.mask() | (u32::from(self.social_graph_enabled) << 3)).to_le_bytes());
                     let used_kib = self.extra_storage_bytes.div_ceil(1024) as u32;
                     body[4..8].copy_from_slice(&used_kib.to_le_bytes());
                     body[8..12].copy_from_slice(&DEFAULT_EXTRA_QUOTA_KIB.to_le_bytes());

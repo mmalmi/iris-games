@@ -47,7 +47,7 @@ export interface GamePermissions {
   networking: boolean
   storageRead: boolean
   storageWrite: boolean
-  socialGraph?: boolean
+  socialGraph: boolean
 }
 
 export interface GamePermissionEntry extends GamePermissions {
@@ -61,6 +61,7 @@ export const DEFAULT_GAME_PERMISSIONS: Readonly<GamePermissions> = Object.freeze
   networking: false,
   storageRead: false,
   storageWrite: false,
+  socialGraph: true,
 })
 
 export interface PermissionCopy {

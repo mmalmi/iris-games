@@ -348,8 +348,7 @@ export class SandboxHostIo {
         if (this.graphPending) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
         this.graphPending = true
         try {
-          const allowed = this.opts.getPermissions().socialGraph || (!offset && await this.opts.requestPermission('socialGraph'))
-          if (epoch !== this.graphEpoch || this.disposed || !allowed || !this.opts.getPermissions().socialGraph)
+          if (epoch !== this.graphEpoch || this.disposed || !this.opts.getPermissions().socialGraph)
             return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
           const snapshot = await this.opts.socialGraph(legacy, offset === 0)
           if (epoch !== this.graphEpoch || !this.opts.getPermissions().socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })

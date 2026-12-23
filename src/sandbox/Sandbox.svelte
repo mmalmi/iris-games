@@ -517,7 +517,9 @@
     legacySnapshot = undefined
   }
   function permissionsNow(): GamePermissions {
-    return permissionViewer === effectiveViewer ? gamePermissions : DEFAULT_GAME_PERMISSIONS
+    return permissionViewer === effectiveViewer
+      ? gamePermissions
+      : { ...DEFAULT_GAME_PERMISSIONS, socialGraph: false }
   }
   function refreshPermissions(viewer: string | null) {
     const changed = permissionViewer !== viewer
@@ -681,7 +683,12 @@
   }
 
   function handleTogglePermission(kind: PermissionKind, allowed: boolean) {
-    grant(kind, allowed, remembered[kind] !== undefined)
+    if (kind === 'socialGraph') {
+      if (allowed === DEFAULT_GAME_PERMISSIONS.socialGraph) forgetPermission(kind)
+      else grant(kind, allowed, true)
+    } else {
+      grant(kind, allowed, remembered[kind] !== undefined)
+    }
     if (kind === 'networking' && !allowed && (net || netRole !== ROLE_SOLO || netStatus === 'connecting')) {
       playSoloInstead()
     }
@@ -715,6 +722,7 @@
   }
 
   function requestGamePermission(kind: PermissionKind): Promise<boolean> {
+    if (kind === 'socialGraph') return Promise.resolve(permissionsNow().socialGraph)
     if (permissionsNow()[kind]) return Promise.resolve(true)
     if (denied(kind)) return Promise.resolve(false)
     return new Promise((resolve) => {
