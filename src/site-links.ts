@@ -1,4 +1,5 @@
 export const IRIS_GIT_OWNER = 'npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm'
+export const IRIS_GAMES_REPO_URL = `https://git.iris.to/#/${IRIS_GIT_OWNER}/iris-games`
 export const HAPS_GUIDE = 'https://appstore.iris.to/publish/#browser-games'
 export const NATIVE_DESKTOP_APP_URL =
   'https://appstore.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-games'

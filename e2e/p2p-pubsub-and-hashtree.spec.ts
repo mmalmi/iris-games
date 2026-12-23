@@ -206,6 +206,15 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
     await expect(page.locator('main')).toContainText(/1 block shared/i)
 
     await expect(page.locator('main')).toContainText('of 1 GiB used')
+    const sourceLink = page.getByTestId('settings-source-link')
+    await expect(sourceLink).toBeVisible()
+    await expect(sourceLink).toHaveAttribute(
+      'href',
+      'https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games',
+    )
+    const noticesLink = page.getByTestId('settings-notices-link')
+    await expect(noticesLink).toBeVisible()
+    await expect(noticesLink).toHaveAttribute('href', '/THIRD_PARTY.txt')
 
     // Verify narrow mobile viewport has zero horizontal overflow in Settings.
     await page.setViewportSize({ width: 375, height: 740 })

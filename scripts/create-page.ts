@@ -2,10 +2,10 @@ import { readFileSync } from 'node:fs'
 import { examplePrompt, gameFeatures } from '../src/create-intro.ts'
 import { CREATE_DESCRIPTION } from '../src/seo.ts'
 import { PUBLISHED_GAME_CHECK } from '../src/game-source.ts'
-import { HAPS_GUIDE, IRIS_GIT_OWNER } from '../src/site-links.ts'
+import { HAPS_GUIDE, IRIS_GAMES_REPO_URL } from '../src/site-links.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
-export const IRIS_GAMES_REPO = `https://git.iris.to/#/${IRIS_GIT_OWNER}/iris-games`
+export const IRIS_GAMES_REPO = IRIS_GAMES_REPO_URL
 export const CREATE_URL = `${GAMES_ORIGIN}/create`
 export const OG_IMAGE_URL = `${GAMES_ORIGIN}/og-image.png`
 export const OG_IMAGE_ALT = 'Iris Games — Play, hang out, and stream games with friends in your browser'

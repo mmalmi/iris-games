@@ -8,7 +8,12 @@
   import Publisher from './Publisher.svelte'
   import StableLabel from './StableLabel.svelte'
   import { gameLibrary, listingHref as buildListingHref, profileHref } from './entries'
-  import { NATIVE_ANDROID_APP_URL, NATIVE_DESKTOP_APP_URL } from './site-links'
+  import {
+    IRIS_GAMES_REPO_URL,
+    NATIVE_ANDROID_APP_URL,
+    NATIVE_DESKTOP_APP_URL,
+    appAssetPath,
+  } from './site-links'
   import { publisherDirectory, relationshipFor } from './publisher-directory'
   import { STORE_SORT_OPTIONS, type StoreGame, type StoreSort } from './store-catalog'
   import {
@@ -1448,6 +1453,38 @@
           <div class="native-links">
             <a class="ghost-btn" href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">Desktop app on Iris App Store</a>
             <a class="ghost-btn" href={NATIVE_ANDROID_APP_URL} target="_blank" rel="noreferrer">Android app on Zapstore</a>
+          </div>
+        </div>
+      </SettingsGroupItem>
+    </SettingsGroup>
+
+    <SettingsGroup title="About">
+      <SettingsGroupItem isLast={true}>
+        <div class="row stack-mobile">
+          <div class="row-copy">
+            <strong>Iris Games</strong>
+            <span class="sub">Open-source game store and browser sandbox.</span>
+          </div>
+          <div class="native-links">
+            <a
+              class="ghost-btn"
+              href={IRIS_GAMES_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="settings-source-link"
+            >
+              Source code
+              <Icon name="external" size={14} />
+            </a>
+            <a
+              class="ghost-btn"
+              href={appAssetPath('THIRD_PARTY.txt')}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="settings-notices-link"
+            >
+              Third-party notices
+            </a>
           </div>
         </div>
       </SettingsGroupItem>
