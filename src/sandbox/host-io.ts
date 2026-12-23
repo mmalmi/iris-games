@@ -126,7 +126,7 @@ function statusPayload(perms: GamePermissions, usedBytes: number, quotaBytes: nu
 /**
  * Host-side dispatcher for zero-import wasm-v1 io_out / io_in requests:
  * - Package-scoped lazy reads (`IO_OP_PKG_LOAD`, `IO_OP_PKG_READ`) are always allowed.
- * - External content-addressed reads (`IO_OP_STORAGE_READ`) require `storageRead`.
+ * - External content-addressed reads (`IO_OP_STORAGE_READ`) are allowed by default (revocable via `storageRead`, no prompt).
  * - Quota-limited local writes (`IO_OP_STORAGE_WRITE`) require `storageWrite`.
  */
 export class SandboxHostIo {
@@ -510,7 +510,7 @@ export class SandboxHostIo {
       this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
       return
     }
-    const allowed = this.uploadedHashes.has(hexKey32(hash, 0)) || await this.ensurePermission('storageRead')
+    const allowed = this.uploadedHashes.has(hexKey32(hash, 0)) || this.opts.getPermissions().storageRead
     if (this.disposed) return
     if (!allowed) {
       this.enqueue({ reqId: req.reqId, status: IO_STATUS_DENIED, op: req.op })
@@ -605,7 +605,8 @@ export class SandboxHostIo {
       return
     }
     const read = op === IO_OP_RESOLVE
-    if (!(await this.ensurePermission(read ? 'storageRead' : 'storageWrite'))) {
+    const allowed = read ? this.opts.getPermissions().storageRead : await this.ensurePermission('storageWrite')
+    if (!allowed) {
       this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
       return
     }

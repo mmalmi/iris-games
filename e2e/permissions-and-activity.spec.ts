@@ -100,6 +100,17 @@ function buildIoTestWasm(): Uint8Array {
       0x20, 2, ...i32Const(4), ...i32Store(20), // readLen = 4
       0x20, 2, ...i32Const(24), 0x6a, 0x21, 2,
     0x0b,
+    // On frame 2: emit IO_OP_STORAGE_READ (reqId=4, op=3, len=72) to verify external storage reads do not prompt.
+    0x20, 1, ...i32Const(2), 0x46,
+    0x04, 0x40,
+      0x20, 2, ...i32Const(4), ...i32Store(0), // reqId = 4
+      0x20, 2, ...i32Const(3), ...i32Store(4), // op = 3 (IO_OP_STORAGE_READ), flags = 0
+      0x20, 2, ...i32Const(72), ...i32Store(8), // len = 72
+      0x20, 2, ...i32Const(0x12345678), ...i32Store(12), // hash[0..4]
+      0x20, 2, ...i32Const(0), ...i32Store(76), // offset = 0
+      0x20, 2, ...i32Const(4), ...i32Store(80), // readLen = 4
+      0x20, 2, ...i32Const(84), 0x6a, 0x21, 2,
+    0x0b,
     // If KeyW pressed (mem[280] & 1): append IO_OP_STORAGE_WRITE (256 bytes)
     ...i32Const(280), ...i32Load(0), ...i32Const(1), 0x71,
     0x04, 0x40,
@@ -245,7 +256,7 @@ test('package-scoped lazy reads work without prompts; permissions default off; a
   const hudText = (await hud.textContent()) ?? ''
   expect(FORBIDDEN_JARGON.test(hudText)).toBe(false)
 
-  // 4. Open Permissions modal -> verify defaults (Game files always on, Social graph ON, others OFF, zero jargon).
+  // 4. Open Permissions modal -> verify defaults (Game files always on, Social graph + Read external storage ON, others OFF, zero jargon).
   await page.getByTestId('overlay-permissions').click()
   const permsDialog = page.getByTestId('permissions-dialog')
   await expect(permsDialog).toBeVisible()
@@ -255,7 +266,7 @@ test('package-scoped lazy reads work without prompts; permissions default off; a
   expect(FORBIDDEN_JARGON.test(permsText)).toBe(false)
   await expect(page.getByTestId('perm-toggle-networking')).not.toBeChecked()
   await expect(page.getByTestId('perm-toggle-socialGraph')).toBeChecked()
-  await expect(page.getByTestId('perm-toggle-storageRead')).not.toBeChecked()
+  await expect(page.getByTestId('perm-toggle-storageRead')).toBeChecked()
   await expect(page.getByTestId('perm-toggle-storageWrite')).not.toBeChecked()
 
   // Close Permissions -> returns directly to active game.
@@ -387,20 +398,24 @@ test('remembered permissions and extra storage persist across new versions of th
   await page.keyboard.press('Shift+Tab')
   await page.getByTestId('overlay-permissions').click()
   await expect(page.getByTestId('perm-toggle-socialGraph')).toBeChecked()
+  await expect(page.getByTestId('perm-toggle-storageRead')).toBeChecked()
   await expect(page.getByTestId('perm-toggle-storageWrite')).toBeChecked()
   await expect(page.getByTestId('perm-storage-usage')).toContainText('256 B')
-  // Disabling Social graph in Permissions revokes without prompting on subsequent requests.
+  // Disabling Social graph and Read external storage in Permissions revokes without prompting on subsequent requests.
   await page.getByTestId('perm-toggle-socialGraph').click()
   await expect(page.getByTestId('perm-toggle-socialGraph')).not.toBeChecked()
+  await page.getByTestId('perm-toggle-storageRead').click()
+  await expect(page.getByTestId('perm-toggle-storageRead')).not.toBeChecked()
   await page.getByRole('button', { name: 'Close permissions' }).click()
   await page.keyboard.press('g')
   await expect(prompt).toBeHidden()
 
-  // Settings lists a single entry for Lazy Vault (keyed by pkg:<npub>/<name>) with Social graph revoked.
+  // Settings lists a single entry for Lazy Vault (keyed by pkg:<npub>/<name>) with Social graph and Read storage revoked.
   await page.goto('/#/settings')
   const lazyGroup = page.getByRole('group', { name: 'Permissions for Lazy Vault' })
   await expect(lazyGroup).toHaveCount(1)
   await expect(lazyGroup.getByRole('button', { name: 'Social graph' })).toHaveAttribute('aria-pressed', 'false')
+  await expect(lazyGroup.getByRole('button', { name: 'Read storage' })).toHaveAttribute('aria-pressed', 'false')
 })
 
 test('compatible forks isolate saves by default, offer unobtrusive copy/share in Saves, and disconnect in Settings', async ({ page }) => {

@@ -59,11 +59,21 @@ pub const INPUT_SKIP_RENDER: u32 = 1 << 8;
 const INPUT_HUD_CLIP: u32 = 1 << 12;
 const INPUT_TEXT_INPUT: u32 = 1 << 13;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct GamePermissions {
     pub networking: bool,
     pub storage_read: bool,
     pub storage_write: bool,
+}
+
+impl Default for GamePermissions {
+    fn default() -> Self {
+        Self {
+            networking: false,
+            storage_read: true,
+            storage_write: false,
+        }
+    }
 }
 
 impl GamePermissions {

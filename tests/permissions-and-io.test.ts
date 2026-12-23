@@ -214,21 +214,24 @@ test('readHapsManifest keeps lazyAssets unloaded at launch and supports package-
   assert.equal(new TextDecoder().decode(await prepared.sandbox.lazyAssets!.get('assets/level1.pak')!.read()), new TextDecoder().decode(lazyBytes))
 })
 
-test('permissions default disabled except socialGraph, persist per game, and use zero protocol jargon in copy', () => {
+test('permissions default disabled except socialGraph and storageRead, persist per game, and use zero protocol jargon in copy', () => {
   const storage = memoryStorage()
   assert.deepEqual(getGamePermissions('game-a', storage), DEFAULT_GAME_PERMISSIONS)
   assert.equal(DEFAULT_GAME_PERMISSIONS.socialGraph, true)
-  assert.equal(permissionMask(getGamePermissions('game-a', storage)), IO_PERM_SOCIAL_GRAPH)
+  assert.equal(DEFAULT_GAME_PERMISSIONS.storageRead, true)
+  assert.equal(
+    permissionMask(getGamePermissions('game-a', storage)),
+    IO_PERM_STORAGE_READ | IO_PERM_SOCIAL_GRAPH,
+  )
 
   const updated = setGamePermission('game-a', 'storageWrite', true, 'Space Craft', storage)
   assert.equal(updated.networking, false)
-  assert.equal(updated.storageRead, false)
+  assert.equal(updated.storageRead, true)
   assert.equal(updated.storageWrite, true)
   assert.equal(updated.socialGraph, true)
-  assert.equal(permissionMask(updated), IO_PERM_STORAGE_WRITE | IO_PERM_SOCIAL_GRAPH)
+  assert.equal(permissionMask(updated), IO_PERM_STORAGE_READ | IO_PERM_STORAGE_WRITE | IO_PERM_SOCIAL_GRAPH)
 
   setGamePermission('game-a', 'networking', true, 'Space Craft', storage)
-  setGamePermission('game-a', 'storageRead', true, 'Space Craft', storage)
   assert.equal(
     permissionMask(getGamePermissions('game-a', storage)),
     IO_PERM_NETWORKING | IO_PERM_STORAGE_READ | IO_PERM_STORAGE_WRITE | IO_PERM_SOCIAL_GRAPH,
@@ -237,6 +240,11 @@ test('permissions default disabled except socialGraph, persist per game, and use
   assert.equal(
     permissionMask(getGamePermissions('game-a', storage)),
     IO_PERM_NETWORKING | IO_PERM_STORAGE_READ | IO_PERM_STORAGE_WRITE,
+  )
+  setGamePermission('game-a', 'storageRead', false, 'Space Craft', storage)
+  assert.equal(
+    permissionMask(getGamePermissions('game-a', storage)),
+    IO_PERM_NETWORKING | IO_PERM_STORAGE_WRITE,
   )
   assert.equal(listGamePermissions(storage).length, 1)
   removeGamePermissions('game-a', storage)
@@ -287,8 +295,8 @@ test('MemoryGameExtraStorage enforces per-game quota, deduplicates, and clears c
   assert.equal((await store.usage('game-2')).usedBytes, 900)
 })
 
-test('SandboxHostIo allows package-scoped lazy reads without prompting and gates storage read/write with quota', async () => {
-  const perms = { socialGraph: false, networking: false, storageRead: false, storageWrite: false }
+test('SandboxHostIo allows package-scoped lazy reads and external storage reads without prompting and gates storage write with quota', async () => {
+  const perms = { socialGraph: false, networking: false, storageRead: true, storageWrite: false }
   const prompted: string[] = []
   const delivered: Array<{ slot: number; bytes: Uint8Array; path?: string }> = []
   const lazyPayload = new TextEncoder().encode('LAZY-LEVEL-BYTES-0123456789')
@@ -409,22 +417,25 @@ test('SandboxHostIo allows package-scoped lazy reads without prompting and gates
   await flush()
   assert.equal(decodeIoIn(io.drainIoIn(4096)!)[0].status, IO_STATUS_QUOTA)
 
-  // 5. External storage read requires permission, then reads verified remote blob.
-  allowPrompt = false
+  // 5. External storage read is allowed by default with zero prompts and respects explicit revocation without prompting.
+  const promptsBeforeRead = prompted.length
   const readReq = new Uint8Array(72)
   readReq.set(remoteHash, 0)
   new DataView(readReq.buffer).setUint32(64, 7, true) // offset
   new DataView(readReq.buffer).setUint32(68, 6, true) // len -> "SHARED"
   io.handleIoOut(encodeIoRequest(7, IO_OP_STORAGE_READ, readReq))
   await flush()
-  assert.equal(decodeIoIn(io.drainIoIn(4096)!)[0].status, IO_STATUS_DENIED)
-
-  allowPrompt = true
-  io.handleIoOut(encodeIoRequest(8, IO_OP_STORAGE_READ, readReq))
-  await flush()
   const rRes = decodeIoIn(io.drainIoIn(4096)!)[0]
   assert.equal(rRes.status, IO_STATUS_OK)
   assert.equal(new TextDecoder().decode(rRes.payload), 'SHARED')
+  assert.equal(prompted.length, promptsBeforeRead)
+
+  perms.storageRead = false
+  io.handleIoOut(encodeIoRequest(8, IO_OP_STORAGE_READ, readReq))
+  await flush()
+  assert.equal(decodeIoIn(io.drainIoIn(4096)!)[0].status, IO_STATUS_DENIED)
+  assert.equal(prompted.length, promptsBeforeRead)
+  perms.storageRead = true
 
   // 6. Status op reports granted permission mask.
   io.handleIoOut(encodeIoRequest(9, IO_OP_STATUS))
@@ -549,6 +560,9 @@ test('retain, resolve and release validate manifests and enforce separate permis
     assert.equal((await run(6, bad)).status, IO_STATUS_INVALID)
   }
   assert.equal((await run(6, payload)).status, IO_STATUS_OK)
+  // Resolve is allowed by default via storageRead and respects explicit revocation.
+  assert.deepEqual((await run(8, name)).payload, hash)
+  permissions.storageRead = false
   assert.equal((await run(8, name)).status, IO_STATUS_DENIED)
   permissions.storageRead = true
   assert.deepEqual((await run(8, name)).payload, hash)
@@ -591,7 +605,7 @@ test('public graph snapshots are allowed by default without prompting and respec
   await request(new Uint8Array([0]))
   assert.equal(drain().status, IO_STATUS_INVALID)
   // Allowed by default with zero permission prompts.
-  assert.equal(permissionMask(perms), IO_PERM_SOCIAL_GRAPH)
+  assert.equal(permissionMask(perms), IO_PERM_STORAGE_READ | IO_PERM_SOCIAL_GRAPH)
   await request()
   assert.deepEqual(drain().payload, sample)
   assert.equal(prompts, 0)
@@ -606,7 +620,7 @@ test('public graph snapshots are allowed by default without prompting and respec
   assert.equal(prompts, 0)
   assert.equal(reads, 2)
   const store = memoryStorage()
-  assert.equal(permissionMask(getGamePermissions('graph', store)), IO_PERM_SOCIAL_GRAPH)
+  assert.equal(permissionMask(getGamePermissions('graph', store)), IO_PERM_STORAGE_READ | IO_PERM_SOCIAL_GRAPH)
   assert.deepEqual(rememberedPermissions('graph', store, 'alice'), {})
   setGamePermission('graph', 'socialGraph', false, 'Test', store, 'alice')
   assert.deepEqual(rememberedPermissions('graph', store, 'alice'), { socialGraph: false })
@@ -868,7 +882,7 @@ test('generic file upload op validates accept filters, requires fresh input, and
   assert.equal(permRequests, 0)
   assert.deepEqual(readRes.payload, sample.subarray(512, 1536))
 
-  // An unrelated external hash still requires explicit storageRead permission.
+  // When storageRead is explicitly revoked, an unrelated external hash is denied immediately with zero prompts.
   const otherReq = new Uint8Array(72)
   otherReq.fill(0xab, 0, 32)
   new DataView(otherReq.buffer).setUint32(64, 0, true)
@@ -877,7 +891,7 @@ test('generic file upload op validates accept filters, requires fresh input, and
   await flush()
   const otherRes = decodeIoIn(io.drainIoIn(8192)!)[0]
   assert.equal(otherRes.status, IO_STATUS_DENIED)
-  assert.equal(permRequests, 1)
+  assert.equal(permRequests, 0)
   io.dispose()
 })
 

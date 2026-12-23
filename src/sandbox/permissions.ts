@@ -59,7 +59,7 @@ export interface GamePermissionEntry extends GamePermissions {
 
 export const DEFAULT_GAME_PERMISSIONS: Readonly<GamePermissions> = Object.freeze({
   networking: false,
-  storageRead: false,
+  storageRead: true,
   storageWrite: false,
   socialGraph: true,
 })

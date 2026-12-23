@@ -683,8 +683,8 @@
   }
 
   function handleTogglePermission(kind: PermissionKind, allowed: boolean) {
-    if (kind === 'socialGraph') {
-      if (allowed === DEFAULT_GAME_PERMISSIONS.socialGraph) forgetPermission(kind)
+    if (DEFAULT_GAME_PERMISSIONS[kind]) {
+      if (allowed === DEFAULT_GAME_PERMISSIONS[kind]) forgetPermission(kind)
       else grant(kind, allowed, true)
     } else {
       grant(kind, allowed, remembered[kind] !== undefined)
@@ -722,7 +722,7 @@
   }
 
   function requestGamePermission(kind: PermissionKind): Promise<boolean> {
-    if (kind === 'socialGraph') return Promise.resolve(permissionsNow().socialGraph)
+    if (DEFAULT_GAME_PERMISSIONS[kind]) return Promise.resolve(permissionsNow()[kind])
     if (permissionsNow()[kind]) return Promise.resolve(true)
     if (denied(kind)) return Promise.resolve(false)
     return new Promise((resolve) => {

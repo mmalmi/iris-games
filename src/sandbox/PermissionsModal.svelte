@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from '../Icon.svelte'
   import {
+    DEFAULT_GAME_PERMISSIONS,
     PACKAGE_STORAGE_COPY,
     PERMISSION_COPY,
     type GamePermissions,
@@ -110,7 +111,7 @@
         </label>
         {#if remembered[kind] !== undefined}
           <button type="button" class="ghost-btn forget" aria-label={`Forget ${copy.label} decision`} onclick={() => onForget(kind)}>
-            {#if kind === 'socialGraph'}
+            {#if DEFAULT_GAME_PERMISSIONS[kind]}
               {remembered[kind] ? 'Allowed' : 'Disabled'} · Reset to default
             {:else}
               {remembered[kind] ? 'Allowed' : 'Denied'} · Ask again
