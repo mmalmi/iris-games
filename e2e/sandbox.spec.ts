@@ -452,6 +452,31 @@ test('save imports must fit both limits and be accepted before replacing a game'
   await expect(canvas).toHaveAttribute('data-state', 'ready')
 })
 
+test('a stopped game offers a refresh that starts it again', async ({ page }) => {
+  await page.addInitScript(() => {
+    const Native = window.Worker
+    window.Worker = class extends Native {
+      constructor(...args: ConstructorParameters<typeof Worker>) {
+        super(...args)
+        Object.assign(window, { stopGame: (message: string) => this.dispatchEvent(new MessageEvent('message', { data: { type: 'error', message } })) })
+      }
+    }
+  })
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await page.evaluate(() => (window as unknown as { stopGame(message: string): void }).stopGame('Out of breath.'))
+  const alert = page.getByRole('alert')
+  await expect(alert).toContainText('Game stopped')
+  await expect(alert).toContainText('Out of breath.')
+  await expect(alert.getByRole('link', { name: 'Back to Games', exact: true })).toBeVisible()
+  await page.screenshot({ path: test.info().outputPath('stopped.png') })
+  await alert.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await expect(alert).toBeHidden()
+})
+
 test('rejected local save offers download backup and start fresh recovery', async ({ page }) => {
   // Game writes 4-byte saves, while load_save requires >= 8 bytes (simulates an incompatible older save).
   const { pin } = await setupHapsSandbox([page], undefined, false, false, 8)

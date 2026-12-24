@@ -63,6 +63,7 @@ const post = self.postMessage.bind(self) as (message: unknown, transfer?: Transf
 let exportsObj: GameExports | undefined
 let headerBase = 0
 const MAX_STEP_CREDIT_MS = 2500 // ms burst allowance for world/level generation on mobile
+const MIN_STEP_EARN_MS = 16
 let credit = MAX_STEP_CREDIT_MS
 let cachedMemBuf: ArrayBuffer | undefined
 let cachedMemView: DataView | undefined
@@ -182,7 +183,9 @@ function handleStep(req: StepRequest) {
     }
   }
   const dt = Math.max(0, Math.min(100, Number.isFinite(req.dtMs) ? req.dtMs : 16.67))
-  credit = Math.min(MAX_STEP_CREDIT_MS, credit + 16)
+  // A step earns the time it covers. On a slow device frames are longer and each one holds more work, so a
+  // fixed sum per step would stop games that keep up. `dt` is capped, so a pause earns next to nothing.
+  credit = Math.min(MAX_STEP_CREDIT_MS, credit + Math.max(MIN_STEP_EARN_MS, dt))
 
   let { view, bytes } = memView()
   let header = readHeader(view, headerBase)
@@ -208,7 +211,7 @@ function handleStep(req: StepRequest) {
   let stepFlags = exportsObj.step(dt) | 0
   const stepMs = performance.now() - t0
   credit -= stepMs
-  if (credit < 0) throw Error('Game exceeded CPU time budget')
+  if (credit < 0) throw Error('This game needs more speed than this device has right now.')
 
   // Check the original input packet, never the game's writable copy. A held
   // button or a standing request must not reopen a dismissed dialog.

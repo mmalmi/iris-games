@@ -6088,7 +6088,10 @@
             {/if}
           </div>
         {:else}
-          <a class="primary" href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>
+          <div class="row">
+            <button class="primary" onclick={() => location.reload()}>Refresh</button>
+            <a class="secondary" href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>
+          </div>
           {#if gamePageHref}
             <div class="card-links">
               <a href={gamePageHref}>Game page</a>
@@ -6128,6 +6131,8 @@
                 onclick={() => pendingWorldTarget && void joinWorldNow(pendingWorldTarget)}
                 >Try again</button
               >
+            {:else}
+              <button class="secondary" onclick={() => location.reload()}>Refresh</button>
             {/if}
             <button
               class={bundle.spec.multiplayer || retryJoinTarget || pendingWorldTarget ? 'secondary' : 'primary'}
