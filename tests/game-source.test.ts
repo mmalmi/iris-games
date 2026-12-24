@@ -3,9 +3,9 @@ import { test } from 'node:test'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { npubEncode } from 'nostr-tools/nip19'
 import {
-  buildRemixPrompt,
   parseHapsSource,
   parseSourceRepoUrl,
+  preferredSourceUrl,
   sourceLinks,
 } from '../src/game-source.ts'
 import { selectGames } from '../src/haps-listing.ts'
@@ -62,38 +62,15 @@ test('parseHapsSource and sourceLinks handle htree and standard Git commits', ()
   assert.equal(parseHapsSource({ git: 'file:///tmp/repo', rev }), undefined)
 })
 
-test('buildRemixPrompt includes direct Git source when available and never links appstore.iris.to', () => {
-  const pk = getPublicKey(generateSecretKey())
-  const npub = npubEncode(pk)
+test('preferredSourceUrl links Iris Git first and ignores unsafe repos', () => {
+  const npub = npubEncode(getPublicKey(generateSecretKey()))
+  const irisGit = `https://git.iris.to/#/${npub}/star-catch`
+  const other = 'https://codeberg.org/alice/star-catch'
 
-  const withoutSource = buildRemixPrompt({
-    title: 'Star Catch',
-    listingUrl: `https://games.iris.to/${npub}/star-catch`,
-  })
-  assert.ok(withoutSource.includes('https://games.iris.to/create.md'))
-  assert.ok(withoutSource.includes(`https://games.iris.to/${npub}/star-catch`))
-  assert.equal(withoutSource.includes('appstore.iris.to'), false)
-  assert.ok(withoutSource.includes('only if I ask'))
-  assert.ok(withoutSource.endsWith('Changes I want: '))
-
-  const rev = 'b'.repeat(40)
-  const withSource = buildRemixPrompt({
-    title: 'Star "Catch"',
-    listingUrl: `https://games.iris.to/${npub}/star-catch`,
-    source: { git: `htree://${npub}/star-catch`, rev },
-  })
-  assert.ok(withSource.includes(`"Star 'Catch'"`))
-  assert.ok(withSource.includes(`https://git.iris.to/#/${npub}/star-catch`))
-  assert.ok(withSource.includes(`htree://${npub}/star-catch`))
-  assert.ok(withSource.includes(`commit ${rev.slice(0, 12)}`))
-  for (const prompt of [withSource, withoutSource]) {
-    assert.ok(prompt.includes('https://games.iris.to/<npub>/<name>'))
-    assert.match(prompt, /fresh browser profile.*press Play.*input/i)
-    assert.match(prompt, /report the blocker/i)
-    assert.match(prompt, /#\/nhash.*when requested.*debugging/i)
-    assert.match(prompt, /never use it as a fallback or as proof of publication/i)
-  }
-  assert.equal(withSource.includes('appstore.iris.to'), false)
+  assert.equal(preferredSourceUrl(other, `htree://${npub}/star-catch`), irisGit)
+  assert.equal(preferredSourceUrl(undefined, other), other)
+  assert.equal(preferredSourceUrl('javascript:alert(1)', undefined), '')
+  assert.equal(preferredSourceUrl(), '')
 })
 
 test('selectGames reads validated repository tags and ignores unsafe ones', () => {

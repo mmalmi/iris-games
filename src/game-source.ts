@@ -129,54 +129,22 @@ export function sourceLinks(source: { git: string; rev?: string }): SourceLinks 
   return { repo: git, commit }
 }
 
-function cleanPromptTitle(value: string): string {
-  return value
-    .replace(/[\p{Cc}\p{Bidi_Control}]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .replaceAll('"', "'")
-    .trim()
-    .slice(0, 100)
+/** Pick the web URL for a game's declared source, preferring Iris Git over other hosts. */
+export function preferredSourceUrl(...repos: (string | undefined)[]): string {
+  const urls = repos.flatMap((git) => (git ? (sourceLinks({ git }).repo ?? []) : []))
+  return urls.find((url) => url.startsWith('https://git.iris.to/')) ?? urls[0] ?? ''
 }
 
 export const PINNED_BUILD_GUIDANCE =
   'Share a `#/nhash` link when requested or when an exact build matters (e.g. debugging), labeled as a pinned build. ' +
   'Never use it as a fallback or as proof of publication.'
 
+export const PUBLISH_SOURCE_GUIDANCE =
+  'When you publish a game, also push its source to a public Iris Git repo and add the `repository` tag to its listing, unless the creator wants the source private. ' +
+  'Check the files and Git history for secrets and personal data first.'
+
 export const PUBLISHED_GAME_CHECK =
   'After publishing, open `https://games.iris.to/<npub>/<name>` in a fresh browser profile, check the version, press Play, and verify real input changes gameplay (a relay ack or listing alone is not enough). ' +
   'Share that game page first with version, input, and result; never substitute `/play`. ' +
   'If verification fails, fix and retest or report the blocker without a release link. ' +
   PINNED_BUILD_GUIDANCE
-
-/** Build a ready-to-paste coding agent prompt for remixing a published Iris game. */
-export function buildRemixPrompt(options: {
-  title: string
-  listingUrl: string
-  createGuideUrl?: string
-  source?: { git: string; rev?: string }
-}): string {
-  const title = cleanPromptTitle(options.title) || 'this game'
-  const guide = options.createGuideUrl || 'https://games.iris.to/create.md'
-  const listing = options.listingUrl.trim()
-  const parsedGit = options.source?.git ? parseSourceRepoUrl(options.source.git) : undefined
-  const rev =
-    options.source?.rev && GIT_REV_PATTERN.test(options.source.rev.trim())
-      ? options.source.rev.trim().toLowerCase()
-      : undefined
-
-  let start = `Use ${guide} to remix "${title}" (${listing}) into a new wasm-v1 game for Iris Games. `
-  if (parsedGit) {
-    const links = sourceLinks({ git: parsedGit, rev })
-    const repoRef =
-      links.repo && links.repo !== parsedGit
-        ? `${links.repo} (${parsedGit}${rev ? `, commit ${rev.slice(0, 12)}` : ''})`
-        : `${parsedGit}${rev ? ` (commit ${rev.slice(0, 12)})` : ''}`
-    start += `Start from its source repository ${repoRef}. `
-  }
-
-  return (
-    start +
-    `Test keyboard and touch controls locally, and publish or share source only if I ask. ` +
-    `${PUBLISHED_GAME_CHECK} Changes I want: `
-  )
-}

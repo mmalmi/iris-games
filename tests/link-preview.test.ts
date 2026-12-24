@@ -351,6 +351,8 @@ test('resolveLinkPreview produces agent-readable Markdown and noscript metadata 
   assert.ok(htmlMeta.noscriptHtml?.includes(`https://git.iris.to/#/${npub}/aurora-star`))
   assert.equal(htmlMeta.noscriptHtml?.includes('appstore.iris.to'), false)
   assert.ok(htmlMeta.noscriptHtml?.includes('https://games.iris.to/create.md'))
+  assert.ok(htmlMeta.noscriptHtml?.includes('point your AI agent at this page'))
+  assert.match(htmlMeta.markdownBody ?? '', /Ask which changes the user wants[\s\S]*Publish only when asked[\s\S]*`repository` tag/)
   assert.ok(htmlMeta.markdownBody?.includes('# Aurora <Star>'))
   assert.ok(htmlMeta.markdownBody?.includes(`Source repository: https://git.iris.to/#/${npub}/aurora-star (\`${repo}\`)`))
   assert.equal(htmlMeta.markdownBody?.includes('appstore.iris.to'), false)

@@ -182,6 +182,8 @@ test('the guide ships the Star Catch starter and keeps publishing opt-in', () =>
   const { agentPrompt } = createGuideData()
   assert.match(agentPrompt, /https:\/\/games.iris.to\/create.md/)
   assert.match(agentPrompt, /only if I ask/i)
+  assert.match(agentPrompt, /push its source to a public Iris Git repo and add the `repository` tag.*unless the creator wants the source private/)
+  assert.match(guide, /\["repository", "htree:\/\/<npub>\/my-game"\]/)
   assert.match(agentPrompt, /Gate each release.*performance test/)
   assert.match(guide, /performance test part of the release gate/)
 })

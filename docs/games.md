@@ -53,6 +53,7 @@ Keep store metadata and artwork outside `stage/` (`stage/` holds only `game.json
 
 - `icon` — optional square/portrait card cover (`512×512` recommended; web falls back to the first `image`).
 - `images` (up to 8 ordered `image` tags) — the **first `image`** is the web hero banner, link preview, card fallback, and **native desktop/Android cover** (native ignores `icon`). Use a 16:9 screenshot (e.g. `1280×720`) first, followed by gallery shots.
+- `repository`: the game's public source repo. It adds the **Source code** link to the game page ([push the source first](#publish-source-on-iris-git)).
 - `name` (≤ 120 chars), `summary` (≤ 200 chars; defaults to `haps.toml` `description`), `description` (Markdown, ≤ 4096 chars).
 
 Keep each PNG or WebP ≤ 2 MiB and ≤ 2048×2048 px. Use Hashtree artwork by default: with Haps ≥ 0.1.43, run `haps upload-artwork listings/media/icon.png` (and each screenshot), omit `url` in the listing source, and verify each `htree://nhash1…` tag before signing (anyone with the address can view the image; use a single immutable image object with no paths or server hints). Existing `https://cdn.iris.to/<sha256>.png` / `.webp` URLs also work.
@@ -66,6 +67,7 @@ Keep each PNG or WebP ≤ 2 MiB and ≤ 2048×2048 px. Use Hashtree artwork by d
   "name": "My Game",
   "summary": "Short one-line pitch for store cards.",
   "description": "Full **Markdown** description for the game page.",
+  "repository": "htree://<npub>/my-game",
   "icon": { "file": "media/icon.png" },
   "images": [{ "file": "media/hero.png" }]
 }
@@ -73,9 +75,11 @@ Keep each PNG or WebP ≤ 2 MiB and ≤ 2048×2048 px. Use Hashtree artwork by d
 
 Follow [Update listing text and artwork](https://appstore.iris.to/publish/#update-listing-text-and-artwork-for-an-existing-release) to publish listing updates; later Haps releases carry those tags forward.
 
-### Share source on Iris Git (optional)
+### Publish source on Iris Git
 
-Review Git author details and commit your source files, then push to a public [Iris Git](https://git.iris.to/agents.html) repo (`my-game` = repo name):
+Publish the source together with the game, so players and their agents can make their own versions. Skip this only if the creator wants the source private.
+
+Check the files and Git history for secrets, personal data and assets you may not share. Review Git author details and commit your source files, then push to a public [Iris Git](https://git.iris.to/agents.html) repo (`my-game` = repo name):
 
 ```sh
 git add haps.toml game.rs stage/game.json
@@ -87,4 +91,9 @@ git ls-remote --exit-code "htree://$owner/my-game" "refs/heads/$(git branch --sh
 echo "https://git.iris.to/#/$owner/my-game"
 ```
 
-Commit and push first, then add the pinned `htree://$owner/my-game` repo and commit to `haps.toml` before publishing so players and agents can inspect or remix the game.
+Then declare the repo in both places:
+
+1. **Release:** add the pinned `htree://$owner/my-game` repo and pushed commit to `haps.toml` before you publish.
+2. **Listing:** set `repository` in `listings/<name>.json` to `htree://$owner/my-game`. The signed kind `32267` listing must carry `["repository", "htree://<npub>/my-game"]`. Later Haps releases keep the tag.
+
+Use the full `htree://<npub>/<repo>` address, never `htree://self/…`. Open the game page and check that **Source code** opens the repo.

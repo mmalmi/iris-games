@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { examplePrompt, gameFeatures } from '../src/create-intro.ts'
 import { CREATE_DESCRIPTION } from '../src/seo.ts'
-import { PUBLISHED_GAME_CHECK } from '../src/game-source.ts'
+import { PUBLISH_SOURCE_GUIDANCE, PUBLISHED_GAME_CHECK } from '../src/game-source.ts'
 import { HAPS_GUIDE, IRIS_GAMES_REPO_URL } from '../src/site-links.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
@@ -248,8 +248,8 @@ export function createGuideData(
     'Test desktop and touch controls, include audio feedback, and explain how to play. ' +
     'Optimize frame time, CPU, memory, bandwidth, storage, idle use, and package size. ' +
     'Gate each release on a repeatable performance test with pass limits. ' +
-    'Publish or share source only if I ask, and create a ZIP only on request; otherwise give a local preview URL or `stage/` instructions. ' +
-    `${PUBLISHED_GAME_CHECK} My game idea is `
+    'Publish only if I ask, and create a ZIP only on request; otherwise give a local preview URL or `stage/` instructions. ' +
+    `${PUBLISH_SOURCE_GUIDANCE} ${PUBLISHED_GAME_CHECK} My game idea is `
   return {
     guideHtml,
     abiHtml,
@@ -436,9 +436,11 @@ export function buildCreateOutputs(
 
 ## Create and publish a game
 
+${PUBLISH_SOURCE_GUIDANCE}
+
 ${PUBLISHED_GAME_CHECK}
 
-- [Create a game](${CREATE_URL}): Build a wasm-v1 game, test locally, and optionally publish with Haps and Iris Git.
+- [Create a game](${CREATE_URL}): Build a wasm-v1 game, test locally, then publish the game with Haps and its source on Iris Git.
 - [Markdown guide](${GAMES_ORIGIN}/create.md): Complete game guide, package/listing format, Star Catch starter, and wasm-v1 ABI.
 - [wasm-v1 ABI](${GAMES_ORIGIN}/docs/wasm-v1.md): Binary ABI, input/gamepads, 2D/3D/WebGPU, audio, multiplayer, saves, and host I/O.
 

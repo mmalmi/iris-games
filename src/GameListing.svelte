@@ -38,6 +38,7 @@
   import CopyLabel from './CopyLabel.svelte'
   import GameComments from './GameComments.svelte'
   import GamePlayers from './GamePlayers.svelte'
+  import MakeYourOwn from './MakeYourOwn.svelte'
   import Icon from './Icon.svelte'
   import { directoryRelays } from './relays'
   import {
@@ -81,11 +82,8 @@
     subscribeGameListing,
     type LoadProgress,
   } from './haps'
-  import {
-    buildRemixPrompt,
-    sourceLinks,
-  } from './game-source'
-  import { guideLinks } from './site-links'
+  import { preferredSourceUrl } from './game-source'
+  import { isPortableOrigin } from './site-links'
   import {
     listingPath,
     playHash,
@@ -212,7 +210,7 @@
     dragging: false,
   })
   let lightboxCarousel = $state<SwipeCarousel<string> | undefined>(undefined)
-  let copiedKind = $state<'' | 'listing' | 'play' | 'remix'>('')
+  let copiedKind = $state<'' | 'listing' | 'play'>('')
   let copyTimer: ReturnType<typeof setTimeout> | undefined
   let releaseSourceVersion = $state(0)
   let openSessions = $state<OpenSession[]>(
@@ -392,40 +390,32 @@
     return new URL(resolvedGame.url, location.href).href
   })
 
-  const resolvedSource = $derived.by(() => {
+  const sourceWebUrl = $derived.by(() => {
     void releaseSourceVersion
-    if (!resolvedGame) return undefined
+    if (!resolvedGame) return ''
     const releaseId = resolvedGame.listing?.release.id
-    const cached =
+    const released =
       publisherPubkey && releaseId
         ? getCachedReleaseSource(publisherPubkey, resolvedGame.packageName, releaseId)
         : undefined
-    if (cached) return cached
-    const repo = resolvedGame.repository ?? resolvedGame.listing?.repository
-    return repo ? { git: repo } : undefined
+    return preferredSourceUrl(released?.git, resolvedGame.repository, resolvedGame.listing?.repository)
   })
 
-  const sourceWebUrl = $derived(resolvedSource ? (sourceLinks(resolvedSource).repo ?? '') : '')
-
-  const remixPrompt = $derived.by(() => {
-    if (!resolvedGame || !listingUrl) return ''
-    let createGuideUrl: string | undefined
+  // Agents read a text brief at the public page. Portable builds have no such page of their own.
+  const agentUrl = $derived.by(() => {
+    if (!resolvedGame || !isPortableOrigin(location)) return listingUrl
     try {
-      createGuideUrl = guideLinks(new URL(location.href)).markdown || undefined
+      return 'https://games.iris.to' + listingPath({ author: resolvedGame.author, name: resolvedGame.packageName })
     } catch {
-      createGuideUrl = undefined
+      return ''
     }
-    return buildRemixPrompt({
-      title: resolvedGame.name,
-      listingUrl,
-      createGuideUrl,
-      source: resolvedSource,
-    })
   })
 
   $effect(() => {
     const listing = resolvedGame?.listing
-    if (!listing || listing.repository || resolvedGame?.repository) return
+    if (!listing) return
+    const tagged = preferredSourceUrl(resolvedGame?.repository, listing.repository)
+    if (tagged.startsWith('https://git.iris.to/')) return
     if (getCachedReleaseSource(listing.author, listing.name, listing.release.id) !== undefined) return
     const controller = new AbortController()
     void resolveReleaseSource(listing, controller.signal)
@@ -816,7 +806,7 @@
     }
   }
 
-  async function copyUrl(kind: 'listing' | 'play' | 'remix', value: string) {
+  async function copyUrl(kind: 'listing' | 'play', value: string) {
     if (!value) return
     try {
       await navigator.clipboard.writeText(value)
@@ -1226,40 +1216,14 @@
         {#if nativePlayUrl}
           <a class="link-chip" href={nativePlayUrl} title="Requires the Iris Games app">Open in app</a>
         {/if}
-        {#if remixPrompt}
-          <button
-            type="button"
-            class="link-chip"
-            title="Copy a prompt for your AI agent to remix this game"
-            data-testid="game-remix-button"
-            onclick={() => copyUrl('remix', remixPrompt)}
-          >
-            <CopyLabel
-              copied={copiedKind === 'remix'}
-              icon="spark"
-              iconSize={15}
-              label="Remix with AI"
-              copiedLabel="Prompt copied"
-            />
-          </button>
-        {/if}
-        {#if sourceWebUrl}
-          <a
-            class="link-chip"
-            href={sourceWebUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={sourceWebUrl.startsWith('https://git.iris.to/')
-              ? 'View source on Iris Git'
-              : 'View source repository'}
-            data-testid="game-source-link"
-          >
-            Source
-            <Icon name="external" size={14} />
-          </a>
-        {/if}
       </div>
     </section>
+
+    {#if agentUrl}
+      {#key agentUrl}
+        <MakeYourOwn {agentUrl} sourceUrl={sourceWebUrl} />
+      {/key}
+    {/if}
 
     {#if rankedSessions.length}
       <section class="panel sessions-card" aria-label="Open sessions">

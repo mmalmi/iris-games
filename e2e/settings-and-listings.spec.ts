@@ -560,7 +560,7 @@ Play **solo** or *co-op* over FIPS.
   expect(external).toEqual([])
 })
 
-test('game listings expose unobtrusive Remix with AI and direct Source links only when available', async ({
+test('game listings invite players to make their own version and link source only when available', async ({
   page,
   baseURL,
 }) => {
@@ -639,54 +639,38 @@ test('game listings expose unobtrusive Remix with AI and direct Source links onl
     }
   })
 
-  // 1. Game without declared source shows Remix with AI, no Source link, and no appstore.iris.to links.
+  const own = page.getByRole('region', { name: 'Make your own version' })
+  const sourceLink = own.getByTestId('game-source-link')
+  const lastCopied = () =>
+    page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1))
+
+  // 1. Game without declared source copies the page URL and shows no source link.
   await page.goto(closedGame.listingPath)
-  const closedAbout = page.getByRole('region', { name: 'About this game' })
-  await expect(closedAbout.getByTestId('game-remix-button')).toContainText('Remix with AI')
-  await expect(closedAbout.getByTestId('game-source-link')).toHaveCount(0)
-  await expect(closedAbout.locator('a[href*="appstore.iris.to"]')).toHaveCount(0)
-  await closedAbout.getByTestId('game-remix-button').click()
-  await expect(closedAbout.getByTestId('game-remix-button')).toContainText('Prompt copied')
-  const closedPrompt = (await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts)).at(-1)!
-  expect(closedPrompt).toContain('https://games.iris.to/create.md')
-  expect(closedPrompt).toContain('Closed Hop')
-  expect(closedPrompt).not.toContain('appstore.iris.to')
+  await expect(own).toContainText('point your AI agent at this page')
+  await expect(sourceLink).toHaveCount(0)
+  await expect(page.getByText('Remix with AI')).toHaveCount(0)
+  await own.getByRole('button', { name: 'Copy URL' }).click()
+  await expect(own.getByTestId('agent-url-copy')).toContainText('Copied')
+  expect(await lastCopied()).toBe(new URL(closedGame.listingPath, baseURL).href)
   expect(cdnBytes).toBeLessThan(8192)
 
-  // 2. Game with package.source in its signed release resolves Source -> git.iris.to automatically without downloading WASM.
+  // 2. Game with package.source in its signed release links git.iris.to without downloading WASM.
   const bytesBeforeRelease = cdnBytes
   await page.goto(releaseSourceGame.listingPath)
-  const releaseAbout = page.getByRole('region', { name: 'About this game' })
-  const releaseSourceLink = releaseAbout.getByTestId('game-source-link')
-  await expect(releaseSourceLink).toHaveAttribute('href', `https://git.iris.to/#/${closedGame.npub}/release-hop`)
-  await expect(releaseSourceLink).toHaveAttribute('target', '_blank')
-  await expect(releaseSourceLink).toHaveAttribute('rel', 'noopener noreferrer')
-  await expect(releaseAbout.locator('a[href*="appstore.iris.to"]')).toHaveCount(0)
+  await expect(sourceLink).toHaveAttribute('href', `https://git.iris.to/#/${closedGame.npub}/release-hop`)
+  await expect(sourceLink).toHaveAttribute('target', '_blank')
+  await expect(sourceLink).toHaveAttribute('rel', 'noopener noreferrer')
   expect(cdnBytes - bytesBeforeRelease).toBeLessThan(8192)
-  await releaseAbout.getByTestId('game-remix-button').click()
-  const releasePrompt = (await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts)).at(-1)!
-  expect(releasePrompt).toContain(`https://git.iris.to/#/${closedGame.npub}/release-hop`)
-  expect(releasePrompt).toContain(releaseSourceRepo)
-  expect(releasePrompt).toContain(`commit ${rev.slice(0, 12)}`)
-  expect(releasePrompt).not.toContain('appstore.iris.to')
 
-  // 3. Game with repository tag on kind 32267 shows Source immediately with zero additional CDN fetches.
+  // 3. Game with repository tag on kind 32267 links source immediately with zero additional CDN fetches.
   const cdnBeforeTagged = cdnRequests.length
   await page.goto(openGame.listingPath)
-  const openAbout = page.getByRole('region', { name: 'About this game' })
-  await expect(openAbout.getByTestId('game-source-link')).toHaveAttribute(
-    'href',
-    `https://git.iris.to/#/${openGame.npub}/open-catch`,
-  )
-  await openAbout.getByTestId('game-remix-button').click()
-  const openPrompt = (await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts)).at(-1)!
-  expect(openPrompt).toContain(`https://git.iris.to/#/${openGame.npub}/open-catch`)
-  expect(openPrompt).toContain(taggedRepo)
+  await expect(sourceLink).toHaveAttribute('href', `https://git.iris.to/#/${openGame.npub}/open-catch`)
   expect(cdnRequests.length).toBe(cdnBeforeTagged)
   expect(external).toEqual([])
 
   // Zero horizontal overflow on narrow mobile viewport (360px).
   await page.setViewportSize({ width: 360, height: 680 })
-  await expect(openAbout.getByTestId('game-source-link')).toBeVisible()
+  await expect(sourceLink).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
 })

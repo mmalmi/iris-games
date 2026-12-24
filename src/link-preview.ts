@@ -1,7 +1,7 @@
 import { toHex } from '@hashtree/core'
 import { npubEncode } from 'nostr-tools/nip19'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
-import { parseHapsSource, PUBLISHED_GAME_CHECK, sourceLinks, type HapsSourceInfo } from './game-source.ts'
+import { parseHapsSource, PUBLISH_SOURCE_GUIDANCE, PUBLISHED_GAME_CHECK, sourceLinks, type HapsSourceInfo } from './game-source.ts'
 import {
   gameTarget,
   listingPath,
@@ -272,10 +272,12 @@ export function buildMinimalGameMarkdown(author: string, name: string): string {
     `- Address: \`${npub}/${name}\``,
     '- Target: `iris-game-v1`',
     '',
-    '## Remix with an AI coding agent',
+    '## Make your own version with an AI coding agent',
     '',
     `- Build guide and \`wasm-v1\` reference: ${GAMES_ORIGIN}/create.md`,
-    '- Test keyboard and touch controls locally. Publish or share source only when asked.',
+    '- Ask which changes the user wants if they have not said.',
+    '- Test keyboard and touch controls locally. Publish only when asked.',
+    `- ${PUBLISH_SOURCE_GUIDANCE}`,
     `- ${PUBLISHED_GAME_CHECK}`,
     '',
   ].join('\n')
@@ -339,13 +341,15 @@ function buildGameMarkdownBrief(input: {
     `- Payload: \`${input.listing.payload}\``,
     `- Release event: \`${input.listing.release.id}\``,
     '',
-    '## Remix with an AI coding agent',
+    '## Make your own version with an AI coding agent',
     '',
     `- Build guide and \`wasm-v1\` reference: ${GAMES_ORIGIN}/create.md`,
     resolvedLinks.repo
-      ? '- Fork or inspect the declared source repository above before building your remix.'
+      ? '- Fork or inspect the declared source repository above before building your version.'
       : '- No public source repository is declared on this release; recreate and extend the concept using `create.md`.',
-    '- Test keyboard and touch controls locally. Publish or share source only when asked.',
+    '- Ask which changes the user wants if they have not said.',
+    '- Test keyboard and touch controls locally. Publish only when asked.',
+    `- ${PUBLISH_SOURCE_GUIDANCE}`,
     `- ${PUBLISHED_GAME_CHECK}`,
     '',
   )
@@ -378,7 +382,7 @@ function buildGameNoscriptHtml(input: {
     ...(metaParts.length ? [`<p>${escapeHtml(metaParts.join(' · '))}</p>`] : []),
     `<p>${escapeHtml(input.description)}</p>`,
     `<ul>${items.join('')}</ul>`,
-    `<p>Want to remix this game with an AI agent? Share this link with the <a href="${GAMES_ORIGIN}/create.md" style="color: #d5ff78">Iris Games create guide</a>.</p>`,
+    `<p>Make your own version: point your AI agent at this page. Agents can start with the Markdown brief above and the <a href="${GAMES_ORIGIN}/create.md" style="color: #d5ff78">Iris Games create guide</a>.</p>`,
     '</main>',
   ].join('')
 }
