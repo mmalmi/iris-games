@@ -788,7 +788,14 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.equal(b8.visibility, 3 /* VERTEX | FRAGMENT */)
     assert.deepEqual(b8.buffer, { type: 'read-only-storage' })
 
-    // 3. MRT 2-target pipelines vs single-target mirror pipelines.
+    // 3. MRT 2-target pipelines vs single-target mirror pipelines (including background & lazy skinned variants).
+    const nextStudio = (nextRenderer as unknown as {
+      studio: { warmup: Promise<unknown>; ensureLazy(k: string): void; lazyPipes: Map<string, { promise?: Promise<unknown> }> }
+    }).studio
+    await nextStudio.warmup
+    nextStudio.ensureLazy('skinMist')
+    nextStudio.ensureLazy('skinMirror')
+    await Promise.all([...nextStudio.lazyPipes.values()].map((e) => e.promise))
     const byPipe = (vs: string, fs: string) => nextPipelines.find((p) => p.vs === vs && p.fs === fs)
     for (const [vs, fs] of [['vertex', 'fragment'], ['fieldVertex', 'fieldFragment'], ['vertex', 'skyFragment'], ['skinVertex', 'fragment']]) {
       const p = byPipe(vs, fs)
@@ -1101,17 +1108,42 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
     // Allow requestAdapter + requestDevice microtasks to reach Studio.build().
     for (let i = 0; i < 6; i++) await Promise.resolve()
-    assert.equal(pendingResolvers.length, 23, 'all 23 Iris Worlds pipelines launch concurrently before any resolves')
-    // Resolve out of order (lightweight first, heavy fragment pipelines last) to mirror real GPU compilation.
-    for (const item of pendingResolvers) {
+    assert.equal(
+      pendingResolvers.length,
+      12,
+      'Phase 1 launches only the 12 core frame-1 pipelines concurrently before any resolves',
+    )
+    // Resolve Phase 1 pipelines: renderer.ready resolves without waiting on Phase 2/3.
+    for (const item of pendingResolvers.splice(0)) {
       item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })
     }
     await renderer.ready
-    assert.ok(progress.length >= 24, 'progress ticks at device ready, build start, and per pipeline')
+    assert.ok(progress.length >= 13, 'progress ticks at device ready, build start, and per core pipeline')
     assert.equal(progress[progress.length - 1], 1)
     for (let i = 1; i < progress.length; i++) {
       assert.ok(progress[i] >= progress[i - 1], `progress must be monotonic: ${progress[i - 1]} -> ${progress[i]}`)
     }
+    // Phase 2 background warmup starts right after Phase 1 (8 pipelines); rare skinned cutout/mist stay lazy.
+    assert.equal(
+      pendingResolvers.length,
+      8,
+      'Phase 2 launches 8 surface/skinned background pipelines while keeping rare skinned cutout/mist lazy',
+    )
+    const bgEntries = pendingResolvers.map((p) => p.entry)
+    assert.ok(!bgEntries.includes('mistFragment'), 'skinMist stays lazy until a skinned mist draw occurs')
+    for (const item of pendingResolvers.splice(0)) {
+      item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })
+    }
+    const studio = (renderer as unknown as {
+      studio: { warmup: Promise<unknown>; ensureLazy(k: string): void; skinMist: unknown }
+    }).studio
+    await studio.warmup
+    // Triggering a lazy skinned pipeline compiles it once on demand.
+    studio.ensureLazy('skinMist')
+    assert.equal(pendingResolvers.length, 1, 'ensureLazy compiles skinMist on first demand')
+    pendingResolvers.splice(0)[0].resolve({ getBindGroupLayout: () => ({}), entry: 'mistFragment' })
+    await Promise.resolve()
+    assert.ok(studio.skinMist, 'lazy skinMist pipeline assigned after resolve')
 
     // Batched uploadAssetBitmaps shares a single mipmap encoder submit across multiple bitmaps.
     encoderCount = 0

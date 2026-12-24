@@ -63,6 +63,7 @@ class GameRenderer extends Original {
     console.warn('Game WebGPU unavailable', e?.message || e)
     this.setPreview(false, 'fallback')
     this.enabled = false
+    this.studio?.dispose()
     this.studio = undefined
     this.device?.destroy()
   }
@@ -82,6 +83,7 @@ class GameRenderer extends Original {
     onProgress?.(0.08)
     device.pushErrorScope('validation')
     const studio = new Studio(device, this.preview, shaders)
+    studio.onBgError = (err) => this.fail(err)
     try {
       await studio.build((done, total) => {
         if (!this.closed) onProgress?.(0.08 + 0.92 * (done / Math.max(1, total)))
@@ -235,6 +237,7 @@ class GameRenderer extends Original {
   dispose() {
     window.removeEventListener('keydown', this.toggle)
     this.closed = true
+    this.studio?.dispose()
     this.device?.destroy()
     this.preview.remove()
     super.dispose()

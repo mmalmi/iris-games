@@ -226,6 +226,30 @@ export class Studio {
     this.giPipe = null
     this.resolve = null
     this.lens = null
+    this.disposed = false
+    this.lazyPipes = new Map()
+    this.warmup = Promise.resolve()
+    this.onBgError = null
+  }
+
+  dispose() {
+    this.disposed = true
+  }
+
+  ensureLazy(key) {
+    const entry = this.lazyPipes.get(key)
+    if (!entry || entry.started || this.disposed) return
+    entry.started = true
+    entry.promise = this.createPipe(entry.desc).then(
+      (pipeline) => {
+        if (!this.disposed) entry.assign(pipeline)
+        return pipeline
+      },
+      (err) => {
+        if (!this.disposed) this.onBgError?.(err)
+        return null
+      },
+    )
   }
 
   texture(width, height, fmt, mipLevelCount = 1) {
@@ -316,7 +340,9 @@ export class Studio {
       typeof d.createRenderPipelineAsync === 'function'
         ? (desc) => d.createRenderPipelineAsync(desc)
         : (desc) => Promise.resolve(d.createRenderPipeline(desc))
+    this.createPipe = createPipe
     const pending = []
+    const bgSpecs = []
     let totalWeight = 0
     let doneWeight = 0
     const queuePipe = (desc, weight, assign) => {
@@ -328,6 +354,12 @@ export class Studio {
           onProgress?.(doneWeight, totalWeight)
         }),
       )
+    }
+    const queueBg = (desc, assign) => {
+      bgSpecs.push({ desc, assign })
+    }
+    const queueLazy = (key, desc, assign) => {
+      this.lazyPipes.set(key, { desc, assign, started: false, promise: null })
     }
 
     queuePipe(
@@ -342,40 +374,37 @@ export class Studio {
       },
     )
     if (this.shaders.localShadow) {
-      queuePipe(
+      queueBg(
         {
           layout: shadowLayout,
           vertex: { ...vertex, entryPoint: 'localShadow' },
           depthStencil: spotDepth,
         },
-        1,
         (p) => {
           this.spot = p
         },
       )
     }
     if (lampShadow) {
-      queuePipe(
+      queueBg(
         {
           layout: shadowLayout,
           vertex: { ...vertex, entryPoint: 'lampShadow' },
           depthStencil: spotDepth,
         },
-        1,
         (p) => {
           this.lampDepth = p
         },
       )
     }
     if (this.shaders.cutoutShadow) {
-      queuePipe(
+      queueBg(
         {
           layout: cutoutLayout,
           vertex: { ...vertex, entryPoint: 'cutoutShadow' },
           fragment: { module, entryPoint: 'cutoutFragment', targets: [] },
           depthStencil: sunDepth,
         },
-        2,
         (p) => {
           this.cutout = p
         },
@@ -418,14 +447,13 @@ export class Studio {
       },
     )
     if (this.shaders.cutoutSolid) {
-      queuePipe(
+      queueBg(
         {
           layout,
           vertex,
           fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
           depthStencil,
         },
-        8,
         (p) => {
           this.solidCutout = p
         },
@@ -446,14 +474,13 @@ export class Studio {
       )
     }
     if (this.shaders.reflection) {
-      queuePipe(
+      queueBg(
         {
           layout,
           vertex,
           fragment: { module, entryPoint: 'mirrorFragment', targets: [{ format: this.hdrRgb }] },
           depthStencil,
         },
-        3,
         (p) => {
           this.mirrorSolid = p
         },
@@ -473,14 +500,13 @@ export class Studio {
     )
     const separateMirrorSky = this.shaders.reflection && (this.hdrRgb !== hdr || gbuffer)
     if (separateMirrorSky) {
-      queuePipe(
+      queueBg(
         {
           layout,
           vertex,
           fragment: { module, entryPoint: 'skyFragment', targets: [{ format: this.hdrRgb }] },
           depthStencil,
         },
-        1,
         (p) => {
           this.mirrorSkyPipe = p
         },
@@ -504,105 +530,101 @@ export class Studio {
       const skinCutoutLayout = d.createPipelineLayout({
         bindGroupLayouts: [this.skinShadowSceneLayout, this.materialLayout],
       })
-      queuePipe(
+      queueBg(
         {
           layout: skinShadowLayout,
           vertex: { ...skinVertex, entryPoint: 'skinShadow' },
           depthStencil: sunDepth,
         },
-        1,
         (p) => {
           this.skinDepth = p
         },
       )
       if (this.shaders.localShadow) {
-        queuePipe(
+        queueBg(
           {
             layout: skinShadowLayout,
             vertex: { ...skinVertex, entryPoint: 'skinLocalShadow' },
             depthStencil: spotDepth,
           },
-          1,
           (p) => {
             this.skinSpot = p
           },
         )
       }
       if (lampShadow) {
-        queuePipe(
+        queueBg(
           {
             layout: skinShadowLayout,
             vertex: { ...skinVertex, entryPoint: 'skinLampShadow' },
             depthStencil: spotDepth,
           },
-          1,
           (p) => {
             this.skinLampDepth = p
           },
         )
       }
       if (this.shaders.cutoutShadow) {
-        queuePipe(
+        queueLazy(
+          'skinCutout',
           {
             layout: skinCutoutLayout,
             vertex: { ...skinVertex, entryPoint: 'skinCutoutShadow' },
             fragment: { module, entryPoint: 'cutoutFragment', targets: [] },
             depthStencil: sunDepth,
           },
-          1,
           (p) => {
             this.skinCutout = p
           },
         )
       }
-      queuePipe(
+      queueBg(
         {
           layout,
           vertex: skinVertex,
           fragment: { module, entryPoint: 'fragment', targets: solidTargets },
           depthStencil,
         },
-        2,
         (p) => {
           this.skinSolid = p
         },
       )
       if (this.shaders.cutoutSolid) {
-        queuePipe(
+        queueLazy(
+          'skinSolidCutout',
           {
             layout,
             vertex: skinVertex,
             fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
             depthStencil,
           },
-          2,
           (p) => {
             this.skinSolidCutout = p
           },
         )
       }
       if (this.shaders.reflection) {
-        queuePipe(
+        queueLazy(
+          'skinMirror',
           {
             layout,
             vertex: skinVertex,
             fragment: { module, entryPoint: 'mirrorFragment', targets: [{ format: this.hdrRgb }] },
             depthStencil,
           },
-          1,
           (p) => {
             this.skinMirror = p
           },
         )
       }
-      queuePipe(
+      queueLazy(
+        'skinMist',
         {
           layout,
           vertex: skinVertex,
           depthStencil: { ...depthStencil, depthWriteEnabled: false },
           fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
         },
-        1,
         (p) => {
           this.skinMist = p
         },
@@ -715,6 +737,24 @@ export class Studio {
       { width: 1, height: 1 },
     )
     this.material(0, white)
+    // Warm up secondary surface/skinned pipelines concurrently in the background right after
+    // the core frame-1 pipelines resolve so orbit / startup renders without waiting on them.
+    if (bgSpecs.length && !this.disposed) {
+      this.warmup = Promise.all(
+        bgSpecs.map(({ desc, assign }) =>
+          createPipe(desc).then(
+            (pipeline) => {
+              if (!this.disposed) assign(pipeline)
+              return pipeline
+            },
+            (err) => {
+              if (!this.disposed) this.onBgError?.(err)
+              return null
+            },
+          ),
+        ),
+      )
+    }
   }
 
   bindShadowGroups() {
@@ -724,8 +764,8 @@ export class Studio {
       ...(this.lightsBuffer ? [[8, { buffer: this.lightsBuffer }]] : []),
     ]
     this.depthGroup = this.groupExplicit(this.shadowSceneLayout, baseEntries)
-    this.spotGroup = this.spot && this.depthGroup
-    this.cutoutGroup = this.cutout && this.depthGroup
+    this.spotGroup = this.shaders.localShadow ? this.depthGroup : null
+    this.cutoutGroup = this.shaders.cutoutShadow ? this.depthGroup : null
     if (this.shaders.skinning) {
       this.skinDepthGroup = this.groupExplicit(this.skinShadowSceneLayout, [
         ...baseEntries,
@@ -953,8 +993,8 @@ export class Studio {
     for (const tex of this.targets) tex.destroy()
     const halfW = Math.max(1, w >> 1)
     const halfH = Math.max(1, h >> 1)
-    const mirW = this.mirrorSolid ? Math.max(1, w >> 2) : 1
-    const mirH = this.mirrorSolid ? Math.max(1, h >> 2) : 1
+    const mirW = this.shaders.reflection ? Math.max(1, w >> 2) : 1
+    const mirH = this.shaders.reflection ? Math.max(1, h >> 2) : 1
     const mips = Math.min(6, 1 + Math.floor(Math.log2(Math.max(halfW, halfH))))
     const mirMips = Math.min(4, 1 + Math.floor(Math.log2(Math.max(mirW, mirH))))
     const color = this.texture(w, h, hdr)
@@ -1067,10 +1107,10 @@ export class Studio {
     this.mirrorClear = false
   }
 
-  batch(pass, pipeline, group, items, textured, fallbackGroup, skinPipeline = null, skinGroup = group) {
+  batch(pass, pipeline, group, items, textured, fallbackGroup, skinPipeline = null, skinGroup = group, lazySkinKey = null) {
     const n = items.length
     if (!n) return
-    const isField = pipeline === this.field
+    const isField = pipeline !== null && pipeline === this.field
     let activePipe = null
     let activeGroup = null
     let lastMatKey = -1
@@ -1078,8 +1118,8 @@ export class Studio {
     for (let i = 0; i < n; ) {
       const first = items[i]
       const { mesh, material, aux, k, skinned } = first
-      const pipe = skinned && skinPipeline ? skinPipeline : pipeline
-      const grp = skinned && skinPipeline ? skinGroup : group
+      const pipe = skinned ? skinPipeline : pipeline
+      const grp = skinned ? skinGroup : group
       const matKey = ((material & 0x3ff) << 10) | (aux & 0x3ff)
       let end = i + 1
       if (isField) {
@@ -1115,6 +1155,11 @@ export class Studio {
         items[end].k === k + (end - i)
       ) {
         end++
+      }
+      if (!pipe) {
+        if (skinned && lazySkinKey) this.ensureLazy(lazySkinKey)
+        i = end
+        continue
       }
       if (pipe !== activePipe) {
         pass.setPipeline(pipe)
@@ -1217,7 +1262,7 @@ export class Studio {
       elements += mesh.count * (1 + ((flags >>> 12) & 1) + ((flags >>> 13) & 1))
       if (elements > MAX_ELEMENTS) return false
       const mirrored = flags & 512
-      if (mirrored && !this.mirrorSolid) return false
+      if (mirrored && !this.shaders.reflection) return false
       const overlay = flags & 8
       const alpha = !(flags & 2048) && (flags & 1 || mesh.flags & 2)
       const pass = overlay ? 2 : alpha ? 1 : 0
@@ -1226,7 +1271,7 @@ export class Studio {
       const aux = this.shaders.auxTexture ? (rawTex >>> 16) & 0xffff : 0
       const shadowKind =
         flags & 4096
-          ? this.cutout && (flags & DRAW_ALPHA_CUTOUT || mesh.flags & MESH_ALPHA_CUTOUT)
+          ? this.shaders.cutoutShadow && (flags & DRAW_ALPHA_CUTOUT || mesh.flags & MESH_ALPHA_CUTOUT)
             ? 2
             : 1
           : 0
@@ -1263,7 +1308,7 @@ export class Studio {
       else if (flags & 16384) {
         if (!this.field || fields.length >= 8) return false
         fields.push(item)
-      } else if (this.solidCutout && ((flags & DRAW_ALPHA_CUTOUT) !== 0 || (mesh.flags & MESH_ALPHA_CUTOUT) !== 0)) {
+      } else if (this.shaders.cutoutSolid && ((flags & DRAW_ALPHA_CUTOUT) !== 0 || (mesh.flags & MESH_ALPHA_CUTOUT) !== 0)) {
         if (worldCutout.length && worldCutout[worldCutout.length - 1].key > key) worldCutoutUnsorted = true
         worldCutout.push(item)
       } else {
@@ -1363,7 +1408,7 @@ export class Studio {
     if (shadows.length || cutouts.length || !this.shadowClear) {
       const pass = encoder.beginRenderPass(this.shadowPassDesc)
       this.batch(pass, this.depth, this.depthGroup, shadows, false, fallbackGroup, this.skinDepth, this.skinDepthGroup)
-      if (cutouts.length) {
+      if (cutouts.length && this.cutout) {
         this.batch(
           pass,
           this.cutout,
@@ -1373,6 +1418,7 @@ export class Studio {
           fallbackGroup,
           this.skinCutout,
           this.skinDepthGroup,
+          'skinCutout',
         )
       }
       pass.end()
@@ -1421,8 +1467,20 @@ export class Studio {
       const hasMirror = mirror.length > 0 || mirrorSky.length > 0
       if (hasMirror || !this.mirrorClear) {
         const pass = encoder.beginRenderPass(this.mirrorPassDesc)
-        this.batch(pass, this.mirrorSolid, this.reflected, mirror, true, fallbackGroup, this.skinMirror, this.reflected)
-        this.batch(pass, this.mirrorSkyPipe, this.reflected, mirrorSky, true, fallbackGroup)
+        this.batch(
+          pass,
+          this.mirrorSolid,
+          this.reflected,
+          mirror,
+          true,
+          fallbackGroup,
+          this.skinMirror,
+          this.reflected,
+          'skinMirror',
+        )
+        if (this.mirrorSkyPipe) {
+          this.batch(pass, this.mirrorSkyPipe, this.reflected, mirrorSky, true, fallbackGroup)
+        }
         pass.end()
         this.downsample(encoder, this.reflSteps)
         this.mirrorClear = !hasMirror
@@ -1434,11 +1492,21 @@ export class Studio {
     pass.setViewport(0, 0, this.w, this.h, 0.02, 1)
     this.batch(pass, this.solid, this.world, world, true, fallbackGroup, this.skinSolid, this.world)
     if (worldCutout.length) {
-      this.batch(pass, this.solidCutout, this.world, worldCutout, true, fallbackGroup, this.skinSolidCutout, this.world)
+      this.batch(
+        pass,
+        this.solidCutout,
+        this.world,
+        worldCutout,
+        true,
+        fallbackGroup,
+        this.skinSolidCutout,
+        this.world,
+        'skinSolidCutout',
+      )
     }
     this.batch(pass, this.field, this.world, fields, true, fallbackGroup)
     this.batch(pass, this.skyPipe, this.world, sky, true, fallbackGroup)
-    this.batch(pass, this.mist, this.world, mist, true, fallbackGroup, this.skinMist, this.world)
+    this.batch(pass, this.mist, this.world, mist, true, fallbackGroup, this.skinMist, this.world, 'skinMist')
     if (overlays.length) {
       pass.setViewport(0, 0, this.w, this.h, 0, 0.02)
       this.batch(pass, this.solid, this.world, overlays, true, fallbackGroup, this.skinSolid, this.world)
