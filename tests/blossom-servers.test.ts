@@ -14,7 +14,7 @@ import {
   setDiscoverNostrBlossomServers,
 } from '../src/blossom-servers.ts'
 import { BlockDownloadError, launchError } from '../src/launch-error.ts'
-import { remoteBlock, setBlossomServersOverride } from '../src/pack.ts'
+import { fetchUntilStalled, remoteBlock, setBlossomServersOverride } from '../src/pack.ts'
 import { uploadProfilePicture } from '../src/profile-editor.ts'
 
 test('BUD-03 kind 10063 discovery merges own write servers, handles replaceable removal, opt-out, and trust filter', async () => {
@@ -253,4 +253,37 @@ test('uploadProfilePicture fans out non-blockingly across multiple Blossom serve
   assert.deepEqual(mergeOwnBlossomServers([], ['https://a.example']), [
     { url: 'https://a.example', read: true, write: true },
   ])
+})
+
+test('a slow server is read to the end, and one that falls silent is given up', async (t) => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/mute') return
+    res.writeHead(200)
+    let left = req.url === '/slow' ? 8 : 2
+    const timer = setInterval(() => {
+      if (left-- > 0) res.write(Buffer.alloc(1000, left))
+      else if (req.url === '/slow') {
+        clearInterval(timer)
+        res.end()
+      }
+    }, 40)
+    res.on('close', () => clearInterval(timer))
+  })
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const read = fetchUntilStalled(fetch, 150)
+
+  // This takes twice as long as the silence that is allowed.
+  assert.equal((await (await read(`${base}/slow`)).arrayBuffer()).byteLength, 8000)
+  await assert.rejects(async () => (await read(`${base}/stops`)).arrayBuffer(), /No data arrived/)
+  await assert.rejects(() => read(`${base}/mute`), /No data arrived/)
+
+  const caller = new AbortController()
+  const reading = read(`${base}/slow`, { signal: caller.signal }).then((answer) => answer.arrayBuffer())
+  setTimeout(() => caller.abort(new Error('left the game')), 60)
+  await assert.rejects(() => reading, /left the game/)
 })

@@ -533,7 +533,7 @@ export class SandboxHostIo {
       return
     }
 
-    const sig = AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)])
+    const sig = AbortSignal.any([this.abort.signal, AbortSignal.timeout(60_000)])
     const hasKey = !allZero(key)
     const readBlock = this.opts.externalRead
     // Fetch & verify the root block ONCE. Raw blobs and directory/fanout nodes (e.g. Hashtree

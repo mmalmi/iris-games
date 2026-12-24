@@ -71,8 +71,10 @@ export function getBlossomServers(): string[] {
   return resolveBlossomServers(envRaw)
 }
 
-const REMOTE_ROUTER_TIMEOUT_MS = 12_000
-const BLOSSOM_ROUTE_TIMEOUT_MS = 8_000
+// A block of a large file has 2 MiB. On a slow line that takes a while, so a server is given up only
+// when nothing arrives any more, and the whole read has a generous limit.
+const BLOSSOM_STALL_MS = 8_000
+const REMOTE_ROUTER_TIMEOUT_MS = 60_000
 
 const remoteRouter = new BlobRouter([], {
   id: 'iris-games-remote',
@@ -95,9 +97,42 @@ const scopedRouters = new Map<string, BlobRouter>()
 // The router may coalesce callers. Retain the CDN result only while that block is in flight.
 const pendingReads = new Map<string, { readers: number; cdnStatus?: number }>()
 
+/** Fetch that fails once no data has arrived for `stallMs`, however long the whole answer takes. */
+export function fetchUntilStalled(fetchImpl: typeof fetch, stallMs = BLOSSOM_STALL_MS): typeof fetch {
+  return async (input, init) => {
+    const stalled = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const listen = () => {
+      clearTimeout(timer)
+      timer = setTimeout(() => stalled.abort(new DOMException('No data arrived', 'TimeoutError')), stallMs)
+    }
+    listen()
+    const signal = init?.signal ? AbortSignal.any([init.signal, stalled.signal]) : stalled.signal
+    let response: Response
+    try {
+      response = await fetchImpl(input, { ...init, signal })
+    } finally {
+      clearTimeout(timer)
+    }
+    if (!response.ok || !response.body) return response
+    const body = response.body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        start: listen,
+        transform(chunk, controller) {
+          listen()
+          controller.enqueue(chunk)
+        },
+        flush: () => clearTimeout(timer),
+      }),
+    )
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+  }
+}
+
 // A suffix-less fallback can fail without an HTTP response. Preserve the actual .bin result.
+const fetchBlock = fetchUntilStalled((input, init) => fetch(input, init))
 const fetchCdnBlock: typeof fetch = async (input, init) => {
-  const response = await fetch(input, init)
+  const response = await fetchBlock(input, init)
   const hash = typeof input === 'string' && /\/([a-f0-9]{64})\.bin$/.exec(input)?.[1]
   const pending = hash && pendingReads.get(hash)
   if (pending) pending.cdnStatus = response.ok ? undefined : response.status
@@ -107,8 +142,10 @@ const fetchCdnBlock: typeof fetch = async (input, init) => {
 function blossomRoute(server: string) {
   return new BlossomBlobRoute(server, {
     tier: 0,
-    timeoutMs: BLOSSOM_ROUTE_TIMEOUT_MS,
-    fetch: server === 'https://cdn.iris.to' ? fetchCdnBlock : undefined,
+    timeoutMs: REMOTE_ROUTER_TIMEOUT_MS,
+    fetch: server === 'https://cdn.iris.to' ? fetchCdnBlock : fetchBlock,
+    // Browsers remember a 404 for hours, also from before a block was uploaded.
+    retry404Reload: true,
   })
 }
 
