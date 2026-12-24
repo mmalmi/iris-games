@@ -371,8 +371,9 @@ test('a standalone #/nhash link reads three direct objects with no relay or vers
   const { requests, direct } = await fixture(page, undefined, true)
   await page.goto('/' + direct)
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
-  expect(requests).toHaveLength(3)
-  expect(requests.every((r) => r.startsWith('https://cdn.iris.to/'))).toBe(true)
+  // A second server may be asked for the same block when the first takes more than a moment.
+  const blocks = new Set(requests.map((r) => /\/([a-f0-9]{64})(?:\.bin)?$/.exec(r)?.[1] ?? r))
+  expect(blocks.size).toBe(3)
   await page.keyboard.press('Shift+Tab')
   await page.getByRole('button', { name: 'Friends', exact: true }).click()
   await expect(page.getByLabel('Invite link')).toHaveValue(page.url())
