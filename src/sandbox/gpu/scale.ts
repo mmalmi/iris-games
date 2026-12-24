@@ -5,6 +5,8 @@ const STEP = 0.92
 const WINDOW_MS = 500
 // Only ignore genuine pauses / tab switches (>1 s), never slow 2-6 fps GPUs!
 const PAUSE_DT_MS = 1000
+// Slower than this (31 fps) speed counts more than a sharp picture.
+const SEVERE_MS = 32
 
 export class RenderScale {
   private last = 0
@@ -15,11 +17,16 @@ export class RenderScale {
   private level = 0
   private recoverWindows = 6
   private sinceRecoverMs = 60000
+  // Frame time and level before the latest run of steps down, and the frame time that fewer pixels did not shorten.
+  private trialMs = 0
+  private trialLevel = 0
+  private heldMs = 0
 
   private width = 0
   private height = 0
   private base = 1
   private floor = 1
+  private softFloor = 1
   private ceiling = 1
   private scale = 1
   outW = 1
@@ -28,16 +35,24 @@ export class RenderScale {
   private readonly pixels: number
   private readonly maxPixels: number
   private readonly minPixels: number
-  constructor(pixels: number, maxPixels = pixels, minPixels = Math.round(Math.min(pixels, 1920 * 1080) * (4 / 9))) {
+  private readonly softPixels: number
+  // `softPixels` is as far as it goes while frames stay under `SEVERE_MS`.
+  constructor(
+    pixels: number,
+    maxPixels = pixels,
+    minPixels = Math.round(Math.min(pixels, 1920 * 1080) * (4 / 9)),
+    softPixels = minPixels,
+  ) {
     this.pixels = pixels
     this.maxPixels = maxPixels
     this.minPixels = Math.min(pixels, Math.max(1, minPixels))
+    this.softPixels = Math.min(pixels, Math.max(this.minPixels, softPixels))
   }
 
   static forDisplay(coarsePointer: boolean) {
     return coarsePointer
       ? new RenderScale(900000, 900000, 360000)
-      : new RenderScale(2560 * 1440, 3840 * 2160, 1280 * 720)
+      : new RenderScale(2560 * 1440, 3840 * 2160, 1280 * 720, 1600 * 900)
   }
 
   get currentScale() {
@@ -52,15 +67,17 @@ export class RenderScale {
     if (w !== this.width || h !== this.height) {
       // Do not carry timing from the throttled, docked preview into full-screen play.
       this.pause()
+      this.trialMs = this.heldMs = 0
       this.width = w
       this.height = h
       const fit = (pixels: number) => Math.min(1, Math.sqrt(pixels / (w * h)))
       this.base = this.scale = fit(this.pixels)
       this.ceiling = fit(this.maxPixels)
       const floorRef = Math.min(this.pixels, 1920 * 1080)
-      const floorRatio = Math.sqrt(Math.min(this.minPixels, floorRef) / floorRef)
+      const ratio = (pixels: number) => Math.sqrt(Math.min(pixels, floorRef) / floorRef)
       // Desktop reaches 720p HD (1280x720, 4x fewer pixels than 1440p); touch reaches 360k px while HUD stays native.
-      this.floor = fit(floorRef) * floorRatio
+      this.floor = fit(floorRef) * ratio(this.minPixels)
+      this.softFloor = fit(floorRef) * ratio(this.softPixels)
       this.level = 0
       this.recoverWindows = 6
       this.sinceRecoverMs = 60000
@@ -77,24 +94,39 @@ export class RenderScale {
         const recovering = this.scale < this.base - 1e-4
         // Release 4K headroom above 18 ms so Retina/4K screens never sit stuck at 19-21 ms.
         const slowLimit = aboveBase ? 18.0 : 20.0
-        const severe = mean > 32.0
+        const severe = mean > SEVERE_MS
         this.slow = mean > slowLimit ? this.slow + (severe ? 2 : 1) : 0
         const fastLimit = recovering ? 17.4 : 16.5
         this.fast = mean < fastLimit ? this.fast + 1 : Math.max(0, this.fast - 1)
         this.frames = this.elapsed = 0
-        if (this.slow >= 2 && this.scale > this.floor) {
+        const floor = severe ? this.floor : this.softFloor
+        // Three steps leave 60% of the pixels. If frames take as long as before, something else is slow.
+        const futile = !severe && this.trialMs > 0 && this.level >= this.trialLevel + 3 && mean > this.trialMs * 0.92
+        if (this.slow >= 2 && futile) {
+          this.level = this.trialLevel
+          this.heldMs = Math.max(mean, this.trialMs)
+          this.trialMs = 0
+          this.pause()
+        } else if (this.slow >= 2 && this.scale > floor + 1e-4 && (severe || mean > this.heldMs * 1.2)) {
+          this.heldMs = 0
+          if (!this.trialMs) {
+            this.trialMs = mean
+            this.trialLevel = this.level
+          }
           if (this.sinceRecoverMs < 12000) {
             this.recoverWindows = Math.min(60, this.recoverWindows * 3)
           }
           // Under <16 fps slideshow crisis, drop multiple steps at once instead of crawling 8% per second.
           const stepCount = mean > 120.0 ? 9 : mean > 60.0 ? 3 : 1
-          const maxLevel = Math.max(0, Math.ceil(Math.log(this.floor / Math.max(this.base, 1e-6)) / Math.log(STEP)))
+          const steps = Math.log(floor / Math.max(this.base, 1e-6)) / Math.log(STEP)
+          const maxLevel = Math.max(0, severe ? Math.ceil(steps - 1e-6) : Math.floor(steps + 1e-6))
           this.level = Math.min(maxLevel, this.level + stepCount)
           this.pause()
         } else if (this.scale < this.ceiling) {
           const need = recovering ? this.recoverWindows : 16
           if (this.fast >= need) {
             this.level--
+            this.trialMs = this.heldMs = 0
             this.sinceRecoverMs = 0
             if (this.level <= 0) this.recoverWindows = 6
             this.pause()

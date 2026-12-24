@@ -208,6 +208,30 @@ test('RenderScale holds steady at 50-55 fps, cuts back below 50 fps, and backs o
   assert.deepEqual(run(3840, 2160, 16.67, 210), [2355, 1325])
 })
 
+test('a slow but playable desktop keeps a sharp picture', () => {
+  let time = 1
+  // A Retina screen on a graphics chip whose frame time grows with the pixels, and one that waits for something else.
+  const settle = (frameMs: (pixels: number) => number, seconds: number) => {
+    const scale = RenderScale.forDisplay(false)
+    let [w, h] = scale.update(time, 3456, 2160)
+    let least = w
+    for (let end = time + seconds * 1000; time < end; ) {
+      ;[w, h] = scale.update((time += frameMs(w * h)), 3456, 2160)
+      least = Math.min(least, w)
+    }
+    return [w, least]
+  }
+  // 26 ms at the start: fewer pixels help, but it never goes below 1600x900.
+  const [width] = settle(pixels => 17 + (9 * pixels) / (2560 * 1440), 20)
+  assert.ok(width >= 1500 && width < 2000, `${width}`)
+  // 24 ms whatever the size: it tries three steps, finds them useless and goes back.
+  const [back, tried] = settle(() => 24, 20)
+  assert.ok(back > 2400 && tried < back, `${tried} ${back}`)
+  // At 20 fps speed comes first.
+  const [crisis] = settle(() => 50, 20)
+  assert.ok(crisis < 1250, `${crisis}`)
+})
+
 test('readScene pools and transfers shader uniforms when pool and transfer list are supplied', () => {
   const bytes = new Uint8Array(180)
   const view = new DataView(bytes.buffer, 4)
