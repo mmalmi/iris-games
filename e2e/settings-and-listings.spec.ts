@@ -646,7 +646,7 @@ test('game listings invite players to make their own version and link source onl
 
   // 1. Game without declared source copies the page URL and shows no source link.
   await page.goto(closedGame.listingPath)
-  await expect(own).toContainText('point your AI agent at this page')
+  await expect(own).toContainText('Point your AI agent at this page and tell it what to change')
   await expect(sourceLink).toHaveCount(0)
   await expect(page.getByText('Remix with AI')).toHaveCount(0)
   await own.getByRole('button', { name: 'Copy URL' }).click()

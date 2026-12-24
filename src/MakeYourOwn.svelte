@@ -23,7 +23,7 @@
 
 <section aria-label="Make your own version" data-testid="make-your-own">
   <h2><Icon name="spark" size={17} />Make your own version</h2>
-  <p>Just point your AI agent at this page.</p>
+  <p>Point your AI agent at this page and tell it what to change.</p>
   <div class="row">
     <div class="url">
       <span class="url-text" title={agentUrl}>{agentUrl}</span>

@@ -382,7 +382,7 @@ function buildGameNoscriptHtml(input: {
     ...(metaParts.length ? [`<p>${escapeHtml(metaParts.join(' · '))}</p>`] : []),
     `<p>${escapeHtml(input.description)}</p>`,
     `<ul>${items.join('')}</ul>`,
-    `<p>Make your own version: point your AI agent at this page. Agents can start with the Markdown brief above and the <a href="${GAMES_ORIGIN}/create.md" style="color: #d5ff78">Iris Games create guide</a>.</p>`,
+    `<p>Make your own version: point your AI agent at this page and tell it what to change. Agents can start with the Markdown brief above and the <a href="${GAMES_ORIGIN}/create.md" style="color: #d5ff78">Iris Games create guide</a>.</p>`,
     '</main>',
   ].join('')
 }
