@@ -1019,7 +1019,11 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
         beginRenderPass: () => ({
           setPipeline() {},
           setBindGroup() {},
+          setViewport() {},
+          setVertexBuffer() {},
+          setIndexBuffer() {},
           draw() {},
+          drawIndexed() {},
           end() {},
         }),
         finish: () => ({}),
@@ -1123,14 +1127,50 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     for (let i = 1; i < progress.length; i++) {
       assert.ok(progress[i] >= progress[i - 1], `progress must be monotonic: ${progress[i - 1]} -> ${progress[i]}`)
     }
-    // Phase 2 background warmup starts right after Phase 1 (8 pipelines); rare skinned cutout/mist stay lazy.
+    // Phase 2 background warmup starts right after Phase 1 (9 pipelines, including skinSolidCutout for mist);
+    // rare skinMist and skinCutout stay lazy.
     assert.equal(
       pendingResolvers.length,
-      8,
-      'Phase 2 launches 8 surface/skinned background pipelines while keeping rare skinned cutout/mist lazy',
+      9,
+      'Phase 2 launches 9 surface/skinned background pipelines while keeping rare skinMist/skinCutout lazy',
     )
     const bgEntries = pendingResolvers.map((p) => p.entry)
+    assert.equal(
+      bgEntries.filter((e) => e === 'cutoutSolidFragment').length,
+      2,
+      'Phase 2 warms both static solidCutout and skinSolidCutout',
+    )
     assert.ok(!bgEntries.includes('mistFragment'), 'skinMist stays lazy until a skinned mist draw occurs')
+    // Before Phase 2 completes, an opaque draw tagged DRAW_ALPHA_CUTOUT (e.g. mist/fade)
+    // falls back to the plain solid pipeline instead of vanishing.
+    const solidBeforeWarmup = (renderer as unknown as {
+      studio: {
+        solid: unknown
+        solidCutout: unknown
+        mesh(m: unknown): void
+        render(s: unknown, b: ArrayBuffer, c: number, w: number, h: number): boolean
+        lastDrawCalls: number
+      }
+    }).studio
+    assert.ok(solidBeforeWarmup.solid && !solidBeforeWarmup.solidCutout)
+    solidBeforeWarmup.mesh({ meshId: 7, op: 1, texId: 0, flags: 0, vertexCount: 3, indexCount: 0, vertices: new ArrayBuffer(3 * 36), indices: null })
+    const mistDraw = new ArrayBuffer(80)
+    const mu = new Uint32Array(mistDraw)
+    mu[0] = 7
+    mu[1] = 16 /* DRAW_ALPHA_CUTOUT */
+    mu[2] = 0xffffffff
+    assert.equal(
+      solidBeforeWarmup.render(
+        { viewProj: new Float32Array(16), cameraPos: new Float32Array(3), uniforms: new Uint8Array(64) },
+        mistDraw,
+        1,
+        640,
+        360,
+      ),
+      true,
+    )
+    assert.equal(solidBeforeWarmup.lastDrawCalls, 1, 'opaque DRAW_ALPHA_CUTOUT draw falls back to solid while cutout warms up')
+
     for (const item of pendingResolvers.splice(0)) {
       item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })
     }

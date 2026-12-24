@@ -590,8 +590,7 @@ export class Studio {
         },
       )
       if (this.shaders.cutoutSolid) {
-        queueLazy(
-          'skinSolidCutout',
+        queueBg(
           {
             layout,
             vertex: skinVertex,
@@ -1269,12 +1268,23 @@ export class Studio {
       const rawTex = u[index + 3]
       const material = (rawTex & 0xffff) || mesh.material
       const aux = this.shaders.auxTexture ? (rawTex >>> 16) & 0xffff : 0
-      const shadowKind =
-        flags & 4096
-          ? this.shaders.cutoutShadow && (flags & DRAW_ALPHA_CUTOUT || mesh.flags & MESH_ALPHA_CUTOUT)
-            ? 2
-            : 1
-          : 0
+      const meshCutout = (mesh.flags & MESH_ALPHA_CUTOUT) !== 0
+      const drawCutout = (flags & DRAW_ALPHA_CUTOUT) !== 0
+      let shadowKind = 0
+      if (flags & 4096) {
+        if (this.shaders.cutoutShadow && (drawCutout || meshCutout)) {
+          const ready = skinned ? Boolean(this.skinCutout) : Boolean(this.cutout)
+          if (ready) {
+            shadowKind = 2
+          } else {
+            if (skinned) this.ensureLazy('skinCutout')
+            // Solid meshes fading/veiled in mist fall back to plain depth shadows while cutout compiles.
+            shadowKind = meshCutout ? 2 : 1
+          }
+        } else {
+          shadowKind = 1
+        }
+      }
       const shadowOrder = shadowKind === 1 ? 0 : shadowKind === 2 ? 1 : 2
       // Keep identical (skinned, material, aux, meshId) draws contiguous, with
       // solid shadow casters first and cutout casters second for instanced shadow passes.
@@ -1308,9 +1318,17 @@ export class Studio {
       else if (flags & 16384) {
         if (!this.field || fields.length >= 8) return false
         fields.push(item)
-      } else if (this.shaders.cutoutSolid && ((flags & DRAW_ALPHA_CUTOUT) !== 0 || (mesh.flags & MESH_ALPHA_CUTOUT) !== 0)) {
-        if (worldCutout.length && worldCutout[worldCutout.length - 1].key > key) worldCutoutUnsorted = true
-        worldCutout.push(item)
+      } else if (this.shaders.cutoutSolid && (drawCutout || meshCutout)) {
+        const cutoutReady = skinned ? Boolean(this.skinSolidCutout) : Boolean(this.solidCutout)
+        if (cutoutReady || meshCutout) {
+          if (worldCutout.length && worldCutout[worldCutout.length - 1].key > key) worldCutoutUnsorted = true
+          worldCutout.push(item)
+        } else {
+          // Opaque meshes routed to cutout for mist/fade fall back to plain solid while cutout warms up
+          // so explorer, animals, trunks and props never vanish for a frame.
+          if (world.length && world[world.length - 1].key > key) worldUnsorted = true
+          world.push(item)
+        }
       } else {
         if (world.length && world[world.length - 1].key > key) worldUnsorted = true
         world.push(item)
@@ -1499,9 +1517,8 @@ export class Studio {
         worldCutout,
         true,
         fallbackGroup,
-        this.skinSolidCutout,
+        this.skinSolidCutout || this.skinSolid,
         this.world,
-        'skinSolidCutout',
       )
     }
     this.batch(pass, this.field, this.world, fields, true, fallbackGroup)
