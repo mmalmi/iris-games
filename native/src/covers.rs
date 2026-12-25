@@ -59,14 +59,17 @@ fn thumbnail(data: &[u8]) -> Option<String> {
     Some(STANDARD.encode(png.into_inner()))
 }
 
-// Prioritize the web carousel's picks within the same thumbnail budget.
+const MAX_COVERS: usize = 40;
+
+// Prioritize the web carousel's picks first, then load remaining store thumbnails up to the catalog cap.
 // Return every result at its original index so the full store keeps its Hot order.
 fn cover_order(count: usize, featured: &[usize]) -> impl Iterator<Item = usize> + '_ {
     featured
         .iter()
         .copied()
+        .filter(move |&i| i < count)
         .chain((0..count).filter(|i| !featured.contains(i)))
-        .take(10)
+        .take(MAX_COVERS)
 }
 
 pub(crate) async fn load(
@@ -83,8 +86,8 @@ pub(crate) async fn load(
                 let data = reader.get(cid.hash, limit).await.ok()?;
                 Some((i, cover_thumbnail(&cid, &data)?))
             })
-            .buffer_unordered(6);
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            .buffer_unordered(8);
+    let _ = tokio::time::timeout(Duration::from_secs(6), async {
         while let Some(row) = requests.next().await {
             if let Some((i, data)) = row {
                 results[i] = Some(data);
@@ -96,12 +99,12 @@ pub(crate) async fn load(
 }
 
 #[test]
-fn featured_covers_share_the_existing_budget_without_duplicates() {
-    assert_eq!(
-        cover_order(20, &[0, 2, 15]).collect::<Vec<_>>(),
-        [0, 2, 15, 1, 3, 4, 5, 6, 7, 8]
-    );
+fn featured_covers_load_first_and_cover_the_full_store_budget_without_duplicates() {
+    let ordered: Vec<usize> = cover_order(20, &[0, 2, 15]).collect();
+    assert_eq!(ordered.len(), 20);
+    assert_eq!(&ordered[..5], &[0, 2, 15, 1, 3]);
     assert_eq!(cover_order(2, &[]).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(cover_order(50, &[0, 49]).count(), MAX_COVERS);
 }
 
 #[test]

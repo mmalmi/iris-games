@@ -38,15 +38,20 @@ pub const MAX_VISIBLE_FOLLOW_DISTANCE: u32 = 5;
 pub const MAX_DISCOVERY_LIKE_DISTANCE: u32 = 2;
 pub const PUBLISHER_DIVERSITY_DECAY: f64 = 0.72;
 pub const DUPLICATE_TITLE_FACTOR: f64 = 0.5;
-pub const LIKE_SCORE_WEIGHT: f64 = 1.6;
-pub const LIKE_SCORE_CAP: f64 = 6.4;
+pub const LIKE_SCORE_WEIGHT: f64 = 4.5;
+pub const LIKE_SCORE_CAP: f64 = 18.0;
+pub const LIKE_WEIGHT_DIRECT: f64 = 1.0;
+pub const LIKE_WEIGHT_FOF: f64 = 0.5;
+pub const LIKE_WEIGHT_HOP3: f64 = 0.25;
+pub const LIKE_WEIGHT_DISTANT: f64 = 0.1;
 
-/// Logarithmic, capped popularity boost from verified in-graph likes (matches `popularityLift` on web).
-pub fn popularity_lift(like_count: usize) -> f64 {
-    if like_count == 0 {
+/// Logarithmic, capped popularity boost from distance-weighted in-graph likes
+/// (matches `popularityLift` on web).
+pub fn popularity_lift(weighted_likes: f64) -> f64 {
+    if !weighted_likes.is_finite() || weighted_likes <= 0.0 {
         return 0.0;
     }
-    LIKE_SCORE_CAP.min((1.0 + like_count as f64).log2() * LIKE_SCORE_WEIGHT)
+    LIKE_SCORE_CAP.min((1.0 + weighted_likes).log2() * LIKE_SCORE_WEIGHT)
 }
 
 const SNAPSHOT_PUBLISHER: &str = "npub1yscmnnadrmvape0mvgzfx9uyl267klnhzy8znsr6ysl8wtxngpqsnx6dm0";
@@ -204,6 +209,35 @@ impl StoreSocialFilter {
         self.allows_liker(author, MAX_VISIBLE_FOLLOW_DISTANCE)
     }
 
+    /// Social-distance weight for a verified in-graph liker (matches `likeWeightInGraph` on web).
+    pub fn like_weight_hex(&self, author: &str) -> f64 {
+        if !is_valid_pubkey(author) {
+            return 0.0;
+        }
+        if self.viewer_hex.as_deref() == Some(author) {
+            return LIKE_WEIGHT_DIRECT;
+        }
+        if self.muted_by_owner.contains(author) {
+            return 0.0;
+        }
+        if author == self.effective_root_hex
+            || self.root_follows.contains(author)
+            || self.viewer_follows.contains(author)
+        {
+            return LIKE_WEIGHT_DIRECT;
+        }
+        if self.graph.is_overmuted(author, OVERMUTE_THRESHOLD) {
+            return 0.0;
+        }
+        match self.graph.get_follow_distance(author) {
+            0 | 1 => LIKE_WEIGHT_DIRECT,
+            2 => LIKE_WEIGHT_FOF,
+            3 => LIKE_WEIGHT_HOP3,
+            4..=MAX_VISIBLE_FOLLOW_DISTANCE => LIKE_WEIGHT_DISTANT,
+            _ => 0.0,
+        }
+    }
+
     pub fn is_discovery_liker(&self, author: &str) -> bool {
         self.allows_liker(author, MAX_DISCOVERY_LIKE_DISTANCE)
     }
@@ -293,19 +327,28 @@ impl StoreSocialFilter {
         score
     }
 
-    /// Compute the same Hot ranking score used by `sortStoreGames(..., { sort: 'hot' })` on web.
-    pub fn hot_score(&self, author_hex: &str, updated_at: u64, has_cover: bool, now: u64) -> f64 {
-        self.hot_score_with_likes(author_hex, updated_at, has_cover, now, 0)
+    /// Compute the endorsement lift portion of the Hot score (preserved during publisher decay).
+    pub fn hot_endorsement(&self, author_hex: &str, weighted_likes: f64) -> f64 {
+        if self.is_deprioritized_hex(author_hex) {
+            0.0
+        } else {
+            popularity_lift(weighted_likes)
+        }
     }
 
-    /// Compute the Hot ranking score including verified in-graph like popularity lift.
+    /// Compute the same Hot ranking score used by `sortStoreGames(..., { sort: 'hot' })` on web.
+    pub fn hot_score(&self, author_hex: &str, updated_at: u64, has_cover: bool, now: u64) -> f64 {
+        self.hot_score_with_likes(author_hex, updated_at, has_cover, now, 0.0)
+    }
+
+    /// Compute the Hot ranking score including distance-weighted in-graph like popularity lift.
     pub fn hot_score_with_likes(
         &self,
         author_hex: &str,
         updated_at: u64,
         has_cover: bool,
         now: u64,
-        like_count: usize,
+        weighted_likes: f64,
     ) -> f64 {
         let trust = self.trust_score_hex(author_hex);
         let age_days = if updated_at > 0 {
@@ -314,17 +357,13 @@ impl StoreSocialFilter {
             30.0
         };
         let freshness = if updated_at > 0 {
-            3.2 * 0.5_f64.powf(age_days / 14.0)
+            1.6 * 0.5_f64.powf(age_days / 14.0)
         } else {
-            0.6
+            0.3
         };
         let polish = if has_cover { 0.35 } else { 0.0 };
-        let popularity = if self.is_deprioritized_hex(author_hex) {
-            0.0
-        } else {
-            popularity_lift(like_count)
-        };
-        trust * 2.4 + freshness + polish + popularity
+        let popularity = self.hot_endorsement(author_hex, weighted_likes);
+        trust * 0.6 + freshness + polish + popularity
     }
 }
 
@@ -338,14 +377,16 @@ pub fn normalize_title(title: &str) -> String {
         .join(" ")
 }
 
-/// Greedy publisher- and title-diversified ordering matching `diversifyByPublisher` in `src/store-catalog.ts`.
-/// Continuous exponential decay (`0.72^count`) prevents any single publisher from dominating
-/// the store catalog even if they publish dozens of games, while duplicate titles sink cleanly.
+/// Greedy publisher- and title-diversified ordering matching `diversifyRankedItems` in `src/store-catalog.ts`.
+/// Continuous exponential decay (`0.72^count`) decays each publisher's unendorsed baseline
+/// (`trust + freshness + polish`) while preserving verified in-graph like lift. Duplicate titles
+/// sink across the full score.
 pub fn diversify_by_publisher<T>(
     items: Vec<T>,
     author_of: impl Fn(&T) -> String,
     title_of: impl Fn(&T) -> String,
     score_of: impl Fn(&T) -> f64,
+    endorsement_of: impl Fn(&T) -> f64,
     updated_at_of: impl Fn(&T) -> u64,
 ) -> Vec<T> {
     if items.len() <= 1 {
@@ -356,6 +397,7 @@ pub fn diversify_by_publisher<T>(
         author: String,
         norm_title: String,
         score: f64,
+        endorsement: f64,
         updated_at: u64,
         index: usize,
     }
@@ -368,6 +410,7 @@ pub fn diversify_by_publisher<T>(
             let author = author_of(&item);
             let norm_title = normalize_title(&title_of(&item));
             let score = score_of(&item);
+            let endorsement = endorsement_of(&item);
             let updated_at = updated_at_of(&item);
             unique_authors.insert(author.clone());
             if !norm_title.is_empty() {
@@ -378,6 +421,7 @@ pub fn diversify_by_publisher<T>(
                 author,
                 norm_title,
                 score,
+                endorsement,
                 updated_at,
                 index,
             }
@@ -418,11 +462,16 @@ pub fn diversify_by_publisher<T>(
             } else {
                 1.0
             };
-            let factor = author_factor * title_factor;
             let value = if row.score >= 0.0 {
-                row.score * factor
+                let endorsement = if row.endorsement.is_finite() && row.endorsement > 0.0 {
+                    row.score.min(row.endorsement)
+                } else {
+                    0.0
+                };
+                let base = row.score - endorsement;
+                (base * author_factor + endorsement) * title_factor
             } else {
-                row.score / factor
+                row.score / (author_factor * title_factor)
             };
             if value > best_value {
                 best_value = value;
@@ -1598,6 +1647,17 @@ mod tests {
         assert!(filter.can_discover_by_like(&stranger.public_key().to_hex()));
         assert!(filter.can_discover_by_like(&hop6.public_key().to_hex()));
 
+        assert_eq!(filter.like_weight_hex(&viewer.public_key().to_hex()), LIKE_WEIGHT_DIRECT);
+        assert_eq!(filter.like_weight_hex(&hop1.public_key().to_hex()), LIKE_WEIGHT_DIRECT);
+        assert_eq!(filter.like_weight_hex(&hop2.public_key().to_hex()), LIKE_WEIGHT_FOF);
+        assert_eq!(filter.like_weight_hex(&hop3.public_key().to_hex()), LIKE_WEIGHT_HOP3);
+        assert_eq!(filter.like_weight_hex(&hop4.public_key().to_hex()), LIKE_WEIGHT_DISTANT);
+        assert_eq!(filter.like_weight_hex(&hop5.public_key().to_hex()), LIKE_WEIGHT_DISTANT);
+        assert_eq!(filter.like_weight_hex(&hop6.public_key().to_hex()), 0.0);
+        assert_eq!(filter.like_weight_hex(&stranger.public_key().to_hex()), 0.0);
+        assert_eq!(filter.like_weight_hex(&muted.public_key().to_hex()), 0.0);
+        assert_eq!(filter.like_weight_hex(&overmuted.public_key().to_hex()), 0.0);
+
         set_cached_social_filter_for_tests(Some(filter));
         assert_eq!(
             cached_game_author_in_graph(hop5.public_key(), Some(viewer.public_key())),
@@ -1648,8 +1708,14 @@ mod tests {
             1300,
         ));
 
-        let ordered =
-            diversify_by_publisher(rows, |r| r.1.clone(), |r| r.2.clone(), |r| r.3, |r| r.4);
+        let ordered = diversify_by_publisher(
+            rows,
+            |r| r.1.clone(),
+            |r| r.2.clone(),
+            |r| r.3,
+            |_| 0.0,
+            |r| r.4,
+        );
         let top6: Vec<&str> = ordered.iter().take(6).map(|r| r.0.as_str()).collect();
         assert!(
             top6.contains(&"indie-a"),
@@ -1677,6 +1743,7 @@ mod tests {
             |r| r.1.to_owned(),
             |r| r.2.to_owned(),
             |r| r.3,
+            |_| 0.0,
             |r| r.4,
         );
         let ids: Vec<&str> = ordered.into_iter().map(|r| r.0).collect();
@@ -1700,11 +1767,15 @@ mod tests {
             duplicate_title_factor: f64,
             like_score_weight: f64,
             like_score_cap: f64,
+            like_weight_direct: f64,
+            like_weight_fof: f64,
+            like_weight_hop3: f64,
+            like_weight_distant: f64,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PopularityLiftCase {
-            likes: usize,
+            likes: f64,
             expected: f64,
         }
         #[derive(Deserialize)]
@@ -1741,6 +1812,8 @@ mod tests {
             author: String,
             title: String,
             score: f64,
+            #[serde(default)]
+            endorsement: f64,
             updated_at: u64,
         }
         #[derive(Deserialize)]
@@ -1816,6 +1889,7 @@ mod tests {
             share_invites: Vec<ShareInvite>,
             session_wire: SessionWire,
             diversity: DiversityCase,
+            endorsed_diversity: DiversityCase,
             featured: Featured,
             popularity_lift: Vec<PopularityLiftCase>,
             session_chat: SessionChatVector,
@@ -1855,6 +1929,10 @@ mod tests {
         );
         assert_eq!(LIKE_SCORE_WEIGHT, vectors.constants.like_score_weight);
         assert_eq!(LIKE_SCORE_CAP, vectors.constants.like_score_cap);
+        assert_eq!(LIKE_WEIGHT_DIRECT, vectors.constants.like_weight_direct);
+        assert_eq!(LIKE_WEIGHT_FOF, vectors.constants.like_weight_fof);
+        assert_eq!(LIKE_WEIGHT_HOP3, vectors.constants.like_weight_hop3);
+        assert_eq!(LIKE_WEIGHT_DISTANT, vectors.constants.like_weight_distant);
         for row in &vectors.popularity_lift {
             assert!(
                 (popularity_lift(row.likes) - row.expected).abs() < 1e-9,
@@ -1916,15 +1994,18 @@ mod tests {
             Some(wire.expected_join_url.as_str())
         );
 
-        let ordered = diversify_by_publisher(
-            vectors.diversity.items,
-            |r| r.author.clone(),
-            |r| r.title.clone(),
-            |r| r.score,
-            |r| r.updated_at,
-        );
-        let ids: Vec<String> = ordered.into_iter().map(|r| r.id).collect();
-        assert_eq!(ids, vectors.diversity.expected_order);
+        for vector in [vectors.diversity, vectors.endorsed_diversity] {
+            let ordered = diversify_by_publisher(
+                vector.items,
+                |r| r.author.clone(),
+                |r| r.title.clone(),
+                |r| r.score,
+                |r| r.endorsement,
+                |r| r.updated_at,
+            );
+            let ids: Vec<String> = ordered.into_iter().map(|r| r.id).collect();
+            assert_eq!(ids, vector.expected_order);
+        }
 
         let hot = &vectors.featured.hot;
         for case in vectors.featured.cases {

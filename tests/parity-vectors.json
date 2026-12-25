@@ -37,8 +37,12 @@
     "maxDiscoveryLikeDistance": 2,
     "publisherDiversityDecay": 0.72,
     "duplicateTitleFactor": 0.5,
-    "likeScoreWeight": 1.6,
-    "likeScoreCap": 6.4
+    "likeScoreWeight": 4.5,
+    "likeScoreCap": 18.0,
+    "likeWeightDirect": 1.0,
+    "likeWeightFof": 0.5,
+    "likeWeightHop3": 0.25,
+    "likeWeightDistant": 0.1
   },
   "validLinks": [
     {
@@ -192,6 +196,28 @@
       "spam-6"
     ]
   },
+  "endorsedDiversity": {
+    "items": [
+      { "id": "a-1", "author": "pub-a", "title": "Quake", "score": 10.33, "endorsement": 7.13, "updatedAt": 2000 },
+      { "id": "a-2", "author": "pub-a", "title": "Planet B", "score": 10.33, "endorsement": 7.13, "updatedAt": 1999 },
+      { "id": "a-3", "author": "pub-a", "title": "Liero", "score": 10.33, "endorsement": 7.13, "updatedAt": 1998 },
+      { "id": "a-unliked", "author": "pub-a", "title": "Unliked A", "score": 3.2, "endorsement": 0.0, "updatedAt": 1997 },
+      { "id": "b-1", "author": "pub-b", "title": "Fresh 1", "score": 3.75, "endorsement": 0.0, "updatedAt": 2001 },
+      { "id": "b-2", "author": "pub-b", "title": "Fresh 2", "score": 3.75, "endorsement": 0.0, "updatedAt": 2000 },
+      { "id": "indie-1", "author": "indie", "title": "Neon Breaker", "score": 8.73, "endorsement": 7.13, "updatedAt": 1950 },
+      { "id": "clone-1", "author": "clone", "title": "Quake!", "score": 10.13, "endorsement": 7.13, "updatedAt": 1990 }
+    ],
+    "expectedOrder": [
+      "a-1",
+      "a-2",
+      "a-3",
+      "indie-1",
+      "clone-1",
+      "b-1",
+      "b-2",
+      "a-unliked"
+    ]
+  },
   "featured": {
     "hot": [
       { "name": "No banner" },
@@ -212,11 +238,12 @@
   },
   "popularityLift": [
     { "likes": 0, "expected": 0.0 },
-    { "likes": 1, "expected": 1.6 },
-    { "likes": 3, "expected": 3.2 },
-    { "likes": 7, "expected": 4.8 },
-    { "likes": 15, "expected": 6.4 },
-    { "likes": 100, "expected": 6.4 }
+    { "likes": 0.5, "expected": 2.632331253978469 },
+    { "likes": 1, "expected": 4.5 },
+    { "likes": 3, "expected": 9.0 },
+    { "likes": 7, "expected": 13.5 },
+    { "likes": 15, "expected": 18.0 },
+    { "likes": 100, "expected": 18.0 }
   ],
   "sessionChat": {
     "tagHex": "42424242424242424242424242424242",

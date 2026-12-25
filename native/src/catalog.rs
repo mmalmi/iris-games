@@ -353,12 +353,12 @@ fn like_coordinate(event: &Event) -> Option<(&str, &str)> {
     game_like_target(event)
 }
 
-async fn discover_like_counts(
+async fn discover_likers(
     r: &Reader,
     games: &[Listing],
     social_filter: &social::StoreSocialFilter,
     recent: Vec<Event>,
-) -> HashMap<String, usize> {
+) -> HashMap<String, HashSet<String>> {
     let known: HashSet<String> = games
         .iter()
         .map(|g| game_like_coordinate(&g.event.pubkey.to_hex(), &g.name))
@@ -406,13 +406,13 @@ async fn discover_like_counts(
             raw_likes.iter().map(|(_, ev)| ev.id.to_hex()),
         )
         .limit(80);
-    active_like_counts(raw_likes, r.query(del_filter).await)
+    active_likers(raw_likes, r.query(del_filter).await)
 }
 
-fn active_like_counts(
+fn active_likers(
     raw_likes: Vec<(String, Event)>,
     deletions: Vec<Event>,
-) -> HashMap<String, usize> {
+) -> HashMap<String, HashSet<String>> {
     let mut tombstones: HashMap<(String, String), u64> = HashMap::new();
     for ev in deletions {
         if ev.kind.as_u16() != 5 || ev.verify().is_err() {
@@ -444,9 +444,6 @@ fn active_like_counts(
         unique.entry(coord).or_default().insert(author_hex);
     }
     unique
-        .into_iter()
-        .map(|(coord, likers)| (coord, likers.len()))
-        .collect()
 }
 
 #[test]
@@ -473,17 +470,17 @@ fn game_discovery_counts_distinct_likers_and_only_accepts_their_own_unlikes() {
             .unwrap()
     };
     let likes = vec![(coord.clone(), like.clone()); 2];
-    let counts = active_like_counts(likes.clone(), vec![unlike(&Keys::generate())]);
-    assert_eq!(counts[&coord], 1);
-    assert!(active_like_counts(likes, vec![unlike(&liker)]).is_empty());
+    let likers = active_likers(likes.clone(), vec![unlike(&Keys::generate())]);
+    assert_eq!(likers[&coord].len(), 1);
+    assert!(active_likers(likes, vec![unlike(&liker)]).is_empty());
 }
 
 async fn discover_liked_games(
     r: &Reader,
-    counts: &HashMap<String, usize>,
+    likers: &HashMap<String, HashSet<String>>,
     social_filter: &social::StoreSocialFilter,
 ) -> Vec<Listing> {
-    let targets: HashSet<_> = counts
+    let targets: HashSet<_> = likers
         .keys()
         .filter_map(|coord| game_address(coord))
         .filter(|(author, _)| social_filter.can_discover_by_like(author))
@@ -531,8 +528,18 @@ pub async fn resolve(
             r.query(recent_game_likes())
         );
         found.retain(|g| social_filter.is_store_author_allowed(g.event.pubkey));
-        let like_counts = discover_like_counts(r, &found, &social_filter, recent).await;
-        found.extend(discover_liked_games(r, &like_counts, &social_filter).await);
+        let likers_by_coord = discover_likers(r, &found, &social_filter, recent).await;
+        found.extend(discover_liked_games(r, &likers_by_coord, &social_filter).await);
+        let weighted_likes: HashMap<String, f64> = likers_by_coord
+            .iter()
+            .map(|(coord, likers)| {
+                let weight: f64 = likers
+                    .iter()
+                    .map(|pk| social_filter.like_weight_hex(pk))
+                    .sum();
+                (coord.clone(), weight)
+            })
+            .collect();
         let mut ranked = social::diversify_by_publisher(
             found,
             |g| g.event.pubkey.to_hex(),
@@ -540,7 +547,7 @@ pub async fn resolve(
             |g| {
                 let author_hex = g.event.pubkey.to_hex();
                 let coord = game_like_coordinate(&author_hex, &g.name);
-                let likes = like_counts.get(&coord).copied().unwrap_or(0);
+                let likes = weighted_likes.get(&coord).copied().unwrap_or(0.0);
                 social_filter.hot_score_with_likes(
                     &author_hex,
                     g.event.created_at.as_secs(),
@@ -548,6 +555,12 @@ pub async fn resolve(
                     now,
                     likes,
                 )
+            },
+            |g| {
+                let author_hex = g.event.pubkey.to_hex();
+                let coord = game_like_coordinate(&author_hex, &g.name);
+                let likes = weighted_likes.get(&coord).copied().unwrap_or(0.0);
+                social_filter.hot_endorsement(&author_hex, likes)
             },
             |g| g.event.created_at.as_secs(),
         );

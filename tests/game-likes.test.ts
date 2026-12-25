@@ -17,7 +17,16 @@ import {
   parseGameLikeCoordinate,
   summarizeGameLikes,
 } from '../src/game-likes.ts'
-import { PUBLIC_SOCIAL_ROOT, computeRelationship, isPubkeyAllowedInGraph } from '../src/publisher-trust.ts'
+import {
+  LIKE_WEIGHT_DIRECT,
+  LIKE_WEIGHT_DISTANT,
+  LIKE_WEIGHT_FOF,
+  LIKE_WEIGHT_HOP3,
+  PUBLIC_SOCIAL_ROOT,
+  computeRelationship,
+  isPubkeyAllowedInGraph,
+  likeWeightInGraph,
+} from '../src/publisher-trust.ts'
 import { hotScore, popularityLift, sortStoreGames, type StoreGame } from '../src/store-catalog.ts'
 
 function makeGame(author: string, packageName: string, name: string, updatedAt: number): StoreGame {
@@ -168,14 +177,17 @@ test('in-graph non-overmuted game likes boost Hot and For you ranking while over
     tombstones,
     (pk) => isPubkeyAllowedInGraph(graph, pk, rootPk, rootPk),
     fan1Pk,
+    (pk) => likeWeightInGraph(graph, pk, rootPk, rootPk),
   )
 
   assert.equal(byKey.get(gameB.key)?.count, 3)
+  assert.equal(byKey.get(gameB.key)?.weightedCount, 3)
   assert.equal(byKey.get(gameB.key)?.likedByViewer, true)
   assert.equal(byKey.get(gameA.key)?.count ?? 0, 0)
 
   assert.equal(popularityLift(0), 0)
-  assert.ok(Math.abs(popularityLift(3) - 3.2) < 1e-9)
+  assert.ok(Math.abs(popularityLift(1) - 4.5) < 1e-9)
+  assert.ok(Math.abs(popularityLift(3) - 9.0) < 1e-9)
 
   const relFor = (pk: string) => computeRelationship(graph, pk, rootPk, rootPk)
   // Verify hotScore directly reflects likes on non-deprioritized games.
@@ -191,7 +203,7 @@ test('in-graph non-overmuted game likes boost Hot and For you ranking while over
     sort: 'hot',
     shelfAuthor: PUBLIC_SOCIAL_ROOT,
     relationship: relFor,
-    likesFor: (key) => byKey.get(key)?.count ?? 0,
+    likesFor: (key) => byKey.get(key)?.weightedCount ?? 0,
     now: nowSec,
   })
   assert.deepEqual(
@@ -203,11 +215,112 @@ test('in-graph non-overmuted game likes boost Hot and For you ranking while over
     sort: 'for-you',
     shelfAuthor: PUBLIC_SOCIAL_ROOT,
     relationship: relFor,
-    likesFor: (key) => byKey.get(key)?.count ?? 0,
+    likesFor: (key) => byKey.get(key)?.weightedCount ?? 0,
     now: nowSec,
   })
   assert.deepEqual(
     forYouOrdered.map((g) => g.packageName),
     ['loved-indie', 'unliked-sibling'],
+  )
+})
+
+test('likes weight by social distance and keep endorsed games ahead of unliked uploads', async () => {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const rootSk = generateSecretKey()
+  const rootPk = getPublicKey(rootSk)
+  const hop1Sk = generateSecretKey()
+  const hop1Pk = getPublicKey(hop1Sk)
+  const hop2Sk = generateSecretKey()
+  const hop2Pk = getPublicKey(hop2Sk)
+  const hop3Sk = generateSecretKey()
+  const hop3Pk = getPublicKey(hop3Sk)
+  const hop4Sk = generateSecretKey()
+  const hop4Pk = getPublicKey(hop4Sk)
+  const hop6Sk = generateSecretKey()
+  const hop6Pk = getPublicKey(hop6Sk)
+  const mutedSk = generateSecretKey()
+  const mutedPk = getPublicKey(mutedSk)
+  const officialPk = getPublicKey(generateSecretKey())
+  const freshAuthorPk = hop1Pk
+  const externalIndiePk = getPublicKey(generateSecretKey())
+
+  const graph = new SocialGraph(PUBLIC_SOCIAL_ROOT)
+  await graph.setRoot(rootPk)
+  const hop5Sk = generateSecretKey()
+  const hop5Pk = getPublicKey(hop5Sk)
+  graph.handleEvent(
+    [
+      finalizeEvent({ kind: 3, created_at: nowSec - 500, tags: [['p', hop1Pk]], content: '' }, rootSk),
+      finalizeEvent({ kind: 10000, created_at: nowSec - 500, tags: [['p', mutedPk]], content: '' }, rootSk),
+      finalizeEvent({ kind: 3, created_at: nowSec - 500, tags: [['p', hop2Pk]], content: '' }, hop1Sk),
+      finalizeEvent({ kind: 3, created_at: nowSec - 500, tags: [['p', hop3Pk]], content: '' }, hop2Sk),
+      finalizeEvent({ kind: 3, created_at: nowSec - 500, tags: [['p', hop4Pk]], content: '' }, hop3Sk),
+      finalizeEvent({ kind: 3, created_at: nowSec - 500, tags: [['p', hop5Pk]], content: '' }, hop4Sk),
+      finalizeEvent({ kind: 3, created_at: nowSec - 500, tags: [['p', hop6Pk]], content: '' }, hop5Sk),
+    ],
+    true,
+  )
+
+  assert.equal(likeWeightInGraph(graph, rootPk, rootPk, rootPk), LIKE_WEIGHT_DIRECT)
+  assert.equal(likeWeightInGraph(graph, hop1Pk, rootPk, rootPk), LIKE_WEIGHT_DIRECT)
+  assert.equal(likeWeightInGraph(graph, hop2Pk, rootPk, rootPk), LIKE_WEIGHT_FOF)
+  assert.equal(likeWeightInGraph(graph, hop3Pk, rootPk, rootPk), LIKE_WEIGHT_HOP3)
+  assert.equal(likeWeightInGraph(graph, hop4Pk, rootPk, rootPk), LIKE_WEIGHT_DISTANT)
+  assert.equal(likeWeightInGraph(graph, hop5Pk, rootPk, rootPk), LIKE_WEIGHT_DISTANT)
+  assert.equal(likeWeightInGraph(graph, hop6Pk, rootPk, rootPk), 0)
+  assert.equal(likeWeightInGraph(graph, mutedPk, rootPk, rootPk), 0)
+
+  // Endorsed indie (outside follow graph) + 4 endorsed official games should outrank fresh 0-like followed uploads,
+  // while unliked games from the official publisher still diversify normally.
+  const games: StoreGame[] = [
+    makeGame(freshAuthorPk, 'fresh-0', 'Fresh 0', nowSec - 10),
+    makeGame(freshAuthorPk, 'fresh-1', 'Fresh 1', nowSec - 20),
+    makeGame(externalIndiePk, 'neon-breaker', 'Neon Breaker', nowSec - 86_400 * 5),
+    makeGame(officialPk, 'planet-b', 'Planet B', nowSec - 60),
+    makeGame(officialPk, 'quake', 'Quake', nowSec - 86_400),
+    makeGame(officialPk, 'wolfenberg', 'Wolfenberg', nowSec - 86_400),
+    makeGame(officialPk, 'liero', 'Liero', nowSec - 86_400),
+    makeGame(officialPk, 'unliked-official', 'Unliked Official', nowSec - 30),
+  ]
+  const rawLikes = [
+    ...['neon-breaker', 'planet-b', 'quake', 'wolfenberg', 'liero'].map((pkg) =>
+      parseGameLike(
+        finalizeEvent(
+          buildGameLikeDraft({ author: pkg === 'neon-breaker' ? externalIndiePk : officialPk, packageName: pkg }, nowSec - 5),
+          hop1Sk,
+        ),
+        undefined,
+        nowSec,
+      )!,
+    ),
+    // Distant hop-4 like on Fresh 0 must NOT outrank direct-follow endorsed games
+    parseGameLike(
+      finalizeEvent(buildGameLikeDraft({ author: freshAuthorPk, packageName: 'fresh-0' }, nowSec - 5), hop4Sk),
+      undefined,
+      nowSec,
+    )!,
+  ]
+  const { byKey } = summarizeGameLikes(
+    rawLikes,
+    buildDeletionTombstones([]),
+    (pk) => isPubkeyAllowedInGraph(graph, pk, rootPk, rootPk),
+    rootPk,
+    (pk) => likeWeightInGraph(graph, pk, rootPk, rootPk),
+  )
+  const relFor = (pk: string) => computeRelationship(graph, pk, rootPk, rootPk)
+  const ordered = sortStoreGames(games, {
+    sort: 'hot',
+    shelfAuthor: officialPk,
+    relationship: relFor,
+    likesFor: (key) => byKey.get(key)?.weightedCount ?? 0,
+    now: nowSec,
+  })
+  const top5 = new Set(ordered.slice(0, 5).map((g) => g.packageName))
+  for (const expected of ['neon-breaker', 'planet-b', 'quake', 'wolfenberg', 'liero']) {
+    assert.ok(top5.has(expected), `expected ${expected} in top 5, got ${ordered.map((g) => g.packageName).join(', ')}`)
+  }
+  assert.ok(
+    ordered.findIndex((g) => g.packageName === 'fresh-0') <
+      ordered.findIndex((g) => g.packageName === 'unliked-official'),
   )
 })

@@ -748,7 +748,7 @@
   $: ranking = {
     shelfAuthor: shelf.author,
     relationship: (author: string) => relationshipFor($publisherDirectory, author),
-    likesFor: (key: string) => $gameLikes.byKey.get(key)?.count ?? 0,
+    likesFor: (key: string) => $gameLikes.byKey.get(key)?.weightedCount ?? 0,
   }
   $: hotGames = sortStoreGames(allGames, { ...ranking, sort: 'hot' })
   $: heroGames = selectFeaturedGames(hotGames)

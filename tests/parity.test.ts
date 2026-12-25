@@ -10,6 +10,10 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure
 import { gameQuery, withHashParam, type SessionParamKey } from '../src/haps-address.ts'
 import {
   emptyRelationship,
+  LIKE_WEIGHT_DIRECT,
+  LIKE_WEIGHT_DISTANT,
+  LIKE_WEIGHT_FOF,
+  LIKE_WEIGHT_HOP3,
   MAX_VISIBLE_FOLLOW_DISTANCE,
   MAX_DISCOVERY_LIKE_DISTANCE,
   OVERMUTE_THRESHOLD,
@@ -81,6 +85,10 @@ interface ParityVectors {
     duplicateTitleFactor: number
     likeScoreWeight: number
     likeScoreCap: number
+    likeWeightDirect: number
+    likeWeightFof: number
+    likeWeightHop3: number
+    likeWeightDistant: number
   }
   validLinks: {
     input: string
@@ -108,7 +116,11 @@ interface ParityVectors {
     expectedJoinUrl: string
   }
   diversity: {
-    items: { id: string; author: string; title: string; score: number; updatedAt: number }[]
+    items: { id: string; author: string; title: string; score: number; endorsement?: number; updatedAt: number }[]
+    expectedOrder: string[]
+  }
+  endorsedDiversity: {
+    items: { id: string; author: string; title: string; score: number; endorsement?: number; updatedAt: number }[]
     expectedOrder: string[]
   }
   featured: {
@@ -227,6 +239,10 @@ test('web constants match shared web/native parity vectors', () => {
   assert.equal(DUPLICATE_TITLE_FACTOR, vectors.constants.duplicateTitleFactor)
   assert.equal(LIKE_SCORE_WEIGHT, vectors.constants.likeScoreWeight)
   assert.equal(LIKE_SCORE_CAP, vectors.constants.likeScoreCap)
+  assert.equal(LIKE_WEIGHT_DIRECT, vectors.constants.likeWeightDirect)
+  assert.equal(LIKE_WEIGHT_FOF, vectors.constants.likeWeightFof)
+  assert.equal(LIKE_WEIGHT_HOP3, vectors.constants.likeWeightHop3)
+  assert.equal(LIKE_WEIGHT_DISTANT, vectors.constants.likeWeightDistant)
   for (const row of vectors.popularityLift) {
     assert.ok(Math.abs(popularityLift(row.likes) - row.expected) < 1e-9, `likes=${row.likes}`)
   }
@@ -302,16 +318,19 @@ test('in-graph games rank first, then hosts and room start times', () => {
 })
 
 test('web publisher/title diversity ordering matches shared web/native parity vectors', () => {
-  const ordered = diversifyRankedItems(
-    vectors.diversity.items.map((item) => ({
-      item: item.id,
-      author: item.author,
-      title: item.title,
-      score: item.score,
-      updatedAt: item.updatedAt,
-    })),
-  )
-  assert.deepEqual(ordered, vectors.diversity.expectedOrder)
+  for (const vector of [vectors.diversity, vectors.endorsedDiversity]) {
+    const ordered = diversifyRankedItems(
+      vector.items.map((item) => ({
+        item: item.id,
+        author: item.author,
+        title: item.title,
+        score: item.score,
+        endorsement: item.endorsement,
+        updatedAt: item.updatedAt,
+      })),
+    )
+    assert.deepEqual(ordered, vector.expectedOrder)
+  }
 })
 
 test('featured picks keep distinct illustrated Hot titles and rotate the last slot each UTC day', () => {

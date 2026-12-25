@@ -12,6 +12,7 @@ import {
   evaluateSessionAccess,
   isHexPubkey,
   isPubkeyAllowedInGraph,
+  likeWeightInGraph,
   parseProfileEvent,
   type FollowedBySummary,
   type PublisherProfile,
@@ -130,6 +131,11 @@ export function isStoreAuthorAllowed(pubkey: string): boolean {
  */
 export function isSocialGraphAuthorAllowed(pubkey: string, allowedAuthor?: string): boolean {
   return isPubkeyAllowedInGraph(graph, pubkey, currentViewer, effectiveRoot, allowedAuthor)
+}
+
+/** Read-only O(1) social-distance weight for a verified in-graph liker. */
+export function likeWeightForAuthor(pubkey: string): number {
+  return likeWeightInGraph(graph, pubkey, currentViewer, effectiveRoot)
 }
 
 /** A like can extend discovery for one listing only. It cannot override publisher moderation. */

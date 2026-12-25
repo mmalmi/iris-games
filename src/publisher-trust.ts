@@ -7,6 +7,10 @@ export const OVERMUTE_THRESHOLD = 3
 export const MAX_VISIBLE_FOLLOW_DISTANCE = 5
 export const MAX_DISCOVERY_LIKE_DISTANCE = 2
 export const UNKNOWN_FOLLOW_DISTANCE = 1000
+export const LIKE_WEIGHT_DIRECT = 1.0
+export const LIKE_WEIGHT_FOF = 0.5
+export const LIKE_WEIGHT_HOP3 = 0.25
+export const LIKE_WEIGHT_DISTANT = 0.1
 
 const HEX_PUBKEY = /^[0-9a-f]{64}$/
 
@@ -390,4 +394,60 @@ export function isPubkeyAllowedInGraph(
   if (graph.isOvermuted(pubkey, OVERMUTE_THRESHOLD)) return false
   const distance = graph.getFollowDistance(pubkey)
   return distance >= 0 && distance <= maxDistance
+}
+
+/**
+ * Social-distance weight for a verified in-graph liker relationship
+ * (matches `StoreSocialFilter::like_weight_hex` in `native/src/social.rs`).
+ */
+export function likeWeightForRelationship(relationship: PublisherRelationship): number {
+  if (relationship.self) return LIKE_WEIGHT_DIRECT
+  if (relationship.muted) return 0
+  if (relationship.isRoot || relationship.follows) return LIKE_WEIGHT_DIRECT
+  if (relationship.overmuted) return 0
+  if (relationship.distance === 0 || relationship.distance === 1) return LIKE_WEIGHT_DIRECT
+  if (relationship.distance === 2 || relationship.friendsCount > 0) return LIKE_WEIGHT_FOF
+  if (relationship.distance === 3) return LIKE_WEIGHT_HOP3
+  if (
+    relationship.distance !== null &&
+    relationship.distance > 3 &&
+    relationship.distance <= MAX_VISIBLE_FOLLOW_DISTANCE
+  ) {
+    return LIKE_WEIGHT_DISTANT
+  }
+  return 0
+}
+
+/**
+ * Fast read-only O(1) social-distance like weight directly from `graph` without
+ * allocating IDs or requiring `pubkey` to be in the watched publisher set.
+ */
+export function likeWeightInGraph(
+  graph: SocialGraph | undefined,
+  pubkey: string,
+  viewer: string | null,
+  effectiveRoot: string,
+): number {
+  if (!HEX_PUBKEY.test(pubkey)) return 0
+  if (viewer !== null && pubkey === viewer) return LIKE_WEIGHT_DIRECT
+  if (!graph) {
+    return pubkey === effectiveRoot ? LIKE_WEIGHT_DIRECT : 0
+  }
+  const { ids } = graph.getInternalData()
+  const known = ids.has(pubkey)
+  const muteOwner = viewer ?? effectiveRoot
+  if (known && ids.has(muteOwner) && graph.isMuting(muteOwner, pubkey)) {
+    return 0
+  }
+  if (pubkey === effectiveRoot) return LIKE_WEIGHT_DIRECT
+  if (!known) return 0
+  if (ids.has(effectiveRoot) && graph.isFollowing(effectiveRoot, pubkey)) return LIKE_WEIGHT_DIRECT
+  if (viewer !== null && ids.has(viewer) && graph.isFollowing(viewer, pubkey)) return LIKE_WEIGHT_DIRECT
+  if (graph.isOvermuted(pubkey, OVERMUTE_THRESHOLD)) return 0
+  const distance = graph.getFollowDistance(pubkey)
+  if (distance === 0 || distance === 1) return LIKE_WEIGHT_DIRECT
+  if (distance === 2) return LIKE_WEIGHT_FOF
+  if (distance === 3) return LIKE_WEIGHT_HOP3
+  if (distance > 3 && distance <= MAX_VISIBLE_FOLLOW_DISTANCE) return LIKE_WEIGHT_DISTANT
+  return 0
 }

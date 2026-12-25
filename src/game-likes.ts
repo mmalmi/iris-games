@@ -17,7 +17,13 @@ import {
 } from './comments.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 import { isGameName, type GameAddress } from './haps-address.ts'
-import { canDiscoverByLike, isDiscoveryLiker, isSocialGraphAuthorAllowed, publisherDirectory } from './publisher-directory.ts'
+import {
+  canDiscoverByLike,
+  isDiscoveryLiker,
+  isSocialGraphAuthorAllowed,
+  likeWeightForAuthor,
+  publisherDirectory,
+} from './publisher-directory.ts'
 import { directoryRelays } from './relays.ts'
 
 const FUTURE_SLACK = 300
@@ -46,6 +52,7 @@ export interface ParsedGameLike {
 
 export interface GameLikeSummary {
   count: number
+  weightedCount: number
   likers: string[]
   likedByViewer: boolean
   viewerReactions: Array<{ id: string; createdAt: number }>
@@ -177,6 +184,7 @@ export function summarizeGameLikes(
   tombstones: ReadonlyMap<string, number>,
   isLikerAllowed: (pubkey: string) => boolean,
   viewerPubkey: string | null = null,
+  weightForLiker: (pubkey: string) => number = () => 1,
 ): { byKey: Map<string, GameLikeSummary>; byCoordinate: Map<string, GameLikeSummary> } {
   const byCoordinateRaw = new Map<
     string,
@@ -201,8 +209,14 @@ export function summarizeGameLikes(
   const byCoordinate = new Map<string, GameLikeSummary>()
   for (const [coordinate, bucket] of byCoordinateRaw) {
     const likers = [...bucket.likers]
+    let weightedCount = 0
+    for (const pk of likers) {
+      const w = weightForLiker(pk)
+      if (Number.isFinite(w) && w > 0) weightedCount += w
+    }
     const summary: GameLikeSummary = {
       count: likers.length,
+      weightedCount,
       likers,
       likedByViewer: bucket.viewerReactions.length > 0,
       viewerReactions: bucket.viewerReactions,
@@ -246,6 +260,7 @@ function recomputeAndEmit() {
     tombstones,
     (pk) => isSocialGraphAuthorAllowed(pk),
     currentViewer,
+    likeWeightForAuthor,
   )
   stateVersion++
   gameLikes.set({
