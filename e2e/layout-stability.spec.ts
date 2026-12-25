@@ -223,7 +223,7 @@ test('copy buttons retain their width and sibling alignment when clicked', async
   await page.getByRole('button', { name: 'Copy example' }).click()
   await expect(page.getByRole('button', { name: 'Example copied' })).toBeVisible()
   expect(await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1))).toBe(example)
-  await expect(page.getByRole('link', { name: 'Try Iris Worlds' })).toHaveAttribute('href', /^\/npub1[a-z0-9]+\/iris-worlds$/)
+  await expect(page.getByRole('link', { name: 'Try Planet B' })).toHaveAttribute('href', /^\/npub1[a-z0-9]+\/iris-worlds$/)
 
   // Game listing copy buttons (Copy listing link -> Listing link copied, Copy direct play URL -> Direct play URL copied)
   await page.goto(`/?listing=${starCatch.npub}/${starCatch.name}`)

@@ -583,7 +583,7 @@ def main():
         title="Iron Age homestead",
         creator="Iris Games",
         license="CC0-1.0",
-        description="Original models built in metres. Use the door or gate with the timber doorway. The mirror reflects its surroundings in Iris Worlds.",
+        description="Original models built in metres. Use the door or gate with the timber doorway. The mirror reflects its surroundings in Planet B.",
         topics=["homestead", "iron-age"],
         items=items,
     )

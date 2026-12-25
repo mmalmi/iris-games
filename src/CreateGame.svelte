@@ -88,7 +88,7 @@
     </div>
     <a class="example-game" href={listingHref({ author: shelf.author, name: 'iris-worlds' })}>
       <img src={planet} alt="" width="1152" height="648" />
-      <span><Icon name="play" size={16} /> Try Iris Worlds</span>
+      <span><Icon name="play" size={16} /> Try Planet B</span>
     </a>
   </div>
 

@@ -8,7 +8,7 @@
 
 Games and their shared links open directly on games.iris.to. A game opened from a folder runs in the current tab and its files stay on your device.
 
-For a spherical 3D planet sandbox `wasm-v1` reference game, see [Iris Worlds on Iris Git](https://git.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds).
+For a spherical 3D planet sandbox `wasm-v1` reference game, see [Planet B on Iris Git](https://git.iris.to/#/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds).
 
 ## Play with friends
 
