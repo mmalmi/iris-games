@@ -463,10 +463,14 @@ test('Featured, Hot and For you rank in-graph liked games higher while ignoring 
   await expect(page.getByRole('link', { name: 'Older Loved', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Newer Unliked', exact: true })).toBeVisible()
 
-  // Older Loved displays its 3 in-graph likes pill; Newer Unliked shows no like pill (bot ignored).
+  // Older Loved displays its 3 in-graph likes pill neutrally (not liked by viewer); Newer Unliked shows no like pill (bot ignored).
   const lovedCard = page.locator('.grid article', { has: page.getByRole('link', { name: 'Older Loved', exact: true }) })
   const unlikedCard = page.locator('.grid article', { has: page.getByRole('link', { name: 'Newer Unliked', exact: true }) })
-  await expect(lovedCard.locator('.tags .likes')).toHaveText('3')
+  const lovedLikes = lovedCard.locator('.tags .likes')
+  await expect(lovedLikes).toHaveText('3')
+  await expect(lovedLikes).not.toHaveClass(/\bliked\b/)
+  await expect(lovedLikes).toHaveAttribute('title', 'Public likes in your network')
+  await expect(lovedLikes.locator('svg')).toHaveAttribute('fill', 'none')
   await expect(unlikedCard.locator('.tags .likes')).toHaveCount(0)
   await expect(page.locator('.grid article')).toHaveCount(3)
   const featured = page.getByTestId('featured-carousel')
@@ -565,4 +569,151 @@ test('one active like within two hops discovers only that public game until unli
   for (const send of pushUnlike) send()
   await expect(cards).toHaveCount(1)
   await expect(cards.locator('h3')).toHaveText('Direct')
+})
+
+test('catalog and profile like icons turn red only for games liked by the signed-in viewer', async ({
+  context,
+  page,
+  baseURL,
+}, testInfo) => {
+  const now = Math.floor(Date.now() / 1000)
+  const devSk = generateSecretKey()
+  const devPk = getPublicKey(devSk)
+  const fanSk = generateSecretKey()
+  const fanPk = getPublicKey(fanSk)
+
+  const youWillLike = await buildPublishedWasmGame({
+    key: devSk,
+    name: 'sky-glider',
+    title: 'Sky Glider',
+    description: 'Glide across floating islands.',
+    createdAt: now - 3600,
+  })
+  const friendOnly = await buildPublishedWasmGame({
+    key: devSk,
+    name: 'star-hopper',
+    title: 'Star Hopper',
+    description: 'Hop between tiny moons.',
+    createdAt: now - 7200,
+  })
+
+  const graph = new SocialGraph(PUBLIC_SOCIAL_ROOT)
+  graph.addFollower(PUBLIC_SOCIAL_ROOT, devPk)
+  graph.addFollower(PUBLIC_SOCIAL_ROOT, fanPk)
+
+  const relayEvents: Event[] = [
+    finalizeEvent({ kind: 0, created_at: now - 500, tags: [], content: JSON.stringify({ name: 'Sky Studio' }) }, devSk),
+    youWillLike.listingEvent,
+    friendOnly.listingEvent,
+    finalizeEvent(buildGameLikeDraft({ author: devPk, packageName: youWillLike.name }, now - 100), fanSk),
+    finalizeEvent(buildGameLikeDraft({ author: devPk, packageName: friendOnly.name }, now - 90), fanSk),
+  ]
+
+  await seedGraph(page, graph)
+  await offlineGamesOrigin(context, baseURL!, [youWillLike, friendOnly])
+  await context.routeWebSocket('**/*', (ws) => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw))
+      const [type] = msg
+      if (type === 'REQ') {
+        const [, subId, ...filters] = msg
+        const sent = new Set<string>()
+        for (const ev of relayEvents) {
+          if (sent.has(ev.id)) continue
+          if (filters.some((f: Record<string, unknown>) => matchesFilter(ev, f))) {
+            sent.add(ev.id)
+            ws.send(JSON.stringify(['EVENT', subId, ev]))
+          }
+        }
+        ws.send(JSON.stringify(['EOSE', subId]))
+      } else if (type === 'EVENT') {
+        const [, ev] = msg as [string, Event]
+        if (!relayEvents.some((e) => e.id === ev.id)) relayEvents.push(ev)
+        ws.send(JSON.stringify(['OK', ev.id, true, '']))
+      }
+    })
+  })
+
+  await page.goto(gamesOrigin + '/')
+
+  const skyCard = page.locator('.grid article', { has: page.getByRole('link', { name: 'Sky Glider', exact: true }) })
+  const starCard = page.locator('.grid article', { has: page.getByRole('link', { name: 'Star Hopper', exact: true }) })
+  const skyLikes = skyCard.locator('.tags .likes')
+  const starLikes = starCard.locator('.tags .likes')
+
+  // Before signing in or liking, network likes render neutrally with an outline heart.
+  await expect(skyLikes).toHaveText('1')
+  await expect(starLikes).toHaveText('1')
+  for (const badge of [skyLikes, starLikes]) {
+    await expect(badge).not.toHaveClass(/\bliked\b/)
+    await expect(badge).toHaveAttribute('title', 'Public likes in your network')
+    await expect(badge.locator('svg')).toHaveAttribute('fill', 'none')
+    await expect(badge).toHaveCSS('color', 'rgb(218, 218, 238)')
+  }
+
+  // Sign in via the store header.
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await page.getByRole('button', { name: 'Create profile', exact: true }).click()
+  await page.getByLabel('What’s your name?').fill('Nova')
+  await page.getByRole('button', { name: 'Create profile', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
+
+  // Open Sky Glider, like it, and return to the catalog.
+  await page.getByRole('link', { name: 'Sky Glider', exact: true }).click()
+  const gameLikeBtn = page.getByTestId('game-like-button')
+  await expect(gameLikeBtn).toContainText('1')
+  await gameLikeBtn.click()
+  await expect(gameLikeBtn).toHaveAttribute('aria-pressed', 'true')
+  await expect(gameLikeBtn).toContainText('2')
+
+  await page.locator('header').getByRole('link', { name: 'Store', exact: true }).click()
+  await expect(skyLikes).toHaveText('2')
+  await expect(skyLikes).toHaveClass(/\bliked\b/)
+  await expect(skyLikes).toHaveAttribute('title', 'You liked this')
+  await expect(skyLikes.locator('svg')).toHaveAttribute('fill', 'currentColor')
+  await expect(skyLikes).toHaveCSS('color', 'rgb(255, 156, 182)')
+
+  // Star Hopper was only liked by someone else, so it stays neutral.
+  await expect(starLikes).toHaveText('1')
+  await expect(starLikes).not.toHaveClass(/\bliked\b/)
+  await expect(starLikes).toHaveAttribute('title', 'Public likes in your network')
+  await expect(starLikes.locator('svg')).toHaveAttribute('fill', 'none')
+  await expect(starLikes).toHaveCSS('color', 'rgb(218, 218, 238)')
+
+  await page.screenshot({ path: testInfo.outputPath('catalog-likes-desktop.png'), fullPage: true })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.screenshot({ path: testInfo.outputPath('catalog-likes-mobile.png'), fullPage: true })
+  await page.setViewportSize({ width: 1280, height: 720 })
+
+  // Publisher profile catalog uses the same rule.
+  await skyCard.locator('.by-link').click()
+  const profileGrid = page.locator('.profile-page .grid article')
+  const profileSkyLikes = profileGrid.filter({ hasText: 'Sky Glider' }).locator('.tags .likes')
+  const profileStarLikes = profileGrid.filter({ hasText: 'Star Hopper' }).locator('.tags .likes')
+  await expect(profileSkyLikes).toHaveText('2')
+  await expect(profileSkyLikes).toHaveClass(/\bliked\b/)
+  await expect(profileSkyLikes.locator('svg')).toHaveAttribute('fill', 'currentColor')
+  await expect(profileSkyLikes).toHaveCSS('color', 'rgb(255, 156, 182)')
+
+  await expect(profileStarLikes).toHaveText('1')
+  await expect(profileStarLikes).not.toHaveClass(/\bliked\b/)
+  await expect(profileStarLikes.locator('svg')).toHaveAttribute('fill', 'none')
+  await expect(profileStarLikes).toHaveCSS('color', 'rgb(218, 218, 238)')
+
+  await page.screenshot({ path: testInfo.outputPath('profile-likes-desktop.png'), fullPage: true })
+
+  // Unliking Sky Glider reverts its catalog badge back to neutral (keeping the friend's like).
+  await profileGrid.filter({ hasText: 'Sky Glider' }).locator('a.tile').click()
+  await expect(gameLikeBtn).toHaveAttribute('aria-pressed', 'true')
+  await gameLikeBtn.click()
+  await expect(gameLikeBtn).toHaveAttribute('aria-pressed', 'false')
+  await expect(gameLikeBtn).toContainText('1')
+
+  await page.locator('header').getByRole('link', { name: 'Store', exact: true }).click()
+  await expect(skyLikes).toHaveText('1')
+  await expect(skyLikes).not.toHaveClass(/\bliked\b/)
+  await expect(skyLikes).toHaveAttribute('title', 'Public likes in your network')
+  await expect(skyLikes.locator('svg')).toHaveAttribute('fill', 'none')
+  await expect(skyLikes).toHaveCSS('color', 'rgb(218, 218, 238)')
 })

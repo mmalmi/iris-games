@@ -628,7 +628,9 @@
           {#each authorGames as game (game.key)}
             {@const listingHref = buildListingHref({ author: game.author, name: game.packageName })}
             {@const isSaved = saved.includes(game.url)}
-            {@const likeCount = $gameLikes.byKey.get(game.key)?.count ?? 0}
+            {@const likeInfo = $gameLikes.byKey.get(game.key)}
+            {@const likeCount = likeInfo?.count ?? 0}
+            {@const isLiked = Boolean(likeInfo?.likedByViewer)}
             <article>
               <a
                 class="tile"
@@ -688,7 +690,7 @@
                   <div class="tags">
                     <span>{game.genre}</span>
                     {#if game.mode}<span>{game.mode}</span>{/if}
-                    {#if likeCount > 0}<span class="likes" title="Public likes in your network"><Icon name="saved" size={11} />{likeCount}</span>{/if}
+                    {#if likeCount > 0}<span class="likes" class:liked={isLiked} title={isLiked ? 'You liked this' : 'Public likes in your network'}><Icon name={isLiked ? 'saved' : 'heart'} size={11} />{likeCount}</span>{/if}
                   </div>
                 </div>
               </a>
@@ -1158,9 +1160,12 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tags span.likes.liked {
     background: #ff87a716;
     color: #ff9cb6;
-    font-variant-numeric: tabular-nums;
+    box-shadow: inset 0 0 0 1px #ff87a733;
   }
   .save:hover {
     background: #ffffff14;

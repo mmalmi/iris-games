@@ -1258,7 +1258,9 @@
       <div class="grid">
         {#each filtered as game (game.key)}
           {@const playedLabel = formatPlaytime($gamePersonal.history[game.key]?.playSeconds ?? 0)}
-          {@const likeCount = $gameLikes.byKey.get(game.key)?.count ?? 0}
+          {@const likeInfo = $gameLikes.byKey.get(game.key)}
+          {@const likeCount = likeInfo?.count ?? 0}
+          {@const isLiked = Boolean(likeInfo?.likedByViewer)}
           {@const isFavorited = saved.includes(game.url)}
           {@const gameListingHref = listingHref({ author: game.author, name: game.packageName })}
           {@const authorProfileHref = profileHref({ author: game.author })}
@@ -1307,7 +1309,7 @@
               {/if}
               <div class="tags">
                 <span>{game.genre}</span>{#if game.mode}<span>{game.mode}</span>{/if}
-                {#if likeCount > 0}<span class="likes" title="Public likes in your network"><Icon name="saved" size={11} />{likeCount}</span>{/if}
+                {#if likeCount > 0}<span class="likes" class:liked={isLiked} title={isLiked ? 'You liked this' : 'Public likes in your network'}><Icon name={isLiked ? 'saved' : 'heart'} size={12} />{likeCount}</span>{/if}
                 {#if playedLabel}<span class="played">{playedLabel}</span>{/if}
               </div>
             </div>
@@ -2038,10 +2040,12 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tags span.likes.liked {
     background: #ff87a716;
     color: #ff9cb6;
     box-shadow: inset 0 0 0 1px #ff87a733;
-    font-variant-numeric: tabular-nums;
   }
   .save {
     position: absolute;
