@@ -14,6 +14,8 @@ export interface GameShaders {
   postScene: boolean
   lights: boolean
   lampShadow: boolean
+  /** How many lamps cast shadows, 1 to 4. */
+  lamps?: number
   temporal: boolean
   giHalf: boolean
   lampCull: boolean
@@ -48,6 +50,7 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       postScene: config.postScene === true,
       lights: config.lights === true,
       lampShadow: config.lampShadow === true,
+      lamps: Math.min(4, Math.max(1, Math.trunc(Number(config.lamps) || 1))),
       temporal: config.temporal === true,
       giHalf: config.giHalf === true,
       lampCull: config.lampCull === true,

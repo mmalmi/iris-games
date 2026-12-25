@@ -149,7 +149,9 @@ export class Studio {
     const localSize = shaders.localShadow ? shadowSize / 2 : 1
     this.lampShadow = this.texture(localSize, localSize, depthFormat)
     this.lampShadowView = this.lampShadow.createView()
-    const spotLampSize = shaders.lampShadow ? 512 : 1
+    // Each lamp that casts shadows has a quarter of one map, or all of it if there is only one.
+    this.lamps = shaders.lampShadow ? (shaders.lamps ?? 1) : 0
+    const spotLampSize = this.lamps > 1 ? (mobile ? 1024 : 2048) : this.lamps ? 512 : 1
     this.spotLamp = this.texture(spotLampSize, spotLampSize, depthFormat)
     this.spotLampView = this.spotLamp.createView()
     this.shadowPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.shadowView, 'store') }
@@ -202,7 +204,7 @@ export class Studio {
     this.backpressureFailOpenMs = 250
     this.depth = null
     this.spot = null
-    this.lampDepth = null
+    this.lampDepth = []
     this.cutout = null
     this.solid = null
     this.solidCutout = null
@@ -213,7 +215,7 @@ export class Studio {
     this.mist = null
     this.skinDepth = null
     this.skinSpot = null
-    this.skinLampDepth = null
+    this.skinLampDepth = []
     this.skinCutout = null
     this.skinSolid = null
     this.skinSolidCutout = null
@@ -285,6 +287,7 @@ export class Studio {
   async build(onProgress) {
     const d = this.device
     const { world, lens, skinning, auxTexture, gbuffer, postScene, lights, lampShadow, temporal, giHalf } = this.shaders
+    const lampEntry = (name, k) => name + (k || '')
     const module = d.createShaderModule({ code: world })
     const post = d.createShaderModule({ code: lens })
     const staticBuffers = [
@@ -385,15 +388,15 @@ export class Studio {
         },
       )
     }
-    if (lampShadow) {
+    for (let k = 0; k < this.lamps; k++) {
       queueBg(
         {
           layout: shadowLayout,
-          vertex: { ...vertex, entryPoint: 'lampShadow' },
+          vertex: { ...vertex, entryPoint: lampEntry('lampShadow', k) },
           depthStencil: spotDepth,
         },
         (p) => {
-          this.lampDepth = p
+          this.lampDepth[k] = p
         },
       )
     }
@@ -552,15 +555,15 @@ export class Studio {
           },
         )
       }
-      if (lampShadow) {
+      for (let k = 0; k < this.lamps; k++) {
         queueBg(
           {
             layout: skinShadowLayout,
-            vertex: { ...skinVertex, entryPoint: 'skinLampShadow' },
+            vertex: { ...skinVertex, entryPoint: lampEntry('skinLampShadow', k) },
             depthStencil: spotDepth,
           },
           (p) => {
-            this.skinLampDepth = p
+            this.skinLampDepth[k] = p
           },
         )
       }
@@ -1463,20 +1466,30 @@ export class Studio {
         this.lastSpotEye[2] = scene.cameraPos[2]
       }
     }
-    if (this.lampDepth) {
+    if (this.lampDepth[0]) {
       const lampItems = this.shaders.lampCull ? lampShadows : shadows
       if (lampItems.length || !this.lampClear) {
         const pass = encoder.beginRenderPass(this.lampPassDesc)
-        this.batch(
-          pass,
-          this.lampDepth,
-          this.depthGroup,
-          lampItems,
-          false,
-          fallbackGroup,
-          this.skinLampDepth,
-          this.skinDepthGroup,
-        )
+        for (let k = 0; k < this.lamps; k++) {
+          if (!this.lampDepth[k]) continue
+          if (this.lamps > 1) {
+            const size = this.spotLamp.width / 2
+            const x = (k & 1) * size
+            const y = (k >> 1) * size
+            pass.setViewport(x, y, size, size, 0, 1)
+            pass.setScissorRect(x, y, size, size)
+          }
+          this.batch(
+            pass,
+            this.lampDepth[k],
+            this.depthGroup,
+            lampItems,
+            false,
+            fallbackGroup,
+            this.skinLampDepth[k],
+            this.skinDepthGroup,
+          )
+        }
         pass.end()
         this.lampClear = lampItems.length === 0
       }
