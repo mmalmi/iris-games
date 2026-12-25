@@ -92,7 +92,7 @@ export function isListingImage(url: unknown): url is string {
     const hash = url.slice('htree://'.length)
     try {
       const cid = nhashDecode(hash)
-      return !!cid.key && encryptionMode(cid.key) !== 'rnd-v1' && nhashEncode(cid) === hash
+      return !!cid.key && !encryptionMode(cid.key)?.startsWith('rnd-') && nhashEncode(cid) === hash
     } catch {
       return false
     }

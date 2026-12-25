@@ -82,7 +82,7 @@ export function parseItem(tags: string[][], description: string): Item {
     )
       throw Error('Invalid asset file.')
     const cid = nhashDecode(url.slice(8))
-    if (!cid.key || encryptionMode(cid.key) === 'rnd-v1' || 'htree://' + nhashEncode(cid) !== url)
+    if (!cid.key || encryptionMode(cid.key)?.startsWith('rnd-') || 'htree://' + nhashEncode(cid) !== url)
       throw Error('Use a pinned CHK file.')
     files.push({ format, size, url, digest })
   }

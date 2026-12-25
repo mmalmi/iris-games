@@ -404,7 +404,7 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
       const rawLimit = limit + (entry.cid.key ? 28 : 0)
       const raw = await readCatalogBlock(entry.cid.hash, rawLimit, abort)
       abort.throwIfAborted()
-      bytes = entry.cid.key ? await decryptObject(raw, entry.cid.key) : raw
+      bytes = entry.cid.key ? await decryptObject(raw, entry.cid.key, { maxSize: limit }) : raw
       if (bytes.byteLength > limit) throw Error('Oversized Haps block.')
     } else {
       bytes = await tree(limit + 28, abort).get(entry.cid, { maxBytes: limit })

@@ -565,7 +565,19 @@ test('CHK listing media resolves to HTTPS for preview crawlers, including the ic
   const { hash } = nhashDecode(id)
   assert.ok(isListingImage(url))
   assert.equal(listingImageSource(url), source)
-  for (const invalid of [url + '/cover', url + '?server=evil', url + '#x', url.slice(0, -1), 'htree://' + nhashEncode(hash)]) {
+  const rndV1Key = new Uint8Array(33)
+  rndV1Key[0] = 2
+  const rndDeflateKey = new Uint8Array(33)
+  rndDeflateKey[0] = 4
+  for (const invalid of [
+    url + '/cover',
+    url + '?server=evil',
+    url + '#x',
+    url.slice(0, -1),
+    'htree://' + nhashEncode(hash),
+    'htree://' + nhashEncode({ hash, key: rndV1Key }),
+    'htree://' + nhashEncode({ hash, key: rndDeflateKey }),
+  ]) {
     assert.equal(isListingImage(invalid), false)
   }
   const sk = generateSecretKey()
