@@ -190,7 +190,7 @@ export async function putSaveTree(
   store: Store,
   bytes: Uint8Array,
 ): Promise<{ cid: CID; sharded: boolean }> {
-  const tree = new HashTree({ store, chunkSize: SAVE_CHUNK_SIZE })
+  const tree = new HashTree({ store, chunkSize: SAVE_CHUNK_SIZE, compress: true })
   if (!isTreeContainer(bytes)) {
     const { cid } = await tree.putFile(bytes)
     return { cid, sharded: false }
@@ -295,18 +295,21 @@ export async function collectTreeDiffBlocks(
     }
     const raw = await store.get(hash)
     if (!raw) throw Error(`Missing block during tree diff: ${hex}`)
-    let plaintext = raw
-    if (key) {
-      try {
-        plaintext = await decryptObject(raw, key)
-      } catch {
-        plaintext = raw
+    const isCompressedLeaf = key !== undefined && key.length === 33 && (key[0] === 3 || key[0] === 4)
+    if (!isCompressedLeaf) {
+      let plaintext = raw
+      if (key) {
+        try {
+          plaintext = await decryptObject(raw, key)
+        } catch {
+          plaintext = raw
+        }
       }
-    }
-    const node = tryDecodeTreeNode(plaintext)
-    if (node) {
-      for (const link of node.links) {
-        await visit(link.hash, link.key)
+      const node = tryDecodeTreeNode(plaintext)
+      if (node) {
+        for (const link of node.links) {
+          await visit(link.hash, link.key)
+        }
       }
     }
     blocks.push({ hash, hex, data: raw })

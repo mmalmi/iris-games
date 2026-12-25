@@ -141,11 +141,14 @@ describe('sharded Iris-Drive-compatible Hashtree saves and Merkle diff sync', ()
     const entryA = modelEntries.find((e) => e.name === 'aaa')
     assert.ok(entryA)
     assert.equal(entryA.meta?.whole_file_hash, toHex(await sha256(modelA)))
+    // Directory manifests stay uncompressed (suite 01); compressible leaves >= 2 KiB use suite 03.
+    assert.equal(saved1.cid.key?.[0], 1)
+    assert.equal(entryA.cid.key?.[0], 3)
 
-    // Full initial push to remote Blossom store.
+    // Full initial push to remote Blossom store (compressed leaves shrink 84 KB synthetic data sharply).
     const push1 = await pushTreeDiff(local, saved1.cid, blossom, known)
     assert.ok(push1.uploaded > 5)
-    assert.ok(push1.uploadedBytes > 80_000)
+    assert.ok(push1.uploadedBytes > 1_000 && push1.uploadedBytes < 20_000)
 
     // Edit only 1 tiny 2 KB cell while keeping all models and other cells untouched.
     const cell0Edited = makeBlob(99, 2_000)

@@ -59,7 +59,7 @@ test('rejects native commands, malformed names, incomplete sets and oversized fi
     { size: 0 },
     { size: 0.5 },
     { cid: 'https://example.invalid/' },
-    { cid: 'ab'.repeat(32) + ':03' + 'ab'.repeat(32) },
+    { cid: 'ab'.repeat(32) + ':05' + 'ab'.repeat(32) },
   ]
   for (const files of [
     [],

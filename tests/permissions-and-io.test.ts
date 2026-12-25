@@ -96,6 +96,15 @@ async function flush() {
   for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0))
 }
 
+async function waitForIoIn(io: SandboxHostIo, cap: number): Promise<ArrayBuffer> {
+  for (let i = 0; i < 40; i++) {
+    const out = io.drainIoIn(cap)
+    if (out) return out
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  throw Error('Timed out waiting for IO_IN response')
+}
+
 test('spec validates lazyAssets disjoint from assets and rejects duplicates/overflow', () => {
   const ok = parseSandbox(
     JSON.stringify({
@@ -876,8 +885,7 @@ test('generic file upload op validates accept filters, requires fresh input, and
   new DataView(readReq.buffer).setUint32(32 + decoded.key.length, 512, true)
   new DataView(readReq.buffer).setUint32(32 + decoded.key.length + 4, 1024, true)
   io.handleIoOut(encodeIoRequest(52, IO_OP_STORAGE_READ, readReq))
-  await flush()
-  const readRes = decodeIoIn(io.drainIoIn(8192)!)[0]
+  const readRes = decodeIoIn(await waitForIoIn(io, 8192))[0]
   assert.equal(readRes.status, IO_STATUS_OK)
   assert.equal(permRequests, 0)
   assert.deepEqual(readRes.payload, sample.subarray(512, 1536))
@@ -888,8 +896,7 @@ test('generic file upload op validates accept filters, requires fresh input, and
   new DataView(otherReq.buffer).setUint32(64, 0, true)
   new DataView(otherReq.buffer).setUint32(68, 64, true)
   io.handleIoOut(encodeIoRequest(53, IO_OP_STORAGE_READ, otherReq))
-  await flush()
-  const otherRes = decodeIoIn(io.drainIoIn(8192)!)[0]
+  const otherRes = decodeIoIn(await waitForIoIn(io, 8192))[0]
   assert.equal(otherRes.status, IO_STATUS_DENIED)
   assert.equal(permRequests, 0)
   io.dispose()
@@ -1043,8 +1050,7 @@ test('IO_OP_STORAGE_READ returns Dir/Fanout nodes in 1 fetch, caches root on chu
       view.setUint32(32 + key.length + 4, len, true)
     }
     io.handleIoOut(encodeIoRequest(reqId, IO_OP_STORAGE_READ, req))
-    await flush()
-    return decodeIoIn(io.drainIoIn(65536)!)[0]
+    return decodeIoIn(await waitForIoIn(io, 65536))[0]
   }
 
   // Dir node: strictly 1 fetch, zero child traversals, returns exact decrypted MsgPack bytes.

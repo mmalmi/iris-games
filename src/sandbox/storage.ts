@@ -1198,7 +1198,7 @@ async function mergeConcurrentWorldTrees(
     put: (hash, data) => writeStore.put(hash, data),
     delete: (hash) => writeStore.delete(hash),
   }
-  const tree = new HashTree({ store: overlay, chunkSize: SAVE_CHUNK_SIZE })
+  const tree = new HashTree({ store: overlay, chunkSize: SAVE_CHUNK_SIZE, compress: true })
   const mergedEntries = new Map<string, DirEntry>()
 
   // Walk in ascending priority so newer/higher-priority heads win only on exact path collisions,

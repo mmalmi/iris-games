@@ -3,7 +3,7 @@
 use crate::store::Reader;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
-use hashtree_core::{Cid, EncryptionMode, decrypt_object, nhash_decode, nhash_encode_full};
+use hashtree_core::{Cid, decrypt_object, nhash_decode, nhash_encode_full};
 use image::{ImageFormat, ImageReader};
 use std::io::Cursor;
 use std::time::Duration;
@@ -15,7 +15,7 @@ pub(crate) fn artwork_cid(url: &str) -> Option<Cid> {
         }
         let decoded = nhash_decode(value).ok()?;
         let key = decoded.decrypt_key?;
-        if key.mode() == EncryptionMode::RndV1 || nhash_encode_full(&decoded).ok()? != value {
+        if key.mode().is_randomized() || nhash_encode_full(&decoded).ok()? != value {
             return None;
         }
         return Some(Cid::encrypted(decoded.hash, key));
@@ -128,7 +128,8 @@ fn accepts_the_haps_artwork_vector_and_authenticates_before_decoding() {
     let url = "htree://nhash1qqsyf9e9lzwa60evkuewc8rxygfcquv7uq2ye4ezdg8mpaq7wxff24q9yyq4u0fc9k6dmq74n2jhgfun444hjq6qn6r9eqauh32gx5zf7ppmc9gufux7q";
     let cid = artwork_cid(url).unwrap();
     let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=").unwrap();
-    let (mut bytes, key) = hashtree_core::encrypt_object(&png, EncryptionMode::ChkV1).unwrap();
+    let (mut bytes, key) =
+        hashtree_core::encrypt_object(&png, hashtree_core::EncryptionMode::ChkV1).unwrap();
     assert_eq!(cid.hash, hashtree_core::sha256(&bytes));
     assert_eq!(cid.key, Some(key));
     assert!(cover_thumbnail(&cid, &bytes).is_some());

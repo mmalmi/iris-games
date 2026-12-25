@@ -88,7 +88,7 @@ async function object(
   signal.throwIfAborted()
   const max = limit + (cid.key ? 28 : 0) // Largest supported encryption overhead, including IV
   const raw = await checked(cid.hash, await read(cid.hash, max, signal, onChunk), max)
-  const bytes = cid.key ? await decryptObject(raw, cid.key) : raw
+  const bytes = cid.key ? await decryptObject(raw, cid.key, { maxSize: limit }) : raw
   signal.throwIfAborted()
   if (bytes.length > limit) throw Error('Oversized Haps object.')
   return bytes

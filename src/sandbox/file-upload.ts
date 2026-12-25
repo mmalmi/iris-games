@@ -204,7 +204,7 @@ export async function uploadFileToHashtree(
   options.onProgress?.({ phase: 'encrypting', completed: 0, total: 1 })
 
   const staged = new MemoryStore({ copyOnRead: false })
-  const stagedTree = new HashTree({ store: staged })
+  const stagedTree = new HashTree({ store: staged, compress: true })
   const { cid } = await stagedTree.putFile(bytes)
   if (!cid.key) throw Error('Expected encrypted content hash.')
   options.signal?.throwIfAborted()

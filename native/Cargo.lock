@@ -1781,13 +1781,14 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hashtree-core"
-version = "0.3.7"
+version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ba5dff56eec9c5b258d9734f1b1dabb30bf2b19da785deed728aa6a58807cd4"
+checksum = "cb26393abe175a36650322a48bb4d4d9a02299a6e341559b1573cbd05c8e879a"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
  "bech32",
+ "flate2",
  "futures",
  "hex",
  "hkdf 0.13.0",

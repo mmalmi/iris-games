@@ -1,4 +1,13 @@
-import { decryptObject, hashEquals, HashTree, LinkType, sha256, tryDecodeTreeNode } from '@hashtree/core'
+import {
+  decryptObject,
+  encryptionMode,
+  hashEquals,
+  HashTree,
+  isCompressedMode,
+  LinkType,
+  sha256,
+  tryDecodeTreeNode,
+} from '@hashtree/core'
 import type { LazyAssetSource } from '../haps-files.ts'
 import {
   IO_OP_PKG_LOAD,
@@ -506,7 +515,7 @@ export class SandboxHostIo {
       this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
       return
     }
-    if (keyLen === 33 && !allZero(key) && key[0] !== 1 && key[0] !== 2) {
+    if (keyLen === 33 && !allZero(key) && (key[0] < 1 || key[0] > 4)) {
       this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
       return
     }
@@ -552,7 +561,7 @@ export class SandboxHostIo {
     } else {
       rootPlain = rootRaw
     }
-    const rootNode = tryDecodeTreeNode(rootPlain)
+    const rootNode = hasKey && isCompressedMode(encryptionMode(key)) ? null : tryDecodeTreeNode(rootPlain)
 
     let data: Uint8Array | null = null
     if (!rootNode || rootNode.type === LinkType.Dir || rootNode.type === LinkType.Fanout) {

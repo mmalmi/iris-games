@@ -663,7 +663,7 @@ export class WorldTreeSession {
   }
 
   private tree(): HashTree {
-    return new HashTree({ store: this.createOverlayStore(), chunkSize: SAVE_CHUNK_SIZE })
+    return new HashTree({ store: this.createOverlayStore(), chunkSize: SAVE_CHUNK_SIZE, compress: true })
   }
 
   isActive(): boolean {
@@ -1053,7 +1053,7 @@ export class WorldTreeSession {
       }
       const index = await this.ensureIndex()
       const srcTree = this.tree()
-      const dstTree = new HashTree({ store: targetStore, chunkSize: SAVE_CHUNK_SIZE })
+      const dstTree = new HashTree({ store: targetStore, chunkSize: SAVE_CHUNK_SIZE, compress: true })
       const dirPrefix = prefix ? `${prefix}/` : ''
       const matched: Array<{ relPath: string; entry: WorldTreeFileEntry }> = []
 
