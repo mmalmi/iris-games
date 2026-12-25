@@ -776,6 +776,7 @@
   }
   let loadLabel = 'Starting game…'
   let loadPercent: number | undefined = 5
+  let loadActive = false
   let noticeText = ''
   let noticeTimer: ReturnType<typeof setTimeout> | undefined
   let pointerLocked = false
@@ -4620,6 +4621,7 @@
     }
 
     let startTime = performance.now()
+    let gpuSlowTimer: ReturnType<typeof setTimeout> | undefined
 
     void (async () => {
       let renderReady = false
@@ -4646,8 +4648,12 @@
 
       const startup = {
         hasGpuShaders: Boolean(shaders),
+        shaderBytes: shaders ? shaders.world.length + shaders.lens.length : 0,
         assetCount,
         gpu: shaders ? 0 : 1,
+        gpuDone: 0,
+        gpuTotal: 0,
+        gpuSlow: false,
         assets: assetCount > 0 ? binaryAssets.length / assetCount : 1,
         boot: 0,
         bootLabel: 'Generating world…',
@@ -4657,8 +4663,12 @@
         if (cancelled || ready || startupDone || networkLoading) return
         const next = computeStartupProgress({
           hasGpuShaders: startup.hasGpuShaders,
+          shaderBytes: startup.shaderBytes,
           assetCount: startup.assetCount,
           gpu: startup.gpu,
+          gpuDone: startup.gpuDone,
+          gpuTotal: startup.gpuTotal,
+          gpuSlow: startup.gpuSlow,
           assets: startup.assets,
           boot: startup.boot,
           bootLabel: startup.bootLabel,
@@ -4667,6 +4677,7 @@
         startup.percent = next.percent
         loadLabel = next.label
         loadPercent = next.percent
+        loadActive = Boolean(startup.hasGpuShaders && startup.gpu < 1 && startup.gpuSlow)
       }
 
       try {
@@ -4971,30 +4982,59 @@
           }
 
           let Renderer = SandboxRenderer
+          const clearGpuSlowTimer = () => {
+            if (gpuSlowTimer !== undefined) {
+              clearTimeout(gpuSlowTimer)
+              gpuSlowTimer = undefined
+            }
+          }
           if (shaders) {
+            gpuSlowTimer = setTimeout(() => {
+              gpuSlowTimer = undefined
+              if (cancelled || startup.gpu >= 1) return
+              startup.gpuSlow = true
+              syncStartupProgress()
+            }, 900)
             try {
-              Renderer = (await import('./gpu/render.js')).gameRenderer(shaders, (frac: number) => {
+              Renderer = (await import('./gpu/render.js')).gameRenderer(shaders, (frac, info) => {
                 startup.gpu = frac
+                if (info) {
+                  startup.gpuDone = info.doneCount
+                  startup.gpuTotal = info.totalCount
+                }
+                if (frac >= 1) {
+                  clearGpuSlowTimer()
+                  startup.gpuSlow = false
+                }
                 syncStartupProgress()
               })
             } catch {
+              clearGpuSlowTimer()
               startup.hasGpuShaders = false
               startup.gpu = 1
+              startup.gpuSlow = false
               syncStartupProgress()
             }
             if (cancelled) {
+              clearGpuSlowTimer()
               releaseBitmaps()
               return
             }
           }
           renderer = new Renderer(glCanvas, hudCanvas)
-          const [, bitmaps] = await Promise.all([
-            renderer.ready ?? Promise.resolve(),
-            Promise.all(bitmapPromises).catch((err) => {
-              releaseBitmaps()
-              throw err
-            }),
-          ])
+          let bitmaps: Array<{ slot: number; bitmap: ImageBitmap } | null>
+          try {
+            ;[, bitmaps] = await Promise.all([
+              renderer.ready ?? Promise.resolve(),
+              Promise.all(bitmapPromises).catch((err) => {
+                releaseBitmaps()
+                throw err
+              }),
+            ])
+          } finally {
+            clearGpuSlowTimer()
+            startup.gpuSlow = false
+          }
           if (cancelled) {
             for (const item of bitmaps) item?.bitmap.close()
             return
@@ -5238,6 +5278,7 @@
       }
       clearTimeout(saveTimer)
       clearTimeout(noticeTimer)
+      clearTimeout(gpuSlowTimer)
       clearTimeout(rtsLongTimer)
       clearSlowJoin()
       stopOpenSessions()
@@ -6157,7 +6198,7 @@
             ? 'Still trying to reach the host. The session may have ended.'
             : bundle.spec.objective}
         </p>
-        <ProgressBar label={loadLabel} value={loadPercent} />
+        <ProgressBar label={loadLabel} value={loadPercent} active={loadActive} />
         {#if showSlowJoinSessions && sessionsGameKey}
           {@render fallbackSessions(true)}
         {/if}

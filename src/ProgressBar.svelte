@@ -2,6 +2,7 @@
   export let label = ''
   export let value: number | undefined = undefined
   export let detail = ''
+  export let active = false
 
   $: clamped = value === undefined ? undefined : Math.max(0, Math.min(100, Math.round(value)))
 </script>
@@ -26,7 +27,7 @@
     aria-valuenow={clamped}
   >
     {#if clamped !== undefined}
-      <div class="fill" style="width: {clamped}%"></div>
+      <div class="fill" class:active style="width: {clamped}%"></div>
     {:else}
       <div class="fill indeterminate"></div>
     {/if}
@@ -68,10 +69,19 @@
     overflow: hidden;
   }
   .fill {
+    position: relative;
     height: 100%;
     border-radius: inherit;
     background: var(--green, #d5ff78);
     transition: width 140ms ease-out;
+    overflow: hidden;
+  }
+  .fill.active::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, #ffffff4d, transparent);
+    animation: sheen 1.35s ease-in-out infinite;
   }
   .fill.indeterminate {
     position: absolute;
@@ -79,12 +89,26 @@
     width: 38%;
     animation: slide 1.15s ease-in-out infinite;
   }
+  @keyframes sheen {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(100%);
+    }
+  }
   @keyframes slide {
     0% {
       transform: translateX(-110%);
     }
     100% {
       transform: translateX(300%);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .fill.active::after {
+      animation: none;
+      opacity: 0;
     }
   }
 </style>

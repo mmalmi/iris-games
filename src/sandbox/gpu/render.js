@@ -80,13 +80,15 @@ class GameRenderer extends Original {
     device.lost.then(() => {
       if (!this.closed) this.fail('Device lost')
     })
-    onProgress?.(0.08)
+    onProgress?.(0.06)
     device.pushErrorScope('validation')
     const studio = new Studio(device, this.preview, shaders)
     studio.onBgError = (err) => this.fail(err)
+    let lastInfo
     try {
-      await studio.build((done, total) => {
-        if (!this.closed) onProgress?.(0.08 + 0.92 * (done / Math.max(1, total)))
+      await studio.build((done, total, info) => {
+        lastInfo = info
+        if (!this.closed) onProgress?.(0.06 + 0.92 * (done / Math.max(1, total)), info)
       })
     } catch (e) {
       if (!this.closed) await device.popErrorScope().catch(() => null)
@@ -98,7 +100,7 @@ class GameRenderer extends Original {
     if (this.closed || this.lastStudioAttr === 'fallback') return
     this.studio = studio
     this.setPreview(false, 'ready')
-    onProgress?.(1)
+    onProgress?.(1, lastInfo)
   }
   uploadAssetBitmap(slot, bitmap) {
     if (this.closed) {

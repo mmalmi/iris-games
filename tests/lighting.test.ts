@@ -1130,13 +1130,17 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
 
   try {
     const progress: number[] = []
+    const infos: Array<{ doneCount: number; totalCount: number } | undefined> = []
     const Cls = gameRenderer(
       {
-        world: '', lens: '', reflection: false, localShadow: true, field: true, cutoutShadow: true,
+        world: 'w'.repeat(128 * 1024), lens: 'l'.repeat(20 * 1024), reflection: false, localShadow: true, field: true, cutoutShadow: true,
         skinning: true, auxTexture: false, gbuffer: true, postScene: true, lights: true,
         lampShadow: true, temporal: true, giHalf: true, lampCull: true, cutoutSolid: true,
       },
-      (frac) => progress.push(frac),
+      (frac, info) => {
+        progress.push(frac)
+        infos.push(info)
+      },
     )
     const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
     // Allow requestAdapter + requestDevice microtasks to reach Studio.build().
@@ -1146,13 +1150,43 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
       12,
       'Phase 1 launches only the 12 core frame-1 pipelines concurrently before any resolves',
     )
-    // Resolve Phase 1 pipelines: renderer.ready resolves without waiting on Phase 2/3.
+    // Resolve every core pipeline EXCEPT the heavy main world `fragment` pipeline first:
+    // GPU progress must not prematurely surge past 65% before `fragment` compiles.
+    const solidIdx = pendingResolvers.findIndex((p) => p.entry === 'fragment')
+    assert.ok(solidIdx >= 0, 'main world fragment pipeline must be queued in Phase 1')
+    const [solidItem] = pendingResolvers.splice(solidIdx, 1)
     for (const item of pendingResolvers.splice(0)) {
       item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })
     }
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    const beforeSolid = progress[progress.length - 1]
+    const beforeInfo = infos[infos.length - 1]
+    assert.deepEqual(beforeInfo, { doneCount: 11, totalCount: 12 })
+    assert.ok(
+      beforeSolid < 0.6,
+      `large world shader must reserve substantial weight for main fragment pipeline (got ${beforeSolid})`,
+    )
+    const startupBeforeSolid = computeStartupProgress({
+      hasGpuShaders: true,
+      shaderBytes: 148 * 1024,
+      assetCount: 0,
+      gpu: beforeSolid,
+      gpuDone: beforeInfo?.doneCount,
+      gpuTotal: beforeInfo?.totalCount,
+      gpuSlow: true,
+      assets: 1,
+      boot: 1,
+    })
+    assert.equal(startupBeforeSolid.label, 'Preparing graphics (11/12)…')
+    assert.ok(
+      startupBeforeSolid.percent < 68,
+      `startup must not stall near 75% while main world shader still compiles (got ${startupBeforeSolid.percent}%)`,
+    )
+    solidItem.resolve({ getBindGroupLayout: () => ({}), entry: solidItem.entry })
     await renderer.ready
     assert.ok(progress.length >= 13, 'progress ticks at device ready, build start, and per core pipeline')
     assert.equal(progress[progress.length - 1], 1)
+    assert.deepEqual(infos[infos.length - 1], { doneCount: 12, totalCount: 12 })
     for (let i = 1; i < progress.length; i++) {
       assert.ok(progress[i] >= progress[i - 1], `progress must be monotonic: ${progress[i - 1]} -> ${progress[i]}`)
     }
@@ -1300,6 +1334,51 @@ test('computeStartupProgress smoothly weights concurrent GPU, asset, and boot wo
   assert.equal(w0.percent, 28)
   const w1 = step({ hasGpuShaders: false, assetCount: 0, gpu: 1, assets: 1, boot: 1 })
   assert.equal(w1.percent, 95)
+
+  // Large-shader WebGPU game with lazy assets (assetCount = 0): fast boot does not jump near 75%,
+  // and slow compilation exposes accurate pipeline step count.
+  const l0 = computeStartupProgress({
+    hasGpuShaders: true,
+    shaderBytes: 148 * 1024,
+    assetCount: 0,
+    gpu: 0.14,
+    gpuDone: 6,
+    gpuTotal: 11,
+    gpuSlow: false,
+    assets: 1,
+    boot: 1,
+    previousPercent: 5,
+  })
+  assert.equal(l0.label, 'Preparing graphics…')
+  assert.ok(l0.percent >= 25 && l0.percent <= 40, `expected moderate early progress when boot finishes first, got ${l0.percent}`)
+  const l1 = computeStartupProgress({
+    hasGpuShaders: true,
+    shaderBytes: 148 * 1024,
+    assetCount: 0,
+    gpu: 0.49,
+    gpuDone: 10,
+    gpuTotal: 11,
+    gpuSlow: true,
+    assets: 1,
+    boot: 1,
+    previousPercent: l0.percent,
+  })
+  assert.equal(l1.label, 'Preparing graphics (10/11)…')
+  assert.ok(l1.percent > l0.percent && l1.percent < 65, `expected realistic pre-solid progress, got ${l1.percent}`)
+  const l2 = computeStartupProgress({
+    hasGpuShaders: true,
+    shaderBytes: 148 * 1024,
+    assetCount: 0,
+    gpu: 1,
+    gpuDone: 11,
+    gpuTotal: 11,
+    gpuSlow: true,
+    assets: 1,
+    boot: 1,
+    previousPercent: l1.percent,
+  })
+  assert.equal(l2.label, 'Starting game…')
+  assert.equal(l2.percent, 95)
 })
 
 test('WebGPU Studio caps in-flight GPU frames via onSubmittedWorkDone and fails open against deadlocks', async () => {

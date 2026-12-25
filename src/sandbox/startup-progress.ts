@@ -5,6 +5,10 @@ export interface StartupProgressInput {
   assets: number
   boot: number
   bootLabel?: string
+  shaderBytes?: number
+  gpuDone?: number
+  gpuTotal?: number
+  gpuSlow?: boolean
   previousPercent?: number
 }
 
@@ -24,9 +28,16 @@ export function computeStartupProgress(input: StartupProgressInput): StartupProg
   const assets = input.assetCount > 0 ? clamp01(input.assets) : 1
   const boot = clamp01(input.boot)
 
-  const gpuWeight = input.hasGpuShaders ? 65 : 0
+  const shaderKb =
+    typeof input.shaderBytes === 'number' && Number.isFinite(input.shaderBytes) && input.shaderBytes > 0
+      ? input.shaderBytes / 1024
+      : 0
+  // Large WGSL bundles dominate cold startup relative to WASM worker init;
+  // allocate unused asset weight and a bounded shader-size boost to GPU progress.
+  const shaderBoost = shaderKb > 32 ? Math.min(10, Math.round(((shaderKb - 32) / 96) * 10)) : 0
+  const gpuWeight = input.hasGpuShaders ? (input.assetCount > 0 ? 65 : 72) + shaderBoost : 0
   const assetWeight = input.assetCount > 0 ? (input.hasGpuShaders ? 10 : 40) : 0
-  const bootWeight = Math.max(25, 100 - gpuWeight - assetWeight)
+  const bootWeight = Math.max(15, 100 - gpuWeight - assetWeight)
   const totalWeight = gpuWeight + assetWeight + bootWeight
 
   const fraction = (gpu * gpuWeight + assets * assetWeight + boot * bootWeight) / totalWeight
@@ -35,7 +46,18 @@ export function computeStartupProgress(input: StartupProgressInput): StartupProg
 
   let label: string
   if (input.hasGpuShaders && gpu < 1) {
-    label = 'Preparing graphics…'
+    if (
+      input.gpuSlow &&
+      typeof input.gpuTotal === 'number' &&
+      input.gpuTotal > 0 &&
+      typeof input.gpuDone === 'number' &&
+      Math.floor(input.gpuDone) < input.gpuTotal
+    ) {
+      const done = Math.max(0, Math.floor(input.gpuDone))
+      label = `Preparing graphics (${done}/${input.gpuTotal})…`
+    } else {
+      label = 'Preparing graphics…'
+    }
   } else if (input.assetCount > 0 && assets < 1) {
     label = 'Loading assets…'
   } else if (boot < 1) {

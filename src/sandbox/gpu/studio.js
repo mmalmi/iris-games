@@ -344,19 +344,20 @@ export class Studio {
         ? (desc) => d.createRenderPipelineAsync(desc)
         : (desc) => Promise.resolve(d.createRenderPipeline(desc))
     this.createPipe = createPipe
-    const pending = []
+    const worldKb = Math.max(1, (world?.length || 0) / 1024)
+    const lensKb = Math.max(1, (lens?.length || 0) / 1024)
+    // Scale world vs post pipeline weights by shader module size so large world shaders
+    // do not jump straight to ~75% as soon as trivial fullscreen passes finish compiling.
+    const worldScale = Math.max(1, Math.min(8, worldKb / 16))
+    const lensScale = Math.max(1, Math.min(4, lensKb / 16))
+    const coreSpecs = []
     const bgSpecs = []
     let totalWeight = 0
     let doneWeight = 0
+    let doneCount = 0
     const queuePipe = (desc, weight, assign) => {
       totalWeight += weight
-      pending.push(
-        createPipe(desc).then((pipeline) => {
-          assign(pipeline)
-          doneWeight += weight
-          onProgress?.(doneWeight, totalWeight)
-        }),
-      )
+      coreSpecs.push({ desc, weight, assign })
     }
     const queueBg = (desc, assign) => {
       bgSpecs.push({ desc, assign })
@@ -371,7 +372,7 @@ export class Studio {
         vertex: { ...vertex, entryPoint: 'shadow' },
         depthStencil: sunDepth,
       },
-      1,
+      1 + 0.25 * worldScale,
       (p) => {
         this.depth = p
       },
@@ -444,7 +445,7 @@ export class Studio {
         fragment: { module, entryPoint: 'fragment', targets: solidTargets },
         depthStencil,
       },
-      8,
+      6 + 4.5 * worldScale,
       (p) => {
         this.solid = p
       },
@@ -470,7 +471,7 @@ export class Studio {
           fragment: { module, entryPoint: 'fieldFragment', targets: solidTargets },
           depthStencil,
         },
-        2,
+        2 + 1.5 * worldScale,
         (p) => {
           this.field = p
         },
@@ -496,7 +497,7 @@ export class Studio {
         fragment: { module, entryPoint: 'skyFragment', targets: solidTargets },
         depthStencil,
       },
-      1,
+      1 + 0.75 * worldScale,
       (p) => {
         this.skyPipe = p
       },
@@ -522,7 +523,7 @@ export class Studio {
         depthStencil: { ...depthStencil, depthWriteEnabled: false },
         fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
       },
-      2,
+      2 + 2.5 * worldScale,
       (p) => {
         this.mist = p
       },
@@ -642,16 +643,16 @@ export class Studio {
         weight,
         assign,
       )
-    queueFullscreen('copy', format, 1, (p) => {
+    queueFullscreen('copy', format, 0.5, (p) => {
       this.copy = p
     })
-    queueFullscreen('copy', this.hdrRgb, 1, (p) => {
+    queueFullscreen('copy', this.hdrRgb, 0.5, (p) => {
       this.copyLight = p
     })
-    queueFullscreen('tent', this.hdrRgb, 1, (p) => {
+    queueFullscreen('tent', this.hdrRgb, 0.5, (p) => {
       this.tentLight = p
     })
-    queueFullscreen('bright', this.hdrRgb, 1, (p) => {
+    queueFullscreen('bright', this.hdrRgb, 0.5, (p) => {
       this.bright = p
     })
     if (temporal) {
@@ -672,7 +673,7 @@ export class Studio {
             vertex: { module: post, entryPoint: 'screen' },
             fragment: { module: post, entryPoint: 'gi', targets: [{ format: hdr }] },
           },
-          2,
+          1.5 * lensScale,
           (p) => {
             this.giPipe = p
           },
@@ -689,7 +690,7 @@ export class Studio {
           vertex: { module: post, entryPoint: 'screen' },
           fragment: { module: post, entryPoint: 'resolve', targets: [{ format: hdr }] },
         },
-        2,
+        1.5 * lensScale,
         (p) => {
           this.resolve = p
         },
@@ -715,20 +716,30 @@ export class Studio {
           vertex: { module: post, entryPoint: 'screen' },
           fragment: { module: post, entryPoint: 'lens', targets: [{ format: this.output }] },
         },
-        2,
+        1.5 * lensScale,
         (p) => {
           this.lens = p
         },
       )
     } else {
       this.lensLayout = null
-      queueFullscreen('lens', this.output, 2, (p) => {
+      queueFullscreen('lens', this.output, 1.5 * lensScale, (p) => {
         this.lens = p
       })
     }
 
-    onProgress?.(0, totalWeight)
-    await Promise.all(pending)
+    const totalCount = coreSpecs.length
+    onProgress?.(0, totalWeight, { doneCount: 0, totalCount })
+    await Promise.all(
+      coreSpecs.map(({ desc, weight, assign }) =>
+        createPipe(desc).then((pipeline) => {
+          assign(pipeline)
+          doneWeight += weight
+          doneCount++
+          onProgress?.(doneWeight, totalWeight, { doneCount, totalCount })
+        }),
+      ),
+    )
     if (!separateMirrorSky) this.mirrorSkyPipe = this.skyPipe
     this.bindShadowGroups()
     const white = this.texture(1, 1, format)
