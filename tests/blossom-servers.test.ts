@@ -256,34 +256,53 @@ test('uploadProfilePicture fans out non-blockingly across multiple Blossom serve
 })
 
 test('a slow server is read to the end, and one that falls silent is given up', async (t) => {
-  const server = http.createServer((req, res) => {
-    if (req.url === '/mute') return
-    res.writeHead(200)
-    let left = req.url === '/slow' ? 8 : 2
-    const timer = setInterval(() => {
-      if (left-- > 0) res.write(Buffer.alloc(1000, left))
-      else if (req.url === '/slow') {
-        clearInterval(timer)
-        res.end()
-      }
-    }, 40)
-    res.on('close', () => clearInterval(timer))
-  })
-  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
-  t.after(() => {
-    server.closeAllConnections()
-    server.close()
-  })
-  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
-  const read = fetchUntilStalled(fetch, 150)
+  // The clock moves only when told, so a busy computer cannot fail this.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const settle = () => new Promise((done) => setImmediate(done))
+  let body!: ReadableStreamDefaultController<Uint8Array>
+  const server: typeof fetch = (input, init) =>
+    new Promise((answer, fail) => {
+      const { signal } = init!
+      signal!.addEventListener('abort', () => fail(signal!.reason))
+      if (input === '/mute') return
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          body = controller
+          signal!.addEventListener('abort', () => controller.error(signal!.reason))
+        },
+      })
+      answer(new Response(stream))
+    })
+  const read = fetchUntilStalled(server, 150)
+  const whole = async (path: string, init?: RequestInit) => (await (await read(path, init)).arrayBuffer()).byteLength
+  const send = async (pieces: number) => {
+    for (let i = 0; i < pieces; i++) {
+      await settle()
+      t.mock.timers.tick(100)
+      body.enqueue(new Uint8Array(1000))
+      await settle()
+    }
+  }
 
-  // This takes twice as long as the silence that is allowed.
-  assert.equal((await (await read(`${base}/slow`)).arrayBuffer()).byteLength, 8000)
-  await assert.rejects(async () => (await read(`${base}/stops`)).arrayBuffer(), /No data arrived/)
-  await assert.rejects(() => read(`${base}/mute`), /No data arrived/)
+  // This takes far longer than the silence that is allowed.
+  const slow = whole('/slow')
+  await send(8)
+  body.close()
+  assert.equal(await slow, 8000)
+
+  const stops = assert.rejects(whole('/stops'), /No data arrived/)
+  await send(2)
+  t.mock.timers.tick(150)
+  await stops
+
+  const mute = assert.rejects(whole('/mute'), /No data arrived/)
+  await settle()
+  t.mock.timers.tick(150)
+  await mute
 
   const caller = new AbortController()
-  const reading = read(`${base}/slow`, { signal: caller.signal }).then((answer) => answer.arrayBuffer())
-  setTimeout(() => caller.abort(new Error('left the game')), 60)
-  await assert.rejects(() => reading, /left the game/)
+  const left = assert.rejects(whole('/slow', { signal: caller.signal }), /left the game/)
+  await send(1)
+  caller.abort(new Error('left the game'))
+  await left
 })
