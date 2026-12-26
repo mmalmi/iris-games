@@ -80,9 +80,9 @@ class Reader {
 // section ordering and index validity to WebAssembly.validate.
 function body(r: Reader) {
   let locals = 0
-  for (let n = r.uint(2048); n; n--) {
+  for (let n = r.uint(8192); n; n--) {
     locals += r.uint()
-    check(locals <= 4096, 'too many locals')
+    check(locals <= 16384, 'too many locals')
     r.numeric()
   }
   while (!r.done) {
@@ -95,7 +95,7 @@ function body(r: Reader) {
     } else if (op === 0x0c || op === 0x0d || op === 0x10 || (op >= 0x20 && op <= 0x24)) {
       r.uint() // branch, call, local or global index
     } else if (op === 0x0e) {
-      for (let n = r.uint(16384) + 1; n; n--) r.uint()
+      for (let n = r.uint(65536) + 1; n; n--) r.uint()
     } else if (op === 0x11) {
       r.uint() // call_indirect type and table
       r.uint(0)
@@ -151,14 +151,14 @@ export function checkModule(
   const exports = new Map<string, string>()
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
   let sections = 0
-  const maxTypes = 16384
+  const maxTypes = 32768
   const maxFuncs = 131072
   const maxTable = 65536
-  const maxGlobals = 4096
-  const maxData = 8192
-  const maxBody = 2 * 1024 * 1024
+  const maxGlobals = 16384
+  const maxData = 32768
+  const maxBody = 4 * 1024 * 1024
   while (!file.done) {
-    check(++sections <= 128, 'too many sections')
+    check(++sections <= 256, 'too many sections')
     const id = file.byte()
     const r = new Reader(file.take())
     if (id === 0) continue
@@ -166,7 +166,7 @@ export function checkModule(
     if (id === 1)
       r.vector(maxTypes, () => {
         check(r.byte() === 0x60, 'unsupported type')
-        const params = Array.from({ length: r.uint(32) }, () => r.numeric()).join('')
+        const params = Array.from({ length: r.uint(128) }, () => r.numeric()).join('')
         types.push(params + '>' + (r.uint(1) ? r.numeric() : ''))
       })
     else if (id === 2) check(r.uint() === 0, 'imports forbidden')
@@ -188,14 +188,14 @@ export function checkModule(
         check(r.byte() === 0x0b)
       })
     else if (id === 7)
-      r.vector(128, () => {
+      r.vector(512, () => {
         const name = decoder.decode(r.take(r.uint(128)))
         const kind = r.byte(),
           index = r.uint()
         exports.set(name, kind === 0 ? functions[index] : kind === 2 ? 'memory' : 'other')
       })
     else if (id === 9)
-      r.vector(128, () => {
+      r.vector(1024, () => {
         check(r.uint() === 0, 'expected active function indices')
         r.offset()
         r.vector(maxTable, () => r.uint())
@@ -225,7 +225,7 @@ export function customSection(bytes: Uint8Array, name: string, limit: number) {
   file.take(8)
   const expected = new TextEncoder().encode(name)
   let found: Uint8Array | undefined
-  for (let i = 0; !file.done && i < 128; i++) {
+  for (let i = 0; !file.done && i < 256; i++) {
     const id = file.byte()
     const section = new Reader(file.take())
     if (id !== 0) continue

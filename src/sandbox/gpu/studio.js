@@ -1,5 +1,6 @@
 // Fixed WebGPU pass graph for iris.gpu.v1. Games supply WGSL and draw flags, never host code.
 import {
+  DEFAULT_GPU_LIGHTS,
   DEFAULT_GPU_UNIFORMS,
   DRAW_ALPHA_CUTOUT,
   MAX_DRAWS,
@@ -17,7 +18,8 @@ const hdr = 'rgba16float'
 const depthFormat = 'depth24plus'
 const format = 'rgba8unorm'
 const INV255 = 1 / 255
-const MAX_ELEMENTS = 32 * 1024 * 1024
+const MAX_ELEMENTS = 64 * 1024 * 1024
+const MAX_FIELDS = 32
 const HALTON_X = [0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875]
 const HALTON_Y = [0, 1 / 3, 2 / 3, 1 / 9, 4 / 9, 7 / 9, 2 / 9, 5 / 9]
 
@@ -134,6 +136,18 @@ export class Studio {
       rawUniformBytes % 16 === 0
         ? rawUniformBytes
         : DEFAULT_GPU_UNIFORMS
+    const maxUniform = device.limits?.maxUniformBufferBindingSize ?? 65536
+    if (80 + this.uniformBytes > maxUniform) {
+      throw Error('Uniform buffer exceeds device limit')
+    }
+    const rawLightsBytes = shaders.lightsBytes ?? DEFAULT_GPU_LIGHTS
+    this.lightsBytes =
+      Number.isInteger(rawLightsBytes) &&
+      rawLightsBytes >= 16 &&
+      rawLightsBytes <= MAX_GPU_LIGHTS &&
+      rawLightsBytes % 16 === 0
+        ? rawLightsBytes
+        : DEFAULT_GPU_LIGHTS
     this.sceneBuffer = this.buffer(80 + this.uniformBytes, GPUBufferUsage.UNIFORM)
     this.drawCap = 1024
     this.drawBuffer = this.buffer(this.drawCap * 96, GPUBufferUsage.STORAGE)
@@ -144,9 +158,9 @@ export class Studio {
       device.queue.writeBuffer(this.paletteBuffer, 0, initPalette.buffer, 0, 64)
     }
     if (shaders.lights) {
-      this.lightsScratch = new Uint8Array(MAX_GPU_LIGHTS)
+      this.lightsScratch = new Uint8Array(this.lightsBytes)
       this.lastLightsLen = 0
-      this.lightsBuffer = this.buffer(MAX_GPU_LIGHTS, GPUBufferUsage.STORAGE, this.lightsScratch.buffer, MAX_GPU_LIGHTS)
+      this.lightsBuffer = this.buffer(this.lightsBytes, GPUBufferUsage.STORAGE, this.lightsScratch.buffer, this.lightsBytes)
     }
     const mobile = matchMedia('(pointer: coarse)').matches
     this.textureBudget = (mobile ? 256 : 512) * 1024 * 1024
@@ -1311,9 +1325,9 @@ export class Studio {
       const shadowOrder = shadowKind === 1 ? 0 : shadowKind === 2 ? 1 : 2
       // Keep identical (skinned, material, aux, meshId) draws contiguous, with
       // solid shadow casters first and cutout casters second for instanced shadow passes.
-      // Shift by 17 bits (0x20000) so id == MAX_MESHES (16384) * 4 = 0x10000 never collides with aux.
+      // Shift by 18 bits (0x40000) so id == MAX_MESHES (32768) * 4 = 0x20000 never collides with aux.
       const matKey = ((material & 0x3ff) << 10) | (aux & 0x3ff)
-      const key = (skinned ? 0x2000000000 : 0) + matKey * 0x20000 + id * 4 + shadowOrder
+      const key = (skinned ? 0x4000000000 : 0) + matKey * 0x40000 + id * 4 + shadowOrder
       const item = pool[k]
       item.mesh = mesh
       item.material = material
@@ -1339,7 +1353,7 @@ export class Studio {
         }
       } else if (flags & 256) sky.push(item)
       else if (flags & 16384) {
-        if (!this.field || fields.length >= 8) return false
+        if (!this.field || fields.length >= MAX_FIELDS) return false
         fields.push(item)
       } else if (this.shaders.cutoutSolid && (drawCutout || meshCutout)) {
         const cutoutReady = skinned ? Boolean(this.skinSolidCutout) : Boolean(this.solidCutout)
@@ -1421,17 +1435,18 @@ export class Studio {
     this.lastUniformLen = uLen
     this.device.queue.writeBuffer(this.sceneBuffer, 0, this.globals.buffer, 0, 80 + Math.max(uLen, prevLen))
     if (this.lightsBuffer) {
-      const lLen = totalLen > uCap ? Math.min(totalLen - uCap, MAX_GPU_LIGHTS) : 0
+      const lCap = this.lightsBytes
+      const lLen = totalLen > uCap ? Math.min(totalLen - uCap, lCap) : 0
       const prevLights = this.lastLightsLen
       if (lLen > 0 || prevLights > 0) {
         if (lLen > 0) this.lightsScratch.set(scene.uniforms.subarray(uCap, uCap + lLen))
         if (lLen < prevLights) this.lightsScratch.fill(0, lLen, prevLights)
-        const writeLights = Math.min(MAX_GPU_LIGHTS, (Math.max(lLen, prevLights) + 3) & ~3)
+        const writeLights = Math.min(lCap, (Math.max(lLen, prevLights) + 3) & ~3)
         this.lastLightsLen = lLen
         this.device.queue.writeBuffer(this.lightsBuffer, 0, this.lightsScratch.buffer, 0, writeLights)
       }
     }
-    const paletteOffset = uCap + (this.lightsBuffer ? MAX_GPU_LIGHTS : 0)
+    const paletteOffset = uCap + (this.lightsBuffer ? this.lightsBytes : 0)
     if (this.paletteBuffer && totalLen > paletteOffset) {
       const pLen = Math.min(totalLen - paletteOffset, MAX_GPU_PALETTE)
       this.device.queue.writeBuffer(

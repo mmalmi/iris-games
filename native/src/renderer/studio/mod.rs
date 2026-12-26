@@ -9,12 +9,14 @@ use self::{
 };
 use super::{DEPTH, Geometry, Image, MAX_DRAWS, MAX_ELEMENTS, MAX_TEXTURES};
 use crate::frame::Frame;
-use crate::runtime::lighting::{DEFAULT_GPU_UNIFORMS, GameShaders, MAX_GPU_UNIFORMS};
+use crate::runtime::lighting::{
+    DEFAULT_GPU_LIGHTS, DEFAULT_GPU_UNIFORMS, GameShaders, MAX_GPU_LIGHTS, MAX_GPU_PALETTE,
+    MAX_GPU_UNIFORMS,
+};
 use std::collections::HashMap;
-use wgpu::{self as gpu, util::DeviceExt};
+use wgpu::{self as gpu};
 
-const MAX_LIGHTS: usize = 1024;
-const MAX_PALETTE: usize = 262144;
+const MAX_FIELDS: usize = 32;
 const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
 const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
 const MESH_SKINNED: u32 = 1 << 5;
@@ -80,7 +82,7 @@ struct Item {
     skinned: bool,
 }
 
-/// Fast-path O(1) material bind-group table for single-texture draws (slots 0..512),
+/// Fast-path O(1) material bind-group table for single-texture draws (slots 0..1024),
 /// falling back to a `HashMap` only when `aux_texture` pairs (`aux != 0`) are used.
 struct MaterialTable {
     single: Box<[Option<gpu::BindGroup>; MAX_TEXTURES]>,
@@ -290,6 +292,7 @@ impl<'a> PassContext<'a> {
 pub(super) struct Studio {
     shaders: GameShaders,
     uniform_bytes: usize,
+    lights_bytes: usize,
     hdr_rgb: gpu::TextureFormat,
     scale: RenderScale,
     smooth: gpu::Sampler,
@@ -347,6 +350,7 @@ pub(super) struct Studio {
 impl Studio {
     pub fn new(
         device: &gpu::Device,
+        queue: &gpu::Queue,
         hdr_rgb: gpu::TextureFormat,
         output: gpu::TextureFormat,
         shaders: GameShaders,
@@ -354,8 +358,19 @@ impl Studio {
         if device.limits().max_storage_buffers_per_shader_stage < 2 {
             return None;
         }
+        let uniform_bytes = if shaders.uniform_bytes >= 16
+            && shaders.uniform_bytes <= MAX_GPU_UNIFORMS
+            && shaders.uniform_bytes.is_multiple_of(16)
+        {
+            shaders.uniform_bytes
+        } else {
+            DEFAULT_GPU_UNIFORMS
+        };
+        if 80 + uniform_bytes > device.limits().max_uniform_buffer_binding_size as usize {
+            return None;
+        }
         device.push_error_scope(gpu::ErrorFilter::Validation);
-        let result = Self::build(device, hdr_rgb, output, shaders);
+        let result = Self::build(device, queue, hdr_rgb, output, shaders, uniform_bytes);
         let err = pollster::block_on(device.pop_error_scope());
         if let Some(e) = err {
             eprintln!("Native iris.gpu.v1 shader validation failed: {e}");
@@ -366,9 +381,11 @@ impl Studio {
 
     fn build(
         device: &gpu::Device,
+        queue: &gpu::Queue,
         hdr_rgb: gpu::TextureFormat,
         output: gpu::TextureFormat,
         shaders: GameShaders,
+        uniform_bytes: usize,
     ) -> Self {
         let smooth = device.create_sampler(&gpu::SamplerDescriptor {
             mag_filter: gpu::FilterMode::Linear,
@@ -407,39 +424,30 @@ impl Studio {
                 mapped_at_creation: false,
             })
         };
-        let uniform_bytes = if shaders.uniform_bytes >= 16
-            && shaders.uniform_bytes <= MAX_GPU_UNIFORMS
-            && shaders.uniform_bytes.is_multiple_of(16)
+        let lights_bytes = if shaders.lights_bytes >= 16
+            && shaders.lights_bytes <= MAX_GPU_LIGHTS
+            && shaders.lights_bytes.is_multiple_of(16)
         {
-            shaders.uniform_bytes
+            shaders.lights_bytes
         } else {
-            DEFAULT_GPU_UNIFORMS
+            DEFAULT_GPU_LIGHTS
         };
         let scene_buffer = make_buf((80 + uniform_bytes) as u64, gpu::BufferUsages::UNIFORM);
         let draw_cap = 1024;
         let draw_buffer = make_buf((draw_cap * 96) as u64, gpu::BufferUsages::STORAGE);
         let palette_buffer = shaders.skinning.then(|| {
-            let mut init = vec![0u8; MAX_PALETTE];
+            let buf = make_buf(MAX_GPU_PALETTE as u64, gpu::BufferUsages::STORAGE);
             let mut id = [0f32; 16];
             id[0] = 1.0;
             id[5] = 1.0;
             id[10] = 1.0;
             id[15] = 1.0;
-            init[..64].copy_from_slice(bytemuck::cast_slice(&id));
-            device.create_buffer_init(&gpu::util::BufferInitDescriptor {
-                label: Some("Studio palette"),
-                contents: &init,
-                usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
-            })
+            queue.write_buffer(&buf, 0, bytemuck::cast_slice(&id));
+            buf
         });
-        let lights_buffer = shaders.lights.then(|| {
-            let init = [0u8; MAX_LIGHTS];
-            device.create_buffer_init(&gpu::util::BufferInitDescriptor {
-                label: Some("Studio lights"),
-                contents: &init,
-                usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
-            })
-        });
+        let lights_buffer = shaders
+            .lights
+            .then(|| make_buf(lights_bytes as u64, gpu::BufferUsages::STORAGE));
         let temporal_buffer = shaders.temporal.then(|| make_buf(208, gpu::BufferUsages::UNIFORM));
         let shadow_size = if cfg!(target_os = "android") { 1024 } else { 2048 };
         let shadow = tex2d(device, shadow_size, shadow_size, DEPTH, 1);
@@ -474,10 +482,11 @@ impl Studio {
                 )
             });
 
-        let lights_cap = if shaders.lights { MAX_LIGHTS } else { 0 };
+        let lights_cap = if shaders.lights { lights_bytes } else { 0 };
         Self {
             shaders,
             uniform_bytes,
+            lights_bytes,
             hdr_rgb,
             scale: RenderScale::for_display(),
             smooth,
@@ -924,10 +933,10 @@ impl Studio {
                 2 => 1,
                 _ => 2,
             };
-            // Shift material/aux by 17 bits so id == MAX_MESHES (16384) << 2 = 0x10000 never collides with aux.
+            // Shift material/aux by 18 bits so id == MAX_MESHES (32768) << 2 = 0x20000 never collides with aux.
             let mat_key = ((material & 0x3ff) << 10) | (aux & 0x3ff);
-            let key = (u64::from(skinned) << 37)
-                | (u64::from(mat_key) << 17)
+            let key = (u64::from(skinned) << 38)
+                | (u64::from(mat_key) << 18)
                 | (u64::from(id) << 2)
                 | shadow_order;
             let item = Item {
@@ -961,7 +970,7 @@ impl Studio {
             } else if flags & 256 != 0 {
                 self.sky_list.push(item);
             } else if flags & 16384 != 0 {
-                if self.pipes.field.is_none() || self.field_list.len() >= 8 {
+                if self.pipes.field.is_none() || self.field_list.len() >= MAX_FIELDS {
                     return None;
                 }
                 self.field_list.push(item);
@@ -1125,7 +1134,8 @@ impl Studio {
         self.last_uniform_len = u_len;
         queue.write_buffer(&self.scene_buffer, 0, &self.globals[..write_u_len]);
         if let Some(lights) = &self.lights_buffer {
-            let l_len = frame.uniforms.len().saturating_sub(u_cap).min(MAX_LIGHTS);
+            let l_cap = self.lights_bytes;
+            let l_len = frame.uniforms.len().saturating_sub(u_cap).min(l_cap);
             let prev_l = self.last_lights_len;
             if l_len > 0 || prev_l > 0 {
                 if l_len > 0 {
@@ -1135,16 +1145,16 @@ impl Studio {
                 if l_len < prev_l {
                     self.lights_scratch[l_len..prev_l].fill(0);
                 }
-                let write_l_len = l_len.max(prev_l).next_multiple_of(4).min(MAX_LIGHTS);
+                let write_l_len = l_len.max(prev_l).next_multiple_of(4).min(l_cap);
                 self.last_lights_len = l_len;
                 queue.write_buffer(lights, 0, &self.lights_scratch[..write_l_len]);
             }
         }
-        let palette_offset = u_cap + if self.lights_buffer.is_some() { MAX_LIGHTS } else { 0 };
+        let palette_offset = u_cap + if self.lights_buffer.is_some() { self.lights_bytes } else { 0 };
         if let Some(pal) = &self.palette_buffer
             && frame.uniforms.len() > palette_offset
         {
-            let p_len = (frame.uniforms.len() - palette_offset).min(MAX_PALETTE);
+            let p_len = (frame.uniforms.len() - palette_offset).min(MAX_GPU_PALETTE);
             queue.write_buffer(pal, 0, &frame.uniforms[palette_offset..palette_offset + p_len]);
         }
         if slot > 0 {

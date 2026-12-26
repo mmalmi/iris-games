@@ -40,11 +40,11 @@ pub(super) fn header(mem: &[u8], at: usize) -> Result<[u32; 32]> {
     span(mem, h[2], 128, 4)?;
     span(mem, h[3], 128, 4)?;
     for (index, max) in [
-        (14, 256 * 1024),
-        (17, 256 * 1024),
+        (14, 1024 * 1024),
+        (17, 1024 * 1024),
         (20, 4 * 1024 * 1024),
-        (25, 256 * 1024),
-        (28, 256 * 1024),
+        (25, 1024 * 1024),
+        (28, 1024 * 1024),
     ] {
         ensure!(h[index + 1] <= max, "Game buffer capacity exceeds limit");
         span(mem, h[index], h[index + 1] as usize, 4)?;
@@ -57,7 +57,7 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
     let h = header(mem, base)?;
     frame.flags = flags;
     ensure!(
-        h[5] <= 512 * 1024 && h[7] <= 4096,
+        h[5] <= 1024 * 1024 && h[7] <= 16384,
         "Upload command buffer too large"
     );
     // Command limits alone do not account for overlapping or repeated uploads.
@@ -69,17 +69,17 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
     };
     let mut ops = span(mem, h[4], h[5] as usize, 4)?;
     while !ops.is_empty() {
-        ensure!(frame.meshes.len() < 2048, "Too many mesh operations");
+        ensure!(frame.meshes.len() < 8192, "Too many mesh operations");
         let prefix = take(&mut ops, 8)?;
         let id = word(prefix, 4);
-        ensure!((1..=16384).contains(&id), "Invalid mesh ID");
+        ensure!((1..=32768).contains(&id), "Invalid mesh ID");
         let op = word(prefix, 0);
         frame.meshes.push(match op & 0xffff {
             1 => {
                 let texture = op >> 16;
                 let [flags, vp, vc, ip, ic] = words(take(&mut ops, 20)?);
                 ensure!(
-                    texture < 512 && vc <= 262144 && ic <= 786432,
+                    texture < 1024 && vc <= 1048576 && ic <= 3145728,
                     "Invalid mesh upload"
                 );
                 let stride = if flags & 32 != 0 { 44 } else { 36 };
@@ -114,15 +114,15 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
     const TEX_INDEXED: u32 = 1 << 3;
     let mut ops = span(mem, h[6], h[7] as usize, 4)?;
     while !ops.is_empty() {
-        ensure!(frame.textures.len() < 64, "Too many texture uploads");
+        ensure!(frame.textures.len() < 1024, "Too many texture uploads");
         let [op, size, flags, ptr] = words(take(&mut ops, 16)?);
         let (id, width, height) = (op >> 16, size & 0xffff, size >> 16);
         let indexed = flags & TEX_INDEXED != 0;
         ensure!(
             op & 0xffff == 1
-                && (1..512).contains(&id)
-                && (1..=4096).contains(&width)
-                && (1..=4096).contains(&height)
+                && (1..1024).contains(&id)
+                && (1..=8192).contains(&width)
+                && (1..=8192).contains(&height)
                 && (!indexed || (flags & TEX_NEAREST != 0 && flags & TEX_MIPMAP == 0)),
             "Invalid texture upload"
         );
@@ -159,7 +159,7 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
         let header = take(&mut packets, 8)?;
         let len = (word(header, 4) & 0xffff) as usize;
         count += 1;
-        ensure!(len <= 65000 && count <= 1024, "Invalid network frame");
+        ensure!(len <= 65000 && count <= 2048, "Invalid network frame");
         // As in readNetOutSlab, require the full payload. Older games may
         // omit trailing alignment bytes when there is no next packet.
         take(&mut packets, len)?;
@@ -176,13 +176,13 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
         let hdr = take(&mut io_packets, 12)?;
         let len = word(hdr, 8) as usize;
         io_count += 1;
-        ensure!(len <= 240 * 1024 && io_count <= 32, "Invalid host IO frame");
+        ensure!(len <= 240 * 1024 && io_count <= 128, "Invalid host IO frame");
         take(&mut io_packets, len.next_multiple_of(4))?;
     }
     frame.io_out.extend_from_slice(io_out);
     if h[23] > 0 {
         ensure!(
-            h[23] <= 8192 && (8000..=48000).contains(&h[24]),
+            h[23] <= 16384 && (8000..=48000).contains(&h[24]),
             "Invalid PCM audio"
         );
         let pcm = span(mem, h[22], h[23] as usize * 4, 2)?;
@@ -208,7 +208,9 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
             let start = frame.scene[30];
             let size = frame.scene[31] as usize;
             let max_size = if scene_flags & 512 != 0 {
-                super::lighting::MAX_GPU_UNIFORMS + 1024 + 262144
+                super::lighting::MAX_GPU_UNIFORMS
+                    + super::lighting::MAX_GPU_LIGHTS
+                    + super::lighting::MAX_GPU_PALETTE
             } else {
                 super::lighting::MAX_GPU_UNIFORMS
             };
@@ -219,7 +221,7 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
             }
         }
         ensure!(
-            h[9] <= 32768 && h[11] <= 256 * 1024 && h[13] <= 32,
+            h[9] <= 65536 && h[11] <= 1024 * 1024 && h[13] <= 128,
             "Frame command limit exceeded"
         );
         let draws = span(mem, h[8], h[9] as usize * 80, 4)?;
@@ -256,7 +258,7 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
 
 fn hud(mem: &[u8], mut ops: &[u8], out: &mut Vec<Hud>) -> Result<()> {
     while !ops.is_empty() {
-        ensure!(out.len() < 2048, "Too many HUD commands");
+        ensure!(out.len() < 8192, "Too many HUD commands");
         let op = word(take(&mut ops, 4)?, 0);
         let xywh = |p: &[u8]| std::array::from_fn(|i| float(p, i * 4));
         out.push(match op & 0xffff {
@@ -270,7 +272,7 @@ fn hud(mem: &[u8], mut ops: &[u8], out: &mut Vec<Hud>) -> Result<()> {
             2 => {
                 let p = take(&mut ops, 40)?;
                 let texture = op >> 16;
-                ensure!(texture < 512, "Invalid sprite texture");
+                ensure!(texture < 1024, "Invalid sprite texture");
                 Hud::Sprite {
                     texture,
                     xywh: xywh(p),
@@ -281,7 +283,7 @@ fn hud(mem: &[u8], mut ops: &[u8], out: &mut Vec<Hud>) -> Result<()> {
             3 => {
                 let p = take(&mut ops, 24)?;
                 let len = word(p, 20);
-                ensure!(len <= 256, "HUD text too long");
+                ensure!(len <= 1024, "HUD text too long");
                 let bytes = span(mem, word(p, 16), len as usize, 1)?;
                 Hud::Text {
                     x: float(p, 0),

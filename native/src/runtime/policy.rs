@@ -14,7 +14,7 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
         let entry = entry?;
         if entry.as_section().is_some() {
             sections += 1;
-            ensure!(sections <= 128, "Too many sections");
+            ensure!(sections <= 256, "Too many sections");
         }
         match entry {
             Payload::Version {
@@ -26,11 +26,11 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
             Payload::ImportSection(r) => ensure!(r.count() == 0, "Game imports forbidden"),
             Payload::StartSection { .. } => bail!("Game start function forbidden"),
             Payload::TypeSection(r) => {
-                ensure!(r.count() <= 16384, "Too many types");
+                ensure!(r.count() <= 32768, "Too many types");
                 for sig in r.into_iter_err_on_gc_types() {
                     let sig = sig?;
                     ensure!(
-                        sig.params().len() <= 32
+                        sig.params().len() <= 128
                             && sig.results().len() <= 1
                             && sig
                                 .params()
@@ -72,13 +72,13 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
                 }
             }
             Payload::ExportSection(r) => {
-                ensure!(r.count() <= 128, "Too many exports");
+                ensure!(r.count() <= 512, "Too many exports");
                 for export in r {
                     ensure!(export?.name.len() <= 128, "Export name too long");
                 }
             }
             Payload::GlobalSection(r) => {
-                ensure!(r.count() <= 4096, "Too many globals");
+                ensure!(r.count() <= 16384, "Too many globals");
                 for global in r {
                     ensure!(
                         !global?.ty.content_type.is_reference_type(),
@@ -87,7 +87,7 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
                 }
             }
             Payload::ElementSection(r) => {
-                ensure!(r.count() <= 128, "Too many element segments");
+                ensure!(r.count() <= 1024, "Too many element segments");
                 for elem in r {
                     let elem = elem?;
                     ensure!(
@@ -102,26 +102,26 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
                     );
                 }
             }
-            Payload::DataSection(r) => ensure!(r.count() <= 8192, "Too many data segments"),
+            Payload::DataSection(r) => ensure!(r.count() <= 32768, "Too many data segments"),
             Payload::DataCountSection { count, .. } => {
-                ensure!(count <= 8192, "Too many data segments")
+                ensure!(count <= 32768, "Too many data segments")
             }
             Payload::CodeSectionStart { count, .. } => ensure!(count <= 131072, "Too many bodies"),
             Payload::CodeSectionEntry(body) => {
-                ensure!(body.range().len() <= 2 * 1024 * 1024, "Function too large");
+                ensure!(body.range().len() <= 4 * 1024 * 1024, "Function too large");
                 let locals = body.get_locals_reader()?;
-                ensure!(locals.get_count() <= 2048, "Too many local groups");
+                ensure!(locals.get_count() <= 8192, "Too many local groups");
                 let mut total = 0_u64;
                 for local in locals {
                     let (count, ty) = local?;
                     ensure!(!ty.is_reference_type(), "Expected numeric local");
                     total += u64::from(count);
-                    ensure!(total <= 4096, "Too many locals");
+                    ensure!(total <= 16384, "Too many locals");
                 }
                 for op in body.get_operators_reader()? {
                     match op? {
                         Operator::BrTable { targets } => {
-                            ensure!(targets.len() <= 16384, "Branch table too large")
+                            ensure!(targets.len() <= 65536, "Branch table too large")
                         }
                         Operator::Block { blockty }
                         | Operator::Loop { blockty }

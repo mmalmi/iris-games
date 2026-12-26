@@ -1,13 +1,13 @@
 export const MAX_MEMORY_MIB = 2048
 
 export const sandboxLimits = {
-  'game.json': 64 * 1024,
+  'game.json': 256 * 1024,
   'game.wasm': 64 * 1024 * 1024,
   image: 64 * 1024 * 1024,
   pack: 1024 * 1024 * 1024,
   total: 4096 * 1024 * 1024,
-  assets: 64,
-  lazyAssets: 512,
+  assets: 256,
+  lazyAssets: 1024,
 } as const
 
 export function memoryLimitMiB(value: unknown = 128): number {
@@ -154,7 +154,7 @@ const allowedKeys = new Set([
 ])
 
 export function isSandboxAsset(path: string): boolean {
-  return path.length <= 128 && assetPattern.test(path)
+  return path.length <= 256 && assetPattern.test(path)
 }
 
 // Eager packs are copied into linear memory in one piece, so they stay bounded
@@ -251,7 +251,7 @@ export function parseSandbox(json: string): SandboxSpec {
   }
   const controls: ControlBinding[] = []
   if (spec.controls !== undefined) {
-    if (!Array.isArray(spec.controls) || spec.controls.length > 128) {
+    if (!Array.isArray(spec.controls) || spec.controls.length > 256) {
       throw Error('Invalid game controls list.')
     }
     const seenActions = new Set<string>()

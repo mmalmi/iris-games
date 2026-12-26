@@ -14,14 +14,14 @@ pub(super) const IO_OP_WORLD_WRITE: u16 = 15;
 pub(super) const IO_OP_WORLD_DELETE: u16 = 16;
 pub(super) const INPUT_WORLD_TREE: u32 = 1 << 15;
 
-pub(super) const MAX_WORLD_TREE_BYTES: usize = 256 * 1024 * 1024;
-pub(super) const MAX_WORLD_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_WORLD_TREE_BYTES: usize = 1024 * 1024 * 1024;
+pub(super) const MAX_WORLD_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_WORLD_FILES: usize = 65_536;
 const MAX_IO_PAYLOAD: usize = 240 * 1024;
 pub(super) const MAX_WORLD_READ_CHUNK: usize = MAX_IO_PAYLOAD - 8;
 const MAX_WORLD_PATH_BYTES: usize = 256;
 const MAX_WORLD_DEPTH: usize = 16;
-const MAX_CONCURRENT_UPLOADS: usize = 4;
+const MAX_CONCURRENT_UPLOADS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredEntry {

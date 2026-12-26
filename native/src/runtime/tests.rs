@@ -80,24 +80,24 @@ fn executes_deterministic_simd128_and_decodes_hud_clip_and_palette() -> Result<(
         [Hud::Clip { xywh }, Hud::Rect { color: 33, .. }] if *xywh == [4.0, 8.0, 100.0, 50.0]
     ));
 
-    // SCENE_GPU alone accepts up to 8192 B and rejects 8208 B.
+    // SCENE_GPU alone accepts up to 65456 B and rejects 65472 B (grow memory to 2 pages so 1024 + 65472 fits).
     let wide = guest(
-        "",
+        "(drop (memory.grow (i32.const 1)))",
         r#"
         (i32.store (i32.const 332) (i32.const 256))
         (i32.store (i32.const 376) (i32.const 1024))
-        (i32.store (i32.const 380) (i32.const 8192))
+        (i32.store (i32.const 380) (i32.const 65456))
         "#,
         "",
     );
     let mut wide_game = run(&wide)?;
-    assert_eq!(wide_game.step(&[0; 128], 16.0, |_| vec![])?.uniforms.len(), 8192);
+    assert_eq!(wide_game.step(&[0; 128], 16.0, |_| vec![])?.uniforms.len(), 65456);
     let too_wide = guest(
-        "",
+        "(drop (memory.grow (i32.const 1)))",
         r#"
         (i32.store (i32.const 332) (i32.const 256))
         (i32.store (i32.const 376) (i32.const 1024))
-        (i32.store (i32.const 380) (i32.const 8208))
+        (i32.store (i32.const 380) (i32.const 65472))
         "#,
         "",
     );

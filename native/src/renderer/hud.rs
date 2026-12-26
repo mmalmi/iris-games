@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 const SIDE: u32 = 2048;
 const MAX_ASCII_PAGES: usize = 8;
-pub(super) const MAX_QUADS: usize = 32768;
+pub(super) const MAX_QUADS: usize = 65536;
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]

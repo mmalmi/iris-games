@@ -25,12 +25,12 @@ const MAX_RESIDENT: u64 = if cfg!(target_os = "android") {
 } else {
     1024 * 1024 * 1024
 };
-const MAX_DRAWS: usize = 32768;
-const MAX_ELEMENTS: u64 = 32 * 1024 * 1024;
-const MAX_TEXTURES: usize = 512;
+const MAX_DRAWS: usize = 65536;
+const MAX_ELEMENTS: u64 = 64 * 1024 * 1024;
+const MAX_TEXTURES: usize = 1024;
 // Guest sprite IDs are checked by runtime::abi and must be below this range.
 pub const PLAYER_FACE_BASE: u32 = MAX_TEXTURES as u32;
-const MAX_MESHES: usize = 16384;
+const MAX_MESHES: usize = 32768;
 const OVERLAY: u32 = 8;
 const TRANSLUCENT: u32 = 1;
 
@@ -286,6 +286,10 @@ impl Graphics {
             .max_sampled_textures_per_shader_stage
             .max(16)
             .min(adapter_limits.max_sampled_textures_per_shader_stage);
+        required_limits.max_uniform_buffer_binding_size = required_limits
+            .max_uniform_buffer_binding_size
+            .max(65536)
+            .min(adapter_limits.max_uniform_buffer_binding_size);
         let required_features = adapter.features() & Features::RG11B10UFLOAT_RENDERABLE;
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_features,
@@ -380,7 +384,7 @@ impl Graphics {
             mip_scratch: MipScratch::default(),
             instances,
             quads,
-            meshes: (0..=MAX_MESHES).map(|_| None).collect(),
+            meshes: Vec::new(),
             textures,
             portraits: Vec::new(),
             atlas,
@@ -394,7 +398,9 @@ impl Graphics {
     }
 
     fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
-        self.studio = shaders.and_then(|s| Studio::new(&self.device, self.hdr_rgb, self.format, s.clone()));
+        self.studio = shaders.and_then(|s| {
+            Studio::new(&self.device, &self.queue, self.hdr_rgb, self.format, s.clone())
+        });
         self.studio_enabled = true;
     }
 
@@ -418,7 +424,7 @@ impl Graphics {
     }
 
     fn upload(&mut self, frame: &Frame) -> Result<()> {
-        let max_dim = 4096u32.min(self.device.limits().max_texture_dimension_2d);
+        let max_dim = 8192u32.min(self.device.limits().max_texture_dimension_2d);
         for t in &frame.textures {
             ensure!(
                 (1..MAX_TEXTURES as u32).contains(&t.id)
@@ -471,16 +477,19 @@ impl Graphics {
                 ..
             } = op
             else {
-                if let Some(old) = self.meshes[slot].take() {
+                if let Some(old) = self.meshes.get_mut(slot).and_then(Option::take) {
                     self.resident -= old.bytes();
                 }
                 continue;
             };
             if vertices.is_empty() {
-                if let Some(old) = self.meshes[slot].take() {
+                if let Some(old) = self.meshes.get_mut(slot).and_then(Option::take) {
                     self.resident -= old.bytes();
                 }
                 continue;
+            }
+            if slot >= self.meshes.len() {
+                self.meshes.resize_with(slot + 1, || None);
             }
             let stride = if flags & 32 != 0 { 44 } else { 36 };
             let vertex_count = vertices.len() / stride;

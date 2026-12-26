@@ -13,27 +13,35 @@ export const AUDIO_BYTES = 20
 export const VERTEX_BYTES = 36
 export const SKINNED_VERTEX_BYTES = 44
 export const DEFAULT_GPU_UNIFORMS = 4096
-export const MAX_GPU_UNIFORMS = 8192
-export const MAX_GPU_LIGHTS = 1024
-export const MAX_GPU_PALETTE = 262144
+// Exact 64 KiB WebGPU minimum maxUniformBufferBindingSize minus the 80 B host header.
+export const MAX_GPU_UNIFORMS = 65456
+export const DEFAULT_GPU_LIGHTS = 1024
+export const MAX_GPU_LIGHTS = 65536
+export const MAX_GPU_PALETTE = 1024 * 1024
 
-export const MAX_DRAWS = 32768
-export const MAX_MESHES = 16384
-export const MAX_VERTICES_PER_MESH = 262144
-export const MAX_INDICES_PER_MESH = 786432
-export const MAX_TEXTURES = 512
-export const MAX_TEXTURE_DIM = 4096
-export const MAX_AUDIO_CUES = 32
-export const MAX_PCM_FRAMES = 8192
-export const MAX_HUD_BYTES = 256 * 1024
-export const MAX_NET_BYTES = 256 * 1024
+export const MAX_DRAWS = 65536
+export const MAX_MESHES = 32768
+export const MAX_VERTICES_PER_MESH = 1048576
+export const MAX_INDICES_PER_MESH = 3145728
+export const MAX_TEXTURES = 1024
+export const MAX_TEXTURE_DIM = 8192
+export const MAX_AUDIO_CUES = 128
+export const MAX_PCM_FRAMES = 16384
+export const MAX_HUD_BYTES = 1024 * 1024
+export const MAX_HUD_OPS = 8192
+export const MAX_HUD_TEXT_BYTES = 1024
+export const MAX_MESH_OPS_BYTES = 1024 * 1024
+export const MAX_MESH_OPS = 8192
+export const MAX_TEX_OPS_BYTES = 16384
+export const MAX_TEX_OPS = 1024
+export const MAX_NET_BYTES = 1024 * 1024
 export const MAX_NET_PACKET = 65000
 export const MAX_SAVE_BYTES = 4 * 1024 * 1024
-export const MAX_IO_BYTES = 256 * 1024
+export const MAX_IO_BYTES = 1024 * 1024
 export const MAX_IO_PAYLOAD = 240 * 1024
-export const MAX_IO_OUT_FRAMES = 32
-export const MAX_WORLD_TREE_BYTES = 256 * 1024 * 1024
-export const MAX_WORLD_FILE_BYTES = 16 * 1024 * 1024
+export const MAX_IO_OUT_FRAMES = 128
+export const MAX_WORLD_TREE_BYTES = 1024 * 1024 * 1024
+export const MAX_WORLD_FILE_BYTES = 64 * 1024 * 1024
 export const MAX_WORLD_FILES = 65_536
 export const MAX_WORLD_READ_CHUNK = MAX_IO_PAYLOAD - 8
 
@@ -974,7 +982,7 @@ export function readMeshOps(
   pool?: ArrayBuffer[],
 ): MeshOp[] {
   if (len === 0) return []
-  if (len > 512 * 1024) throw Error('Mesh command buffer too large')
+  if (len > MAX_MESH_OPS_BYTES) throw Error('Mesh command buffer too large')
   checkSlice(view.byteLength, ptr, len, 4)
   const ops: MeshOp[] = []
   let offset = 0
@@ -1017,7 +1025,7 @@ export function readMeshOps(
     } else {
       throw Error('Unknown mesh op')
     }
-    if (ops.length > 2048) throw Error('Too many mesh ops per step')
+    if (ops.length > MAX_MESH_OPS) throw Error('Too many mesh ops per step')
   }
   return ops
 }
@@ -1031,7 +1039,7 @@ export function readTexOps(
   pool?: ArrayBuffer[],
 ): TexUpload[] {
   if (len === 0) return []
-  if (len > 4096) throw Error('Texture op buffer too large')
+  if (len > MAX_TEX_OPS_BYTES) throw Error('Texture op buffer too large')
   checkSlice(view.byteLength, ptr, len, 4)
   const ops: TexUpload[] = []
   let offset = 0
@@ -1063,7 +1071,7 @@ export function readTexOps(
     transfer.push(rgba)
     ops.push({ texId, width, height, flags, rgba })
     offset += 16
-    if (ops.length > 64) throw Error('Too many texture ops per step')
+    if (ops.length > MAX_TEX_OPS) throw Error('Too many texture ops per step')
   }
   return ops
 }
@@ -1116,7 +1124,7 @@ export function readHudOps(view: DataView, bytes: Uint8Array, ptr: number, len: 
       const rgba = view.getUint32(ptr + offset + 16, true)
       const strPtr = view.getUint32(ptr + offset + 20, true)
       const strLen = view.getUint32(ptr + offset + 24, true)
-      if (strLen > 256) throw Error('HUD text too long')
+      if (strLen > MAX_HUD_TEXT_BYTES) throw Error('HUD text too long')
       checkSlice(view.byteLength, strPtr, strLen, 1)
       const text = utf8.decode(bytes.subarray(strPtr, strPtr + strLen))
       ops.push({ op: HUD_TEXT, align, flags, x, y, size, rgba, text })
@@ -1134,7 +1142,7 @@ export function readHudOps(view: DataView, bytes: Uint8Array, ptr: number, len: 
     } else {
       throw Error('Unknown HUD op')
     }
-    if (ops.length > 2048) throw Error('Too many HUD commands')
+    if (ops.length > MAX_HUD_OPS) throw Error('Too many HUD commands')
   }
   return ops
 }

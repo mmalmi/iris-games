@@ -55,7 +55,7 @@ test('rejects native commands, malformed names, incomplete sets and oversized fi
     { path: 'constructor' },
     { path: 'physics.wasm' },
     { executable: true },
-    { size: 65537 },
+    { size: 256 * 1024 + 1 },
     { size: 0 },
     { size: 0.5 },
     { cid: 'https://example.invalid/' },

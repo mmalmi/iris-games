@@ -216,10 +216,10 @@ describe('wasm-v1 policy and manifest', () => {
     assert.equal(spec.touchControls, 'fps')
     assert.equal(spec.controls.length, 2)
     assert.equal(spec.controls[0].key, 'KeyF')
-    const manyControls = Array.from({ length: 128 }, (_, i) => ({ action: `Action ${i}`, key: `Key${i}` }))
+    const manyControls = Array.from({ length: 256 }, (_, i) => ({ action: `Action ${i}`, key: `Key${i}` }))
     assert.equal(
       parseSandbox(JSON.stringify({ engine: 'wasm-v1', title: 'A', objective: 'B', controls: manyControls })).controls.length,
-      128,
+      256,
     )
     assert.throws(() =>
       parseSandbox(
@@ -227,7 +227,7 @@ describe('wasm-v1 policy and manifest', () => {
           engine: 'wasm-v1',
           title: 'A',
           objective: 'B',
-          controls: [...manyControls, { action: 'Action 128', key: 'Key128' }],
+          controls: [...manyControls, { action: 'Action 256', key: 'Key256' }],
         }),
       ),
     )

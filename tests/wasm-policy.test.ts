@@ -189,7 +189,7 @@ test('rejects reference storage and instructions, GC types and excessive locals'
     fixture(gameFns, { 6: [1, ref, 0, 0xd0, ref, 0x0b] }),
     helper([1, 1, ref]),
     helper([0, 0xd0, ref, 0x1a]),
-    helper([1, 129, 32, i32]),
+    helper([1, 129, 128, 1, i32]),
   ]) {
     assert.ok(WebAssembly.validate(bytes))
     assert.throws(() => checkModule(bytes, 'game'), /numeric|instruction|locals/)

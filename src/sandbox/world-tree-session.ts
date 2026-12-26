@@ -44,7 +44,7 @@ import {
 export const WORLD_META_PATH = `${META_DIR}/world.json`
 export const WORLD_CORE_PATH = 'world.save'
 export const MAX_WORLD_DEPTH = 16
-export const MAX_CONCURRENT_WORLD_UPLOADS = 4
+export const MAX_CONCURRENT_WORLD_UPLOADS = 16
 
 const HEX_64 = /^[0-9a-fA-F]{64}$/
 const ZERO_HASH = new Uint8Array(32)

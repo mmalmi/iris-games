@@ -20,9 +20,9 @@ pub(crate) const MAX_TOTAL: u64 = 4096 * MB as u64;
 pub(crate) const MAX_PACK: usize = 1024 * MB;
 pub(crate) const MAX_IMAGE: usize = 64 * MB;
 pub(crate) const MAX_MODULE: usize = 64 * MB;
-pub(crate) const MAX_MANIFEST: usize = 64 * 1024;
-pub(crate) const MAX_ASSETS: usize = 64;
-pub(crate) const MAX_LAZY_ASSETS: usize = 512;
+pub(crate) const MAX_MANIFEST: usize = 256 * 1024;
+pub(crate) const MAX_ASSETS: usize = 256;
+pub(crate) const MAX_LAZY_ASSETS: usize = 1024;
 
 pub(crate) fn file_limit(path: &str) -> usize {
     match path {
@@ -160,12 +160,12 @@ pub(crate) struct LazyAssets {
 }
 
 pub(crate) fn decode_image(id: u32, data: &[u8]) -> Result<Texture> {
-    ensure!((1..512).contains(&id), "Invalid texture slot");
+    ensure!((1..1024).contains(&id), "Invalid texture slot");
     let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(128 * MB as u64);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(256 * MB as u64);
     reader.limits(limits);
     let image = reader.decode()?.into_rgba8();
     Ok(Texture {
@@ -188,7 +188,7 @@ pub fn valid_name(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
 }
 pub fn valid_asset(path: &str) -> bool {
-    path.len() <= 128
+    path.len() <= 256
         && path
             .strip_prefix("assets/")
             .and_then(|s| s.rsplit_once('.'))
@@ -250,7 +250,7 @@ pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
     );
     seen.clear();
     ensure!(
-        info.controls.len() <= 128
+        info.controls.len() <= 256
             && info.controls.iter().all(|c| label(&c.action, 32)
                 && seen.insert(c.action.trim())
                 && (1..=24).contains(&c.key.len())
@@ -675,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn controls_limit_allows_128_and_rejects_129() {
+    fn controls_limit_allows_256_and_rejects_257() {
         let make = |n: usize| {
             let controls: Vec<_> = (0..n)
                 .map(|i| serde_json::json!({ "action": format!("Action {i}"), "key": format!("Key{i}") }))
@@ -688,7 +688,7 @@ mod tests {
             }))
             .unwrap()
         };
-        assert_eq!(manifest(&make(128)).unwrap().controls.len(), 128);
-        assert!(manifest(&make(129)).is_err());
+        assert_eq!(manifest(&make(256)).unwrap().controls.len(), 256);
+        assert!(manifest(&make(257)).is_err());
     }
 }
