@@ -16,8 +16,8 @@ mkdir -p "$out"
 tmp="$(mktemp -d "$out/tmp.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 # Android updates ship independently of desktop packages.
-version=0.1.7
-version_code=8
+version=0.1.8
+version_code=9
 mkdir -p "$tmp"/{classes,assets/star-catch,dex}
 cargo ndk -t arm64-v8a -P 26 rustc --release --locked -p iris-games --lib --crate-type staticlib
 printf 'SECTIONS { /DISCARD/ : { *(.eh_frame) *(.eh_frame_hdr) } } INSERT AFTER .text;\n' > "$tmp/strip-eh.lds"
