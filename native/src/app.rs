@@ -43,6 +43,9 @@ const IO_OP_RESOLVE: u16 = 8;
 const IO_OP_SOCIAL_GRAPH: u16 = 9;
 const IO_OP_NOSTR_PROFILES: u16 = 11;
 const IO_OP_UPLOAD_FILE: u16 = 12;
+const IO_OP_SETTINGS_READ: u16 = 19;
+const IO_OP_SETTINGS_WRITE: u16 = 20;
+const MAX_GAME_SETTINGS: usize = 4096;
 
 const IO_STATUS_OK: u16 = 0;
 const IO_STATUS_NOT_FOUND: u16 = 1;
@@ -95,6 +98,21 @@ fn push_io_response(out: &mut Vec<u8>, cap: usize, req_id: u32, status: u16, op:
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(payload);
     out.resize(out.len() + (total - 12 - payload.len()), 0);
+}
+
+fn settings_request(path: &Path, op: u16, flags: &[u8], payload: &[u8]) -> (u16, Vec<u8>) {
+    let read = op == IO_OP_SETTINGS_READ;
+    if flags != [0, 0] || payload.len() > MAX_GAME_SETTINGS || read != payload.is_empty() {
+        return (IO_STATUS_INVALID, Vec::new());
+    }
+    if !read {
+        let written = Player::write_save_file(path, payload).is_ok();
+        return (if written { IO_STATUS_OK } else { IO_STATUS_ERROR }, Vec::new());
+    }
+    match Player::read_save_file(path) {
+        Ok(Some(kept)) if kept.len() <= MAX_GAME_SETTINGS => (IO_STATUS_OK, kept),
+        _ => (IO_STATUS_NOT_FOUND, Vec::new()),
+    }
 }
 
 fn package_reply(
@@ -655,6 +673,12 @@ impl Player {
                 continue;
             }
             match op {
+                // The game's own settings, one small record for all its worlds and roles.
+                IO_OP_SETTINGS_READ | IO_OP_SETTINGS_WRITE => {
+                    let path = self.saves_dir.join(format!("{}.settings", self.package_id));
+                    let (status, kept) = settings_request(&path, op, flags, payload);
+                    push_io_response(&mut responses, cap, req_id, status, op, &kept);
+                }
                 IO_OP_UPLOAD_FILE => {
                     push_io_response(&mut responses, cap, req_id, IO_STATUS_DENIED, op, &[]);
                 }
@@ -1087,6 +1111,19 @@ mod tests {
     use super::*;
     use crate::runtime::tests::guest;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_game_keeps_its_own_settings_for_all_its_worlds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("game.settings");
+        let ask = |op, payload: &[u8]| settings_request(&path, op, &[0, 0], payload);
+        assert_eq!(ask(IO_OP_SETTINGS_READ, &[]).0, IO_STATUS_NOT_FOUND);
+        assert_eq!(ask(IO_OP_SETTINGS_WRITE, &[1, 200, 0]).0, IO_STATUS_OK);
+        assert_eq!(ask(IO_OP_SETTINGS_WRITE, &[]).0, IO_STATUS_INVALID);
+        assert_eq!(ask(IO_OP_SETTINGS_WRITE, &[0; MAX_GAME_SETTINGS + 1]).0, IO_STATUS_INVALID);
+        assert_eq!(ask(IO_OP_SETTINGS_READ, &[]), (IO_STATUS_OK, vec![1, 200, 0]));
+        Ok(())
+    }
 
     #[test]
     fn only_a_solo_game_receives_the_private_save() -> Result<()> {

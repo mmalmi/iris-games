@@ -17,6 +17,8 @@ import {
   IO_PERM_SOCIAL_GRAPH,
   IO_OP_STORAGE_READ,
   IO_OP_STORAGE_WRITE,
+  IO_OP_SETTINGS_READ,
+  IO_OP_SETTINGS_WRITE,
   IO_PERM_NETWORKING,
   IO_PERM_STORAGE_READ,
   IO_PERM_STORAGE_WRITE,
@@ -53,6 +55,7 @@ import {
 import { npubEncode } from 'nostr-tools/nip19'
 import { GameStorageQuotaError, MemoryGameExtraStorage } from '../src/sandbox/game-storage.ts'
 import { SandboxHostIo } from '../src/sandbox/host-io.ts'
+import { MAX_GAME_SETTINGS, localGameSettings } from '../src/sandbox/game-settings.ts'
 import { DEFAULT_GAMES_SETTINGS, readGamesSettings, writeGamesSettings } from '../src/playtime.ts'
 
 function memoryStorage(): PermissionStorage {
@@ -1080,4 +1083,38 @@ test('IO_OP_STORAGE_READ returns Dir/Fanout nodes in 1 fetch, caches root on chu
   assert.equal(badRes.status, IO_STATUS_INVALID)
 
   io.dispose()
+})
+
+test('a game keeps its own settings on the device, the same for every world and role', async () => {
+  const kept = new Map<string, string>()
+  const settings = localGameSettings(() => ({ getItem: k => kept.get(k) ?? null, setItem: (k, v) => void kept.set(k, v) }))
+  const open = (gameId: string) =>
+    new SandboxHostIo({
+      gameId,
+      eagerAssetCount: 0,
+      eagerBytes: 0,
+      lazyAssetPaths: [],
+      getPermissions: () => ({ ...DEFAULT_GAME_PERMISSIONS, storageRead: false, storageWrite: false }),
+      requestPermission: async () => assert.fail('settings never ask'),
+      deliverAsset: async () => true,
+      extraStorage: new MemoryGameExtraStorage(),
+      settings,
+    })
+  const ask = async (io: SandboxHostIo, op: number, payload = new Uint8Array(0)) => {
+    io.handleIoOut(encodeIoRequest(1, op, payload))
+    return decodeIoIn(await waitForIoIn(io, 65536))[0]
+  }
+  const alone = open('npub/game')
+  assert.equal((await ask(alone, IO_OP_SETTINGS_READ)).status, IO_STATUS_NOT_FOUND)
+  const chosen = Uint8Array.of(1, 200, 0, 255, 7)
+  assert.equal((await ask(alone, IO_OP_SETTINGS_WRITE, chosen)).status, IO_STATUS_OK)
+  assert.equal((await ask(alone, IO_OP_SETTINGS_WRITE)).status, IO_STATUS_INVALID)
+  assert.equal((await ask(alone, IO_OP_SETTINGS_WRITE, new Uint8Array(MAX_GAME_SETTINGS + 1))).status, IO_STATUS_INVALID)
+  const guest = await ask(open('npub/game'), IO_OP_SETTINGS_READ)
+  assert.equal(guest.status, IO_STATUS_OK)
+  assert.deepEqual(guest.payload, chosen)
+  assert.equal((await ask(open('npub/other'), IO_OP_SETTINGS_READ)).status, IO_STATUS_NOT_FOUND)
+
+  const full = localGameSettings(() => ({ getItem: () => null, setItem: () => { throw Error('full') } }))
+  assert.equal(full.write('npub/game', chosen), false)
 })

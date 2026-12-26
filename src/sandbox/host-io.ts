@@ -29,6 +29,8 @@ import {
   IO_OP_WORLD_DELETE,
   IO_OP_PUBLIC_WORLD_PUBLISH,
   IO_OP_PUBLIC_WORLD_READ,
+  IO_OP_SETTINGS_READ,
+  IO_OP_SETTINGS_WRITE,
   IO_STATUS_DENIED,
   IO_STATUS_ERROR,
   IO_STATUS_INVALID,
@@ -48,6 +50,7 @@ import {
   getSharedGameExtraStorage,
   type GameExtraStorage,
 } from './game-storage.ts'
+import { MAX_GAME_SETTINGS, localGameSettings, type GameSettings } from './game-settings.ts'
 import { permissionMask, type GamePermissions, type PermissionKind } from './permissions.ts'
 import { parseUploadFileRequest, type UploadFileRequest } from './file-upload.ts'
 import {
@@ -96,6 +99,7 @@ export interface SandboxHostIoOptions {
   socialGraph?: (legacy: boolean, start: boolean) => Promise<Uint8Array | undefined>
   externalRead?: ExternalBlobReader
   extraStorage?: GameExtraStorage
+  settings?: GameSettings
   worldTree?: WorldTreeSession
   publicWorlds?: PublicWorldHub
   onStatsChange?: (stats: HostIoStats) => void
@@ -245,6 +249,10 @@ export class SandboxHostIo {
     if (this.disposed || slab.byteLength === 0) return
     const requests = parseIoOut(slab)
     for (const req of requests) {
+      if (req.op === IO_OP_SETTINGS_READ || req.op === IO_OP_SETTINGS_WRITE) {
+        this.handleSettings(req)
+        continue
+      }
       if (this.inFlight >= MAX_IN_FLIGHT && req.op !== IO_OP_STATUS) {
         this.enqueue({ reqId: req.reqId, status: IO_STATUS_ERROR, op: req.op })
         continue
@@ -477,6 +485,20 @@ export class SandboxHostIo {
       this.emitStats()
     }
     this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: slice })
+  }
+
+  /** Kept for the game itself, apart from its saves. Never shown, sent or synced. */
+  private handleSettings({ reqId, op, flags, payload }: IoRequest) {
+    const settings = this.opts.settings ?? localGameSettings()
+    const read = op === IO_OP_SETTINGS_READ
+    if (flags || (read ? payload.length !== 0 : !payload.length || payload.length > MAX_GAME_SETTINGS)) {
+      this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+    } else if (read) {
+      const kept = settings.read(this.opts.gameId)
+      this.enqueue({ reqId, op, status: kept ? IO_STATUS_OK : IO_STATUS_NOT_FOUND, payload: kept })
+    } else {
+      this.enqueue({ reqId, op, status: settings.write(this.opts.gameId, payload) ? IO_STATUS_OK : IO_STATUS_QUOTA })
+    }
   }
 
   private async ensurePermission(kind: PermissionKind): Promise<boolean> {

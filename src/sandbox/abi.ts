@@ -63,6 +63,8 @@ export const IO_OP_WORLD_WRITE = 15
 export const IO_OP_WORLD_DELETE = 16
 export const IO_OP_PUBLIC_WORLD_PUBLISH = 17
 export const IO_OP_PUBLIC_WORLD_READ = 18
+export const IO_OP_SETTINGS_READ = 19
+export const IO_OP_SETTINGS_WRITE = 20
 
 export const IO_STATUS_OK = 0
 export const IO_STATUS_NOT_FOUND = 1
