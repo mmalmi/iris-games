@@ -216,8 +216,10 @@ fn handles_memory_growth_and_resets_stale_output() {
 #[test]
 fn untrusted_pointers_lengths_and_loops_trap() {
     let mut game = run(&guest("", "(loop br 0)", "")).unwrap();
-    game.credit = Duration::ZERO;
-    let err = game.step(&[0; 128], 16.0, |_| vec![]).unwrap_err();
+    game.credit = SLICE;
+    let err = game
+        .step_for(&[0; 128], 16.0, |_| vec![], Duration::MAX)
+        .unwrap_err();
     assert!(format!("{err:#}").contains("fuel"), "{err:#}");
     for bad in [
         "(i32.store (i32.const 8) (i32.const -4))",
@@ -354,6 +356,46 @@ fn restoring_a_world_is_metered_separately_from_init() -> Result<()> {
     );
     let game = Runtime::new(&module, 1, &[], Some(&[1]), 0)?;
     assert!(game.store.get_fuel()? <= SLICE);
+    Ok(())
+}
+
+#[test]
+fn a_step_may_open_a_whole_level_but_a_game_that_never_ends_it_is_stopped() -> Result<()> {
+    // Work is counted in instructions, so the outcome is the same on a slow or busy computer. Opening a saved world
+    // in Planet B takes some billions of them in one step.
+    let game = guest(
+        "",
+        r#"(local $n i32)
+           (local.set $n (i32.load8_u (i32.const 128)))
+           (loop $work
+               (if (local.get $n) (then
+                   (memory.fill (i32.const 1024) (i32.const 0) (i32.const 8))
+                   (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                   (br $work))))
+           (if (i32.eq (i32.load8_u (i32.const 129)) (i32.const 1)) (then (loop br 0)))"#,
+        "",
+    );
+    let mut game = run(&game)?;
+    let full = game.credit;
+    assert_eq!(full, BURST_FUEL);
+    // The unused part of a slice stays in the account, and a new step pays in what a light step takes.
+    game.step(&[3; 128], 16.0, |_| vec![])?;
+    assert!(game.credit > full - 1000, "{}", full - game.credit);
+    game.credit = 10 * SLICE;
+    let before = game.credit;
+    game.step(&[3; 128], 16.0, |_| vec![])?;
+    assert!(game.credit > before + FRAME_FUEL - 1000 && game.credit <= before + FRAME_FUEL);
+    // A step that never ends uses the account up, however often the host resumes it.
+    let mut stuck = [0u8; 128];
+    stuck[1] = 1;
+    let error = loop {
+        match game.step_for(&stuck, 16.0, |_| vec![], Duration::ZERO) {
+            Ok(frame) => assert_eq!(frame.flags, 0),
+            Err(error) => break error,
+        }
+    };
+    assert!(format!("{error:#}").contains("fuel"), "{error:#}");
+    assert!(!game.is_stepping());
     Ok(())
 }
 

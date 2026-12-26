@@ -177,9 +177,13 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
         let len = word(hdr, 8) as usize;
         io_count += 1;
         ensure!(len <= 240 * 1024 && io_count <= 128, "Invalid host IO frame");
-        take(&mut io_packets, len.next_multiple_of(4))?;
+        // As in parseIoOut on the web, the last request may omit its alignment bytes.
+        take(&mut io_packets, len)?;
+        let padding = len.next_multiple_of(4) - len;
+        io_packets = &io_packets[padding.min(io_packets.len())..];
     }
     frame.io_out.extend_from_slice(io_out);
+    frame.io_out.resize(io_out.len().next_multiple_of(4), 0);
     if h[23] > 0 {
         ensure!(
             h[23] <= 16384 && (8000..=48000).contains(&h[24]),
@@ -327,5 +331,36 @@ fn network_outbox_matches_web_and_supplies_padding_to_transport() -> Result<()> 
             assert!(frame.net[net.len()..].iter().all(|b| *b == 0));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn the_last_host_request_may_omit_its_alignment_bytes_as_on_the_web() -> Result<()> {
+    let request = |len: usize| {
+        let mut r = vec![7, 0, 0, 0, 3, 0, 0, 0, len as u8, 0, 0, 0];
+        r.extend(std::iter::repeat_n(b'x', len));
+        r
+    };
+    let read = |io: &[u8]| -> Result<Vec<u8>> {
+        let mut mem = vec![0u8; 128];
+        mem[0..4].copy_from_slice(&0x5741534du32.to_le_bytes());
+        mem[4] = 1;
+        for (at, value) in [(112, 128), (116, io.len()), (120, io.len())] {
+            mem[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        }
+        mem.extend_from_slice(io);
+        let mut frame = Frame::default();
+        decode_into(&mem, 0, 0, &mut frame)?;
+        Ok(frame.io_out)
+    };
+    let mut two = request(6);
+    two.extend([0, 0]);
+    two.extend(request(5));
+    let read_two = read(&two)?;
+    assert_eq!(&read_two[..two.len()], two);
+    assert_eq!(read_two.len(), two.len().next_multiple_of(4));
+    // A request that is cut off is still an error.
+    let whole = request(5);
+    assert!(read(&whole[..whole.len() - 1]).is_err());
     Ok(())
 }
