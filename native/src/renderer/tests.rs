@@ -1,6 +1,7 @@
 //! Exercise the real GPU pipeline on a small offscreen attachment.
 use super::*;
 use crate::frame::{Hud, Texture};
+use crate::runtime::lighting::{DEFAULT_GPU_UNIFORMS, MAX_GPU_UNIFORMS};
 
 #[test]
 fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
@@ -224,6 +225,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         post_scene: false,
         lights: false,
         lamp_shadow: false,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
         temporal: false,
         gi_half: false,
         lamp_cull: false,
@@ -386,6 +388,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         post_scene: true,
         lights: true,
         lamp_shadow: false,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
         temporal: false,
         gi_half: false,
         lamp_cull: false,
@@ -549,7 +552,7 @@ struct F { @builtin(position) clip: vec4f }
         lens: lens_post_only.into(),
         reflection: false, local_shadow: false, cutout_shadow: false,
         field: false, skinning: false, aux_texture: false,
-        gbuffer: false, post_scene: true, lights: false, lamp_shadow: false, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
+        gbuffer: false, post_scene: true, lights: false, lamp_shadow: false, uniform_bytes: DEFAULT_GPU_UNIFORMS, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
     }));
     assert!(graphics.studio.is_some(), "post_scene-only Studio should compile on Metal");
 
@@ -599,7 +602,7 @@ struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
         lens: lens_gbuf_only.into(),
         reflection: false, local_shadow: false, cutout_shadow: false,
         field: false, skinning: false, aux_texture: false,
-        gbuffer: true, post_scene: false, lights: false, lamp_shadow: false, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
+        gbuffer: true, post_scene: false, lights: false, lamp_shadow: false, uniform_bytes: DEFAULT_GPU_UNIFORMS, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
     }));
     assert!(graphics.studio.is_some(), "gbuffer-only Studio should compile on Metal");
 
@@ -672,7 +675,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         reflection: false, local_shadow: false, cutout_shadow: false,
         field: false, skinning: false, aux_texture: false,
         gbuffer: true, post_scene: true, lights: false,
-        lamp_shadow: true, temporal: true, gi_half: false, lamp_cull: false, cutout_solid: false,
+        lamp_shadow: true, uniform_bytes: DEFAULT_GPU_UNIFORMS, temporal: true, gi_half: false, lamp_cull: false, cutout_solid: false,
     }));
     assert!(graphics.studio.is_some(), "lamp_shadow + temporal Studio should compile on Metal");
 
@@ -690,8 +693,73 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         reflection: false, local_shadow: false, cutout_shadow: false,
         field: false, skinning: false, aux_texture: false,
         gbuffer: true, post_scene: true, lights: false,
-        lamp_shadow: true, temporal: true, gi_half: true, lamp_cull: true, cutout_solid: true,
+        lamp_shadow: true, uniform_bytes: DEFAULT_GPU_UNIFORMS, temporal: true, gi_half: true, lamp_cull: true, cutout_solid: true,
     }));
     assert!(graphics.studio.is_some(), "gi_half + lamp_cull + cutout_solid Studio should compile on Metal");
+
+    // Verify opt-in 8 KiB game uniforms: uniform read at offset 8176 + lights at offset 8192 + palette at 9216.
+    let world_8k = r#"
+struct Globals {
+    vp: mat4x4f,
+    eye: vec4f,
+    head: array<vec4f, 511>,
+    tail: vec4f,
+}
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(0) @binding(7) var<storage, read> palette: array<mat4x4f>;
+@group(0) @binding(8) var<storage, read> lights: array<vec4f>;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct SV { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @location(4) j: vec4u, @location(5) w: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f, @location(0) p0: f32 }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn skinShadow(v: SV) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * palette[0] * vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0), palette[0][0][0]); }
+@vertex fn skinVertex(v: SV) -> F { return F(g.vp * objects[v.idx].model * palette[0] * vec4f(v.pos, 1.0), palette[0][0][0]); }
+@fragment fn fragment(f: F) -> @location(0) vec4f { return vec4f(g.tail.r, lights[0].g, f.p0 * 0.5, 1.0); }
+@fragment fn skyFragment(f: F) -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
+@fragment fn mistFragment(f: F) -> @location(0) vec4f { return vec4f(0.0); }
+"#;
+    let lens_8k = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32((i & 1u) * 4u) - 1.0;
+    let y = f32((i & 2u) * 2u) - 1.0;
+    return Out(vec4f(x, y, 0.0, 1.0), vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5));
+}
+@fragment fn copy(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn tent(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn bright(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) * 0.0; }
+@fragment fn lens(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) + textureSample(glow, smp, o.uv) * 0.0; }
+"#;
+    graphics.set_shaders(Some(&GameShaders {
+        world: world_8k.into(),
+        lens: lens_8k.into(),
+        reflection: false, local_shadow: false, cutout_shadow: false,
+        field: false, skinning: true, aux_texture: false,
+        gbuffer: false, post_scene: false, lights: true,
+        lamp_shadow: false, uniform_bytes: MAX_GPU_UNIFORMS, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
+    }));
+    assert!(graphics.studio.is_some(), "8 KiB uniformBytes Studio should compile on Metal");
+    let mut u8k = vec![0u8; MAX_GPU_UNIFORMS + 1024 + 64];
+    u8k[MAX_GPU_UNIFORMS - 16..MAX_GPU_UNIFORMS].copy_from_slice(bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 1.0]));
+    u8k[MAX_GPU_UNIFORMS..MAX_GPU_UNIFORMS + 16].copy_from_slice(bytemuck::cast_slice(&[0.0f32, 1.0, 0.0, 1.0]));
+    u8k[MAX_GPU_UNIFORMS + 1024..MAX_GPU_UNIFORMS + 1024 + 64].copy_from_slice(bytemuck::cast_slice(&id_mat));
+    frame.uniforms = u8k;
+    graphics.draw(&frame, &target.create_view(&Default::default()), None, [64, 64], [64., 64.], 1.)?;
+    let px8k = read_pixels(&graphics)?;
+    let p8k = at(&px8k, 16, 32);
+    assert!(p8k[0] > 230 && p8k[1] > 230 && (110..=145).contains(&p8k[2]), "8 KiB tail uniform + lights@8192 + palette@9216: {p8k:?}");
     Ok(())
 }

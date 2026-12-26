@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { gameShaders } from '../src/sandbox/lighting.ts'
 import {
+  DEFAULT_GPU_UNIFORMS,
   DRAW_BYTES,
   MAX_GPU_LIGHTS,
   MAX_GPU_PALETTE,
@@ -51,8 +52,13 @@ test('reads optional bounded shader sections without compiling the WASM', () => 
   const fullGen = gameShaders(pack(body, body, { gbuffer: true, postScene: true, lights: true, lampShadow: true, temporal: true }))!
   assert.equal(fullGen.lampShadow, true)
   assert.equal(fullGen.lamps, 1)
+  assert.equal(fullGen.uniformBytes, DEFAULT_GPU_UNIFORMS)
   for (const [lamps, drawn] of [[4, 4], [9, 4], [0, 1], ['x', 1]])
     assert.equal(gameShaders(pack(body, body, { lampShadow: true, lamps }))!.lamps, drawn)
+  assert.equal(gameShaders(pack(body, body, { uniformBytes: 8192 }))!.uniformBytes, 8192)
+  assert.equal(gameShaders(pack(body, body, { uniformBytes: 256 }))!.uniformBytes, 256)
+  for (const badU of [0, 8, 24, 8208, -16, 4096.5, '8192', true, null])
+    assert.equal(gameShaders(pack(body, body, { uniformBytes: badU })), undefined, String(badU))
   assert.equal(fullGen.temporal, true)
   assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
   assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
@@ -86,7 +92,20 @@ test('copies aligned per-frame shader data with bounds independent of WASM memor
   view.setUint32(120, 0xfffffffc, true)
   assert.equal(readScene(view, 0).uniforms, undefined)
 
-  // SCENE_GPU | SCENE_GPU_PALETTE accepts 4096 + 1024 = 5120 B (uniforms + dynamic lights).
+  // SCENE_GPU accepts up to MAX_GPU_UNIFORMS (8192 B) and rejects sizes above it.
+  const wide = new Uint8Array(128 + MAX_GPU_UNIFORMS + 16)
+  const wideView = new DataView(wide.buffer)
+  wideView.setUint32(76, SCENE_GPU, true)
+  wideView.setUint32(120, 128, true)
+  wideView.setUint32(124, MAX_GPU_UNIFORMS, true)
+  wide[128 + MAX_GPU_UNIFORMS - 1] = 77
+  const wideScene = readScene(wideView, 0)
+  assert.equal(wideScene.uniforms?.byteLength, MAX_GPU_UNIFORMS)
+  assert.equal(wideScene.uniforms?.[MAX_GPU_UNIFORMS - 1], 77)
+  wideView.setUint32(124, MAX_GPU_UNIFORMS + 16, true)
+  assert.equal(readScene(wideView, 0).uniforms, undefined)
+
+  // SCENE_GPU | SCENE_GPU_PALETTE accepts MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS (9216 B).
   const big = new Uint8Array(128 + MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS)
   const bigView = new DataView(big.buffer)
   bigView.setUint32(76, SCENE_GPU | SCENE_GPU_PALETTE, true)
@@ -855,10 +874,10 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     const nu = new Uint32Array(nextDraws)
     nu[0] = 1; nu[1] = 0; nu[2] = 0xffffffff; nu[3] = 0
 
-    // Frame 0: 4096 uniforms + 1024 lights (first 128 B non-zero) + 64 B palette (at offset 5120)
-    const u0 = new Uint8Array(MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS + 64)
-    u0.fill(0xaa, MAX_GPU_UNIFORMS, MAX_GPU_UNIFORMS + 128)
-    u0.fill(0x55, MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS, MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS + 64)
+    // Frame 0: default 4096 uniforms + 1024 lights (first 128 B non-zero) + 64 B palette (at offset 5120)
+    const u0 = new Uint8Array(DEFAULT_GPU_UNIFORMS + MAX_GPU_LIGHTS + 64)
+    u0.fill(0xaa, DEFAULT_GPU_UNIFORMS, DEFAULT_GPU_UNIFORMS + 128)
+    u0.fill(0x55, DEFAULT_GPU_UNIFORMS + MAX_GPU_LIGHTS, DEFAULT_GPU_UNIFORMS + MAX_GPU_LIGHTS + 64)
     bufferWrites.length = 0
     renderPasses.length = 0
     nextRenderer.render({
@@ -901,8 +920,8 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.equal(lWrite0.bytes[0], 0xaa)
 
     // Frame 1: shorter lights (only 32 B past 4096) -> must zero-pad stale bytes 32..1024!
-    const u1 = new Uint8Array(MAX_GPU_UNIFORMS + 32)
-    u1.fill(0xbb, MAX_GPU_UNIFORMS, MAX_GPU_UNIFORMS + 32)
+    const u1 = new Uint8Array(DEFAULT_GPU_UNIFORMS + 32)
+    u1.fill(0xbb, DEFAULT_GPU_UNIFORMS, DEFAULT_GPU_UNIFORMS + 32)
     bufferWrites.length = 0
     nextRenderer.render({
       stepFlags: 1,
@@ -919,7 +938,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     bufferWrites.length = 0
     nextRenderer.render({
       stepFlags: 1,
-      scene: { ...baseScene, flags: SCENE_GPU, uniforms: new Uint8Array(MAX_GPU_UNIFORMS) },
+      scene: { ...baseScene, flags: SCENE_GPU, uniforms: new Uint8Array(DEFAULT_GPU_UNIFORMS) },
       draws: nextDraws.slice(0), drawsCount: 1,
       meshOps: [], texOps: [], hudOps: [], audioCues: [],
     }, 640, 360, 1)
@@ -927,6 +946,45 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.equal(lWrite2.bytes.length, 32)
     assert.ok(lWrite2.bytes.every((v) => v === 0), 'remaining lights bytes zeroed when lights absent')
     nextRenderer.dispose()
+
+    // Opt-in 8 KiB uniforms: sceneBuffer is 80 + 8192, lights start at 8192, palette starts at 9216.
+    createdBuffers.length = 0
+    bufferWrites.length = 0
+    const Cls8k = gameRenderer({
+      world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+      skinning: true, auxTexture: false, gbuffer: false, postScene: false, lights: true,
+      lampShadow: false, uniformBytes: MAX_GPU_UNIFORMS, temporal: false, giHalf: false, lampCull: false, cutoutSolid: false,
+    })
+    const r8k = new Cls8k(fakeGlCanvas, fakeHudCanvas)
+    await r8k.ready
+    const sceneBuf8k = createdBuffers.find((b) => b.size === 80 + MAX_GPU_UNIFORMS)!
+    const lightsBuf8k = createdBuffers.find((b) => b.size === MAX_GPU_LIGHTS)!
+    const palBuf8k = createdBuffers.find((b) => b.size === MAX_GPU_PALETTE)!
+    assert.ok(sceneBuf8k, 'sceneBuffer allocates 80 + uniformBytes (8272 B)')
+    const u8k = new Uint8Array(MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS + 64)
+    u8k[MAX_GPU_UNIFORMS - 1] = 0x33
+    u8k.fill(0x77, MAX_GPU_UNIFORMS, MAX_GPU_UNIFORMS + 64)
+    u8k.fill(0x99, MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS, MAX_GPU_UNIFORMS + MAX_GPU_LIGHTS + 64)
+    bufferWrites.length = 0
+    r8k.render({
+      stepFlags: 1,
+      scene: { ...baseScene, flags: SCENE_GPU | SCENE_GPU_PALETTE, uniforms: u8k },
+      draws: nextDraws.slice(0), drawsCount: 1,
+      meshOps: [{
+        op: MESH_OP_UPLOAD, meshId: 1, texId: 0, flags: 0,
+        vertices: new ArrayBuffer(3 * VERTEX_BYTES), vertexCount: 3,
+        indices: new ArrayBuffer(3 * 4), indexCount: 3,
+      }],
+      texOps: [], hudOps: [], audioCues: [],
+    }, 640, 360, 1)
+    const sWrite8k = bufferWrites.find((w) => w.bufId === sceneBuf8k.id)!
+    assert.equal(sWrite8k.bytes.length, 80 + MAX_GPU_UNIFORMS)
+    assert.equal(sWrite8k.bytes[80 + MAX_GPU_UNIFORMS - 1], 0x33)
+    const lWrite8k = bufferWrites.find((w) => w.bufId === lightsBuf8k.id)!
+    assert.equal(lWrite8k.bytes[0], 0x77, 'lights read from offset 8192 when uniformBytes=8192')
+    const pWrite8k = bufferWrites.find((w) => w.bufId === palBuf8k.id)!
+    assert.ok(pWrite8k.bytes.every((v) => v === 0x99), 'palette reads from offset 9216 when uniformBytes=8192 && lights')
+    r8k.dispose()
 
     // Verify sparse lens layouts: postScene-only ([0,1,2,3]) and gbuffer-only ([0,1,2,4,5]).
     for (const [postScene, gbuffer, expected] of [

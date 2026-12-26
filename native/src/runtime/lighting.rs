@@ -5,6 +5,9 @@ use crate::package::MAX_MODULE;
 use serde::Deserialize;
 use wasmparser::{Parser, Payload};
 
+pub const DEFAULT_GPU_UNIFORMS: usize = 4096;
+pub const MAX_GPU_UNIFORMS: usize = 8192;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameShaders {
     pub world: String,
@@ -19,6 +22,7 @@ pub struct GameShaders {
     pub post_scene: bool,
     pub lights: bool,
     pub lamp_shadow: bool,
+    pub uniform_bytes: usize,
     pub temporal: bool,
     pub gi_half: bool,
     pub lamp_cull: bool,
@@ -50,6 +54,8 @@ struct RawShaders {
     lights: bool,
     #[serde(default)]
     lamp_shadow: bool,
+    #[serde(default)]
+    uniform_bytes: Option<usize>,
     #[serde(default)]
     temporal: bool,
     #[serde(default)]
@@ -163,6 +169,11 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
     let data = found?;
     let text = std::str::from_utf8(data).ok()?;
     let raw: RawShaders = serde_json::from_str(text).ok()?;
+    let uniform_bytes = match raw.uniform_bytes {
+        None => DEFAULT_GPU_UNIFORMS,
+        Some(n) if (16..=MAX_GPU_UNIFORMS).contains(&n) && n.is_multiple_of(16) => n,
+        Some(_) => return None,
+    };
     Some(GameShaders {
         world: bounded_shader(raw.world.as_deref()?)?,
         lens: bounded_shader(raw.lens.as_deref()?)?,
@@ -176,6 +187,7 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         post_scene: raw.post_scene,
         lights: raw.lights,
         lamp_shadow: raw.lamp_shadow,
+        uniform_bytes,
         temporal: raw.temporal,
         gi_half: raw.gi_half,
         lamp_cull: raw.lamp_cull,
@@ -230,6 +242,15 @@ mod tests {
         );
         let parsed_next = game_shaders(&next_gen).expect("valid next-gen iris.gpu.v1");
         assert!(parsed_next.gbuffer && parsed_next.post_scene && parsed_next.lights);
+        assert_eq!(parsed_next.uniform_bytes, DEFAULT_GPU_UNIFORMS);
+        let wide = pack(r#"{"world":"fn f(){}","lens":"fn g(){}","uniformBytes":8192}"#);
+        assert_eq!(game_shaders(&wide).expect("8 KiB uniforms").uniform_bytes, 8192);
+        let compact = pack(r#"{"world":"fn f(){}","lens":"fn g(){}","uniformBytes":256}"#);
+        assert_eq!(game_shaders(&compact).expect("compact uniforms").uniform_bytes, 256);
+        for bad_u in ["0", "8", "24", "8208", "-16", "4096.5", r#""8192""#, "true"] {
+            let p = pack(&format!(r#"{{"world":"fn f(){{}}","lens":"fn g(){{}}","uniformBytes":{bad_u}}}"#));
+            assert!(game_shaders(&p).is_none(), "expected rejection for uniformBytes={bad_u}");
+        }
         for bad in [
             "fn f(){ while(true){} }",
             "fn f(){ loop {} }",

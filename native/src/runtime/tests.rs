@@ -79,6 +79,30 @@ fn executes_deterministic_simd128_and_decodes_hud_clip_and_palette() -> Result<(
         frame.hud.as_slice(),
         [Hud::Clip { xywh }, Hud::Rect { color: 33, .. }] if *xywh == [4.0, 8.0, 100.0, 50.0]
     ));
+
+    // SCENE_GPU alone accepts up to 8192 B and rejects 8208 B.
+    let wide = guest(
+        "",
+        r#"
+        (i32.store (i32.const 332) (i32.const 256))
+        (i32.store (i32.const 376) (i32.const 1024))
+        (i32.store (i32.const 380) (i32.const 8192))
+        "#,
+        "",
+    );
+    let mut wide_game = run(&wide)?;
+    assert_eq!(wide_game.step(&[0; 128], 16.0, |_| vec![])?.uniforms.len(), 8192);
+    let too_wide = guest(
+        "",
+        r#"
+        (i32.store (i32.const 332) (i32.const 256))
+        (i32.store (i32.const 376) (i32.const 1024))
+        (i32.store (i32.const 380) (i32.const 8208))
+        "#,
+        "",
+    );
+    let mut bad_game = run(&too_wide)?;
+    assert!(bad_game.step(&[0; 128], 16.0, |_| vec![])?.uniforms.is_empty());
     Ok(())
 }
 

@@ -12,7 +12,8 @@ export const DRAW_BYTES = 80
 export const AUDIO_BYTES = 20
 export const VERTEX_BYTES = 36
 export const SKINNED_VERTEX_BYTES = 44
-export const MAX_GPU_UNIFORMS = 4096
+export const DEFAULT_GPU_UNIFORMS = 4096
+export const MAX_GPU_UNIFORMS = 8192
 export const MAX_GPU_LIGHTS = 1024
 export const MAX_GPU_PALETTE = 262144
 

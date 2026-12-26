@@ -1,5 +1,6 @@
 // Fixed WebGPU pass graph for iris.gpu.v1. Games supply WGSL and draw flags, never host code.
 import {
+  DEFAULT_GPU_UNIFORMS,
   DRAW_ALPHA_CUTOUT,
   MAX_DRAWS,
   MAX_GPU_LIGHTS,
@@ -125,7 +126,15 @@ export class Studio {
       maxAnisotropy: 4,
     })
     this.pcf = device.createSampler({ compare: 'less-equal', magFilter: 'linear', minFilter: 'linear' })
-    this.sceneBuffer = this.buffer(80 + MAX_GPU_UNIFORMS, GPUBufferUsage.UNIFORM)
+    const rawUniformBytes = shaders.uniformBytes ?? DEFAULT_GPU_UNIFORMS
+    this.uniformBytes =
+      Number.isInteger(rawUniformBytes) &&
+      rawUniformBytes >= 16 &&
+      rawUniformBytes <= MAX_GPU_UNIFORMS &&
+      rawUniformBytes % 16 === 0
+        ? rawUniformBytes
+        : DEFAULT_GPU_UNIFORMS
+    this.sceneBuffer = this.buffer(80 + this.uniformBytes, GPUBufferUsage.UNIFORM)
     this.drawCap = 1024
     this.drawBuffer = this.buffer(this.drawCap * 96, GPUBufferUsage.STORAGE)
     if (shaders.skinning) {
@@ -159,7 +168,7 @@ export class Studio {
     this.lampPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.spotLampView, 'store') }
     this.lensColorAtt = colorTarget(null)
     this.lensPassDesc = { colorAttachments: [this.lensColorAtt] }
-    this.globals = new Float32Array(20 + MAX_GPU_UNIFORMS / 4)
+    this.globals = new Float32Array(20 + this.uniformBytes / 4)
     this.params = new Uint8Array(this.globals.buffer, 80)
     this.lastUniformLen = 0
     this.shadowClear = false
@@ -1404,24 +1413,25 @@ export class Studio {
     this.globals.set(scene.cameraPos, 16)
     this.globals[19] = this.w
     const totalLen = scene.uniforms.byteLength
-    const uLen = Math.min(totalLen, MAX_GPU_UNIFORMS)
+    const uCap = this.uniformBytes
+    const uLen = Math.min(totalLen, uCap)
     const prevLen = this.lastUniformLen
     this.params.set(scene.uniforms.subarray(0, uLen))
     if (uLen < prevLen) this.params.fill(0, uLen, prevLen)
     this.lastUniformLen = uLen
     this.device.queue.writeBuffer(this.sceneBuffer, 0, this.globals.buffer, 0, 80 + Math.max(uLen, prevLen))
     if (this.lightsBuffer) {
-      const lLen = totalLen > MAX_GPU_UNIFORMS ? Math.min(totalLen - MAX_GPU_UNIFORMS, MAX_GPU_LIGHTS) : 0
+      const lLen = totalLen > uCap ? Math.min(totalLen - uCap, MAX_GPU_LIGHTS) : 0
       const prevLights = this.lastLightsLen
       if (lLen > 0 || prevLights > 0) {
-        if (lLen > 0) this.lightsScratch.set(scene.uniforms.subarray(MAX_GPU_UNIFORMS, MAX_GPU_UNIFORMS + lLen))
+        if (lLen > 0) this.lightsScratch.set(scene.uniforms.subarray(uCap, uCap + lLen))
         if (lLen < prevLights) this.lightsScratch.fill(0, lLen, prevLights)
         const writeLights = Math.min(MAX_GPU_LIGHTS, (Math.max(lLen, prevLights) + 3) & ~3)
         this.lastLightsLen = lLen
         this.device.queue.writeBuffer(this.lightsBuffer, 0, this.lightsScratch.buffer, 0, writeLights)
       }
     }
-    const paletteOffset = MAX_GPU_UNIFORMS + (this.lightsBuffer ? MAX_GPU_LIGHTS : 0)
+    const paletteOffset = uCap + (this.lightsBuffer ? MAX_GPU_LIGHTS : 0)
     if (this.paletteBuffer && totalLen > paletteOffset) {
       const pLen = Math.min(totalLen - paletteOffset, MAX_GPU_PALETTE)
       this.device.queue.writeBuffer(

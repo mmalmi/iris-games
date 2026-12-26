@@ -9,11 +9,10 @@ use self::{
 };
 use super::{DEPTH, Geometry, Image, MAX_DRAWS, MAX_ELEMENTS, MAX_TEXTURES};
 use crate::frame::Frame;
-use crate::runtime::lighting::GameShaders;
+use crate::runtime::lighting::{DEFAULT_GPU_UNIFORMS, GameShaders, MAX_GPU_UNIFORMS};
 use std::collections::HashMap;
 use wgpu::{self as gpu, util::DeviceExt};
 
-const MAX_UNIFORMS: usize = 4096;
 const MAX_LIGHTS: usize = 1024;
 const MAX_PALETTE: usize = 262144;
 const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
@@ -290,6 +289,7 @@ impl<'a> PassContext<'a> {
 
 pub(super) struct Studio {
     shaders: GameShaders,
+    uniform_bytes: usize,
     hdr_rgb: gpu::TextureFormat,
     scale: RenderScale,
     smooth: gpu::Sampler,
@@ -407,7 +407,15 @@ impl Studio {
                 mapped_at_creation: false,
             })
         };
-        let scene_buffer = make_buf((80 + MAX_UNIFORMS) as u64, gpu::BufferUsages::UNIFORM);
+        let uniform_bytes = if shaders.uniform_bytes >= 16
+            && shaders.uniform_bytes <= MAX_GPU_UNIFORMS
+            && shaders.uniform_bytes.is_multiple_of(16)
+        {
+            shaders.uniform_bytes
+        } else {
+            DEFAULT_GPU_UNIFORMS
+        };
+        let scene_buffer = make_buf((80 + uniform_bytes) as u64, gpu::BufferUsages::UNIFORM);
         let draw_cap = 1024;
         let draw_buffer = make_buf((draw_cap * 96) as u64, gpu::BufferUsages::STORAGE);
         let palette_buffer = shaders.skinning.then(|| {
@@ -469,6 +477,7 @@ impl Studio {
         let lights_cap = if shaders.lights { MAX_LIGHTS } else { 0 };
         Self {
             shaders,
+            uniform_bytes,
             hdr_rgb,
             scale: RenderScale::for_display(),
             smooth,
@@ -492,7 +501,7 @@ impl Studio {
             skin_depth_group,
             targets: None,
             materials: MaterialTable::new(),
-            globals: vec![0u8; 80 + MAX_UNIFORMS],
+            globals: vec![0u8; 80 + uniform_bytes],
             last_uniform_len: 0,
             lights_scratch: vec![0u8; lights_cap],
             last_lights_len: 0,
@@ -1106,7 +1115,8 @@ impl Studio {
         self.globals[..64].copy_from_slice(bytemuck::cast_slice(&world_vp));
         self.globals[64..76].copy_from_slice(bytemuck::cast_slice(&frame.scene[16..19]));
         self.globals[76..80].copy_from_slice(&(width as f32).to_le_bytes());
-        let u_len = frame.uniforms.len().min(MAX_UNIFORMS);
+        let u_cap = self.uniform_bytes;
+        let u_len = frame.uniforms.len().min(u_cap);
         self.globals[80..80 + u_len].copy_from_slice(&frame.uniforms[..u_len]);
         if u_len < self.last_uniform_len {
             self.globals[80 + u_len..80 + self.last_uniform_len].fill(0);
@@ -1115,12 +1125,12 @@ impl Studio {
         self.last_uniform_len = u_len;
         queue.write_buffer(&self.scene_buffer, 0, &self.globals[..write_u_len]);
         if let Some(lights) = &self.lights_buffer {
-            let l_len = frame.uniforms.len().saturating_sub(MAX_UNIFORMS).min(MAX_LIGHTS);
+            let l_len = frame.uniforms.len().saturating_sub(u_cap).min(MAX_LIGHTS);
             let prev_l = self.last_lights_len;
             if l_len > 0 || prev_l > 0 {
                 if l_len > 0 {
                     self.lights_scratch[..l_len]
-                        .copy_from_slice(&frame.uniforms[MAX_UNIFORMS..MAX_UNIFORMS + l_len]);
+                        .copy_from_slice(&frame.uniforms[u_cap..u_cap + l_len]);
                 }
                 if l_len < prev_l {
                     self.lights_scratch[l_len..prev_l].fill(0);
@@ -1130,7 +1140,7 @@ impl Studio {
                 queue.write_buffer(lights, 0, &self.lights_scratch[..write_l_len]);
             }
         }
-        let palette_offset = MAX_UNIFORMS + if self.lights_buffer.is_some() { MAX_LIGHTS } else { 0 };
+        let palette_offset = u_cap + if self.lights_buffer.is_some() { MAX_LIGHTS } else { 0 };
         if let Some(pal) = &self.palette_buffer
             && frame.uniforms.len() > palette_offset
         {

@@ -208,9 +208,9 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
             let start = frame.scene[30];
             let size = frame.scene[31] as usize;
             let max_size = if scene_flags & 512 != 0 {
-                4096 + 1024 + 262144
+                super::lighting::MAX_GPU_UNIFORMS + 1024 + 262144
             } else {
-                4096
+                super::lighting::MAX_GPU_UNIFORMS
             };
             if size <= max_size && size.is_multiple_of(16) && start.is_multiple_of(4) {
                 if let Ok(slice) = span(mem, start, size, 4) {

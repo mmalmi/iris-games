@@ -1,4 +1,5 @@
 import { customSection } from '../wasm-policy.ts'
+import { DEFAULT_GPU_UNIFORMS, MAX_GPU_UNIFORMS } from './abi.ts'
 import { sandboxLimits } from './spec.ts'
 
 export interface GameShaders {
@@ -16,6 +17,8 @@ export interface GameShaders {
   lampShadow: boolean
   /** How many lamps cast shadows, 1 to 4. */
   lamps?: number
+  /** Game uniform payload bytes before lights/palette (multiple of 16, 16..=8192, default 4096). */
+  uniformBytes?: number
   temporal: boolean
   giHalf: boolean
   lampCull: boolean
@@ -37,6 +40,19 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
     const data = customSection(wasm, 'iris.gpu.v1', sandboxLimits['game.wasm'])
     if (!data) return
     const config = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data))
+    let uniformBytes = DEFAULT_GPU_UNIFORMS
+    if (config.uniformBytes !== undefined) {
+      if (
+        typeof config.uniformBytes !== 'number' ||
+        !Number.isInteger(config.uniformBytes) ||
+        config.uniformBytes < 16 ||
+        config.uniformBytes > MAX_GPU_UNIFORMS ||
+        config.uniformBytes % 16 !== 0
+      ) {
+        throw Error()
+      }
+      uniformBytes = config.uniformBytes
+    }
     return {
       world: boundedShader(config.world),
       lens: boundedShader(config.lens),
@@ -51,6 +67,7 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       lights: config.lights === true,
       lampShadow: config.lampShadow === true,
       lamps: Math.min(4, Math.max(1, Math.trunc(Number(config.lamps) || 1))),
+      uniformBytes,
       temporal: config.temporal === true,
       giHalf: config.giHalf === true,
       lampCull: config.lampCull === true,
