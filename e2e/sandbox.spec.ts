@@ -954,8 +954,15 @@ async function bridgeFipsSeed(socket: WebSocketRoute, seedUrl: string) {
   socket.onMessage((data) => {
     if (local.readyState === WebSocket.OPEN) local.send(data)
   })
-  socket.onClose(() => local.terminate())
-  await once(local, 'open')
+  let closed = false
+  socket.onClose(() => {
+    closed = true
+    local.terminate()
+  })
+  // A page may close before its connection here is up. That is no failure of the test.
+  await once(local, 'open').catch((error: unknown) => {
+    if (!closed) throw error
+  })
 }
 
 async function exposeSigner(page: Page, sk: Uint8Array) {
