@@ -182,7 +182,7 @@ function handleStep(req: StepRequest) {
       }
     }
   }
-  const dt = Math.max(0, Math.min(100, Number.isFinite(req.dtMs) ? req.dtMs : 16.67))
+  const dt = Math.max(0, Math.min(160, Number.isFinite(req.dtMs) ? req.dtMs : 16.67))
   // A step earns the time it covers. On a slow device frames are longer and each one holds more work, so a
   // fixed sum per step would stop games that keep up. `dt` is capped, so a pause earns next to nothing.
   credit = Math.min(MAX_STEP_CREDIT_MS, credit + Math.max(MIN_STEP_EARN_MS, dt))

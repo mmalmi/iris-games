@@ -179,10 +179,9 @@ export class SandboxAudio {
       right[i] = pcm[i * 2 + 1] * scale
     }
     const now = ctx.currentTime
-    if (this.pcmNextTime < now + 0.004 || this.pcmNextTime > now + 0.25) {
-      // Leave room for one late frame on slow displays. Keep the existing
-      // low latency for steady 60 Hz play and never grow an unbounded queue.
-      this.pcmNextTime = now + Math.min(0.1, Math.max(0.035, frames / rate + 0.008))
+    if (this.pcmNextTime < now + 0.008 || this.pcmNextTime > now + 0.35) {
+      // Leave ample room for late visual frames without growing an unbounded queue.
+      this.pcmNextTime = now + Math.min(0.18, Math.max(0.064, frames / rate + 0.025))
     }
     const src = ctx.createBufferSource()
     src.buffer = audioBuf

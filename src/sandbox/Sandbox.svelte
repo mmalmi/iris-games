@@ -135,6 +135,7 @@
     ROLE_SOLO,
     STEP_OPEN_MULTIPLAYER,
     STEP_QUIT,
+    STEP_RENDER,
     INPUT_QUIT,
     INPUT_PICK_MODEL,
     STEP_POINTER_LOCK,
@@ -3635,7 +3636,14 @@
         } else if (frame.pcm) {
           game.recycleBuffers([frame.pcm])
         }
-        if (document.visibilityState !== 'hidden') {
+        const gpuBusyNow =
+          document.visibilityState !== 'hidden' &&
+          Boolean((renderer as { gpuBusy?: boolean } | undefined)?.gpuBusy)
+        const wantVisual =
+          document.visibilityState !== 'hidden' &&
+          Boolean(frame.stepFlags & STEP_RENDER) &&
+          !(gpuBusyNow && frame.meshOps.length === 0 && frame.texOps.length === 0)
+        if (wantVisual) {
           try {
             if (minimized || paused || anyModalOpen) {
               ;(renderer as { pauseScale?: () => void } | undefined)?.pauseScale?.()
@@ -3654,7 +3662,7 @@
           }
         } else {
           const hiddenRecycle: ArrayBuffer[] = []
-          // Still apply mesh/texture ops while backgrounded so uploads are never lost or leaked.
+          // Still apply mesh/texture ops while skipping a visual render so uploads are never lost or leaked.
           if (renderer && (frame.meshOps.length || frame.texOps.length)) {
             try {
               const rec = renderer.render(
@@ -4821,7 +4829,7 @@
           netConnected: 0,
           timeMs: 0,
         }
-        const stepOnce = (now: number) => {
+        const stepOnce = (now: number, audioOnly = false) => {
           if (cancelled || !runtime || !renderReady || failure) return
           if (freezeGame) {
             suspendedAt ??= now
@@ -4835,13 +4843,20 @@
           // A docked solo preview stays animated at about 20 fps. Keep the
           // normal cadence for broadcasts, multiplayer and foreground input.
           const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
+          const hidden = document.visibilityState === 'hidden'
           const gpuBusy =
-            document.visibilityState !== 'hidden' &&
-            Boolean((renderer as { gpuBusy?: boolean } | undefined)?.gpuBusy)
-          if (!runtime.busy && !gpuBusy && !quitting && (!preview || now - lastTime >= 49)) {
-            // Match the worker's 100 ms ceiling. Shorter caps slow simulation
-            // and starve PCM on slow displays and after missed refreshes.
-            const dt = Math.min(100, Math.max(1, now - lastTime))
+            !hidden && Boolean((renderer as { gpuBusy?: boolean } | undefined)?.gpuBusy)
+          // Prioritize audio continuity over visual frame rate: when the GPU is backpressured
+          // (or rAF fell behind), still tick the WASM worker with INPUT_SKIP_RENDER so PCM
+          // synthesis never starves while visuals catch up.
+          const skipVisual = audioOnly || hidden || gpuBusy
+          const cadenceOk = skipVisual
+            ? hidden || now - lastTime >= 24
+            : !preview || now - lastTime >= 49
+          if (!runtime.busy && !quitting && cadenceOk) {
+            // Match the worker's 160 ms ceiling (inside Planet B's 185 ms PCM buffer) so even
+            // long main-thread/GPU hitches refill the AudioWorklet without dropping audio time.
+            const dt = Math.min(160, Math.max(1, now - lastTime))
             lastTime = now
             const { w, h } = currentCanvasSize()
             const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
@@ -4882,7 +4897,7 @@
               INPUT_UPLOAD_FILE |
               (worldTreeSession ? INPUT_WORLD_TREE : 0) |
               (publicWorldHub ? INPUT_PUBLIC_WORLDS : 0) |
-              (document.visibilityState === 'hidden' ? INPUT_SKIP_RENDER : 0)
+              (skipVisual ? INPUT_SKIP_RENDER : 0)
             inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
             inputPacket.keysHi = blocked ? 0 : keysHi
             inputPacket.keysPressedLo = blocked ? 0 : (pressedLo | (usePad ? gamepad.keysPressedLo : 0)) >>> 0
@@ -4945,22 +4960,31 @@
           raf = requestAnimationFrame(loop)
         }
         syncBackgroundLoop = () => {
+          const hidden = document.visibilityState === 'hidden'
           const wantBg =
             !cancelled &&
             !freezeGame &&
             !failure &&
             Boolean(runtime) &&
             renderReady &&
-            document.visibilityState === 'hidden' &&
-            (!muted || inMultiplayer || streaming)
+            (hidden ? !muted || inMultiplayer || streaming : !muted)
           if (wantBg) {
             if (bgTimer === undefined) {
               bgTimer = setInterval(() => {
-                if (document.visibilityState !== 'hidden') {
+                if (cancelled || !runtime || !renderReady || failure || freezeGame) {
                   syncBackgroundLoop?.()
                   return
                 }
-                stepOnce(performance.now())
+                if (document.visibilityState === 'hidden') {
+                  stepOnce(performance.now(), true)
+                  return
+                }
+                // Foreground audio stall guard: if rAF is delayed by compositor/GPU load,
+                // step audio-only so the AudioWorklet ring buffer stays fed.
+                const now = performance.now()
+                if (!muted && now - lastTime >= 44) {
+                  stepOnce(now, true)
+                }
               }, 33)
             }
           } else if (bgTimer !== undefined) {

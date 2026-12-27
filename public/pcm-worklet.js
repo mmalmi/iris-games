@@ -1,8 +1,13 @@
-// Stereo ring-buffered PCM stream processor with continuous linear resampling
-// and soft underrun fade so mobile browsers never click at frame boundaries.
+// Stereo ring-buffered PCM stream processor with continuous linear resampling,
+// adaptive jitter buffering, and soft underrun fade so audio stays smooth even
+// when visual frames stall on slow GPUs or mobile browsers.
 const RING_MASK = 32767
 const RING_SIZE = RING_MASK + 1
 const SCALE = 1 / 32768
+const MIN_TARGET_SEC = 0.064
+const MAX_TARGET_SEC = 0.22
+const STEP_UP_SEC = 0.045
+const STEP_DOWN_SEC = 0.015
 
 class SandboxPcmProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -15,6 +20,9 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
     this.inRate = 22050
     this.primed = false
     this.recovering = false
+    this.targetSec = MIN_TARGET_SEC
+    this.underrunStreak = 0
+    this.cleanFrames = 0
     this.lastL = 0
     this.lastR = 0
     this.fade = 0
@@ -25,6 +33,9 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
         this.frac = 0
         this.primed = false
         this.recovering = false
+        this.targetSec = MIN_TARGET_SEC
+        this.underrunStreak = 0
+        this.cleanFrames = 0
         this.fade = 0
         return
       }
@@ -42,12 +53,14 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
       const pcm = new Int16Array(buf)
       const frames = pcm.length >> 1
       if (frames > 0) {
-        // Bound latency: keep at most ~220 ms queued so audio never drifts behind video,
-        // while trimming above the 52 ms prime headroom so spikes never starve playback.
-        const maxQueued = Math.min(RING_SIZE - 256, Math.max(2048, Math.round(this.inRate * 0.22)))
+        // Bound latency above our adaptive cushion: keep enough room for slow visual frames
+        // while trimming excess backlog only well above `targetSec`.
+        const maxSec = Math.max(0.28, this.targetSec + 0.14)
+        const trimToSec = Math.max(0.085, this.targetSec + 0.025)
+        const maxQueued = Math.min(RING_SIZE - 256, Math.max(2048, Math.round(this.inRate * maxSec)))
         const queued = this.writePos - this.readPos
         if (queued + frames > maxQueued) {
-          const drop = queued + frames - Math.round(this.inRate * 0.068)
+          const drop = queued + frames - Math.round(this.inRate * trimToSec)
           if (drop > 0) this.readPos = Math.min(this.writePos, this.readPos + drop)
         }
 
@@ -75,12 +88,12 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
     const outR = out[1] || outL
     const n = outL.length
 
-    // Prime with ~52 ms (~3 frames at 60 Hz) to ride through single-frame mesh upload spikes
-    // without underrun; after any extreme OS stall, recover after ~20 ms instead of a long silence.
-    const primeFrames = Math.max(
-      256,
-      Math.round(this.inRate * (this.recovering ? 0.020 : 0.052)),
-    )
+    // Prime to the adaptive jitter cushion: on an isolated single stall, resume quickly
+    // (~28 ms, within 2 frames) to avoid a long gap; on repeated underruns, hold until the
+    // expanded cushion (`110–220 ms`) fills so sustained visual/GPU stalls never chop audio.
+    const primeSec =
+      this.recovering && this.underrunStreak <= 1 ? 0.028 : this.targetSec
+    const primeFrames = Math.max(256, Math.round(this.inRate * primeSec))
     if (!this.primed) {
       if (this.writePos - this.readPos < primeFrames) {
         outL.fill(0)
@@ -89,6 +102,7 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
       }
       this.primed = true
       this.recovering = false
+      this.cleanFrames = 0
     }
 
     const step = this.inRate / sampleRate
@@ -100,6 +114,7 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
     let fade = this.fade
     let lastL = this.lastL
     let lastR = this.lastR
+    let underran = false
 
     // Direct 1:1 copy fast path when input matches output AudioContext sample rate.
     if (this.inRate === sampleRate && frac === 0 && fade >= 1 && w - r >= n) {
@@ -119,14 +134,14 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
       this.readPos = r
       this.lastL = ringL[prev]
       this.lastR = ringR[prev]
+      this.noteClean(n)
       return true
     }
 
     for (let i = 0; i < n; i++) {
       const avail = w - r
       if (avail <= 1) {
-        this.primed = false
-        this.recovering = true
+        underran = true
         fade *= 0.92
         lastL *= 0.92
         lastR *= 0.92
@@ -155,12 +170,32 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
       }
     }
 
+    if (underran) {
+      this.primed = false
+      this.recovering = true
+      this.underrunStreak = Math.min(8, this.underrunStreak + 1)
+      this.cleanFrames = 0
+      this.targetSec = Math.min(MAX_TARGET_SEC, this.targetSec + STEP_UP_SEC)
+    } else {
+      this.noteClean(n)
+    }
+
     this.readPos = r
     this.frac = frac
     this.fade = fade
     this.lastL = lastL
     this.lastR = lastR
     return true
+  }
+
+  noteClean(n) {
+    if (this.targetSec <= MIN_TARGET_SEC && this.underrunStreak === 0) return
+    this.cleanFrames += n
+    if (this.cleanFrames >= sampleRate * 8) {
+      this.cleanFrames = 0
+      this.underrunStreak = Math.max(0, this.underrunStreak - 1)
+      this.targetSec = Math.max(MIN_TARGET_SEC, this.targetSec - STEP_DOWN_SEC)
+    }
   }
 }
 
