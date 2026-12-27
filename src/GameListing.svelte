@@ -320,7 +320,6 @@
   let tipModalOpen = $state(false)
   let tipRates = $state<ExchangeRateSnapshot | null>(readCachedGamesExchangeRates())
   let tipSummary = $state<TipSummary>({ totalSats: 0, tipCount: 0, receipts: [] })
-  let tipWatcher: { close: () => void; recordLocalTip: (amountSats: number) => void } | null = null
 
   const publisherPubkey = $derived(
     resolvedGame && /^[0-9a-f]{64}$/.test(resolvedGame.author) ? resolvedGame.author : null,
@@ -339,24 +338,13 @@
   const tipSigner = $derived(createGamesTipSigner(viewer))
 
   $effect(() => {
-    tipWatcher?.close()
-    tipWatcher = null
     tipSummary = { totalSats: 0, tipCount: 0, receipts: [] }
     tipModalOpen = false
-    if (!publisherPubkey || !gameCoordinate) return
-    let active = true
-    const watcher = watchTipSummary(
-      { recipientPubkey: publisherPubkey, eventCoordinate: gameCoordinate },
-      (next) => {
-        if (active) tipSummary = next
-      },
+    if (!publisherPubkey || !publisherProfile || !gameCoordinate || !resolveLightningEndpoint(publisherProfile)) return
+    return watchTipSummary(
+      { recipientPubkey: publisherPubkey, profile: publisherProfile, eventCoordinate: gameCoordinate },
+      (next) => { tipSummary = next },
     )
-    tipWatcher = watcher
-    return () => {
-      active = false
-      watcher.close()
-      if (tipWatcher === watcher) tipWatcher = null
-    }
   })
 
   $effect(() => {
@@ -371,10 +359,6 @@
     }
   })
 
-  onDestroy(() => {
-    tipWatcher?.close()
-    tipWatcher = null
-  })
 
   const nativePlayUrl = $derived.by(() => {
     if (!resolvedGame) return ''
@@ -1414,9 +1398,6 @@
     {imgProxy}
     loadOriginalIfProxyFails={false}
     watchReceipt={(inv, onPaid) => watchGamesTipReceipt(publisherPubkey, gameCoordinate, inv, onPaid)}
-    onSuccess={(res) => {
-      if (res.visibility !== 'direct') tipWatcher?.recordLocalTip(res.amountSats)
-    }}
     onClose={() => { tipModalOpen = false }}
   />
 {/if}

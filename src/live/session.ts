@@ -1,7 +1,7 @@
 import { generateSecretKey, type Event } from 'nostr-tools/pure'
 import { bytesToHex } from '@noble/hashes/utils.js'
 import { createNostrIdentitySignerFromSecretKey } from '@iris/identity/signers'
-import { fetchLnurlPayMetadata, resolveLightningEndpoint } from '@iris/svelte-ui/tips'
+import { knownTipProvider, resolveTipProvider } from '@iris/svelte-ui/tips'
 import { get } from 'svelte/store'
 import { LiveChat, type Signer } from './chat.ts'
 import {
@@ -115,7 +115,7 @@ export async function startSession(options: Options) {
       })
   }
 
-  let authorizedProvider: string | null | undefined = undefined
+  let retryProviderAfter = 0
   let providerLookup: Promise<string | null> | null = null
   const queuedTips: Event[] = []
   function resolveAuthorizedProvider(): Promise<string | null> {
@@ -127,15 +127,16 @@ export async function startSession(options: Options) {
           await fetchPublisherContext([room.host], controller.signal).catch(() => {})
           hostProfile = get(publisherDirectory).profiles.get(room.host) ?? null
         }
-        const endpoint = resolveLightningEndpoint(hostProfile)
-        if (!endpoint || controller.signal.aborted) return null
-        const metadata = await fetchLnurlPayMetadata(endpoint, { signal: controller.signal })
-        return metadata.allowsNostr ? metadata.nostrPubkey : null
+        if (!hostProfile || controller.signal.aborted) return null
+        return await resolveTipProvider(room.host, hostProfile, { signal: controller.signal })
       } catch {
         return null
       }
     })().then((provider) => {
-      authorizedProvider = provider
+      providerLookup = null
+      const current = get(publisherDirectory).profiles.get(room.host) ?? null
+      if (!current || provider !== knownTipProvider(room.host, current)) provider = null
+      if (!provider) retryProviderAfter = Date.now() + 60_000
       if (provider && !controller.signal.aborted && queuedTips.length) {
         let changed = false
         for (const pending of queuedTips.splice(0)) {
@@ -153,7 +154,9 @@ export async function startSession(options: Options) {
   const receive = (event: Event) => {
     if (controller.signal.aborted) return
     if (isPublic && event.kind === 9735) {
-      if (authorizedProvider === undefined) {
+      const profile = get(publisherDirectory).profiles.get(room.host) ?? null
+      const authorizedProvider = knownTipProvider(room.host, profile)
+      if (!authorizedProvider && Date.now() >= retryProviderAfter) {
         if (queuedTips.length < 40) queuedTips.push(event)
         void resolveAuthorizedProvider()
       } else if (authorizedProvider && chat.receiveTip(event, authorizedProvider)) {

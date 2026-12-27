@@ -43,28 +43,28 @@ importers:
         version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
       '@hashtree/fips-transport':
         specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.79/hashtree-fips-transport-0.5.14.tgz
-        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.79/hashtree-fips-transport-0.5.14.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz)(nostr-tools@2.26.1(typescript@5.9.3))
+        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.79/hashtree-fips-transport-0.5.14.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz)(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))
       '@hashtree/mesh':
         specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-mesh-0.3.6.tgz
         version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-mesh-0.3.6.tgz
       '@hashtree/nostr':
         specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz
-        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(typescript@5.9.3)
+        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)
       '@hashtree/nostr-pubsub':
         specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz
-        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz(nostr-tools@2.26.1(typescript@5.9.3))(typescript@5.9.3)
+        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-wasm@0.1.0)(typescript@5.9.3)
       '@iris/calls':
         specifier: https://github.com/mmalmi/iris-calls/releases/download/v0.1.3/iris-calls-0.1.8.tgz
-        version: https://github.com/mmalmi/iris-calls/releases/download/v0.1.3/iris-calls-0.1.8.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@noble/hashes@2.0.1)(nostr-tools@2.26.1(typescript@5.9.3))
+        version: https://github.com/mmalmi/iris-calls/releases/download/v0.1.3/iris-calls-0.1.8.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@noble/hashes@2.0.1)(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))
       '@iris/identity':
         specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.48/iris-identity-0.6.4.tgz
-        version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.48/iris-identity-0.6.4.tgz(nostr-social-graph@https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(typescript@5.9.3))(typescript@5.9.3)
+        version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.48/iris-identity-0.6.4.tgz(nostr-social-graph@https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-wasm@0.1.0)(typescript@5.9.3)
       '@iris/live':
         specifier: https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz
-        version: https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(typescript@5.9.3))(nostr-tools@2.26.1(typescript@5.9.3))
+        version: https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))
       '@iris/svelte-ui':
-        specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz
-        version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz(svelte@5.60.2)
+        specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.65/iris-svelte-ui-0.4.2.tgz
+        version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.65/iris-svelte-ui-0.4.2.tgz(svelte@5.60.2)(typescript@5.9.3)
       '@iris/wallet':
         specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.49/iris-wallet-0.2.2.tgz
         version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.49/iris-wallet-0.2.2.tgz(@scure/bip39@2.0.1)
@@ -76,13 +76,13 @@ importers:
         version: 15.0.3
       nostr-pubsub:
         specifier: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz
-        version: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(typescript@5.9.3))
+        version: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))
       nostr-social-graph:
         specifier: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz
-        version: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(typescript@5.9.3)
+        version: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)
       nostr-tools:
         specifier: 2.26.1
-        version: 2.26.1(typescript@5.9.3)
+        version: 2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3)
       svelte:
         specifier: 5.60.2
         version: 5.60.2
@@ -353,9 +353,9 @@ packages:
     resolution: {integrity: sha512-B6groCtJFzoSCQ66ovQhDkAHcSWtN/JBNyojYmxUOGm6wgi3p1oLZ5btbGby/qzMsBFLOh9uIJ4kJBVVuxHKeQ==, tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz}
     version: 0.2.0
 
-  '@iris/svelte-ui@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz':
-    resolution: {integrity: sha512-kbWESpY27GZpnAeh9MN6aPhKawpHODUuGcQLLqchmv5HVw1wenPzacxD7OwczK3Co3JVeh9E4tt2CZuDFCNC/w==, tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz}
-    version: 0.4.1
+  '@iris/svelte-ui@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.65/iris-svelte-ui-0.4.2.tgz':
+    resolution: {integrity: sha512-9km0AApyBYDfcdx3IiGkQgouL63zZXkILZHT3haRWhufvySmMLI3wjruHb/z0816aoivLdDa4s/+lihuZhBZ3A==, tarball: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.65/iris-svelte-ui-0.4.2.tgz}
+    version: 0.4.2
     peerDependencies:
       svelte: ^5.0.0
 
@@ -738,6 +738,14 @@ packages:
     resolution: {integrity: sha512-IKrcQi8rEYBIcBWOAhtTfqsjRLikxT5HQxWrcXNcS8vuDGnXUwC2cMGae6PonV5KmqZ/WE+pD209fia86IsAew==, tarball: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz}
     version: 4.4.2
 
+  nostr-tools@2.23.5:
+    resolution: {integrity: sha512-Fa7ZlUdjfUW1P4E7H3yBexhOHYi18XNyvd2n7eNHkYR085xADX6Y8V8Vm7nT/XQajaFOBrptXmVIGkJ2E4vfVw==}
+    peerDependencies:
+      typescript: '>=5.0.0'
+    peerDependenciesMeta:
+      typescript:
+        optional: true
+
   nostr-tools@2.26.1:
     resolution: {integrity: sha512-PMsQ80lMeLhb9t6GiCWG0YkwaOy0GiLZI7Ag1BalG0SqU9g/sqxwvBrnZZpnCEVK7WDcc6rVYV5GmPDeg+g8yA==}
     peerDependencies:
@@ -748,6 +756,9 @@ packages:
         optional: true
       typescript:
         optional: true
+
+  nostr-wasm@0.1.0:
+    resolution: {integrity: sha512-78BTryCLcLYv96ONU8Ws3Q1JzjlAt+43pWQhIl86xZmWeegYCNLPml7yQ+gG3vR6V5h4XGj+TxO+SS5dsThQIA==}
 
   object-assign@4.1.1:
     resolution: {integrity: sha512-rJgTQnkUnH1sFw8yT6VSU3zD3sWmu6sZhIseY8VX+GRu3P6F7Fu+JNDoXfklElbLJSnc3FUQHVe4cU5hj+BcUg==}
@@ -1002,14 +1013,14 @@ snapshots:
       '@noble/hashes': 2.0.1
       '@scure/base': 2.5.1
 
-  '@hashtree/fips-transport@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.79/hashtree-fips-transport-0.5.14.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz)(nostr-tools@2.26.1(typescript@5.9.3))':
+  '@hashtree/fips-transport@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.79/hashtree-fips-transport-0.5.14.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz)(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))':
     dependencies:
       '@fips/core': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz
       '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
       '@fips/transport-webrtc': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-webrtc-0.0.72.tgz
       '@fips/transport-websocket': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-transport-websocket-0.0.26.tgz
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
-      nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(typescript@5.9.3))
+      nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))
     transitivePeerDependencies:
       - nostr-tools
 
@@ -1021,55 +1032,59 @@ snapshots:
     dependencies:
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
 
-  '@hashtree/nostr-pubsub@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz(nostr-tools@2.26.1(typescript@5.9.3))(typescript@5.9.3)':
+  '@hashtree/nostr-pubsub@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-wasm@0.1.0)(typescript@5.9.3)':
     dependencies:
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
-      '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(typescript@5.9.3)
-      nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(typescript@5.9.3))
-      nostr-tools: 2.26.1(typescript@5.9.3)
+      '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)
+      nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))
+      nostr-tools: 2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3)
     transitivePeerDependencies:
       - nostr-wasm
       - typescript
 
-  '@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(typescript@5.9.3)':
+  '@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)':
     dependencies:
       '@hashtree/collection': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
       '@hashtree/index': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz
       '@msgpack/msgpack': 3.1.3
-      nostr-tools: 2.26.1(typescript@5.9.3)
+      nostr-tools: 2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3)
     transitivePeerDependencies:
       - nostr-wasm
       - typescript
 
-  '@iris/calls@https://github.com/mmalmi/iris-calls/releases/download/v0.1.3/iris-calls-0.1.8.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@noble/hashes@2.0.1)(nostr-tools@2.26.1(typescript@5.9.3))':
+  '@iris/calls@https://github.com/mmalmi/iris-calls/releases/download/v0.1.3/iris-calls-0.1.8.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz)(@noble/hashes@2.0.1)(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))':
     dependencies:
       '@fips/core': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz
       '@noble/hashes': 2.0.1
-      nostr-tools: 2.26.1(typescript@5.9.3)
+      nostr-tools: 2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3)
 
-  '@iris/identity@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.48/iris-identity-0.6.4.tgz(nostr-social-graph@https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(typescript@5.9.3))(typescript@5.9.3)':
+  '@iris/identity@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.48/iris-identity-0.6.4.tgz(nostr-social-graph@https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-wasm@0.1.0)(typescript@5.9.3)':
     dependencies:
-      nostr-social-graph: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(typescript@5.9.3)
-      nostr-tools: 2.26.1(typescript@5.9.3)
+      nostr-social-graph: https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)
+      nostr-tools: 2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3)
     transitivePeerDependencies:
       - nostr-wasm
       - typescript
 
-  '@iris/live@https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(typescript@5.9.3))(nostr-tools@2.26.1(typescript@5.9.3))':
+  '@iris/live@https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3))':
     dependencies:
       '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
     optionalDependencies:
-      '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(typescript@5.9.3)
-      nostr-tools: 2.26.1(typescript@5.9.3)
+      '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)
+      nostr-tools: 2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3)
 
   '@iris/profile-events@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz': {}
 
-  '@iris/svelte-ui@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.64/iris-svelte-ui-0.4.1.tgz(svelte@5.60.2)':
+  '@iris/svelte-ui@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.65/iris-svelte-ui-0.4.2.tgz(svelte@5.60.2)(typescript@5.9.3)':
     dependencies:
       '@iris/profile-events': https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.15/iris-profile-events-0.2.0.tgz
+      '@noble/hashes': 2.0.1
       minidenticons: 4.2.1
+      nostr-tools: 2.23.5(typescript@5.9.3)
       svelte: 5.60.2
+    transitivePeerDependencies:
+      - typescript
 
   '@iris/wallet@https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.49/iris-wallet-0.2.2.tgz(@scure/bip39@2.0.1)':
     optionalDependencies:
@@ -1350,24 +1365,36 @@ snapshots:
 
   nostr-pubsub-reconcile@https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-reconcile-ts-v0.1.3/nostr-pubsub-reconcile-0.1.3.tgz: {}
 
-  nostr-pubsub@https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(typescript@5.9.3)):
+  nostr-pubsub@https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.55/nostr-pubsub-0.5.55.tgz(nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3)):
     dependencies:
       '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.10/fips-tcp-0.2.10.tgz
       nostr-pubsub-reconcile: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-reconcile-ts-v0.1.3/nostr-pubsub-reconcile-0.1.3.tgz
-      nostr-tools: 2.26.1(typescript@5.9.3)
+      nostr-tools: 2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3)
 
-  nostr-social-graph@https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(typescript@5.9.3):
+  nostr-social-graph@https://github.com/mmalmi/nostr-social-graph/releases/download/v4.4.2/nostr-social-graph-4.4.2.tgz(nostr-wasm@0.1.0)(typescript@5.9.3):
     dependencies:
       '@msgpack/msgpack': 3.1.3
       '@noble/hashes': 2.5.0
       '@types/cors': 2.8.19
       cors: 2.8.6
-      nostr-tools: 2.26.1(typescript@5.9.3)
+      nostr-tools: 2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3)
     transitivePeerDependencies:
       - nostr-wasm
       - typescript
 
-  nostr-tools@2.26.1(typescript@5.9.3):
+  nostr-tools@2.23.5(typescript@5.9.3):
+    dependencies:
+      '@noble/ciphers': 2.1.1
+      '@noble/curves': 2.0.1
+      '@noble/hashes': 2.0.1
+      '@scure/base': 2.0.0
+      '@scure/bip32': 2.0.1
+      '@scure/bip39': 2.0.1
+      nostr-wasm: 0.1.0
+    optionalDependencies:
+      typescript: 5.9.3
+
+  nostr-tools@2.26.1(nostr-wasm@0.1.0)(typescript@5.9.3):
     dependencies:
       '@noble/ciphers': 2.1.1
       '@noble/curves': 2.0.1
@@ -1376,7 +1403,10 @@ snapshots:
       '@scure/bip32': 2.0.1
       '@scure/bip39': 2.0.1
     optionalDependencies:
+      nostr-wasm: 0.1.0
       typescript: 5.9.3
+
+  nostr-wasm@0.1.0: {}
 
   object-assign@4.1.1: {}
 

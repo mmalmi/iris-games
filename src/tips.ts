@@ -8,7 +8,10 @@ import {
 import {
   createTipReceiptFilter,
   parseTipReceipt,
-  summarizeTipReceipts,
+  knownTipProvider,
+  resolveTipProvider,
+  type TipProfile,
+  type TipReceipt,
   type TipEventTemplate,
   type TipInvoiceResult,
   type TipSignedEvent,
@@ -72,65 +75,66 @@ export function createGamesTipSigner(viewer: string | null): TipSigner | null {
 }
 
 export function watchTipSummary(
-  target: { recipientPubkey?: string | null; eventCoordinate?: string | null },
+  target: { recipientPubkey: string; profile: TipProfile; eventCoordinate?: string },
   onChange: (summary: TipSummary) => void,
-): { close: () => void; recordLocalTip: (amountSats: number) => void } {
-  const events = new Map<string, Event>()
-  let optimisticSats = 0
-  let optimisticCount = 0
-  let closed = false
+): () => void {
+  const { recipientPubkey, profile, eventCoordinate } = target
+  const receipts = new Map<string, TipReceipt>()
+  const pending = new Map<string, Event>()
+  const controller = new AbortController()
+  let loading = false
+  let retryAfter = 0
 
+  const accept = (event: Event, provider: string) => {
+    const receipt = parseTipReceipt(event, { recipientPubkey, eventCoordinate, expectedProviderPubkey: provider })
+    if (!receipt?.paymentHash || receipts.has(receipt.paymentHash)) return false
+    receipts.set(receipt.paymentHash, receipt)
+    return true
+  }
   const emit = () => {
-    if (closed) return
-    const base = summarizeTipReceipts(events.values(), {
-      recipientPubkey: target.recipientPubkey ?? undefined,
-      eventCoordinate: target.eventCoordinate ?? undefined,
-    })
+    const sorted = [...receipts.values()].sort((a, b) => b.createdAt - a.createdAt)
     onChange({
-      totalSats: base.totalSats + optimisticSats,
-      tipCount: base.tipCount + optimisticCount,
-      receipts: base.receipts,
+      totalSats: sorted.reduce((total, receipt) => total + receipt.amountMillisats, 0) / 1000,
+      tipCount: sorted.length,
+      receipts: sorted,
     })
   }
-
-  const filter = createTipReceiptFilter({
-    recipientPubkey: target.eventCoordinate ? undefined : target.recipientPubkey,
-    eventCoordinate: target.eventCoordinate,
-    limit: 200,
-  }) as Filter
-
+  const filter = createTipReceiptFilter({ recipientPubkey, eventCoordinate, limit: 200 }) as Filter
   const sub = subscribePublicNostr(
     [filter],
     {
       onEvent(event) {
-        if (closed || events.has(event.id)) return
-        const parsed = parseTipReceipt(event, {
-          recipientPubkey: target.recipientPubkey ?? undefined,
-          eventCoordinate: target.eventCoordinate ?? undefined,
-        })
-        if (!parsed) return
-        events.set(event.id, event)
-        if (optimisticSats > 0 && optimisticCount > 0) {
-          optimisticSats = Math.max(0, optimisticSats - parsed.amountSats)
-          optimisticCount = Math.max(0, optimisticCount - 1)
+        if (controller.signal.aborted) return
+        const provider = knownTipProvider(recipientPubkey, profile)
+        if (provider) {
+          if (accept(event, provider)) emit()
+          return
         }
-        emit()
+        // Look up only the opened profile or listing, never a URL supplied by a receipt.
+        if (Date.now() < retryAfter || pending.size >= 200) return
+        pending.set(event.id, event)
+        if (loading) return
+        loading = true
+        void resolveTipProvider(recipientPubkey, profile, { signal: controller.signal }).then((key) => {
+          loading = false
+          if (controller.signal.aborted) return
+          if (key) {
+            let changed = false
+            for (const queued of pending.values()) if (accept(queued, key)) changed = true
+            if (changed) emit()
+          } else {
+            retryAfter = Date.now() + 60_000
+          }
+          pending.clear()
+        })
       },
     },
     { relays: directoryRelays, includeIndex: false, includeP2P: false },
   )
-
-  return {
-    close() {
-      closed = true
-      sub.close()
-    },
-    recordLocalTip(amountSats: number) {
-      if (closed || !(amountSats > 0)) return
-      optimisticSats += Math.floor(amountSats)
-      optimisticCount += 1
-      emit()
-    },
+  return () => {
+    controller.abort()
+    pending.clear()
+    sub.close()
   }
 }
 
@@ -140,6 +144,7 @@ export function watchGamesTipReceipt(
   invoice: TipInvoiceResult,
   onPaid: () => void,
 ): () => void {
+  if (!invoice.zapRequest || !invoice.providerPubkey || !invoice.paymentHash) return () => {}
   const since = Math.floor(Date.now() / 1000) - 60
   const filter = createTipReceiptFilter({
     recipientPubkey: eventCoordinate ? undefined : recipientPubkey,
@@ -162,10 +167,10 @@ export function watchGamesTipReceipt(
         if (!parsed) return
         const hashMatches = invoice.paymentHash && parsed.paymentHash === invoice.paymentHash
         const boltMatches = parsed.bolt11.toLowerCase() === invoice.invoice.toLowerCase()
-        if (hashMatches || boltMatches) {
+        if (hashMatches && boltMatches && parsed.amountMillisats === invoice.amountMillisats) {
           done = true
-          sub.close()
           onPaid()
+          queueMicrotask(() => sub.close())
         }
       },
     },

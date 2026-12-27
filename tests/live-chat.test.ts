@@ -1,3 +1,4 @@
+import { makeTestBolt11 } from './tip-invoice.ts'
 import { strict as assert } from 'node:assert'
 import { hkdfSync } from 'node:crypto'
 import { test } from 'node:test'
@@ -207,29 +208,6 @@ test('a 32-byte broadcast secret accepts a full-length Unicode message without p
   assert.throws(() => new LiveChat('not-an-address', secret))
 })
 
-function syntheticBolt11(sats: number): string {
-  const hrp = `lnbc${sats * 10}n`
-  const charset = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
-  const gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
-  const polymod = (values: number[]) => {
-    let chk = 1
-    for (const v of values) {
-      const top = chk >> 25
-      chk = ((chk & 0x1ffffff) << 5) ^ v
-      for (let i = 0; i < 5; i += 1) if ((top >> i) & 1) chk ^= gen[i]
-    }
-    return chk >>> 0
-  }
-  const hrpExpand = [...hrp].map((c) => c.charCodeAt(0) >> 5).concat(
-    [0],
-    [...hrp].map((c) => c.charCodeAt(0) & 31),
-  )
-  const data = new Array<number>(112).fill(0)
-  const mod = polymod([...hrpExpand, ...data, 0, 0, 0, 0, 0, 0]) ^ 1
-  const checksum = Array.from({ length: 6 }, (_, i) => (mod >> (5 * (5 - i))) & 31)
-  return `${hrp}1${[...data, ...checksum].map((w) => charset[w]).join('')}`
-}
-
 test('public stream chat displays verified kind 9735 tips chronologically and rejects forged receipts', async () => {
   const provider = identity(9)
   const attacker = identity(10)
@@ -253,7 +231,7 @@ test('public stream chat displays verified kind 9735 tips chronologically and re
     tags: [
       ['p', author.pubkey],
       ['a', address],
-      ['bolt11', syntheticBolt11(500)],
+      ['bolt11', makeTestBolt11('5u', JSON.stringify(reqPublic))],
       ['description', JSON.stringify(reqPublic)],
     ],
     content: '',
@@ -276,7 +254,7 @@ test('public stream chat displays verified kind 9735 tips chronologically and re
     tags: [
       ['p', author.pubkey],
       ['a', address],
-      ['bolt11', syntheticBolt11(100)],
+      ['bolt11', makeTestBolt11('1u', JSON.stringify(reqAnon), 'cd'.repeat(32))],
       ['description', JSON.stringify(reqAnon)],
     ],
     content: '',
@@ -288,12 +266,19 @@ test('public stream chat displays verified kind 9735 tips chronologically and re
     tags: [
       ['p', author.pubkey],
       ['a', address],
-      ['bolt11', syntheticBolt11(999)],
+      ['bolt11', makeTestBolt11('5u', JSON.stringify(reqPublic))],
       ['description', JSON.stringify(reqPublic)],
     ],
     content: '',
   })
 
+  const substituted = provider.signEvent({
+    kind: 9735,
+    created_at: 1700000021,
+    tags: receiptPublic.tags.map((tag) => tag[0] === 'bolt11' ? ['bolt11', makeTestBolt11('5u', 'other')] : tag),
+    content: '',
+  })
+  assert.equal(chat.receiveTip(substituted, provider.pubkey), false)
   assert.equal(chat.receiveTip(forgedReceipt, provider.pubkey), false)
   assert.equal(chat.receiveTip(receiptPublic, provider.pubkey), true)
   assert.equal(chat.receiveTip(receiptPublic, provider.pubkey), false)

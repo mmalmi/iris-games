@@ -139,7 +139,6 @@
   let tipModalOpen = $state(false)
   let tipRates = $state<ExchangeRateSnapshot | null>(readCachedGamesExchangeRates())
   let tipSummary = $state<TipSummary>({ totalSats: 0, tipCount: 0, receipts: [] })
-  let tipWatcher: { close: () => void; recordLocalTip: (amountSats: number) => void } | null = null
   let actionError = $state('')
   let actionNotice = $state('')
   let copiedProfileLink = $state(false)
@@ -237,21 +236,13 @@
   const displayName = $derived(validPubkey ? publisherLabel(validPubkey, profile, fallbackPublisher) : '')
 
   $effect(() => {
-    tipWatcher?.close()
-    tipWatcher = null
     tipSummary = { totalSats: 0, tipCount: 0, receipts: [] }
     tipModalOpen = false
-    if (!validPubkey) return
-    let active = true
-    const watcher = watchTipSummary({ recipientPubkey: validPubkey }, (next) => {
-      if (active) tipSummary = next
-    })
-    tipWatcher = watcher
-    return () => {
-      active = false
-      watcher.close()
-      if (tipWatcher === watcher) tipWatcher = null
-    }
+    if (!validPubkey || !profile || !resolveLightningEndpoint(profile)) return
+    return watchTipSummary(
+      { recipientPubkey: validPubkey, profile },
+      (next) => { tipSummary = next },
+    )
   })
 
   $effect(() => {
@@ -266,10 +257,6 @@
     }
   })
 
-  onDestroy(() => {
-    tipWatcher?.close()
-    tipWatcher = null
-  })
   const isFallbackName = $derived(Boolean(validPubkey && !hasExplicitPublisherName(profile, fallbackPublisher)))
   const npub = $derived(validPubkey ? npubEncode(validPubkey) : '')
   const isSelf = $derived(Boolean(viewer && validPubkey && viewer === validPubkey))
@@ -730,9 +717,6 @@
     {imgProxy}
     loadOriginalIfProxyFails={false}
     watchReceipt={(inv, onPaid) => watchGamesTipReceipt(validPubkey, null, inv, onPaid)}
-    onSuccess={(res) => {
-      if (res.visibility !== 'direct') tipWatcher?.recordLocalTip(res.amountSats)
-    }}
     onClose={() => { tipModalOpen = false }}
   />
 {/if}

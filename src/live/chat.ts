@@ -235,14 +235,6 @@ export class LiveChat {
       expectedProviderPubkey,
     })
     if (!parsed) return false
-    const descriptionTag = clean.tags.find((t) => t[0] === 'description')?.[1]
-    if (!descriptionTag) return false
-    try {
-      const req = JSON.parse(descriptionTag) as Event
-      if (!req || req.kind !== 9734 || !verifyEvent(req)) return false
-    } catch {
-      return false
-    }
     if (this.seen.size >= 4 * history) this.seen.delete(this.seen.values().next().value!)
     this.seen.add(clean.id)
     if (
