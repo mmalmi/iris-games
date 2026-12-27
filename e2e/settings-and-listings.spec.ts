@@ -8,6 +8,9 @@ import { PRESENCE_KIND, buildPresenceEvent } from '../src/presence'
 import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
 import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
+// A page may still ask for a file when its check ends. Answer it before the context closes, or it fails the check.
+test.afterEach(({ context }) => context.unrouteAll({ behavior: 'wait' }))
+
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
 

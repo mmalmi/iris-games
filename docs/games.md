@@ -52,7 +52,7 @@ The **game page** is `https://games.iris.to/<npub>/<name>` (signing publisher’
 Keep store metadata and artwork outside `stage/` (`stage/` holds only `game.json`, `game.wasm`, and declared `assets`/`lazyAssets`). Put listing metadata in `listings/<name>.json` and images in `listings/media/` (published on the signed Haps `kind 32267` listing). There is no separate `cover` or `hero` field:
 
 - `icon` — optional square/portrait card cover (`512×512` recommended; web falls back to the first `image`).
-- `images` (up to 8 ordered `image` tags) — the **first `image`** is the web hero banner, link preview, card fallback, and **native desktop/Android cover** (native ignores `icon`). Use a 16:9 screenshot (e.g. `1280×720`) first, followed by gallery shots.
+- `images` (up to 16 ordered `image` tags) — the **first `image`** is the web hero banner, link preview, card fallback, and **native desktop/Android cover** (native ignores `icon`). Use a 16:9 screenshot (e.g. `1280×720`) first, followed by gallery shots.
 - `repository`: the game's public source repo. It adds the **Source code** link to the game page ([push the source first](#publish-source-on-iris-git)).
 - `name` (≤ 120 chars), `summary` (≤ 200 chars; defaults to `haps.toml` `description`), `description` (Markdown, ≤ 4096 chars).
 

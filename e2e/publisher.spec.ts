@@ -10,6 +10,9 @@ import { listingHash, listingQuery, profilePath } from '../src/haps-address'
 import { PUBLIC_SOCIAL_ROOT, computeRelationship } from '../src/publisher-trust'
 import { shelf } from '../src/shelf'
 
+// A page may still ask for a file when its check ends. Answer it before the context closes, or it fails the check.
+test.afterEach(({ context }) => context.unrouteAll({ behavior: 'wait' }))
+
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
 

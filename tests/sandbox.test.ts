@@ -576,6 +576,11 @@ describe('store catalog Haps discovery merge, artwork and trust ranking', () => 
     assert.equal(parsed.title, 'Iris Classic')
     assert.equal(parsed.icon, icon)
     assert.deepEqual(parsed.images, [shot1, shot2])
+
+    const many = Array.from({ length: 20 }, (_, i) => `https://cdn.iris.to/${i.toString(16).padStart(64, '0')}.png`)
+    const full = { ...event, tags: [...event.tags.filter((t) => t[0] !== 'image'), ...many.map((url) => ['image', url])] }
+    const [gallery] = selectGames([finalizeEvent({ kind: full.kind, created_at: full.created_at, tags: full.tags, content: full.content }, sk)])
+    assert.deepEqual(gallery.images, many.slice(0, 16))
   })
 
   it('deduplicates packages, carries artwork, and ranks in-network publishers before unknown and muted', () => {
