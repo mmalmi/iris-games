@@ -3080,6 +3080,27 @@ test('dropped Shift or Control keyup self-heals on next input without affecting 
   })
   await page.keyboard.up('KeyW')
 
+  // Whoever holds Shift keeps running after the window lost the focus for a moment, and after letting go of one of two.
+  const held = () => keysLo().then((k) => ({ w: Boolean(k & 1), shift: Boolean(k & (1 << 5)) }))
+  await page.keyboard.down('ShiftLeft')
+  await page.keyboard.down('KeyW')
+  await expect.poll(held).toEqual({ w: true, shift: true })
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+  await expect.poll(() => held().then((k) => k.shift)).toBe(false)
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await page.keyboard.down('KeyW')
+  await expect.poll(held).toEqual({ w: true, shift: true })
+  await page.keyboard.down('ShiftRight')
+  await page.evaluate(() => {
+    window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ShiftRight', key: 'Shift', shiftKey: true }))
+  })
+  await page.mouse.move(300, 240)
+  await expect.poll(held).toEqual({ w: true, shift: true })
+  await page.keyboard.up('ShiftRight')
+  await page.keyboard.up('ShiftLeft')
+  await page.keyboard.up('KeyW')
+  await expect.poll(held).toEqual({ w: false, shift: false })
+
   // Simulate ControlLeft keydown with lost keyup; mousemove with ctrlKey=false clears it immediately.
   await page.evaluate(() => {
     window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ControlLeft', key: 'Control', ctrlKey: true }))

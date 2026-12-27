@@ -13,6 +13,7 @@ import {
   supportsFullscreen,
   supportsKeyboardLock,
   syncEscapeKeyboardLock,
+  followShift,
 } from '../src/sandbox/escape.ts'
 
 describe('sandbox escape & fullscreen keyboard lock helpers', () => {
@@ -115,4 +116,21 @@ describe('sandbox escape & fullscreen keyboard lock helpers', () => {
     assert.match(pointerUnlockHint({ escapeAlias: 'Backslash', keyboardLockSupported: true }), /\\.*Fullscreen/)
     assert.match(pointerUnlockHint({ escapeAlias: '', keyboardLockSupported: false }), /Controls/)
   })
+})
+
+it('a held Shift survives lost events and mice that say nothing about it', () => {
+  const key = (code: string, shiftKey: boolean) => ({ code, shiftKey })
+  const mouse = (shiftKey: boolean) => ({ shiftKey })
+  // The focus was gone for a moment. The next repeat of W, or a mouse that tells, brings Shift back.
+  assert.equal(followShift(false, false, key('KeyW', true)).held, true)
+  assert.deepEqual(followShift(false, false, mouse(true)), { held: true, mouseTells: true })
+  // A mouse that never told about Shift does not stop a runner who turns.
+  assert.equal(followShift(true, false, mouse(false)).held, true)
+  // One that tells does, and so does any other key: the release was lost.
+  assert.equal(followShift(true, true, mouse(false)).held, false)
+  assert.equal(followShift(true, false, key('KeyW', false)).held, false)
+  // Letting go of one Shift says whether the other is still down. A press counts by itself.
+  assert.equal(followShift(true, true, { ...key('ShiftRight', true), type: 'keyup' }).held, true)
+  assert.equal(followShift(true, true, { ...key('ShiftLeft', false), type: 'keyup' }).held, false)
+  assert.equal(followShift(false, true, { ...key('ShiftLeft', true), type: 'keydown' }).held, false)
 })
