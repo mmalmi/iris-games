@@ -96,16 +96,35 @@ export function resolvePhysicalKey(
 }
 
 /**
- * Whether Shift is held after an event, and whether mouse events tell about it here.
+ * Whether either physical key for a modifier pair was rebound away from itself, or another key was bound onto it.
+ * Identity entries (e.g. `ShiftLeft -> ShiftLeft` from default `game.json` controls) are not remaps.
+ */
+export function isModifierRemapped(
+  keyOverrides: Readonly<Record<string, string>>,
+  left: string,
+  right: string,
+): boolean {
+  if (keyOverrides[left] !== undefined && keyOverrides[left] !== left) return true
+  if (keyOverrides[right] !== undefined && keyOverrides[right] !== right) return true
+  for (const [physical, target] of Object.entries(keyOverrides)) {
+    if (physical !== left && physical !== right && (target === left || target === right)) return true
+  }
+  return false
+}
+
+/**
+ * Whether Shift is held after an event, and whether this mouse channel tells about it here.
  *
  * Browsers lose key events when a window or a menu takes the focus, and a held modifier never repeats. So every other
  * event says how things stand, both ways. Some browsers leave the modifiers out of mouse events while the mouse is
- * captured: those count only once one of them has shown a held Shift.
+ * captured: each mouse channel counts only once it has shown a held Shift, and a coalesced event stamped before the
+ * Shift press cannot clear it.
  */
 export function followShift(
   held: boolean,
   mouseTells: boolean,
-  e: { shiftKey: boolean; code?: string; type?: string },
+  e: { shiftKey: boolean; code?: string; type?: string; timeStamp?: number },
+  shiftDownAt = -Infinity,
 ): { held: boolean; mouseTells: boolean } {
   if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
     // Whoever lets go of one Shift may still hold the other.
@@ -113,6 +132,9 @@ export function followShift(
   }
   const mouse = e.code === undefined
   if (e.shiftKey) return { held: true, mouseTells: mouseTells || mouse }
+  if (held && typeof e.timeStamp === 'number' && e.timeStamp < shiftDownAt) {
+    return { held: true, mouseTells }
+  }
   return { held: held && mouse && !mouseTells, mouseTells }
 }
 

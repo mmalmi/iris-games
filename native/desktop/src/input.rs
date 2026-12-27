@@ -2,7 +2,7 @@
 use sdl3::{
     event::Event,
     gamepad::{Axis, Button, Gamepad},
-    keyboard::Scancode as Key,
+    keyboard::{Mod, Scancode as Key},
     mouse::MouseButton,
     sys::touch::SDL_TOUCH_MOUSEID,
 };
@@ -151,6 +151,23 @@ impl Input {
         self.text_buf.extend_from_slice(&bytes[..take]);
     }
 
+    fn sync_modifiers(&mut self, keymod: Mod, down: bool) {
+        for (mods, key) in [
+            (Mod::LSHIFTMOD | Mod::RSHIFTMOD, Key::LShift),
+            (Mod::LCTRLMOD | Mod::RCTRLMOD, Key::LCtrl),
+        ] {
+            let mask = bit(key);
+            if keymod.intersects(mods) {
+                if down && (self.held & mask) == 0 {
+                    self.pressed |= mask;
+                }
+                self.held |= mask;
+            } else {
+                self.held &= !mask;
+            }
+        }
+    }
+
     /// Return true if the host should consume this click for pointer capture.
     pub fn event(&mut self, e: &Event, capture_on_click: bool, text_input: bool) -> bool {
         match e {
@@ -160,6 +177,7 @@ impl Input {
             }
             Event::KeyDown {
                 scancode: Some(k),
+                keymod,
                 repeat,
                 ..
             } => {
@@ -172,14 +190,20 @@ impl Input {
                         _ => {}
                     }
                 }
+                self.sync_modifiers(*keymod, true);
                 if !repeat {
                     self.pressed |= bit(*k);
-                    self.held |= bit(*k);
                 }
+                self.held |= bit(*k);
             }
             Event::KeyUp {
-                scancode: Some(k), ..
-            } => self.held &= !bit(*k),
+                scancode: Some(k),
+                keymod,
+                ..
+            } => {
+                self.held &= !bit(*k);
+                self.sync_modifiers(*keymod, false);
+            }
             Event::MouseMotion {
                 x, y, xrel, yrel, ..
             } => {
@@ -408,6 +432,41 @@ fn text_input_packs_utf8_and_control_flags_into_input_tail() {
         collected.push_str(core::str::from_utf8(&p[96..96 + n]).unwrap());
     }
     assert_eq!(collected, pasted);
+}
+
+#[test]
+fn releasing_one_shift_keeps_shift_held_while_the_other_stays_down() {
+    let mut input = Input::default();
+    let down = |scancode, keymod| Event::KeyDown {
+        timestamp: 0,
+        window_id: 0,
+        keycode: None,
+        scancode: Some(scancode),
+        keymod,
+        repeat: false,
+        which: 0,
+        raw: 0,
+    };
+    let up = |scancode, keymod| Event::KeyUp {
+        timestamp: 0,
+        window_id: 0,
+        keycode: None,
+        scancode: Some(scancode),
+        keymod,
+        repeat: false,
+        which: 0,
+        raw: 0,
+    };
+    input.event(&down(Key::LShift, Mod::LSHIFTMOD), false, false);
+    input.event(&down(Key::RShift, Mod::LSHIFTMOD | Mod::RSHIFTMOD), false, false);
+    input.event(&up(Key::RShift, Mod::LSHIFTMOD), false, false);
+    assert_ne!(input.held & bit(Key::LShift), 0);
+    input.event(&up(Key::LShift, Mod::NOMOD), false, false);
+    assert_eq!(input.held & bit(Key::LShift), 0);
+    // Focus-recovered Shift on another key sets both held and pressed bits.
+    input.event(&down(Key::W, Mod::LSHIFTMOD), false, false);
+    assert_ne!(input.held & bit(Key::LShift), 0);
+    assert_ne!(input.pressed & bit(Key::LShift), 0);
 }
 
 #[test]

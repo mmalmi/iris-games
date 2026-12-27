@@ -14,6 +14,7 @@ import {
   supportsKeyboardLock,
   syncEscapeKeyboardLock,
   followShift,
+  isModifierRemapped,
 } from '../src/sandbox/escape.ts'
 
 describe('sandbox escape & fullscreen keyboard lock helpers', () => {
@@ -118,19 +119,28 @@ describe('sandbox escape & fullscreen keyboard lock helpers', () => {
   })
 })
 
-it('a held Shift survives lost events and mice that say nothing about it', () => {
-  const key = (code: string, shiftKey: boolean) => ({ code, shiftKey })
-  const mouse = (shiftKey: boolean) => ({ shiftKey })
+it('a held Shift survives lost events, coalesced mouse moves, and default game bindings', () => {
+  const key = (code: string, shiftKey: boolean, timeStamp?: number) => ({ code, shiftKey, timeStamp })
+  const mouse = (shiftKey: boolean, timeStamp?: number) => ({ shiftKey, timeStamp })
   // The focus was gone for a moment. The next repeat of W, or a mouse that tells, brings Shift back.
   assert.equal(followShift(false, false, key('KeyW', true)).held, true)
   assert.deepEqual(followShift(false, false, mouse(true)), { held: true, mouseTells: true })
   // A mouse that never told about Shift does not stop a runner who turns.
   assert.equal(followShift(true, false, mouse(false)).held, true)
-  // One that tells does, and so does any other key: the release was lost.
+  // A coalesced mouse event stamped before Shift went down cannot clear the fresh press.
+  assert.equal(followShift(true, true, mouse(false, 95), 100).held, true)
+  // One stamped after Shift went down does, and so does any other key: the release was lost.
+  assert.equal(followShift(true, true, mouse(false, 105), 100).held, false)
   assert.equal(followShift(true, true, mouse(false)).held, false)
   assert.equal(followShift(true, false, key('KeyW', false)).held, false)
   // Letting go of one Shift says whether the other is still down. A press counts by itself.
   assert.equal(followShift(true, true, { ...key('ShiftRight', true), type: 'keyup' }).held, true)
   assert.equal(followShift(true, true, { ...key('ShiftLeft', false), type: 'keyup' }).held, false)
   assert.equal(followShift(false, true, { ...key('ShiftLeft', true), type: 'keydown' }).held, false)
+  // Default identity controls (as in Planet B's game.json) are not remaps; actual rebinds are.
+  assert.equal(isModifierRemapped({}, 'ShiftLeft', 'ShiftRight'), false)
+  assert.equal(isModifierRemapped({ KeyW: 'KeyW', ShiftLeft: 'ShiftLeft' }, 'ShiftLeft', 'ShiftRight'), false)
+  assert.equal(isModifierRemapped({ ShiftLeft: '', KeyQ: 'ShiftLeft' }, 'ShiftLeft', 'ShiftRight'), true)
+  assert.equal(isModifierRemapped({ ShiftLeft: 'Space', Space: 'ShiftLeft' }, 'ShiftLeft', 'ShiftRight'), true)
+  assert.equal(isModifierRemapped({ ShiftLeft: '', ShiftRight: 'ShiftLeft' }, 'ShiftLeft', 'ShiftRight'), true)
 })

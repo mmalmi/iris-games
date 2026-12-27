@@ -527,6 +527,17 @@ final class PlayerView: NSView {
       reportPointerState()
     }
   }
+  private func syncModifiers(_ flags: NSEvent.ModifierFlags) {
+    for (flag, bit) in [(NSEvent.ModifierFlags.shift, 5), (.control, 6)] {
+      let mask = UInt64(1) << bit
+      if flags.contains(flag) {
+        pressed |= mask & ~held
+        held |= mask
+      } else {
+        held &= ~mask
+      }
+    }
+  }
   override func keyDown(with e: NSEvent) {
     guard playing, !e.isARepeat else { return }
     if e.keyCode == 103 {
@@ -552,6 +563,7 @@ final class PlayerView: NSView {
       onChat?()
       return
     }
+    syncModifiers(e.modifierFlags)
     if let n = physicalKeys[e.keyCode] {
       pressed |= 1 << n
       held |= 1 << n
@@ -560,23 +572,17 @@ final class PlayerView: NSView {
   override func keyUp(with e: NSEvent) {
     if e.keyCode == 9 { onPtt?(false) }
     if let n = physicalKeys[e.keyCode] { held &= ~(1 << n) }
+    if playing { syncModifiers(e.modifierFlags) }
   }
   override func flagsChanged(with e: NSEvent) {
     guard playing else { return }
     // AppKit sends both Caps Lock toggles as modifier changes.
     if e.keyCode == 57 { pressed |= 1 << 55 }
-    for (flag, bit) in [(NSEvent.ModifierFlags.shift, 5), (.control, 6)] {
-      let mask = UInt64(1) << bit
-      if e.modifierFlags.contains(flag) {
-        pressed |= mask & ~held
-        held |= mask
-      } else {
-        held &= ~mask
-      }
-    }
+    syncModifiers(e.modifierFlags)
   }
   override func mouseDown(with e: NSEvent) {
     guard playing, game != nil else { return }
+    syncModifiers(e.modifierFlags)
     window?.makeFirstResponder(self)
     if wantsPointerLock && !captured && window?.isKeyWindow == true {
       if CGAssociateMouseAndMouseCursorPosition(0) == .success {
@@ -611,6 +617,7 @@ final class PlayerView: NSView {
   override func rightMouseDragged(with e: NSEvent) { move(e) }
   private func move(_ e: NSEvent) {
     guard playing else { return }
+    syncModifiers(e.modifierFlags)
     point = convert(e.locationInWindow, from: nil)
     if captured || buttons != 0 {
       dx += Float(e.deltaX)
@@ -675,6 +682,7 @@ final class PlayerView: NSView {
     let mpFlag: UInt32 = game.manifest.multiplayer ? 16 : 0
     let skipRenderFlag: UInt32 = visible ? 0 : 256
     if active {
+      syncModifiers(NSEvent.modifierFlags)
       inputWords[3] = 4 | (captured ? 1 : 0) | mpFlag | 32
       let keys = held | pad.keys
       let edges = pressed | (pad.keys & ~previousPad)

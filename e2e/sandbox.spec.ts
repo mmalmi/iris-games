@@ -290,7 +290,11 @@ async function setupHapsSandbox(
   const manifest = {
     engine: 'wasm-v1',
     title: 'Sandbox Cube',
-    controls: [{ action: 'Move up', key: 'KeyW' }, { action: 'Move down', key: 'KeyS' }],
+    controls: [
+      { action: 'Move up', key: 'KeyW' },
+      { action: 'Move down', key: 'KeyS' },
+      { action: 'Sprint', key: 'ShiftLeft' },
+    ],
     objective: 'Zero-import WASM multiplayer check.',
     multiplayer: true,
     pointerLock: true,
@@ -3102,6 +3106,13 @@ test('dropped Shift or Control keyup self-heals on next input without affecting 
     window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ShiftRight', key: 'Shift', shiftKey: true }))
   })
   await page.mouse.move(300, 240)
+  await expect.poll(held).toEqual({ w: true, shift: true })
+  // An unlocked Shift+mousedown/mousemove must not poison a different mouse channel that omits shiftKey.
+  await page.evaluate(() => {
+    const c = document.querySelector('canvas[data-sandbox]')!
+    c.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 300, clientY: 240, shiftKey: true, bubbles: true }))
+  })
+  await page.mouse.move(310, 245)
   await expect.poll(held).toEqual({ w: true, shift: true })
   await page.keyboard.up('ShiftRight')
   await page.keyboard.up('ShiftLeft')

@@ -232,6 +232,7 @@
     supportsKeyboardLock,
     syncEscapeKeyboardLock,
     followShift,
+    isModifierRemapped,
   } from './escape'
   import { GamepadPoller } from './gamepad'
 
@@ -1811,6 +1812,7 @@
   function syncPauseSideEffects(active: boolean, refocus = true) {
     if (active) {
       keysLo = keysHi = pressedLo = pressedHi = mouseHeld = mousePressed = 0
+      shiftDownAt = -Infinity
       mouseDx = mouseDy = wheelY = 0
       gestures.reset()
       gestureDrag = false
@@ -4042,29 +4044,38 @@
     return false
   }
 
-  function modifierRemapped(left: string, right: string) {
-    if (keyOverrides[left] || keyOverrides[right]) return true
-    for (const target of Object.values(keyOverrides)) {
-      if (target === left || target === right) return true
-    }
-    return false
+  let shiftTellsMask = 0
+  let shiftDownAt = -Infinity
+  function shiftChannelBit(e: KeyboardEvent | MouseEvent) {
+    if ('code' in e) return 0
+    return 1 << ((e.type === 'mousedown' ? 2 : 0) + (pointerLocked ? 1 : 0))
   }
 
-  let mouseTellsShift = false
   function reconcileModifiers(e: KeyboardEvent | MouseEvent) {
     const code = 'code' in e ? e.code : ''
-    if (!modifierRemapped('ShiftLeft', 'ShiftRight')) {
+    if (!isModifierRemapped(keyOverrides, 'ShiftLeft', 'ShiftRight')) {
       const bit = 1 << KEY_LO.ShiftLeft
-      const next = followShift((keysLo & bit) !== 0, mouseTellsShift, e)
-      mouseTellsShift = next.mouseTells
-      if (next.held) keysLo |= bit
-      else keysLo &= ~bit
+      const ch = shiftChannelBit(e)
+      const next = followShift((keysLo & bit) !== 0, (shiftTellsMask & ch) !== 0, e, shiftDownAt)
+      if (next.mouseTells && ch) shiftTellsMask |= ch
+      if (next.held) {
+        if (!(keysLo & bit) && e.type !== 'keyup') pressedLo |= bit
+        keysLo |= bit
+        if (e.shiftKey && typeof e.timeStamp === 'number') {
+          shiftDownAt = Math.max(shiftDownAt, e.timeStamp)
+        }
+      } else {
+        keysLo &= ~bit
+        if (code === 'ShiftLeft' || code === 'ShiftRight' || e.type !== 'mousemove') {
+          shiftDownAt = -Infinity
+        }
+      }
     }
     if (
       !e.ctrlKey &&
       code !== 'ControlLeft' &&
       code !== 'ControlRight' &&
-      !modifierRemapped('ControlLeft', 'ControlRight')
+      !isModifierRemapped(keyOverrides, 'ControlLeft', 'ControlRight')
     ) {
       keysLo &= ~(1 << KEY_LO.ControlLeft)
     }
@@ -4072,7 +4083,6 @@
 
   function onKeyDown(e: KeyboardEvent) {
     if (minimized || pickResolve || uploadResolve) return
-    reconcileModifiers(e)
     voiceEngine?.unlock()
     if (e.code === 'CapsLock') {
       if (e.repeat) return
@@ -4224,12 +4234,16 @@
       social.show('chat')
       return
     }
+    reconcileModifiers(e)
     audio?.unlock()
     if (voiceEngine) voiceEngine.unlock()
     else if (inMultiplayer && voiceListen && !voiceEngineLoading) {
       void ensureSessionVoice().then((e) => e?.unlock())
     }
     if (setKey(e.code, true)) {
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+        shiftDownAt = Math.max(shiftDownAt, e.timeStamp)
+      }
       // Some keyboards send only one event per toggle. Let the game see
       // that press for one step even if Caps Lock is bound to another action.
       if (e.code === 'CapsLock') releaseCapsLock = true
@@ -5179,6 +5193,7 @@
     const onBlur = () => {
       windowFocused = false
       keysLo = keysHi = pressedLo = pressedHi = mouseHeld = mousePressed = 0
+      shiftDownAt = -Infinity
       mouseDx = mouseDy = wheelY = 0
       gestures.reset()
       gestureDrag = false
