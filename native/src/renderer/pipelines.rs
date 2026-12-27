@@ -6,6 +6,7 @@ pub(super) struct Pipelines {
     pub meshes: Vec<RenderPipeline>,
     pub text: RenderPipeline,
     pub hud: RenderPipeline,
+    pub hud_indexed: RenderPipeline,
 }
 
 const MESH: VertexBufferLayout<'static> = VertexBufferLayout {
@@ -56,7 +57,11 @@ impl Pipelines {
                     module: &module,
                     entry_point: Some(&format!(
                         "{}_vertex",
-                        if name == "text" { "hud" } else { name }
+                        if name == "text" || name == "hud_indexed" {
+                            "hud"
+                        } else {
+                            name
+                        }
                     )),
                     compilation_options: Default::default(),
                     buffers,
@@ -105,6 +110,7 @@ impl Pipelines {
                 .collect(),
             text: build("text", &[QUAD], TriangleStrip, false, false, true),
             hud: build("hud", &[QUAD], TriangleStrip, false, false, true),
+            hud_indexed: build("hud_indexed", &[QUAD], TriangleStrip, false, false, true),
         }
     }
 }

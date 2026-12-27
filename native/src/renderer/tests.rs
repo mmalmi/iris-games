@@ -62,6 +62,16 @@ fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
         flags: 7,
         rgba: [0, 0, 255, 255].repeat(4),
     });
+    let mut indexed_data = vec![0u8; 1024 + 4];
+    indexed_data[7 * 4..7 * 4 + 4].copy_from_slice(&[255, 0, 255, 255]); // palette[7] = magenta
+    indexed_data[1024..1028].copy_from_slice(&[7, 7, 7, 7]);
+    frame.textures.push(Texture {
+        id: 2,
+        width: 2,
+        height: 2,
+        flags: 9, // TEX_NEAREST | TEX_INDEXED
+        rgba: indexed_data,
+    });
     frame.hud.push(Hud::Rect {
         xywh: [0., 0., 6., 6.],
         color: 0xffffff00,
@@ -69,6 +79,12 @@ fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
     frame.hud.push(Hud::Sprite {
         xywh: [58., 0., 6., 6.],
         texture: 1,
+        uv: [0., 0., 1., 1.],
+        color: u32::MAX,
+    });
+    frame.hud.push(Hud::Sprite {
+        xywh: [58., 58., 6., 6.],
+        texture: 2,
         uv: [0., 0., 1., 1.],
         color: u32::MAX,
     });
@@ -150,6 +166,7 @@ fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
     let pixel = |x: usize, y: usize| pixels[y * 256 + x * 4..y * 256 + x * 4 + 4].to_vec();
     assert_eq!(pixel(1, 1), [0, 255, 255, 255]);
     assert_eq!(pixel(60, 1), [0, 0, 255, 255]);
+    assert_eq!(pixel(60, 60), [255, 0, 255, 255]);
     assert_eq!(pixel(32, 32), [0, 255, 0, 255]);
     assert_eq!(pixel(32, 0), [255, 0, 0, 255]);
     assert!((48..64).any(|y| (0..24).any(|x| pixel(x, y)[1] > 128)));
@@ -232,11 +249,18 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lamp_cull: false,
         cutout_solid: false,
     }));
-    assert!(graphics.studio.is_some(), "native Studio should compile valid WGSL on Metal");
+    assert!(
+        graphics.studio.is_some(),
+        "native Studio should compile valid WGSL on Metal"
+    );
 
     let target = graphics.device.create_texture(&gpu::TextureDescriptor {
         label: None,
-        size: gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        size: gpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: gpu::TextureDimension::D2,
@@ -260,17 +284,47 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     }
     let mut vertices = Vec::new();
     for (x, y) in [(-1.0f32, -1.0f32), (3.0, -1.0), (-1.0, 3.0)] {
-        vertices.extend_from_slice(bytemuck::bytes_of(&[x.to_bits(), y.to_bits(), 0.5f32.to_bits(), 0, 0, 0, 0, 0, u32::MAX]));
+        vertices.extend_from_slice(bytemuck::bytes_of(&[
+            x.to_bits(),
+            y.to_bits(),
+            0.5f32.to_bits(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            u32::MAX,
+        ]));
     }
-    frame.meshes.push(Mesh::Upload { id: 1, texture: 0, flags: 0, vertices, indices: vec![] });
+    frame.meshes.push(Mesh::Upload {
+        id: 1,
+        texture: 0,
+        flags: 0,
+        vertices,
+        indices: vec![],
+    });
     frame.draws.push(draw);
     // Clipped red HUD rect: clip [0, 0, 16, 16] clips a 32x32 red rect so (8,8) is red and (24,24) stays cyan!
-    frame.hud.push(Hud::Clip { xywh: [0., 0., 16., 16.] });
-    frame.hud.push(Hud::Rect { xywh: [0., 0., 32., 32.], color: 0xff0000ff });
-    frame.hud.push(Hud::Clip { xywh: [0., 0., 0., 0.] });
+    frame.hud.push(Hud::Clip {
+        xywh: [0., 0., 16., 16.],
+    });
+    frame.hud.push(Hud::Rect {
+        xywh: [0., 0., 32., 32.],
+        color: 0xff0000ff,
+    });
+    frame.hud.push(Hud::Clip {
+        xywh: [0., 0., 0., 0.],
+    });
 
     graphics.upload(&frame)?;
-    graphics.draw(&frame, &target.create_view(&Default::default()), None, [64, 64], [64., 64.], 1.)?;
+    graphics.draw(
+        &frame,
+        &target.create_view(&Default::default()),
+        None,
+        [64, 64],
+        [64., 64.],
+        1.,
+    )?;
 
     let device = &graphics.device;
     let buffer = device.create_buffer(&gpu::BufferDescriptor {
@@ -284,7 +338,10 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         target.as_image_copy(),
         gpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: gpu::TexelCopyBufferLayout { bytes_per_row: Some(256), ..Default::default() },
+            layout: gpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(256),
+                ..Default::default()
+            },
         },
         target.size(),
     );
@@ -293,9 +350,21 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     device.poll(gpu::PollType::Wait)?;
     let pixels = buffer.slice(..).get_mapped_range();
     let pixel = |x: usize, y: usize| pixels[y * 256 + x * 4..y * 256 + x * 4 + 4].to_vec();
-    assert_eq!(pixel(8, 8), [255, 0, 0, 255], "inside HUD_CLIP should be red");
-    assert_eq!(pixel(24, 24), [0, 255, 255, 255], "outside HUD_CLIP should show Studio cyan");
-    assert_eq!(pixel(48, 48), [0, 255, 255, 255], "Studio custom WGSL rendered to target");
+    assert_eq!(
+        pixel(8, 8),
+        [255, 0, 0, 255],
+        "inside HUD_CLIP should be red"
+    );
+    assert_eq!(
+        pixel(24, 24),
+        [0, 255, 255, 255],
+        "outside HUD_CLIP should show Studio cyan"
+    );
+    assert_eq!(
+        pixel(48, 48),
+        [0, 255, 255, 255],
+        "Studio custom WGSL rendered to target"
+    );
     Ok(())
 }
 
@@ -403,7 +472,11 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 
     let target = graphics.device.create_texture(&gpu::TextureDescriptor {
         label: None,
-        size: gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        size: gpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: gpu::TextureDimension::D2,
@@ -425,7 +498,10 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
             target.as_image_copy(),
             gpu::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: gpu::TexelCopyBufferLayout { bytes_per_row: Some(256), ..Default::default() },
+                layout: gpu::TexelCopyBufferLayout {
+                    bytes_per_row: Some(256),
+                    ..Default::default()
+                },
             },
             target.size(),
         );
@@ -482,11 +558,24 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     for i in [0, 5, 10, 15] {
         draw[i + 4] = 1f32.to_bits();
     }
-    frame.meshes.push(Mesh::Upload { id: 1, texture: 0, flags: 0, vertices, indices: vec![] });
+    frame.meshes.push(Mesh::Upload {
+        id: 1,
+        texture: 0,
+        flags: 0,
+        vertices,
+        indices: vec![],
+    });
     frame.draws.push(draw);
 
     graphics.upload(&frame)?;
-    graphics.draw(&frame, &target.create_view(&Default::default()), None, [64, 64], [64., 64.], 1.)?;
+    graphics.draw(
+        &frame,
+        &target.create_view(&Default::default()),
+        None,
+        [64, 64],
+        [64., 64.],
+        1.,
+    )?;
 
     let px0 = read_pixels(&graphics)?;
     fn at(buf: &[u8], x: usize, y: usize) -> &[u8] {
@@ -494,22 +583,46 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     }
     // Left half (16, 32): radiance mip 2 has both light0 (R=255) + light1 (G=255), postTint B≈128.
     let p_left = at(&px0, 16, 32);
-    assert!(p_left[0] > 200 && p_left[1] > 200, "lights 0+1 should appear in radiance mip: {p_left:?}");
-    assert!((110..=145).contains(&p_left[2]), "postScene uniform binding 3 should tint blue: {p_left:?}");
+    assert!(
+        p_left[0] > 200 && p_left[1] > 200,
+        "lights 0+1 should appear in radiance mip: {p_left:?}"
+    );
+    assert!(
+        (110..=145).contains(&p_left[2]),
+        "postScene uniform binding 3 should tint blue: {p_left:?}"
+    );
     // Right half covered by quad (40, 32): gbuf written by fragment = (0.25, 0.75, 0.5) ≈ (64, 191, 128).
     let p_gb = at(&px0, 40, 32);
-    assert!((55..=75).contains(&p_gb[0]) && (180..=205).contains(&p_gb[1]) && (118..=138).contains(&p_gb[2]), "gbuf MRT write: {p_gb:?}");
+    assert!(
+        (55..=75).contains(&p_gb[0])
+            && (180..=205).contains(&p_gb[1])
+            && (118..=138).contains(&p_gb[2]),
+        "gbuf MRT write: {p_gb:?}"
+    );
     // Right edge uncovered by quad (60, 32): gbuf cleared to (0.5, 0.5, 1.0, 0.0) ≈ (128, 128, 255).
     let p_clear = at(&px0, 60, 32);
-    assert!((118..=138).contains(&p_clear[0]) && (118..=138).contains(&p_clear[1]) && p_clear[2] > 245, "gbuf clear value: {p_clear:?}");
+    assert!(
+        (118..=138).contains(&p_clear[0]) && (118..=138).contains(&p_clear[1]) && p_clear[2] > 245,
+        "gbuf clear value: {p_clear:?}"
+    );
 
     // Frame 1: shorten lights tail to only light 0 (32 B past 4096) — light 1 (green) MUST be zero-padded!
     frame.meshes.clear();
     frame.uniforms.truncate(4096 + 32);
-    graphics.draw(&frame, &target.create_view(&Default::default()), None, [64, 64], [64., 64.], 1.)?;
+    graphics.draw(
+        &frame,
+        &target.create_view(&Default::default()),
+        None,
+        [64, 64],
+        [64., 64.],
+        1.,
+    )?;
     let px1 = read_pixels(&graphics)?;
     let p_left1 = at(&px1, 16, 32);
-    assert!(p_left1[0] > 200 && p_left1[1] < 10, "stale light 1 must be zero-padded: {p_left1:?}");
+    assert!(
+        p_left1[0] > 200 && p_left1[1] < 10,
+        "stale light 1 must be zero-padded: {p_left1:?}"
+    );
 
     // Verify sparse lens layouts compile cleanly on Metal: post_scene-only and gbuffer-only.
     let lens_post_only = r#"
@@ -552,11 +665,27 @@ struct F { @builtin(position) clip: vec4f }
     graphics.set_shaders(Some(&GameShaders {
         world: world_simple.into(),
         lens: lens_post_only.into(),
-        reflection: false, local_shadow: false, cutout_shadow: false,
-        field: false, skinning: false, aux_texture: false,
-        gbuffer: false, post_scene: true, lights: false, lamp_shadow: false, uniform_bytes: DEFAULT_GPU_UNIFORMS, lights_bytes: DEFAULT_GPU_LIGHTS, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: false,
+        post_scene: true,
+        lights: false,
+        lamp_shadow: false,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
     }));
-    assert!(graphics.studio.is_some(), "post_scene-only Studio should compile on Metal");
+    assert!(
+        graphics.studio.is_some(),
+        "post_scene-only Studio should compile on Metal"
+    );
 
     let lens_gbuf_only = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -602,11 +731,27 @@ struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
     graphics.set_shaders(Some(&GameShaders {
         world: world_gbuf_only.into(),
         lens: lens_gbuf_only.into(),
-        reflection: false, local_shadow: false, cutout_shadow: false,
-        field: false, skinning: false, aux_texture: false,
-        gbuffer: true, post_scene: false, lights: false, lamp_shadow: false, uniform_bytes: DEFAULT_GPU_UNIFORMS, lights_bytes: DEFAULT_GPU_LIGHTS, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: true,
+        post_scene: false,
+        lights: false,
+        lamp_shadow: false,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
     }));
-    assert!(graphics.studio.is_some(), "gbuffer-only Studio should compile on Metal");
+    assert!(
+        graphics.studio.is_some(),
+        "gbuffer-only Studio should compile on Metal"
+    );
 
     // Verify lamp_shadow (@binding(9)) + temporal (resolve ping-pong + 24-bit depth + Temporal uniform) on Metal.
     let world_temp = r#"
@@ -674,12 +819,27 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     graphics.set_shaders(Some(&GameShaders {
         world: world_temp.into(),
         lens: lens_temp.into(),
-        reflection: false, local_shadow: false, cutout_shadow: false,
-        field: false, skinning: false, aux_texture: false,
-        gbuffer: true, post_scene: true, lights: false,
-        lamp_shadow: true, uniform_bytes: DEFAULT_GPU_UNIFORMS, lights_bytes: DEFAULT_GPU_LIGHTS, temporal: true, gi_half: false, lamp_cull: false, cutout_solid: false,
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: true,
+        post_scene: true,
+        lights: false,
+        lamp_shadow: true,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: true,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
     }));
-    assert!(graphics.studio.is_some(), "lamp_shadow + temporal Studio should compile on Metal");
+    assert!(
+        graphics.studio.is_some(),
+        "lamp_shadow + temporal Studio should compile on Metal"
+    );
 
     // Verify gi_half (@binding(9) half-res GI into resolve) + lamp_cull + cutout_solid compiles on Metal.
     let world_cutout = format!(
@@ -687,17 +847,35 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     );
     let lens_gi_half = format!(
         "{}\n@group(0) @binding(9) var gi_tex: texture_2d<f32>;\n@fragment fn gi(o: Out) -> @location(0) vec4f {{ return textureSampleLevel(src, smp, o.uv, 0.0) + textureSampleLevel(history, smp, o.uv, 0.0) * 0.0 + textureSampleLevel(gbuf, smp, o.uv, 0.0) * 0.0 + textureSampleLevel(radiance, smp, o.uv, 0.0) * 0.0 + vec4f(textureLoad(depth_tex, vec2i(o.p.xy), 0) * 0.0 + g.eye.x * 0.0 + temporal.info.x * 0.0); }}\n",
-        lens_temp.replace("return mix(cur, prev, w)", "return mix(cur, prev, w) + textureSampleLevel(gi_tex, smp, o.uv, 0.0) * 0.0")
+        lens_temp.replace(
+            "return mix(cur, prev, w)",
+            "return mix(cur, prev, w) + textureSampleLevel(gi_tex, smp, o.uv, 0.0) * 0.0"
+        )
     );
     graphics.set_shaders(Some(&GameShaders {
         world: world_cutout,
         lens: lens_gi_half,
-        reflection: false, local_shadow: false, cutout_shadow: false,
-        field: false, skinning: false, aux_texture: false,
-        gbuffer: true, post_scene: true, lights: false,
-        lamp_shadow: true, uniform_bytes: DEFAULT_GPU_UNIFORMS, lights_bytes: DEFAULT_GPU_LIGHTS, temporal: true, gi_half: true, lamp_cull: true, cutout_solid: true,
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: true,
+        post_scene: true,
+        lights: false,
+        lamp_shadow: true,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: true,
+        gi_half: true,
+        lamp_cull: true,
+        cutout_solid: true,
     }));
-    assert!(graphics.studio.is_some(), "gi_half + lamp_cull + cutout_solid Studio should compile on Metal");
+    assert!(
+        graphics.studio.is_some(),
+        "gi_half + lamp_cull + cutout_solid Studio should compile on Metal"
+    );
 
     // Verify opt-in 64 KiB game uniforms + 4 KiB lights: uniform read at offset 65440 + lights at 65456 + palette at 69552.
     let world_8k = r#"
@@ -749,20 +927,48 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     graphics.set_shaders(Some(&GameShaders {
         world: world_8k.into(),
         lens: lens_8k.into(),
-        reflection: false, local_shadow: false, cutout_shadow: false,
-        field: false, skinning: true, aux_texture: false,
-        gbuffer: false, post_scene: false, lights: true,
-        lamp_shadow: false, uniform_bytes: MAX_GPU_UNIFORMS, lights_bytes: wide_lights, temporal: false, gi_half: false, lamp_cull: false, cutout_solid: false,
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: true,
+        aux_texture: false,
+        gbuffer: false,
+        post_scene: false,
+        lights: true,
+        lamp_shadow: false,
+        uniform_bytes: MAX_GPU_UNIFORMS,
+        lights_bytes: wide_lights,
+        temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
     }));
-    assert!(graphics.studio.is_some(), "64 KiB uniformBytes + 4 KiB lightsBytes Studio should compile on Metal");
+    assert!(
+        graphics.studio.is_some(),
+        "64 KiB uniformBytes + 4 KiB lightsBytes Studio should compile on Metal"
+    );
     let mut u8k = vec![0u8; MAX_GPU_UNIFORMS + wide_lights + 64];
-    u8k[MAX_GPU_UNIFORMS - 16..MAX_GPU_UNIFORMS].copy_from_slice(bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 1.0]));
-    u8k[MAX_GPU_UNIFORMS + wide_lights - 16..MAX_GPU_UNIFORMS + wide_lights].copy_from_slice(bytemuck::cast_slice(&[0.0f32, 1.0, 0.0, 1.0]));
-    u8k[MAX_GPU_UNIFORMS + wide_lights..MAX_GPU_UNIFORMS + wide_lights + 64].copy_from_slice(bytemuck::cast_slice(&id_mat));
+    u8k[MAX_GPU_UNIFORMS - 16..MAX_GPU_UNIFORMS]
+        .copy_from_slice(bytemuck::cast_slice(&[1.0f32, 0.0, 0.0, 1.0]));
+    u8k[MAX_GPU_UNIFORMS + wide_lights - 16..MAX_GPU_UNIFORMS + wide_lights]
+        .copy_from_slice(bytemuck::cast_slice(&[0.0f32, 1.0, 0.0, 1.0]));
+    u8k[MAX_GPU_UNIFORMS + wide_lights..MAX_GPU_UNIFORMS + wide_lights + 64]
+        .copy_from_slice(bytemuck::cast_slice(&id_mat));
     frame.uniforms = u8k;
-    graphics.draw(&frame, &target.create_view(&Default::default()), None, [64, 64], [64., 64.], 1.)?;
+    graphics.draw(
+        &frame,
+        &target.create_view(&Default::default()),
+        None,
+        [64, 64],
+        [64., 64.],
+        1.,
+    )?;
     let px8k = read_pixels(&graphics)?;
     let p8k = at(&px8k, 16, 32);
-    assert!(p8k[0] > 230 && p8k[1] > 230 && (110..=145).contains(&p8k[2]), "64 KiB tail uniform + lights@65456 + palette@69552: {p8k:?}");
+    assert!(
+        p8k[0] > 230 && p8k[1] > 230 && (110..=145).contains(&p8k[2]),
+        "64 KiB tail uniform + lights@65456 + palette@69552: {p8k:?}"
+    );
     Ok(())
 }

@@ -87,7 +87,14 @@ impl GamePermissions {
     }
 }
 
-fn push_io_response(out: &mut Vec<u8>, cap: usize, req_id: u32, status: u16, op: u16, payload: &[u8]) {
+fn push_io_response(
+    out: &mut Vec<u8>,
+    cap: usize,
+    req_id: u32,
+    status: u16,
+    op: u16,
+    payload: &[u8],
+) {
     let total = (12 + payload.len()).next_multiple_of(4);
     if out.len() + total > cap {
         return;
@@ -107,7 +114,14 @@ fn settings_request(path: &Path, op: u16, flags: &[u8], payload: &[u8]) -> (u16,
     }
     if !read {
         let written = Player::write_save_file(path, payload).is_ok();
-        return (if written { IO_STATUS_OK } else { IO_STATUS_ERROR }, Vec::new());
+        return (
+            if written {
+                IO_STATUS_OK
+            } else {
+                IO_STATUS_ERROR
+            },
+            Vec::new(),
+        );
     }
     match Player::read_save_file(path) {
         Ok(Some(kept)) if kept.len() <= MAX_GAME_SETTINGS => (IO_STATUS_OK, kept),
@@ -257,7 +271,12 @@ impl Player {
     pub fn new(package: Package, saves: &Path, mode: &str) -> Result<Self> {
         Self::new_with(package, saves, mode, JoinOptions::default())
     }
-    pub fn new_with(package: Package, saves: &Path, mode: &str, mut join: JoinOptions) -> Result<Self> {
+    pub fn new_with(
+        package: Package,
+        saves: &Path,
+        mode: &str,
+        mut join: JoinOptions,
+    ) -> Result<Self> {
         let host_config = join.host_config.take();
         let mut seed = rand::random();
         let shaders = crate::runtime::lighting::game_shaders(package.source());
@@ -280,8 +299,7 @@ impl Player {
         } else if mode.is_empty() {
             if multiplayer
                 && net_mode == "host"
-                && let Some(saved) =
-                    host_session::load(saves, &package_id, host_session::now_ms())
+                && let Some(saved) = host_session::load(saves, &package_id, host_session::now_ms())
                 && let Some(access) = saved.parsed_access()
                 && (!access.requires_auth() || join.keys.is_some())
                 && let Some(lease) = HostLease::try_acquire(saves, &package_id)
@@ -304,9 +322,7 @@ impl Player {
                     package.library_root.as_deref(),
                     &package_id,
                 )?;
-                if let Some(rec) =
-                    build_host_record(&session, access, resumed_max, seed, link)
-                {
+                if let Some(rec) = build_host_record(&session, access, resumed_max, seed, link) {
                     let _ = host_session::save(saves, &package_id, &rec);
                     host_record = Some(rec);
                 }
@@ -364,7 +380,9 @@ impl Player {
                         title: info.title.clone(),
                         game_link: link.clone(),
                         keys: join.keys,
-                        resume: saved.as_ref().and_then(StoredHostSession::to_resume_credentials),
+                        resume: saved
+                            .as_ref()
+                            .and_then(StoredHostSession::to_resume_credentials),
                         preserve_on_drop: lease.is_some(),
                         voice_enabled: join.voice_enabled,
                     },
@@ -570,13 +588,18 @@ impl Player {
         let source = package.source();
         let (assets, textures) = package.assets()?;
         self.pending = textures;
-        self.engine = Some(Runtime::with_memory_limit(
+        let cache_dir = self
+            .saves_dir
+            .parent()
+            .map(|root| root.join("Cache").join("wasm"));
+        self.engine = Some(Runtime::with_memory_limit_and_cache(
             source,
             seed,
             &assets,
             save.as_deref(),
             role,
             package.manifest.memory_mib,
+            cache_dir.as_deref(),
         )?);
         // The guest owns the loaded packs now. Keep only lazy assets and the running instance.
         self.lazy_assets = self.package.take().unwrap().into_lazy_assets();
@@ -648,6 +671,7 @@ impl Player {
                 bytes.as_deref(),
             )?;
         }
+        let mut pending_local_images: Vec<(u32, u16, u32, std::ops::Range<usize>)> = Vec::new();
         let mut off = 0;
         while off + 12 <= io_out.len() {
             let req_id = u32::from_le_bytes(io_out[off..off + 4].try_into().unwrap());
@@ -662,12 +686,22 @@ impl Player {
             let storage_path = self.saves_dir.join("extra").join(&self.package_id);
             let permitted = match op {
                 IO_OP_STORAGE_READ | IO_OP_RESOLVE => self.permissions.storage_read,
-                IO_OP_STORAGE_WRITE | IO_OP_RETAIN | IO_OP_RELEASE => self.permissions.storage_write,
+                IO_OP_STORAGE_WRITE | IO_OP_RETAIN | IO_OP_RELEASE => {
+                    self.permissions.storage_write
+                }
                 IO_OP_STATUS => self.permissions.storage_read || self.permissions.storage_write,
                 _ => false,
             };
-            if permitted && self.storage_write_sink.is_none()
-                && self.retained.load(&storage_path, &mut self.extra_storage, &mut self.extra_storage_bytes).is_err()
+            if permitted
+                && self.storage_write_sink.is_none()
+                && self
+                    .retained
+                    .load(
+                        &storage_path,
+                        &mut self.extra_storage,
+                        &mut self.extra_storage_bytes,
+                    )
+                    .is_err()
             {
                 push_io_response(&mut responses, cap, req_id, IO_STATUS_ERROR, op, &[]);
                 continue;
@@ -683,26 +717,30 @@ impl Player {
                     push_io_response(&mut responses, cap, req_id, IO_STATUS_DENIED, op, &[]);
                 }
                 IO_OP_NOSTR_PROFILES => {
-                    let (status, data) = if flags != [0, 0] || !(32..=512).contains(&len) || len % 32 != 0 {
-                        (IO_STATUS_INVALID, Vec::new())
-                    } else if !self.social_graph_enabled {
-                        (IO_STATUS_DENIED, Vec::new())
-                    } else if let Some(snapshot) = &self.social_graph {
-                        let keys: Vec<_> = payload.chunks_exact(32)
-                            .map(|k| PublicKey::from_byte_array(k.try_into().unwrap())).collect();
-                        if keys.iter().all(|k| snapshot.members.contains(k)) {
-                            let bytes = self.profiles.read(self.lazy_assets.root.as_deref(), &keys);
-                            if responses.len() + 12 + bytes.len().next_multiple_of(4) <= cap {
-                                (IO_STATUS_OK, bytes)
+                    let (status, data) =
+                        if flags != [0, 0] || !(32..=512).contains(&len) || len % 32 != 0 {
+                            (IO_STATUS_INVALID, Vec::new())
+                        } else if !self.social_graph_enabled {
+                            (IO_STATUS_DENIED, Vec::new())
+                        } else if let Some(snapshot) = &self.social_graph {
+                            let keys: Vec<_> = payload
+                                .chunks_exact(32)
+                                .map(|k| PublicKey::from_byte_array(k.try_into().unwrap()))
+                                .collect();
+                            if keys.iter().all(|k| snapshot.members.contains(k)) {
+                                let bytes =
+                                    self.profiles.read(self.lazy_assets.root.as_deref(), &keys);
+                                if responses.len() + 12 + bytes.len().next_multiple_of(4) <= cap {
+                                    (IO_STATUS_OK, bytes)
+                                } else {
+                                    (IO_STATUS_QUOTA, Vec::new())
+                                }
                             } else {
-                                (IO_STATUS_QUOTA, Vec::new())
+                                (IO_STATUS_NOT_FOUND, Vec::new())
                             }
                         } else {
                             (IO_STATUS_NOT_FOUND, Vec::new())
-                        }
-                    } else {
-                        (IO_STATUS_NOT_FOUND, Vec::new())
-                    };
+                        };
                     push_io_response(&mut responses, cap, req_id, status, op, &data);
                 }
                 IO_OP_SOCIAL_GRAPH => {
@@ -712,47 +750,51 @@ impl Player {
                     } else {
                         0
                     };
-                    let (status, data) = if !matches!(len, 0 | 4)
-                        || flags != [0, 0]
-                        || offset % PAGE != 0
-                    {
-                        (IO_STATUS_INVALID, &[][..])
-                    } else {
-                        self.social_graph_requested = true;
-                        if !self.social_graph_enabled {
-                            (IO_STATUS_DENIED, &[][..])
+                    let (status, data) =
+                        if !matches!(len, 0 | 4) || flags != [0, 0] || offset % PAGE != 0 {
+                            (IO_STATUS_INVALID, &[][..])
                         } else {
-                            if self.social_graph.is_none() {
-                                self.social_graph =
-                                    crate::social::game_social_snapshot(self.social_graph_account.as_deref());
-                            }
-                            match &self.social_graph {
-                                Some(snapshot) => {
-                                    let bytes = if len == 0 {
-                                        &snapshot.legacy
-                                    } else {
-                                        &snapshot.graph
-                                    };
-                                    let end = bytes.len().min(offset.saturating_add(PAGE));
-                                    if offset >= end {
-                                        (IO_STATUS_INVALID, &[][..])
-                                    } else if responses.len() + 12 + (end - offset).next_multiple_of(4)
-                                        > cap
-                                    {
-                                        (IO_STATUS_QUOTA, &[][..])
-                                    } else {
-                                        (IO_STATUS_OK, &bytes[offset..end])
-                                    }
+                            self.social_graph_requested = true;
+                            if !self.social_graph_enabled {
+                                (IO_STATUS_DENIED, &[][..])
+                            } else {
+                                if self.social_graph.is_none() {
+                                    self.social_graph = crate::social::game_social_snapshot(
+                                        self.social_graph_account.as_deref(),
+                                    );
                                 }
-                                None => (IO_STATUS_NOT_FOUND, &[][..]),
+                                match &self.social_graph {
+                                    Some(snapshot) => {
+                                        let bytes = if len == 0 {
+                                            &snapshot.legacy
+                                        } else {
+                                            &snapshot.graph
+                                        };
+                                        let end = bytes.len().min(offset.saturating_add(PAGE));
+                                        if offset >= end {
+                                            (IO_STATUS_INVALID, &[][..])
+                                        } else if responses.len()
+                                            + 12
+                                            + (end - offset).next_multiple_of(4)
+                                            > cap
+                                        {
+                                            (IO_STATUS_QUOTA, &[][..])
+                                        } else {
+                                            (IO_STATUS_OK, &bytes[offset..end])
+                                        }
+                                    }
+                                    None => (IO_STATUS_NOT_FOUND, &[][..]),
+                                }
                             }
-                        }
-                    };
+                        };
                     push_io_response(&mut responses, cap, req_id, status, op, data);
                 }
                 IO_OP_STATUS => {
                     let mut body = [0u8; 12];
-                    body[0..4].copy_from_slice(&(self.permissions.mask() | (u32::from(self.social_graph_enabled) << 3)).to_le_bytes());
+                    body[0..4].copy_from_slice(
+                        &(self.permissions.mask() | (u32::from(self.social_graph_enabled) << 3))
+                            .to_le_bytes(),
+                    );
                     let used_kib = self.extra_storage_bytes.div_ceil(1024) as u32;
                     body[4..8].copy_from_slice(&used_kib.to_le_bytes());
                     body[8..12].copy_from_slice(&DEFAULT_EXTRA_QUOTA_KIB.to_le_bytes());
@@ -798,17 +840,21 @@ impl Player {
                     let is_image = self.lazy_assets.images.contains(&slot);
                     match asset {
                         LazyAsset::Local(bytes) => {
-                            package_reply(
-                                engine,
-                                &mut self.pending,
-                                is_image,
-                                &mut responses,
-                                cap,
-                                req_id,
-                                op,
-                                slot,
-                                Some(&bytes[range]),
-                            )?;
+                            if op == IO_OP_PKG_LOAD && is_image {
+                                pending_local_images.push((req_id, op, slot, range));
+                            } else {
+                                package_reply(
+                                    engine,
+                                    &mut self.pending,
+                                    is_image,
+                                    &mut responses,
+                                    cap,
+                                    req_id,
+                                    op,
+                                    slot,
+                                    Some(&bytes[range]),
+                                )?;
+                            }
                         }
                         LazyAsset::Haps { cid, external, .. } => {
                             let request = lazy::Request {
@@ -837,11 +883,24 @@ impl Player {
                     let (status, hash) = if !permitted || self.storage_write_sink.is_some() {
                         (IO_STATUS_DENIED, None)
                     } else {
-                        self.retained.request(&storage_path, &mut self.extra_storage,
-                            &mut self.extra_storage_bytes, op, payload).unwrap_or((IO_STATUS_ERROR, None))
+                        self.retained
+                            .request(
+                                &storage_path,
+                                &mut self.extra_storage,
+                                &mut self.extra_storage_bytes,
+                                op,
+                                payload,
+                            )
+                            .unwrap_or((IO_STATUS_ERROR, None))
                     };
-                    push_io_response(&mut responses, cap, req_id, status, op,
-                        hash.as_ref().map_or(&[][..], |v| v.as_slice()));
+                    push_io_response(
+                        &mut responses,
+                        cap,
+                        req_id,
+                        status,
+                        op,
+                        hash.as_ref().map_or(&[][..], |v| v.as_slice()),
+                    );
                 }
                 IO_OP_STORAGE_READ => {
                     let is_u64 = payload.len() == 76 || payload.len() == 77;
@@ -858,13 +917,15 @@ impl Player {
                         let tail = payload.len() - 12;
                         (
                             u64::from_le_bytes(payload[tail..tail + 8].try_into().unwrap()),
-                            u32::from_le_bytes(payload[tail + 8..tail + 12].try_into().unwrap()) as usize,
+                            u32::from_le_bytes(payload[tail + 8..tail + 12].try_into().unwrap())
+                                as usize,
                         )
                     } else {
                         let tail = payload.len() - 8;
                         (
                             u32::from_le_bytes(payload[tail..tail + 4].try_into().unwrap()) as u64,
-                            u32::from_le_bytes(payload[tail + 4..tail + 8].try_into().unwrap()) as usize,
+                            u32::from_le_bytes(payload[tail + 4..tail + 8].try_into().unwrap())
+                                as usize,
                         )
                     };
                     if read_len == 0 || read_len > 240 * 1024 {
@@ -926,6 +987,86 @@ impl Player {
                 }
                 _ => {
                     push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
+                }
+            }
+        }
+        if pending_local_images.len() == 1 {
+            let (req_id, op, slot, range) = pending_local_images.pop().unwrap();
+            let bytes = match self.lazy_assets.slots.get(&slot) {
+                Some(LazyAsset::Local(data)) => Some(&data[range]),
+                _ => None,
+            };
+            package_reply(
+                engine,
+                &mut self.pending,
+                true,
+                &mut responses,
+                cap,
+                req_id,
+                op,
+                slot,
+                bytes,
+            )?;
+        } else if pending_local_images.len() > 1 {
+            let jobs: Vec<(u32, u16, u32, &[u8])> = pending_local_images
+                .iter()
+                .filter_map(
+                    |(req_id, op, slot, range)| match self.lazy_assets.slots.get(slot) {
+                        Some(LazyAsset::Local(data)) => {
+                            Some((*req_id, *op, *slot, &data[range.clone()]))
+                        }
+                        _ => None,
+                    },
+                )
+                .collect();
+            let workers = std::thread::available_parallelism()
+                .map_or(2, usize::from)
+                .clamp(2, 8)
+                .min(jobs.len());
+            let chunk_size = jobs.len().div_ceil(workers);
+            let decoded: Vec<(u32, u16, usize, Result<Texture>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = jobs
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|&(req_id, op, slot, data)| {
+                                    (
+                                        req_id,
+                                        op,
+                                        data.len(),
+                                        crate::package::decode_image(slot, data),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(jobs.len());
+                for handle in handles {
+                    if let Ok(part) = handle.join() {
+                        out.extend(part);
+                    }
+                }
+                out
+            });
+            for (req_id, op, raw_len, res) in decoded {
+                match res {
+                    Ok(tex) => {
+                        self.pending.push(tex);
+                        push_io_response(
+                            &mut responses,
+                            cap,
+                            req_id,
+                            IO_STATUS_OK,
+                            op,
+                            &(raw_len as u32).to_le_bytes(),
+                        );
+                    }
+                    Err(_) => {
+                        push_io_response(&mut responses, cap, req_id, IO_STATUS_ERROR, op, &[])
+                    }
                 }
             }
         }
@@ -1121,8 +1262,14 @@ mod tests {
         assert_eq!(ask(IO_OP_SETTINGS_READ, &[]).0, IO_STATUS_NOT_FOUND);
         assert_eq!(ask(IO_OP_SETTINGS_WRITE, &[1, 200, 0]).0, IO_STATUS_OK);
         assert_eq!(ask(IO_OP_SETTINGS_WRITE, &[]).0, IO_STATUS_INVALID);
-        assert_eq!(ask(IO_OP_SETTINGS_WRITE, &[0; MAX_GAME_SETTINGS + 1]).0, IO_STATUS_INVALID);
-        assert_eq!(ask(IO_OP_SETTINGS_READ, &[]), (IO_STATUS_OK, vec![1, 200, 0]));
+        assert_eq!(
+            ask(IO_OP_SETTINGS_WRITE, &[0; MAX_GAME_SETTINGS + 1]).0,
+            IO_STATUS_INVALID
+        );
+        assert_eq!(
+            ask(IO_OP_SETTINGS_READ, &[]),
+            (IO_STATUS_OK, vec![1, 200, 0])
+        );
         Ok(())
     }
 

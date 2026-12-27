@@ -1,6 +1,6 @@
 # Iris Games for desktop and Android
 
-This preview plays the same zero-import `wasm-v1` games as the browser and keeps route parsing, canonical share links, store social-graph filtering, and publisher-diversified ranking in sync with the web store (verified against `../tests/parity-vectors.json` in `cargo test` and `pnpm test`). The Rust player uses wasmi for game code and wgpu for drawing. It runs on its own without a web view, Drive daemon, account, or local HTTP server.
+This preview plays the same zero-import `wasm-v1` games as the browser and keeps route parsing, canonical share links, store social-graph filtering, and publisher-diversified ranking in sync with the web store (verified against `../tests/parity-vectors.json` in `cargo test` and `pnpm test`). The Rust player uses Wasmtime (Cranelift JIT with on-disk `.cwasm` caching and epoch interruption) for game code and wgpu for drawing. It runs on its own without a web view, Drive daemon, account, or local HTTP server.
 
 ## Downloads
 
@@ -110,4 +110,4 @@ Use the same window size and refresh rate across builds. Start the bundled game 
 
 The shared renderer uses a 2048 × 2048 single-channel glyph texture (4 MiB), batches compatible adjacent draws and allocates depth resources on demand. A solo game stops stepping when the desktop window loses focus or is hidden. Connected desktop games inhibit OS idle sleep and background throttling and continue stepping without rendering when minimized or occluded to serve peers. The web player limits docked solo previews to about 20 fps while keeping broadcasts, multiplayer and active gameplay at their normal cadence.
 
-The desktop, Android and web players accept [games up to 512 MiB](../docs/wasm-v1.md#files-and-limits), including packs up to 256 MiB each. Native players release the package buffers after starting the interpreter. Game authors can set `memoryMiB` between 1 and 512 in the manifest. The default is 128. This bounds WebAssembly linear memory. Graphics, networking, the interpreter and the operating system use additional memory.
+The desktop, Android and web players accept [games up to 512 MiB](../docs/wasm-v1.md#files-and-limits), including packs up to 256 MiB each. Native players release the package buffers after starting the runtime. Game authors can set `memoryMiB` between 1 and 512 in the manifest. The default is 128. This bounds WebAssembly linear memory. Graphics, networking, the WASM engine and the operating system use additional memory.

@@ -54,6 +54,7 @@
     type ListingAddress,
   } from './haps-address'
   import { searchAddress } from './search-address'
+  import { NATIVE_ANDROID_APP_URL, NATIVE_DESKTOP_APP_URL } from './site-links'
   import { isCreatePath } from './router'
   import {
     STORE_SORT_OPTIONS,
@@ -1335,6 +1336,26 @@
         {/each}
       </div>
     </section>
+    {#if browsing && !query.trim()}
+      <section class="native-banner" aria-label="Native app" data-testid="store-native-banner">
+        <div class="native-banner-copy">
+          <span class="native-banner-icon" aria-hidden="true"><Icon name="bolt" size={18} /></span>
+          <div>
+            <strong>Play much faster with the native app</strong>
+            <p>Higher frame rates, sharper graphics, instant repeat launches, background hosting, and offline LAN play.</p>
+          </div>
+        </div>
+        <div class="native-banner-actions">
+          <a class="primary" href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">
+            <Icon name="drop" size={15} />
+            Get desktop app
+          </a>
+          <a class="native-secondary" href={NATIVE_ANDROID_APP_URL} target="_blank" rel="noreferrer">
+            Android
+          </a>
+        </div>
+      </section>
+    {/if}
     {#if message}<p role="alert">{message}</p>{/if}
     </div>
     <input type="file" hidden webkitdirectory bind:this={picker} onchange={select} />
@@ -1404,6 +1425,80 @@
   }
   .view-loading {
     min-height: 60svh;
+  }
+  .native-banner {
+    margin: 28px 0 12px;
+    padding: 18px 22px;
+    border-radius: 20px;
+    background: linear-gradient(135deg, #1b1f38 0%, #141628 100%);
+    box-shadow: inset 0 0 0 1px #d5ff7830;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px 22px;
+    flex-wrap: wrap;
+  }
+  .native-banner-copy {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+  .native-banner-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    flex: none;
+    background: #d5ff781c;
+    color: var(--lime);
+    box-shadow: inset 0 0 0 1px #d5ff783d;
+  }
+  .native-banner-copy strong {
+    display: block;
+    font-size: 16px;
+    font-weight: 660;
+    color: #fff;
+    letter-spacing: -0.015em;
+  }
+  .native-banner-copy p {
+    margin: 4px 0 0;
+    font-size: 14px;
+    color: var(--soft);
+    line-height: 1.4;
+  }
+  .native-banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .native-banner-actions .primary {
+    height: 40px;
+    padding: 0 18px;
+    font-size: 14px;
+    text-decoration: none;
+  }
+  .native-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 40px;
+    padding: 0 16px;
+    border-radius: 999px;
+    background: #ffffff0e;
+    box-shadow: inset 0 0 0 1px #ffffff1c;
+    color: #e4e6f7;
+    font-size: 14px;
+    font-weight: 560;
+    text-decoration: none;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .native-secondary:hover {
+    background: #ffffff1a;
+    color: #fff;
   }
   .invalid-card {
     max-width: 560px;

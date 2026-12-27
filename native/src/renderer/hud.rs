@@ -71,11 +71,12 @@ impl Atlas {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         samplers: &Samplers,
+        fallback_palette: &wgpu::TextureView,
         bytes: &[u8],
     ) -> Result<Self> {
         Ok(Self {
             font: Font::from_bytes(bytes, Default::default()).map_err(anyhow::Error::msg)?,
-            sheet: Image::glyph_mask(device, layout, samplers, SIDE),
+            sheet: Image::glyph_mask(device, layout, samplers, fallback_palette, SIDE),
             generation: 0,
             line: Vec::new(),
             cache: HashMap::new(),
@@ -112,7 +113,13 @@ impl Atlas {
         (idx, baseline)
     }
 
-    fn glyph(&mut self, queue: &wgpu::Queue, ch: char, size: u32, page_idx: usize) -> Result<Glyph> {
+    fn glyph(
+        &mut self,
+        queue: &wgpu::Queue,
+        ch: char,
+        size: u32,
+        page_idx: usize,
+    ) -> Result<Glyph> {
         let code = ch as u32;
         if code < 128
             && let Some(g) = self.ascii_pages[page_idx].glyphs[code as usize]

@@ -223,9 +223,7 @@ pub fn valid_save_format(s: &str) -> bool {
         && !s.contains("//")
         && !s.contains("..")
         && s.bytes().all(|c| {
-            c.is_ascii_lowercase()
-                || c.is_ascii_digit()
-                || matches!(c, b'.' | b'_' | b'/' | b'-')
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'/' | b'-')
         })
 }
 
@@ -262,9 +260,7 @@ pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
         "Invalid controls or multiplayer mode"
     );
     ensure!(
-        info.save_format
-            .as_deref()
-            .is_none_or(valid_save_format),
+        info.save_format.as_deref().is_none_or(valid_save_format),
         "Invalid saveFormat identifier"
     );
     let mut seen = HashSet::new();
@@ -416,7 +412,8 @@ impl Package {
             }
         }
         for (name, data) in &files {
-            let cap = (spec.asset_limit(name, lazy_paths.contains(name.as_str())) as u64).min(remaining);
+            let cap =
+                (spec.asset_limit(name, lazy_paths.contains(name.as_str())) as u64).min(remaining);
             ensure!(
                 (1..=cap).contains(&(data.len() as u64)),
                 "Empty or oversized game file"
@@ -464,8 +461,8 @@ impl Package {
             ensure!(data.len() == size, "Game file changed while loading");
             Ok(data)
         };
-        let json =
-            read_local("game.json", MAX_MANIFEST).context("Choose a folder containing game.json")?;
+        let json = read_local("game.json", MAX_MANIFEST)
+            .context("Choose a folder containing game.json")?;
         let spec = manifest(&json)?;
         let wasm = read_local("game.wasm", MAX_MODULE).context("Missing or oversized game.wasm")?;
         let mut remaining = MAX_TOTAL - json.len() as u64 - wasm.len() as u64;
@@ -543,11 +540,8 @@ impl Package {
                     )
                     .await?;
                     let res = Self::open_with_reader(root, &reader).await;
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        reader.close(),
-                    )
-                    .await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reader.close())
+                        .await;
                     res
                 })?;
                 if pkg.lazy.is_some() {
@@ -593,7 +587,8 @@ impl Package {
             ensure!(data.len() == size, "Game file changed while loading");
             Ok(data)
         };
-        let json = read("game.json", MAX_MANIFEST).context("Choose a folder containing game.json")?;
+        let json =
+            read("game.json", MAX_MANIFEST).context("Choose a folder containing game.json")?;
         let spec = manifest(&json)?;
         let mut lazy = if installed && !spec.lazy_assets.is_empty() && dir.try_exists(LAZY_INDEX)? {
             Some(serde_json::from_slice::<LazyManifest>(&read(
@@ -631,9 +626,7 @@ impl Package {
                     let bytes = read(path, cap).context("Could not read the declared assets")?;
                     remaining -= bytes.len() as u64;
                     files.insert(path.clone(), bytes);
-                } else if !installed
-                    && let Some(src) = spec.asset_sources.get(path)
-                {
+                } else if !installed && let Some(src) = spec.asset_sources.get(path) {
                     ensure!(src.size <= cap, "Oversized asset source");
                     remaining -= src.size as u64;
                     let cid = parse_asset_source_cid(&src.url)?.to_string();
@@ -720,8 +713,7 @@ impl Package {
 
     pub fn assets(&self) -> Result<Assets<'_>> {
         let mut pak = Vec::new();
-        let mut images = Vec::new();
-        let mut size = 0;
+        let mut raw_images = Vec::new();
         for (index, path) in self.manifest.assets.iter().enumerate() {
             let id = index as u32 + 1;
             let data = &self.files[path];
@@ -729,10 +721,46 @@ impl Package {
                 pak.push((id, data.as_slice()));
                 continue;
             }
-            let tex = decode_image(id, data)?;
+            raw_images.push((id, data.as_slice()));
+        }
+        let images = if raw_images.len() <= 1 {
+            let mut out = Vec::with_capacity(raw_images.len());
+            for (id, data) in raw_images {
+                out.push(decode_image(id, data)?);
+            }
+            out
+        } else {
+            let workers = std::thread::available_parallelism()
+                .map_or(2, usize::from)
+                .clamp(2, 8)
+                .min(raw_images.len());
+            let chunk_size = raw_images.len().div_ceil(workers);
+            std::thread::scope(|scope| -> Result<Vec<Texture>> {
+                let handles: Vec<_> = raw_images
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|&(id, data)| decode_image(id, data))
+                                .collect::<Result<Vec<_>>>()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(raw_images.len());
+                for handle in handles {
+                    let part = handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Asset image decoder failed"))??;
+                    out.extend(part);
+                }
+                Ok(out)
+            })?
+        };
+        let mut size = 0usize;
+        for tex in &images {
             size += tex.rgba.len();
             ensure!(size <= 256 * MB, "Image budget exceeded");
-            images.push(tex);
         }
         Ok((pak, images))
     }
@@ -1025,7 +1053,10 @@ mod tests {
         let game = folder.path().join("game");
         std::fs::create_dir_all(game.join("assets"))?;
         std::fs::write(game.join("game.json"), &good_json)?;
-        std::fs::write(game.join("game.wasm"), crate::runtime::tests::guest("", "", ""))?;
+        std::fs::write(
+            game.join("game.wasm"),
+            crate::runtime::tests::guest("", "", ""),
+        )?;
         std::fs::write(game.join("assets/core.pak"), b"core")?;
 
         let pkg = Package::open(&game)?;
@@ -1035,7 +1066,11 @@ mod tests {
         assert_eq!(restored.id, pkg.id);
         let lazy = restored.into_lazy_assets();
         match lazy.slots.get(&2) {
-            Some(LazyAsset::Haps { cid, size, external: true }) => {
+            Some(LazyAsset::Haps {
+                cid,
+                size,
+                external: true,
+            }) => {
                 assert_eq!(cid, &lazy_cid.to_string());
                 assert_eq!(*size, lazy_bytes.len());
             }

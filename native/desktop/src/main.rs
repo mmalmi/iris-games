@@ -892,6 +892,7 @@ fn main() -> Result<()> {
         Some(dir) => dir.path().to_owned(),
         None => sdl3::filesystem::get_pref_path("Iris", "Games")?,
     };
+    renderer.set_cache_dir(root.join("cache").join("pipeline"));
     let mut lib = Library::new(root.join("library"), smoke)?;
     let saves = root.join("saves");
     let mut launch = if let Some(arg) = argument {
@@ -951,6 +952,8 @@ fn main() -> Result<()> {
     let mut redraw = true;
     let mut smoke_frames = 0;
     let mut smoke_time = Duration::ZERO;
+    let mut smoke_step_time = Duration::ZERO;
+    let mut smoke_render_time = Duration::ZERO;
     let smoke_started = Instant::now();
     let mut smoke_announced = false;
     let mut smoke_budget_checked = false;
@@ -1777,6 +1780,8 @@ fn main() -> Result<()> {
                     render_w == 0 || render_h == 0,
                 )
             };
+            let step_elapsed = start.elapsed();
+            let mut render_elapsed = Duration::ZERO;
             let mut waiting = false;
             let result = step.and_then(|()| {
                 if !active.wants_pointer_lock() && mouse.relative_mouse_mode(&window) {
@@ -1869,13 +1874,15 @@ fn main() -> Result<()> {
                     }
                 }
                 renderer.set_players(&active.ui.players);
+                let render_start = Instant::now();
                 let result = renderer.render(&active.frame, render_w, render_h, step_dpr);
+                render_elapsed = render_start.elapsed();
                 active.frame.hud.truncate(base);
                 active.frame.flags = flags;
-                // The GPU already owns these uploads. Solo pause redraws only
+                // The GPU already owns these uploads. Recycle buffers so dynamic
+                // uploads avoid per-frame reallocations, and solo pause redraws only
                 // the retained scene and HUD as overlay state changes.
-                active.frame.meshes.clear();
-                active.frame.textures.clear();
+                active.frame.recycle_uploads();
                 redraw = false;
                 result
             });
@@ -1967,6 +1974,8 @@ fn main() -> Result<()> {
                     // Count time spent on a suspended frame until it finishes.
                     if (5..15).contains(&smoke_frames) {
                         smoke_time += start.elapsed();
+                        smoke_step_time += step_elapsed;
+                        smoke_render_time += render_elapsed;
                     }
                     if !active.player.is_stepping() && smoke_frames < 15 {
                         smoke_frames += 1;
@@ -1980,7 +1989,9 @@ fn main() -> Result<()> {
                                     status.role, status.peer_count
                                 );
                             }
-                            println!("10 warm frames (step + render): {smoke_time:?}");
+                            println!(
+                                "10 warm frames (step + render): {smoke_time:?} (step={smoke_step_time:?}, render={smoke_render_time:?})"
+                            );
                             if smoke_time > Duration::from_secs(1) {
                                 bail!("Smoke test exceeded the 100 ms average frame budget")
                             }
@@ -1994,10 +2005,21 @@ fn main() -> Result<()> {
                     }
                 }
                 if (focused && visible) || smoke {
-                    let interval = if waiting { 80_000 } else { 16_667 };
-                    std::thread::sleep(
-                        Duration::from_micros(interval).saturating_sub(start.elapsed()),
-                    );
+                    if waiting {
+                        std::thread::sleep(
+                            Duration::from_micros(80_000).saturating_sub(start.elapsed()),
+                        );
+                    } else if smoke || !renderer.is_vsync_blocking() {
+                        // In normal gameplay with blocking Fifo vsync, let hardware vblank
+                        // pace frames cleanly without double-sleeping or capping >60 Hz displays.
+                        // Keep 60 Hz pacing for non-blocking surfaces and hidden --smoke tests.
+                        std::thread::sleep(
+                            Duration::from_micros(16_667).saturating_sub(start.elapsed()),
+                        );
+                    } else if start.elapsed() < Duration::from_micros(2_000) {
+                        // Guard against virtual/software drivers whose Fifo never blocks.
+                        std::thread::sleep(Duration::from_micros(4_000) - start.elapsed());
+                    }
                 }
             }
         } else {
@@ -2415,7 +2437,7 @@ mod tests {
         };
         let layout = Layout::new((1024, 680), &lib);
         let left = (1024. - 936.) / 2.;
-        // Dismiss button is on the far right of the banner; Install sits immediately left of it.
+        // Dismiss button is on the far right of the banner; Install and Install automatically sit left of it.
         assert_eq!(
             layout.hit(left + 936. - 20., 170., &lib),
             Some(Hit::UpdateDismiss)

@@ -66,7 +66,8 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
                             && !t.table64
                             && t.element_type == RefType::FUNCREF
                             && matches!(table.init, TableInit::RefNull)
-                            && t.maximum.is_some_and(|max| t.initial <= max && max <= 65536),
+                            && t.maximum
+                                .is_some_and(|max| t.initial <= max && max <= 65536),
                         "Expected bounded funcref table"
                     );
                 }
@@ -108,7 +109,11 @@ pub fn check(wasm: &[u8], memory_mib: u16) -> Result<()> {
             }
             Payload::CodeSectionStart { count, .. } => ensure!(count <= 131072, "Too many bodies"),
             Payload::CodeSectionEntry(body) => {
-                ensure!(body.range().len() <= 4 * 1024 * 1024, "Function too large");
+                let range = body.range();
+                ensure!(
+                    range.end.saturating_sub(range.start) <= 4 * 1024 * 1024,
+                    "Function too large"
+                );
                 let locals = body.get_locals_reader()?;
                 ensure!(locals.get_count() <= 8192, "Too many local groups");
                 let mut total = 0_u64;

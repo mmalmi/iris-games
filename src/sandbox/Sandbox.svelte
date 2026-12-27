@@ -6480,7 +6480,7 @@
     </div>
     <p class="native-tip">Play solo ends the session for everyone and reopens your solo game.</p>
     <p class="native-tip">
-      Need background hosting, direct peer connections, or offline LAN play? Use the <a href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">desktop app</a>.
+      Want much faster gameplay, background hosting, direct connections, or offline LAN play? Use the <a href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">desktop app</a>.
     </p>
   {:else if netRole === ROLE_CLIENT}
     <div class="status-pills">
@@ -6650,7 +6650,7 @@
           </button>
         </div>
         <p class="native-tip">
-          For background hosting without tab throttling, direct peer connections, and offline LAN play, try the <a href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">desktop app</a>.
+          For much faster gameplay, background hosting without tab throttling, direct connections, and offline LAN play, try the <a href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">desktop app</a>.
         </p>
       {:else}
         <div class="sessions-head">

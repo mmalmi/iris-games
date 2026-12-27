@@ -218,6 +218,7 @@ impl StudioPipelines {
         hdr_rgb: gpu::TextureFormat,
         output: gpu::TextureFormat,
         shaders: &GameShaders,
+        pipeline_cache: Option<&gpu::PipelineCache>,
     ) -> Self {
         let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("iris.gpu.v1 world"),
@@ -243,7 +244,11 @@ impl StudioPipelines {
             entries: &mat_entries,
         });
         let scene_entries = [
-            buffer_entry(0, gpu::ShaderStages::VERTEX_FRAGMENT, gpu::BufferBindingType::Uniform),
+            buffer_entry(
+                0,
+                gpu::ShaderStages::VERTEX_FRAGMENT,
+                gpu::BufferBindingType::Uniform,
+            ),
             buffer_entry(1, gpu::ShaderStages::VERTEX, ro_storage),
         ];
         let palette_entry = buffer_entry(7, gpu::ShaderStages::VERTEX, ro_storage);
@@ -252,10 +257,11 @@ impl StudioPipelines {
         if shaders.lights {
             shadow_entries.push(lights_entry);
         }
-        let shadow_scene_layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
-            label: Some("Studio shadow scene"),
-            entries: &shadow_entries,
-        });
+        let shadow_scene_layout =
+            device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
+                label: Some("Studio shadow scene"),
+                entries: &shadow_entries,
+            });
         let skin_shadow_scene_layout = shaders.skinning.then(|| {
             let mut entries = shadow_entries.clone();
             entries.push(palette_entry);
@@ -298,7 +304,7 @@ impl StudioPipelines {
         let cutout_layout = pipe_layout(&[&shadow_scene_layout, &material_layout]);
         let world_layout = pipe_layout(&[&world_scene_layout, &material_layout]);
 
-        let static_vbuf = [gpu::VertexBufferLayout {
+        const STATIC_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayout {
             array_stride: 36,
             step_mode: gpu::VertexStepMode::Vertex,
             attributes: &gpu::vertex_attr_array![
@@ -308,7 +314,7 @@ impl StudioPipelines {
                 3 => Unorm8x4
             ],
         }];
-        let skin_vbuf = [gpu::VertexBufferLayout {
+        const SKIN_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayout {
             array_stride: 44,
             step_mode: gpu::VertexStepMode::Vertex,
             attributes: &gpu::vertex_attr_array![
@@ -330,35 +336,6 @@ impl StudioPipelines {
                 slope_scale: slope,
                 clamp: 0.0,
             },
-        };
-        let make_pipe = |label: &str,
-                         layout: &gpu::PipelineLayout,
-                         vs: &str,
-                         buffers: &[gpu::VertexBufferLayout],
-                         fs: Option<&str>,
-                         targets: &[Option<gpu::ColorTargetState>],
-                         ds: gpu::DepthStencilState| {
-            device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: gpu::VertexState {
-                    module: &module,
-                    entry_point: Some(vs),
-                    compilation_options: Default::default(),
-                    buffers,
-                },
-                fragment: fs.map(|entry| gpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets,
-                }),
-                primitive: Default::default(),
-                depth_stencil: Some(ds),
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            })
         };
         let hdr_target_only = [Some(gpu::ColorTargetState {
             format: HDR,
@@ -425,81 +402,13 @@ impl StudioPipelines {
             &mist_target_only
         };
 
-        let depth = make_pipe("shadow", &shadow_layout, "shadow", &static_vbuf, None, &[], depth_state(true, 1, 1.55));
-        let spot = shaders.local_shadow.then(|| {
-            make_pipe("localShadow", &shadow_layout, "localShadow", &static_vbuf, None, &[], depth_state(true, 1, 1.4))
+        let skin_layouts = skin_shadow_scene_layout.as_ref().map(|skin_sl| {
+            (
+                pipe_layout(&[skin_sl]),
+                pipe_layout(&[skin_sl, &material_layout]),
+            )
         });
-        let lamp_depth = shaders.lamp_shadow.then(|| {
-            make_pipe("lampShadow", &shadow_layout, "lampShadow", &static_vbuf, None, &[], depth_state(true, 1, 1.4))
-        });
-        let cutout = shaders.cutout_shadow.then(|| {
-            make_pipe("cutoutShadow", &cutout_layout, "cutoutShadow", &static_vbuf, Some("cutoutFragment"), &[], depth_state(true, 1, 1.55))
-        });
-        let solid = make_pipe("solid", &world_layout, "vertex", &static_vbuf, Some("fragment"), solid_targets, depth_state(true, 0, 0.0));
-        let solid_cutout = shaders.cutout_solid.then(|| {
-            make_pipe("solidCutout", &world_layout, "vertex", &static_vbuf, Some("cutoutSolidFragment"), solid_targets, depth_state(true, 0, 0.0))
-        });
-        let field = shaders.field.then(|| {
-            make_pipe("field", &world_layout, "fieldVertex", &[], Some("fieldFragment"), solid_targets, depth_state(true, 0, 0.0))
-        });
-        let mirror_solid = shaders.reflection.then(|| {
-            make_pipe("mirror", &world_layout, "vertex", &static_vbuf, Some("mirrorFragment"), &hdr_rgb_target, depth_state(true, 0, 0.0))
-        });
-        let sky_pipe = make_pipe("sky", &world_layout, "vertex", &static_vbuf, Some("skyFragment"), solid_targets, depth_state(true, 0, 0.0));
-        let mirror_sky_pipe = (shaders.reflection && (hdr_rgb != HDR || shaders.gbuffer)).then(|| {
-            make_pipe("mirrorSky", &world_layout, "vertex", &static_vbuf, Some("skyFragment"), &hdr_rgb_target, depth_state(true, 0, 0.0))
-        });
-        let mist = make_pipe("mist", &world_layout, "vertex", &static_vbuf, Some("mistFragment"), mist_targets, depth_state(false, 0, 0.0));
-
-        let (skin_depth, skin_spot, skin_lamp_depth, skin_cutout, skin_solid, skin_solid_cutout, skin_mirror, skin_mist) =
-            if let Some(skin_sl) = &skin_shadow_scene_layout {
-                let skin_shadow_layout = pipe_layout(&[skin_sl]);
-                let skin_cutout_layout = pipe_layout(&[skin_sl, &material_layout]);
-                (
-                    Some(make_pipe("skinShadow", &skin_shadow_layout, "skinShadow", &skin_vbuf, None, &[], depth_state(true, 1, 1.55))),
-                    shaders.local_shadow.then(|| make_pipe("skinLocalShadow", &skin_shadow_layout, "skinLocalShadow", &skin_vbuf, None, &[], depth_state(true, 1, 1.4))),
-                    shaders.lamp_shadow.then(|| make_pipe("skinLampShadow", &skin_shadow_layout, "skinLampShadow", &skin_vbuf, None, &[], depth_state(true, 1, 1.4))),
-                    shaders.cutout_shadow.then(|| make_pipe("skinCutoutShadow", &skin_cutout_layout, "skinCutoutShadow", &skin_vbuf, Some("cutoutFragment"), &[], depth_state(true, 1, 1.55))),
-                    Some(make_pipe("skinSolid", &world_layout, "skinVertex", &skin_vbuf, Some("fragment"), solid_targets, depth_state(true, 0, 0.0))),
-                    shaders.cutout_solid.then(|| make_pipe("skinSolidCutout", &world_layout, "skinVertex", &skin_vbuf, Some("cutoutSolidFragment"), solid_targets, depth_state(true, 0, 0.0))),
-                    shaders.reflection.then(|| make_pipe("skinMirror", &world_layout, "skinVertex", &skin_vbuf, Some("mirrorFragment"), &hdr_rgb_target, depth_state(true, 0, 0.0))),
-                    Some(make_pipe("skinMist", &world_layout, "skinVertex", &skin_vbuf, Some("mistFragment"), mist_targets, depth_state(false, 0, 0.0))),
-                )
-            } else {
-                (None, None, None, None, None, None, None, None)
-            };
-
-        let fullscreen = |entry: &str, fmt: gpu::TextureFormat, layout: Option<&gpu::PipelineLayout>| {
-            device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout,
-                vertex: gpu::VertexState {
-                    module: &post,
-                    entry_point: Some("screen"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(gpu::FragmentState {
-                    module: &post,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(gpu::ColorTargetState {
-                        format: fmt,
-                        blend: None,
-                        write_mask: gpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            })
-        };
-        let copy_light = fullscreen("copy", hdr_rgb, None);
-        let tent_light = fullscreen("tent", hdr_rgb, None);
-        let bright = fullscreen("bright", hdr_rgb, None);
-        let (gi_layout, gi_pipe, resolve_layout, resolve) = if shaders.temporal {
+        let (gi_layout, gi_pipe_layout, resolve_layout, resolve_pipe_layout) = if shaders.temporal {
             let mut entries = vec![
                 tex_entry(0, float_tex),
                 sampler_entry(1, gpu::SamplerBindingType::Filtering),
@@ -522,15 +431,14 @@ impl StudioPipelines {
                 gpu::ShaderStages::FRAGMENT,
                 gpu::BufferBindingType::Uniform,
             ));
-            let (gl, gp) = if shaders.gi_half {
+            let (gl, gpl) = if shaders.gi_half {
                 let gl = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
                     label: Some("Studio gi"),
                     entries: &entries,
                 });
                 let gpl = pipe_layout(&[&gl]);
-                let gp = fullscreen("gi", HDR, Some(&gpl));
                 entries.push(tex_entry(9, float_tex));
-                (Some(gl), Some(gp))
+                (Some(gl), Some(gpl))
             } else {
                 (None, None)
             };
@@ -539,12 +447,11 @@ impl StudioPipelines {
                 entries: &entries,
             });
             let p_layout = pipe_layout(&[&layout]);
-            let pipe = fullscreen("resolve", HDR, Some(&p_layout));
-            (gl, gp, Some(layout), Some(pipe))
+            (gl, gpl, Some(layout), Some(p_layout))
         } else {
             (None, None, None, None)
         };
-        let (lens_layout, lens) = if shaders.post_scene || shaders.gbuffer {
+        let (lens_layout, lens_pipe_layout) = if shaders.post_scene || shaders.gbuffer {
             let mut lens_entries = vec![
                 tex_entry(0, float_tex),
                 sampler_entry(1, gpu::SamplerBindingType::Filtering),
@@ -566,11 +473,415 @@ impl StudioPipelines {
                 entries: &lens_entries,
             });
             let p_layout = pipe_layout(&[&layout]);
-            let pipe = fullscreen("lens", output, Some(&p_layout));
-            (Some(layout), pipe)
+            (Some(layout), Some(p_layout))
         } else {
-            (None, fullscreen("lens", output, None))
+            (None, None)
         };
+
+        let make_world = |label: &'static str,
+                          layout: &gpu::PipelineLayout,
+                          vs: &'static str,
+                          buffers: &'static [gpu::VertexBufferLayout<'static>],
+                          fs: Option<&'static str>,
+                          targets: &[Option<gpu::ColorTargetState>],
+                          ds: gpu::DepthStencilState| {
+            device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: gpu::VertexState {
+                    module: &module,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
+                fragment: fs.map(|entry| gpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets,
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(ds),
+                multisample: Default::default(),
+                multiview: None,
+                cache: pipeline_cache,
+            })
+        };
+        let make_post =
+            |entry: &'static str, fmt: gpu::TextureFormat, layout: Option<&gpu::PipelineLayout>| {
+                device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                    label: Some(entry),
+                    layout,
+                    vertex: gpu::VertexState {
+                        module: &post,
+                        entry_point: Some("screen"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(gpu::FragmentState {
+                        module: &post,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(gpu::ColorTargetState {
+                            format: fmt,
+                            blend: None,
+                            write_mask: gpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview: None,
+                    cache: pipeline_cache,
+                })
+            };
+
+        // Compile all Studio pipelines in parallel (longest fragment shaders first) across
+        // CPU cores so cold Vulkan/Metal/DX12 shader compilation doesn't stall on one core.
+        const N_SLOTS: usize = 25;
+        type Job<'a> = (usize, Box<dyn FnOnce() -> gpu::RenderPipeline + Send + 'a>);
+        let mut jobs: Vec<Job<'_>> = Vec::with_capacity(N_SLOTS);
+        // Heavy world fragment shaders first (LPT scheduling).
+        jobs.push((
+            4,
+            Box::new(|| {
+                make_world(
+                    "solid",
+                    &world_layout,
+                    "vertex",
+                    &STATIC_VBUF,
+                    Some("fragment"),
+                    solid_targets,
+                    depth_state(true, 0, 0.0),
+                )
+            }),
+        ));
+        if skin_layouts.is_some() {
+            jobs.push((
+                15,
+                Box::new(|| {
+                    make_world(
+                        "skinSolid",
+                        &world_layout,
+                        "skinVertex",
+                        &SKIN_VBUF,
+                        Some("fragment"),
+                        solid_targets,
+                        depth_state(true, 0, 0.0),
+                    )
+                }),
+            ));
+        }
+        if shaders.cutout_solid {
+            jobs.push((
+                5,
+                Box::new(|| {
+                    make_world(
+                        "solidCutout",
+                        &world_layout,
+                        "vertex",
+                        &STATIC_VBUF,
+                        Some("cutoutSolidFragment"),
+                        solid_targets,
+                        depth_state(true, 0, 0.0),
+                    )
+                }),
+            ));
+            if skin_layouts.is_some() {
+                jobs.push((
+                    16,
+                    Box::new(|| {
+                        make_world(
+                            "skinSolidCutout",
+                            &world_layout,
+                            "skinVertex",
+                            &SKIN_VBUF,
+                            Some("cutoutSolidFragment"),
+                            solid_targets,
+                            depth_state(true, 0, 0.0),
+                        )
+                    }),
+                ));
+            }
+        }
+        jobs.push((
+            10,
+            Box::new(|| {
+                make_world(
+                    "mist",
+                    &world_layout,
+                    "vertex",
+                    &STATIC_VBUF,
+                    Some("mistFragment"),
+                    mist_targets,
+                    depth_state(false, 0, 0.0),
+                )
+            }),
+        ));
+        if skin_layouts.is_some() {
+            jobs.push((
+                18,
+                Box::new(|| {
+                    make_world(
+                        "skinMist",
+                        &world_layout,
+                        "skinVertex",
+                        &SKIN_VBUF,
+                        Some("mistFragment"),
+                        mist_targets,
+                        depth_state(false, 0, 0.0),
+                    )
+                }),
+            ));
+        }
+        if shaders.reflection {
+            jobs.push((
+                7,
+                Box::new(|| {
+                    make_world(
+                        "mirror",
+                        &world_layout,
+                        "vertex",
+                        &STATIC_VBUF,
+                        Some("mirrorFragment"),
+                        &hdr_rgb_target,
+                        depth_state(true, 0, 0.0),
+                    )
+                }),
+            ));
+            if skin_layouts.is_some() {
+                jobs.push((
+                    17,
+                    Box::new(|| {
+                        make_world(
+                            "skinMirror",
+                            &world_layout,
+                            "skinVertex",
+                            &SKIN_VBUF,
+                            Some("mirrorFragment"),
+                            &hdr_rgb_target,
+                            depth_state(true, 0, 0.0),
+                        )
+                    }),
+                ));
+            }
+        }
+        if shaders.field {
+            jobs.push((
+                6,
+                Box::new(|| {
+                    make_world(
+                        "field",
+                        &world_layout,
+                        "fieldVertex",
+                        &[],
+                        Some("fieldFragment"),
+                        solid_targets,
+                        depth_state(true, 0, 0.0),
+                    )
+                }),
+            ));
+        }
+        jobs.push((
+            8,
+            Box::new(|| {
+                make_world(
+                    "sky",
+                    &world_layout,
+                    "vertex",
+                    &STATIC_VBUF,
+                    Some("skyFragment"),
+                    solid_targets,
+                    depth_state(true, 0, 0.0),
+                )
+            }),
+        ));
+        if shaders.reflection && (hdr_rgb != HDR || shaders.gbuffer) {
+            jobs.push((
+                9,
+                Box::new(|| {
+                    make_world(
+                        "mirrorSky",
+                        &world_layout,
+                        "vertex",
+                        &STATIC_VBUF,
+                        Some("skyFragment"),
+                        &hdr_rgb_target,
+                        depth_state(true, 0, 0.0),
+                    )
+                }),
+            ));
+        }
+        // Post-processing shaders.
+        if let Some(gpl) = gi_pipe_layout.as_ref() {
+            jobs.push((22, Box::new(move || make_post("gi", HDR, Some(gpl)))));
+        }
+        if let Some(rpl) = resolve_pipe_layout.as_ref() {
+            jobs.push((23, Box::new(move || make_post("resolve", HDR, Some(rpl)))));
+        }
+        jobs.push((
+            24,
+            Box::new(|| make_post("lens", output, lens_pipe_layout.as_ref())),
+        ));
+        // Shadow and lightweight post shaders.
+        jobs.push((
+            0,
+            Box::new(|| {
+                make_world(
+                    "shadow",
+                    &shadow_layout,
+                    "shadow",
+                    &STATIC_VBUF,
+                    None,
+                    &[],
+                    depth_state(true, 1, 1.55),
+                )
+            }),
+        ));
+        if shaders.local_shadow {
+            jobs.push((
+                1,
+                Box::new(|| {
+                    make_world(
+                        "localShadow",
+                        &shadow_layout,
+                        "localShadow",
+                        &STATIC_VBUF,
+                        None,
+                        &[],
+                        depth_state(true, 1, 1.4),
+                    )
+                }),
+            ));
+        }
+        if shaders.lamp_shadow {
+            jobs.push((
+                2,
+                Box::new(|| {
+                    make_world(
+                        "lampShadow",
+                        &shadow_layout,
+                        "lampShadow",
+                        &STATIC_VBUF,
+                        None,
+                        &[],
+                        depth_state(true, 1, 1.4),
+                    )
+                }),
+            ));
+        }
+        if shaders.cutout_shadow {
+            jobs.push((
+                3,
+                Box::new(|| {
+                    make_world(
+                        "cutoutShadow",
+                        &cutout_layout,
+                        "cutoutShadow",
+                        &STATIC_VBUF,
+                        Some("cutoutFragment"),
+                        &[],
+                        depth_state(true, 1, 1.55),
+                    )
+                }),
+            ));
+        }
+        if let Some((skin_shadow_layout, skin_cutout_layout)) = skin_layouts.as_ref() {
+            jobs.push((
+                11,
+                Box::new(move || {
+                    make_world(
+                        "skinShadow",
+                        skin_shadow_layout,
+                        "skinShadow",
+                        &SKIN_VBUF,
+                        None,
+                        &[],
+                        depth_state(true, 1, 1.55),
+                    )
+                }),
+            ));
+            if shaders.local_shadow {
+                jobs.push((
+                    12,
+                    Box::new(move || {
+                        make_world(
+                            "skinLocalShadow",
+                            skin_shadow_layout,
+                            "skinLocalShadow",
+                            &SKIN_VBUF,
+                            None,
+                            &[],
+                            depth_state(true, 1, 1.4),
+                        )
+                    }),
+                ));
+            }
+            if shaders.lamp_shadow {
+                jobs.push((
+                    13,
+                    Box::new(move || {
+                        make_world(
+                            "skinLampShadow",
+                            skin_shadow_layout,
+                            "skinLampShadow",
+                            &SKIN_VBUF,
+                            None,
+                            &[],
+                            depth_state(true, 1, 1.4),
+                        )
+                    }),
+                ));
+            }
+            if shaders.cutout_shadow {
+                jobs.push((
+                    14,
+                    Box::new(move || {
+                        make_world(
+                            "skinCutoutShadow",
+                            skin_cutout_layout,
+                            "skinCutoutShadow",
+                            &SKIN_VBUF,
+                            Some("cutoutFragment"),
+                            &[],
+                            depth_state(true, 1, 1.55),
+                        )
+                    }),
+                ));
+            }
+        }
+        jobs.push((19, Box::new(|| make_post("copy", hdr_rgb, None))));
+        jobs.push((20, Box::new(|| make_post("tent", hdr_rgb, None))));
+        jobs.push((21, Box::new(|| make_post("bright", hdr_rgb, None))));
+
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(1, 8)
+            .min(jobs.len().max(1));
+        let queue = std::sync::Mutex::new(std::collections::VecDeque::from(jobs));
+        let results: std::sync::Mutex<Vec<Option<gpu::RenderPipeline>>> =
+            std::sync::Mutex::new((0..N_SLOTS).map(|_| None).collect());
+        if workers <= 1 {
+            while let Some((slot, job)) = queue.lock().unwrap().pop_front() {
+                let pipe = job();
+                results.lock().unwrap()[slot] = Some(pipe);
+            }
+        } else {
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            let next = queue.lock().unwrap().pop_front();
+                            let Some((slot, job)) = next else { break };
+                            let pipe = job();
+                            results.lock().unwrap()[slot] = Some(pipe);
+                        }
+                    });
+                }
+            });
+        }
+        let mut slots = results.into_inner().unwrap();
+        let mut take = |idx: usize| slots[idx].take();
 
         Self {
             material_layout,
@@ -580,31 +891,31 @@ impl StudioPipelines {
             gi_layout,
             resolve_layout,
             lens_layout,
-            depth,
-            spot,
-            lamp_depth,
-            cutout,
-            solid,
-            solid_cutout,
-            field,
-            mirror_solid,
-            sky_pipe,
-            mirror_sky_pipe,
-            mist,
-            skin_depth,
-            skin_spot,
-            skin_lamp_depth,
-            skin_cutout,
-            skin_solid,
-            skin_solid_cutout,
-            skin_mirror,
-            skin_mist,
-            copy_light,
-            tent_light,
-            bright,
-            gi_pipe,
-            resolve,
-            lens,
+            depth: take(0).unwrap(),
+            spot: take(1),
+            lamp_depth: take(2),
+            cutout: take(3),
+            solid: take(4).unwrap(),
+            solid_cutout: take(5),
+            field: take(6),
+            mirror_solid: take(7),
+            sky_pipe: take(8).unwrap(),
+            mirror_sky_pipe: take(9),
+            mist: take(10).unwrap(),
+            skin_depth: take(11),
+            skin_spot: take(12),
+            skin_lamp_depth: take(13),
+            skin_cutout: take(14),
+            skin_solid: take(15),
+            skin_solid_cutout: take(16),
+            skin_mirror: take(17),
+            skin_mist: take(18),
+            copy_light: take(19).unwrap(),
+            tent_light: take(20).unwrap(),
+            bright: take(21).unwrap(),
+            gi_pipe: take(22),
+            resolve: take(23),
+            lens: take(24).unwrap(),
         }
     }
 }

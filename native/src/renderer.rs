@@ -15,7 +15,7 @@ use crate::frame::{Frame, Hud, Mesh};
 use crate::net::roster::{Avatar, PlayerRow, SIDE};
 use crate::runtime::lighting::GameShaders;
 use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use wgpu::{self as gpu, util::DeviceExt};
 
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth24Plus;
@@ -37,6 +37,7 @@ const TRANSLUCENT: u32 = 1;
 pub struct Renderer {
     surface: gpu::Surface<'static>,
     config: gpu::SurfaceConfiguration,
+    present_modes: Vec<gpu::PresentMode>,
     configured: bool,
     depth: Option<gpu::TextureView>,
     gpu: Graphics,
@@ -53,12 +54,12 @@ impl Renderer {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))?;
+        let caps = surface.get_capabilities(&adapter);
         let mut config = surface
             .get_default_config(&adapter, 1, 1)
             .context("Unsupported window surface")?;
         // Game color bytes already encode display RGB, like WebGL's default framebuffer.
-        config.format = surface
-            .get_capabilities(&adapter)
+        config.format = caps
             .formats
             .into_iter()
             .find(|f| {
@@ -68,9 +69,17 @@ impl Renderer {
                 )
             })
             .context("Missing native 8-bit RGB surface format")?;
-        config.present_mode = gpu::PresentMode::AutoVsync;
+        // Prefer blocking Fifo vsync so present() paces cleanly to the display's native
+        // refresh rate (60/120/144+ Hz) without CPU-side double-sleeping or spin loops.
+        config.present_mode = if caps.present_modes.contains(&gpu::PresentMode::Fifo) {
+            gpu::PresentMode::Fifo
+        } else {
+            gpu::PresentMode::AutoVsync
+        };
+        config.desired_maximum_frame_latency = 2;
         Ok(Self {
             surface,
+            present_modes: caps.present_modes,
             configured: false,
             depth: None,
             gpu: Graphics::new(&adapter, config.format, font)?,
@@ -101,6 +110,10 @@ impl Renderer {
         self.gpu.set_shaders(shaders);
     }
 
+    pub fn set_cache_dir(&mut self, dir: PathBuf) {
+        self.gpu.cache_dir = Some(dir);
+    }
+
     pub fn toggle_studio(&mut self) -> bool {
         self.gpu.studio_enabled = !self.gpu.studio_enabled;
         self.gpu.studio_enabled && self.gpu.studio.is_some()
@@ -122,7 +135,16 @@ impl Renderer {
             {
                 continue;
             }
-            let image = Image::new(&gpu.device, &gpu.image_layout, &gpu.samplers, SIDE, SIDE, 0);
+            let white_view = &gpu.textures[0].as_ref().unwrap().view;
+            let mut image = Image::new(
+                &gpu.device,
+                &gpu.image_layout,
+                &gpu.samplers,
+                white_view,
+                SIDE,
+                SIDE,
+                0,
+            );
             image.write(&gpu.queue, &avatar.rgba);
             *slot = Some((avatar.clone(), image));
         }
@@ -130,11 +152,22 @@ impl Renderer {
 
     pub fn set_vsync(&mut self, enabled: bool) {
         self.config.present_mode = if enabled {
-            gpu::PresentMode::AutoVsync
+            if self.present_modes.contains(&gpu::PresentMode::Fifo) {
+                gpu::PresentMode::Fifo
+            } else {
+                gpu::PresentMode::AutoVsync
+            }
         } else {
             gpu::PresentMode::AutoNoVsync
         };
         self.configured = false;
+    }
+
+    pub fn is_vsync_blocking(&self) -> bool {
+        matches!(
+            self.config.present_mode,
+            gpu::PresentMode::Fifo | gpu::PresentMode::FifoRelaxed
+        )
     }
 
     pub fn render(&mut self, frame: &Frame, width: u32, height: u32, dpr: f32) -> Result<()> {
@@ -179,8 +212,14 @@ impl Renderer {
         };
         let target = output.texture.create_view(&Default::default());
         let points = [width as f32 / dpr, height as f32 / dpr];
-        self.gpu
-            .draw(frame, &target, self.depth.as_ref(), [width, height], points, dpr)?;
+        self.gpu.draw(
+            frame,
+            &target,
+            self.depth.as_ref(),
+            [width, height],
+            points,
+            dpr,
+        )?;
         output.present();
         Ok(())
     }
@@ -197,14 +236,42 @@ fn hud_slice_eq(a: &[Hud], b: &[Hud]) -> bool {
             && x[3].to_bits() == y[3].to_bits()
     };
     a.iter().zip(b).all(|(x, y)| match (x, y) {
-        (Hud::Rect { xywh: a, color: ca }, Hud::Rect { xywh: b, color: cb }) => ca == cb && eq4(*a, *b),
+        (Hud::Rect { xywh: a, color: ca }, Hud::Rect { xywh: b, color: cb }) => {
+            ca == cb && eq4(*a, *b)
+        }
         (
-            Hud::Sprite { texture: ta, xywh: xa, uv: ua, color: ca },
-            Hud::Sprite { texture: tb, xywh: xb, uv: ub, color: cb },
+            Hud::Sprite {
+                texture: ta,
+                xywh: xa,
+                uv: ua,
+                color: ca,
+            },
+            Hud::Sprite {
+                texture: tb,
+                xywh: xb,
+                uv: ub,
+                color: cb,
+            },
         ) => ta == tb && ca == cb && eq4(*xa, *xb) && eq4(*ua, *ub),
         (
-            Hud::Text { x: xa, y: ya, size: sa, color: ca, align: aa, flags: fa, text: ta },
-            Hud::Text { x: xb, y: yb, size: sb, color: cb, align: ab, flags: fb, text: tb },
+            Hud::Text {
+                x: xa,
+                y: ya,
+                size: sa,
+                color: ca,
+                align: aa,
+                flags: fa,
+                text: ta,
+            },
+            Hud::Text {
+                x: xb,
+                y: yb,
+                size: sb,
+                color: cb,
+                align: ab,
+                flags: fb,
+                text: tb,
+            },
         ) => {
             xa.to_bits() == xb.to_bits()
                 && ya.to_bits() == yb.to_bits()
@@ -245,6 +312,8 @@ impl Geometry {
 struct Graphics {
     device: gpu::Device,
     queue: gpu::Queue,
+    adapter_info: gpu::AdapterInfo,
+    cache_dir: Option<PathBuf>,
     flat: Pipelines,
     world: Option<Pipelines>,
     format: gpu::TextureFormat,
@@ -277,7 +346,8 @@ impl Graphics {
     fn new(adapter: &gpu::Adapter, format: gpu::TextureFormat, font: &[u8]) -> Result<Self> {
         use gpu::*;
         let adapter_limits = adapter.limits();
-        let mut required_limits = Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+        let mut required_limits =
+            Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
         required_limits.max_storage_buffers_per_shader_stage = required_limits
             .max_storage_buffers_per_shader_stage
             .max(8)
@@ -290,13 +360,18 @@ impl Graphics {
             .max_uniform_buffer_binding_size
             .max(65536)
             .min(adapter_limits.max_uniform_buffer_binding_size);
-        let required_features = adapter.features() & Features::RG11B10UFLOAT_RENDERABLE;
+        let adapter_info = adapter.get_info();
+        let required_features =
+            adapter.features() & (Features::RG11B10UFLOAT_RENDERABLE | Features::PIPELINE_CACHE);
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_features,
             required_limits,
             ..Default::default()
         }))?;
-        let hdr_rgb = if device.features().contains(Features::RG11B10UFLOAT_RENDERABLE) {
+        let hdr_rgb = if device
+            .features()
+            .contains(Features::RG11B10UFLOAT_RENDERABLE)
+        {
             TextureFormat::Rg11b10Ufloat
         } else {
             TextureFormat::Rgba16Float
@@ -355,19 +430,31 @@ impl Graphics {
                     ty: BindingType::Sampler(SamplerBindingType::Filtering),
                     count: None,
                 },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let samplers = Samplers::new(&device);
         let flat = Pipelines::new(&device, format, &layout, &image_layout, false);
-        let atlas = Atlas::new(&device, &image_layout, &samplers, font)?;
-        let white = Image::new(&device, &image_layout, &samplers, 1, 1, 1);
+        let mut white = Image::white(&device, &image_layout, &samplers);
         white.write(&queue, &[255; 4]);
+        let atlas = Atlas::new(&device, &image_layout, &samplers, &white.view, font)?;
         let mut textures: Box<[Option<Image>; MAX_TEXTURES]> =
             Box::new(std::array::from_fn(|_| None));
         textures[0] = Some(white);
         Ok(Self {
             device,
             queue,
+            adapter_info,
+            cache_dir: None,
             flat,
             format,
             hdr_rgb,
@@ -399,7 +486,15 @@ impl Graphics {
 
     fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
         self.studio = shaders.and_then(|s| {
-            Studio::new(&self.device, &self.queue, self.hdr_rgb, self.format, s.clone())
+            Studio::new(
+                &self.device,
+                &self.queue,
+                &self.adapter_info,
+                self.cache_dir.as_deref(),
+                self.hdr_rgb,
+                self.format,
+                s.clone(),
+            )
         });
         self.studio_enabled = true;
     }
@@ -426,15 +521,21 @@ impl Graphics {
     fn upload(&mut self, frame: &Frame) -> Result<()> {
         let max_dim = 8192u32.min(self.device.limits().max_texture_dimension_2d);
         for t in &frame.textures {
+            let indexed = t.flags & image::TEX_INDEXED != 0;
+            let expected_len = if indexed {
+                1024 + (t.width * t.height) as usize
+            } else {
+                (t.width * t.height * 4) as usize
+            };
             ensure!(
                 (1..MAX_TEXTURES as u32).contains(&t.id)
                     && (1..=max_dim).contains(&t.width)
                     && (1..=max_dim).contains(&t.height)
-                    && t.rgba.len() == (t.width * t.height * 4) as usize,
+                    && t.rgba.len() == expected_len,
                 "Invalid texture upload"
             );
             let slot = t.id as usize;
-            if let Some(old) = &self.textures[slot] {
+            if let Some(old) = &mut self.textures[slot] {
                 if old.flags == t.flags
                     && old.texture.width() == t.width
                     && old.texture.height() == t.height
@@ -444,14 +545,21 @@ impl Graphics {
                 }
                 self.resident -= old.bytes();
             }
+            let est_bytes = if indexed {
+                (t.width as u64) * (t.height as u64) + 1024
+            } else {
+                (t.rgba.len() * 2) as u64
+            };
             ensure!(
-                self.resident + (t.rgba.len() * 2) as u64 <= MAX_RESIDENT,
+                self.resident + est_bytes <= MAX_RESIDENT,
                 "Texture budget exceeded"
             );
-            let image = Image::new(
+            let white_view = &self.textures[0].as_ref().unwrap().view;
+            let mut image = Image::new(
                 &self.device,
                 &self.image_layout,
                 &self.samplers,
+                white_view,
                 t.width,
                 t.height,
                 t.flags,
@@ -534,7 +642,10 @@ impl Graphics {
                     existing.flags = *flags;
                     continue;
                 }
-                (v_cap, existing.indices.as_ref().map_or(0, gpu::Buffer::size))
+                (
+                    v_cap,
+                    existing.indices.as_ref().map_or(0, gpu::Buffer::size),
+                )
             } else {
                 (0, 0)
             };
@@ -610,6 +721,16 @@ impl Graphics {
             if draw[3] == 0 {
                 draw[3] = mesh.texture
             }
+            if self
+                .textures
+                .get(draw[3] as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(Image::is_indexed)
+            {
+                draw[1] |= 64;
+            } else {
+                draw[1] &= !64;
+            }
             let bucket = if draw[1] & OVERLAY != 0 {
                 2
             } else {
@@ -651,7 +772,7 @@ impl Graphics {
         }
         pass.set_vertex_buffer(0, quads.slice(..));
         let [surf_w, surf_h] = [surface_size[0].max(1), surface_size[1].max(1)];
-        let mut last_is_text: Option<bool> = None;
+        let mut last_mode: Option<u8> = None;
         let mut last_slot = u32::MAX - 1;
         let mut last_scissor: [u32; 4] = [0, 0, surf_w, surf_h];
         for (id, clip, instances) in runs {
@@ -670,29 +791,37 @@ impl Graphics {
             let is_text = *id == TEXT_ATLAS;
             let image = if is_text {
                 &atlas.sheet
-            } else if let Some(image) = textures
-                .get(*id as usize)
-                .and_then(Option::as_ref)
-                .or_else(|| {
-                    let index = id.checked_sub(PLAYER_FACE_BASE)? as usize;
-                    portraits.get(index)?.as_ref().map(|(_, image)| image)
-                })
+            } else if let Some(image) =
+                textures
+                    .get(*id as usize)
+                    .and_then(Option::as_ref)
+                    .or_else(|| {
+                        let index = id.checked_sub(PLAYER_FACE_BASE)? as usize;
+                        portraits.get(index)?.as_ref().map(|(_, image)| image)
+                    })
             {
                 image
             } else {
                 continue;
             };
+            let mode = if is_text {
+                1
+            } else if image.is_indexed() {
+                2
+            } else {
+                0
+            };
             if scissor != last_scissor {
                 pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
                 last_scissor = scissor;
             }
-            if last_is_text != Some(is_text) {
-                pass.set_pipeline(if is_text {
-                    &pipelines.text
-                } else {
-                    &pipelines.hud
+            if last_mode != Some(mode) {
+                pass.set_pipeline(match mode {
+                    1 => &pipelines.text,
+                    2 => &pipelines.hud_indexed,
+                    _ => &pipelines.hud,
                 });
-                last_is_text = Some(is_text);
+                last_mode = Some(mode);
             }
             if *id != last_slot {
                 pass.set_bind_group(1, &image.group, &[]);

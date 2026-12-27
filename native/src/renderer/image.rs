@@ -44,26 +44,140 @@ impl MipScratch {
     }
 }
 
+pub(super) const TEX_INDEXED: u32 = 8;
+
 pub(super) struct Image {
     pub texture: Texture,
     pub view: TextureView,
     pub group: BindGroup,
     pub flags: u32,
+    palette: Option<Texture>,
+    last_palette: Option<Box<[u8; 1024]>>,
 }
 
 impl Image {
+    pub fn is_indexed(&self) -> bool {
+        self.flags & TEX_INDEXED != 0
+    }
+
+    pub fn white(device: &Device, layout: &BindGroupLayout, samplers: &Samplers) -> Self {
+        let size = Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("Game white"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let group = device.create_bind_group(&BindGroupDescriptor {
+            layout,
+            label: Some("Game white"),
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(samplers.get(1)),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&view),
+                },
+            ],
+        });
+        Self {
+            texture,
+            view,
+            group,
+            flags: 1,
+            palette: None,
+            last_palette: None,
+        }
+    }
+
     pub fn new(
         device: &Device,
         layout: &BindGroupLayout,
         samplers: &Samplers,
+        fallback_palette: &TextureView,
         width: u32,
         height: u32,
         flags: u32,
     ) -> Self {
+        if flags & TEX_INDEXED != 0 {
+            let size = Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            };
+            let texture = device.create_texture(&TextureDescriptor {
+                label: Some("Game indexed texture"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::R8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let palette = device.create_texture(&TextureDescriptor {
+                label: Some("Game palette"),
+                size: Extent3d {
+                    width: 256,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let palette_view = palette.create_view(&Default::default());
+            let group = device.create_bind_group(&BindGroupDescriptor {
+                layout,
+                label: Some("Game indexed texture"),
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(samplers.get(flags)),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::TextureView(&palette_view),
+                    },
+                ],
+            });
+            return Self {
+                texture,
+                view,
+                group,
+                flags,
+                palette: Some(palette),
+                last_palette: None,
+            };
+        }
         Self::create(
             device,
             layout,
             samplers.get(flags),
+            fallback_palette,
             width,
             height,
             flags,
@@ -75,12 +189,14 @@ impl Image {
         device: &Device,
         layout: &BindGroupLayout,
         samplers: &Samplers,
+        fallback_palette: &TextureView,
         side: u32,
     ) -> Self {
         Self::create(
             device,
             layout,
             samplers.get(1),
+            fallback_palette,
             side,
             side,
             1,
@@ -88,10 +204,12 @@ impl Image {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create(
         device: &Device,
         layout: &BindGroupLayout,
         sampler: &Sampler,
+        fallback_palette: &TextureView,
         width: u32,
         height: u32,
         flags: u32,
@@ -129,6 +247,10 @@ impl Image {
                     binding: 1,
                     resource: BindingResource::Sampler(sampler),
                 },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(fallback_palette),
+                },
             ],
         });
         Self {
@@ -136,15 +258,56 @@ impl Image {
             view,
             group,
             flags,
+            palette: None,
+            last_palette: None,
         }
     }
 
-    pub fn write(&self, queue: &Queue, rgba: &[u8]) {
+    pub fn write(&mut self, queue: &Queue, rgba: &[u8]) {
         let mut scratch = MipScratch::default();
         self.write_with_scratch(queue, rgba, &mut scratch);
     }
 
-    pub fn write_with_scratch(&self, queue: &Queue, rgba: &[u8], scratch: &mut MipScratch) {
+    pub fn write_with_scratch(&mut self, queue: &Queue, data: &[u8], scratch: &mut MipScratch) {
+        if self.is_indexed() {
+            let pal = &data[..1024];
+            let indices = &data[1024..];
+            let size = self.texture.size();
+            queue.write_texture(
+                self.texture.as_image_copy(),
+                indices,
+                TexelCopyBufferLayout {
+                    bytes_per_row: Some(size.width),
+                    ..Default::default()
+                },
+                size,
+            );
+            let changed = self
+                .last_palette
+                .as_deref()
+                .is_none_or(|prev| prev.as_slice() != pal);
+            if changed && let Some(palette_tex) = &self.palette {
+                queue.write_texture(
+                    palette_tex.as_image_copy(),
+                    pal,
+                    TexelCopyBufferLayout {
+                        bytes_per_row: Some(1024),
+                        ..Default::default()
+                    },
+                    Extent3d {
+                        width: 256,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let cache = self
+                    .last_palette
+                    .get_or_insert_with(|| Box::new([0u8; 1024]));
+                cache.copy_from_slice(pal);
+            }
+            return;
+        }
+        let rgba = data;
         let mut size = self.texture.size();
         let levels = self.texture.mip_level_count();
         let upload = |level, data: &[u8], size: Extent3d| {
@@ -178,6 +341,9 @@ impl Image {
     }
 
     pub fn bytes(&self) -> u64 {
+        if self.is_indexed() {
+            return self.texture.width() as u64 * self.texture.height() as u64 + 1024;
+        }
         // Include mipmap headroom, including the worst case of a one-pixel-wide strip.
         self.texture.width() as u64
             * self.texture.height() as u64

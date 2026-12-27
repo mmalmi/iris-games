@@ -672,6 +672,29 @@
       </SettingsGroup>
     {/if}
 
+    <SettingsGroup title="Native app">
+      <SettingsGroupItem isLast={true}>
+        <div class="native-card native-featured" data-testid="settings-native-app">
+          <div class="native-head">
+            <span class="native-badge" aria-hidden="true"><Icon name="bolt" size={16} /></span>
+            <div class="row-copy">
+              <strong>Much faster with the native app</strong>
+              <span class="sub">
+                Higher frame rates, sharper graphics, instant repeat launches, smooth background hosting, direct multiplayer connections, and offline LAN play.
+              </span>
+            </div>
+          </div>
+          <div class="native-links">
+            <a class="native-primary-btn" href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">
+              <Icon name="drop" size={15} />
+              Desktop app on Iris App Store
+            </a>
+            <a class="ghost-btn" href={NATIVE_ANDROID_APP_URL} target="_blank" rel="noreferrer">Android app on Zapstore</a>
+          </div>
+        </div>
+      </SettingsGroupItem>
+    </SettingsGroup>
+
     <SettingsGroup title="Playtime">
       <SettingsGroupItem>
         <label class="row toggle-row">
@@ -1438,23 +1461,6 @@
       </SettingsGroupItem>
     </SettingsGroup>
 
-    <SettingsGroup title="Native app">
-      <SettingsGroupItem isLast={true}>
-        <div class="native-card">
-          <div class="row-copy">
-            <strong>Host in the background, connect directly, play offline on LAN</strong>
-            <span class="sub">
-              Browser tabs throttle background hosting and rely on WebRTC. The native apps keep hosted sessions active in the background, make faster direct P2P connections, and support offline LAN play.
-            </span>
-          </div>
-          <div class="native-links">
-            <a class="ghost-btn" href={NATIVE_DESKTOP_APP_URL} target="_blank" rel="noreferrer">Desktop app on Iris App Store</a>
-            <a class="ghost-btn" href={NATIVE_ANDROID_APP_URL} target="_blank" rel="noreferrer">Android app on Zapstore</a>
-          </div>
-        </div>
-      </SettingsGroupItem>
-    </SettingsGroup>
-
     <SettingsGroup title="About">
       <SettingsGroupItem isLast={true}>
         <div class="row stack-mobile">
@@ -1492,7 +1498,23 @@
 <style>
   .native-card {
     display: grid;
+    gap: 14px;
+  }
+  .native-head {
+    display: flex;
+    align-items: flex-start;
     gap: 12px;
+  }
+  .native-badge {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    display: grid;
+    place-items: center;
+    flex: none;
+    background: #d5ff781c;
+    color: var(--lime);
+    box-shadow: inset 0 0 0 1px #d5ff783d;
   }
   .native-links {
     display: flex;
@@ -1501,6 +1523,31 @@
   }
   .native-links a {
     text-decoration: none;
+  }
+  .native-primary-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 36px;
+    padding: 0 16px;
+    border-radius: 999px;
+    background: var(--lime);
+    color: #0e1020;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 660;
+    border: 0;
+    cursor: pointer;
+    transition: transform 0.14s ease, filter 0.14s ease;
+  }
+  .native-primary-btn:hover {
+    filter: brightness(1.06);
+    transform: translateY(-1px);
+  }
+  .native-primary-btn:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 2px;
   }
 
   .perm-game-row {

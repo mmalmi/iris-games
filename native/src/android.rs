@@ -216,6 +216,7 @@ unsafe extern "C" fn ig_open(
             })?
         };
         let mut renderer = Renderer::new(surface, &instance, &font)?;
+        renderer.set_cache_dir(root.join("Cache").join("pipeline"));
         renderer.set_shaders(player.shaders());
         Ok(Box::into_raw(Box::new(Game {
             player,

@@ -33,10 +33,15 @@ fn guest_receives_coarse_clock_alongside_elapsed_time() -> Result<()> {
     let mut input = [0; 128];
     input[12] = 4;
     input[80..88].copy_from_slice(&1234.5f64.to_le_bytes());
-    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
     let start = now();
     game.step(&input, 16., |_| vec![])?;
-    let bytes = &game.memory.data(&game.store)[128..256];
+    let bytes = game.read_memory_for_test(128, 128);
     assert_eq!(&bytes[12..16], &2052u32.to_le_bytes());
     assert_eq!(&bytes[80..88], &input[80..88]);
     let seconds = u32::from_le_bytes(bytes[88..92].try_into().unwrap());
@@ -91,7 +96,10 @@ fn executes_deterministic_simd128_and_decodes_hud_clip_and_palette() -> Result<(
         "",
     );
     let mut wide_game = run(&wide)?;
-    assert_eq!(wide_game.step(&[0; 128], 16.0, |_| vec![])?.uniforms.len(), 65456);
+    assert_eq!(
+        wide_game.step(&[0; 128], 16.0, |_| vec![])?.uniforms.len(),
+        65456
+    );
     let too_wide = guest(
         "(drop (memory.grow (i32.const 1)))",
         r#"
@@ -102,7 +110,12 @@ fn executes_deterministic_simd128_and_decodes_hud_clip_and_palette() -> Result<(
         "",
     );
     let mut bad_game = run(&too_wide)?;
-    assert!(bad_game.step(&[0; 128], 16.0, |_| vec![])?.uniforms.is_empty());
+    assert!(
+        bad_game
+            .step(&[0; 128], 16.0, |_| vec![])?
+            .uniforms
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -160,7 +173,7 @@ fn memory_limits_apply_to_module_maximum_and_growth() {
         16,
     );
     let game = start(&code, 1).unwrap();
-    assert_eq!(game.memory.data(&game.store).len(), 1024 * 1024);
+    assert_eq!(game.memory_bytes(), 1024 * 1024);
 }
 
 #[test]
@@ -216,11 +229,11 @@ fn handles_memory_growth_and_resets_stale_output() {
 #[test]
 fn untrusted_pointers_lengths_and_loops_trap() {
     let mut game = run(&guest("", "(loop br 0)", "")).unwrap();
-    game.credit = SLICE;
+    game.credit_ms = 20.0;
     let err = game
         .step_for(&[0; 128], 16.0, |_| vec![], Duration::MAX)
         .unwrap_err();
-    assert!(format!("{err:#}").contains("fuel"), "{err:#}");
+    assert!(format!("{err:#}").contains("budget"), "{err:#}");
     for bad in [
         "(i32.store (i32.const 8) (i32.const -4))",
         "(i32.store (i32.const 36) (i32.const 32769))",
@@ -300,9 +313,9 @@ fn large_asset_decoding_resumes_without_banking_fuel_for_saves() -> Result<()> {
         33,
     );
     let game = Runtime::new(&module, 1, &[(1, &vec![1; 2 * 1024 * 1024])], None, 0)?;
-    assert!(game.store.get_fuel()? <= BASE_FUEL);
-    assert_eq!(pack_fuel(0), 0);
-    assert_eq!(pack_fuel(48 * 1024 * 1024), MAX_PACK_FUEL);
+    assert_eq!(game.credit_ms, MAX_STEP_CREDIT_MS);
+    assert_eq!(pack_extra_ms(0), 0);
+    assert_eq!(pack_extra_ms(128 * 1024 * 1024), MAX_PACK_EXTRA_MS);
     Ok(())
 }
 
@@ -312,8 +325,10 @@ fn suspended_step_keeps_one_input_and_hides_partial_output() -> Result<()> {
         "(i32.store (i32.const 80) (i32.const 768)) (i32.store (i32.const 84) (i32.const 4))",
         r#"(local $count i32)
            (if (i32.eqz (i32.load8_u (i32.const 128))) (then (return (i32.const 7))))
-           (local.set $count (i32.const 5000000))
-           (loop $work (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
+           (local.set $count (i32.const 60000000))
+           (loop $work
+               (i32.store (i32.const 1024) (local.get $count))
+               (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
            (i32.store (i32.const 768) (i32.load (i32.const 128)))"#,
         r#"(func (export "write_save") (result i32) i32.const 4)"#,
     );
@@ -324,7 +339,7 @@ fn suspended_step_keeps_one_input_and_hides_partial_output() -> Result<()> {
     assert_eq!(first.flags, STEP_POINTER_LOCK);
     assert!(game.is_stepping());
     assert!(game.save()?.is_none());
-    let credit = game.credit;
+    let credit = game.credit_ms;
     while game.is_stepping() {
         let frame = game.step(&[7; 128], 16.0, |_| panic!("inbox consumed twice"))?;
         assert_eq!(
@@ -336,7 +351,7 @@ fn suspended_step_keeps_one_input_and_hides_partial_output() -> Result<()> {
             }
         );
     }
-    assert!(game.credit < credit);
+    assert!(game.credit_ms < credit);
     assert_eq!(game.save()?.unwrap(), [9; 4]);
     Ok(())
 }
@@ -348,21 +363,19 @@ fn restoring_a_world_is_metered_separately_from_init() -> Result<()> {
         "",
         r#"(func (export "load_save") (param i32) (result i32)
               (local $i i32)
-              (local.set $i (i32.const 80000000))
+              (local.set $i (i32.const 40000000))
               (loop $rebuild
                 (i32.store (i32.const 512) (i32.add (local.get $i) (i32.load (i32.const 512))))
                 (br_if $rebuild (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
               (i32.load8_u (i32.const 768)))"#,
     );
     let game = Runtime::new(&module, 1, &[], Some(&[1]), 0)?;
-    assert!(game.store.get_fuel()? <= SLICE);
+    assert_eq!(game.credit_ms, MAX_STEP_CREDIT_MS);
     Ok(())
 }
 
 #[test]
 fn a_step_may_open_a_whole_level_but_a_game_that_never_ends_it_is_stopped() -> Result<()> {
-    // Work is counted in instructions, so the outcome is the same on a slow or busy computer. Opening a saved world
-    // in Planet B takes some billions of them in one step.
     let game = guest(
         "",
         r#"(local $n i32)
@@ -376,25 +389,20 @@ fn a_step_may_open_a_whole_level_but_a_game_that_never_ends_it_is_stopped() -> R
         "",
     );
     let mut game = run(&game)?;
-    let full = game.credit;
-    assert_eq!(full, BURST_FUEL);
-    // The unused part of a slice stays in the account, and a new step pays in what a light step takes.
+    assert_eq!(game.credit_ms, MAX_STEP_CREDIT_MS);
+    // Light steps keep full burst credit; a step that never ends hits the epoch deadline.
     game.step(&[3; 128], 16.0, |_| vec![])?;
-    assert!(game.credit > full - 1000, "{}", full - game.credit);
-    game.credit = 10 * SLICE;
-    let before = game.credit;
-    game.step(&[3; 128], 16.0, |_| vec![])?;
-    assert!(game.credit > before + FRAME_FUEL - 1000 && game.credit <= before + FRAME_FUEL);
-    // A step that never ends uses the account up, however often the host resumes it.
+    assert!(game.credit_ms > MAX_STEP_CREDIT_MS - 10.0);
+    game.credit_ms = 25.0;
     let mut stuck = [0u8; 128];
     stuck[1] = 1;
     let error = loop {
-        match game.step_for(&stuck, 16.0, |_| vec![], Duration::ZERO) {
+        match game.step_for(&stuck, 16.0, |_| vec![], Duration::from_millis(15)) {
             Ok(frame) => assert_eq!(frame.flags, 0),
             Err(error) => break error,
         }
     };
-    assert!(format!("{error:#}").contains("fuel"), "{error:#}");
+    assert!(format!("{error:#}").contains("budget"), "{error:#}");
     assert!(!game.is_stepping());
     Ok(())
 }
@@ -470,8 +478,10 @@ fn quit_and_menu_flags_require_fresh_host_input() -> Result<()> {
             i32.const 0)
         (func (export "step") (param f32) (result i32)
             (local $count i32)
-            (local.set $count (i32.const 5000000))
-            (loop $work (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
+            (local.set $count (i32.const 60000000))
+            (loop $work
+                (i32.store (i32.const 1024) (local.get $count))
+                (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))
             i32.const 17)
     )"#,
     )
@@ -497,8 +507,10 @@ fn suspended_step_preserves_elapsed_dt_for_next_step() -> Result<()> {
         r#"(local $count i32)
            (i32.store (i32.const 256) (i32.reinterpret_f32 (local.get 0)))
            (if (i32.load8_u (i32.const 128)) (then
-               (local.set $count (i32.const 5000000))
-               (loop $work (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))))"#,
+               (local.set $count (i32.const 60000000))
+               (loop $work
+                   (i32.store (i32.const 1024) (local.get $count))
+                   (br_if $work (local.tee $count (i32.sub (local.get $count) (i32.const 1)))))))"#,
         "",
     );
     let mut game = run(&code)?;
@@ -544,8 +556,11 @@ fn indexed_texture_upload_expands_palette_and_validates_flags() -> Result<()> {
     let frame = game.step(&[0; 128], 16.0, |_| vec![])?;
     assert_eq!(frame.textures.len(), 1);
     let tex = &frame.textures[0];
-    assert_eq!((tex.id, tex.width, tex.height, tex.flags), (1, 2, 1, 1));
-    assert_eq!(tex.rgba, vec![0x11, 0x22, 0x33, 0xff, 0x00, 0xbb, 0xcc, 0xff]);
+    assert_eq!((tex.id, tex.width, tex.height, tex.flags), (1, 2, 1, 9));
+    assert_eq!(tex.rgba.len(), 1026);
+    assert_eq!(&tex.rgba[12..16], &[0x11, 0x22, 0x33, 0xff]);
+    assert_eq!(&tex.rgba[20..24], &[0x00, 0xbb, 0xcc, 0xff]);
+    assert_eq!(&tex.rgba[1024..1026], &[3, 5]);
 
     // Reject TEX_INDEXED without TEX_NEAREST (8) or with TEX_MIPMAP (13).
     for bad_flags in [8u32, 13u32] {
@@ -566,5 +581,28 @@ fn indexed_texture_upload_expands_palette_and_validates_flags() -> Result<()> {
         let mut g = run(&bad)?;
         assert!(g.step(&[0; 128], 16.0, |_| vec![]).is_err(), "{bad_flags}");
     }
+    Ok(())
+}
+
+#[test]
+fn cwasm_disk_cache_hits_and_rebuilds_on_corruption() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = build_engine()?;
+    let wasm = guest("", "", "");
+    let (_mod1, hit1) = cache::load_or_compile_sync(&engine, &wasm, 128, dir.path())?;
+    assert!(!hit1);
+    let (_mod2, hit2) = cache::load_or_compile_sync(&engine, &wasm, 128, dir.path())?;
+    assert!(hit2);
+
+    // Corrupt the cached .cwasm file; the integrity sidecar must reject it and recompile cleanly.
+    let key = cache::cache_key(&engine, &wasm, 128);
+    std::fs::write(dir.path().join(format!("{key}.cwasm")), b"corrupted")?;
+    let (_mod3, hit3) = cache::load_or_compile_sync(&engine, &wasm, 128, dir.path())?;
+    assert!(!hit3);
+
+    // Full Runtime launch via cache directory runs cleanly.
+    let mut rt =
+        Runtime::with_memory_limit_and_cache(&wasm, 1, &[], None, 0, 128, Some(dir.path()))?;
+    assert_eq!(rt.step(&[0; 128], 16.0, |_| vec![])?.flags, 1);
     Ok(())
 }

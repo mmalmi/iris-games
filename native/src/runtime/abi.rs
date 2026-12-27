@@ -74,7 +74,7 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
         let id = word(prefix, 4);
         ensure!((1..=32768).contains(&id), "Invalid mesh ID");
         let op = word(prefix, 0);
-        frame.meshes.push(match op & 0xffff {
+        let mesh = match op & 0xffff {
             1 => {
                 let texture = op >> 16;
                 let [flags, vp, vc, ip, ic] = words(take(&mut ops, 20)?);
@@ -85,10 +85,10 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
                 let stride = if flags & 32 != 0 { 44 } else { 36 };
                 let vlen = vc as usize * stride;
                 take_budget(&mut budget, vlen)?;
-                let vertices = span(mem, vp, vlen, 4)?.to_vec();
+                let vertices = frame.copy_buf(span(mem, vp, vlen, 4)?);
                 let ilen = ic as usize * 4;
                 take_budget(&mut budget, ilen)?;
-                let indices = span(mem, ip, ilen, 4)?.to_vec();
+                let indices = frame.copy_buf(span(mem, ip, ilen, 4)?);
                 ensure!(
                     indices
                         .as_chunks::<4>()
@@ -107,7 +107,8 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
             }
             2 => Mesh::Delete(id),
             _ => bail!("Unknown mesh operation"),
-        });
+        };
+        frame.meshes.push(mesh);
     }
     const TEX_NEAREST: u32 = 1 << 0;
     const TEX_MIPMAP: u32 = 1 << 2;
@@ -128,19 +129,14 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
         );
         let (out_flags, rgba) = if indexed {
             let pixels = (width * height) as usize;
-            let rgba_len = pixels * 4;
-            take_budget(&mut budget, rgba_len)?;
-            let src = span(mem, ptr, 1024 + pixels, 1)?;
-            let pal = src[..1024].as_chunks::<4>().0;
-            let mut expanded = vec![0u8; rgba_len];
-            for (dst, &idx) in expanded.as_chunks_mut::<4>().0.iter_mut().zip(&src[1024..]) {
-                *dst = pal[idx as usize];
-            }
-            (flags & !TEX_INDEXED, expanded)
+            let raw_len = 1024 + pixels;
+            take_budget(&mut budget, raw_len)?;
+            let src = span(mem, ptr, raw_len, 1)?;
+            (flags, frame.copy_buf(src))
         } else {
             let rgba_len = (width * height * 4) as usize;
             take_budget(&mut budget, rgba_len)?;
-            (flags, span(mem, ptr, rgba_len, 1)?.to_vec())
+            (flags, frame.copy_buf(span(mem, ptr, rgba_len, 1)?))
         };
         frame.textures.push(Texture {
             id,
@@ -176,7 +172,10 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
         let hdr = take(&mut io_packets, 12)?;
         let len = word(hdr, 8) as usize;
         io_count += 1;
-        ensure!(len <= 240 * 1024 && io_count <= 128, "Invalid host IO frame");
+        ensure!(
+            len <= 240 * 1024 && io_count <= 128,
+            "Invalid host IO frame"
+        );
         // As in parseIoOut on the web, the last request may omit its alignment bytes.
         take(&mut io_packets, len)?;
         let padding = len.next_multiple_of(4) - len;

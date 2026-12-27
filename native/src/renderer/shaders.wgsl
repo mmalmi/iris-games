@@ -18,6 +18,7 @@ struct Scene {
 @group(0) @binding(0) var<uniform> scene: Scene;
 @group(1) @binding(0) var sheet: texture_2d<f32>;
 @group(1) @binding(1) var filtering: sampler;
+@group(1) @binding(2) var palette: texture_2d<f32>;
 
 struct Sky {
     @builtin(position) pos: vec4f,
@@ -64,7 +65,14 @@ struct Vertex {
 }
 
 @fragment fn mesh_fragment(v: Vertex) -> @location(0) vec4f {
-    let base = textureSample(sheet, filtering, v.uv) * v.color;
+    var sampled: vec4f;
+    if ((v.flags & 64u) != 0u) {
+        let idx = clamp(i32(round(textureSample(sheet, filtering, v.uv).r * 255.0)), 0, 255);
+        sampled = textureLoad(palette, vec2i(idx, 0), 0);
+    } else {
+        sampled = textureSample(sheet, filtering, v.uv);
+    }
+    let base = sampled * v.color;
     if ((v.flags & 16u) != 0u && base.a < 0.45) { discard; }
 
     var rgb = base.rgb;
@@ -103,4 +111,9 @@ struct Hud {
 
 @fragment fn hud_fragment(v: Hud) -> @location(0) vec4f {
     return textureSample(sheet, filtering, v.uv) * v.color;
+}
+
+@fragment fn hud_indexed_fragment(v: Hud) -> @location(0) vec4f {
+    let idx = clamp(i32(round(textureSample(sheet, filtering, v.uv).r * 255.0)), 0, 255);
+    return textureLoad(palette, vec2i(idx, 0), 0) * v.color;
 }

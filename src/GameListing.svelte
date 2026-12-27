@@ -58,6 +58,7 @@
   import SessionHost from './sandbox/SessionHost.svelte'
   import SwipeCarousel from './SwipeCarousel.svelte'
   import { gameLibrary, listingHref, playHref, profileHref, settingsRoute } from './entries'
+  import { NATIVE_ANDROID_APP_URL, NATIVE_DESKTOP_APP_URL } from './site-links'
   import { createGalleryPreloader } from './gallery-preload'
   import {
     horizontalDragScroll,
@@ -1198,7 +1199,19 @@
           />
         </button>
         {#if nativePlayUrl}
-          <a class="link-chip" href={nativePlayUrl} title="Requires the Iris Games app">Open in app</a>
+          <a class="link-chip" href={nativePlayUrl} title="Play faster in the Iris Games app">Open in app</a>
+          <a
+            class="link-chip app-install-chip"
+            href={typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)
+              ? NATIVE_ANDROID_APP_URL
+              : NATIVE_DESKTOP_APP_URL}
+            target="_blank"
+            rel="noreferrer"
+            title="Much faster gameplay, instant repeat launches, and offline LAN play"
+          >
+            <Icon name="bolt" size={14} />
+            Get faster native app
+          </a>
         {/if}
       </div>
     </section>
@@ -2005,6 +2018,15 @@
   }
   .link-chip:hover {
     background: #ffffff18;
+    color: #fff;
+  }
+  .app-install-chip {
+    background: #d5ff7818;
+    color: var(--lime);
+    box-shadow: inset 0 0 0 1px #d5ff783d;
+  }
+  .app-install-chip:hover {
+    background: #d5ff782b;
     color: #fff;
   }
 
