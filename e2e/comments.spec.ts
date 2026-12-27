@@ -17,6 +17,9 @@ import { listingPath } from '../src/haps-address'
 import { PUBLIC_SOCIAL_ROOT } from '../src/publisher-trust'
 import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
 
+// A page may still ask for a file when its check ends. Answer it before the context closes, or it fails the check.
+test.afterEach(({ context }) => context.unrouteAll({ behavior: 'wait' }))
+
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
 

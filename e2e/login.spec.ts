@@ -6,6 +6,9 @@ import { expect, test, type BrowserContext } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { loadSharedLoginBundle } from './fixtures/sharedLoginBundle'
 
+// A page may still ask for a file when its check ends. Answer it before the context closes, or it fails the check.
+test.afterEach(({ context }) => context.unrouteAll({ behavior: 'wait' }))
+
 const catalog = 'https://games.iris.to'
 const login = 'https://login.iris.to'
 

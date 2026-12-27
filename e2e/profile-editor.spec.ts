@@ -9,6 +9,9 @@ import { BLOSSOM_AUTH_KIND } from '../src/profile-editor'
 import { catalog as buildCatalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
 
+// A page may still ask for a file when its check ends. Answer it before the context closes, or it fails the check.
+test.afterEach(({ context }) => context.unrouteAll({ behavior: 'wait' }))
+
 const gamesOrigin = 'https://games.iris.to'
 const loginOrigin = 'https://login.iris.to'
 
