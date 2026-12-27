@@ -168,7 +168,7 @@ test('extension sign-in, canceling pairing and key import stay scoped to the log
   await button('Sign in with a key').click()
   const key = generateSecretKey()
   await page.getByLabel('Secret key', { exact: true }).fill(nsecEncode(key))
-  await page.getByRole('dialog').getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(page.getByRole('dialog')).toBeHidden()
   await expect(button('Your profile')).toBeVisible()
   await button('Your profile').click()
   await expect(page.getByRole('dialog')).toContainText('Current')
@@ -394,7 +394,7 @@ test('hex secret key import preserves invalid input, links backup, and removes p
   await expect(page.getByRole('dialog')).toContainText(/64-character hex/i)
 
   await keyInput.fill(hexKey)
-  await page.getByRole('dialog').getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(page.getByRole('dialog')).toBeHidden()
   await expect(button('Your profile')).toBeVisible()
 
   await button('Your profile').click()
