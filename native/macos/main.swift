@@ -90,8 +90,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       }
       return
     }
-    window.makeKeyAndOrderFront(nil)
-    NSApp.activate()
+    let startMinimized =
+      (CommandLine.arguments.contains("--minimized")
+        || CommandLine.arguments.contains("--hidden")
+        || CommandLine.arguments.contains("--background"))
+      && pendingURL == nil
+      && argument("--open") == nil
+      && argument("--folder") == nil
+      && argument("--play") == nil
+    if startMinimized {
+      window.orderBack(nil)
+      window.miniaturize(nil)
+    } else {
+      window.makeKeyAndOrderFront(nil)
+      NSApp.activate()
+    }
     model.onPlay = { [weak self] item, mode in self?.launch(item, mode) }
     for name in [Notification.Name.GCControllerDidConnect, .GCControllerDidDisconnect] {
       NotificationCenter.default.addObserver(
@@ -975,6 +988,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     player?.stop()
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    if window.isMiniaturized { window.deminiaturize(nil) }
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate()
+    return true
+  }
   private func openAddress(_ link: String) {
     guard link.hasPrefix("iris-games://open/") || link.hasPrefix("https://games.iris.to/") else {
       return
@@ -1146,14 +1166,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       model.active == nil else {
       fail("Open sessions did not offer to join the installed game offline")
     }
-    // 4. Verify update preferences toggle/persist and update banner renders cleanly.
-    guard settings.prefs.auto_check_updates == true, settings.prefs.auto_install_updates == false else {
-      fail("unexpected default update preferences")
+    // 4. Verify update & startup preferences toggle/persist and update banner renders cleanly.
+    guard settings.prefs.auto_check_updates == true, settings.prefs.auto_install_updates == false,
+      settings.prefs.launch_on_startup == false, settings.prefs.start_minimized == true
+    else {
+      fail("unexpected default update or startup preferences")
     }
     settings.update("auto_check_updates")
     settings.update("auto_install_updates")
-    guard settings.prefs.auto_check_updates == false, settings.prefs.auto_install_updates == true else {
-      fail("update preferences did not toggle")
+    settings.update("launch_on_startup")
+    settings.update("start_minimized")
+    guard settings.prefs.auto_check_updates == false, settings.prefs.auto_install_updates == true,
+      settings.prefs.launch_on_startup == true, settings.prefs.start_minimized == false
+    else {
+      fail("update or startup preferences did not toggle")
     }
     updater.seedForSelfTest(
       UpdateView(

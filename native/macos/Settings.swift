@@ -27,6 +27,8 @@ struct Preferences: Decodable {
   var mic_device_id = ""
   var auto_check_updates = true
   var auto_install_updates = false
+  var launch_on_startup = false
+  var start_minimized = true
 }
 
 final class GameSettings: ObservableObject {
@@ -503,6 +505,24 @@ struct SettingsView: View {
         } footer: {
           Text(
             "Private to current players in your game. Voice activity transmits continuously when speech is detected. Voice cleanup reduces background noise, boosts quiet speech, and softens loud peaks."
+          )
+        }
+        Section {
+          Toggle(
+            "Start Iris Games on startup",
+            isOn: Binding(
+              get: { settings.prefs.launch_on_startup },
+              set: { _ in settings.update("launch_on_startup") }))
+          Toggle(
+            "Start minimized",
+            isOn: Binding(
+              get: { settings.prefs.start_minimized },
+              set: { _ in settings.update("start_minimized") }))
+        } header: {
+          Text("Startup")
+        } footer: {
+          Text(
+            "Opens Iris Games automatically when you sign in. With Start minimized on, startup launch opens minimized to the Dock."
           )
         }
         if let updater = settings.updater {

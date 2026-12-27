@@ -314,6 +314,8 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             let next = (lib.settings.prefs.mouse_sensitivity + 0.1).min(3.0);
             lib.settings.apply(&format!("sensitivity:{next:.2}"))?;
         }
+        Hit::LaunchOnStartup => lib.settings.apply("launch_on_startup")?,
+        Hit::StartMinimized => lib.settings.apply("start_minimized")?,
         Hit::AutoCheckUpdates => lib.settings.apply("auto_check_updates")?,
         Hit::AutoInstallUpdates => lib.settings.apply("auto_install_updates")?,
         Hit::UpdateCheck => lib.check_updates_now(false),
@@ -768,6 +770,7 @@ struct Args {
     smoke: bool,
     smoke_mode: String,
     smoke_wait_peer: bool,
+    minimized: bool,
     url: bool,
     argument: Option<std::ffi::OsString>,
 }
@@ -796,8 +799,21 @@ where
             smoke_mode = invite;
         }
     }
-    let url = !smoke && args.next_if(|s| s == "--url").is_some();
+    let minimized = !smoke
+        && args
+            .next_if(|s| {
+                s.to_str()
+                    .is_some_and(iris_games::startup::is_minimized_arg)
+            })
+            .is_some();
+    let url = !smoke && !minimized && args.next_if(|s| s == "--url").is_some();
     let argument = args.next();
+    if minimized {
+        ensure!(
+            argument.is_none(),
+            "Unexpected argument with minimized startup flag"
+        );
+    }
     // Haps on Windows passes a single URI. The standalone handler uses --url %u,
     // which expands to no argument when launched from an application menu.
     let url = url
@@ -823,6 +839,7 @@ where
         smoke,
         smoke_mode,
         smoke_wait_peer,
+        minimized,
         url,
         argument,
     })
@@ -833,6 +850,7 @@ fn main() -> Result<()> {
         smoke,
         smoke_mode,
         smoke_wait_peer,
+        minimized,
         url,
         argument,
     } = parse_args(std::env::args_os().skip(1))?;
@@ -848,6 +866,8 @@ fn main() -> Result<()> {
     builder.position_centered().resizable().high_pixel_density();
     if smoke {
         builder.hidden();
+    } else if minimized {
+        builder.minimized();
     }
     let mut window = builder.build()?;
     window.set_minimum_size(680, 460)?;
@@ -917,8 +937,8 @@ fn main() -> Result<()> {
             .find_map(|id| pads.open(id).ok())
     };
     let mut pad = first_pad();
-    let mut focused = true;
-    let mut visible = true;
+    let mut focused = !minimized;
+    let mut visible = !minimized;
     let mut last_size = (1024, 680);
     let mut last_dpr = 1.0_f32;
     let mut game: Option<Game> = None;
@@ -2198,16 +2218,32 @@ mod tests {
                 smoke: false,
                 smoke_mode: String::new(),
                 smoke_wait_peer: false,
+                minimized: false,
                 url: false,
                 argument: None,
             }
         );
+        for flag in ["--minimized", "--hidden", "--background"] {
+            assert_eq!(
+                parse_args(os(&[flag]))?,
+                Args {
+                    smoke: false,
+                    smoke_mode: String::new(),
+                    smoke_wait_peer: false,
+                    minimized: true,
+                    url: false,
+                    argument: None,
+                }
+            );
+            assert!(parse_args(os(&[flag, "/tmp"])).is_err());
+        }
         assert_eq!(
             parse_args(os(&["--url"]))?,
             Args {
                 smoke: false,
                 smoke_mode: String::new(),
                 smoke_wait_peer: false,
+                minimized: false,
                 url: true,
                 argument: None,
             }
@@ -2220,6 +2256,7 @@ mod tests {
                 smoke: false,
                 smoke_mode: String::new(),
                 smoke_wait_peer: false,
+                minimized: false,
                 url: true,
                 argument: Some(url.into()),
             }
@@ -2231,6 +2268,7 @@ mod tests {
                 smoke: true,
                 smoke_mode: "host".into(),
                 smoke_wait_peer: true,
+                minimized: false,
                 url: false,
                 argument: Some("/tmp/quake".into()),
             }
@@ -2249,6 +2287,7 @@ mod tests {
                 smoke: true,
                 smoke_mode: invite,
                 smoke_wait_peer: false,
+                minimized: false,
                 url: false,
                 argument: Some("/tmp/quake".into()),
             }
@@ -2318,25 +2357,39 @@ mod tests {
         let mut lib = Library::new(dir.path().join("library"), true)?;
         assert!(lib.settings.prefs.auto_check_updates);
         assert!(!lib.settings.prefs.auto_install_updates);
+        assert!(!lib.settings.prefs.launch_on_startup);
+        assert!(lib.settings.prefs.start_minimized);
 
         action(&mut lib, Hit::Settings)?;
         let settings_layout = Layout::new((1024, 680), &lib);
-        // Clicking the Auto-check and Auto-install pills hits the right targets.
+        // Clicking Startup and Updates pills hits the right targets.
         assert_eq!(
-            settings_layout.hit(120., 416., &lib),
+            settings_layout.hit(120., 398., &lib),
+            Some(Hit::LaunchOnStartup)
+        );
+        assert_eq!(
+            settings_layout.hit(700., 398., &lib),
+            Some(Hit::StartMinimized)
+        );
+        assert_eq!(
+            settings_layout.hit(120., 435., &lib),
             Some(Hit::AutoCheckUpdates)
         );
         assert_eq!(
-            settings_layout.hit(700., 416., &lib),
+            settings_layout.hit(700., 435., &lib),
             Some(Hit::AutoInstallUpdates)
         );
         assert_eq!(
-            settings_layout.hit(920., 456., &lib),
+            settings_layout.hit(920., 472., &lib),
             Some(Hit::UpdateCheck)
         );
 
+        action(&mut lib, Hit::LaunchOnStartup)?;
+        action(&mut lib, Hit::StartMinimized)?;
         action(&mut lib, Hit::AutoCheckUpdates)?;
         action(&mut lib, Hit::AutoInstallUpdates)?;
+        assert!(lib.settings.prefs.launch_on_startup);
+        assert!(!lib.settings.prefs.start_minimized);
         assert!(!lib.settings.prefs.auto_check_updates);
         assert!(lib.settings.prefs.auto_install_updates);
 
@@ -2370,6 +2423,10 @@ mod tests {
         assert_eq!(
             layout.hit(left + 936. - 80., 170., &lib),
             Some(Hit::UpdateAction)
+        );
+        assert_eq!(
+            layout.hit(left + 936. - 200., 170., &lib),
+            Some(Hit::AutoInstallUpdates)
         );
         // Game row 0 shifts cleanly below the banner (194 + 50 = 244).
         assert_eq!(layout.hit(left + 120., 260., &lib), Some(Hit::Play(0)));

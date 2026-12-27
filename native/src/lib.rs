@@ -23,6 +23,8 @@ pub mod renderer;
 pub mod runtime;
 pub mod settings;
 pub mod social;
+#[cfg(not(target_os = "android"))]
+pub mod startup;
 pub mod store;
 #[cfg(not(target_os = "android"))]
 pub mod updater;

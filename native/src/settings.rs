@@ -110,6 +110,10 @@ pub struct Preferences {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub auto_install_updates: bool,
+    #[serde(default)]
+    pub launch_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub start_minimized: bool,
 }
 
 impl Default for Preferences {
@@ -137,6 +141,8 @@ impl Default for Preferences {
             mic_device_id: String::new(),
             auto_check_updates: true,
             auto_install_updates: false,
+            launch_on_startup: false,
+            start_minimized: true,
         }
     }
 }
@@ -316,6 +322,13 @@ impl Settings {
             settings.warning = Some(e.to_string());
         }
         settings.spawn_profile_name_lookup();
+        #[cfg(not(target_os = "android"))]
+        if !settings.vault.is_temporary()
+            && settings.prefs.launch_on_startup
+            && let Err(e) = crate::startup::sync(true, settings.prefs.start_minimized)
+        {
+            settings.warning.get_or_insert_with(|| e.to_string());
+        }
         Ok(settings)
     }
 
@@ -466,6 +479,8 @@ impl Settings {
             "peers" => next.disable_peers = !next.disable_peers,
             "auto_check_updates" => next.auto_check_updates = !next.auto_check_updates,
             "auto_install_updates" => next.auto_install_updates = !next.auto_install_updates,
+            "launch_on_startup" => next.launch_on_startup = !next.launch_on_startup,
+            "start_minimized" => next.start_minimized = !next.start_minimized,
             "signout" => next.selected = None,
             _ if command.starts_with("sensitivity:") => {
                 let value: f32 = command[12..]
@@ -522,6 +537,13 @@ impl Settings {
         } else {
             None
         };
+        #[cfg(not(target_os = "android"))]
+        let startup_changed = next.launch_on_startup != self.prefs.launch_on_startup
+            || (next.launch_on_startup && next.start_minimized != self.prefs.start_minimized);
+        #[cfg(not(target_os = "android"))]
+        if startup_changed && !self.vault.is_temporary() {
+            crate::startup::sync(next.launch_on_startup, next.start_minimized)?;
+        }
         std::fs::create_dir_all(&self.root)?;
         let file = tempfile::NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(&file, &next)?;
@@ -624,6 +646,8 @@ mod tests {
         assert!(!legacy.prefs.show_activity);
         assert!(legacy.prefs.auto_check_updates);
         assert!(!legacy.prefs.auto_install_updates);
+        assert!(!legacy.prefs.launch_on_startup);
+        assert!(legacy.prefs.start_minimized);
         assert_eq!(legacy.prefs.mouse_sensitivity, DEFAULT_MOUSE_SENSITIVITY);
         s.apply("fps")?;
         assert!(s.prefs.show_fps);
@@ -634,16 +658,22 @@ mod tests {
         assert!(s.prefs.voice_compressor);
         assert!(s.prefs.auto_check_updates);
         assert!(!s.prefs.auto_install_updates);
+        assert!(!s.prefs.launch_on_startup);
+        assert!(s.prefs.start_minimized);
         s.apply("show_players")?;
         s.apply("auto_mute_overmuted")?;
         s.apply("voice_compressor")?;
         s.apply("auto_check_updates")?;
         s.apply("auto_install_updates")?;
+        s.apply("launch_on_startup")?;
+        s.apply("start_minimized")?;
         assert!(!s.prefs.show_players);
         assert!(!s.prefs.auto_mute_overmuted);
         assert!(!s.prefs.voice_compressor);
         assert!(!s.prefs.auto_check_updates);
         assert!(s.prefs.auto_install_updates);
+        assert!(s.prefs.launch_on_startup);
+        assert!(!s.prefs.start_minimized);
         let reloaded_fps = Settings::open(dir.path(), true)?;
         assert!(reloaded_fps.prefs.show_fps);
         assert!(reloaded_fps.prefs.show_activity);
@@ -652,6 +682,8 @@ mod tests {
         assert!(!reloaded_fps.prefs.voice_compressor);
         assert!(!reloaded_fps.prefs.auto_check_updates);
         assert!(reloaded_fps.prefs.auto_install_updates);
+        assert!(reloaded_fps.prefs.launch_on_startup);
+        assert!(!reloaded_fps.prefs.start_minimized);
         Ok(())
     }
 

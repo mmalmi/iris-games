@@ -26,7 +26,7 @@ On first launch Iris Games starts in guest mode without touching the system keyc
 
 Open **Settings** (⌘, on Mac or F4 in the SDL player) to create a local profile, sign in with an existing Nostr secret key (stored in the system keychain), switch profiles or sign out. Signing out returns to guest mode and keeps your profiles and saves. Each profile has separate solo saves. To open older guest saves, sign out. If the keychain is unavailable you can still play as a guest.
 
-Settings also control game sound, store peer connections, and app updates (**Check for updates automatically**, **Install updates automatically**, and manual **Check now**). With peers off the store uses its existing relays and mirrors. Multiplayer connections are separate.
+Settings also control game sound, store peer connections, login startup (**Start Iris Games on startup** and **Start minimized** via LaunchAgent on macOS, XDG autostart on Linux, or Windows `Run` registry entry), and app updates (**Check for updates automatically**, **Install updates automatically**, and manual **Check now**). With peers off the store uses its existing relays and mirrors. Multiplayer connections are separate.
 
 Choose **Chat** and **Join online** to enter the public store lobby. Only sending a message shares your display name and text. Chat uses a temporary session key. Leaving closes the connection and clears the local conversation.
 

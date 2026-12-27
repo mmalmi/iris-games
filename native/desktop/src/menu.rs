@@ -45,6 +45,8 @@ pub enum Hit {
     TestMic,
     SensitivityDown,
     SensitivityUp,
+    LaunchOnStartup,
+    StartMinimized,
     AutoCheckUpdates,
     AutoInstallUpdates,
     UpdateCheck,
@@ -171,56 +173,66 @@ fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
     let mut rows = vec![
         (Hit::Privacy, [width - 244., 24., 120., 38.], "Privacy"),
         (Hit::Settings, [width - 112., 24., 112., 38.], "Done"),
-        (Hit::Create, [0., 124., 150., 34.], "Create profile"),
-        (Hit::Paste, [160., 124., 162., 34.], "Paste secret key"),
-        (Hit::Sound, [0., 166., half, 34.], "Game sound"),
+        (Hit::Create, [0., 120., 150., 32.], "Create profile"),
+        (Hit::Paste, [160., 120., 162., 32.], "Paste secret key"),
+        (Hit::Sound, [0., 160., half, 32.], "Game sound"),
         (
             Hit::Peers,
-            [right_col, 166., width - right_col, 34.],
+            [right_col, 160., width - right_col, 32.],
             "Store peers",
         ),
-        (Hit::HudChat, [0., 205., half, 34.], "In-game chat HUD"),
+        (Hit::HudChat, [0., 197., half, 32.], "In-game chat HUD"),
         (
             Hit::OverlayHint,
-            [right_col, 205., width - right_col, 34.],
+            [right_col, 197., width - right_col, 32.],
             "Shift+Tab hint",
         ),
-        (Hit::VoiceListen, [0., 244., half, 34.], "Listen to voice"),
+        (Hit::VoiceListen, [0., 234., half, 32.], "Listen to voice"),
         (
             Hit::VoiceSpeak,
-            [right_col, 244., width - right_col, 34.],
+            [right_col, 234., width - right_col, 32.],
             "Mic in multiplayer",
         ),
-        (Hit::MicMode, [0., 283., half, 34.], "Mic mode"),
-        (Hit::SensitivityDown, [width - 144., 286., 34., 28.], "-"),
-        (Hit::SensitivityUp, [width - 38., 286., 34., 28.], "+"),
-        (Hit::CycleMic, [0., 322., width - 134., 34.], "Microphone"),
-        (Hit::TestMic, [width - 124., 322., 124., 34.], "Test mic"),
+        (Hit::MicMode, [0., 271., half, 32.], "Mic mode"),
+        (Hit::SensitivityDown, [width - 144., 273., 34., 28.], "-"),
+        (Hit::SensitivityUp, [width - 38., 273., 34., 28.], "+"),
+        (Hit::CycleMic, [0., 308., width - 134., 32.], "Microphone"),
+        (Hit::TestMic, [width - 124., 308., 124., 32.], "Test mic"),
         (
             Hit::AutoMuteOvermuted,
-            [0., 361., half, 34.],
+            [0., 345., half, 32.],
             "Auto-mute overmuted",
         ),
         (
             Hit::VoiceCompressor,
-            [right_col, 361., width - right_col, 34.],
+            [right_col, 345., width - right_col, 32.],
             "Voice cleanup",
         ),
         (
+            Hit::LaunchOnStartup,
+            [0., 382., half, 32.],
+            "Start on startup",
+        ),
+        (
+            Hit::StartMinimized,
+            [right_col, 382., width - right_col, 32.],
+            "Start minimized",
+        ),
+        (
             Hit::AutoCheckUpdates,
-            [0., 400., half, 34.],
+            [0., 419., half, 32.],
             "Auto-check updates",
         ),
         (
             Hit::AutoInstallUpdates,
-            [right_col, 400., width - right_col, 34.],
+            [right_col, 419., width - right_col, 32.],
             "Auto-install updates",
         ),
     ];
     if view.can_check {
         rows.push((
             Hit::UpdateCheck,
-            [width - 112., 439., 112., 34.],
+            [width - 112., 456., 112., 32.],
             "Check now",
         ));
     }
@@ -230,12 +242,12 @@ fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
         } else {
             width - 112.
         };
-        rows.push((Hit::UpdateAction, [action_x, 439., 90., 34.], "Install"));
+        rows.push((Hit::UpdateAction, [action_x, 456., 90., 32.], "Install"));
     }
     if prefs.profiles.len() > 1 || (prefs.account().is_none() && !prefs.profiles.is_empty()) {
         rows.push((
             Hit::Switch,
-            [332., 124., 134., 34.],
+            [332., 120., 134., 32.],
             if prefs.account().is_some() {
                 "Switch profile"
             } else {
@@ -244,7 +256,7 @@ fn actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
         ));
     }
     if prefs.account().is_some() {
-        rows.push((Hit::SignOut, [width - 102., 124., 102., 34.], "Sign out"));
+        rows.push((Hit::SignOut, [width - 102., 120., 102., 32.], "Sign out"));
     }
     rows
 }
@@ -289,10 +301,15 @@ impl Layout {
     fn banner_buttons(
         &self,
         lib: &Library,
-    ) -> (Option<[f32; 4]>, Option<[f32; 4]>, Option<[f32; 4]>) {
+    ) -> (
+        Option<[f32; 4]>,
+        Option<[f32; 4]>,
+        Option<[f32; 4]>,
+        Option<[f32; 4]>,
+    ) {
         let view = &lib.update_view;
         if !view.show_banner || view.busy {
-            return (None, None, None);
+            return (None, None, None, None);
         }
         let mut cursor = self.width - 8.;
         let dismiss = if view.can_dismiss {
@@ -315,11 +332,21 @@ impl Layout {
         let secondary = if view.secondary_action_label.is_some() {
             let bw = 128.;
             cursor -= bw;
-            Some([cursor, BANNER_Y + 7., bw, 28.])
+            let rect = [cursor, BANNER_Y + 7., bw, 28.];
+            cursor -= 8.;
+            Some(rect)
         } else {
             None
         };
-        (secondary, action, dismiss)
+        let auto_install =
+            if view.step == iris_games::updater::UpdateStep::Available && cursor >= 340. {
+                let bw = 166.;
+                cursor -= bw;
+                Some([cursor, BANNER_Y + 7., bw, 28.])
+            } else {
+                None
+            };
+        (auto_install, secondary, action, dismiss)
     }
 
     pub fn hit(&self, x: f32, y: f32, lib: &Library) -> Option<Hit> {
@@ -420,7 +447,7 @@ impl Layout {
             return Some(Hit::Submit);
         }
         if lib.update_view.show_banner && (BANNER_Y..BANNER_Y + BANNER_H).contains(&y) {
-            let (secondary, action, dismiss) = self.banner_buttons(lib);
+            let (auto_install, secondary, action, dismiss) = self.banner_buttons(lib);
             if let Some([l, t, w, h]) = dismiss
                 && (l..l + w).contains(&xx)
                 && (t..t + h).contains(&y)
@@ -438,6 +465,12 @@ impl Layout {
                 && (t..t + h).contains(&y)
             {
                 return Some(Hit::UpdateSecondary);
+            }
+            if let Some([l, t, w, h]) = auto_install
+                && (l..l + w).contains(&xx)
+                && (t..t + h).contains(&y)
+            {
+                return Some(Hit::AutoInstallUpdates);
             }
             return None;
         }
@@ -677,10 +710,10 @@ impl Layout {
             p.text(x, 99., 13.5, MUTED, detail, w);
             let half = ((w - 12.) * 0.5).floor();
             let right_col = half + 12.;
-            p.pill([x + right_col, 283., w - right_col, 34.], PANEL);
+            p.pill([x + right_col, 271., w - right_col, 32.], PANEL);
             p.text(
                 x + right_col + 16.,
-                292.,
+                279.,
                 14.5,
                 WHITE,
                 "Sensitivity",
@@ -688,7 +721,7 @@ impl Layout {
             );
             p.text(
                 right - 104.,
-                292.,
+                279.,
                 14.5,
                 MINT,
                 &format!("{:.2}×", prefs.mouse_sensitivity),
@@ -703,7 +736,7 @@ impl Layout {
                 0.
             };
             let status_w = (w - right_btns_w).max(120.);
-            p.pill([x, 439., status_w, 34.], PANEL);
+            p.pill([x, 456., status_w, 32.], PANEL);
             let status_line = if !view.status.is_empty() {
                 format!("v{}  ·  {}", view.current_version, view.status)
             } else {
@@ -725,7 +758,7 @@ impl Layout {
             };
             p.text(
                 x + 16.,
-                448.,
+                464.,
                 14.,
                 status_color,
                 &status_line,
@@ -761,6 +794,8 @@ impl Layout {
                     | Hit::AutoMuteOvermuted
                     | Hit::VoiceSpeak
                     | Hit::VoiceCompressor
+                    | Hit::LaunchOnStartup
+                    | Hit::StartMinimized
                     | Hit::AutoCheckUpdates
                     | Hit::AutoInstallUpdates => 52.,
                     Hit::MicMode => 106.,
@@ -789,6 +824,8 @@ impl Layout {
                     | Hit::AutoMuteOvermuted
                     | Hit::VoiceSpeak
                     | Hit::VoiceCompressor
+                    | Hit::LaunchOnStartup
+                    | Hit::StartMinimized
                     | Hit::AutoCheckUpdates
                     | Hit::AutoInstallUpdates => {
                         let on = match hit {
@@ -800,6 +837,8 @@ impl Layout {
                             Hit::AutoMuteOvermuted => prefs.auto_mute_overmuted,
                             Hit::VoiceSpeak => prefs.voice_speak,
                             Hit::VoiceCompressor => prefs.voice_compressor,
+                            Hit::LaunchOnStartup => prefs.launch_on_startup,
+                            Hit::StartMinimized => prefs.start_minimized,
                             Hit::AutoCheckUpdates => prefs.auto_check_updates,
                             Hit::AutoInstallUpdates => prefs.auto_install_updates,
                             _ => false,
@@ -847,7 +886,7 @@ impl Layout {
                 }
             }
             if mic_test.active {
-                let meter_y = 482.;
+                let meter_y = 496.;
                 p.pill([x, meter_y, w, 7.], 0x26ffffff);
                 let lv = mic_test.level.clamp(0.0, 1.0);
                 if lv > 0.01 {
@@ -867,9 +906,9 @@ impl Layout {
                     );
                 }
             } else if let Some(err) = mic_test.error {
-                p.text(x, 482., 13., BAD, err, w);
+                p.text(x, 496., 13., BAD, err, w);
             } else if let Some(detail) = view.detail.as_deref() {
-                p.text(x, 482., 13., MUTED, detail, w);
+                p.text(x, 496., 13., MUTED, detail, w);
             }
             let hint = if lib.notice.is_empty() {
                 lib.settings
@@ -1032,11 +1071,12 @@ impl Layout {
             };
             p.rect([x, BANNER_Y, w, BANNER_H], bg);
             p.rect([x, BANNER_Y, 4., BANNER_H], accent);
-            let (secondary, action, dismiss) = self.banner_buttons(lib);
+            let (auto_install, secondary, action, dismiss) = self.banner_buttons(lib);
             let right_edge = if view.busy {
                 w - 160.
             } else {
-                secondary
+                auto_install
+                    .or(secondary)
                     .or(action)
                     .or(dismiss)
                     .map_or(w - 14., |[l, _, _, _]| l - 12.)
@@ -1060,6 +1100,31 @@ impl Layout {
                 let frac = view.progress.unwrap_or(0.35).clamp(0.05, 1.0) as f32;
                 p.pill([bar_x, bar_y, (136. * frac).max(8.), 8.], MINT);
             } else {
+                if let Some([l, t, bw, bh]) = auto_install {
+                    let checked = lib.settings.prefs.auto_install_updates;
+                    let bx = x + l + 4.;
+                    let by = t + (bh - 14.) * 0.5;
+                    p.rect([bx, by, 14., 14.], if checked { MINT } else { PANEL });
+                    if checked {
+                        p.pixel(
+                            bx + 1.,
+                            by + 2.,
+                            1.7,
+                            [0, 1, 3, 6, 76, 56, 16],
+                            INK,
+                        );
+                    } else {
+                        p.rect([bx + 2., by + 2., 10., 10.], bg);
+                    }
+                    p.text(
+                        bx + 20.,
+                        t + 6.,
+                        13.,
+                        if checked { WHITE } else { MUTED },
+                        "Install automatically",
+                        bw - 24.,
+                    );
+                }
                 if let Some([l, t, bw, bh]) = secondary
                     && let Some(label) = view.secondary_action_label.as_deref()
                 {
