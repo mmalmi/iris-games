@@ -187,9 +187,6 @@ export class Studio {
     this.lastUniformLen = 0
     this.shadowClear = false
     this.spotClear = false
-    this.spotFrame = 0
-    this.lastSpotCount = -1
-    this.lastSpotEye = new Float32Array(3)
     this.lampClear = false
     this.mirrorClear = false
     if (shaders.temporal) {
@@ -1482,25 +1479,12 @@ export class Studio {
       this.shadowClear = shadows.length === 0 && cutouts.length === 0
     }
     if (this.spot && (spotShadows.length || !this.spotClear)) {
-      const sdx = scene.cameraPos[0] - this.lastSpotEye[0]
-      const sdy = scene.cameraPos[1] - this.lastSpotEye[1]
-      const sdz = scene.cameraPos[2] - this.lastSpotEye[2]
-      const needSpot =
-        !this.spotClear ||
-        spotShadows.length !== this.lastSpotCount ||
-        sdx * sdx + sdy * sdy + sdz * sdz > 9 ||
-        (this.spotFrame & 1) === 0
-      this.spotFrame = (this.spotFrame + 1) & 0x3fffffff
-      if (needSpot) {
-        const pass = encoder.beginRenderPass(this.spotPassDesc)
-        this.batch(pass, this.spot, this.spotGroup, spotShadows, false, fallbackGroup, this.skinSpot, this.skinDepthGroup)
-        pass.end()
-        this.spotClear = spotShadows.length === 0
-        this.lastSpotCount = spotShadows.length
-        this.lastSpotEye[0] = scene.cameraPos[0]
-        this.lastSpotEye[1] = scene.cameraPos[1]
-        this.lastSpotEye[2] = scene.cameraPos[2]
-      }
+      // Re-render every non-empty frame: shaders project `localShadow` from live
+      // `scene.cameraPos` and uniforms, so skipping frames desyncs depth from sampling.
+      const pass = encoder.beginRenderPass(this.spotPassDesc)
+      this.batch(pass, this.spot, this.spotGroup, spotShadows, false, fallbackGroup, this.skinSpot, this.skinDepthGroup)
+      pass.end()
+      this.spotClear = spotShadows.length === 0
     }
     if (this.lampDepth[0]) {
       const lampItems = this.shaders.lampCull ? lampShadows : shadows

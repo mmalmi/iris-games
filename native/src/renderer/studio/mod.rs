@@ -323,9 +323,6 @@ pub(super) struct Studio {
     draws_raw: Vec<u32>,
     shadow_clear: bool,
     spot_clear: bool,
-    spot_frame: u32,
-    last_spot_count: usize,
-    last_spot_eye: [f32; 3],
     lamp_clear: bool,
     mirror_clear: bool,
     prev_vp: [f32; 16],
@@ -517,9 +514,6 @@ impl Studio {
             draws_raw: vec![0u32; draw_cap * 24],
             shadow_clear: false,
             spot_clear: false,
-            spot_frame: 0,
-            last_spot_count: usize::MAX,
-            last_spot_eye: [0.0; 3],
             lamp_clear: false,
             mirror_clear: false,
             prev_vp: [0.0; 16],
@@ -1206,31 +1200,16 @@ impl Studio {
         if let Some(spot) = &self.pipes.spot
             && (!self.spot_list.is_empty() || !self.spot_clear)
         {
-            let eye = [
-                f32::from_bits(frame.scene[16]),
-                f32::from_bits(frame.scene[17]),
-                f32::from_bits(frame.scene[18]),
-            ];
-            let sdx = eye[0] - self.last_spot_eye[0];
-            let sdy = eye[1] - self.last_spot_eye[1];
-            let sdz = eye[2] - self.last_spot_eye[2];
-            let need_spot = !self.spot_clear
-                || self.spot_list.len() != self.last_spot_count
-                || (sdx * sdx + sdy * sdy + sdz * sdz) > 9.0
-                || (self.spot_frame & 1) == 0;
-            self.spot_frame = self.spot_frame.wrapping_add(1);
-            if need_spot {
-                let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
-                    label: Some("Studio spot"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(depth_att(&self.lamp_shadow_view, gpu::StoreOp::Store)),
-                    ..Default::default()
-                });
-                ctx.batch(&mut pass, spot, &self.depth_group, self.pipes.skin_spot.as_ref(), self.skin_depth_group.as_ref(), &self.spot_list, false, false);
-                self.spot_clear = self.spot_list.is_empty();
-                self.last_spot_count = self.spot_list.len();
-                self.last_spot_eye = eye;
-            }
+            // Re-render every non-empty frame: shaders project `localShadow` from live
+            // camera position and uniforms, so skipping frames desyncs depth from sampling.
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("Studio spot"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(depth_att(&self.lamp_shadow_view, gpu::StoreOp::Store)),
+                ..Default::default()
+            });
+            ctx.batch(&mut pass, spot, &self.depth_group, self.pipes.skin_spot.as_ref(), self.skin_depth_group.as_ref(), &self.spot_list, false, false);
+            self.spot_clear = self.spot_list.is_empty();
         }
         if let Some(lamp) = &self.pipes.lamp_depth {
             let lamp_items = if self.shaders.lamp_cull { &self.lamp_list } else { &self.shadow_list };

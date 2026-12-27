@@ -383,8 +383,9 @@ test('warm frames stay within budget and slow displays keep the PCM clock', asyn
   await page.keyboard.press('w')
   const result = await canvas.evaluate(async (el) => {
     const frames = () => Number(el.getAttribute('data-frames'))
+    const origRaf = window.requestAnimationFrame.bind(window)
     const wait = (ready: () => boolean) => new Promise<void>((resolve) => {
-      const check = () => ready() ? resolve() : requestAnimationFrame(check)
+      const check = () => ready() ? resolve() : origRaf(check)
       check()
     })
     const warm = frames() + 5
@@ -393,15 +394,19 @@ test('warm frames stay within budget and slow displays keep the PCM clock', asyn
     await wait(() => frames() >= warm + 10)
     const elapsed = performance.now() - start
     // Slow the real renderer and worker to one refresh per 60 ms or more.
+    // The foreground audio stall guard may split a slow display interval into an
+    // audio-only catch-up step plus the visual step, so verify the combined PCM
+    // clock matches real elapsed wall time without oversized drops.
     const packets: number[] = []
+    let recording = false
     const play = AudioBufferSourceNode.prototype.start
     AudioBufferSourceNode.prototype.start = function (...args) {
-      if (this.buffer?.numberOfChannels === 2) packets.push(this.buffer.duration)
+      if (recording && this.buffer?.numberOfChannels === 2) packets.push(this.buffer.duration)
       play.apply(this, args)
     }
     const postPort = MessagePort.prototype.postMessage
     MessagePort.prototype.postMessage = function (data: unknown, ...rest: unknown[]) {
-      if (data && typeof data === 'object' && 'buf' in data && 'rate' in data) {
+      if (recording && data && typeof data === 'object' && 'buf' in data && 'rate' in data) {
         const { buf, rate } = data as { buf?: ArrayBuffer; rate?: number }
         if (buf instanceof ArrayBuffer && typeof rate === 'number' && rate > 0) {
           packets.push((buf.byteLength / 4) / rate)
@@ -409,20 +414,38 @@ test('warm frames stay within budget and slow displays keep the PCM clock', asyn
       }
       return (postPort as (...a: unknown[]) => void).call(this, data, ...rest)
     }
-    const raf = window.requestAnimationFrame.bind(window)
+    let slowTicks = 0
     window.requestAnimationFrame = (cb) => {
       const begin = performance.now()
-      const tick = (now: number) => now - begin < 60 ? raf(tick) : cb(now)
-      return raf(tick)
+      const tick = (now: number) => {
+        if (now - begin < 60) {
+          origRaf(tick)
+        } else {
+          slowTicks++
+          cb(now)
+        }
+      }
+      return origRaf(tick)
     }
-    await wait(() => packets.length >= 10)
-    return { elapsed, durations: packets.slice(-7) }
+    await wait(() => slowTicks >= 2)
+    recording = true
+    const slowStart = performance.now()
+    await wait(() => slowTicks >= 10)
+    const slowWallSec = (performance.now() - slowStart) / 1000
+    recording = false
+    return { elapsed, slowWallSec, durations: packets }
   })
   expect(result.elapsed).toBeLessThan(1000)
+  expect(result.slowWallSec).toBeGreaterThanOrEqual(0.45)
+  expect(result.durations.length).toBeGreaterThanOrEqual(8)
+  let totalPcm = 0
   for (const duration of result.durations) {
-    expect(duration).toBeGreaterThanOrEqual(0.059)
-    expect(duration).toBeLessThanOrEqual(0.101)
+    expect(duration).toBeGreaterThan(0)
+    expect(duration).toBeLessThanOrEqual(0.165)
+    totalPcm += duration
   }
+  expect(totalPcm).toBeGreaterThanOrEqual(result.slowWallSec - 0.1)
+  expect(totalPcm).toBeLessThanOrEqual(result.slowWallSec + 0.1)
 })
 
 test('save imports must fit both limits and be accepted before replacing a game', async ({ page }) => {

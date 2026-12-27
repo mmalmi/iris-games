@@ -334,7 +334,9 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
             setViewport() {},
             draw() {},
             drawIndexed(count: number, instances: number, _fi: number, _bv: number, firstInstance: number) {
-              if (stage === 'shadow' || stage === 'cutoutShadow') shadowDraws.push([stage, firstInstance, instances, textured])
+              if (stage === 'shadow' || stage === 'cutoutShadow' || stage === 'localShadow') {
+                shadowDraws.push([stage, firstInstance, instances, textured])
+              }
               stats.drawIndexedCalls.push({ count, instances, firstInstance })
             },
             end() {},
@@ -553,6 +555,16 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.deepEqual(shadowDraws, [['cutoutShadow', 0, 1, true]])
     assert.equal(cast([0]), mixed)
     assert.equal(cast([0]), mixed - 1)
+
+    // localShadow (flag 8192) re-renders every non-empty frame (never skips odd frames, which
+    // would desync shaders projecting from live cameraPos/uniforms) and clears once when emptied.
+    const spotPass = cast([8192])
+    assert.deepEqual(shadowDraws, [['localShadow', 0, 1, false]])
+    assert.equal(cast([8192]), spotPass, 'localShadow must stay active on consecutive non-empty frames')
+    assert.deepEqual(shadowDraws, [['localShadow', 0, 1, false]])
+    assert.equal(cast([0]), spotPass, 'localShadow clears stale depth once when transitioning to empty')
+    assert.deepEqual(shadowDraws, [])
+    assert.equal(cast([0]), spotPass - 1, 'clean empty localShadow pass is skipped on subsequent empty frames')
 
     // Interleaved opaque draws [mesh1, mesh2, mesh1, mesh2] pack in sorted order and coalesce into 2 instanced calls.
     stats.drawIndexedCalls.length = 0
