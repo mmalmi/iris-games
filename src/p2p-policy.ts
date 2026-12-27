@@ -15,6 +15,23 @@ function readInitialP2PEnabled(): boolean {
   }
 }
 
+interface NetworkInformationLike {
+  saveData?: boolean
+  type?: string
+  addEventListener?: (type: 'change', listener: () => void) => void
+}
+
+export function detectMeteredConnection(): boolean {
+  try {
+    const nav = globalThis.navigator as (Navigator & { connection?: NetworkInformationLike }) | undefined
+    const conn = nav?.connection
+    if (!conn) return false
+    return Boolean(conn.saveData || conn.type === 'cellular')
+  } catch {
+    return false
+  }
+}
+
 /**
  * Strictly public Nostr kinds admitted on the Iris Games P2P nostr-pubsub feed.
  * Private kinds (4, 13, 14, 1059, 1060) and ephemeral kinds (20000..29999) are never admitted.
@@ -44,19 +61,58 @@ const DURABLE_INDEX_KIND_SET: ReadonlySet<number> = new Set([0, 3, 10000, 10063,
 export const MAX_P2P_NOSTR_FRAME_BYTES = 48 * 1024
 export const MAX_P2P_SEEDED_EVENT_BYTES = 16 * 1024
 
-/** Idle/store upload cap (384 KiB/s). */
+/** Idle/store baseline upload cap for unknown WAN peers (384 KiB/s). */
 export const IDLE_UPLOAD_BYTES_PER_SEC = 384 * 1024
+/** Idle/store upload cap for reciprocating unknown WAN peers (2 MiB/s). */
+export const IDLE_HELPFUL_UPLOAD_BYTES_PER_SEC = 2 * 1024 * 1024
+/** Idle/store friend upload cap on metered/cellular connections (4 MiB/s). Desktop/Wi-Fi friends are unlimited. */
+export const METERED_IDLE_FRIEND_BYTES_PER_SEC = 4 * 1024 * 1024
+/** Soft LAN upload cap while a solo game is active (16 MiB/s). */
+export const SOLO_LAN_UPLOAD_BYTES_PER_SEC = 16 * 1024 * 1024
+/** Soft friend WAN upload cap while a solo game is active (1 MiB/s). */
+export const SOLO_FRIEND_UPLOAD_BYTES_PER_SEC = 1024 * 1024
+/** Soft LAN upload cap while multiplayer/voice/stream is active (4 MiB/s). */
+export const MULTIPLAYER_LAN_UPLOAD_BYTES_PER_SEC = 4 * 1024 * 1024
 /**
- * Tiny positive clamp while a game/stream/hidden tab is active.
+ * Tiny positive clamp for already-in-flight streams when paused/denied.
  * Note: UploadRateLimiter treats 0/null as unlimited, so we use a small positive trickle
  * for any already-in-flight stream while new serveBlob calls return null immediately.
  */
 export const PAUSED_UPLOAD_BYTES_PER_SEC = 16 * 1024
 
+/** Rolling upload rate above which the UI surfaces an active high-bandwidth indicator (1 MiB/s). */
+export const HIGH_BANDWIDTH_BYTES_PER_SEC = 1024 * 1024
+export const HIGH_BANDWIDTH_HOLDOFF_MS = 1500
+
 export const MAX_INBOUND_BLOB_CONCURRENCY = 2
+export const MAX_TRUSTED_INBOUND_BLOB_CONCURRENCY = 12
 export const DEFAULT_P2P_DIRECT_TIMEOUT_MS = 1200
 export const DEFAULT_P2P_FALLBACK_TIMEOUT_MS = 3500
 export const DEFAULT_P2P_FALLBACK_HTL = 2
+
+export type PeerClass = 'lan' | 'friend' | 'other'
+export type P2PActivityMode = 'idle' | 'solo' | 'multiplayer' | 'paused'
+
+export function peerClassLabel(peerClass: PeerClass): string {
+  if (peerClass === 'lan') return 'LAN'
+  if (peerClass === 'friend') return 'Friends'
+  return 'Peers'
+}
+
+export function formatUploadRate(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return '0 B/s'
+  if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`
+  if (bps >= 1024) return `${Math.round(bps / 1024)} KB/s`
+  return `${Math.round(bps)} B/s`
+}
+
+export function normalizeP2PPeerKey(peerId: string): string {
+  const trimmed = peerId.trim().toLowerCase()
+  if (trimmed.length === 66 && (trimmed.startsWith('02') || trimmed.startsWith('03'))) {
+    return trimmed.slice(2)
+  }
+  return trimmed
+}
 
 export function isPrivateAppDTag(dTag: string | undefined): boolean {
   if (!dTag) return false
@@ -118,31 +174,168 @@ export function isPublicP2PEvent(event: Pick<Event, 'kind' | 'tags' | 'content'>
   return true
 }
 
+// --- Lightweight Peer Class Registry (keeps friend-chat / social modules lazy-loaded) ---
+
+type PeerMatcher = (peerId: string) => boolean
+const OBSERVED_FRIEND_TTL_MS = 15 * 60_000
+const MAX_OBSERVED_FRIENDS = 256
+
+let friendPeerMatcher: PeerMatcher | null = null
+let lanPeerMatcher: PeerMatcher | null = null
+const observedFriendPeers = new Map<string, number>()
+
+export function registerFriendPeerMatcher(matcher: PeerMatcher | null): void {
+  friendPeerMatcher = matcher
+}
+
+export function registerLanPeerMatcher(matcher: PeerMatcher | null): void {
+  lanPeerMatcher = matcher
+}
+
+export function observeVerifiedFriendPeers(peerIds: Iterable<string>, nowMs = Date.now()): void {
+  const expiresAt = nowMs + OBSERVED_FRIEND_TTL_MS
+  for (const raw of peerIds) {
+    const key = normalizeP2PPeerKey(raw)
+    if (!/^[0-9a-f]{64}$/.test(key)) continue
+    if (observedFriendPeers.has(key)) observedFriendPeers.delete(key)
+    else if (observedFriendPeers.size >= MAX_OBSERVED_FRIENDS) {
+      const oldest = observedFriendPeers.keys().next().value
+      if (oldest !== undefined) observedFriendPeers.delete(oldest)
+    }
+    observedFriendPeers.set(key, expiresAt)
+  }
+}
+
+export function clearObservedFriendPeers(): void {
+  observedFriendPeers.clear()
+}
+
+export function isVerifiedFriendPeer(peerId: string, nowMs = Date.now()): boolean {
+  const key = normalizeP2PPeerKey(peerId)
+  if (!key) return false
+  try {
+    if (friendPeerMatcher && (friendPeerMatcher(peerId) || (key !== peerId && friendPeerMatcher(key)))) {
+      return true
+    }
+  } catch {
+    /* Ignore matcher errors. */
+  }
+  const expiresAt = observedFriendPeers.get(key)
+  if (expiresAt === undefined) return false
+  if (expiresAt <= nowMs) {
+    observedFriendPeers.delete(key)
+    return false
+  }
+  return true
+}
+
+export function isLanPeer(peerId: string): boolean {
+  const key = normalizeP2PPeerKey(peerId)
+  if (!key) return false
+  try {
+    if (lanPeerMatcher && (lanPeerMatcher(peerId) || (key !== peerId && lanPeerMatcher(key)))) {
+      return true
+    }
+  } catch {
+    /* Ignore matcher errors. */
+  }
+  return false
+}
+
+export function classifyP2PPeer(peerId: string, nowMs = Date.now()): PeerClass {
+  if (isLanPeer(peerId)) return 'lan'
+  if (isVerifiedFriendPeer(peerId, nowMs)) return 'friend'
+  return 'other'
+}
+
+// --- Activity State & Tiered Bandwidth Policy ---
+
 export interface P2PActivityState {
   enabled: boolean
   foregroundGame: boolean
   multiplayerActive: boolean
   streamActive: boolean
   pageHidden: boolean
+  manuallyPaused?: boolean
+  meteredConnection?: boolean
 }
 
 export interface P2PBudget {
   enabled: boolean
+  mode: P2PActivityMode
+  /** True when full idle/store sharing (including unknown peers) is active. */
   canServeBlobs: boolean
+  /** True when at least one peer tier (LAN, friend, or other) may be served. */
+  canServeAnyBlobs: boolean
   allowBackgroundWork: boolean
   pausedForGame: boolean
+  throttledForGame: boolean
+  manuallyPaused: boolean
+  /** Baseline stranger upload cap (384 KiB/s idle, 16 KiB/s paused clamp). */
   uploadLimitBytesPerSecond: number
+  /** Per-peer-class limits in bytes/sec: null = unlimited, 0 = denied/paused, >0 = rate cap. */
+  limits: Record<PeerClass, number | null>
+  canServePeer: (peerClass: PeerClass) => boolean
+  uploadLimitForPeer: (peerClass: PeerClass) => number | null
 }
 
 export function computeP2PBudget(state: P2PActivityState): P2PBudget {
+  const manuallyPaused = Boolean(state.manuallyPaused)
+  const metered = Boolean(state.meteredConnection)
   const pausedForGame = state.foregroundGame || state.multiplayerActive || state.streamActive
-  const active = state.enabled && !pausedForGame && !state.pageHidden
+  const fullyPaused = !state.enabled || manuallyPaused || state.pageHidden
+
+  let mode: P2PActivityMode
+  if (fullyPaused) {
+    mode = 'paused'
+  } else if (state.multiplayerActive || state.streamActive) {
+    mode = 'multiplayer'
+  } else if (state.foregroundGame) {
+    mode = 'solo'
+  } else {
+    mode = 'idle'
+  }
+
+  let limits: Record<PeerClass, number | null>
+  if (mode === 'paused') {
+    limits = { lan: 0, friend: 0, other: 0 }
+  } else if (mode === 'idle') {
+    limits = {
+      lan: null,
+      friend: metered ? METERED_IDLE_FRIEND_BYTES_PER_SEC : null,
+      other: IDLE_UPLOAD_BYTES_PER_SEC,
+    }
+  } else if (mode === 'solo') {
+    limits = {
+      lan: SOLO_LAN_UPLOAD_BYTES_PER_SEC,
+      friend: SOLO_FRIEND_UPLOAD_BYTES_PER_SEC,
+      other: 0,
+    }
+  } else {
+    limits = {
+      lan: MULTIPLAYER_LAN_UPLOAD_BYTES_PER_SEC,
+      friend: 0,
+      other: 0,
+    }
+  }
+
+  const idle = mode === 'idle'
+  const canServePeer = (peerClass: PeerClass) => limits[peerClass] !== 0
+  const uploadLimitForPeer = (peerClass: PeerClass) => limits[peerClass]
+
   return {
     enabled: state.enabled,
-    canServeBlobs: active,
-    allowBackgroundWork: active,
+    mode,
+    canServeBlobs: idle,
+    canServeAnyBlobs: mode !== 'paused',
+    allowBackgroundWork: idle,
     pausedForGame,
-    uploadLimitBytesPerSecond: active ? IDLE_UPLOAD_BYTES_PER_SEC : PAUSED_UPLOAD_BYTES_PER_SEC,
+    throttledForGame: mode === 'solo' || mode === 'multiplayer',
+    manuallyPaused,
+    uploadLimitBytesPerSecond: idle ? IDLE_UPLOAD_BYTES_PER_SEC : PAUSED_UPLOAD_BYTES_PER_SEC,
+    limits,
+    canServePeer,
+    uploadLimitForPeer,
   }
 }
 
@@ -278,6 +471,137 @@ export class ConcurrencyGate {
   }
 }
 
+// --- Zero-idle-timer Rolling Upload Bandwidth Meter ---
+
+const METER_BUCKET_MS = 250
+const METER_BUCKETS = 8 // 2.0 s rolling window
+
+interface MeterBucket {
+  slot: number
+  lan: number
+  friend: number
+  other: number
+}
+
+export interface P2PBandwidthSnapshot {
+  totalBps: number
+  lanBps: number
+  friendBps: number
+  otherBps: number
+  dominantClass: PeerClass
+  highBandwidth: boolean
+  paused: boolean
+  mode: P2PActivityMode
+}
+
+export class UploadBandwidthMeter {
+  private readonly now: () => number
+  private readonly buckets: MeterBucket[] = Array.from({ length: METER_BUCKETS }, () => ({
+    slot: -1,
+    lan: 0,
+    friend: 0,
+    other: 0,
+  }))
+  private highUntilMs = 0
+
+  constructor(now: () => number = () => Date.now()) {
+    this.now = now
+  }
+
+  private slotFor(nowMs: number): number {
+    return Math.floor(nowMs / METER_BUCKET_MS)
+  }
+
+  record(peerClass: PeerClass, bytes: number, nowMs = this.now()): void {
+    if (bytes <= 0) return
+    const slot = this.slotFor(nowMs)
+    const bucket = this.buckets[((slot % METER_BUCKETS) + METER_BUCKETS) % METER_BUCKETS]
+    if (bucket.slot !== slot) {
+      bucket.slot = slot
+      bucket.lan = 0
+      bucket.friend = 0
+      bucket.other = 0
+    }
+    bucket[peerClass] += bytes
+    const rates = this.computeRates(nowMs)
+    if (rates.totalBps >= HIGH_BANDWIDTH_BYTES_PER_SEC) {
+      this.highUntilMs = nowMs + HIGH_BANDWIDTH_HOLDOFF_MS
+    }
+  }
+
+  refund(peerClass: PeerClass, unusedBytes: number, nowMs = this.now()): void {
+    if (unusedBytes <= 0) return
+    const slot = this.slotFor(nowMs)
+    const bucket = this.buckets[((slot % METER_BUCKETS) + METER_BUCKETS) % METER_BUCKETS]
+    if (bucket.slot === slot) {
+      bucket[peerClass] = Math.max(0, bucket[peerClass] - unusedBytes)
+    }
+  }
+
+  reset(): void {
+    for (const bucket of this.buckets) {
+      bucket.slot = -1
+      bucket.lan = 0
+      bucket.friend = 0
+      bucket.other = 0
+    }
+    this.highUntilMs = 0
+  }
+
+  private computeRates(nowMs: number): { lanBps: number; friendBps: number; otherBps: number; totalBps: number } {
+    const current = this.slotFor(nowMs)
+    const minSlot = current - (METER_BUCKETS - 1)
+    let lan = 0
+    let friend = 0
+    let other = 0
+    for (const bucket of this.buckets) {
+      if (bucket.slot >= minSlot && bucket.slot <= current) {
+        lan += bucket.lan
+        friend += bucket.friend
+        other += bucket.other
+      }
+    }
+    const windowSec = (METER_BUCKETS * METER_BUCKET_MS) / 1000
+    const lanBps = Math.round(lan / windowSec)
+    const friendBps = Math.round(friend / windowSec)
+    const otherBps = Math.round(other / windowSec)
+    return { lanBps, friendBps, otherBps, totalBps: lanBps + friendBps + otherBps }
+  }
+
+  snapshot(paused: boolean, mode: P2PActivityMode, nowMs = this.now()): P2PBandwidthSnapshot {
+    const { lanBps, friendBps, otherBps, totalBps } = this.computeRates(nowMs)
+    let high = false
+    if (!paused) {
+      if (totalBps >= HIGH_BANDWIDTH_BYTES_PER_SEC) {
+        this.highUntilMs = nowMs + HIGH_BANDWIDTH_HOLDOFF_MS
+        high = true
+      } else if (this.highUntilMs > nowMs && totalBps > 0) {
+        high = true
+      } else {
+        this.highUntilMs = 0
+      }
+    } else {
+      this.highUntilMs = 0
+    }
+    const dominantClass: PeerClass =
+      lanBps >= friendBps && lanBps >= otherBps && lanBps > 0
+        ? 'lan'
+        : friendBps >= otherBps && friendBps > 0
+          ? 'friend'
+          : 'other'
+    return {
+      totalBps,
+      lanBps,
+      friendBps,
+      otherBps,
+      dominantClass,
+      highBandwidth: high,
+      paused,
+      mode,
+    }
+  }
+}
+
 export function createP2PActivityController(initial?: Partial<P2PActivityState>) {
   let state: P2PActivityState = {
     enabled: initial?.enabled ?? true,
@@ -285,6 +609,8 @@ export function createP2PActivityController(initial?: Partial<P2PActivityState>)
     multiplayerActive: initial?.multiplayerActive ?? false,
     streamActive: initial?.streamActive ?? false,
     pageHidden: initial?.pageHidden ?? (typeof document !== 'undefined' ? document.hidden : false),
+    manuallyPaused: initial?.manuallyPaused ?? false,
+    meteredConnection: initial?.meteredConnection ?? detectMeteredConnection(),
   }
 
   const store = writable<P2PActivityState & { budget: P2PBudget }>({
@@ -293,13 +619,15 @@ export function createP2PActivityController(initial?: Partial<P2PActivityState>)
   })
 
   function update(patch: Partial<P2PActivityState>) {
-    const next = { ...state, ...patch }
+    const next: P2PActivityState = { ...state, ...patch }
     if (
       next.enabled === state.enabled &&
       next.foregroundGame === state.foregroundGame &&
       next.multiplayerActive === state.multiplayerActive &&
       next.streamActive === state.streamActive &&
-      next.pageHidden === state.pageHidden
+      next.pageHidden === state.pageHidden &&
+      next.manuallyPaused === state.manuallyPaused &&
+      next.meteredConnection === state.meteredConnection
     ) {
       return
     }
@@ -311,11 +639,17 @@ export function createP2PActivityController(initial?: Partial<P2PActivityState>)
     subscribe: store.subscribe,
     getState: () => ({ ...state }),
     getBudget: () => computeP2PBudget(state),
-    setEnabled: (enabled: boolean) => update({ enabled }),
+    setEnabled: (enabled: boolean) => {
+      if (enabled === state.enabled) return
+      update({ enabled, ...(enabled ? { manuallyPaused: false } : {}) })
+    },
     setForegroundGame: (foregroundGame: boolean) => update({ foregroundGame }),
     setMultiplayerActive: (multiplayerActive: boolean) => update({ multiplayerActive }),
     setStreamActive: (streamActive: boolean) => update({ streamActive }),
     setPageHidden: (pageHidden: boolean) => update({ pageHidden }),
+    setManuallyPaused: (manuallyPaused: boolean) => update({ manuallyPaused }),
+    toggleManuallyPaused: () => update({ manuallyPaused: !state.manuallyPaused }),
+    setMeteredConnection: (meteredConnection: boolean) => update({ meteredConnection }),
   }
 }
 
@@ -323,8 +657,75 @@ export const p2pActivity = createP2PActivityController({
   enabled: readInitialP2PEnabled(),
 })
 
+const sharedBandwidthMeter = new UploadBandwidthMeter()
+const bandwidthStore = writable<P2PBandwidthSnapshot>(
+  sharedBandwidthMeter.snapshot(false, p2pActivity.getBudget().mode),
+)
+export const p2pBandwidth = { subscribe: bandwidthStore.subscribe }
+
+let bandwidthDecayTimer: ReturnType<typeof setTimeout> | undefined
+let lastBandwidthEmitMs = 0
+
+function emitBandwidthSnapshot(force = false): P2PBandwidthSnapshot {
+  const nowMs = Date.now()
+  const budget = p2pActivity.getBudget()
+  const snap = sharedBandwidthMeter.snapshot(budget.manuallyPaused || !budget.enabled, budget.mode, nowMs)
+  if (force || nowMs - lastBandwidthEmitMs >= 220 || snap.highBandwidth) {
+    lastBandwidthEmitMs = nowMs
+    bandwidthStore.set(snap)
+  }
+  if (snap.totalBps > 0 || snap.highBandwidth) {
+    if (bandwidthDecayTimer === undefined) {
+      bandwidthDecayTimer = setTimeout(() => {
+        bandwidthDecayTimer = undefined
+        emitBandwidthSnapshot(true)
+      }, 350)
+    }
+  } else if (bandwidthDecayTimer !== undefined) {
+    clearTimeout(bandwidthDecayTimer)
+    bandwidthDecayTimer = undefined
+  }
+  return snap
+}
+
+export function recordP2PUploadBytes(peerClass: PeerClass, bytes: number): P2PBandwidthSnapshot {
+  sharedBandwidthMeter.record(peerClass, bytes)
+  return emitBandwidthSnapshot(false)
+}
+
+export function refundP2PUploadBytes(peerClass: PeerClass, unusedBytes: number): void {
+  sharedBandwidthMeter.refund(peerClass, unusedBytes)
+}
+
+export function resetP2PBandwidthMeter(): void {
+  if (bandwidthDecayTimer !== undefined) {
+    clearTimeout(bandwidthDecayTimer)
+    bandwidthDecayTimer = undefined
+  }
+  sharedBandwidthMeter.reset()
+  emitBandwidthSnapshot(true)
+}
+
+export function getP2PBandwidthSnapshot(): P2PBandwidthSnapshot {
+  const budget = p2pActivity.getBudget()
+  return sharedBandwidthMeter.snapshot(budget.manuallyPaused || !budget.enabled, budget.mode)
+}
+
+p2pActivity.subscribe(() => {
+  emitBandwidthSnapshot(true)
+})
+
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     p2pActivity.setPageHidden(document.hidden)
   })
+}
+
+try {
+  const nav = globalThis.navigator as (Navigator & { connection?: NetworkInformationLike }) | undefined
+  nav?.connection?.addEventListener?.('change', () => {
+    p2pActivity.setMeteredConnection(detectMeteredConnection())
+  })
+} catch {
+  /* NetworkInformation API is optional. */
 }

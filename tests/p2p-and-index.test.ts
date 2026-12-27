@@ -14,15 +14,28 @@ import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from 'nost
 import { BoundedBlockStore, resetSharedBlockCacheForTests } from '../src/block-cache.ts'
 import {
   ConcurrencyGate,
+  HIGH_BANDWIDTH_BYTES_PER_SEC,
+  IDLE_HELPFUL_UPLOAD_BYTES_PER_SEC,
   IDLE_UPLOAD_BYTES_PER_SEC,
+  METERED_IDLE_FRIEND_BYTES_PER_SEC,
+  MULTIPLAYER_LAN_UPLOAD_BYTES_PER_SEC,
   PAUSED_UPLOAD_BYTES_PER_SEC,
   PUBLIC_P2P_NOSTR_KINDS,
   PeerRequestRateLimiter,
+  SOLO_FRIEND_UPLOAD_BYTES_PER_SEC,
+  SOLO_LAN_UPLOAD_BYTES_PER_SEC,
+  UploadBandwidthMeter,
+  classifyP2PPeer,
+  clearObservedFriendPeers,
   computeP2PBudget,
   createP2PActivityController,
   isIndexableNostrFilter,
   isPublicP2PEvent,
+  observeVerifiedFriendPeers,
+  registerFriendPeerMatcher,
+  registerLanPeerMatcher,
 } from '../src/p2p-policy.ts'
+import { TieredPeerResourceBudget } from '../src/p2p-mesh.ts'
 import {
   DEFAULT_BLOSSOM_SERVERS,
   getBlossomServers,
@@ -187,6 +200,142 @@ test('gameplay throttling, anti-spam rate limiter, concurrency gate, and privacy
   assert.equal(isIndexableNostrFilter({ kinds: [30078], '#t': ['iris-game-session'] }), false)
   assert.equal(isIndexableNostrFilter({ kinds: [30315], '#d': ['iris-games'] }), false)
   assert.equal(isIndexableNostrFilter({ kinds: [1059], '#p': ['a'.repeat(64)] }), false)
+})
+
+test('tiered P2P policy grants unlimited LAN/friend idle bandwidth, soft-throttles active games, and meters high bandwidth', () => {
+  // Idle desktop: LAN & friend unlimited, stranger capped at 384 KiB/s.
+  const idle = computeP2PBudget({
+    enabled: true,
+    foregroundGame: false,
+    multiplayerActive: false,
+    streamActive: false,
+    pageHidden: false,
+  })
+  assert.equal(idle.mode, 'idle')
+  assert.equal(idle.uploadLimitForPeer('lan'), null)
+  assert.equal(idle.uploadLimitForPeer('friend'), null)
+  assert.equal(idle.uploadLimitForPeer('other'), IDLE_UPLOAD_BYTES_PER_SEC)
+  assert.equal(idle.canServePeer('lan'), true)
+  assert.equal(idle.canServePeer('friend'), true)
+  assert.equal(idle.canServePeer('other'), true)
+
+  // Metered idle caps friends cleanly while keeping LAN unlimited.
+  const metered = computeP2PBudget({
+    enabled: true,
+    foregroundGame: false,
+    multiplayerActive: false,
+    streamActive: false,
+    pageHidden: false,
+    meteredConnection: true,
+  })
+  assert.equal(metered.uploadLimitForPeer('lan'), null)
+  assert.equal(metered.uploadLimitForPeer('friend'), METERED_IDLE_FRIEND_BYTES_PER_SEC)
+
+  // Active solo game: soft-throttles LAN & friend, pauses strangers.
+  const solo = computeP2PBudget({
+    enabled: true,
+    foregroundGame: true,
+    multiplayerActive: false,
+    streamActive: false,
+    pageHidden: false,
+  })
+  assert.equal(solo.mode, 'solo')
+  assert.equal(solo.throttledForGame, true)
+  assert.equal(solo.uploadLimitForPeer('lan'), SOLO_LAN_UPLOAD_BYTES_PER_SEC)
+  assert.equal(solo.uploadLimitForPeer('friend'), SOLO_FRIEND_UPLOAD_BYTES_PER_SEC)
+  assert.equal(solo.uploadLimitForPeer('other'), 0)
+  assert.equal(solo.canServePeer('lan'), true)
+  assert.equal(solo.canServePeer('friend'), true)
+  assert.equal(solo.canServePeer('other'), false)
+
+  // Active multiplayer: tighter LAN cap, WAN friends & strangers paused.
+  const mp = computeP2PBudget({
+    enabled: true,
+    foregroundGame: true,
+    multiplayerActive: true,
+    streamActive: false,
+    pageHidden: false,
+  })
+  assert.equal(mp.mode, 'multiplayer')
+  assert.equal(mp.uploadLimitForPeer('lan'), MULTIPLAYER_LAN_UPLOAD_BYTES_PER_SEC)
+  assert.equal(mp.uploadLimitForPeer('friend'), 0)
+  assert.equal(mp.uploadLimitForPeer('other'), 0)
+
+  // Manual pause blocks every peer class immediately.
+  const paused = computeP2PBudget({
+    enabled: true,
+    foregroundGame: false,
+    multiplayerActive: false,
+    streamActive: false,
+    pageHidden: false,
+    manuallyPaused: true,
+  })
+  assert.equal(paused.mode, 'paused')
+  assert.equal(paused.canServePeer('lan'), false)
+  assert.equal(paused.canServePeer('friend'), false)
+  assert.equal(paused.canServePeer('other'), false)
+
+  // Peer classification registry normalizes 66-hex compressed and 64-hex x-only keys with precedence LAN > Friend > Other.
+  const lanKey = '1'.repeat(64)
+  const friendKey = '2'.repeat(64)
+  const otherKey = '3'.repeat(64)
+  registerLanPeerMatcher((id) => id.endsWith(lanKey))
+  registerFriendPeerMatcher(null)
+  observeVerifiedFriendPeers([`02${friendKey}`], 10_000)
+  try {
+    assert.equal(classifyP2PPeer(`02${lanKey}`, 10_000), 'lan')
+    assert.equal(classifyP2PPeer(`03${friendKey}`, 10_000), 'friend')
+    assert.equal(classifyP2PPeer(otherKey, 10_000), 'other')
+  } finally {
+    registerLanPeerMatcher(null)
+    registerFriendPeerMatcher(null)
+    clearObservedFriendPeers()
+  }
+
+  // TieredPeerResourceBudget + UploadBandwidthMeter enforce per-peer caps and track rolling bandwidth accurately.
+  let nowMs = 10_000
+  const ctrl = createP2PActivityController({ enabled: true, pageHidden: false, meteredConnection: false })
+  const meter = new UploadBandwidthMeter(() => nowMs)
+  const budget = new TieredPeerResourceBudget({
+    getBudget: () => ctrl.getBudget(),
+    classifyPeer: (id) => (id === 'lan-peer' ? 'lan' : id === 'friend-peer' ? 'friend' : 'other'),
+    onUploadReserved: (cls, bytes) => meter.record(cls, bytes, nowMs),
+    onUploadRefunded: (cls, bytes) => meter.refund(cls, bytes, nowMs),
+    now: () => nowMs,
+  })
+
+  // Idle LAN & friend peers are unlimited (zero delay even for multi-MB bursts).
+  assert.equal(budget.maxChunkBytesFor('lan-peer'), null)
+  assert.equal(budget.maxChunkBytesFor('friend-peer'), null)
+  const lanRes = budget.reserveUpload('lan-peer', 4 * 1024 * 1024)
+  assert.equal(lanRes.allowed, true)
+  assert.equal(lanRes.delayMs, 0)
+  // Refunding 1 MiB leaves 3 MiB net over the 2 s window = 1.5 MiB/s -> triggers highBandwidth!
+  budget.refundUpload('lan-peer', lanRes.tier, 1024 * 1024)
+  const snap = meter.snapshot(false, 'idle', nowMs)
+  assert.equal(snap.lanBps, 1536 * 1024)
+  assert.equal(snap.dominantClass, 'lan')
+  assert.equal(snap.highBandwidth, true)
+  assert.ok(snap.totalBps >= HIGH_BANDWIDTH_BYTES_PER_SEC)
+
+  // Unknown stranger is capped at baseline 384 KiB/s, and escalates to helpful 2 MiB/s after reciprocating.
+  assert.equal(budget.maxChunkBytesFor('stranger-peer'), IDLE_UPLOAD_BYTES_PER_SEC)
+  assert.equal(budget.reserveUpload('stranger-peer', IDLE_UPLOAD_BYTES_PER_SEC * 2).allowed, true)
+  assert.equal(budget.reserveUpload('stranger-peer', 64 * 1024).allowed, false)
+  budget.recordVerifiedDownload('stranger-peer', 512 * 1024)
+  assert.equal(budget.maxChunkBytesFor('stranger-peer'), IDLE_HELPFUL_UPLOAD_BYTES_PER_SEC)
+
+  // Entering solo game immediately soft-throttles LAN & friend chunk caps.
+  ctrl.setForegroundGame(true)
+  assert.equal(budget.maxChunkBytesFor('lan-peer'), SOLO_LAN_UPLOAD_BYTES_PER_SEC)
+  assert.equal(budget.maxChunkBytesFor('friend-peer'), SOLO_FRIEND_UPLOAD_BYTES_PER_SEC)
+  assert.equal(budget.maxChunkBytesFor('stranger-peer'), PAUSED_UPLOAD_BYTES_PER_SEC)
+
+  // After rolling window expires, highBandwidth clears cleanly.
+  nowMs += 4000
+  const cooled = meter.snapshot(false, 'solo', nowMs)
+  assert.equal(cooled.totalBps, 0)
+  assert.equal(cooled.highBandwidth, false)
 })
 
 test('remoteBlock tries local cache -> 1-hop P2P (htl=0) -> Blossom -> bounded htl=2 fallback', async () => {

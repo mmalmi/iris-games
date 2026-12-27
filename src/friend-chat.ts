@@ -24,6 +24,7 @@ import {
   isAppInForeground,
   notifyBackgroundMessage,
 } from './notifications.ts'
+import { clearObservedFriendPeers, registerFriendPeerMatcher } from './p2p-policy.ts'
 
 export const FRIEND_CHAT_PORT = 39521
 export const DM_QUEUE_STORAGE_KEY = 'iris-games.dm-queue.v1'
@@ -1189,6 +1190,8 @@ export function retryFriendMessage(friendPubkey: string, messageId: string): boo
 export function stopFriendChat() {
   startGen++
   startingViewer = null
+  registerFriendPeerMatcher(null)
+  clearObservedFriendPeers()
   const prev = session
   session = null
   callSessionStopHook?.()
@@ -1423,6 +1426,7 @@ export async function startFriendChat(
     })
 
     session = current
+    registerFriendPeerMatcher((peerId) => Boolean(session && !session.stopped && session.engine.isAllowedFipsPeer(peerId)))
     window.addEventListener('storage', syncPrivacyFromStorage)
     startingViewer = null
     syncQueueWatch(current.engine.getQueuedRecipients())

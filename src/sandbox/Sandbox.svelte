@@ -3,7 +3,7 @@
   import { CanvasGestures } from './gestures'
   import { onDestroy, onMount, tick } from 'svelte'
   import { get } from 'svelte/store'
-  import { p2pActivity } from '../p2p-policy'
+  import { getP2PBandwidthSnapshot, p2pActivity, peerClassLabel } from '../p2p-policy'
   import { canShortcut } from '../shortcuts'
   import Community from '../Community.svelte'
   import {
@@ -642,6 +642,7 @@
       const cpuPct = Math.min(100, (actStepSum / elapsed) * 100)
       const scale = 1000 / elapsed
       const gpu = renderer?.getStats()
+      const p2pBw = getP2PBandwidthSnapshot()
       activityStats = {
         stepMs: avgStep,
         cpuPct,
@@ -652,6 +653,9 @@
         netPeers,
         netTxBps: actTxBytes * scale,
         netRxBps: actRxBytes * scale,
+        p2pUploadBps: p2pBw.totalBps,
+        p2pUploadLabel: peerClassLabel(p2pBw.dominantClass),
+        p2pHighBandwidth: p2pBw.highBandwidth,
         packageLoadedBytes: ioStats?.packageLoadedBytes ?? activityStats.packageLoadedBytes,
         packageTotalBytes: ioStats?.packageTotalBytes ?? activityStats.packageTotalBytes,
         extraUsedBytes: ioStats?.extraUsedBytes ?? extraUsedBytes,

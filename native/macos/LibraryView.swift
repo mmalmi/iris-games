@@ -242,6 +242,7 @@ struct LibraryView: View {
   @ObservedObject var settings: GameSettings
   @ObservedObject var updater: AppUpdater
   @State private var listingSessions: [Activity] = []
+  @State private var featuredIndex = 0
 
   var body: some View {
     VStack(spacing: 0) {
@@ -308,6 +309,9 @@ struct LibraryView: View {
           ScrollViewReader { reader in
             ScrollView {
               VStack(alignment: .leading, spacing: 16) {
+                if !model.storeFeaturedListings.isEmpty {
+                  featuredHero(model.storeFeaturedListings)
+                }
                 if model.storeListings.isEmpty {
                   Text("No games found. Check the address or try again.")
                     .foregroundStyle(.secondary)
@@ -560,6 +564,134 @@ struct LibraryView: View {
     }
     .padding(18)
     .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
+  }
+
+  private func featuredHero(_ featured: [Listing]) -> some View {
+    let count = featured.count
+    let idx = ((featuredIndex % count) + count) % count
+    let game = featured[idx]
+    return ZStack(alignment: .bottomLeading) {
+      LinearGradient(
+        colors: [
+          Color(red: 0.24, green: 0.19, blue: 0.54),
+          Color(red: 0.11, green: 0.11, blue: 0.28),
+          night,
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+      )
+      if let image = game.coverImage {
+        GeometryReader { geo in
+          Image(nsImage: image)
+            .resizable()
+            .scaledToFill()
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+      }
+      LinearGradient(
+        colors: [night.opacity(0.92), night.opacity(0.62), night.opacity(0.18)],
+        startPoint: .leading,
+        endPoint: .trailing
+      )
+      LinearGradient(
+        colors: [night.opacity(0.88), .clear],
+        startPoint: .bottom,
+        endPoint: .center
+      )
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Label("FEATURED GAME", systemImage: "star.fill")
+            .font(.caption.bold())
+            .tracking(1.2)
+            .foregroundStyle(lime)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(night.opacity(0.72), in: Capsule())
+          Spacer()
+          if count > 1 {
+            HStack(spacing: 6) {
+              Button {
+                featuredIndex = (idx - 1 + count) % count
+              } label: {
+                Image(systemName: "chevron.left")
+                  .font(.system(size: 13, weight: .bold))
+                  .frame(width: 30, height: 30)
+                  .background(night.opacity(0.72), in: Circle())
+              }
+              .accessibilityLabel("Previous featured game")
+              Button {
+                featuredIndex = (idx + 1) % count
+              } label: {
+                Image(systemName: "chevron.right")
+                  .font(.system(size: 13, weight: .bold))
+                  .frame(width: 30, height: 30)
+                  .background(night.opacity(0.72), in: Circle())
+              }
+              .accessibilityLabel("Next featured game")
+            }
+          }
+        }
+        Spacer()
+        Text(game.title)
+          .font(.system(size: 34, weight: .heavy, design: .rounded))
+          .lineLimit(2)
+        if !game.objective.isEmpty {
+          Text(game.objective)
+            .font(.body)
+            .foregroundStyle(.white.opacity(0.86))
+            .lineLimit(2)
+            .frame(maxWidth: 460, alignment: .leading)
+        }
+        HStack(spacing: 12) {
+          Button {
+            model.load(game.path + "/play", label: "Loading \(game.title)…")
+          } label: {
+            Label("Play now", systemImage: "play.fill")
+              .font(.system(size: 15, weight: .bold))
+              .padding(.horizontal, 21)
+              .padding(.vertical, 10)
+              .background(lime, in: Capsule())
+              .foregroundStyle(night)
+          }
+          Button {
+            model.openListing(game)
+          } label: {
+            Text("Details")
+              .font(.system(size: 14, weight: .semibold))
+              .padding(.horizontal, 16)
+              .padding(.vertical, 10)
+              .background(.white.opacity(0.14), in: Capsule())
+              .foregroundStyle(.white)
+          }
+          Spacer()
+          if count > 1 {
+            HStack(spacing: 6) {
+              ForEach(0..<count, id: \.self) { dot in
+                Button {
+                  featuredIndex = dot
+                } label: {
+                  Capsule()
+                    .fill(dot == idx ? lime : .white.opacity(0.35))
+                    .frame(width: dot == idx ? 18 : 7, height: 7)
+                }
+                .accessibilityLabel("Featured game \(dot + 1) of \(count)")
+              }
+            }
+          }
+        }
+        .padding(.top, 4)
+      }
+      .padding(24)
+    }
+    .frame(height: 296)
+    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 20, style: .continuous)
+        .stroke(.white.opacity(0.14), lineWidth: 1)
+    )
+    .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .onTapGesture { model.openListing(game) }
   }
 
   private func storeCard(_ game: Listing, number: Int, expanded: Bool) -> some View {

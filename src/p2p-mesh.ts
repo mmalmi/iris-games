@@ -3,6 +3,13 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import { hashEquals, sha256, toHex, type Hash } from '@hashtree/core'
 import { generateSecretKey } from 'nostr-tools/pure'
 import type { BrowserHashtreeNostrProvider } from '@hashtree/fips-transport/browser'
+import type {
+  InboundPeerPermit,
+  PeerResourceBudget,
+  PeerResourceBudgetSnapshot,
+  PeerResourceTier,
+  PeerUploadReservation,
+} from '@hashtree/fips-transport'
 import type { PeerEvent } from '@fips/core'
 import { directoryRelays, fipsSeeds } from './relays.ts'
 import { getSharedBlockCache, MAX_CACHE_BLOCK_BYTES, type BoundedBlockStore } from './block-cache.ts'
@@ -11,11 +18,25 @@ import {
   DEFAULT_P2P_DIRECT_TIMEOUT_MS,
   DEFAULT_P2P_FALLBACK_HTL,
   DEFAULT_P2P_FALLBACK_TIMEOUT_MS,
+  IDLE_HELPFUL_UPLOAD_BYTES_PER_SEC,
+  IDLE_UPLOAD_BYTES_PER_SEC,
   MAX_INBOUND_BLOB_CONCURRENCY,
   MAX_P2P_NOSTR_FRAME_BYTES,
+  MAX_TRUSTED_INBOUND_BLOB_CONCURRENCY,
+  PAUSED_UPLOAD_BYTES_PER_SEC,
   PUBLIC_P2P_NOSTR_KINDS,
   PeerRequestRateLimiter,
+  classifyP2PPeer,
+  getP2PBandwidthSnapshot,
+  normalizeP2PPeerKey,
   p2pActivity,
+  p2pBandwidth,
+  recordP2PUploadBytes,
+  refundP2PUploadBytes,
+  resetP2PBandwidthMeter,
+  type P2PActivityMode,
+  type P2PBudget,
+  type PeerClass,
 } from './p2p-policy.ts'
 import { registerP2PBlockFetcher, type P2PBlockFetcher } from './pack.ts'
 import { attachP2PNostrSource, detachP2PNostrSource } from './nostr-bus.ts'
@@ -28,7 +49,18 @@ export interface P2PMeshStatus {
   localPeerId: string | null
   connectedPeers: number
   blobPeers: number
+  friendPeers: number
+  lanPeers: number
+  activityMode: P2PActivityMode
   pausedForGame: boolean
+  throttledForGame: boolean
+  manuallyPaused: boolean
+  uploadBps: number
+  lanUploadBps: number
+  friendUploadBps: number
+  otherUploadBps: number
+  highBandwidth: boolean
+  dominantPeerClass: PeerClass
   servedBlocks: number
   servedBytes: number
   fetchedBlocks: number
@@ -41,7 +73,18 @@ const initialStatus: P2PMeshStatus = {
   localPeerId: null,
   connectedPeers: 0,
   blobPeers: 0,
+  friendPeers: 0,
+  lanPeers: 0,
+  activityMode: 'idle',
   pausedForGame: false,
+  throttledForGame: false,
+  manuallyPaused: false,
+  uploadBps: 0,
+  lanUploadBps: 0,
+  friendUploadBps: 0,
+  otherUploadBps: 0,
+  highBandwidth: false,
+  dominantPeerClass: 'other',
   servedBlocks: 0,
   servedBytes: 0,
   fetchedBlocks: 0,
@@ -57,6 +100,7 @@ let activeProvider: BrowserHashtreeNostrProvider | null = null
 let startingPromise: Promise<BrowserHashtreeNostrProvider | null> | null = null
 let startGeneration = 0
 let unsubActivity: (() => void) | null = null
+let unsubBandwidth: (() => void) | null = null
 let unsubPeerEvents: (() => void) | null = null
 let refreshTimer: ReturnType<typeof setTimeout> | undefined
 type LiveStreamBlockProvider = (hash: Hash) => Promise<Uint8Array | null>
@@ -67,16 +111,421 @@ export function registerLiveStreamBlockProvider(provider: LiveStreamBlockProvide
 }
 
 const inboundLimiter = new PeerRequestRateLimiter()
+const trustedInboundLimiter = new PeerRequestRateLimiter({
+  perPeerBurst: 256,
+  perPeerRefillPerSec: 128,
+  globalBurst: 512,
+  globalRefillPerSec: 256,
+  maxConsecutiveMisses: 120,
+  missCooldownMs: 3_000,
+})
 const inboundGate = new ConcurrencyGate(MAX_INBOUND_BLOB_CONCURRENCY)
+const trustedInboundGate = new ConcurrencyGate(MAX_TRUSTED_INBOUND_BLOB_CONCURRENCY)
 
 function emitStatus(patch?: Partial<P2PMeshStatus>) {
   const budget = p2pActivity.getBudget()
+  const bw = getP2PBandwidthSnapshot()
   statusState = {
     ...statusState,
     ...patch,
+    activityMode: budget.mode,
     pausedForGame: budget.pausedForGame,
+    throttledForGame: budget.throttledForGame,
+    manuallyPaused: budget.manuallyPaused,
+    uploadBps: bw.totalBps,
+    lanUploadBps: bw.lanBps,
+    friendUploadBps: bw.friendBps,
+    otherUploadBps: bw.otherBps,
+    highBandwidth: bw.highBandwidth,
+    dominantPeerClass: bw.dominantClass,
   }
   statusStore.set({ ...statusState })
+}
+
+// --- Dynamic Activity- & Peer-Class-Aware Resource Budget ---
+
+interface BucketState {
+  tokens: number
+  lastMs: number
+}
+
+function refillBucket(bucket: BucketState, rateBps: number, burstBytes: number, nowMs: number) {
+  const cap = Math.max(1024, rateBps, burstBytes)
+  const elapsedMs = Math.max(0, nowMs - bucket.lastMs)
+  bucket.lastMs = nowMs
+  if (elapsedMs > 0) {
+    bucket.tokens = Math.min(cap, bucket.tokens + (elapsedMs * rateBps) / 1000)
+  }
+}
+
+function bucketDelay(bucket: BucketState, rateBps: number, burstBytes: number, size: number, nowMs: number): number {
+  if (rateBps <= 0 || size <= 0) return 0
+  refillBucket(bucket, rateBps, burstBytes, nowMs)
+  if (bucket.tokens >= size) return 0
+  return Math.max(4, Math.ceil(((size - bucket.tokens) / rateBps) * 1000))
+}
+
+export interface TieredBudgetOptions {
+  getBudget: () => P2PBudget
+  classifyPeer?: (peerId: string) => PeerClass
+  isLiveStream?: () => boolean
+  onUploadReserved?: (peerClass: PeerClass, bytes: number) => void
+  onUploadRefunded?: (peerClass: PeerClass, unusedBytes: number) => void
+  now?: () => number
+}
+
+interface TrackedPeer {
+  key: string
+  receivedBytes: number
+  servedBytes: number
+  inFlight: number
+  waiters: Array<() => void>
+  lastSeenMs: number
+  bucket: BucketState
+}
+
+const MAX_BUDGET_PEERS = 256
+const HELPFUL_MIN_RECEIVED = 64 * 1024
+const HELPFUL_GRACE_BYTES = 2 * 1024 * 1024
+const HELPFUL_RECIPROCITY = 4
+
+/**
+ * Per-peer upload & concurrency budget implementing the `@hashtree/fips-transport`
+ * `PeerResourceBudget` contract while dynamically honoring LAN, Friend, Helpful,
+ * and Stranger tiers across idle, solo game, multiplayer, and paused states.
+ */
+export class TieredPeerResourceBudget {
+  readonly enabled = true
+  private readonly getBudget: () => P2PBudget
+  private readonly classifyPeerFn: (peerId: string) => PeerClass
+  private readonly isLiveStream: () => boolean
+  private readonly onUploadReserved?: (peerClass: PeerClass, bytes: number) => void
+  private readonly onUploadRefunded?: (peerClass: PeerClass, unusedBytes: number) => void
+  private readonly now: () => number
+  private readonly peers = new Map<string, TrackedPeer>()
+  private readonly globalOtherBucket: BucketState
+  private payingChecker?: (peerId: string) => boolean
+  private totalVerifiedReceivedBytes = 0
+  private totalServedBytes = 0
+  private baselineThrottled = 0
+  private concurrencyRejected = 0
+  private forwardingClamped = 0
+
+  constructor(options: TieredBudgetOptions) {
+    this.getBudget = options.getBudget
+    this.classifyPeerFn = options.classifyPeer ?? classifyP2PPeer
+    this.isLiveStream = options.isLiveStream ?? (() => false)
+    this.onUploadReserved = options.onUploadReserved
+    this.onUploadRefunded = options.onUploadRefunded
+    this.now = options.now ?? (() => performance.now())
+    this.globalOtherBucket = { tokens: IDLE_UPLOAD_BYTES_PER_SEC * 2, lastMs: this.now() }
+  }
+
+  setPayingPeerChecker(checker: ((peerId: string) => boolean) | undefined): void {
+    this.payingChecker = checker
+  }
+
+  private resolvePeerClass(peerId: string): PeerClass {
+    return this.classifyPeerFn(peerId)
+  }
+
+  private isPaying(peerId: string, key: string): boolean {
+    if (!this.payingChecker) return false
+    try {
+      return this.payingChecker(peerId) || (key !== peerId && this.payingChecker(key))
+    } catch {
+      return false
+    }
+  }
+
+  private isHelpfulEntry(entry: TrackedPeer | undefined): boolean {
+    if (!entry || entry.receivedBytes < HELPFUL_MIN_RECEIVED) return false
+    const allowance = entry.receivedBytes * HELPFUL_RECIPROCITY + HELPFUL_GRACE_BYTES
+    return entry.servedBytes <= allowance
+  }
+
+  private effectiveRateFor(peerId: string, key: string, entry?: TrackedPeer): {
+    peerClass: PeerClass
+    tier: PeerResourceTier
+    rateBps: number | null
+    burstBytes: number
+    useGlobalOther: boolean
+  } {
+    const peerClass = this.resolvePeerClass(peerId)
+    const paying = peerClass === 'lan' || peerClass === 'friend' || this.isPaying(peerId, key)
+    const helpful = !paying && this.isHelpfulEntry(entry)
+    const tier: PeerResourceTier = paying ? 'paying' : helpful ? 'helpful' : 'baseline'
+
+    // Active public live video broadcast uses the top-level 4 MiB/s transport limiter.
+    if (this.isLiveStream()) {
+      return { peerClass, tier, rateBps: null, burstBytes: 0, useGlobalOther: false }
+    }
+
+    const budget = this.getBudget()
+    const classLimit = budget.uploadLimitForPeer(peerClass)
+    if (classLimit === null) {
+      return { peerClass, tier, rateBps: null, burstBytes: 0, useGlobalOther: false }
+    }
+    if (classLimit === 0) {
+      // Already-in-flight chunk drain clamp; new serveBlob requests return null immediately.
+      return {
+        peerClass,
+        tier,
+        rateBps: PAUSED_UPLOAD_BYTES_PER_SEC,
+        burstBytes: PAUSED_UPLOAD_BYTES_PER_SEC * 2,
+        useGlobalOther: false,
+      }
+    }
+    if (peerClass === 'other' && helpful && budget.mode === 'idle') {
+      return {
+        peerClass,
+        tier,
+        rateBps: IDLE_HELPFUL_UPLOAD_BYTES_PER_SEC,
+        burstBytes: IDLE_HELPFUL_UPLOAD_BYTES_PER_SEC * 2,
+        useGlobalOther: false,
+      }
+    }
+    return {
+      peerClass,
+      tier,
+      rateBps: classLimit,
+      burstBytes: Math.max(classLimit * 2, 128 * 1024),
+      useGlobalOther: peerClass === 'other' && tier === 'baseline',
+    }
+  }
+
+  private maxConcurrentFor(peerClass: PeerClass, tier: PeerResourceTier): number {
+    if (peerClass === 'lan') return MAX_TRUSTED_INBOUND_BLOB_CONCURRENCY
+    if (peerClass === 'friend' || tier === 'paying') return 8
+    if (tier === 'helpful') return 4
+    return MAX_INBOUND_BLOB_CONCURRENCY
+  }
+
+  recordVerifiedDownload(peerId: string, bytes: number): void {
+    if (!peerId || bytes <= 0) return
+    const nowMs = this.now()
+    this.totalVerifiedReceivedBytes += bytes
+    const entry = this.getOrCreate(peerId, nowMs)
+    entry.receivedBytes += bytes
+    entry.lastSeenMs = nowMs
+    this.drainWaiters(peerId, entry)
+  }
+
+  classifyPeer(peerId: string): PeerResourceTier {
+    if (!peerId) return 'baseline'
+    const key = normalizeP2PPeerKey(peerId)
+    const peerClass = this.resolvePeerClass(peerId)
+    if (peerClass === 'lan' || peerClass === 'friend' || this.isPaying(peerId, key)) return 'paying'
+    return this.isHelpfulEntry(this.peers.get(key)) ? 'helpful' : 'baseline'
+  }
+
+  priorityForPeer(peerId: string): number {
+    const tier = this.classifyPeer(peerId)
+    return tier === 'paying' ? 2 : tier === 'helpful' ? 1 : 0
+  }
+
+  allowForwardingForPeer(_peerId: string): boolean {
+    return false
+  }
+
+  tryAcquireInbound(peerId: string): InboundPeerPermit | null {
+    const nowMs = this.now()
+    const key = normalizeP2PPeerKey(peerId)
+    const entry = this.getOrCreate(peerId, nowMs)
+    entry.lastSeenMs = nowMs
+    const { peerClass, tier } = this.effectiveRateFor(peerId, key, entry)
+    const maxConcurrent = this.maxConcurrentFor(peerClass, tier)
+    if (entry.inFlight >= maxConcurrent) {
+      this.concurrencyRejected += 1
+      return null
+    }
+    return this.issuePermit(peerId, entry, tier)
+  }
+
+  acquireInbound(peerId: string, signal?: AbortSignal): Promise<InboundPeerPermit | null> {
+    if (signal?.aborted) return Promise.resolve(null)
+    const nowMs = this.now()
+    const key = normalizeP2PPeerKey(peerId)
+    const entry = this.getOrCreate(peerId, nowMs)
+    entry.lastSeenMs = nowMs
+    const { peerClass, tier } = this.effectiveRateFor(peerId, key, entry)
+    const maxConcurrent = this.maxConcurrentFor(peerClass, tier)
+    if (entry.inFlight < maxConcurrent) {
+      return Promise.resolve(this.issuePermit(peerId, entry, tier))
+    }
+    const maxQueued = Math.max(16, maxConcurrent * 8)
+    if (entry.waiters.length >= maxQueued) {
+      this.concurrencyRejected += 1
+      return Promise.resolve(null)
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const cleanup = () => signal?.removeEventListener('abort', onAbort)
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        const idx = entry.waiters.indexOf(wake)
+        if (idx >= 0) entry.waiters.splice(idx, 1)
+        cleanup()
+        resolve(null)
+      }
+      const wake = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (signal?.aborted) {
+          this.drainWaiters(peerId, entry)
+          resolve(null)
+          return
+        }
+        const current = this.effectiveRateFor(peerId, key, entry)
+        entry.lastSeenMs = this.now()
+        resolve(this.issuePermit(peerId, entry, current.tier))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      entry.waiters.push(wake)
+    })
+  }
+
+  noteForwardingClamped(): void {
+    this.forwardingClamped += 1
+  }
+
+  maxChunkBytesFor(peerId: string): number | null {
+    const key = normalizeP2PPeerKey(peerId)
+    const { rateBps, burstBytes } = this.effectiveRateFor(peerId, key, this.peers.get(key))
+    if (rateBps === null) return null
+    return Math.max(1024, Math.min(rateBps, burstBytes || rateBps))
+  }
+
+  reserveUpload(peerId: string, byteLength: number): PeerUploadReservation {
+    const key = normalizeP2PPeerKey(peerId)
+    if (byteLength <= 0) {
+      return { allowed: true, delayMs: 0, tier: this.classifyPeer(peerId) }
+    }
+    const nowMs = this.now()
+    const entry = this.getOrCreate(peerId, nowMs)
+    entry.lastSeenMs = nowMs
+    const { peerClass, tier, rateBps, burstBytes, useGlobalOther } = this.effectiveRateFor(peerId, key, entry)
+
+    if (rateBps !== null) {
+      const peerDelay = bucketDelay(entry.bucket, rateBps, burstBytes, byteLength, nowMs)
+      const globalCap = Math.max(IDLE_UPLOAD_BYTES_PER_SEC, this.getBudget().uploadLimitBytesPerSecond)
+      const globalDelay = useGlobalOther
+        ? bucketDelay(this.globalOtherBucket, globalCap, globalCap * 2, byteLength, nowMs)
+        : 0
+      const delayMs = Math.max(peerDelay, globalDelay)
+      if (delayMs > 0) {
+        if (tier === 'baseline') this.baselineThrottled += 1
+        return { allowed: false, delayMs, tier }
+      }
+      entry.bucket.tokens = Math.max(0, entry.bucket.tokens - byteLength)
+      if (useGlobalOther) {
+        this.globalOtherBucket.tokens = Math.max(0, this.globalOtherBucket.tokens - byteLength)
+      }
+    }
+
+    entry.servedBytes += byteLength
+    this.totalServedBytes += byteLength
+    this.onUploadReserved?.(peerClass, byteLength)
+    return { allowed: true, delayMs: 0, tier }
+  }
+
+  refundUpload(peerId: string, tier: PeerResourceTier, unusedBytes: number): void {
+    if (unusedBytes <= 0) return
+    const nowMs = this.now()
+    const key = normalizeP2PPeerKey(peerId)
+    const entry = this.peers.get(key)
+    const peerClass = this.resolvePeerClass(peerId)
+    if (entry) {
+      const { rateBps, burstBytes, useGlobalOther } = this.effectiveRateFor(peerId, key, entry)
+      if (rateBps !== null) {
+        refillBucket(entry.bucket, rateBps, burstBytes, nowMs)
+        const cap = Math.max(1024, rateBps, burstBytes)
+        entry.bucket.tokens = Math.min(cap, entry.bucket.tokens + unusedBytes)
+      }
+      if (useGlobalOther && tier === 'baseline') {
+        const globalCap = Math.max(IDLE_UPLOAD_BYTES_PER_SEC, this.getBudget().uploadLimitBytesPerSecond)
+        refillBucket(this.globalOtherBucket, globalCap, globalCap * 2, nowMs)
+        this.globalOtherBucket.tokens = Math.min(globalCap * 2, this.globalOtherBucket.tokens + unusedBytes)
+      }
+      entry.servedBytes = Math.max(0, entry.servedBytes - unusedBytes)
+    }
+    this.totalServedBytes = Math.max(0, this.totalServedBytes - unusedBytes)
+    this.onUploadRefunded?.(peerClass, unusedBytes)
+  }
+
+  snapshot(): PeerResourceBudgetSnapshot {
+    let helpfulPeers = 0
+    let payingPeers = 0
+    for (const [key, entry] of this.peers) {
+      const tier = this.classifyPeer(key)
+      if (tier === 'paying') payingPeers += 1
+      else if (this.isHelpfulEntry(entry)) helpfulPeers += 1
+    }
+    return {
+      enabled: true,
+      trackedPeers: this.peers.size,
+      helpfulPeers,
+      payingPeers,
+      totalVerifiedReceivedBytes: this.totalVerifiedReceivedBytes,
+      totalServedBytes: this.totalServedBytes,
+      baselineThrottled: this.baselineThrottled,
+      concurrencyRejected: this.concurrencyRejected,
+      forwardingClamped: this.forwardingClamped,
+    }
+  }
+
+  private issuePermit(peerId: string, entry: TrackedPeer, tier: PeerResourceTier): InboundPeerPermit {
+    entry.inFlight += 1
+    let released = false
+    return {
+      tier,
+      allowForwarding: false,
+      release: () => {
+        if (released) return
+        released = true
+        entry.inFlight = Math.max(0, entry.inFlight - 1)
+        this.drainWaiters(peerId, entry)
+      },
+    }
+  }
+
+  private drainWaiters(peerId: string, entry: TrackedPeer): void {
+    const { peerClass, tier } = this.effectiveRateFor(peerId, entry.key, entry)
+    const maxConcurrent = this.maxConcurrentFor(peerClass, tier)
+    while (entry.inFlight < maxConcurrent && entry.waiters.length > 0) {
+      entry.waiters.shift()?.()
+    }
+  }
+
+  private getOrCreate(peerId: string, nowMs: number): TrackedPeer {
+    const key = normalizeP2PPeerKey(peerId)
+    const existing = this.peers.get(key)
+    if (existing) return existing
+    if (this.peers.size >= MAX_BUDGET_PEERS) {
+      let victimKey: string | undefined
+      let oldestSeen = Number.POSITIVE_INFINITY
+      for (const [candidateKey, candidate] of this.peers) {
+        if (candidate.inFlight === 0 && candidate.waiters.length === 0 && candidate.lastSeenMs < oldestSeen) {
+          oldestSeen = candidate.lastSeenMs
+          victimKey = candidateKey
+        }
+      }
+      if (victimKey !== undefined) this.peers.delete(victimKey)
+    }
+    const entry: TrackedPeer = {
+      key,
+      receivedBytes: 0,
+      servedBytes: 0,
+      inFlight: 0,
+      waiters: [],
+      lastSeenMs: nowMs,
+      bucket: { tokens: IDLE_UPLOAD_BYTES_PER_SEC * 2, lastMs: nowMs },
+    }
+    this.peers.set(key, entry)
+    return entry
+  }
 }
 
 function readOrCreateDeviceSecret(): string {
@@ -106,6 +555,7 @@ export interface StartP2PMeshOptions {
   deviceSecretKey?: string | Uint8Array
   blockStore?: BoundedBlockStore
   maxConnections?: number
+  classifyPeer?: (peerId: string) => PeerClass
 }
 
 /**
@@ -147,20 +597,43 @@ function createProviderFetcher(
   }
 }
 
-function schedulePeerCountRefresh(provider: BrowserHashtreeNostrProvider) {
+function countPeerClasses(
+  peerIds: readonly string[],
+  classify: (peerId: string) => PeerClass,
+): { friendPeers: number; lanPeers: number } {
+  let friendPeers = 0
+  let lanPeers = 0
+  for (const peerId of peerIds) {
+    const cls = classify(peerId)
+    if (cls === 'lan') lanPeers += 1
+    else if (cls === 'friend') friendPeers += 1
+  }
+  return { friendPeers, lanPeers }
+}
+
+function schedulePeerCountRefresh(
+  provider: BrowserHashtreeNostrProvider,
+  classify: (peerId: string) => PeerClass,
+) {
   if (refreshTimer !== undefined) clearTimeout(refreshTimer)
   refreshTimer = setTimeout(() => {
     refreshTimer = undefined
     if (activeProvider !== provider) return
-    const connectedPeers = provider.listConnectedPeerIds().length
+    const connectedIds = provider.listConnectedPeerIds()
+    const { friendPeers, lanPeers } = countPeerClasses(connectedIds, classify)
     void Promise.resolve(provider.listPeerIds())
       .then((blobPeers) => {
         if (activeProvider !== provider) return
-        emitStatus({ connectedPeers, blobPeers: blobPeers.length })
+        emitStatus({
+          connectedPeers: connectedIds.length,
+          blobPeers: blobPeers.length,
+          friendPeers,
+          lanPeers,
+        })
       })
       .catch(() => {
         if (activeProvider !== provider) return
-        emitStatus({ connectedPeers })
+        emitStatus({ connectedPeers: connectedIds.length, friendPeers, lanPeers })
       })
   }, 150)
 }
@@ -172,7 +645,7 @@ function schedulePeerCountRefresh(provider: BrowserHashtreeNostrProvider) {
  */
 export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<BrowserHashtreeNostrProvider | null> {
   if (!p2pActivity.getBudget().enabled) {
-    emitStatus({ state: 'disabled', connectedPeers: 0, blobPeers: 0 })
+    emitStatus({ state: 'disabled', connectedPeers: 0, blobPeers: 0, friendPeers: 0, lanPeers: 0 })
     return Promise.resolve(null)
   }
   if (activeProvider) return Promise.resolve(activeProvider)
@@ -182,6 +655,7 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
   emitStatus({ state: 'starting' })
 
   const blockStore = options.blockStore ?? getSharedBlockCache()
+  const classify = options.classifyPeer ?? classifyP2PPeer
 
   startingPromise = (async () => {
     const [{ createBrowserHashtreeNostrProvider, supportsBrowserHashtreeFips }, { DEFAULT_FIPS_DISCOVERY_APP }] =
@@ -191,9 +665,21 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
       ])
     if (gen !== startGeneration || !p2pActivity.getBudget().enabled) return null
     if (!supportsBrowserHashtreeFips()) {
-      emitStatus({ state: 'unsupported', connectedPeers: 0, blobPeers: 0 })
+      emitStatus({ state: 'unsupported', connectedPeers: 0, blobPeers: 0, friendPeers: 0, lanPeers: 0 })
       return null
     }
+
+    const peerResourceBudget = new TieredPeerResourceBudget({
+      getBudget: () => p2pActivity.getBudget(),
+      classifyPeer: classify,
+      isLiveStream: () => liveStreamBlockProvider !== null,
+      onUploadReserved: (peerClass, bytes) => {
+        recordP2PUploadBytes(peerClass, bytes)
+      },
+      onUploadRefunded: (peerClass, unusedBytes) => {
+        refundP2PUploadBytes(peerClass, unusedBytes)
+      },
+    }) as unknown as PeerResourceBudget
 
     const provider = await createBrowserHashtreeNostrProvider({
       deviceSecretKey: options.deviceSecretKey ?? readOrCreateDeviceSecret(),
@@ -214,8 +700,9 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
       localStore: blockStore,
       skipLocalLookup: true,
       skipLocalCacheWrite: true,
-      getUploadLimitBytesPerSecond: () =>
-        liveStreamBlockProvider ? 4 * 1024 * 1024 : p2pActivity.getBudget().uploadLimitBytesPerSecond,
+      peerResourceBudget,
+      // Per-peer & activity limits live in `peerResourceBudget`; keep global cap only for live streams.
+      getUploadLimitBytesPerSecond: () => (liveStreamBlockProvider ? 4 * 1024 * 1024 : null),
       serveBlob: async (hash: Hash, peerId: string, signal: AbortSignal, _incomingHtl: number) => {
         if (signal.aborted) return null
         // Active public Hashtree broadcasts serve their own live video chunks over P2P even while playing.
@@ -230,21 +717,24 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
             return liveData
           }
         }
-        // Strictly local-only serving: never forward misses upstream, never serve during active gameplay/streams/hidden tabs.
-        if (!p2pActivity.getBudget().canServeBlobs) {
+        const peerClass = classify(peerId)
+        if (!p2pActivity.getBudget().canServePeer(peerClass)) {
           return null
         }
-        if (!inboundLimiter.allow(peerId)) {
+        const trusted = peerClass === 'lan' || peerClass === 'friend'
+        const limiter = trusted ? trustedInboundLimiter : inboundLimiter
+        const gate = trusted ? trustedInboundGate : inboundGate
+        if (!limiter.allow(peerId)) {
           emitStatus({ throttledRequests: statusState.throttledRequests + 1 })
           return null
         }
-        if (!inboundGate.tryAcquire()) {
+        if (!gate.tryAcquire()) {
           emitStatus({ throttledRequests: statusState.throttledRequests + 1 })
           return null
         }
         try {
           const data = await blockStore.get(hash)
-          inboundLimiter.recordOutcome(peerId, data !== null)
+          limiter.recordOutcome(peerId, data !== null)
           if (data) {
             emitStatus({
               servedBlocks: statusState.servedBlocks + 1,
@@ -253,7 +743,7 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
           }
           return data
         } finally {
-          inboundGate.release()
+          gate.release()
         }
       },
       allowedKinds: [...PUBLIC_P2P_NOSTR_KINDS],
@@ -289,7 +779,7 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
       if (activeProvider !== provider) return
       if (event.state === 'connected' || event.state === 'disconnected') {
         provider.refreshNostrPeers()
-        schedulePeerCountRefresh(provider)
+        schedulePeerCountRefresh(provider, classify)
       }
     })
 
@@ -299,20 +789,29 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
         void stopP2PMesh()
         return
       }
-      emitStatus({ pausedForGame: budget.pausedForGame })
+      emitStatus()
     })
 
+    unsubBandwidth?.()
+    unsubBandwidth = p2pBandwidth.subscribe(() => {
+      emitStatus()
+    })
+
+    const connectedIds = provider.listConnectedPeerIds()
+    const { friendPeers, lanPeers } = countPeerClasses(connectedIds, classify)
     emitStatus({
       state: 'active',
       localPeerId: provider.localPeerId,
-      connectedPeers: provider.listConnectedPeerIds().length,
+      connectedPeers: connectedIds.length,
+      friendPeers,
+      lanPeers,
     })
-    schedulePeerCountRefresh(provider)
+    schedulePeerCountRefresh(provider, classify)
     return provider
   })()
     .catch(() => {
       if (gen === startGeneration) {
-        emitStatus({ state: 'error', connectedPeers: 0, blobPeers: 0 })
+        emitStatus({ state: 'error', connectedPeers: 0, blobPeers: 0, friendPeers: 0, lanPeers: 0 })
       }
       return null
     })
@@ -334,10 +833,14 @@ export async function stopP2PMesh(): Promise<void> {
   unsubPeerEvents = null
   unsubActivity?.()
   unsubActivity = null
+  unsubBandwidth?.()
+  unsubBandwidth = null
 
   registerP2PBlockFetcher(null)
   detachP2PNostrSource()
   inboundLimiter.clear()
+  trustedInboundLimiter.clear()
+  resetP2PBandwidthMeter()
 
   const prev = activeProvider
   activeProvider = null
@@ -349,6 +852,8 @@ export async function stopP2PMesh(): Promise<void> {
     localPeerId: null,
     connectedPeers: 0,
     blobPeers: 0,
+    friendPeers: 0,
+    lanPeers: 0,
   })
 }
 

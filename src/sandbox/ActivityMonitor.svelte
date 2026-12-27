@@ -9,6 +9,9 @@
     netPeers: number
     netTxBps: number
     netRxBps: number
+    p2pUploadBps?: number
+    p2pUploadLabel?: string
+    p2pHighBandwidth?: boolean
     packageLoadedBytes: number
     packageTotalBytes: number
     extraUsedBytes: number
@@ -52,6 +55,10 @@
     : !stats.netActive
       ? 'Idle'
       : `↑ ${fmtRate(stats.netTxBps)} · ↓ ${fmtRate(stats.netRxBps)}`
+  $: sharingText =
+    (stats.p2pUploadBps ?? 0) >= 1024
+      ? `↑ ${fmtRate(stats.p2pUploadBps ?? 0)}${stats.p2pUploadLabel ? ` · ${stats.p2pUploadLabel}` : ''}`
+      : ''
   $: gpuText = stats.gpuBackend
     ? `${stats.gpuBackend}${stats.gpuWidth && stats.gpuHeight ? ` · ${stats.gpuWidth}×${stats.gpuHeight}` : ''}${
         stats.gpuDraws !== undefined
@@ -90,6 +97,12 @@
     <span class="label">Network</span>
     <span class="val" class:muted={!stats.netAllowed} data-testid="activity-network">{netText}</span>
   </div>
+  {#if sharingText}
+    <div class="row">
+      <span class="label">Sharing</span>
+      <span class="val" class:warn={stats.p2pHighBandwidth} data-testid="activity-sharing">{sharingText}</span>
+    </div>
+  {/if}
   <div class="row">
     <span class="label">Storage</span>
     <span class="val" data-testid="activity-storage">{storageText}{extraText}</span>
@@ -154,5 +167,9 @@
 
   .val.muted {
     color: rgba(206, 214, 232, 0.56);
+  }
+
+  .val.warn {
+    color: #ffd07a;
   }
 </style>

@@ -25,6 +25,7 @@
     type BrowserNotificationPermission,
   } from './notifications'
   import type { FriendPresence } from './presence'
+  import { observeVerifiedFriendPeers } from './p2p-policy'
   import {
     fetchPublisherContext,
     ingestGraphEvents,
@@ -259,6 +260,9 @@
       if (signal.aborted || !found.size) return
       relayPresence = new Map([...relayPresence, ...found])
       ingestFriendChatPresence(found.values())
+      observeVerifiedFriendPeers(
+        [...found.values()].map((entry) => entry.fipsPeer).filter((peer): peer is string => Boolean(peer)),
+      )
     } catch {
       /* Presence lookup is best-effort. */
     }

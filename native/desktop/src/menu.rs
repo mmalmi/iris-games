@@ -34,6 +34,7 @@ pub enum Hit {
     SignOut,
     Sound,
     Peers,
+    ToggleSharingPause,
     HudChat,
     OverlayHint,
     VoiceListen,
@@ -63,6 +64,9 @@ pub enum Hit {
     Back,
     Forward,
     Submit,
+    FeaturedPlay,
+    FeaturedPrev,
+    FeaturedNext,
     Play(usize),
     Host(usize),
     MiniExpand,
@@ -266,6 +270,7 @@ pub struct Layout {
     width: f32,
     bottom: f32,
     banner_offset: f32,
+    featured_offset: f32,
     list_top: f32,
     start: usize,
     end: usize,
@@ -273,6 +278,7 @@ pub struct Layout {
 
 const BANNER_Y: f32 = 152.;
 const BANNER_H: f32 = 42.;
+const HERO_H: f32 = 122.;
 const LIST: f32 = 194.;
 const ROW: f32 = 76.;
 
@@ -284,7 +290,13 @@ impl Layout {
         } else {
             0.
         };
-        let list_top = LIST + banner_offset;
+        let has_featured = !library.options
+            && library.lobby.is_none()
+            && library.issue.is_none()
+            && library.invitation().is_none()
+            && library.current_featured().is_some();
+        let featured_offset = if has_featured { HERO_H + 16. } else { 0. };
+        let list_top = LIST + banner_offset + featured_offset;
         let count = ((h as f32 - list_top - 70.) / ROW).floor().max(1.) as usize;
         let start = library.selected.saturating_sub(count - 1);
         Self {
@@ -292,10 +304,15 @@ impl Layout {
             width,
             bottom: h as f32,
             banner_offset,
+            featured_offset,
             list_top,
             start,
             end: (start + count).min(library.games.len()),
         }
+    }
+
+    fn featured_rect(&self) -> [f32; 4] {
+        [0., BANNER_Y + self.banner_offset, self.width, HERO_H]
     }
 
     fn banner_buttons(
@@ -349,6 +366,16 @@ impl Layout {
         (auto_install, secondary, action, dismiss)
     }
 
+    fn sharing_pill_rect(&self, has_mini: bool) -> [f32; 4] {
+        let pill_w = 248.0_f32.min(self.width * 0.48);
+        let right_edge = if has_mini {
+            self.mini_rect()[0] - 12.
+        } else {
+            self.left + self.width
+        };
+        [right_edge - pill_w, self.bottom - 52., pill_w, 30.]
+    }
+
     pub fn hit(&self, x: f32, y: f32, lib: &Library) -> Option<Hit> {
         self.hit_with_mini(x, y, lib, false)
     }
@@ -371,6 +398,15 @@ impl Layout {
                     }
                 }
                 return Some(Hit::MiniExpand);
+            }
+        }
+        if !lib.options && lib.lobby.is_none() {
+            let share = iris_games::store::bandwidth::sharing_snapshot();
+            if share.high_bandwidth || share.paused {
+                let [sx, sy, sw, sh] = self.sharing_pill_rect(has_mini);
+                if (sx..sx + sw).contains(&x) && (sy..sy + sh).contains(&y) {
+                    return Some(Hit::ToggleSharingPause);
+                }
             }
         }
         let xx = x - self.left;
@@ -473,6 +509,20 @@ impl Layout {
                 return Some(Hit::AutoInstallUpdates);
             }
             return None;
+        }
+        if self.featured_offset > 0. {
+            let [_, hy, hw, hh] = self.featured_rect();
+            if (hy..hy + hh).contains(&y) {
+                if lib.featured.len() > 1 && (hy + 10. ..hy + 38.).contains(&y) {
+                    if (hw - 42. ..hw - 14.).contains(&xx) {
+                        return Some(Hit::FeaturedNext);
+                    }
+                    if (hw - 114. ..hw - 86.).contains(&xx) {
+                        return Some(Hit::FeaturedPrev);
+                    }
+                }
+                return Some(Hit::FeaturedPlay);
+            }
         }
         if y >= self.list_top {
             let i = self.start + ((y - self.list_top) / ROW) as usize;
@@ -843,13 +893,27 @@ impl Layout {
                             Hit::AutoInstallUpdates => prefs.auto_install_updates,
                             _ => false,
                         };
+                        let share = iris_games::store::bandwidth::sharing_snapshot();
+                        let (status_text, status_color) = if hit == Hit::Peers && on && share.paused
+                        {
+                            ("Paused", WARN)
+                        } else if on {
+                            ("On", MINT)
+                        } else {
+                            ("Off", MUTED)
+                        };
+                        let status_x = if status_text == "Paused" {
+                            right_x - 62.
+                        } else {
+                            right_x - 42.
+                        };
                         p.text(
-                            right_x - 42.,
+                            status_x,
                             t + (height - 17.) / 2.,
                             14.5,
-                            if on { MINT } else { MUTED },
-                            if on { "On" } else { "Off" },
-                            36.,
+                            status_color,
+                            status_text,
+                            56.,
                         );
                     }
                     Hit::MicMode => {
@@ -1151,9 +1215,39 @@ impl Layout {
                 }
             }
         }
+        if self.featured_offset > 0.
+            && let Some((_, feat)) = lib.current_featured()
+        {
+            let [_, hy, hw, hh] = self.featured_rect();
+            p.rect([x, hy, hw, hh], 0xff472d25);
+            p.rect([x, hy, 4., hh], MINT);
+            p.text(x + 18., hy + 14., 12.5, MINT, "★  FEATURED GAME", 180.);
+            if lib.featured.len() > 1 {
+                let count = lib.featured.len();
+                let pos = (lib.featured_index % count) + 1;
+                let prev_x = x + hw - 114.;
+                let next_x = x + hw - 42.;
+                p.pill([prev_x, hy + 10., 28., 26.], PANEL);
+                p.text(prev_x + 10., hy + 15., 14., WHITE, "<", 14.);
+                p.text(
+                    prev_x + 34.,
+                    hy + 15.,
+                    13.,
+                    MUTED,
+                    &format!("{pos}/{count}"),
+                    36.,
+                );
+                p.pill([next_x, hy + 10., 28., 26.], PANEL);
+                p.text(next_x + 10., hy + 15., 14., WHITE, ">", 14.);
+            }
+            p.text(x + 18., hy + 38., 23., WHITE, &feat.title, hw - 168.);
+            p.text(x + 18., hy + 72., 14.5, MUTED, &feat.detail, hw - 168.);
+            p.rect([right - 122., hy + 56., 104., 42.], MINT);
+            p.text(right - 103., hy + 68., 15.5, INK, "Play now", 86.);
+        }
         p.text(
             x,
-            157. + self.banner_offset,
+            157. + self.banner_offset + self.featured_offset,
             18.,
             WHITE,
             &lib.title,
@@ -1162,7 +1256,7 @@ impl Layout {
         if self.end - self.start < lib.games.len() && !lib.busy() {
             p.text(
                 right - 96.,
-                159. + self.banner_offset,
+                159. + self.banner_offset + self.featured_offset,
                 15.,
                 MUTED,
                 &format!("{} / {}", lib.selected + 1, lib.games.len()),
@@ -1210,18 +1304,39 @@ impl Layout {
                 );
             }
         }
+        let share = iris_games::store::bandwidth::sharing_snapshot();
+        let show_share_pill = share.high_bandwidth || share.paused;
         let help = "Drop a game folder   ·   F11 fullscreen   ·   F1 returns to the library";
         let (hint, color) = if lib.notice.is_empty() {
             (help, MUTED)
         } else {
             (lib.notice.as_str(), 0xff9ca6ff)
         };
+        let pill_reserve = if show_share_pill { 262. } else { 0. };
         let hint_width = if mini.is_some() {
-            (w - 316.).max(120.)
+            (w - 316. - pill_reserve).max(120.)
         } else {
-            w
+            (w - pill_reserve).max(120.)
         };
         p.text(x, self.bottom - 45., 15., color, hint, hint_width);
+        if show_share_pill {
+            let [sx, sy, sw, sh] = self.sharing_pill_rect(mini.is_some());
+            let (bg, fg, label) = if share.paused {
+                (PANEL, MUTED, "Sharing paused  ·  Resume".to_string())
+            } else {
+                (
+                    0xff3c2c1f,
+                    WARN,
+                    format!(
+                        "Sharing ↑ {} · {} · Pause",
+                        iris_games::store::bandwidth::format_rate(share.total_bps),
+                        share.dominant_class.label()
+                    ),
+                )
+            };
+            p.pill([sx, sy, sw, sh], bg);
+            p.text(sx + 12., sy + 7., 13., fg, &label, sw - 24.);
+        }
         if let Some(m) = mini {
             let [mx, my, mw, mh] = self.mini_rect();
             p.rect([mx - 1., my - 1., mw + 2., mh + 2.], MINT);

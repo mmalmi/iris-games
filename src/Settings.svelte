@@ -90,7 +90,7 @@
     type BrowserNotificationPermission,
   } from './notifications'
   import { getSharedBlockCache, type BlockCacheStats } from './block-cache'
-  import { p2pActivity } from './p2p-policy'
+  import { formatUploadRate, p2pActivity, p2pBandwidth } from './p2p-policy'
   import type { P2PMeshStatus } from './p2p-mesh'
   import { NOINDEX_ROBOTS, STORE_DESCRIPTION, STORE_URL, applyPageMeta } from './seo'
 
@@ -1409,9 +1409,9 @@
       <SettingsGroupItem>
         <label class="row toggle-row">
           <span class="row-copy">
-            <strong>P2P discovery &amp; block sharing</strong>
+            <strong>Direct peer sharing</strong>
             <span class="sub">
-              Uses P2P Nostr pubsub, the Hashtree event index, and direct local-only block sharing. Pauses uploads while playing or streaming.
+              Share cached game files directly with nearby devices and friends. Unlimited on local networks and for friends when idle; throttled while playing solo and paused during online matches.
             </span>
           </span>
           <span class="switch">
@@ -1425,21 +1425,42 @@
             <span class="slider" aria-hidden="true"></span>
           </span>
         </label>
-        <p class="presence-status">
-          {#if !p2pEnabled}
-            Off · Using relays and CDN mirrors only.
-          {:else if p2pStatus?.pausedForGame}
-            Paused for active game · Uploads resume when returning to the store.
-          {:else if p2pStatus?.state === 'active'}
-            Active · {p2pStatus.connectedPeers} {p2pStatus.connectedPeers === 1 ? 'peer' : 'peers'} connected{#if p2pStatus.servedBlocks > 0} · {p2pStatus.servedBlocks} {p2pStatus.servedBlocks === 1 ? 'block' : 'blocks'} shared{/if}.
-          {:else if p2pStatus?.state === 'starting'}
-            Connecting to peers…
-          {:else if p2pStatus?.state === 'unsupported'}
-            Unavailable in this browser · Using relays and CDN mirrors.
-          {:else}
-            Ready · Starts automatically while browsing the store.
+        <div class="notif-status-row">
+          <p class="presence-status" data-testid="settings-p2p-status">
+            {#if !p2pEnabled}
+              Off · Using game servers only.
+            {:else if $p2pBandwidth.paused}
+              Paused · Background sharing is paused until you resume.
+            {:else if $p2pBandwidth.mode === 'multiplayer'}
+              Paused for online play · Uploads resume when returning to the store.
+            {:else if $p2pBandwidth.mode === 'solo'}
+              Throttled for active game · Reduced speeds while playing{#if $p2pBandwidth.totalBps > 0} · ↑ {formatUploadRate($p2pBandwidth.totalBps)}{/if}.
+            {:else if p2pStatus?.state === 'active'}
+              Active · {p2pStatus.connectedPeers} {p2pStatus.connectedPeers === 1 ? 'peer' : 'peers'} connected{#if p2pStatus.lanPeers > 0 || p2pStatus.friendPeers > 0} ({[p2pStatus.lanPeers > 0 ? `${p2pStatus.lanPeers} LAN` : '', p2pStatus.friendPeers > 0 ? `${p2pStatus.friendPeers} ${p2pStatus.friendPeers === 1 ? 'friend' : 'friends'}` : ''].filter(Boolean).join(', ')}){/if}{#if $p2pBandwidth.totalBps > 0} · ↑ {formatUploadRate($p2pBandwidth.totalBps)}{/if}{#if p2pStatus.servedBlocks > 0} · {p2pStatus.servedBlocks} {p2pStatus.servedBlocks === 1 ? 'block' : 'blocks'} shared{/if}.
+            {:else if p2pStatus?.state === 'starting'}
+              Connecting to peers…
+            {:else if p2pStatus?.state === 'unsupported'}
+              Unavailable in this browser · Using game servers only.
+            {:else}
+              Ready · Starts automatically while browsing the store.
+            {/if}
+          </p>
+          {#if p2pEnabled && $p2pBandwidth.paused}
+            <button
+              type="button"
+              class="ghost-btn"
+              data-testid="settings-p2p-resume"
+              onclick={() => p2pActivity.setManuallyPaused(false)}
+            >Resume sharing</button>
+          {:else if p2pEnabled && $p2pBandwidth.highBandwidth}
+            <button
+              type="button"
+              class="ghost-btn"
+              data-testid="settings-p2p-pause"
+              onclick={() => p2pActivity.setManuallyPaused(true)}
+            >Pause sharing</button>
           {/if}
-        </p>
+        </div>
       </SettingsGroupItem>
 
       <SettingsGroupItem isLast={true}>

@@ -108,6 +108,7 @@ struct Response: Decodable {
   let activity: [Activity]?
   let error, title, id, link, path, session: String?
   let games: [Listing]?
+  let featured: [Int]?
   let manifest: Manifest?
   let peerBlocks: Int?
 
@@ -120,6 +121,7 @@ struct Response: Decodable {
     path: String? = nil,
     session: String? = nil,
     games: [Listing]? = nil,
+    featured: [Int]? = nil,
     manifest: Manifest? = nil,
     peerBlocks: Int? = nil
   ) {
@@ -131,6 +133,7 @@ struct Response: Decodable {
     self.path = path
     self.session = session
     self.games = games
+    self.featured = featured
     self.manifest = manifest
     self.peerBlocks = peerBlocks
   }
@@ -275,6 +278,19 @@ final class Library: ObservableObject {
   var isStoreRoot: Bool {
     showingStore && busy == nil && page != nil && page?.activity == nil
       && (page?.path ?? "").isEmpty
+  }
+
+  var storeFeaturedListings: [Listing] {
+    guard isStoreRoot, query.isEmpty,
+      let all = cachedStore?.games,
+      let indices = cachedStore?.featured
+    else { return [] }
+    var seen = Set<Int>()
+    var out: [Listing] = []
+    for idx in indices where idx >= 0 && idx < all.count && seen.insert(idx).inserted {
+      out.append(all[idx])
+    }
+    return out
   }
 
   var storeListings: [Listing] {

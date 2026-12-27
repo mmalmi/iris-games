@@ -297,7 +297,20 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             }
         }
         Hit::Sound => lib.settings.apply("sound")?,
-        Hit::Peers => lib.settings.apply("peers")?,
+        Hit::Peers => {
+            lib.settings.apply("peers")?;
+            if !lib.settings.prefs.disable_peers {
+                iris_games::store::bandwidth::set_sharing_paused(false);
+            }
+        }
+        Hit::ToggleSharingPause => {
+            let paused = iris_games::store::bandwidth::toggle_sharing_paused();
+            lib.notice = if paused {
+                "Paused peer sharing.".into()
+            } else {
+                "Resumed peer sharing.".into()
+            };
+        }
         Hit::HudChat => lib.settings.apply("hud_chat")?,
         Hit::OverlayHint => lib.settings.apply("overlay_hint")?,
         Hit::VoiceListen => lib.settings.apply("voice_listen")?,
@@ -350,6 +363,13 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             lib.go_forward();
         }
         Hit::Explore => lib.open_explore(false)?,
+        Hit::FeaturedPrev => lib.step_featured(-1),
+        Hit::FeaturedNext => lib.step_featured(1),
+        Hit::FeaturedPlay => {
+            if let Some((index, _)) = lib.current_featured() {
+                return lib.play(index, "");
+            }
+        }
         Hit::Play(i) => return lib.play(i, ""),
         Hit::Host(i) => return lib.play(i, "host"),
         Hit::Submit => {
@@ -1842,6 +1862,7 @@ fn main() -> Result<()> {
                         || active.ui.timeout().is_some()
                         || (lib.settings.prefs.show_fps && active.fps > 0)
                         || lib.settings.prefs.show_overlay_hint
+                        || iris_games::store::bandwidth::sharing_snapshot().high_bandwidth
                         || (online
                             && (lib.settings.prefs.hud_chat
                                 || voice.is_capturing()
@@ -2467,6 +2488,36 @@ mod tests {
         );
         // Game row 0 shifts cleanly below the banner (194 + 50 = 244).
         assert_eq!(layout.hit(left + 120., 260., &lib), Some(Hit::Play(0)));
+
+        // High-bandwidth sharing pill appears and supports one-click pause/resume.
+        iris_games::store::bandwidth::set_sharing_paused(false);
+        iris_games::store::bandwidth::record_upload(
+            iris_games::store::bandwidth::PeerClass::LocalOrLan,
+            3 * 1024 * 1024,
+        );
+        assert!(iris_games::store::bandwidth::sharing_snapshot().high_bandwidth);
+        assert_eq!(
+            layout.hit(left + 936. - 40., 680. - 36., &lib),
+            Some(Hit::ToggleSharingPause)
+        );
+        action(&mut lib, Hit::ToggleSharingPause)?;
+        assert!(iris_games::store::bandwidth::is_sharing_paused());
+        action(&mut lib, Hit::ToggleSharingPause)?;
+        assert!(!iris_games::store::bandwidth::is_sharing_paused());
+
+        // Featured hero card renders above Store rows and supports prev/next/play hits.
+        lib.update_view.show_banner = false;
+        lib.featured = vec![0];
+        let featured_layout = Layout::new((1024, 680), &lib);
+        assert_eq!(
+            featured_layout.hit(left + 120., 190., &lib),
+            Some(Hit::FeaturedPlay)
+        );
+        // Row 0 shifts below the hero card (194 + 138 = 332).
+        assert_eq!(
+            featured_layout.hit(left + 120., 350., &lib),
+            Some(Hit::Play(0))
+        );
         Ok(())
     }
 }

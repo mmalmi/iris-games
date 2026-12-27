@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Component } from 'svelte'
   import Icon from './Icon.svelte'
+  import P2PBandwidthPill from './P2PBandwidthPill.svelte'
   import {
     initNavScroll,
     pushHistoryEntry,
@@ -1065,6 +1066,8 @@
     </button>
   </div>
 {/if}
+
+<P2PBandwidthPill />
 
 {#if callDockComponent}
   {@const CallDock = callDockComponent}

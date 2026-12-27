@@ -1047,11 +1047,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       {"title":"Scroll Test \(i)","objective":"Synthetic catalog item \(i) for scroll and layout shift verification.","publisher":"Test Pub","path":"npub1testpub/game-\(i)","version":"1.0.0"}
       """
     }.joined(separator: ",")
-    let payload = Data("{\"title\":\"Store\",\"path\":\"\",\"games\":[\(itemsJson)]}".utf8)
+    let payload = Data("{\"title\":\"Store\",\"path\":\"\",\"featured\":[0,1,2],\"games\":[\(itemsJson)]}".utf8)
     guard let store = try? JSONDecoder().decode(Response.self, from: payload),
       let listings = store.games, listings.count == 25
     else { fail("could not decode synthetic store listings") }
     model.seedStoreForSelfTest(store)
+    guard model.storeFeaturedListings.count == 3,
+      model.storeFeaturedListings[0].path == listings[0].path
+    else { fail("expected 3 featured store listings") }
     pumpRunLoop(0.25)
     guard let storeSV = findScrollViews(in: library).first else {
       fail("Store NSScrollView not found in LibraryView")

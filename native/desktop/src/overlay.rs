@@ -87,6 +87,7 @@ pub enum Action {
     Sound,
     SocialGraph,
     Fps,
+    ToggleSharingPause,
     Fullscreen,
     Browser,
     Library,
@@ -1342,6 +1343,33 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             );
         }
         let right = w - margin;
+        let share = iris_games::store::bandwidth::sharing_snapshot();
+        if share.high_bandwidth || share.paused || share.total_bps > 0 {
+            let share_label = if share.paused {
+                "Sharing paused · Resume".to_string()
+            } else {
+                format!(
+                    "Sharing ↑ {} · Pause",
+                    iris_games::store::bandwidth::format_rate(share.total_bps)
+                )
+            };
+            let share_w = (share_label
+                .chars()
+                .map(|ch| font.metrics(ch, 13.).advance_width)
+                .sum::<f32>()
+                + 28.)
+                .clamp(148., 250.);
+            let share_x = right - 344. - share_w - 8.;
+            if share_x > margin + side + 12. {
+                painter.button(
+                    Action::ToggleSharingPause,
+                    [share_x, header, share_w, 35.],
+                    &share_label,
+                    "",
+                    share.high_bandwidth,
+                );
+            }
+        }
         painter.button(
             Action::Fps,
             [right - 344., header, 62., 35.],
@@ -1477,6 +1505,25 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                     },
                     rect,
                 ));
+            }
+        }
+        let share = iris_games::store::bandwidth::sharing_snapshot();
+        if share.high_bandwidth {
+            let text = format!(
+                "Sharing ↑ {} · {}",
+                iris_games::store::bandwidth::format_rate(share.total_bps),
+                share.dominant_class.label()
+            );
+            let tw = text
+                .chars()
+                .map(|ch| font.metrics(ch, 12.).advance_width)
+                .sum::<f32>();
+            let pill_w = tw + 22.;
+            let rect = [w - pill_w - 10., 10., pill_w, 24.];
+            p.pill(rect, 0xd8190b08);
+            p.strong(rect[0] + 11., 15., 12., 0xff24bffb, &text, tw + 4.);
+            if !ctx.locked {
+                ui.hud_hits.push((Action::ToggleSharingPause, rect));
             }
         }
         if status.is_some() && lib.settings.prefs.hud_chat {
@@ -1863,6 +1910,17 @@ impl Game {
             }
             Action::Fps => {
                 lib.settings.apply("fps")?;
+            }
+            Action::ToggleSharingPause => {
+                let paused = iris_games::store::bandwidth::toggle_sharing_paused();
+                self.ui.toast = Some((
+                    if paused {
+                        "Paused peer sharing.".into()
+                    } else {
+                        "Resumed peer sharing.".into()
+                    },
+                    Instant::now() + Duration::from_secs(3),
+                ));
             }
             Action::HudChat => {
                 lib.settings.apply("hud_chat")?;

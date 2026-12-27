@@ -599,7 +599,7 @@ pub async fn resolve(
             "Store"
         };
         return Ok(
-            json!({"title":title,"path":a.path(),"games":games.iter().zip(covers).map(|(g,c)|g.card(&names[&g.event.pubkey],c)).collect::<Vec<_>>()}),
+            json!({"title":title,"path":a.path(),"featured":featured,"games":games.iter().zip(covers).map(|(g,c)|g.card(&names[&g.event.pubkey],c)).collect::<Vec<_>>()}),
         );
     }
     let mut public_head = None;

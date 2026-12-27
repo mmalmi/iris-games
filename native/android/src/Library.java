@@ -43,6 +43,8 @@ public final class Library extends Activity {
         }
     }
     private final ArrayList<View> cards = new ArrayList<>();
+    private View featuredView;
+    private int featuredIndex = 0;
     private final ArrayList<NavEntry> history = new ArrayList<>();
     private int historyIndex = -1;
     private JSONObject cachedStore;
@@ -246,6 +248,9 @@ public final class Library extends Activity {
     }
     private void filterCards() {
         String query = filter.trim().toLowerCase(Locale.ROOT);
+        if (featuredView != null) {
+            featuredView.setVisibility(query.isEmpty() ? View.VISIBLE : View.GONE);
+        }
         int matches = 0;
         for (View card : cards) {
             boolean show = ((String)card.getTag()).contains(query);
@@ -404,9 +409,27 @@ public final class Library extends Activity {
     }
     private void renderList(boolean browse, JSONObject data) throws Exception {
         header(browse);
+        featuredView = null;
         JSONArray games = data.getJSONArray("games");
         if (games.length() == 0) {
             list.addView(ui.label("No games found. Check your connection or try a game link.", 16, DIM, false));
+        }
+        boolean storeRoot = browse && data.optString("path", "").isEmpty();
+        if (storeRoot) {
+            JSONArray featuredIdx = data.optJSONArray("featured");
+            ArrayList<JSONObject> featuredGames = new ArrayList<>();
+            if (featuredIdx != null) {
+                for (int i = 0; i < featuredIdx.length(); i++) {
+                    int idx = featuredIdx.optInt(i, -1);
+                    if (idx >= 0 && idx < games.length()) {
+                        JSONObject fg = games.optJSONObject(idx);
+                        if (fg != null) featuredGames.add(fg);
+                    }
+                }
+            }
+            if (!featuredGames.isEmpty()) {
+                featuredHero(featuredGames);
+            }
         }
         boolean singleListing = browse && data.optString("path", "").contains("/");
         for (int i = 0; i < games.length(); i++) card(games.getJSONObject(i), singleListing);
@@ -465,6 +488,119 @@ public final class Library extends Activity {
         String pattern = cal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) ? "MMM d" : "MMM d, yyyy";
         return "Updated " + new SimpleDateFormat(pattern, Locale.getDefault()).format(date);
     }
+    private void featuredHero(final ArrayList<JSONObject> featuredGames) {
+        final int count = featuredGames.size();
+        if (count == 0) return;
+        featuredIndex = ((featuredIndex % count) + count) % count;
+
+        LinearLayout hero = ui.box(false);
+        hero.setBackground(ui.background(CARD, 22));
+        int pad = ui.dp(16);
+        hero.setPadding(pad, pad, pad, pad);
+
+        LinearLayout topRow = ui.box(true);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView badge = ui.label("★ FEATURED GAME", 12, MINT, true);
+        topRow.addView(badge, new LinearLayout.LayoutParams(0, WRAP, 1));
+        final TextView counter = ui.label(count > 1 ? ((featuredIndex + 1) + " / " + count) : "", 12, DIM, false);
+        if (count > 1) {
+            topRow.addView(counter);
+            ui.gap(topRow, 8);
+        }
+        hero.addView(topRow, MATCH, WRAP);
+        ui.gap(hero, 10);
+
+        final ImageView cover = new ImageView(this);
+        cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        cover.setBackground(ui.background(BG, 14));
+        cover.setClipToOutline(true);
+        hero.addView(cover, MATCH, ui.dp(168));
+        ui.gap(hero, 12);
+
+        final TextView titleView = ui.label("", 24, WHITE, true);
+        titleView.setMaxLines(2);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        hero.addView(titleView);
+
+        final TextView pubView = ui.label("", 14, MINT, false);
+        hero.addView(pubView);
+        ui.gap(hero, 6);
+
+        final TextView descView = ui.label("", 15, DIM, false);
+        descView.setMaxLines(3);
+        descView.setEllipsize(TextUtils.TruncateAt.END);
+        descView.setLineSpacing(0, 1.15f);
+        hero.addView(descView);
+        ui.gap(hero, 14);
+
+        LinearLayout actions = ui.box(true);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        final Button playBtn = ui.button("Play now", true, () -> {
+            JSONObject cur = featuredGames.get(((featuredIndex % count) + count) % count);
+            String path = cur.optString("path");
+            if (!path.isEmpty()) lookup(path + "/play");
+        });
+        actions.addView(playBtn, new LinearLayout.LayoutParams(0, WRAP, 1));
+        if (count > 1) {
+            ui.gap(actions, 8);
+            actions.addView(ui.button("‹", false, () -> {
+                featuredIndex = (featuredIndex - 1 + count) % count;
+                bindFeaturedHero(featuredGames, cover, titleView, pubView, descView, counter, playBtn);
+            }));
+            ui.gap(actions, 6);
+            actions.addView(ui.button("›", false, () -> {
+                featuredIndex = (featuredIndex + 1) % count;
+                bindFeaturedHero(featuredGames, cover, titleView, pubView, descView, counter, playBtn);
+            }));
+        }
+        hero.addView(actions, MATCH, WRAP);
+
+        hero.setOnClickListener(v -> {
+            JSONObject cur = featuredGames.get(((featuredIndex % count) + count) % count);
+            String path = cur.optString("path");
+            if (!path.isEmpty()) lookup(path);
+        });
+        bindFeaturedHero(featuredGames, cover, titleView, pubView, descView, counter, playBtn);
+
+        featuredView = hero;
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
+        params.bottomMargin = ui.dp(18);
+        list.addView(hero, params);
+    }
+
+    private void bindFeaturedHero(
+        ArrayList<JSONObject> featuredGames,
+        ImageView cover,
+        TextView titleView,
+        TextView pubView,
+        TextView descView,
+        TextView counter,
+        Button playBtn
+    ) {
+        int count = featuredGames.size();
+        int idx = ((featuredIndex % count) + count) % count;
+        JSONObject item = featuredGames.get(idx);
+        String title = Ui.visible(item.optString("title"), "Iris Game");
+        titleView.setText(title);
+        pubView.setText(Ui.visible(item.optString("publisher"), "Publisher"));
+        String desc = Ui.visible(item.optString("objective"), "");
+        descView.setText(desc);
+        descView.setVisibility(desc.isEmpty() ? View.GONE : View.VISIBLE);
+        if (count > 1) counter.setText((idx + 1) + " / " + count);
+        playBtn.setContentDescription("Play " + title);
+        if (!item.isNull("cover")) {
+            try {
+                byte[] data = Base64.decode(item.getString("cover"), Base64.DEFAULT);
+                cover.setImageBitmap(BitmapFactory.decodeByteArray(data, 0, data.length));
+                cover.setVisibility(View.VISIBLE);
+            } catch (Exception e) {
+                cover.setVisibility(View.GONE);
+            }
+        } else {
+            cover.setVisibility(View.GONE);
+        }
+    }
+
     private void card(JSONObject item, boolean singleListing) throws Exception {
         String title = Ui.visible(item.getString("title"),"Iris Game");
         JSONObject info = item.optJSONObject("manifest");

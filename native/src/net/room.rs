@@ -164,6 +164,7 @@ pub(super) struct Room<'a> {
     preserve_on_drop: Arc<AtomicBool>,
     last_announce: Option<Instant>,
     announce_dirty: Option<Instant>,
+    multiplayer_slot: crate::store::bandwidth::ActiveMultiplayerSlot,
 }
 
 impl<'a> Room<'a> {
@@ -241,6 +242,7 @@ impl<'a> Room<'a> {
             preserve_on_drop: options.preserve_on_drop,
             last_announce: None,
             announce_dirty: None,
+            multiplayer_slot: Default::default(),
         }
     }
 
@@ -294,6 +296,7 @@ impl<'a> Room<'a> {
                 .collect()
         };
         let count = self.peers.len() as u32;
+        self.multiplayer_slot.set_active(count > 0);
         let (rtt_ms, direct) = if self.peers.is_empty() {
             (None, None)
         } else {

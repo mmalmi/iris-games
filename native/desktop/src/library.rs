@@ -21,6 +21,8 @@ pub struct Item {
 struct NavEntry {
     title: String,
     games: Vec<Item>,
+    featured: Vec<usize>,
+    featured_index: usize,
     query: String,
     selected: usize,
 }
@@ -68,13 +70,15 @@ pub struct Library {
     pub query: String,
     pub notice: String,
     pub games: Vec<Item>,
+    pub featured: Vec<usize>,
+    pub featured_index: usize,
     pub selected: usize,
     pending: Option<Pending>,
     invitation: Option<Launch>,
     pub issue: Option<SessionIssue>,
     history: Vec<NavEntry>,
     history_index: usize,
-    cached_explore: Option<(String, Vec<Item>)>,
+    cached_explore: Option<(String, Vec<Item>, Vec<usize>)>,
     cached_pages: HashMap<String, (String, Vec<Item>)>,
 }
 
@@ -215,6 +219,8 @@ impl Library {
             query: String::new(),
             notice: String::new(),
             games: vec![],
+            featured: vec![],
+            featured_index: 0,
             selected: 0,
             pending: None,
             invitation: None,
@@ -278,12 +284,14 @@ impl Library {
         if let Some(entry) = self.history.get_mut(self.history_index) {
             entry.title.clone_from(&self.title);
             entry.games.clone_from(&self.games);
+            entry.featured.clone_from(&self.featured);
+            entry.featured_index = self.featured_index;
             entry.query.clone_from(&self.query);
             entry.selected = self.selected;
         }
     }
 
-    fn push_entry(&mut self, title: String, games: Vec<Item>, query: String) {
+    fn push_entry(&mut self, title: String, games: Vec<Item>, featured: Vec<usize>, query: String) {
         self.save_current_entry();
         if let Some(current) = self.history.get_mut(self.history_index)
             && current.title == title
@@ -297,6 +305,10 @@ impl Library {
         {
             self.title = title;
             self.games = games;
+            self.featured = featured;
+            self.featured_index = self
+                .featured_index
+                .min(self.featured.len().saturating_sub(1));
             self.query = query;
             self.selected = self.selected.min(self.games.len().saturating_sub(1));
             self.save_current_entry();
@@ -308,6 +320,8 @@ impl Library {
         let entry = NavEntry {
             title: title.clone(),
             games: games.clone(),
+            featured: featured.clone(),
+            featured_index: 0,
             query: query.clone(),
             selected: 0,
         };
@@ -319,6 +333,8 @@ impl Library {
         self.history_index = self.history.len() - 1;
         self.title = title;
         self.games = games;
+        self.featured = featured;
+        self.featured_index = 0;
         self.query = query;
         self.selected = 0;
     }
@@ -335,9 +351,29 @@ impl Library {
         self.history_index = next;
         self.title = entry.title;
         self.games = entry.games;
+        self.featured = entry.featured;
+        self.featured_index = entry
+            .featured_index
+            .min(self.featured.len().saturating_sub(1));
         self.query = entry.query;
         self.selected = entry.selected.min(self.games.len().saturating_sub(1));
         true
+    }
+
+    pub fn current_featured(&self) -> Option<(usize, &Item)> {
+        if self.busy() || !self.query.is_empty() || self.featured.is_empty() {
+            return None;
+        }
+        let pos = self.featured_index % self.featured.len();
+        let game_idx = *self.featured.get(pos)?;
+        Some((game_idx, self.games.get(game_idx)?))
+    }
+
+    pub fn step_featured(&mut self, delta: isize) {
+        let count = self.featured.len();
+        if count > 1 {
+            self.featured_index = (self.featured_index as isize + delta).rem_euclid(count as isize) as usize;
+        }
     }
 
     pub fn go_back(&mut self) -> bool {
@@ -349,11 +385,11 @@ impl Library {
     }
 
     pub fn open_explore(&mut self, refresh: bool) -> Result<()> {
-        if !refresh && let Some((title, games)) = self.cached_explore.clone() {
+        if !refresh && let Some((title, games, featured)) = self.cached_explore.clone() {
             self.invitation = None;
             self.issue = None;
             self.notice.clear();
-            self.push_entry(title, games, String::new());
+            self.push_entry(title, games, featured, String::new());
             return Ok(());
         }
         self.resolve(String::new(), false)
@@ -587,7 +623,7 @@ impl Library {
             }
         }
         games[1..].sort_by(|a, b| a.title.cmp(&b.title));
-        self.push_entry("Library".into(), games, String::new());
+        self.push_entry("Library".into(), games, Vec::new(), String::new());
         Ok(())
     }
 
@@ -621,7 +657,7 @@ impl Library {
         {
             self.notice.clear();
             self.query.clear();
-            self.push_entry(title, games, String::new());
+            self.push_entry(title, games, Vec::new(), String::new());
             return Ok(());
         }
         let root = self.root.clone();
@@ -715,8 +751,29 @@ impl Library {
                 can_host: false,
             });
         }
+        let featured: Vec<usize> = if pending.search.is_empty()
+            && data["path"].as_str().unwrap_or_default().is_empty()
+        {
+            data["featured"]
+                .as_array()
+                .map(|arr| {
+                    let mut out = Vec::new();
+                    for v in arr {
+                        if let Some(idx) = v.as_u64().and_then(|n| usize::try_from(n).ok())
+                            && idx < games.len()
+                            && !out.contains(&idx)
+                        {
+                            out.push(idx);
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if pending.search.is_empty() && data["path"].as_str().unwrap_or_default().is_empty() {
-            self.cached_explore = Some((title.clone(), games.clone()));
+            self.cached_explore = Some((title.clone(), games.clone(), featured.clone()));
         } else if !pending.address.is_empty()
             && !pending.address.ends_with("/play")
             && !pending.address.contains('#')
@@ -727,7 +784,7 @@ impl Library {
             self.cached_pages
                 .insert(pending.address, (title.clone(), games.clone()));
         }
-        self.push_entry(title, games, pending.search);
+        self.push_entry(title, games, featured, pending.search);
         Ok(None)
     }
 
@@ -854,6 +911,7 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
     tx.send(Ok(json!({
         "title": "Store",
         "path": "",
+        "featured": [0, 2],
         "games": [
             {"title": "Alpha", "publisher": "Pub", "objective": "A", "path": "npub1a/alpha"},
             {"title": "Beta", "publisher": "Pub", "objective": "B", "path": "npub1a/beta"},
@@ -869,6 +927,12 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
     assert!(lib.poll()?.is_none());
     assert_eq!(lib.title, "Store");
     assert_eq!(lib.games.len(), 3);
+    assert_eq!(lib.featured, vec![0, 2]);
+    assert_eq!(lib.current_featured().map(|(i, item)| (i, item.title.as_str())), Some((0, "Alpha")));
+    lib.step_featured(1);
+    assert_eq!(lib.current_featured().map(|(i, item)| (i, item.title.as_str())), Some((2, "Gamma")));
+    lib.step_featured(-1);
+    assert_eq!(lib.current_featured().map(|(i, item)| (i, item.title.as_str())), Some((0, "Alpha")));
     lib.selected = 2;
     assert!(lib.can_go_back());
     assert!(!lib.can_go_forward());

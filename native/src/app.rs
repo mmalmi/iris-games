@@ -240,6 +240,7 @@ pub struct Player {
     pending: Vec<Texture>,
     last_save: Instant,
     dirty: bool,
+    _activity_guard: crate::store::bandwidth::ActiveGameGuard,
     pub mixer: std::sync::Arc<std::sync::Mutex<Mixer>>,
 }
 
@@ -440,6 +441,7 @@ impl Player {
             pending: vec![],
             last_save: Instant::now(),
             dirty: false,
+            _activity_guard: crate::store::bandwidth::ActiveGameGuard::enter(),
             mixer: Default::default(),
         };
         if player.network.is_none() {

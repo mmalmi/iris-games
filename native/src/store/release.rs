@@ -1,11 +1,19 @@
 //! An installed public release can seed exactly the Hashtree blocks fetched
 //! for it. Never serve arbitrary cache entries or forward a peer's miss.
+//!
+//! Upload pacing is tiered per peer class (LAN / verified Friend / Other) and
+//! adapts to active gameplay so LAN sharing runs uncapped when idle and
+//! soft-throttles during solo or multiplayer matches without letting a slow
+//! WAN peer stall a LAN peer.
+use super::bandwidth::{
+    PeerClassifier, SharePurpose, current_upload_limit, is_sharing_paused, record_upload,
+};
 use super::{BLOCK_CACHE_MAX_ITEM, Reader, events::PublicGames};
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use fips_core::FipsEndpoint;
 use hashtree_core::{BlobReply, BlobRequest, BlobRoute, Hash, MemoryStore, StoreError};
-use hashtree_fips_transport::TcpBlobTransport;
+use hashtree_fips_transport::{TcpBlobTransport, current_inbound_blob_peer};
 use nostr::{Event, Kind};
 use nostr_pubsub::{EventBus, EventSource, InMemoryEventBus, VerifiedEvent};
 use nostr_pubsub_fips::FipsPubsubClient;
@@ -25,7 +33,6 @@ use tokio::{
 
 const MAX_BLOCKS: usize = 8192; // Two bounded catalog walks (release and package).
 const MAX_INDEX: u64 = 2 * 1024 * 1024;
-const MAX_UPLOAD_PER_SECOND: usize = 8 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Release {
@@ -96,11 +103,13 @@ pub(crate) async fn serve(
         )
         .await?;
     ensure!(report.accepted, "Release is not public");
+    let now = Instant::now();
     let route = Arc::new(ReleaseBlocks {
         dir: root.join("Blocks"),
         blocks,
-        reads: Semaphore::new(8),
-        next_send: Mutex::new(Instant::now()),
+        classifier: PeerClassifier::new(Arc::downgrade(&endpoint)),
+        reads: Semaphore::new(12),
+        next_send: [Mutex::new(now), Mutex::new(now), Mutex::new(now)],
     });
     let transport =
         TcpBlobTransport::bind_route(endpoint, Arc::new(MemoryStore::new()), route).await?;
@@ -111,15 +120,25 @@ pub(crate) async fn serve(
 struct ReleaseBlocks {
     dir: PathBuf,
     blocks: HashSet<Hash>,
+    classifier: PeerClassifier,
     reads: Semaphore,
-    next_send: Mutex<Instant>,
+    /// Independent pacing schedules per `PeerClass` so a throttled WAN peer never stalls LAN.
+    next_send: [Mutex<Instant>; 3],
 }
 
 #[async_trait]
 impl BlobRoute for ReleaseBlocks {
     async fn route(&self, request: BlobRequest) -> Result<BlobReply, StoreError> {
+        if is_sharing_paused() {
+            return Ok(BlobReply::NoResult);
+        }
         let hash = request.hash;
         if !self.blocks.contains(&hash) {
+            return Ok(BlobReply::NoResult);
+        }
+        let class = self.classifier.classify(current_inbound_blob_peer()).await;
+        let limit = current_upload_limit(class, SharePurpose::HostedRelease);
+        if limit == Some(0) {
             return Ok(BlobReply::NoResult);
         }
         let Ok(_permit) = self.reads.try_acquire() else {
@@ -130,27 +149,44 @@ impl BlobRoute for ReleaseBlocks {
             super::cached_block(&dir, hash, BLOCK_CACHE_MAX_ITEM)
         })
         .await;
-        // Pace replies instead of dropping a valid request halfway through
-        // a pack. Bound request rate even for tiny or evicted blocks.
-        let mut next = self.next_send.lock().await;
-        sleep_until(*next).await;
-        let size = data
-            .as_ref()
-            .ok()
-            .and_then(|b| b.as_ref())
-            .map_or(0, Vec::len);
-        let cost = Duration::from_secs_f64(size as f64 / MAX_UPLOAD_PER_SECOND as f64);
-        *next = Instant::now() + cost.max(Duration::from_millis(5));
-        Ok(match data {
-            Ok(Some(bytes)) => BlobReply::Data(bytes),
-            _ => BlobReply::NoResult,
-        })
+        let bytes = data.ok().flatten();
+        let size = bytes.as_ref().map_or(0, Vec::len);
+
+        // Pace per peer class. Unlimited LAN/Friend hits return immediately without
+        // artificial per-block sleep; misses and throttled classes remain paced.
+        match limit {
+            Some(bps) if bps > 0 => {
+                let mut next = self.next_send[class.index()].lock().await;
+                sleep_until(*next).await;
+                let cost = Duration::from_secs_f64(size as f64 / bps as f64);
+                let floor = if size == 0 {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(2)
+                };
+                *next = Instant::now() + cost.max(floor);
+            }
+            None if size == 0 => {
+                let mut next = self.next_send[class.index()].lock().await;
+                sleep_until(*next).await;
+                *next = Instant::now() + Duration::from_millis(2);
+            }
+            _ => {}
+        }
+
+        if let Some(bytes) = bytes {
+            record_upload(class, bytes.len());
+            Ok(BlobReply::Data(bytes))
+        } else {
+            Ok(BlobReply::NoResult)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::bandwidth::set_sharing_paused;
     use hashtree_core::sha256;
 
     #[tokio::test]
@@ -164,13 +200,16 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(id), bytes).unwrap();
         };
+        let now = Instant::now();
         let route = ReleaseBlocks {
             dir: root.path().to_owned(),
             blocks: HashSet::from([allowed]),
-            reads: Semaphore::new(8),
-            next_send: Mutex::new(Instant::now()),
+            classifier: PeerClassifier::new(std::sync::Weak::new()),
+            reads: Semaphore::new(12),
+            next_send: [Mutex::new(now), Mutex::new(now), Mutex::new(now)],
         };
         let get = |hash| route.route(BlobRequest { hash, htl: 4 });
+        set_sharing_paused(false);
         put(private, b"other");
         assert_eq!(get(private).await.unwrap(), BlobReply::NoResult);
         put(allowed, b"wrong");
@@ -180,5 +219,10 @@ mod tests {
             get(allowed).await.unwrap(),
             BlobReply::Data(b"public".to_vec())
         );
+
+        // Pausing sharing immediately suppresses release block replies.
+        set_sharing_paused(true);
+        assert_eq!(get(allowed).await.unwrap(), BlobReply::NoResult);
+        set_sharing_paused(false);
     }
 }

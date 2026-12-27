@@ -229,7 +229,7 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
     // Turn P2P off -> disconnects from FIPS peer cleanly.
     await p2pSwitch.click()
     await expect(p2pSwitch).not.toBeChecked()
-    await expect(page.locator('main')).toContainText(/relays and CDN mirrors only/i)
+    await expect(page.locator('main')).toContainText(/game servers only/i)
     await expect.poll(() => seed.connectedPeers().length, { timeout: 5000 }).toBe(0)
 
     // Verify no Blossom HTTP request ever succeeded (all were aborted) and zero uncaught page errors.

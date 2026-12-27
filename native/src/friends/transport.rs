@@ -211,6 +211,14 @@ impl Routes {
             .collect()
     }
 
+    fn verified_friend_peers(&self, follows: &HashSet<String>, at: u64) -> HashSet<[u8; 32]> {
+        follows
+            .iter()
+            .filter_map(|key| self.lookup(key, at))
+            .map(|peer| peer.pubkey_bytes())
+            .collect()
+    }
+
     fn sender(
         &mut self,
         packet: &Value,
@@ -340,6 +348,7 @@ async fn run(
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut publishing: Option<tokio::task::JoinHandle<()>> = None;
     let mut routes = Routes::default();
+    let mut known_follows = HashSet::new();
     let mut pending = Vec::<Pending>::new();
     let mut batch = Vec::new();
     let mut quota = (now(), 0);
@@ -358,8 +367,13 @@ async fn run(
                 }));
             },
             Some((follows, events)) = directory.recv() => {
-                let online = routes.refresh(events,now());
-                let _ = updates.try_send(Update::Contacts(follows,online));
+                let at = now();
+                let online = routes.refresh(events, at);
+                known_follows = follows.clone();
+                crate::store::bandwidth::set_verified_friend_peers(
+                    routes.verified_friend_peers(&known_follows, at),
+                );
+                let _ = updates.try_send(Update::Contacts(follows, online));
             },
             _ = sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
                 let Some(i) = pending.iter().position(|p|p.deadline()<=Instant::now()) else {continue;};
@@ -404,12 +418,19 @@ async fn run(
                     if packet["v"]!=1 {continue;}
                     match packet["type"].as_str() {
                         Some("hello") if packet.get("proof").is_some() => {
-                            routes.sender(&packet,peer,keys.public_key(),at);
+                            if routes.sender(&packet,peer,keys.public_key(),at).is_some() {
+                                crate::store::bandwidth::set_verified_friend_peers(
+                                    routes.verified_friend_peers(&known_follows, at),
+                                );
+                            }
                         }
                         Some("msg") => {
                             let Some(id) = message_id(&packet) else {continue;};
                             let Some(text) = incoming_text(&packet) else {continue;};
                             if let Some(key)=routes.sender(&packet,peer,keys.public_key(),at) {
+                                crate::store::bandwidth::set_verified_friend_peers(
+                                    routes.verified_friend_peers(&known_follows, at),
+                                );
                                 let _ = updates.try_send(Update::Message(key,id.into(),text));
                             } else if packet.get("proof").is_none() {
                                 send(&endpoint,peer,json!({"v":1,"type":"need_proof","id":id})).await;
@@ -432,6 +453,7 @@ async fn run(
             }
         }
     }
+    crate::store::bandwidth::set_verified_friend_peers(HashSet::new());
     directory_task.abort();
     if let Some(task) = publishing {
         task.abort();
