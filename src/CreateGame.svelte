@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { abiHtml, agentPrompt, createUrl, guideHtml } from 'virtual:create-guide'
-  import { guideLinks, HAPS_GUIDE } from './site-links'
+  import { guideLinks, HAPS_GUIDE, IRIS_GAMES_REPO_URL } from './site-links'
   import { CREATE_META, CREATE_TITLE, applyPageMeta } from './seo'
   import { examplePrompt, gameFeatures } from './create-intro'
   import { listingHref } from './entries'
@@ -119,6 +119,7 @@
           <CopyLabel copied={copied === 'url'} icon="copy" iconSize={16} label="Copy URL" />
         </button>
         <a href="/create.md">Raw Markdown</a>
+        <a href={IRIS_GAMES_REPO_URL} target="_blank" rel="noopener noreferrer">Source on Iris Git</a>
       </div>
     </div>
 

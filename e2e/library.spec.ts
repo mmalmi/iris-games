@@ -198,6 +198,10 @@ test('Add game tab renders at /create with static HTML for agents, local folder 
   await expect(page.getByRole('button', { name: 'Open game folder' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Copy URL' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Raw Markdown' })).toHaveAttribute('href', '/create.md')
+  await expect(page.getByRole('link', { name: 'Source on Iris Git' })).toHaveAttribute(
+    'href',
+    'https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games',
+  )
   await expect(page.getByRole('link', { name: 'Publish a browser game with Haps' })).toHaveAttribute(
     'href', 'https://appstore.iris.to/publish/#browser-games',
   )

@@ -12,7 +12,14 @@ import {
   renderMarkdown,
   rewriteDocHref,
 } from '../scripts/create-page.ts'
-import { entryRoute, guideLinks, HAPS_GUIDE, IRIS_GIT_OWNER } from '../src/site-links.ts'
+import {
+  entryRoute,
+  guideLinks,
+  HAPS_GUIDE,
+  IRIS_GAMES_HTREE_REPO,
+  IRIS_GAMES_REPO_URL,
+  IRIS_GIT_OWNER,
+} from '../src/site-links.ts'
 import { parseSandbox } from '../src/sandbox/spec.ts'
 
 test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sitemap.xml and /docs/* from docs/', () => {
@@ -48,6 +55,8 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   for (const token of [
     'https://games.iris.to/create',
     HAPS_GUIDE,
+    IRIS_GAMES_REPO_URL,
+    IRIS_GAMES_HTREE_REPO,
     'htree://self/my-game',
     'https://git.iris.to/',
     'game page',
@@ -113,6 +122,12 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   assert.ok(llms.includes('https://games.iris.to/create.md'))
   assert.ok(llms.includes('https://games.iris.to/docs/wasm-v1.md'))
   assert.ok(llms.includes('https://git.iris.to/agents.html'))
+  assert.ok(llms.includes(IRIS_GAMES_REPO_URL))
+  assert.ok(llms.includes(IRIS_GAMES_HTREE_REPO))
+  assert.ok(dec.decode(outputs.get('docs/games.md')!).includes(IRIS_GAMES_REPO_URL))
+  assert.ok(dec.decode(outputs.get('docs/games.md')!).includes(IRIS_GAMES_HTREE_REPO))
+  assert.ok(dec.decode(outputs.get('docs/wasm-v1.md')!).includes(IRIS_GAMES_REPO_URL))
+  assert.ok(dec.decode(outputs.get('docs/wasm-v1.md')!).includes(IRIS_GAMES_HTREE_REPO))
   const ogPng = outputs.get('og-image.png')!
   assert.ok(ogPng.byteLength > 1000 && ogPng.byteLength < 300_000, `og-image.png size ${ogPng.byteLength}`)
   assert.deepEqual([...ogPng.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -151,6 +166,8 @@ test('createPackageFormatMarkdown extracts payload and store listing artwork for
     'htree://nhash1',
     'https://cdn.iris.to/<sha256>.png',
     '2048×2048',
+    IRIS_GAMES_REPO_URL,
+    IRIS_GAMES_HTREE_REPO,
     'pnpm games reference',
   ]) {
     assert.ok(format.includes(token), `format markdown missing ${token}`)

@@ -2,7 +2,7 @@
 
 ## 1. Build the Star Catch starter
 
-Install [Rust with rustup](https://rustup.rs/) (any language targeting zero-import numeric WebAssembly works). Edit [game.rs](https://games.iris.to/examples/star-catch/game.rs) and [stage/game.json](https://games.iris.to/examples/star-catch/game.json); see the [wasm-v1 reference](wasm-v1.md) for the full ABI.
+Install [Rust with rustup](https://rustup.rs/) (any language targeting zero-import numeric WebAssembly works). Edit [game.rs](https://games.iris.to/examples/star-catch/game.rs) and [stage/game.json](https://games.iris.to/examples/star-catch/game.json); see the [wasm-v1 reference](wasm-v1.md) for the full ABI and the [Iris Games repository](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games) (`htree://npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games`) for the store, web and native players, and CLI tools.
 
 ```sh
 mkdir stage
@@ -19,7 +19,7 @@ For multi-file Cargo projects, pass `-C link-arg=--max-memory=<bytes>` matching 
 
 ## 2. Play locally
 
-Validate `stage/` with `pnpm games check /path/to/stage` (from an Iris Games checkout) or open `stage` directly on [Add game](https://games.iris.to/create) via **Open game folder** (runs locally without an account). For a live hot-reloading preview URL on this device, run `pnpm games dev /path/to/stage`. After editing, rebuild and `chmod 644`—the dev server reloads automatically. Create a ZIP only on request.
+Validate `stage/` with `pnpm games check /path/to/stage` (from an [Iris Games](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games) checkout) or open `stage` directly on [Add game](https://games.iris.to/create) via **Open game folder** (runs locally without an account). For a live hot-reloading preview URL on this device, run `pnpm games dev /path/to/stage`. After editing, rebuild and `chmod 644`—the dev server reloads automatically. Create a ZIP only on request.
 
 ### Make a good game and check performance
 

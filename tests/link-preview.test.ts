@@ -17,6 +17,7 @@ import {
   wantsMarkdownResponse,
 } from '../src/link-preview.ts'
 import { INDEX_ROBOTS, NOINDEX_ROBOTS, STORE_TITLE } from '../src/seo.ts'
+import { IRIS_GAMES_HTREE_REPO, IRIS_GAMES_REPO_URL } from '../src/site-links.ts'
 import { onRequestGet, onRequestHead } from '../functions/[[path]].ts'
 import { buildPublishedWasmGame } from './wasm-fixture.ts'
 
@@ -357,6 +358,7 @@ test('resolveLinkPreview produces agent-readable Markdown and noscript metadata 
   assert.ok(htmlMeta.markdownBody?.includes(`Source repository: https://git.iris.to/#/${npub}/aurora-star (\`${repo}\`)`))
   assert.equal(htmlMeta.markdownBody?.includes('appstore.iris.to'), false)
   assert.ok(htmlMeta.markdownBody?.includes('https://games.iris.to/create.md'))
+  assert.ok(htmlMeta.markdownBody?.includes(`${IRIS_GAMES_REPO_URL} (\`${IRIS_GAMES_HTREE_REPO}\`)`))
   assert.ok(htmlMeta.markdownBody?.includes('## How to play'))
 
   const mdMeta = await resolveLinkPreview(
@@ -413,6 +415,7 @@ test('resolveLinkPreview produces agent-readable Markdown and noscript metadata 
   assert.equal(deniedMd.markdownBody?.includes('Catch northern lights'), false)
   assert.equal(deniedMd.markdownBody?.includes('appstore.iris.to'), false)
   assert.ok(deniedMd.markdownBody?.includes('https://games.iris.to/create.md'))
+  assert.ok(deniedMd.markdownBody?.includes(`${IRIS_GAMES_REPO_URL} (\`${IRIS_GAMES_HTREE_REPO}\`)`))
 })
 
 test('Pages Function serves Markdown briefs for .md and Accept: text/markdown and keeps HEAD/HTML headers clean', async () => {

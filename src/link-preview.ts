@@ -28,6 +28,7 @@ import {
   STORE_URL,
 } from './seo.ts'
 import { shelf } from './shelf.ts'
+import { IRIS_GAMES_HTREE_REPO, IRIS_GAMES_REPO_URL } from './site-links.ts'
 
 export const DEFAULT_OG_IMAGE = `${GAMES_ORIGIN}/og-image.png`
 export const DEFAULT_OG_IMAGE_ALT = 'Iris Games — Play, hang out, and stream games with friends in your browser'
@@ -275,6 +276,7 @@ export function buildMinimalGameMarkdown(author: string, name: string): string {
     '## Make your own version with an AI coding agent',
     '',
     `- Build guide and \`wasm-v1\` reference: ${GAMES_ORIGIN}/create.md`,
+    `- Iris Games repository: ${IRIS_GAMES_REPO_URL} (\`${IRIS_GAMES_HTREE_REPO}\`)`,
     '- Ask which changes the user wants if they have not said.',
     '- Test keyboard and touch controls locally. Publish only when asked.',
     `- ${PUBLISH_SOURCE_GUIDANCE}`,
@@ -344,6 +346,7 @@ function buildGameMarkdownBrief(input: {
     '## Make your own version with an AI coding agent',
     '',
     `- Build guide and \`wasm-v1\` reference: ${GAMES_ORIGIN}/create.md`,
+    `- Iris Games repository: ${IRIS_GAMES_REPO_URL} (\`${IRIS_GAMES_HTREE_REPO}\`)`,
     resolvedLinks.repo
       ? '- Fork or inspect the declared source repository above before building your version.'
       : '- No public source repository is declared on this release; recreate and extend the concept using `create.md`.',

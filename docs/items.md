@@ -11,7 +11,7 @@ On [Add game](https://games.iris.to/create), open **Browse 3D items** (or open *
 3. Limits: ≤ 8 MiB per GLB, ≤ 65,535 split vertices, ≤ 65,536 triangles, ≤ 32 snap points within 65 m of the base, and ≤ 240 KiB after conversion for interactive in-game imports.
 4. To convert for a game package, run `pnpm games model chair.glb stage/assets/chair.pak [metres]`, declare `assets/chair.pak` in `game.json`, and parse the `IMDL`/`IMD2` record documented in [wasm-v1.md](wasm-v1.md#item-picker).
 
-For a working example, run `python3 -B scripts/models/collection.py workshop` followed by `pnpm games item workshop/collection.json workshop.draft`.
+For a working example from an [Iris Games](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games) checkout (`htree://npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games`), run `python3 -B scripts/models/collection.py workshop` followed by `pnpm games item workshop/collection.json workshop.draft`.
 
 ## Publish an item listing or collection
 

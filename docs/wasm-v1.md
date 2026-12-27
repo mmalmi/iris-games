@@ -19,7 +19,7 @@ Iris runs `game.wasm` in a browser worker or the native player’s WebAssembly i
 }
 ```
 
-Run `pnpm games check <stage>` to validate, `pnpm games format` for package and artwork rules, or `pnpm games reference` for the full guide and ABI.
+From an [Iris Games](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games) checkout (`htree://npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games`), run `pnpm games check <stage>` to validate, `pnpm games format` for package and artwork rules, or `pnpm games reference` for the full guide and ABI.
 
 ## Required exports
 

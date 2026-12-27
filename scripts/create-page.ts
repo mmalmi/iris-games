@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { examplePrompt, gameFeatures } from '../src/create-intro.ts'
 import { CREATE_DESCRIPTION } from '../src/seo.ts'
 import { PUBLISH_SOURCE_GUIDANCE, PUBLISHED_GAME_CHECK } from '../src/game-source.ts'
-import { HAPS_GUIDE, IRIS_GAMES_REPO_URL } from '../src/site-links.ts'
+import { HAPS_GUIDE, IRIS_GAMES_HTREE_REPO, IRIS_GAMES_REPO_URL } from '../src/site-links.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
 export const IRIS_GAMES_REPO = IRIS_GAMES_REPO_URL
@@ -448,7 +448,7 @@ ${PUBLISHED_GAME_CHECK}
 
 - [Iris Git for agents](https://git.iris.to/agents.html): Push and verify Git repos over htree:// remotes.
 - [Haps publishing guide](${HAPS_GUIDE}): Pack, sign, and verify browser games ([Markdown](https://appstore.iris.to/publish.md)).
-- [Iris Games source](${IRIS_GAMES_REPO}): Store, sandbox ABI (src/sandbox/abi.ts), and WASM policy (src/wasm-policy.ts).
+- [Iris Games source](${IRIS_GAMES_REPO}) (\`${IRIS_GAMES_HTREE_REPO}\`): Store, web and native players, CLI tools, sandbox ABI (src/sandbox/abi.ts), and WASM policy (src/wasm-policy.ts).
 `
 
   return new Map<string, Uint8Array>([
