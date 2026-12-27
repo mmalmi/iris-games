@@ -258,7 +258,7 @@ function listing(event: Event, version?: string): Listing | undefined {
   const repository = parseSourceRepoUrl(singleTag(event.tags, 'repository'))
   const images = [
     ...new Set(event.tags.filter((t) => t[0] === 'image' && isListingImage(t[1])).map((t) => t[1])),
-  ].slice(0, 8)
+  ].slice(0, 16)
   return {
     ...address,
     headId: event.id,
