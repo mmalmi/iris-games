@@ -646,7 +646,7 @@ test('follow, favorite, load friends, and save profile buttons keep fixed geomet
       await ctx.route('**/*', async (route) => {
         const url = new URL(route.request().url())
         if (url.origin === gamesOrigin) {
-          const response = await ctx.request.get(baseURL! + url.pathname + url.search, { maxRedirects: 0 })
+          const response = await ctx.request.get(baseURL! + url.pathname + url.search, { maxRedirects: 0, maxRetries: 3 })
           return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
         }
         if (url.href === loginOrigin + '/bridge.html') {

@@ -95,6 +95,27 @@ export function resolvePhysicalKey(
   return keyOverrides[code] ?? code
 }
 
+/**
+ * Whether Shift is held after an event, and whether mouse events tell about it here.
+ *
+ * Browsers lose key events when a window or a menu takes the focus, and a held modifier never repeats. So every other
+ * event says how things stand, both ways. Some browsers leave the modifiers out of mouse events while the mouse is
+ * captured: those count only once one of them has shown a held Shift.
+ */
+export function followShift(
+  held: boolean,
+  mouseTells: boolean,
+  e: { shiftKey: boolean; code?: string; type?: string },
+): { held: boolean; mouseTells: boolean } {
+  if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+    // Whoever lets go of one Shift may still hold the other.
+    return { held: e.type === 'keyup' ? e.shiftKey : held, mouseTells }
+  }
+  const mouse = e.code === undefined
+  if (e.shiftKey) return { held: true, mouseTells: mouseTells || mouse }
+  return { held: held && mouse && !mouseTells, mouseTells }
+}
+
 const KEY_LABELS: Record<string, string> = {
   Escape: 'Esc',
   Backslash: '\\',

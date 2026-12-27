@@ -40,7 +40,7 @@ async function setupSignedInContext(
     const url = new URL(route.request().url())
     if (extraRoutes && (await extraRoutes(route))) return
     if (url.origin === gamesOrigin) {
-      const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0 })
+      const response = await context.request.get(baseURL + url.pathname, { maxRedirects: 0, maxRetries: 3 })
       return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
     }
     if (url.href === loginOrigin + '/bridge.html') {

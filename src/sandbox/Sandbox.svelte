@@ -231,6 +231,7 @@
     supportsFullscreen,
     supportsKeyboardLock,
     syncEscapeKeyboardLock,
+    followShift,
   } from './escape'
   import { GamepadPoller } from './gamepad'
 
@@ -4049,10 +4050,15 @@
     return false
   }
 
+  let mouseTellsShift = false
   function reconcileModifiers(e: KeyboardEvent | MouseEvent) {
     const code = 'code' in e ? e.code : ''
-    if (!e.shiftKey && code !== 'ShiftLeft' && code !== 'ShiftRight' && !modifierRemapped('ShiftLeft', 'ShiftRight')) {
-      keysLo &= ~(1 << KEY_LO.ShiftLeft)
+    if (!modifierRemapped('ShiftLeft', 'ShiftRight')) {
+      const bit = 1 << KEY_LO.ShiftLeft
+      const next = followShift((keysLo & bit) !== 0, mouseTellsShift, e)
+      mouseTellsShift = next.mouseTells
+      if (next.held) keysLo |= bit
+      else keysLo &= ~bit
     }
     if (
       !e.ctrlKey &&
