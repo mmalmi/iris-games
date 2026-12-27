@@ -47,3 +47,7 @@ void *iris_lobby_open(const void *settings);
 char *iris_lobby_update(void *lobby, const char *command);
 void iris_lobby_close(void *lobby);
 char *iris_friends_update(void *settings, const char *command);
+
+void *iris_updater_open(const char *root, const char *app_path);
+char *iris_updater_command(void *updater, const char *command, const void *settings, bool playing);
+void iris_updater_close(void *updater);

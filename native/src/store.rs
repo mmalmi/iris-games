@@ -260,9 +260,9 @@ impl Peers {
 }
 
 const BLOCK_CACHE_LIMIT: u64 = 2048 * 1024 * 1024;
-const BLOCK_CACHE_MAX_ITEM: usize = 4 * 1024 * 1024;
+pub(crate) const BLOCK_CACHE_MAX_ITEM: usize = 4 * 1024 * 1024;
 
-fn cached_block(dir: &Path, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {
+pub(crate) fn cached_block(dir: &Path, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {
     let id = hex::encode(hash);
     let path = dir.join(&id[..2]).join(&id);
     let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -285,6 +285,26 @@ fn cached_block(dir: &Path, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {
     } else {
         let _ = std::fs::remove_file(&path);
         None
+    }
+}
+
+pub(crate) fn write_cached_block_to(dir: &Path, hash: [u8; 32], bytes: &[u8]) {
+    if bytes.is_empty() || bytes.len() > BLOCK_CACHE_MAX_ITEM {
+        return;
+    }
+    let id = hex::encode(hash);
+    let bucket = dir.join(&id[..2]);
+    let target = bucket.join(&id);
+    if target.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(&bucket).is_err() {
+        return;
+    }
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&bucket)
+        && std::io::Write::write_all(&mut tmp, bytes).is_ok()
+    {
+        let _ = tmp.persist(&target);
     }
 }
 
@@ -362,25 +382,8 @@ impl Reader {
     }
 
     fn write_cached_block(&self, hash: [u8; 32], bytes: &[u8]) {
-        if bytes.is_empty() || bytes.len() > BLOCK_CACHE_MAX_ITEM {
-            return;
-        }
-        let Some(dir) = self.blocks_dir.as_ref() else {
-            return;
-        };
-        let id = hex::encode(hash);
-        let bucket = dir.join(&id[..2]);
-        let target = bucket.join(&id);
-        if target.exists() {
-            return;
-        }
-        if std::fs::create_dir_all(&bucket).is_err() {
-            return;
-        }
-        if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&bucket)
-            && std::io::Write::write_all(&mut tmp, bytes).is_ok()
-        {
-            let _ = tmp.persist(&target);
+        if let Some(dir) = self.blocks_dir.as_ref() {
+            write_cached_block_to(dir, hash, bytes);
         }
     }
 

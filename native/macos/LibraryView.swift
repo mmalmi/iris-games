@@ -240,10 +240,12 @@ private struct InteractiveCard: ViewModifier {
 struct LibraryView: View {
   @ObservedObject var model: Library
   @ObservedObject var settings: GameSettings
+  @ObservedObject var updater: AppUpdater
   @State private var listingSessions: [Activity] = []
 
   var body: some View {
     VStack(spacing: 0) {
+      UpdateBannerView(updater: updater, settings: settings)
       HStack {
         Text(
           model.page?.activity != nil

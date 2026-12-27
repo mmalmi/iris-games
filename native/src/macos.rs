@@ -391,9 +391,7 @@ unsafe extern "C" fn iris_set_max_players(window: *mut Window, max_players: u16)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_kick_peer(window: *mut Window, peer_id: u16) -> Text {
-    error(guard(|| {
-        unsafe { &mut *window }.player.kick_peer(peer_id)
-    }))
+    error(guard(|| unsafe { &mut *window }.player.kick_peer(peer_id)))
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_disconnect(window: *mut Window, restart_solo: bool) -> Text {
@@ -423,10 +421,8 @@ unsafe extern "C" fn iris_autostart_host(
     let found = guard(|| {
         let saves = Path::new(unsafe { string(saves)? });
         let installed_raw = unsafe { string(installed_ids)? };
-        let installed: std::collections::HashSet<&str> = installed_raw
-            .lines()
-            .filter(|id| !id.is_empty())
-            .collect();
+        let installed: std::collections::HashSet<&str> =
+            installed_raw.lines().filter(|id| !id.is_empty()).collect();
         Ok(crate::net::host_session::take_autostart_matching(
             saves,
             crate::net::host_session::now_ms(),
@@ -481,7 +477,9 @@ unsafe extern "C" fn iris_audio_free(audio: *mut Audio) {
     drop(unsafe { Box::from_raw(audio) })
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn iris_voice_dsp_new(sample_rate: u32) -> *mut crate::net::voice::VoiceCompressor {
+unsafe extern "C" fn iris_voice_dsp_new(
+    sample_rate: u32,
+) -> *mut crate::net::voice::VoiceCompressor {
     let cfg = crate::net::voice::VoiceCompressorConfig {
         sample_rate,
         ..Default::default()
@@ -622,5 +620,75 @@ unsafe extern "C" fn iris_friends_update(handle: *mut Settings, command: *const 
         Ok(Value::Null) => ptr::null_mut(),
         Ok(value) => owned(value.to_string()),
         Err(error) => owned(json!({"error":error.to_string()}).to_string()),
+    }
+}
+
+use crate::updater::AppUpdater;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_updater_open(
+    root: *const c_char,
+    app_path: *const c_char,
+) -> *mut AppUpdater {
+    let result = guard(|| {
+        let root = Path::new(unsafe { string(root)? }).to_path_buf();
+        let app = if app_path.is_null() {
+            None
+        } else {
+            let text = unsafe { string(app_path)? }.trim();
+            (!text.is_empty()).then(|| Path::new(text).to_path_buf())
+        };
+        let isolated = std::env::var_os("IRIS_GAMES_TEST_HOME").is_some();
+        Ok(AppUpdater::new(root, app, isolated))
+    });
+    match result {
+        Ok(updater) => Box::into_raw(Box::new(updater)),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_updater_command(
+    handle: *mut AppUpdater,
+    command: *const c_char,
+    settings: *const Settings,
+    playing: bool,
+) -> Text {
+    let result = guard(|| {
+        let updater = unsafe { handle.as_ref() }.context("Missing updater")?;
+        let command = unsafe { string(command)? };
+        let (auto_check, auto_install, use_peers) = match unsafe { settings.as_ref() } {
+            Some(s) => (
+                s.prefs.auto_check_updates,
+                s.prefs.auto_install_updates,
+                !s.prefs.disable_peers,
+            ),
+            None => (true, false, true),
+        };
+        let view = match command {
+            "read" => Some(updater.view()),
+            "poll" => {
+                let (changed, view) = updater.poll(auto_check, auto_install, use_peers, playing);
+                changed.then_some(view)
+            }
+            "check" => Some(updater.check_now(auto_install, use_peers, playing)),
+            "install" => Some(updater.install(use_peers)),
+            "action" => Some(updater.perform_action(auto_install, use_peers, playing)),
+            "secondary" => Some(updater.perform_secondary_action()),
+            "dismiss" => Some(updater.dismiss_banner()),
+            _ => bail!("Unknown updater command"),
+        };
+        Ok(view.map(|v| serde_json::to_string(&v).unwrap_or_default()))
+    });
+    match result {
+        Ok(Some(json_str)) if !json_str.is_empty() => owned(json_str),
+        _ => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_updater_close(handle: *mut AppUpdater) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
     }
 }

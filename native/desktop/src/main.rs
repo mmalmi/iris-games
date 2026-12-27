@@ -314,6 +314,12 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             let next = (lib.settings.prefs.mouse_sensitivity + 0.1).min(3.0);
             lib.settings.apply(&format!("sensitivity:{next:.2}"))?;
         }
+        Hit::AutoCheckUpdates => lib.settings.apply("auto_check_updates")?,
+        Hit::AutoInstallUpdates => lib.settings.apply("auto_install_updates")?,
+        Hit::UpdateCheck => lib.check_updates_now(false),
+        Hit::UpdateAction => lib.update_primary_action(false),
+        Hit::UpdateSecondary => lib.update_secondary_action(),
+        Hit::UpdateDismiss => lib.dismiss_update_banner(),
         Hit::SignOut => lib.settings.apply("signout")?,
         Hit::Paste => bail!("Use Paste secret key in Settings"),
         Hit::Join => return Ok(lib.join()),
@@ -917,6 +923,11 @@ fn main() -> Result<()> {
     let mut last_dpr = 1.0_f32;
     let mut game: Option<Game> = None;
     let mut docked = false;
+    let mut last_update_poll = Instant::now() - Duration::from_secs(10);
+    let mut last_update_prefs = (
+        lib.settings.prefs.auto_check_updates,
+        lib.settings.prefs.auto_install_updates,
+    );
     let mut redraw = true;
     let mut smoke_frames = 0;
     let mut smoke_time = Duration::ZERO;
@@ -1238,28 +1249,29 @@ fn main() -> Result<()> {
                         {
                             match hud_action {
                                 Action::ToggleMutePeer(peer_id) => {
-                                if g.ui
-                                    .toggle_mute_peer(peer_id, lib.settings.prefs.auto_mute_overmuted)
-                                {
+                                    if g.ui.toggle_mute_peer(
+                                        peer_id,
+                                        lib.settings.prefs.auto_mute_overmuted,
+                                    ) {
+                                        voice.drop_peer(peer_id);
+                                    }
+                                }
+                                Action::KickPeer(peer_id) => {
                                     voice.drop_peer(peer_id);
+                                    match g.player.kick_peer(peer_id) {
+                                        Ok(()) => g.ui.toast("Player disconnected."),
+                                        Err(err) => g.ui.toast(err.to_string()),
+                                    }
                                 }
-                            }
-                            Action::KickPeer(peer_id) => {
-                                voice.drop_peer(peer_id);
-                                match g.player.kick_peer(peer_id) {
-                                    Ok(()) => g.ui.toast("Player disconnected."),
-                                    Err(err) => g.ui.toast(err.to_string()),
+                                Action::VoiceSpeak => {
+                                    let turning_on = !lib.settings.prefs.voice_speak;
+                                    if let Err(err) = lib.settings.apply("voice_speak") {
+                                        g.ui.toast(err.to_string());
+                                    } else if turning_on {
+                                        voice.activate_mic();
+                                    }
                                 }
-                            }
-                            Action::VoiceSpeak => {
-                                let turning_on = !lib.settings.prefs.voice_speak;
-                                if let Err(err) = lib.settings.apply("voice_speak") {
-                                    g.ui.toast(err.to_string());
-                                } else if turning_on {
-                                    voice.activate_mic();
-                                }
-                            }
-                            Action::ClickToPlay => {
+                                Action::ClickToPlay => {
                                     if g.wants_pointer_lock() {
                                         mouse.set_relative_mouse_mode(&window, true);
                                     }
@@ -1336,9 +1348,10 @@ fn main() -> Result<()> {
                                 }
                             }
                             Action::ToggleMutePeer(peer_id) => {
-                                if g.ui
-                                    .toggle_mute_peer(peer_id, lib.settings.prefs.auto_mute_overmuted)
-                                {
+                                if g.ui.toggle_mute_peer(
+                                    peer_id,
+                                    lib.settings.prefs.auto_mute_overmuted,
+                                ) {
                                     voice.drop_peer(peer_id);
                                 }
                             }
@@ -1422,14 +1435,12 @@ fn main() -> Result<()> {
                             repeat: false,
                             ..
                         } = e
-                        && keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD)
+                        && keymod
+                            .intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD)
                     {
                         if let Ok(text) = video.clipboard().clipboard_text() {
-                            let clean: String = text
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(512)
-                                .collect();
+                            let clean: String =
+                                text.chars().filter(|c| !c.is_control()).take(512).collect();
                             if !clean.is_empty() {
                                 g.input.push_text(&clean);
                             }
@@ -1538,6 +1549,28 @@ fn main() -> Result<()> {
         }
         redraw |= lib.settings.poll_profile_names();
         redraw |= lib.settings.friends.poll();
+        if !smoke {
+            let cur_update_prefs = (
+                lib.settings.prefs.auto_check_updates,
+                lib.settings.prefs.auto_install_updates,
+            );
+            let prefs_changed = cur_update_prefs != last_update_prefs;
+            last_update_prefs = cur_update_prefs;
+            let poll_interval = if lib.update_view.busy {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(2)
+            };
+            if prefs_changed || last_update_poll.elapsed() >= poll_interval {
+                last_update_poll = Instant::now();
+                if lib.poll_updates(game.is_some()) {
+                    redraw = true;
+                }
+            }
+            if lib.update_view.quit_to_finish {
+                break 'main;
+            }
+        }
         if let Some(sender) = lib.settings.friends.incoming() {
             if !focused || !visible {
                 if panel.message(Instant::now()) {
@@ -1608,9 +1641,9 @@ fn main() -> Result<()> {
                     lib.settings.prefs.muted,
                 ) {
                     Ok(mut started) => {
-                        started
-                            .player
-                            .set_social_graph_account(lib.settings.prefs.account().map(|p| p.npub.as_str()));
+                        started.player.set_social_graph_account(
+                            lib.settings.prefs.account().map(|p| p.npub.as_str()),
+                        );
                         chat.close();
                         lib.settings.friends.focus(None);
                         text.stop(&window);
@@ -2276,6 +2309,70 @@ mod tests {
         assert!(!room.active() && room.send("offline").is_err());
         action(&mut lib, Hit::Chat)?;
         assert!(lib.lobby.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn settings_toggle_update_lookups_and_autoinstall_and_banner_hits_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::new(dir.path().join("library"), true)?;
+        assert!(lib.settings.prefs.auto_check_updates);
+        assert!(!lib.settings.prefs.auto_install_updates);
+
+        action(&mut lib, Hit::Settings)?;
+        let settings_layout = Layout::new((1024, 680), &lib);
+        // Clicking the Auto-check and Auto-install pills hits the right targets.
+        assert_eq!(
+            settings_layout.hit(120., 416., &lib),
+            Some(Hit::AutoCheckUpdates)
+        );
+        assert_eq!(
+            settings_layout.hit(700., 416., &lib),
+            Some(Hit::AutoInstallUpdates)
+        );
+        assert_eq!(
+            settings_layout.hit(920., 456., &lib),
+            Some(Hit::UpdateCheck)
+        );
+
+        action(&mut lib, Hit::AutoCheckUpdates)?;
+        action(&mut lib, Hit::AutoInstallUpdates)?;
+        assert!(!lib.settings.prefs.auto_check_updates);
+        assert!(lib.settings.prefs.auto_install_updates);
+
+        // Return to library and simulate an available update banner.
+        action(&mut lib, Hit::Settings)?;
+        lib.update_view = iris_games::updater::UpdateView {
+            step: iris_games::updater::UpdateStep::Available,
+            current_version: "0.1.8".into(),
+            version: "v0.1.9".into(),
+            status: "Update v0.1.9 available".into(),
+            detail: None,
+            progress: None,
+            busy: false,
+            show_banner: true,
+            can_check: true,
+            can_dismiss: true,
+            action_label: Some("Install".into()),
+            secondary_action_label: None,
+            quit_to_finish: false,
+            last_checked_secs: None,
+            diagnostic: None,
+            haps_managed: false,
+        };
+        let layout = Layout::new((1024, 680), &lib);
+        let left = (1024. - 936.) / 2.;
+        // Dismiss button is on the far right of the banner; Install sits immediately left of it.
+        assert_eq!(
+            layout.hit(left + 936. - 20., 170., &lib),
+            Some(Hit::UpdateDismiss)
+        );
+        assert_eq!(
+            layout.hit(left + 936. - 80., 170., &lib),
+            Some(Hit::UpdateAction)
+        );
+        // Game row 0 shifts cleanly below the banner (194 + 50 = 244).
+        assert_eq!(layout.hit(left + 120., 260., &lib), Some(Hit::Play(0)));
         Ok(())
     }
 }

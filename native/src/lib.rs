@@ -24,3 +24,5 @@ pub mod runtime;
 pub mod settings;
 pub mod social;
 pub mod store;
+#[cfg(not(target_os = "android"))]
+pub mod updater;

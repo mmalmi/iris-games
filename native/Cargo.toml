@@ -54,6 +54,9 @@ futures-util = "0.3"
 semver = "1"
 
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+hashtree-updater = { version = "=0.3.16", features = ["nostr-pubsub"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "=3.6.3", features = ["apple-native"] }
 wgpu = { version = "26", default-features = false, features = ["metal"] }

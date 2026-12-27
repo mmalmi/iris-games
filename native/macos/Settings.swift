@@ -25,6 +25,8 @@ struct Preferences: Decodable {
   var voice_compressor = true
   var mic_mode = "ptt"
   var mic_device_id = ""
+  var auto_check_updates = true
+  var auto_install_updates = false
 }
 
 final class GameSettings: ObservableObject {
@@ -42,6 +44,7 @@ final class GameSettings: ObservableObject {
   @Published var socialError: String?
   var openFriends: ((String?) -> Void)?
   var onMessage: ((String) -> Void)?
+  weak var updater: AppUpdater?
   private var polling: Timer?
   private var profilePoll: Timer?
   private var profilePollTicks = 0
@@ -183,6 +186,106 @@ struct MicLevelBar: View {
         .font(.caption)
         .foregroundStyle(Color.orange)
       }
+    }
+  }
+}
+
+struct UpdatesSettingsSection: View {
+  @ObservedObject var settings: GameSettings
+  @ObservedObject var updater: AppUpdater
+
+  var body: some View {
+    let view = updater.view
+    Section {
+      HStack(alignment: .center, spacing: 10) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(view.currentVersion.isEmpty ? "Iris Games" : "Iris Games v\(view.currentVersion)")
+            .font(.headline)
+          Text(statusSubtitle(for: view))
+            .font(.caption)
+            .foregroundStyle(statusColor(for: view.step))
+            .lineLimit(2)
+            .help(view.diagnostic ?? "")
+        }
+        Spacer()
+        if view.busy {
+          ProgressView().controlSize(.small)
+        } else {
+          if let action = view.actionLabel {
+            Button(action) { updater.performAction() }
+              .controlSize(.small)
+          }
+          Button("Check now") { updater.checkNow() }
+            .controlSize(.small)
+            .disabled(!view.canCheck)
+        }
+      }
+      if view.busy && view.step != "checking" {
+        if let progress = view.progress {
+          ProgressView(value: progress)
+            .progressViewStyle(.linear)
+        }
+        if let detail = view.detail, !detail.isEmpty {
+          Text(detail).font(.caption).foregroundStyle(.secondary)
+        }
+      }
+      if view.step == "failed", let secondary = view.secondaryActionLabel {
+        HStack {
+          if let detail = view.detail, !detail.isEmpty {
+            Text(detail).font(.caption).foregroundStyle(.secondary)
+          }
+          Spacer()
+          Button(secondary) { updater.performSecondaryAction() }
+            .controlSize(.small)
+        }
+      }
+      Toggle(
+        "Check for updates automatically",
+        isOn: Binding(
+          get: { settings.prefs.auto_check_updates },
+          set: { _ in
+            settings.update("auto_check_updates")
+            updater.poll()
+          })
+      )
+      Toggle(
+        "Install updates automatically",
+        isOn: Binding(
+          get: { settings.prefs.auto_install_updates },
+          set: { _ in
+            settings.update("auto_install_updates")
+            updater.poll()
+          })
+      )
+    } header: {
+      Text("Updates")
+    } footer: {
+      Text(
+        "Checks for verified app updates automatically. Automatic installation waits until you return to the library."
+      )
+    }
+  }
+
+  private func statusSubtitle(for view: UpdateView) -> String {
+    if !view.status.isEmpty {
+      if view.step == "up_to_date", let checked = view.lastCheckedLabel {
+        return "\(view.status) · \(checked)"
+      }
+      return view.status
+    }
+    if let checked = view.lastCheckedLabel {
+      return checked
+    }
+    return settings.prefs.auto_check_updates
+      ? "Automatic update checks enabled"
+      : "Automatic update checks off"
+  }
+
+  private func statusColor(for step: String) -> Color {
+    switch step {
+    case "available", "updated": return .green
+    case "failed": return .orange
+    default: return .secondary
     }
   }
 }
@@ -401,6 +504,9 @@ struct SettingsView: View {
           Text(
             "Private to current players in your game. Voice activity transmits continuously when speech is detected. Voice cleanup reduces background noise, boosts quiet speech, and softens loud peaks."
           )
+        }
+        if let updater = settings.updater {
+          UpdatesSettingsSection(settings: settings, updater: updater)
         }
       }.formStyle(.grouped).toggleStyle(.switch)
     }

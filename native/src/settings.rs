@@ -106,6 +106,10 @@ pub struct Preferences {
     pub mic_mode: String,
     #[serde(default)]
     pub mic_device_id: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub auto_install_updates: bool,
 }
 
 impl Default for Preferences {
@@ -131,6 +135,8 @@ impl Default for Preferences {
             voice_compressor: true,
             mic_mode: "ptt".into(),
             mic_device_id: String::new(),
+            auto_check_updates: true,
+            auto_install_updates: false,
         }
     }
 }
@@ -458,6 +464,8 @@ impl Settings {
                 next.mic_device_id = sanitize_mic_device_id(&command[11..]);
             }
             "peers" => next.disable_peers = !next.disable_peers,
+            "auto_check_updates" => next.auto_check_updates = !next.auto_check_updates,
+            "auto_install_updates" => next.auto_install_updates = !next.auto_install_updates,
             "signout" => next.selected = None,
             _ if command.starts_with("sensitivity:") => {
                 let value: f32 = command[12..]
@@ -614,6 +622,8 @@ mod tests {
         assert!(legacy.prefs.muted);
         assert!(!legacy.prefs.show_fps);
         assert!(!legacy.prefs.show_activity);
+        assert!(legacy.prefs.auto_check_updates);
+        assert!(!legacy.prefs.auto_install_updates);
         assert_eq!(legacy.prefs.mouse_sensitivity, DEFAULT_MOUSE_SENSITIVITY);
         s.apply("fps")?;
         assert!(s.prefs.show_fps);
@@ -622,18 +632,26 @@ mod tests {
         assert!(s.prefs.show_players);
         assert!(s.prefs.auto_mute_overmuted);
         assert!(s.prefs.voice_compressor);
+        assert!(s.prefs.auto_check_updates);
+        assert!(!s.prefs.auto_install_updates);
         s.apply("show_players")?;
         s.apply("auto_mute_overmuted")?;
         s.apply("voice_compressor")?;
+        s.apply("auto_check_updates")?;
+        s.apply("auto_install_updates")?;
         assert!(!s.prefs.show_players);
         assert!(!s.prefs.auto_mute_overmuted);
         assert!(!s.prefs.voice_compressor);
+        assert!(!s.prefs.auto_check_updates);
+        assert!(s.prefs.auto_install_updates);
         let reloaded_fps = Settings::open(dir.path(), true)?;
         assert!(reloaded_fps.prefs.show_fps);
         assert!(reloaded_fps.prefs.show_activity);
         assert!(!reloaded_fps.prefs.show_players);
         assert!(!reloaded_fps.prefs.auto_mute_overmuted);
         assert!(!reloaded_fps.prefs.voice_compressor);
+        assert!(!reloaded_fps.prefs.auto_check_updates);
+        assert!(reloaded_fps.prefs.auto_install_updates);
         Ok(())
     }
 

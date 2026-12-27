@@ -6,6 +6,7 @@ import SwiftUI
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private let model = Library()
   private let settings = GameSettings()
+  private lazy var updater = AppUpdater(settings: settings)
   private var window: NSWindow!
   private var libraryRoot: NSView!
   private var library: NSView!
@@ -31,6 +32,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
     NSApp.appearance = NSAppearance(named: .darkAqua)
+    settings.updater = updater
+    updater.onQuitToFinish = {
+      DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
     settings.openFriends = { [weak self] key in
       guard let self else { return }
       self.friends.show(self.settings, key: key)
@@ -39,6 +44,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       DispatchQueue.main.async {
         self?.syncVoice()
         self?.session?.refreshVisibleChat(autoMuteOvermuted: prefs.auto_mute_overmuted)
+        self?.updater.poll()
       }
     }
     settings.onMessage = { [weak self] key in
@@ -67,7 +73,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.acceptsMouseMovedEvents = true
     window.delegate = self
     libraryRoot = NSView(frame: NSRect(x: 0, y: 0, width: 1060, height: 670))
-    library = NSHostingView(rootView: LibraryView(model: model, settings: settings))
+    library = NSHostingView(
+      rootView: LibraryView(model: model, settings: settings, updater: updater))
     library.frame = libraryRoot.bounds
     library.autoresizingMask = [.width, .height]
     libraryRoot.addSubview(library)
@@ -161,6 +168,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     settings.presented = true
   }
+  @objc private func checkForUpdates() {
+    updater.checkNow()
+    if !isFullscreenPlaying && window.attachedSheet == nil && model.busy == nil && model.join == nil {
+      settings.presented = true
+    }
+  }
   @objc private func find() { if !isFullscreenPlaying { toolbar.focus() } }
   @objc private func navigateBack() {
     if !isFullscreenPlaying && window.attachedSheet == nil && !settings.presented { model.goBack() }
@@ -188,6 +201,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     app.addItem(
       withTitle: "About Iris Games",
       action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+    app.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+      .target = self
     app.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
       .target = self
     app.addItem(.separator())
@@ -741,6 +756,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     docked = false
     model.hasDockedGame = false
     model.active = session.game
+    updater.setPlaying(true)
     attachFullscreenPlayer(player, session: session)
     player.docked = false
     player.playing = true
@@ -841,6 +857,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         session, previous: previous, in: self.window, notify: self.settings.joinNotices)
     }
     attachFullscreenPlayer(view, session: session)
+    updater.setPlaying(true)
     view.start(game, mode: mode, settings: settings)
     if view.online, let status = view.currentStatus() { view.onStatus?(status) }
   }
@@ -933,6 +950,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     player = nil
     activeMode = ""
     model.active = nil
+    updater.setPlaying(false)
     showLibrary()
     model.error = message ?? saveError
   }
@@ -1128,7 +1146,64 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       model.active == nil else {
       fail("Open sessions did not offer to join the installed game offline")
     }
-    print("PASS macOS self-test (scroll retention, 0 layout shift, corner mini-player, offline join)")
+    // 4. Verify update preferences toggle/persist and update banner renders cleanly.
+    guard settings.prefs.auto_check_updates == true, settings.prefs.auto_install_updates == false else {
+      fail("unexpected default update preferences")
+    }
+    settings.update("auto_check_updates")
+    settings.update("auto_install_updates")
+    guard settings.prefs.auto_check_updates == false, settings.prefs.auto_install_updates == true else {
+      fail("update preferences did not toggle")
+    }
+    updater.seedForSelfTest(
+      UpdateView(
+        step: "available",
+        currentVersion: "0.1.8",
+        version: "v0.1.9",
+        status: "Update v0.1.9 available",
+        showBanner: true,
+        canCheck: true,
+        canDismiss: true,
+        actionLabel: "Install"
+      ))
+    pumpRunLoop(0.2)
+    guard updater.view.showBanner, updater.view.step == "available", updater.view.version == "v0.1.9" else {
+      fail("update banner state did not publish")
+    }
+    if let shotDir = ProcessInfo.processInfo.environment["IRIS_GAMES_SELFTEST_SCREENSHOT_DIR"] {
+      let dir = URL(fileURLWithPath: shotDir)
+      try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+      func saveView(_ view: NSView, name: String) {
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]) {
+          try? png.write(to: dir.appendingPathComponent(name))
+        }
+      }
+      saveView(libraryRoot, name: "macos-library-update-banner.png")
+      // Render SettingsView standalone scrolled/sized to show the Updates section clearly.
+      let settingsHost = NSHostingView(rootView: SettingsView(settings: settings))
+      settingsHost.appearance = NSAppearance(named: .darkAqua)
+      settingsHost.frame = NSRect(x: 0, y: 0, width: 470, height: 960)
+      let settingsWin = NSWindow(
+        contentRect: settingsHost.frame, styleMask: [.titled], backing: .buffered, defer: false)
+      settingsWin.appearance = NSAppearance(named: .darkAqua)
+      settingsWin.contentView = settingsHost
+      settingsWin.orderBack(nil)
+      pumpRunLoop(0.25)
+      if let sv = findScrollViews(in: settingsHost).first,
+        let doc = sv.documentView
+      {
+        let maxY = max(0, doc.bounds.height - sv.contentView.bounds.height)
+        sv.contentView.scroll(to: NSPoint(x: 0, y: maxY))
+        sv.reflectScrolledClipView(sv.contentView)
+        pumpRunLoop(0.15)
+      }
+      saveView(settingsHost, name: "macos-settings-updates.png")
+      settingsWin.close()
+    }
+    print("PASS macOS self-test (scroll retention, 0 layout shift, corner mini-player, offline join, updater)")
     exit(0)
   }
 }

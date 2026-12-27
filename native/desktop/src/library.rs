@@ -57,6 +57,8 @@ struct Pending {
 
 pub struct Library {
     pub settings: iris_games::settings::Settings,
+    pub updater: iris_games::updater::AppUpdater,
+    pub update_view: iris_games::updater::UpdateView,
     pub options: bool,
     pub privacy: bool,
     pub lobby: Option<iris_games::lobby::Lobby>,
@@ -197,11 +199,13 @@ impl Library {
     }
 
     pub fn new(root: PathBuf, isolated: bool) -> Result<Self> {
+        let parent = root.parent().context("Missing data folder")?.to_path_buf();
+        let updater = iris_games::updater::AppUpdater::new(parent.clone(), None, isolated);
+        let update_view = updater.view();
         let mut this = Self {
-            settings: iris_games::settings::Settings::open(
-                root.parent().context("Missing data folder")?,
-                isolated,
-            )?,
+            settings: iris_games::settings::Settings::open(&parent, isolated)?,
+            updater,
+            update_view,
             options: false,
             privacy: false,
             lobby: None,
@@ -222,6 +226,44 @@ impl Library {
         };
         this.home()?;
         Ok(this)
+    }
+
+    pub fn poll_updates(&mut self, playing_game: bool) -> bool {
+        let prefs = &self.settings.prefs;
+        let (changed, view) = self.updater.poll(
+            prefs.auto_check_updates,
+            prefs.auto_install_updates,
+            !prefs.disable_peers,
+            playing_game,
+        );
+        self.update_view = view;
+        changed
+    }
+
+    pub fn check_updates_now(&mut self, playing_game: bool) {
+        let prefs = &self.settings.prefs;
+        self.update_view = self.updater.check_now(
+            prefs.auto_install_updates,
+            !prefs.disable_peers,
+            playing_game,
+        );
+    }
+
+    pub fn update_primary_action(&mut self, playing_game: bool) {
+        let prefs = &self.settings.prefs;
+        self.update_view = self.updater.perform_action(
+            prefs.auto_install_updates,
+            !prefs.disable_peers,
+            playing_game,
+        );
+    }
+
+    pub fn update_secondary_action(&mut self) {
+        self.update_view = self.updater.perform_secondary_action();
+    }
+
+    pub fn dismiss_update_banner(&mut self) {
+        self.update_view = self.updater.dismiss_banner();
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -465,8 +507,7 @@ impl Library {
     }
 
     pub fn has_installed(&self, id: &str) -> bool {
-        self.root.join(id).join("game.json").is_file()
-            || builtin().is_ok_and(|pkg| pkg.id == id)
+        self.root.join(id).join("game.json").is_file() || builtin().is_ok_and(|pkg| pkg.id == id)
     }
 
     pub fn relaunch_installed(&self, id: &str, mode: String) -> Result<Launch> {
@@ -875,11 +916,32 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
 fn formats_listing_updated_dates_cleanly() {
     let now = 1_797_508_800; // 2026-12-17T12:00:00Z
     assert_eq!(format_updated_date(0, now), None);
-    assert_eq!(format_updated_date(now, now).as_deref(), Some("Updated just now"));
-    assert_eq!(format_updated_date(now + 120, now).as_deref(), Some("Updated just now"));
-    assert_eq!(format_updated_date(now - 300, now).as_deref(), Some("Updated 5m ago"));
-    assert_eq!(format_updated_date(now - 7_200, now).as_deref(), Some("Updated 2h ago"));
-    assert_eq!(format_updated_date(now - 86_400 * 3, now).as_deref(), Some("Updated 3d ago"));
-    assert_eq!(format_updated_date(now - 86_400 * 14, now).as_deref(), Some("Updated Dec 3"));
-    assert_eq!(format_updated_date(1_760_529_600, now).as_deref(), Some("Updated Oct 15, 2025"));
+    assert_eq!(
+        format_updated_date(now, now).as_deref(),
+        Some("Updated just now")
+    );
+    assert_eq!(
+        format_updated_date(now + 120, now).as_deref(),
+        Some("Updated just now")
+    );
+    assert_eq!(
+        format_updated_date(now - 300, now).as_deref(),
+        Some("Updated 5m ago")
+    );
+    assert_eq!(
+        format_updated_date(now - 7_200, now).as_deref(),
+        Some("Updated 2h ago")
+    );
+    assert_eq!(
+        format_updated_date(now - 86_400 * 3, now).as_deref(),
+        Some("Updated 3d ago")
+    );
+    assert_eq!(
+        format_updated_date(now - 86_400 * 14, now).as_deref(),
+        Some("Updated Dec 3")
+    );
+    assert_eq!(
+        format_updated_date(1_760_529_600, now).as_deref(),
+        Some("Updated Oct 15, 2025")
+    );
 }

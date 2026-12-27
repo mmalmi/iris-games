@@ -6,7 +6,7 @@ This preview plays the same zero-import `wasm-v1` games as the browser and keeps
 
 In the [web player](https://games.iris.to/), open **Settings** for the desktop and Android downloads. You can keep playing in your browser after installing. Regular Games links stay on the web. **Open in app** uses the separate Iris Games scheme.
 
-Get the desktop player from Iris App Store. Haps handles installation and updates on Mac (Apple Silicon and Intel), Linux (x64 and ARM64) and Windows (x64). Zapstore handles Android (ARM64). The player has no separate background updater. The Mac app is ad hoc signed and has no Apple notarization. The Windows executable has no Authenticode signature. Review the [security notes](AUDIT.md) before installation.
+Get the desktop player from Iris App Store. Haps handles installation and updates on Mac (Apple Silicon and Intel), Linux (x64 and ARM64) and Windows (x64). Zapstore handles Android (ARM64). The desktop player checks for verified Haps updates through `hashtree-updater`, displays an in-app update banner when a newer release is available, and lets you enable or disable automatic update checks and automatic installation in **Settings** (Haps-managed installs delegate to `haps update`; standalone installs apply atomic swaps and relaunch once you return to the library). The Mac app is ad hoc signed and has no Apple notarization. The Windows executable has no Authenticode signature. Review the [security notes](AUDIT.md) before installation.
 
 Store games can declare up to 512 optional files in `lazyAssets`. The native player installs the manifest, module and startup assets, then requests optional content from Hashtree as the game needs it. A later chapter may need a connection if its data is absent from the verified block cache. Folder imports still include every file and work offline.
 
@@ -26,7 +26,7 @@ On first launch Iris Games starts in guest mode without touching the system keyc
 
 Open **Settings** (⌘, on Mac or F4 in the SDL player) to create a local profile, sign in with an existing Nostr secret key (stored in the system keychain), switch profiles or sign out. Signing out returns to guest mode and keeps your profiles and saves. Each profile has separate solo saves. To open older guest saves, sign out. If the keychain is unavailable you can still play as a guest.
 
-Settings also control game sound and store peer connections. With peers off the store uses its existing relays and mirrors. Multiplayer connections are separate.
+Settings also control game sound, store peer connections, and app updates (**Check for updates automatically**, **Install updates automatically**, and manual **Check now**). With peers off the store uses its existing relays and mirrors. Multiplayer connections are separate.
 
 Choose **Chat** and **Join online** to enter the public store lobby. Only sending a message shares your display name and text. Chat uses a temporary session key. Leaving closes the connection and clears the local conversation.
 
