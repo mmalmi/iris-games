@@ -113,7 +113,14 @@ export async function packsPlugin(project?: string): Promise<Plugin> {
           return
         }
         const bytes = outputs.get(raw)
-        if (!bytes) return next()
+        if (!bytes) {
+          if (raw.startsWith('sandbox/')) {
+            res.statusCode = 404
+            res.end()
+            return
+          }
+          return next()
+        }
         if (raw.startsWith('sandbox/')) res.setHeader('Cache-Control', 'no-store')
         res.setHeader('Content-Type', contentType(raw))
         res.setHeader('Content-Length', String(bytes.byteLength))

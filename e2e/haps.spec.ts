@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
-import { fromHex } from '@hashtree/core'
+import { fromHex, HashTree, MemoryStore, nhashEncode, toHex } from '@hashtree/core'
 import { catalog, json, upload } from '../tests/haps-fixture'
 import { makeWasmFiles } from '../tests/wasm-fixture'
 import { gameQuery, listingPath, manifestHash, nhashHash, playPath } from '../src/haps-address'
@@ -25,6 +25,7 @@ async function fixture(
   files?: Record<string, Uint8Array>,
   direct = false,
   extraTags: string[][] = [],
+  externalStore?: MemoryStore,
 ) {
   const key = generateSecretKey()
   const { blocks, release, put } = await catalog(
@@ -175,9 +176,10 @@ async function fixture(
     }
     const hex = url.match(/^https:\/\/cdn\.iris\.to\/([a-f0-9]{64})\.bin$/)?.[1]
     if (!hex) return r.abort()
-    const bytes = direct
-      ? blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4))
-      : await store.get(fromHex(hex))
+    const bytes =
+      (direct
+        ? blocks.get('blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4))
+        : await store.get(fromHex(hex))) ?? (await externalStore?.get(fromHex(hex)))
     if (!bytes) return r.abort()
     return r.fulfill({ body: Buffer.from(bytes), headers: { 'access-control-allow-origin': '*' } })
   })
@@ -767,4 +769,41 @@ test('active game shows a floating update pill when a newer playable build arriv
   } finally {
     await mobile.context.close()
   }
+})
+
+test('Haps game loads external CHK assetSources outside the catalog and caches them in IndexedDB', async ({
+  page,
+}) => {
+  const extStore = new MemoryStore()
+  const extTree = new HashTree({ store: extStore, chunkSize: 2 * 1024 * 1024 })
+  const { cid: imgCid } = await extTree.putFile(new Uint8Array(artworkPng))
+  const imgUrl = 'htree://' + nhashEncode(imgCid)
+  const imgHashHex = toHex(imgCid.hash)
+
+  const baseFiles = makeWasmFiles({ title: 'Cloud Asset', objective: 'Load external texture.' })
+  const manifest = JSON.parse(new TextDecoder().decode(baseFiles['game.json'])) as Record<string, unknown>
+  manifest.assets = ['assets/sprite.png']
+  manifest.assetSources = {
+    'assets/sprite.png': { url: imgUrl, size: artworkPng.byteLength },
+  }
+  const files: Record<string, Uint8Array> = {
+    'game.json': json(manifest),
+    'game.wasm': baseFiles['game.wasm'],
+  }
+
+  const { requests, play } = await fixture(page, files, false, [], extStore)
+  await page.goto(play)
+  const sandbox = page.locator('canvas[data-sandbox]')
+  await expect(sandbox).toHaveAttribute('data-state', 'ready')
+  await expect(page).toHaveTitle('Cloud Asset · Iris Games')
+  await expect
+    .poll(async () => Number((await sandbox.getAttribute('data-frames')) ?? '0'))
+    .toBeGreaterThan(2)
+  expect(requests).toContain(`https://cdn.iris.to/${imgHashHex}.bin`)
+
+  // Reloading serves both the Haps catalog and the external asset block from IndexedDB without HTTP fetches.
+  const beforeReload = requests.length
+  await page.reload()
+  await expect(sandbox).toHaveAttribute('data-state', 'ready')
+  expect(requests.slice(beforeReload).some((r) => r.startsWith('https://cdn.iris.to/'))).toBe(false)
 })

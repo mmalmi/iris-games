@@ -9,7 +9,14 @@ import {
   toHex,
 } from '@hashtree/core'
 import { gameTarget, parseCid } from './haps-address.ts'
-import { parseSandbox, sandboxFileLimit, sandboxLimits } from './sandbox/spec.ts'
+import {
+  parseAssetSourceUrl,
+  parseSandbox,
+  sandboxFileLimit,
+  sandboxLimits,
+  type AssetSource,
+  type SandboxSpec,
+} from './sandbox/spec.ts'
 
 export type LazyAssetSource = {
   size: number
@@ -45,12 +52,13 @@ export type LoadProgress = {
   filesDone?: number
   filesTotal?: number
 }
-type Read = (
+export type HapsBlockRead = (
   hash: Uint8Array,
   limit: number,
   signal: AbortSignal,
   onChunk?: (bytes: number) => void,
 ) => Promise<Uint8Array>
+type Read = HapsBlockRead
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -178,6 +186,54 @@ async function readHapsFileRange(
   return slice
 }
 
+export function createHapsLazyAsset(
+  cid: ReturnType<typeof parseCid>,
+  rawCid: string,
+  size: number,
+  onDemandRead: Read,
+): LazyAssetSource {
+  let cachedSmall: Uint8Array | undefined
+  return {
+    size,
+    digest: rawCid,
+    async read(offset?: number, length?: number, reqSignal?: AbortSignal) {
+      const sig = reqSignal ?? AbortSignal.timeout(30_000)
+      if (offset === undefined && length === undefined) {
+        if (cachedSmall) return cachedSmall
+        const bytes = await readHapsFileObject(cid, size, onDemandRead, sig)
+        if (bytes.length !== size) throw Error('Incomplete game file.')
+        if (size <= SINGLE_CHUNK_LIMIT) cachedSmall = bytes
+        return bytes
+      }
+      const start = offset ?? 0
+      const len = length ?? size - start
+      if (cachedSmall && start >= 0 && len >= 0 && start + len <= cachedSmall.byteLength) {
+        return cachedSmall.slice(start, start + len)
+      }
+      return readHapsFileRange(cid, size, start, len, onDemandRead, sig)
+    },
+  }
+}
+
+export function createExternalAssetSource(source: AssetSource, onDemandRead: Read): LazyAssetSource {
+  const parsed = parseAssetSourceUrl(source.url)
+  if (!parsed) throw Error('Invalid asset source URL.')
+  return createHapsLazyAsset(parsed.cid, parsed.rawCid, source.size, onDemandRead)
+}
+
+export async function readExternalAssetBytes(
+  source: AssetSource,
+  read: Read,
+  signal: AbortSignal,
+  onChunk?: (bytes: number) => void,
+): Promise<Uint8Array> {
+  const parsed = parseAssetSourceUrl(source.url)
+  if (!parsed) throw Error('Invalid asset source URL.')
+  const bytes = await readHapsFileObject(parsed.cid, source.size, read, signal, onChunk)
+  if (bytes.length !== source.size) throw Error('Incomplete game file.')
+  return bytes
+}
+
 export async function readHapsJson(cid: string, read: Read, signal: AbortSignal, limit = manifestJsonLimit): Promise<unknown> {
   return JSON.parse(decoder.decode(await object(parseCid(cid), limit, read, signal)))
 }
@@ -188,6 +244,7 @@ export async function readHapsFiles(
   signal: AbortSignal,
   onProgress?: (progress: LoadProgress) => void,
   lazyRead?: Read,
+  externalRead?: Read,
 ) {
   const release = content(event)
   const spec = release.package
@@ -203,7 +260,7 @@ export async function readHapsFiles(
   )
     throw Error('Select a self-contained Iris game.')
 
-  return readHapsManifest(release.manifest, read, signal, onProgress, lazyRead)
+  return readHapsManifest(release.manifest, read, signal, onProgress, lazyRead, externalRead)
 }
 
 export async function readHapsManifest(
@@ -212,6 +269,7 @@ export async function readHapsManifest(
   signal: AbortSignal,
   onProgress?: (progress: LoadProgress) => void,
   lazyRead?: Read,
+  externalRead?: Read,
 ) {
   const manifest = await readHapsJson(cid, read, signal)
   if (!record(manifest) || manifest.schema !== 'haps.files.v1' || !Array.isArray(manifest.files))
@@ -243,63 +301,74 @@ export async function readHapsManifest(
     files.set(file.path, { cid: parseCid(file.cid), rawCid: String(file.cid), size: file.size })
   }
 
-  // Read game.json first so package-scoped lazyAssets stay unloaded until requested.
+  // Read game.json first so package-scoped lazyAssets stay unloaded until requested
+  // and external content-addressed assetSources resolve directly without catalog indirection.
   const entries = new Map<string, Uint8Array>()
   const jsonMeta = files.get('game.json')!
   const jsonBytes = await readHapsFileObject(jsonMeta.cid, jsonMeta.size, read, signal)
   if (jsonBytes.length !== jsonMeta.size) throw Error('Incomplete game file.')
   entries.set('game.json', jsonBytes)
 
+  let spec: SandboxSpec | undefined
   let lazyPaths = new Set<string>()
   try {
-    const spec = parseSandbox(decoder.decode(jsonBytes))
+    spec = parseSandbox(decoder.decode(jsonBytes))
     lazyPaths = new Set(spec.lazyAssets)
   } catch {
     // Keep downstream validation behavior intact for malformed game.json fixtures.
   }
 
-  const eagerEntries: Array<[string, { cid: ReturnType<typeof parseCid>; rawCid: string; size: number }]> = []
+  type EagerTask = {
+    name: string
+    cid: ReturnType<typeof parseCid>
+    size: number
+    reader: Read
+  }
+  const eagerEntries: EagerTask[] = []
   const lazyMap = new Map<string, LazyAssetSource>()
   const onDemandRead = lazyRead ?? read
-  for (const [name, meta] of files) {
-    if (name === 'game.json') continue
-    if (lazyPaths.has(name)) {
-      let cachedSmall: Uint8Array | undefined
-      lazyMap.set(name, {
-        size: meta.size,
-        digest: meta.rawCid,
-        async read(offset?: number, length?: number, reqSignal?: AbortSignal) {
-          const sig = reqSignal ?? AbortSignal.timeout(30_000)
-          if (offset === undefined && length === undefined) {
-            if (cachedSmall) return cachedSmall
-            const bytes = await readHapsFileObject(meta.cid, meta.size, onDemandRead, sig)
-            if (bytes.length !== meta.size) throw Error('Incomplete game file.')
-            if (meta.size <= SINGLE_CHUNK_LIMIT) cachedSmall = bytes
-            return bytes
-          }
-          const start = offset ?? 0
-          const len = length ?? meta.size - start
-          if (cachedSmall && start >= 0 && len >= 0 && start + len <= cachedSmall.byteLength) {
-            return cachedSmall.slice(start, start + len)
-          }
-          return readHapsFileRange(meta.cid, meta.size, start, len, onDemandRead, sig)
-        },
-      })
-    } else {
-      eagerEntries.push([name, meta])
+  const directRead = externalRead ?? read
+
+  if (spec?.assetSources) {
+    for (const [name, source] of Object.entries(spec.assetSources)) {
+      const parsed = parseAssetSourceUrl(source.url)
+      if (!parsed) throw Error('Invalid asset source URL.')
+      const packaged = files.get(name)
+      if (packaged) {
+        if (packaged.size !== source.size || packaged.rawCid !== parsed.rawCid) {
+          throw Error('Packaged asset differs from assetSources.')
+        }
+        continue
+      }
+      totalSize += source.size
+      if (totalSize > sandboxLimits.total) throw Error('Game package exceeds size limit.')
+      if (lazyPaths.has(name)) {
+        lazyMap.set(name, createHapsLazyAsset(parsed.cid, parsed.rawCid, source.size, directRead))
+      } else {
+        eagerEntries.push({ name, cid: parsed.cid, size: source.size, reader: directRead })
+      }
     }
   }
 
-  const total = jsonMeta.size + eagerEntries.reduce((sum, [, meta]) => sum + meta.size, 0)
+  for (const [name, meta] of files) {
+    if (name === 'game.json') continue
+    if (lazyPaths.has(name)) {
+      lazyMap.set(name, createHapsLazyAsset(meta.cid, meta.rawCid, meta.size, onDemandRead))
+    } else {
+      eagerEntries.push({ name, cid: meta.cid, size: meta.size, reader: read })
+    }
+  }
+
+  const total = jsonMeta.size + eagerEntries.reduce((sum, item) => sum + item.size, 0)
   const filesTotal = 1 + eagerEntries.length
   let loaded = jsonMeta.size
   let filesDone = 1
   onProgress?.({ phase: 'download', loaded, total, filesDone, filesTotal })
   const pending = eagerEntries.values()
   async function loadFiles() {
-    for (const [name, { cid: fileCid, size }] of pending) {
+    for (const { name, cid: fileCid, size, reader } of pending) {
       let fileSeen = 0
-      const bytes = await readHapsFileObject(fileCid, size, read, signal, (delta) => {
+      const bytes = await readHapsFileObject(fileCid, size, reader, signal, (delta) => {
         const next = Math.min(size, fileSeen + delta)
         loaded += next - fileSeen
         fileSeen = next
@@ -322,7 +391,7 @@ export function hapsBlockPath(hash: Uint8Array) {
   return 'blobs/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4)
 }
 
-export async function openHapsFolder(files: File[], signal: AbortSignal) {
+export async function openHapsFolder(files: File[], signal: AbortSignal, externalRead?: Read) {
   signal.throwIfAborted()
   if (files.length > hapsFileLimit) throw Error('Select a single game catalog.')
   const selected = new Map(files.map((file) => [file.webkitRelativePath, file]))
@@ -341,7 +410,7 @@ export async function openHapsFolder(files: File[], signal: AbortSignal) {
   const catalog = await readHapsJson(head.root, read, signal)
   if (!record(catalog) || !Array.isArray(catalog.releases) || catalog.releases.length !== 1)
     throw Error('Select a catalog with one game release.')
-  return readHapsFiles(await readHapsJson(catalog.releases[0], read, signal), read, signal)
+  return readHapsFiles(await readHapsJson(catalog.releases[0], read, signal), read, signal, undefined, read, externalRead)
 }
 
 // Haps publishes its catalog as a Hashtree directory. Its block files are

@@ -14,6 +14,7 @@ pub(super) struct Request {
     pub slot: u32,
     pub cid: String,
     pub size: usize,
+    pub external: bool,
     pub range: Range<usize>,
 }
 
@@ -109,7 +110,11 @@ async fn run(
             };
             let result = timeout(Duration::from_secs(30), async {
                 let catalog = catalog.as_ref().context("Game reader unavailable")?;
-                catalog.file(&req.cid, req.size, req.range.clone()).await
+                if req.external {
+                    catalog.direct_file(&req.cid, req.size, req.range.clone()).await
+                } else {
+                    catalog.file(&req.cid, req.size, req.range.clone()).await
+                }
             })
             .await;
             ticket.send((req, result.ok().and_then(Result::ok)));

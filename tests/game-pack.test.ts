@@ -1,9 +1,11 @@
 import { strict as assert } from 'node:assert'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { sandboxProject } from '../scripts/game-pack.ts'
+import { HashTree, MemoryStore, nhashEncode } from '@hashtree/core'
+import { parseHtreeAddOutput, uploadProjectAssets } from '../scripts/asset-sources.ts'
+import { bundleSandboxProject, sandboxProject } from '../scripts/game-pack.ts'
 import { buildTestWasm } from './wasm-fixture.ts'
 
 function cli(...args: string[]) {
@@ -20,7 +22,7 @@ function project(t: TestContext) {
   const dir = join(tmp, 'my game')
   const result = cli('new', dir)
   assert.equal(result.status, 0, result.stderr)
-  assert.deepEqual(readdirSync(dir).sort(), ['game.rs', 'haps.toml', 'stage'])
+  assert.deepEqual(readdirSync(dir).sort(), ['.gitignore', 'game.rs', 'haps.toml', 'stage'])
   return dir
 }
 
@@ -110,4 +112,89 @@ test('CLI prints package format and full reference markdown and rejects extra ar
 
   assert.notEqual(cli('format', 'extra').status, 0)
   assert.notEqual(cli('reference', 'extra').status, 0)
+})
+
+test('CLI upload-assets, check, preferExternal pack, and --bundle fallback round-trip cleanly', async (t) => {
+  mkdirSync('.work/cli', { recursive: true })
+  const tmp = mkdtempSync('.work/cli/ext-')
+  t.after(() => rmSync(tmp, { recursive: true, force: true }))
+  const dir = join(tmp, 'game')
+  mkdirSync(join(dir, 'assets'), { recursive: true })
+
+  const wasm = buildTestWasm()
+  const corePak = new Uint8Array([1, 2, 3, 4, 5])
+  const lazyPak = new Uint8Array([9, 8, 7, 6, 5, 4])
+  writeFileSync(
+    join(dir, 'game.json'),
+    JSON.stringify({
+      engine: 'wasm-v1',
+      title: 'Cloud Assets',
+      objective: 'Keep Git lean.',
+      assets: ['assets/core.pak'],
+      lazyAssets: ['assets/hd.pak'],
+    }),
+  )
+  writeFileSync(join(dir, 'game.wasm'), wasm)
+  writeFileSync(join(dir, 'assets/core.pak'), corePak)
+  writeFileSync(join(dir, 'assets/hd.pak'), lazyPak)
+
+  // Verify parseHtreeAddOutput handles 32-byte legacy, 33-byte CHK, and 33-byte compressed CHK keys, and rejects RND.
+  const store = new MemoryStore()
+  const tree = new HashTree({ store, chunkSize: 2 * 1024 * 1024 })
+  const parsedCompressed = parseHtreeAddOutput(
+    'added /tmp/a.bin\n  url: nhash1foo/a.bin\n  hash: 44073c254c2064a2dcff47e43b15af6d3e34ec50d18bbcaa2949ddcdc6c94a9b\n  key:  030c9d07492be228fd5a5d519c368cb82b3105780ec6457689df87e6811d069690\n',
+  )
+  assert.ok(parsedCompressed.url.startsWith('htree://nhash1'))
+  assert.equal(parsedCompressed.url.includes('/'), true)
+  assert.equal(parsedCompressed.url.slice('htree://'.length).includes('/'), false)
+  assert.throws(() =>
+    parseHtreeAddOutput(
+      'hash: 44073c254c2064a2dcff47e43b15af6d3e34ec50d18bbcaa2949ddcdc6c94a9b\nkey:  020c9d07492be228fd5a5d519c368cb82b3105780ec6457689df87e6811d069690\n',
+    ),
+  )
+
+  // Upload assets into mock store without pruning first.
+  const uploadResult = await uploadProjectAssets(dir, {
+    uploadFile: async (_absPath, bytes) => 'htree://' + nhashEncode((await tree.putFile(bytes)).cid),
+  })
+  assert.equal(uploadResult.uploaded.length, 2)
+  assert.equal(uploadResult.pruned.length, 0)
+  assert.equal(existsSync(join(dir, 'assets/core.pak')), true)
+
+  // preferExternal pack omits files already covered by assetSources and rejects local size drift.
+  const leanWithLocal = sandboxProject(dir, { preferExternal: true })!
+  assert.deepEqual(Object.keys(leanWithLocal.files).sort(), ['game.json', 'game.wasm'])
+  assert.deepEqual(leanWithLocal.externalAssets.sort(), ['assets/core.pak', 'assets/hd.pak'])
+
+  writeFileSync(join(dir, 'assets/core.pak'), new Uint8Array([1, 2]))
+  assert.throws(() => sandboxProject(dir, { preferExternal: true }), /differs from assetSources/)
+  writeFileSync(join(dir, 'assets/core.pak'), corePak)
+
+  // Re-upload with --prune removes local binary assets and empty assets/ dir.
+  const pruned = await uploadProjectAssets(dir, {
+    prune: true,
+    uploadFile: async (_absPath, bytes) => 'htree://' + nhashEncode((await tree.putFile(bytes)).cid),
+  })
+  assert.deepEqual(pruned.pruned.sort(), ['assets/core.pak', 'assets/hd.pak'])
+  assert.equal(existsSync(join(dir, 'assets')), false)
+
+  // CLI check passes with zero local binary assets on disk.
+  const checked = cli('check', dir)
+  assert.equal(checked.status, 0, checked.stderr)
+  assert.ok(checked.stdout.includes('Cloud Assets · wasm-v1 · 2 external asset(s)'))
+
+  // --bundle materializes external assets and strips assetSources for legacy native clients.
+  const bundled = await bundleSandboxProject(dir, {
+    externalRead: async (hash) => {
+      const bytes = await store.get(hash)
+      assert.ok(bytes)
+      return bytes
+    },
+  })
+  assert.ok(bundled)
+  assert.deepEqual(Object.keys(bundled.files).sort(), ['assets/core.pak', 'assets/hd.pak', 'game.json', 'game.wasm'])
+  assert.deepEqual(bundled.files['assets/core.pak'], corePak)
+  assert.deepEqual(bundled.files['assets/hd.pak'], lazyPak)
+  assert.equal(bundled.spec.assetSources, undefined)
+  assert.equal(Object.hasOwn(JSON.parse(new TextDecoder().decode(bundled.files['game.json'])), 'assetSources'), false)
 })

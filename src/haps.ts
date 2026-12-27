@@ -528,7 +528,7 @@ export async function downloadGame(
   const event =
     'cid' in game.release ? ((await readHapsJson(game.release.cid, read, signal)) as Event) : game.release
   const { data, source } = verifyReleaseMetadata(game, event)
-  const files = await readHapsFiles(event, read, signal, onProgress, lazyRead)
+  const files = await readHapsFiles(event, read, signal, onProgress, lazyRead, scopedRemoteBlock)
   const nhash = manifestHash(data.manifest)
   remember(nhash, game.payload)
   return { files, nhash, ...(source ? { source } : {}) }
@@ -561,6 +561,7 @@ export async function downloadNhash(
         signal,
         onProgress,
         hapsPayloadReader(last.payload, remoteBlock, new AbortController().signal),
+        remoteBlock,
       )
     }
   } catch {

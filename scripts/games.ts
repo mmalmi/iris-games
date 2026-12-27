@@ -1,21 +1,25 @@
 import { constants, copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { PINNED_BUILD_GUIDANCE } from '../src/game-source.ts'
+import { uploadProjectAssets } from './asset-sources.ts'
 import { createGuideData, createPackageFormatMarkdown } from './create-page.ts'
 import { packHaps } from './haps-pack.ts'
-import { sandboxProject } from './game-pack.ts'
+import { bundleSandboxProject, sandboxProject } from './game-pack.ts'
 
 const usage = `pnpm games new <projectDir>
 pnpm games check <projectDir>
-pnpm games export <projectDir> [outputDir]
-pnpm games pack <projectDir> <catalogDir>
+pnpm games export <projectDir> [outputDir] [--bundle]
+pnpm games pack <projectDir> <catalogDir> [--bundle]
+pnpm games upload-assets <projectDir> [--local] [--legacy-keys] [--no-compress] [--prune] [--dry-run]
 pnpm games dev <projectDir>
 pnpm games model <input.glb> <output.pak> [metres]
 pnpm games item <item.json> <unsigned.json>
 pnpm games format
 pnpm games reference
 
-Supports wasm-v1 sandbox packages (game.json + game.wasm + optional assets).
+Supports wasm-v1 sandbox packages (game.json + game.wasm + optional local or Hashtree assetSources).
+Use upload-assets to upload local assets/* to Hashtree and record assetSources in game.json.
+Pass --bundle to pack or export to materialize assetSources into stage/ for older native clients.
 Use format for the package layout and store artwork rules, or reference for the full guide and wasm-v1 ABI.
 Pack uses the Haps CLI and your local publisher key. It never publishes.
 The export destination defaults to <projectDir>/dist. Use a fresh directory for each export.`
@@ -26,19 +30,68 @@ async function fresh(path: string) {
 }
 
 async function main() {
-  const [command, project, dest, ...rest] = process.argv.slice(2)
+  const [command, ...argv] = process.argv.slice(2)
   if (!command || command === '--help' || command === '-h') return console.log(usage)
   if (command === 'model' || command === 'item') {
+    const [project, dest, ...rest] = argv
     if (!project || !dest || rest.length > (command === 'model' ? 1 : 0)) throw Error(usage)
     const { convert, draft } = await import('./items.ts')
     return command === 'model' ? convert(project, dest, rest.length ? Number(rest[0]) : undefined) : draft(project, dest)
   }
   if (command === 'format' || command === 'reference') {
-    if (project !== undefined || dest !== undefined || rest.length) throw Error(usage)
+    if (argv.length) throw Error(usage)
     process.chdir(resolve(import.meta.dirname, '..'))
     process.stdout.write(command === 'format' ? createPackageFormatMarkdown() : createGuideData().combinedMarkdown)
     return
   }
+  if (command === 'upload-assets') {
+    const flags = new Set<string>()
+    const positional: string[] = []
+    for (const arg of argv) {
+      if (arg.startsWith('--')) flags.add(arg)
+      else positional.push(arg)
+    }
+    const allowedFlags = new Set(['--local', '--legacy-keys', '--no-compress', '--prune', '--dry-run'])
+    for (const f of flags) {
+      if (!allowedFlags.has(f)) throw Error(usage)
+    }
+    if (positional.length !== 1) throw Error(usage)
+    const dir = resolve(positional[0])
+    process.chdir(resolve(import.meta.dirname, '..'))
+    const result = await uploadProjectAssets(dir, {
+      local: flags.has('--local'),
+      legacyKeys: flags.has('--legacy-keys'),
+      compress: !flags.has('--no-compress'),
+      prune: flags.has('--prune'),
+      dryRun: flags.has('--dry-run'),
+    })
+    for (const item of result.uploaded) {
+      console.log(`${item.path} -> ${item.url} (${item.size} B)`)
+    }
+    if (result.skipped.length) {
+      console.log(`Kept ${result.skipped.length} existing external asset source(s).`)
+    }
+    if (result.pruned.length) {
+      console.log(`Pruned ${result.pruned.length} local asset file(s).`)
+    }
+    if (!result.uploaded.length && !result.skipped.length) {
+      console.log('No declared assets in game.json.')
+    }
+    return
+  }
+
+  let bundle = false
+  const positional: string[] = []
+  for (const arg of argv) {
+    if (arg === '--bundle' && (command === 'pack' || command === 'export')) {
+      bundle = true
+    } else if (arg.startsWith('--')) {
+      throw Error(usage)
+    } else {
+      positional.push(arg)
+    }
+  }
+  const [project, dest, ...rest] = positional
   if (
     !['new', 'check', 'export', 'dev', 'pack'].includes(command) ||
     !project ||
@@ -56,6 +109,11 @@ async function main() {
     await mkdir(join(dir, 'stage'))
     await copyFile(join('examples/star-catch', 'game.rs'), join(dir, 'game.rs'), constants.COPYFILE_EXCL)
     await copyFile(join('examples/star-catch', 'game.json'), join(dir, 'stage', 'game.json'), constants.COPYFILE_EXCL)
+    await writeFile(
+      join(dir, '.gitignore'),
+      'game.wasm\nstage/game.wasm\ntarget/\ndist/\n.work/\n*.log\n.DS_Store\n',
+      { flag: 'wx' },
+    )
     const name = basename(dir)
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/g, '-')
@@ -80,7 +138,9 @@ async function main() {
     console.log(server.resolvedUrls!.local[0] + JSON.parse(server.config.define!.__DEV_GAME__))
     return
   }
-  const resolved = sandboxProject(dir)
+  const resolved = bundle
+    ? await bundleSandboxProject(dir)
+    : sandboxProject(dir, { preferExternal: command === 'pack' })
   if (!resolved) throw Error('Expected a valid wasm-v1 game project.')
   if (command === 'pack') {
     await fresh(output)
@@ -98,7 +158,8 @@ async function main() {
       await writeFile(fileDest, bytes, { flag: 'wx' })
     }
   }
-  console.log(resolved.spec.title + ' · ' + resolved.spec.engine)
+  const suffix = resolved.externalAssets.length ? ` · ${resolved.externalAssets.length} external asset(s)` : ''
+  console.log(resolved.spec.title + ' · ' + resolved.spec.engine + suffix)
 }
 
 main().catch((error) => {

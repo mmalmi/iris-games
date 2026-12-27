@@ -4,13 +4,14 @@ use crate::{
     frame::Texture,
     runtime::{DEFAULT_MEMORY_MIB, check_memory_mib},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use cap_std::{ambient_authority, fs::Dir};
+use hashtree_core::{Cid, nhash_decode, nhash_encode_full};
 use image::ImageReader;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::{Cursor, Read},
     path::{Path, PathBuf},
 };
@@ -41,6 +42,13 @@ pub(crate) fn file_limit(path: &str) -> usize {
 
 pub type Assets<'a> = (Vec<(u32, &'a [u8])>, Vec<Texture>);
 type Files = BTreeMap<String, Vec<u8>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetSource {
+    pub url: String,
+    pub size: usize,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Control {
@@ -78,6 +86,8 @@ pub struct Manifest {
     pub(crate) assets: Vec<String>,
     #[serde(default)]
     pub lazy_assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asset_sources: BTreeMap<String, AssetSource>,
 }
 impl Manifest {
     pub(crate) fn asset_limit(&self, path: &str, lazy: bool) -> usize {
@@ -141,13 +151,19 @@ const LAZY_INDEX: &str = ".iris-lazy.json";
 #[serde(deny_unknown_fields)]
 struct LazyManifest {
     files: BTreeMap<String, (String, usize)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    external: BTreeSet<String>,
     payload: Option<String>,
     author: Option<String>,
 }
 
 pub(crate) enum LazyAsset {
     Local(Vec<u8>),
-    Haps(String, usize),
+    Haps {
+        cid: String,
+        size: usize,
+        external: bool,
+    },
 }
 
 #[derive(Default)]
@@ -213,6 +229,26 @@ pub fn valid_save_format(s: &str) -> bool {
         })
 }
 
+/// Validate a content-addressed CHK Hashtree asset source (`htree://nhash1…`).
+pub(crate) fn parse_asset_source_cid(url: &str) -> Result<Cid> {
+    let value = url
+        .strip_prefix("htree://")
+        .context("Invalid asset source URL")?;
+    ensure!(
+        value.len() <= 132 && value.starts_with("nhash1"),
+        "Invalid asset source URL"
+    );
+    let decoded = nhash_decode(value).context("Invalid asset source URL")?;
+    let key = decoded
+        .decrypt_key
+        .context("Asset source must use CHK encryption")?;
+    ensure!(
+        !key.mode().is_randomized() && nhash_encode_full(&decoded)? == value,
+        "Invalid asset source URL"
+    );
+    Ok(Cid::encrypted(decoded.hash, key))
+}
+
 pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
     ensure!(bytes.len() <= MAX_MANIFEST, "Oversized game.json");
     let info: Manifest = serde_json::from_slice(bytes).context("Expected a wasm-v1 game folder")?;
@@ -240,14 +276,35 @@ pub fn manifest(bytes: &[u8]) -> Result<Manifest> {
                 .all(|s| valid_asset(s) && seen.insert(s.as_str())),
         "Invalid or duplicate asset"
     );
+    let mut lazy_set = HashSet::new();
     ensure!(
         info.lazy_assets.len() <= MAX_LAZY_ASSETS
             && info
                 .lazy_assets
                 .iter()
-                .all(|s| valid_asset(s) && seen.insert(s.as_str())),
+                .all(|s| valid_asset(s) && seen.insert(s.as_str()) && lazy_set.insert(s.as_str())),
         "Invalid or duplicate lazy asset"
     );
+    let mut total_ref_bytes: u64 = 0;
+    for (path, source) in &info.asset_sources {
+        ensure!(
+            seen.contains(path.as_str()),
+            "Asset source must match a declared asset"
+        );
+        parse_asset_source_cid(&source.url)?;
+        let limit = info.asset_limit(path, lazy_set.contains(path.as_str()));
+        ensure!(
+            (1..=limit).contains(&source.size),
+            "Invalid asset source size"
+        );
+        total_ref_bytes = total_ref_bytes
+            .checked_add(source.size as u64)
+            .context("Game package exceeds size limit")?;
+        ensure!(
+            total_ref_bytes <= MAX_TOTAL,
+            "Game package exceeds size limit"
+        );
+    }
     seen.clear();
     ensure!(
         info.controls.len() <= 256
@@ -265,19 +322,32 @@ impl Package {
         Self::build(files, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_haps(
         files: Files,
         lazy: BTreeMap<String, (String, usize)>,
         payload: Option<String>,
         author: Option<String>,
     ) -> Result<Self> {
+        Self::from_haps_with_external(files, lazy, BTreeSet::new(), payload, author)
+    }
+
+    pub(crate) fn from_haps_with_external(
+        files: Files,
+        lazy: BTreeMap<String, (String, usize)>,
+        external: BTreeSet<String>,
+        payload: Option<String>,
+        author: Option<String>,
+    ) -> Result<Self> {
         if lazy.is_empty() {
+            ensure!(external.is_empty(), "Invalid lazy index");
             return Self::from_files(files);
         }
         Self::build(
             files,
             Some(LazyManifest {
                 files: lazy,
+                external,
                 payload,
                 author,
             }),
@@ -292,9 +362,10 @@ impl Package {
                 || (files.len() + deferred == spec.assets.len() + spec.lazy_assets.len() + 2
                     && files.contains_key("game.wasm")
                     && spec.assets.iter().all(|s| files.contains_key(s))
-                    && spec.lazy_assets.iter().all(|s| match &lazy {
-                        None => files.contains_key(s),
-                        Some(index) => index.files.contains_key(s) && !files.contains_key(s),
+                    && spec.lazy_assets.iter().all(|s| {
+                        let local = files.contains_key(s);
+                        let remote = lazy.as_ref().is_some_and(|i| i.files.contains_key(s));
+                        local ^ remote
                     })),
             "Game files differ from the manifest"
         );
@@ -302,9 +373,10 @@ impl Package {
         // the literal CID for unloaded files, the bytes for local imports.
         let mut parts = BTreeMap::new();
         let mut remaining = MAX_TOTAL;
+        let lazy_paths: HashSet<&str> = spec.lazy_assets.iter().map(String::as_str).collect();
         if let Some(index) = &lazy {
             ensure!(
-                deferred == spec.lazy_assets.len() && deferred > 0,
+                deferred > 0 && deferred <= spec.lazy_assets.len(),
                 "Invalid lazy index"
             );
             if let Some(payload) = &index.payload {
@@ -317,7 +389,22 @@ impl Package {
             if let Some(author) = &index.author {
                 nostr::PublicKey::from_hex(author)?;
             }
+            for ext_name in &index.external {
+                let (cid, size) = index
+                    .files
+                    .get(ext_name)
+                    .context("Invalid external lazy asset")?;
+                let src = spec
+                    .asset_sources
+                    .get(ext_name)
+                    .context("External lazy asset missing from assetSources")?;
+                ensure!(
+                    *size == src.size && parse_asset_source_cid(&src.url)?.to_string() == *cid,
+                    "External lazy asset differs from assetSources"
+                );
+            }
             for (name, (cid, size)) in &index.files {
+                ensure!(lazy_paths.contains(name.as_str()), "Invalid lazy index");
                 crate::haps::cid(cid)?;
                 let cap = (spec.asset_limit(name, true) as u64).min(remaining);
                 ensure!(
@@ -328,7 +415,6 @@ impl Package {
                 parts.insert(name, Sha256::digest(cid.as_bytes()));
             }
         }
-        let lazy_paths: HashSet<&str> = spec.lazy_assets.iter().map(String::as_str).collect();
         for (name, data) in &files {
             let cap = (spec.asset_limit(name, lazy_paths.contains(name.as_str())) as u64).min(remaining);
             ensure!(
@@ -361,6 +447,136 @@ impl Package {
         Self::open_dir(root, true)
     }
 
+    /// Open a local game folder, fetching any missing eager `assetSources` from
+    /// content-addressed Hashtree storage via `reader`. Local files take precedence.
+    pub async fn open_with_reader(root: &Path, reader: &crate::store::Reader) -> Result<Self> {
+        let dir =
+            Dir::open_ambient_dir(root, ambient_authority()).context("Select a game folder")?;
+        let read_local = |path: &str, max: usize| -> Result<Vec<u8>> {
+            let meta = dir.symlink_metadata(path)?;
+            ensure!(meta.is_file(), "Expected a regular file");
+            let size = usize::try_from(meta.len())?;
+            ensure!((1..=max).contains(&size), "Empty or oversized file");
+            let mut data = Vec::with_capacity(size + 1);
+            dir.open(path)?
+                .take((size + 1) as u64)
+                .read_to_end(&mut data)?;
+            ensure!(data.len() == size, "Game file changed while loading");
+            Ok(data)
+        };
+        let json =
+            read_local("game.json", MAX_MANIFEST).context("Choose a folder containing game.json")?;
+        let spec = manifest(&json)?;
+        let wasm = read_local("game.wasm", MAX_MODULE).context("Missing or oversized game.wasm")?;
+        let mut remaining = MAX_TOTAL - json.len() as u64 - wasm.len() as u64;
+        let mut files = BTreeMap::from([("game.json".into(), json), ("game.wasm".into(), wasm)]);
+        let mut missing_eager = Vec::new();
+        for path in &spec.assets {
+            let cap = remaining.min(spec.asset_limit(path, false) as u64) as usize;
+            if dir.try_exists(path)? {
+                let bytes = read_local(path, cap).context("Could not read the declared assets")?;
+                remaining -= bytes.len() as u64;
+                files.insert(path.clone(), bytes);
+            } else if let Some(src) = spec.asset_sources.get(path) {
+                ensure!(src.size <= cap, "Oversized asset source");
+                remaining -= src.size as u64;
+                let cid = parse_asset_source_cid(&src.url)?.to_string();
+                missing_eager.push((path.clone(), cid, src.size));
+            } else {
+                bail!("Could not read the declared assets");
+            }
+        }
+        let mut deferred = BTreeMap::new();
+        let mut external = BTreeSet::new();
+        for path in &spec.lazy_assets {
+            let cap = remaining.min(spec.asset_limit(path, true) as u64) as usize;
+            if dir.try_exists(path)? {
+                let bytes = read_local(path, cap).context("Could not read the declared assets")?;
+                remaining -= bytes.len() as u64;
+                files.insert(path.clone(), bytes);
+            } else if let Some(src) = spec.asset_sources.get(path) {
+                ensure!(src.size <= cap, "Oversized asset source");
+                remaining -= src.size as u64;
+                let cid = parse_asset_source_cid(&src.url)?.to_string();
+                deferred.insert(path.clone(), (cid, src.size));
+                external.insert(path.clone());
+            } else {
+                bail!("Could not read the declared assets");
+            }
+        }
+        if !missing_eager.is_empty() {
+            let catalog = crate::haps::Catalog::new(|h, limit| reader.get(h, limit), None)?;
+            for (path, cid, size) in missing_eager {
+                let bytes = catalog.direct_file(&cid, size, 0..size).await?;
+                files.insert(path, bytes);
+            }
+        }
+        Self::from_haps_with_external(files, deferred, external, None, None)
+    }
+
+    /// Open a local game folder for a library, fetching missing eager `assetSources`
+    /// through the library's Hashtree reader only when needed and preserving the
+    /// library root so deferred external `lazyAssets` load on demand.
+    pub fn open_for_library(root: &Path, library: &Path) -> Result<Self> {
+        let app_root = library.parent().map(Path::to_owned);
+        match Self::open_dir(root, false) {
+            Ok(mut pkg) => {
+                if pkg.lazy.is_some() {
+                    pkg.library_root = app_root;
+                }
+                Ok(pkg)
+            }
+            Err(err) => {
+                let needs_network = Self::has_missing_eager_asset_sources(root).unwrap_or(false);
+                if !needs_network {
+                    return Err(err);
+                }
+                let cache_root = app_root.clone().unwrap_or_else(|| library.to_path_buf());
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let mut pkg = rt.block_on(async {
+                    let prefs = crate::settings::Preferences::load(&cache_root)?;
+                    let reader = crate::store::Reader::open(
+                        &cache_root.join("Discovery"),
+                        !prefs.disable_peers,
+                    )
+                    .await?;
+                    let res = Self::open_with_reader(root, &reader).await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        reader.close(),
+                    )
+                    .await;
+                    res
+                })?;
+                if pkg.lazy.is_some() {
+                    pkg.library_root = app_root;
+                }
+                Ok(pkg)
+            }
+        }
+    }
+
+    fn has_missing_eager_asset_sources(root: &Path) -> Result<bool> {
+        let dir = Dir::open_ambient_dir(root, ambient_authority())?;
+        let meta = dir.symlink_metadata("game.json")?;
+        if !meta.is_file() || meta.len() as usize > MAX_MANIFEST {
+            return Ok(false);
+        }
+        let mut json = Vec::new();
+        dir.open("game.json")?
+            .take((MAX_MANIFEST + 1) as u64)
+            .read_to_end(&mut json)?;
+        let spec = manifest(&json)?;
+        for path in &spec.assets {
+            if !dir.try_exists(path)? && spec.asset_sources.contains_key(path) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn open_dir(root: &Path, installed: bool) -> Result<Self> {
         let dir =
             Dir::open_ambient_dir(root, ambient_authority()).context("Select a game folder")?;
@@ -379,7 +595,7 @@ impl Package {
         };
         let json = read("game.json", MAX_MANIFEST).context("Choose a folder containing game.json")?;
         let spec = manifest(&json)?;
-        let lazy = if installed && !spec.lazy_assets.is_empty() && dir.try_exists(LAZY_INDEX)? {
+        let mut lazy = if installed && !spec.lazy_assets.is_empty() && dir.try_exists(LAZY_INDEX)? {
             Some(serde_json::from_slice::<LazyManifest>(&read(
                 LAZY_INDEX,
                 256 * 1024,
@@ -396,16 +612,48 @@ impl Package {
             remaining -= bytes.len() as u64;
             files.insert(path.clone(), bytes);
         }
-        if lazy.is_none() {
+        if let Some(index) = &lazy {
             for path in &spec.lazy_assets {
+                if index.files.contains_key(path) {
+                    continue;
+                }
                 let cap = remaining.min(spec.asset_limit(path, true) as u64) as usize;
                 let bytes = read(path, cap).context("Could not read the declared assets")?;
                 remaining -= bytes.len() as u64;
                 files.insert(path.clone(), bytes);
             }
+        } else {
+            let mut deferred = BTreeMap::new();
+            let mut external = BTreeSet::new();
+            for path in &spec.lazy_assets {
+                let cap = remaining.min(spec.asset_limit(path, true) as u64) as usize;
+                if dir.try_exists(path)? {
+                    let bytes = read(path, cap).context("Could not read the declared assets")?;
+                    remaining -= bytes.len() as u64;
+                    files.insert(path.clone(), bytes);
+                } else if !installed
+                    && let Some(src) = spec.asset_sources.get(path)
+                {
+                    ensure!(src.size <= cap, "Oversized asset source");
+                    remaining -= src.size as u64;
+                    let cid = parse_asset_source_cid(&src.url)?.to_string();
+                    deferred.insert(path.clone(), (cid, src.size));
+                    external.insert(path.clone());
+                } else {
+                    bail!("Could not read the declared assets");
+                }
+            }
+            if !deferred.is_empty() {
+                lazy = Some(LazyManifest {
+                    files: deferred,
+                    external,
+                    payload: None,
+                    author: None,
+                });
+            }
         }
         let mut package = Self::build(files, lazy)?;
-        if package.lazy.is_some() {
+        if installed && package.lazy.is_some() {
             ensure!(
                 root.file_name().and_then(|s| s.to_str()) == Some(&package.id),
                 "Installed game content has changed"
@@ -445,8 +693,18 @@ impl Package {
                 continue;
             };
             let is_image = name.ends_with(".png") || name.ends_with(".webp");
+            let is_external = lazy
+                .as_ref()
+                .is_some_and(|index| index.external.contains(&name));
             if let Some((cid, size)) = lazy.as_mut().and_then(|index| index.files.remove(&name)) {
-                out.slots.insert(slot, LazyAsset::Haps(cid, size));
+                out.slots.insert(
+                    slot,
+                    LazyAsset::Haps {
+                        cid,
+                        size,
+                        external: is_external,
+                    },
+                );
                 if is_image {
                     out.images.insert(slot);
                 }
@@ -690,5 +948,99 @@ mod tests {
         };
         assert_eq!(manifest(&make(256)).unwrap().controls.len(), 256);
         assert!(manifest(&make(257)).is_err());
+    }
+
+    #[tokio::test]
+    async fn asset_sources_validate_and_open_without_local_lazy_files() -> Result<()> {
+        use hashtree_core::{HashTree, HashTreeConfig, MemoryStore};
+        use std::sync::Arc;
+
+        let store = Arc::new(MemoryStore::new());
+        let tree = HashTree::new(HashTreeConfig::new(store.clone()).with_chunk_size(2 * MB));
+        let lazy_bytes = vec![42u8; 64];
+        let (lazy_cid, _) = tree.put_file(&lazy_bytes).await?;
+        let lazy_url = format!(
+            "htree://{}",
+            nhash_encode_full(&hashtree_core::NHashData {
+                hash: lazy_cid.hash,
+                decrypt_key: lazy_cid.key,
+            })?
+        );
+        let pub_tree = HashTree::new(HashTreeConfig::new(store.clone()).public());
+        let (pub_cid, _) = pub_tree.put_file(&lazy_bytes).await?;
+        let pub_url = format!(
+            "htree://{}",
+            nhash_encode_full(&hashtree_core::NHashData {
+                hash: pub_cid.hash,
+                decrypt_key: None,
+            })?
+        );
+
+        let good_json = serde_json::to_vec(&serde_json::json!({
+            "engine": "wasm-v1",
+            "title": "Cloud",
+            "objective": "Stream",
+            "memoryMiB": 1,
+            "assets": ["assets/core.pak"],
+            "lazyAssets": ["assets/hd.pak"],
+            "assetSources": {
+                "assets/hd.pak": { "url": lazy_url, "size": lazy_bytes.len() }
+            }
+        }))?;
+        assert!(manifest(&good_json).is_ok());
+
+        // Rejects undeclared asset, unencrypted URL, trailing path, unknown field, and oversized eager pak.
+        for bad in [
+            serde_json::json!({
+                "engine": "wasm-v1", "title": "A", "objective": "B",
+                "assetSources": { "assets/unknown.pak": { "url": lazy_url, "size": 64 } }
+            }),
+            serde_json::json!({
+                "engine": "wasm-v1", "title": "A", "objective": "B",
+                "lazyAssets": ["assets/hd.pak"],
+                "assetSources": { "assets/hd.pak": { "url": pub_url, "size": 64 } }
+            }),
+            serde_json::json!({
+                "engine": "wasm-v1", "title": "A", "objective": "B",
+                "lazyAssets": ["assets/hd.pak"],
+                "assetSources": { "assets/hd.pak": { "url": format!("{lazy_url}/hd.pak"), "size": 64 } }
+            }),
+            serde_json::json!({
+                "engine": "wasm-v1", "title": "A", "objective": "B",
+                "memoryMiB": 1,
+                "assets": ["assets/core.pak"],
+                "assetSources": { "assets/core.pak": { "url": lazy_url, "size": 2 * MB } }
+            }),
+            serde_json::json!({
+                "engine": "wasm-v1", "title": "A", "objective": "B",
+                "lazyAssets": ["assets/hd.pak"],
+                "assetSources": { "assets/hd.pak": { "url": lazy_url, "size": 64, "relay": "wss://bad" } }
+            }),
+        ] {
+            assert!(manifest(&serde_json::to_vec(&bad)?).is_err(), "{bad}");
+        }
+
+        // Open a local folder containing only game.json + game.wasm + local eager asset (no local lazy file).
+        let folder = tempfile::tempdir()?;
+        let game = folder.path().join("game");
+        std::fs::create_dir_all(game.join("assets"))?;
+        std::fs::write(game.join("game.json"), &good_json)?;
+        std::fs::write(game.join("game.wasm"), crate::runtime::tests::guest("", "", ""))?;
+        std::fs::write(game.join("assets/core.pak"), b"core")?;
+
+        let pkg = Package::open(&game)?;
+        let library = folder.path().join("Library");
+        pkg.install(&library)?;
+        let restored = Package::open_installed(&library.join(&pkg.id))?;
+        assert_eq!(restored.id, pkg.id);
+        let lazy = restored.into_lazy_assets();
+        match lazy.slots.get(&2) {
+            Some(LazyAsset::Haps { cid, size, external: true }) => {
+                assert_eq!(cid, &lazy_cid.to_string());
+                assert_eq!(*size, lazy_bytes.len());
+            }
+            _ => bail!("expected external lazy asset in slot 2"),
+        }
+        Ok(())
     }
 }

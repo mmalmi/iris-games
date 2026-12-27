@@ -35,8 +35,15 @@ final class Imports {
         return data;
     }
 
-    private InputStream open(String path) throws IOException {
-        if (folder == null) return app.getAssets().open("star-catch/" + path);
+    private InputStream open(String path, boolean optional) throws IOException {
+        if (folder == null) {
+            try {
+                return app.getAssets().open("star-catch/" + path);
+            } catch (FileNotFoundException e) {
+                if (optional) return null;
+                throw e;
+            }
+        }
         String id = DocumentsContract.getTreeDocumentId(folder);
         String[] cols = {Document.COLUMN_DISPLAY_NAME, Document.COLUMN_DOCUMENT_ID};
         for (String part : path.split("/")) {
@@ -51,20 +58,27 @@ final class Imports {
                     }
                 }
             }
-            if (id == null) throw new IOException("Missing " + path);
+            if (id == null) {
+                if (optional) return null;
+                throw new IOException("Missing " + path);
+            }
         }
         Uri item = DocumentsContract.buildDocumentUriUsingTree(folder, id);
         return app.getContentResolver().openInputStream(item);
     }
 
-    private void copy(String path, long max) throws IOException {
+    private void copy(String path, long max, boolean optional) throws IOException {
+        InputStream in = open(path, optional);
+        if (in == null) {
+            if (optional) return;
+            throw new IOException("Cannot read this game");
+        }
         File dest = new File(stage, path);
         dest.getParentFile().mkdirs();
         byte[] bytes = new byte[16384];
-        try (InputStream in = open(path); FileOutputStream out = new FileOutputStream(dest)) {
-            if (in == null) throw new IOException("Cannot read this game");
+        try (InputStream stream = in; FileOutputStream out = new FileOutputStream(dest)) {
             int n;
-            while ((n = in.read(bytes)) != -1) {
+            while ((n = stream.read(bytes)) != -1) {
                 if (n == 0 || (max -= n) < 0 || (remaining -= n) < 0)
                     throw new IOException("Game file exceeds its limit");
                 out.write(bytes, 0, n);
@@ -79,24 +93,27 @@ final class Imports {
     JSONObject install() throws Exception {
         clear(stage);
         try {
-            copy("game.json", MAX_MANIFEST);
+            copy("game.json", MAX_MANIFEST, false);
             JSONObject limits = request(app, "manifest", "");
             remaining += limits.getLong("total") - MAX_MANIFEST;
-            copy("game.wasm", limits.getLong("module"));
+            copy("game.wasm", limits.getLong("module"), false);
             JSONObject spec = limits.getJSONObject("spec");
+            JSONObject assetSources = spec.optJSONObject("assetSources");
             long packLimit = limits.getLong("pack");
             long imageLimit = limits.getLong("image");
             long eagerPack = Math.min(packLimit, spec.getLong("memoryMiB") << 20);
             JSONArray assets = spec.getJSONArray("assets");
             for (int i = 0; i < assets.length(); i++) {
                 String path = assets.getString(i);
-                copy(path, path.endsWith(".pak") ? eagerPack : imageLimit);
+                boolean hasExternal = assetSources != null && assetSources.has(path);
+                copy(path, path.endsWith(".pak") ? eagerPack : imageLimit, hasExternal);
             }
             JSONArray lazyAssets = spec.optJSONArray("lazyAssets");
             if (lazyAssets != null) {
                 for (int i = 0; i < lazyAssets.length(); i++) {
                     String path = lazyAssets.getString(i);
-                    copy(path, path.endsWith(".pak") ? packLimit : imageLimit);
+                    boolean hasExternal = assetSources != null && assetSources.has(path);
+                    copy(path, path.endsWith(".pak") ? packLimit : imageLimit, hasExternal);
                 }
             }
             return request(app, "import", "");

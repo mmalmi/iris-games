@@ -2,7 +2,9 @@ import { catalog, json, event, upload } from './haps-fixture.ts'
 import { encodeTreeNode, HashTree, LinkType, MemoryStore, nhashEncode, toHex } from '@hashtree/core'
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
+import { prepare } from '../src/game-import.ts'
 import { hapsPayloadReader, openHapsFolder, readHapsFiles, readHapsJson } from '../src/haps-files.ts'
+import { parseSandbox } from '../src/sandbox/spec.ts'
 
 const signal = new AbortController().signal
 const minimalWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])
@@ -272,4 +274,170 @@ test('reads unencrypted Haps 0.1.37+ multi-chunk files through hapsPayloadReader
   assert.equal(result.get('assets/pak0.pak')?.length, pakSize)
   assert.deepEqual(result.get('assets/pak0.pak'), pak)
   assert.deepEqual(result.get('game.wasm'), gameWasm)
+})
+
+test('assetSources loads eager and lazy multi-chunk CHK assets directly outside the Haps catalog', async () => {
+  const extStore = new MemoryStore()
+  const extTree = new HashTree({ store: extStore, chunkSize: 2 * 1024 * 1024 })
+  const eagerPak = new Uint8Array([10, 20, 30, 40, 50])
+  const lazyPak = new Uint8Array(2 * 1024 * 1024 + 512)
+  for (let i = 0; i < lazyPak.length; i++) lazyPak[i] = (i * 29 + 11) & 0xff
+
+  const eagerPut = await extTree.putFile(eagerPak)
+  const lazyPut = await extTree.putFile(lazyPak)
+  const eagerUrl = 'htree://' + nhashEncode(eagerPut.cid)
+  const lazyUrl = 'htree://' + nhashEncode(lazyPut.cid)
+
+  const gameJson = json({
+    engine: 'wasm-v1',
+    title: 'External',
+    objective: 'Stream from Hashtree',
+    assets: ['assets/core.pak'],
+    lazyAssets: ['assets/chapter.pak'],
+    assetSources: {
+      'assets/core.pak': { url: eagerUrl, size: eagerPak.length },
+      'assets/chapter.pak': { url: lazyUrl, size: lazyPak.length },
+    },
+  })
+  const { blocks, cid } = await catalog({
+    'game.json': gameJson,
+    'game.wasm': minimalWasm,
+  })
+  const { payload, store: catalogStore } = await upload(blocks)
+  const catalogRead = hapsPayloadReader(
+    payload,
+    async (hash) => {
+      const bytes = await catalogStore.get(hash)
+      assert.ok(bytes, 'external asset must not query catalog payload')
+      return bytes
+    },
+    signal,
+  )
+  let extReads = 0
+  const externalRead = async (hash: Uint8Array) => {
+    extReads++
+    const bytes = await extStore.get(hash)
+    assert.ok(bytes, 'missing external block')
+    return bytes
+  }
+  const release = await readHapsJson(cid, catalogRead, signal)
+  const loaded = await readHapsFiles(release, catalogRead, signal, undefined, catalogRead, externalRead)
+  assert.deepEqual(loaded.get('assets/core.pak'), eagerPak)
+  assert.equal(loaded.has('assets/chapter.pak'), false)
+  assert.equal(extReads, 1)
+
+  const { sandbox } = await prepare(loaded)
+  const lazy = sandbox.lazyAssets!.get('assets/chapter.pak')!
+  assert.equal(lazy.size, lazyPak.length)
+  const slice = await lazy.read(2 * 1024 * 1024 - 4, 8)
+  assert.deepEqual(slice, lazyPak.subarray(2 * 1024 * 1024 - 4, 2 * 1024 * 1024 + 4))
+  assert.deepEqual(await lazy.read(), lazyPak)
+})
+
+test('assetSources rejects undeclared paths, non-CHK URLs, oversized entries, and catalog mismatches', async () => {
+  const store = new MemoryStore()
+  const tree = new HashTree({ store })
+  const unencrypted = 'htree://' + nhashEncode((await tree.putFile(new Uint8Array([1, 2, 3]), { unencrypted: true })).cid)
+  const chk = 'htree://' + nhashEncode((await tree.putFile(new Uint8Array([1, 2, 3]))).cid)
+  const rndKey = new Uint8Array(33)
+  rndKey[0] = 2
+  const rnd = 'htree://' + nhashEncode({ hash: new Uint8Array(32).fill(7), key: rndKey })
+
+  const base = {
+    engine: 'wasm-v1',
+    title: 'Check',
+    objective: 'Validate',
+    memoryMiB: 1,
+    assets: ['assets/core.pak'],
+    lazyAssets: ['assets/hd.pak'],
+  }
+  for (const bad of [
+    { ...base, assetSources: [] },
+    { ...base, assetSources: { 'assets/other.pak': { url: chk, size: 3 } } },
+    { ...base, assetSources: { 'assets/core.pak': { url: unencrypted, size: 3 } } },
+    { ...base, assetSources: { 'assets/core.pak': { url: rnd, size: 3 } } },
+    { ...base, assetSources: { 'assets/core.pak': { url: chk + '/file.pak', size: 3 } } },
+    { ...base, assetSources: { 'assets/core.pak': { url: 'https://cdn.iris.to/' + 'ab'.repeat(32) + '.pak', size: 3 } } },
+    { ...base, assetSources: { 'assets/core.pak': { url: chk, size: 0 } } },
+    { ...base, assetSources: { 'assets/core.pak': { url: chk, size: 2 * 1024 * 1024 } } },
+    { ...base, assetSources: { 'assets/core.pak': { url: chk, size: 3, mirror: 'https://evil.invalid' } } },
+  ]) {
+    assert.throws(() => parseSandbox(JSON.stringify(bad)))
+  }
+  // Lazy .pak in assetSources can exceed memoryMiB.
+  assert.doesNotThrow(() =>
+    parseSandbox(JSON.stringify({ ...base, assetSources: { 'assets/hd.pak': { url: chk, size: 2 * 1024 * 1024 } } })),
+  )
+
+  // Packaged Haps file with different content than assetSources must be rejected.
+  const mismatched = await catalog({
+    'game.json': json({
+      ...base,
+      lazyAssets: [],
+      assetSources: { 'assets/core.pak': { url: chk, size: 3 } },
+    }),
+    'game.wasm': minimalWasm,
+    'assets/core.pak': new Uint8Array([9, 9, 9]),
+  })
+  await assert.rejects(
+    readHapsFiles(event(mismatched.release), mismatched.read, signal),
+    /Packaged asset differs from assetSources/,
+  )
+})
+
+test('Open game folder resolves missing assetSources externally while allowing local file overrides', async () => {
+  const extStore = new MemoryStore()
+  const extTree = new HashTree({ store: extStore })
+  const remoteCore = new Uint8Array([1, 2, 3, 4])
+  const remoteLazy = new Uint8Array([5, 6, 7, 8, 9])
+  const localOverride = new Uint8Array([99, 98, 97, 96])
+  const coreUrl = 'htree://' + nhashEncode((await extTree.putFile(remoteCore)).cid)
+  const lazyUrl = 'htree://' + nhashEncode((await extTree.putFile(remoteLazy)).cid)
+  const gameJson = json({
+    engine: 'wasm-v1',
+    title: 'Folder',
+    objective: 'Open without local binaries',
+    assets: ['assets/core.pak'],
+    lazyAssets: ['assets/extra.pak'],
+    assetSources: {
+      'assets/core.pak': { url: coreUrl, size: remoteCore.length },
+      'assets/extra.pak': { url: lazyUrl, size: remoteLazy.length },
+    },
+  })
+  const makeFile = (rel: string, bytes: Uint8Array) => {
+    const file = new File([bytes as BlobPart], rel.split('/').pop()!)
+    Object.defineProperty(file, 'webkitRelativePath', { value: 'stage/' + rel })
+    return file
+  }
+  const externalRead = async (hash: Uint8Array) => {
+    const bytes = await extStore.get(hash)
+    assert.ok(bytes)
+    return bytes
+  }
+
+  // Only game.json + game.wasm in folder: eager + lazy resolve from assetSources.
+  const remoteOnly = await prepare(
+    [makeFile('game.json', gameJson), makeFile('game.wasm', minimalWasm)],
+    { externalRead },
+  )
+  assert.deepEqual(
+    new Uint8Array(await (remoteOnly.sandbox.assets.get('assets/core.pak') as Blob).arrayBuffer()),
+    remoteCore,
+  )
+  assert.deepEqual(await remoteOnly.sandbox.lazyAssets!.get('assets/extra.pak')!.read(), remoteLazy)
+
+  // Local file present in folder overrides assetSources for dev iteration.
+  const overridden = await prepare(
+    [
+      makeFile('game.json', gameJson),
+      makeFile('game.wasm', minimalWasm),
+      makeFile('assets/core.pak', localOverride),
+    ],
+    { externalRead },
+  )
+  assert.deepEqual(
+    new Uint8Array(await (overridden.sandbox.assets.get('assets/core.pak') as Blob).arrayBuffer()),
+    localOverride,
+  )
+  assert.deepEqual(await overridden.sandbox.lazyAssets!.get('assets/extra.pak')!.read(), remoteLazy)
 })

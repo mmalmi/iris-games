@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { HashTree, MemoryStore, toHex } from '@hashtree/core'
 import { readHapsManifest } from '../src/haps-files.ts'
 import { prepare } from '../src/game-import.ts'
 import { MAX_GRAPH_KEYS, MAX_GRAPH_LINKS } from '../src/sandbox/social-snapshot.ts'
@@ -70,6 +71,13 @@ interface ParityVectors {
     wasmHex: string
     assets: Record<string, string>
     deferred: { slot: number; path: string; bytes: string }[]
+    gameId: string
+  }
+  externalAssetPackage: {
+    manifest: string
+    wasmHex: string
+    eager: { path: string; bytes: string; url: string; rawCid: string; size: number }[]
+    deferred: { slot: number; path: string; bytes: string; url: string; rawCid: string; size: number }[]
     gameId: string
   }
   constants: {
@@ -224,6 +232,62 @@ test('signed lazy game has the native ID and slot order without fetching later c
   }
   for (const { path, bytes } of v.deferred)
     assert.equal(new TextDecoder().decode(await sandbox.lazyAssets!.get(path)!.read()), bytes)
+})
+
+test('external assetSources package matches native ID, slot order, and direct Hashtree reads', async () => {
+  const v = vectors.externalAssetPackage
+  const catalogBlocks = new Map<string, Uint8Array>()
+  const putCatalog = (bytes: Uint8Array) => {
+    const cid = createHash('sha256').update(bytes).digest('hex')
+    catalogBlocks.set(cid, bytes)
+    return cid
+  }
+  const extStore = new MemoryStore()
+  const extTree = new HashTree({ store: extStore, chunkSize: 2 * 1024 * 1024 })
+  for (const item of [...v.eager, ...v.deferred]) {
+    const { cid } = await extTree.putFile(Buffer.from(item.bytes))
+    assert.equal(`${toHex(cid.hash)}:${toHex(cid.key!)}`, item.rawCid)
+  }
+  const manifestBytes = Buffer.from(v.manifest)
+  const wasmBytes = Buffer.from(v.wasmHex, 'hex')
+  const entries = [
+    { path: 'game.json', size: manifestBytes.length, cid: putCatalog(manifestBytes), executable: false },
+    { path: 'game.wasm', size: wasmBytes.length, cid: putCatalog(wasmBytes), executable: false },
+  ]
+  const root = putCatalog(Buffer.from(JSON.stringify({ schema: 'haps.files.v1', files: entries })))
+  const extFetched = new Set<string>()
+  const pkg = await readHapsManifest(
+    root,
+    async (hash) => {
+      const key = toHex(hash)
+      const bytes = catalogBlocks.get(key)
+      assert.ok(bytes, 'catalog reader must only serve game.json and game.wasm')
+      return bytes
+    },
+    new AbortController().signal,
+    undefined,
+    undefined,
+    async (hash) => {
+      extFetched.add(toHex(hash))
+      const bytes = await extStore.get(hash)
+      assert.ok(bytes, 'missing external asset block')
+      return bytes
+    },
+  )
+  const { sandbox } = await prepare(pkg)
+  assert.equal(sandbox.gameId, v.gameId)
+  assert.equal(extFetched.size, v.eager.length)
+  for (const { path, bytes } of v.eager) {
+    const blob = sandbox.assets.get(path) as Blob
+    assert.equal(await blob.text(), bytes)
+  }
+  for (const { slot, path, rawCid, bytes } of v.deferred) {
+    assert.equal(extFetched.has(rawCid.split(':')[0]), false)
+    assert.equal(sandbox.spec.lazyAssets[slot - sandbox.spec.assets.length - 1], path)
+    assert.equal(sandbox.lazyAssets!.get(path)!.digest, rawCid)
+    assert.equal(new TextDecoder().decode(await sandbox.lazyAssets!.get(path)!.read()), bytes)
+    assert.equal(new TextDecoder().decode(await sandbox.lazyAssets!.get(path)!.read(1, 4)), bytes.slice(1, 5))
+  }
 })
 
 test('web constants match shared web/native parity vectors', () => {

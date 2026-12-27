@@ -67,7 +67,7 @@ unsafe extern "C" fn iris_request(
         match action {
             "resolve" => resolve(input, library),
             "inspect" | "import" => {
-                let pkg = Package::open(Path::new(input))?;
+                let pkg = Package::open_for_library(Path::new(input), library)?;
                 if action == "import" {
                     pkg.install(library)?
                 }

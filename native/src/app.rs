@@ -771,7 +771,7 @@ impl Player {
                     };
                     let size = match asset {
                         LazyAsset::Local(data) => data.len(),
-                        LazyAsset::Haps(_, size) => *size,
+                        LazyAsset::Haps { size, .. } => *size,
                     };
                     let range = if load {
                         0..size
@@ -810,13 +810,14 @@ impl Player {
                                 Some(&bytes[range]),
                             )?;
                         }
-                        LazyAsset::Haps(cid, _) => {
+                        LazyAsset::Haps { cid, external, .. } => {
                             let request = lazy::Request {
                                 id: req_id,
                                 op,
                                 slot,
                                 cid: cid.clone(),
                                 size,
+                                external: *external,
                                 range,
                             };
                             if !self.loader.request(&self.lazy_assets, request) {

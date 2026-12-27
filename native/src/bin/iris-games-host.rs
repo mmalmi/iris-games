@@ -389,7 +389,12 @@ fn write_f64(buf: &mut [u8; 128], offset: usize, value: f64) {
 
 fn main() -> Result<()> {
     let args = parse_args()?;
-    let mut pkg = Package::open(&args.package)
+    let library = args
+        .saves
+        .parent()
+        .unwrap_or(&args.saves)
+        .join("Library");
+    let mut pkg = Package::open_for_library(&args.package, &library)
         .with_context(|| format!("Could not open package at {}", args.package.display()))?;
     if let Some(id) = args.package_id {
         ensure!(!id.trim().is_empty(), "--package-id cannot be empty");

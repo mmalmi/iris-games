@@ -15,7 +15,7 @@ rustc game.rs --crate-type cdylib --target wasm32-unknown-unknown \
 chmod 644 stage/game.wasm
 ```
 
-For multi-file Cargo projects, pass `-C link-arg=--max-memory=<bytes>` matching `memoryMiB` (default 128 MiB, up to 2048 MiB), enable `opt-level = "z"` and `strip = true`, and keep `stage/game.wasm` non-executable (`0644`) and ≤ 64 MiB (deterministic SIMD128 `-C target-feature=+simd128` is supported). Keep `game.wasm` and eager `assets` lean for fast startup, and place large or high-tier textures/meshes/packs in `lazyAssets` so players download only what their graphics tier and zone need.
+For multi-file Cargo projects, pass `-C link-arg=--max-memory=<bytes>` matching `memoryMiB` (default 128 MiB, up to 2048 MiB), enable `opt-level = "z"` and `strip = true`, and keep `stage/game.wasm` non-executable (`0644`) and ≤ 64 MiB (deterministic SIMD128 `-C target-feature=+simd128` is supported). Keep `game.wasm` and eager `assets` lean for fast startup, place large or high-tier textures/meshes/packs in `lazyAssets` so players download only what their graphics tier and zone need, and run `pnpm games upload-assets /path/to/stage --prune` to store binary `assets/*` on Hashtree (`assetSources` in `game.json`) instead of committing them to Git. Pass `--bundle` to `pnpm games pack` or `pnpm games export` only if you need to materialize `assetSources` into `stage/` for older native clients that predate `assetSources` support.
 
 ## 2. Play locally
 
@@ -79,7 +79,7 @@ Follow [Update listing text and artwork](https://appstore.iris.to/publish/#updat
 
 Publish the source together with the game, so players and their agents can make their own versions. Skip this only if the creator wants the source private.
 
-Check the files and Git history for secrets, personal data and assets you may not share. Review Git author details and commit your source files, then push to a public [Iris Git](https://git.iris.to/agents.html) repo (`my-game` = repo name):
+Check the files and Git history for secrets, personal data and assets you may not share. Keep compiled `game.wasm`, large binary `assets/*` (store them via `assetSources` with `pnpm games upload-assets`), and listing artwork (store via `haps upload-artwork`) out of Git — `.gitignore` `game.wasm` and build outputs so the repository stays lean and clean to fork. Review Git author details and commit your source files, then push to a public [Iris Git](https://git.iris.to/agents.html) repo (`my-game` = repo name):
 
 ```sh
 git add haps.toml game.rs stage/game.json

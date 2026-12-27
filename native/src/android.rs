@@ -154,7 +154,7 @@ unsafe extern "C" fn ig_request(
                 )
             }
             "import" => {
-                let pkg = Package::open(&root.join("Import"))?;
+                let pkg = Package::open_for_library(&root.join("Import"), &root.join("Library"))?;
                 pkg.install(&root.join("Library"))?;
                 Ok(json!({"id":pkg.id,"title":pkg.manifest.title,"manifest":pkg.manifest}))
             }

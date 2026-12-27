@@ -26,6 +26,38 @@
     ],
     "gameId": "54f231eed38662ada6174eb7eebb21a645238f264e4a2e7c50cdd7e60b6093d2"
   },
+  "externalAssetPackage": {
+    "manifest": "{\"engine\":\"wasm-v1\",\"title\":\"External Parity\",\"objective\":\"Load assets from Hashtree\",\"assets\":[\"assets/base.pak\"],\"lazyAssets\":[\"assets/yard.pak\",\"assets/crypt.pak\"],\"assetSources\":{\"assets/base.pak\":{\"url\":\"htree://nhash1qqsxcyr8qthmz5pzpmjtcfms33pl8hnw4vf3pl6fdvd9nek7c3y05lg9yyqafq3lydw65qhsg008vhmp0v8y6pt7nhp6qeaun4yzhma5wewq3fgcll4xk\",\"size\":13},\"assets/crypt.pak\":{\"url\":\"htree://nhash1qqs0q6798pj7ewk94cdzt0pvss0t9dgcxjkga50hxz2j78ldsl8kdnc9yyq4fjqhmpfjuyqkhzyj9rmsh04u2exgw5u36l6h2ym92tq4t4hsl5c4geuus\",\"size\":14},\"assets/yard.pak\":{\"url\":\"htree://nhash1qqspqa3v38r6skvlzq2eeskss4cdyll83hm7x4d2n7ezqljg4s8ep7s9yyq5vu0dzjngkpuscwyy2n3lrtwca23hte58dx3ufgcetvqmdzcw7ccljnxh2\",\"size\":13}}}",
+    "wasmHex": "0061736d01000000",
+    "eager": [
+      {
+        "path": "assets/base.pak",
+        "bytes": "base-external",
+        "url": "htree://nhash1qqsxcyr8qthmz5pzpmjtcfms33pl8hnw4vf3pl6fdvd9nek7c3y05lg9yyqafq3lydw65qhsg008vhmp0v8y6pt7nhp6qeaun4yzhma5wewq3fgcll4xk",
+        "rawCid": "6c106702efb150220ee4bc27708c43f3de6eab1310ff496b1a59e6dec448fa7d:01d4823f235daa02f043de765f617b0e4d057e9dc3a067bc9d482befb4765c08a5",
+        "size": 13
+      }
+    ],
+    "deferred": [
+      {
+        "slot": 2,
+        "path": "assets/yard.pak",
+        "bytes": "yard-external",
+        "url": "htree://nhash1qqspqa3v38r6skvlzq2eeskss4cdyll83hm7x4d2n7ezqljg4s8ep7s9yyq5vu0dzjngkpuscwyy2n3lrtwca23hte58dx3ufgcetvqmdzcw7ccljnxh2",
+        "rawCid": "10762c89c7a8599f10159cc2d08570d27fe78df7e355aa9fb2207e48ac0f90fa:014671ed14a68b0790c388454e3f1add8eaa375e68769a3c4a3195b01b68b0ef63",
+        "size": 13
+      },
+      {
+        "slot": 3,
+        "path": "assets/crypt.pak",
+        "bytes": "crypt-external",
+        "url": "htree://nhash1qqs0q6798pj7ewk94cdzt0pvss0t9dgcxjkga50hxz2j78ldsl8kdnc9yyq4fjqhmpfjuyqkhzyj9rmsh04u2exgw5u36l6h2ym92tq4t4hsl5c4geuus",
+        "rawCid": "f06bc53865ecbac5ae1a25bc2c841eb2b51834ac8ed1f730952f1fed87cf66cf:0154c817d8532e1016b889228f70bbebc564c875391d7f575136552c155d6f0fd3",
+        "size": 14
+      }
+    ],
+    "gameId": "3924caa89475da02fc77d05621cd401199f6e6f65ae41aceee38675790c00e39"
+  },
   "constants": {
     "publicSocialRoot": "4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0",
     "officialPublisher": "a1e807ded602e0ab44d6400b20120f120a4adb1a5f4cdfc25eb5a576dc391235",

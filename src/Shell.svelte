@@ -374,28 +374,38 @@
     const res = await fetch('./sandbox/game.json', { credentials: 'omit', cache: 'no-store' })
     if (!res.ok) throw Error('No local wasm-v1 sandbox project served.')
     const manifestBytes = new Uint8Array(await res.arrayBuffer())
-    const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes))
+    const { parseSandbox } = await import('./sandbox/spec')
+    const spec = parseSandbox(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes))
     const files = new Map<string, Uint8Array>([['game.json', manifestBytes]])
     const wasmRes = await fetch('./sandbox/game.wasm', { credentials: 'omit', cache: 'no-store' })
     if (!wasmRes.ok) throw Error('Missing game.wasm.')
     files.set('game.wasm', new Uint8Array(await wasmRes.arrayBuffer()))
-    if (Array.isArray(manifest.assets)) {
-      for (const path of manifest.assets) {
-        const aRes = await fetch('./sandbox/' + path, { credentials: 'omit', cache: 'no-store' })
-        if (!aRes.ok) throw Error('Missing asset: ' + path)
+    const isHtmlFallback = (response: Response) =>
+      (response.headers.get('content-type') || '').toLowerCase().includes('text/html')
+    for (const path of spec.assets) {
+      const aRes = await fetch('./sandbox/' + path, { credentials: 'omit', cache: 'no-store' })
+      if (aRes.ok && !isHtmlFallback(aRes)) {
         files.set(path, new Uint8Array(await aRes.arrayBuffer()))
+      } else if (!spec.assetSources?.[path]) {
+        throw Error('Missing asset: ' + path)
       }
     }
-    if (Array.isArray(manifest.lazyAssets) && manifest.lazyAssets.length > 0) {
-      const { attachLazyAssets } = await import('./haps-files')
+    if (spec.lazyAssets.length > 0) {
+      const { attachLazyAssets, createExternalAssetSource } = await import('./haps-files')
+      const { remoteBlock } = await import('./pack')
       const lazy = new Map<string, import('./haps-files').LazyAssetSource>()
-      for (const path of manifest.lazyAssets) {
+      for (const path of spec.lazyAssets) {
         const head = await fetch('./sandbox/' + path, { method: 'HEAD', credentials: 'omit' })
-        let size = Number(head.headers.get('content-length') || '0')
+        let size = !isHtmlFallback(head) ? Number(head.headers.get('content-length') || '0') : 0
         let cached: Uint8Array | undefined
         if (!head.ok || !size) {
+          const ref = spec.assetSources?.[path]
+          if (ref) {
+            lazy.set(path, createExternalAssetSource(ref, remoteBlock))
+            continue
+          }
           const full = await fetch('./sandbox/' + path, { credentials: 'omit' })
-          if (!full.ok) throw Error('Missing lazy asset: ' + path)
+          if (!full.ok || isHtmlFallback(full)) throw Error('Missing lazy asset: ' + path)
           cached = new Uint8Array(await full.arrayBuffer())
           size = cached.byteLength
         }

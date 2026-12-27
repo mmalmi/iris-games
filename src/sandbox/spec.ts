@@ -1,3 +1,5 @@
+import { encryptionMode, nhashDecode, nhashEncode, toHex } from '@hashtree/core'
+
 export const MAX_MEMORY_MIB = 2048
 
 export const sandboxLimits = {
@@ -117,6 +119,13 @@ export function resolveShooterTouchButtons(controls: readonly ControlBinding[]):
   return { secondaryLabel, secondaryAria, secondaryKey, mapsLabel, mapsAria, tabLabel, tabAria }
 }
 
+export type AssetSource = { url: string; size: number }
+export type ParsedAssetSourceUrl = {
+  url: string
+  cid: { hash: Uint8Array; key: Uint8Array }
+  rawCid: string
+}
+
 export type SandboxSpec = {
   engine: 'wasm-v1'
   title: string
@@ -130,6 +139,7 @@ export type SandboxSpec = {
   saveFormat?: string
   assets: string[]
   lazyAssets: string[]
+  assetSources?: Record<string, AssetSource>
   controls: ControlBinding[]
 }
 
@@ -150,8 +160,33 @@ const allowedKeys = new Set([
   'saveFormat',
   'assets',
   'lazyAssets',
+  'assetSources',
   'controls',
 ])
+
+/**
+ * Validate an external content-addressed Hashtree asset reference (`htree://nhash1…`).
+ * Requires a canonical CHK-encrypted object (no paths, server hints, or randomized keys).
+ */
+export function parseAssetSourceUrl(value: unknown): ParsedAssetSourceUrl | undefined {
+  if (typeof value !== 'string' || value.length > 140 || !value.startsWith('htree://nhash1')) {
+    return undefined
+  }
+  const hash = value.slice('htree://'.length)
+  try {
+    const cid = nhashDecode(hash)
+    if (!cid.key || encryptionMode(cid.key)?.startsWith('rnd-') || nhashEncode(cid) !== hash) {
+      return undefined
+    }
+    return {
+      url: value,
+      cid: { hash: cid.hash, key: cid.key },
+      rawCid: `${toHex(cid.hash)}:${toHex(cid.key)}`,
+    }
+  } catch {
+    return undefined
+  }
+}
 
 export function isSandboxAsset(path: string): boolean {
   return path.length <= 256 && assetPattern.test(path)
@@ -249,6 +284,49 @@ export function parseSandbox(json: string): SandboxSpec {
       lazyAssets.push(item)
     }
   }
+  const memoryMiB = memoryLimitMiB(spec.memoryMiB)
+  let assetSources: Record<string, AssetSource> | undefined
+  if (spec.assetSources !== undefined) {
+    if (!spec.assetSources || typeof spec.assetSources !== 'object' || Array.isArray(spec.assetSources)) {
+      throw Error('Invalid assetSources map.')
+    }
+    const eagerSet = new Set(assets)
+    const lazySet = new Set(lazyAssets)
+    const entries = Object.entries(spec.assetSources as Record<string, unknown>).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    )
+    let totalRefBytes = 0
+    const parsedSources: Record<string, AssetSource> = {}
+    for (const [path, rawEntry] of entries) {
+      if (!eagerSet.has(path) && !lazySet.has(path)) {
+        throw Error('Asset source must match a declared asset: ' + path)
+      }
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        throw Error('Invalid asset source entry: ' + path)
+      }
+      const rec = rawEntry as Record<string, unknown>
+      for (const key of Object.keys(rec)) {
+        if (key !== 'url' && key !== 'size') {
+          throw Error('Unsupported field in asset source: ' + key)
+        }
+      }
+      const parsedUrl = parseAssetSourceUrl(rec.url)
+      if (!parsedUrl) {
+        throw Error('Invalid asset source URL: ' + path)
+      }
+      const size = rec.size
+      const limit = sandboxFileLimit(path, memoryMiB, lazySet.has(path))
+      if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 1 || size > limit) {
+        throw Error('Invalid asset source size: ' + path)
+      }
+      totalRefBytes += size
+      if (totalRefBytes > sandboxLimits.total) {
+        throw Error('Game package exceeds size limit.')
+      }
+      parsedSources[path] = { url: parsedUrl.url, size }
+    }
+    if (entries.length > 0) assetSources = parsedSources
+  }
   const controls: ControlBinding[] = []
   if (spec.controls !== undefined) {
     if (!Array.isArray(spec.controls) || spec.controls.length > 256) {
@@ -278,7 +356,7 @@ export function parseSandbox(json: string): SandboxSpec {
     engine: 'wasm-v1',
     title: spec.title.trim(),
     objective: spec.objective.trim(),
-    memoryMiB: memoryLimitMiB(spec.memoryMiB),
+    memoryMiB,
     multiplayer: spec.multiplayer ?? false,
     netMode,
     ...(maxPlayers !== undefined ? { maxPlayers } : {}),
@@ -287,6 +365,7 @@ export function parseSandbox(json: string): SandboxSpec {
     ...(saveFormat !== undefined ? { saveFormat } : {}),
     assets,
     lazyAssets,
+    ...(assetSources ? { assetSources } : {}),
     controls,
   }
 }

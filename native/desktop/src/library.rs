@@ -723,7 +723,7 @@ impl Library {
 
     pub fn import(&mut self, path: &Path) -> Result<Launch> {
         ensure!(!self.busy(), "Already loading");
-        let package = Package::open(path)?;
+        let package = Package::open_for_library(path, &self.root)?;
         package.install(&self.root)?;
         self.home()?;
         Ok(Launch {

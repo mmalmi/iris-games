@@ -1,7 +1,10 @@
 //! Read a pinned Haps package directly or through its outer catalog directory.
 //! Only a hash and byte limit ever reach the host's network reader.
 use crate::{
-    package::{MAX_ASSETS, MAX_LAZY_ASSETS, MAX_TOTAL, Package, file_limit, manifest},
+    package::{
+        MAX_ASSETS, MAX_LAZY_ASSETS, MAX_TOTAL, Package, file_limit, manifest,
+        parse_asset_source_cid,
+    },
     store::Reader,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -11,7 +14,7 @@ use hashtree_core::{
     nhash_encode_full, sha256, tree_walk::child_cid,
 };
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{
     Arc,
@@ -338,12 +341,16 @@ where
     // A guest may consume a 2 MiB block in many 240 KiB reads. Reuse the
     // authenticated tree and adjacent blocks without charging the download
     // budget for every slice. Whole-file loads do not populate this cache.
-    async fn range_block(&self, hash: Hash, limit: usize) -> Result<Vec<u8>> {
+    async fn range_block(&self, hash: Hash, limit: usize, direct: bool) -> Result<Vec<u8>> {
         if let Some((_, data)) = self.ranges.lock().await.iter().find(|(h, _)| *h == hash) {
             ensure!(data.len() <= limit, "Oversized Haps block");
             return Ok(data.clone());
         }
-        let data = self.block(hash, limit).await?;
+        let data = if direct {
+            self.fetch(hash, limit, false).await?
+        } else {
+            self.block(hash, limit).await?
+        };
         let mut recent = self.ranges.lock().await;
         if recent.len() >= 4 {
             recent.pop_front();
@@ -358,6 +365,25 @@ where
         size: usize,
         range: Range<usize>,
     ) -> Result<Vec<u8>> {
+        self.file_inner(raw, size, range, false).await
+    }
+
+    pub(crate) async fn direct_file(
+        &self,
+        raw: &str,
+        size: usize,
+        range: Range<usize>,
+    ) -> Result<Vec<u8>> {
+        self.file_inner(raw, size, range, true).await
+    }
+
+    async fn file_inner(
+        &self,
+        raw: &str,
+        size: usize,
+        range: Range<usize>,
+        direct: bool,
+    ) -> Result<Vec<u8>> {
         ensure!(
             range.start <= range.end && range.end <= size,
             "Invalid Haps range"
@@ -369,7 +395,9 @@ where
         let partial = range != (0..size);
         let read = |hash, limit| async move {
             if partial {
-                self.range_block(hash, limit).await
+                self.range_block(hash, limit, direct).await
+            } else if direct {
+                self.fetch(hash, limit, false).await
             } else {
                 self.block(hash, limit).await
             }
@@ -386,34 +414,88 @@ where
         Ok(data.get(range).context("Invalid Haps range")?.to_vec())
     }
 
-    async fn package(
+    pub(crate) async fn package(
         &self,
         nhash: &str,
         payload: Option<&str>,
         author: Option<String>,
     ) -> Result<Package> {
         let mut file_entries = entries(&self.object(&pin(nhash)?, JSON).await?)?;
+        let mut total_size: u64 = file_entries.values().map(|(_, s)| *s as u64).sum();
         let (id, size) = file_entries
             .remove("game.json")
             .context("Missing game.json")?;
         let json = self.file(&id, size, 0..size).await?;
         let spec = manifest(&json)?;
         let mut deferred = BTreeMap::new();
+        let mut external = BTreeSet::new();
         for path in &spec.lazy_assets {
-            let entry = file_entries.remove(path).context("Missing lazy asset")?;
-            ensure!(entry.1 <= spec.asset_limit(path, true), "Oversized lazy asset");
-            deferred.insert(path.clone(), entry);
+            if let Some(entry) = file_entries.remove(path) {
+                ensure!(
+                    entry.1 <= spec.asset_limit(path, true),
+                    "Oversized lazy asset"
+                );
+                if let Some(src) = spec.asset_sources.get(path) {
+                    ensure!(
+                        entry.1 == src.size
+                            && parse_asset_source_cid(&src.url)?.to_string() == entry.0,
+                        "Packaged asset differs from assetSources"
+                    );
+                }
+                deferred.insert(path.clone(), entry);
+            } else if let Some(src) = spec.asset_sources.get(path) {
+                let cid_str = parse_asset_source_cid(&src.url)?.to_string();
+                ensure!(
+                    src.size <= spec.asset_limit(path, true),
+                    "Oversized lazy asset"
+                );
+                total_size = total_size
+                    .checked_add(src.size as u64)
+                    .context("Game package exceeds size limit")?;
+                ensure!(total_size <= MAX_TOTAL, "Game package exceeds size limit");
+                deferred.insert(path.clone(), (cid_str, src.size));
+                external.insert(path.clone());
+            } else {
+                bail!("Missing lazy asset");
+            }
+        }
+        let mut eager_tasks: Vec<(String, String, usize, bool)> = Vec::new();
+        let (wasm_id, wasm_size) = file_entries
+            .remove("game.wasm")
+            .context("Missing game.wasm")?;
+        eager_tasks.push(("game.wasm".into(), wasm_id, wasm_size, false));
+        for path in &spec.assets {
+            if let Some((cid_str, len)) = file_entries.remove(path) {
+                ensure!(len <= spec.asset_limit(path, false), "Oversized game asset");
+                if let Some(src) = spec.asset_sources.get(path) {
+                    ensure!(
+                        len == src.size && parse_asset_source_cid(&src.url)?.to_string() == cid_str,
+                        "Packaged asset differs from assetSources"
+                    );
+                }
+                eager_tasks.push((path.clone(), cid_str, len, false));
+            } else if let Some(src) = spec.asset_sources.get(path) {
+                let cid_str = parse_asset_source_cid(&src.url)?.to_string();
+                ensure!(
+                    src.size <= spec.asset_limit(path, false),
+                    "Oversized game asset"
+                );
+                total_size = total_size
+                    .checked_add(src.size as u64)
+                    .context("Game package exceeds size limit")?;
+                ensure!(total_size <= MAX_TOTAL, "Game package exceeds size limit");
+                eager_tasks.push((path.clone(), cid_str, src.size, true));
+            } else {
+                bail!("Game files differ from the manifest");
+            }
         }
         ensure!(
-            file_entries.len() == spec.assets.len() + 1
-                && spec.assets.iter().all(|p| file_entries
-                    .get(p)
-                    .is_some_and(|(_, len)| *len <= spec.asset_limit(p, false))),
+            file_entries.is_empty(),
             "Game files differ from the manifest"
         );
-        let results = stream::iter(file_entries)
-            .map(|(name, (id, size))| async move {
-                let data = self.file(&id, size, 0..size).await?;
+        let results = stream::iter(eager_tasks)
+            .map(|(name, id, size, direct)| async move {
+                let data = self.file_inner(&id, size, 0..size, direct).await?;
                 Ok::<_, anyhow::Error>((name, data))
             })
             .buffer_unordered(4)
@@ -424,7 +506,7 @@ where
             let (name, data) = item?;
             files.insert(name, data);
         }
-        Package::from_haps(files, deferred, payload.map(String::from), author)
+        Package::from_haps_with_external(files, deferred, external, payload.map(String::from), author)
     }
 }
 
@@ -663,6 +745,99 @@ pub(crate) mod tests {
         let loaded = catalog.package(&nhash, Some(&payload), None).await?;
         assert_eq!(loaded.assets()?.0[0].1, pak);
         assert_eq!(loaded.source(), vec![1; 10]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_asset_sources_load_outside_catalog_and_reject_mismatches() -> Result<()> {
+        let storage = Arc::new(MemoryStore::new());
+        let tree = HashTree::new(HashTreeConfig::new(storage.clone()).with_chunk_size(CHUNK));
+        let eager_pak = vec![5u8; 1024];
+        let mut lazy_pak = vec![3u8; CHUNK];
+        lazy_pak.extend(vec![9u8; 512]);
+        let (eager_cid, _) = tree.put_file(&eager_pak).await?;
+        let (lazy_cid, _) = tree.put_file(&lazy_pak).await?;
+        let eager_url = format!(
+            "htree://{}",
+            nhash_encode_full(&NHashData {
+                hash: eager_cid.hash,
+                decrypt_key: eager_cid.key,
+            })?
+        );
+        let lazy_url = format!(
+            "htree://{}",
+            nhash_encode_full(&NHashData {
+                hash: lazy_cid.hash,
+                decrypt_key: lazy_cid.key,
+            })?
+        );
+
+        let game_json = serde_json::to_vec(&json!({
+            "engine": "wasm-v1",
+            "title": "External",
+            "objective": "Load from Hashtree",
+            "assets": ["assets/core.pak"],
+            "lazyAssets": ["assets/chapter.pak"],
+            "assetSources": {
+                "assets/core.pak": { "url": eager_url, "size": eager_pak.len() },
+                "assets/chapter.pak": { "url": lazy_url, "size": lazy_pak.len() }
+            }
+        }))?;
+        let wasm = crate::runtime::tests::guest("", "", "");
+        let catalog_store = Arc::new(MemoryStore::new());
+        let catalog_tree = HashTree::new(HashTreeConfig::new(catalog_store.clone()).with_chunk_size(CHUNK));
+        let mut manifest_files = vec![];
+        for (path, data) in [("game.json", game_json.as_slice()), ("game.wasm", wasm.as_slice())] {
+            let (cid, size) = catalog_tree.put_file(data).await?;
+            manifest_files.push(json!({"path": path, "size": size, "executable": false, "cid": cid.to_string()}));
+        }
+        let manifest_bytes = serde_json::to_vec(&json!({"schema": "haps.files.v1", "files": manifest_files}))?;
+        let (manifest_cid, _) = catalog_tree.put_file(&manifest_bytes).await?;
+        let nhash = manifest_hash(&manifest_cid.to_string())?;
+        let payload = wrap_public_catalog(&catalog_store).await?;
+
+        // Merge blocks into a single backing store, while outer catalog payload ONLY indexes game.json + game.wasm.
+        for hash in catalog_store.keys() {
+            let bytes = catalog_store.get(&hash).await?.unwrap();
+            storage.put(hash, bytes).await?;
+        }
+        let catalog = Catalog::new(
+            |hash, _limit| {
+                let store = storage.clone();
+                async move { store.get(&hash).await?.context("missing block") }
+            },
+            Some(&payload),
+        )?;
+        let pkg = catalog.package(&nhash, Some(&payload), None).await?;
+        assert_eq!(pkg.assets()?.0[0].1, eager_pak);
+        let slice = catalog
+            .direct_file(&lazy_cid.to_string(), lazy_pak.len(), CHUNK - 2..CHUNK + 2)
+            .await?;
+        assert_eq!(slice, [3, 3, 9, 9]);
+
+        // Reject packaged file whose CID differs from assetSources.
+        let (wrong_cid, wrong_size) = catalog_tree.put_file(&vec![8u8; eager_pak.len()]).await?;
+        let mut bad_files = manifest_files;
+        bad_files.push(json!({"path": "assets/core.pak", "size": wrong_size, "executable": false, "cid": wrong_cid.to_string()}));
+        let bad_manifest = serde_json::to_vec(&json!({"schema": "haps.files.v1", "files": bad_files}))?;
+        let (bad_cid, _) = catalog_tree.put_file(&bad_manifest).await?;
+        let bad_nhash = manifest_hash(&bad_cid.to_string())?;
+        for hash in catalog_store.keys() {
+            let bytes = catalog_store.get(&hash).await?.unwrap();
+            storage.put(hash, bytes).await?;
+        }
+        assert!(
+            Catalog::new(
+                |hash, _limit| {
+                    let store = storage.clone();
+                    async move { store.get(&hash).await?.context("missing block") }
+                },
+                None,
+            )?
+            .package(&bad_nhash, None, None)
+            .await
+            .is_err()
+        );
         Ok(())
     }
 
