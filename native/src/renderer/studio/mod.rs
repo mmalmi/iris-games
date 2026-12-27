@@ -17,6 +17,7 @@ use crate::runtime::lighting::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::{self as gpu};
 
 const MAX_PIPELINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -426,21 +427,29 @@ pub(super) struct Studio {
 }
 
 impl Studio {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &gpu::Device,
         queue: &gpu::Queue,
+        device_lost: &AtomicBool,
         adapter_info: &gpu::AdapterInfo,
         cache_dir: Option<&Path>,
         hdr_rgb: gpu::TextureFormat,
         output: gpu::TextureFormat,
         shaders: GameShaders,
     ) -> Option<Self> {
-        if device.limits().max_storage_buffers_per_shader_stage < 2 {
+        if device.limits().max_storage_buffers_per_shader_stage < 2
+            || device_lost.load(Ordering::Acquire)
+        {
             return None;
         }
         // Naga's GLSL backend does not support WGSL `textureLoad` on depth textures,
         // which panics inside wgpu if attempted on OpenGL/GLES fallback adapters.
         if adapter_info.backend == gpu::Backend::Gl && shaders.temporal {
+            return None;
+        }
+        let skip_path = studio_skip_path(cache_dir, adapter_info, &shaders);
+        if skip_path.as_ref().is_some_and(|p| p.is_file()) {
             return None;
         }
         let uniform_bytes = if shaders.uniform_bytes >= 16
@@ -454,10 +463,13 @@ impl Studio {
         if 80 + uniform_bytes > device.limits().max_uniform_buffer_binding_size as usize {
             return None;
         }
+        device.push_error_scope(gpu::ErrorFilter::Internal);
+        device.push_error_scope(gpu::ErrorFilter::OutOfMemory);
         device.push_error_scope(gpu::ErrorFilter::Validation);
         let result = Self::build(
             device,
             queue,
+            device_lost,
             adapter_info,
             cache_dir,
             hdr_rgb,
@@ -465,25 +477,38 @@ impl Studio {
             shaders,
             uniform_bytes,
         );
-        let err = pollster::block_on(device.pop_error_scope());
-        if let Some(e) = err {
-            eprintln!("Native iris.gpu.v1 shader validation failed: {e}");
+        let val_err = pollster::block_on(device.pop_error_scope());
+        let oom_err = pollster::block_on(device.pop_error_scope());
+        let int_err = pollster::block_on(device.pop_error_scope());
+        if let Some(e) = val_err.or(oom_err).or(int_err) {
+            eprintln!("Native iris.gpu.v1 shader setup failed: {e}");
+            if let Some(path) = skip_path {
+                let _ = persist_pipeline_cache(&path, b"1");
+            }
             return None;
         }
-        Some(result)
+        if device_lost.load(Ordering::Acquire) {
+            eprintln!("Native iris.gpu.v1 shader setup lost the GPU device; falling back");
+            if let Some(path) = skip_path {
+                let _ = persist_pipeline_cache(&path, b"1");
+            }
+            return None;
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build(
         device: &gpu::Device,
         queue: &gpu::Queue,
+        device_lost: &AtomicBool,
         adapter_info: &gpu::AdapterInfo,
         cache_dir: Option<&Path>,
         hdr_rgb: gpu::TextureFormat,
         output: gpu::TextureFormat,
         shaders: GameShaders,
         uniform_bytes: usize,
-    ) -> Self {
+    ) -> Option<Self> {
         let smooth = device.create_sampler(&gpu::SamplerDescriptor {
             mag_filter: gpu::FilterMode::Linear,
             min_filter: gpu::FilterMode::Linear,
@@ -570,9 +595,16 @@ impl Studio {
 
         let (pipeline_cache, cache_path, initial_cache_len) =
             open_pipeline_cache(device, adapter_info, cache_dir);
-        let pipes =
-            StudioPipelines::build(device, hdr_rgb, output, &shaders, pipeline_cache.as_ref());
+        let pipes = StudioPipelines::build(
+            device,
+            device_lost,
+            hdr_rgb,
+            output,
+            &shaders,
+            pipeline_cache.as_ref(),
+        )?;
         if let (Some(cache), Some(path)) = (pipeline_cache, cache_path)
+            && !device_lost.load(Ordering::Acquire)
             && let Some(data) = cache.get_data()
             && !data.is_empty()
             && data.len() as u64 <= MAX_PIPELINE_CACHE_BYTES
@@ -608,7 +640,7 @@ impl Studio {
             });
 
         let lights_cap = if shaders.lights { lights_bytes } else { 0 };
-        Self {
+        Some(Self {
             shaders,
             uniform_bytes,
             lights_bytes,
@@ -661,7 +693,7 @@ impl Studio {
             cutout_list: Vec::new(),
             spot_list: Vec::new(),
             lamp_list: Vec::new(),
-        }
+        })
     }
 
     pub fn invalidate_materials(&mut self) {
@@ -1803,6 +1835,55 @@ fn persist_pipeline_cache(path: &Path, data: &[u8]) -> std::io::Result<()> {
             .set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     tmp.write_all(data)?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        let mut temp_path = tmp.into_temp_path();
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        for attempt in 0..6 {
+            match temp_path.persist(path) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < 5
+                        && matches!(
+                            err.error.raw_os_error(),
+                            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                        ) =>
+                {
+                    temp_path = err.path;
+                    std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1)));
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        let temp_path = tmp.into_temp_path();
+        temp_path.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+fn studio_skip_path(
+    cache_dir: Option<&Path>,
+    adapter_info: &gpu::AdapterInfo,
+    shaders: &GameShaders,
+) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let dir = cache_dir?;
+    let mut h = Sha256::new();
+    h.update(b"iris-studio-skip-v1");
+    h.update(adapter_info.name.as_bytes());
+    h.update(adapter_info.vendor.to_le_bytes());
+    h.update(adapter_info.device.to_le_bytes());
+    h.update(adapter_info.driver.as_bytes());
+    h.update(adapter_info.driver_info.as_bytes());
+    h.update((shaders.world.len() as u64).to_le_bytes());
+    h.update(shaders.world.as_bytes());
+    h.update((shaders.lens.len() as u64).to_le_bytes());
+    h.update(shaders.lens.as_bytes());
+    let key = hex::encode(&h.finalize()[..16]);
+    Some(dir.join(format!("studio-skip-{key}.flag")))
 }

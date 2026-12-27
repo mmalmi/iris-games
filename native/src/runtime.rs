@@ -873,8 +873,67 @@ fn boost_sim_thread_qos() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn boost_sim_thread_qos() {
+    use std::ffi::c_void;
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    const THREAD_POWER_THROTTLING: u32 = 3;
+    const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+    #[repr(C)]
+    struct ThreadPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+        fn SetThreadInformation(
+            h_thread: *mut c_void,
+            thread_information_class: u32,
+            thread_information: *const c_void,
+            thread_information_size: u32,
+        ) -> i32;
+    }
+
+    // Keep the simulation thread off Windows 11 EcoQoS throttling and prioritized
+    // above background OS work, matching macOS User-Interactive QoS.
+    unsafe {
+        let thread = GetCurrentThread();
+        let _ = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+        let state = ThreadPowerThrottlingState {
+            version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: 0,
+        };
+        let _ = SetThreadInformation(
+            thread,
+            THREAD_POWER_THROTTLING,
+            (&raw const state).cast(),
+            std::mem::size_of::<ThreadPowerThrottlingState>() as u32,
+        );
+    }
+}
+
+#[cfg(target_os = "android")]
+fn boost_sim_thread_qos() {
+    // Mirror Android THREAD_PRIORITY_DISPLAY (-4) so EAS schedules iris-sim
+    // on mid/prime cores instead of background efficiency cores.
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    const PRIO_PROCESS: i32 = 0;
+    unsafe {
+        let _ = setpriority(PRIO_PROCESS, 0, -4);
+    }
+}
+
 fn sim_loop(mut core: Core, channel: Arc<WorkerChannel>) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]
     boost_sim_thread_qos();
     loop {
         let cmd = {

@@ -367,7 +367,7 @@ public final class Library extends Activity {
     private void content(boolean browse, JSONObject data) throws Exception {
         if (data.has("id")) {
             cachedLibrary = null;
-            if (historyIndex >= 0 && historyIndex < history.size()) {
+            if (historyIndex >= 0 && historyIndex < history.size() && history.get(historyIndex).browse) {
                 renderEntry(history.get(historyIndex));
             } else {
                 loadLibrary();

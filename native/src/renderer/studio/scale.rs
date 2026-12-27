@@ -37,7 +37,7 @@ pub(super) struct RenderScale {
 impl RenderScale {
     pub fn for_adapter(device_type: wgpu::DeviceType) -> Self {
         if cfg!(target_os = "android") {
-            Self::with_floors(900_000.0, 900_000.0, 360_000.0, 360_000.0)
+            Self::with_floors(900_000.0, 1_440_000.0, 360_000.0, 360_000.0)
         } else if matches!(device_type, wgpu::DeviceType::Cpu) {
             Self::with_floors(
                 (640 * 360) as f64,

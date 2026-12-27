@@ -15,7 +15,13 @@ use crate::frame::{Frame, Hud, Mesh};
 use crate::net::roster::{Avatar, PlayerRow, SIDE};
 use crate::runtime::lighting::GameShaders;
 use anyhow::{Context, Result, ensure};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use wgpu::{self as gpu, util::DeviceExt};
 
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth24Plus;
@@ -36,6 +42,8 @@ const TRANSLUCENT: u32 = 1;
 
 pub struct Renderer {
     surface: gpu::Surface<'static>,
+    adapter: gpu::Adapter,
+    font: Vec<u8>,
     config: gpu::SurfaceConfiguration,
     present_modes: Vec<gpu::PresentMode>,
     configured: bool,
@@ -83,6 +91,8 @@ impl Renderer {
             configured: false,
             depth: None,
             gpu: Graphics::new(&adapter, config.format, font)?,
+            adapter,
+            font: font.to_vec(),
             config,
         })
     }
@@ -108,6 +118,19 @@ impl Renderer {
 
     pub fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
         self.gpu.set_shaders(shaders);
+        // Some mobile/Vulkan drivers (e.g. PowerVR) fail complex Studio pipeline
+        // creation with VK_ERROR_UNKNOWN, which causes wgpu to lose the shared Device.
+        // Rebuild a clean standard-renderer Graphics handle instead of aborting.
+        if self.gpu.device_lost.load(Ordering::Acquire) {
+            let cache_dir = self.gpu.cache_dir.clone();
+            if let Ok(mut fresh) = Graphics::new(&self.adapter, self.config.format, &self.font) {
+                fresh.cache_dir = cache_dir;
+                fresh.studio_enabled = false;
+                self.gpu = fresh;
+                self.configured = false;
+                self.depth = None;
+            }
+        }
     }
 
     pub fn set_cache_dir(&mut self, dir: PathBuf) {
@@ -312,6 +335,7 @@ impl Geometry {
 struct Graphics {
     device: gpu::Device,
     queue: gpu::Queue,
+    device_lost: Arc<AtomicBool>,
     adapter_info: gpu::AdapterInfo,
     cache_dir: Option<PathBuf>,
     flat: Pipelines,
@@ -368,6 +392,11 @@ impl Graphics {
             required_limits,
             ..Default::default()
         }))?;
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = device_lost.clone();
+        device.set_device_lost_callback(move |_reason, _msg| {
+            lost_flag.store(true, Ordering::Release);
+        });
         let hdr_rgb = if device
             .features()
             .contains(Features::RG11B10UFLOAT_RENDERABLE)
@@ -453,6 +482,7 @@ impl Graphics {
         Ok(Self {
             device,
             queue,
+            device_lost,
             adapter_info,
             cache_dir: None,
             flat,
@@ -489,6 +519,7 @@ impl Graphics {
             Studio::new(
                 &self.device,
                 &self.queue,
+                &self.device_lost,
                 &self.adapter_info,
                 self.cache_dir.as_deref(),
                 self.hdr_rgb,

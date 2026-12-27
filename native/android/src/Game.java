@@ -738,6 +738,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     }
     private void gameLoop(Surface surface) {
         long handle = 0;
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
         try (Sound sound = new Sound()) {
             handle = Native.open(surface,getFilesDir().getAbsolutePath(),id,mode);
             if (mode.isEmpty()) {
@@ -768,9 +769,14 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 String command;
                 String chatToSend;
                 synchronized (clock) {
+                    boolean waitedPaused = paused;
                     while (running && hostCommand == null && pendingChatText == null
-                            && (pending == 0 || paused || width < 1 || height < 1)) clock.wait();
+                            && (pending == 0 || paused || width < 1 || height < 1)) {
+                        if (paused) waitedPaused = true;
+                        clock.wait();
+                    }
                     if (!running) break;
+                    if (waitedPaused) previous = 0;
                     command = hostCommand;
                     hostCommand = null;
                     chatToSend = pendingChatText;

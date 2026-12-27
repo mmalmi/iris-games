@@ -950,6 +950,7 @@ fn main() -> Result<()> {
         lib.settings.prefs.auto_install_updates,
     );
     let mut redraw = true;
+    let mut next_frame: Option<Instant> = None;
     let mut smoke_frames = 0;
     let mut smoke_time = Duration::ZERO;
     let mut smoke_step_time = Duration::ZERO;
@@ -2006,20 +2007,34 @@ fn main() -> Result<()> {
                 }
                 if (focused && visible) || smoke {
                     if waiting {
+                        next_frame = None;
                         std::thread::sleep(
                             Duration::from_micros(80_000).saturating_sub(start.elapsed()),
                         );
                     } else if smoke || !renderer.is_vsync_blocking() {
                         // In normal gameplay with blocking Fifo vsync, let hardware vblank
                         // pace frames cleanly without double-sleeping or capping >60 Hz displays.
-                        // Keep 60 Hz pacing for non-blocking surfaces and hidden --smoke tests.
-                        std::thread::sleep(
-                            Duration::from_micros(16_667).saturating_sub(start.elapsed()),
-                        );
+                        // Keep deadline-tracked 60 Hz pacing for non-blocking surfaces and --smoke
+                        // so sub-millisecond timer overshoot does not drift below 60 fps.
+                        const FRAME_60HZ: Duration = Duration::from_nanos(16_666_667);
+                        let now = Instant::now();
+                        let target = match next_frame {
+                            Some(prev) if now <= prev + FRAME_60HZ => prev,
+                            _ => start + FRAME_60HZ,
+                        };
+                        if let Some(rem) = target.checked_duration_since(now) {
+                            std::thread::sleep(rem);
+                        }
+                        next_frame = Some(target + FRAME_60HZ);
                     } else if start.elapsed() < Duration::from_micros(2_000) {
+                        next_frame = None;
                         // Guard against virtual/software drivers whose Fifo never blocks.
                         std::thread::sleep(Duration::from_micros(4_000) - start.elapsed());
+                    } else {
+                        next_frame = None;
                     }
+                } else {
+                    next_frame = None;
                 }
             }
         } else {

@@ -1,6 +1,7 @@
 //! Pipeline builders, bind-group layouts, and render-target pyramids for native Studio.
 use super::super::DEPTH;
 use crate::runtime::lighting::GameShaders;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu as gpu;
 
 pub(super) const HDR: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
@@ -215,11 +216,12 @@ fn buffer_entry(
 impl StudioPipelines {
     pub fn build(
         device: &gpu::Device,
+        device_lost: &AtomicBool,
         hdr_rgb: gpu::TextureFormat,
         output: gpu::TextureFormat,
         shaders: &GameShaders,
         pipeline_cache: Option<&gpu::PipelineCache>,
-    ) -> Self {
+    ) -> Option<Self> {
         let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("iris.gpu.v1 world"),
             source: gpu::ShaderSource::Wgsl(shaders.world.as_str().into()),
@@ -536,26 +538,28 @@ impl StudioPipelines {
                 })
             };
 
-        // Compile all Studio pipelines in parallel (longest fragment shaders first) across
+        // Probe `solid` first: populates the Vulkan PipelineCache for `fragment` before
+        // `skinSolid` runs, and fails fast (~3 s instead of ~25 s) on mobile drivers
+        // (e.g. PowerVR) that reject monolithic world shaders with VK_ERROR_UNKNOWN.
+        let solid = make_world(
+            "solid",
+            &world_layout,
+            "vertex",
+            &STATIC_VBUF,
+            Some("fragment"),
+            solid_targets,
+            depth_state(true, 0, 0.0),
+        );
+        if device_lost.load(Ordering::Acquire) {
+            return None;
+        }
+
+        // Compile remaining Studio pipelines in parallel (longest fragment shaders first) across
         // CPU cores so cold Vulkan/Metal/DX12 shader compilation doesn't stall on one core.
         const N_SLOTS: usize = 25;
         type Job<'a> = (usize, Box<dyn FnOnce() -> gpu::RenderPipeline + Send + 'a>);
         let mut jobs: Vec<Job<'_>> = Vec::with_capacity(N_SLOTS);
         // Heavy world fragment shaders first (LPT scheduling).
-        jobs.push((
-            4,
-            Box::new(|| {
-                make_world(
-                    "solid",
-                    &world_layout,
-                    "vertex",
-                    &STATIC_VBUF,
-                    Some("fragment"),
-                    solid_targets,
-                    depth_state(true, 0, 0.0),
-                )
-            }),
-        ));
         if skin_layouts.is_some() {
             jobs.push((
                 15,
@@ -863,6 +867,9 @@ impl StudioPipelines {
             std::sync::Mutex::new((0..N_SLOTS).map(|_| None).collect());
         if workers <= 1 {
             while let Some((slot, job)) = queue.lock().unwrap().pop_front() {
+                if device_lost.load(Ordering::Acquire) {
+                    break;
+                }
                 let pipe = job();
                 results.lock().unwrap()[slot] = Some(pipe);
             }
@@ -871,6 +878,9 @@ impl StudioPipelines {
                 for _ in 0..workers {
                     s.spawn(|| {
                         loop {
+                            if device_lost.load(Ordering::Acquire) {
+                                break;
+                            }
                             let next = queue.lock().unwrap().pop_front();
                             let Some((slot, job)) = next else { break };
                             let pipe = job();
@@ -880,10 +890,13 @@ impl StudioPipelines {
                 }
             });
         }
+        if device_lost.load(Ordering::Acquire) {
+            return None;
+        }
         let mut slots = results.into_inner().unwrap();
         let mut take = |idx: usize| slots[idx].take();
 
-        Self {
+        Some(Self {
             material_layout,
             shadow_scene_layout,
             skin_shadow_scene_layout,
@@ -891,17 +904,17 @@ impl StudioPipelines {
             gi_layout,
             resolve_layout,
             lens_layout,
-            depth: take(0).unwrap(),
+            depth: take(0)?,
             spot: take(1),
             lamp_depth: take(2),
             cutout: take(3),
-            solid: take(4).unwrap(),
+            solid,
             solid_cutout: take(5),
             field: take(6),
             mirror_solid: take(7),
-            sky_pipe: take(8).unwrap(),
+            sky_pipe: take(8)?,
             mirror_sky_pipe: take(9),
-            mist: take(10).unwrap(),
+            mist: take(10)?,
             skin_depth: take(11),
             skin_spot: take(12),
             skin_lamp_depth: take(13),
@@ -910,12 +923,12 @@ impl StudioPipelines {
             skin_solid_cutout: take(16),
             skin_mirror: take(17),
             skin_mist: take(18),
-            copy_light: take(19).unwrap(),
-            tent_light: take(20).unwrap(),
-            bright: take(21).unwrap(),
+            copy_light: take(19)?,
+            tent_light: take(20)?,
+            bright: take(21)?,
             gi_pipe: take(22),
             resolve: take(23),
-            lens: take(24).unwrap(),
-        }
+            lens: take(24)?,
+        })
     }
 }

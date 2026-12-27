@@ -88,7 +88,7 @@ fn library(root: &Path) -> Result<Value> {
         // Listing never loads the WASM or textures. Full content is checked at launch.
         let mut bytes = vec![];
         if let Ok(file) = std::fs::File::open(entry.path().join("game.json"))
-            && file.take(4097).read_to_end(&mut bytes).is_ok()
+            && file.take((MAX_MANIFEST + 1) as u64).read_to_end(&mut bytes).is_ok()
             && let Ok(info) = manifest(&bytes)
         {
             games.push(json!({"id": id, "title": info.title, "manifest": info,"link":game_link(root, &id)}));

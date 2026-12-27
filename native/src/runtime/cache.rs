@@ -115,8 +115,12 @@ fn try_load_cached(engine: &Engine, cwasm_path: &Path, sha_path: &Path) -> Optio
     // both the filename key and Wasmtime's own header validation.
     match unsafe { Module::deserialize(engine, &bytes) } {
         Ok(module) => {
-            // Bump sidecar mtime lightly on cache hit for LRU ordering.
-            let _ = fs::write(sha_path, actual);
+            // Bump sidecar mtime without truncating or rewriting the digest file
+            // (avoids concurrent reader races and Windows AV re-scans on cache hit).
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .open(sha_path)
+                .and_then(|f| f.set_modified(SystemTime::now()));
             Some(module)
         }
         Err(_) => {
@@ -137,8 +141,37 @@ fn write_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
             .set_permissions(fs::Permissions::from_mode(0o600));
     }
     tmp.write_all(bytes)?;
-    tmp.persist(dest).map_err(|e| e.error)?;
-    Ok(())
+    // Close our file handle before renaming (required on Windows to avoid
+    // self-sharing conflicts and transient AV/reader locks during MoveFileExW).
+    #[cfg(windows)]
+    {
+        let mut temp_path = tmp.into_temp_path();
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        for attempt in 0..6 {
+            match temp_path.persist(dest) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < 5
+                        && matches!(
+                            err.error.raw_os_error(),
+                            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                        ) =>
+                {
+                    temp_path = err.path;
+                    std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1)));
+                }
+                Err(err) => return Err(err.error.into()),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        let temp_path = tmp.into_temp_path();
+        temp_path.persist(dest).map_err(|e| e.error)?;
+        Ok(())
+    }
 }
 
 pub(crate) fn store_module(dir: &Path, key: &str, module: &Module) -> Result<()> {

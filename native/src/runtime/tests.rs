@@ -606,3 +606,32 @@ fn cwasm_disk_cache_hits_and_rebuilds_on_corruption() -> Result<()> {
     assert_eq!(rt.step(&[0; 128], 16.0, |_| vec![])?.flags, 1);
     Ok(())
 }
+
+#[test]
+fn cwasm_disk_cache_handles_concurrent_access() -> Result<()> {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir()?;
+    let wasm = Arc::new(guest("", "", ""));
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let dir_path = dir.path().to_path_buf();
+        let wasm = wasm.clone();
+        let b = barrier.clone();
+        handles.push(thread::spawn(move || -> Result<()> {
+            let engine = build_engine()?;
+            b.wait();
+            for _ in 0..10 {
+                let (_m, _hit) = cache::load_or_compile_sync(&engine, &wasm, 128, &dir_path)?;
+            }
+            Ok(())
+        }));
+    }
+    for h in handles {
+        h.join().unwrap()?;
+    }
+    let engine = build_engine()?;
+    let (_m, hit) = cache::load_or_compile_sync(&engine, &wasm, 128, dir.path())?;
+    assert!(hit);
+    Ok(())
+}
