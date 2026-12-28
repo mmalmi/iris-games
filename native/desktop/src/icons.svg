@@ -1,0 +1,55 @@
+<!-- Original desktop symbols. Keep in Icon order, 20 units per cell.
+     rsvg-convert -w 320 -h 384 icons.svg -o icons.png -->
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="120" viewBox="0 0 100 120" fill="white" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 4Q5 1.8 7 3L17 9Q18.6 10 17 11L7 17Q5 18.2 5 16Z"/>
+  <g transform="translate(20)">
+    <path d="M3 6H17L18 16Q18 18 16 18H4Q2 18 2 16Z"/>
+    <path d="M6.5 6V5.5a3.5 3.5 0 0 1 7 0V6" fill="none" stroke="white" stroke-width="2"/>
+  </g>
+  <g transform="translate(40)">
+    <rect x="1.5" y="8" width="17" height="10" rx="2.4"/>
+    <rect x="3" y="4.6" width="14" height="2" rx="1"/>
+    <rect x="5" y="1.5" width="10" height="1.8" rx=".9"/>
+  </g>
+  <g transform="translate(60)">
+    <circle cx="7" cy="6.5" r="3.6"/><circle cx="14.8" cy="7" r="2.9"/>
+    <path d="M.4 15.7C.4 9 13.6 9 13.6 15.7Q13.6 17 12 17H2Q.4 17 .4 15.7M13 11Q19.6 10.6 19.6 15Q19.6 16 18.5 16H15Q15 13 13 11"/>
+  </g>
+  <g transform="translate(80)" fill="none" stroke="white" stroke-width="2.3">
+    <circle cx="8.3" cy="8.3" r="5.9"/><path d="M12.6 12.6 18 18"/>
+  </g>
+  <g transform="translate(0 20)" fill="none" stroke="white" stroke-width="2.2">
+    <path d="M1 10H5L8 2.8 11.6 17 15 8 16 10H19"/>
+    <path d="M23 10H37M30 3V17"/>
+  </g>
+  <g transform="translate(40 20)">
+    <circle cx="10" cy="6" r="4.2"/><path d="M2 16.7C2 8.8 18 8.8 18 16.7Q18 18 16 18H4Q2 18 2 16.7"/>
+  </g>
+  <path transform="translate(60 20)" d="M4 3H16Q19 3 19 6V12Q19 15 16 15H9L4 18.5V15Q1 15 1 12V6Q1 3 4 3"/>
+  <path transform="translate(80 20)" fill-rule="evenodd" d="M16.64 7.80 19.33 8.21 19.33 11.79 16.64 12.20 16.26 13.14 17.87 15.33 15.33 17.87 13.14 16.26 12.20 16.64 11.79 19.33 8.21 19.33 7.80 16.64 6.86 16.26 4.67 17.87 2.13 15.33 3.74 13.14 3.36 12.20 0.67 11.79 0.67 8.21 3.36 7.80 3.74 6.86 2.13 4.67 4.67 2.13 6.86 3.74 7.80 3.36 8.21 0.67 11.79 0.67 12.20 3.36 13.14 3.74 15.33 2.13 17.87 4.67 16.26 6.86ZM10 6.4a3.6 3.6 0 1 0 .01 0Z"/>
+  <g transform="translate(0 40)" fill="none" stroke="white" stroke-width="2.2">
+    <path d="M17 8A7 7 0 1 0 16.5 13M17 3V8H12"/>
+    <circle cx="30" cy="10" r="8"/><path stroke-width="1.6" d="M22 10H38M30 2C25 4 25 16 30 18 35 16 35 4 30 2"/>
+  </g>
+  <path transform="translate(40 40)" d="M10 1 13 7 19 8 14.5 12.4 15.6 18.5 10 15.5 4.4 18.5 5.5 12.4 1 8 7 7Z"/>
+  <g fill="none" stroke="white" stroke-width="2.5">
+    <path d="M63 50 68 55 77 44"/>
+    <path d="M88 51 92 47M86 49 83 52A3.6 3.6 0 0 0 88 57L91 54M89 46 92 43A3.6 3.6 0 0 1 97 48L94 51"/>
+  </g>
+  <path transform="translate(0 60)" fill-rule="evenodd" d="M4 4H16Q19 4 19 7V14Q19 17 16 17H4Q1 17 1 14V7Q1 4 4 4M4 7h2v2H4ZM9 7h2v2H9ZM14 7h2v2H14ZM5 12H15V14H5Z"/>
+  <g fill="none" stroke="white" stroke-width="2.4">
+    <path d="M30 63H23V77H30M28 70H38M34 66 38 70 34 74"/>
+    <path d="M53 63 46 70 53 77M67 63 74 70 67 77M85 65 95 75M85 75 95 65"/>
+    <path d="M3 93 10 86 17 93"/>
+    <path d="M33 87Q36 90 33 93M36 84Q41 90 36 96M54 87 59 93M59 87 54 93" stroke-width="1.9"/>
+  </g>
+  <path d="M21 87H25L31 82V98L25 93H21ZM41 87H45L51 82V98L45 93H41Z"/>
+  <circle cx="70" cy="90" r="5"/>
+  <path d="M90 80Q91 89 100 90 91 91 90 100 89 91 80 90 89 89 90 80"/>
+  <!-- Top-left corners. Sample the inner 15 units with padding for filtering. -->
+  <g transform="translate(2.5 102.5)">
+    <path d="M0 17V15A15 15 0 0 1 15 0H17V17Z"/>
+    <path d="M20 0H35A15 15 0 0 0 20 15Z"/>
+    <path d="M40 17V15A15 15 0 0 1 55 0H57V1H55A14 14 0 0 0 41 15V17Z"/>
+  </g>
+</svg>

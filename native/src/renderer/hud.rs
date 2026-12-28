@@ -214,8 +214,14 @@ impl Atlas {
                     uv,
                     color,
                 } => {
-                    // Like Canvas drawImage, sprite tint uses the alpha channel only.
-                    batch.push(texture, clip, xywh, uv, color | 0x00ffffff)?;
+                    // Only the host's white icon masks take a tint. Guest sprites
+                    // retain Canvas drawImage semantics (alpha only).
+                    let tint = if texture == super::HOST_ICON_TEXTURE {
+                        color
+                    } else {
+                        color | 0x00ffffff
+                    };
+                    batch.push(texture, clip, xywh, uv, tint)?;
                 }
                 Hud::Text {
                     x,

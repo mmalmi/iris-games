@@ -38,12 +38,17 @@ const MAX_TEXTURES: usize = 1024;
 pub const PLAYER_FACE_BASE: u32 = MAX_TEXTURES as u32;
 /// Host-owned HUD texture slot for the Iris Games brand mark (persists across games).
 pub const HOST_BRAND_TEXTURE: u32 = u32::MAX - 1;
+pub const HOST_ICON_TEXTURE: u32 = HOST_BRAND_TEXTURE - 1;
 /// Base slot for host-owned desktop UI textures (game cover art, hero banners).
 pub const HOST_UI_TEXTURE_BASE: u32 = 0x8000_0000;
 const MAX_HOST_UI_TEXTURES: usize = 64;
 const MAX_MESHES: usize = 32768;
 const OVERLAY: u32 = 8;
 const TRANSLUCENT: u32 = 1;
+
+/// Compiled on a startup worker, then transferred to the owning renderer.
+#[derive(Default)]
+pub struct PreparedShaders(Option<Box<Studio>>);
 
 pub struct Renderer {
     surface: gpu::Surface<'static>,
@@ -54,6 +59,7 @@ pub struct Renderer {
     configured: bool,
     depth: Option<gpu::TextureView>,
     gpu: Graphics,
+    shader_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl Renderer {
@@ -101,6 +107,7 @@ impl Renderer {
             configured: false,
             depth: None,
             gpu: Graphics::new(&adapter, config.format, font)?,
+            shader_lock: Default::default(),
             adapter,
             font: font.to_vec(),
             config,
@@ -129,6 +136,49 @@ impl Renderer {
 
     pub fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
         self.gpu.set_shaders(shaders);
+        self.recover_device();
+    }
+
+    /// Keep SDL and the surface on the window thread while building pipelines.
+    /// A cancelled launch can still be compiling when the next one starts.
+    pub fn shader_compiler(
+        &self,
+    ) -> impl FnOnce(Option<&GameShaders>) -> PreparedShaders + Send + 'static + use<> {
+        let gpu = &self.gpu;
+        let device = gpu.device.clone();
+        let queue = gpu.queue.clone();
+        let lost = gpu.device_lost.clone();
+        let adapter = gpu.adapter_info.clone();
+        let cache = gpu.cache_dir.clone();
+        let hdr = gpu.hdr_rgb;
+        let format = gpu.format;
+        let lock = self.shader_lock.clone();
+        move |shaders| {
+            PreparedShaders(shaders.and_then(|s| {
+                // Error scopes and the pipeline cache belong to this device.
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                Studio::new(
+                    &device,
+                    &queue,
+                    &lost,
+                    &adapter,
+                    cache.as_deref(),
+                    hdr,
+                    format,
+                    s.clone(),
+                )
+                .map(Box::new)
+            }))
+        }
+    }
+
+    pub fn install_shaders(&mut self, shaders: PreparedShaders) {
+        self.gpu.studio = shaders.0.map(|studio| *studio);
+        self.gpu.studio_enabled = true;
+        self.recover_device();
+    }
+
+    fn recover_device(&mut self) {
         // Some mobile/Vulkan drivers (e.g. PowerVR) fail complex Studio pipeline
         // creation with VK_ERROR_UNKNOWN, which causes wgpu to lose the shared Device.
         // Rebuild a clean standard-renderer Graphics handle instead of aborting.
@@ -186,6 +236,14 @@ impl Renderer {
 
     /// Upload the host-owned brand logo texture (persists across game sessions).
     pub fn set_brand_texture(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        self.set_host_texture(HOST_BRAND_TEXTURE, width, height, rgba);
+    }
+
+    pub fn set_icon_texture(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        self.set_host_texture(HOST_ICON_TEXTURE, width, height, rgba);
+    }
+
+    fn set_host_texture(&mut self, id: u32, width: u32, height: u32, rgba: &[u8]) {
         if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
             return;
         }
@@ -198,10 +256,10 @@ impl Renderer {
             white_view,
             width,
             height,
-            0,
+            4, // mipmaps for small toolbar sizes
         );
         image.write_with_scratch(&gpu.queue, rgba, &mut gpu.mip_scratch);
-        gpu.brand_texture = Some(image);
+        gpu.host_textures[(HOST_BRAND_TEXTURE - id) as usize] = Some(image);
         gpu.hud_cache_valid = false;
     }
 
@@ -283,7 +341,8 @@ impl Renderer {
         // Keep the standard depth target allocated lazily whenever needed (including
         // rare transient frames where Studio skips/falls back) so fallback never draws depthless.
         let use_studio = self.gpu.studio_enabled && self.gpu.studio.is_some();
-        let studio_may_fallback = !use_studio || frame.draws.is_empty() || frame.uniforms.is_empty();
+        let studio_may_fallback =
+            !use_studio || frame.draws.is_empty() || frame.uniforms.is_empty();
         if studio_may_fallback && self.depth.is_none() && !frame.draws.is_empty() {
             self.depth = Some(self.gpu.depth_target(width, height));
         }
@@ -427,7 +486,7 @@ struct Graphics {
     meshes: Vec<Option<Geometry>>,
     textures: Box<[Option<Image>; MAX_TEXTURES]>,
     portraits: Vec<Option<(Arc<Avatar>, Image)>>,
-    brand_texture: Option<Image>,
+    host_textures: [Option<Image>; 2],
     ui_textures: Vec<Option<Image>>,
     atlas: Atlas,
     resident: u64,
@@ -577,7 +636,7 @@ impl Graphics {
             meshes: Vec::new(),
             textures,
             portraits: Vec::new(),
-            brand_texture: None,
+            host_textures: [None, None],
             ui_textures: Vec::new(),
             atlas,
             resident: 0,
@@ -869,7 +928,7 @@ impl Graphics {
         atlas: &'a Atlas,
         textures: &'a [Option<Image>; MAX_TEXTURES],
         portraits: &'a [Option<(Arc<Avatar>, Image)>],
-        brand_texture: Option<&'a Image>,
+        host_textures: &'a [Option<Image>; 2],
         ui_textures: &'a [Option<Image>],
         runs: &[(u32, Option<[f32; 4]>, std::ops::Range<u32>)],
         surface_size: [u32; 2],
@@ -899,8 +958,8 @@ impl Graphics {
             let is_text = *id == TEXT_ATLAS;
             let image = if is_text {
                 &atlas.sheet
-            } else if *id == HOST_BRAND_TEXTURE {
-                let Some(image) = brand_texture else {
+            } else if (HOST_ICON_TEXTURE..=HOST_BRAND_TEXTURE).contains(id) {
+                let Some(image) = &host_textures[(HOST_BRAND_TEXTURE - id) as usize] else {
                     continue;
                 };
                 image
@@ -1047,7 +1106,7 @@ impl Graphics {
                         &self.atlas,
                         &self.textures,
                         &self.portraits,
-                        self.brand_texture.as_ref(),
+                        &self.host_textures,
                         &self.ui_textures,
                         &self.batch.runs,
                         surface_size,
@@ -1194,7 +1253,7 @@ impl Graphics {
                     &self.atlas,
                     &self.textures,
                     &self.portraits,
-                    self.brand_texture.as_ref(),
+                    &self.host_textures,
                     &self.ui_textures,
                     &self.batch.runs,
                     surface_size,

@@ -1,12 +1,14 @@
 //! Native Linux and Windows launcher. SDL owns the platform window and devices.
 //! Graphics, simulation, storage and networking live in the shared player.
 mod chat;
+mod icons;
 mod input;
 mod library;
 mod menu;
 mod notices;
 mod overlay;
 mod power;
+mod presenter;
 mod privacy;
 mod sound;
 mod voice;
@@ -16,7 +18,8 @@ use input::Input;
 use iris_games::{
     app::Player,
     frame::Frame,
-    renderer::{HOST_UI_TEXTURE_BASE, Renderer},
+    renderer::{HOST_UI_TEXTURE_BASE, PreparedShaders, Renderer},
+    runtime::lighting::GameShaders,
 };
 use library::{Launch, Library};
 use menu::{Hit, Layout};
@@ -31,7 +34,11 @@ use sdl3::{
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 
@@ -147,11 +154,19 @@ struct PendingStart {
     link: String,
     mode: String,
     started: Instant,
-    rx: Receiver<Result<StartedPlayer>>,
+    graphics: Arc<AtomicBool>,
+    rx: Receiver<Result<(StartedPlayer, PreparedShaders)>>,
 }
 
 impl PendingStart {
-    fn begin(launch: Launch, saved: PathBuf, join: iris_games::net::JoinOptions) -> Result<Self> {
+    fn begin(
+        launch: Launch,
+        saved: PathBuf,
+        join: iris_games::net::JoinOptions,
+        compile: impl FnOnce(Option<&GameShaders>) -> PreparedShaders + Send + 'static,
+    ) -> Result<Self> {
+        let graphics = Arc::new(AtomicBool::new(false));
+        let progress = Arc::downgrade(&graphics);
         let id = launch.package.id.clone();
         let title = launch.package.manifest.title.clone();
         let capture = launch.package.manifest.pointer_lock;
@@ -168,19 +183,30 @@ impl PendingStart {
             .name("games-start".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let res =
-                    Player::new_with(launch.package, &saved, &launch.mode, join).map(|player| {
-                        StartedPlayer {
-                            player,
-                            ui,
-                            id: worker_id,
-                            title: worker_title,
-                            capture,
-                            multiplayer,
-                            link: worker_link,
-                            mode: worker_mode,
-                        }
-                    });
+                let res = Player::new_with(launch.package, &saved, &launch.mode, join).and_then(
+                    |player| {
+                        // Dropping the loading screen cancels delivery and skips
+                        // expensive compilation if the player was still loading.
+                        progress
+                            .upgrade()
+                            .context("Cancelled")?
+                            .store(true, Ordering::Relaxed);
+                        let shaders = compile(player.shaders());
+                        Ok((
+                            StartedPlayer {
+                                player,
+                                ui,
+                                id: worker_id,
+                                title: worker_title,
+                                capture,
+                                multiplayer,
+                                link: worker_link,
+                                mode: worker_mode,
+                            },
+                            shaders,
+                        ))
+                    },
+                );
                 let _ = tx.send(res);
             })?;
         Ok(Self {
@@ -190,6 +216,7 @@ impl PendingStart {
             link,
             mode,
             started: Instant::now(),
+            graphics,
             rx,
         })
     }
@@ -197,7 +224,12 @@ impl PendingStart {
     fn loading_view(&self) -> library::LoadingView {
         library::LoadingView {
             title: format!("Starting {}…", self.title),
-            stage: "Preparing WebAssembly & assets".into(),
+            stage: if self.graphics.load(Ordering::Relaxed) {
+                "Preparing graphics…"
+            } else {
+                "Loading game files…"
+            }
+            .into(),
             detail: "Esc or Cancel to stop".into(),
             fraction: None,
             elapsed_secs: self.started.elapsed().as_secs_f32(),
@@ -1064,7 +1096,7 @@ fn menu_event(
             y,
             ..
         } => layout.hit(*x, *y, lib),
-        Event::DropFile { filename, .. } => return lib.import(Path::new(filename)).map(Some),
+        Event::DropFile { filename, .. } => return lib.import(Path::new(filename)),
         _ => None,
     };
     if let Some(hit) = hit {
@@ -1222,6 +1254,7 @@ fn main() -> Result<()> {
     if let Ok((bw, bh, rgba)) = iris_games::covers::decode_png_rgba(include_bytes!("brand.png")) {
         renderer.set_brand_texture(bw, bh, &rgba);
     }
+    icons::upload(&mut renderer)?;
     if smoke {
         renderer.set_vsync(false);
     }
@@ -1236,6 +1269,7 @@ fn main() -> Result<()> {
         None => sdl3::filesystem::get_pref_path("Iris", "Games")?,
     };
     renderer.set_cache_dir(root.join("cache").join("pipeline"));
+    let mut presenter = presenter::Presenter::new(renderer)?;
     let mut lib = Library::new(root.join("library"), smoke)?;
     let saves = root.join("saves");
     let had_arg = argument.is_some();
@@ -1243,11 +1277,7 @@ fn main() -> Result<()> {
         let path = Path::new(&arg);
         let uri = arg.to_str().is_some_and(|s| s.contains("://"));
         if !url && !uri && path.is_dir() {
-            let mut imported = lib.import(path)?;
-            if smoke && !smoke_mode.is_empty() {
-                imported.mode = smoke_mode.clone();
-            }
-            Some(imported)
+            lib.import(path)?
         } else {
             ensure!(!smoke, "Smoke mode accepts only a local game folder");
             lib.resolve(
@@ -1798,7 +1828,7 @@ fn main() -> Result<()> {
                             ..
                         }
                     ) {
-                        renderer.toggle_studio();
+                        presenter.renderer().toggle_studio();
                         continue;
                     }
                     if matches!(
@@ -2057,7 +2087,7 @@ fn main() -> Result<()> {
             window.set_title("Iris Games")?;
             mouse.set_relative_mouse_mode(&window, false);
             text.start(&window);
-            renderer.clear_game();
+            presenter.renderer().clear_game();
             redraw = true;
         }
         redraw |= lib.settings.poll_profile_names();
@@ -2104,7 +2134,7 @@ fn main() -> Result<()> {
                 Ok(path) => {
                     folder_rx = None;
                     match lib.import(&path) {
-                        Ok(imported) => launch = Some(imported),
+                        Ok(imported) => launch = imported,
                         Err(err) => lib.notice = err.to_string(),
                     }
                     redraw = true;
@@ -2122,8 +2152,16 @@ fn main() -> Result<()> {
             redraw = true;
         }
         if lib.busy() {
+            pending_start = None;
             match lib.poll() {
-                Ok(next) => launch = next,
+                Ok(Some(mut next)) => {
+                    if smoke && !smoke_mode.is_empty() {
+                        next.mode = smoke_mode.clone();
+                    }
+                    launch = Some(next);
+                }
+                Ok(None) => {}
+                Err(err) if smoke => return Err(err),
                 Err(err) => lib.notice = err.to_string(),
             }
             redraw = true;
@@ -2132,10 +2170,11 @@ fn main() -> Result<()> {
             match pending.rx.try_recv() {
                 Ok(result) => {
                     let meta = pending_start.take().unwrap();
-                    match result.and_then(|started| {
+                    match result.and_then(|(started, shaders)| {
                         Game::from_started(started, &sdl, smoke, lib.settings.prefs.muted)
+                            .map(|game| (game, shaders))
                     }) {
-                        Ok(mut started) => {
+                        Ok((mut started, shaders)) => {
                             started.player.set_social_graph_account(
                                 lib.settings.prefs.account().map(|p| p.npub.as_str()),
                             );
@@ -2152,8 +2191,8 @@ fn main() -> Result<()> {
                                 "{}   ·   Shift+Tab   Game menu",
                                 started.title
                             ))?;
-                            renderer.clear_game();
-                            renderer.set_shaders(started.player.shaders());
+                            presenter.renderer().clear_game();
+                            presenter.renderer().install_shaders(shaders);
                             docked = false;
                             game = Some(started);
                         }
@@ -2218,7 +2257,12 @@ fn main() -> Result<()> {
                     join.game_link = Some(next.link.clone());
                 }
                 if !smoke {
-                    match PendingStart::begin(next, saved_dir, join) {
+                    match PendingStart::begin(
+                        next,
+                        saved_dir,
+                        join,
+                        presenter.renderer().shader_compiler(),
+                    ) {
                         Ok(ps) => {
                             pending_start = Some(ps);
                             redraw = true;
@@ -2245,8 +2289,8 @@ fn main() -> Result<()> {
                     lib.settings.friends.focus(None);
                     text.stop(&window);
                     window.set_title(&format!("{}   ·   Shift+Tab   Game menu", started.title))?;
-                    renderer.clear_game();
-                    renderer.set_shaders(started.player.shaders());
+                    presenter.renderer().clear_game();
+                    presenter.renderer().set_shaders(started.player.shaders());
                     docked = false;
                     game = Some(started);
                 }
@@ -2428,9 +2472,10 @@ fn main() -> Result<()> {
                         active.frame.flags |= 1;
                     }
                 }
-                renderer.set_players(&active.ui.players);
+                presenter.renderer().set_players(&active.ui.players);
                 let render_start = Instant::now();
-                let result = renderer.render(&active.frame, render_w, render_h, step_dpr);
+                let result =
+                    presenter.present(&mut events, &mut active.frame, render_w, render_h, step_dpr);
                 render_elapsed = render_start.elapsed();
                 active.frame.hud.truncate(base);
                 active.frame.flags = flags;
@@ -2450,7 +2495,7 @@ fn main() -> Result<()> {
                 lib.settings.friends.focus(None);
                 lib.issue = None;
                 let failed = game.take();
-                renderer.clear_game();
+                presenter.renderer().clear_game();
                 mouse.set_relative_mouse_mode(&window, false);
                 text.start(&window);
                 window.set_title("Iris Games")?;
@@ -2565,7 +2610,7 @@ fn main() -> Result<()> {
                         std::thread::sleep(
                             Duration::from_micros(80_000).saturating_sub(start.elapsed()),
                         );
-                    } else if smoke || !renderer.is_vsync_blocking() {
+                    } else if smoke || !presenter.renderer().is_vsync_blocking() {
                         // In normal gameplay with blocking Fifo vsync, let hardware vblank
                         // pace frames cleanly without double-sleeping or capping >60 Hz displays.
                         // Keep deadline-tracked 60 Hz pacing for non-blocking surfaces and --smoke
@@ -2633,10 +2678,10 @@ fn main() -> Result<()> {
                     }
                     continue;
                 }
-                let frame = if chat.opened() {
+                let mut frame = if chat.opened() {
                     chat.frame(&lib, size, &font)
                 } else {
-                    cover_cache.sync(&lib, &mut renderer);
+                    cover_cache.sync(&lib, presenter.renderer());
                     let mini_sub;
                     let mini = if docked && let Some(active) = game.as_ref() {
                         let st = active.player.status();
@@ -2679,9 +2724,9 @@ fn main() -> Result<()> {
                         },
                     )
                 };
-                renderer.render(&frame, render_w, render_h, last_dpr)?;
+                presenter.present(&mut events, &mut frame, render_w, render_h, last_dpr)?;
                 redraw = false;
-                if smoke {
+                if smoke && !lib.busy() {
                     launch = lib.play(0, "")?;
                 }
             }
@@ -2699,7 +2744,7 @@ fn main() -> Result<()> {
             window.set_title("Iris Games")?;
             mouse.set_relative_mouse_mode(&window, false);
             text.start(&window);
-            renderer.clear_game();
+            presenter.renderer().clear_game();
             redraw = true;
         }
     }
@@ -2737,6 +2782,33 @@ fn render_extent(visible: bool, pixels: (u32, u32), smoke: bool) -> (u32, u32) {
 mod tests {
     use super::*;
     const PIN: &str = "nhash1qqs2n2qtfmv9rm9qr389pnthsn4xmwajw6y56hd8zmg5sf3zll4vt3g9yyqngfg9t0ytv5z6ttz9tznq8grp4v487tvhn3l3lkc45ehu7y398pgtaekvn";
+
+    #[test]
+    fn graphics_preparation_keeps_the_window_thread_free() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut lib = Library::new(temp.path().join("library"), true)?;
+        let launch = lib.play(0, "")?.context("offline game")?;
+        let window_thread = std::thread::current().id();
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        let pending = PendingStart::begin(
+            launch,
+            temp.path().join("saves"),
+            Default::default(),
+            move |_| {
+                entered.send(std::thread::current().id()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+                PreparedShaders::default()
+            },
+        )?;
+        assert_ne!(started.recv_timeout(timeout)?, window_thread);
+        assert!(matches!(pending.rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(pending.loading_view().stage, "Preparing graphics…");
+        release.send(())?;
+        let _ = pending.rx.recv_timeout(timeout)??;
+        Ok(())
+    }
 
     #[test]
     fn minimized_online_sessions_keep_stepping_without_rendering() {
