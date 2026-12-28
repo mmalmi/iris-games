@@ -442,6 +442,33 @@ impl Studio {
         output: gpu::TextureFormat,
         shaders: GameShaders,
     ) -> Option<Self> {
+        Self::new_with_progress(
+            device,
+            queue,
+            device_lost,
+            adapter_info,
+            cache_dir,
+            hdr_rgb,
+            output,
+            shaders,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_progress(
+        device: &gpu::Device,
+        queue: &gpu::Queue,
+        device_lost: &AtomicBool,
+        adapter_info: &gpu::AdapterInfo,
+        cache_dir: Option<&Path>,
+        hdr_rgb: gpu::TextureFormat,
+        output: gpu::TextureFormat,
+        shaders: GameShaders,
+        on_progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Self> {
         if device.limits().max_storage_buffers_per_shader_stage < 2
             || device_lost.load(Ordering::Acquire)
         {
@@ -487,6 +514,8 @@ impl Studio {
             output,
             shaders,
             uniform_bytes,
+            on_progress,
+            cancel,
         );
         let val_err = pollster::block_on(device.pop_error_scope());
         let oom_err = pollster::block_on(device.pop_error_scope());
@@ -519,6 +548,8 @@ impl Studio {
         output: gpu::TextureFormat,
         shaders: GameShaders,
         uniform_bytes: usize,
+        on_progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+        cancel: Option<&AtomicBool>,
     ) -> Option<Self> {
         let smooth = device.create_sampler(&gpu::SamplerDescriptor {
             mag_filter: gpu::FilterMode::Linear,
@@ -624,6 +655,8 @@ impl Studio {
             output,
             &shaders,
             pipeline_cache.as_ref(),
+            on_progress,
+            cancel,
         )?;
         if let (Some(cache), Some(path)) = (pipeline_cache, cache_path)
             && !device_lost.load(Ordering::Acquire)

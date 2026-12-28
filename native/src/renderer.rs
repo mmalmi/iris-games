@@ -144,6 +144,22 @@ impl Renderer {
     pub fn shader_compiler(
         &self,
     ) -> impl FnOnce(Option<&GameShaders>) -> PreparedShaders + Send + 'static + use<> {
+        let compiler = self.shader_compiler_with_progress();
+        move |shaders| compiler(shaders, None, None)
+    }
+
+    /// Like `shader_compiler`, with optional `(done, total)` pipeline progress and
+    /// cooperative cancellation while compiling Studio shaders off the window thread.
+    pub fn shader_compiler_with_progress(
+        &self,
+    ) -> impl FnOnce(
+        Option<&GameShaders>,
+        Option<&(dyn Fn(usize, usize) + Sync)>,
+        Option<&AtomicBool>,
+    ) -> PreparedShaders
+    + Send
+    + 'static
+    + use<> {
         let gpu = &self.gpu;
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
@@ -153,11 +169,11 @@ impl Renderer {
         let hdr = gpu.hdr_rgb;
         let format = gpu.format;
         let lock = self.shader_lock.clone();
-        move |shaders| {
+        move |shaders, on_progress, cancel| {
             PreparedShaders(shaders.and_then(|s| {
                 // Error scopes and the pipeline cache belong to this device.
                 let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                Studio::new(
+                Studio::new_with_progress(
                     &device,
                     &queue,
                     &lost,
@@ -166,6 +182,8 @@ impl Renderer {
                     hdr,
                     format,
                     s.clone(),
+                    on_progress,
+                    cancel,
                 )
                 .map(Box::new)
             }))

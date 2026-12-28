@@ -529,11 +529,11 @@ pub async fn resolve(
     let now = Timestamp::now().as_secs();
     if let Some(c) = control {
         if a.play {
-            c.set_stage("Finding game…", "Querying signed releases");
+            c.set_fraction("Finding game…", "Querying signed releases", 0.08);
         } else if untargeted_store {
-            c.set_stage("Finding games…", "Querying store catalog");
+            c.set_fraction("Finding games…", "Querying store catalog", 0.16);
         } else {
-            c.set_stage("Loading page…", "Querying publisher listings");
+            c.set_fraction("Loading page…", "Querying publisher listings", 0.18);
         }
     }
     let mut games = if a.pin.is_some() {
@@ -589,9 +589,10 @@ pub async fn resolve(
     check_cancel()?;
     if !a.play {
         if let Some(c) = control {
-            c.set_stage(
+            c.set_fraction(
                 "Loading artwork…",
                 format!("Fetching {} game covers & profiles", games.len()),
+                0.30,
             );
         }
         let art: Vec<_> = games.iter().map(|g| cover(&g.event.tags)).collect();
@@ -614,7 +615,10 @@ pub async fn resolve(
                 .chain(a.author)
                 .collect(),
         );
-        let (names, covers) = tokio::join!(profiles, crate::covers::load(r, art, &featured));
+        let (names, covers) = tokio::join!(
+            profiles,
+            crate::covers::load_with_progress(r, art, &featured, control)
+        );
         let title = if a.name.is_some() {
             "Game details"
         } else if let Some(key) = a.author {
@@ -629,7 +633,7 @@ pub async fn resolve(
     let mut public_head = None;
     let (pin, pkg) = if let Some(pin) = &a.pin {
         if let Some(c) = control {
-            c.set_stage("Verifying package…", "Checking file manifest");
+            c.set_fraction("Verifying package…", "Checking file manifest", 0.12);
         }
         let pkg = haps::package_with_progress(r, pin, None, None, control).await?;
         (pin.clone(), pkg)
@@ -639,9 +643,10 @@ pub async fn resolve(
         };
         check_cancel()?;
         if let Some(c) = control {
-            c.set_stage(
+            c.set_fraction(
                 format!("Loading {}…", game.title()),
                 "Verifying signed release",
+                0.12,
             );
         }
         r.load_author_blossom_servers(game.event.pubkey).await;
@@ -667,13 +672,7 @@ pub async fn resolve(
         (pin, pkg)
     };
     check_cancel()?;
-    if let Some(c) = control {
-        c.set_stage(
-            format!("Installing {}…", pkg.manifest.title),
-            "Saving verified files to library",
-        );
-    }
-    pkg.install(library)?;
+    pkg.install_with_progress(library, control)?;
     if let Some(head) = public_head
         && r.remember_release(&head, library, &pkg.id).is_err()
     {

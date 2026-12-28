@@ -225,6 +225,7 @@ struct Core {
 }
 
 impl Core {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         wasm: &[u8],
         seed: u32,
@@ -233,10 +234,32 @@ impl Core {
         role: u32,
         memory_mib: u16,
         cache_dir: Option<&Path>,
+        on_stage: Option<&(dyn Fn(&str, f32) + Sync)>,
     ) -> Result<Self> {
         check_memory_mib(memory_mib)?;
         let engine = build_engine()?;
-        let module = cache::load_or_compile(&engine, wasm, memory_mib, cache_dir)?;
+        let phase_cb = |label: &str| {
+            if let Some(cb) = on_stage {
+                let frac = if label.starts_with("Loading") {
+                    0.35
+                } else {
+                    0.25
+                };
+                cb(label, frac);
+            }
+        };
+        let module = cache::load_or_compile_with_progress(
+            &engine,
+            wasm,
+            memory_mib,
+            cache_dir,
+            on_stage
+                .is_some()
+                .then_some(&phase_cb as &(dyn Fn(&str) + Sync)),
+        )?;
+        if let Some(cb) = on_stage {
+            cb("Starting WebAssembly…", 0.60);
+        }
         let limits = StoreLimitsBuilder::new()
             .memories(1)
             .memory_size(usize::from(memory_mib) * 1024 * 1024)
@@ -304,7 +327,15 @@ impl Core {
                 .as_ref()
                 .zip(load_asset.as_ref())
                 .context("Missing binary asset exports")?;
-            for (slot, bytes) in assets {
+            let total = assets.len();
+            for (idx, (slot, bytes)) in assets.iter().enumerate() {
+                if let Some(cb) = on_stage {
+                    let frac = 0.60 + 0.22 * (idx as f32 / total as f32);
+                    cb(
+                        &format!("Loading game assets ({}/{total})…", idx + 1),
+                        frac,
+                    );
+                }
                 let len = u32::try_from(bytes.len())?;
                 let ptr = timed_call(
                     &mut store,
@@ -329,6 +360,9 @@ impl Core {
             }
         }
 
+        if let Some(cb) = on_stage {
+            cb("Initializing game…", 0.84);
+        }
         let header = timed_call(
             &mut store,
             &engine,
@@ -343,6 +377,9 @@ impl Core {
         let io_in_cap = h[26] as usize;
 
         if let (Some(load), Some(data)) = (load_save, save.filter(|s| !s.is_empty())) {
+            if let Some(cb) = on_stage {
+                cb("Restoring save…", 0.94);
+            }
             ensure!(data.len() <= h[21] as usize, "Save exceeds game capacity");
             memory
                 .write(&mut store, h[20] as usize, data)
@@ -356,6 +393,9 @@ impl Core {
                 "Game save restoration failed",
             )?;
             ensure!(accepted != 0, "Game rejected save");
+        }
+        if let Some(cb) = on_stage {
+            cb("Game ready", 1.0);
         }
 
         Ok(Self {
@@ -596,7 +636,25 @@ impl Runtime {
         memory_mib: u16,
         cache_dir: Option<&Path>,
     ) -> Result<Self> {
-        let core = Core::new(wasm, seed, assets, save, role, memory_mib, cache_dir)?;
+        Self::with_memory_limit_and_cache_progress(
+            wasm, seed, assets, save, role, memory_mib, cache_dir, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_memory_limit_and_cache_progress(
+        wasm: &[u8],
+        seed: u32,
+        assets: &[(u32, &[u8])],
+        save: Option<&[u8]>,
+        role: u32,
+        memory_mib: u16,
+        cache_dir: Option<&Path>,
+        on_stage: Option<&(dyn Fn(&str, f32) + Sync)>,
+    ) -> Result<Self> {
+        let core = Core::new(
+            wasm, seed, assets, save, role, memory_mib, cache_dir, on_stage,
+        )?;
         let engine = core.engine.clone();
         let memory_bytes = core.memory.data(&core.store).len();
         let net_in_cap = core.net_in_cap;

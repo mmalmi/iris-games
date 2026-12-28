@@ -1,7 +1,7 @@
 //! Pipeline builders, bind-group layouts, and render-target pyramids for native Studio.
 use super::super::DEPTH;
 use crate::runtime::lighting::GameShaders;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wgpu as gpu;
 
 pub(super) const HDR: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
@@ -220,6 +220,7 @@ fn buffer_entry(
 }
 
 impl StudioPipelines {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         device: &gpu::Device,
         device_lost: &AtomicBool,
@@ -227,6 +228,8 @@ impl StudioPipelines {
         output: gpu::TextureFormat,
         shaders: &GameShaders,
         pipeline_cache: Option<&gpu::PipelineCache>,
+        on_progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+        cancel: Option<&AtomicBool>,
     ) -> Option<Self> {
         let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("iris.gpu.v1 world"),
@@ -570,23 +573,7 @@ impl StudioPipelines {
                 })
             };
 
-        // Probe `solid` first: populates the Vulkan PipelineCache before remaining pipelines
-        // run, and fails fast (~3 s instead of ~25 s) on mobile drivers (e.g. PowerVR)
-        // that reject monolithic world shaders with VK_ERROR_UNKNOWN.
-        let solid = make_world(
-            "solid",
-            &world_layout,
-            "vertex",
-            &STATIC_VBUF,
-            Some(solid_entry),
-            solid_targets,
-            solid_depth(),
-        );
-        if device_lost.load(Ordering::Acquire) {
-            return None;
-        }
-
-        // Compile remaining Studio pipelines in parallel (longest fragment shaders first) across
+        // Queue remaining Studio pipelines in parallel (longest fragment shaders first) across
         // CPU cores so cold Vulkan/Metal/DX12 shader compilation doesn't stall on one core.
         const LAMP_ENTRIES: [&str; 4] = ["lampShadow", "lampShadow1", "lampShadow2", "lampShadow3"];
         const SKIN_LAMP_ENTRIES: [&str; 4] = [
@@ -1003,6 +990,34 @@ impl StudioPipelines {
         jobs.push((20, Box::new(|| make_post("tent", hdr_rgb, None))));
         jobs.push((21, Box::new(|| make_post("bright", hdr_rgb, None))));
 
+        let total_pipelines = 1 + jobs.len();
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        if is_cancelled() {
+            return None;
+        }
+        if let Some(cb) = on_progress {
+            cb(0, total_pipelines);
+        }
+        // Probe `solid` first: populates the Vulkan PipelineCache before remaining pipelines
+        // run, and fails fast (~3 s instead of ~25 s) on mobile drivers (e.g. PowerVR)
+        // that reject monolithic world shaders with VK_ERROR_UNKNOWN.
+        let solid = make_world(
+            "solid",
+            &world_layout,
+            "vertex",
+            &STATIC_VBUF,
+            Some(solid_entry),
+            solid_targets,
+            solid_depth(),
+        );
+        if device_lost.load(Ordering::Acquire) || is_cancelled() {
+            return None;
+        }
+        if let Some(cb) = on_progress {
+            cb(1, total_pipelines);
+        }
+
+        let completed = AtomicUsize::new(1);
         let workers = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
             .clamp(1, 8)
@@ -1012,30 +1027,38 @@ impl StudioPipelines {
             std::sync::Mutex::new((0..N_SLOTS).map(|_| None).collect());
         if workers <= 1 {
             while let Some((slot, job)) = queue.lock().unwrap().pop_front() {
-                if device_lost.load(Ordering::Acquire) {
+                if device_lost.load(Ordering::Acquire) || is_cancelled() {
                     break;
                 }
                 let pipe = job();
                 results.lock().unwrap()[slot] = Some(pipe);
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(cb) = on_progress {
+                    cb(done, total_pipelines);
+                }
             }
         } else {
             std::thread::scope(|s| {
                 for _ in 0..workers {
                     s.spawn(|| {
                         loop {
-                            if device_lost.load(Ordering::Acquire) {
+                            if device_lost.load(Ordering::Acquire) || is_cancelled() {
                                 break;
                             }
                             let next = queue.lock().unwrap().pop_front();
                             let Some((slot, job)) = next else { break };
                             let pipe = job();
                             results.lock().unwrap()[slot] = Some(pipe);
+                            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Some(cb) = on_progress {
+                                cb(done, total_pipelines);
+                            }
                         }
                     });
                 }
             });
         }
-        if device_lost.load(Ordering::Acquire) {
+        if device_lost.load(Ordering::Acquire) || is_cancelled() {
             return None;
         }
         let mut slots = results.into_inner().unwrap();

@@ -2001,13 +2001,13 @@ impl Layout {
         // Progress bar track (determinate fill or smooth indeterminate glider).
         let bar_x = cx + 18.;
         let bar_y = cy + ch - 16.;
-        let bar_w = (cw - 36. - if status.fraction.is_some() { 44. } else { 0. }).max(80.);
+        let bar_w = (cw - 36. - if status.fraction.is_some() { 48. } else { 0. }).max(80.);
         p.pill([bar_x, bar_y, bar_w, 6.], 0x22ffffff);
         if let Some(frac) = status.fraction {
             let clamped = frac.clamp(0.02, 1.0);
             p.pill([bar_x, bar_y, (bar_w * clamped).max(10.), 6.], LIME);
             let pct = format!("{}%", (frac.clamp(0.0, 1.0) * 100.0).round() as u32);
-            p.strong(bar_x + bar_w + 10., bar_y - 4., 12., LIME, &pct, 36.);
+            p.strong(bar_x + bar_w + 10., bar_y - 4., 12., LIME, &pct, 42.);
         } else {
             let seg_w = (bar_w * 0.28).clamp(48., 180.);
             let travel = (bar_w - seg_w).max(1.);

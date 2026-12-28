@@ -35,8 +35,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::AtomicBool,
         mpsc::{self, Receiver, TryRecvError},
     },
     time::{Duration, Instant},
@@ -149,6 +148,14 @@ struct StartedPlayer {
     mode: String,
 }
 
+struct CancelOnDrop(iris_games::app::LoadControl);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 struct PendingStart {
     title: String,
     id: String,
@@ -156,7 +163,7 @@ struct PendingStart {
     link: String,
     mode: String,
     started: Instant,
-    graphics: Arc<AtomicBool>,
+    control: CancelOnDrop,
     rx: Receiver<Result<(StartedPlayer, PreparedShaders)>>,
 }
 
@@ -165,10 +172,21 @@ impl PendingStart {
         launch: Launch,
         saved: PathBuf,
         join: iris_games::net::JoinOptions,
-        compile: impl FnOnce(Option<&GameShaders>) -> PreparedShaders + Send + 'static,
+        compile: impl FnOnce(
+            Option<&GameShaders>,
+            Option<&(dyn Fn(usize, usize) + Sync)>,
+            Option<&AtomicBool>,
+        ) -> PreparedShaders
+        + Send
+        + 'static,
     ) -> Result<Self> {
-        let graphics = Arc::new(AtomicBool::new(false));
-        let progress = Arc::downgrade(&graphics);
+        let has_shaders =
+            iris_games::runtime::lighting::game_shaders(launch.package.source()).is_some();
+        let control =
+            iris_games::app::LoadControl::new("Loading game files…", "Esc or Cancel to stop");
+        control.set_fraction("Loading game files…", "Esc or Cancel to stop", 0.04);
+        let worker_control = control.clone();
+        let cancel_flag = control.cancel_flag();
         let id = launch.package.id.clone();
         let title = launch.package.manifest.title.clone();
         let capture = launch.package.manifest.pointer_lock;
@@ -185,30 +203,64 @@ impl PendingStart {
             .name("games-start".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let res = Player::new_with(launch.package, &saved, &launch.mode, join).and_then(
-                    |player| {
-                        // Dropping the loading screen cancels delivery and skips
-                        // expensive compilation if the player was still loading.
-                        progress
-                            .upgrade()
-                            .context("Cancelled")?
-                            .store(true, Ordering::Relaxed);
-                        let shaders = compile(player.shaders());
-                        Ok((
-                            StartedPlayer {
-                                player,
-                                ui,
-                                id: worker_id,
-                                title: worker_title,
-                                capture,
-                                multiplayer,
-                                link: worker_link,
-                                mode: worker_mode,
-                            },
-                            shaders,
-                        ))
-                    },
-                );
+                let boot_span = if has_shaders { 0.31 } else { 0.92 };
+                let boot_cb = |stage: &str, frac: f32| {
+                    let mapped = 0.04 + frac.clamp(0.0, 1.0) * boot_span;
+                    worker_control.set_fraction(stage, "Esc or Cancel to stop", mapped);
+                };
+                let res = Player::new_with_progress(
+                    launch.package,
+                    &saved,
+                    &launch.mode,
+                    join,
+                    Some(&boot_cb),
+                )
+                .and_then(|player| {
+                    // Dropping the loading screen cancels delivery and skips
+                    // expensive compilation if the player was still loading.
+                    ensure!(!worker_control.is_cancelled(), "Cancelled");
+                    let gfx_start = if has_shaders { 0.35 } else { 0.96 };
+                    let gfx_span = 0.98 - gfx_start;
+                    worker_control.set_fraction(
+                        "Preparing graphics…",
+                        "Esc or Cancel to stop",
+                        gfx_start,
+                    );
+                    let shader_cb = |done: usize, total: usize| {
+                        let frac = if total > 0 {
+                            gfx_start + (done.min(total) as f32 / total as f32) * gfx_span
+                        } else {
+                            0.98
+                        };
+                        let stage = if done == 0 || total == 0 {
+                            "Preparing graphics…".to_owned()
+                        } else {
+                            format!("Preparing graphics ({}/{total})…", done.min(total))
+                        };
+                        let detail = if total > 0 && done < total {
+                            "Compiling shaders  ·  Esc or Cancel to stop"
+                        } else {
+                            "Esc or Cancel to stop"
+                        };
+                        worker_control.set_fraction(stage, detail, frac);
+                    };
+                    let shaders = compile(player.shaders(), Some(&shader_cb), Some(&cancel_flag));
+                    ensure!(!worker_control.is_cancelled(), "Cancelled");
+                    worker_control.set_fraction("Starting game…", "Esc or Cancel to stop", 1.0);
+                    Ok((
+                        StartedPlayer {
+                            player,
+                            ui,
+                            id: worker_id,
+                            title: worker_title,
+                            capture,
+                            multiplayer,
+                            link: worker_link,
+                            mode: worker_mode,
+                        },
+                        shaders,
+                    ))
+                });
                 let _ = tx.send(res);
             })?;
         Ok(Self {
@@ -218,22 +270,18 @@ impl PendingStart {
             link,
             mode,
             started: Instant::now(),
-            graphics,
+            control: CancelOnDrop(control),
             rx,
         })
     }
 
     fn loading_view(&self) -> library::LoadingView {
+        let snap = self.control.0.snapshot();
         library::LoadingView {
             title: format!("Starting {}…", self.title),
-            stage: if self.graphics.load(Ordering::Relaxed) {
-                "Preparing graphics…"
-            } else {
-                "Loading game files…"
-            }
-            .into(),
-            detail: "Esc or Cancel to stop".into(),
-            fraction: None,
+            stage: snap.stage.clone(),
+            detail: snap.summary(),
+            fraction: snap.fraction(),
             elapsed_secs: self.started.elapsed().as_secs_f32(),
         }
     }
@@ -2277,7 +2325,7 @@ fn main() -> Result<()> {
                         next,
                         saved_dir,
                         join,
-                        presenter.renderer().shader_compiler(),
+                        presenter.renderer().shader_compiler_with_progress(),
                     ) {
                         Ok(ps) => {
                             pending_start = Some(ps);
@@ -2915,7 +2963,12 @@ mod tests {
             launch,
             temp.path().join("saves"),
             Default::default(),
-            move |_| {
+            move |_, on_progress, _| {
+                entered.send(std::thread::current().id()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+                if let Some(cb) = on_progress {
+                    cb(2, 4);
+                }
                 entered.send(std::thread::current().id()).unwrap();
                 wait.recv_timeout(timeout).unwrap();
                 PreparedShaders::default()
@@ -2923,7 +2976,15 @@ mod tests {
         )?;
         assert_ne!(started.recv_timeout(timeout)?, window_thread);
         assert!(matches!(pending.rx.try_recv(), Err(TryRecvError::Empty)));
-        assert_eq!(pending.loading_view().stage, "Preparing graphics…");
+        let initial = pending.loading_view();
+        assert_eq!(initial.stage, "Preparing graphics…");
+        assert!(initial.fraction.is_some());
+        release.send(())?;
+        assert_ne!(started.recv_timeout(timeout)?, window_thread);
+        let mid = pending.loading_view();
+        assert_eq!(mid.stage, "Preparing graphics (2/4)…");
+        assert!(mid.fraction.is_some());
+        assert!(mid.fraction > initial.fraction && mid.fraction < Some(1.0));
         release.send(())?;
         let _ = pending.rx.recv_timeout(timeout)??;
         Ok(())

@@ -437,29 +437,35 @@ impl Package {
     }
 
     pub fn open(root: &Path) -> Result<Self> {
-        Self::open_dir(root, false)
+        Self::open_dir_with_progress(root, false, None)
     }
 
     pub fn open_installed(root: &Path) -> Result<Self> {
-        Self::open_dir(root, true)
+        Self::open_dir_with_progress(root, true, None)
+    }
+
+    pub fn open_installed_with_progress(
+        root: &Path,
+        control: Option<&crate::app::LoadControl>,
+    ) -> Result<Self> {
+        Self::open_dir_with_progress(root, true, control)
     }
 
     /// Open a local game folder, fetching any missing eager `assetSources` from
     /// content-addressed Hashtree storage via `reader`. Local files take precedence.
     pub async fn open_with_reader(root: &Path, reader: &crate::store::Reader) -> Result<Self> {
+        Self::open_with_reader_progress(root, reader, None).await
+    }
+
+    pub async fn open_with_reader_progress(
+        root: &Path,
+        reader: &crate::store::Reader,
+        control: Option<&crate::app::LoadControl>,
+    ) -> Result<Self> {
         let dir =
             Dir::open_ambient_dir(root, ambient_authority()).context("Select a game folder")?;
         let read_local = |path: &str, max: usize| -> Result<Vec<u8>> {
-            let meta = dir.symlink_metadata(path)?;
-            ensure!(meta.is_file(), "Expected a regular file");
-            let size = usize::try_from(meta.len())?;
-            ensure!((1..=max).contains(&size), "Empty or oversized file");
-            let mut data = Vec::with_capacity(size + 1);
-            dir.open(path)?
-                .take((size + 1) as u64)
-                .read_to_end(&mut data)?;
-            ensure!(data.len() == size, "Game file changed while loading");
-            Ok(data)
+            Self::read_dir_file(&dir, path, max, control)
         };
         let json = read_local("game.json", MAX_MANIFEST)
             .context("Choose a folder containing game.json")?;
@@ -502,9 +508,35 @@ impl Package {
             }
         }
         if !missing_eager.is_empty() {
-            let catalog = crate::haps::Catalog::new(|h, limit| reader.get(h, limit), None)?;
+            if let Some(c) = control {
+                let total_bytes: u64 = missing_eager.iter().map(|(_, _, s)| *s as u64).sum();
+                c.set_byte_totals("Downloading game assets…", total_bytes, missing_eager.len());
+            }
+            let ctrl = control.cloned();
+            let catalog = crate::haps::Catalog::new(
+                move |h, limit| {
+                    let ctrl = ctrl.clone();
+                    async move {
+                        if ctrl.as_ref().is_some_and(crate::app::LoadControl::is_cancelled) {
+                            bail!("Cancelled");
+                        }
+                        let data = reader.get(h, limit).await?;
+                        if let Some(c) = ctrl.as_ref() {
+                            c.add_bytes(data.len() as u64);
+                        }
+                        Ok(data)
+                    }
+                },
+                None,
+            )?;
             for (path, cid, size) in missing_eager {
+                if control.is_some_and(crate::app::LoadControl::is_cancelled) {
+                    bail!("Cancelled");
+                }
                 let bytes = catalog.direct_file(&cid, size, 0..size).await?;
+                if let Some(c) = control {
+                    c.inc_files_done();
+                }
                 files.insert(path, bytes);
             }
         }
@@ -515,8 +547,16 @@ impl Package {
     /// through the library's Hashtree reader only when needed and preserving the
     /// library root so deferred external `lazyAssets` load on demand.
     pub fn open_for_library(root: &Path, library: &Path) -> Result<Self> {
+        Self::open_for_library_with_progress(root, library, None)
+    }
+
+    pub fn open_for_library_with_progress(
+        root: &Path,
+        library: &Path,
+        control: Option<&crate::app::LoadControl>,
+    ) -> Result<Self> {
         let app_root = library.parent().map(Path::to_owned);
-        match Self::open_dir(root, false) {
+        match Self::open_dir_with_progress(root, false, control) {
             Ok(mut pkg) => {
                 if pkg.lazy.is_some() {
                     pkg.library_root = app_root;
@@ -524,11 +564,21 @@ impl Package {
                 Ok(pkg)
             }
             Err(err) => {
+                if control.is_some_and(crate::app::LoadControl::is_cancelled) {
+                    return Err(err);
+                }
                 let needs_network = Self::has_missing_eager_asset_sources(root).unwrap_or(false);
                 if !needs_network {
                     return Err(err);
                 }
                 let cache_root = app_root.clone().unwrap_or_else(|| library.to_path_buf());
+                if let Some(c) = control {
+                    c.set_fraction(
+                        "Downloading game assets…",
+                        "Connecting to relays & peers",
+                        0.05,
+                    );
+                }
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
@@ -539,7 +589,7 @@ impl Package {
                         !prefs.disable_peers,
                     )
                     .await?;
-                    let res = Self::open_with_reader(root, &reader).await;
+                    let res = Self::open_with_reader_progress(root, &reader, control).await;
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reader.close())
                         .await;
                     res
@@ -571,39 +621,106 @@ impl Package {
         Ok(false)
     }
 
-    fn open_dir(root: &Path, installed: bool) -> Result<Self> {
+    fn read_dir_file(
+        dir: &Dir,
+        path: &str,
+        max: usize,
+        control: Option<&crate::app::LoadControl>,
+    ) -> Result<Vec<u8>> {
+        if control.is_some_and(crate::app::LoadControl::is_cancelled) {
+            bail!("Cancelled");
+        }
+        let meta = dir.symlink_metadata(path)?;
+        ensure!(meta.is_file(), "Expected a regular file");
+        let size = usize::try_from(meta.len())?;
+        ensure!((1..=max).contains(&size), "Empty or oversized file");
+        let mut data = Vec::with_capacity(size + 1);
+        let mut reader = dir.open(path)?.take((size + 1) as u64);
+        if let Some(c) = control {
+            let mut chunk = [0u8; 256 * 1024];
+            loop {
+                ensure!(!c.is_cancelled(), "Cancelled");
+                let n = reader.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n]);
+                c.add_bytes(n as u64);
+            }
+        } else {
+            reader.read_to_end(&mut data)?;
+        }
+        ensure!(data.len() == size, "Game file changed while loading");
+        Ok(data)
+    }
+
+    fn open_dir_with_progress(
+        root: &Path,
+        installed: bool,
+        control: Option<&crate::app::LoadControl>,
+    ) -> Result<Self> {
         let dir =
             Dir::open_ambient_dir(root, ambient_authority()).context("Select a game folder")?;
-        let read = |path: &str, max: usize| -> Result<Vec<u8>> {
-            let meta = dir.symlink_metadata(path)?;
-            ensure!(meta.is_file(), "Expected a regular file");
-            let size = usize::try_from(meta.len())?;
-            ensure!((1..=max).contains(&size), "Empty or oversized file");
-            // Reserve exactly once. Keep the read bounded if the file changes.
-            let mut data = Vec::with_capacity(size + 1);
-            dir.open(path)?
-                .take((size + 1) as u64)
-                .read_to_end(&mut data)?;
-            ensure!(data.len() == size, "Game file changed while loading");
-            Ok(data)
+        let read = |path: &str, max: usize, track: Option<&crate::app::LoadControl>| -> Result<Vec<u8>> {
+            Self::read_dir_file(&dir, path, max, track)
         };
-        let json =
-            read("game.json", MAX_MANIFEST).context("Choose a folder containing game.json")?;
+        let json = read("game.json", MAX_MANIFEST, None)
+            .context("Choose a folder containing game.json")?;
         let spec = manifest(&json)?;
         let mut lazy = if installed && !spec.lazy_assets.is_empty() && dir.try_exists(LAZY_INDEX)? {
             Some(serde_json::from_slice::<LazyManifest>(&read(
                 LAZY_INDEX,
                 256 * 1024,
+                None,
             )?)?)
         } else {
             None
         };
-        let wasm = read("game.wasm", MAX_MODULE).context("Missing or oversized game.wasm")?;
+        if let Some(c) = control {
+            let mut total_bytes = dir
+                .symlink_metadata("game.wasm")
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let mut files_total = 1usize;
+            for path in &spec.assets {
+                if let Ok(m) = dir.symlink_metadata(path) {
+                    total_bytes = total_bytes.saturating_add(m.len());
+                    files_total += 1;
+                }
+            }
+            for path in &spec.lazy_assets {
+                if lazy
+                    .as_ref()
+                    .is_some_and(|index| index.files.contains_key(path))
+                {
+                    continue;
+                }
+                if let Ok(m) = dir.symlink_metadata(path) {
+                    total_bytes = total_bytes.saturating_add(m.len());
+                    files_total += 1;
+                }
+            }
+            if total_bytes > 0 {
+                c.set_byte_totals(
+                    format!("Reading {}…", spec.title),
+                    total_bytes,
+                    files_total,
+                );
+            }
+        }
+        let wasm = read("game.wasm", MAX_MODULE, control)
+            .context("Missing or oversized game.wasm")?;
+        if let Some(c) = control {
+            c.inc_files_done();
+        }
         let mut remaining = MAX_TOTAL - json.len() as u64 - wasm.len() as u64;
         let mut files = BTreeMap::from([("game.json".into(), json), ("game.wasm".into(), wasm)]);
         for path in &spec.assets {
             let cap = remaining.min(spec.asset_limit(path, false) as u64) as usize;
-            let bytes = read(path, cap).context("Could not read the declared assets")?;
+            let bytes = read(path, cap, control).context("Could not read the declared assets")?;
+            if let Some(c) = control {
+                c.inc_files_done();
+            }
             remaining -= bytes.len() as u64;
             files.insert(path.clone(), bytes);
         }
@@ -613,7 +730,11 @@ impl Package {
                     continue;
                 }
                 let cap = remaining.min(spec.asset_limit(path, true) as u64) as usize;
-                let bytes = read(path, cap).context("Could not read the declared assets")?;
+                let bytes =
+                    read(path, cap, control).context("Could not read the declared assets")?;
+                if let Some(c) = control {
+                    c.inc_files_done();
+                }
                 remaining -= bytes.len() as u64;
                 files.insert(path.clone(), bytes);
             }
@@ -623,7 +744,11 @@ impl Package {
             for path in &spec.lazy_assets {
                 let cap = remaining.min(spec.asset_limit(path, true) as u64) as usize;
                 if dir.try_exists(path)? {
-                    let bytes = read(path, cap).context("Could not read the declared assets")?;
+                    let bytes =
+                        read(path, cap, control).context("Could not read the declared assets")?;
+                    if let Some(c) = control {
+                        c.inc_files_done();
+                    }
                     remaining -= bytes.len() as u64;
                     files.insert(path.clone(), bytes);
                 } else if !installed && let Some(src) = spec.asset_sources.get(path) {
@@ -644,6 +769,14 @@ impl Package {
                     author: None,
                 });
             }
+        }
+        if let Some(c) = control {
+            ensure!(!c.is_cancelled(), "Cancelled");
+            c.set_fraction(
+                format!("Verifying {}…", spec.title),
+                "Checking package integrity",
+                0.95,
+            );
         }
         let mut package = Self::build(files, lazy)?;
         if installed && package.lazy.is_some() {
@@ -712,6 +845,14 @@ impl Package {
     }
 
     pub fn assets(&self) -> Result<Assets<'_>> {
+        self.assets_with_progress(None)
+    }
+
+    pub fn assets_with_progress(
+        &self,
+        on_image: Option<&(dyn Fn(usize, usize) + Sync)>,
+    ) -> Result<Assets<'_>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let mut pak = Vec::new();
         let mut raw_images = Vec::new();
         for (index, path) in self.manifest.assets.iter().enumerate() {
@@ -723,13 +864,23 @@ impl Package {
             }
             raw_images.push((id, data.as_slice()));
         }
+        let total_images = raw_images.len();
+        if let Some(cb) = on_image
+            && total_images > 0
+        {
+            cb(0, total_images);
+        }
         let images = if raw_images.len() <= 1 {
             let mut out = Vec::with_capacity(raw_images.len());
             for (id, data) in raw_images {
                 out.push(decode_image(id, data)?);
+                if let Some(cb) = on_image {
+                    cb(out.len(), total_images);
+                }
             }
             out
         } else {
+            let decoded = AtomicUsize::new(0);
             let workers = std::thread::available_parallelism()
                 .map_or(2, usize::from)
                 .clamp(2, 8)
@@ -739,11 +890,17 @@ impl Package {
                 let handles: Vec<_> = raw_images
                     .chunks(chunk_size)
                     .map(|chunk| {
+                        let decoded_ref = &decoded;
                         scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|&(id, data)| decode_image(id, data))
-                                .collect::<Result<Vec<_>>>()
+                            let mut part = Vec::with_capacity(chunk.len());
+                            for &(id, data) in chunk {
+                                part.push(decode_image(id, data)?);
+                                let done = decoded_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                if let Some(cb) = on_image {
+                                    cb(done, total_images);
+                                }
+                            }
+                            Ok::<_, anyhow::Error>(part)
                         })
                     })
                     .collect();
@@ -767,15 +924,44 @@ impl Package {
 
     // Only the files declared and validated above are installed, never directory metadata.
     pub fn install(&self, library: &Path) -> Result<()> {
+        self.install_with_progress(library, None)
+    }
+
+    pub fn install_with_progress(
+        &self,
+        library: &Path,
+        control: Option<&crate::app::LoadControl>,
+    ) -> Result<()> {
+        if let Some(c) = control {
+            ensure!(!c.is_cancelled(), "Cancelled");
+            c.set_fraction(
+                format!("Installing {}…", self.manifest.title),
+                "Checking WebAssembly sandbox",
+                0.05,
+            );
+        }
         crate::runtime::policy::check(self.source(), self.manifest.memory_mib)?;
         std::fs::create_dir_all(library)?;
         let dest = library.join(&self.id);
         let index = self.lazy.as_ref().map(serde_json::to_vec).transpose()?;
+        let total_bytes: u64 = self.files.values().map(|v| v.len() as u64).sum();
+        if let Some(c) = control
+            && total_bytes > 0
+        {
+            c.set_byte_totals(
+                format!("Installing {}…", self.manifest.title),
+                total_bytes,
+                self.files.len(),
+            );
+        }
         if dest.exists() {
             // Compare an existing installation without allocating a second package.
             let dir = Dir::open_ambient_dir(&dest, ambient_authority())?;
             let mut buf = vec![0; 64 * 1024];
             for (name, expected) in &self.files {
+                if let Some(c) = control {
+                    ensure!(!c.is_cancelled(), "Cancelled");
+                }
                 let meta = dir.symlink_metadata(name)?;
                 ensure!(
                     meta.is_file() && meta.len() == expected.len() as u64,
@@ -788,6 +974,12 @@ impl Package {
                         &buf[..chunk.len()] == chunk,
                         "The installed game was modified"
                     );
+                    if let Some(c) = control {
+                        c.add_bytes(chunk.len() as u64);
+                    }
+                }
+                if let Some(c) = control {
+                    c.inc_files_done();
                 }
             }
             if let Some(index) = index {
@@ -801,9 +993,23 @@ impl Package {
         }
         let staging = tempfile::tempdir_in(library)?;
         for (path, data) in &self.files {
+            if let Some(c) = control {
+                ensure!(!c.is_cancelled(), "Cancelled");
+            }
             let file = staging.path().join(path);
             std::fs::create_dir_all(file.parent().unwrap())?;
-            std::fs::write(file, data)?;
+            if let Some(c) = control {
+                use std::io::Write;
+                let mut out = std::fs::File::create(&file)?;
+                for chunk in data.chunks(256 * 1024) {
+                    ensure!(!c.is_cancelled(), "Cancelled");
+                    out.write_all(chunk)?;
+                    c.add_bytes(chunk.len() as u64);
+                }
+                c.inc_files_done();
+            } else {
+                std::fs::write(file, data)?;
+            }
         }
         if let Some(index) = index {
             std::fs::write(staging.path().join(LAZY_INDEX), index)?;
@@ -1063,7 +1269,7 @@ mod tests {
         let library = folder.path().join("Library");
         pkg.install(&library)?;
         let restored = Package::open_installed(&library.join(&pkg.id))?;
-        assert_eq!(restored.id, pkg.id);
+        assert!(restored.id == pkg.id);
         let lazy = restored.into_lazy_assets();
         match lazy.slots.get(&2) {
             Some(LazyAsset::Haps {
@@ -1076,6 +1282,44 @@ mod tests {
             }
             _ => bail!("expected external lazy asset in slot 2"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn install_and_open_installed_report_determinate_progress() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path().join("game");
+        std::fs::create_dir(&game)?;
+        std::fs::write(
+            game.join("game.json"),
+            br#"{"engine":"wasm-v1","title":"Prog","objective":"Test"}"#,
+        )?;
+        let wasm = crate::runtime::tests::guest("", "", "");
+        std::fs::write(game.join("game.wasm"), &wasm)?;
+
+        let open_ctrl = crate::app::LoadControl::new("Opening…", "");
+        let pkg = Package::open_for_library_with_progress(
+            &game,
+            &dir.path().join("lib"),
+            Some(&open_ctrl),
+        )?;
+        assert!(open_ctrl.snapshot().fraction().is_some_and(|f| f >= 0.9));
+
+        let install_ctrl = crate::app::LoadControl::new("Installing…", "");
+        let library = dir.path().join("lib");
+        pkg.install_with_progress(&library, Some(&install_ctrl))?;
+        let snap = install_ctrl.snapshot();
+        assert_eq!(snap.fraction(), Some(1.0));
+        assert_eq!(snap.files_done, snap.files_total);
+        assert!(snap.total_bytes.is_some_and(|b| b >= wasm.len() as u64));
+
+        let reopen_ctrl = crate::app::LoadControl::new("Opening…", "");
+        let restored = Package::open_installed_with_progress(
+            &library.join(&pkg.id),
+            Some(&reopen_ctrl),
+        )?;
+        assert_eq!(restored.id, pkg.id);
+        assert!(reopen_ctrl.snapshot().fraction().is_some_and(|f| f >= 0.9));
         Ok(())
     }
 }
