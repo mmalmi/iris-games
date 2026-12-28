@@ -65,5 +65,27 @@ export default defineConfig(({ command, isPreview }) => ({
     !isPreview && packsPlugin(command === 'serve' ? process.env.IRIS_GAME_DIR : undefined),
   ],
   base: './',
-  build: { target: 'es2022' },
+  build: {
+    target: 'es2022',
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'vendor-svelte', test: /node_modules[\\/]svelte[\\/]/, priority: 20 },
+            { name: 'vendor-fips', test: /node_modules[\\/]@fips[\\/]/, priority: 15 },
+            {
+              name: 'vendor-markdown',
+              test: /node_modules[\\/](?:markdown-it|entities|linkify-it|mdurl|punycode\.js|uc\.micro)[\\/]/,
+              priority: 15,
+            },
+            {
+              name: 'app-core',
+              test: /src[\\/](?:site-links|relays|shelf|social-lists|entries|notifications|blossom-servers|router|host-session|publisher-trust|spec|presence|haps-address|haps-files|nostr-bus|p2p-policy)\.ts$/,
+              priority: 10,
+            },
+          ],
+        },
+      },
+    },
+  },
 }))
