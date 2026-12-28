@@ -67,7 +67,7 @@ test('library, games and shared links stay on Games and load the player on deman
       return route.abort()
     }
     requests.push(url.pathname)
-    const response = await page.request.get(baseURL + url.pathname)
+    const response = await page.request.get(baseURL + url.pathname, { maxRedirects: 0, maxRetries: 3 })
     return route.fulfill({ response, headers: { ...response.headers(), 'content-security-policy': csp } })
   })
   await page.goto(catalog)
@@ -345,8 +345,9 @@ test('corrupted remote Haps blocks are refused without launching a player', asyn
       return r.abort()
     }
     if (url.origin !== catalog) return r.abort()
-    const response = await page.request.get(baseURL + url.pathname)
-    return r.fulfill({ response })
+    const response = await page.request.get(baseURL + url.pathname, { maxRedirects: 0, maxRetries: 3 })
+    // The page may have moved on meanwhile, which drops what it asked for.
+    return r.fulfill({ response }).catch(() => undefined)
   })
   const link = catalog + starCatch.playPath
   await page.goto(link)

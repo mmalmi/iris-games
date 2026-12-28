@@ -117,7 +117,8 @@ function buildIoTestWasm(): Uint8Array {
       0x20, 2, ...i32Const(2), ...i32Store(0), // reqId = 2
       0x20, 2, ...i32Const(4), ...i32Store(4), // op = 4 (IO_OP_STORAGE_WRITE)
       0x20, 2, ...i32Const(256), ...i32Store(8), // len = 256
-      0x20, 2, ...i32Const(0x11223344), ...i32Store(12),
+      // Always the same bytes, or a press on the first frames would save what those left here as a second block.
+      0x20, 2, ...i32Const(12), 0x6a, ...i32Const(0x44), ...i32Const(256), 0xfc, 0x0b, 0x00, // memory.fill
       0x20, 2, ...i32Const(268), 0x6a, 0x21, 2,
     0x0b,
     // If KeyG pressed (mem[280] & 4096): append IO_OP_SOCIAL_GRAPH (page offset 0)
