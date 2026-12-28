@@ -6,7 +6,7 @@ Native standalone player for zero-import `wasm-v1` games, powered by Wasmtime (C
 
 Download via **Settings** on [games.iris.to](https://games.iris.to/), Iris App Store (Haps for macOS arm64/x64, Linux x64/arm64, Windows x64), or Zapstore (Android ARM64). Desktop checks verified Haps updates via `hashtree-updater` (auto-check/auto-install toggles in **Settings**; Haps installs run `haps update`, standalone installs swap atomically on return to library). macOS is ad-hoc signed (not notarized); Windows has no Authenticode signature. See [security notes](AUDIT.md).
 
-Desktop, Android, and web accept [packages up to 4 GiB](../docs/wasm-v1.md#files-and-limits), `.pak` files up to 1 GiB (eager `.pak` bounded by `memoryMiB`), `memoryMiB` from `1` to `2048` (default `128`), up to `1,024` `lazyAssets`, and external CHK `assetSources`. Deferred `lazyAssets` download on demand from Hashtree; local folder imports include all files offline.
+Desktop, Android, and web enforce the same [wasm-v1 package limits](../docs/wasm-v1.md#files-and-limits) (source: [src/package.rs](src/package.rs), [src/runtime.rs](src/runtime.rs)), including `lazyAssets` and external CHK `assetSources`. Deferred `lazyAssets` download on demand from Hashtree; local folder imports include all files offline.
 
 ## LAN multiplayer (offline)
 

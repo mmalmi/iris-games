@@ -6,14 +6,14 @@ Filter by mood, tag, collection, creator, license, format, or multi-word search.
 
 ## Export a game-ready GLB
 
-Create models in Blender or procedurally (e.g. with a coding agent):
+Create models in Blender or procedurally with a coding agent (canonical converter & limits: [glb.ts](https://games.iris.to/docs/glb.txt), source repo: [Iris Games Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games)):
 
 1. **Geometry:** static glTF 2.0 binary (`.glb`), **+Y up**, **metres** (longest side `0.1`–`64` m), single embedded binary buffer, no external URIs, no animations, skins, morphs, or compression (`extensionsRequired` empty). Apply modifiers and bake procedural/rigged geometry first.
 2. **Colors & sockets:** use `COLOR_0` vertex colors and/or PBR `baseColorFactor` (textures are ignored during conversion). Name optional attachment empties `Snap_<Label>` (e.g. `Snap_Seat`).
 3. **Limits:** ≤ 8 MiB `.glb`, ≤ 65,535 vertices, ≤ 65,536 triangles (`196,608` indices), ≤ 32 `Snap_*` points within 65 m of the bottom-center base pivot, and ≤ **240 KiB** after conversion to `IMDL`/`IMD2` for in-game import (`15 + name_len + 18·verts + 6·tris + sockets` bytes).
 4. **Validate or pack:** run `pnpm games model chair.glb stage/assets/chair.pak [metres]` (warns if > 240 KiB). For game packages, declare the `.pak` in `game.json` and parse `IMDL`/`IMD2` ([wasm-v1.md](wasm-v1.md#item-picker)).
 
-For a zero-dependency Python GLB writer and working collection example from an [Iris Games](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games) checkout, see [scripts/models/mesh.py](../scripts/models/mesh.py) and run `python3 -B scripts/models/collection.py workshop && pnpm games item workshop/collection.json workshop.draft`.
+For a zero-dependency Python 3 GLB writer, grab [mesh.py](https://games.iris.to/examples/items/mesh.py) (`curl -fsSLo mesh.py https://games.iris.to/examples/items/mesh.py`) or from a repo checkout run `python3 -B scripts/models/collection.py workshop && pnpm games item workshop/collection.json workshop.draft`.
 
 ## Publish an item listing or collection
 

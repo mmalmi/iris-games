@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { npubEncode } from 'nostr-tools/nip19'
+  import CopyLabel from '../CopyLabel.svelte'
   import Icon from '../Icon.svelte'
   import { ensureGraph, isStoreAuthorAllowed } from '../publisher-directory'
   import { queryPublicNostr } from '../nostr-bus'
@@ -18,6 +19,25 @@
 
   export let game = ''
   export let finish: (model?: Uint8Array) => void
+
+  const itemPrompt =
+    'Use https://games.iris.to/docs/items.md and https://games.iris.to/examples/items/mesh.py to build a static glTF 2.0 .glb 3D item for Iris Games ' +
+    '(metres, +Y up, vertex/base colors only, optional Snap_ empties, <= 240 KiB after IMDL conversion). ' +
+    'Validate with `pnpm games model <item>.glb /tmp/check.pak` if available, and give me the .glb file so I can load it with Open GLB. My item idea is '
+  let promptCopied = false
+  let promptTimer: ReturnType<typeof setTimeout> | undefined
+  async function copyItemPrompt() {
+    try {
+      await navigator.clipboard.writeText(itemPrompt)
+      promptCopied = true
+      clearTimeout(promptTimer)
+      promptTimer = setTimeout(() => {
+        promptCopied = false
+      }, 1800)
+    } catch {
+      /* Clipboard unavailable. */
+    }
+  }
 
   const starters: Item[] = [
     { slug:'log-bench', title:'Log bench', topics:['oak','bench','seating','wood'] },
@@ -305,13 +325,16 @@
     dialog.showModal()
     void load(selected)
     void discover()
-    return () => { lifetime.abort(); request.abort(); dialog.close() }
+    return () => { clearTimeout(promptTimer); lifetime.abort(); request.abort(); dialog.close() }
   })
 </script>
 
 <dialog bind:this={dialog} aria-label="Item catalog" oncancel={() => finish()}>
   <header>
     <h2>Items</h2>
+    <button type="button" onclick={copyItemPrompt} title="Copy an AI agent prompt to create a 3D item">
+      <CopyLabel copied={promptCopied} icon="spark" iconSize={16} label="AI prompt" copiedLabel="Copied" />
+    </button>
     <button onclick={() => input.click()}><Icon name="folder" size={16}/> Open GLB</button>
     <input type="file" hidden accept=".glb" bind:this={input} onchange={openFile}/>
     <button aria-label="Close items" onclick={() => finish()}><Icon name="close"/></button>
@@ -540,6 +563,9 @@
   canvas:focus-visible {outline:2px solid #d5ff78; border-radius:12px}
   @media(max-width:580px) {
     dialog {padding:12px; height:min(94dvh,920px)}
+    header {gap:6px; margin-bottom:10px}
+    header h2 {font-size:20px}
+    header button {padding:6px 9px; min-height:36px; font-size:13.5px; gap:5px}
     .columns {grid-template-columns:100%;grid-template-rows:auto minmax(0,1fr);gap:10px}
     aside {display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px}
     .list-wrap,.filters,aside>small {grid-column:1/-1}

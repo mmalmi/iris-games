@@ -12,7 +12,7 @@ function contentType(file: string): string {
   if (file.endsWith('.html')) return 'text/html; charset=utf-8'
   if (file.endsWith('.js')) return 'text/javascript; charset=utf-8'
   if (file.endsWith('.md')) return 'text/markdown; charset=utf-8'
-  if (file.endsWith('.txt')) return 'text/plain; charset=utf-8'
+  if (file.endsWith('.txt') || file.endsWith('.py')) return 'text/plain; charset=utf-8'
   if (file.endsWith('.xml')) return 'application/xml; charset=utf-8'
   if (file.endsWith('.png')) return 'image/png'
   if (file.endsWith('.webp')) return 'image/webp'

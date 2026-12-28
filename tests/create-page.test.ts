@@ -32,8 +32,10 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   assert.deepEqual(
     [...outputs.keys()].sort(),
     [
-      'create.html', 'create.md', 'docs/games.md', 'docs/wasm-abi.txt', 'docs/wasm-v1.md',
-      'examples/star-catch/game.json', 'examples/star-catch/game.rs',
+      'create.html', 'create.md',
+      'docs/games.md', 'docs/glb.txt', 'docs/items.md', 'docs/lighting.txt',
+      'docs/spec.txt', 'docs/wasm-abi.txt', 'docs/wasm-policy.txt', 'docs/wasm-v1.md',
+      'examples/items/mesh.py', 'examples/star-catch/game.json', 'examples/star-catch/game.rs',
       'llms.txt', 'og-image.png', 'og-image.webp', 'robots.txt', 'sitemap.xml',
     ],
   )
@@ -121,6 +123,10 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   assert.ok(llms.includes('https://games.iris.to/create'))
   assert.ok(llms.includes('https://games.iris.to/create.md'))
   assert.ok(llms.includes('https://games.iris.to/docs/wasm-v1.md'))
+  assert.ok(llms.includes('https://games.iris.to/docs/items.md'))
+  assert.ok(llms.includes('https://games.iris.to/examples/items/mesh.py'))
+  assert.ok(llms.includes('https://games.iris.to/docs/spec.txt'))
+  assert.ok(llms.includes('https://games.iris.to/docs/glb.txt'))
   assert.ok(llms.includes('https://git.iris.to/agents.html'))
   assert.ok(llms.includes(IRIS_GAMES_REPO_URL))
   assert.ok(llms.includes(IRIS_GAMES_HTREE_REPO))
@@ -128,6 +134,12 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   assert.ok(dec.decode(outputs.get('docs/games.md')!).includes(IRIS_GAMES_HTREE_REPO))
   assert.ok(dec.decode(outputs.get('docs/wasm-v1.md')!).includes(IRIS_GAMES_REPO_URL))
   assert.ok(dec.decode(outputs.get('docs/wasm-v1.md')!).includes(IRIS_GAMES_HTREE_REPO))
+  assert.ok(dec.decode(outputs.get('docs/items.md')!).includes('https://games.iris.to/examples/items/mesh.py'))
+  assert.equal(dec.decode(outputs.get('docs/spec.txt')!), readFileSync('src/sandbox/spec.ts', 'utf8'))
+  assert.equal(dec.decode(outputs.get('docs/wasm-policy.txt')!), readFileSync('src/wasm-policy.ts', 'utf8'))
+  assert.equal(dec.decode(outputs.get('docs/lighting.txt')!), readFileSync('src/sandbox/lighting.ts', 'utf8'))
+  assert.equal(dec.decode(outputs.get('docs/glb.txt')!), readFileSync('src/items/glb.ts', 'utf8'))
+  assert.equal(dec.decode(outputs.get('examples/items/mesh.py')!), readFileSync('scripts/models/mesh.py', 'utf8'))
   const ogPng = outputs.get('og-image.png')!
   assert.ok(ogPng.byteLength > 1000 && ogPng.byteLength < 300_000, `og-image.png size ${ogPng.byteLength}`)
   assert.deepEqual([...ogPng.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])

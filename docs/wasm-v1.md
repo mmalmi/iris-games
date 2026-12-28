@@ -2,16 +2,18 @@
 
 Iris runs `game.wasm` in a browser worker or the native player’s Wasmtime (Cranelift JIT) sandbox. The module reads input and writes commands in linear memory; the host handles rendering, audio, storage, and networking. Games cannot choose network endpoints.
 
+**Canonical source (always up to date):** [Iris Games Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games) (`htree://npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games`), mirrored at plain HTTPS as [spec.ts](https://games.iris.to/docs/spec.txt), [abi.ts](https://games.iris.to/docs/wasm-abi.txt), [wasm-policy.ts](https://games.iris.to/docs/wasm-policy.txt), and [lighting.ts](https://games.iris.to/docs/lighting.txt).
+
 ## Files and limits
 
 - `game.json` (≤ 256 KiB): requires `engine` (`"wasm-v1"`), `title` (1–48 chars), and `objective` (1–120 chars). Unknown keys fail validation.
-- Optional [manifest fields](../src/sandbox/spec.ts) (first value is default):
+- Optional [manifest fields](https://games.iris.to/docs/spec.txt) (first value is default):
   - `memoryMiB` (int `1`–`2048`, default `128`), `controls` (≤ 256 `{action, key}`).
   - `assets` (≤ 256), `lazyAssets` (≤ 1,024, disjoint from `assets`), `assetSources` (`{ "<path>": { "url": "htree://nhash1…", "size": <bytes> } }` canonical CHK Hashtree files, keeping binaries out of Git and Haps catalogs).
   - `pointerLock` (`false`), `touchControls` (`none` direct pointer | `dpad` stick + buttons | `fps` move stick + look drag + action buttons adapted from `controls`).
   - `multiplayer` (`false`), `netMode` (`host` fixed host/clients | `mesh` P2P ≤ 9 players | `elected` shared world with host failover), `maxPlayers` (`2`–`64`, capped at `9` in `mesh`).
   - `saveFormat` (optional `1`–`64` chars `[a-z0-9._/-]`, e.g. `"iris-worlds/v1"`, advisory compatibility tag for cross-fork save sharing after player approval).
-- `game.wasm` (≤ 64 MiB): numeric core WebAssembly + deterministic SIMD128 (relaxed SIMD rejected), zero imports, no start function, one bounded unshared 32-bit memory ≤ `memoryMiB` (64 KiB/page; Rust: `-C link-arg=--max-memory=<bytes>`), ≤ 1 bounded `funcref` table (≤ 65,536 entries). See [module checks](../src/wasm-policy.ts).
+- `game.wasm` (≤ 64 MiB): numeric core WebAssembly + deterministic SIMD128 (relaxed SIMD rejected), zero imports, no start function, one bounded unshared 32-bit memory ≤ `memoryMiB` (64 KiB/page; Rust: `-C link-arg=--max-memory=<bytes>`), ≤ 1 bounded `funcref` table (≤ 65,536 entries). See [module checks](https://games.iris.to/docs/wasm-policy.txt).
 - `assets` / `lazyAssets` / `assetSources`: unique `assets/<seg>.(png|webp|pak)` paths (`[a-z0-9_-]`, ≤ 256 chars). Limits: image ≤ 64 MiB (≤ 8192×8192 px; eager decoded RGBA ≤ 256 MiB on native), `.pak` ≤ 1 GiB (eager `.pak` also ≤ `memoryMiB`; lazy `.pak` streams via op `2`), total package ≤ 4 GiB. Slots start at `1` (`assets`, then `lazyAssets`). `lazyAssets` stay unloaded until requested via host I/O (no permissions). Local files in `stage/assets/` override `assetSources` in dev; bundled packages remain supported.
 - Payload hygiene: every file in `stage/` must be `0644`, containing only `game.json`, `game.wasm`, and declared local assets. Keep source, JS, `haps.toml` (no `memoryMiB` there), `listings/`, and artwork outside `stage/`.
 
@@ -119,7 +121,7 @@ Upload meshes once (`MAX_MESHES = 32,768`, ≤ 1,048,576 vertices / ≤ 3,145,72
 
 ### Optional WebGPU / native wgpu rendering
 
-WebGPU and native `wgpu` players accept one optional `iris.gpu.v1` custom section (UTF-8 JSON inside `game.wasm`): `{ world, lens, field?, reflection?, localShadow?, cutoutShadow?, cutoutSolid?, cutoutPrepass?, splitSolid?, skinning?, auxTexture?, gbuffer?, postScene?, lights?, lampShadow?, lamps?, lampCull?, uniformBytes?, lightsBytes?, temporal?, giHalf? }`. Keep standard draws as fallback (**F8** toggles; unsupported adapters, shader errors, or device loss fall back automatically).
+WebGPU and native `wgpu` players accept one optional `iris.gpu.v1` custom section (UTF-8 JSON inside `game.wasm`; see [lighting.ts](https://games.iris.to/docs/lighting.txt)): `{ world, lens, field?, reflection?, localShadow?, cutoutShadow?, cutoutSolid?, cutoutPrepass?, splitSolid?, skinning?, auxTexture?, gbuffer?, postScene?, lights?, lampShadow?, lamps?, lampCull?, uniformBytes?, lightsBytes?, temporal?, giHalf? }`. Keep standard draws as fallback (**F8** toggles; unsupported adapters, shader errors, or device loss fall back automatically).
 
 - **Uniforms & tails:** Set `SceneState.flags |= 256` and write 4-byte-aligned `(ptr, len)` at `SceneState` offsets `120`, `124` (`len` multiple of 16, ≤ 65,456 B, or ≤ `65456 + 65536 + 1048576` B with `flags |= 512`). The scene buffer starts with `mat4x4f viewProj` (0) and `vec4f(camera.xyz, renderWidth)` (64); game uniforms start at byte `80`. `uniformBytes` defaults to `4096` (`16..=65456`, clamped by device `maxUniformBufferBindingSize - 80`; GLES 3.0 floor 16 KiB). `lightsBytes` defaults to `1024` (`16..=65536`). With `lights: true`, bytes `uniformBytes..uniformBytes+lightsBytes` fill the lights storage buffer and `skinning: true` bone matrices follow at `uniformBytes+lightsBytes` (or `uniformBytes` without `lights`).
 - **Extended draw flags & budgets:** `64` alternate opaque pass (`splitSolid`), `256` sky, `512` reflection, `1024` skip fallback draw, `2048` force opaque, `4096` directional shadow, `8192` local shadow, `16384` fullscreen field (casts shadow via mesh), `32768` local-lamp shadow (`lampCull`). Limits: 65,536 draws, 32 fields, 64M elements/frame (including shadows), resident GPU memory 512 MiB geometry + 512 MiB textures desktop (1 GiB combined native) / 256 MiB each mobile (512 MiB combined).

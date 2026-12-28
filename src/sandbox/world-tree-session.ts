@@ -2,7 +2,7 @@
  * Scalable host-managed Hashtree world directory (`INPUT_WORLD_TREE`, ops 13..16).
  *
  * Lets `wasm-v1` games grow worlds far beyond the 4 MiB `write_save` buffer
- * (up to 256 MiB / 65,536 files / 16 MiB per file) while keeping:
+ * (up to 1 GiB / 65,536 files / 64 MiB per file) while keeping:
  * - Lazy on-demand range reads (`HashTree.readFileRange`) from local IDB,
  *   FIPS peers, P2P, and Blossom without downloading untouched tiles/models.
  * - O(depth) incremental writes that only re-hash modified files and their

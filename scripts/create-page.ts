@@ -36,6 +36,9 @@ export function rewriteDocHref(href: string, mode: 'html' | 'markdown'): string 
   if (trimmed.startsWith('wasm-v1.md#')) {
     return mode === 'html' ? trimmed.slice('wasm-v1.md'.length) : `${GAMES_ORIGIN}/docs/${trimmed}`
   }
+  if (trimmed === 'items.md' || trimmed.startsWith('items.md#')) {
+    return mode === 'html' ? `/docs/${trimmed}` : `${GAMES_ORIGIN}/docs/${trimmed}`
+  }
   if (trimmed.startsWith('../')) {
     return `${IRIS_GAMES_REPO}/${trimmed.slice(3)}`
   }
@@ -425,9 +428,14 @@ export function buildCreateOutputs(
   const robotsTxt = `User-agent: *\nAllow: /\n\nSitemap: ${GAMES_ORIGIN}/sitemap.xml\n`
   const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>${GAMES_ORIGIN}/</loc></url>\n  <url><loc>${CREATE_URL}</loc></url>\n</urlset>\n`
 
+  const itemsMd = readFileSync('docs/items.md', 'utf8')
   const llmsTxt = `# Iris Games
 
 > Browser game store and zero-import WebAssembly sandbox for Haps game packages, with FIPS P2P multiplayer and live streaming. No store or GitHub account required.
+
+## Source of truth (Git)
+
+- [Iris Games source](${IRIS_GAMES_REPO}) (\`${IRIS_GAMES_HTREE_REPO}\`): Clone or browse for the latest store, web/native players, CLI, and specs.
 
 ## Play
 
@@ -440,15 +448,27 @@ ${PUBLISH_SOURCE_GUIDANCE}
 
 ${PUBLISHED_GAME_CHECK}
 
-- [Create a game](${CREATE_URL}): Build a wasm-v1 game, test locally, then publish the game with Haps and its source on Iris Git.
-- [Markdown guide](${GAMES_ORIGIN}/create.md): Complete game guide, package/listing format, Star Catch starter, and wasm-v1 ABI.
+- [Create a game](${CREATE_URL}): Quick-start workflow, local testing, Haps publishing, and Iris Git source publishing.
+- [Markdown guide](${GAMES_ORIGIN}/create.md): Complete game guide, Star Catch starter, and wasm-v1 ABI.
 - [wasm-v1 ABI](${GAMES_ORIGIN}/docs/wasm-v1.md): Binary ABI, input/gamepads, 2D/3D/WebGPU, audio, multiplayer, saves, and host I/O.
+
+## Create and import 3D items
+
+- [3D items guide](${GAMES_ORIGIN}/docs/items.md): Static glTF 2.0 \`.glb\` rules, in-game import (\`Open GLB\`), and kind \`30402\` publishing.
+- [Python GLB writer example](${GAMES_ORIGIN}/examples/items/mesh.py): Zero-dependency Python 3 script for vertex-colored \`.glb\` models with \`Snap_\` sockets.
+
+## Canonical code specs (plain HTTPS mirrors of Git source)
+
+- [Manifest & package limits](${GAMES_ORIGIN}/docs/spec.txt) (\`src/sandbox/spec.ts\`)
+- [wasm-v1 binary ABI & constants](${GAMES_ORIGIN}/docs/wasm-abi.txt) (\`src/sandbox/abi.ts\`)
+- [WASM sandbox policy](${GAMES_ORIGIN}/docs/wasm-policy.txt) (\`src/wasm-policy.ts\`)
+- [Optional WebGPU/wgpu shader config](${GAMES_ORIGIN}/docs/lighting.txt) (\`src/sandbox/lighting.ts\`)
+- [GLB-to-IMDL converter & limits](${GAMES_ORIGIN}/docs/glb.txt) (\`src/items/glb.ts\`)
 
 ## Related Iris tools
 
 - [Iris Git for agents](https://git.iris.to/agents.html): Push and verify Git repos over htree:// remotes.
 - [Haps publishing guide](${HAPS_GUIDE}): Pack, sign, and verify browser games ([Markdown](https://appstore.iris.to/publish.md)).
-- [Iris Games source](${IRIS_GAMES_REPO}) (\`${IRIS_GAMES_HTREE_REPO}\`): Store, web and native players, CLI tools, sandbox ABI (src/sandbox/abi.ts), and WASM policy (src/wasm-policy.ts).
 `
 
   return new Map<string, Uint8Array>([
@@ -461,8 +481,14 @@ ${PUBLISHED_GAME_CHECK}
     ['og-image.webp', ogImage],
     ['examples/star-catch/game.rs', readFileSync('examples/star-catch/game.rs')],
     ['examples/star-catch/game.json', readFileSync('examples/star-catch/game.json')],
+    ['examples/items/mesh.py', readFileSync('scripts/models/mesh.py')],
     ['docs/wasm-abi.txt', readFileSync('src/sandbox/abi.ts')],
+    ['docs/spec.txt', readFileSync('src/sandbox/spec.ts')],
+    ['docs/wasm-policy.txt', readFileSync('src/wasm-policy.ts')],
+    ['docs/lighting.txt', readFileSync('src/sandbox/lighting.ts')],
+    ['docs/glb.txt', readFileSync('src/items/glb.ts')],
     ['docs/games.md', enc.encode(normalizeMarkdownLinks(gamesMd))],
     ['docs/wasm-v1.md', enc.encode(normalizeMarkdownLinks(wasmAbiMd))],
+    ['docs/items.md', enc.encode(normalizeMarkdownLinks(itemsMd))],
   ])
 }
